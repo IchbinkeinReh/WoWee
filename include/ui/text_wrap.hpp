@@ -10,7 +10,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace wowee::ui {
@@ -28,6 +30,10 @@ struct WrapRun {
     /// has something to name; the display text alone cannot say what was
     /// clicked.
     std::string link;
+    /// And the link's own text as it stands in the line: from its |H to
+    /// the |h after its words, or from the colour before it to the |r after it where
+    /// that follows at once. What a click on it is told, to be put into a chat line.
+    std::string linkText;
 
     /// An inline texture: the file named by a |Tpath:h:w:ox:oy|t escape.
     ///
@@ -35,10 +41,16 @@ struct WrapRun {
     /// amounts are written this way - GOLD_AMOUNT_TEXTURE is "%d" followed by
     /// one of these - so a run of them is what a price is made of.
     std::string texture;
-    /// Height and width from the escape, in interface units. Zero means "the
-    /// height of the line", which is what every coin escape asks for.
+    /// Height and width, and how far it is moved right and up: the escape's own
+    /// numbers, and once sizePicture has been through them what they come to.
     float texHeight = 0.0f;
     float texWidth = 0.0f;
+    bool texWidthGiven = false;
+    float texX = 0.0f, texY = 0.0f;
+    /// The part of the file shown, left/right/top/bottom as fractions -
+    /// the escape's last four numbers over its texture size; all of it by
+    /// default.
+    float uv[4] = {0.0f, 1.0f, 0.0f, 1.0f};
 };
 
 /// Whether two runs are the same style, so adjacent pieces can be merged back
@@ -55,6 +67,11 @@ inline bool sameStyle(const WrapRun& a, const WrapRun& b) {
     return std::equal(std::begin(a.rgba), std::end(a.rgba), std::begin(b.rgba));
 }
 
+/// What is as wide as it was measured fits: the client measures and breaks with
+/// one function over whole pixels, the pieces of a line here add up to a
+/// fraction more or less than the whole of it.
+inline constexpr float kMeasureSlack = 0.5f;
+
 /// Break runs into lines no wider than wrapWidth.
 ///
 /// `measure` answers the width of a string. A wrapWidth of zero means no soft
@@ -65,14 +82,28 @@ inline bool sameStyle(const WrapRun& a, const WrapRun& b) {
 ///
 /// Words, not characters, unless a single word is wider than the whole box and
 /// nonSpaceWrap says it may be broken. Thirty-six labels in FrameXML ask for
-/// that, all of them prose in a narrow column.
+/// that, all of them prose in a narrow column. Without it the text ends at the
+/// letter that does not fit, and `stopped` is set. The spaces after a word do
+/// not make it too wide.
+///
+/// `indent` is SetIndentedWordWrap's: every line after the first is that much
+/// narrower (the client's text layout, takes 15 screen pixels off the width from the
+/// second line on - see kIndentedWrapPixels).
 template <typename Measure>
 std::vector<std::vector<WrapRun>> wrapText(const std::vector<WrapRun>& runs,
                                            float wrapWidth, bool nonSpaceWrap,
-                                           Measure measure) {
+                                           Measure measure, float indent = 0.0f,
+                                           bool* stopped = nullptr) {
+    if (stopped) *stopped = false;
     std::vector<std::vector<WrapRun>> lines;
     lines.emplace_back();
     float x = 0.0f;
+    const float firstWidth = wrapWidth > 0.0f ? wrapWidth + kMeasureSlack : wrapWidth;
+    // The width the current line may use: the whole of it on the first line,
+    // less the indent on every line after.
+    auto widthNow = [&] {
+        return (lines.size() > 1 && indent > 0.0f && firstWidth > indent) ? firstWidth - indent : firstWidth;
+    };
     auto place = [&](const WrapRun& style, const std::string& piece) {
         if (!lines.back().empty() && sameStyle(lines.back().back(), style)) {
             lines.back().back().text += piece;
@@ -83,7 +114,30 @@ std::vector<std::vector<WrapRun>> wrapText(const std::vector<WrapRun>& runs,
         }
     };
 
-    for (const WrapRun& run : runs) {
+    // How wide the text is that the next runs glue on to the end of run `ri`:
+    // a colour code or a link's edge is no break point (the client steps
+    // over the escapes the client reads - |c, |r, |H, |h - with no width and
+    // breaks only at a space), so "|cff..Schattenschaden|r.(1510" is one word
+    // and goes to the next line whole (T370). Up to the next space, newline
+    // or picture.
+    const auto glueAfter = [&](size_t ri) {
+        float glue = 0.0f;
+        for (size_t j = ri + 1; j < runs.size(); ++j) {
+            const WrapRun& next = runs[j];
+            if (!next.texture.empty()) break;
+            const size_t cut = next.text.find_first_of(" \n");
+            if (cut == std::string::npos) {
+                glue += measure(next.text);
+                continue;
+            }
+            if (cut > 0) glue += measure(next.text.substr(0, cut));
+            break;
+        }
+        return glue;
+    };
+
+    for (size_t ri = 0; ri < runs.size(); ++ri) {
+        const WrapRun& run = runs[ri];
         // A picture is one indivisible piece. It carries no text, so the loop
         // below would skip it entirely and the coin beside a price would be
         // dropped between the parser and the screen.
@@ -94,7 +148,7 @@ std::vector<std::vector<WrapRun>> wrapText(const std::vector<WrapRun>& runs,
             const float w = run.texWidth > 0.0f    ? run.texWidth
                           : run.texHeight > 0.0f   ? run.texHeight
                                                    : measure("W");
-            if (wrapWidth > 0.0f && x > 0.0f && x + w > wrapWidth) {
+            if (wrapWidth > 0.0f && x > 0.0f && x + w > widthNow()) {
                 lines.emplace_back();
                 x = 0.0f;
             }
@@ -135,21 +189,49 @@ std::vector<std::vector<WrapRun>> wrapText(const std::vector<WrapRun>& runs,
             std::string word = run.text.substr(at, end - at);
             at = end;
 
+            // What has to fit: the word, without the spaces it ends in.
+            const auto bare = [&] {
+                const size_t last = word.find_last_not_of(' ');
+                return last == std::string::npos ? 0.0f
+                       : last + 1 == word.size() ? measure(word)
+                                                 : measure(word.substr(0, last + 1));
+            };
             float w = measure(word);
-            if (x > 0.0f && x + w > wrapWidth) {
+            float needs = bare();
+            // The word goes on in the next run when it reaches this run's end
+            // with no space: what it needs to stay whole on the line.
+            const float glued = (at == run.text.size() && !word.empty() && word.back() != ' ')
+                                    ? glueAfter(ri) : 0.0f;
+            if (x > 0.0f && x + needs + glued > widthNow()) {
                 lines.emplace_back();
                 x = 0.0f;
                 // The break stands in for the space that separated them.
                 while (!word.empty() && word.front() == ' ') word.erase(0, 1);
                 w = measure(word);
+                needs = bare();
             }
 
-            if (w > wrapWidth && nonSpaceWrap) {
+            if (needs > widthNow() && !nonSpaceWrap) {
+                std::string part;
+                for (size_t i = 0; i < word.size();) {
+                    size_t n = 1;
+                    while (i + n < word.size() && (static_cast<unsigned char>(word[i + n]) & 0xC0) == 0x80) ++n;
+                    const std::string more = part + word.substr(i, n);
+                    if (x + measure(more) > widthNow()) break;
+                    part = more;
+                    i += n;
+                }
+                if (!part.empty()) place(run, part);
+                if (stopped) *stopped = true;
+                return lines;
+            }
+
+            if (needs > widthNow() && nonSpaceWrap) {
                 // One word wider than the whole box. Broken by character,
                 // which is the only thing left and what the attribute asks for.
                 std::string part;
                 for (char c : word) {
-                    if (!part.empty() && x + measure(part + c) > wrapWidth) {
+                    if (!part.empty() && x + measure(part + c) > widthNow()) {
                         place(run, part);
                         lines.emplace_back();
                         x = 0.0f;
@@ -171,28 +253,87 @@ std::vector<std::vector<WrapRun>> wrapText(const std::vector<WrapRun>& runs,
     return lines;
 }
 
-/// One line of plain text cut to fit a width, ending in "..." where it had to
-/// be cut - what WoW does with a label too long for the width it was given.
-///
-/// Text that fits comes back as it is. Otherwise the longest start of it that
-/// fits with the dots after it, cut between characters rather than inside one
-/// (UTF-8), and without a space left hanging before the dots. When not even
-/// the dots fit, the dots alone, and the clip takes what it must.
-template <typename Measure>
-std::string fitWithEllipsis(const std::string& text, float width, Measure measure) {
-    if (measure(text) <= width) return text;
-    static const std::string kDots = "...";
-    std::size_t cut = text.size();
-    while (cut > 0) {
-        do {
-            --cut;
-        } while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80);
-        std::string head = text.substr(0, cut);
-        while (!head.empty() && head.back() == ' ') head.pop_back();
-        if (head.empty()) break;
-        if (measure(head + kDots) <= width) return head + kDots;
+/// How far SetIndentedWordWrap sets in every wrapped line after the first, in
+/// screen pixels; the client sets such a line 15 pixels in from the left when
+/// it is justified left, from the right when right, and a centred one not at
+/// all.
+inline constexpr float kIndentedWrapPixels = 15.0f;
+
+/// How tall so many lines are: each as tall as the font, and the font's spacing
+/// between them.
+[[nodiscard]] inline float textHeight(std::size_t lines, float fontHeight, float spacing) {
+    return lines == 0 ? 0.0f
+                      : static_cast<float>(lines) * fontHeight + static_cast<float>(lines - 1) * spacing;
+}
+
+/// How many lines a box shows: those that fit its height, and one at least.
+[[nodiscard]] inline int linesThatFit(float height, float fontHeight, float spacing) {
+    const float pitch = fontHeight + spacing;
+    if (pitch <= 0.0f) return 1;
+    return std::max(1, static_cast<int>(std::floor((height + spacing) / pitch + 1e-3f)));
+}
+
+/// The text a box shows of one: all of it where it fits, else as many of its
+/// letters as fit with "..." after them, cut between characters (UTF-8). `fits`
+/// says of a text whether the box shows it whole; when not even the dots fit
+/// they are it. Without dots, what can be drawn of it.
+template <typename Fits>
+std::string fitText(const std::string& text, Fits&& fits, const std::string& dots = "...") {
+    if (text.empty() || fits(text)) return text;
+    std::vector<std::size_t> starts;   // of each character
+    for (std::size_t i = 0; i < text.size(); ++i)
+        if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80) starts.push_back(i);
+    // The longest start that fits: less of it never needs more room.
+    std::size_t low = 0, high = starts.size();
+    while (low + 1 < high) {
+        const std::size_t mid = low + (high - low) / 2;
+        if (fits(text.substr(0, starts[mid]) + dots)) low = mid;
+        else high = mid;
     }
-    return kDots;
+    return text.substr(0, starts[low]) + dots;
+}
+
+/// Where a line starts inside its box, measured from the box's left edge.
+///
+/// Each line of a block justifies on its own: a centred paragraph has every
+/// line centred, not every line started where the widest one started. LEFT,
+/// anything unrecognised and a null justify all start at the edge. A box of
+/// no width is no box - an auto-sized label is as wide as its own text - so
+/// there is nothing to justify inside and the line starts at the edge too.
+///
+/// A message frame's lines go through this as well as a label's. They used to
+/// be drawn with no justify at all, so UIErrorsFrame - 512 wide, anchored to
+/// the top middle of the screen, justifyH="CENTER" - started every error at
+/// its left edge: a long one looked roughly centred and a short one such as
+/// "Not enough mana" sat well left of the middle.
+inline float justifyOffset(const char* justifyH, float boxWidth, float lineWidth) {
+    if (!justifyH || boxWidth <= 0.0f) return 0.0f;
+    const std::string_view j(justifyH);
+    if (j == "CENTER") return (boxWidth - lineWidth) * 0.5f;
+    if (j == "RIGHT")  return boxWidth - lineWidth;
+    return 0.0f;
+}
+
+/// Lines wrapText makes at the end of a text that the client does not lay out.
+/// A break at the start of a line is a blank line of its own, a line that ends
+/// in a break takes the break with it, and the loop stops when the next line
+/// would start at the terminator. So only the line wrapText opens after the
+/// text's last '\n' is not there: "A\n" is one line there, "A\n\n" two (A and a
+/// blank), "\n" one. ItemTextFrame's "\n"..text.."\n\n" is the text's lines
+/// with a blank one above and below (T444; V563's two dropped lines took page
+/// 1's scroll range to 0).
+inline int trailingBreakLinesDropped(std::string_view text) {
+    return !text.empty() && text.back() == '\n' ? 1 : 0;
+}
+
+/// The lines a box must have room for to show `text` whole: wrapText's lines
+/// less the one after a final break, which is never laid out - the client
+/// answers every byte as shown once the next line would start at the
+/// terminator. So 'Krieger\n' fits a box one line high (T637); 'A\n\n' needs
+/// two.
+[[nodiscard]] inline std::size_t fittedLineCount(std::size_t wrappedLines, std::string_view text) {
+    const auto dropped = static_cast<std::size_t>(trailingBreakLinesDropped(text));
+    return wrappedLines > dropped ? wrappedLines - dropped : std::min<std::size_t>(wrappedLines, 1);
 }
 
 }  // namespace wowee::ui

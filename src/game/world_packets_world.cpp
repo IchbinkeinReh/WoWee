@@ -3,10 +3,12 @@
 #include "game/opcodes.hpp"
 #include "game/game_utils.hpp"
 #include "game/character.hpp"
+#include "network/wire_format.hpp"
 #include "auth/crypto.hpp"
 #include "core/logger.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -17,6 +19,47 @@
 
 namespace wowee {
 namespace game {
+
+bool readSpellCastTargets(network::Packet& packet, SpellCastTargetsData& out) {
+    out = SpellCastTargetsData{};
+    if (!packet.hasRemaining(4)) return false;
+    out.flags = packet.readUInt32();
+    auto readGuid = [&](uint64_t& guid) {
+        if (!packet.hasFullPackedGuid()) return false;
+        guid = packet.readPackedGuid();
+        return true;
+    };
+    // A point: the packed guid of the object whose frame it is in (0 for the
+    // world's), then three floats - both kept, as the client keeps them.
+    auto readPoint = [&](std::optional<std::array<float, 3>>& point, uint64_t& transport) {
+        if (!readGuid(transport) || !packet.hasRemaining(12)) return false;
+        std::array<float, 3> xyz{};
+        for (float& v : xyz) v = packet.readFloat();
+        point = xyz;
+        return true;
+    };
+    uint64_t item = 0;
+    if ((out.flags & 0x18a02u) && !readGuid(out.objectGuid)) return false;
+    if ((out.flags & 0x1010u) && !readGuid(item)) return false;
+    if (out.flags & 0x20u) {
+        uint64_t transport = 0;
+        if (!readPoint(out.source, transport)) return false;
+        out.sourceTransportGuid = transport;
+    }
+    if (out.flags & 0x40u) {
+        uint64_t transport = 0;
+        if (!readPoint(out.dest, transport)) return false;
+        out.destTransportGuid = transport;
+    }
+    if (out.flags & 0x2000u) {
+        bool terminated = false;
+        while (packet.hasData()) {
+            if (packet.readUInt8() == 0) { terminated = true; break; }
+        }
+        if (!terminated) return false;
+    }
+    return true;
+}
 
 bool SpellGoParser::parse(network::Packet& packet, SpellGoData& data) {
     // Always reset output to avoid stale targets when callers reuse buffers.
@@ -47,7 +90,7 @@ bool SpellGoParser::parse(network::Packet& packet, SpellGoData& data) {
     data.spellId = packet.readUInt32();
     data.castFlags = packet.readUInt32();
     // Timestamp in 3.3.5a
-    packet.readUInt32();
+    data.castTime = packet.readUInt32();
 
     const uint8_t rawHitCount = packet.readUInt8();
     if (rawHitCount > 128) {
@@ -130,7 +173,7 @@ bool SpellGoParser::parse(network::Packet& packet, SpellGoData& data) {
                 truncatedTargets = true;
                 break;
             }
-            (void)packet.readUInt8(); // reflectResult
+            m.reflectResult = packet.readUInt8();
         }
         if (i < storedMissLimit) {
             data.missTargets.push_back(m);
@@ -147,47 +190,89 @@ bool SpellGoParser::parse(network::Packet& packet, SpellGoData& data) {
         return true;
     }
 
-    // WotLK 3.3.5a SpellCastTargets - consume ALL target payload bytes so that
-    // any trailing fields after the target section are not misaligned for
-    // ground-targeted or AoE spells.  Same layout as SpellStartParser.
-    if (packet.hasData()) {
-        if (packet.hasRemaining(4)) {
-            uint32_t targetFlags = packet.readUInt32();
+    // SpellCastTargets, then what the cast flags add after them. The targets
+    // are optional here: a packet that ends before them is kept.
+    if (!packet.hasRemaining(4)) return true;
+    SpellCastTargetsData targets;
+    const bool targetsWhole = readSpellCastTargets(packet, targets);
+    data.targetFlags = targets.flags;
+    data.targetGuid = targets.objectGuid;
+    // The point is kept: a ground-targeted missile flies to it.
+    if (targets.source) {
+        data.hasSourceLocation = true;
+        data.sourceX = (*targets.source)[0];
+        data.sourceY = (*targets.source)[1];
+        data.sourceZ = (*targets.source)[2];
+        data.sourceTransportGuid = targets.sourceTransportGuid;
+    }
+    if (targets.dest) {
+        data.hasDestLocation = true;
+        data.destX = (*targets.dest)[0];
+        data.destY = (*targets.dest)[1];
+        data.destZ = (*targets.dest)[2];
+        data.destTransportGuid = targets.destTransportGuid;
+    }
+    if (!targetsWhole) return true;
 
-            auto readPackedTarget = [&](uint64_t* out) -> bool {
-                if (!packet.hasFullPackedGuid()) return false;
-                uint64_t g = packet.readPackedGuid();
-                if (out) *out = g;
-                return true;
-            };
-            auto skipPackedAndFloats3 = [&]() -> bool {
-                if (!packet.hasFullPackedGuid()) return false;
-                packet.readPackedGuid(); // transport GUID
-                if (!packet.hasRemaining(12)) return false;
-                packet.readFloat(); packet.readFloat(); packet.readFloat();
-                return true;
-            };
-
-            // UNIT/UNIT_MINIPET/CORPSE_ALLY/GAMEOBJECT share one object target GUID
-            if (targetFlags & (0x0002u | 0x0004u | 0x0400u | 0x0800u)) {
-                readPackedTarget(&data.targetGuid);
+    // 0x800: the caster's power after the cast.
+    if (data.castFlags & 0x800u) {
+        if (!packet.hasRemaining(4)) return true;
+        data.hasPower = true;
+        data.power = packet.readUInt32();
+    }
+    // 0x200000: the runes before and after, then a cooldown byte for each of
+    // the six that was ready before and is not after.
+    if (data.castFlags & 0x200000u) {
+        if (!packet.hasRemaining(2)) return true;
+        const uint8_t before = packet.readUInt8();
+        const uint8_t after = packet.readUInt8();
+        data.hasRuneList = true;
+        data.runesBefore = before;
+        data.runesAfter = after;
+        for (uint32_t rune = 0; rune < 6; ++rune) {
+            const uint8_t bit = static_cast<uint8_t>(1u << rune);
+            if ((before & bit) && !(after & bit)) {
+                if (!packet.hasRemaining(1)) return true;
+                data.runeProgress[rune] = packet.readUInt8();
             }
-            // ITEM/TRADE_ITEM share one item target GUID
-            if (targetFlags & (0x0010u | 0x0100u)) {
-                readPackedTarget(nullptr);
-            }
-            // SOURCE_LOCATION: PackedGuid (transport) + float x,y,z
-            if (targetFlags & 0x0020u) {
-                skipPackedAndFloats3();
-            }
-            // DEST_LOCATION: PackedGuid (transport) + float x,y,z
-            if (targetFlags & 0x0040u) {
-                skipPackedAndFloats3();
-            }
-            // STRING: null-terminated
-            if (targetFlags & 0x0200u) {
-                while (packet.hasData() && packet.readUInt8() != 0) {}
-            }
+        }
+    }
+    // 0x20000: the missile's elevation and its flight time.
+    if (data.castFlags & 0x20000u) {
+        if (!packet.hasRemaining(8)) return true;
+        data.missileElevation = packet.readFloat();
+        data.missileDelayMs = packet.readUInt32();
+        data.hasMissileTrajectory = true;
+    }
+    // 0x20: the ammo's display and inventory type; 0x80000: two u32s more.
+    if (data.castFlags & 0x20u) {
+        if (!packet.hasRemaining(8)) return true;
+        data.ammoDisplayId = packet.readUInt32();
+        data.ammoInventoryType = packet.readUInt32();
+    }
+    if (data.castFlags & 0x80000u) {
+        if (!packet.hasRemaining(8)) return true;
+        packet.readUInt32();
+        packet.readUInt32();
+    }
+    // Target flag 0x40: a byte the client keeps by the caster.
+    if (data.targetFlags & 0x40u) {
+        if (!packet.hasRemaining(1)) return true;
+        data.destLocationCounter = packet.readUInt8();
+    }
+    // Target flag 0x80000: a u32 count, then each a place (three floats) and
+    // the u64 of what it is relative to, 0 for the world.
+    if (data.targetFlags & 0x80000u) {
+        if (!packet.hasRemaining(4)) return true;
+        const uint32_t count = packet.readUInt32();
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!packet.hasRemaining(20)) return true;
+            SpellGoExtraTarget extra;
+            extra.x = packet.readFloat();
+            extra.y = packet.readFloat();
+            extra.z = packet.readFloat();
+            extra.transportGuid = packet.readUInt64();
+            data.extraTargets.push_back(extra);
         }
     }
 
@@ -196,18 +281,50 @@ bool SpellGoParser::parse(network::Packet& packet, SpellGoData& data) {
     return true;
 }
 
+bool parseNotifyDestLocSpellCast(network::Packet& packet, NotifyDestLocSpellCastData& data) {
+    if (!packet.hasRemaining(0x40)) return false;
+    data.caster = packet.readUInt64();
+    data.casterObject = packet.readUInt64();
+    data.spellId = packet.readUInt32();
+    for (float& v : data.source) v = packet.readFloat();
+    for (float& v : data.dest) v = packet.readFloat();
+    data.elevation = packet.readFloat();
+    data.speed = packet.readFloat();
+    data.delayMs = packet.readUInt32();
+    data.counter = packet.readUInt8();
+    data.castCount = packet.readUInt8();
+    for (int i = 0; i < 6; ++i) (void)packet.readUInt8();  // the struct's padding to 0x40
+    return true;
+}
+
+bool parseProjectilePosition(network::Packet& packet, ProjectilePositionData& data) {
+    if (!packet.hasRemaining(8 + 1 + 12)) return false;
+    data.caster = packet.readUInt64();
+    data.castCount = packet.readUInt8();
+    data.x = packet.readFloat();
+    data.y = packet.readFloat();
+    data.z = packet.readFloat();
+    return true;
+}
+
 bool AuraUpdateParser::parse(network::Packet& packet, AuraUpdateData& data, bool isAll) {
-    // Validation: packed GUID (1-8 bytes minimum for reading)
+    // The same reader for SMSG_AURA_UPDATE and SMSG_AURA_UPDATE_ALL: the unit's
+    // packed guid, then slots to the end of the packet - a single update may
+    // carry more than one. Each slot is a u8 slot and u32
+    // spell; for a spell, u8 flags, u8 level, u8 stack; the caster's packed
+    // guid unless flags 0x08 (the unit itself cast it, and the slot's caster is
+    // the unit), the max and remaining duration under 0x20. Nothing else - no
+    // effect amounts in 3.3.5.
+    (void)isAll;
     if (!packet.hasRemaining(1)) return false;
 
     data.guid = packet.readPackedGuid();
 
     // Cap number of aura entries to prevent unbounded loop DoS
-    uint32_t maxAuras = isAll ? 512 : 1;
+    constexpr uint32_t maxAuras = 512;
     uint32_t auraCount = 0;
 
     while (packet.hasData() && auraCount < maxAuras) {
-        // Validate we can read slot (1) + spellId (4) = 5 bytes minimum
         if (!packet.hasRemaining(5)) {
             LOG_DEBUG("Aura update: truncated entry at position ", auraCount);
             break;
@@ -221,57 +338,32 @@ bool AuraUpdateParser::parse(network::Packet& packet, AuraUpdateData& data, bool
         if (spellId != 0) {
             aura.spellId = spellId;
 
-            // Validate flags + level + charges (3 bytes)
             if (!packet.hasRemaining(3)) {
                 LOG_WARNING("Aura update: truncated flags/level/charges at entry ", auraCount);
-                aura.flags = 0;
-                aura.level = 0;
-                aura.charges = 0;
+                break;
+            }
+            aura.flags = packet.readUInt8();
+            aura.level = packet.readUInt8();
+            aura.charges = packet.readUInt8();
+
+            if (aura.flags & 0x08) {
+                aura.casterGuid = data.guid;
             } else {
-                aura.flags = packet.readUInt8();
-                aura.level = packet.readUInt8();
-                aura.charges = packet.readUInt8();
+                if (!packet.hasRemaining(1)) break;
+                aura.casterGuid = packet.readPackedGuid();
             }
 
-            if (!(aura.flags & 0x08)) { // NOT_CASTER flag
-                // Validate space for packed GUID read (minimum 1 byte)
-                if (!packet.hasRemaining(1)) {
-                    aura.casterGuid = 0;
-                } else {
-                    aura.casterGuid = packet.readPackedGuid();
-                }
-            }
-
-            if (aura.flags & 0x20) { // DURATION - need 8 bytes (two uint32s)
+            if (aura.flags & 0x20) {
                 if (!packet.hasRemaining(8)) {
                     LOG_WARNING("Aura update: truncated duration fields at entry ", auraCount);
-                    aura.maxDurationMs = 0;
-                    aura.durationMs = 0;
-                } else {
-                    aura.maxDurationMs = static_cast<int32_t>(packet.readUInt32());
-                    aura.durationMs = static_cast<int32_t>(packet.readUInt32());
+                    break;
                 }
-            }
-
-            if (aura.flags & 0x40) { // EFFECT_AMOUNTS
-                // Only read amounts for active effect indices (flags 0x01, 0x02, 0x04)
-                for (int i = 0; i < 3; ++i) {
-                    if (aura.flags & (1 << i)) {
-                        if (packet.hasRemaining(4)) {
-                            packet.readUInt32();
-                        } else {
-                            LOG_WARNING("Aura update: truncated effect amount ", i, " at entry ", auraCount);
-                            break;
-                        }
-                    }
-                }
+                aura.maxDurationMs = static_cast<int32_t>(packet.readUInt32());
+                aura.durationMs = static_cast<int32_t>(packet.readUInt32());
             }
         }
 
         data.updates.emplace_back(slot, aura);
-
-        // For single update, only one entry
-        if (!isAll) break;
     }
 
     if (auraCount >= maxAuras && packet.hasData()) {
@@ -313,10 +405,10 @@ bool SpellCooldownParser::parse(network::Packet& packet, SpellCooldownData& data
 // Group/Party System
 // ============================================================
 
-network::Packet GroupInvitePacket::build(const std::string& playerName) {
+network::Packet GroupInvitePacket::build(const std::string& playerName, uint32_t roles) {
     network::Packet packet(wireOpcode(Opcode::CMSG_GROUP_INVITE));
     packet.writeString(playerName);
-    packet.writeUInt32(0); // unused
+    packet.writeUInt32(roles);   // The role mask InviteUnit read
     LOG_DEBUG("Built CMSG_GROUP_INVITE: ", playerName);
     return packet;
 }
@@ -338,9 +430,9 @@ bool GroupInviteResponseParser::parse(network::Packet& packet, GroupInviteRespon
     return !data.inviterName.empty();
 }
 
-network::Packet GroupAcceptPacket::build() {
+network::Packet GroupAcceptPacket::build(uint32_t roles) {
     network::Packet packet(wireOpcode(Opcode::CMSG_GROUP_ACCEPT));
-    packet.writeUInt32(0); // unused in 3.3.5a
+    packet.writeUInt32(roles);   // The role mask AcceptGroup read
     return packet;
 }
 
@@ -383,21 +475,27 @@ bool GroupListParser::parse(network::Packet& packet, GroupListData& data,
     // 0x54000000, a 'T' - which is what the implausible-count warning below has
     // been reporting once per group update.
     //
-    // Both bits, because the two listings of GroupType disagree about which one
-    // marks a finder group - 0x08 in one, 0x04 in the other - and servers set
-    // them together.
-    constexpr uint8_t kGroupTypeLfg = 0x0C;
-    if (hasRoles && (data.groupType & kGroupTypeLfg)) {
+    // Which of the two bits, settled off the client rather than off the two
+    // listings of GroupType that disagree (0x08 in one, 0x04 in the other). The
+    // client reads the type byte into the second byte of a dword and tests
+    // bits of that dword: bit 11 of it is **bit 3** of the byte - the one that
+    // opens the five bytes - and bit 10 is **bit 2**, which is not a finder
+    // flag at all but the group's *restriction* flag. Bit 0 is kept apart and
+    // bit 1 is folded elsewhere; neither is what opens the five bytes.
+    constexpr uint8_t kGroupTypeLfgFields = 0x08;
+    constexpr uint8_t kGroupTypeRestricted = 0x04;
+    if (hasRoles && (data.groupType & kGroupTypeLfgFields)) {
         if (rem() < 5) return false;
-        packet.readUInt8();  // lfg state
-        packet.readUInt32(); // lfg dungeon entry
+        data.lfgState = packet.readUInt8();
+        data.lfgDungeonEntry = packet.readUInt32();
     }
+    data.lfgRestricted = (data.groupType & kGroupTypeRestricted) != 0;
 
     if (rem() < 8) return false;
-    packet.readUInt64(); // group GUID
+    data.groupGuid = packet.readUInt64();
     if (hasRoles) {
         if (rem() < 4) return false;
-        packet.readUInt32(); // update counter (WotLK)
+        data.updateCounter = packet.readUInt32(); // WotLK
     }
 
     if (rem() < 4) return false;
@@ -460,12 +558,33 @@ bool GroupListParser::parse(network::Packet& packet, GroupListData& data,
         if (rem() >= 1) data.difficultyId     = packet.readUInt8();
         // Raid difficulty - WotLK only
         if (rem() >= 1) data.raidDifficultyId = packet.readUInt8();
-        // Extra byte in some 3.3.5a builds
-        if (hasRoles && rem() >= 1) packet.readUInt8();
+        // WotLK: the player's difficulty.
+        if (hasRoles && rem() >= 1) {
+            data.playerDifficulty = packet.readUInt8();
+            data.hasPlayerDifficulty = true;
+        }
     }
 
     LOG_INFO("Group list: ", data.memberCount, " members, leader=0x",
              std::hex, data.leaderGuid, std::dec);
+    return true;
+}
+
+bool RaidInstanceInfoParser::parse(network::Packet& packet, std::vector<RaidInstanceSave>& saves) {
+    saves.clear();
+    if (!packet.hasRemaining(4)) return false;
+    const uint32_t count = packet.readUInt32();
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!packet.hasRemaining(22)) return false;
+        RaidInstanceSave save;
+        save.mapId = packet.readUInt32();
+        save.difficulty = packet.readUInt32();
+        save.instanceId = packet.readUInt64();
+        save.locked = packet.readUInt8() != 0;
+        save.extended = packet.readUInt8() != 0;
+        save.resetSeconds = packet.readUInt32();
+        saves.push_back(save);
+    }
     return true;
 }
 
@@ -516,21 +635,17 @@ network::Packet AutostoreLootItemPacket::build(uint8_t slotIndex) {
 network::Packet UseItemPacket::build(uint8_t bagIndex, uint8_t slotIndex,
                                      uint64_t itemGuid, uint32_t spellId,
                                      uint64_t targetGuid, uint64_t itemTargetGuid,
-                                     uint64_t gameObjectGuid, uint32_t glyphIndex) {
+                                     uint64_t gameObjectGuid, uint32_t glyphIndex,
+                                     uint32_t noTargetFlags, uint8_t castCount) {
     network::Packet packet(wireOpcode(Opcode::CMSG_USE_ITEM));
     packet.writeUInt8(bagIndex);
     packet.writeUInt8(slotIndex);
-    packet.writeUInt8(0);  // cast count
+    // The pending cast's count, shared with CMSG_CAST_SPELL.
+    packet.writeUInt8(castCount);
     packet.writeUInt32(spellId); // spell id from item data
     packet.writeUInt64(itemGuid); // full 8-byte GUID
     packet.writeUInt32(glyphIndex); // the socket, when a glyph is being placed
     packet.writeUInt8(0);  // cast flags
-    writeTargets(packet, targetGuid, itemTargetGuid, gameObjectGuid);
-    return packet;
-}
-
-void UseItemPacket::writeTargets(network::Packet& packet, uint64_t targetGuid,
-                                 uint64_t itemTargetGuid, uint64_t gameObjectGuid) {
     if (itemTargetGuid != 0) {
         // Sharpening stones, weightstones and weapon oils enchant another item:
         // the server requires the target item in SpellCastTargets.
@@ -544,8 +659,30 @@ void UseItemPacket::writeTargets(network::Packet& packet, uint64_t targetGuid,
         packet.writeUInt32(0x02); // TARGET_FLAG_UNIT
         packet.writePackedGuid(targetGuid);
     } else {
-        packet.writeUInt32(0x00); // TARGET_FLAG_SELF
+        packet.writeUInt32(noTargetFlags); // TARGET_FLAG_SELF, or a glyph socket
     }
+    return packet;
+}
+
+network::Packet UseItemPacket::buildDestination(uint8_t bagIndex, uint8_t slotIndex, uint64_t itemGuid,
+                                                uint32_t spellId, float x, float y, float z, uint8_t castCount,
+                                                uint64_t transportGuid) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_USE_ITEM));
+    packet.writeUInt8(bagIndex);
+    packet.writeUInt8(slotIndex);
+    packet.writeUInt8(castCount);
+    packet.writeUInt32(spellId);
+    packet.writeUInt64(itemGuid);
+    packet.writeUInt32(0);  // glyph socket
+    packet.writeUInt8(0);   // cast flags
+    // TARGET_FLAG_DEST_LOCATION - the transport (packed, none: a zero mask
+    // byte) and the place.
+    packet.writeUInt32(0x40);
+    packet.writePackedGuid(transportGuid);
+    packet.writeFloat(x);
+    packet.writeFloat(y);
+    packet.writeFloat(z);
+    return packet;
 }
 
 network::Packet OpenItemPacket::build(uint8_t bagIndex, uint8_t slotIndex) {
@@ -579,21 +716,35 @@ network::Packet SwapItemPacket::build(uint8_t dstBag, uint8_t dstSlot, uint8_t s
 }
 
 network::Packet SplitItemPacket::build(uint8_t srcBag, uint8_t srcSlot,
-                                       uint8_t dstBag, uint8_t dstSlot, uint8_t count) {
+                                       uint8_t dstBag, uint8_t dstSlot, uint32_t count, bool wideCount) {
     network::Packet packet(wireOpcode(Opcode::CMSG_SPLIT_ITEM));
     packet.writeUInt8(srcBag);
     packet.writeUInt8(srcSlot);
     packet.writeUInt8(dstBag);
     packet.writeUInt8(dstSlot);
-    packet.writeUInt8(count);
+    if (wideCount) packet.writeUInt32(count);
+    else packet.writeUInt8(static_cast<uint8_t>(count));
     return packet;
 }
 
-network::Packet SwapInvItemPacket::build(uint8_t srcSlot, uint8_t dstSlot) {
+network::Packet SwapInvItemPacket::build(uint8_t dstSlot, uint8_t srcSlot) {
+    // Push 0x10d, the destination's slot, then the shared write of the source's
+    // slot.
     network::Packet packet(wireOpcode(Opcode::CMSG_SWAP_INV_ITEM));
-    packet.writeUInt8(srcSlot);
     packet.writeUInt8(dstSlot);
+    packet.writeUInt8(srcSlot);
     return packet;
+}
+
+network::Packet SwapItemPacket::buildFor(uint8_t dstBag, uint8_t dstSlot, uint8_t srcBag, uint8_t srcSlot) {
+    // The client sends CMSG_SWAP_INV_ITEM when the source's and the
+    // destination's container are one and the same and the player's own -
+    // the equipment, the bag bar, the backpack, the bank's own slots and the
+    // keyring
+    // - and CMSG_SWAP_ITEM, with each side's bag number (0xff
+    // for the player's), otherwise.
+    if (dstBag == 0xFF && srcBag == 0xFF) return SwapInvItemPacket::build(dstSlot, srcSlot);
+    return build(dstBag, dstSlot, srcBag, srcSlot);
 }
 
 network::Packet LootMoneyPacket::build() {
@@ -607,7 +758,7 @@ network::Packet LootReleasePacket::build(uint64_t lootGuid) {
     return packet;
 }
 
-bool LootResponseParser::parse(network::Packet& packet, LootResponseData& data, bool isWotlkFormat) {
+bool LootResponseParser::parse(network::Packet& packet, LootResponseData& data) {
     data = LootResponseData{};
     size_t avail = packet.getRemainingSize();
 
@@ -644,7 +795,7 @@ bool LootResponseParser::parse(network::Packet& packet, LootResponseData& data, 
     //   slot(1)+itemId(4)+count(4)+displayInfo(4)+randSuffix(4)+randProp(4)+slotType(1) = 22
     constexpr size_t kItemSize = 22u;
 
-    auto parseLootItemList = [&](uint8_t listCount, bool markQuestItems) -> bool {
+    auto parseLootItemList = [&](uint8_t listCount) -> bool {
         for (uint8_t i = 0; i < listCount; ++i) {
             size_t remaining = packet.getRemainingSize();
             if (remaining < kItemSize) {
@@ -659,50 +810,20 @@ bool LootResponseParser::parse(network::Packet& packet, LootResponseData& data, 
             item.randomSuffix     = packet.readUInt32();
             item.randomPropertyId = packet.readUInt32();
             item.lootSlotType     = packet.readUInt8();
-            item.isQuestItem      = markQuestItems;
             data.items.push_back(item);
         }
         return true;
     };
 
     data.items.reserve(itemCount);
-    if (!parseLootItemList(itemCount, false)) {
+    if (!parseLootItemList(itemCount)) {
         LOG_WARNING("LootResponseParser: truncated regular item list");
         return false;
     }
 
-    // Quest item section only present in WotLK 3.3.5a.
-    //
-    // Whether it is there is decided by the expansion this client is configured
-    // for, not by the realm, and those two can disagree - a 3.3.5 profile
-    // pointed at a 1.12 realm reads the byte after the regular items as a quest
-    // count when it is not one, and a bogus count means a list that cannot
-    // parse. That used to lose the whole response, regular items and all: the
-    // loot window never opened and the only trace was one warning about a
-    // section the realm never sent.
-    //
-    // So the optional section is parsed into its own list and merged only if it
-    // parses whole. Failing it costs the quest items on a realm that really
-    // sent some, and keeps the ordinary loot either way, which is the better
-    // side to be wrong on.
-    uint8_t questItemCount = 0;
-    if (isWotlkFormat && packet.hasRemaining(1)) {
-        const size_t regularItems = data.items.size();
-        questItemCount = packet.readUInt8();
-        data.items.reserve(regularItems + questItemCount);
-        if (!parseLootItemList(questItemCount, true)) {
-            LOG_WARNING("LootResponseParser: the quest item section does not parse"
-                        " (asked for ", static_cast<int>(questItemCount),
-                        " items) - keeping the ", regularItems,
-                        " regular item(s). A realm older than the expansion this"
-                        " client is set to sends no such section.");
-            data.items.resize(regularItems);
-            questItemCount = 0;
-        }
-    }
-
-    LOG_DEBUG("Loot response: ", static_cast<int>(itemCount), " regular + ", static_cast<int>(questItemCount),
-             " quest items, ", data.gold, " copper");
+    // Nothing follows the items: the client reads no further, and neither core
+    // sends a quest-item list on 3.3.5.
+    LOG_DEBUG("Loot response: ", static_cast<int>(itemCount), " items, ", data.gold, " copper");
     return true;
 }
 
@@ -757,11 +878,12 @@ bool QuestDetailsParser::parse(network::Packet& packet, QuestDetailsData& data) 
     // Detect: try WotLK first (read informUnit + questId), then check if title
     // string looks valid. If not, rewind and try vanilla (questId directly).
     size_t preInform = packet.getReadPos();
-    /*informUnit*/ packet.readUInt64();
+    data.informUnit = packet.readUInt64();
     data.questId = packet.readUInt32();
     data.title = normalizeWowTextTokens(packet.readString());
     if (data.title.empty() || data.questId > 100000) {
         // Likely vanilla format - rewind past informUnit
+        data.informUnit = 0;
         packet.setReadPos(preInform);
         data.questId = packet.readUInt32();
         data.title = normalizeWowTextTokens(packet.readString());
@@ -778,7 +900,7 @@ bool QuestDetailsParser::parse(network::Packet& packet, QuestDetailsData& data) 
     // u8 activateAccept, u32 flags, u32 suggestedPlayers, u8 isFinished, then
     // VARIABLE-count reward arrays (count == entries actually written; only
     // non-empty slots are serialized). No portrait strings - those are 4.x+.
-    /*activateAccept*/ packet.readUInt8();
+    data.autoLaunched = packet.readUInt8();  // activateAccept
     data.questFlags = packet.readUInt32();
     data.suggestedPlayers = packet.readUInt32();
     /*isFinished*/ packet.readUInt8();
@@ -819,9 +941,10 @@ bool QuestDetailsParser::parse(network::Packet& packet, QuestDetailsData& data) 
         }
     }
 
-    // Money and XP rewards
+    // Money and XP rewards. The money word keeps its sign - see
+    // QuestDetailsData::rewardMoney.
     if (packet.hasRemaining(4))
-        data.rewardMoney = packet.readUInt32();
+        data.rewardMoney = static_cast<int32_t>(packet.readUInt32());
     if (packet.hasRemaining(4))
         data.rewardXp = packet.readUInt32();
 
@@ -831,19 +954,34 @@ bool QuestDetailsParser::parse(network::Packet& packet, QuestDetailsData& data) 
     //     float  unused, commented "honor multiplier?"
     //     uint32 reward spell        <- the icon under "You will learn:"
     //
-    // The cast id and the title id come next and are left on the wire: nothing
-    // reads them, and stopping here is honest about that.
-    //
-    // The offer panel gates its whole reward-spell row on being given one, so
-    // a quest that teaches a recipe showed no sign of it. Each read is guarded
-    // on its own: an older realm that stops short leaves the spell at zero
-    // rather than taking a value out of the next packet, and a realm whose
-    // layout differs here yields an id no spell answers to, which reads as
-    // no reward spell - the same as before.
-    if (packet.hasRemaining(4)) /*honor*/            packet.readUInt32();
-    if (packet.hasRemaining(4)) /*honorMultiplier*/  packet.readFloat();
-    if (packet.hasRemaining(4))
-        data.rewardSpellId = packet.readUInt32();
+    // Each read is guarded on its own: an older realm that stops short leaves
+    // the rest at zero rather than taking a value out of the next packet.
+    if (packet.hasRemaining(4)) data.rewardHonor = packet.readUInt32() / 10u;
+    if (packet.hasRemaining(4)) /*honorMultiplier*/ packet.readFloat();
+    if (packet.hasRemaining(4)) data.rewardSpellId = packet.readUInt32();
+    // The client goes on: the cast spell, title, talents, arena points and a
+    // word; the five reputation factions, their values and overrides; then the
+    // emote count and as many (emote, delay) pairs, which the giver plays.
+    if (packet.hasRemaining(4)) data.rewardSpellCastId = packet.readUInt32();
+    if (packet.hasRemaining(4)) data.rewardTitleId = packet.readUInt32();
+    if (packet.hasRemaining(4)) data.rewardTalents = packet.readUInt32();
+    if (packet.hasRemaining(4)) data.rewardArenaPoints = packet.readUInt32();
+    // The mask and the three arrays go, which keeps them for the reward panel's
+    // reputation lines.
+    constexpr size_t kAfterPoints = 4 + 15 * 4;
+    if (packet.hasRemaining(kAfterPoints + 4)) {
+        data.reputationMask = packet.readUInt32();
+        for (auto& fr : data.factionRewards) fr.factionId = packet.readUInt32();
+        for (auto& fr : data.factionRewards) fr.valueId = static_cast<int32_t>(packet.readUInt32());
+        for (auto& fr : data.factionRewards) fr.override = static_cast<int32_t>(packet.readUInt32());
+        const uint32_t emoteCount = packet.readUInt32();
+        for (uint32_t i = 0; i < emoteCount && i < 32 && packet.hasRemaining(8); ++i) {
+            DialogEmote e;
+            e.emote = packet.readUInt32();
+            e.delayMs = packet.readUInt32();
+            data.emotes.push_back(e);
+        }
+    }
 
     LOG_DEBUG("Quest details: id=", data.questId, " title='", data.title,
               "' rewardSpell=", data.rewardSpellId);
@@ -942,7 +1080,82 @@ bool BindPointUpdateParser::parse(network::Packet& packet, BindPointUpdateData& 
     return true;
 }
 
+bool GossipPoiParser::parse(network::Packet& packet, GossipPoiData& data) {
+    if (!packet.hasRemaining(20)) return false;
+    data.flags = packet.readUInt32();
+    const float wireX = packet.readFloat();
+    const float wireY = packet.readFloat();
+    data.canonicalX = wireY;
+    data.canonicalY = wireX;
+    data.icon = packet.readUInt32();
+    data.importance = packet.readUInt32();
+    data.name = packet.readString();
+    return true;
+}
+
+bool MinimapPingParser::parse(network::Packet& packet, MinimapPingData& data) {
+    if (!packet.hasRemaining(16)) return false;
+    data.senderGuid = packet.readUInt64();
+    const float wireX = packet.readFloat();
+    const float wireY = packet.readFloat();
+    data.canonicalX = wireY;
+    data.canonicalY = wireX;
+    return true;
+}
+
+std::vector<BattlegroundPlayerPositionData> BattlegroundPlayerPositionsParser::parse(network::Packet& packet) {
+    std::vector<BattlegroundPlayerPositionData> out;
+    for (int group = 0; group < 2; ++group) {
+        if (!packet.hasRemaining(4)) break;
+        const uint32_t count = packet.readUInt32();
+        const size_t first = out.size();
+        for (uint32_t i = 0; i < count && packet.hasRemaining(16); ++i) {
+            BattlegroundPlayerPositionData pos;
+            pos.guid = packet.readUInt64();
+            const float wireX = packet.readFloat();
+            const float wireY = packet.readFloat();
+            pos.canonicalX = wireY;
+            pos.canonicalY = wireX;
+            pos.group = group;
+            out.push_back(pos);
+        }
+        // The team list is kept in the order it came; the flag carriers from
+        // the last slot back, so the carrier written first is the second.
+        if (group == 1) std::reverse(out.begin() + static_cast<std::ptrdiff_t>(first), out.end());
+    }
+    return out;
+}
+
+network::Packet GmTicketCreatePacket::build(uint32_t mapId, float canonicalX, float canonicalY, float canonicalZ,
+                                            const std::string& text, bool needResponse, bool needMoreHelp) {
+    network::Packet pkt(wireOpcode(Opcode::CMSG_GMTICKET_CREATE));
+    pkt.writeUInt32(mapId);
+    pkt.writeFloat(canonicalY);  // the wire's x
+    pkt.writeFloat(canonicalX);  // the wire's y
+    pkt.writeFloat(canonicalZ);
+    pkt.writeString(text);
+    // `(-(needResponse != 0) & 0x10) + 1` - 1, or 0x11 with the reply asked
+    // for. Not a boolean: 1 is what "no reply" looks like.
+    pkt.writeUInt32(1u | (needResponse ? 0x10u : 0u));
+    pkt.writeUInt8(needMoreHelp ? 1 : 0);
+    // What follows is a count, that many dwords, then a length and that many
+    // bytes. The client fills all three from a ring of sixty records: for every
+    // one of them with text it appends the text and a separator to a joined
+    // string, with an age beside it; what the ring holds was not pinned down
+    // here. Nothing like that is kept on this side, so the
+    // count and the length both go across as zero, which is the same shape
+    // with nothing in it.
+    pkt.writeUInt32(0);
+    pkt.writeUInt32(0);
+    return pkt;
+}
+
 bool QuestRequestItemsParser::parse(network::Packet& packet, QuestRequestItemsData& data) {
+    return parse(packet, data, !isPreWotlk());
+}
+
+bool QuestRequestItemsParser::parse(network::Packet& packet, QuestRequestItemsData& data,
+                                    bool wotlkLayout) {
     if (!packet.hasRemaining(20)) return false;
     data.npcGuid = packet.readUInt64();
     data.questId = packet.readUInt32();
@@ -954,6 +1167,42 @@ bool QuestRequestItemsParser::parse(network::Packet& packet, QuestRequestItemsDa
         return true;
     }
 
+    // 3.3.5: the fixed layout the client reads - emote delay, emote,
+    // closeOnCancel, flags, suggested players, money, the item count and
+    // id/count/display per item, then four words; the quest can be completed
+    // only when all four are non-zero (the cores send 3 or 0, then 4, 8, 16).
+    if (wotlkLayout) {
+        if (!packet.hasRemaining(28)) return true;
+        DialogEmote e;
+        e.delayMs = packet.readUInt32();
+        e.emote = packet.readUInt32();
+        data.emotes.push_back(e);
+        data.closeOnCancel = packet.readUInt32();
+        data.questFlags = packet.readUInt32();
+        packet.readUInt32();  // suggested players
+        data.requiredMoney = packet.readUInt32();
+        const uint32_t itemCount = packet.readUInt32();
+        for (uint32_t i = 0; i < itemCount; ++i) {
+            if (!packet.hasRemaining(12)) return true;
+            QuestRewardItem item;
+            item.itemId = packet.readUInt32();
+            item.count = packet.readUInt32();
+            item.displayInfoId = packet.readUInt32();
+            if (item.itemId != 0) data.requiredItems.push_back(item);
+        }
+        if (!packet.hasRemaining(16)) return true;
+        const uint32_t w0 = packet.readUInt32();
+        const uint32_t w1 = packet.readUInt32();
+        const uint32_t w2 = packet.readUInt32();
+        const uint32_t w3 = packet.readUInt32();
+        data.completableFlags = (w0 != 0 && w1 != 0 && w2 != 0 && w3 != 0) ? 0x3u : 0u;
+        LOG_DEBUG("Quest request items: id=", data.questId, " title='", data.title,
+                  "' items=", data.requiredItems.size(), " completable=", data.isCompletable());
+        return true;
+    }
+
+    // Older realms: the prefix length differs by build, so it is still found
+    // by the trailer below.
     struct ParsedTail {
         uint32_t requiredMoney = 0;
         uint32_t completableFlags = 0;
@@ -1079,8 +1328,8 @@ bool QuestOfferRewardParser::parse(network::Packet& packet, QuestOfferRewardData
     // No portrait strings - those are 4.x+.
     if (era == QuestPacketEra::WOTLK) {
         if (!packet.hasRemaining(9)) return true;
-        packet.readUInt8();  // autoFinish
-        packet.readUInt32(); // questFlags
+        data.autoFinish = packet.readUInt8();  // enableNext
+        data.questFlags = packet.readUInt32();
         packet.readUInt32(); // suggestedPlayers
 
         if (!packet.hasRemaining(4)) return true;
@@ -1088,8 +1337,10 @@ bool QuestOfferRewardParser::parse(network::Packet& packet, QuestOfferRewardData
         if (emoteCount > 32) return true;
         for (uint32_t i = 0; i < emoteCount; ++i) {
             if (!packet.hasRemaining(8)) return true;
-            packet.readUInt32(); // delay
-            packet.readUInt32(); // emote
+            DialogEmote e;
+            e.delayMs = packet.readUInt32();
+            e.emote = packet.readUInt32();
+            data.emotes.push_back(e);
         }
 
         if (!packet.hasRemaining(4)) return true;
@@ -1119,8 +1370,9 @@ bool QuestOfferRewardParser::parse(network::Packet& packet, QuestOfferRewardData
                 data.fixedRewards.push_back(item);
         }
 
+        // Signed: one word for a payout or a cost, split by the client's sign test.
         if (packet.hasRemaining(4))
-            data.rewardMoney = packet.readUInt32();
+            data.rewardMoney = static_cast<int32_t>(packet.readUInt32());
         if (packet.hasRemaining(4))
             data.rewardXp = packet.readUInt32();
         // The trailing block, in the wire's order (GossipDef.cpp): honour,
@@ -1133,15 +1385,15 @@ bool QuestOfferRewardParser::parse(network::Packet& packet, QuestOfferRewardData
         if (packet.hasRemaining(4)) data.rewardHonor = packet.readUInt32() / 10u;
         if (packet.hasRemaining(4)) packet.readFloat();   // honour multiplier
         if (packet.hasRemaining(4)) packet.readUInt32();  // unused
-        if (packet.hasRemaining(4)) packet.readUInt32();  // reward spell
-        if (packet.hasRemaining(4)) packet.readUInt32();  // reward spell cast
+        if (packet.hasRemaining(4)) data.rewardSpellId = packet.readUInt32();
+        if (packet.hasRemaining(4)) data.rewardSpellCastId = packet.readUInt32();
         if (packet.hasRemaining(4)) data.rewardTitleId = packet.readUInt32();
         if (packet.hasRemaining(4)) data.rewardTalents = packet.readUInt32();
         if (packet.hasRemaining(4)) data.rewardArenaPoints = packet.readUInt32();
-        // An unused word, then the three reputation arrays as in the query
+        // The reputation mask, then the three reputation arrays as in the query
         // response: five faction ids, five value indices, five overrides. Read
         // as a block so a short packet leaves them all zero.
-        if (packet.hasRemaining(4)) packet.readUInt32();  // unused
+        if (packet.hasRemaining(4)) data.reputationMask = packet.readUInt32();
         if (packet.hasRemaining(60)) {  // 15 × uint32
             for (auto& fr : data.factionRewards) fr.factionId = packet.readUInt32();
             for (auto& fr : data.factionRewards) fr.valueId = static_cast<int32_t>(packet.readUInt32());
@@ -1304,7 +1556,7 @@ bool QuestOfferRewardParser::parse(network::Packet& packet, QuestOfferRewardData
     if (best) {
         data.choiceRewards = best->choiceRewards;
         data.fixedRewards  = best->fixedRewards;
-        data.rewardMoney   = best->rewardMoney;
+        data.rewardMoney   = static_cast<int32_t>(best->rewardMoney);
         // Pre-WotLK servers do not send an XP field here; parseTail's trailing
         // read lands on flags (Classic) or honor (TBC). Never surface it as XP.
         data.rewardXp      = 0;
@@ -1334,7 +1586,8 @@ QuestQueryRewardsData QuestQueryRewardsParser::parse(const std::vector<uint8_t>&
     //   Classic  (vmangos Quest.cpp):      money=abs10, pairs at abs15, choice abs23
     //   TBC      (cmangos-tbc):            money=abs11, pairs at abs19, choice abs27
     //   WotLK    (AzerothCore GossipDef):  money=abs13, pairs at abs26, choice abs34
-    const size_t base = 8;
+    constexpr size_t base = 8;
+    constexpr size_t kFieldBytes = 4;
     size_t moneyField, rewardPairsField, choicePairsField;
     // The quest's start item. Counted from the same base, at abs19 for WotLK:
     // money(13), maxLevel(14), rewSpell(15), rewSpellCast(16), honorAddition(17),
@@ -1345,10 +1598,19 @@ QuestQueryRewardsData QuestQueryRewardsParser::parse(const std::vector<uint8_t>&
     // and a guess would put an arbitrary item on the watch frame.
     size_t sourceItemField = 0;
     size_t rewardSpellField = 0;
+    // The quest's money at the level cap, which the client substitutes for the
+    // reward amount at the cap. Left at zero - "not read" - for the earlier
+    // layouts, like the fields above it.
+    size_t moneyMaxLevelField = 0;
     size_t xpIdField = 0, honorField = 0, talentsField = 0, arenaField = 0, titleField = 0;
     size_t repFactionField = 0, repValueField = 0, repOverrideField = 0;
     if (questLogStride >= 5) {        // WotLK
         moneyField = 11; rewardPairsField = 24; choicePairsField = 32;
+        // The cap's amount is the very next word: the serializer this whole block
+        // was counted off writes money(13), maxLevel(14), rewSpell(15) - and the
+        // reward spell's offset, two past the money, is already checked against
+        // what the reward panel draws.
+        moneyMaxLevelField = moneyField + 1;
         sourceItemField = 17;
         // XPId sits immediately before the money field in the serializer
         // (nextQuestInChain, XPId, RewOrReqMoney), so field 10 here - one below
@@ -1373,24 +1635,22 @@ QuestQueryRewardsData QuestQueryRewardsParser::parse(const std::vector<uint8_t>&
         moneyField = 8;  rewardPairsField = 13; choicePairsField = 21;
     }
     const size_t lastField = choicePairsField + 6 * 2; // exclusive end of choice pairs
-    if (data.size() < base + lastField * 4u) return {};
+    if (data.size() < base + lastField * kFieldBytes) return {};
 
-    auto readU32At = [&data](size_t pos) -> uint32_t {
-        return static_cast<uint32_t>(data[pos])
-             | (static_cast<uint32_t>(data[pos + 1]) << 8)
-             | (static_cast<uint32_t>(data[pos + 2]) << 16)
-             | (static_cast<uint32_t>(data[pos + 3]) << 24);
+    // Every field is one little-endian 32-bit word, numbered from `base`.
+    auto fieldAt = [&data](size_t fieldIndex) -> uint32_t {
+        return network::wire::loadLE32(data, base + fieldIndex * kFieldBytes);
     };
 
     QuestQueryRewardsData out;
-    out.rewardMoney = static_cast<int32_t>(readU32At(base + moneyField * 4u));
+    out.rewardMoney = static_cast<int32_t>(fieldAt(moneyField));
     for (size_t i = 0; i < 4; ++i) {
-        out.itemId[i]    = readU32At(base + (rewardPairsField + i * 2) * 4u);
-        out.itemCount[i] = readU32At(base + (rewardPairsField + i * 2 + 1) * 4u);
+        out.itemId[i]    = fieldAt(rewardPairsField + i * 2);
+        out.itemCount[i] = fieldAt(rewardPairsField + i * 2 + 1);
     }
     for (size_t i = 0; i < 6; ++i) {
-        out.choiceItemId[i]    = readU32At(base + (choicePairsField + i * 2) * 4u);
-        out.choiceItemCount[i] = readU32At(base + (choicePairsField + i * 2 + 1) * 4u);
+        out.choiceItemId[i]    = fieldAt(choicePairsField + i * 2);
+        out.choiceItemCount[i] = fieldAt(choicePairsField + i * 2 + 1);
     }
     // Plausibility gate: a layout mismatch lands in string data or floats and
     // produces absurd ids/counts - better to keep no reward data than garbage.
@@ -1398,16 +1658,26 @@ QuestQueryRewardsData QuestQueryRewardsParser::parse(const std::vector<uint8_t>&
         if (out.itemId[i] > 0x00FFFFFFu || out.itemCount[i] > 0xFFFFu) return {};
     for (size_t i = 0; i < 6; ++i)
         if (out.choiceItemId[i] > 0x00FFFFFFu || out.choiceItemCount[i] > 0xFFFFu) return {};
+    if (moneyMaxLevelField) {
+        // Kept to the non-negative half: the client's own use of this word is a
+        // floor applied at the cap (`payout <= capAmount` -> take the cap's
+        // amount), so a negative reading there could never raise anything, and a
+        // slipped layout lands on a float or a string and reads enormous.
+        const int32_t atCap = static_cast<int32_t>(fieldAt(moneyMaxLevelField));
+        if (atCap >= 0 && atCap <= 0x00FFFFFF) out.rewardMoneyMaxLevel = atCap;
+    }
     if (rewardSpellField) {
-        const uint32_t spell = readU32At(base + rewardSpellField * 4u);
+        const uint32_t spell = fieldAt(rewardSpellField);
         // The same plausibility gate the items get: a layout that has slipped
         // lands in float or string data and answers something enormous.
         if (spell <= 0x000FFFFFu) out.rewardSpellId = spell;
+        const uint32_t cast = fieldAt(rewardSpellField + 1);
+        if (cast <= 0x000FFFFFu) out.rewardSpellCastId = cast;
     }
     if (xpIdField) {
         // QuestXP.dbc has ten difficulty columns (indices 0..9), so a valid index
         // is small; a slipped layout lands on an id or count and is far larger.
-        const uint32_t xp = readU32At(base + xpIdField * 4u);
+        const uint32_t xp = fieldAt(xpIdField);
         if (xp <= 9u) out.xpId = xp;
     }
     // Honor, talents and arena points are direct amounts. A slipped layout lands
@@ -1415,35 +1685,55 @@ QuestQueryRewardsData QuestQueryRewardsParser::parse(const std::vector<uint8_t>&
     // a generous ceiling - real quest honor is in the hundreds, talents are one
     // or two, arena points a few hundred.
     if (honorField) {
-        const uint32_t h = readU32At(base + honorField * 4u);
+        const uint32_t h = fieldAt(honorField);
         if (h <= 100000u) out.rewardHonor = h;
+        // The very next word is the honour multiplier, sent as a float (the
+        // serializer writes RewHonorAddition then RewHonorMultiplier, and the
+        // client's record holds the pair adjacent at +0x44/+0x48). It is worth
+        // keeping because the client folds it into the honour answer - see
+        // game/quest_rewards.hpp. A slipped layout lands on an id or a string and
+        // reads as an enormous multiplier, so it gets the house range gate.
+        const float mult = std::bit_cast<float>(fieldAt(honorField + 1));
+        if (mult >= 0.0f && mult < 1000.0f) out.rewardHonorMultiplier = mult;
     }
     if (talentsField) {
-        const uint32_t t = readU32At(base + talentsField * 4u);
+        const uint32_t t = fieldAt(talentsField);
         if (t <= 20u) out.bonusTalents = t;
     }
     if (arenaField) {
-        const uint32_t a = readU32At(base + arenaField * 4u);
+        const uint32_t a = fieldAt(arenaField);
         if (a <= 100000u) out.arenaPoints = a;
+        // The reputation mask is the next word, the last before the reward
+        // pairs; five bits, so anything wider is a slipped layout.
+        const uint32_t mask = fieldAt(arenaField + 1);
+        if (mask <= 0x1Fu) out.reputationMask = mask;
     }
     if (titleField) {
         // A CharTitles.dbc id - a few hundred rows, so small; a slipped layout
         // reads far larger and is dropped.
-        const uint32_t t = readU32At(base + titleField * 4u);
+        const uint32_t t = fieldAt(titleField);
         if (t <= 500u) out.rewardTitleId = t;
     }
     // The three reputation arrays, once the packet is long enough to hold the
     // last override at field repOverrideField+4. Values are signed (a quest can
     // cost reputation), so no plausibility gate beyond the length check.
-    if (repFactionField && data.size() >= base + (repOverrideField + 5) * 4u) {
+    if (repFactionField && data.size() >= base + (repOverrideField + 5) * kFieldBytes) {
         for (size_t i = 0; i < 5; ++i) {
-            out.factionId[i]           = readU32At(base + (repFactionField + i) * 4u);
-            out.factionValueId[i]      = static_cast<int32_t>(readU32At(base + (repValueField + i) * 4u));
-            out.factionValueOverride[i]= static_cast<int32_t>(readU32At(base + (repOverrideField + i) * 4u));
+            out.factionId[i]           = fieldAt(repFactionField + i);
+            out.factionValueId[i]      = static_cast<int32_t>(fieldAt(repValueField + i));
+            out.factionValueOverride[i]= static_cast<int32_t>(fieldAt(repOverrideField + i));
         }
     }
     if (sourceItemField) {
-        const uint32_t srcItem = readU32At(base + sourceItemField * 4u);
+        // Flags is the word after the start item, PlayersSlain the one after
+        // the title, and the two reputation objectives' factions are fields
+        // 5 and 7 of the same count (AzerothCore's Quest::BuildQuestData).
+        out.questFlags = fieldAt(sourceItemField + 1);
+        out.playersSlain = fieldAt(sourceItemField + 3);
+        out.repObjectiveFaction = fieldAt(5);
+        out.repObjectiveValue = static_cast<int32_t>(fieldAt(6));
+        out.repObjectiveFaction2 = fieldAt(7);
+        const uint32_t srcItem = fieldAt(sourceItemField);
         // Same plausibility gate the rewards use: a layout mismatch lands in a
         // float or a string and reads as an enormous item id.
         if (srcItem <= 0x00FFFFFFu) out.sourceItemId = srcItem;
@@ -1513,6 +1803,11 @@ network::Packet BuybackItemPacket::build(uint64_t vendorGuid, uint32_t slot) {
 }
 
 bool ListInventoryParser::parse(network::Packet& packet, ListInventoryData& data) {
+    return parse(packet, data, !isClassicLikeExpansion());
+}
+
+bool ListInventoryParser::parse(network::Packet& packet, ListInventoryData& data,
+                                bool hasExtendedCost) {
     // Preserve canRepair - it was set by the gossip handler before this packet
     // arrived and is not part of the wire format.
     const bool savedCanRepair = data.canRepair;
@@ -1527,31 +1822,20 @@ bool ListInventoryParser::parse(network::Packet& packet, ListInventoryData& data
     data.vendorGuid = packet.readUInt64();
     uint8_t itemCount = packet.readUInt8();
 
+    // No items means a reason byte follows; only reason 0 (an empty vendor)
+    // opens the window, the others are console lines.
     if (itemCount == 0) {
-        LOG_INFO("Vendor has nothing for sale");
-        return true;
+        const uint8_t reason = packet.hasRemaining(1) ? packet.readUInt8() : 0;
+        LOG_INFO("Vendor has nothing for sale (reason ", static_cast<int>(reason), ")");
+        return reason == 0;
     }
 
-    // Auto-detect whether server sends 7 fields (28 bytes/item) or 8 fields (32 bytes/item).
-    // Some servers omit the extendedCost field entirely; reading 8 fields on a 7-field packet
-    // misaligns every item after the first and produces garbage prices.
-    size_t remaining = packet.getRemainingSize();
-    const size_t bytesPerItemNoExt = 28;
-    const size_t bytesPerItemWithExt = 32;
-    bool hasExtendedCost = false;
-    if (remaining < static_cast<size_t>(itemCount) * bytesPerItemNoExt) {
-        LOG_WARNING("ListInventoryParser: truncated packet (items=", static_cast<int>(itemCount),
-                    ", remaining=", remaining, ")");
-        return false;
-    }
-    if (remaining >= static_cast<size_t>(itemCount) * bytesPerItemWithExt) {
-        hasExtendedCost = true;
-    }
-
+    // Each item is eight u32s: slot, item, display, count left, price,
+    // durability, buy count, extended cost. 1.12 has no extended cost.
+    const size_t kItemBytes = hasExtendedCost ? 32 : 28;
     data.items.reserve(itemCount);
     for (uint8_t i = 0; i < itemCount; ++i) {
-        const size_t perItemBytes = hasExtendedCost ? bytesPerItemWithExt : bytesPerItemNoExt;
-        if (!packet.hasRemaining(perItemBytes)) {
+        if (!packet.hasRemaining(kItemBytes)) {
             LOG_WARNING("ListInventoryParser: item ", static_cast<int>(i), " truncated");
             return false;
         }
@@ -1567,7 +1851,7 @@ bool ListInventoryParser::parse(network::Packet& packet, ListInventoryData& data
         data.items.push_back(item);
     }
 
-    LOG_DEBUG("Vendor inventory: ", static_cast<int>(itemCount), " items (extendedCost: ", hasExtendedCost ? "yes" : "no", ")");
+    LOG_DEBUG("Vendor inventory: ", static_cast<int>(itemCount), " items");
     return true;
 }
 
@@ -1651,6 +1935,16 @@ network::Packet TrainerBuySpellPacket::build(uint64_t trainerGuid, uint32_t spel
 // Talents
 // ============================================================
 
+network::Packet LearnPreviewTalentsPacket::build(const std::vector<std::pair<uint32_t, uint32_t>>& talentRanks) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_LEARN_PREVIEW_TALENTS));
+    packet.writeUInt32(static_cast<uint32_t>(talentRanks.size()));
+    for (const auto& [talentId, rank] : talentRanks) {
+        packet.writeUInt32(talentId);
+        packet.writeUInt32(rank > 0 ? rank - 1 : 0);
+    }
+    return packet;
+}
+
 network::Packet LearnTalentPacket::build(uint32_t talentId, uint32_t requestedRank) {
     network::Packet packet(wireOpcode(Opcode::CMSG_LEARN_TALENT));
     packet.writeUInt32(talentId);
@@ -1686,7 +1980,19 @@ bool BattlefieldStatusPacket::parse(network::Packet& packet, BattlefieldStatusDa
     // half of the status. The packet is the same length either way, so nothing
     // runs short and nothing reports anything; the status is simply never one
     // of the values it is compared against, and a queue that exists reads as no
-    // queue at all.
+    // queue at all. A zero uint64 is the queue gone (status none) and nothing
+    // follows it - which is all the cores send when the player leaves a queue.
+    // Read as a header, the missing fields failed the parse and the queue was
+    // never cleared.
+    if (wotlkFormat && packet.hasRemaining(8)) {
+        const size_t at = packet.getReadPos();
+        data.header = packet.readUInt64();
+        if (data.header == 0) {
+            data.statusId = 0;
+            return true;
+        }
+        packet.setReadPos(at);
+    }
     if (!classicFormat) {
         if (!packet.hasRemaining(2)) return false;
         data.arenaType = packet.readUInt8();
@@ -1725,11 +2031,143 @@ bool BattlefieldStatusPacket::parse(network::Packet& packet, BattlefieldStatusDa
             // countdown on the accept dialog. Read from the first field after
             // the type before this, which is the map id - so the dialog counted
             // down from a map number.
-            if (packet.hasRemaining(4)) data.inviteTimeoutMs = packet.readUInt32();
+            //
+            // In progress the same dword is the instance's *remaining* time, and
+            // two more fields follow it: the client stamps the first as `clock +
+            // it` and the second, the time run, as `clock - it`, then reads the
+            // arena side byte - map, eight bytes, remaining, elapsed, side. One
+            // read each: taking the remaining time as an invitation's length and
+            // then reading a "remaining" again took the elapsed time for it and
+            // left the elapsed time zero.
+            if (data.statusId == 3 && wotlkFormat) {
+                if (packet.hasRemaining(4)) data.instanceRemainingMs = packet.readUInt32();
+                if (packet.hasRemaining(4)) data.elapsedMs = packet.readUInt32();
+                if (packet.hasRemaining(1)) data.arenaFaction = packet.readUInt8();
+            } else if (packet.hasRemaining(4)) {
+                data.inviteTimeoutMs = packet.readUInt32();
+            }
             break;
         default:
             break;
     }
+    return true;
+}
+
+bool PvpLogDataParser::parse(network::Packet& packet, BgScoreboardData& data) {
+    auto remaining = [&]() { return packet.getRemainingSize(); };
+    if (remaining() < 1) return false;
+    // The layout is settled and the dump that asked about it is gone.
+    //
+    // The question it existed to answer - whether there is a team byte after
+    // the guid - is answered by the source rather than by a byte count, and the
+    // answer is "in an arena, yes; in a battleground, no". They are two
+    // different rows written by two different overrides, and the type byte at
+    // the top of this packet says which one follows.
+    data = BgScoreboardData{};
+    data.isArena = (packet.readUInt8() != 0);
+    if (data.isArena) {
+        // Both teams' three words, then both names. This read five words and a
+        // name per team, so the second team's figures and both names came from
+        // the wrong place, and every row after them.
+        if (remaining() < 24) { packet.skipAll(); return false; }
+        for (auto& arenaTeam : data.arenaTeams) {
+            arenaTeam.rating = packet.readUInt32();
+            arenaTeam.newRating = packet.readUInt32();
+            arenaTeam.matchmakerRating = packet.readUInt32();
+        }
+        for (auto& arenaTeam : data.arenaTeams)
+            arenaTeam.teamName = remaining() > 0 ? packet.readString() : "";
+    }
+    // Ended, and the winner, BEFORE the player count. This was read after the
+    // players, where there is nothing left to read it from.
+    if (remaining() < 1) return false;
+    data.hasWinner = (packet.readUInt8() != 0);
+    if (data.hasWinner) {
+        if (remaining() < 1) return false;
+        data.winner = packet.readUInt8();
+    }
+
+    if (remaining() < 4) return false;
+    uint32_t playerCount = packet.readUInt32();
+    data.players.reserve(playerCount);
+    for (uint32_t i = 0; i < playerCount && remaining() >= 12; ++i) {
+        BgPlayerScore ps;
+        ps.guid = packet.readUInt64();
+        // Two different rows, and the type byte at the top says which.
+        //
+        // BattlegroundScore::AppendToPacket - killing blows, honourable kills,
+        // deaths, bonus honour, damage, healing. No team.
+        // ArenaScore::AppendToPacket - killing blows, a team BYTE, damage,
+        // healing. No honourable kills, deaths or honour at all.
+        //
+        // This read one row that was neither: a team byte from the arena
+        // shape followed by the battleground's four counters, then a stat block
+        // with null-terminated names that no core writes. Everything after the
+        // guid was off by a byte, and damage and healing were skipped entirely
+        // - which is why GetBattlefieldScore answered zero for both.
+        ps.killingBlows = packet.readUInt32();
+        if (data.isArena) {
+            if (remaining() < 1) { data.players.push_back(std::move(ps)); break; }
+            ps.team = packet.readUInt8();
+            ps.hasTeam = true;
+        } else {
+            if (remaining() < 12) { data.players.push_back(std::move(ps)); break; }
+            ps.honorableKills = packet.readUInt32();
+            ps.deaths         = packet.readUInt32();
+            ps.bonusHonor     = packet.readUInt32();
+            // No team on the wire for a battleground. The byte that used to
+            // fill this was the low byte of the killing blows, so the faction
+            // tabs were already filtering on nothing; leaving it unset is the
+            // same amount of information, honestly labelled.
+        }
+        if (remaining() < 8) { data.players.push_back(std::move(ps)); break; }
+        ps.damageDone  = packet.readUInt32();
+        ps.healingDone = packet.readUInt32();
+
+        // BuildObjectivesBlock: a count and that many bare values. The names
+        // this used to read are not on the wire - BattlegroundWS writes
+        // uint32(2) and two numbers - so every value past the first came from
+        // the wrong offset.
+        if (remaining() >= 4) {
+            uint32_t statCount = packet.readUInt32();
+            for (uint32_t st = 0; st < statCount && remaining() >= 4; ++st) {
+                ps.bgStats.emplace_back(std::string(), packet.readUInt32());
+            }
+        }
+        data.players.push_back(std::move(ps));
+    }
+    return true;
+}
+
+bool BattlefieldListParser::parse(network::Packet& packet, BattlefieldListData& data) {
+    data = BattlefieldListData{};
+    if (!packet.hasRemaining(8 + 1 + 4 + 2 + 13 + 1)) return false;
+    data.battlemasterGuid = packet.readUInt64();
+    data.fromWhere = packet.readUInt8();
+    data.bgTypeId = packet.readUInt32();
+    data.minLevel = packet.readUInt8();
+    data.maxLevel = packet.readUInt8();
+    // hasWin, winHonor, winArena, lossHonor, then isRandom and, for the random
+    // battleground, the same four again.
+    const auto rewards = [&packet]() {
+        BattlefieldListData::Rewards r;
+        r.hasWin = packet.readUInt8() != 0;
+        r.winHonor = packet.readUInt32();
+        r.winArena = packet.readUInt32();
+        r.lossHonor = packet.readUInt32();
+        return r;
+    };
+    data.holiday = rewards();
+    const bool isRandom = packet.readUInt8() != 0;
+    if (isRandom) {
+        if (!packet.hasRemaining(13)) return false;
+        data.random = rewards();
+    }
+    if (!packet.hasRemaining(4)) return false;
+    const uint32_t count = packet.readUInt32();
+    if (count > packet.getRemainingSize() / 4) return false;
+    data.instanceIds.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) data.instanceIds.push_back(packet.readUInt32());
     return true;
 }
 
@@ -1794,6 +2232,27 @@ network::Packet ResurrectResponsePacket::build(uint64_t casterGuid, bool accept)
 // ============================================================
 // Taxi / Flight Paths
 // ============================================================
+
+bool SpellUpdateChainTargetsParser::parse(network::Packet& packet, SpellUpdateChainTargetsData& data) {
+    data = {};
+    if (!packet.hasRemaining(16)) return false;
+    data.casterGuid = packet.readUInt64();
+    data.spellId = packet.readUInt32();
+    const uint32_t count = packet.readUInt32();
+    if (!packet.hasRemaining(static_cast<size_t>(count) * 8u)) return false;
+    data.targets.resize(count);
+    for (uint64_t& guid : data.targets) guid = packet.readUInt64();
+    return true;
+}
+
+bool TotemCreatedParser::parse(network::Packet& packet, TotemCreatedData& data) {
+    if (!packet.hasRemaining(17)) return false;
+    data.slot = packet.readUInt8();
+    data.guid = packet.readUInt64();
+    data.durationMs = packet.readUInt32();
+    data.spellId = packet.readUInt32();
+    return true;
+}
 
 } // namespace game
 } // namespace wowee

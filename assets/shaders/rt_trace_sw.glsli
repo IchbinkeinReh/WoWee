@@ -3,20 +3,37 @@
 //   bool rtOccluded(vec3 origin, vec3 dir, float tMax, inout uint rng)
 //   bool rtClosest(vec3 origin, vec3 dir, float tMax, inout uint rng,
 //                  out float t, out vec3 normal, out vec4 surface)
+//   bool rtClosestEx(..., out bool below)  - and whether it met the ground
+//                  from beneath
 // Translucent triangles (opacity < 1) are hit with probability equal to their
 // opacity - averaged over frames, that is the fraction of light a leaf card
 // lets through.
+//
+// The top level holds two hierarchies under one root (RtScene's kTopHeader):
+// the static instances' and the dynamic ones', so the walk below needs no
+// knowledge of which is which. A dynamic instance in a group is passed by a
+// ray that starts inside the group's box (rtInGroup, rt_trace_alpha.glsli).
 
 struct RtNode { vec3 bmin; uint leftOrFirst; vec3 bmax; uint count; };
 struct RtTri { vec4 v0; vec4 v1; vec4 v2; };
 struct RtMesh { uint nodeOffset; uint triOffset; uint pad0; uint pad1; };
-struct RtInstance { vec4 worldToObject[3]; uint mesh; uint pad0; uint pad1; uint pad2; };
+struct RtInstance { vec4 worldToObject[3]; uint mesh; uint flags; uint group; uint pad2; };
+const uint RT_MESH_TERRAIN = 1u;  // RtScene::kMeshTerrain
+const uint RT_MESH_FIXTURE = 4u;  // RtScene::kMeshFixture
+const uint RT_MESH_BUILDING = 2u;  // RtScene::kMeshBuilding
 
-layout(std430, set = 1, binding = 0) readonly buffer RtTris { RtTri rtTris[]; };
-layout(std430, set = 1, binding = 1) readonly buffer RtNodes { RtNode rtNodes[]; };
-layout(std430, set = 1, binding = 2) readonly buffer RtMeshes { RtMesh rtMeshes[]; };
-layout(std430, set = 1, binding = 3) readonly buffer RtInstances { RtInstance rtInstances[]; };
-layout(std430, set = 1, binding = 4) readonly buffer RtTopNodes { RtNode rtTopNodes[]; };
+// Whether the bound buffers hold a scene: the lighting passes' block says.
+#ifndef RT_SCENE_HAS_CONTENT
+#define RT_SCENE_HAS_CONTENT (pass.misc.x > 0.5)
+#endif
+#ifndef RT_SCENE_SET
+#define RT_SCENE_SET 1
+#endif
+layout(std430, set = RT_SCENE_SET, binding = 0) readonly buffer RtTris { RtTri rtTris[]; };
+layout(std430, set = RT_SCENE_SET, binding = 1) readonly buffer RtNodes { RtNode rtNodes[]; };
+layout(std430, set = RT_SCENE_SET, binding = 2) readonly buffer RtMeshes { RtMesh rtMeshes[]; };
+layout(std430, set = RT_SCENE_SET, binding = 3) readonly buffer RtInstances { RtInstance rtInstances[]; };
+layout(std430, set = RT_SCENE_SET, binding = 4) readonly buffer RtTopNodes { RtNode rtTopNodes[]; };
 
 const int RT_STACK = 32;
 
@@ -29,8 +46,16 @@ float rtBoxEntry(vec3 bmin, vec3 bmax, vec3 o, vec3 invD, float tMax) {
     return enter <= exit ? enter : 1e30;
 }
 
-// Moller-Trumbore, two-sided. Returns t, or -1 for a miss.
-float rtTriHit(RtTri tri, vec3 o, vec3 d) {
+#include "rt_trace_alpha.glsli"
+
+// Set while one fixture's mesh is walked for a light that shadows itself:
+// only its triangles whose winding normal points along the ray count.
+bool rtFacesAlong = false;
+
+// Moller-Trumbore, two-sided. Returns t, or -1 for a miss; bary is the hit's
+// weights of v1 and v2.
+float rtTriHit(RtTri tri, vec3 o, vec3 d, out vec2 bary) {
+    bary = vec2(0.0);
     vec3 e1 = tri.v1.xyz - tri.v0.xyz;
     vec3 e2 = tri.v2.xyz - tri.v0.xyz;
     vec3 h = cross(d, e2);
@@ -43,12 +68,8 @@ float rtTriHit(RtTri tri, vec3 o, vec3 d) {
     vec3 q = cross(s, e1);
     float v = f * dot(d, q);
     if (v < 0.0 || u + v > 1.0) return -1.0;
+    bary = vec2(u, v);
     return f * dot(e2, q);
-}
-
-bool rtAcceptHit(float packedSurface, inout uint rng) {
-    float opacity = rtUnpackSurface(packedSurface).a;
-    return opacity >= 1.0 || rtRandom(rng) < opacity;
 }
 
 // Walk one bottom-level hierarchy in object space. Updates tMax and the hit
@@ -67,8 +88,14 @@ bool rtTraceMesh(RtMesh mesh, vec3 o, vec3 d, inout float tMax, inout uint hitTr
         if (node.count > 0u) {
             for (uint i = node.leftOrFirst; i < node.leftOrFirst + node.count; ++i) {
                 RtTri tri = rtTris[mesh.triOffset + i];
-                float t = rtTriHit(tri, o, d);
-                if (t > 0.0 && t < tMax && rtAcceptHit(tri.v0.w, rng)) {
+                vec2 bary;
+                float t = rtTriHit(tri, o, d, bary);
+                // Only faces turned along the ray (rtFixtureFacesOnly).
+                if (rtFacesAlong && !rtFixtureAllFaces &&
+                    dot(cross(tri.v1.xyz - tri.v0.xyz, tri.v2.xyz - tri.v0.xyz), d) <= 0.0) continue;
+                // A lamp's glass lets the lamp's light through (kRtFaceLampGlass, T658).
+                if (rtFacesAlong && rtFaceLampGlass(tri.v1.w)) continue;
+                if (t > 0.0 && t < tMax && rtSolidAt(tri, bary, rng)) {
                     tMax = t;
                     hitTri = mesh.triOffset + i;
                     found = true;
@@ -109,7 +136,7 @@ bool rtTraceScene(vec3 o, vec3 d, inout float tMax, out uint hitTri, out uint hi
                   bool anyHit, inout uint rng) {
     hitTri = 0u;
     hitInstance = 0u;
-    if (pass.misc.x < 0.5) return false;  // the bound buffers hold no scene
+    if (!(RT_SCENE_HAS_CONTENT)) return false;  // the bound buffers hold no scene
     vec3 invD = 1.0 / d;
     uint stack[RT_STACK];
     int sp = 0;
@@ -121,11 +148,21 @@ bool rtTraceScene(vec3 o, vec3 d, inout float tMax, out uint hitTri, out uint hi
         if (node.count > 0u) {
             for (uint i = node.leftOrFirst; i < node.leftOrFirst + node.count; ++i) {
                 RtInstance inst = rtInstances[i];
+                if (rtStructureOnly && (inst.flags & (RT_MESH_TERRAIN | RT_MESH_BUILDING)) == 0u) continue;
+                bool fixture = (inst.flags & RT_MESH_FIXTURE) != 0u;
+                if (rtSkipFixtures && fixture && !rtFixtureFacesOnly) continue;
+                if (rtOwnGroupOnly && inst.group == 0u) continue;
+                if (rtInGroup(inst.group, o)) continue;
                 // The object-space direction is left unnormalised so t stays
                 // a world-space distance.
                 vec3 oo = rtToObject(inst, vec4(o, 1.0));
                 vec3 od = rtToObject(inst, vec4(d, 0.0));
-                if (rtTraceMesh(rtMeshes[inst.mesh], oo, od, tMax, hitTri, anyHit, rng)) {
+                float tHit = tMax;
+                rtFacesAlong = rtSkipFixtures && fixture && rtFixtureFacesOnly;
+                bool meshHit = rtTraceMesh(rtMeshes[inst.mesh], oo, od, tHit, hitTri, anyHit, rng);
+                rtFacesAlong = false;
+                if (meshHit) {
+                    tMax = tHit;
                     found = true;
                     hitInstance = i;
                     if (anyHit) return true;
@@ -155,18 +192,44 @@ bool rtTraceScene(vec3 o, vec3 d, inout float tMax, out uint hitTri, out uint hi
     return found;
 }
 
-bool rtOccluded(vec3 origin, vec3 dir, float tMax, inout uint rng) {
+// Whether anything stops the ray, and whether what did was a unit (a
+// grouped instance) - which moves, so its shadow must not linger in the
+// history (rt_temporal).
+bool rtOccludedBy(vec3 origin, vec3 dir, float tMax, inout uint rng, out bool unit) {
     uint tri, inst;
-    return rtTraceScene(origin, dir, tMax, tri, inst, true, rng);
+    bool hit = rtTraceScene(origin, dir, tMax, tri, inst, true, rng);
+    unit = hit && rtInstances[inst].group != 0u;
+    return hit;
 }
 
-bool rtClosest(vec3 origin, vec3 dir, float tMax, inout uint rng,
-               out float t, out vec3 normal, out vec4 surface) {
+bool rtOccluded(vec3 origin, vec3 dir, float tMax, inout uint rng) {
+    bool unit;
+    return rtOccludedBy(origin, dir, tMax, rng, unit);
+}
+
+// Whether the ground or a building stops the ray: what divides one space
+// from another (RtScene::kRayStructure; the hardware tracer's ray mask).
+bool rtOccludedByStructure(vec3 origin, vec3 dir, float tMax, inout uint rng) {
+    uint tri, inst;
+    rtStructureOnly = true;
+    bool hit = rtTraceScene(origin, dir, tMax, tri, inst, true, rng);
+    rtStructureOnly = false;
+    return hit;
+}
+
+// The nearest hit, its normal turned to face the ray, and whether it is
+// seen from behind (`below`) - the ground from beneath, or the inside of a
+// solid: a ray that started in the ground or in a wall.
+bool rtClosestEx(vec3 origin, vec3 dir, float tMax, inout uint rng,
+                 out float t, out vec3 normal, out vec4 surface, out bool below) {
+    below = false;
     uint tri, instIdx;
     t = tMax;
     normal = vec3(0.0, 0.0, 1.0);
     surface = vec4(0.0);
     if (!rtTraceScene(origin, dir, t, tri, instIdx, false, rng)) return false;
+    rtHitTri = tri;
+    rtHitInstance = instIdx;
     RtTri hit = rtTris[tri];
     RtInstance inst = rtInstances[instIdx];
     vec3 n = cross(hit.v1.xyz - hit.v0.xyz, hit.v2.xyz - hit.v0.xyz);
@@ -174,7 +237,18 @@ bool rtClosest(vec3 origin, vec3 dir, float tMax, inout uint rng,
     n = inst.worldToObject[0].xyz * n.x + inst.worldToObject[1].xyz * n.y +
         inst.worldToObject[2].xyz * n.z;
     normal = normalize(n);
+    // Terrain faces up whichever way its triangles wind; anything else that
+    // has a front (RtScene::MeshSource::normals) faces along its winding.
+    // An opaque one met from behind means the ray began inside it.
+    below = (inst.flags & RT_MESH_TERRAIN) != 0u ? dot(dir, normal) * normal.z > 0.0
+          : rtFaceHasFront(hit.v1.w) && rtUnpackSurface(hit.v0.w).a >= 1.0 && dot(dir, normal) > 0.0;
     if (dot(normal, dir) > 0.0) normal = -normal;
     surface = rtUnpackSurface(hit.v0.w);
     return true;
+}
+
+bool rtClosest(vec3 origin, vec3 dir, float tMax, inout uint rng,
+               out float t, out vec3 normal, out vec4 surface) {
+    bool below;
+    return rtClosestEx(origin, dir, tMax, rng, t, normal, surface, below);
 }

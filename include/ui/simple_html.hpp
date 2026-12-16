@@ -41,6 +41,8 @@ struct HtmlBlock {
     /// Image blocks: the file, and the size the tag asked for - zero where it
     /// asked nothing, which means the picture's own.
     std::string src;
+    /// Text blocks: 0 for P (and loose text), 1-3 for H1-H3.
+    int element = 0;
     float width = 0.0f;
     float height = 0.0f;
 };
@@ -103,14 +105,46 @@ inline bool looksLikeSimpleHtml(const std::string& text) {
     return detail::htmlUpper(text.substr(i + 1, 4)) == "HTML";
 }
 
+/// The frame's hyperlink format as the client starts it.
+inline constexpr const char* kDefaultHyperlinkFormat = "|H%s|h%s|h";
+
+/// A link written through the frame's format, href then text, the way the
+/// client prints it: each %s takes the next of the two, %% is a percent, and a
+/// %s past the second takes nothing.
+inline std::string formatHtmlLink(const std::string& format, const std::string& href,
+                                  const std::string& text) {
+    std::string out;
+    const std::string* args[] = {&href, &text};
+    size_t next = 0;
+    for (size_t i = 0; i < format.size(); ++i) {
+        if (format[i] == '%' && i + 1 < format.size()) {
+            if (format[i + 1] == 's') {
+                if (next < 2) out += *args[next++];
+                ++i;
+                continue;
+            }
+            if (format[i + 1] == '%') {
+                out += '%';
+                ++i;
+                continue;
+            }
+        }
+        out += format[i];
+    }
+    return out;
+}
+
 /// The blocks of a SimpleHTML document, in reading order.
-inline std::vector<HtmlBlock> parseSimpleHtml(const std::string& in) {
+inline std::vector<HtmlBlock> parseSimpleHtml(const std::string& in,
+                                              const std::string& linkFormat = kDefaultHyperlinkFormat) {
     std::vector<HtmlBlock> blocks;
     HtmlBlock cur;
     // Whether the last thing written into cur.text was a space, so runs of
     // whitespace collapse to one and none opens a line.
     bool lastSpace = true;
     std::string linkHref;
+    // Where the link's words begin in cur.text.
+    size_t linkStart = 0;
 
     auto flush = [&] {
         // A trailing space is where the source wrapped, not something to draw.
@@ -119,10 +153,11 @@ inline std::vector<HtmlBlock> parseSimpleHtml(const std::string& in) {
         cur.text.clear();
         lastSpace = true;
     };
-    auto startBlock = [&](std::string align) {
+    auto startBlock = [&](std::string align, int element) {
         flush();
         cur.kind = HtmlBlock::Kind::Text;
         cur.align = std::move(align);
+        cur.element = element;
     };
     auto put = [&](char c) {
         if (std::isspace(static_cast<unsigned char>(c))) {
@@ -176,7 +211,8 @@ inline std::vector<HtmlBlock> parseSimpleHtml(const std::string& in) {
         const std::string name = detail::htmlUpper(body.substr(0, nameEnd));
 
         if (name == "P" || name == "H1" || name == "H2" || name == "H3") {
-            startBlock(closing ? std::string() : detail::htmlAlign(body));
+            startBlock(closing ? std::string() : detail::htmlAlign(body),
+                       closing || name == "P" ? 0 : name[1] - '0');
         } else if (name == "BR") {
             // Kept even at the start of a block: a page opening with BRs is
             // asking for the space above its first line.
@@ -197,17 +233,23 @@ inline std::vector<HtmlBlock> parseSimpleHtml(const std::string& in) {
                 std::atof(detail::htmlAttr(body, "height").c_str()));
             if (!img.src.empty()) blocks.push_back(std::move(img));
         } else if (name == "A") {
-            // Written the way a label writes a link, so the draw that already
-            // files a clickable rect for |H...|h does the same here.
+            // Written through the frame's format - |H...|h by default, the way
+            // a label writes a link, so the draw that already files a
+            // clickable rect for one does the same here. A link with no words
+            // is left out, as the client leaves it.
             if (!closing) {
                 linkHref = detail::htmlAttr(body, "href");
-                if (!linkHref.empty()) cur.text += "|H" + linkHref + "|h";
+                linkStart = cur.text.size();
             } else if (!linkHref.empty()) {
-                cur.text += "|h";
+                if (linkStart <= cur.text.size()) {
+                    const std::string words = cur.text.substr(linkStart);
+                    cur.text.resize(linkStart);
+                    if (!words.empty()) cur.text += formatHtmlLink(linkFormat, linkHref, words);
+                }
                 linkHref.clear();
             }
         } else if ((name == "BODY" || name == "HTML") && closing) {
-            startBlock({});
+            startBlock({}, 0);
         }
         // Anything else is not a tag this frame knows, and its text stands.
     }

@@ -1,4 +1,13 @@
 #include "rendering/terrain_manager.hpp"
+#include "rendering/blob_shadow.hpp"
+#include "rendering/frame_gpu_ledger.hpp"
+#include "rendering/collision_facets.hpp"
+#include "rendering/model_memory.hpp"
+#include <new>
+#include <cstdio>
+#include "pipeline/detail_doodad_shade.hpp"
+#include "rendering/m2_view_distance.hpp"
+#include "pipeline/wmo_doodad_light.hpp"
 
 #include <vector>
 
@@ -6,13 +15,16 @@
 #include "pipeline/wdt_loader.hpp"
 #include "pipeline/grass_profile.hpp"
 #include "rendering/terrain_renderer.hpp"
+#include "rendering/wmo_portal_walk.hpp"
 #include "rendering/vk_context.hpp"
 #include "rendering/water_renderer.hpp"
+#include "rendering/wmo_liquid_load.hpp"
 #include "rendering/m2_renderer.hpp"
 #include "rendering/m2_model_classifier.hpp"
+#include "rendering/doodad_model_plan.hpp"
 #include "rendering/wmo_renderer.hpp"
 #include "rendering/camera.hpp"
-#include "audio/ambient_sound_manager.hpp"
+#include "core/background_release.hpp"
 #include "core/coordinates.hpp"
 #include "pipeline/wowee_terrain_loader.hpp"
 #include "pipeline/wowee_model.hpp"
@@ -20,7 +32,9 @@
 #include "pipeline/wowee_collision.hpp"
 #include "core/memory_monitor.hpp"
 #include "core/profiler.hpp"
+#include "core/frame_profiler.hpp"
 #include "pipeline/asset_manager.hpp"
+#include "pipeline/data_stream.hpp"
 #include "pipeline/adt_loader.hpp"
 #include "pipeline/m2_loader.hpp"
 #include "pipeline/wmo_loader.hpp"
@@ -30,6 +44,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtx/euler_angles.hpp>
+#include <chrono>
 #include <cmath>
 #include <cctype>
 #include <cstdlib>
@@ -98,7 +113,6 @@ glm::vec3 placementEuler(const float rotation[3]) {
 using pipeline::ALPHA_MAP_SIZE;
 
 // Random float normalization: mask to 16-bit then divide by max value to get [0..1]
-constexpr float kRand16Max = 65535.0f;
 
 // Placement transform constants
 constexpr float kInv1024  = 1.0f / 1024.0f;
@@ -142,9 +156,38 @@ TerrainManager::~TerrainManager() {
     stopWorkers();
 }
 
+void TerrainManager::setM2Renderer(M2Renderer* renderer) {
+    m2Renderer = renderer;
+    if (renderer) renderer->setModelLetGo([claims = modelClaims_](uint32_t id) { return claims->letGo(id); });
+}
+
 bool TerrainManager::initialize(pipeline::AssetManager* assets, TerrainRenderer* renderer) {
     assetManager = assets;
     terrainRenderer = renderer;
+    // A resident chunk's mesh, for the ray traced scene to register again:
+    // a committed tile's, made again from its kept ADT (the built mesh is
+    // not kept for this alone), or one still finalizing (uploaded, not yet
+    // moved into loadedTiles), whose mesh is still at hand. On the main
+    // thread, as the tiles are changed.
+    if (terrainRenderer) {
+        terrainRenderer->setRtChunkSource([this](int tx, int ty, int cx, int cy, pipeline::ChunkMesh& out) {
+            if (cx < 0 || cx >= 16 || cy < 0 || cy >= 16) return false;
+            if (auto it = loadedTiles.find(TileCoord{tx, ty}); it != loadedTiles.end() && it->second) {
+                out = pipeline::TerrainMeshGenerator::generateChunk(it->second->terrain, cx, cy);
+                if (out.isValid()) return true;
+            }
+            for (const auto& ft : finalizingTiles_) {
+                if (ft.pending && ft.pending->coord.x == tx && ft.pending->coord.y == ty) {
+                    const auto& chunk = ft.pending->mesh.getChunk(cx, cy);
+                    if (chunk.isValid()) {
+                        out = chunk;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        });
+    }
 
     if (!assetManager) {
         LOG_ERROR("Asset manager is null");
@@ -173,8 +216,8 @@ bool TerrainManager::initialize(pipeline::AssetManager* assets, TerrainRenderer*
 
     LOG_INFO("Terrain manager initialized (async loading enabled)");
     LOG_INFO("  Map: ", mapName);
-    LOG_INFO("  Load radius: ", loadRadius, " tiles");
-    LOG_INFO("  Unload radius: ", unloadRadius, " tiles");
+    LOG_INFO("  Load reach: ", loadReach_, " yd");
+    LOG_INFO("  Unload reach: ", unloadReach_, " yd");
     LOG_INFO("  Workers: ", workerCount);
 
     return true;
@@ -182,6 +225,7 @@ bool TerrainManager::initialize(pipeline::AssetManager* assets, TerrainRenderer*
 
 void TerrainManager::update(const Camera& camera, float deltaTime) {
     ZoneScopedN("TerrainManager::update");
+    WOWEE_PROFILE_SCOPE("terrain streaming", Cpu);
     if (!streamingEnabled || !assetManager || !terrainRenderer) {
         return;
     }
@@ -220,10 +264,45 @@ void TerrainManager::update(const Camera& camera, float deltaTime) {
     // spawn on revisit with "M2 model has no renderable content".
     if (m2Renderer) {
         std::vector<uint32_t> reaped = m2Renderer->drainReapedModelIds();
-        if (!reaped.empty()) {
-            std::lock_guard<std::mutex> lock(uploadedM2IdsMutex_);
-            for (uint32_t id : reaped) uploadedM2Ids_.erase(id);
+        if (!reaped.empty()) modelClaims_->forget(reaped);
+    }
+
+    // Streamed about the focus the camera turns about, else the eye: the
+    // camera's yaw and pitch move nothing in or out (terrain_stream_set.hpp).
+    // A focus further from the eye than the camera can orbit is stale - a
+    // teleport's loading screen moves the camera before the character - and
+    // the eye is used.
+    const glm::vec3 eye = camera.getPosition();
+    glm::vec3 focus = eye;
+    if (streamFocus_ && glm::length(glm::vec2(streamFocus_->x - eye.x, streamFocus_->y - eye.y)) <=
+                            terrain_stream::kMaxEyeOffset + 10.0f) {
+        focus = *streamFocus_;
+    }
+    streamCentre_ = glm::vec2(focus.x, focus.y);
+    haveStreamCentre_ = true;
+    // The way the focus goes, measured every few yards; a jump is a
+    // teleport, after which there is no way yet. Only streamed (the data
+    // from a server) does it change the order tiles are read in: from disk
+    // it is the client's, nearest first.
+    {
+        const glm::vec2 at(focus.x, focus.y);
+        if (!haveHeadingFrom_) {
+            headingFrom_ = at;
+            haveHeadingFrom_ = true;
         }
+        const float moved = glm::length(at - headingFrom_);
+        if (moved > terrain_stream::kHeadingJump) {
+            heading_ = glm::vec2(0.0f);
+            headingFrom_ = at;
+        } else if (moved >= terrain_stream::kHeadingStep) {
+            heading_ = (at - headingFrom_) / moved;
+            headingFrom_ = at;
+        }
+        const bool streamed = pipeline::DataStream::instance().active();
+        std::lock_guard<std::mutex> lock(queueMutex);
+        readCentre_ = at;
+        readHeading_ = streamed ? heading_ : glm::vec2(0.0f);
+        haveReadCentre_ = true;
     }
 
     // Always process ready tiles each frame (GPU uploads from background thread)
@@ -239,6 +318,9 @@ void TerrainManager::update(const Camera& camera, float deltaTime) {
     processPendingUnloads();
     unloadMs = elapsedMs(tUnloadStart, clock::now());
 
+    // The ground clutter of the chunks in range.
+    updateDetailDoodads(focus);
+
     timeSinceLastUpdate += deltaTime;
 
     // Only update streaming periodically (not every frame)
@@ -248,25 +330,25 @@ void TerrainManager::update(const Camera& camera, float deltaTime) {
 
     timeSinceLastUpdate = 0.0f;
 
-    // Get current tile from camera position.
-    glm::vec3 camPos = camera.getPosition();
-    TileCoord newTile = worldToTile(camPos.x, camPos.y);
+    TileCoord newTile = worldToTile(focus.x, focus.y);
 
     // Check if we've moved to a different tile
     if (newTile.x != currentTile.x || newTile.y != currentTile.y) {
-        LOG_DEBUG("Camera moved to tile [", newTile.x, ",", newTile.y, "]");
+        LOG_DEBUG("Stream focus moved to tile [", newTile.x, ",", newTile.y, "]");
         currentTile = newTile;
     }
 
-    // Stream tiles when player crosses a tile boundary
-    if (newTile.x != lastStreamTile.x || newTile.y != lastStreamTile.y) {
-        LOG_DEBUG("Streaming: cam=(", camPos.x, ",", camPos.y, ",", camPos.z,
+    // Stream when a tile comes into (or leaves) the load square.
+    const terrain_stream::TileRect loadRect = terrain_stream::tilesWithin(focus.x, focus.y, loadReach_);
+    if (!haveLoadRect_ || !(loadRect == lastLoadRect_)) {
+        LOG_DEBUG("Streaming: focus=(", focus.x, ",", focus.y, ",", focus.z,
                  ") tile=[", newTile.x, ",", newTile.y,
                  "] loaded=", loadedTiles.size());
         const auto tStream = clock::now();
         streamTiles();
         streamMs = elapsedMs(tStream, clock::now());
-        lastStreamTile = newTile;
+        lastLoadRect_ = loadRect;
+        haveLoadRect_ = true;
     } else {
         // Proactive loading: when workers are idle, periodically re-check for
         // unloaded tiles within range. Throttled to avoid hitching right after
@@ -317,6 +399,11 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
     }
 
     LOG_DEBUG("Preparing tile [", x, ",", y, "] (CPU work)");
+    using Clock = std::chrono::steady_clock;
+    const auto msSince = [](Clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+    };
+    const auto tStart = Clock::now();
 
     // Early-exit check - worker should bail fast during shutdown
     if (!workerRunning.load()) return nullptr;
@@ -421,14 +508,8 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
             LOG_ERROR("Failed to parse ADT terrain: ", adtPath);
             return nullptr;
         }
-        // Derive the WDT from the exact ADT path this worker read. A map
-        // transition may change the manager's active name while a tile is in
-        // flight; reading a shared current-map flag here could give the old
-        // tile the new map's blend mode. AssetManager caches this small file.
-        const std::string suffix = "_" + std::to_string(x) + "_" + std::to_string(y) + ".adt";
-        const std::string wdtPath = adtPath.substr(0, adtPath.size() - suffix.size()) + ".wdt";
-        const auto wdtData = assetManager->readFileOptional(wdtPath);
-        const bool bigAlpha = !wdtData.empty() && pipeline::parseWDT(wdtData).hasBigAlpha();
+        // Every alpha map of the map is decoded by its WDT's flag.
+        const int8_t bigAlpha = mapBigAlpha();
         for (auto& chunk : terrainPtr->chunks) chunk.bigAlpha = bigAlpha;
     }
 
@@ -498,7 +579,7 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
     terrainPtr->coord.y = y;
 
     // The stock Azeroth ADT leaves two terrain-hole cells exposed along the
-    // exterior edge of the Westfall lumbermill. The original client hides the
+    // exterior edge of the Westfall lumbermill. The client hides the
     // mask beneath the building footprint, but our WMO floor ends just short
     // of it, producing a small textureless strip between the inn/prison camp
     // and lumber yard. Repair only this confirmed exterior seam; other ADT
@@ -523,6 +604,7 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
 
     auto pending = std::make_shared<PendingTile>();
     pending->coord = coord;
+    pending->models = ModelClaims::Hold(modelClaims_);
     pending->terrain = std::move(*terrainPtr);
     pending->mesh = std::move(mesh);
 
@@ -535,12 +617,9 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
         if (preparedModelIds.find(modelId) != preparedModelIds.end()) return true;
 
         // Skip file I/O + parsing for models already uploaded to GPU from previous tiles
-        {
-            std::lock_guard<std::mutex> lock(uploadedM2IdsMutex_);
-            if (uploadedM2Ids_.count(modelId)) {
-                preparedModelIds.insert(modelId);
-                return true;
-            }
+        if (pending->models.take(modelId)) {
+            preparedModelIds.insert(modelId);
+            return true;
         }
 
         // Check for WOM open format first (custom zone models)
@@ -589,9 +668,9 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
             skippedSkinNotFound++;
         }
 
-        if (!m2Model.isValid()) {
+        if (!m2Model.hasWorldContent()) {
             skippedInvalid++;
-            LOG_DEBUG("M2 model invalid (no verts/indices): ", m2Path);
+            LOG_DEBUG("M2 model invalid (no verts/indices, no emitters): ", m2Path);
             return false;
         }
 
@@ -619,6 +698,7 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
     };
 
     // Pre-load M2 doodads (CPU: read files, parse models)
+    const auto tGroundDone = Clock::now();
     int skippedNameId = 0, skippedFileNotFound = 0, skippedInvalid = 0, skippedSkinNotFound = 0;
     for (const auto& placement : pending->terrain.doodadPlacements) {
         if (!workerRunning.load()) return nullptr;
@@ -649,6 +729,7 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
         p.position = glPos;
         p.rotation = placementEuler(placement.rotation);
         p.scale = placement.scale * kInv1024;
+        p.mddfFlags = placement.flags;
         pending->m2Placements.push_back(p);
     }
 
@@ -666,7 +747,14 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
 
     if (!workerRunning.load()) return nullptr;
 
+    const auto tM2Done = Clock::now();
+
     // Pre-load WMOs (CPU: read files, parse models and groups)
+    // Each WMO doodad's model id -> its path, for prepareWmoDoodadModels.
+    std::unordered_map<uint32_t, std::string> wmoDoodadPaths;
+    // The textures of the WMOs this tile places, each once, in first use.
+    std::vector<std::string> wmoTextureKeys;
+    std::unordered_set<std::string> wmoTextureSeen;
     if (!pending->terrain.wmoPlacements.empty()) {
         for (const auto& placement : pending->terrain.wmoPlacements) {
             if (!workerRunning.load()) return nullptr;
@@ -750,7 +838,8 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
                         setsToLoad.push_back(placement.doodadSet);
                     }
                     std::unordered_set<uint32_t> loadedDoodadIndices;
-                    std::unordered_set<uint32_t> wmoPreparedModelIds;  // within-WMO model dedup
+                    const std::vector<uint8_t> interiorDoodads =
+                        pipeline::wmo_doodad_light::interiorDoodads(wmoModel);
                     for (uint32_t setIdx : setsToLoad) {
                         const auto& doodadSet = wmoModel.doodadSets[setIdx];
                     for (uint32_t di = 0; di < doodadSet.count; di++) {
@@ -768,49 +857,11 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
                         m2Path = pipeline::modelPathToM2(m2Path);
 
                         uint32_t doodadModelId = static_cast<uint32_t>(std::hash<std::string>{}(m2Path));
-
-                        // Skip file I/O if model already uploaded or already prepared within this WMO
-                        bool modelAlreadyUploaded = false;
-                        {
-                            std::lock_guard<std::mutex> lock(uploadedM2IdsMutex_);
-                            modelAlreadyUploaded = uploadedM2Ids_.count(doodadModelId) > 0;
-                        }
-                        // Membership check only - the id is claimed below, after a
-                        // successful prep. Claiming up front meant a model whose first
-                        // occurrence failed (missing/invalid file) poisoned every later
-                        // occurrence into an empty placeholder push, which finalize then
-                        // rejected with "no renderable content".
-                        bool modelAlreadyPreparedInWmo = wmoPreparedModelIds.count(doodadModelId) > 0;
-
-                        pipeline::M2Model m2Model;
-                        if (!modelAlreadyUploaded && !modelAlreadyPreparedInWmo) {
-                            std::vector<uint8_t> m2Data = assetManager->readFile(m2Path);
-                            if (m2Data.empty()) continue;
-
-                            m2Model = pipeline::M2Loader::load(m2Data);
-                            m2Model.name = m2Path;
-                            std::string skinPath = pipeline::skinPathForM2(m2Path);
-                            std::vector<uint8_t> skinData = assetManager->readFile(skinPath);
-                            if (!skinData.empty() && m2Model.version >= 264) {
-                                pipeline::M2Loader::loadSkin(skinData, m2Model);
-                            }
-                            if (!m2Model.isValid()) continue;
-                            wmoPreparedModelIds.insert(doodadModelId);
-
-                            // Pre-decode doodad M2 textures on background thread
-                            for (const auto& tex : m2Model.textures) {
-                                if (tex.filename.empty()) continue;
-                                std::string texKey = tex.filename;
-                                std::replace(texKey.begin(), texKey.end(), '/', '\\');
-                                std::transform(texKey.begin(), texKey.end(), texKey.begin(),
-                                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                                if (pending->preloadedM2Textures.find(texKey) != pending->preloadedM2Textures.end()) continue;
-                                auto blp = assetManager->loadTexture(texKey, true);
-                                if (blp.isValid()) {
-                                    pending->preloadedM2Textures[texKey] = std::move(blp);
-                                }
-                            }
-                        }
+                        // The model is read and parsed after the loop, with
+                        // every other doodad model of the tile, in parallel
+                        // (prepareWmoDoodadModels); the doodad waits here
+                        // with an empty model.
+                        wmoDoodadPaths.emplace(doodadModelId, m2Path);
 
                         // Build doodad's local transform (WoW coordinates)
                         // WMO doodads use quaternion rotation
@@ -827,46 +878,37 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
                         // Extract world position for frustum culling
                         glm::vec3 worldPos = glm::vec3(worldMatrix[3]);
 
-                        // Detect ambient sound emitters from doodad model path
-                        std::string m2PathLower = m2Path;
-                        std::transform(m2PathLower.begin(), m2PathLower.end(), m2PathLower.begin(), ::tolower);
-
-                        // Debug: Log all doodad paths to help identify fire-related models
-                        static int doodadLogCount = 0;
-                        if (doodadLogCount < 50) {  // Limit logging to first 50 doodads
-                            LOG_DEBUG("WMO doodad: ", m2Path);
-                            doodadLogCount++;
-                        }
-
-                        auto emitterType = rendering::classifyAmbientEmitter(m2PathLower);
-                        if (emitterType != rendering::AmbientEmitterType::None) {
-                            PendingTile::AmbientEmitter emitter;
-                            emitter.position = worldPos;
-                            // Map classifier enum to AmbientSoundManager type codes
-                            switch (emitterType) {
-                                case rendering::AmbientEmitterType::FireplaceSmall: emitter.type = 0; break;
-                                case rendering::AmbientEmitterType::FireplaceLarge: emitter.type = 1; break;
-                                case rendering::AmbientEmitterType::Torch:          emitter.type = 2; break;
-                                case rendering::AmbientEmitterType::Fountain:       emitter.type = 3; break;
-                                case rendering::AmbientEmitterType::Waterfall:      emitter.type = 6; break;
-                                case rendering::AmbientEmitterType::Forge:          emitter.type = 1; break; // Forge → large fire
-                                default: emitter.type = 0; break;
-                            }
-                            pending->ambientEmitters.push_back(emitter);
-                        }
-
                         PendingTile::WMODoodadReady doodadReady;
                         doodadReady.modelId = doodadModelId;
-                        doodadReady.model = std::move(m2Model);
                         doodadReady.worldPosition = worldPos;
                         doodadReady.modelMatrix = worldMatrix;
+                        doodadReady.wmoIndex = pending->wmoModels.size();  // pushed after the loop
+                        doodadReady.doodadIndex = doodadIdx;
+                        if (doodadIdx < interiorDoodads.size() && interiorDoodads[doodadIdx]) {
+                            const auto light = pipeline::wmo_doodad_light::doodadLight(doodad.color);
+                            doodadReady.interiorLit = true;
+                            doodadReady.interiorAmbient = light.ambient;
+                            doodadReady.interiorDirect = light.direct;
+                        }
                         pending->wmoDoodads.push_back(std::move(doodadReady));
                     }
                     }
                 }
 
-                // Pre-decode WMO textures on background thread
-                for (const auto& texPath : wmoModel.textures) {
+                // Pre-decode WMO textures on background thread - for the tile
+                // that places this WMO, not every tile it reaches into. A city
+                // is one placement listed by each tile it covers, and each of
+                // them decoded all its textures and built their normal maps
+                // again, only for finalization to skip the placement as
+                // already made: 78 of the 84 s the workers spent on WMOs
+                // entering Dalaran. Should the placing tile go before it is
+                // finalized, another tile's copy makes the model and its
+                // textures load the ordinary way.
+                //
+                // Only named here: they are loaded after the loop, in
+                // parallel, before the tile's doodad models.
+                static const decltype(wmoModel.textures) kNoTextures;
+                for (const auto& texPath : wmoAlreadyPrepared ? kNoTextures : wmoModel.textures) {
                     if (texPath.empty()) continue;
                     std::string texKey = texPath;
                     // Truncate at NUL (WMO paths can have stray bytes)
@@ -876,7 +918,6 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
                     std::transform(texKey.begin(), texKey.end(), texKey.begin(),
                                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                     if (texKey.empty()) continue;
-                    if (pending->preloadedWMOTextures.find(texKey) != pending->preloadedWMOTextures.end()) continue;
                     // Try .blp variant
                     std::string blpKey = texKey;
                     if (blpKey.size() >= 4) {
@@ -885,27 +926,7 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
                             blpKey = blpKey.substr(0, blpKey.size() - 4) + ".blp";
                         }
                     }
-                    // Blocks for the upload; the normal map decodes a copy
-                    // here on the worker thread and lets it go, which is where
-                    // that cost already was.
-                    auto blp = assetManager->loadTexture(blpKey, true);
-                    if (blp.isValid()) {
-                        float variance = 0.0f;
-                        const std::vector<uint8_t> decoded =
-                            blp.isBlockCompressed()
-                                ? pipeline::BLPLoader::decodeBaseLevel(blp)
-                                : blp.data;
-                        auto normalPixels = decoded.empty()
-                            ? pipeline::BLPImage{}
-                            : WMORenderer::generateNormalHeightMapPixels(
-                                  decoded.data(), static_cast<uint32_t>(blp.width),
-                                  static_cast<uint32_t>(blp.height), variance);
-                        if (normalPixels.isValid()) {
-                            pending->preloadedWMONormalMaps[blpKey] = std::move(normalPixels);
-                            pending->preloadedWMONormalMapVariances[blpKey] = variance;
-                        }
-                        pending->preloadedWMOTextures[blpKey] = std::move(blp);
-                    }
+                    if (wmoTextureSeen.insert(blpKey).second) wmoTextureKeys.push_back(std::move(blpKey));
                 }
 
                 PendingTile::WMOReady ready;
@@ -913,6 +934,7 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
                 ready.modelId = static_cast<uint32_t>(std::hash<std::string>{}(wmoPath));
                 if (ready.modelId == 0) ready.modelId = 1;
                 ready.uniqueId = placement.uniqueId;
+                ready.nameSet = placement.nameSet;
                 ready.model = std::move(wmoModel);
                 ready.position = pos;
                 ready.rotation = rot;
@@ -925,6 +947,60 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
 
     if (!workerRunning.load()) return nullptr;
 
+    const auto tWmoDone = Clock::now();
+
+    // The WMO textures named above, each loaded and given its normal map on
+    // this worker and any idle one. Blocks for the upload; the normal map
+    // decodes a copy here on the worker thread and lets it go, which is
+    // where that cost already was.
+    //
+    // Only while normal mapping is on (off by default): the upload uses the
+    // maps only then (WMORenderer::loadTexture), and a texture uploaded
+    // without one is made one by the renderer's backfill once it is switched
+    // on. Prepared anyway, each texture was decoded to RGBA and Sobel-filtered
+    // for nothing, its map held until the tile was finalized.
+    const bool wantNormalMaps = wmoRenderer && wmoRenderer->isNormalMappingEnabled();
+    {
+        struct LoadedTexture {
+            pipeline::BLPImage blp;
+            pipeline::BLPImage normal;
+        };
+        std::vector<LoadedTexture> loaded(wmoTextureKeys.size());
+        runParallel(wmoTextureKeys.size(), [&](size_t i) {
+            if (!workerRunning.load()) return;
+            auto blp = assetManager->loadTexture(wmoTextureKeys[i], true);
+            if (!blp.isValid()) return;
+            LoadedTexture& out = loaded[i];
+            if (wantNormalMaps) {
+                const std::vector<uint8_t> decoded =
+                    blp.isBlockCompressed()
+                        ? pipeline::BLPLoader::decodeBaseLevel(blp)
+                        : blp.data;
+                if (!decoded.empty()) {
+                    out.normal = WMORenderer::generateNormalMapPixels(
+                        decoded.data(), static_cast<uint32_t>(blp.width),
+                        static_cast<uint32_t>(blp.height));
+                }
+            }
+            out.blp = std::move(blp);
+        });
+        if (!workerRunning.load()) return nullptr;
+        for (size_t i = 0; i < wmoTextureKeys.size(); ++i) {
+            LoadedTexture& t = loaded[i];
+            if (!t.blp.isValid()) continue;
+            const std::string& key = wmoTextureKeys[i];
+            if (t.normal.isValid()) {
+                pending->preloadedWMONormalMaps[key] = std::move(t.normal);
+            }
+            pending->preloadedWMOTextures[key] = std::move(t.blp);
+        }
+    }
+    const auto tWmoTexturesDone = Clock::now();
+
+    const size_t gatheredWmoDoodads = pending->wmoDoodads.size();
+    if (!prepareWmoDoodadModels(*pending, wmoDoodadPaths)) return nullptr;
+    const auto tDoodadsDone = Clock::now();
+
     // Pre-load terrain texture BLP data on background thread so finalizeTile
     // doesn't block the main thread with file I/O.
     for (const auto& texPath : pending->terrain.textures) {
@@ -933,6 +1009,33 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
         // sampled, and M2's transparency now comes from the blocks too. The
         // normal-map source below still decodes: it reads the pixels.
         pending->preloadedTextures[texPath] = assetManager->loadTexture(texPath, true);
+    }
+    // With the 'specular' option the chunks draw each tileset texture's
+    // "_s.blp" (TerrainRenderer::bindChunkTextures). Read here as well: on
+    // the main thread at finalize a streamed one was a wait for the server.
+    if (terrainRenderer && terrainRenderer->specular()) {
+        for (const auto& texPath : pending->terrain.textures) {
+            const std::string specPath = TerrainRenderer::specularTexturePath(texPath);
+            if (pending->preloadedTextures.count(specPath)) continue;
+            pending->preloadedTextures[specPath] = assetManager->loadTexture(specPath, true);
+        }
+    }
+
+    // Where a slow tile's time went; the worker logs the total.
+    const double totalMs = msSince(tStart);
+    if (totalMs > 1000.0) {
+        const auto between = [](Clock::time_point a, Clock::time_point b) {
+            return static_cast<int>(std::chrono::duration<double, std::milli>(b - a).count());
+        };
+        LOG_INFO("Terrain tile [", x, ",", y, "] prepare: ground ", between(tStart, tGroundDone),
+                 "ms, M2 doodads ", between(tGroundDone, tM2Done),
+                 "ms, WMOs ", between(tM2Done, tWmoDone),
+                 "ms, WMO textures ", between(tWmoDone, tWmoTexturesDone), "ms (",
+                 wmoTextureKeys.size(), "), WMO doodad models ",
+                 between(tWmoTexturesDone, tDoodadsDone), "ms (",
+                 pending->wmoDoodads.size(), " of ", gatheredWmoDoodads, " doodads, ",
+                 wmoDoodadPaths.size(), " models), terrain textures ",
+                 between(tDoodadsDone, Clock::now()), "ms");
     }
 
     LOG_DEBUG("Prepared tile [", x, ",", y, "]: ",
@@ -943,6 +1046,115 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
              pending->preloadedTextures.size(), " textures");
 
     return pending;
+}
+
+bool TerrainManager::prepareWmoDoodadModels(
+        PendingTile& pending, const std::unordered_map<uint32_t, std::string>& paths) {
+    namespace plan = doodad_model_plan;
+    auto& doodads = pending.wmoDoodads;
+    if (doodads.empty()) return true;
+
+    std::vector<uint32_t> ids;
+    ids.reserve(doodads.size());
+    for (const auto& d : doodads) ids.push_back(d.modelId);
+
+    // A model an earlier tile uploaded is not read again.
+    std::vector<uint32_t> toParse = plan::modelsToParse(ids, [&pending](uint32_t id) { return pending.models.take(id); });
+
+    struct Parsed {
+        bool ok = false;
+        pipeline::M2Model model;
+        std::vector<std::pair<std::string, pipeline::BLPImage>> textures;
+    };
+    std::vector<Parsed> parsed(toParse.size());
+
+    // A texture two models share is decoded once, by whichever claims it
+    // first; one the tile's ADT doodads already decoded is not decoded again.
+    std::mutex textureMutex;
+    std::unordered_set<std::string> claimedTextures;
+    for (const auto& [key, blp] : pending.preloadedM2Textures) claimedTextures.insert(key);
+
+    runParallel(toParse.size(), [&](size_t i) {
+        if (!workerRunning.load()) return;
+        const std::string& m2Path = paths.at(toParse[i]);
+        std::vector<uint8_t> m2Data = assetManager->readFile(m2Path);
+        if (m2Data.empty()) return;
+
+        pipeline::M2Model m2Model = pipeline::M2Loader::load(m2Data);
+        m2Model.name = m2Path;
+        std::vector<uint8_t> skinData = assetManager->readFile(pipeline::skinPathForM2(m2Path));
+        if (!skinData.empty() && m2Model.version >= 264) {
+            pipeline::M2Loader::loadSkin(skinData, m2Model);
+        }
+        if (!m2Model.hasWorldContent()) return;
+
+        // Pre-decode doodad M2 textures on background thread
+        Parsed& out = parsed[i];
+        for (const auto& tex : m2Model.textures) {
+            if (tex.filename.empty()) continue;
+            std::string texKey = tex.filename;
+            std::replace(texKey.begin(), texKey.end(), '/', '\\');
+            std::transform(texKey.begin(), texKey.end(), texKey.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            {
+                std::lock_guard<std::mutex> lock(textureMutex);
+                if (!claimedTextures.insert(texKey).second) continue;
+            }
+            auto blp = assetManager->loadTexture(texKey, true);
+            if (blp.isValid()) out.textures.emplace_back(std::move(texKey), std::move(blp));
+        }
+        out.model = std::move(m2Model);
+        out.ok = true;
+    });
+    if (!workerRunning.load()) return false;
+
+    // Filled in in order: the result is the serial loop's, whichever thread
+    // parsed what.
+    std::unordered_map<uint32_t, bool> outcome;
+    std::unordered_map<uint32_t, size_t> parsedIndex;
+    outcome.reserve(toParse.size());
+    parsedIndex.reserve(toParse.size());
+    for (size_t i = 0; i < toParse.size(); ++i) {
+        outcome.emplace(toParse[i], parsed[i].ok);
+        parsedIndex.emplace(toParse[i], i);
+        for (auto& [key, blp] : parsed[i].textures) {
+            pending.preloadedM2Textures.emplace(std::move(key), std::move(blp));
+        }
+    }
+    const std::vector<plan::Carry> carry = plan::assign(ids, outcome);
+    size_t kept = 0;
+    for (size_t j = 0; j < doodads.size(); ++j) {
+        if (carry[j] == plan::Carry::Drop) continue;
+        if (carry[j] == plan::Carry::Model) {
+            doodads[j].model = std::move(parsed[parsedIndex.at(ids[j])].model);
+        }
+        if (kept != j) doodads[kept] = std::move(doodads[j]);
+        ++kept;
+    }
+    doodads.resize(kept);
+    return true;
+}
+
+void TerrainManager::runParallel(size_t count, std::function<void(size_t)> job) {
+    if (count == 0) return;
+    auto batch = std::make_shared<core::WorkBatch>(count, std::move(job));
+    const bool shared = count > 1 && workerCount > 1;
+    if (shared) {
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            helpBatches_.push_back(batch);
+        }
+        queueCV.notify_all();
+    }
+    batch->runAvailable();
+    if (shared) {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        auto it = std::find(helpBatches_.begin(), helpBatches_.end(), batch);
+        if (it != helpBatches_.end()) helpBatches_.erase(it);
+    }
+    // The jobs reference the caller's locals: none may still be running
+    // when this returns.
+    batch->wait();
 }
 
 void TerrainManager::logMissingAdtOnce(const std::string& adtPath) {
@@ -1047,11 +1259,12 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
             size_t uploaded = 0;
             while (ft.m2ModelIndex < pending->m2Models.size() && uploaded < kModelsPerStep) {
                 auto& m2Ready = pending->m2Models[ft.m2ModelIndex];
-                if (m2Renderer->loadModel(m2Ready.model, m2Ready.modelId)) {
+                // Given over: the parse is let go now, not when the tile is
+                // done (its instances name the model by id).
+                if (m2Renderer->loadModel(std::move(m2Ready.model), m2Ready.modelId)) {
                     ft.uploadedM2ModelIds.insert(m2Ready.modelId);
                     // Track uploaded model IDs so background threads can skip re-reading
-                    std::lock_guard<std::mutex> lock(uploadedM2IdsMutex_);
-                    uploadedM2Ids_.insert(m2Ready.modelId);
+                    modelClaims_->uploaded(m2Ready.modelId);
                 }
                 ft.m2ModelIndex++;
                 uploaded++;
@@ -1097,6 +1310,11 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
                 }
                 uint32_t instId = m2Renderer->createInstance(p.modelId, p.position, p.rotation, p.scale);
                 if (instId) {
+                    // MDDF 0x1: no distance culls it.
+                    if (p.mddfFlags & kMddfNoDistanceCull)
+                        m2Renderer->setInstanceNoDistanceCull(instId, true);
+                    // Its model's events go to the doodad.
+                    m2Renderer->setInstanceEventOwner(instId, m2_event::Owner::Doodad, 0);
                     ft.m2InstanceIds.push_back(instId);
                     if (p.uniqueId != 0) {
                         placedDoodadIds.insert(p.uniqueId);
@@ -1120,12 +1338,10 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
         if (wmoRenderer && assetManager) {
             if (!wmoRenderer->initialize(nullptr, VK_NULL_HANDLE, assetManager))
                 LOG_WARNING("WMORenderer terrain re-init failed");
-            // Diffuse decode and normal/height generation were completed by the
+            // Diffuse decode and normal map generation were completed by the
             // terrain worker. The main thread only uploads those prepared pixels.
             wmoRenderer->setPredecodedBLPCache(&pending->preloadedWMOTextures);
-            wmoRenderer->setPredecodedNormalMapCache(
-                &pending->preloadedWMONormalMaps,
-                &pending->preloadedWMONormalMapVariances);
+            wmoRenderer->setPredecodedNormalMapCache(&pending->preloadedWMONormalMaps);
             wmoRenderer->setDeferNormalMaps(true);
 
             // One model per step, and a large model spread across several
@@ -1149,7 +1365,7 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
             }
             wmoRenderer->setDeferNormalMaps(false);
             wmoRenderer->setPredecodedBLPCache(nullptr);
-            wmoRenderer->setPredecodedNormalMapCache(nullptr, nullptr);
+            wmoRenderer->setPredecodedNormalMapCache(nullptr);
             if (ft.wmoModelIndex < pending->wmoModels.size()) return false;
         }
         ft.phase = FinalizationPhase::WMO_INSTANCES;
@@ -1167,10 +1383,15 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
             size_t liquidGroupsLoaded = 0;
             while (ft.wmoInstanceIndex < pending->wmoModels.size() && created < kWmoInstancesPerStep) {
                 auto& wmoReady = pending->wmoModels[ft.wmoInstanceIndex];
-                // Skip duplicates and unloaded models
-                if (wmoReady.uniqueId != 0 && placedWmoIds.count(wmoReady.uniqueId)) {
+                // Skip duplicates and unloaded models. Only on a first visit:
+                // a WMO this step placed itself is in placedWmoIds already,
+                // and coming back for its next liquid groups it read as a
+                // duplicate - so a building with more than four liquid groups
+                // kept its first four. Undercity's canal slime (groups 52 on)
+                // was never loaded.
+                if (ft.wmoLiquidGroupIndex == 0 && wmoReady.uniqueId != 0 &&
+                    placedWmoIds.count(wmoReady.uniqueId)) {
                     ft.wmoInstanceIndex++;
-                    ft.wmoLiquidGroupIndex = 0;
                     continue;
                 }
                 if (!wmoRenderer->isModelLoaded(wmoReady.modelId)) {
@@ -1187,8 +1408,13 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
                         continue;
                     }
                     ft.wmoInstanceIds.push_back(wmoInstId);
+                    if (ft.wmoInstanceByModel.size() < pending->wmoModels.size())
+                        ft.wmoInstanceByModel.resize(pending->wmoModels.size(), 0);
+                    ft.wmoInstanceByModel[ft.wmoInstanceIndex] = wmoInstId;
+                    wmoRenderer->setInstanceNameSet(wmoInstId, wmoReady.nameSet);
                     if (wmoReady.uniqueId != 0) {
                         placedWmoIds.insert(wmoReady.uniqueId);
+                        placedWmoInstances_[wmoReady.uniqueId] = wmoInstId;
                         ft.tileWmoUniqueIds.push_back(wmoReady.uniqueId);
                     }
                 }
@@ -1201,18 +1427,12 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
                     modelMatrix = glm::rotate(modelMatrix, wmoReady.rotation.y, glm::vec3(0.0f, 1.0f, 0.0f));
                     modelMatrix = glm::rotate(modelMatrix, wmoReady.rotation.x, glm::vec3(1.0f, 0.0f, 0.0f));
                     const auto& groups = wmoReady.model.groups;
-                    while (ft.wmoLiquidGroupIndex < groups.size() && liquidGroupsLoaded < kLiquidGroupsPerStep) {
-                        const auto& group = groups[ft.wmoLiquidGroupIndex];
-                        ft.wmoLiquidGroupIndex++;
-                        if (!group.liquid.hasLiquid()) continue;
-                        if (group.flags & 0x2000) {
-                            uint16_t lt = group.liquid.materialId;
-                            uint8_t basicType = (lt == 0) ? 0 : ((lt - 1) % 4);
-                            if (basicType < 2) continue;
-                        }
-                        waterRenderer->loadFromWMO(group.liquid, modelMatrix, wmoInstId);
-                        liquidGroupsLoaded++;
-                    }
+                    ft.wmoLiquidGroupIndex = wmo_liquid_load::placeGroupLiquids(
+                        wmoReady.model, ft.wmoLiquidGroupIndex, kLiquidGroupsPerStep - liquidGroupsLoaded,
+                        [&](const pipeline::WMOLiquid& liquid, uint32_t momtColor, uint32_t group) {
+                            waterRenderer->loadFromWMO(liquid, modelMatrix, wmoInstId, momtColor, group);
+                            liquidGroupsLoaded++;
+                        });
                     // More liquid groups remain on this WMO - yield
                     if (ft.wmoLiquidGroupIndex < groups.size()) {
                         return false;
@@ -1240,22 +1460,38 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
             size_t uploaded = 0;
             while (ft.wmoDoodadIndex < pending->wmoDoodads.size() && uploaded < kDoodadsPerStep) {
                 auto& doodad = pending->wmoDoodads[ft.wmoDoodadIndex];
-                if (!m2Renderer->loadModel(doodad.model, doodad.modelId)) {
+                if (!m2Renderer->loadModel(std::move(doodad.model), doodad.modelId)) {
                     ft.wmoDoodadIndex++;
                     uploaded++;
                     continue;
                 }
-                {
-                    std::lock_guard<std::mutex> lock(uploadedM2IdsMutex_);
-                    uploadedM2Ids_.insert(doodad.modelId);
-                }
+                modelClaims_->uploaded(doodad.modelId);
                 uint32_t wmoDoodadInstId = m2Renderer->createInstanceWithMatrix(
                     doodad.modelId, doodad.modelMatrix, doodad.worldPosition);
                 if (wmoDoodadInstId) {
-                    // WMO doodads should not add duplicate/over-aggressive wall
-                    // blocking, but structural doodads such as Exodarplatform01
-                    // carry the only authored floor for their walkable ramps.
-                    m2Renderer->setSkipWallCollision(wmoDoodadInstId, true);
+                    // A building's doodad blocks by its collision mesh like any
+                    // other: the client gathers the faces of the doodads in the
+                    // area it moves through, whoever placed them. They were
+                    // left out of the wall test, so the Goldshire inn's beds
+                    // and tables were walked into. A WMO's doodad is a map
+                    // doodad too.
+                    m2Renderer->setInstanceEventOwner(wmoDoodadInstId, m2_event::Owner::Doodad, 0);
+                    if (doodad.interiorLit) {
+                        m2Renderer->setInstanceInteriorLight(wmoDoodadInstId, doodad.interiorAmbient,
+                                                             doodad.interiorDirect);
+                    }
+                    // Drawn with its rooms (U14).
+                    // Of the building placed for its unique id, whichever
+                    // tile placed it (V468).
+                    if (wmoRenderer && doodad.wmoIndex < pending->wmoModels.size()) {
+                        const uint32_t building = wmo_portal_walk::doodadBuilding(
+                            doodad.wmoIndex < ft.wmoInstanceByModel.size() ? ft.wmoInstanceByModel[doodad.wmoIndex] : 0u,
+                            pending->wmoModels[doodad.wmoIndex].uniqueId, placedWmoInstances_);
+                        if (building != 0)
+                            wmoRenderer->addRoomDoodad(building, wmoDoodadInstId, doodad.doodadIndex);
+                        else
+                            ++ft.wmoDoodadsWithoutBuilding;
+                    }
                     ft.m2InstanceIds.push_back(wmoDoodadInstId);
                 }
                 ft.wmoDoodadIndex++;
@@ -1263,68 +1499,44 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
             }
             m2Renderer->setPredecodedBLPCache(nullptr);
             if (ft.wmoDoodadIndex < pending->wmoDoodads.size()) return false;
+            if (ft.wmoDoodadsWithoutBuilding != 0)
+                LOG_WARNING("Tile [", x, ",", y, "]: ", ft.wmoDoodadsWithoutBuilding,
+                            " building doodads without their building (drawn from everywhere)");
         }
         ft.phase = FinalizationPhase::WATER;
         return false;
     }
 
     case FinalizationPhase::WATER: {
-        // Terrain water was already loaded in TERRAIN phase.
-        // Generate water ambient emitters here.
-        if (ambientSoundManager) {
-            for (size_t chunkIdx = 0; chunkIdx < pending->terrain.waterData.size(); chunkIdx++) {
-                const auto& chunkWater = pending->terrain.waterData[chunkIdx];
-                if (!chunkWater.hasWater()) continue;
-
-                int chunkX = chunkIdx % 16;
-                int chunkY = chunkIdx / 16;
-                float tileOriginX = (32.0f - x) * core::coords::TILE_SIZE;
-                float tileOriginY = (32.0f - y) * core::coords::TILE_SIZE;
-                float chunkCenterX = tileOriginX + (chunkX + 0.5f) * 33.333333f;
-                float chunkCenterY = tileOriginY + (chunkY + 0.5f) * 33.333333f;
-
-                if (!chunkWater.layers.empty()) {
-                    const auto& layer = chunkWater.layers[0];
-                    float waterHeight = layer.minHeight;
-                    if (layer.liquidType == 0 && chunkIdx % 32 == 0) {
-                        PendingTile::AmbientEmitter emitter;
-                        emitter.position = glm::vec3(chunkCenterX, chunkCenterY, waterHeight);
-                        emitter.type = 4;
-                        pending->ambientEmitters.push_back(emitter);
-                    } else if (layer.liquidType == 1 && chunkIdx % 64 == 0) {
-                        PendingTile::AmbientEmitter emitter;
-                        emitter.position = glm::vec3(chunkCenterX, chunkCenterY, waterHeight);
-                        emitter.type = 4;
-                        pending->ambientEmitters.push_back(emitter);
-                    }
-                }
-            }
-        }
-
+        // Terrain water was already loaded in TERRAIN phase. Its sound is the
+        // nearest liquid cell's, asked for as the player moves
+        // (AmbientSoundManager::updateLiquid), not emitters placed per tile.
         ft.phase = FinalizationPhase::AMBIENT;
         return false;
     }
 
     case FinalizationPhase::AMBIENT: {
-        // Register ambient sound emitters
-        if (ambientSoundManager && !pending->ambientEmitters.empty()) {
-            for (const auto& emitter : pending->ambientEmitters) {
-                auto type = static_cast<audio::AmbientSoundManager::AmbientType>(emitter.type);
-                ambientSoundManager->addEmitter(emitter.position, type);
-            }
-        }
-
         // Commit tile to loadedTiles
         auto tile = std::make_unique<TerrainTile>();
         tile->coord = coord;
         tile->terrain = std::move(pending->terrain);
-        tile->mesh = std::move(pending->mesh);
+        // The built mesh is uploaded and goes with `pending`: the ray traced
+        // scene makes a chunk's again from the ADT kept above when it asks.
         tile->loaded = true;
         tile->m2InstanceIds = std::move(ft.m2InstanceIds);
         tile->wmoInstanceIds = std::move(ft.wmoInstanceIds);
         tile->wmoUniqueIds = std::move(ft.tileWmoUniqueIds);
         tile->doodadUniqueIds = std::move(ft.tileUniqueIds);
+        // Ground clutter is instanced by chunk as the camera comes in range
+        // (updateDetailDoodads); its few models stay resident meanwhile.
+        tile->detailChunks = std::move(pending->detailChunks);
+        if (m2Renderer) {
+            for (uint32_t id : pending->detailModelIds) {
+                if (m2Renderer->hasModel(id)) m2Renderer->setModelPinned(id, true);
+            }
+        }
         getTileBounds(coord, tile->minX, tile->minY, tile->maxX, tile->maxY);
+        noteGroundChange(tile->minX, tile->minY, tile->maxX, tile->maxY);
         loadedTiles[coord] = std::move(tile);
         // NOTE: Don't cache pending here - std::move above empties terrain/mesh,
         // so the cached tile would have 0 valid chunks on reuse.  Tiles are
@@ -1361,12 +1573,26 @@ void TerrainManager::workerLoop() {
         {
             std::unique_lock<std::mutex> lock(queueMutex);
             queueCV.wait(lock, [this]() {
-                return !loadQueue.empty() || !workerRunning.load();
+                return !loadQueue.empty() || !helpBatches_.empty() || !workerRunning.load();
             });
 
             if (!workerRunning.load()) {
                 break;
             }
+
+            // Another worker's tile first: it is already under way, and the
+            // world may be waiting on it (Dalaran's tile parses thousands of
+            // doodads). Help with its jobs until none are left to claim.
+            while (!helpBatches_.empty() && helpBatches_.front()->exhausted()) {
+                helpBatches_.pop_front();
+            }
+            if (!helpBatches_.empty()) {
+                std::shared_ptr<core::WorkBatch> help = helpBatches_.front();
+                lock.unlock();
+                help->runAvailable();
+                continue;
+            }
+            if (loadQueue.empty()) continue;
 
             // --- Memory-aware throttling ---
             // Back-pressure: if the ready queue is deep (finalization can't
@@ -1397,24 +1623,60 @@ void TerrainManager::workerLoop() {
                 continue;
             }
             if (!pressure) memoryWaitReported_ = false;
-            if (readyQueue.size() >= maxReadyQueueSize_) {
-                // Finalization is behind - sleep briefly to let the main
-                // thread catch up.
-                lock.unlock();
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (!terrain_stream::mayPrepare(readyQueue.size())) {
+                // Finalization is behind - wait for the main thread to take
+                // one (takeReadyTile).
+                ++readyFullWaits_;
+                queueCV.wait_for(lock, std::chrono::milliseconds(50), [this]() {
+                    return terrain_stream::mayPrepare(readyQueue.size()) || !helpBatches_.empty() ||
+                           !workerRunning.load();
+                });
                 continue;
             }
 
             if (!loadQueue.empty()) {
-                coord = loadQueue.front();
-                loadQueue.pop_front();
+                // The nearest to the focus, ahead of the travel first
+                // (terrain_stream::nextToRead), not the oldest asked for:
+                // the focus has moved on since the far ones were queued.
+                size_t pick = 0;
+                if (haveReadCentre_) {
+                    pick = terrain_stream::nextToRead(
+                        loadQueue.size(),
+                        [this](size_t i) { return std::pair<int, int>(loadQueue[i].x, loadQueue[i].y); },
+                        readCentre_.x, readCentre_.y, readHeading_.x, readHeading_.y);
+                }
+                coord = loadQueue[pick];
+                loadQueue.erase(loadQueue.begin() + static_cast<std::ptrdiff_t>(pick));
                 hasWork = true;
                 ++preparingTiles_;
             }
         }
 
         if (hasWork) {
-            auto pending = prepareTile(coord.x, coord.y);
+            const auto prepStart = std::chrono::steady_clock::now();
+            std::shared_ptr<PendingTile> pending;
+            try {
+                pending = prepareTile(coord.x, coord.y);
+            } catch (const std::bad_alloc&) {
+                // Out of memory on this thread (a phone's budget, a texture
+                // that would not fit): the tile fails as one that could not
+                // be read, rather than taking the process with it - nothing
+                // catches on a worker, so this was std::terminate.
+                LOG_ERROR("Terrain tile [", coord.x, ",", coord.y, "]: out of memory preparing it; skipped");
+                pending.reset();
+            }
+            const double prepMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - prepStart).count();
+            prepareNs_ += static_cast<long long>(prepMs * 1e6);
+            if (prepMs > 1000.0) {
+                LOG_INFO("Terrain tile [", coord.x, ",", coord.y, "] took ", static_cast<int>(prepMs),
+                         "ms to prepare", pending ? "" : " (failed)",
+                         pending ? (": " + std::to_string(pending->m2Models.size()) + " M2 models, " +
+                                    std::to_string(pending->wmoModels.size()) + " WMOs, " +
+                                    std::to_string(pending->wmoDoodads.size()) + " WMO doodads, " +
+                                    std::to_string(pending->preloadedTextures.size()) + " textures")
+                                 : std::string());
+            }
 
             std::lock_guard<std::mutex> lock(queueMutex);
             --preparingTiles_;
@@ -1434,20 +1696,16 @@ void TerrainManager::workerLoop() {
 
 void TerrainManager::processReadyTiles() {
     ZoneScopedN("TerrainManager::processReadyTiles");
-    // Move newly ready tiles into the finalizing deque.
-    // Keep them in pendingTiles so streamTiles() won't re-enqueue them.
-    {
-        std::lock_guard<std::mutex> lock(queueMutex);
-        while (!readyQueue.empty()) {
-            auto pending = readyQueue.front();
-            readyQueue.pop();
-            if (pending) {
-                FinalizingTile ft;
-                ft.pending = std::move(pending);
-                finalizingTiles_.push_back(std::move(ft));
-            }
-        }
+    WOWEE_PROFILE_SCOPE("terrain: finalize ready tiles", Cpu);
+    // Nothing is uploaded to a lost device. What the workers have ready stays
+    // queued, and goes with this manager when the device is rebuilt and the
+    // world loaded again (Application::recoverFromDeviceLoss).
+    if (VkContext* vk = terrainRenderer ? terrainRenderer->getVkContext() : nullptr;
+        vk && vk->isDeviceLost()) {
+        return;
     }
+    // Kept in pendingTiles meanwhile, so streamTiles() won't re-enqueue them.
+    takeReadyTile(/*keepReach=*/true);
 
     VkContext* vkCtx = terrainRenderer ? terrainRenderer->getVkContext() : nullptr;
 
@@ -1466,7 +1724,7 @@ void TerrainManager::processReadyTiles() {
     // and M2 model loads can occasionally spike. The budget ensures we
     // spread heavy tiles across multiple frames instead of blocking.
     const auto budgetStart = std::chrono::steady_clock::now();
-    const float budgetMs = taxiStreamingMode_ ? 16.0f : 8.0f;
+    const float budgetMs = 8.0f;
 
     if (vkCtx) vkCtx->beginUploadBatch();
 
@@ -1518,10 +1776,16 @@ void TerrainManager::processReadyTiles() {
         }
         if (done) {
             finalizingTiles_.pop_front();
+            takeReadyTile(/*keepReach=*/true);
         }
         float elapsed = std::chrono::duration<float, std::milli>(
             std::chrono::steady_clock::now() - budgetStart).count();
         if (elapsed >= budgetMs) break;
+        // The time budget bounds the CPU, not what the GPU is handed: on a
+        // phone a frame stops starting steps once it has staged its share of
+        // uploads (frame_gpu_ledger.hpp, U25), so a city's textures and mips
+        // reach the GPU over several frames rather than in one batch.
+        if (rendering::frameGpuLedger().overUploadCap()) break;
     }
 
     if (vkCtx) vkCtx->endUploadBatch();  // Async - submits but doesn't wait
@@ -1529,15 +1793,15 @@ void TerrainManager::processReadyTiles() {
 
 void TerrainManager::processPendingUnloads() {
     ZoneScopedN("TerrainManager::processPendingUnloads");
+    WOWEE_PROFILE_SCOPE("terrain: unload tiles", Cpu);
     if (pendingUnloadQueue_.empty()) return;
 
     // Time-budgeted rather than count-capped (see pendingUnloadQueue_'s comment) so
     // throughput scales with whatever time is actually available this frame instead
     // of a fixed tile count that can't keep pace when frame rate drops or the queue
-    // is unusually large (e.g. after a long, fast taxi flight). Taxi mode gets a
-    // larger budget, matching processReadyTiles()'s existing taxi-aware budget.
+    // is unusually large (e.g. after a long, fast taxi flight).
     const auto budgetStart = std::chrono::steady_clock::now();
-    const float budgetMs = taxiStreamingMode_ ? 16.0f : 8.0f;
+    const float budgetMs = 8.0f;
 
     size_t unloaded = 0;
     while (!pendingUnloadQueue_.empty()) {
@@ -1547,9 +1811,7 @@ void TerrainManager::processPendingUnloads() {
         // Skip stale entries: the player may have reversed course since this
         // tile was queued, bringing it back within range. Unloading it now
         // would pop visible terrain out from under them.
-        int dx = coord.x - currentTile.x;
-        int dy = coord.y - currentTile.y;
-        if (dx*dx + dy*dy <= unloadRadius*unloadRadius) continue;
+        if (withinKeepReach(coord)) continue;
 
         unloadTile(coord.x, coord.y);
         unloaded++;
@@ -1565,31 +1827,64 @@ void TerrainManager::processPendingUnloads() {
     }
 }
 
-void TerrainManager::processOneReadyTile() {
-    // Move ready tiles into finalizing deque
+void TerrainManager::takeReadyTile(bool keepReach) {
+    bool room = false;
     {
         std::lock_guard<std::mutex> lock(queueMutex);
-        while (!readyQueue.empty()) {
+        while (terrain_stream::takesReady(finalizingTiles_.size()) && !readyQueue.empty()) {
             auto pending = readyQueue.front();
             readyQueue.pop();
-            if (pending) {
-                FinalizingTile ft;
-                ft.pending = std::move(pending);
-                finalizingTiles_.push_back(std::move(ft));
+            room = true;
+            if (!pending) continue;
+            // Read for a place the player has since left: finalizing it would
+            // upload a tile only to queue its unload. Forgotten instead, and
+            // read again should the player come back.
+            if (keepReach && !withinKeepReach(pending->coord)) {
+                pendingTiles.erase(pending->coord);
+                continue;
             }
+            FinalizingTile ft;
+            ft.pending = std::move(pending);
+            finalizingTiles_.push_back(std::move(ft));
         }
     }
+    if (room) queueCV.notify_all();
+}
+
+int TerrainManager::processOneReadyTile(const std::function<void()>& between) {
+    takeReadyTile(/*keepReach=*/false);
     // Finalize ONE tile completely, then return so caller can update the screen
     if (!finalizingTiles_.empty()) {
         VkContext* vkCtx = terrainRenderer ? terrainRenderer->getVkContext() : nullptr;
         if (vkCtx) vkCtx->beginUploadBatch();
 
         auto& ft = finalizingTiles_.front();
-        while (!advanceFinalization(ft)) {}
+        const auto finStart = std::chrono::steady_clock::now();
+        auto lastDrawn = finStart;
+        while (!advanceFinalization(ft)) {
+            if (!between) continue;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - lastDrawn < std::chrono::milliseconds(100)) continue;
+            // What the steps so far recorded is submitted and waited on
+            // before the screen draws, and a new batch opened after it: the
+            // caller's frame records nothing into this thread's batch.
+            if (vkCtx) vkCtx->endUploadBatchSync();
+            between();
+            if (vkCtx) vkCtx->beginUploadBatch();
+            lastDrawn = std::chrono::steady_clock::now();
+        }
+        const double finMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - finStart).count();
+        if (finMs > 200.0 && ft.pending) {
+            LOG_INFO("Terrain tile [", ft.pending->coord.x, ",", ft.pending->coord.y, "] took ",
+                     static_cast<int>(finMs), "ms to finalize");
+        }
         finalizingTiles_.pop_front();
 
         if (vkCtx) vkCtx->endUploadBatchSync();  // Sync - load screen needs data ready
+        return 1;
     }
+    return 0;
 }
 
 std::shared_ptr<PendingTile> TerrainManager::getCachedTile(const TileCoord& coord) {
@@ -1627,14 +1922,13 @@ void TerrainManager::unloadTile(int x, int y) {
                 m2Renderer->removeInstances(fit->m2InstanceIds);
             }
             if (wmoRenderer && !fit->wmoInstanceIds.empty()) {
-                for (uint32_t id : fit->wmoInstanceIds) {
-                    if (waterRenderer) waterRenderer->removeWMO(id);
-                }
+                if (waterRenderer) waterRenderer->removeWMOs(fit->wmoInstanceIds);
                 wmoRenderer->removeInstances(fit->wmoInstanceIds);
             }
             for (uint32_t uid : fit->tileUniqueIds) placedDoodadIds.erase(uid);
             for (uint32_t uid : fit->tileWmoUniqueIds) {
                 placedWmoIds.erase(uid);
+                placedWmoInstances_.erase(uid);
                 std::lock_guard<std::mutex> lock(preparedWmoUniqueIdsMutex_);
                 preparedWmoUniqueIds_.erase(uid);
             }
@@ -1658,23 +1952,28 @@ void TerrainManager::unloadTile(int x, int y) {
     }
     for (uint32_t uid : tile->wmoUniqueIds) {
         placedWmoIds.erase(uid);
+        placedWmoInstances_.erase(uid);
         std::lock_guard<std::mutex> lock(preparedWmoUniqueIdsMutex_);
         preparedWmoUniqueIds_.erase(uid);
     }
 
     // Remove M2 doodad instances
+    // One call for the doodads and every chunk's ground clutter: each call
+    // re-walks every M2 instance, and once per chunk was up to 257 calls.
     if (m2Renderer) {
-        m2Renderer->removeInstances(tile->m2InstanceIds);
-        LOG_DEBUG("  Removed ", tile->m2InstanceIds.size(), " M2 instances");
+        std::vector<uint32_t> m2Ids = tile->m2InstanceIds;
+        for (auto& dc : tile->detailChunks) {
+            m2Ids.insert(m2Ids.end(), dc.instanceIds.begin(), dc.instanceIds.end());
+        }
+        m2Renderer->removeInstances(m2Ids);
+        LOG_DEBUG("  Removed ", m2Ids.size(), " M2 instances");
     }
 
     // Remove WMO instances and their liquids
     if (wmoRenderer) {
-        for (uint32_t id : tile->wmoInstanceIds) {
-            // Remove WMO liquids associated with this instance
-            if (waterRenderer) {
-                waterRenderer->removeWMO(id);
-            }
+        // Remove the WMO liquids associated with these instances
+        if (waterRenderer) {
+            waterRenderer->removeWMOs(tile->wmoInstanceIds);
         }
         wmoRenderer->removeInstances(tile->wmoInstanceIds);
         LOG_DEBUG("  Removed ", tile->wmoInstanceIds.size(), " WMO instances");
@@ -1690,6 +1989,7 @@ void TerrainManager::unloadTile(int x, int y) {
         waterRenderer->removeTile(x, y);
     }
 
+    noteGroundChange(tile->minX, tile->minY, tile->maxX, tile->maxY);
     loadedTiles.erase(it);
 }
 
@@ -1717,20 +2017,36 @@ void TerrainManager::stopWorkers() {
 }
 
 void TerrainManager::softReset() {
+    using Clock = std::chrono::steady_clock;
+    const auto resetStart = Clock::now();
+    // The old map's tiles - prepared, cached, finalizing and loaded - are CPU
+    // data alone once their GPU parts are gone: meshes, decoded textures,
+    // parsed models, gigabytes in a city's cache. Freed here they held the
+    // loading screen about a second (V650); they go to the release worker.
+    struct OldTiles {
+        std::vector<std::shared_ptr<PendingTile>> prepared;
+        decltype(tileCache_) cached;
+        decltype(loadedTiles) loaded;
+    };
+    OldTiles old;
     // Clear queues (workers may still be running - they'll find empty queues)
     {
         std::lock_guard<std::mutex> lock(queueMutex);
         loadQueue.clear();
-        while (!readyQueue.empty()) readyQueue.pop();
+        while (!readyQueue.empty()) {
+            old.prepared.push_back(std::move(readyQueue.front()));
+            readyQueue.pop();
+        }
     }
     pendingTiles.clear();
+    for (auto& ft : finalizingTiles_) {
+        if (ft.pending) old.prepared.push_back(std::move(ft.pending));
+    }
     finalizingTiles_.clear();
     placedDoodadIds.clear();
     placedWmoIds.clear();
-    {
-        std::lock_guard<std::mutex> lock(uploadedM2IdsMutex_);
-        uploadedM2Ids_.clear();
-    }
+    placedWmoInstances_.clear();
+    modelClaims_->clear();
     {
         std::lock_guard<std::mutex> lock(preparedWmoUniqueIdsMutex_);
         preparedWmoUniqueIds_.clear();
@@ -1740,16 +2056,22 @@ void TerrainManager::softReset() {
     // a different map with overlapping coordinates would produce wrong geometry.
     {
         std::lock_guard<std::mutex> lock(tileCacheMutex_);
+        old.cached = std::move(tileCache_);
         tileCache_.clear();
         tileCacheLru_.clear();
     }
 
     LOG_INFO("Soft-resetting terrain (clearing tiles + water + cache, workers stay alive)");
+    for (const auto& [tc, t] : loadedTiles) noteGroundChange(t->minX, t->minY, t->maxX, t->maxY);
+    old.loaded = std::move(loadedTiles);
     loadedTiles.clear();
     failedTiles.clear();
+    const size_t oldTileCount = old.prepared.size() + old.cached.size() + old.loaded.size();
+    core::releaseInBackground(std::move(old));
 
     currentTile = {.x = -1, .y = -1};
-    lastStreamTile = {.x = -1, .y = -1};
+    haveLoadRect_ = false;
+    haveStreamCentre_ = false;
 
     if (terrainRenderer) {
         terrainRenderer->clear();
@@ -1757,6 +2079,37 @@ void TerrainManager::softReset() {
     if (waterRenderer) {
         waterRenderer->clear();
     }
+    LOG_INFO("Terrain soft reset took ",
+             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - resetStart).count(), " ms (",
+             oldTileCount, " tiles' CPU data freed on the release worker)");
+}
+
+std::string TerrainManager::describeStreamState() {
+    auto list = [](std::vector<TileCoord> v) {
+        std::sort(v.begin(), v.end(), [](const TileCoord& a, const TileCoord& b) {
+            return a.y != b.y ? a.y < b.y : a.x < b.x;
+        });
+        std::string s = std::to_string(v.size()) + "[";
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (i) s += ' ';
+            s += std::to_string(v[i].x) + "_" + std::to_string(v[i].y);
+        }
+        return s + "]";
+    };
+    std::vector<TileCoord> loaded, pending, finalizing;
+    loaded.reserve(loadedTiles.size());
+    for (const auto& [c, t] : loadedTiles) loaded.push_back(c);
+    {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        for (const auto& [c, b] : pendingTiles) {
+            if (!loadedTiles.count(c)) pending.push_back(c);
+        }
+    }
+    for (const auto& ft : finalizingTiles_) finalizing.push_back(ft.pending ? ft.pending->coord : TileCoord{-1, -1});
+    return "cur=" + std::to_string(currentTile.x) + "_" + std::to_string(currentTile.y) +
+           " loaded=" + list(std::move(loaded)) + " pending=" + list(std::move(pending)) +
+           " finalizing=" + list(std::move(finalizing)) + " unloadQueue=" +
+           std::to_string(pendingUnloadQueue_.size());
 }
 
 TileCoord TerrainManager::worldToTile(float glX, float glY) const {
@@ -1825,9 +2178,15 @@ void TerrainManager::ensureGroundEffectTablesLoaded() {
         uint32_t doodadId = groundEffectDoodad->getUInt32(i, 0);
         std::string modelName = groundEffectDoodad->getString(i, 1);
         if (doodadId == 0 || modelName.empty()) continue;
+        if (groundEffectDoodad->getFieldCount() > 2) groundDoodadFlagsById_[doodadId] = groundEffectDoodad->getUInt32(i, 2);
 
+        // The table names models .mdl (the older rows) or .mdx (Outland's and
+        // Northrend's, 374 of its 580); the client's model loader takes either
+        // and reads the .m2. Only .mdl was mapped here, so every .mdx tuft -
+        // Crystalsong's tall grass among them - was a file that does not exist
+        // and grew nothing.
         std::string lower = toLowerCopy(modelName);
-        if (lower.size() > 4 && lower.substr(lower.size() - 4) == ".mdl") {
+        if (lower.size() > 4 && (lower.ends_with(".mdl") || lower.ends_with(".mdx"))) {
             lower = lower.substr(0, lower.size() - 4) + ".m2";
         }
         if (lower.find('\\') != std::string::npos || lower.find('/') != std::string::npos) {
@@ -1843,30 +2202,28 @@ void TerrainManager::ensureGroundEffectTablesLoaded() {
 
 void TerrainManager::generateGroundClutterPlacements(std::shared_ptr<PendingTile>& pending,
                                                      std::unordered_set<uint32_t>& preparedModelIds) {
-    if (taxiStreamingMode_) return;  // Skip clutter while on taxi flights.
     if (!pending || groundEffectById_.empty() || groundDoodadModelById_.empty()) return;
 
-    static const std::string kGroundClutterProxyModel = "World\\NoDXT\\Detail\\ElwGra01.m2";
-    static bool loggedProxy = false;
-    if (!loggedProxy) {
-        LOG_INFO("Ground clutter: forcing proxy model ", kGroundClutterProxyModel);
-        loggedProxy = true;
-    }
+    // The client's groundEffectDensity: how many cells of a chunk it picks.
+    // Zero is this client's "off".
+    const uint32_t cellPicks = pipeline::detailCellPicks(groundClutterDensityScale_);
+    if (cellPicks == 0) return;
 
     size_t modelMissing = 0;
-    size_t modelInvalid = 0;
-    // How many placements ended up as the Elwynn proxy because the doodad the
-    // texture actually asked for would not load.
-    size_t proxyFallbackUsed = 0;
-    auto ensureModelPrepared = [&](const std::string& m2Path, uint32_t modelId) -> bool {
-        if (preparedModelIds.count(modelId)) return true;
-
+    // Loads a doodad's model for upload once, and notes the size the client
+    // files it by. Null when the model will not load: the client puts nothing
+    // in its place.
+    auto prepareModel = [&](const std::string& m2Path, uint32_t modelId) -> const pipeline::DetailModelSize* {
+        {
+            std::lock_guard<std::mutex> lock(detailModelSizesMutex_);
+            auto it = detailModelSizes_.find(m2Path);
+            if (it != detailModelSizes_.end() && preparedModelIds.count(modelId)) return &it->second;
+        }
         std::vector<uint8_t> m2Data = assetManager->readFile(m2Path);
         if (m2Data.empty()) {
             modelMissing++;
-            return false;
+            return nullptr;
         }
-
         pipeline::M2Model m2Model = pipeline::M2Loader::load(m2Data);
         m2Model.name = m2Path;
         std::string skinPath = pipeline::skinPathForM2(m2Path);
@@ -1875,317 +2232,175 @@ void TerrainManager::generateGroundClutterPlacements(std::shared_ptr<PendingTile
             pipeline::M2Loader::loadSkin(skinData, m2Model);
         }
         if (!m2Model.isValid()) {
-            modelInvalid++;
-            return false;
+            modelMissing++;
+            return nullptr;
         }
+        pipeline::DetailModelSize size;
+        // The texture made from the model's first; the counts its skin holds.
+        size.texture = m2Model.textures.empty() ? std::string() : toLowerCopy(m2Model.textures[0].filename);
+        if (m2Model.version < 264) {
+            // Pre-3.0 data has its skin inside the model; no 3.3.5a path.
+            size.vertices = static_cast<uint32_t>(m2Model.vertices.size());
+            size.indices = static_cast<uint32_t>(m2Model.indices.size());
+        } else if (!pipeline::detailSkinCounts(skinData, size.vertices, size.indices)) {
+            modelMissing++;
+            return nullptr;
+        }
+        if (!preparedModelIds.count(modelId)) {
+            PendingTile::M2Ready ready;
+            ready.modelId = modelId;
+            ready.model = std::move(m2Model);
+            ready.path = m2Path;
+            pending->m2Models.push_back(std::move(ready));
+            preparedModelIds.insert(modelId);
+        }
+        std::lock_guard<std::mutex> lock(detailModelSizesMutex_);
+        auto& slot = detailModelSizes_[m2Path];
+        slot = size;
+        return &slot;
+    };
 
-        PendingTile::M2Ready ready;
-        ready.modelId = modelId;
-        ready.model = std::move(m2Model);
-        ready.path = m2Path;
-        pending->m2Models.push_back(std::move(ready));
-        preparedModelIds.insert(modelId);
-        return true;
+    const auto effectFor = [this](uint32_t effectId) -> const pipeline::GroundEffectRecord* {
+        const auto it = groundEffectById_.find(effectId);
+        return it == groundEffectById_.end() ? nullptr : &it->second;
     };
 
     constexpr float unitSize = CHUNK_SIZE / 8.0f;
-    constexpr float pi = core::coords::PI;
-    // The ceiling for a whole tile, and how many placements one texture layer
-    // of one chunk may try for.
-    //
-    // The ceiling used to be spent in chunk scan order: the loops below run
-    // cy 0..15, cx 0..15 and break the moment the running total reaches it, so
-    // a tile's whole allowance went to the first few rows of chunks and the
-    // rest of the tile got nothing at all. Measured against Mulgore's own
-    // layers that was about six of sixteen rows filled and ten empty, which is
-    // why standing in the wrong part of a tile showed no ground cover
-    // whatsoever. The ceiling is now shared out as a per-chunk budget, so it
-    // bounds the tile the same way while covering all of it.
-    constexpr size_t kBaseMaxGroundClutterPerTile = 880;
-    constexpr uint32_t kBaseMaxAttemptsPerLayer = 12;
-    const float densityScaleRaw = glm::clamp(groundClutterDensityScale_, 0.0f, 1.5f);
-    // Keep runtime density bounded to avoid large streaming spikes in dense tiles.
-    const float densityScale = std::min(densityScaleRaw, 1.0f);
-    const size_t kMaxGroundClutterPerTile = std::max<size_t>(
-        0, static_cast<size_t>(std::lround(static_cast<float>(kBaseMaxGroundClutterPerTile) * densityScale)));
-    const uint32_t kMaxAttemptsPerLayer = std::max<uint32_t>(
-        1u, static_cast<uint32_t>(std::lround(static_cast<float>(kBaseMaxAttemptsPerLayer) * densityScale)));
-    // A tile is 16x16 chunks. Dividing rather than rounding up keeps the sum of
-    // the chunk budgets under the tile ceiling, so the ceiling stays a backstop
-    // and never becomes the thing that decides where the cover stops.
-    const size_t kMaxGroundClutterPerChunk =
-        std::max<size_t>(1, kMaxGroundClutterPerTile / 256);
-    std::vector<uint8_t> alphaScratch;
-    std::vector<uint8_t> alphaScratchTex;
+    std::unordered_map<uint32_t, uint32_t> modelIdByDoodad;
+    std::unordered_map<uint32_t, const pipeline::DetailModelSize*> sizeByDoodad;
+    std::unordered_set<uint32_t> tileModelIds;
     size_t added = 0;
-    size_t attemptsTotal = 0;
-    size_t alphaRejected = 0;
-    size_t roadRejected = 0;
-    size_t noEffectMatch = 0;
-    size_t textureIdFallbackMatch = 0;
-    size_t noDoodadModel = 0;
-    std::array<uint16_t, 256> perChunkAdded{};
 
-    // pipeline::isRoadLikeTexture - shared with grass, which needs the same
-    // test for the same reason and used to lack it.
-    auto isRoadLikeTexture = [](const std::string& texPath) -> bool {
-        return pipeline::isRoadLikeTexture(texPath);
-    };
-
-    auto layerWeightAt = [&](const pipeline::MapChunk& chunk, size_t layerIdx, int alphaIndex) -> int {
-        if (layerIdx >= chunk.layers.size()) return 0;
-        if (layerIdx == 0) {
-            int accum = 0;
-            size_t numLayers = std::min(chunk.layers.size(), static_cast<size_t>(4));
-            for (size_t i = 1; i < numLayers; ++i) {
-                int a = 0;
-                if (decodeLayerAlpha(chunk, i, alphaScratchTex) &&
-                    alphaIndex >= 0 &&
-                    alphaIndex < static_cast<int>(alphaScratchTex.size())) {
-                    a = alphaScratchTex[alphaIndex];
-                }
-                accum += a;
-            }
-            return glm::clamp(255 - accum, 0, 255);
-        }
-        if (decodeLayerAlpha(chunk, layerIdx, alphaScratchTex) &&
-            alphaIndex >= 0 &&
-            alphaIndex < static_cast<int>(alphaScratchTex.size())) {
-            return alphaScratchTex[alphaIndex];
-        }
-        return 0;
-    };
-
-    auto hasRoadLikeTextureAt = [&](const pipeline::MapChunk& chunk, float fracX, float fracY) -> bool {
-        if (chunk.layers.empty()) return false;
-        const int alphaIndex =
-            static_cast<int>(pipeline::alphaTexelIndex(fracX / 8.0f, fracY / 8.0f));
-
-        size_t numLayers = std::min(chunk.layers.size(), static_cast<size_t>(4));
-        for (size_t layerIdx = 0; layerIdx < numLayers; ++layerIdx) {
-            uint32_t texId = chunk.layers[layerIdx].textureId;
-            if (texId >= pending->terrain.textures.size()) continue;
-            const std::string& texPath = pending->terrain.textures[texId];
-            if (!isRoadLikeTexture(texPath)) continue;
-            // Treat meaningful blend contribution as road occupancy.
-            int w = layerWeightAt(chunk, layerIdx, alphaIndex);
-            if (w >= 24) return true;
-        }
-        return false;
-    };
-
+    pending->detailChunks.assign(256, DetailChunk{});
     for (int cy = 0; cy < 16; ++cy) {
-        if (added >= kMaxGroundClutterPerTile) break;
         for (int cx = 0; cx < 16; ++cx) {
-            if (added >= kMaxGroundClutterPerTile) break;
             const auto& chunk = pending->terrain.getChunk(cx, cy);
-            if (!chunk.hasHeightMap() || chunk.layers.empty()) continue;
+            DetailChunk& dc = pending->detailChunks[static_cast<size_t>(cy * 16 + cx)];
+            if (!chunk.hasHeightMap()) continue;
+            // The chunk's rectangle, from its corner (chunkSurfacePoint).
+            dc.maxX = chunk.position[0];
+            dc.maxY = chunk.position[1];
+            dc.minX = dc.maxX - CHUNK_SIZE;
+            dc.minY = dc.maxY - CHUNK_SIZE;
+            const auto [lo, hi] = std::minmax_element(chunk.heightMap.heights.begin(),
+                                                      chunk.heightMap.heights.end());
+            dc.minZ = chunk.position[2] + *lo;
+            dc.maxZ = chunk.position[2] + *hi;
 
-            size_t chunkAdded = 0;
-            for (size_t layerIdx = 0; layerIdx < chunk.layers.size(); ++layerIdx) {
-                if (added >= kMaxGroundClutterPerTile) break;
-                if (chunkAdded >= kMaxGroundClutterPerChunk) break;
-                const auto& layer = chunk.layers[layerIdx];
-                if (layer.effectId == 0) continue;
+            // The chunk's +0x34/+0x38: its index across the map.
+            const uint32_t globalCol = static_cast<uint32_t>(pending->coord.x * 16 + cx);
+            const uint32_t globalRow = static_cast<uint32_t>(pending->coord.y * 16 + cy);
+            const auto placed = pipeline::placeDetailDoodads(chunk, globalCol, globalRow, cellPicks,
+                                                             effectFor, unitSize);
+            if (placed.empty()) continue;
 
-                auto geIt = groundEffectById_.find(layer.effectId);
-                if (geIt == groundEffectById_.end() && layer.textureId != 0) {
-                    geIt = groundEffectById_.find(layer.textureId);
-                    if (geIt != groundEffectById_.end()) {
-                        textureIdFallbackMatch++;
-                    }
+            const auto sizeOf = [&](uint32_t doodadId) -> const pipeline::DetailModelSize* {
+                auto known = sizeByDoodad.find(doodadId);
+                if (known != sizeByDoodad.end()) return known->second;
+                const pipeline::DetailModelSize* size = nullptr;
+                auto path = groundDoodadModelById_.find(doodadId);
+                if (path != groundDoodadModelById_.end()) {
+                    const uint32_t modelId = static_cast<uint32_t>(std::hash<std::string>{}(path->second));
+                    size = prepareModel(path->second, modelId);
+                    if (size) modelIdByDoodad[doodadId] = modelId;
                 }
-                if (geIt == groundEffectById_.end()) {
-                    noEffectMatch++;
-                    continue;
-                }
-                const GroundEffectEntry& ge = geIt->second;
+                sizeByDoodad[doodadId] = size;
+                return size;
+            };
+            const auto keep = pipeline::applyDetailBatchLimits(placed, cellPicks, sizeOf);
 
-                uint32_t totalWeight = ge.weights[0] + ge.weights[1] + ge.weights[2] + ge.weights[3];
-                if (totalWeight == 0) totalWeight = 4;
-
-                uint32_t density = std::min<uint32_t>(ge.density, 16u);
-                density = static_cast<uint32_t>(std::lround(static_cast<float>(density) * densityScale));
-                if (density == 0) continue;
-                uint32_t attempts = std::max<uint32_t>(3u, density * 2u);
-                attempts = std::min<uint32_t>(attempts, kMaxAttemptsPerLayer);
-                attemptsTotal += attempts;
-
-                bool hasAlpha = decodeLayerAlpha(chunk, layerIdx, alphaScratch);
-                uint32_t seed = static_cast<uint32_t>(
-                    ((pending->coord.x & 0xFF) << 24) ^
-                    ((pending->coord.y & 0xFF) << 16) ^
-                    ((cx & 0x1F) << 8) ^
-                    ((cy & 0x1F) << 3) ^
-                    (layerIdx & 0x7));
-                auto nextRand = [&seed]() -> uint32_t {
-                    seed = seed * 1664525u + 1013904223u;
-                    return seed;
-                };
-
-                for (uint32_t a = 0; a < attempts; ++a) {
-                    float fracX = (nextRand() & 0xFFFFu) / kRand16Max * 8.0f;
-                    float fracY = (nextRand() & 0xFFFFu) / kRand16Max * 8.0f;
-
-                    if (hasAlpha && !alphaScratch.empty()) {
-                        const int alphaIndex = static_cast<int>(
-                            pipeline::alphaTexelIndex(fracX / 8.0f, fracY / 8.0f));
-                        if (alphaIndex < 0 || alphaIndex >= static_cast<int>(alphaScratch.size())) continue;
-                        if (alphaScratch[alphaIndex] < 64) {
-                            alphaRejected++;
-                            continue;
-                        }
-                    }
-
-                    if (hasRoadLikeTextureAt(chunk, fracX, fracY)) {
-                        roadRejected++;
-                        continue;
-                    }
-
-                    uint32_t roll = nextRand() % totalWeight;
-                    int pick = 0;
-                    uint32_t acc = 0;
-                    for (int i = 0; i < 4; ++i) {
-                        uint32_t w = ge.weights[i] > 0 ? ge.weights[i] : 1;
-                        acc += w;
-                        if (roll < acc) { pick = i; break; }
-                    }
-                    uint32_t doodadId = ge.doodadIds[pick];
-                    if (doodadId == 0) continue;
-
-                    auto doodadIt = groundDoodadModelById_.find(doodadId);
-                    if (doodadIt == groundDoodadModelById_.end()) {
-                        noDoodadModel++;
-                        continue;
-                    }
-                    const std::string& doodadModelPath = doodadIt->second;
-                    uint32_t modelId = static_cast<uint32_t>(std::hash<std::string>{}(doodadModelPath));
-                    if (!ensureModelPrepared(doodadModelPath, modelId)) {
-                        modelId = static_cast<uint32_t>(std::hash<std::string>{}(kGroundClutterProxyModel));
-                        if (!ensureModelPrepared(kGroundClutterProxyModel, modelId)) {
-                            continue;
-                        }
-                        ++proxyFallbackUsed;
-                    }
-
-                    const glm::vec3 surfacePoint = pipeline::TerrainMeshGenerator::chunkSurfacePoint(
-                        chunk.position, chunk.heightMap, fracX, fracY, unitSize);
-                    const float worldX = surfacePoint.x;
-                    const float worldY = surfacePoint.y;
-                    const float worldZ = surfacePoint.z;
-
-                    PendingTile::M2Placement p;
-                    p.modelId = modelId;
-                    p.uniqueId = 0;
-                    // MCNK chunk.position is already in terrain/render world space.
-                    // Do not convert via ADT placement mapping (that is for MDDF/MODF records).
-                    p.rotation = glm::vec3(0.0f, 0.0f, (nextRand() & 0xFFFFu) / kRand16Max * (2.0f * pi));
-                    p.scale = 0.80f + ((nextRand() & 0xFFFFu) / kRand16Max) * 0.35f;
-                    // Snap directly to sampled terrain height.
-                    p.position = glm::vec3(worldX, worldY, worldZ + 0.01f);
-                    pending->m2Placements.push_back(p);
-                    added++;
-                    chunkAdded++;
-                    perChunkAdded[cy * 16 + cx]++;
-                    if (added >= kMaxGroundClutterPerTile) break;
-                    if (chunkAdded >= kMaxGroundClutterPerChunk) break;
-                }
+            for (size_t k = 0; k < placed.size(); ++k) {
+                if (!keep[k]) continue;
+                const auto& p = placed[k];
+                const uint32_t modelId = modelIdByDoodad[p.doodadId];
+                const glm::vec3 surfacePoint = pipeline::TerrainMeshGenerator::chunkSurfacePoint(
+                    chunk.position, chunk.heightMap, p.fracX, p.fracY, unitSize);
+                DetailChunk::Doodad d;
+                d.modelId = modelId;
+                d.position = surfacePoint;
+                d.rotation = p.rotation;
+                d.scale = p.scale;
+                // The colour, shadow and normal DetailDoodad.bls lights it by;
+                // GroundEffectDoodad flag 0x2 asks for no colour.
+                auto flagsIt = groundDoodadFlagsById_.find(p.doodadId);
+                const bool colored = flagsIt == groundDoodadFlagsById_.end() || (flagsIt->second & 0x2) == 0;
+                const auto shade = pipeline::detailDoodadShade(chunk, p.fracX, p.fracY, unitSize, colored);
+                d.color = glm::vec4(shade.color, shade.lit);
+                d.normal = shade.normal;
+                dc.doodads.push_back(d);
+                tileModelIds.insert(modelId);
+                added++;
             }
         }
     }
+    pending->detailModelIds.assign(tileModelIds.begin(), tileModelIds.end());
 
-    size_t fallbackAdded = 0;
-    const size_t kMinGroundClutterPerTile = static_cast<size_t>(std::lround(40.0f * densityScale));
-    size_t fallbackNeeded = (added < kMinGroundClutterPerTile) ? (kMinGroundClutterPerTile - added) : 0;
-    if (fallbackNeeded > 0) {
-        const uint32_t proxyModelId = static_cast<uint32_t>(std::hash<std::string>{}(kGroundClutterProxyModel));
-        if (ensureModelPrepared(kGroundClutterProxyModel, proxyModelId)) {
-            constexpr uint32_t kFallbackPerChunk = 2;
-            for (int cy = 0; cy < 16; ++cy) {
-                for (int cx = 0; cx < 16; ++cx) {
-                    if (fallbackAdded >= fallbackNeeded || added >= kMaxGroundClutterPerTile) break;
-                    const auto& chunk = pending->terrain.getChunk(cx, cy);
-                    if (!chunk.hasHeightMap()) continue;
+    LOG_DEBUG("Ground clutter tile [", pending->coord.x, ",", pending->coord.y,
+              "]: ", added, " doodads at ", cellPicks, " cells a chunk, ",
+              modelMissing, " models missing");
+}
 
-                    for (uint32_t i = 0; i < kFallbackPerChunk; ++i) {
-                        if (fallbackAdded >= fallbackNeeded || added >= kMaxGroundClutterPerTile) break;
-                        // Deterministic scatter so the tile stays visually stable.
-                        uint32_t seed = static_cast<uint32_t>(
-                            ((pending->coord.x & 0xFF) << 24) ^
-                            ((pending->coord.y & 0xFF) << 16) ^
-                            ((cx & 0x1F) << 8) ^
-                            ((cy & 0x1F) << 3) ^
-                            (i & 0x7));
-                        auto nextRand = [&seed]() -> uint32_t {
-                            seed = seed * 1664525u + 1013904223u;
-                            return seed;
-                        };
+void TerrainManager::updateDetailDoodads(const glm::vec3& focus) {
+    if (!m2Renderer) return;
+    // groundEffectDist (0 to 140 yards). The client builds a chunk's ground
+    // clutter once its +0x88 is in range: the view depth of its box's corner
+    // nearest along the view - so which way the camera looks decides what is
+    // built: behind the camera every chunk's depth is in range, ahead one whose
+    // nearest corner is past the range's depth is not built until the camera
+    // turns from it. Here a chunk is built once its box is within a few yards
+    // past the range on the ground, whichever way the camera looks - all that
+    // was built before (in view depth range and that close) and the rest of the
+    // circle - and what is drawn of them is still decided each frame by the
+    // view depth (M2Renderer's clutter cull and DetailDoodad's fade). Released
+    // a few yards further out, so standing on the line does not rebuild it.
+    float range = m2Renderer->groundDetailDistance();
+    if (range <= 0.0f) range = 140.0f;
+    const float buildRange = range + 16.0f;
+    const float releaseRange = buildRange + 8.0f;
+    constexpr float kBudgetMs = 2.0f;
+    const auto start = std::chrono::steady_clock::now();
+    bool outOfTime = false;
 
-                        float fracX = (nextRand() & 0xFFFFu) / kRand16Max * 8.0f;
-                        float fracY = (nextRand() & 0xFFFFu) / kRand16Max * 8.0f;
-                        if (hasRoadLikeTextureAt(chunk, fracX, fracY)) {
-                            roadRejected++;
-                            continue;
-                        }
-                        const glm::vec3 surfacePoint = pipeline::TerrainMeshGenerator::chunkSurfacePoint(
-                            chunk.position, chunk.heightMap, fracX, fracY, unitSize);
-                        const float worldX = surfacePoint.x;
-                        const float worldY = surfacePoint.y;
-                        const float worldZ = surfacePoint.z;
+    auto distanceTo = [&](float minX, float minY, float maxX, float maxY) {
+        const float dx = std::max({minX - focus.x, 0.0f, focus.x - maxX});
+        const float dy = std::max({minY - focus.y, 0.0f, focus.y - maxY});
+        return std::sqrt(dx * dx + dy * dy);
+    };
 
-                        PendingTile::M2Placement p;
-                        p.modelId = proxyModelId;
-                        p.uniqueId = 0;
-                        p.rotation = glm::vec3(0.0f, 0.0f, (nextRand() & 0xFFFFu) / kRand16Max * (2.0f * pi));
-                        p.scale = 0.75f + ((nextRand() & 0xFFFFu) / kRand16Max) * 0.40f;
-                        p.position = glm::vec3(worldX, worldY, worldZ + 0.01f);
-                        pending->m2Placements.push_back(p);
-                        fallbackAdded++;
-                        added++;
-                        perChunkAdded[cy * 16 + cx]++;
-                    }
+    // Released chunks go in one removal at the end: each call re-walks every M2
+    // instance, and after a teleport hundreds of chunks leave in one frame.
+    std::vector<uint32_t> releasedIds;
+
+    for (auto& [coord, tile] : loadedTiles) {
+        if (!tile || tile->detailChunks.empty()) continue;
+        const bool tileNear = distanceTo(tile->minX, tile->minY, tile->maxX, tile->maxY) <= buildRange;
+        for (auto& dc : tile->detailChunks) {
+            if (!tileNear && !dc.instanced) continue;
+            const float d = distanceTo(dc.minX, dc.minY, dc.maxX, dc.maxY);
+            if (dc.instanced && d > releaseRange) {
+                releasedIds.insert(releasedIds.end(), dc.instanceIds.begin(), dc.instanceIds.end());
+                dc.instanceIds.clear();
+                dc.instanced = false;
+            } else if (!dc.instanced && d <= buildRange && !outOfTime) {
+                dc.instanceIds.reserve(dc.doodads.size());
+                for (const auto& doodad : dc.doodads) {
+                    if (!m2Renderer->hasModel(doodad.modelId)) continue;
+                    // The angle about z as MDDF's yaw is.
+                    const uint32_t id = m2Renderer->createInstance(
+                        doodad.modelId, doodad.position, glm::vec3(0.0f, 0.0f, doodad.rotation), doodad.scale);
+                    if (!id) continue;
+                    m2Renderer->setInstanceDetailShade(id, doodad.color, doodad.normal);
+                    dc.instanceIds.push_back(id);
                 }
-                if (fallbackAdded >= fallbackNeeded || added >= kMaxGroundClutterPerTile) break;
+                // Drawn by the chunk from here on (M2Renderer::registerDetailChunk).
+                m2Renderer->registerDetailChunk(dc.instanceIds);
+                dc.instanced = true;
+                outOfTime = std::chrono::duration<float, std::milli>(
+                    std::chrono::steady_clock::now() - start).count() >= kBudgetMs;
             }
         }
     }
-
-    // Baseline pass disabled: one-per-chunk fill caused large instance spikes and hitches
-    // when streaming tiles around the player.
-    size_t baselineAdded = 0;
-
-    if (added > 0) {
-        static int clutterLogCount = 0;
-        if (clutterLogCount < 12) {
-            // With the counts beside it. Elwynn grass was reported growing in
-            // Hellfire Peninsula, and the two places that can put it there - a
-            // doodad whose model will not load, and the minimum-per-tile floor
-            // below - both report only here. At debug: a tile that got its
-            // clutter is the ordinary case, twelve lines of it every session.
-            // A tile that got none says so at warning, below.
-            LOG_DEBUG("Ground clutter tile [", pending->coord.x, ",", pending->coord.y,
-                     "] added=", added, " attempts=", attemptsTotal,
-                     " proxyFallback=", proxyFallbackUsed,
-                     " fallbackAdded=", fallbackAdded,
-                     " baselineAdded=", baselineAdded,
-                     " roadRejected=", roadRejected);
-            clutterLogCount++;
-        }
-    } else {
-        static int noClutterLogCount = 0;
-        if (noClutterLogCount < 8) {
-            LOG_WARNING("Ground clutter tile [", pending->coord.x, ",", pending->coord.y,
-                     "] added=0 attempts=", attemptsTotal,
-                     " alphaRejected=", alphaRejected,
-                     " roadRejected=", roadRejected,
-                     " noEffect=", noEffectMatch,
-                     " textureFallback=", textureIdFallbackMatch,
-                     " noDoodadModel=", noDoodadModel,
-                     " modelMissing=", modelMissing,
-                     " modelInvalid=", modelInvalid);
-            noClutterLogCount++;
-        }
-    }
+    m2Renderer->removeInstances(releasedIds);
 }
 
 TerrainManager::TerrainTextureTones
@@ -2195,7 +2410,11 @@ TerrainManager::getTerrainTextureTones(const std::string& texturePath) {
 
     TerrainTextureTones tones;  // greys, which tint nothing much either way
     if (assetManager) {
-        const pipeline::BLPImage blp = assetManager->loadTexture(texturePath, false);
+        // On the main thread: a texture still coming from the streaming
+        // server gives the greys this once and is asked for again.
+        bool pending = false;
+        const pipeline::BLPImage blp = assetManager->loadTextureNoWait(texturePath, false, pending);
+        if (pending) return tones;
         if (blp.isValid() && !blp.data.empty()) {
             // Every sixteenth pixel, sorted by luminance. Percentiles rather
             // than a mean because a grass texture is blades over earth, and
@@ -2329,6 +2548,78 @@ const pipeline::MapChunk* TerrainManager::findChunkAt(float glX, float glY,
     return nullptr;
 }
 
+void TerrainManager::gatherBlobShadowGround(const glm::vec3& boxMin, const glm::vec3& boxMax,
+                                            std::vector<glm::vec3>& out) const {
+    // The quads lie on one grid across the map, an eighth of a chunk each,
+    // counted from the map's corner; each is drawn as four triangles fanned
+    // from its centre vertex, and a hole drops the whole quad.
+    // A corner is read a hair inside its quad, so the chunk it is read from
+    // is the quad's own even on a chunk's edge.
+    constexpr float kInset = 1e-3f;
+    using blob_shadow::forEachGridCell;
+    forEachGridCell(boxMin, boxMax, CHUNK_SIZE / 8.0f, core::coords::ZEROPOINT,
+                    [&](float x0, float y0, float x1, float y1) {
+        const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+        const auto hc = getHeightAt(cx, cy);
+        if (!hc || isHoleAt(cx, cy)) return;
+        const auto h00 = getHeightAt(x0 + kInset, y0 + kInset);
+        const auto h10 = getHeightAt(x1 - kInset, y0 + kInset);
+        const auto h11 = getHeightAt(x1 - kInset, y1 - kInset);
+        const auto h01 = getHeightAt(x0 + kInset, y1 - kInset);
+        if (!h00 || !h10 || !h11 || !h01) return;
+        const glm::vec3 c(cx, cy, *hc);
+        const glm::vec3 p[4] = {{x0, y0, *h00}, {x1, y0, *h10}, {x1, y1, *h11}, {x0, y1, *h01}};
+        for (int e = 0; e < 4; ++e) {
+            const glm::vec3& a = p[e];
+            const glm::vec3& b = p[(e + 1) & 3];
+            const float zLo = std::min(c.z, std::min(a.z, b.z));
+            const float zHi = std::max(c.z, std::max(a.z, b.z));
+            if (zHi < boxMin.z || zLo > boxMax.z) continue;
+            out.push_back(c);
+            out.push_back(a);
+            out.push_back(b);
+        }
+    });
+}
+
+void TerrainManager::gatherCollisionFacets(const glm::vec3& boxMin, const glm::vec3& boxMax,
+                                           std::vector<collision::Facet>& out) const {
+    // The quads the box reaches, on the one grid across the map, as
+    // gatherBlobShadowGround finds them; the corners and the centre read
+    // from the chunk's own heights, so the faces are the ones drawn.
+    const float unit = CHUNK_SIZE / 8.0f;
+    const float origin = core::coords::ZEROPOINT;
+    const int kMin = static_cast<int>(std::floor((origin - boxMax.x) / unit));
+    const int kMax = static_cast<int>(std::floor((origin - boxMin.x) / unit));
+    const int lMin = static_cast<int>(std::floor((origin - boxMax.y) / unit));
+    const int lMax = static_cast<int>(std::floor((origin - boxMin.y) / unit));
+    if (kMax - kMin > 64 || lMax - lMin > 64) return;
+    for (int k = kMin; k <= kMax; ++k) {
+        const float cx = origin - (static_cast<float>(k) + 0.5f) * unit;
+        for (int l = lMin; l <= lMax; ++l) {
+            const float cy = origin - (static_cast<float>(l) + 0.5f) * unit;
+            float fracX = 0.0f, fracY = 0.0f;
+            const pipeline::MapChunk* chunk = findChunkAt(cx, cy, fracX, fracY);
+            if (!chunk) continue;
+            const int qx = glm::clamp(static_cast<int>(std::floor(fracX)), 0, 7);
+            const int qy = glm::clamp(static_cast<int>(std::floor(fracY)), 0, 7);
+            // The hole bit of a quad is (row>>1)*4 + (col>>1).
+            if (chunk->holes != 0 && chunk->isHole(qy, qx)) continue;
+            auto at = [&](float fx, float fy) {
+                return pipeline::TerrainMeshGenerator::chunkSurfacePoint(
+                    chunk->position, chunk->heightMap, fx, fy, unit);
+            };
+            const float x0 = static_cast<float>(qx), y0 = static_cast<float>(qy);
+            const glm::vec3 c = at(x0 + 0.5f, y0 + 0.5f);
+            const glm::vec3 p[4] = {at(x0, y0), at(x0 + 1.0f, y0), at(x0 + 1.0f, y0 + 1.0f),
+                                    at(x0, y0 + 1.0f)};
+            const size_t before = out.size();
+            collision::appendTerrainQuad(c, p, boxMin, boxMax, out);
+            for (size_t i = before; i < out.size(); ++i) out[i].kind = collision::Facet::Kind::Ground;
+        }
+    }
+}
+
 std::optional<float> TerrainManager::getHeightAt(float glX, float glY) const {
     float fracX = 0.0f, fracY = 0.0f;
     const pipeline::MapChunk* chunk = findChunkAt(glX, glY, fracX, fracY);
@@ -2346,8 +2637,81 @@ std::optional<float> TerrainManager::getHeightAt(float glX, float glY) const {
     return surface.z;
 }
 
+std::optional<float> TerrainManager::flightFloorAt(float wireX, float wireY) const {
+    return flightPlaneAt(wireX, wireY, 9);
+}
+
+std::optional<float> TerrainManager::flightCeilingAt(float wireX, float wireY) const {
+    return flightPlaneAt(wireX, wireY, 0);
+}
+
+std::optional<float> TerrainManager::flightPlaneAt(float wireX, float wireY, size_t first) const {
+    constexpr float kTile = core::coords::TILE_SIZE;
+    constexpr float kHalf = kTile * 0.5f;
+    // The tile: its file Y from the wire X, its file X from the wire Y.
+    const int fileY = static_cast<int>(std::floor(32.0f - wireX / kTile));
+    const int fileX = static_cast<int>(std::floor(32.0f - wireY / kTile));
+    if (fileX < 0 || fileX > 63 || fileY < 0 || fileY > 63) return std::nullopt;
+    const auto it = loadedTiles.find(TileCoord{.x = fileX, .y = fileY});
+    if (it == loadedTiles.end() || !it->second || !it->second->terrain.flightBounds) return std::nullopt;
+    const auto& planes = *it->second->terrain.flightBounds;
+    // From the tile's top corner, both axes running negative; vertex r*3+c
+    // sits r half-tiles down in X and c down in Y.
+    const float dx = wireX - (core::coords::ZEROPOINT - static_cast<float>(fileY) * kTile);
+    const float dy = wireY - (core::coords::ZEROPOINT - static_cast<float>(fileX) * kTile);
+    const auto vertex = [&](int k) {
+        return glm::vec3(-kHalf * static_cast<float>(k / 3), -kHalf * static_cast<float>(k % 3),
+                         static_cast<float>(planes[first + static_cast<size_t>(k)]));
+    };
+    // The eight triangles fanned about the centre.
+    static constexpr int kTris[8][3] = {{3, 0, 4}, {0, 1, 4}, {1, 2, 4}, {2, 5, 4},
+                                        {5, 8, 4}, {8, 7, 4}, {7, 6, 4}, {6, 3, 4}};
+    for (const auto& t : kTris) {
+        const glm::vec3 a = vertex(t[0]), b = vertex(t[1]), c = vertex(t[2]);
+        const float det = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y);
+        if (std::abs(det) < 1e-6f) continue;
+        const float wa = ((b.y - c.y) * (dx - c.x) + (c.x - b.x) * (dy - c.y)) / det;
+        const float wb = ((c.y - a.y) * (dx - c.x) + (a.x - c.x) * (dy - c.y)) / det;
+        const float wc = 1.0f - wa - wb;
+        if (wa < -1e-4f || wb < -1e-4f || wc < -1e-4f) continue;
+        return wa * a.z + wb * b.z + wc * c.z;
+    }
+    return std::nullopt;
+}
+
+bool TerrainManager::isInBakedShadowAt(float glX, float glY) const {
+    float fracX = 0.0f, fracY = 0.0f;
+    const pipeline::MapChunk* chunk = findChunkAt(glX, glY, fracX, fracY);
+    if (!chunk || !chunk->hasShadowMap()) return false;
+    // 64 texels across the chunk's 8 quads, laid out as the heights and the
+    // alpha maps are, so read by the same fractions getHeightAt samples.
+    const int row = glm::clamp(static_cast<int>(fracY * 8.0f), 0, 63);
+    const int col = glm::clamp(static_cast<int>(fracX * 8.0f), 0, 63);
+    return chunk->shadowedAt(col, row);
+}
+
 bool TerrainManager::isTileLoadedAt(float glX, float glY) const {
     return loadedTiles.find(worldToTile(glX, glY)) != loadedTiles.end();
+}
+
+bool TerrainManager::isTileComingAt(float glX, float glY) const {
+    const TileCoord coord = worldToTile(glX, glY);
+    return terrain_stream::tileComing(streamingEnabled, loadedTiles.find(coord) != loadedTiles.end(),
+                                      failedTiles.find(coord) != failedTiles.end());
+}
+
+bool TerrainManager::isTileSettledAt(float glX, float glY) {
+    const TileCoord coord = worldToTile(glX, glY);
+    return isTileSettled(coord.x, coord.y);
+}
+
+bool TerrainManager::isTileSettled(int x, int y) {
+    const TileCoord coord = {.x = x, .y = y};
+    if (loadedTiles.find(coord) != loadedTiles.end()) return true;
+    std::lock_guard<std::mutex> lock(queueMutex);
+    // pendingTiles holds a tile from its enqueueing to the end of its
+    // finalization, and loses it as well where a worker could not read it.
+    return pendingTiles.find(coord) == pendingTiles.end();
 }
 
 bool TerrainManager::isHoleAt(float glX, float glY) const {
@@ -2441,6 +2805,24 @@ std::optional<std::string> TerrainManager::getDominantTextureAt(float glX, float
     return tile->terrain.textures[texId];
 }
 
+std::optional<uint32_t> TerrainManager::getGroundEffectIdAt(float glX, float glY) const {
+    float fracX = 0.0f, fracY = 0.0f;
+    const pipeline::MapChunk* chunk = findChunkAt(glX, glY, fracX, fracY);
+    if (!chunk) return std::nullopt;
+    // The quad, as the doodads and the holes read it (fracY its row).
+    const int qy = glm::clamp(static_cast<int>(std::floor(fracY)), 0, 7);
+    const int qx = glm::clamp(static_cast<int>(std::floor(fracX)), 0, 7);
+    if (chunk->isHole(qy, qx)) return std::nullopt;
+    const uint32_t layer = chunk->effectLayerFor(qy, qx);
+    if (layer >= chunk->layers.size()) return std::nullopt;
+    return chunk->layers[layer].effectId;
+}
+
+bool TerrainManager::withinKeepReach(const TileCoord& coord) const {
+    if (!haveStreamCentre_) return true;
+    return terrain_stream::tilesWithin(streamCentre_.x, streamCentre_.y, unloadReach_).contains(coord.x, coord.y);
+}
+
 void TerrainManager::streamTiles() {
     auto shouldSkipMissingAdt = [this](const TileCoord& coord) -> bool {
         if (!assetManager) return false;
@@ -2454,58 +2836,40 @@ void TerrainManager::streamTiles() {
         return false;
     };
 
-    // Enqueue tiles in radius around current tile for async loading.
-    // Collect all newly-needed tiles, then sort by distance so the closest
-    // (most visible) tiles get loaded first.  This is critical during taxi
-    // flight where new tiles enter the radius faster than they can load.
+    if (!haveStreamCentre_) return;
+    const float cx = streamCentre_.x, cy = streamCentre_.y;
+
+    // The square of tiles within the load reach of the focus, nearest first -
+    // so the closest tiles load first, which matters on a taxi where tiles come
+    // into reach faster than they load. Nothing in it asks which way the camera
+    // looks.
     {
         std::lock_guard<std::mutex> lock(queueMutex);
 
-        struct PendingEntry { TileCoord coord; int distSq; };
-        std::vector<PendingEntry> newTiles;
+        std::vector<TileCoord> newTiles;
+        for (const auto& [tileX, tileY] : terrain_stream::loadOrder(cx, cy, loadReach_)) {
+            TileCoord coord = {.x = tileX, .y = tileY};
 
-        for (int dy = -loadRadius; dy <= loadRadius; dy++) {
-            for (int dx = -loadRadius; dx <= loadRadius; dx++) {
-                int tileX = currentTile.x + dx;
-                int tileY = currentTile.y + dy;
+            // Skip if already loaded, pending, or failed
+            if (loadedTiles.find(coord) != loadedTiles.end()) continue;
+            if (pendingTiles.find(coord) != pendingTiles.end()) continue;
+            if (failedTiles.find(coord) != failedTiles.end()) continue;
+            if (shouldSkipMissingAdt(coord)) continue;
 
-                // Check valid range
-                if (tileX < 0 || tileX > 63 || tileY < 0 || tileY > 63) {
-                    continue;
-                }
-
-                // Circular pattern: skip corner tiles beyond radius (Euclidean distance)
-                if (dx*dx + dy*dy > loadRadius*loadRadius) {
-                    continue;
-                }
-
-                TileCoord coord = {.x = tileX, .y = tileY};
-
-                // Skip if already loaded, pending, or failed
-                if (loadedTiles.find(coord) != loadedTiles.end()) continue;
-                if (pendingTiles.find(coord) != pendingTiles.end()) continue;
-                if (failedTiles.find(coord) != failedTiles.end()) continue;
-                if (shouldSkipMissingAdt(coord)) continue;
-
-                newTiles.push_back({.coord = coord, .distSq = dx*dx + dy*dy});
-                pendingTiles[coord] = true;
-            }
+            newTiles.push_back(coord);
+            pendingTiles[coord] = true;
         }
-
-        // Sort nearest tiles first so workers service the most visible tiles
-        std::sort(newTiles.begin(), newTiles.end(),
-                  [](const PendingEntry& a, const PendingEntry& b) { return a.distSq < b.distSq; });
 
         // Insert at front so new close tiles preempt any distant tiles already queued
         for (auto it = newTiles.rbegin(); it != newTiles.rend(); ++it) {
-            loadQueue.push_front(it->coord);
+            loadQueue.push_front(*it);
         }
     }
 
     // Notify workers that there's work
     queueCV.notify_all();
 
-    // Unload tiles beyond unload radius (well past the camera far clip).
+    // Unload tiles past the unload reach (a tile past the load square).
     // Queue them rather than unloading synchronously here - processPendingUnloads()
     // drains a time-budgeted batch per frame instead (see pendingUnloadQueue_'s comment).
     std::unordered_set<TileCoord, TileCoord::Hash> alreadyQueued(
@@ -2514,12 +2878,7 @@ void TerrainManager::streamTiles() {
 
     for (const auto& pair : loadedTiles) {
         const TileCoord& coord = pair.first;
-
-        int dx = coord.x - currentTile.x;
-        int dy = coord.y - currentTile.y;
-
-        // Circular pattern: unload beyond radius (Euclidean distance)
-        if (dx*dx + dy*dy > unloadRadius*unloadRadius && !alreadyQueued.count(coord)) {
+        if (!withinKeepReach(coord) && !alreadyQueued.count(coord)) {
             pendingUnloadQueue_.push_back(coord);
             queuedNow++;
         }
@@ -2553,9 +2912,60 @@ void TerrainManager::precacheTiles(const std::vector<std::pair<int, int>>& tiles
         loadQueue.push_front(coord);
         pendingTiles[coord] = true;
     }
+    // Read about the place these are for (callers name it last, nearest
+    // last), not about where the focus was: a teleport precaches before the
+    // next update moves the focus there.
+    if (!tiles.empty()) {
+        const auto& [x, y] = tiles.back();
+        readCentre_ = glm::vec2((31.5f - static_cast<float>(y)) * terrain_stream::kTileSize,
+                                (31.5f - static_cast<float>(x)) * terrain_stream::kTileSize);
+        readHeading_ = glm::vec2(0.0f);
+        haveReadCentre_ = true;
+    }
 
     // Notify workers to start loading
     queueCV.notify_all();
 }
+
+int8_t TerrainManager::mapBigAlpha() {
+    std::lock_guard<std::mutex> lock(mapBigAlphaMutex_);
+    if (mapBigAlphaFor_ == mapName) return mapBigAlpha_;
+    mapBigAlphaFor_ = mapName;
+    mapBigAlpha_ = -1;
+    if (!assetManager) return mapBigAlpha_;
+    const auto wdtData = assetManager->readFile("World\\Maps\\" + mapName + "\\" + mapName + ".wdt");
+    if (!wdtData.empty()) {
+        // MPHD's flags, read as the client loads a WDT.
+        mapBigAlpha_ = (pipeline::parseWDT(wdtData).mphdFlags & 0x4) ? 1 : 0;
+    }
+    return mapBigAlpha_;
+}
+
 } // namespace rendering
 } // namespace wowee
+
+namespace wowee {
+namespace rendering {
+
+void TerrainManager::memoryReport(std::vector<MemoryEntry>& out) const {
+    uint64_t adt = 0, rest = 0;
+    for (const auto& [coord, tile] : loadedTiles) {
+        (void)coord;
+        if (!tile) continue;
+        adt += adtBytes(tile->terrain);
+        rest += vectorBytes(tile->wmoInstanceIds) + vectorBytes(tile->wmoUniqueIds) +
+                vectorBytes(tile->m2InstanceIds) + vectorBytes(tile->doodadUniqueIds) +
+                vectorBytes(tile->detailChunks);
+    }
+    for (const auto& [key, c] : collisionTiles_) {
+        (void)key;
+        rest += vectorBytes(c.triangles);
+    }
+    char name[192];
+    std::snprintf(name, sizeof(name), "Terrain tiles (%zu): parsed ADT kept", loadedTiles.size());
+    out.push_back({name, 0, adt});
+    out.push_back({"Terrain tiles: the rest", 0, rest});
+}
+
+}  // namespace rendering
+}  // namespace wowee

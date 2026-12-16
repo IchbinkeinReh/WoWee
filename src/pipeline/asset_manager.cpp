@@ -1,6 +1,10 @@
+#include "pipeline/addon_files.hpp"
 #include "pipeline/asset_manager.hpp"
+#include "core/platform.hpp"
 #include "pipeline/base_fallback.hpp"
 #include "pipeline/dds_loader.hpp"
+#include "pipeline/mpq_archive_set.hpp"
+#include "pipeline/stream_wait.hpp"
 #include "core/logger.hpp"
 #include "core/memory_monitor.hpp"
 #include "core/profiler.hpp"
@@ -66,11 +70,34 @@ bool AssetManager::initialize(const std::string& dataPath_) {
     setupFileCacheBudget();
 
     std::string manifestPath = dataPath + "/manifest.json";
-    if (!std::filesystem::exists(manifestPath)) {
+    // Which source: an extraction (manifest.json) or the installed client's
+    // archives (Data\*.MPQ), whichever the folder holds. With both, the
+    // extraction wins unless WOWEE_DATA_MODE=mpq; WOWEE_DATA_MODE=extracted
+    // never opens the archives.
+    const char* modeEnv = std::getenv("WOWEE_DATA_MODE");
+    const std::string mode = modeEnv ? modeEnv : "";
+    const bool hasManifest = std::filesystem::exists(manifestPath);
+    const bool hasArchives = mode != "extracted" && MpqArchiveSet::findArchiveDir(dataPath);
+    if (hasArchives && (!hasManifest || mode == "mpq")) {
+        auto set = std::make_unique<MpqArchiveSet>();
+        if (!set->open(dataPath)) {
+            LOG_ERROR("No readable MPQ archive in: ", dataPath);
+            return false;
+        }
+        mpq_ = std::move(set);
+        overridePath_ = dataPath + "/override";
+        initialized = true;
+        LOG_WARNING("Asset source: MPQ archives (", mpq_->archiveCount(), " in ", mpq_->archiveDir(),
+                    ", locale ", mpq_->locale().empty() ? std::string("none") : mpq_->locale(),
+                    "; file cache: ", fileCacheBudget / (1024 * 1024), " MB)");
+        return true;
+    }
+    if (!hasManifest) {
         LOG_ERROR("manifest.json not found in: ", dataPath);
-        LOG_ERROR("Run asset_extract to extract MPQ archives first");
+        LOG_ERROR("Point WOW_DATA_PATH at a WoW 3.3.5a folder (its Data MPQ archives) or run asset_extract first");
         return false;
     }
+    LOG_WARNING("Asset source: extracted tree (", manifestPath, ")");
 
     if (!manifest_.load(manifestPath)) {
         LOG_ERROR("Failed to load manifest");
@@ -91,6 +118,10 @@ bool AssetManager::switchDataPath(const std::string& newDataPath) {
     if (newDataPath.empty()) return false;
     if (initialized && newDataPath == dataPath) return true;
 
+    if (mpq_) {
+        LOG_ERROR("Cannot switch asset path while reading the client's MPQ archives");
+        return false;
+    }
     const std::string manifestPath = newDataPath + "/manifest.json";
     AssetManifest nextManifest;
     if (!std::filesystem::exists(manifestPath) || !nextManifest.load(manifestPath)) {
@@ -119,15 +150,22 @@ void AssetManager::setupFileCacheBudget() {
     const size_t envMaxMB = parseEnvSizeMB("WOWEE_FILE_CACHE_MAX_MB");
 
     const size_t minBudgetBytes = 256ull * 1024ull * 1024ull;
-#ifdef __ANDROID__
+#ifdef WOWEE_MOBILE
     // Half of available RAM is a desktop rule. Android does not let one app
     // have that: it enforces a per-app limit far below the machine's memory and
     // kills the process rather than swapping when it is passed. A phone with
     // 8 GB was handing this cache 840 MB, which is both more than the app may
     // hold and a good way to be killed the moment it goes to the background.
-    const size_t defaultMaxBudgetBytes = 384ull * 1024ull * 1024ull;
+    // 256 MB, as the desktop (user decision 2026-12-03, memory reduction).
+    const size_t defaultMaxBudgetBytes = 256ull * 1024ull * 1024ull;
 #else
-    const size_t defaultMaxBudgetBytes = 12288ull * 1024ull * 1024ull;  // 12 GB max for file cache
+    // 256 MB on the desktop (user decision 2026-12-03, memory reduction; it
+    // was 1 GB, and 12 GB before that). The files are loose on disk, so the
+    // system's own file cache already keeps the recent ones in memory - this
+    // cache is a second copy of them in the process, and it only ever filled
+    // up over a session of zone changes. What it saves on a re-read is a copy
+    // out of the system's cache. WOWEE_FILE_CACHE_MAX_MB still raises it.
+    const size_t defaultMaxBudgetBytes = 256ull * 1024ull * 1024ull;
 #endif
     const size_t maxBudgetBytes = (envMaxMB > 0)
         ? (envMaxMB * 1024ull * 1024ull)
@@ -152,17 +190,34 @@ void AssetManager::shutdown() {
 
     LOG_INFO("Shutting down asset manager");
 
+    dbcWarm_.stop();
+
     if (fileCacheHits + fileCacheMisses > 0) {
         float hitRate = static_cast<float>(fileCacheHits) / (fileCacheHits + fileCacheMisses) * 100.0f;
         LOG_INFO("File cache stats: ", fileCacheHits, " hits, ", fileCacheMisses, " misses (",
-                 static_cast<int>(hitRate), "% hit rate), ", fileCacheTotalBytes / 1024 / 1024, " MB cached");
+                 static_cast<int>(hitRate), "% hit rate), ", fileCache.bytes() / 1024 / 1024, " MB cached");
     }
 
     clearCache();
     initialized = false;
 }
 
+void AssetManager::setAddonRoots(std::vector<std::string> roots) {
+    auto made = std::make_shared<const std::vector<std::string>>(std::move(roots));
+    const std::lock_guard lock(addonRootsMutex_);
+    addonRoots_ = std::move(made);
+}
+
 std::string AssetManager::resolveFile(const std::string& normalizedPath) const {
+    if (!addonRelativePath(normalizedPath).empty() && (!mpq_ || !mpq_->contains(normalizedPath))) {
+        std::shared_ptr<const std::vector<std::string>> roots;
+        {
+            const std::lock_guard lock(addonRootsMutex_);
+            roots = addonRoots_;
+        }
+        if (roots)
+            if (std::string file = addonFile(*roots, normalizedPath); !file.empty()) return file;
+    }
     // Check override directory first (for HD upgrades, custom textures)
     if (!overridePath_.empty()) {
         const auto* entry = manifest_.lookup(normalizedPath);
@@ -185,6 +240,9 @@ std::string AssetManager::resolveFile(const std::string& normalizedPath) const {
             return overrideByPath;
         }
     }
+    // The archives have no filesystem paths: only an override is a file.
+    if (mpq_) return {};
+
     // Primary manifest
     std::string primaryPath = manifest_.resolveFilesystemPath(normalizedPath);
     if (!primaryPath.empty()) return primaryPath;
@@ -303,6 +361,8 @@ BLPImage AssetManager::loadTexture(const std::string& path, bool keepCompressed)
     }
 
     std::vector<uint8_t> blpData = readFile(normalizedPath);
+    // Being fetched for a read that did not wait (loadTextureNoWait): not missing.
+    if (blpData.empty() && stream_wait::deferredNow()) return BLPImage();
     if (blpData.empty()) {
         static std::mutex logMtx;
         static std::unordered_set<std::string> loggedMissingTextures;
@@ -692,6 +752,7 @@ bool AssetManager::fileExists(const std::string& path) const {
     // of them took the wrong branch at once: a weapon texture that is present
     // under Weapon\ was declared missing and looked for under Shield\, where
     // it has never been, and the weapon drew white.
+    if (mpq_) return mpq_->contains(normalized) || !resolveFile(normalized).empty();
     return !resolveFile(normalized).empty();
 }
 
@@ -705,51 +766,104 @@ std::vector<uint8_t> AssetManager::readFile(const std::string& path) const {
     // Check cache first (shared lock allows concurrent reads)
     {
         std::shared_lock<std::shared_mutex> cacheLock(cacheMutex);
-        auto it = fileCache.find(normalized);
-        if (it != fileCache.end()) {
-            auto data = it->second.data;
+        std::vector<uint8_t> data;
+        if (fileCache.lookup(normalized, data)) {
             cacheLock.unlock();
             fileCacheHits++;
             return data;
         }
     }
+    fileCacheMisses++;
 
-    // Read from filesystem (override dir first, then base manifest)
+    // Read from filesystem (override dir first, then base manifest), or
+    // from the archives when those are the source.
     std::string fsPath = resolveFile(normalized);
+    std::vector<uint8_t> data;
     if (fsPath.empty()) {
-        return {};
-    }
-
-    auto data = LooseFileReader::readFile(fsPath);
-    if (data.empty()) {
-        LOG_WARNING("Manifest entry exists but file unreadable: ", fsPath);
-        return data;
-    }
-
-    // Add to cache if within budget
-    size_t fileSize = data.size();
-    if (fileSize > 0 && fileSize < fileCacheBudget / 2) {
-        std::lock_guard<std::shared_mutex> cacheLock(cacheMutex);
-        // Evict old entries if needed (LRU)
-        while (fileCacheTotalBytes + fileSize > fileCacheBudget && !fileCache.empty()) {
-            auto lru = fileCache.begin();
-            for (auto it = fileCache.begin(); it != fileCache.end(); ++it) {
-                if (it->second.lastAccessTime < lru->second.lastAccessTime) {
-                    lru = it;
-                }
-            }
-            fileCacheTotalBytes -= lru->second.data.size();
-            fileCache.erase(lru);
+        if (!mpq_) return {};
+        const uint64_t fetchesBefore = stream_wait::threadFetches();
+        const auto readStart = std::chrono::steady_clock::now();
+        data = mpq_->read(normalized);
+        if (stream_wait::threadFetches() != fetchesBefore) noteStreamWait(normalized, readStart);
+        if (data.empty()) return data;
+    } else {
+        data = LooseFileReader::readFile(fsPath);
+        if (data.empty()) {
+            LOG_WARNING("Manifest entry exists but file unreadable: ", fsPath);
+            return data;
         }
+        // An addon's may be another one with the next ReloadUI.
+        if (!addonRelativePath(normalized).empty()) return data;
+    }
 
-        CachedFile cached;
-        cached.data = data;
-        cached.lastAccessTime = ++fileCacheAccessCounter;
-        fileCache[normalized] = std::move(cached);
-        fileCacheTotalBytes += fileSize;
+    // Into the cache, the least recently read making room. This was a scan
+    // of the whole map for the oldest insert, and a hit never counted as a
+    // use: first in, first out, so the files read every few seconds - a
+    // city's common textures - were the ones dropped as soon as it filled.
+    {
+        std::lock_guard<std::shared_mutex> cacheLock(cacheMutex);
+        fileCache.insert(normalized, data, fileCacheBudget);
     }
 
     return data;
+}
+
+void AssetManager::noteStreamWait(const std::string& normalized, std::chrono::steady_clock::time_point start) {
+    // Streaming mode: a read on the main thread waited for the server. Behind
+    // a loading screen that is what the screen is for; in play it is a frozen
+    // frame, named here so the read can be made one that does not wait.
+    if (!stream_wait::onMainThread() || stream_wait::loadingScreenUp()) return;
+    const auto ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+    stream_wait::noteMainThreadWait(ms);
+    const uint64_t n = stream_wait::mainThreadWaits();
+    if (n <= 50 || n % 100 == 0) {
+        LOG_WARNING("STREAM: the main thread waited ", ms, " ms in play for ", normalized, " (", n, " such waits)");
+    }
+}
+
+BLPImage AssetManager::loadTextureNoWait(const std::string& path, bool keepCompressed, bool& pending) {
+    stream_wait::NoWait noWait;
+    BLPImage image = loadTexture(path, keepCompressed);
+    pending = !image.isValid() && noWait.deferred();
+    return image;
+}
+
+void AssetManager::warmDbcsInBackground() {
+    if (!initialized || !mpq_ || !mpq_->streamed()) return;
+    // The tables already open stay open (loadDBC keeps them); the rest are
+    // named by the archives' listfiles, which the thread reads first. Their
+    // bytes come straight from the archives, past the file cache: nothing
+    // here is kept in memory, the stream's chunk cache holds them.
+    std::unordered_set<std::string> open;
+    {
+        std::shared_lock<std::shared_mutex> lock(cacheMutex);
+        for (const auto& [name, dbc] : dbcCache) open.insert(normalizePath("DBFilesClient\\" + name));
+    }
+    const MpqArchiveSet* set = mpq_.get();
+    dbcWarm_.start(
+        [set, open = std::move(open)]() {
+            std::vector<std::string> paths;
+            for (std::string& p : set->list("dbfilesclient\\")) {
+                if (!open.count(p)) paths.push_back(std::move(p));
+            }
+            LOG_INFO("STREAM: reading ", paths.size(), " DBCs not opened yet in the background");
+            return paths;
+        },
+        [set](const std::string& path) { (void)set->read(path); });
+}
+
+std::vector<std::string> AssetManager::listFiles(const std::string& prefix) const {
+    std::vector<std::string> out;
+    if (!initialized) return out;
+    const std::string want = normalizePath(prefix);
+    if (mpq_) return mpq_->list(want);
+    for (const auto& [key, entry] : manifest_.getEntries()) {
+        (void)entry;
+        if (key.compare(0, want.size(), want) == 0) out.push_back(key);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 std::vector<uint8_t> AssetManager::readFileOptional(const std::string& path) const {
@@ -762,6 +876,21 @@ std::vector<uint8_t> AssetManager::readFileOptional(const std::string& path) con
     return readFile(path);
 }
 
+AssetManager::CacheStats AssetManager::cacheStats() const {
+    std::shared_lock<std::shared_mutex> lock(cacheMutex);
+    CacheStats s;
+    s.fileBytes = fileCache.bytes();
+    s.fileCount = fileCache.size();
+    s.fileBudget = fileCacheBudget;
+    s.fileHits = fileCacheHits.load();
+    s.fileMisses = fileCacheMisses.load();
+    s.dbcCount = dbcCache.size();
+    for (const auto& [name, dbc] : dbcCache) {
+        if (dbc) s.dbcBytes += dbc->memoryBytes();
+    }
+    return s;
+}
+
 void AssetManager::clearDBCCache() {
     std::lock_guard<std::shared_mutex> lock(cacheMutex);
     dbcCache.clear();
@@ -772,9 +901,14 @@ void AssetManager::clearCache() {
     std::lock_guard<std::shared_mutex> lock(cacheMutex);
     dbcCache.clear();
     fileCache.clear();
-    fileCacheTotalBytes = 0;
-    fileCacheAccessCounter = 0;
     LOG_INFO("Cleared asset cache (DBC + file cache)");
+}
+
+void AssetManager::clearFileCache() {
+    std::lock_guard<std::shared_mutex> lock(cacheMutex);
+    const size_t bytes = fileCache.bytes();
+    fileCache.clear();
+    LOG_INFO("Cleared asset file cache (", bytes / (1024 * 1024), " MB)");
 }
 std::string AssetManager::normalizePath(const std::string& path) const {
     std::string normalized = path;

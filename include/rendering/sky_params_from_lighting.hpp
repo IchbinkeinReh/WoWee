@@ -12,6 +12,8 @@
 /// three fields were added to both copies by hand, and the fourth would have
 /// been too.
 
+#include "rendering/day_night.hpp"
+#include "rendering/spell_kit.hpp"
 #include "rendering/lighting_manager.hpp"
 #include "rendering/sky_system.hpp"
 
@@ -31,18 +33,27 @@ inline SkyParams skyParamsFromLighting(float timeOfDay, float gameTime,
     params.gameTime = gameTime;
     if (lighting) {
         params.directionalDir = lighting->directionalDir;
-        params.sunColor = lighting->diffuseColor;
+        params.sunDir = lighting->sunDir;
+        params.moonDir = lighting->moonDir;
+        params.sunColor = lighting->sunColor;
         params.skyTopColor = lighting->skyTopColor;
         params.skyMiddleColor = lighting->skyMiddleColor;
         params.skyBand1Color = lighting->skyBand1Color;
         params.skyBand2Color = lighting->skyBand2Color;
+        params.skySmogColor = lighting->skySmogColor;
+        // The horizon in the fog colour, tinted with the sky.
+        params.skyFogColor = lighting->spellTintAmount != 0
+                                 ? spell_kit::tintColour(lighting->fogColor, lighting->spellTintColour,
+                                                         lighting->spellTintAmount)
+                                 : lighting->fogColor;
+        params.cloudSunColor = lighting->cloudSunColor;
+        params.cloudShadeColor = lighting->cloudShadeColor;
+        params.cloudBaseColor = lighting->cloudBaseColor;
         params.cloudDensity = lighting->cloudDensity;
-        params.fogDensity = lighting->fogDensity;
-        params.horizonGlow = lighting->horizonGlow;
+        params.skyHighlight = daynight::skyHighlightStrength(timeOfDay / 24.0f, lighting->highlightSky);
     }
     params.weatherIntensity = weatherIntensity;
     params.skyboxModelId = 0;
-    params.skyboxHasStars = useOriginalSkybox;
     params.useOriginalSkybox = useOriginalSkybox;
     return params;
 }

@@ -1,4 +1,5 @@
 #include "game/world_packets.hpp"
+#include "game/game_utils.hpp"
 #include "game/packet_parsers.hpp"
 #include "game/spline_packet.hpp"
 #include "game/opcodes.hpp"
@@ -80,9 +81,9 @@ bool ItemQueryResponseData::readCommonRequirements(network::Packet& packet) {
     requiredLevel = packet.readUInt32();
     requiredSkill = packet.readUInt32();
     requiredSkillRank = packet.readUInt32();
-    packet.readUInt32();  // RequiredSpell
-    packet.readUInt32();  // RequiredHonorRank
-    packet.readUInt32();  // RequiredCityRank
+    requiredSpell = packet.readUInt32();
+    requiredHonorRank = packet.readUInt32();
+    requiredCityRank = packet.readUInt32();
     requiredReputationFaction = packet.readUInt32();
     requiredReputationRank = packet.readUInt32();
     maxCount = static_cast<int32_t>(packet.readUInt32());  // 1 = Unique
@@ -129,7 +130,9 @@ network::Packet AuthSessionPacket::build(uint32_t build,
                                           uint32_t clientSeed,
                                           const std::vector<uint8_t>& sessionKey,
                                           uint32_t serverSeed,
-                                          uint32_t realmId) {
+                                          uint32_t realmId,
+                                          const std::vector<Addon>& addons,
+                                          uint32_t addonListTime) {
     if (sessionKey.size() != 40) {
         LOG_ERROR("Invalid session key size: ", sessionKey.size(), " (expected 40)");
     }
@@ -139,7 +142,7 @@ network::Packet AuthSessionPacket::build(uint32_t build,
     std::transform(upperAccount.begin(), upperAccount.end(),
                    upperAccount.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
 
-    LOG_INFO("Building CMSG_AUTH_SESSION for account: ", upperAccount);
+    LOG_INFO("Building CMSG_AUTH_SESSION");   // the account is not logged
 
     // Compute authentication hash
     auto authHash = computeAuthHash(upperAccount, clientSeed, serverSeed, sessionKey);
@@ -198,27 +201,32 @@ network::Packet AuthSessionPacket::build(uint32_t build,
             "Blizzard_TalentUI", "Blizzard_TradeSkillUI", "Blizzard_TrainerUI"
         };
         static constexpr uint32_t standardModulusCRC = 0x4C1C776D;
+        // Written with a Packet's writers for their little-endian layout; the
+        // block is compressed below, not sent as a packet of its own.
+        network::Packet addonBlock(0);
         for (const char* name : vanillaAddons) {
-            // string (null-terminated)
-            size_t len = strlen(name);
-            addonData.insert(addonData.end(), reinterpret_cast<const uint8_t*>(name),
-                             reinterpret_cast<const uint8_t*>(name) + len + 1);
-            // uint8 flags = 1 (enabled)
-            addonData.push_back(0x01);
-            // uint32 modulusCRC (little-endian)
-            addonData.push_back(static_cast<uint8_t>(standardModulusCRC & 0xFF));
-            addonData.push_back(static_cast<uint8_t>((standardModulusCRC >> 8) & 0xFF));
-            addonData.push_back(static_cast<uint8_t>((standardModulusCRC >> 16) & 0xFF));
-            addonData.push_back(static_cast<uint8_t>((standardModulusCRC >> 24) & 0xFF));
-            // uint32 urlCRC = 0
-            addonData.push_back(0); addonData.push_back(0);
-            addonData.push_back(0); addonData.push_back(0);
+            addonBlock.writeString(name);                 // null-terminated
+            addonBlock.writeUInt8(0x01);                  // flags: enabled
+            addonBlock.writeUInt32(standardModulusCRC);   // modulusCRC
+            addonBlock.writeUInt32(0);                    // urlCRC
         }
+        addonData = addonBlock.getData();
     } else {
-        // WotLK: uint32 addonCount + entries + uint32 clientTime
-        // Send 0 addons
-        addonData = { 0, 0, 0, 0,  // addonCount = 0
-                      0, 0, 0, 0 }; // clientTime = 0
+        // WotLK (decided D5: as the client): the count, then each addon the
+        // client found - its name, whether it carries Blizzard's key, that
+        // key's CRC (0 without one) and its .url's CRC (0 without one) - and the
+        // time of the server's last ban list.
+        network::Packet addonBlock(0);
+        addonBlock.writeUInt32(static_cast<uint32_t>(addons.size()));
+        static constexpr uint32_t kBlizzardKeyCrc = 0x4C1C776D;
+        for (const Addon& a : addons) {
+            addonBlock.writeString(a.name);
+            addonBlock.writeUInt8(a.signedByBlizzard ? 1 : 0);
+            addonBlock.writeUInt32(a.signedByBlizzard ? kBlizzardKeyCrc : 0);
+            addonBlock.writeUInt32(a.urlCrc);
+        }
+        addonBlock.writeUInt32(addonListTime);
+        addonData = addonBlock.getData();
     }
     uint32_t decompressedSize = static_cast<uint32_t>(addonData.size());
 
@@ -233,7 +241,7 @@ network::Packet AuthSessionPacket::build(uint32_t build,
         packet.writeBytes(compressed.data(), compressed.size());
         LOG_DEBUG("Addon info: decompressedSize=", decompressedSize,
                   " compressedSize=", compressedSize, " addons=",
-                  isTbc ? "12 vanilla" : "0 wotlk");
+                  isTbc ? std::string("12 vanilla") : std::to_string(addons.size()) + " wotlk");
     } else {
         LOG_ERROR("zlib compress failed with code: ", ret);
         packet.writeUInt32(0);
@@ -241,9 +249,7 @@ network::Packet AuthSessionPacket::build(uint32_t build,
 
     LOG_INFO("CMSG_AUTH_SESSION packet built: ", packet.getSize(), " bytes");
 
-    // Dump full packet for protocol debugging
-    LOG_DEBUG("CMSG_AUTH_SESSION full dump:\n",
-              core::toHexString(packet.getData().data(), packet.getData().size(), true));
+    // No dump of the packet: its bytes spell the account name out.
 
     return packet;
 }
@@ -260,25 +266,23 @@ std::vector<uint8_t> AuthSessionPacket::computeAuthHash(
     std::vector<uint8_t> hashInput;
     hashInput.reserve(accountName.size() + 4 + 4 + 4 + sessionKey.size());
 
-    // Account name (as bytes)
-    hashInput.insert(hashInput.end(), accountName.begin(), accountName.end());
+    // Account name (as bytes). A byte at a time rather than a range insert:
+    // GCC 16 sizes the insert's memcpy from a reserve it cannot see through
+    // and reports an overlap of nine exabytes (-Wrestrict), which -Werror makes
+    // a failed build. An account name is a handful of bytes.
+    for (const char c : accountName) hashInput.push_back(static_cast<uint8_t>(c));
+
+    auto appendLE32 = [&hashInput](uint32_t value) {
+        for (int shift = 0; shift < 32; shift += 8)
+            hashInput.push_back(static_cast<uint8_t>((value >> shift) & 0xFF));
+    };
 
     // 4 null bytes
-    for (int i = 0; i < 4; ++i) {
-        hashInput.push_back(0);
-    }
+    appendLE32(0);
 
-    // Client seed (little-endian)
-    hashInput.push_back(clientSeed & 0xFF);
-    hashInput.push_back((clientSeed >> 8) & 0xFF);
-    hashInput.push_back((clientSeed >> 16) & 0xFF);
-    hashInput.push_back((clientSeed >> 24) & 0xFF);
-
-    // Server seed (little-endian)
-    hashInput.push_back(serverSeed & 0xFF);
-    hashInput.push_back((serverSeed >> 8) & 0xFF);
-    hashInput.push_back((serverSeed >> 16) & 0xFF);
-    hashInput.push_back((serverSeed >> 24) & 0xFF);
+    // Client seed, then server seed (little-endian)
+    appendLE32(clientSeed);
+    appendLE32(serverSeed);
 
     // Session key (40 bytes)
     hashInput.insert(hashInput.end(), sessionKey.begin(), sessionKey.end());
@@ -290,7 +294,7 @@ std::vector<uint8_t> AuthSessionPacket::computeAuthHash(
     // DEBUG - a debug log is still a file that gets attached to bug reports.
     // The digest is what goes out on the wire, so it is safe and is the value
     // actually worth comparing against the server's.
-    LOG_DEBUG("AUTH HASH: account='", accountName, "' clientSeed=0x", std::hex, clientSeed,
+    LOG_DEBUG("AUTH HASH: clientSeed=0x", std::hex, clientSeed,
               " serverSeed=0x", serverSeed, std::dec, " sessionKey=", sessionKey.size(),
               " bytes input=", hashInput.size(), " bytes");
 
@@ -338,6 +342,7 @@ bool AuthChallengeParser::parse(network::Packet& packet, AuthChallengeData& data
 bool AuthResponseParser::parse(network::Packet& packet, AuthResponseData& response) {
     // SMSG_AUTH_RESPONSE format:
     // uint8 result
+    // [the account block below, for the two codes that carry it]
 
     if (packet.getSize() < 1) {
         LOG_ERROR("SMSG_AUTH_RESPONSE packet too small: ", packet.getSize(), " bytes");
@@ -347,7 +352,39 @@ bool AuthResponseParser::parse(network::Packet& packet, AuthResponseData& respon
     uint8_t resultCode = packet.readUInt8();
     response.result = static_cast<AuthResult>(resultCode);
 
+    // OK (0x0C) and WAIT_QUEUE (0x1B) are the only two results the client
+    // client reads past for (`if (code == 12) {} else if (code !=
+    // 27) goto done;`), and the four reads it then makes are a dword, a byte,
+    // a dword and a byte. The bytes are asked for by size rather than by the
+    // client's own test, which is a length computation over its buffer object
+    // - it holds five fewer available bytes for anything but 0x1B, because
+    // 0x1B carries five more behind this block (a queue position and a byte,
+    // into +0x2f1c and +0x2f20), and those belong to a login queue this client
+    // has no part in.
+    const bool carrying = resultCode == static_cast<uint8_t>(AuthResult::OK) ||
+                          resultCode == static_cast<uint8_t>(AuthResult::WAIT_QUEUE);
+    if (carrying && packet.hasRemaining(10)) {
+        response.account.present = true;
+        response.account.billingTimeRemaining = packet.readUInt32();
+        response.account.billingPlan = packet.readUInt8();
+        response.account.billingTimeRested = packet.readUInt32();
+        response.account.accountExpansion = packet.readUInt8();
+    }
+
     LOG_INFO("Parsed SMSG_AUTH_RESPONSE: ", getAuthResultString(response.result));
+    // Worth writing down, because it is the only way to learn what the realm
+    // actually sends beside the result: every binding reading these has
+    // answered a constant here until now, and a block that is absent reads as
+    // the same zeros as one that says nothing.
+    if (response.account.present) {
+        LOG_INFO("  account block: remaining ", response.account.billingTimeRemaining,
+                 ", plan 0x", std::hex, static_cast<unsigned>(response.account.billingPlan),
+                 ", rested ", std::dec, response.account.billingTimeRested,
+                 ", expansion ", static_cast<unsigned>(response.account.accountExpansion));
+    } else if (carrying) {
+        LOG_INFO("  no account block in the response: ", packet.getRemainingSize(),
+                 " bytes after the result");
+    }
 
     return true;
 }
@@ -427,7 +464,8 @@ network::Packet CharCreatePacket::build(const CharCreateData& data) {
     packet.writeUInt8(0);  // outfitId, always 0
     // Turtle WoW / 1.12.1 clients send 4 extra zero bytes after outfitId.
     // Servers may validate packet length and silently drop undersized packets.
-    packet.writeUInt32(0);
+    // The client ends with the outfit byte.
+    if (isClassicLikeExpansion()) packet.writeUInt32(0);
 
     LOG_DEBUG("Built CMSG_CHAR_CREATE: name=", data.name,
               " race=", static_cast<int>(data.race),
@@ -535,7 +573,7 @@ bool parseCharEnumPreWotlk(network::Packet& packet, CharEnumResponse& response,
         character.guildId = packet.readUInt32();
         character.flags = packet.readUInt32();
         // One byte here, where WotLK sends uint32 customization + uint8 unknown.
-        /*uint8_t firstLogin =*/ packet.readUInt8();
+        character.firstLogin = packet.readUInt8() != 0;
 
         // Pet data, always present even with no pet.
         character.pet.displayModel = packet.readUInt32();
@@ -679,7 +717,7 @@ bool CharEnumParser::parse(network::Packet& packet, CharEnumResponse& response) 
             if (!packet.hasRemaining(1)) {
                 // Unknown missing
             } else {
-                packet.readUInt8();   // Unknown
+                character.firstLogin = packet.readUInt8() != 0;
             }
         }
 
@@ -755,47 +793,30 @@ bool LoginVerifyWorldParser::parse(network::Packet& packet, LoginVerifyWorldData
 }
 
 bool AccountDataTimesParser::parse(network::Packet& packet, AccountDataTimesData& data) {
-    // Common layouts seen in the wild:
-    // - WotLK-like: uint32 serverTime, uint8 unk, uint32 mask, uint32[up to 8] slotTimes
-    // - Older/variant: uint32 serverTime, uint8 unk, uint32[up to 8] slotTimes
-    // Some servers only send a subset of slots.
-    if (packet.getSize() < 5) {
-        LOG_ERROR("SMSG_ACCOUNT_DATA_TIMES packet too small: ", packet.getSize(),
-                  " bytes (need at least 5)");
+    // The layout the client reads: uint32 server time, a byte, uint32 mask,
+    // then one uint32 time for each bit set in the mask, in slot order. The
+    // times are only taken when exactly that many are left - the client checks
+    // the remainder against the mask's count and otherwise reads none. This
+    // used to guess whether a mask was there at all from the packet's length.
+    for (uint32_t& t : data.accountDataTimes) t = 0;
+    data.mask = 0;
+    if (!packet.hasRemaining(4 + 1 + 4)) {
+        LOG_ERROR("SMSG_ACCOUNT_DATA_TIMES packet too small: ", packet.getSize(), " bytes");
         return false;
-    }
-
-    for (uint32_t& t : data.accountDataTimes) {
-        t = 0;
     }
     data.serverTime = packet.readUInt32();
     data.unknown = packet.readUInt8();
-
-    size_t remaining = packet.getRemainingSize();
-    uint32_t mask = 0xFF;
-    if (remaining >= 4 && ((remaining - 4) % 4) == 0) {
-        // Treat first dword as slot mask when payload shape matches.
-        mask = packet.readUInt32();
+    data.mask = packet.readUInt32();
+    size_t set = 0;
+    for (int i = 0; i < 8; ++i)
+        if (data.mask & (1u << i)) ++set;
+    if (packet.getRemainingSize() == set * 4) {
+        for (int i = 0; i < 8; ++i)
+            if (data.mask & (1u << i)) data.accountDataTimes[i] = packet.readUInt32();
     }
-    remaining = packet.getRemainingSize();
-    size_t slotWords = std::min<size_t>(8, remaining / 4);
-
-    LOG_DEBUG("Parsed SMSG_ACCOUNT_DATA_TIMES:");
-    LOG_DEBUG("  Server time: ", data.serverTime);
-    LOG_DEBUG("  Unknown: ", static_cast<int>(data.unknown));
-    LOG_DEBUG("  Mask: 0x", std::hex, mask, std::dec, " slotsInPacket=", slotWords);
-
-    for (size_t i = 0; i < slotWords; ++i) {
-        data.accountDataTimes[i] = packet.readUInt32();
-        if (data.accountDataTimes[i] != 0 || ((mask & (1u << i)) != 0)) {
-            LOG_DEBUG("  Data slot ", i, ": ", data.accountDataTimes[i]);
-        }
-    }
-    if (packet.getReadPos() != packet.getSize()) {
-        LOG_DEBUG("  AccountDataTimes trailing bytes: ", packet.getRemainingSize());
-        packet.skipAll();
-    }
-
+    packet.skipAll();
+    LOG_DEBUG("Parsed SMSG_ACCOUNT_DATA_TIMES: server time ", data.serverTime,
+              ", mask 0x", std::hex, data.mask, std::dec);
     return true;
 }
 
@@ -917,8 +938,10 @@ void MovementPacket::writeMovementPayload(network::Packet& packet, const Movemen
         }
     }
 
-    // Write pitch if swimming/flying
-    if (info.hasFlag(MovementFlags::SWIMMING) || info.hasFlag(MovementFlags::FLYING)) {
+    // The pitch: swimming or flying (0x2200000), or flags2 0x20 that always
+    // allows it - a vehicle's aim.
+    if (info.hasFlag(MovementFlags::SWIMMING) || info.hasFlag(MovementFlags::FLYING) ||
+        (info.flags2 & 0x0020) != 0) {
         packet.writeFloat(info.pitch);
     }
 
@@ -932,6 +955,32 @@ void MovementPacket::writeMovementPayload(network::Packet& packet, const Movemen
         packet.writeFloat(info.jumpCosAngle);
         packet.writeFloat(info.jumpXYSpeed);
     }
+    // MOVEMENTFLAG_SPLINE_ELEVATION's height, last.
+    if ((info.flags & 0x04000000) != 0) {
+        packet.writeFloat(info.splineElevation);
+    }
+}
+
+bool MovementPacket::readPitchAndFall(network::Packet& packet, MovementInfo& info) {
+    if (info.hasFlag(MovementFlags::SWIMMING) || info.hasFlag(MovementFlags::FLYING) ||
+        (info.flags2 & 0x0020) != 0) {  // MOVEMENTFLAG2_ALWAYS_ALLOW_PITCHING
+        if (!packet.hasRemaining(4)) return false;
+        info.pitch = packet.readFloat();
+    }
+    if (!packet.hasRemaining(4)) return false;
+    info.fallTime = packet.readUInt32();
+    if (info.hasFlag(MovementFlags::FALLING)) {
+        if (!packet.hasRemaining(16)) return false;
+        info.jumpVelocity = packet.readFloat();
+        info.jumpSinAngle = packet.readFloat();
+        info.jumpCosAngle = packet.readFloat();
+        info.jumpXYSpeed = packet.readFloat();
+    }
+    if ((info.flags & 0x04000000) != 0) {  // MOVEMENTFLAG_SPLINE_ELEVATION
+        if (!packet.hasRemaining(4)) return false;
+        info.splineElevation = packet.readFloat();
+    }
+    return true;
 }
 
 network::Packet MovementPacket::build(Opcode opcode, const MovementInfo& info, uint64_t playerGuid) {
@@ -1049,7 +1098,7 @@ bool UpdateObjectParser::parseMovementBlock(network::Packet& packet, UpdateBlock
             block.transportZ = packet.readFloat();
             block.transportO = packet.readFloat();
             /*uint32_t tTime =*/ packet.readUInt32();
-            /*int8_t tSeat =*/ packet.readUInt8();
+            block.transportSeat = static_cast<int8_t>(packet.readUInt8());
 
             LOG_DEBUG("  OnTransport: guid=0x", std::hex, block.transportGuid, std::dec,
                       " offset=(", block.transportX, ", ", block.transportY, ", ", block.transportZ, ")");
@@ -1076,17 +1125,17 @@ bool UpdateObjectParser::parseMovementBlock(network::Packet& packet, UpdateBlock
             (moveFlags & 0x02000000) /* FLYING */ ||
             (moveFlags2 & 0x0020)    /* MOVEMENTFLAG2_ALWAYS_ALLOW_PITCHING */) {
             if (rem() < 4) return false;
-            /*float pitch =*/ packet.readFloat();
+            block.pitch = packet.readFloat();
         }
 
         // Fall time
         if (rem() < 4) return false;
-        /*uint32_t fallTime =*/ packet.readUInt32();
+        block.fallTime = packet.readUInt32();
 
         // Jumping
         if (moveFlags & 0x00001000) { // MOVEMENTFLAG_FALLING
             if (rem() < 16) return false;
-            /*float jumpVelocity =*/ packet.readFloat();
+            block.fallVerticalSpeed = packet.readFloat();
             /*float jumpSinAngle =*/ packet.readFloat();
             /*float jumpCosAngle =*/ packet.readFloat();
             /*float jumpXYSpeed =*/ packet.readFloat();
@@ -1110,15 +1159,16 @@ bool UpdateObjectParser::parseMovementBlock(network::Packet& packet, UpdateBlock
         block.turnRate        = packet.readFloat();
         block.pitchRate       = packet.readFloat();
         block.moveFlags = moveFlags;
+        block.moveFlags2 = moveFlags2;
 
         // Spline data
         if (moveFlags & 0x08000000) { // MOVEMENTFLAG_SPLINE_ENABLED
-            SplineBlockData splineData;
-            glm::vec3 entityPos(block.x, block.y, block.z);
-            if (!parseWotlkMoveUpdateSpline(packet, splineData, entityPos)) {
+            auto splineData = std::make_shared<SplineBlockData>();
+            if (!parseWotlkMoveUpdateSpline(packet, *splineData)) {
                 LOG_WARNING("WotLK spline parse failed for guid=0x", std::hex, block.guid, std::dec);
                 return false;
             }
+            block.spline = std::move(splineData);
         }
     }
     else if (updateFlags & UPDATEFLAG_POSITION) {
@@ -1164,31 +1214,10 @@ bool UpdateObjectParser::parseMovementBlock(network::Packet& packet, UpdateBlock
         LOG_DEBUG("  STATIONARY: (", block.x, ", ", block.y, ", ", block.z, "), o=", block.orientation);
     }
 
-    // Target GUID (for units with target)
-    if (updateFlags & UPDATEFLAG_HAS_TARGET) {
-        if (rem() < 1) return false;
-        /*uint64_t targetGuid =*/ packet.readPackedGuid();
-    }
-
-    // Transport time
-    if (updateFlags & UPDATEFLAG_TRANSPORT) {
-        if (rem() < 4) return false;
-        /*uint32_t transportTime =*/ packet.readUInt32();
-    }
-
-    // Vehicle
-    if (updateFlags & UPDATEFLAG_VEHICLE) {
-        if (rem() < 8) return false;
-        /*uint32_t vehicleId =*/ packet.readUInt32();
-        /*float vehicleOrientation =*/ packet.readFloat();
-    }
-
-    // Rotation (GameObjects)
-    if (updateFlags & UPDATEFLAG_ROTATION) {
-        if (rem() < 8) return false;
-        /*int64_t rotation =*/ packet.readUInt64();
-    }
-
+    // The two uint32s of 0x08 and 0x10 come straight after the position,
+    // before the target and the transport time. They were read last, which
+    // the stream survived - every one of them is four bytes - but the values
+    // came out shifted: the "transport time" was the object's low GUID.
     // Low GUID
     if (updateFlags & UPDATEFLAG_LOWGUID) {
         if (rem() < 4) return false;
@@ -1199,6 +1228,33 @@ bool UpdateObjectParser::parseMovementBlock(network::Packet& packet, UpdateBlock
     if (updateFlags & UPDATEFLAG_HIGHGUID) {
         if (rem() < 4) return false;
         /*uint32_t highGuid =*/ packet.readUInt32();
+    }
+
+    // Target GUID (for units with target)
+    if (updateFlags & UPDATEFLAG_HAS_TARGET) {
+        if (rem() < 1) return false;
+        /*uint64_t targetGuid =*/ packet.readPackedGuid();
+    }
+
+    // Transport time
+    if (updateFlags & UPDATEFLAG_TRANSPORT) {
+        if (rem() < 4) return false;
+        block.transportTime = packet.readUInt32();
+        block.hasTransportTime = true;
+    }
+
+    // Vehicle
+    if (updateFlags & UPDATEFLAG_VEHICLE) {
+        if (rem() < 8) return false;
+        block.vehicleId = packet.readUInt32();
+        /*float vehicleAimAdjustment =*/ packet.readFloat();
+    }
+
+    // Rotation (GameObjects): kept packed, as the client keeps it.
+    if (updateFlags & UPDATEFLAG_ROTATION) {
+        if (rem() < 8) return false;
+        block.packedRotation = packet.readUInt64();
+        block.hasRotation = true;
     }
 
     return true;
@@ -1400,14 +1456,11 @@ bool UpdateObjectParser::parseUpdateBlock(network::Packet& packet, UpdateBlock& 
 }
 
 bool UpdateObjectParser::parse(network::Packet& packet, UpdateObjectData& data) {
-    // Keep worst-case packet parsing bounded. Extremely large counts are typically
-    // malformed/desynced and can stall a frame long enough to trigger disconnects.
-    constexpr uint32_t kMaxReasonableUpdateBlocks = 1024;
-    constexpr uint32_t kMaxReasonableOutOfRangeGuids = 4096;
-
-    // Read block count
+    // Read block count. The client has no limit on it; here it is the bytes
+    // there are: a block is three at the least, its type, an empty guid's mask
+    // and an empty field mask.
     data.blockCount = packet.readUInt32();
-    if (data.blockCount > kMaxReasonableUpdateBlocks) {
+    if (data.blockCount > packet.getRemainingSize() / 3 + 1) {
         LOG_ERROR("SMSG_UPDATE_OBJECT rejected: unreasonable blockCount=", data.blockCount,
                   " packetSize=", packet.getSize());
         return false;
@@ -1431,7 +1484,7 @@ bool UpdateObjectParser::parse(network::Packet& packet, UpdateObjectData& data) 
             --remainingBlockCount;
             // Read out-of-range GUID count
             uint32_t count = packet.readUInt32();
-            if (count > kMaxReasonableOutOfRangeGuids) {
+            if (count > packet.getRemainingSize()) {  // a byte a guid at the least
                 LOG_ERROR("SMSG_UPDATE_OBJECT rejected: unreasonable outOfRange count=", count,
                           " packetSize=", packet.getSize());
                 return false;

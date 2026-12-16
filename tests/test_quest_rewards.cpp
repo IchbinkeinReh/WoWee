@@ -93,6 +93,9 @@ TEST_CASE("Quest query rewards: Classic layout (vmangos)", "[quest_rewards]") {
     auto r = QuestQueryRewardsParser::parse(b, /*questLogStride=*/3);
     REQUIRE(r.valid);
     CHECK(r.rewardMoney == 150);
+    // The classic serializer's field beside the money was never counted off a
+    // serializer here, so the cap's amount is left unread rather than guessed at.
+    CHECK(r.rewardMoneyMaxLevel == 0);
     CHECK(r.itemId[0] == 1234);
     CHECK(r.itemCount[0] == 1);
     CHECK(r.itemId[1] == 0);
@@ -145,6 +148,7 @@ TEST_CASE("Quest query rewards: TBC layout (cmangos-tbc)", "[quest_rewards]") {
     auto r = QuestQueryRewardsParser::parse(b, /*questLogStride=*/4);
     REQUIRE(r.valid);
     CHECK(r.rewardMoney == 7700);
+    CHECK(r.rewardMoneyMaxLevel == 0);   // TBC order beside the money unconfirmed
     CHECK(r.itemId[0] == 25406);
     CHECK(r.choiceItemId[0] == 25407);
     CHECK(r.choiceItemId[1] == 25408);
@@ -173,7 +177,8 @@ TEST_CASE("Quest query rewards: WotLK layout (AzerothCore)", "[quest_rewards]") 
     putU32(b, 0);     // rewSpell
     putU32(b, 0);     // rewSpellCast
     putU32(b, 250);   // rewHonorAddition
-    putF(b, 0.0f);    // rewHonorMultiplier
+    putF(b, 20.0f);   // rewHonorMultiplier (non-zero: it is the word's position
+                      // that matters, and the client turns this into +2 honour)
     putU32(b, 0);     // srcItemId
     putU32(b, 8);     // flags
     putU32(b, 47);    // charTitleId
@@ -207,6 +212,10 @@ TEST_CASE("Quest query rewards: WotLK layout (AzerothCore)", "[quest_rewards]") 
     auto r = QuestQueryRewardsParser::parse(b, /*questLogStride=*/5);
     REQUIRE(r.valid);
     CHECK(r.rewardMoney == 47400);
+    // The max-level amount is the very next word (field 12, absolute 14 - the
+    // packet has always written it, the parser used to drop it). Locked here so
+    // the reward panel's floor at the level cap has a number to work from.
+    CHECK(r.rewardMoneyMaxLevel == 19800);
     CHECK(r.itemId[0] == 35953);
     CHECK(r.itemCount[0] == 2);
     CHECK(r.choiceItemId[0] == 36926);
@@ -217,6 +226,9 @@ TEST_CASE("Quest query rewards: WotLK layout (AzerothCore)", "[quest_rewards]") 
     CHECK(r.xpId == 5);
     // Honor (field 15), bonus talents (21) and arena points (22), also locked.
     CHECK(r.rewardHonor == 250);
+    // The multiplier is the float in the next word (field 16); the client's honour
+    // answer is 250 + round(20.0 * 0.1) = 252, so the word has to survive the parse.
+    CHECK(r.rewardHonorMultiplier == 20.0f);
     CHECK(r.bonusTalents == 1);
     CHECK(r.arenaPoints == 100);
     CHECK(r.rewardTitleId == 47);  // CharTitleId at field 19
@@ -351,8 +363,12 @@ TEST_CASE("Quest details: WotLK layout (AzerothCore)", "[quest_rewards]") {
     putU32(b, 0);               // titleId
     putU32(b, 0);               // bonusTalents
     putU32(b, 0);               // arenaPoints
-    putU32(b, 0);               // unk
-    for (int i = 0; i < 15; ++i) putU32(b, 0); // reputation arrays
+    putU32(b, 0x2);             // reputation mask (slot 2 does not spill)
+    // reputation arrays: factions 72 and 1037, value indices 3 and -2, an
+    // override of 1500 on the second
+    putU32(b, 72); putU32(b, 1037); putU32(b, 0); putU32(b, 0); putU32(b, 0);
+    putU32(b, 3); putU32(b, static_cast<uint32_t>(-2)); putU32(b, 0); putU32(b, 0); putU32(b, 0);
+    putU32(b, 0); putU32(b, 1500); putU32(b, 0); putU32(b, 0); putU32(b, 0);
     putU32(b, 4);               // emote count
     for (int i = 0; i < 4; ++i) { putU32(b, 0); putU32(b, 0); }
 
@@ -369,6 +385,16 @@ TEST_CASE("Quest details: WotLK layout (AzerothCore)", "[quest_rewards]") {
     CHECK(d.rewardItems[0].count == 2);
     CHECK(d.rewardMoney == 47400);
     CHECK(d.rewardXp == 20000);
+    // The client hands the mask and the three arrays.
+    CHECK(d.reputationMask == 0x2);
+    CHECK(d.factionRewards[0].factionId == 72);
+    CHECK(d.factionRewards[0].valueId == 3);
+    CHECK(d.factionRewards[0].override == 0);
+    CHECK(d.factionRewards[1].factionId == 1037);
+    CHECK(d.factionRewards[1].valueId == -2);
+    CHECK(d.factionRewards[1].override == 1500);
+    CHECK(d.factionRewards[2].factionId == 0);
+    CHECK(d.emotes.size() == 4);
 }
 
 // ============================================================
@@ -462,7 +488,7 @@ TEST_CASE("Offer reward: WotLK layout (AzerothCore)", "[quest_rewards]") {
     putU32(b, 6);               // titleId
     putU32(b, 3);               // bonusTalents
     putU32(b, 100);             // arenaPoints
-    putU32(b, 0);               // unk
+    putU32(b, 0x1);             // reputation mask (slot 1 does not spill)
     // reputation arrays: one faction (id 69, value index 5)
     putU32(b, 69); putU32(b, 0); putU32(b, 0); putU32(b, 0); putU32(b, 0);  // factionId
     putU32(b, 5);  putU32(b, 0); putU32(b, 0); putU32(b, 0); putU32(b, 0);  // valueId
@@ -485,21 +511,17 @@ TEST_CASE("Offer reward: WotLK layout (AzerothCore)", "[quest_rewards]") {
     CHECK(d.factionRewards[0].factionId == 69);
     CHECK(d.factionRewards[0].valueId == 5);
     CHECK(d.factionRewards[1].factionId == 0);
+    // The packet's own mask, which the client hands.
+    CHECK(d.reputationMask == 0x1);
 }
 
 // ============================================================
 // SMSG_QUESTGIVER_REQUEST_ITEMS - what a quest asks to be handed in
 // ============================================================
 //
-// The parser cannot know the prefix length: the words between the two strings
-// and the required money differ by expansion, and the packet says nothing about
-// how many there are. It used to try every skip from 0 to 24 and score each
-// reading for plausibility, which chose one whose item count was 128 and whose
-// item id was nothing - a required item drawn as an empty square with no name.
-//
-// Every server build ends the message with 0x04, 0x08, 0x10 and nothing after,
-// so the reading that lands exactly on those is the right one rather than the
-// most likely one. These pin both prefix lengths against that.
+// 3.3.5 reads a fixed layout: five words between the text and the money, the
+// items, then four words that must all be non-zero for the quest to be
+// completable. Packets as TrinityCore/AzerothCore build them.
 
 namespace {
 
@@ -528,7 +550,7 @@ TEST_CASE("Request items: WotLK prefix (azerothcore)", "[quest_rewards]") {
     Bytes b = buildRequestItems({0, 1, 0, 8, 0}, 0, {{{24494u, 20u, 40195u}}}, 0);
     network::Packet p(0, b);
     QuestRequestItemsData d;
-    REQUIRE(QuestRequestItemsParser::parse(p, d));
+    REQUIRE(QuestRequestItemsParser::parse(p, d, true));
     REQUIRE(d.questId == 2477);
     REQUIRE(d.title == "The Path of Glory");
     REQUIRE(d.requiredMoney == 0);
@@ -538,15 +560,29 @@ TEST_CASE("Request items: WotLK prefix (azerothcore)", "[quest_rewards]") {
     CHECK(d.requiredItems[0].displayInfoId == 40195);
 }
 
-TEST_CASE("Request items: shorter pre-WotLK prefix", "[quest_rewards]") {
-    // unknown, emote, closeOnCancel - no questFlags or suggestedPlayers
-    Bytes b = buildRequestItems({0, 1, 0}, 0, {{{24494u, 20u, 40195u}}}, 3);
+TEST_CASE("Request items: completable only when all four words are set", "[quest_rewards]") {
+    // The four words after the items must all be non-zero.
+    Bytes b = buildRequestItems({0, 1, 0, 8, 0}, 0, {{{24494u, 20u, 40195u}}}, 3);
     network::Packet p(0, b);
     QuestRequestItemsData d;
-    REQUIRE(QuestRequestItemsParser::parse(p, d));
+    REQUIRE(QuestRequestItemsParser::parse(p, d, true));
+    CHECK(d.isCompletable());
+    Bytes b2 = buildRequestItems({0, 1, 0, 8, 0}, 0, {{{24494u, 20u, 40195u}}}, 0);
+    network::Packet p2(0, b2);
+    QuestRequestItemsData d2;
+    REQUIRE(QuestRequestItemsParser::parse(p2, d2, true));
+    CHECK_FALSE(d2.isCompletable());
+}
+
+TEST_CASE("Request items: a large required count is read, not guessed past", "[quest_rewards]") {
+    // A layout scorer marked large money as implausible; the client reads it.
+    Bytes b = buildRequestItems({0, 1, 0, 8, 0}, 2000000, {{{43, 250u, 7u}}}, 3);
+    network::Packet p(0, b);
+    QuestRequestItemsData d;
+    REQUIRE(QuestRequestItemsParser::parse(p, d, true));
+    CHECK(d.requiredMoney == 2000000);
     REQUIRE(d.requiredItems.size() == 1);
-    CHECK(d.requiredItems[0].itemId == 24494);
-    CHECK(d.requiredItems[0].count == 20);
+    CHECK(d.requiredItems[0].count == 250);
 }
 
 TEST_CASE("Request items: money and several items", "[quest_rewards]") {
@@ -554,7 +590,7 @@ TEST_CASE("Request items: money and several items", "[quest_rewards]") {
                                 {{{1234u, 1u, 100u}}, {{5678u, 12u, 200u}}}, 3);
     network::Packet p(0, b);
     QuestRequestItemsData d;
-    REQUIRE(QuestRequestItemsParser::parse(p, d));
+    REQUIRE(QuestRequestItemsParser::parse(p, d, true));
     CHECK(d.requiredMoney == 5000);
     REQUIRE(d.requiredItems.size() == 2);
     CHECK(d.requiredItems[0].itemId == 1234);

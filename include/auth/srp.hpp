@@ -9,7 +9,7 @@ namespace wowee {
 namespace auth {
 
 // SRP6a implementation for World of Warcraft authentication
-// Based on the original wowee JavaScript implementation
+// Based on the client wowee JavaScript implementation
 class SRP {
 public:
     SRP();
@@ -52,6 +52,11 @@ public:
     // Called automatically at the end of feed() once the SRP values are computed.
     void clearCredentials();
 
+    /// The 40-byte K of a 32-byte little-endian S - its zero bytes from index 0
+    /// skipped, one more when the rest is odd, the rest split into even and odd
+    /// bytes, each half hashed, the digests interleaved.
+    [[nodiscard]] static std::vector<uint8_t> interleaveSessionKey(const std::vector<uint8_t>& S32);
+
 private:
     // WoW-specific SRP multiplier (k = 3)
     static constexpr uint32_t K_VALUE = 3;
@@ -74,6 +79,10 @@ private:
     BigNum x;         // Salted password hash
     BigNum u;         // Scrambling parameter
     BigNum S;         // Shared session key (raw)
+
+    // The challenge's own bytes, as the client hashes them: N and g at
+    // the packet's lengths (H(N), H(g)), salt and B at their 32 wire bytes.
+    std::vector<uint8_t> N_wire, g_wire, s_wire, B_wire;
 
     // Derived values
     std::vector<uint8_t> K;   // Interleaved session key (40 bytes)

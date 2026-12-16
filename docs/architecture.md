@@ -38,7 +38,7 @@ Wowee follows a modular architecture with clear separation of concerns:
     ├─ WaterRenderer (refraction, lava, slime)
     ├─ SkySystem (skybox, stars, clouds, lens flare) + Weather
     ├─ LightingManager (Light.dbc volumes)
-    └─ SwimEffects, ChargeEffect, Lightning
+    └─ SwimEffects, Lightning
 ```
 
 ## Core Systems
@@ -48,7 +48,8 @@ Wowee follows a modular architecture with clear separation of concerns:
 **Application** (`application.hpp/cpp`) - Main controller
 - Owns all subsystems (renderer, game handler, asset manager, UI, addon manager, audio coordinator)
 - Manages application state (`AUTHENTICATION` → `REALM_SELECTION` → `CHARACTER_SELECTION` / `CHARACTER_CREATION` → `IN_GAME`, plus `DISCONNECTED`, and `FIRST_RUN` when nothing has been extracted and the asset builder is shown instead of the login)
-- Runs update/render loop, paced by `FramePacer` (`frame_pacer.hpp/cpp`): integer-nanosecond deltas off a monotonic clock, and a frame cap that sleeps most of the wait and spins the rest
+- Runs update/render loop, paced by `FramePacer` (`frame_pacer.hpp/cpp`): integer-nanosecond deltas off a monotonic clock, and a frame cap that sleeps most of the wait and spins the rest. Which cap applies is the client's rule (`capInEffect`): `maxFPS` while the window is the active one, `maxFPSBk` once it is not and only where it is at least as strict, and a limit under eight frames is lifted to eight
+- Narrows the process onto the cores the player asked for, once at startup: the client's `processAffinityMask` cvar (applied with `SetProcessAffinityMask(GetCurrentProcess(), mask)`) is read before the first worker thread exists, because every later thread inherits the mask and the client's own screen text says a change needs a restart. Nothing is pinned the other way — no worker is confined, and Linux only reports the cvar since the call is Windows-only
 - Populates `GameServices` struct and passes to `GameHandler` at construction
 
 **Window** (`window.hpp/cpp`) - SDL3 + Vulkan wrapper
@@ -314,7 +315,7 @@ FrameXML calls into, plus what the client draws in the world.
 - `ItemTooltipRenderer` - Chat-embedded item tooltip rendering
 - `CastSequenceTracker` - `/castsequence` state tracking
 - 11 command modules under `commands/`: channel, combat, emote, GM, group, guild, help, misc, social, system, target
-- 206-command GM data table with dot-prefix interception and `/gmhelp`
+- 206-command GM data table with dot-prefix interception (tab-completion)
 
 ### 8. Audio System (`src/audio/`)
 
@@ -327,12 +328,11 @@ FrameXML calls into, plus what the client draws in the world.
 
 **Sound Managers:**
 - `AmbientSoundManager` - Wind, water, fire, birds, crickets, city ambience, bell tolls
-- `ActivitySoundManager` - Swimming strokes, jumping, landing
-- `FootstepManager` - Footsteps (terrain-aware), mount footsteps
-- `MovementSoundManager` - Water entry and wading splashes
-- `MountSoundManager` - Mount-specific movement audio
+- `FootstepManager` - Footsteps (terrain-aware), mount footsteps; the prints they leave are gated by `showfootprints`, which the client keeps as a bit in a flag word rather than as a value of its own
 - `MusicManager` - Zone music (ZoneMusic.dbc day and night tracks pooled, plus this project's own soundtrack)
-- `CombatSoundManager`, `SpellSoundManager`, `UiSoundManager`, `NpcVoiceManager`, `PlayerVoiceManager`
+- `CombatSoundManager`, `UiSoundManager`, `NpcVoiceManager`, `PlayerVoiceManager`
+- A spell's own sounds are no manager's business: each visual kit brings the SoundEntries row its DBC names, and `SpellVisualSystem` plays it with the kit. Where that row loops it runs as long as the kit does — an aura's state or channel kit holds its sound until the aura leaves the unit, a precast kit's lasts its cast's timed length — and stops with it
+- A unit's own sounds are the spawner's, out of its CreatureSoundData row: the slots its model events ask for — fidgets, wingbeats, the stand sound, a flying unit's take-off and landing — its footfalls over the ground it stands on, and an emote's voice line, which `EmotesTextSound.dbc` picks by the emote text and the speaker's race and sex under `Sound_EnableEmoteSounds` and `Sound_EnablePetSounds`
 
 ### 9. Warden Anti-Cheat (`src/game/`)
 
@@ -343,6 +343,18 @@ Components:
 - `WardenModule` - 8-step load pipeline: verify MD5, decrypt (RC4), verify the RSA-2048 signature, strip it and decompress (zlib), parse the module's own executable format, relocate, bind imports, initialize under the emulator. A failed step logs and continues
 - `WardenEmulator` - Unicorn Engine x86 CPU emulation with Windows API interception
 - `WardenMemory` - WoW.exe PE image loading (the active expansion's, from `Data/expansions/<id>/misc`) with bounds-checked reads, runtime global patching
+
+### 10. MCP Server (`src/mcp/`)
+
+Off unless the client is started with `--mcp`; desktop only. Lets another program
+on the same machine see the game and play it, for playtests
+([MCP_SERVER.md](MCP_SERVER.md)).
+- `HttpServer`, `HttpRequestReader`, `authorize` - the loopback socket, the requests and who may ask
+- `answerRpc`, `validate` - the protocol and the tools' arguments
+- `MainQueue`, `Script` - calls run by the main loop, a step a frame
+- `InputDriver` - presses as SDL events and `core::Input` states, before the frame's events are read
+- `judgeSend` - what is not sent towards other players, asked by `WorldSocket::send` through `mcp/gate.hpp`
+- `tools_*.cpp` - the tools
 
 ## Threading Model
 

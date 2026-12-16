@@ -18,6 +18,7 @@
 #include <catch_amalgamated.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -91,7 +92,7 @@ std::vector<uint8_t> groupList(uint8_t groupType, const std::vector<Member>& mem
         w.u8(2);        // loot threshold
         w.u8(1);        // dungeon difficulty
         w.u8(0);        // raid difficulty
-        w.u8(0);        // dynamic difficulty
+        w.u8(1);        // player difficulty (heroic)
     }
     return w.bytes;
 }
@@ -130,8 +131,14 @@ TEST_CASE("a plain party reads back as it was written", "[group-list]") {
 }
 
 TEST_CASE("a dungeon finder group reads back as it was written", "[group-list]") {
-    // The whole bug: the same four members, five bytes further along. 0x08 is
-    // the finder bit; servers set 0x04 beside it, and the parser takes either.
+    // The whole bug: the same four members, five bytes further along. Which of
+    // the two finder-ish bits puts them there is settled by the client, not by
+    // what a core happens to write: the client reads the five bytes when
+    // its flag word has 0x800, and the way the type byte was folded into that
+    // word leaves bits 8-15 holding it, so the gate is **bit 3** -
+    // 0x08. 0x04 is something else entirely (see the next test), and taking
+    // "either" bit read five bytes that were never written for a restricted
+    // group that is not a finder one.
     for (const uint8_t groupType : {uint8_t{0x08}, uint8_t{0x0C}}) {
         INFO("groupType 0x" << std::hex << static_cast<int>(groupType));
         bool ok = false;
@@ -169,4 +176,108 @@ TEST_CASE("a solo group carries no loot block", "[group-list]") {
     REQUIRE(ok);
     CHECK(data.memberCount == 0);
     CHECK(data.leaderGuid == 0x1001);
+}
+
+TEST_CASE("the last byte is the player's difficulty", "[group-list]") {
+    // The client reads dungeon, raid and player difficulty in that order after
+    // the loot threshold, and stores the last.
+    bool ok = false;
+    const GroupListData data = parsed(groupList(0x02, fourOthers(), 0x1001, false), ok);
+    REQUIRE(ok);
+    CHECK(data.difficultyId == 1);
+    CHECK(data.raidDifficultyId == 0);
+    CHECK(data.hasPlayerDifficulty);
+    CHECK(data.playerDifficulty == 1);
+
+    // A solo group has no such block, and sets nothing.
+    const GroupListData solo = parsed(groupList(0x00, {}, 0x1001, false), ok);
+    REQUIRE(ok);
+    CHECK_FALSE(solo.hasPlayerDifficulty);
+}
+
+TEST_CASE("a finder group's roster carries its dungeon", "[group-list]") {
+    // The client hands the entry; IsPartyLFG is whether there is one.
+    bool ok = false;
+    const GroupListData lfg = parsed(groupList(0x08, fourOthers(), 0x1002, true), ok);
+    REQUIRE(ok);
+    CHECK(lfg.lfgDungeonEntry == 285);
+
+    const GroupListData plain = parsed(groupList(0x00, fourOthers(), 0x1001, false), ok);
+    REQUIRE(ok);
+    CHECK(plain.lfgDungeonEntry == 0);
+}
+
+TEST_CASE("bit 2 of the type byte restricts the group, and finds nothing", "[group-list]") {
+    // The other bit of the pair. The client hands on the type byte's
+    // bit 2 (bit 10 of the flag word), which keeps it and fires PARTY_LFG_RESTRICTED
+    // (event 518) on it; HasLFGRestrictions is that byte, while IsPartyLFG is
+    // the dungeon above. A restricted group is a group the server will not let
+    // lead off into a raid or a guild bank - `uiparent.lua:3562` and the ten
+    // unitpopup lines - and it is a state a plain party can be in without the
+    // finder being involved.
+    //
+    // Reading it as a finder flag was a live misread: taking "either" bit made
+    // this roster consume the five bytes that only a finder group writes, so
+    // every member of a restricted non-finder group came out of the wrong bytes.
+    bool ok = false;
+    const GroupListData restricted = parsed(groupList(0x04, fourOthers(), 0x1001, false), ok);
+    REQUIRE(ok);
+    REQUIRE(restricted.members.size() == 4);
+    CHECK(restricted.members[0].name == "Tholan");
+    CHECK(restricted.members[3].roles == 8);
+    CHECK(restricted.lfgDungeonEntry == 0);
+    CHECK(restricted.lfgRestricted);
+
+    // Both bits, which is what a server writes for a finder group.
+    const GroupListData both = parsed(groupList(0x0C, fourOthers(), 0x1002, true), ok);
+    REQUIRE(ok);
+    CHECK(both.lfgDungeonEntry == 285);
+    CHECK(both.lfgRestricted);
+
+    // The finder bit alone: a finder group, unrestricted.
+    const GroupListData finder = parsed(groupList(0x08, fourOthers(), 0x1002, true), ok);
+    REQUIRE(ok);
+    CHECK(finder.lfgDungeonEntry == 285);
+    CHECK_FALSE(finder.lfgRestricted);
+
+    // And a party has neither.
+    const GroupListData party = parsed(groupList(0x00, fourOthers(), 0x1001, false), ok);
+    REQUIRE(ok);
+    CHECK_FALSE(party.lfgRestricted);
+}
+
+TEST_CASE("a worldport forgets the finder dungeon only ungrouped and off its map", "[group-list]") {
+    // No one in the party slots (the player's own subgroup), a dungeon with a
+    // row, and the new map not its map.
+    using wowee::game::GroupMember;
+    using wowee::game::worldportForgetsLfgDungeon;
+    constexpr uint64_t kSelf = 0x10;
+    GroupListData party;
+    party.lfgDungeonEntry = 285;
+    party.subGroup = 0;
+
+    // Alone in the group, ported off the dungeon's map: forgotten.
+    CHECK(worldportForgetsLfgDungeon(party, kSelf, 43u, 1));
+    // On its map: kept.
+    CHECK_FALSE(worldportForgetsLfgDungeon(party, kSelf, 43u, 43));
+    // No LFGDungeons row: kept.
+    CHECK_FALSE(worldportForgetsLfgDungeon(party, kSelf, std::nullopt, 1));
+    // No dungeon: nothing to forget.
+    GroupListData none = party;
+    none.lfgDungeonEntry = 0;
+    CHECK_FALSE(worldportForgetsLfgDungeon(none, kSelf, 43u, 1));
+
+    // Another member in the player's subgroup fills a party slot: kept.
+    GroupMember other;
+    other.guid = 0x20;
+    other.subGroup = 0;
+    party.members.push_back(other);
+    CHECK_FALSE(worldportForgetsLfgDungeon(party, kSelf, 43u, 1));
+    // One in another subgroup of a raid does not.
+    party.members.back().subGroup = 3;
+    CHECK(worldportForgetsLfgDungeon(party, kSelf, 43u, 1));
+    // Nor does the player's own entry, should a roster list it.
+    party.members.back().guid = kSelf;
+    party.members.back().subGroup = 0;
+    CHECK(worldportForgetsLfgDungeon(party, kSelf, 43u, 1));
 }

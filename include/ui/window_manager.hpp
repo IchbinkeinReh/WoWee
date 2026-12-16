@@ -3,7 +3,8 @@
 // Owns all NPC interaction windows, popup dialogs, and misc
 // overlay UI: loot, gossip, quest, vendor, trainer, mail, bank,
 // auction house, barber, stable, taxi, escape menu, death screen,
-// achievements, GM ticket, books, titles.
+// instance lockouts, achievements, GM ticket, books, titles,
+// equipment sets, skills.
 // ============================================================
 #pragma once
 #include "ui/ui_services.hpp"
@@ -35,20 +36,43 @@ public:
     // Callback type for resolving spell icons (spellId, assetMgr) → VkDescriptorSet
     using SpellIconFn = std::function<VkDescriptorSet(uint32_t, pipeline::AssetManager*)>;
 
+    // ---- NPC interaction windows ----
+
+    // ---- Mail and banking ----
+
+    // ---- Popup / overlay windows ----
+    /// The game handler is only for the Help button, which has to reach
+    /// FrameXML's help frame when that element is handed over.
+    void renderInstanceLockouts(game::GameHandler& gameHandler);
+    void renderEquipSetWindow(game::GameHandler& gameHandler);
+    void renderSkillsWindow(game::GameHandler& gameHandler);
+
     // ---- State owned by this manager ----
+
+    // Instance lockouts
+    bool showInstanceLockouts_ = false;
+
+    // Skills / Professions
+    bool showSkillsWindow_ = false;
+
+    // Titles
+
+    // Equipment Sets
+    bool showEquipSetWindow_ = false;
+
+    // GM Ticket
 
     // Death screen
     static constexpr float kForcedReleaseSec = 360.0f;
 
-
-    bool vendorBagsOpened_ = false;
-    bool guildBankBagsOpened_ = false;
 
     // Barber shop
     struct BarberStyleOption {
         uint32_t entryId = 0;       // BarberShopStyle.dbc ID sent to the server
         uint8_t appearanceId = 0;   // CharSections/geoset variation used by preview
         std::string name;
+        std::string description;    // BarberShopStyle.dbc Description (+0xc)
+        float costModifier = 1.0f;  // its CostModifier (+0x10)
     };
     std::vector<BarberStyleOption> barberHairStyles_;
     std::vector<BarberStyleOption> barberFacialStyles_;
@@ -92,14 +116,25 @@ public:
     BarberSelection barberSelection(game::GameHandler& gameHandler);
 
     /// The interface's own barber panel reads these through LuaServices.
-    /// Selectors follow FrameXML's BarberShopFrameSelector IDs: 1 hair style,
-    /// 2 hair colour, 3 facial hair, 4 skin.
-    bool barberStyleInfo(game::GameHandler& gameHandler, int selector,
-                         std::string& name, bool& isCurrent);
+    /// Selectors follow FrameXML's BarberShopFrameSelector IDs: 1 hair style, 2
+    /// hair colour, 3 facial hair, 4 skin. One selector as
+    /// GetBarberShopStyleInfo answers it: the style's name and description -
+    /// both empty for hair colour, which has none - and its price, the level's
+    /// base times the style's modifier (half the base for a colour).
+    struct BarberStyleInfo {
+        std::string name;
+        std::string description;
+        uint32_t cost = 0;
+        bool isCurrent = false;
+    };
+    bool barberStyleInfo(game::GameHandler& gameHandler, int selector, BarberStyleInfo& out);
     void barberCycleStyle(game::GameHandler& gameHandler, int selector, int direction);
     /// Show the current selection on the character, without sending it.
     void barberPreview(game::GameHandler& gameHandler);
     uint32_t barberTotalCostCopper(game::GameHandler& gameHandler);
+    /// Whether the player's race and gender have a skin style in the shop
+    /// (BarberShopStyle type 3, set as the shop opens).
+    bool barberCanAlterSkin(game::GameHandler& gameHandler);
     void barberResetSelections(game::GameHandler& gameHandler);
     /// Buy the current selection. The Okay button on either barber calls this;
     /// FrameXML's reaches it through ApplyBarberShopStyle.

@@ -30,7 +30,7 @@ enum class FootprintFallback : uint8_t {
 
 /**
  * Short-lived ground decals spawned by authored M2 footfall events.
- * CreatureModelData supplies the original-client mask and physical dimensions.
+ * CreatureModelData supplies the client's mask and physical dimensions.
  */
 class FootprintRenderer {
 public:

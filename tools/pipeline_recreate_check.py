@@ -24,7 +24,7 @@ the pipeline twice and those are what this reads.
 
 Only the first chain in each function is read. A renderer that builds several
 pipelines in one function - the WMO renderer's opaque, transparent and
-wireframe passes, or the M2 renderer's particle, smoke and ribbon ones - is
+wireframe passes, or the M2 renderer's particle and ribbon ones - is
 out of scope here: those are different pipelines rather than one pipeline
 described twice, and telling them apart needs the name each is assigned to.
 """
@@ -42,8 +42,13 @@ def first_chain(src: str):
     if not m:
         return None
     body = re.sub(r"//[^\n]*", "", m.group(1))
-    return [f"{k}({re.sub(r'\s+', ' ', v).strip()})"
-            for k, v in re.findall(r"\.(set\w+)\(([^;]*?)\)\s*\n", body)]
+    # Collapsed outside the f-string: a backslash inside an f-string
+    # expression is a syntax error before Python 3.12.
+    calls = []
+    for k, v in re.findall(r"\.(set\w+)\(([^;]*?)\)\s*\n", body):
+        args = re.sub(r"\s+", " ", v).strip()
+        calls.append(f"{k}({args})")
+    return calls
 
 
 def main() -> int:

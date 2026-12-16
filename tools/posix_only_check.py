@@ -58,6 +58,8 @@ def main():
               + ", ".join(missing))
         return 1
 
+    calls = {name: re.compile(r"(?<![\w:])(?:std::)?%s\s*\(" % re.escape(name))
+             for name in WRAPPED}
     offenders = []
     for base in TREE:
         if not base.is_dir():
@@ -65,7 +67,7 @@ def main():
         for path in sorted(base.rglob("*")):
             if path.suffix not in (".c", ".cpp", ".h", ".hpp", ".mm"):
                 continue
-            rel = str(path.relative_to(ROOT))
+            rel = path.relative_to(ROOT).as_posix()
             try:
                 text = path.read_text(errors="ignore")
             except OSError:
@@ -77,7 +79,11 @@ def main():
                 for name, wrapper in WRAPPED.items():
                     if rel == wrapper:
                         continue
-                    if re.search(r"(?<![\w:])(?:std::)?%s\s*\(" % re.escape(name), raw):
+                    # The name is in any line the pattern matches, so a line
+                    # without it is passed by before the regex - which, built
+                    # anew for every name on every line, was most of this
+                    # sweep's time.
+                    if name in raw and calls[name].search(raw):
                         offenders.append((rel, i + 1, name, wrapper))
 
     print(f"{len(WRAPPED)} POSIX-only function(s) with a portable wrapper\n")

@@ -18,6 +18,9 @@ struct TerrainVertex {
     float normal[3];       // Normal vector
     float texCoord[2];     // Base texture coordinates
     float layerUV[2];      // Layer texture coordinates
+    /// MCCV's colour for this vertex, 1 neutral: the textures are multiplied
+    /// by it. White where the chunk has none.
+    float shading[3];
     uint8_t chunkIndex = 0;    // Which chunk this vertex belongs to
 
     TerrainVertex()  {
@@ -25,8 +28,41 @@ struct TerrainVertex {
         normal[0] = normal[1] = normal[2] = 0.0f;
         texCoord[0] = texCoord[1] = 0.0f;
         layerUV[0] = layerUV[1] = 0.0f;
+        shading[0] = shading[1] = shading[2] = 1.0f;
     }
 };
+
+/// How the 3.3.5a client maps a chunk's textures: the layers' textures once
+/// every 1/8 of a chunk - a quad, 4.1667 yards, the scale being 1 / the
+/// client's code - and the alpha maps (and MCSH) exactly once over the chunk, 0
+/// at its corner to 1 at the far one, with no half texel inset.
+inline constexpr float kTerrainTextureRepeatsPerChunk = 8.0f;
+inline float terrainLayerUV(float vertexOffset) { return vertexOffset / 8.0f; }
+
+/// MCLY flags the client draws by: 0x40 the layer's texture scrolls, 0x80 the
+/// layer is drawn with the lighting off.
+inline constexpr uint32_t kTerrainLayerAnimated = 0x40;
+inline constexpr uint32_t kTerrainLayerUnlit = 0x80;
+
+/// A scrolling layer's texture offset after `seconds` (MCLY flag 0x40). The
+/// client keeps one offset a direction, adds the direction times the frame time
+/// to it each frame and sets a component that reaches 64 back to 0. The texture
+/// is moved by that over the speed's divisor ((flags >> 3) & 7 picks 64) in
+/// texture repeats: the offset's y moves u and its x moves v, since u runs
+/// along the world's Y, both against the direction's sign. The terrain shader
+/// does the same with the frame time.
+inline glm::vec2 terrainLayerAnimOffset(uint32_t flags, float seconds) {
+    static constexpr float kDir[8][2] = {{-1, 0}, {-1, 1}, {0, 1}, {1, 1}, {1, 0}, {1, -1}, {0, -1}, {-1, -1}};
+    static constexpr float kDivisor[8] = {64, 48, 32, 16, 8, 4, 2, 1};
+    if ((flags & kTerrainLayerAnimated) == 0) return glm::vec2(0.0f);
+    const float* dir = kDir[flags & 7u];
+    glm::vec2 acc(dir[0] * seconds, dir[1] * seconds);
+    for (int c = 0; c < 2; ++c) {
+        if (dir[c] > 0.0f) acc[c] = acc[c] - 64.0f * static_cast<float>(static_cast<int>(acc[c] / 64.0f));
+    }
+    const float divisor = kDivisor[(flags >> 3) & 7u];
+    return glm::vec2(-acc.y, -acc.x) / divisor;
+}
 
 /**
  * Triangle index (3 vertices)
@@ -39,7 +75,6 @@ using TerrainIndex = uint32_t;
 struct ChunkMesh {
     std::vector<TerrainVertex> vertices;
     std::vector<TerrainIndex> indices;
-    bool bigAlpha = false;
 
     // Chunk position in world space
     float worldX;
@@ -57,6 +92,13 @@ struct ChunkMesh {
         std::vector<uint8_t> alphaData;  // 64x64 alpha map
     };
     std::vector<LayerInfo> layers;
+
+    /// MCSH, 64x64, one byte a texel: 0 shadowed, 255 lit. Empty for none.
+    std::vector<uint8_t> shadowMap;
+
+    /// The map's MPHD flag 0x4: Terrain1's weighted variants lay the layers
+    /// over the base by their summed alpha instead of one over another.
+    bool weightedLayers = false;
 
     [[nodiscard]] bool isValid() const { return !vertices.empty() && !indices.empty(); }
     [[nodiscard]] size_t getVertexCount() const { return vertices.size(); }
@@ -89,6 +131,12 @@ public:
      * @return Generated mesh (check validChunkCount)
      */
     static TerrainMesh generate(const ADTTerrain& terrain);
+
+    /// One chunk's mesh, the same generate() makes for it; empty (not
+    /// isValid) for a chunk without heights or out of range. For the ray
+    /// traced scene, which builds it again from the kept ADT rather than
+    /// keeping every tile's mesh.
+    static ChunkMesh generateChunk(const ADTTerrain& terrain, int chunkX, int chunkY);
 
     /**
      * Where a point inside a chunk sits in the world.

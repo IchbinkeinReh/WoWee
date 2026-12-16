@@ -1,12 +1,43 @@
+#include "core/test_frame_shot.hpp"
+#include "core/load_stage.hpp"
+#include "core/stall_report.hpp"
+#include "core/pointer_speed.hpp"
+#include "core/platform.hpp"
 #include "core/application.hpp"
+#include "rendering/frustum.hpp"
+#include "rendering/vk_utils.hpp"
+#include "rendering/model_frame_view.hpp"
+#include "core/rt_session_marker.hpp"
+#include "core/cache_root.hpp"
+#include "core/config_paths.hpp"
+#include "core/world_settle.hpp"
+#include "core/cinematic_player.hpp"
+#include "game/mount_special.hpp"
+#include "game/mover_keys.hpp"
+#include "game/stand_state_rules.hpp"
+#include "game/game_utils.hpp"
+#include "game/mover_mode.hpp"
+#include "game/dressing_room.hpp"
+#include "game/player_display_flags.hpp"
+#include "game/protocol_constants.hpp"
+#include "game/vehicle_camera.hpp"
+#include "game/vehicle_mover.hpp"
 #include "core/frame_pacer.hpp"
 #include "core/env_flag.hpp"
 #include "core/character_paths.hpp"
+#include "ui/safe_area.hpp"
 #include "ui/settings_schema.hpp"
+#include "ui/settings_i18n.hpp"
+#include "rendering/swim_effects.hpp"
+#include "rendering/camera_smooth.hpp"
 #include "pipeline/m2_asset_loader.hpp"
 #include "core/coordinates.hpp"
+#include "core/app_clock.hpp"
 #include "ui/minimap_projection.hpp"
 #include "core/profiler.hpp"
+#include "core/frame_profiler.hpp"
+#include "core/slow_step.hpp"
+#include <future>
 #include "core/npc_interaction_callback_handler.hpp"
 #include "core/audio_callback_handler.hpp"
 #include "core/entity_spawn_callback_handler.hpp"
@@ -15,17 +46,26 @@
 #include "core/world_entry_callback_handler.hpp"
 #include "core/ui_screen_callback_handler.hpp"
 #include "game/spell_classification.hpp"
+#include "rendering/swim_pitch.hpp"
 #include "rendering/animation/animation_ids.hpp"
+#include "rendering/animation/jump_landing.hpp"
+#include "rendering/animation/mover_event.hpp"
+#include "rendering/unit_model_events.hpp"
 #include "rendering/animation_controller.hpp"
+#include "rendering/movement_limits.hpp"
 #include <bit>
 #include <unordered_set>
 #include <cmath>
 #include <chrono>
 #include <limits>
 #include <utility>
+#include <glm/gtc/constants.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 #include "core/logger.hpp"
 #include "core/memory_monitor.hpp"
 #include "rendering/renderer.hpp"
+#include "rendering/fishing_line.hpp"
+#include "rendering/spell_visual_system.hpp"
 #include "rendering/loot_sparkles.hpp"
 #include "rendering/vk_context.hpp"
 #include "audio/npc_voice_manager.hpp"
@@ -49,18 +89,25 @@
 #include "rendering/world_map.hpp"
 #include "ui/framexml_takeover.hpp"
 #include "ui/keybinding_manager.hpp"
-#include "rendering/quest_marker_renderer.hpp"
+#include "rendering/quest_giver_markers.hpp"
+#include "audio/ui_sound_manager.hpp"
+#include "game/quest_giver_status.hpp"
+#include "game/minimap_tracking.hpp"
 #include "rendering/footprint_renderer.hpp"
 #include "rendering/loading_screen.hpp"
+#include "rendering/world_text_renderer.hpp"
 #include "audio/music_manager.hpp"
 #include "audio/footstep_manager.hpp"
-#include "audio/activity_sound_manager.hpp"
 #include "audio/audio_engine.hpp"
+#include "ui/screen_keyboard_sync.hpp"
+#include "ui/android_ime.hpp"
 #include "addons/lua_api_registrations.hpp"
 #include "audio/audio_coordinator.hpp"
 #include "addons/addon_manager.hpp"
+#include "addons/lua_taint.hpp"
 #include "addons/lua_api_helpers.hpp"
 #include <imgui.h>
+#include <imgui_internal.h>
 #include "pipeline/m2_loader.hpp"
 #include "pipeline/wmo_loader.hpp"
 #include "pipeline/wmo_group_path.hpp"
@@ -73,19 +120,31 @@
 #include "core/gamepad.hpp"
 #include "addons/lua_api_registrations.hpp"
 #include "core/data_paths.hpp"
+#include "core/data_prompt.hpp"
+#include "pipeline/data_stream.hpp"
+#include "pipeline/stream_wait.hpp"
+#include "core/env.hpp"
 #include "ui/ui_services.hpp"
 #include "auth/auth_handler.hpp"
 #include "game/game_handler.hpp"
+#include "game/idle_steps.hpp"
+#include "game/spell_handler.hpp"
 #include "game/chat_handler.hpp"
 #include "game/faction_hostility.hpp"
+#include "game/car_ride.hpp"
 #include "game/transport_manager.hpp"
 #include "game/world.hpp"
 #include "game/expansion_profile.hpp"
 #include "game/packet_parsers.hpp"
 #include "pipeline/asset_inventory.hpp"
+#include "pipeline/mpq_archive_set.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/dbc_layout.hpp"
 #include "pipeline/spell_icon_paths.hpp"
+#include "mcp/gate.hpp"
+#ifndef WOWEE_MOBILE
+#include "mcp/server.hpp"
+#endif
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -99,7 +158,12 @@
 #include <filesystem>
 #include <fstream>
 
+#include <tuple>
 #include <thread>
+#ifdef WOWEE_VR
+#include "ui/scene_pick.hpp"
+#include "vr/vr_runtime.hpp"
+#endif
 #ifdef __linux__
 #include <sched.h>
 #include <pthread.h>
@@ -118,6 +182,380 @@ namespace wowee {
 namespace core {
 
 namespace {
+
+
+// Where another unit's jump leaves the sync loop's locomotion choice this
+// frame (airborneAnimSync): true while the jump's animations hold it - Fall
+// started for a unit in the air without one; refresh set for a unit down
+// again but still in an airborne loop, or whose landing a movement packet
+// cut short, whose locomotion must be picked although nothing else changed.
+// The instance is the one the unit's animations play on: a mounted player's
+// mount.
+bool jumpHoldsAnimation(rendering::CharacterRenderer& charRenderer, uint32_t instanceId,
+                        const game::Entity& entity, bool flying, bool locomotionAsked,
+                        bool& refresh) {
+    uint32_t curAnim = 0;
+    float curT = 0.0f, curDur = 0.0f;
+    if (!charRenderer.getAnimationState(instanceId, curAnim, curT, curDur) ||
+        curAnim == rendering::anim::DEATH) {
+        return false;
+    }
+    switch (rendering::airborneAnimSync(entity.isAirborne(), curAnim, flying, locomotionAsked)) {
+        case rendering::AirborneAnimSync::Hold:
+            return true;
+        case rendering::AirborneAnimSync::Fall:
+            if (charRenderer.hasAnimation(instanceId, rendering::anim::FALL)) {
+                charRenderer.playAnimation(instanceId, rendering::anim::FALL, /*loop=*/true);
+            }
+            return true;
+        case rendering::AirborneAnimSync::Refresh:
+            refresh = true;
+            return false;
+        case rendering::AirborneAnimSync::None:
+            break;
+    }
+    return false;
+}
+
+// The body another unit is drawn at, as Renderer draws the player's (see
+// body_yaw.hpp), and the shuffle it plays turning on the spot. Nothing stamps
+// +0xabc for a unit that is not the player's own, so its body takes its facing
+// - the eased one, the client's - whole each frame: only strafing turns it
+// aside, SpineLow taking half the look back and the head the rest. What it
+// turns standing still, or a turn key it holds, shuffles its feet; the shuffle
+// starts only from its stand, as the client turns it down over an emote or a
+// cast and the combat stance is asked first, and stops back into the stand.
+// Returns the body yaw, in the render yaw's frame `facing` is given in. The
+// transport a unit stands on, for its body to turn with (turnUnitBody).
+uint64_t unitRideGuidOf(game::GameHandler& gh, uint64_t guid) {
+    const auto& attached = gh.transportAttachmentsRef();
+    const auto it = attached.find(guid);
+    return it != attached.end() ? it->second.transportGuid : 0;
+}
+const game::ActiveTransport* unitRideOf(game::GameHandler& gh, uint64_t guid) {
+    const uint64_t rideGuid = unitRideGuidOf(gh, guid);
+    auto* transports = gh.getTransportManager();
+    return (rideGuid != 0 && transports) ? transports->getTransport(rideGuid) : nullptr;
+}
+
+float turnUnitBody(rendering::CharacterRenderer& cr, uint32_t instanceId,
+                   EntitySpawner::UnitBody& body, float facing, uint32_t moveFlags,
+                   float deltaTime, bool snap, bool mayShuffle, uint32_t mountInstance,
+                   const game::ActiveTransport* ride = nullptr, uint64_t rideGuid = 0) {
+    namespace by = rendering::body_yaw;
+    if (body.instanceId != instanceId) {
+        body = {};
+        body.instanceId = instanceId;
+        body.state.body = by::wrap(facing);
+        body.hasSpine = cr.hasKeyBone(instanceId, 4);
+        body.hasHead = cr.hasKeyBone(instanceId, 6);
+    }
+    // A passenger's facing is the transport's plus its own on it: as a zeppelin
+    // turns in a curve, the facing of everyone standing on its deck turns with
+    // it, and so does the body under that facing. Measured in the world, the
+    // body lagged the deck's turn and the lag read as a turn on the spot -
+    // every passenger shuffled its feet through the curve.
+    if (ride && body.rideGuid == rideGuid) {
+        body.state.body = by::wrap(body.state.body + core::coords::normalizeAngleRad(ride->facing - body.rideFacing));
+    }
+    body.rideGuid = ride ? rideGuid : 0;
+    body.rideFacing = ride ? ride->facing : 0.0f;
+    by::Input in;
+    in.facing = facing;
+    in.dt = deltaTime;
+    in.moveFlags = moveFlags;
+    in.catchUpSeconds = 1.0e6f;  // +0xabc never stamped: the whole lag
+    in.snap = snap;
+    in.hasSpine = body.hasSpine;
+    in.hasHead = body.hasHead;
+    in.halveSpine = true;
+    const by::Result r = by::update(body.state, in);
+    // On a mount the spine keeps its pose (+0x98c), the head looks on.
+    cr.setInstanceTorsoYaw(instanceId, mountInstance != 0 ? 0.0f : r.spineYaw, r.headYaw);
+
+    // The model it shows, its mount's where it rides, shuffles.
+    const uint32_t shown = mountInstance != 0 ? mountInstance : instanceId;
+    const by::TurnShuffle want = by::turnShuffle(moveFlags, r.step, mayShuffle);
+    body.turning = want != by::TurnShuffle::None;
+    body.turningLeft = want == by::TurnShuffle::Left;
+    uint32_t wantAnim = want == by::TurnShuffle::Left  ? rendering::anim::SHUFFLE_LEFT
+                      : want == by::TurnShuffle::Right ? rendering::anim::SHUFFLE_RIGHT : 0;
+    if (wantAnim != 0 && !cr.hasAnimation(shown, wantAnim)) wantAnim = 0;
+    uint32_t cur = 0;
+    float curTime = 0.0f, curDuration = 0.0f;
+    if (cr.getAnimationState(shown, cur, curTime, curDuration)) {
+        const bool shuffling = cur == rendering::anim::SHUFFLE_LEFT || cur == rendering::anim::SHUFFLE_RIGHT;
+        if (wantAnim != 0 && cur != wantAnim && (cur == rendering::anim::STAND || shuffling)) {
+            cr.playAnimation(shown, wantAnim, /*loop=*/true);
+        } else if (wantAnim == 0 && shuffling) {
+            cr.playAnimation(shown, rendering::anim::STAND, /*loop=*/true);
+        }
+    }
+    return body.state.body;
+}
+
+// The movement flags the client reads for another unit: its last packet's, with
+// forward for one moved along a spline, whose packets carry none, and swimming
+// or flying as the sync tracks them.
+uint32_t unitBodyFlags(const game::Entity& entity, bool moving, bool swimming, bool flying) {
+    namespace by = rendering::body_yaw;
+    uint32_t flags = entity.getReportedMoveFlags();
+    if (!moving) flags &= ~(by::kForward | by::kBackward | by::kStrafe);
+    else if ((flags & (by::kForward | by::kBackward | by::kStrafe)) == 0) flags |= by::kForward;
+    if (swimming) flags |= by::kSwimming;
+    if (flying) flags |= by::kFlying;
+    return flags;
+}
+
+// The ground between `top` and `bottom` (render space) and its normal: the
+// highest of the terrain (its normal from two neighbouring heights), a WMO
+// floor and an M2 floor (taken as level). wowee keeps no movement ground
+// normal, so this stands in.
+std::optional<rendering::mount_transition::GroundHit> groundUnder(rendering::Renderer* renderer,
+                                                                  const glm::vec3& top, const glm::vec3& bottom) {
+    if (!renderer) return std::nullopt;
+    std::optional<float> best;
+    glm::vec3 normal(0.0f, 0.0f, 1.0f);
+    auto consider = [&](std::optional<float> z, const glm::vec3& n) {
+        if (z && *z <= top.z && *z >= bottom.z && (!best || *z > *best)) {
+            best = z;
+            normal = n;
+        }
+    };
+    if (auto* terrain = renderer->getTerrainManager()) {
+        const auto z = terrain->getHeightAt(top.x, top.y);
+        const auto zx = terrain->getHeightAt(top.x + 0.5f, top.y);
+        const auto zy = terrain->getHeightAt(top.x, top.y + 0.5f);
+        glm::vec3 n(0.0f, 0.0f, 1.0f);
+        if (z && zx && zy) n = glm::normalize(glm::vec3((*z - *zx) * 2.0f, (*z - *zy) * 2.0f, 1.0f));
+        consider(z, n);
+    }
+    if (auto* wmo = renderer->getWMORenderer()) consider(wmo->getFloorHeight(top.x, top.y, top.z), glm::vec3(0.0f, 0.0f, 1.0f));
+    if (auto* m2 = renderer->getM2Renderer()) consider(m2->getFloorHeight(top.x, top.y, top.z), glm::vec3(0.0f, 0.0f, 1.0f));
+    if (!best) return std::nullopt;
+    const float span = top.z - bottom.z;
+    return rendering::mount_transition::GroundHit{
+        .fraction = span > 0.0f ? (top.z - *best) / span : 0.0f, .normal = normal};
+}
+
+// Another unit's swimming or flying tilt (swim_pitch::otherUnit): the pitch its
+// last movement packet carried, while its flags say forward or back.
+float unitSwimTilt(const game::GameHandler& gh, const game::Entity& entity, uint64_t guid, bool swimmingOrFlying) {
+    namespace by = rendering::body_yaw;
+    const bool forwardOrBack = (entity.getReportedMoveFlags() & (by::kForward | by::kBackward)) != 0;
+    return rendering::swim_pitch::otherUnit(swimmingOrFlying, forwardOrBack, gh.vehicleRoster().pitch(guid));
+}
+
+// UNIT_FIELD_BYTES_1 byte 3: the unit's animation tier, which the client picks
+// the animations it is asked by.
+uint8_t unitAnimationTier(const game::Entity& entity) {
+    const uint16_t index = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_1);
+    return index == 0xFFFF ? 0 : static_cast<uint8_t>(entity.getField(index) >> 24);
+}
+
+// What a unit's move spline says of it (+0xbc): flying, falling (0x200) or
+// arcing - in the air where it falls - and hovering as the client has it: on a
+// flying spline, else MOVEMENTFLAG_HOVER, else (not on a falling one) gravity
+// off (0x400).
+void unitSplineState(rendering::upper_body::Unit& u, game::GameHandler& gh, uint64_t guid, uint32_t moveFlags) {
+    const uint32_t spline = gh.moveSplineFlags(guid).value_or(0u);
+    u.splineFlying = (spline & 0x2000u) != 0;
+    u.splineFalling = (spline & 0xa00u) != 0;
+    if ((spline & 0x200u) != 0) u.leaping = true;
+    const bool fallingSpline = (spline & 0x200u) != 0;
+    u.hovering = u.splineFlying || (moveFlags & 0x40000000u) != 0 || (!fallingSpline && (moveFlags & 0x400u) != 0);
+}
+
+// What the client reads of another unit for its upper body: its movement flags
+// as the client reads them, falling, turning on the spot, its stand state, its
+// mount, its cast or channel (+0xa38 0x400 is a cast with a cast time), its
+// melee target, its ranged weapon out, whether its model moves only as a whole
+// (CreatureModelData Flags 0x8), and the pose it rides in. Falling far
+// (MOVEMENTFLAG_FALLING_FAR).
+constexpr uint32_t kMoveFallingFar = 0x2000;
+
+rendering::upper_body::Unit unitAnimationState(game::GameHandler& gh, EntitySpawner& spawner,
+                                               uint64_t guid, const game::Unit& unit, uint32_t moveFlags,
+                                               bool turning, std::optional<uint32_t> riderPose) {
+    namespace ub = rendering::upper_body;
+    ub::Unit u;
+    u.moveFlags = moveFlags | (unit.isFallingByFlags() ? ub::kMoveFalling : 0u);
+    u.leaping = unit.isAirborne();
+    u.turningInPlace = turning;
+    u.standState = unit.getStandState();
+    u.mounted = unit.getMountDisplayId() != 0;
+    if (const auto* cast = gh.getUnitCastState(guid)) {
+        u.channeling = cast->isChannel;
+        u.castTimed = !cast->isChannel && cast->timeTotal > 0.0f;
+    }
+    u.autoAttacking = gh.getUnitMeleeTarget(guid) != 0;
+    u.rangedDrawn = spawner.unitSheathState(guid) == SheathState::Ranged;
+    u.wholeBodyOnly = (spawner.creatureModelFlags(unit.getDisplayId()).value_or(0) & 0x8u) != 0;
+    u.riding = riderPose.has_value();
+    if (riderPose) u.riderPose = *riderPose;
+    u.alive = unit.getHealth() > 0;
+    // What its base animation reads besides: feigning death, its walk speed,
+    // stealth (UNIT_FIELD_BYTES_1 byte 2 0x2), hovering or gravity off, its
+    // weapons' ready, and its emote state's animation.
+    if (const uint16_t f2 = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS_2); f2 != 0xFFFF)
+        u.feignDeath = (unit.getField(f2) & 0x1u) != 0;
+    if (const uint16_t b1 = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_1); b1 != 0xFFFF)
+        u.stealthed = ((unit.getField(b1) >> 16) & 0x2u) != 0;
+    u.walkSpeed = unit.getMovementSpeeds().walk;
+    unitSplineState(u, gh, guid, unit.getReportedMoveFlags());
+    u.meleeReady = spawner.unitMeleeReady(guid);
+    u.rangedSubClass = spawner.unitRangedSubClass(guid);
+    // Not a state with Emotes Flags 0x2000 - working, mining, dancing - while it is
+    // spoken to.
+    if (const uint32_t emote = unit.getNpcEmoteState(); emote != 0 &&
+        (gh.getInteractionObject() != guid ||
+         (rendering::AnimationController::getEmoteFlagsByEmotesId(emote) & 0x2000u) == 0)) {
+        if (const uint32_t anim = rendering::AnimationController::getEmoteAnimByEmotesId(emote); anim != 0)
+            u.emoteStateAnim = anim;
+    }
+    // UNIT_FIELD_FLAGS: may loot (0x10000000 clear), loots, in combat.
+    if (const uint16_t f = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS); f != 0xFFFF) {
+        const uint32_t flags = unit.getField(f);
+        u.canLoot = (flags & 0x10000000u) == 0;
+        u.looting = (flags & 0x400u) != 0;
+        u.inCombat = (flags & 0x800u) != 0;
+    }
+    u.inCombat = u.inCombat || u.autoAttacking;
+    // A vehicle that casts as a whole (VehicleFlags 0x10000).
+    u.vehicleCastOnly = (spawner.vehicleFlags(guid) & 0x10000u) != 0;
+    // +0xa38 0x200: it began a repeating spell (AttributesEx2 0x20); nothing
+    // clears another unit's.
+    auto& body = spawner.getUnitBodies()[guid];
+    if (const auto* cast = gh.getUnitCastState(guid);
+        cast && cast->casting && (gh.getSpellAttributesEx2(cast->spellId) & 0x20u) != 0)
+        body.autoRepeat = true;
+    u.autoRepeat = body.autoRepeat;
+    return u;
+}
+
+// What the client read of a unit's spells: the loop its cast or channel holds
+// it in, and the state kit animating it.
+void unitKitAnimationState(rendering::upper_body::Unit& u, rendering::SpellVisualSystem* svs, uint64_t guid,
+                           uint32_t castSpellId, uint32_t channelSpellId) {
+    if (!svs) return;
+    // +0xa38 0x400: casting a spell whose PrecastKit animates the unit.
+    u.castTimed = castSpellId != 0 && svs->castAnimations(castSpellId).animates();
+    if (const auto loop = svs->castLoop(castSpellId, channelSpellId)) {
+        u.castLoopAnim = loop->anim;
+        u.castLoopKitFlags = loop->kitFlags;
+    }
+    if (const auto kit = svs->unitKitAnimation(guid)) {
+        u.kitAnim = kit->anim;
+        u.kitAnimTiered = kit->tiered;
+    }
+    if (const auto death = svs->unitDeathKit(guid)) {
+        u.deathKitAnim = death->anim;
+        u.deathKitFlags = death->kitFlags;
+    }
+}
+
+uint32_t unitChannelSpell(const game::Entity& entity) {
+    const uint16_t index = game::fieldIndex(game::UF::UNIT_CHANNEL_SPELL);
+    return index == 0xFFFF ? 0 : entity.getField(index);
+}
+
+// A unit on the traced water's waves ("Ride the waves", Renderer::
+// updateWaveRide), drawn only: swimming, it rides them where it swims; aboard
+// a ship that rides them, it rides with the ship. `drawnAt` is where the sync
+// placed its model (on a mount, the rider up on the saddle); nothing is
+// written back.
+void feedUnitWaveRide(rendering::Renderer& renderer, EntitySpawner& spawner, uint64_t guid, uint32_t instanceId,
+                      const game::Unit& unit, const glm::vec3& feet, bool dead) {
+    auto* gh = Application::getInstance().getGameHandler();
+    if (dead || !gh) return;
+    constexpr uint32_t kSwimming = static_cast<uint32_t>(game::MovementFlags::SWIMMING);
+    const bool swimming =
+        (unit.getReportedMoveFlags() & kSwimming) != 0 || spawner.getCreatureSwimmingState().count(guid) > 0;
+    const auto& attachments = gh->transportAttachmentsRef();
+    const auto attached = attachments.find(guid);
+    const uint64_t transportGuid = attached != attachments.end() ? attached->second.transportGuid : 0;
+    const auto* mount = spawner.getRemotePlayerMount(guid);
+    renderer.rideWavesUnit(guid, instanceId, mount ? mount->instanceId : 0u, feet, swimming, transportGuid);
+}
+
+// Another unit's animation tier and what the client reads of it, onto its
+// instance, from what the sync has worked out of how it moves. A unit's
+// ripples, within reach of the character: the client's every unit in liquid, at
+// its own scale and collision height. Out to 150 yards
+// (rendering::SwimEffects::kUnitRippleRange): at 60 a swimmer across a lake or
+// a canal left the water still. Over the traced water, whose sprite ripples are
+// not drawn, the unit disturbs the traced surface as the character does there
+// (Renderer::unitInRtWater), to the same range. A rider's are its mount's, at
+// the mount's feet: at its own, up on the seat, a mount wading left the water
+// still.
+void feedUnitRipple(rendering::Renderer& renderer, EntitySpawner& spawner, uint64_t guid, uint32_t instanceId,
+                    const game::Unit& unit, const glm::vec3& feet, bool moving, bool dead, float deltaTime) {
+    // The ride on the waves first: it wants every unit in the sync, not only
+    // those in the water within the ripples' reach.
+    feedUnitWaveRide(renderer, spawner, guid, instanceId, unit, feet, dead);
+    auto* swim = renderer.getSwimEffects();
+    auto* water = renderer.getWaterRenderer();
+    if (dead || !swim || !water) return;
+    const glm::vec3 away = feet - renderer.getCharacterPosition();
+    constexpr float kRange = rendering::SwimEffects::kUnitRippleRange;
+    if (glm::dot(away, away) > kRange * kRange) return;
+    const auto waterZ = rendering::liquid_query::surfaceOverUnit(renderer.liquidWorld(), feet);
+    if (!waterZ || *waterZ <= feet.z) return;
+    if (!swim->surfaceRipplesShown()) {
+        constexpr uint32_t kSwimming = static_cast<uint32_t>(game::MovementFlags::SWIMMING);
+        const bool swimming = (unit.getReportedMoveFlags() & kSwimming) != 0 ||
+                              spawner.getCreatureSwimmingState().count(guid) > 0;
+        renderer.unitInRtWater(guid, instanceId, feet, *waterZ, moving, swimming);
+        return;
+    }
+    const auto size = spawner.unitRippleSize(unit);
+    swim->unitInWater(guid, feet, *waterZ, moving, unit.getMoveSpeed(), unit.getModelFacing(), size.first,
+                      size.second, deltaTime);
+}
+
+void syncUnitAnimation(rendering::CharacterRenderer& cr, game::GameHandler& gh, EntitySpawner& spawner,
+                       rendering::SpellVisualSystem* svs, uint64_t guid, uint32_t instanceId, const game::Unit& unit,
+                       bool moving, bool swimming, bool flying, uint32_t mountInstance) {
+    cr.setAnimationTier(instanceId, unitAnimationTier(unit));
+    // The mount under it, which plays what the unit is asked.
+    cr.setRiderMount(instanceId, mountInstance);
+    cr.setRiderSeat(instanceId, mountInstance);
+    const bool riding = mountInstance != 0;
+    const auto& body = spawner.getUnitBodies()[guid];
+    auto state = unitAnimationState(gh, spawner, guid, unit, unitBodyFlags(unit, moving, swimming, flying),
+                                    body.turning,
+                                    riding ? std::optional(spawner.riderPose(guid, instanceId)) : std::nullopt);
+    state.turningLeft = body.turningLeft;
+    const auto* cast = gh.getUnitCastState(guid);
+    unitKitAnimationState(state, svs, guid, cast && cast->casting && !cast->isChannel ? cast->spellId : 0u,
+                          unitChannelSpell(unit));
+    cr.setUnitAnimationState(instanceId, state);
+}
+
+// The height a moving unit is drawn at over the floor found under it. On the
+// ground it is set on the floor. Falling, the client moves it by gravity and
+// stops it only where it meets the ground: kept above the floor, not pulled
+// down onto it, so a jump rises and comes down instead of sliding along the
+// ground.
+float heightOverFloor(const game::Entity& entity, float z, float floorZ) {
+    return entity.isFallingByFlags() ? std::max(z, floorZ) : floorZ;
+}
+
+// Whether a moving unit is drawn on the floor found under it, or where its
+// movement puts it.
+//
+// The client moves another unit each frame in the movement state's update. On a spline
+// it takes the point the spline gives for the time and the client sets the unit
+// there as it is - no collision and no floor below it - for every unit but the
+// one the player moves. Moved on by its flags instead - another player between
+// its packets - the same the client sends it through the collision, which keeps
+// it on the ground it walks over; the floor found here stands in for that.
+//
+// A unit moved towards a packet's position is not moved by the client at all
+// (it is set where the packet says), so it keeps the packet's height as well.
+bool unitOnFloorWhileMoving(const game::Entity& entity) {
+    return entity.isMovingByFlags();
+}
 
 std::optional<float> movingEntityFloor(rendering::Renderer* renderer,
                                         const glm::vec3& renderPos,
@@ -207,6 +645,32 @@ std::optional<float> movingEntityFloor(rendering::Renderer* renderer,
     return best;
 }
 
+/// movingEntityFloor for one unit, asked every frame near the camera and
+/// every third frame past 40 yards, where a frame-old floor cannot be seen:
+/// in Dalaran every walker below a WMO floor sent a ray through the city a
+/// frame, a few hundred of them. A unit that has moved more than a yard and a
+/// half since asks at once wherever it is.
+std::optional<float> unitMovingFloor(uint64_t guid, rendering::Renderer* renderer,
+                                     const glm::vec3& renderPos,
+                                     const std::optional<glm::vec3>& previousRenderPos,
+                                     uint32_t frameNo) {
+    struct Last { glm::vec2 xy; std::optional<float> floor; };
+    static std::unordered_map<uint64_t, Last> last;
+    if (last.size() > 4096) last.clear();
+    const rendering::Camera* camera = renderer ? renderer->getCamera() : nullptr;
+    const glm::vec3 eye = camera ? camera->getPosition() : renderPos;
+    const glm::vec3 toEye = renderPos - eye;
+    const bool distant = glm::dot(toEye, toEye) > 40.0f * 40.0f;
+    auto it = last.find(guid);
+    if (distant && it != last.end() && ((guid + frameNo) % 3u) != 0) {
+        const glm::vec2 moved = glm::vec2(renderPos) - it->second.xy;
+        if (glm::dot(moved, moved) < 1.5f * 1.5f) return it->second.floor;
+    }
+    auto floor = movingEntityFloor(renderer, renderPos, previousRenderPos);
+    last[guid] = Last{glm::vec2(renderPos), floor};
+    return floor;
+}
+
 /// A wheel event's travel in clicks of a clicking wheel, which is what the
 /// interface scrolls by.
 ///
@@ -237,38 +701,248 @@ float wheelClicks(float delta, uint64_t timestampNs) {
 #endif
 }
 
+/// The thread the main loop runs on, which is the one SDL's Android pump
+/// sends the lifecycle events from.
+SDL_ThreadID gMainThreadId = 0;
+/// A lifecycle change seen on another thread, for the main loop to act on:
+/// 0 nothing, 1 background, 2 foreground.
+std::atomic<int> gPendingLifecycle{0};
+
+void applyLifecycle(Window* window, bool background, const char* why) {
+    rendering::VkContext* vk = window ? window->getVkContext() : nullptr;
+    if (background) {
+        // SDL leaves the audio running when it is not told to block on pause,
+        // and this client tells it not to (see Window::initialize).
+        audio::AudioEngine::instance().setSuspended(true);
+        if (vk) vk->enterBackground(why);
+    } else {
+        if (vk) vk->enterForeground(why);
+        // As the focus change would leave it: Sound in Background decides
+        // only for a window that lost the focus, and a resumed one has it.
+        audio::AudioEngine::instance().setSuspended(false);
+        // Whether the connection lived through it (WILL_ENTER_FOREGROUND
+        // never gets here, so this is once per return).
+        if (auto* gh = core::Application::getInstance().getGameHandler()) gh->noteResumedFromBackground();
+    }
+}
+
+/// Acts on the app going to the background and coming back as SDL sends the
+/// events, not when a loop gets round to reading them.
+///
+/// The main loop is not the only reader of SDL's queue: the world load, the
+/// terrain warmup and the loading screen each drain it with a loop of their
+/// own and drop whatever is not a quit or a resize. A phone sent to the home
+/// screen during a load lost WILL_ENTER_BACKGROUND that way, kept drawing to a
+/// surface whose window was gone, and came back to a black screen that never
+/// recovered. A watch sees every event whoever polls for it.
+///
+/// On Android SDL sends these from the pump, which runs on the thread that
+/// called SDL_PollEvent - the main thread, between frames - so the Vulkan work
+/// can be done here. Anything that arrives from another thread is left for the
+/// main loop.
+bool SDLCALL lifecycleWatch(void* userdata, SDL_Event* event) {
+    bool background = false;
+    const char* why = nullptr;
+    switch (event->type) {
+        case SDL_EVENT_WILL_ENTER_BACKGROUND: background = true;  why = "WILL_ENTER_BACKGROUND"; break;
+        case SDL_EVENT_DID_ENTER_BACKGROUND:  background = true;  why = "DID_ENTER_BACKGROUND";  break;
+        case SDL_EVENT_WILL_ENTER_FOREGROUND:
+            LOG_WARNING("SDL_EVENT_WILL_ENTER_FOREGROUND");
+            return true;
+        case SDL_EVENT_DID_ENTER_FOREGROUND:  background = false; why = "DID_ENTER_FOREGROUND";  break;
+        case SDL_EVENT_LOW_MEMORY:
+            LOG_WARNING("SDL_EVENT_LOW_MEMORY: the system is short of memory");
+            // The ray tracing's guard offers to switch it off (rt_memory_guard).
+            if (auto* r = core::Application::getInstance().getRenderer()) r->noteSystemLowMemory();
+            // The system may end the app next: what the log holds goes to disk now.
+            Logger::getInstance().flushNow();
+            return true;
+        case SDL_EVENT_TERMINATING:
+            LOG_WARNING("SDL_EVENT_TERMINATING: the system is ending the app");
+            return true;
+        default:
+            return true;
+    }
+    if (SDL_GetCurrentThreadID() != gMainThreadId) {
+        LOG_WARNING(why, " arrived off the main thread; handled next frame");
+        gPendingLifecycle.store(background ? 1 : 2, std::memory_order_release);
+        return true;
+    }
+    applyLifecycle(static_cast<Window*>(userdata), background, why);
+    return true;
+}
+
+/// The interface's edit focus and the on-screen keyboard; see
+/// ScreenKeyboardSync.
+ui::ScreenKeyboardSync gKeyboardSync;
+
+/// Whether the system's keyboard is on the screen: the window's IME inset
+/// where the activity reports it, SDL's own answer where it does not.
+bool screenKeyboardShown(SDL_Window* sdlWindow) {
+    const int reported = ui::reportedImeVisibility();
+    if (reported >= 0) return reported == 1;
+    return sdlWindow && SDL_ScreenKeyboardShown(sdlWindow);
+}
+
 } // namespace
 
 Application* Application::instance = nullptr;
 
-Application::Application() {
+Application::Application() : previousInstance_(instance) {
     instance = this;
 }
 
 Application::~Application() {
     shutdown();
-    instance = nullptr;
+    // Give the global back to the one made before, when it is this one's:
+    // a test holding two sessions at once (each with its own Application)
+    // left the older one with a null instance once the newer was gone.
+    if (instance == this) instance = previousInstance_;
+}
+
+namespace {
+
+/// The interface's text files out of the archives into a folder the addon
+/// manager can read: <cache root>/interface_mpq/interface/... (core::
+/// getCacheRoot: cache/ in the working directory, the caches folder on iOS,
+/// whose working directory is the read-only app bundle). Written again only
+/// when the archives change (a stamp of their names and sizes). Returns the
+/// root to hand the addon manager.
+std::string writeInterfaceFromArchives(const pipeline::AssetManager& am) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::path(core::getCacheRoot()) / "interface_mpq";
+    const auto* set = am.mpqArchives();
+    if (!set) return root.string();
+    std::string stamp = "v1 " + set->archiveDir() + " " + set->locale() + "\n";
+    {
+        std::string loc;
+        for (const auto& p : pipeline::MpqArchiveSet::discoverArchives(set->archiveDir(), loc)) {
+            std::error_code ec;
+            stamp += fs::path(p).filename().string() + " " + std::to_string(fs::file_size(p, ec)) + "\n";
+        }
+    }
+    const fs::path stampPath = root / ".stamp";
+    {
+        std::ifstream in(stampPath, std::ios::binary);
+        std::string have((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (have == stamp) {
+            LOG_INFO("Interface files from the archives: up to date in ", root.string());
+            return root.string();
+        }
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t written = 0, bytes = 0, failed = 0;
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    for (const char* prefix : {"interface\\framexml\\", "interface\\gluexml\\", "interface\\addons\\"}) {
+        for (const std::string& name : am.listFiles(prefix)) {
+            const size_t dot = name.rfind('.');
+            const std::string ext = dot == std::string::npos ? std::string() : name.substr(dot);
+            if (ext != ".lua" && ext != ".xml" && ext != ".toc") continue;
+            const auto data = am.readFile(name);
+            if (data.empty()) continue;
+            std::string rel = name;
+            std::replace(rel.begin(), rel.end(), '\\', '/');
+            const fs::path out = root / rel;
+            fs::create_directories(out.parent_path(), ec);
+            std::ofstream o(out, std::ios::binary | std::ios::trunc);
+            o.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+            if (!o) {
+                // Counted as written before, so a folder that takes nothing
+                // (an app bundle) read as a success and the interface as empty.
+                ++failed;
+                continue;
+            }
+            ++written;
+            bytes += data.size();
+        }
+    }
+    if (failed) {
+        LOG_ERROR("Interface files from the archives: ", failed, " could not be written into ",
+                  fs::absolute(root).string(), " - the interface will be missing them");
+        return root.string();   // no stamp: tried again next start
+    }
+    std::ofstream(stampPath, std::ios::binary | std::ios::trunc) << stamp;
+    LOG_WARNING("Interface files from the archives: ", written, " files (", bytes / 1024, " KB) into ",
+                fs::absolute(root).string(), " in ",
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(),
+                " ms");
+    return root.string();
+}
+
+} // namespace
+
+namespace {
+
+/// The streaming server's file list fetched and its cache made ready: the
+/// cache's mirror of the server's folder, or empty with `error` saying why.
+/// Network and disk only - safe on a thread of its own while nothing reads
+/// the game data yet.
+std::string startStreaming(const core::DataStreamChoice& stream, std::string& error) {
+    if (stream.url.empty()) {
+        error = "no streaming server is set";
+        return {};
+    }
+    pipeline::StreamUrl url;
+    if (!pipeline::parseStreamUrl(stream.url, url, error)) return {};
+    return pipeline::DataStream::instance().start(
+        {stream.url, stream.key}, pipeline::DataStream::defaultCacheRoot(url), error);
+}
+
+}  // namespace
+
+bool Application::worldComing() const {
+    return loadingScreenUp() || (worldLoader_ && worldLoader_->isLoadingWorld());
 }
 
 bool Application::initialize() {
     LOG_INFO("Initializing Wowee Native Client");
+    // The thread whose waits for streamed data are frozen frames.
+    pipeline::stream_wait::markMainThread();
 
     // Initialize memory monitoring for dynamic cache sizing
     core::MemoryMonitor::getInstance().initialize();
 
+#ifdef WOWEE_VR
+    // The headset first: without one there is nothing for this exe to do,
+    // and the runtime has to be there before Vulkan is, since it makes
+    // Vulkan's instance and device (vr/vr_runtime.hpp).
+    {
+        std::string why;
+        if (!vr::Runtime::get().initialize(why)) {
+            vr::reportUnavailable(why);
+            return false;
+        }
+    }
+#endif
+
     // Create window
     WindowConfig windowConfig;
     windowConfig.title = "Wowee";
+#ifdef WOWEE_VR
+    windowConfig.title = "Wowee VR";
+#endif
     windowConfig.width = 1280;
     windowConfig.height = 720;
     // Pace rendering to the display by default. The old 240 FPS default kept
     // the main thread near a full core even while the scene was idle.
     windowConfig.vsync = true;
+#ifdef WOWEE_VR
+    // The interface is laid out at the window's size and shown on the
+    // headset's panel at that resolution: a bigger window is a sharper panel.
+    windowConfig.width = 1920;
+    windowConfig.height = 1080;
+#endif
 
     window = std::make_unique<Window>(windowConfig);
     if (!window->initialize()) {
         LOG_FATAL("Failed to initialize window");
         return false;
+    }
+
+    gMainThreadId = SDL_GetCurrentThreadID();
+    if (!SDL_AddEventWatch(lifecycleWatch, window.get())) {
+        LOG_WARNING("Could not watch for the app's lifecycle events: ", SDL_GetError());
     }
 
     // Controllers, which are a window's business rather than a renderer's:
@@ -277,16 +951,19 @@ bool Application::initialize() {
     {
         auto& pad = core::gamepad();
         pad.init();
-        // UI capture and Lua script dispatch, layered over manager resolution.
-        ui::gamepadControls().setKeyRouter([this](const char* padKey, bool down) {
+        // What a button is bound to is the interface's to say, and the
+        // interface is built after this - so the router asks for it on each
+        // press rather than holding on to it.
+        ui::gamepadControls().setKeyRouter([this](const char* padKey) {
             ui::PadKeyAnswer answer;
             auto* engine = addonManager_ ? addonManager_->getLuaEngine() : nullptr;
             if (!engine) return answer;
-            auto outcome = engine->dispatchPadKey(padKey, down);
+            auto outcome = engine->dispatchPadKey(padKey);
             if (outcome.taken) {
                 answer.kind = ui::PadKeyAnswer::Kind::Taken;
             } else if (!outcome.command.empty()) {
                 answer.kind = ui::PadKeyAnswer::Kind::Command;
+                answer.imguiKey = addons::clientImGuiKeyForBinding(outcome.command);
                 answer.command = std::move(outcome.command);
             }
             return answer;
@@ -309,6 +986,7 @@ bool Application::initialize() {
         LOG_FATAL("Failed to initialize renderer");
         return false;
     }
+    renderer->setSelectionCirclePlace([this](uint64_t guid) { return getSelectionCircle(guid); });
 
     // Create and initialize audio coordinator (owns all audio managers)
     audioCoordinator_ = std::make_unique<audio::AudioCoordinator>();
@@ -338,6 +1016,14 @@ bool Application::initialize() {
     // nothing has been drawn, so entering fullscreen here costs no visible
     // change of mode.
     uiManager->getGameScreen().applySavedDisplayMode(window.get());
+    // And the buildings' surface bumps: the first world load builds every
+    // building it shows with whatever the WMO renderer holds, and the game
+    // screen's own application of them waits until that load is over.
+    uiManager->getGameScreen().applySavedSurfaceDetail(renderer.get());
+    // And the ground clutter's density and distance: the login's own tiles
+    // are prepared before the game screen applies anything, and kept the
+    // default density until they streamed out and back.
+    uiManager->getGameScreen().applySavedGroundClutter(renderer.get());
 
     // Create subsystems
     authHandler = std::make_unique<auth::AuthHandler>();
@@ -360,17 +1046,141 @@ bool Application::initialize() {
 
     // Create game handler with explicit service dependencies
     gameHandler = std::make_unique<game::GameHandler>(gameServices_);
+    // The query caches kept between runs go with this client's other caches
+    // (Library/Caches on iOS), as the client's Cache\WDB\<locale>.
+    gameHandler->setWdbFolder((std::filesystem::path(core::getCacheRoot()) / "WDB").string());
 
     // Try to get WoW data path from environment variable
     const char* dataPathEnv = std::getenv("WOW_DATA_PATH");
     std::string dataPath = dataPathEnv ? dataPathEnv : "./Data";
+
+    // The "streaming" data mode: the installed archives read from a server
+    // through a local chunk cache (pipeline/data_stream). Chosen by a stored
+    // server (core::getDataStream) unless WOWEE_DATA_MODE says otherwise, or
+    // by WOWEE_DATA_MODE=streaming. The cache's mirror of the server's folder
+    // is then read as the game folder, exactly as a local install.
+    {
+        const char* modeEnv = std::getenv("WOWEE_DATA_MODE");
+        const core::DataStreamChoice stream = core::getDataStream();
+        streamChosen_ = core::streamingChosen(modeEnv ? modeEnv : "", stream.url);
+        if (streamChosen_) {
+            std::string error;
+            const std::string mirror = startStreaming(stream, error);
+            if (applyStreamStart(mirror, error)) dataPath = mirror;
+        }
+    }
+
+    openGameData(dataPath, /*atStartup=*/true);
+
+    // Set up UI callbacks
+    setupUICallbacks();
+
+    LOG_INFO("Application initialized successfully");
+    running = true;
+    return true;
+}
+
+bool Application::applyStreamStart(const std::string& mirror, const std::string& error) {
+    // The cache's clear is asked for once (data_stream reset its row in
+    // settings.cfg); the settings were read before this, so the panel's
+    // copy goes back to 0 too, or its next save would ask again.
+    if (uiManager) uiManager->getGameScreen().getSettingsPanel().setSettingValue("streamcacheclear", "0");
+    if (mirror.empty()) {
+        // Kept for the data screen, which says it - this used to reach the
+        // log only, and the screen simply came back.
+        streamError_ = error.empty() ? std::string("the server gave no answer") : error;
+        LOG_ERROR("Streaming game data: ", streamError_);
+        return false;
+    }
+    streamError_.clear();
+    // Everything that looks the data folder up again finds the same.
+    core::setEnvVar("WOW_DATA_PATH", mirror.c_str(), /*overwrite=*/true);
+    if (!std::getenv("WOWEE_DATA_MODE")) core::setEnvVar("WOWEE_DATA_MODE", "mpq", /*overwrite=*/true);
+    return true;
+}
+
+bool Application::startStreamingNow() {
+    if (streamStartThread_.joinable()) return true;   // already on its way
+    // Opened already (a folder found, then forgotten): what the interface
+    // was built on cannot be swapped under it. A restart reads the server.
+    if (assetManager && assetManager->isInitialized()) return false;
+    streamError_.clear();
+    streamStartLoading_ = false;
+    streamStartDone_.store(false, std::memory_order_relaxed);
+    const core::DataStreamChoice stream = core::getDataStream();
+    // Its own thread: an address that does not answer takes the socket's
+    // whole timeout, and the screen says what it is waiting for meanwhile.
+    streamStartThread_ = std::thread([this, stream] {
+        std::string error;
+        std::string mirror = startStreaming(stream, error);
+        streamStartMirror_ = std::move(mirror);
+        streamStartFailure_ = std::move(error);
+        streamStartDone_.store(true, std::memory_order_release);
+    });
+    return true;
+}
+
+Application::StreamStart Application::getStreamStart() const {
+    if (!streamStartThread_.joinable()) return StreamStart::Idle;
+    return streamStartLoading_ ? StreamStart::Loading : StreamStart::Connecting;
+}
+
+void Application::pollStreamStart() {
+    if (!streamStartThread_.joinable() || !streamStartDone_.load(std::memory_order_acquire)) return;
+    if (!streamStartLoading_ && streamStartFailure_.empty() && !streamStartMirror_.empty()) {
+        // One frame that says the archives are being opened, before the
+        // frames that are not drawn while they are.
+        streamStartLoading_ = true;
+        return;
+    }
+    streamStartThread_.join();
+    streamStartLoading_ = false;
+    const std::string mirror = std::move(streamStartMirror_);
+    const std::string error = std::move(streamStartFailure_);
+    streamStartMirror_.clear();
+    streamStartFailure_.clear();
+    if (!applyStreamStart(mirror, error)) return;   // the screen says why
+    streamChosen_ = true;
+
+    // What the start would have done had the server been there then: the
+    // archives opened, everything built on them, the callbacks wired. Here,
+    // between frames - update() runs before the interface's frame is begun.
+    openGameData(mirror, /*atStartup=*/false);
+    setupUICallbacks();
+    if (!assetManager || !assetManager->isInitialized()) {
+        streamError_ = "the streamed archives could not be opened";
+        LOG_ERROR("Streaming game data: ", streamError_);
+        return;
+    }
+    // The server's archives are the data now, whatever a forgotten folder
+    // choice would have said.
+    dataPrompt_ = core::DataPrompt::None;
+    LOG_WARNING("Streaming game data: started from the data screen, no restart");
+    setState(AppState::AUTHENTICATION);
+}
+
+void Application::openGameData(const std::string& dataPath, bool atStartup) {
+    // The installed client's archives (Data\*.MPQ) instead of an extraction:
+    // the asset manager reads them in place, and the expansion tables - which
+    // ship with this client, not with the game - are read from this client's
+    // own Data/ (relative to the working directory, like its shaders). An
+    // extraction in the same folder wins unless WOWEE_DATA_MODE=mpq.
+    const char* dataModeEnv = std::getenv("WOWEE_DATA_MODE");
+    const std::string dataMode = dataModeEnv ? dataModeEnv : "";
+    const bool mpqData = dataMode != "extracted" && pipeline::MpqArchiveSet::findArchiveDir(dataPath) &&
+                         (dataMode == "mpq" || !core::holdsExtraction(dataPath));
+    const std::string tablesRoot = mpqData ? std::string("Data") : dataPath;
+    if (mpqData) {
+        LOG_WARNING("Game data: the client's MPQ archives in ", dataPath, " (tables from ",
+                    std::filesystem::absolute("Data").string(), ")");
+    }
 
     // The client's own expansion tables, into the extraction it is about to
     // read them from. Without this an extraction in the per-user directory -
     // where the asset builder writes one - had no expansion.json, so no
     // expansion was found, no assets opened, and a login went no further. See
     // syncClientTables.
-    {
+    if (!mpqData) {
         std::vector<std::string> failures;
         const int copied = core::syncClientTables("Data", dataPath, &failures);
         if (copied > 0) {
@@ -383,7 +1193,15 @@ bool Application::initialize() {
     }
 
     // Scan for available expansion profiles
-    expansionRegistry_->initialize(dataPath);
+    expansionRegistry_->initialize(tablesRoot);
+    if (mpqData) {
+        // The language the server answers in: the archives' locale folder.
+        std::string archiveDir, locale;
+        if (pipeline::MpqArchiveSet::findArchiveDir(dataPath, &archiveDir)) {
+            pipeline::MpqArchiveSet::discoverArchives(archiveDir, locale);
+        }
+        if (!locale.empty()) expansionRegistry_->setClientLocale(locale);
+    }
 
     // Say what is actually installed, before anything tries to use it.
     //
@@ -393,7 +1211,12 @@ bool Application::initialize() {
     // returning nothing. None of it said there were no assets, and none of it
     // said where it had looked.
     assetInventory_ = pipeline::takeInventory(dataPath);
-    if (assetInventory_.anyUsable()) {
+    if (mpqData) {
+        // The archives are the whole install; the inventory describes
+        // extractions and has nothing to say about them - nor has the login
+        // screen, which reads its trouble text on its own.
+        assetInventory_.fromArchives = true;
+    } else if (assetInventory_.anyUsable()) {
         // At the level these logs carry, because this is the line that answers
         // the most common question anyone asks of them. One per installed set,
         // and the sets nobody has built are not mentioned at all.
@@ -408,9 +1231,35 @@ bool Application::initialize() {
         // and setState returns early when the state is unchanged anyway.
         // The rest of initialize() still runs - it is all null-tolerant, and
         // the login screen is what comes after a build and a reopen.
-        state = AppState::FIRST_RUN;
-        LOG_WARNING("No assets found - opening the asset builder instead of the login screen");
+        if (atStartup) {
+            state = AppState::FIRST_RUN;
+            LOG_WARNING("No assets found - opening the asset builder instead of the login screen");
+        }
 #endif
+    }
+    // Without the asset builder (the phones, which have no screen of their own
+    // in front of the client) the client asks where the data is instead of
+    // opening a login nobody can get through.
+    {
+#ifdef WOWEE_HAVE_ASSET_PANEL
+        // WOWEE_DIAG_NO_BUILDER=1: act as a build without the asset builder,
+        // so a desktop shows the phones' data screen and goes through their
+        // start path - the only way to run that path on a machine at hand.
+        const bool builder = !core::envFlagEnabled("WOWEE_DIAG_NO_BUILDER", false);
+#else
+        constexpr bool builder = false;
+#endif
+        const std::string chosen = core::getCustomDataRoot();
+        std::error_code chosenEc;
+        const bool chosenPresent = !chosen.empty() && std::filesystem::is_directory(chosen, chosenEc);
+        dataPrompt_ = core::dataPromptAtStartup(builder, mpqData || assetInventory_.anyUsable(), chosen,
+                                                chosenPresent, streamChosen_ && !streamError_.empty());
+        if (dataPrompt_ != core::DataPrompt::None && atStartup) {
+            state = AppState::DATA_FOLDER;
+            LOG_WARNING(dataPrompt_ == core::DataPrompt::StreamFailed
+                            ? "Streaming failed - showing the data screen with what went wrong"
+                            : "No game data found - asking where it is instead of opening the login screen");
+        }
     }
 
     // Ask whether there is a newer WoWee, on a thread of its own. Started
@@ -435,7 +1284,7 @@ bool Application::initialize() {
             assetManager->setExpansionDataPath(profile->dataPath);
 
             std::string expansionManifest = profile->dataPath + "/manifest.json";
-            if (std::filesystem::exists(expansionManifest)) {
+            if (!mpqData && std::filesystem::exists(expansionManifest)) {
                 assetPath = profile->dataPath;
                 LOG_INFO("Using expansion-specific asset path: ", assetPath);
                 // Register base Data/ as fallback so world terrain files are
@@ -470,6 +1319,7 @@ bool Application::initialize() {
         if (uiManager) {
             uiManager->loadInterfaceFont(assetPath, assetManager.get());
             uiManager->loadInterfaceFont(dataPath, assetManager.get());
+            uiManager->setCursorAssets(assetManager.get());
         }
 
         // Renderer creation precedes AssetManager creation, so DBC-driven
@@ -483,6 +1333,53 @@ bool Application::initialize() {
         entitySpawner_ = std::make_unique<EntitySpawner>(
             renderer.get(), assetManager.get(), gameHandler.get(), &gameServices_);
         entitySpawner_->initialize();
+        // The units' particle twins posed once the units are animated each
+        // frame (Renderer::update), not before it.
+        renderer->setParticleTwinPoser([this] {
+            if (entitySpawner_) entitySpawner_->poseParticleTwins();
+        });
+        // A move into or out of a seat waits on the vehicle's animation.
+        gameHandler->setVehicleMoveHoldCallback([this](uint64_t mover, uint64_t transport, uint8_t seat) {
+            return entitySpawner_ && entitySpawner_->holdVehicleMove(mover, transport, seat);
+        });
+        gameHandler->setVehicleSeatMovedCallback([this](uint64_t guid) {
+            if (entitySpawner_) entitySpawner_->vehicleSeatMoved(guid);
+        });
+        gameHandler->setPartySeatMovedCallback([this](uint64_t guid, uint32_t seatId) {
+            if (entitySpawner_) entitySpawner_->partySeatMoved(guid, seatId);
+        });
+        // The player's placed fall, into the camera controller. The camera off
+        // a vehicle's frame as it goes.
+        gameHandler->setCameraTransportClearedCallback([this](uint64_t transportGuid) {
+            if (entitySpawner_) entitySpawner_->localCameraLeavesTransport(transportGuid);
+        });
+        // Nothing moves the player in what is not loaded yet.
+        if (renderer && renderer->getCameraController()) {
+            renderer->getCameraController()->setObjectComing(
+                [this](const glm::vec3& lo, const glm::vec3& hi, bool models) {
+                    // Nor before it is in the world: the client's player is
+                    // made by the realm's create, and what it stands on comes
+                    // with that. Behind the loading screen it fell for as long
+                    // as the create took.
+                    if (gameHandler && gameHandler->getState() == game::WorldState::IN_WORLD &&
+                        !gameHandler->getEntityManager().getEntity(gameHandler->getPlayerGuid()))
+                        return true;
+                    return entitySpawner_ && entitySpawner_->objectComingIn(lo, hi, models);
+                });
+        }
+        gameHandler->setPlacedFallCallback([this] {
+            if (renderer && renderer->getCameraController()) renderer->getCameraController()->queuePlacedFall();
+            ++playerSplineMoves_;
+        });
+        gameHandler->setFallEndsCallback([this] {
+            ++playerSplineMoves_;
+            if (renderer && renderer->getCameraController()) renderer->getCameraController()->endFall();
+        });
+        // SMSG_OVERRIDE_LIGHT into the lighting.
+        gameHandler->setOverrideLightCallback([this](uint32_t areaLight, uint32_t overrideLight, uint32_t ms) {
+            if (renderer && renderer->getLightingManager())
+                renderer->getLightingManager()->overrideLight(areaLight, overrideLight, ms);
+        });
 
         appearanceComposer_ = std::make_unique<AppearanceComposer>(
             renderer.get(), assetManager.get(), gameHandler.get(),
@@ -517,7 +1414,9 @@ bool Application::initialize() {
         // Load transport paths from TransportAnimation.dbc and TaxiPathNode.dbc
         if (gameHandler && gameHandler->getTransportManager()) {
             gameHandler->getTransportManager()->loadTransportAnimationDBC(assetManager.get());
+            gameHandler->getTransportManager()->loadTransportRotationDBC(assetManager.get());
             gameHandler->getTransportManager()->loadTaxiPathNodeDBC(assetManager.get());
+            gameHandler->getTransportManager()->loadTransportPhysicsDBC(assetManager.get());
         }
 
         // Initialize addon system
@@ -531,12 +1430,20 @@ bool Application::initialize() {
                 if (!addonManager_ || !addonsLoaded_) return false;
                 auto* engine = addonManager_->getLuaEngine();
                 return engine != nullptr && engine->editBoxHasFocus();
+            },
+            [this]() -> bool {
+                if (!addonManager_ || !addonsLoaded_) return false;
+                auto* engine = addonManager_->getLuaEngine();
+                return engine != nullptr && engine->editBoxLeavesArrows((SDL_GetModState() & SDL_KMOD_ALT) != 0);
             });
         addons::LuaServices luaSvc;
         luaSvc.window            = window.get();
         luaSvc.audioCoordinator  = audioCoordinator_.get();
         luaSvc.expansionRegistry = expansionRegistry_.get();
         luaSvc.requestReloadUI = [this]() { reloadUiPending_ = true; };
+        luaSvc.openSettings = [uim = uiManager.get()](const std::string& tab) {
+            if (uim) uim->getGameScreen().openSettings(tab.empty() ? nullptr : tab.c_str());
+        };
         // FrameXML's options panels, driving this client's own settings.
         //
         // One table rather than a hook per setting. Every row is a CVar the
@@ -546,18 +1453,19 @@ bool Application::initialize() {
             return uim ? uim->getGameScreen().getSettingsPanel().settingValue(key) : std::string{};
         };
         luaSvc.quitApplication = [this]() {
+            if (!mcp::gate::quitAllowed()) return;
             LOG_INFO("Exit Game with no session to leave - closing");
             if (window) window->setShouldClose(true);
         };
         luaSvc.setActionBarPage = [uim = uiManager.get()](int page) {
             if (uim) uim->getGameScreen().actionBarPanel().setMainActionBarPage(page);
         };
-        luaSvc.setZoneMusicLooping = [this](bool loop) {
-            if (audioCoordinator_) audioCoordinator_->setZoneMusicLooping(loop);
+        luaSvc.setZoneMusicNoDelay = [this](bool noDelay) {
+            if (audioCoordinator_) audioCoordinator_->setZoneMusicNoDelay(noDelay);
         };
         luaSvc.setGroundDetailDistance = [this](float yards) {
             if (!renderer) return;
-            if (auto* m2 = renderer->getM2Renderer()) m2->setGroundDetailDistance(yards);
+            renderer->setGroundClutterDistance(yards);
         };
         luaSvc.setAnisotropyLimit = [this](float limit) {
             if (auto* window = this->window.get()) {
@@ -572,15 +1480,26 @@ bool Application::initialize() {
             if (!renderer) return;
             if (auto* m2 = renderer->getM2Renderer()) m2->setParticleDensity(density);
         };
-        luaSvc.setWeatherDensity = [this](float scale) {
+        luaSvc.setWeatherDensity = [this](float level) {
             if (!renderer) return;
-            if (auto* weather = renderer->getWeather()) weather->setDensityScale(scale);
+            if (auto* weather = renderer->getWeather())
+                weather->setDensityLevel(static_cast<int>(std::lround(level)));
+        };
+        luaSvc.settingUnavailable = [this](const std::string& key) -> std::string {
+            if (!renderer || !ui::settingNeedsRayTracing(key)) return {};
+            const auto* profile = expansionRegistry_ ? expansionRegistry_->getActive() : nullptr;
+            return renderer->rtUnavailableReason(profile && ui::settingsLocaleGerman(profile->locale));
         };
         luaSvc.setClientSetting = [uim = uiManager.get()](const std::string& key,
                                                           const std::string& value) {
             if (!uim) return;
             auto& gs = uim->getGameScreen();
-            if (gs.getSettingsPanel().setSettingValue(key, value)) gs.saveSettings();
+            auto& panel = gs.getSettingsPanel();
+            const std::string before = panel.settingValue(key);
+            if (!panel.setSettingValue(key, value)) return;
+            // The stored CVars are put back at every entry: written then only
+            // where one differs, not once for each.
+            if (!addons::replayingStoredCVars() || panel.settingValue(key) != before) gs.saveSettingsSoon();
         };
 
         // Every schema key must be answered, or its control is drawn and inert.
@@ -619,6 +1538,10 @@ bool Application::initialize() {
             auto& gs = uim->getGameScreen();
             auto& sp = gs.getSettingsPanel();
             const int pct = static_cast<int>(std::lround(v * 100.0f));
+            const auto values = [&sp] {
+                return std::tuple(sp.pendingMasterVolume, sp.pendingMusicVolume, sp.pendingAmbientVolume, sp.soundMuted_);
+            };
+            const auto before = values();
             if (key == "master") {
                 sp.pendingMasterVolume = pct;
                 // Raising it means sound is wanted, the same as the slider in
@@ -629,13 +1552,16 @@ bool Application::initialize() {
             } else if (key == "enableall") { sp.soundMuted_ = (v <= 0.0f);
             } else { return; }
             sp.applyAudioVolumes(audioCoordinator_.get());
-            gs.saveSettings();
+            if (!addons::replayingStoredCVars() || values() != before) gs.saveSettingsSoon();
         };
         luaSvc.reapplyAudioVolumes = [uim = uiManager.get(), this]() {
             if (!uim) return;
             uim->getGameScreen().getSettingsPanel().applyAudioVolumes(audioCoordinator_.get());
         };
-        luaSvc.runMacroText = [uim = uiManager.get(), gh = gameHandler.get()](const std::string& body) {
+        luaSvc.runMacroText = [uim = uiManager.get(), gh = gameHandler.get(), this](const std::string& body) {
+            // The interface's own edit box runs it; the chat panel's commands
+            // where there is none.
+            if (addonManager_ && addonsLoaded_ && addonManager_->getLuaEngine()->runMacro(body)) return;
             if (uim && gh) uim->getGameScreen().getChatPanel().executeMacroText(*gh, body);
         };
         luaSvc.clientChatCommandNames = [uim = uiManager.get()]() {
@@ -647,10 +1573,6 @@ bool Application::initialize() {
                 const std::string& alias, const std::string& args) -> bool {
             if (!uim || !gh) return false;
             return uim->getGameScreen().getChatPanel().runRegistryCommand(*gh, alias, args);
-        };
-        luaSvc.playEmoteAnimation = [rend = renderer.get()](const std::string& name) {
-            if (!rend) return;
-            if (auto* ac = rend->getAnimationController()) ac->playEmote(name);
         };
         luaSvc.getGamma = [uim = uiManager.get()]() -> float {
             return uim ? uim->getGameScreen().getGamma() : 1.0f;
@@ -666,10 +1588,17 @@ bool Application::initialize() {
             auto* wmap = r ? r->getWorldMap() : nullptr;
             return wmap ? wmap->currentMapFolder() : std::string();
         };
-        luaSvc.getMapOverlays = [r = renderer.get()]() {
+        luaSvc.getMapInfoHeight = [r = renderer.get()]() -> uint32_t {
+            auto* wmap = r ? r->getWorldMap() : nullptr;
+            return wmap ? wmap->currentMapInfoHeight() : 0u;
+        };
+        luaSvc.getMapOverlays = [this, r = renderer.get()]() {
             std::vector<addons::LuaServices::MapOverlay> out;
             auto* wmap = r ? r->getWorldMap() : nullptr;
             if (!wmap) return out;
+            if (gameHandler)
+                wmap->setServerExplorationMask(gameHandler->getPlayerExploredZoneMasks(),
+                                               gameHandler->hasPlayerExploredZoneMasks());
             const std::string folder = wmap->currentMapFolder();
             for (const auto& o : wmap->currentOverlays()) {
                 addons::LuaServices::MapOverlay m;
@@ -688,18 +1617,43 @@ bool Application::initialize() {
             }
             return out;
         };
-        luaSvc.getMapLandmarks = [r = renderer.get()]() {
+        luaSvc.getMapLandmarks = [this, r = renderer.get()]() {
             std::vector<addons::LuaServices::MapLandmark> out;
             auto* wmap = r ? r->getWorldMap() : nullptr;
             if (!wmap) return out;
-            for (const auto& l : wmap->currentLandmarks()) {
+            // Shown or not: what has been explored was the map's only once it
+            // had been drawn.
+            if (gameHandler)
+                wmap->setServerExplorationMask(gameHandler->getPlayerExploredZoneMasks(),
+                                               gameHandler->hasPlayerExploredZoneMasks());
+            const auto worldState = [this](uint32_t id) -> uint32_t {
+                if (!gameHandler) return 0u;
+                const auto& states = gameHandler->getWorldStates();
+                const auto it = states.find(id);
+                return it != states.end() ? it->second : 0u;
+            };
+            for (const auto& l : wmap->currentLandmarks(worldState)) {
                 addons::LuaServices::MapLandmark m;
                 m.name = l.name;
                 m.description = l.description;
-                m.icon = static_cast<int>(l.iconType);
+                m.icon = static_cast<int>(l.icon);
                 m.x = l.x;
                 m.y = l.y;
+                m.flags = l.flags;
                 out.push_back(std::move(m));
+            }
+            // The gossip point after them, with its icon whatever the map.
+            if (const auto* g = gameHandler ? gameHandler->gossipPoint() : nullptr) {
+                const glm::vec3 wire = core::coords::canonicalToServer(glm::vec3(g->x, g->y, 0.0f));
+                if (const auto uv = wmap->mapPointOf(gameHandler->getCurrentMapId(), wire.x, wire.y)) {
+                    addons::LuaServices::MapLandmark m;
+                    m.name = g->name;
+                    m.icon = static_cast<int>(g->icon);
+                    m.x = uv->x;
+                    m.y = uv->y;
+                    m.flags = g->flags;
+                    out.push_back(std::move(m));
+                }
             }
             return out;
         };
@@ -707,14 +1661,64 @@ bool Application::initialize() {
             auto* wmap = r ? r->getWorldMap() : nullptr;
             return wmap ? wmap->zoneNameAtMapPoint(u, v) : std::string();
         };
+        luaSvc.getMapHighlightAt = [r = renderer.get()](float u, float v) {
+            addons::LuaServices::MapHighlightAnswer a;
+            auto* wmap = r ? r->getWorldMap() : nullptr;
+            if (!wmap) return a;
+            const auto h = wmap->mapHighlightAt(u, v);
+            a.name = h.name;
+            a.fileName = h.fileName;
+            a.texCoordX = h.texCoordX; a.texCoordY = h.texCoordY;
+            a.textureX = h.textureX;   a.textureY = h.textureY;
+            a.scrollX = h.scrollX;     a.scrollY = h.scrollY;
+            return a;
+        };
         luaSvc.clickMapPoint = [r = renderer.get()](float u, float v) -> bool {
             auto* wmap = r ? r->getWorldMap() : nullptr;
             return wmap ? wmap->clickMapPoint(u, v) : false;
         };
-        luaSvc.mapUVForWorldPos = [r = renderer.get()](float x, float y, float z,
-                                                      float& u, float& v) -> bool {
+        luaSvc.mapUVForWorldPos = [this, r = renderer.get()](float x, float y, float z, float& u, float& v) -> bool {
+            auto* wmap = r ? r->getWorldMap() : nullptr;
+            if (!wmap || !gameHandler) return false;
+            const glm::vec3 wire = core::coords::canonicalToServer(glm::vec3(x, y, z));
+            const auto uv = wmap->mapPointOf(gameHandler->getCurrentMapId(), wire.x, wire.y, wire.z);
+            if (!uv) return false;
+            u = uv->x;
+            v = uv->y;
+            return true;
+        };
+        luaSvc.mapUVForPlace = [r = renderer.get()](uint32_t mapId, float x, float y, float z, float& u, float& v) -> bool {
+            auto* wmap = r ? r->getWorldMap() : nullptr;
+            if (!wmap) return false;
+            const glm::vec3 wire = core::coords::canonicalToServer(glm::vec3(x, y, z));
+            const auto uv = wmap->mapPointOf(mapId, wire.x, wire.y, wire.z);
+            if (!uv) return false;
+            u = uv->x;
+            v = uv->y;
+            return true;
+        };
+        luaSvc.mapUVForShownPos = [r = renderer.get()](float x, float y, float z, float& u, float& v) -> bool {
             auto* wmap = r ? r->getWorldMap() : nullptr;
             return wmap ? wmap->mapUVForCanonical(x, y, z, u, v) : false;
+        };
+        luaSvc.mapUVForWirePos = [r = renderer.get()](uint32_t mapId, float x, float y, float& u, float& v) -> bool {
+            auto* wmap = r ? r->getWorldMap() : nullptr;
+            return wmap ? wmap->mapUVForWire(mapId, x, y, u, v) : false;
+        };
+        luaSvc.getMapPoiFrame = [r = renderer.get()]() -> addons::LuaServices::MapPoiFrame {
+            addons::LuaServices::MapPoiFrame out;
+            auto* wmap = r ? r->getWorldMap() : nullptr;
+            if (!wmap) return out;
+            const auto frame = wmap->currentPoiFrame();
+            out.valid = frame.valid;
+            out.zoneLevel = frame.zoneLevel;
+            out.dungeon = frame.dungeon;
+            out.worldMapAreaId = frame.worldMapAreaId;
+            out.mapId = frame.mapId;
+            out.dungeonFloor = frame.dungeonFloor;
+            out.locLeft = frame.locLeft;
+            out.locRight = frame.locRight;
+            return out;
         };
         luaSvc.zoomMapOut = [r = renderer.get()]() {
             if (auto* wmap = r ? r->getWorldMap() : nullptr) wmap->zoomOutOneLevel();
@@ -743,8 +1747,13 @@ bool Application::initialize() {
             auto* wmap = r ? r->getWorldMap() : nullptr;
             return wmap && wmap->canZoomOut();
         };
+        // At once, shown or not: an addon calls this and reads
+        // GetPlayerMapPosition on the next line.
         luaSvc.showPlayerMapZone = [r = renderer.get()]() {
-            if (auto* wmap = r ? r->getWorldMap() : nullptr) wmap->showPlayerZone();
+            if (!r) return;
+            r->syncWorldMapToPlayer();
+            // SetMapToCurrentZone says so itself.
+            if (auto* wmap = r->getWorldMap()) (void)wmap->takeViewChanged();
         };
         luaSvc.getMapWorldAreaId = [r = renderer.get()]() -> uint32_t {
             auto* wmap = r ? r->getWorldMap() : nullptr;
@@ -753,8 +1762,37 @@ bool Application::initialize() {
         luaSvc.setMapWorldAreaId = [r = renderer.get()](uint32_t id) {
             if (auto* wmap = r ? r->getWorldMap() : nullptr) wmap->showWorldMapArea(id);
         };
+        luaSvc.getMapDungeonLevelCount = [r = renderer.get()]() -> int {
+            auto* wmap = r ? r->getWorldMap() : nullptr;
+            return wmap ? wmap->dungeonLevelCount() : 0;
+        };
+        luaSvc.getMapDungeonLevel = [r = renderer.get()]() -> int {
+            auto* wmap = r ? r->getWorldMap() : nullptr;
+            return wmap ? wmap->currentDungeonLevel() : 0;
+        };
+        luaSvc.setMapDungeonLevel = [r = renderer.get()](int level) -> bool {
+            auto* wmap = r ? r->getWorldMap() : nullptr;
+            return wmap && wmap->selectDungeonLevel(level);
+        };
+        luaSvc.mapDungeonUsesTerrainMap = [r = renderer.get()]() -> bool {
+            const auto* wmap = r ? r->getWorldMap() : nullptr;
+            return wmap && wmap->dungeonUsesTerrainMap();
+        };
         luaSvc.getLiveZoneId = [r = renderer.get()]() -> uint32_t {
             return r ? r->getCurrentZoneId() : 0u;
+        };
+        luaSvc.getZoneTexts = [r = renderer.get()]() {
+            addons::LuaServices::ZoneTexts out;
+            if (const auto* t = r ? r->getZoneTexts() : nullptr) {
+                out.known = true;
+                out.zoneId = t->zoneId;
+                out.subzoneId = t->subzoneId;
+                out.zone = t->zone;
+                out.realZone = t->realZone;
+                out.subzone = t->subzone;
+                out.minimap = t->minimap;
+            }
+            return out;
         };
         luaSvc.isOnOutdoorPvpObjective = [r = renderer.get()]() -> bool {
             return r && r->isOnOutdoorPvpObjective();
@@ -762,11 +1800,47 @@ bool Application::initialize() {
         luaSvc.takeScreenshot = [uim = uiManager.get()]() {
             if (uim) uim->getGameScreen().takeScreenshot();
         };
+        luaSvc.toggleAutoRun = [r = renderer.get()]() {
+            if (auto* cc = r ? r->getCameraController() : nullptr) cc->toggleAutoRun();
+        };
+        luaSvc.pressJump = [r = renderer.get()]() {
+            if (auto* cc = r ? r->getCameraController() : nullptr) cc->pressBindingJump();
+        };
+        luaSvc.setBindingControl = [r = renderer.get()](uint32_t bit, bool held) {
+            if (auto* cc = r ? r->getCameraController() : nullptr) cc->setBindingControl(bit, held);
+        };
+        luaSvc.cameraZoom = [r = renderer.get()](float yards) {
+            if (auto* cc = r ? r->getCameraController() : nullptr) cc->zoomStep(yards);
+        };
+        luaSvc.getCameraController = [r = renderer.get()]() -> rendering::CameraController* {
+            return r ? r->getCameraController() : nullptr;
+        };
+        luaSvc.getCamera = [r = renderer.get()]() -> const rendering::Camera* {
+            return r ? r->getCamera() : nullptr;
+        };
+        luaSvc.interactWithTarget = [uim = uiManager.get(), gh = gameHandler.get()]() {
+            if (uim && gh) uim->getGameScreen().interactWithTarget(*gh);
+        };
+        luaSvc.toggleSheath = [this]() {
+            if (appearanceComposer_) appearanceComposer_->toggleSheath();
+        };
+        luaSvc.setBindingTurn = [r = renderer.get()](int direction, bool held) {
+            auto* cc = r ? r->getCameraController() : nullptr;
+            if (!cc) return;
+            if (direction < 0) cc->setBindingTurnLeft(held);
+            else cc->setBindingTurnRight(held);
+        };
         luaSvc.getBarberStyleInfo = [uim = uiManager.get(), gh = gameHandler.get()](
-                int selector, std::string& name, bool& isCurrent) -> bool {
+                int selector, std::string& name, std::string& description, uint32_t& cost,
+                bool& isCurrent) -> bool {
             if (!uim || !gh) return false;
-            return uim->getGameScreen().windowManager()
-                      .barberStyleInfo(*gh, selector, name, isCurrent);
+            ui::WindowManager::BarberStyleInfo info;
+            if (!uim->getGameScreen().windowManager().barberStyleInfo(*gh, selector, info)) return false;
+            name = std::move(info.name);
+            description = std::move(info.description);
+            cost = info.cost;
+            isCurrent = info.isCurrent;
+            return true;
         };
         luaSvc.setNextBarberStyle = [uim = uiManager.get(), gh = gameHandler.get()](
                 int selector, int direction) {
@@ -778,6 +1852,9 @@ bool Application::initialize() {
             if (!uim || !gh) return 0;
             return uim->getGameScreen().windowManager().barberTotalCostCopper(*gh);
         };
+        luaSvc.barberCanAlterSkin = [uim = uiManager.get(), gh = gameHandler.get()]() -> bool {
+            return uim && gh && uim->getGameScreen().windowManager().barberCanAlterSkin(*gh);
+        };
         luaSvc.barberReset = [uim = uiManager.get(), gh = gameHandler.get()]() {
             if (uim && gh) uim->getGameScreen().windowManager().barberResetSelections(*gh);
         };
@@ -786,6 +1863,18 @@ bool Application::initialize() {
         };
         luaSvc.isPlayerIndoors = [r = renderer.get()]() -> bool {
             return r && r->isPlayerIndoors();
+        };
+        // Minimap:GetZoom/SetZoom on the map's own levels (V458).
+        luaSvc.minimapZoom = [r = renderer.get()]() -> int {
+            const auto* map = r ? r->getMinimap() : nullptr;
+            return map ? map->getZoomLevel() : -1;
+        };
+        luaSvc.minimapIndoors = [r = renderer.get()]() -> bool {
+            const auto* map = r ? r->getMinimap() : nullptr;
+            return map && map->isIndoors();
+        };
+        luaSvc.setMinimapZoom = [r = renderer.get()](int level) {
+            if (auto* map = r ? r->getMinimap() : nullptr) map->setZoomLevel(level);
         };
         luaSvc.getFullscreen = [uim = uiManager.get()]() -> bool {
             return uim ? uim->getGameScreen().getFullscreen() : false;
@@ -815,17 +1904,12 @@ bool Application::initialize() {
             if (!am) return icons;
             // Manifest keys are normalised: lower case, backslashes.
             static const std::string kPrefix = "interface\\icons\\";
-            for (const auto& [path, entry] : am->getManifest().getEntries()) {
-                (void)entry;
-                if (path.compare(0, kPrefix.size(), kPrefix) != 0) continue;
-                // SetTexture wants the path without the extension, which is
-                // also how every icon is named everywhere else in the
-                // interface.
-                const size_t dot = path.rfind('.');
-                const std::string name = path.substr(
-                    kPrefix.size(),
-                    dot == std::string::npos ? std::string::npos : dot - kPrefix.size());
-                if (!name.empty()) icons.push_back("Interface\\Icons\\" + name);
+            // From the manifest or the archives' listfiles, whichever is the
+            // source. The file name with its extension: the client's lists take
+            // only a .blp or a .tga, and drop the extension themselves.
+            for (const std::string& path : am->listFiles(kPrefix)) {
+                const std::string name = path.substr(kPrefix.size());
+                if (!name.empty() && name.find('\\') == std::string::npos) icons.push_back(name);
             }
             // A grid the player scrolls through, so the order has to be stable
             // between one frame and the next - the manifest is a hash map and
@@ -838,6 +1922,16 @@ bool Application::initialize() {
         // device to upload it; both exist by now.
         widgetRenderer_.initialize(assetManager.get(),
                                    window ? window->getVkContext() : nullptr);
+        widgetRenderer_.setQuestAreaDrawer([this](ImDrawList* list) {
+            if (auto* map = renderer ? renderer->getWorldMap() : nullptr) map->drawQuestAreas(list);
+        });
+        // T603: the minimap's map at the Minimap frame's strata and level.
+        widgetRenderer_.setMinimapDrawer([this](ImDrawList* list) {
+            if (renderer) renderer->drawMinimapInInterface(list);
+            // Its blips and arrow right after it, as the client draws them;
+            // they were recorded before the interface was drawn.
+            if (uiManager) uiManager->getGameScreen().drawMinimapBlips(list);
+        });
         if (addonManager_->initialize(gameHandler.get(), luaSvc)) {
             // FrameXML and the AddOns folder are loose directories on disk, not
             // assets reached through the manifest, and they belong to the
@@ -851,7 +1945,13 @@ bool Application::initialize() {
             // The expansion still wins if it does ship an interface, which is
             // what an expansion-specific FrameXML would be for.
             std::string interfaceRoot = dataPath;
-            if (assetPath != dataPath) {
+            if (assetManager->isMpqMode()) {
+                // The interface's scripts are inside the archives; the addon
+                // manager reads a folder. They are written once into
+                // cache/interface_mpq (the Lua, XML and TOC files of FrameXML,
+                // GlueXML and the Blizzard addons) and read from there.
+                interfaceRoot = writeInterfaceFromArchives(*assetManager);
+            } else if (assetPath != dataPath) {
                 std::error_code ec;
                 for (const char* cased : {"/interface", "/Interface"}) {
                     if (std::filesystem::is_directory(assetPath + cased, ec)) {
@@ -863,11 +1963,23 @@ bool Application::initialize() {
             std::string addonsDir = interfaceRoot + "/interface/AddOns";
             addonManager_->setFrameXmlDir(interfaceRoot + "/interface/FrameXML");
             addonManager_->scanAddons(addonsDir);
+            // What CMSG_AUTH_SESSION says this client has, and what is done
+            // with the server's answer.
+            if (gameHandler) {
+                gameHandler->setAuthAddons(addonManager_->authSessionAddons());
+                gameHandler->setAddonInfoCallback([this] {
+                    if (addonManager_) addonManager_->saveAddonUrls();
+                });
+            }
             // Wire Lua errors to UI error display
             addonManager_->getLuaEngine()->setLuaErrorCallback([gh = gameHandler.get()](const std::string& err) {
                 // Not addUIError: that reports by firing an event, which runs
                 // script, which is how a script error came to report itself.
                 if (gh) gh->addScriptError(err);
+            });
+            // The game-menu button opens this client's settings panel.
+            addonManager_->getLuaEngine()->setOpenSettingsCallback([this] {
+                if (auto* uim = uiManager.get()) uim->getGameScreen().openSettings();
             });
             // No second announcement of a chat message.
             //
@@ -886,12 +1998,28 @@ bool Application::initialize() {
             //
             // What it did better, the channel's index, moved into the handler's
             // own firing.
+            gameHandler->setUnitTooltipCallback([this](uint64_t guid) {
+                if (addonManager_ && addonsLoaded_)
+                    if (auto* engine = addonManager_->getLuaEngine()) engine->unitTooltipChanged(guid);
+            });
             // Wire generic game events to addon dispatch
             gameHandler->setAddonEventCallback([this](const std::string& event, const std::vector<std::string>& args) {
                 if (addonManager_ && addonsLoaded_) {
                     addonManager_->fireEvent(event, args);
                 }
             });
+            gameHandler->setCombatLogEventCallback(
+                [this](const std::vector<game::combat_log::Arg>& args, bool filtered) {
+                    if (addonManager_ && addonsLoaded_) addonManager_->fireCombatLogEvent(args, filtered);
+                });
+            // The same route for an event whose arguments are not all strings.
+            // COMBAT_TEXT_UPDATE is the one that needs it: its payload is
+            // compared (`arg3 > 0`), and a numeric string there does not
+            // compare, it raises.
+            gameHandler->setAddonEventValuesCallback(
+                [this](const std::string& event, const std::vector<game::combat_log::Arg>& args) {
+                    if (addonManager_ && addonsLoaded_) addonManager_->fireEventValues(event, args);
+                });
             // How a keybinding reaches the frame that replaced this client's own
             // window. Without it, a key toggled a window nothing draws.
             gameHandler->setInterfaceCommandCallback([this](const std::string& lua) {
@@ -1004,7 +2132,7 @@ bool Application::initialize() {
                 auto rangeMap    = std::make_shared<std::unordered_map<uint32_t, std::pair<float,float>>>();
                 auto spellCastIdx = std::make_shared<std::unordered_map<uint32_t, uint32_t>>(); // spellId→castTimeIdx
                 auto spellRangeIdx = std::make_shared<std::unordered_map<uint32_t, uint32_t>>(); // spellId→rangeIdx
-                struct SpellCostEntry { uint32_t manaCost = 0; uint8_t powerType = 0; uint32_t manaCostPct = 0; };
+                struct SpellCostEntry { uint32_t manaCost = 0; uint8_t powerType = 0; uint32_t perSecond = 0; };
                 auto spellCostMap = std::make_shared<std::unordered_map<uint32_t, SpellCostEntry>>();
                 auto loaded = std::make_shared<bool>(false);
                 auto* am = assetManager.get();
@@ -1048,12 +2176,12 @@ bool Application::initialize() {
                             uint32_t ctF = pipeline::detectSpellTimingFields(sDbc.get(), spL)
                                                .castingTimeIndex;
                             uint32_t rF  = spL ? (*spL)["RangeIndex"] : 132;
-                            uint32_t ptF = UINT32_MAX, mcF = UINT32_MAX, mpF = UINT32_MAX;
+                            uint32_t ptF = UINT32_MAX, mcF = UINT32_MAX;
                             if (spL) {
                                 try { ptF = (*spL)["PowerType"]; } catch (...) {}
                                 try { mcF = (*spL)["ManaCost"]; } catch (...) {}
-                                mpF = spL->tryField("ManaCostPercentage");
                             }
+                            const uint32_t psF = spL ? spL->tryField("ManaPerSecond") : UINT32_MAX;
                             uint32_t fc = sDbc->getFieldCount();
                             for (uint32_t i = 0; i < sDbc->getRecordCount(); ++i) {
                                 uint32_t id = sDbc->getUInt32(i, idF);
@@ -1065,8 +2193,8 @@ bool Application::initialize() {
                                 // Extract power cost
                                 uint32_t mc = (mcF < fc) ? sDbc->getUInt32(i, mcF) : 0;
                                 uint8_t  pt = (ptF < fc) ? static_cast<uint8_t>(sDbc->getUInt32(i, ptF)) : 0;
-                                uint32_t mp = (mpF < fc) ? sDbc->getUInt32(i, mpF) : 0;
-                                if (mc > 0 || mp > 0) (*spellCostMap)[id] = {.manaCost = mc, .powerType = pt, .manaCostPct = mp};
+                                const uint32_t ps = (psF < fc) ? sDbc->getUInt32(i, psF) : 0;
+                                if (mc > 0 || ps > 0) (*spellCostMap)[id] = {.manaCost = mc, .powerType = pt, .perSecond = ps};
                             }
                         }
                         LOG_INFO("SpellDataResolver: loaded ", spellCastIdx->size(), " cast indices, ",
@@ -1090,7 +2218,7 @@ bool Application::initialize() {
                     if (mcIt != spellCostMap->end()) {
                         info.manaCost = mcIt->second.manaCost;
                         info.powerType = mcIt->second.powerType;
-                        info.manaCostPct = mcIt->second.manaCostPct;
+                        info.manaPerSecond = mcIt->second.perSecond;
                     }
                     return info;
                 });
@@ -1107,22 +2235,29 @@ bool Application::initialize() {
                     // suffix names empty for the rest of the session.
                     if (!*propLoaded && amPtr->isInitialized()) {
                         *propLoaded = true;
-                        // Both DBCs carry the display name ("of the Bear" / "of Strength") as
-                        // the first string column, field 1, across classic/tbc/wotlk/turtle.
-                        constexpr uint32_t kNameField = 1;
-                        // ItemRandomProperties.dbc: ID=0, Name=1 (positive IDs)
+                        // The display name ("of the Bear" / "of Strength"). Field 1 unless the
+                        // expansion's layout says otherwise: WotLK's ItemRandomProperties keeps
+                        // an untranslated internal name there and the localized one at 7.
+                        const auto* layouts = pipeline::getActiveDBCLayout();
+                        auto nameField = [layouts](const char* table) -> uint32_t {
+                            const auto* l = layouts ? layouts->getLayout(table) : nullptr;
+                            return l ? (*l)["Name"] : 1u;
+                        };
+                        // ItemRandomProperties.dbc: positive IDs
                         if (auto dbc = amPtr->loadDBC("ItemRandomProperties.dbc"); dbc && dbc->isLoaded()) {
+                            const uint32_t nameF = nameField("ItemRandomProperties");
                             for (uint32_t r = 0; r < dbc->getRecordCount(); ++r) {
                                 int32_t rid = static_cast<int32_t>(dbc->getUInt32(r, 0));
-                                std::string name = dbc->getString(r, kNameField);
+                                std::string name = dbc->getString(r, nameF);
                                 if (!name.empty() && rid > 0) (*propNames)[rid] = name;
                             }
                         }
-                        // ItemRandomSuffix.dbc: ID=0, Name=1 - keyed as negative IDs
+                        // ItemRandomSuffix.dbc: keyed as negative IDs
                         if (auto dbc = amPtr->loadDBC("ItemRandomSuffix.dbc"); dbc && dbc->isLoaded()) {
+                            const uint32_t nameF = nameField("ItemRandomSuffix");
                             for (uint32_t r = 0; r < dbc->getRecordCount(); ++r) {
                                 int32_t rid = static_cast<int32_t>(dbc->getUInt32(r, 0));
-                                std::string name = dbc->getString(r, kNameField);
+                                std::string name = dbc->getString(r, nameF);
                                 if (!name.empty() && rid > 0) (*propNames)[-rid] = name;
                             }
                         }
@@ -1227,8 +2362,13 @@ bool Application::initialize() {
                         auto sit = suffixMap->find(-id);
                         if (sit != suffixMap->end())
                             for (const auto& [ench, pct] : sit->second) {
-                                int32_t amount = static_cast<int32_t>(
-                                    (static_cast<int64_t>(pct) * suffixFactor) / 10000);
+                                // The share as a float, rounded the client's
+                                // way - twice it less a half, to the nearest,
+                                // halved.
+                                const float share = static_cast<float>(pct) * 0.0001f *
+                                                    static_cast<float>(suffixFactor);
+                                const int32_t amount = static_cast<int32_t>(
+                                    std::nearbyint(share + share - 0.5f)) >> 1;
                                 addEnchant(ench, amount, true);
                             }
                     } else {
@@ -1287,13 +2427,6 @@ bool Application::initialize() {
         uiManager->loadInterfaceFont(assetPath, nullptr);
         uiManager->loadInterfaceFont(dataPath, nullptr);
     }
-
-    // Set up UI callbacks
-    setupUICallbacks();
-
-    LOG_INFO("Application initialized successfully");
-    running = true;
-    return true;
 }
 
 void Application::run() {
@@ -1304,12 +2437,43 @@ void Application::run() {
     // from this thread, and OS threads inherit their creator's affinity mask
     // on Linux. Pinning here silently confined every later render worker to
     // CPU 0 and defeated all command-recording parallelism.
+    //
+    // One thing does set an affinity mask, and only when the player asks for it: the client's own processAffinityMask cvar, read
+    // once at startup and handed straight to the OS - a process mask, which applies to the threads already running as well. The mask
+    // is held as a plain number, as the client's own parse reads it - 3 allows the first two cores. Every thread made afterwards
+    // inherits it, which is what a player narrowing the game onto fewer cores is asking for; a mask naming cores the machine does
+    // not have is refused by the OS, which is said out loud rather than left as a game that quietly runs on all of them.
+
+    if (const unsigned long long mask =
+            std::strtoull(addons::storedCVarValue("processAffinityMask", "0").c_str(), nullptr, 10);
+        mask != 0) {
+#if defined(_WIN32)
+        if (SetProcessAffinityMask(GetCurrentProcess(), static_cast<DWORD_PTR>(mask))) {
+            LOG_INFO("Process affinity set to 0x", std::hex, mask, std::dec,
+                     " by the processAffinityMask cvar");
+        } else {
+            LOG_WARNING("processAffinityMask 0x", std::hex, mask, std::dec,
+                        " was refused - it names cores this machine does not have");
+        }
+#else
+        // Not on Linux or macOS: <windows.h> is not this build's, and the
+        // client's own call is the Windows one.
+        LOG_WARNING("processAffinityMask is set; the mask is a Windows call, and this build "
+                    "leaves cores to the scheduler");
+#endif
+    }
+
+#ifndef WOWEE_MOBILE
+    if (mcpOptions_.enabled) mcp_ = mcp::Server::start(*this, mcpOptions_);
+#endif
 
     frameProfileEnabled_ = core::envFlagEnabled("WOWEE_FRAME_PROFILE", false);
     if (frameProfileEnabled_) {
         LOG_WARNING("Frame timing profile enabled (WOWEE_FRAME_PROFILE=1) - "
                     "the per-stage breakdown will be reported at warning");
     }
+    // The live breakdown: WOWEE_PROFILE=1, or /profile and Ctrl+F12 later.
+    core::FrameProfiler::get().configureFromEnvironment();
 
     // Integer nanoseconds off a monotonic clock, and the finest sleep the
     // platform will give for as long as the loop runs. See frame_pacer.hpp
@@ -1317,6 +2481,7 @@ void Application::run() {
     FramePacer pacer;
     const SleepPrecisionScope sleepPrecision;
     beatWatchdog();
+    stall_report::initMainThread();
     std::atomic<int64_t>& watchdogHeartbeatMs = watchdogHeartbeatMs_;
     // Signal flag: watchdog sets this when a stall is detected, main loop
     // handles the actual SDL calls. SDL2 video functions must only be called
@@ -1332,22 +2497,47 @@ void Application::run() {
     std::atomic<bool> watchdogRunning{true};
     std::thread watchdogThread([&watchdogRunning, &watchdogHeartbeatMs, &watchdogRequestRelease]() {
         bool signalledForCurrentStall = false;
+        int stallReports = 0;
+        // The last load step seen while the main loop had not beaten since
+        // lastBeatMs: a step that ends just before the report (its scope
+        // restoring '') is still the one the stall was in.
+        int64_t stageSeenForBeat = -1;
+        const char* stageSeen = "";
         while (watchdogRunning.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
             const int64_t lastBeatMs = watchdogHeartbeatMs.load(std::memory_order_acquire);
             const int64_t stallMs = nowMs - lastBeatMs;
+            if (stageSeenForBeat != lastBeatMs) {
+                stageSeenForBeat = lastBeatMs;
+                stageSeen = "";
+            }
+            if (const char* now = core::loadStage(); now && *now) stageSeen = now;
 
             if (stallMs > 1500) {
                 if (!signalledForCurrentStall) {
                     watchdogRequestRelease.store(true, std::memory_order_release);
+                    // The load step it is stuck in (core/load_stage.hpp), if
+                    // any - or the last one seen in this stall.
+                    const char* stage = core::loadStage();
+                    if (!stage || !*stage) stage = stageSeen;
                     LOG_WARNING("Main-loop stall detected (", stallMs,
-                                "ms) - requesting mouse capture release");
+                                "ms) - requesting mouse capture release",
+                                (stage && *stage) ? " - load stage: " : "", stage ? stage : "");
                     signalledForCurrentStall = true;
+                }
+                // What it was doing, without the logger - which the main
+                // loop flushes, so a loop that never comes back loses the
+                // warning above (stall_report.hpp). Again at 5 and 15 s, to
+                // tell a long frame from one that is not going to end.
+                const int64_t marks[] = {1500, 5000, 15000};
+                while (stallReports < 3 && stallMs > marks[stallReports]) {
+                    stall_report::write(stallMs, ++stallReports);
                 }
             } else {
                 signalledForCurrentStall = false;
+                stallReports = 0;
             }
         }
     });
@@ -1362,9 +2552,6 @@ void Application::run() {
         }
     } watchdogStop{watchdogRunning, watchdogThread};
 
-    // Mouse events carry no modifier mask. Track the queue position rather
-    // than asking SDL for the final state after it has pumped all events.
-    SDL_Keymod queuedModifiers = SDL_GetModState();
     while (running && !window->shouldClose()) {
         const auto frameStart = std::chrono::steady_clock::now();
         beatWatchdog();
@@ -1372,6 +2559,7 @@ void Application::run() {
         // writes itself to disk one line at a time - see Logger::flushIfStale -
         // so this is what keeps the tail of one from sitting there.
         Logger::getInstance().flushIfStale();
+        if (settleScreen_) stepWorldSettle(frameStart);
 
         // Handle watchdog mouse-release request on the main thread where
         // SDL video calls are safe (required by SDL2 threading model).
@@ -1394,9 +2582,65 @@ void Application::run() {
         // it paces rather than a stall the next one has to absorb. Sleep
         // granularity is a millisecond or so, which is close enough for a
         // cap and far cheaper than spinning.
+#ifndef WOWEE_VR
         if (window) {
-            pacer.waitForCap(window->frameCap());
+            // Which of the two caps this frame is held to. The client keeps a
+            // limit for the window being the active one and a usually lower one
+            // for when it is not, and takes the background one only where it is
+            // at least as strict. This project's settings row picks the
+            // foreground limit; the cvars of the client's names say the same
+            // thing the client's own options write, and a player can set those
+            // directly - and a cap under eight frames is lifted to eight either
+            // way. A window without the keyboard is not the active one; neither
+            // is an app the system has put in the background, which is the same
+            // test the sound suspension uses.
+            //
+            // The client registers maxFPS "200" and maxFPSBk "30": an install
+            // that never set the background cap still drops to 30 behind
+            // another window. Read twice a second rather than every frame - two
+            // store lookups and a parse per frame for numbers that change when
+            // a player types a command.
+            const int setting = window->frameCap();
+            static int cvarLimit = 0;
+            static int backgroundLimit = 30;
+            static std::chrono::steady_clock::time_point capsReadAt{};
+            if (const auto now = std::chrono::steady_clock::now(); now - capsReadAt > std::chrono::milliseconds(500)) {
+                capsReadAt = now;
+                cvarLimit = std::atoi(addons::storedCVarValue("maxFPS", "200").c_str());
+                backgroundLimit = std::atoi(addons::storedCVarValue("maxFPSBk", "30").c_str());
+            }
+            const bool inBackground = window->getVkContext() && window->getVkContext()->inBackground();
+#ifdef WOWEE_MOBILE
+            constexpr bool kMobile = true;
+#else
+            constexpr bool kMobile = false;
+#endif
+            const bool active = windowIsActive(inBackground, SDL_GetKeyboardFocus() != nullptr, kMobile);
+            const int cap = capInEffect(cvarLimit > 0 ? cvarLimit : setting, backgroundLimit, active);
+            // Which cap holds the frames and why, once and again on a change,
+            // so a device's log says whether it is the background one.
+            {
+                static int loggedCap = -1;
+                static bool loggedActive = false;
+                if (cap != loggedCap || active != loggedActive) {
+                    loggedCap = cap;
+                    loggedActive = active;
+                    // The background limit decided it where the active
+                    // window's would have been another.
+                    const bool byBackground =
+                        !active && cap != capInEffect(cvarLimit > 0 ? cvarLimit : setting, backgroundLimit, true);
+                    const char* why = cap == 0           ? "none"
+                                      : byBackground     ? "background (maxFPSBk)"
+                                      : cvarLimit > 0    ? "foreground (maxFPS)"
+                                                         : "foreground (setting)";
+                    LOG_INFO("Frame cap: ", cap, " (", why, "; window ", active ? "active" : "not active",
+                             inBackground ? ", app in background" : "", ")");
+                }
+            }
+            WOWEE_PROFILE_SCOPE("sleep: frame cap", Idle);
+            pacer.waitForCap(cap);
         }
+#endif
 
         // Delta, and the start of the frame the cap above will pace. Taken
         // together from one clock reading so the two cannot disagree about
@@ -1406,10 +2650,37 @@ void Application::run() {
         // coming back from sleep - does not teleport everything that
         // integrates over it.
         const float deltaTime = FramePacer::toSeconds(deltaNs);
+        // But the units on their moves go by the clock, as the client's
+        // splines do (GameHandler::setUnitClock).
+        if (gameHandler) gameHandler->setUnitClock(std::chrono::steady_clock::now());
+        // And the player's own steps, up to a second of them.
+        if (auto* cc = renderer ? renderer->getCameraController() : nullptr)
+            cc->setFrameSeconds(FramePacer::toSeconds(deltaNs, 1.0f));
+
+        // A lost GPU device, from the loss until it is rebuilt: the session
+        // kept up, nothing drawn or uploaded, and the rebuild tried when
+        // there is a window and DeviceRecovery's delay has passed.
+        //
+        // And the app in the background (iOS, Android): the same session-only
+        // loop. iOS loses the device over any GPU work there, and the full
+        // update finalizes tiles and uploads (U25: two device losses while
+        // backgrounded); the loaders' own submits wait in gpu_park.hpp.
+        if (rendering::VkContext* vk = window->getVkContext();
+            renderer && vk && (vk->isDeviceLost() || vk->inBackground())) {
+            runWhileDeviceLost(*vk, deltaTime);
+            core::FrameProfiler::get().endFrame();
+            continue;
+        }
 
         if (renderer && renderer->getCameraController() && ImGui::GetIO().WantCaptureMouse) {
             renderer->getCameraController()->releaseMouseCapture();
         }
+
+        // Events and input, up to the update. A scope held in an optional
+        // rather than a block, because what it covers is a hundred lines of
+        // loop body with its own continues and breaks.
+        std::optional<core::ProfileScope> eventsScope;
+        if (core::FrameProfiler::enabled()) eventsScope.emplace("events + input", core::ProfileKind::Cpu);
 
         // Poll events
         //
@@ -1417,11 +2688,16 @@ void Application::run() {
         // ever describes the iteration it was set in: the pump sets it and
         // the draw, further down this same iteration, is the only reader.
         ui::clearInterfaceConsumedKeys();
-        ui::KeybindingManager::getInstance().beginInputFrame();
         ui::ageChatSlashEcho();
 
+        // A lifecycle change the watch saw from another thread.
+        if (const int pending = gPendingLifecycle.exchange(0, std::memory_order_acq_rel)) {
+            applyLifecycle(window.get(), pending == 1, "deferred lifecycle event");
+        }
+
         // Ask for text input while one of the interface's edit boxes has the
-        // keyboard.
+        // keyboard - and, where the keyboard is one the system draws on the
+        // screen, keep the two in step.
         //
         // SDL2 delivered SDL_TEXTINPUT from the start and nothing had to ask.
         // SDL3 does not - and ImGui's backend calls SDL_StopTextInput every
@@ -1430,18 +2706,60 @@ void Application::run() {
         // the code that opens the box, and not one character after it arrived.
         // Asserted per frame rather than on a focus change because the backend
         // can turn it off again at any point.
+        //
+        // On a phone the same assertion was the problem: the player put the
+        // keyboard away, the chat box kept the focus, and this raised the
+        // keyboard again. A keyboard that goes away now takes the focus with
+        // it - the box's ClearFocus, so ChatEdit_OnEditFocusLost deactivates
+        // the chat as Escape would - and a box that lets the focus go puts the
+        // keyboard away.
         if (window && addonManager_ && addonsLoaded_) {
-            if (auto* engine = addonManager_->getLuaEngine();
-                engine && engine->editBoxHasFocus()) {
-                if (SDL_Window* sdlWindow = window->getSDLWindow();
-                    sdlWindow && !SDL_TextInputActive(sdlWindow)) {
-                    SDL_StartTextInput(sdlWindow);
+            if (auto* engine = addonManager_->getLuaEngine()) {
+                SDL_Window* sdlWindow = window->getSDLWindow();
+                ui::ScreenKeyboardSync::Inputs in;
+                in.hasScreenKeyboard = SDL_HasScreenKeyboardSupport();
+                in.editFocused = engine->editBoxHasFocus();
+                in.frameListens = !in.editFocused && engine->frameListensForChars();
+                in.keyboardShown = in.hasScreenKeyboard && screenKeyboardShown(sdlWindow);
+                in.textInputActive = sdlWindow && SDL_TextInputActive(sdlWindow);
+                in.otherWantsText = ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput;
+                const auto act = gKeyboardSync.update(in);
+                if (act.clearFocus) {
+                    LOG_INFO("On-screen keyboard closed; the edit box gives up the focus");
+                    engine->setEditFocus(0);
                 }
+                if (act.stopTextInput && sdlWindow) {
+                    LOG_INFO("Edit box lost the focus; putting the on-screen keyboard away");
+                    SDL_StopTextInput(sdlWindow);
+                }
+                if (act.startTextInput && sdlWindow) SDL_StartTextInput(sdlWindow);
             }
         }
 
+#ifndef WOWEE_MOBILE
+        // The MCP server's calls, where the command line asked for one: before
+        // the events are read, so that what they press is this frame's. A call
+        // worked on is the player's hands at work, as a key press is: a long
+        // MCP wait does not run into the idle logout.
+        if (mcp_ && mcp_->pump(deltaTime)) Input::getInstance().noteHardwareEvent();
+#endif
+
         SDL_Event event;
-        while (SDL_PollEvent(&event)) {
+        auto nextEvent = [](SDL_Event& e) {
+            // A left press the touch controls kept back and have now let
+            // through, ahead of anything SDL queued after it. On a desktop
+            // only while the MCP server's touch screen drives them.
+            if (ui::touchControls().active() && ui::touchControls().takeReplay(e)) return true;
+            return SDL_PollEvent(&e);
+        };
+        while (nextEvent(event)) {
+#ifndef WOWEE_MOBILE
+            if (mcp_ && mcp_->filterEvent(event)) continue;
+#endif
+            if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_MOUSE_WHEEL ||
+                event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_FINGER_DOWN ||
+                event.type == SDL_EVENT_FINGER_MOTION)
+                Input::getInstance().noteHardwareEvent();
             // Sound in Background. Off in the real client and off here: losing
             // focus silences the client rather than playing on behind whatever
             // the player switched to. Read at the moment focus changes, so
@@ -1456,135 +2774,118 @@ void Application::run() {
                 event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
                 const bool focused = SDL_GetKeyboardFocus() != nullptr ||
                                      event.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
+                // Sound_EnableSoundWhenGameIsInBG decides whether the game is
+                // heard while another window has the focus.
                 const bool playInBackground =
                     addons::storedCVarValue("Sound_EnableSoundWhenGameIsInBG", "0") != "0";
-                audio::AudioEngine::instance().setSuspended(!focused && !playInBackground);
+                // An app the system has sent to the background is silent
+                // whatever the box says: SDL takes the focus away as it goes,
+                // and that is not the player switching windows.
+                const bool appInBackground =
+                    window && window->getVkContext() && window->getVkContext()->inBackground();
+                audio::AudioEngine::instance().setSuspended(
+                    appInBackground || (!focused && !playInBackground));
+                // mouseSpeed, the pointer's speed while the game has the focus and
+                // the desktop's own otherwise (core/pointer_speed).
+                core::pointer_speed::setMouseSpeed(static_cast<float>(std::atof(
+                    addons::storedCVarValue("mouseSpeed", core::pointer_speed::desktopDefault()).c_str())));
+                core::pointer_speed::setActive(focused && !appInBackground);
             }
 
             // The map window's own events stop here. A click on the map is not
             // a click on the world behind the game's window, and neither the
             // interface nor the camera may act on it.
-            // The map forwards keyboard input but consumes its window events.
-            // Observe focus first so forwarded keys can resume after a map focus gain.
-            const bool focusEvent = event.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
-                                    event.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
-            if (focusEvent) ui::KeybindingManager::getInstance().processInputEvent(event);
-            if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP)
-                queuedModifiers = event.key.mod;
-            if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
-                queuedModifiers = SDL_KMOD_NONE;
-                if (addonManager_ && addonManager_->getLuaEngine())
-                    addonManager_->getLuaEngine()->releaseInput();
-                ui::gamepadControls().reset();
-                if (renderer && renderer->getCameraController())
-                    renderer->getCameraController()->releaseMouseCapture();
-            }
             if (mapWindow_ && mapWindow_->handleEvent(event)) continue;
 
-            // Submit native edges only after the UI has had first refusal,
-            // including branches that leave this iteration with continue.
-            struct NativeInputEvent {
-                const SDL_Event& event;
-                bool focus;
-                ~NativeInputEvent() {
-                    if (!focus) ui::KeybindingManager::getInstance().processInputEvent(event);
-                }
-            } nativeInputEvent{event, focusEvent};
+            // The right button lets go of what the cursor holds before anything
+            // else hears of it, and that is all it does: no frame, no camera
+            // and no world gets the press. Not over this client's own windows.
+            if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_RIGHT &&
+                state == AppState::IN_GAME && addonManager_ && addonsLoaded_ &&
+                !ImGui::GetIO().WantCaptureMouse && addonManager_->getLuaEngine() &&
+                addonManager_->getLuaEngine()->rightPressPutsCursorDown()) {
+                Input::getInstance().setMouseButtonSpent(SDL_BUTTON_RIGHT, true);
+                continue;
+            }
+            if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_RIGHT)
+                Input::getInstance().setMouseButtonSpent(SDL_BUTTON_RIGHT, false);
 
             // Connected and disconnected, which is all the pad needs from the
             // queue - its sticks and buttons are sampled once a frame rather
             // than accumulated out of events.
             core::gamepad().handleEvent(event);
-#ifdef __ANDROID__
             // The stick and the pinch read the finger events SDL sends
-            // alongside the mouse ones. They claim nothing else: every panel,
-            // slider and action button keeps working through the mouse SDL
-            // already makes of the first finger.
-            {
+            // alongside the mouse ones. Every panel, slider and action button
+            // keeps working through the mouse SDL already makes of the first
+            // finger - but its left button is held back until it is known
+            // whether the press is a tap, a push or a long press (a right
+            // click, with no left click in it), and comes back through
+            // nextEvent() when it is let through.
+            // On a desktop the same, while the MCP server's `touch` tool feeds
+            // them a touch screen (TouchControls::setEmulated).
+            if (ui::touchControls().active()) {
                 int tw = 0, th = 0;
                 if (window) SDL_GetWindowSize(window->getSDLWindow(), &tw, &th);
-                SDL_Rect safe{};
-                if (window && SDL_GetWindowSafeArea(window->getSDLWindow(), &safe)) {
-                    ui::touchControls().setSafeArea(safe);
-                }
-                ui::touchControls().handleEvent(event, tw, th);
+                if (ui::touchControls().handleEvent(event, tw, th)) continue;
             }
+#ifdef WOWEE_MOBILE
 
-            // A fold, a rotation or a move to another display changes what the
-            // window is and how dense it is. The swapchain follows the pixel
-            // size, the interface follows the density, and a finger held
-            // through it is no longer where it was.
+            // A fold, a rotation, split screen, a move to another display, or
+            // a safe area that grew or shrank. The swapchain follows the pixel
+            // size, the interface the density and the safe area, and a finger
+            // held through it is no longer where it was.
             if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
                 event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED ||
                 event.type == SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED ||
                 event.type == SDL_EVENT_WINDOW_SAFE_AREA_CHANGED ||
                 event.type == SDL_EVENT_WINDOW_RESIZED) {
                 if (window && window->getVkContext() &&
-                    event.type != SDL_EVENT_WINDOW_SAFE_AREA_CHANGED) {
+                    (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                     event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED)) {
                     window->getVkContext()->markSwapchainDirty();
                 }
                 if (uiManager) uiManager->refreshInterfaceScale();
                 ui::touchControls().displayChanged();
             }
 
-            // The activity going to the background takes the native window with
-            // it, and the Vulkan surface and swapchain built on it die at the
-            // same moment. Drawing to them afterwards is what left the client on
-            // a black screen it never came back from. SDL sends these on the
-            // same thread as the loop, so the teardown happens before the
-            // window is gone rather than after.
-            if (event.type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
-                if (window && window->getVkContext()) {
-                    window->getVkContext()->releaseSurface();
-                }
-            } else if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
-                if (window && window->getVkContext()) {
-                    // Pixels: a surface is built at the drawable size, which
-                    // is not the window size on a high density display.
-                    int w = 0, h = 0;
-                    SDL_GetWindowSizeInPixels(window->getSDLWindow(), &w, &h);
-                    if (!window->getVkContext()->restoreSurface(
-                            window->getSDLWindow(), w, h)) {
-                        LOG_ERROR("Resuming without a surface; the client cannot draw");
-                    }
-                }
+            // Back is Escape. A phone has no Escape key, and Escape is what
+            // closes the map, the bags and every dialog, and opens the game
+            // menu - so without this the map could be opened and not closed.
+            if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
+                event.key.scancode == SDL_SCANCODE_AC_BACK) {
+                event.key.scancode = SDL_SCANCODE_ESCAPE;
+                event.key.key = SDLK_ESCAPE;
             }
+
 #endif
             // Pass event to UI manager first
             if (uiManager) {
                 uiManager->processEvent(event);
             }
 
-            // Mouse bindings use the same command lookup as keyboard bindings.
-            // Releases still reach scripts after the pointer enters a UI frame.
-            bool pointerBindingTaken = false;
-            if (addonManager_ && addonManager_->getLuaEngine() &&
-                ((state == AppState::IN_GAME && event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) ||
-                 event.type == SDL_EVENT_MOUSE_BUTTON_UP)) {
-                const bool down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
-                addonManager_->getLuaEngine()->noteMouseModifiers(event.button.button, queuedModifiers);
-                if (!down || (!ImGui::GetIO().WantCaptureMouse && !ui::frameXmlOwnsMouse())) {
-                    const auto mods = queuedModifiers;
-                    pointerBindingTaken = addonManager_->getLuaEngine()->dispatchBindingInput(
-                        ui::KeybindingManager::mouseButtonNameFromSDL(event.button.button),
-                        (mods & SDL_KMOD_SHIFT) != 0, (mods & SDL_KMOD_CTRL) != 0,
-                        (mods & SDL_KMOD_ALT) != 0, down);
-                }
-            }
-
-            if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
-                (pointerBindingTaken || ImGui::GetIO().WantCaptureMouse || ui::frameXmlOwnsMouse()))
-                ui::noteInterfaceConsumedKey(ui::KeybindingManager::keyFromName(
-                    ui::KeybindingManager::mouseButtonNameFromSDL(event.button.button)));
-
-            // Always deliver camera releases, even if capture/script ownership changed.
-            if (renderer && renderer->getCameraController() &&
-                (event.type == SDL_EVENT_MOUSE_BUTTON_UP ||
-                 (!ImGui::GetIO().WantCaptureMouse && !pointerBindingTaken))) {
+            // Pass mouse events to camera controller (skip when UI has mouse focus)
+            if (renderer && renderer->getCameraController() && !ImGui::GetIO().WantCaptureMouse) {
                 if (event.type == SDL_EVENT_MOUSE_MOTION) {
                     renderer->getCameraController()->processMouseMotion(event.motion);
                 }
                 else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                    // The middle and the side buttons over the world are keys
+                    // to the binding tables, BUTTON3 to BUTTON5, with the
+                    // modifiers held - over a frame they are its clicks.
+                    if ((event.button.button == SDL_BUTTON_MIDDLE || event.button.button == SDL_BUTTON_X1 ||
+                         event.button.button == SDL_BUTTON_X2) &&
+                        addonManager_ && addonsLoaded_ && !ImGui::GetIO().WantTextInput) {
+                        if (auto* engine = addonManager_->getLuaEngine()) {
+                            const SDL_Keymod mods = SDL_GetModState();
+                            const bool down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+                            (void)engine->dispatchBindingKey(
+                                event.button.button == SDL_BUTTON_MIDDLE ? addons::LuaEngine::kBindingKeyButton3
+                                : event.button.button == SDL_BUTTON_X1   ? addons::LuaEngine::kBindingKeyButton4
+                                                                         : addons::LuaEngine::kBindingKeyButton5,
+                                down && (mods & SDL_KMOD_SHIFT) != 0, down && (mods & SDL_KMOD_CTRL) != 0,
+                                down && (mods & SDL_KMOD_ALT) != 0, down, false);
+                        }
+                    }
                     renderer->getCameraController()->processMouseButton(event.button);
                 }
                 else if (event.type == SDL_EVENT_MOUSE_WHEEL) {
@@ -1603,34 +2904,20 @@ void Application::run() {
                         const ImGuiIO& mio = ImGui::GetIO();
                         takenByUi = addonManager_->getLuaEngine()->dispatchMouseWheel(
                             mio.MousePos.x, mio.DisplaySize.y - mio.MousePos.y,
-                            wheelClicks(event.wheel.y, event.wheel.timestamp), queuedModifiers);
+                            wheelClicks(event.wheel.y, event.wheel.timestamp));
+                    }
+                    // Then the wheel's binding: the camera's zoom unless the
+                    // modifiers held make it another.
+                    if (!takenByUi && event.wheel.y != 0.0f && addonManager_ && addonsLoaded_ &&
+                        addonManager_->getLuaEngine()) {
+                        const SDL_Keymod mods = SDL_GetModState();
+                        takenByUi = addonManager_->getLuaEngine()->dispatchWheelBinding(
+                            event.wheel.y > 0.0f, (mods & SDL_KMOD_SHIFT) != 0, (mods & SDL_KMOD_CTRL) != 0,
+                            (mods & SDL_KMOD_ALT) != 0);
                     }
                     if (!takenByUi) {
-                        const auto mods = queuedModifiers;
-                        const bool shift = (mods & SDL_KMOD_SHIFT) != 0;
-                        const bool ctrl = (mods & SDL_KMOD_CTRL) != 0;
-                        const bool alt = (mods & SDL_KMOD_ALT) != 0;
-                        const std::string key = event.wheel.y > 0 ? "MOUSEWHEELUP" : "MOUSEWHEELDOWN";
-                        auto& bindings = ui::KeybindingManager::getInstance();
-                        const std::string command = bindings.resolveCommand(
-                            ui::KeybindingManager::modifiedKey(key, shift, ctrl, alt));
-                        if (!command.empty() && event.wheel.y != 0) {
-                            if (command == "CAMERAZOOMIN" || command == "CAMERAZOOMOUT") {
-                                // Only pointer capture gates world zoom, not keyboard/text focus.
-                                // Preserve fractional trackpad travel and the camera's zoom calibration.
-                                renderer->getCameraController()->processMouseWheel(
-                                    std::abs(event.wheel.y) * (command == "CAMERAZOOMIN" ? 1.0f : -1.0f));
-                            } else if (state == AppState::IN_GAME) {
-                                if (addons::clientActsOnBinding(command)) {
-                                    bindings.setVirtualCommand(command, "mouse-wheel", true);
-                                    bindings.setVirtualCommand(command, "mouse-wheel", false);
-                                } else if (addonManager_ && addonManager_->getLuaEngine()) {
-                                    auto* engine = addonManager_->getLuaEngine();
-                                    engine->dispatchBindingInput(key, shift, ctrl, alt, true);
-                                    engine->dispatchBindingInput(key, shift, ctrl, alt, false);
-                                }
-                            }
-                        }
+                        renderer->getCameraController()->processMouseWheel(
+                            static_cast<float>(event.wheel.y));
                     }
                 }
             }
@@ -1658,9 +2945,15 @@ void Application::run() {
                     if (renderer && renderer->getCamera() && newHeight > 0) {
                         renderer->getCamera()->setAspectRatio(static_cast<float>(newWidth) / newHeight);
                     }
-                    // Notify addons so UI layouts can adapt to the new size
-                    if (addonManager_)
-                        addonManager_->fireEvent("DISPLAY_SIZE_CHANGED");
+                    // The client says the new size unless "Use UI Scale" is on:
+                    // then it only sets the scale again.
+                    if (addonManager_) {
+                        auto* engine = addonManager_->getLuaEngine();
+                        if (!engine || engine->widgets().screenChangeSaysDisplaySize(
+                                           static_cast<float>(newWidth), static_cast<float>(newHeight))) {
+                            addonManager_->fireEvent("DISPLAY_SIZE_CHANGED");
+                        }
+                    }
                 }
             }
             // Typed text, when an edit box is listening for it - or, when none
@@ -1686,53 +2979,25 @@ void Application::run() {
                     }
                 }
             }
-            // Debug controls
-            else if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
-                // Shift, control and alt announce themselves. The interface
-                // watches these to swap what a tooltip shows and what a
-                // click will do - item comparison appears on shift, and an
-                // action button's self-cast indicator on alt. Four frames
-                // listen and none had ever been told.
-                if (addonManager_ && addonsLoaded_) {
-                    const char* modName = nullptr;
-                    switch (event.key.key) {
-                        case SDLK_LSHIFT: modName = "LSHIFT"; break;
-                        case SDLK_RSHIFT: modName = "RSHIFT"; break;
-                        case SDLK_LCTRL:  modName = "LCTRL";  break;
-                        case SDLK_RCTRL:  modName = "RCTRL";  break;
-                        case SDLK_LALT:   modName = "LALT";   break;
-                        case SDLK_RALT:   modName = "RALT";   break;
-                        default: break;
-                    }
-                    // Repeats are not changes: holding shift sends a stream
-                    // of key-downs and the interface would rebuild every
-                    // tooltip in the game for each one.
-                    if (modName && event.key.repeat == 0) {
-                        // Said once for shift going down, upstream of any
-                        // tooltip. IsModifiedClick(COMPAREITEMS) answered false
-                        // through two runs in which the key was pressed, which
-                        // is either a key this client never sees or a question
-                        // nothing asks again once the tooltip is already up.
-                        // This separates them: a line here and no matching
-                        // true from the gate means the event arrives and
-                        // nothing acts on it.
-                        static bool saidShift = false;
-                        if (!saidShift && event.type == SDL_EVENT_KEY_DOWN &&
-                            (modName[1] == 'S')) {
-                            saidShift = true;
-                            LOG_WARNING("MODIFIER_STATE_CHANGED fired for ",
-                                        modName, " down - the client sees shift");
-                        }
-                        addonManager_->fireEvent(
-                            "MODIFIER_STATE_CHANGED",
-                            {modName, event.type == SDL_EVENT_KEY_DOWN ? "1" : "0"});
-                    }
-                }
-            }
+            // Shift, control and alt announce themselves with
+            // MODIFIER_STATE_CHANGED, but only from the world frame: below,
+            // once no edit box and no keyboard frame took the press - see
+            // LuaEngine::worldFrameModifierKey. The release of a key that went
+            // down on a SPELL, ITEM, MACRO or CLICK binding, which acts as the
+            // key comes up. The press is what recorded it, so a release nothing
+            // pressed is passed by.
             if (event.type == SDL_EVENT_KEY_UP && addonManager_ && addonsLoaded_) {
                 if (auto* engine = addonManager_->getLuaEngine()) {
-                    engine->dispatchBindingKey(SDL_SCANCODE_TO_KEYCODE(event.key.scancode), false, false, false, false);
-                    engine->dispatchFrameKey(event.key.key, false, SDL_SCANCODE_TO_KEYCODE(event.key.scancode), event.key.mod);
+                    // A frame listening for keys has the release too, as it had
+                    // the press: its OnKeyUp, and no binding. The movie frame
+                    // acts on the release (MovieFrame_OnKeyUp: Escape closes
+                    // it, Space and Enter stop the movie), and with only
+                    // presses reaching frames the movie could not be skipped.
+                    // Its own press's alone, whatever has the keyboard by then.
+                    if (engine->dispatchFrameKey(event.key.key, false)) continue;
+                    engine->worldFrameModifierKey(event.key.key, false);
+                    (void)engine->dispatchBindingKey(event.key.key, false, false, false,
+                                                     false, false);
                 }
             }
             if (event.type == SDL_EVENT_KEY_DOWN) {
@@ -1740,10 +3005,10 @@ void Application::run() {
                 // else looks at it. Otherwise typing into one would also
                 // walk the character, and backspace would trip a keybind.
                 if (addonManager_ && addonsLoaded_) {
+                    if (auto* engine = addonManager_->getLuaEngine()) engine->takeKeyboard();
                     if (auto* engine = addonManager_->getLuaEngine();
-                        engine && engine->editBoxHasFocus()) {
-                        ui::noteInterfaceConsumedKey(ui::KeybindingManager::keyFromName(
-                            ui::KeybindingManager::keyNameFromSDL(SDL_SCANCODE_TO_KEYCODE(event.key.scancode))));
+                        engine && engine->editBoxHasFocus() &&
+                        !engine->keyIsTheGames(event.key.key, event.key.mod)) {
                         // Command counts as control here, because this is the
                         // copy-and-paste modifier and on a Mac that is the one
                         // every other program uses. Windows and Linux send
@@ -1780,7 +3045,11 @@ void Application::run() {
                                 break;
                             default: break;
                         }
-                        engine->dispatchKey(event.key.key, ctrl);
+                        const bool shift = (event.key.mod & SDL_KMOD_SHIFT) != 0;
+                        // The box's until it is let go of, also where the box
+                        // gives the keyboard up before that.
+                        if (!event.key.repeat) Input::getInstance().setKeySpent(event.key.scancode);
+                        engine->dispatchKey(event.key.key, ctrl, shift);
                         continue;
                     }
                     // No edit box, but a dialog may still be listening -
@@ -1789,10 +3058,20 @@ void Application::run() {
                     // actually takes it, so with nothing up the movement
                     // keys and every binding carry on exactly as before.
                     if (auto* engine = addonManager_->getLuaEngine()) {
-                        if (engine->dispatchFrameKey(SDL_GetKeyFromScancode(event.key.scancode, SDL_KMOD_NONE, true), true,
-                                                     SDL_SCANCODE_TO_KEYCODE(event.key.scancode), event.key.mod)) {
-                            ui::noteInterfaceConsumedKey(ui::KeybindingManager::keyFromName(
-                                ui::KeybindingManager::keyNameFromSDL(SDL_SCANCODE_TO_KEYCODE(event.key.scancode))));
+                        if (engine->dispatchFrameKey(event.key.key, true, event.key.repeat)) {
+                            // Taken, so not also acted on by the ImGui side of
+                            // the chain (GameScreen reads the same press): a
+                            // key a frame takes goes nowhere else. The movie
+                            // frame's Escape went on to toggle the game menu,
+                            // and the world map's M, which closes it in its
+                            // OnKeyDown, opened it again.
+                            ui::noteInterfaceConsumedKeycode(static_cast<int>(event.key.key));
+                            // Nor by what reads the keyboard itself, as long
+                            // as it is held: moving and jumping are bindings
+                            // in the client, and the character walked and
+                            // jumped under the open world map. One held from
+                            // before goes on until it is let go of.
+                            if (!event.key.repeat) Input::getInstance().setKeySpent(event.key.scancode);
                             // Escape says so, because "Escape does nothing"
                             // is a live report and this is one of the three
                             // ways the press can end before the chain that
@@ -1808,6 +3087,11 @@ void Application::run() {
                             continue;
                         }
                     }
+                    // The world frame's: a modifier says
+                    // MODIFIER_STATE_CHANGED, once per press - a repeat goes to
+                    // the frame that holds the key and runs nothing.
+                    if (auto* engine = addonManager_->getLuaEngine(); engine && !event.key.repeat)
+                        engine->worldFrameModifierKey(event.key.key, true);
                     // Then whatever the interface has bound to the key.
                     //
                     // Last of the three, because a focused edit box and an
@@ -1818,15 +3102,19 @@ void Application::run() {
                     // has no path for, which until now could be bound in
                     // the interface's own key-binding panel and then never
                     // honoured by any press.
-                    if (auto* engine = addonManager_->getLuaEngine()) {
-                        const SDL_Keymod mods = event.key.mod;
-                        if (!event.key.repeat && engine->dispatchBindingKey(
-                                SDL_SCANCODE_TO_KEYCODE(event.key.scancode),
+                    // Not while one of this client's own text fields is
+                    // being typed into: a letter there is text, not Z.
+                    if (auto* engine = addonManager_->getLuaEngine();
+                        engine && !ImGui::GetIO().WantTextInput) {
+                        const SDL_Keymod mods = SDL_GetModState();
+                        if (engine->dispatchBindingKey(
+                                event.key.key,
                                 (mods & SDL_KMOD_SHIFT) != 0,
                                 (mods & SDL_KMOD_CTRL) != 0,
-                                (mods & SDL_KMOD_ALT) != 0, true)) {
-                            ui::noteInterfaceConsumedKey(ui::KeybindingManager::keyFromName(
-                                ui::KeybindingManager::keyNameFromSDL(SDL_SCANCODE_TO_KEYCODE(event.key.scancode))));
+                                (mods & SDL_KMOD_ALT) != 0, true,
+                                event.key.repeat)) {
+                            // Not the client's own panels' as well.
+                            ui::noteInterfaceConsumedKeycode(static_cast<int>(event.key.key));
                             // The fourth way a press can end in the pump - an
                             // interface key binding claimed it - which had no
                             // line. For the DEFAULT Escape this does not fire:
@@ -1864,8 +3152,6 @@ void Application::run() {
                 auto sc = event.key.scancode;
                 bool isFKey = (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12);
                 if (uiHasKeyboard && !isFKey) {
-                    ui::noteInterfaceConsumedKey(ui::KeybindingManager::keyFromName(
-                        ui::KeybindingManager::keyNameFromSDL(SDL_SCANCODE_TO_KEYCODE(event.key.scancode))));
                     continue;  // Let ImGui handle the keystroke
                 }
 
@@ -1886,14 +3172,17 @@ void Application::run() {
                         LOG_INFO("Performance HUD: ", enabled ? "ON" : "OFF");
                     }
                 }
+                // No F4 shadow toggle: shadows are a setting on the
+                // Graphics page (off by default, as the client's
+                // extShadowQuality 0).
 #endif
-                // F8: Debug WMO floor at current position
-                if (event.key.scancode == SDL_SCANCODE_F8 && event.key.repeat == 0) {
-                    if (renderer && renderer->getWMORenderer()) {
-                        glm::vec3 pos = renderer->getCharacterPosition();
-                        LOG_WARNING("F8: WMO floor debug at render pos (", pos.x, ", ", pos.y, ", ", pos.z, ")");
-                        renderer->getWMORenderer()->debugDumpGroupsAtPosition(pos.x, pos.y, pos.z);
-                    }
+                // Ctrl+F12: the frame profiler. Not behind NDEBUG like the
+                // HUD above - the build that is slow is the release one, and
+                // it is the one this has to answer for. With Ctrl, because
+                // a bare F-key belongs to the player's bindings.
+                if (event.key.scancode == SDL_SCANCODE_F12 && event.key.repeat == 0 &&
+                    (event.key.mod & SDL_KMOD_CTRL)) {
+                    core::FrameProfiler::get().toggle();
                 }
             }
         }
@@ -1902,7 +3191,10 @@ void Application::run() {
             break;
         }
 
-        // Poll the real pad adapter before gameplay consumes manager commands.
+        // The pad, before the keyboard is sampled: it drives the client
+        // through core::Input's virtual keys, and Input::update is what turns
+        // those into a press. Applied after that read, every button would be
+        // one frame late and a tap of one could be missed entirely.
         core::gamepad().update();
         namePadKeysForInterface();
         ui::gamepadControls().setInWorld(state == AppState::IN_GAME);
@@ -1917,36 +3209,38 @@ void Application::run() {
             ui::gamepadControls().update(deltaTime);
         }
 
+#ifdef WOWEE_VR
+        // The headset's frame begins here, before the update: xrWaitFrame
+        // paces the loop, and the controllers' input is applied where the
+        // pad's is - before Input samples its virtual keys and before ImGui
+        // opens its frame.
+        {
+            WOWEE_PROFILE_SCOPE("vr: wait frame + input", Wait);
+            vr::Runtime::get().beginFrame(renderer.get(), window ? window->getSDLWindow() : nullptr,
+                                          state == AppState::IN_GAME, deltaTime);
+            if (vr::Runtime::get().exitRequested()) running = false;
+        }
+#endif
+
         // Update input
         Input::getInstance().update();
-        // A keyboard frame is not text focus: propagated shortcuts and controller
-        // commands must still work. Block only physically held native keys when
-        // the top frame does not propagate, including frames without key repeats.
-        if (addonManager_ && addonsLoaded_) {
-            if (auto* engine = addonManager_->getLuaEngine(); engine && engine->keyboardFrameBlocksInput()) {
-                int count = 0;
-                const bool* keys = SDL_GetKeyboardState(&count);
-                for (int scan = 1; scan < count; ++scan) {
-                    if (!keys[scan]) continue;
-                    const auto key = ui::KeybindingManager::keyFromName(ui::KeybindingManager::keyNameFromSDL(
-                        SDL_SCANCODE_TO_KEYCODE(scan)));
-                    if (key != ImGuiKey_None) ui::noteInterfaceConsumedKey(key);
-                }
-            }
-        }
-        if (ui::frameXmlOwnsMouse())
-            for (int key = ImGuiKey_MouseLeft; key <= ImGuiKey_MouseX2; ++key)
-                ui::noteInterfaceConsumedKey(static_cast<ImGuiKey>(key));
-        ui::KeybindingManager::getInstance().updateInput();
+        eventsScope.reset();
 
         // Update application state
+        // An update cut short by running out of memory never opened the
+        // interface's frame (UIManager::update, its last stage): this
+        // iteration draws nothing, rather than hand ImGui the last frame's
+        // draw lists over an interface the logout has just taken down.
+        bool updateCutShort = false;
         try {
             FrameMark;
+            WOWEE_PROFILE_SCOPE("update", Cpu);
             update(deltaTime);
         } catch (const std::bad_alloc& e) {
             LOG_ERROR("OOM during Application::update (state=", static_cast<int>(state),
                       ", dt=", deltaTime, "): ", e.what());
-            throw;
+            if (!leaveWorldOutOfMemory("update", e.what(), false)) throw;
+            updateCutShort = true;
         } catch (const std::exception& e) {
             LOG_ERROR("Exception during Application::update (state=", static_cast<int>(state),
                       ", dt=", deltaTime, "): ", e.what());
@@ -1956,17 +3250,18 @@ void Application::run() {
             break;
         }
         // Render
-        try {
+        if (!updateCutShort) try {
             render();
         } catch (const std::bad_alloc& e) {
             LOG_ERROR("OOM during Application::render (state=", static_cast<int>(state), "): ", e.what());
-            throw;
+            if (!leaveWorldOutOfMemory("render", e.what(), true)) throw;
         } catch (const std::exception& e) {
             LOG_ERROR("Exception during Application::render (state=", static_cast<int>(state), "): ", e.what());
             throw;
         }
         // Swap buffers
         try {
+            WOWEE_PROFILE_SCOPE("swapBuffers", Cpu);
             window->swapBuffers();
         } catch (const std::bad_alloc& e) {
             LOG_ERROR("OOM during swapBuffers: ", e.what());
@@ -1976,12 +3271,34 @@ void Application::run() {
             throw;
         }
 
-        processDeferredLogoutToLogin();
+        processDeferredLeaveWorld();
 
-        // Exit gracefully on GPU device lost (unrecoverable)
-        if (renderer && renderer->getVkContext() && renderer->getVkContext()->isDeviceLost()) {
-            LOG_ERROR("GPU device lost - exiting application");
-            window->setShouldClose(true);
+        // An upload that ran out of memory since the last frame: whatever it
+        // was for is missing from the world, and more will follow it.
+        if (const auto upload = rendering::lastUploadFailure(); upload.serial != uploadFailureSeen_) {
+            uploadFailureSeen_ = upload.serial;
+            const std::string what = std::to_string(upload.bytes) + " bytes, VkResult " +
+                                     std::to_string(static_cast<int>(upload.result));
+            leaveWorldOutOfMemory("GPU upload", what.c_str(), false);
+        }
+
+        // A lost GPU device: rebuilt with everything drawn with it while the
+        // session carries on, here between frames where nothing is recording
+        // - or, past what DeviceRecovery allows, the end of the run.
+        if (rendering::VkContext* vk = window->getVkContext(); renderer && vk) {
+            // WOWEE_SIMULATE_DEVICE_LOSS=<seconds>: the device taken for lost
+            // that long into the run, once, so the rebuild can be watched on a
+            // machine whose driver never loses it.
+            static const double simulateLossAt = [] {
+                const char* v = std::getenv("WOWEE_SIMULATE_DEVICE_LOSS");
+                return (v && *v) ? std::atof(v) : -1.0;
+            }();
+            static bool simulatedLoss = false;
+            if (simulateLossAt >= 0.0 && !simulatedLoss && core::appTimeSeconds() >= simulateLossAt) {
+                simulatedLoss = true;
+                vk->simulateDeviceLoss();
+            }
+            if (vk->isDeviceLost()) handleDeviceLoss(*vk);
         }
 
         // Pace from the start of the frame we just completed. Using deltaTime
@@ -1995,8 +3312,12 @@ void Application::run() {
         const auto deadline = frameStart + targetFrame;
         const auto now = std::chrono::steady_clock::now();
         if (now < deadline) {
+            WOWEE_PROFILE_SCOPE("sleep: frame pacing", Idle);
             std::this_thread::sleep_until(deadline);
         }
+        // Last thing in the loop, so the frame it closes is the whole of it,
+        // sleeps included.
+        core::FrameProfiler::get().endFrame();
     }
 
     LOG_INFO("Main loop ended");
@@ -2078,21 +3399,44 @@ void Application::updateMapWindow() {
 }
 
 void Application::shutdown() {
+#ifndef WOWEE_MOBILE
+    // First: its calls read everything that is taken down below.
+    mcp_.reset();
+#endif
+    // A streaming start from the data screen still waiting on the server:
+    // its thread writes into this object.
+    if (streamStartThread_.joinable()) streamStartThread_.join();
+    // The desktop's own pointer speed back (core/pointer_speed).
+    core::pointer_speed::restore();
+    if (pipeline::DataStream::instance().active()) {
+        pipeline::DataStream::instance().saveUse();
+        const auto t = pipeline::DataStream::instance().totals();
+        LOG_WARNING("STREAM: at exit: fetched ", t.fetchedBytes, " bytes in ", t.requests,
+                    " requests this run; cache holds ", t.localBytes, " of ", t.mpqBytes,
+                    " MPQ bytes (", t.totalBytes, " listed)",
+                    t.failures ? "; " + std::to_string(t.failures) + " reads failed, the last: " + t.lastFailure
+                               : std::string());
+    }
+    // A clean exit: the next start has nothing to warn of (rt_session_marker).
+    rt_session::clear(getConfigRoot() + "/rt_session.marker");
     LOG_DEBUG("Shutting down application...");
 
-    // Release scripts while their game/UI services are still alive.
-    if (addonManager_ && addonManager_->getLuaEngine())
-        addonManager_->getLuaEngine()->releaseInput();
-    ui::gamepadControls().setInWorld(false);
-#ifdef __ANDROID__
-    ui::touchControls().setInWorld(false);
-#endif
+    // Quitting from the world takes the interface down as logging out does:
+    // PLAYER_LEAVING_WORLD, PLAYER_LOGOUT and the saved variables, while the
+    // world and the character are still there to ask about. PLAYER_LOGOUT is
+    // raised nowhere else, so /quit, Exit Game and closing the window left
+    // addons that write their saved variables on it with nothing saved. Nothing
+    // when the interface is already down.
+    unloadInterface();
+
     // Before the window, whose destructor takes SDL down with it.
+    if (window) SDL_RemoveEventWatch(lifecycleWatch, window.get());
     ui::gamepadControls().setKeyRouter(nullptr);
     core::gamepad().shutdown();
 
     // Before the renderer it records through and the device it draws with.
     if (mapWindow_) mapWindow_->close();
+    difficultyLoadingScreen_.reset();
 
     // Hide the window immediately so the OS doesn't think the app is frozen
     // during the (potentially slow) resource cleanup below.
@@ -2117,33 +3461,11 @@ void Application::shutdown() {
         gameHandler->disconnect();
     }
 
-    // Save floor cache before renderer is destroyed
-    if (renderer && renderer->getWMORenderer()) {
-        size_t cacheSize = renderer->getWMORenderer()->getFloorCacheSize();
-        if (cacheSize > 0) {
-            LOG_DEBUG("Saving WMO floor cache (", cacheSize, " entries)...");
-            renderer->getWMORenderer()->saveFloorCache();
-            LOG_DEBUG("Floor cache saved.");
-        }
-    }
-
     // The portrait's offscreen view holds Vulkan resources and is registered
     // with the renderer, so it has to let go before the renderer does. Left to
     // member destruction order it would free images against a device that has
     // already gone.
-    unitPortrait_.shutdown(renderer.get());
-    targetPortrait_.shutdown(renderer.get());
-    petPortrait_.shutdown(renderer.get());
-    focusPortrait_.shutdown(renderer.get());
-    npcPortrait_.shutdown(renderer.get());
-    inspectModel_.shutdown(renderer.get());
-    dressUpModel_.shutdown(renderer.get());
-    auctionDressUpModel_.shutdown(renderer.get());
-    petModel_.shutdown(renderer.get());
-    stableModel_.shutdown(renderer.get());
-    companionModel_.shutdown(renderer.get());
-    for (auto& p : partyPortraits_) p.shutdown(renderer.get());
-    paperdollModel_.shutdown(renderer.get());
+    shutdownPortraits();
 
     // For the same reason, and it was never being done: ImGui's Vulkan backend
     // holds a pipeline, its layout and descriptor set layout, two shader
@@ -2195,6 +3517,18 @@ void Application::shutdown() {
     }
     audioCoordinator_.reset();
 
+    // Before the game handler. The Lua engine holds a raw pointer to it: its
+    // destructor hands the handler an empty account-data bridge, the bridge
+    // it installed captures the engine, and the state keeps the handler in
+    // its registry for the bindings that ask about the session. Left to
+    // member destruction in ~Application, all of that ran after
+    // gameHandler.reset() below - the destructor wrote into a freed
+    // GameHandler, which usually went unnoticed and sometimes ended a clean
+    // quit in SIGSEGV. The interface itself is already down (unloadInterface
+    // above), so this only saves what is left and closes the state.
+    LOG_DEBUG("Resetting addonManager...");
+    addonManager_.reset();
+
     LOG_DEBUG("Resetting world...");
     world.reset();
     LOG_DEBUG("Resetting gameHandler...");
@@ -2213,29 +3547,292 @@ void Application::shutdown() {
     LOG_DEBUG("Application shutdown complete");
 }
 
+void Application::beginWorldSettle(std::unique_ptr<rendering::LoadingScreen> screen) {
+    endWorldSettle("superseded");
+    if (!screen || !uiManager) {
+        if (screen) screen->shutdown();
+        return;
+    }
+    settleScreen_ = std::move(screen);
+    settleStart_ = settleLastFrame_ = std::chrono::steady_clock::now();
+    settleCalmFrames_ = 0;
+    settleTiming_ = false;
+    rendering::LoadingScreen* drawn = settleScreen_.get();
+    uiManager->setForegroundOverlay([drawn]() { drawn->drawOverlay(); });
+}
+
+void Application::stepWorldSettle(std::chrono::steady_clock::time_point frameStart) {
+    if (!settleScreen_) return;
+    if (state != AppState::IN_GAME) {
+        endWorldSettle("left the world");
+        return;
+    }
+    // Nobody walks off behind a loading screen.
+    if (renderer && renderer->getCameraController()) renderer->getCameraController()->suppressMovementFor(0.1f);
+    // Timed from the first frame in the world, not from the load's end: the
+    // interface loads between the two, and took up to 25 s here - which, on
+    // the clock, ran out the cap before a single frame had been drawn.
+    if (!settleTiming_) {
+        settleTiming_ = true;
+        settleStart_ = settleLastFrame_ = frameStart;
+        return;
+    }
+    const float frameMs = std::chrono::duration<float, std::milli>(frameStart - settleLastFrame_).count();
+    settleLastFrame_ = frameStart;
+    const float elapsed = std::chrono::duration<float>(frameStart - settleStart_).count();
+    // Settled: a run of frames at an ordinary pace with nothing left queued
+    // to spawn. Capped, as a machine that never reaches that pace must still
+    // get in, and a crowd that never stops arriving must not hold it out.
+    constexpr float kCalmFrameMs = core::world_settle::kCalmFrameMs;
+    const bool queued = entitySpawner_ && entitySpawner_->hasWorkPending();
+    settleCalmFrames_ = (frameMs <= kCalmFrameMs && !queued) ? settleCalmFrames_ + 1 : 0;
+    const auto* water = renderer ? renderer->getWaterRenderer() : nullptr;
+    const char* why = core::world_settle::verdict(elapsed, settleCalmFrames_, water && water->rtWaterPending());
+    if (why) endWorldSettle(why);
+}
+
+void Application::endWorldSettle(const char* why) {
+    if (!settleScreen_) return;
+    if (uiManager) uiManager->setForegroundOverlay({});
+    LOG_WARNING("World entry: settled behind the loading screen in ",
+             std::chrono::duration<float>(std::chrono::steady_clock::now() - settleStart_).count(), " s (", why, ")");
+    // Takes the world's sound hold with it.
+    settleScreen_->shutdown();
+    settleScreen_.reset();
+}
+
+void Application::shutdownPortraits() {
+    unitPortrait_.shutdown(renderer.get());
+    for (auto& face : faceViews_)
+        if (face) face->shutdown(renderer.get());
+    facePictures_.assign(facePictures_.size(), std::string());
+    for (auto& [id, figure] : unitFigures_)
+        if (figure.view) figure.view->shutdown(renderer.get());
+    // The model frames' views too (T496), the hidden ones T477 keeps among
+    // them: each holds an M2 renderer, a target and the device, and is
+    // registered with the renderer. Left to ~Application they shut down
+    // after the renderer and the device had gone, and every quit ended in a
+    // SIGSEGV in ModelFrameView::shutdown.
+    modelFrameViews_.clear();
+}
+
+void Application::handleDeviceLoss(rendering::VkContext& vk) {
+    using Action = rendering::DeviceRecovery::Action;
+    const double now = core::appTimeSeconds();
+    deviceRecovery_.deviceLost(now);
+    switch (deviceRecovery_.next(vk.canRebuildDevice(), now)) {
+        case Action::None:
+            return;
+        case Action::Wait:
+            // In the background, back without a native window yet, or between
+            // one rebuild that did not take and the next. Nothing is drawn or
+            // uploaded meanwhile, the session is kept up (runWhileDeviceLost),
+            // and this is asked again next time round the loop.
+            return;
+        case Action::GiveUp:
+            LOG_ERROR("GPU device lost ", deviceRecovery_.lossesInWindow(), " times in ",
+                      static_cast<int>(rendering::DeviceRecovery::kLossWindowSeconds),
+                      "s, or would not come back - exiting application");
+            window->setShouldClose(true);
+            return;
+        case Action::Rebuild:
+            if (!recoverFromDeviceLoss()) {
+                LOG_ERROR("GPU device lost and could not be rebuilt - exiting application");
+                window->setShouldClose(true);
+            }
+            return;
+    }
+}
+
+void Application::runWhileDeviceLost(rendering::VkContext& vk, float deltaTime) {
+    // Only a quit is acted on, as the loading screen does. The app going to
+    // the background and back is seen by the lifecycle watch whoever polls,
+    // and reaches the context from there; nothing else has anything to act
+    // on while there is no device.
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+        if (event.type == SDL_EVENT_QUIT) {
+            window->setShouldClose(true);
+            return;
+        }
+    }
+
+    // The session, and only the session: packets read and handled, the ping
+    // and the rest of what the game handler sends on its own clock. Nothing
+    // that draws or uploads - the world, the spawn queues, the renderer, the
+    // interface - runs against a device that is gone; what arrives for them
+    // is picked up by the world reload after the rebuild. A world that has
+    // disconnected is left for the full update to take down once there is a
+    // device again.
+    switch (state) {
+        case AppState::AUTHENTICATION:
+        case AppState::REALM_SELECTION:
+            if (authHandler) authHandler->update(deltaTime);
+            break;
+        case AppState::CHARACTER_CREATION:
+        case AppState::CHARACTER_SELECTION:
+            if (gameHandler) gameHandler->update(deltaTime);
+            break;
+        case AppState::IN_GAME:
+            if (gameHandler && gameHandler->getState() != game::WorldState::DISCONNECTED) {
+                gameHandler->update(deltaTime);
+            }
+            break;
+        default:
+            break;
+    }
+
+    if (vk.isDeviceLost()) handleDeviceLoss(vk);
+    // Parked in the background (device still there) or lost: the socket is
+    // read, nothing more, at a pace a phone in a pocket can afford.
+    if (!vk.isDeviceLost() && !vk.inBackground()) return;
+
+    // Said once a second, so the log shows a client that is waiting rather
+    // than one that has stopped.
+    static auto lastSaid = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastSaid > std::chrono::seconds(1)) {
+        lastSaid = now;
+        LOG_INFO("Not drawing: ", vk.isDeviceLost() ? "device lost" : "parked", vk.inBackground() ? ", in the background" : "");
+    }
+    // Reading the socket does not need frame rate, and a phone in someone's
+    // pocket should not spend a core on it.
+    SDL_Delay(50);
+}
+
+void Application::releaseGpuForDeviceRebuild() {
+    // The order is shutdown()'s, for the same reasons: whatever holds a
+    // preview or a texture goes before the UI backend, the UI backend before
+    // the renderer, and the renderer before the context. Nothing outside the
+    // GPU is touched - the connection, the entities, the interface's state
+    // and the player's position all stay.
+    if (mapWindow_) mapWindow_->close();
+    difficultyLoadingScreen_.reset();
+    // A loading screen still up over a world settling in holds a picture and
+    // bar made on this device. Kept, the world reload ended it as superseded
+    // and destroyed those on the new device - a crash in the driver.
+    endWorldSettle("device lost");
+    ui::gamepadControls().setCameraController(nullptr);
+    ui::touchControls().setCameraController(nullptr);
+
+    // Every render instance is about to be gone. The spawner forgets the ones
+    // it made while their renderers can still be asked to drop them; the
+    // entities they drew stay with the game handler and are handed back to it
+    // when the world is loaded again (WorldLoader::reloadAfterDeviceLoss).
+    if (gameHandler && gameHandler->getTransportManager()) {
+        auto* tm = gameHandler->getTransportManager();
+        tm->setWMORenderer(nullptr);
+        tm->setM2Renderer(nullptr);
+        // Each transport names the instance it moves, and the rebuilt
+        // renderers hand those numbers out again to other models. The
+        // transports themselves stay - the server has not taken them, and a
+        // passenger is still aboard - and go on along their routes on the
+        // server's clock, bound to new models as their game objects are
+        // spawned again (processPendingTransportRegistrations).
+        tm->releaseRenderInstances("device lost: renderers rebuilt");
+    }
+    if (entitySpawner_) entitySpawner_->resetAllState();
+    playerCharacterSpawned = false;
+    npcsSpawned = false;
+    highlightedInstance_ = 0;
+    highlightedKind_ = 0;
+
+    shutdownPortraits();
+    if (uiManager) uiManager->releaseGpu();
+    if (renderer) renderer->shutdown();
+    // The context itself is torn down by its own rebuild.
+}
+
+bool Application::recoverFromDeviceLoss() {
+    rendering::VkContext* vk = window ? window->getVkContext() : nullptr;
+    if (!vk || !renderer) return false;
+
+    // Released once, on the first attempt. One that does not take leaves it
+    // released, and the next is tried from the main loop when DeviceRecovery
+    // says, with the session kept up in between (runWhileDeviceLost).
+    if (!gpuReleasedForRebuild_) {
+        LOG_WARNING("GPU device lost - rebuilding the device and everything drawn with it "
+                    "(recovery ", deviceRecovery_.recoveries() + 1, " this run)");
+        deviceRebuildStarted_ = std::chrono::steady_clock::now();
+        releaseGpuForDeviceRebuild();
+        gpuReleasedForRebuild_ = true;
+    }
+
+    // Android may have sent the app to the background since the last try;
+    // the context keeps it in the background if so.
+    if (!vk->rebuildAfterDeviceLoss()) {
+        const double delay = deviceRecovery_.rebuildFailed(core::appTimeSeconds());
+        if (deviceRecovery_.next(true, core::appTimeSeconds()) ==
+            rendering::DeviceRecovery::Action::GiveUp) {
+            return false;
+        }
+        LOG_WARNING("Trying the device again in ", delay, "s (attempt ",
+                    deviceRecovery_.attempts() + 1, ")");
+        return true;
+    }
+    gpuReleasedForRebuild_ = false;
+    deviceRecovery_.rebuilt();
+    const bool inWorld = state == AppState::IN_GAME && gameHandler && gameHandler->isInWorld() &&
+                         worldLoader_;
+
+    // shutdown() let go of it with everything else.
+    renderer->setAudioCoordinator(audioCoordinator_.get());
+    if (!renderer->initialize(window.get())) {
+        LOG_ERROR("Renderer would not initialize on the rebuilt device");
+        return false;
+    }
+    renderer->setSelectionCirclePlace([this](uint64_t guid) { return getSelectionCircle(guid); });
+    if (uiManager) uiManager->restoreGpu();
+
+    // The world, loaded again where the player is. The session never left it:
+    // the server is still sending, the entities are all known, and only what
+    // drew them is new.
+    if (inWorld) {
+        // Spawns that arrived while there was no device were queued for
+        // renderers that are gone; the reload hands the spawner every entity
+        // the session knows instead.
+        if (entitySpawner_) entitySpawner_->clearAllQueues();
+        const auto& movement = gameHandler->getMovementInfo();
+        const glm::vec3 server = core::coords::canonicalToServer(
+            glm::vec3(movement.x, movement.y, movement.z));
+        worldLoader_->reloadAfterDeviceLoss(gameHandler->getCurrentMapId(),
+                                            server.x, server.y, server.z);
+        // The state did not change, so setState did not wire the new camera
+        // controller and spell visual system.
+        if (state == AppState::IN_GAME) connectWorldHooks();
+    }
+    if (uiManager) uiManager->getGameScreen().reapplySettingsAfterGpuRebuild(renderer.get());
+    // The stored CVars as well, which reach the model renderers, the weather
+    // and the camera only by being acted on - at startup once the interface
+    // is loaded, which it still is.
+    if (addonManager_ && addonsLoaded_) addonManager_->reapplyStoredCVars();
+
+    LOG_WARNING("GPU device rebuilt in ",
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - deviceRebuildStarted_).count(),
+                "ms", inWorld ? ", world reloaded" : "");
+    return true;
+}
+
 void Application::setState(AppState newState) {
     if (state == newState) {
         return;
     }
 
     LOG_INFO("State transition: ", static_cast<int>(state), " -> ", static_cast<int>(newState));
-    if (state == AppState::IN_GAME) {
-        if (addonManager_ && addonManager_->getLuaEngine())
-            addonManager_->getLuaEngine()->releaseInput();
-        ui::gamepadControls().setInWorld(false);
-#ifdef __ANDROID__
-        ui::touchControls().setInWorld(false);
-#endif
-        if (renderer && renderer->getCameraController())
-            renderer->getCameraController()->releaseMouseCapture();
-    }
     state = newState;
+    // The idle minutes of a character count from its entering the world.
+    Input::getInstance().noteHardwareEvent();
 
     // Handle state transitions
     switch (newState) {
         case AppState::FIRST_RUN:
             // Nothing to enter: the screen builds what is missing and the
             // client is reopened afterwards.
+            break;
+        case AppState::DATA_FOLDER:
+            // Nothing to enter either: the screen only looks and chooses, and
+            // the client is reopened to use what it found.
             break;
         case AppState::AUTHENTICATION:
             // Show auth screen
@@ -2251,7 +3848,7 @@ void Application::setState(AppState newState) {
             if (uiManager && assetManager) {
                 uiManager->getCharacterScreen().setAssetManager(assetManager.get());
             }
-            // A backstop. Leaving the world goes through performLogoutToLogin,
+            // A backstop. Leaving the world goes through performLeaveWorld,
             // which takes the interface down there; this catches any other way
             // of arriving here with it still standing, and does nothing when
             // it is already down.
@@ -2260,7 +3857,6 @@ void Application::setState(AppState newState) {
             // If we reuse a previously spawned instance without forcing a respawn, appearance (notably hair) can desync.
             npcsSpawned = false;
             playerCharacterSpawned = false;
-            if (appearanceComposer_) appearanceComposer_->setWeaponsSheathed(false);
             wasAutoAttacking_ = false;
             if (worldLoader_) worldLoader_->resetLoadedMap();
             spawnedPlayerGuid_ = 0;
@@ -2275,141 +3871,713 @@ void Application::setState(AppState newState) {
                 }
             }
             break;
-        case AppState::IN_GAME: {
-            // Wire up movement opcodes from camera controller
-            if (renderer && renderer->getCameraController()) {
-                auto* cc = renderer->getCameraController();
-                cc->setMovementCallback([this](uint32_t opcode) {
-                    if (gameHandler) {
-                        gameHandler->sendMovement(static_cast<game::Opcode>(opcode));
-                    }
-                });
-                cc->setStandUpCallback([this]() {
-                    if (gameHandler) {
-                        gameHandler->setStandState(rendering::AnimationController::STAND_STATE_STAND);
-                    }
-                });
-                cc->setSitDownCallback([this]() {
-                    if (gameHandler) {
-                        gameHandler->setStandState(rendering::AnimationController::STAND_STATE_SIT);
-                    }
-                    if (renderer) {
-                        if (auto* ac = renderer->getAnimationController()) {
-                            ac->setStandState(rendering::AnimationController::STAND_STATE_SIT);
-                        }
-                    }
-                });
-                // The stand state is carried by AnimationCallbackHandler, which
-                // owns the one callback slot for it. A second registration here
-                // replaced or was replaced by that one depending on which was
-                // built last, which is how the seated flag stopped arriving.
-                cc->setAutoFollowCancelCallback([this]() {
-                    if (gameHandler) {
-                        gameHandler->cancelFollow();
-                    }
-                });
-                cc->setUseWoWSpeed(true);
-            }
-            if (gameHandler) {
-                gameHandler->setFaceCameraProvider([this]() -> float {
-                    // Turn the character to the camera's look direction and report it in
-                    // canonical space (same camera-yaw→canonical mapping as the per-frame
-                    // orientation sync). Lets a fishing cast drop the bobber in front of
-                    // where the player is aiming even while standing still.
-                    if (!renderer || !renderer->getCameraController())
-                        return gameHandler ? gameHandler->getMovementInfo().orientation : 0.0f;
-                    // Use the CAMERA's live look yaw (getYaw), not getFacingYaw: the latter is
-                    // the character's facing, which is NOT updated by left-mouse orbit, so while
-                    // aiming at the water standing still it is stale. Turn the character to the
-                    // camera aim and use the same yaw→canonical mapping the (working) melee
-                    // facing uses, so the bobber lands where the player is looking.
-                    float camYawDeg = renderer->getCameraController()->getYaw();
-                    renderer->setCharacterYaw(camYawDeg);
-                    renderer->getCameraController()->setFacingYaw(camYawDeg);
-                    // "Face land to fish" ⇒ the bobber landed 180° opposite the aim, so the
-                    // canonical is a half-turn off here (getYaw's zero is opposite the look
-                    // vector). Add the half-turn so the bobber lands where the camera looks.
-                    float canon = core::coords::normalizeAngleRad(glm::radians(360.0f - camYawDeg));
-                    LOG_WARNING("[FISH-AIM] getYaw=", camYawDeg,
-                                " getFacingYaw=", renderer->getCameraController()->getFacingYaw(),
-                                " charYaw=", renderer->getCharacterYaw(),
-                                " canonicalDeg=", canon * 57.29578f,
-                                " serverYawDeg=", core::coords::canonicalToServerYaw(canon) * 57.29578f);
-                    return canon;
-                });
-
-                gameHandler->setMeleeSwingCallback([this](uint32_t spellId) {
-                    if (renderer) {
-                        // Ranged auto-attack spells: Auto Shot (75), Shoot (5019), Throw (2764)
-                        if (game::spellclass::isRangedWeaponAutoAttack(spellId)) {
-                            if (appearanceComposer_ && !appearanceComposer_->isShowingRanged())
-                                appearanceComposer_->showRangedWeapon(true);
-                            if (auto* ac = renderer->getAnimationController()) ac->triggerRangedShot();
-                        } else if (spellId != 0) {
-                            if (appearanceComposer_ && appearanceComposer_->isShowingRanged())
-                                appearanceComposer_->showRangedWeapon(false);
-                            if (auto* ac = renderer->getAnimationController()) ac->triggerSpecialAttack(spellId);
-                        } else {
-                            if (appearanceComposer_ && appearanceComposer_->isShowingRanged())
-                                appearanceComposer_->showRangedWeapon(false);
-                            if (auto* ac = renderer->getAnimationController()) ac->triggerMeleeSwing();
-                        }
-                    }
-                });
-                gameHandler->setRangedWeaponSwapCallback([this](bool show) {
-                    if (appearanceComposer_) appearanceComposer_->showRangedWeapon(show);
-                });
-                if (renderer && renderer->getAnimationController()) {
-                    renderer->getAnimationController()->setRangedShotCompleteCallback([this]() {
-                        if (appearanceComposer_) appearanceComposer_->showRangedWeapon(false);
-                    });
-                }
-                // The logout countdown finishing is not the end of it: the server
-                // confirms with SMSG_LOGOUT_COMPLETE, and only then does the client
-                // leave. Without this the countdown ran out and nothing happened.
-                gameHandler->setLogoutCompleteCallback([this](bool exiting) {
-                    if (exiting) {
-                        if (auto* ac = getAudioCoordinator()) {
-                            if (auto* music = ac->getMusicManager()) music->stopMusic(0.0f);
-                        }
-                        LOG_INFO("Logout complete - quitting");
-                        if (window) window->setShouldClose(true);
-                    } else {
-                        LOG_INFO("Logout complete - returning to character select");
-                        logoutToLogin();
-                    }
-                });
-                gameHandler->setKnockBackCallback([this](float vcos, float vsin, float hspeed, float vspeed) {
-                    if (renderer && renderer->getCameraController()) {
-                        renderer->getCameraController()->applyKnockBack(vcos, vsin, hspeed, vspeed);
-                    }
-                });
-                gameHandler->setCameraShakeCallback([this](float magnitude, float frequency, float duration) {
-                    if (renderer && renderer->getCameraController()) {
-                        renderer->getCameraController()->triggerShake(magnitude, frequency, duration);
-                    }
-                });
-                gameHandler->setAutoFollowCallback([this](const glm::vec3* renderPos) {
-                    if (renderer && renderer->getCameraController()) {
-                        if (renderPos) {
-                            renderer->getCameraController()->setAutoFollow(renderPos);
-                        } else {
-                            renderer->getCameraController()->cancelAutoFollow();
-                        }
-                    }
-                });
-                // Barber shop and other live appearance changes rebuild the model.
-                gameHandler->setPlayerModelRebuildCallback([this]() {
-                    refreshPlayerCharacterModel();
-                });
-            }
-            // Load quest marker models
-            loadQuestMarkerModels();
+        case AppState::IN_GAME:
+            connectWorldHooks();
             break;
-        }
         case AppState::DISCONNECTED:
             // Back to auth
             break;
+    }
+}
+
+// What the world's renderers and the game handler are wired with on entering
+// the world: the camera controller's movement and stance callbacks, the spell
+// visual system's resolvers, and the game handler's callbacks into them.
+//
+// Run by setState on the way in, and again by recoverFromDeviceLoss - the
+// camera controller and the spell visual system are made again with the
+// renderer, and the state does not change, so setState would not run it.
+namespace {
+// A siege missile's collision: each unit's place, scale, CreatureModelData
+// collision columns, kind, the most of its run, swim and flight speeds, and the
+// vehicle it rides or is - of every unit, or of those `only` names.
+std::vector<rendering::SpellVisualSystem::CollisionUnit> missileCollisionUnits(
+    game::GameHandler* gameHandler, pipeline::AssetManager* assetManager, EntitySpawner* entitySpawner,
+    rendering::Renderer* renderer, const std::vector<uint64_t>* only) {
+    std::vector<rendering::SpellVisualSystem::CollisionUnit> units;
+    if (!gameHandler) return units;
+    auto& entities = gameHandler->getEntityManager();
+    const uint64_t mover = gameHandler->activeMover();
+    const bool hasMover = mover != 0 && entities.getEntity(mover) != nullptr;
+    auto displays = assetManager ? assetManager->loadDBCOptional("CreatureDisplayInfo.dbc") : nullptr;
+    auto models = assetManager ? assetManager->loadDBCOptional("CreatureModelData.dbc") : nullptr;
+    const auto known = [&entities](uint64_t g) { return entities.getEntity(g) != nullptr; };
+    const auto& creatures = gameHandler->getCreatureInfoCache();
+    const auto add = [&](uint64_t guid, const game::Entity& e) {
+        if (!e.isUnit()) return;
+        const auto& unit = static_cast<const game::Unit&>(e);
+        rendering::SpellVisualSystem::CollisionUnit c;
+        c.guid = guid;
+        // Where it stands.
+        if (guid == gameHandler->getPlayerGuid() && renderer)
+            c.shape.position = renderer->getCharacterPosition();
+        else
+            c.shape.position =
+                core::coords::canonicalToRender(glm::vec3(e.getX(), e.getY(), e.getZ()));
+        // Its scale and CreatureModelData row.
+        c.shape.scale = entitySpawner ? entitySpawner->unitModelScale(guid) : 1.0f;
+        const int32_t display = displays ? displays->findRecordById(unit.getDisplayId()) : -1;
+        if (display >= 0 && models && models->getFieldCount() > 27) {
+            const int32_t model = models->findRecordById(displays->getUInt32(static_cast<uint32_t>(display), 1));
+            if (model >= 0) {
+                const auto row = static_cast<uint32_t>(model);
+                c.shape.hasModelData = true;
+                c.shape.collisionHeight = models->getFloat(row, 15);
+                c.shape.missileRadius = models->getFloat(row, 25);
+                c.shape.missilePush = models->getFloat(row, 26);
+                c.shape.missileRaise = models->getFloat(row, 27);
+            }
+        }
+        c.kind.isPlayer = e.getType() == game::ObjectType::PLAYER;
+        if (!c.kind.isPlayer) {
+            const auto it = creatures.find(unit.getEntry());
+            c.kind.collidesWithMissiles =
+                it != creatures.end() &&
+                (it->second.typeFlags & rendering::missile_collision::kTypeFlagCollidesWithMissiles) != 0;
+        }
+        c.kind.hasMover = hasMover;
+        c.kind.moverMayAttack = hasMover && gameHandler->unitMayAttack(mover, guid);
+        const auto& speeds = e.getMovementSpeeds();
+        c.maxSpeed = std::max(std::max(speeds.run, speeds.swim), speeds.flight);
+        // The root of its vehicle chain, which the client hands down to every
+        // passenger's +0x58 - the player in a seat accessory rides the vehicle
+        // that carries the accessory; else, the unit where it is a vehicle.
+        c.vehicle = gameHandler->vehicleRoster().rootVehicle(guid, 0, known);
+        units.push_back(c);
+    };
+    if (only) {
+        for (uint64_t guid : *only)
+            if (const auto e = entities.getEntity(guid)) add(guid, *e);
+    } else {
+        for (const auto& [guid, e] : entities.getEntities())
+            if (e) add(guid, *e);
+    }
+    return units;
+}
+}  // namespace
+
+void Application::connectClickToMoveHooks() {
+    auto* cc = renderer ? renderer->getCameraController() : nullptr;
+    if (cc) {
+        // Click-to-move, steered by the game's state and moved by the camera
+        // with the keys' own packets.
+        cc->setClickToMoveSteer([this](float facingYawDeg, float dt, bool mouseSteering,
+                                       const rendering::CameraController::ClickToMoveMoverIn& mover) {
+            rendering::CameraController::ClickToMoveSteer out;
+            if (!gameHandler) return out;
+            game::GameHandler::ClickToMoveMoverIn in;
+            in.pitchRad = mover.pitchRad;
+            in.liquidAbove = mover.liquidAbove;
+            in.swimDepth = mover.swimDepth;
+            const auto st = gameHandler->stepClickToMove(facingYawDeg, dt, mouseSteering, in);
+            out.active = st.active;
+            out.facingYawDeg = st.facingYawDeg;
+            out.forward = st.forward;
+            out.stopForward = st.stopForward;
+            out.trackAsMove = st.trackAsMove;
+            out.pitchRad = st.pitchRad;
+            out.takeOff = st.takeOff;
+            return out;
+        });
+        cc->setClickToMoveCancel([this]() {
+            if (gameHandler) gameHandler->stopClickToMove();
+        });
+        // Whoever ends it.
+        if (gameHandler) {
+            gameHandler->setClickToMoveStopMover([this]() {
+                if (renderer && renderer->getCameraController()) renderer->getCameraController()->stopClickToMoveMover();
+            });
+        }
+    }
+    if (gameHandler) {
+        // The surface at a place, for an enemy's place walked to: the facets of
+        // the ground, the buildings and the doodads (flags 0x100111) a box of
+        // no size at the place reaches - those not wholly beyond one side of it
+        // - and the first one's plane read at the place's x and y.
+        gameHandler->setGroundHeightQuery([this](const glm::vec3& canonical) -> std::optional<float> {
+            if (!renderer) return std::nullopt;
+            const glm::vec3 at = core::coords::canonicalToRender(canonical);
+            std::vector<rendering::collision::Facet> facets;
+            if (auto* terrain = renderer->getTerrainManager()) terrain->gatherCollisionFacets(at, at, facets);
+            if (auto* wmo = renderer->getWMORenderer()) wmo->gatherCollisionFacets(at, at, facets);
+            if (auto* m2 = renderer->getM2Renderer()) m2->gatherCollisionFacets(at, at, facets, false);
+            return rendering::collision::firstFacetHeight(facets, at.x, at.y);
+        });
+    }
+}
+
+void Application::connectSpellVisualHooks() {
+    // Which units hold a kit's weapon effects, and at what scale, and the rest
+    // of the spell visual system's view of the game.
+    if (!gameHandler) return;
+    if (auto* svs = renderer ? renderer->getSpellVisualSystem() : nullptr) {
+        svs->setWeaponEffectHolder([this](uint32_t renderInstanceId) -> std::optional<float> {
+            if (!entitySpawner_) return 1.0f;
+            return entitySpawner_->kitWeaponEffectHolder(renderInstanceId);
+        });
+        // The aura state kits: the unit's model, its spell's visual, its kits'
+        // scale, and whether it shows its Flags 8 kits.
+        svs->setCameraShakeSink([this](const rendering::camera_shake::Shake& shake, const glm::vec3& at) {
+            if (renderer && renderer->getCameraController())
+                renderer->getCameraController()->addCameraShake(shake, at);
+        });
+        svs->setAttachedEffectScale([this](uint32_t renderInstanceId) {
+            return entitySpawner_ ? entitySpawner_->kitAttachedEffectScale(renderInstanceId) : 1.0f;
+        });
+        svs->setWorldEffectScale([this](uint32_t renderInstanceId) {
+            return entitySpawner_ ? entitySpawner_->kitWorldEffectScale(renderInstanceId) : 1.0f;
+        });
+        // What a kit's CharProc procedures read: its spell's cast
+        // time and aim, the unit's creature type flags, and the
+        // light the tint goes to.
+        svs->setKitSpellResolver([this](uint32_t spellId) {
+            rendering::SpellVisualSystem::KitSpellInfo info;
+            if (!gameHandler) return info;
+            info.castTimeMs = gameHandler->getSpellData(spellId).castTimeMs;
+            info.targetKind = gameHandler->getSpellTargetKind(spellId);
+            info.mounts = gameHandler->spellAppliesMountedAura(spellId);
+            info.requiredVision = gameHandler->spellRequiredVision(spellId);
+            return info;
+        });
+        svs->setPlayerVisionResolver([this]() -> uint32_t {
+            return gameHandler ? gameHandler->playerAuraVision() : 0u;
+        });
+        // A kit's animation on the unit it is played on, the player's as any
+        // unit's.
+        svs->setKitAnimationSink([this](const rendering::SpellVisualSystem::KitAnimationPlay& play) {
+            auto* cr = renderer ? renderer->getCharacterRenderer() : nullptr;
+            if (!cr) return;
+            rendering::kit_animation::KitPlay kit{.type = play.type,
+                                                  .startAnim = play.startAnim,
+                                                  .anim = play.anim,
+                                                  .kitFlags = play.kitFlags,
+                                                  .castTime = play.castTime,
+                                                  .castKitAnim = play.castKitAnim};
+            const uint32_t asked = rendering::kit_animation::askFlags(kit.kitFlags);
+            for (int32_t* anim : {&kit.startAnim, &kit.anim}) {
+                if (*anim >= 0 && entitySpawner_)
+                    *anim = static_cast<int32_t>(
+                        entitySpawner_->heldSpecialAttack(play.renderInstanceId, static_cast<uint32_t>(*anim), asked));
+            }
+            cr->playKitAnimation(play.renderInstanceId, kit);
+        });
+        svs->setUnitTypeFlags([this](uint32_t renderInstanceId) {
+            return entitySpawner_ ? entitySpawner_->creatureTypeFlags(renderInstanceId) : 0u;
+        });
+        svs->setLightTintSink([this](const glm::vec3& colour, uint32_t amount) {
+            if (renderer && renderer->getLightingManager())
+                renderer->getLightingManager()->setSpellLightTint(colour, amount);
+        });
+        svs->setUnitInstanceResolver([this](uint64_t guid) -> uint32_t {
+            return gameHandler ? gameHandler->resolveUnitRenderInstance(guid) : 0;
+        });
+        svs->setUnitMountInstanceResolver([this](uint64_t guid) -> uint32_t {
+            if (!entitySpawner_ || !gameHandler) return 0;
+            if (guid == gameHandler->getPlayerGuid()) return entitySpawner_->getMountInstanceId();
+            return entitySpawner_->remotePlayerMountInstance(guid);
+        });
+        // CharProc 16's mount transition: the spell's mount, its model, whether
+        // the unit rides, and where it is handed over.
+        svs->setActivePlayerResolver([this]() -> uint64_t {
+            return gameHandler ? gameHandler->getPlayerGuid() : 0;
+        });
+        // A kit's effect is silent in a cinematic.
+        svs->setCinematicQuery([this]() -> bool { return gameHandler && gameHandler->inCinematic(); });
+        svs->setMountDisplayResolver([this](uint32_t spellId) -> std::optional<uint32_t> {
+            if (!gameHandler) return std::nullopt;
+            const uint32_t entry = gameHandler->getSpellMountCreature(spellId);
+            if (entry == 0) return std::nullopt;
+            const auto& cache = gameHandler->getCreatureInfoCache();
+            auto it = cache.find(entry);
+            if (it == cache.end()) {
+                gameHandler->queryCreatureInfo(entry, 0);
+                return 0u;
+            }
+            if (it->second.displayId[0] == 0) return std::nullopt;
+            return it->second.displayId[0];
+        });
+        svs->setMountModelLoader([this](uint32_t displayId) -> uint32_t {
+            return entitySpawner_ ? entitySpawner_->loadMountModel(displayId) : 0u;
+        });
+        svs->setUnitScaleResolver([this](uint64_t guid) -> float {
+            return entitySpawner_ ? entitySpawner_->unitModelScale(guid) : 1.0f;
+        });
+        auto mountField = [this](uint64_t guid) -> uint32_t {
+            if (!gameHandler) return 0;
+            if (guid == gameHandler->getPlayerGuid()) return gameHandler->isMounted() ? 1u : 0u;
+            auto entity = gameHandler->getEntityManager().getEntity(guid);
+            if (!entity || !entity->isUnit()) return 0;
+            return static_cast<const game::Unit&>(*entity).getMountDisplayId();
+        };
+        svs->setUnitMountedQuery([mountField](uint64_t guid) { return mountField(guid) != 0; });
+        svs->setUnitMountFieldQuery([this](uint64_t guid) -> uint32_t {
+            if (!gameHandler) return 0;
+            if (guid == gameHandler->getPlayerGuid()) return gameHandler->currentMountDisplayIdRef();
+            auto entity = gameHandler->getEntityManager().getEntity(guid);
+            if (!entity || !entity->isUnit()) return 0;
+            return static_cast<const game::Unit&>(*entity).getMountDisplayId();
+        });
+        svs->setMountSink([this](uint64_t guid, uint32_t displayId) {
+            if (!entitySpawner_ || !gameHandler) return;
+            // Any unit: a creature's transition hands it over as a player's
+            // does.
+            const bool player = guid == gameHandler->getPlayerGuid();
+            if (player || entitySpawner_->isPlayerSpawned(guid) ||
+                entitySpawner_->getCreatureInstanceId(guid) != 0)
+                entitySpawner_->mountUnitNow(guid, displayId, player);
+        });
+        svs->setGroundQuery([this](const glm::vec3& top, const glm::vec3& bottom) {
+            return groundUnder(renderer.get(), top, bottom);
+        });
+        // A transport's matrix, for a dynamic object riding it.
+        svs->setTransportFrameQuery([this](uint64_t transportGuid) -> std::optional<glm::mat4> {
+            auto* transports = gameHandler ? gameHandler->getTransportManager() : nullptr;
+            return transports ? transports->passengerRenderFrame(transportGuid) : std::nullopt;
+        });
+        svs->setSegmentQuery([this](const glm::vec3& from, const glm::vec3& to) -> std::optional<float> {
+            return renderer ? renderer->intersectSegment(from, to) : std::nullopt;
+        });
+        // A siege missile's collision: each unit's place, scale,
+        // CreatureModelData collision columns, kind, the most of its run, swim
+        // and flight speeds, and the vehicle it rides or is.
+        svs->setCollisionUnitsQuery([this](const std::vector<uint64_t>* only) {
+            return missileCollisionUnits(gameHandler.get(), assetManager.get(), entitySpawner_.get(),
+                                         renderer.get(), only);
+        });
+        // CMSG_UPDATE_PROJECTILE_POSITION.
+        svs->setProjectilePositionSink(
+            [this](uint64_t casterGuid, uint32_t spellId, uint8_t castCount, const glm::vec3& point) {
+                if (auto* spells = gameHandler ? gameHandler->getSpellHandler() : nullptr)
+                    spells->sendProjectilePosition(casterGuid, spellId, castCount, point);
+            });
+        svs->setSpellVisualResolver([this](uint32_t spellId) -> uint32_t {
+            return gameHandler ? gameHandler->getSpellVisualId(spellId) : 0;
+        });
+        // Whose spell sounds keep their voice: the active mover's and the
+        // listener object's.
+        svs->setActiveUnitsQuery([this]() {
+            rendering::SpellVisualSystem::ActiveUnits units;
+            if (gameHandler) {
+                units.mover = gameHandler->activeMover();
+                units.listener = gameHandler->listenerObject();
+            }
+            return units;
+        });
+        // The sound listener at the listener object while
+        // Sound_ListenerAtCharacter is on - a unit facing its own way, anything
+        // else the camera's.
+        renderer->setSoundListenerAnchorQuery([this]() -> std::optional<audio::sound_listener::Anchor> {
+            if (!gameHandler || !renderer) return std::nullopt;
+            if (addons::storedCVarValue("Sound_ListenerAtCharacter", "1") == "0") return std::nullopt;
+            const uint64_t guid = gameHandler->listenerObject();
+            const auto entity = guid != 0 ? gameHandler->getEntityManager().getEntity(guid) : nullptr;
+            if (!entity) return std::nullopt;
+            audio::sound_listener::Anchor anchor;
+            if (guid == gameHandler->getPlayerGuid()) {
+                // The renderer's own character is where the player is drawn.
+                anchor.position = renderer->getCharacterPosition();
+                anchor.facing = audio::sound_listener::levelFacing(glm::radians(renderer->getCharacterYaw()));
+            } else {
+                anchor.position = core::coords::canonicalToRender(
+                    glm::vec3(entity->getX(), entity->getY(), entity->getZ()));
+                if (entity->isUnit()) {
+                    // Render yaw is canonical yaw plus a quarter turn.
+                    anchor.facing = audio::sound_listener::levelFacing(
+                        glm::radians(core::coords::canonicalToCharacterYawDeg(entity->getOrientation())));
+                }
+            }
+            return anchor;
+        });
+        // A spell effect's $SND on the active mover's unit.
+        renderer->getM2EventSounds().setMoverInstanceQuery([this]() -> uint32_t {
+            return gameHandler ? gameHandler->resolveUnitRenderInstance(gameHandler->activeMover()) : 0;
+        });
+        // A dynamic object waits on its cast's missile.
+        svs->setMissileInFlightQuery([this](uint64_t caster, uint32_t spellId, uint32_t castTime) {
+            return gameHandler && gameHandler->isSpellMissileInFlight(caster, spellId, castTime);
+        });
+        // A chain's ends: the unit an instance draws, its height, and a game
+        // object's place.
+        svs->setInstanceUnitResolver([this](uint32_t renderInstanceId) -> uint64_t {
+            return entitySpawner_ ? entitySpawner_->unitGuidForInstance(renderInstanceId) : 0;
+        });
+        svs->setUnitHeight([this](uint32_t renderInstanceId) {
+            return entitySpawner_ ? entitySpawner_->unitGeoBoxHeight(renderInstanceId) : 0.0f;
+        });
+        svs->setMeleeDrawnQuery([this](uint64_t guid) {
+            if (gameHandler && guid == gameHandler->getPlayerGuid())
+                return appearanceComposer_ && appearanceComposer_->sheathState() == core::SheathState::Melee;
+            return entitySpawner_ && entitySpawner_->unitMeleeDrawn(guid);
+        });
+        // A kit's worn item (CharProc 17): the player's own
+        // drawing, or another player's equipment.
+        svs->setWornItemSink([this](uint64_t guid, int equipSlot, uint32_t displayId,
+                                    uint8_t inventoryType) {
+            if (!gameHandler) return;
+            if (guid == gameHandler->getPlayerGuid()) {
+                if (appearanceComposer_)
+                    appearanceComposer_->setItemOverride(equipSlot, displayId, inventoryType);
+                gameHandler->markOnlineEquipmentDirty();
+                return;
+            }
+            if (!entitySpawner_) return;
+            if (entitySpawner_->isPlayerSpawned(guid)) {
+                entitySpawner_->setPlayerItemOverride(guid, equipSlot, displayId, inventoryType);
+            } else if (equipSlot == rendering::spell_kit::equipSlotForComponentSlot(0)) {
+                // Any other unit's head only.
+                entitySpawner_->setNpcHeadItem(guid, displayId);
+            }
+        });
+        svs->setObjectFrameResolver([this](uint64_t guid, glm::mat4& frame) {
+            auto entity = gameHandler ? gameHandler->getEntityManager().getEntity(guid) : nullptr;
+            if (!entity || entity->getType() != game::ObjectType::GAMEOBJECT) return false;
+            const glm::vec3 at = core::coords::canonicalToRender(
+                glm::vec3(entity->getX(), entity->getY(), entity->getZ()));
+            frame = glm::rotate(glm::translate(glm::mat4(1.0f), at),
+                                entity->getOrientation() + glm::half_pi<float>(), glm::vec3(0.0f, 0.0f, 1.0f));
+            return true;
+        });
+        svs->setUnarmedKitsQuery([this](uint64_t guid) {
+            if (gameHandler && guid == gameHandler->getPlayerGuid())
+                return appearanceComposer_ && appearanceComposer_->unarmedKitsShown();
+            return entitySpawner_ && entitySpawner_->unarmedKitsShown(guid);
+        });
+        // A unit whose health is below 1 takes no wound from a missile. A
+        // bouncing missile's next target: the unit the client knows by that
+        // guid (mask 8), where it is.
+        svs->setUnitEndResolver([this](uint64_t guid, rendering::SpellVisualSystem::MissileEnd& end) {
+            if (!gameHandler) return false;
+            if (guid == gameHandler->getPlayerGuid() && renderer) {
+                end.position = renderer->getCharacterPosition();
+            } else {
+                auto entity = gameHandler->getEntityManager().getEntity(guid);
+                if (!entity || !entity->isUnit()) return false;
+                end.position = core::coords::canonicalToRender(
+                    glm::vec3(entity->getX(), entity->getY(), entity->getZ()));
+            }
+            end.renderInstanceId = gameHandler->resolveUnitRenderInstance(guid);
+            return true;
+        });
+        // UNIT_COMBAT for a missed unit as the missile lands.
+        svs->setMissileMissSink([this](uint32_t spellId, uint64_t caster, uint64_t guid, uint32_t reason) {
+            if (gameHandler) gameHandler->fireSpellMissileMiss(spellId, caster, guid, reason);
+        });
+        svs->setUnitDeadQuery([this](uint64_t guid) {
+            auto entity = gameHandler ? gameHandler->getEntityManager().getEntity(guid) : nullptr;
+            const auto* unit = dynamic_cast<const game::Unit*>(entity.get());
+            return unit && unit->getHealth() < 1;
+        });
+    }
+}
+
+void Application::connectWorldHooks() {
+    // Wire up movement opcodes from camera controller
+    if (renderer && renderer->getCameraController()) {
+        auto* cc = renderer->getCameraController();
+        cc->setMovementCallback([this, cc](uint32_t opcode) {
+            if (!gameHandler) return;
+            // A landing goes out from where the feet landed. The client moves
+            // the unit by the fall step's collided move and lands it in that
+            // same step, and MSG_MOVE_FALL_LAND carries that position. The
+            // camera controller asks for the landing in the frame it lands,
+            // before the frame's position reaches the game handler (update,
+            // after the renderer's): the packet carried the frame before's
+            // height, 1.3 to 1.8 yards over the floor at a long fall's speed.
+            //
+            // On a transport the client keeps the passenger's place on it and
+            // lands it there in the same step, so the landing goes out with the
+            // place on the deck where the feet came down - and the world
+            // position made from it (sendMovement). The place kept on it here
+            // is the frame before's, taken from the world after the renderer's
+            // update: a jump on the Undercity lift landed half a yard over the
+            // car's floor.
+            if (opcode == static_cast<uint32_t>(game::Opcode::MSG_MOVE_FALL_LAND) && renderer &&
+                gameHandler->isOnTransport()) {
+                const glm::vec3 landed = core::coords::renderToCanonical(renderer->getCharacterPosition());
+                auto* transports = gameHandler->getTransportManager();
+                const auto local = transports ? transports->worldToTransportLocal(
+                                                    gameHandler->getPlayerTransportGuid(), landed)
+                                              : std::nullopt;
+                static const bool kFloorDebugTr = [] {
+                    const char* v = std::getenv("WOWEE_FLOOR_DEBUG");
+                    return v && v[0] && v[0] != '0';
+                }();
+                if (local) {
+                    if (kFloorDebugTr) {
+                        const glm::vec3 was = gameHandler->getPlayerTransportOffset();
+                        LOG_WARNING("FALL LAND: on the transport where the feet landed tz=", local->z,
+                                    " (the frame before tz=", was.z, ")");
+                    }
+                    gameHandler->setPlayerTransportOffset(*local);
+                }
+            }
+            if (opcode == static_cast<uint32_t>(game::Opcode::MSG_MOVE_FALL_LAND) && renderer &&
+                !gameHandler->isOnTransport()) {
+                const glm::vec3 landed = core::coords::renderToCanonical(renderer->getCharacterPosition());
+                static const bool kFloorDebug = [] {
+                    const char* v = std::getenv("WOWEE_FLOOR_DEBUG");
+                    return v && v[0] && v[0] != '0';
+                }();
+                if (kFloorDebug) {
+                    LOG_WARNING("FALL LAND: from where the feet landed z=", landed.z, " (the frame before z=",
+                                gameHandler->getMovementInfo().z, ")");
+                }
+                gameHandler->setPosition(landed.x, landed.y, landed.z);
+                // The landing is a step of the fall, and it looks at the ground
+                // it came down on: a deck there takes the passenger, falling
+                // still, before the landing goes out - with no key held after
+                // it, no later step would.
+                if (gameHandler->getTransportManager()) gameHandler->updateM2TransportBoarding(landed);
+            }
+            if (opcode == static_cast<uint32_t>(game::Opcode::MSG_MOVE_FALL_LAND)) {
+                if (auto* mh = gameHandler->getMovementHandler()) mh->landFall(cc->lastFallDrop());
+                return;
+            }
+            gameHandler->sendMovement(static_cast<game::Opcode>(opcode));
+            // The pitch keys' release (only the camera's pitch keys send the
+            // stop here): the client says VEHICLE_ANGLE_UPDATE at once, and the
+            // stop's movement event again - both by the mover's vehicle row
+            // only, as MovementHandler::setAimKey's release.
+            if (opcode == static_cast<uint32_t>(game::Opcode::MSG_MOVE_STOP_PITCH)) {
+                const float pitch = gameHandler->getMovementInfo().pitch;
+                gameHandler->fireVehicleAngleUpdate(pitch);
+                gameHandler->fireVehicleAngleUpdate(pitch);
+            }
+        });
+        // The movement state of whatever the keys move (MoverStep).
+        rendering::CameraController::MoverStateHooks state;
+        state.falling = [this]() {
+            return gameHandler && gameHandler->getMovementInfo().hasFlag(game::MovementFlags::FALLING);
+        };
+        state.swimming = [this]() {
+            return gameHandler && gameHandler->getMovementInfo().hasFlag(game::MovementFlags::SWIMMING);
+        };
+        // Off a ledge without a jump: the client falls from the step its ground
+        // went missing in, FALLING set and the fall time counting from there,
+        // and no packet of its own. Not on a transport, where the client does
+        // not mark a passenger standing on it as falling and the server
+        // measured a lift's whole descent as one, nor while one carries the
+        // player to another map: it is off the transport only until the
+        // transport is known there.
+        state.fallBegan = [this](uint32_t sinceMs) {
+            if (!gameHandler || gameHandler->isOnTransport() || gameHandler->isOnTaxiFlight() || m2RideLock_.held() ||
+                gameHandler->hasPendingPlayerTransportWorldTransfer())
+                return;
+            if (auto* mh = gameHandler->getMovementHandler()) mh->startFall(sinceMs);
+        };
+        state.fallsFar = [this]() {
+            if (auto* mh = gameHandler ? gameHandler->getMovementHandler() : nullptr) mh->setFallingFar();
+        };
+        state.fallOver = [this]() {
+            if (auto* mh = gameHandler ? gameHandler->getMovementHandler() : nullptr) mh->endFallUnsaid();
+        };
+        state.jumpPressed = [this, cc](float liquidOverFeet) {
+            if (!gameHandler) return true;
+            const uint64_t self = gameHandler->getPlayerGuid();
+            if (gameHandler->activeMover() != self) return true;
+            // The loot let go of, and what the key does.
+            gameHandler->closeLootByMoving();
+            const auto me = std::dynamic_pointer_cast<game::Unit>(gameHandler->getEntityManager().getEntity(self));
+            if (!me) return true;
+            const auto& move = gameHandler->getMovementInfo();
+            game::JumpKeyInput in;
+            in.mounted = me->getMountDisplayId() != 0;
+            if (in.mounted && entitySpawner_)
+                in.mountFlags = entitySpawner_->creatureModelFlags(me->getMountDisplayId()).value_or(0);
+            in.moveFlags = move.flags;
+            in.floating = move.hasFlag(game::MovementFlags::LEVITATING) || (move.flags2 & 0x4u) != 0;
+            in.deep = game::deepInLiquid(liquidOverFeet, cc->collisionHeight());
+            const game::JumpKey does = game::jumpKey(in);
+            if (does == game::JumpKey::MountSpecial) gameHandler->mountSpecial();
+            return does == game::JumpKey::Jump;
+        };
+        state.turnShare = [this]() {
+            if (!gameHandler) return 1.0f;
+            const auto& move = gameHandler->getMovementInfo();
+            return game::turnShare(move.flags, move.flags2);
+        };
+        state.pitchShare = [this]() {
+            if (!gameHandler) return 1.0f;
+            const auto& move = gameHandler->getMovementInfo();
+            return game::pitchShare(move.flags, move.flags2);
+        };
+        // Movement flags2 0x20: the mover may always pitch, and its pitch keys
+        // go the aim keys' way.
+        state.alwaysPitches = [this]() {
+            return gameHandler && (gameHandler->getMovementInfo().flags2 & 0x20u) != 0;
+        };
+        state.aimKey = [this](bool up, bool held) {
+            if (gameHandler) gameHandler->setVehicleAimKey(up, held);
+        };
+        cc->setMoverStateHooks(std::move(state));
+        // The player sitting down or getting up: the request to the server, and
+        // the animation at once (0x006d SetStandState). Neither where the
+        // client refuses: a sit refused leaves the keys standing.
+        const auto standTo = [this, cc](uint8_t state) {
+            if (!gameHandler) return;
+            if (!game::standStateMayChange(state, game::standStateAskerOf(*gameHandler))) {
+                if (state != rendering::AnimationController::STAND_STATE_STAND) cc->setSitting(false);
+                return;
+            }
+            gameHandler->setStandState(state);
+            auto* cr = renderer ? renderer->getCharacterRenderer() : nullptr;
+            if (cr && renderer->getCharacterInstanceId() != 0)
+                cr->standStateChanged(renderer->getCharacterInstanceId(), state);
+        };
+        cc->setStandUpCallback([standTo]() { standTo(rendering::AnimationController::STAND_STATE_STAND); });
+        cc->setSitDownCallback([standTo]() { standTo(rendering::AnimationController::STAND_STATE_SIT); });
+        cc->setStickyCameraProbe([this]() {
+            return gameHandler && gameHandler->askInterface("IsModifiedClick('STICKYCAMERA')");
+        });
+        // The stand state is carried by AnimationCallbackHandler, which
+        // owns the one callback slot for it. A second registration here
+        // replaced or was replaced by that one depending on which was
+        // built last, which is how the seated flag stopped arriving.
+        cc->setUseWoWSpeed(true);
+    }
+    connectClickToMoveHooks();
+    if (gameHandler) {
+        // The player's own movement events, as the client animates the unit it
+        // moves.
+        gameHandler->setMoverEventCallback([this](game::Opcode op, uint32_t flagsBefore, bool launchedBefore) {
+            animatePlayerMovement(op, flagsBefore, launchedBefore);
+        });
+        // The player's casts set its sheath state: a ranged spell such as Auto
+        // Shot draws the ranged weapon.
+        gameHandler->setSpellCastBeginCallback([this](uint64_t caster, uint32_t spellId) {
+            if (!gameHandler) return;
+            if (caster == gameHandler->getPlayerGuid()) {
+                if (appearanceComposer_) appearanceComposer_->onSpellCastBegin(spellId);
+            } else if (entitySpawner_) {
+                entitySpawner_->onUnitSpellCastBegin(caster, spellId);
+            }
+        });
+        // A unit's ammunition: from a ranged spell's start, or the player's
+        // PLAYER_AMMO_ID. In the view: the sphere round its model against the
+        // frustum.
+        gameHandler->setUnitDrawnCallback([this](uint64_t guid) {
+            glm::vec3 centre;
+            float radius = 0.0f;
+            if (!getRenderBoundsForGuid(guid, centre, radius)) return false;
+            const auto* camera = renderer ? renderer->getCamera() : nullptr;
+            if (!camera) return true;
+            rendering::Frustum frustum;
+            frustum.extractFromMatrix(camera->getViewProjectionMatrix());
+            return frustum.intersectsSphere(centre, radius);
+        });
+        gameHandler->setUnitAmmoCallback([this](uint64_t guid, uint32_t value, uint32_t ask, bool isItemEntry) {
+            if (!gameHandler || !entitySpawner_) return;
+            uint32_t inst = 0;
+            if (guid == gameHandler->getPlayerGuid()) inst = renderer ? renderer->getCharacterInstanceId() : 0;
+            else inst = entitySpawner_->getCreatureInstanceId(guid);
+            if (inst == 0) inst = entitySpawner_->getPlayerInstanceId(guid);
+            if (inst == 0) return;
+            entitySpawner_->showUnitAmmo(guid, inst, isItemEntry ? entitySpawner_->itemDisplayId(value) : value, ask);
+        });
+        // Any unit's swing draws its melee weapons.
+        gameHandler->setUnitAttackSwingCallback([this](uint64_t attacker) {
+            if (!gameHandler) return;
+            if (attacker == gameHandler->getPlayerGuid()) {
+                if (appearanceComposer_ && appearanceComposer_->sheathState() != core::SheathState::Melee)
+                    appearanceComposer_->requestSheathState(core::SheathState::Melee);
+            } else if (entitySpawner_) {
+                entitySpawner_->onUnitAttackSwing(attacker);
+            }
+        });
+        // A melee hit kept for its attacker's model, and an attack stopping
+        // that settles it (rendering/melee_sound.hpp).
+        gameHandler->setMeleeHitCallback([this](const game::AttackerStateUpdateData& hit) {
+            if (entitySpawner_) entitySpawner_->onMeleeHit(hit);
+        });
+        gameHandler->setAttackStopCallback([this](uint64_t attacker) {
+            if (entitySpawner_) entitySpawner_->onMeleeAttackStop(attacker);
+        });
+        gameHandler->setSpellMissCallback([this](uint64_t caster, uint64_t target, uint8_t missType, uint32_t spellId) {
+            if (entitySpawner_) entitySpawner_->onSpellMiss(caster, target, missType, spellId);
+        });
+        connectSpellVisualHooks();
+        // Whether a text emote is sent, and the player's weapons put away when
+        // it is.
+        gameHandler->setTextEmoteGateCallback([this](uint32_t textEmoteId) {
+            using Gate = game::GameHandler::TextEmoteGate;
+            if (!appearanceComposer_) return Gate::Send;
+            switch (appearanceComposer_->onTextEmote(textEmoteId)) {
+                case core::TextEmoteVerdict::Refused: return Gate::Refuse;
+                case core::TextEmoteVerdict::RefusedWhileMoving: return Gate::RefuseWhileMoving;
+                default: playTextEmoteLocally(textEmoteId); return Gate::Send;
+            }
+        });
+        // A player difficulty change shows the current map's loading screen
+        // until it is done.
+        gameHandler->setDifficultyLoadingScreenCallback([this](bool show, uint32_t mapId) {
+            difficultyLoadingScreen_.reset();
+            if (!show || !window || !assetManager) return;
+            auto screen = std::make_unique<rendering::LoadingScreen>();
+            screen->setVkContext(window->getVkContext());
+            screen->setSDLWindow(window->getSDLWindow());
+            if (screen->initialize(assetManager.get(), mapId)) difficultyLoadingScreen_ = std::move(screen);
+        });
+        // The logout countdown finishing is not the end of it: the server
+        // confirms with SMSG_LOGOUT_COMPLETE, and only then does the client
+        // leave. Without this the countdown ran out and nothing happened.
+        gameHandler->setLogoutCompleteCallback([this](bool exiting) {
+            if (exiting) {
+                // The world's music and ambience stop.
+                if (auto* ac = getAudioCoordinator()) ac->leaveWorld();
+                LOG_INFO("Logout complete - quitting");
+                if (window) window->setShouldClose(true);
+            } else {
+                LOG_INFO("Logout complete - returning to character select");
+                logoutToCharacterSelection();
+            }
+        });
+        // The extra action bars as the realm keeps them (PLAYER_FIELD_BYTES
+        // byte 2): this client's own bars follow them, so a bar switched on
+        // from another computer, or before a reinstall, comes back on. Mapped
+        // as SetActionBarToggles maps them - bottom left onto showbar2, the
+        // right bar onto showrightbar, right bar 2 onto showleftbar (page 4,
+        // drawn at the left edge). Bottom right has no bar here to drive.
+        gameHandler->setActionBarTogglesCallback([this](uint8_t bars) {
+            if (!uiManager) return;
+            auto& gs = uiManager->getGameScreen();
+            auto& panel = gs.getSettingsPanel();
+            bool changed = false;
+            changed |= panel.setSettingValue("showbar2", (bars & 0x1u) ? "1" : "0");
+            changed |= panel.setSettingValue("showrightbar", (bars & 0x4u) ? "1" : "0");
+            changed |= panel.setSettingValue("showleftbar", (bars & 0x8u) ? "1" : "0");
+            if (changed) gs.saveSettings();
+        });
+        gameHandler->setMoverStopCallback([this]() {
+            if (renderer && renderer->getCameraController()) renderer->getCameraController()->stopForwardBack();
+        });
+        gameHandler->setKnockBackCallback([this](float vcos, float vsin, float hspeed, float vspeed) {
+            if (renderer && renderer->getCameraController()) {
+                renderer->getCameraController()->applyKnockBack(vcos, vsin, hspeed, vspeed);
+            }
+        });
+        gameHandler->setCameraShakeCallback([this](uint32_t shakesId, uint32_t soundId) {
+            auto* svs = renderer ? renderer->getSpellVisualSystem() : nullptr;
+            if (!svs) return;
+            const glm::vec3 at = renderer->getCharacterPosition();
+            svs->playCameraShakes(shakesId, at);
+            svs->playSoundAt(soundId, at);
+        });
+        // The client's DruidMorph_Impact_Base: the active player's own sound -
+        // at the listener with it at the character, kept over a crowd's.
+        gameHandler->setPlayerSoundCallback([this](uint32_t soundId) {
+            auto* svs = renderer ? renderer->getSpellVisualSystem() : nullptr;
+            if (svs) svs->playOwnSoundAt(soundId, renderer->getCharacterPosition());
+        });
+        // Barber shop and other live appearance changes rebuild the model.
+        gameHandler->setPlayerModelRebuildCallback([this]() {
+            refreshPlayerCharacterModel();
+        });
+    }
+    // The auras that came in while the world loaded found the spell visual
+    // system without its resolvers, and showed nothing; now that it has them,
+    // they are shown.
+    if (gameHandler) {
+        if (auto* spells = gameHandler->getSpellHandler()) spells->replayAuraStateKits();
     }
 }
 
@@ -2544,27 +4712,213 @@ void Application::handleWorldDisconnect() {
     logoutToLogin();
 }
 
-void Application::logoutToLogin() {
+void Application::logoutToLogin() { leaveWorld(LeaveTo::Login); }
+
+void Application::logoutToCharacterSelection() { leaveWorld(LeaveTo::CharacterSelection); }
+
+void Application::leaveWorld(LeaveTo to) {
     if (renderingFrame_) {
-        if (!logoutToLoginPending_) {
+        if (!leaveWorldPending_) {
             LOG_INFO("Logout requested during render; deferring until frame completes");
         }
-        logoutToLoginPending_ = true;
+        // The login screen, once asked for, stays what it is: the connection
+        // is gone, or must go.
+        if (!leaveWorldPending_ || to == LeaveTo::Login) leaveWorldPending_ = to;
         return;
     }
 
-    performLogoutToLogin();
+    performLeaveWorld(to);
 }
 
-void Application::processDeferredLogoutToLogin() {
-    if (!logoutToLoginPending_) return;
-    logoutToLoginPending_ = false;
-    performLogoutToLogin();
+bool Application::leaveWorldOutOfMemory(const char* where, const char* what, bool midFrame) {
+    if (state != AppState::IN_GAME) return false;
+    LOG_ERROR("Out of memory in the world (", where, ": ", what, "); back to the login screen");
+    disconnectNotice_ = "Not enough memory to load the world.";
+    if (midFrame) {
+        // The frame stops where the exception left it: what it recorded is
+        // thrown away and an empty frame goes in its place, so the next one
+        // begins as after any other. The interface's frame is closed too.
+        renderingFrame_ = false;
+        leaveWorldPending_.reset();
+        if (renderer) renderer->abandonFrame();
+        if (ImGuiContext* g = ImGui::GetCurrentContext(); g && g->WithinFrameScope) ImGui::EndFrame();
+    }
+    logoutToLogin();
+    return true;
+}
+
+void Application::processDeferredLeaveWorld() {
+    if (!leaveWorldPending_) return;
+    const LeaveTo to = *leaveWorldPending_;
+    leaveWorldPending_.reset();
+    performLeaveWorld(to);
+}
+
+std::vector<rendering::MemoryEntry> Application::memoryExtras(bool collectLuaFirst) {
+    std::vector<rendering::MemoryEntry> extra;
+    char name[192];
+    if (addonManager_) {
+        if (auto* engine = addonManager_->getLuaEngine(); engine && engine->getState()) {
+            lua_State* L = engine->getState();
+            if (collectLuaFirst) lua_gc(L, LUA_GCCOLLECT, 0);
+            const uint64_t kb = static_cast<uint64_t>(lua_gc(L, LUA_GCCOUNT, 0));
+            const uint64_t rest = static_cast<uint64_t>(lua_gc(L, LUA_GCCOUNTB, 0));
+            extra.push_back({"Lua state", 0, kb * 1024 + rest});
+            // The interface's frames, textures and font strings (an estimate:
+            // each widget's struct, lists and strings).
+            const auto ui = engine->widgets().memoryUse();
+            std::snprintf(name, sizeof(name), "Interface widgets (%zu frames, %zu textures, %zu font strings)",
+                          ui.frames, ui.textures, ui.fontStrings);
+            extra.push_back({name, 0, ui.bytes});
+        }
+    }
+    // The interface's pictures: device memory of their own, outside the
+    // allocator, so no Vulkan heap row counts them.
+    if (renderer) {
+        if (const auto* vk = renderer->getVkContext()) {
+            std::snprintf(name, sizeof(name), "Interface textures (%zu, own device memory)", vk->uiTextureCount());
+            extra.push_back({name, vk->uiTextureBytes(), 0});
+        }
+        // Read here, on the main thread: a resize remakes them, and the map
+        // change's report counts the rest on a helper thread.
+        renderer->renderTargetMemory(extra);
+    }
+    const auto wav = audio::AudioEngine::decodedCacheStats();
+    std::snprintf(name, sizeof(name), "Decoded sounds (%zu)", wav.sounds);
+    extra.push_back({name, 0, wav.bytes});
+    if (audioCoordinator_) {
+        if (auto* music = audioCoordinator_->getMusicManager()) {
+            std::snprintf(name, sizeof(name), "Music files kept (%zu)", music->cachedMusicCount());
+            extra.push_back({name, 0, music->cachedMusicBytes()});
+        }
+        // The sound files themselves, kept beside their decoded copies.
+        if (const auto* ui = audioCoordinator_->getUiSoundManager()) {
+            const auto kept = ui->keptSounds();
+            std::snprintf(name, sizeof(name), "Interface sound files kept (%zu)", kept.count);
+            extra.push_back({name, 0, kept.bytes});
+        }
+    }
+    if (renderer) {
+        if (const auto* visuals = renderer->getSpellVisualSystem()) {
+            std::snprintf(name, sizeof(name), "Spell sound files kept (%zu)", visuals->keptSoundCount());
+            extra.push_back({name, 0, visuals->keptSoundBytes()});
+        }
+    }
+    if (entitySpawner_) entitySpawner_->memoryReport(extra);
+    // The game's caches: query answers, WDB records, names, DBC lookups.
+    if (gameHandler) {
+        std::vector<std::pair<std::string, uint64_t>> caches;
+        gameHandler->cacheMemory(caches);
+        for (auto& [cacheName, bytes] : caches) extra.push_back({std::move(cacheName), 0, bytes});
+    }
+    return extra;
+}
+
+void Application::logMemory(const char* stage, const std::string& what, const std::function<void()>& keepScreen) {
+    if (!renderer) return;
+    const auto start = std::chrono::steady_clock::now();
+    (void)core::takeSlowestStep();
+    std::vector<rendering::MemoryEntry> extras;
+    {
+        // The Lua state is the main thread's: its part is counted here.
+        WOWEE_STEP_TIMER("memory: Lua, sounds, music, spawner");
+        extras = memoryExtras(false);
+    }
+    core::SlowestStep slowest = core::takeSlowestStep();
+    std::vector<rendering::MemoryEntry> owners;
+    if (keepScreen) {
+        // T458: inside a map change the report stood 1-6 s behind a frozen
+        // loading screen (the heap sums, now left to /mem). What is left is
+        // counted on a helper thread while this one keeps drawing the
+        // loading screen; nothing it reads is changed by the loading screen,
+        // and the cleanup it is a snapshot for waits for it.
+        core::SlowestStep helperSlowest;
+        auto counted = std::async(std::launch::async, [this, &extras, &helperSlowest] {
+            (void)core::takeSlowestStep();
+            auto out = renderer->memoryOwners(extras);
+            helperSlowest = core::takeSlowestStep();
+            return out;
+        });
+        while (counted.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) keepScreen();
+        owners = counted.get();
+        if (helperSlowest.name && (!slowest.name || helperSlowest.ms > slowest.ms)) slowest = helperSlowest;
+    } else {
+        owners = renderer->memoryOwners(extras);
+        const core::SlowestStep s = core::takeSlowestStep();
+        if (s.name && (!slowest.name || s.ms > slowest.ms)) slowest = s;
+    }
+    const auto lines = memoryGrowth_.note(stage, owners);
+    const float tookMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
+    LOG_WARNING("Memory, ", what, " (entities ",
+                gameHandler ? gameHandler->getEntityManager().getEntities().size() : size_t{0}, "):");
+    // T458: a map change's report stood 5-6 s behind a frozen loading screen.
+    if (tookMs > 200.0f) {
+        LOG_WARNING("Memory report took ", tookMs, " ms (slowest: '", slowest.name ? slowest.name : "?", "' ",
+                    slowest.ms, " ms)");
+    }
+    for (const std::string& line : lines) LOG_WARNING("Memory [", stage, "]: ", line);
+}
+
+void Application::takeMinimapZoomOnEntry() {
+    // The client sets the outdoor and indoor levels from minimapZoom and
+    // minimapInsideZoom - which Minimap:SetZoom keeps - and says 0xa9. The
+    // frame loop then only follows the map (minimap_zoom::syncFrame), so no
+    // saved level reaches it a frame later with a second event.
+    if (auto* map = renderer ? renderer->getMinimap() : nullptr) {
+        const auto level = [](const char* cvar) {
+            return std::atoi(addons::storedCVarValue(cvar, "3").c_str());
+        };
+        map->setLevels(level(rendering::minimap_zoom::cvarName(false)),
+                       level(rendering::minimap_zoom::cvarName(true)));
+        // The indoor state as it was until the world around the player is in
+        // (V812 (a)): the client keeps it across entries and judges it again only
+        // with that world loaded. Without the hold the frames before the
+        // player's building came said 'outside', and an entry from inside to
+        // inside gave two more MINIMAP_UPDATE_ZOOM.
+        map->holdIndoors(minimapWasIndoors_);
+    }
+    if (addonManager_) addonManager_->fireEvent("MINIMAP_UPDATE_ZOOM");
+}
+
+void Application::fireInterfaceLeaving() {
+    // The camera's distance and pitch, kept for the next time the world is
+    // entered.
+    if (renderer && renderer->getCameraController()) {
+        const auto* cam = renderer->getCameraController();
+        addons::setStoredCVar("cameraSavedDistance", std::to_string(cam->savedDistance()));
+        addons::setStoredCVar("cameraSavedPitch", std::to_string(-cam->savedPitch()));
+        addons::setStoredCVar("cameraSavedVehicleDistance", std::to_string(cam->savedVehicleDistance()));
+    }
+    if (!addonManager_) return;
+    {
+        // A player still in combat is first told the fight is over. Nothing
+        // else ends the fight for an interface on its way out, so an addon that
+        // locked itself on PLAYER_REGEN_DISABLED saved its state still locked.
+        if (gameHandler && gameHandler->playerFights()) addonManager_->fireEvent("PLAYER_REGEN_ENABLED");
+        // The client's first block: a cinematic still playing ends -
+        // CINEMATIC_STOP (0x169), its camera and sounds let go, the flag
+        // cleared, nothing sent. The logout let it go unsaid, before the
+        // interface was told anything.
+        if (gameHandler && gameHandler->inCinematic()) {
+            addonManager_->fireEvent("CINEMATIC_STOP");
+            if (cinematicPlayer_) cinematicPlayer_->abandon();
+        }
+        // The client ends with INSTANCE_LOCK_STOP (0x279), which closes a
+        // pending instance-bind prompt, then PLAYER_LEAVING_WORLD (0x100).
+        addonManager_->fireEvent("INSTANCE_LOCK_STOP");
+        addonManager_->fireEvent("PLAYER_LEAVING_WORLD");
+        // Then PLAYER_LOGOUT, and the saved variables after it (event 0xfe). It
+        // fired when the server accepted the logout, twenty seconds early and
+        // also for a logout then cancelled.
+        addonManager_->fireEvent("PLAYER_LOGOUT");
+        // Then the once-a-frame queue is emptied unraised.
+        if (gameHandler) gameHandler->clearQueuedAddonEvents();
+    }
 }
 
 void Application::unloadInterface() {
     if (addonManager_ && addonsLoaded_) {
-        addonManager_->fireEvent("PLAYER_LEAVING_WORLD");
+        fireInterfaceLeaving();
         // Saves the saved variables on its way out, so this has to run while
         // the outgoing character is still the one named - the per-character
         // files are keyed by that name, and writing them after it changed
@@ -2577,10 +4931,14 @@ void Application::unloadInterface() {
         addonManager_->setCharacterName("");
     }
     addonsLoaded_ = false;
+    // No interface any more (T523): the next world entry's list the client
+    // waits for the one loaded for it, as at the session's first login - in
+    // the client FrameXML is always there before the world entry runs the list.
+    if (gameHandler) gameHandler->setInterfaceLoaded(false);
 }
 
-void Application::performLogoutToLogin() {
-    LOG_INFO("Logout requested");
+void Application::performLeaveWorld(LeaveTo to) {
+    LOG_INFO("Logout requested, to the ", to == LeaveTo::Login ? "login screen" : "character selection");
 
     // The interface leaves the world with the character that was wearing it.
     //
@@ -2593,29 +4951,42 @@ void Application::performLogoutToLogin() {
     // while there is still a world for them to ask about, which is what the
     // event is for.
     unloadInterface();
+    // A cinematic the interface's leaving did not end (none loaded).
+    if (cinematicPlayer_) cinematicPlayer_->abandon();
 
     // Disconnect TransportManager from WMORenderer before tearing down
     if (gameHandler && gameHandler->getTransportManager()) {
         gameHandler->getTransportManager()->setWMORenderer(nullptr);
     }
 
-    if (gameHandler) {
+    // The connection stays where the server has only let the character out of
+    // the world; one that is gone meanwhile is the login screen's.
+    if (to == LeaveTo::CharacterSelection && !(gameHandler && gameHandler->leaveWorldForCharacterList()))
+        to = LeaveTo::Login;
+    if (gameHandler && to == LeaveTo::Login) {
         gameHandler->disconnect();
+    }
+
+    // The world's sound goes with it: the music and the ambience. Nothing
+    // updates them past this point, so a loop left running here played on over
+    // the login screen. The next entry from the character screen lets every
+    // intro play again.
+    if (audioCoordinator_) {
+        audioCoordinator_->leaveWorld();
+        audioCoordinator_->forgetIntroMusic();
     }
 
     // --- Per-session flags ---
     npcsSpawned = false;
     playerCharacterSpawned = false;
-    if (appearanceComposer_) appearanceComposer_->setWeaponsSheathed(false);
     wasAutoAttacking_ = false;
     if (worldLoader_) worldLoader_->resetLoadedMap();
     if (worldEntryCallbacks_) worldEntryCallbacks_->resetState();
     facingSendCooldown_ = 0.0f;
-    lastSentCanonicalYaw_ = 1000.0f;
+    lastSentCanonicalYaw_ = kFacingFromServer;
     idleYawned_ = false;
 
-    // --- Charge state ---
-    if (animationCallbacks_) animationCallbacks_->resetChargeState();
+    splineCarriedLastFrame_ = 0;
 
     // --- Player identity ---
     spawnedPlayerGuid_ = 0;
@@ -2624,8 +4995,12 @@ void Application::performLogoutToLogin() {
 
     if (renderer && renderer->getVkContext() && !renderer->getVkContext()->isDeviceLost()) {
         LOG_DEBUG("Waiting for GPU idle before logout scene cleanup...");
-        vkDeviceWaitIdle(renderer->getVkContext()->getDevice());
+        ::wowee::rendering::deviceWaitIdle(renderer->getVkContext()->getDevice());
     }
+
+    // The session's transports go with it.
+    if (gameHandler && gameHandler->getTransportManager())
+        gameHandler->getTransportManager()->clearTransports("logout");
 
     // --- Reset all EntitySpawner state (mount, creatures, players, GOs, queues, caches) ---
     if (entitySpawner_) entitySpawner_->resetAllState();
@@ -2645,13 +5020,17 @@ void Application::performLogoutToLogin() {
         if (auto* m2 = renderer->getM2Renderer()) {
             m2->clear();
         }
+        // The loops the doodads' and game objects' events started: no update
+        // runs at the character screen to see their owners gone, so they
+        // would play on over it.
+        renderer->stopModelEventSounds();
         // Clear terrain tile tracking + water surfaces so next world entry starts fresh.
         // softReset() rather than a full teardown: it clears the tile data
         // without blocking on worker thread joins.
         if (auto* terrain = renderer->getTerrainManager()) {
             terrain->softReset();
         }
-        if (auto* questMarkers = renderer->getQuestMarkerRenderer()) {
+        if (auto* questMarkers = renderer->getQuestGiverMarkers()) {
             questMarkers->clear();
         }
         if (auto* footprints = renderer->getFootprintRenderer()) {
@@ -2659,17 +5038,14 @@ void Application::performLogoutToLogin() {
         }
         if (auto* ac = renderer->getAnimationController()) ac->clearMount();
         renderer->setCharacterFollow(0);
-        if (auto* music = audioCoordinator_ ? audioCoordinator_->getMusicManager() : nullptr) {
-            music->stopMusic(0.0f);
-        }
     }
 
     // Clear stale realm/character selection so switching servers starts fresh
     if (uiManager) {
-        uiManager->getRealmScreen().reset();
+        if (to == LeaveTo::Login) uiManager->getRealmScreen().reset();
         uiManager->getCharacterScreen().reset();
     }
-    setState(AppState::AUTHENTICATION);
+    setState(to == LeaveTo::Login ? AppState::AUTHENTICATION : AppState::CHARACTER_SELECTION);
 
     // Said on the screen the player lands on, because there is nowhere to say
     // it on the way out: the world is being torn down as this runs.
@@ -2694,27 +5070,105 @@ void Application::performLogoutToLogin() {
 // overrides. The camera owns the movement, so this is where the server's word
 // about it lands.
 void Application::applyServerMovementState(float deltaTime) {
+    movementHolds_.clear();
     if (renderer && gameHandler && renderer->getCameraController()) {
-        renderer->getCameraController()->setRunSpeedOverride(gameHandler->getServerRunSpeed());
-        renderer->getCameraController()->setWalkSpeedOverride(gameHandler->getServerWalkSpeed());
-        renderer->getCameraController()->setSwimSpeedOverride(gameHandler->getServerSwimSpeed());
-        renderer->getCameraController()->setSwimBackSpeedOverride(gameHandler->getServerSwimBackSpeed());
-        renderer->getCameraController()->setFlightSpeedOverride(gameHandler->getServerFlightSpeed());
-        renderer->getCameraController()->setFlightBackSpeedOverride(gameHandler->getServerFlightBackSpeed());
-        renderer->getCameraController()->setRunBackSpeedOverride(gameHandler->getServerRunBackSpeed());
-        renderer->getCameraController()->setTurnRateOverride(gameHandler->getServerTurnRate());
+        // The active mover's speeds: the player's, or a driven vehicle's own.
+        const game::MovementSpeeds speeds = gameHandler->moverSpeeds();
+        renderer->getCameraController()->setRunSpeedOverride(speeds.run);
+        renderer->getCameraController()->setWalkSpeedOverride(speeds.walk);
+        renderer->getCameraController()->setWalkMode(gameHandler->isWalkMode());
+        renderer->getCameraController()->setSwimSpeedOverride(speeds.swim);
+        renderer->getCameraController()->setSwimBackSpeedOverride(speeds.swimBack);
+        renderer->getCameraController()->setFlightSpeedOverride(speeds.flight);
+        renderer->getCameraController()->setFlightBackSpeedOverride(speeds.flightBack);
+        renderer->getCameraController()->setRunBackSpeedOverride(speeds.runBack);
+        renderer->getCameraController()->setTurnRateOverride(speeds.turnRate);
+        // Nor does a dead one move by its keys: the server's root goes at a
+        // teleport to another map, and the dead character walked.
+        const auto moverEntity = gameHandler->getEntityManager().getEntity(gameHandler->activeMover());
+        const auto* moverUnit =
+            moverEntity && moverEntity->isUnit() ? static_cast<const game::Unit*>(moverEntity.get()) : nullptr;
+        bool keysMove = true, keysTurn = true, mouseTurns = true;
+        uint32_t moverAnimation = 0;
+        if (moverUnit) {
+            uint32_t animation = 0;
+            float timeMs = 0.0f, durationMs = 0.0f;
+            const uint32_t instance = entitySpawner_ ? entitySpawner_->unitAnimationInstance(moverUnit->getGuid()) : 0;
+            if (auto* cr = renderer->getCharacterRenderer(); !cr || instance == 0 ||
+                                                             !cr->getAnimationState(instance, animation, timeMs, durationMs))
+                animation = 0;
+            const auto health = static_cast<int32_t>(moverUnit->getHealth());
+            // The player's own as its keys have it already, the dead's as the
+            // server says.
+            constexpr uint8_t kSits = 1, kStandDead = 7;
+            uint8_t stand = moverUnit->getStandState();
+            if (moverUnit->getGuid() == gameHandler->getPlayerGuid() && gameHandler->getStandState() != kStandDead)
+                stand = renderer->getCameraController()->isSitting() ? kSits : 0;
+            moverAnimation = animation;
+            keysMove = game::keysMayMove(health, stand, animation);
+            // Stunned it does not turn either, nor does the mouse turn it sitting.
+            keysTurn = game::keysMayTurn(health, moverUnit->getUnitFlags(), animation);
+            mouseTurns = game::mouseMayTurn(health, moverUnit->getUnitFlags(), stand, animation);
+        }
+        if (!keysMove || !keysTurn) {
+            std::string why = std::string(!keysMove ? "keys may not move" : "") +
+                              (!keysMove && !keysTurn ? ", " : "") + (!keysTurn ? "keys may not turn" : "");
+            if (moverUnit) {
+                why += " (health " + std::to_string(moverUnit->getHealth()) + ", stand " +
+                       std::to_string(moverUnit->getStandState()) + ", unit flags 0x";
+                char hex[16];
+                std::snprintf(hex, sizeof(hex), "%x", moverUnit->getUnitFlags());
+                why += std::string(hex) + ", animation " + std::to_string(moverAnimation) + ")";
+            }
+            movementHolds_.push_back(std::move(why));
+        }
+        if (gameHandler->isPlayerRooted()) movementHolds_.emplace_back("rooted");
+        if (gameHandler->moverHeldBySeat()) movementHolds_.emplace_back("held for a seat");
+        if (!gameHandler->isServerMovementAllowed()) movementHolds_.emplace_back("no control from the server");
+        if (gameHandler->activeMover() != gameHandler->getPlayerGuid()) {
+            char hex[48];
+            std::snprintf(hex, sizeof(hex), "active mover 0x%llx",
+                          static_cast<unsigned long long>(gameHandler->activeMover()));
+            movementHolds_.emplace_back(hex);
+        }
         renderer->getCameraController()->setMovementRooted(gameHandler->isPlayerRooted());
+        renderer->getCameraController()->setMoverKeysMove(keysMove);
+        renderer->getCameraController()->setMoverTurns(keysTurn, mouseTurns);
+        // The mover's flags2 hold its strafe and jump keys.
+        const auto held = game::vehicle::moverKeyRestrictions(gameHandler->getMovementInfo().flags2);
+        renderer->getCameraController()->setMoverKeyRestrictions(held.noStrafe, held.noJump);
+        // A mover held for its seat moves by no key.
+        renderer->getCameraController()->setMoverHeld(gameHandler->moverHeldBySeat());
         renderer->getCameraController()->setGravityDisabled(gameHandler->isGravityDisabled());
         renderer->getCameraController()->setFeatherFallActive(gameHandler->isFeatherFalling());
         renderer->getCameraController()->setWaterWalkActive(gameHandler->isWaterWalking());
+        renderer->getCameraController()->setMoverGhost(gameHandler->isPlayerGhost() &&
+                                                       gameHandler->activeMover() == gameHandler->getPlayerGuid());
         // Flight physics engage on the CAN_FLY ability (flying mount
         // or .gm fly), not isPlayerFlying() which also needs the
         // FLYING flag the client only sets once already airborne.
         renderer->getCameraController()->setFlyingActive(gameHandler->canFly());
+        // How deep the water must be to swim in, and how deep it treads.
+        if (entitySpawner_)
+            renderer->getCameraController()->setCollisionHeight(playerCollisionHeight());
+        if (entitySpawner_)
+            renderer->getCameraController()->setPortHalfWidth(entitySpawner_->playerCollisionHalfWidth());
+        if (entitySpawner_)
+            renderer->getCameraController()->setPortStepHeight(entitySpawner_->playerStepHeight());
         // And whether the player is up in it, which the camera worked out
         // last frame: take-off and landing are decided where the floor is.
         gameHandler->setFlightAirborne(renderer->getCameraController()->isFlightAirborne());
         renderer->getCameraController()->setHoverActive(gameHandler->isHovering());
+        // The follow smoothing's styles.
+        renderer->getCameraController()->setSmoothStyles(
+            std::atoi(addons::storedCVarValue("cameraSmoothStyle", "4").c_str()),
+            std::atoi(addons::storedCVarValue("cameraSmoothTrackingStyle", "4").c_str()));
+        renderer->getCameraController()->setWaterCollision(
+            std::atoi(addons::storedCVarValue("cameraWaterCollision", "1").c_str()) != 0);
+        renderer->getCameraController()->setSmartPivot(
+            std::atoi(addons::storedCVarValue("cameraPivot", "1").c_str()) != 0,
+            static_cast<float>(std::atof(addons::storedCVarValue("cameraPivotDXMax", "0.05").c_str())),
+            static_cast<float>(std::atof(addons::storedCVarValue("cameraPivotDYMin", "0.00").c_str())));
 
         // Sync camera forward pitch to movement packets during flight / swimming.
         // The server writes the pitch field when FLYING or SWIMMING flags are set;
@@ -2732,16 +5186,12 @@ void Application::applyServerMovementState(float deltaTime) {
                 if (auto* ac = renderer->getAnimationController()) ac->setMountPitchRoll(pitchRad, 0.0f);
             }
         } else if (gameHandler->isSwimming()) {
-            // A swimmer goes where the camera looks, so its pitch is the camera's.
-            if (auto* cam = renderer->getCamera()) {
-                glm::vec3 fwd = cam->getForward();
-                float len = glm::length(fwd);
-                if (len > 1e-4f) {
-                    gameHandler->setMovementPitch(std::asin(std::clamp(fwd.z / len, -1.0f, 1.0f)));
-                }
-            }
+            // A swimmer's likewise, or as click-to-move pitches it: what it
+            // swims at.
+            gameHandler->setMovementPitch(renderer->getCameraController()->getSwimPitchRad());
         } else if (gameHandler->isMounted()) {
-            // Reset mount pitch when not flying
+            // Level on the ground; swimming, the renderer tilts it with the
+            // body (swim_pitch).
             if (auto* ac = renderer->getAnimationController()) ac->setMountPitchRoll(0.0f, 0.0f);
         }
     }
@@ -2770,7 +5220,7 @@ void Application::applyServerMovementState(float deltaTime) {
     if (onTransportNow && gameHandler->getTransportManager()) {
         auto* currentTracked = gameHandler->getTransportManager()->getTransport(
             gameHandler->getPlayerTransportGuid());
-        if (!currentTracked) {
+        if (!currentTracked && !gameHandler->hasPendingPlayerTransportWorldTransfer()) {
             gameHandler->clearPlayerTransport();
             onTransportNow = false;
         }
@@ -2796,12 +5246,48 @@ void Application::applyServerMovementState(float deltaTime) {
     if (worldEntryCallbacks_) {
         worldEntryCallbacks_->update(deltaTime);
     }
+    // A server move spline carries the player as it does any unit
+    // (SMSG_MONSTER_MOVE) - Charge's run among them - and the keys do not move
+    // it meanwhile. Held one frame past its end, for the player to be put where
+    // it ends.
+    //
+    // The player as the unit the camera looks at, as the client asks it, not as
+    // the active mover. Fear and charm take the player's control first
+    // (SMSG_CLIENT_CONTROL_UPDATE 0), and that leaves no mover at all - so a
+    // feared player's runs were taken for nobody's: the character stood where
+    // the fear found it while the server ran it about, and the camera never
+    // took its Fear state. A seat moves its passenger (the vehicle's
+    // transport), not a spline of the player's.
+    const uint64_t playerGuid = gameHandler ? gameHandler->getPlayerGuid() : 0;
+    const bool seatedPassenger = entitySpawner_ && entitySpawner_->localPassengerState().has_value();
+    const bool carriedBySpline =
+        gameHandler && rendering::camera_smooth::playerOnServerSpline(gameHandler->onMoveSpline(playerGuid), onTaxi,
+                                                                      seatedPassenger, gameHandler->cameraTarget(),
+                                                                      playerGuid);
+    // The unit the keys drive in the player's stead (the active mover): its
+    // movement is the camera's, and the player rides it. None moves while there
+    // is no mover.
+    const uint64_t activeMover = gameHandler ? gameHandler->activeMover() : 0;
+    uint64_t drivenUnit = 0;
+    std::shared_ptr<game::Entity> drivenEntity;
+    if (activeMover != 0 && activeMover != playerGuid) {
+        drivenEntity = gameHandler->getEntityManager().getEntity(activeMover);
+        if (drivenEntity) drivenUnit = activeMover;
+    }
+    // Its own move spline carries it as the player's does the player.
+    const uint64_t splineUnit =
+        gameHandler ? game::vehicle::splineCarriedUnit(playerGuid, carriedBySpline, drivenUnit,
+                                                       drivenUnit != 0 && gameHandler->onMoveSpline(drivenUnit),
+                                                       gameHandler->vehicleRoster().passenger(drivenUnit).has_value())
+                    : 0;
+    const uint64_t characterUnit = drivenUnit != 0 ? drivenUnit : playerGuid;
+    const bool splineCarried = splineUnit != 0 || (splineCarriedLastFrame_ != 0 && splineCarriedLastFrame_ == characterUnit);
+    splineCarriedLastFrame_ = splineUnit;
     if (renderer && renderer->getCameraController()) {
     // A ship carries the player's reference frame, but it must not
     // freeze local controls like a taxi flight. On-deck walking is
     // folded into the transport-local offset in the sync block below.
-    const bool externallyDrivenMotion = onTaxi ||
-        (animationCallbacks_ && animationCallbacks_->isCharging());
+    const bool externallyDrivenMotion = onTaxi || splineCarried;
     // Keep physics frozen (externalFollow) during landing clamp when terrain
     // hasn't loaded yet - prevents gravity from pulling player through void.
     bool hearthFreeze = worldEntryCallbacks_ && worldEntryCallbacks_->isHearthTeleportPending();
@@ -2810,10 +5296,148 @@ void Application::applyServerMovementState(float deltaTime) {
     bool landingClampActive = !onTaxi && worldEntryCallbacks_ && worldEntryCallbacks_->getTaxiLandingClampTimer() > 0.0f &&
                               worldEntryCallbacks_->getWorldEntryMovementGraceTimer() <= 0.0f &&
                               !gameHandler->isMounted();
+    // A passenger moves with its seat and not by itself: its own movement
+    // stops, and the camera looks at it where it is drawn on the vehicle.
+    const auto seatState = entitySpawner_ ? entitySpawner_->localPassengerState() : std::nullopt;
+    const bool vehiclePassenger = seatState.has_value();
+    const bool noMover = activeMover == 0;
+    {
+        auto* cc = renderer->getCameraController();
+        const bool possessing = drivenUnit != 0 && gameHandler->moverPossessed();
+        if (drivenUnit != drivenUnitLastFrame_) {
+            // A new mover's keys start let go; the camera's character is the
+            // driven unit where it stands and faces, turned with it.
+            cc->clearMovementInputs();
+            cc->newMover();
+            if (drivenEntity) {
+                renderer->getCharacterPosition() = core::coords::canonicalToRender(
+                    glm::vec3(drivenEntity->getX(), drivenEntity->getY(), drivenEntity->getZ()));
+                const float facing = core::coords::canonicalToCharacterYawDeg(drivenEntity->getOrientation());
+                cc->turnWithVehicle(facing - cc->getFacingYaw());
+                cc->setFacingYaw(facing);
+                renderer->setCharacterYaw(facing);
+            } else if (activeMover == gameHandler->getPlayerGuid() && !drivenPossessedLastFrame_) {
+                // Out of what it drove, at its seat's place.
+                const auto& own = gameHandler->getMovementInfo();
+                renderer->getCharacterPosition() = core::coords::canonicalToRender(glm::vec3(own.x, own.y, own.z));
+            }
+            drivenUnitLastFrame_ = drivenUnit;
+        }
+        if (drivenPossessedLastFrame_ && activeMover == gameHandler->getPlayerGuid()) {
+            // Back from a unit it possessed: the camera's character is the
+            // player again, where it stood and as it faced - the camera target
+            // goes back to the player and the keys move it from there.
+            cc->clearMovementInputs();
+            cc->newMover();
+            const auto& own = gameHandler->getMovementInfo();
+            renderer->getCharacterPosition() = core::coords::canonicalToRender(glm::vec3(own.x, own.y, own.z));
+            const float facing = core::coords::canonicalToCharacterYawDeg(own.orientation);
+            cc->turnWithVehicle(facing - cc->getFacingYaw());
+            cc->setFacingYaw(facing);
+            renderer->setCharacterYaw(facing);
+        }
+        // Held while the possessed unit is the mover, and while the mover is
+        // between it and the player (none, or its unit gone from view).
+        const bool holdPlayer = gameHandler->moverPossessed() ||
+                                (drivenPossessedLastFrame_ && activeMover != gameHandler->getPlayerGuid());
+        if (drivenUnit != 0 || activeMover == gameHandler->getPlayerGuid()) drivenPossessedLastFrame_ = possessing;
+        // The player's own model stays where it stood while the camera looks
+        // through the unit it possesses (the camera's +0x88 is the farsight
+        // object), and the camera measures that unit's model for its pivot.
+        if (holdPlayer) {
+            const auto& own = gameHandler->playerMovementInfo();
+            renderer->setHeldCharacter(rendering::Renderer::HeldCharacter{
+                .position = core::coords::canonicalToRender(glm::vec3(own.x, own.y, own.z)),
+                .yawDeg = core::coords::canonicalToCharacterYawDeg(own.orientation)});
+        } else {
+            renderer->setHeldCharacter(std::nullopt);
+        }
+        cc->setFollowedUnitInstance(possessing ? gameHandler->resolveUnitRenderInstance(drivenUnit) : 0);
+        const int stateNow = seatState ? static_cast<int>(*seatState) : 0;
+        if (stateNow != localSeatStateLastFrame_ &&
+            (stateNow == static_cast<int>(game::vehicle::SeatState::Seated) || stateNow == 0)) {
+            cc->clearMovementInputs();
+        }
+        localSeatStateLastFrame_ = stateNow;
+        // What its vehicle camera looks at, and the camera turned with its
+        // facing - on past the passenger record, to the end
+        // of its way out.
+        const auto view = entitySpawner_ ? entitySpawner_->localVehicleCameraView(
+                                               cc->isTurningLeft() || cc->isTurningRight(), cc->isFreeLooking())
+                                         : std::nullopt;
+        cc->setVehiclePivot(view ? std::optional<glm::vec3>(view->pivot) : std::nullopt);
+        cc->setVehicleCollisionOrigin(view ? view->collisionOrigin : std::nullopt);
+        // The vehicle the camera's closeness fades in the player's stead.
+        if (const auto fade = entitySpawner_ ? entitySpawner_->localCameraFadeVehicle() : std::nullopt) {
+            cc->setCameraFadeTarget(rendering::CameraController::CameraFadeTarget{
+                .instanceId = fade->instanceId, .scalars = fade->scalars, .riders = fade->riders});
+        } else {
+            cc->setCameraFadeTarget(std::nullopt);
+        }
+        // The camera turns with that facing, the driver's too: its keys turn
+        // the vehicle, and the camera follows it as it is chased.
+        cc->setYawFollowsVehicleCamera(view.has_value() && drivenUnit != 0);
+        if (view && view->turned != 0.0f) cc->turnWithVehicle(glm::degrees(view->turned));
+        // The seat's zoom when its camera move is due.
+        if (auto cue = entitySpawner_ ? entitySpawner_->takeSeatCameraCue() : std::nullopt) {
+            // The distance mode first, then the vehicle's yaw and pitch offsets
+            // over the same time, none out of a seat.
+            const auto mode = game::vehicle::seatCameraMode(cue->seated, cue->seat, seatZoomRemembered_.has_value());
+            cc->setCameraDistanceMode(mode.mode, cue->seconds, mode.animate, seatZoomRemembered_);
+            const bool offsets = cue->seated && cue->vehicle;
+            cc->setVehicleCameraOffsets(offsets ? cue->vehicle->cameraYawOffset : 0.0f,
+                                        offsets ? cue->vehicle->cameraPitchOffset : 0.0f, cue->seconds);
+            const auto zoom = game::vehicle::seatCameraZoom(cue->seated, cue->seat, cc->getUserTargetDistance(),
+                                                            seatZoomRemembered_.has_value());
+            cc->setSeatZoomLimits(zoom.minDistance, zoom.maxDistance);
+            if (zoom.zoomTo) {
+                if (zoom.remember) seatZoomRemembered_ = cc->getUserTargetDistance();
+                cc->zoomOverTime(*zoom.zoomTo, cue->seconds);
+            }
+            if (zoom.restore && seatZoomRemembered_) {
+                cc->zoomOverTime(*seatZoomRemembered_, cue->seconds);
+                seatZoomRemembered_.reset();
+            }
+        }
+        // No vehicle, no seat change to come: no vehicle offsets turning
+        // the camera on foot.
+        if (!vehiclePassenger && drivenUnit == 0 && entitySpawner_ && !entitySpawner_->seatCameraCuePending()) {
+            cc->releaseVehicleCameraOffsets();
+        }
+    }
+    {
+        // Each reason the camera follows the character instead of moving it.
+        const auto hold = [this](bool on, const char* what) {
+            if (on) movementHolds_.emplace_back(what);
+        };
+        if (onTaxi)
+            hold(true, gameHandler->isOnTaxiFlight()       ? "taxi flight"
+                       : gameHandler->isTaxiMountActive() ? "taxi mount"
+                                                          : "taxi activation pending");
+        hold(worldEntryCallbacks_ && worldEntryCallbacks_->getWorldEntryMovementGraceTimer() > 0.0f,
+             "world entry grace (keys cleared)");
+        hold(splineCarried, "carried by a server spline");
+        hold(landingClampActive, "taxi landing clamp");
+        hold(hearthFreeze, "unstuck hearth waits for terrain");
+        hold(transportTransferFreeze, "transport world transfer pending");
+        hold(deckFloorPending_, "ship deck floor pending");
+        hold(vehiclePassenger && drivenUnit == 0, "vehicle passenger");
+        hold(noMover, "no active mover");
+        std::string joined;
+        for (const auto& h : movementHolds_) joined += (joined.empty() ? "" : "; ") + h;
+        if (joined != movementHoldsLogged_) {
+            if (joined.empty()) LOG_INFO("Movement holds: none");
+            else LOG_INFO("Movement holds: ", joined);
+            movementHoldsLogged_ = std::move(joined);
+        }
+    }
     renderer->getCameraController()->setExternalFollow(
         externallyDrivenMotion || landingClampActive || hearthFreeze ||
-        transportTransferFreeze || deckFloorPending_);
+        transportTransferFreeze || deckFloorPending_ || (vehiclePassenger && drivenUnit == 0) || noMover);
     renderer->getCameraController()->setExternalMoving(externallyDrivenMotion);
+    // The camera's Fear state (camera_smooth::stateFor): a server spline
+    // carrying the player, not a flight path's.
+    renderer->getCameraController()->setServerMoved(carriedBySpline);
     if (externallyDrivenMotion) {
         // Drop any stale local movement toggles while server drives taxi motion.
         renderer->getCameraController()->clearMovementInputs();
@@ -2823,7 +5447,12 @@ void Application::applyServerMovementState(float deltaTime) {
         renderer->getCameraController()->clearMovementInputs();
         // Keep clamping until terrain loads at landing position.
         // Timer only counts down once a valid floor is found.
-        if (worldEntryCallbacks_) {
+        //
+        // Before WotLK, where the flight is this client's own and ends on the
+        // node. The 3.3.5 client has nothing of the kind: the unit falls from
+        // its spline's last point (MovementHandler::updateMoverSplineDone), and
+        // the step that does it lands it.
+        if (worldEntryCallbacks_ && game::isPreWotlk()) {
             worldEntryCallbacks_->setTaxiLandingClampTimer(2.0f);
             // Capture where the flight itself left the player, before terrain/WMO
             // streaming has a chance to move things around - this is the ground
@@ -2941,6 +5570,13 @@ void Application::applyServerMovementState(float deltaTime) {
     }
     if (renderer) {
         if (auto* ac = renderer->getAnimationController()) ac->setTaxiFlight(onTaxi);
+        if (gameHandler && gameHandler->takeBarberLeft() && uiManager)
+            uiManager->getGameScreen().windowManager().barberResetSelections(*gameHandler);
+        // The barber's cape on as its window opens, and off again.
+        if (appearanceComposer_ && gameHandler &&
+            appearanceComposer_->setBarberDress(gameHandler->isBarberShopOpen())) {
+            gameHandler->markOnlineEquipmentDirty();
+        }
         // Round to the character's face while the barber has them in the chair,
         // and back to the player's own view when either ends.
         //
@@ -2949,27 +5585,64 @@ void Application::applyServerMovementState(float deltaTime) {
         // sent together - and a view set from whichever came first would have
         // been set on half the story.
         if (auto* cam = renderer->getCameraController()) {
+            // Twice the bound radius of the animation the character plays as
+            // the shop opens, three times for a gnome (race 7).
+            float barberDistance = 2.4f;
+            if (auto* cr = renderer->getCharacterRenderer()) {
+                if (const auto radius = cr->currentSequenceBoundRadius(renderer->getCharacterInstanceId());
+                    radius && *radius > 0.0f) {
+                    barberDistance = *radius * (gameHandler && gameHandler->getPlayerRace() == 7 ? 3.0f : 2.0f);
+                }
+            }
             cam->setBarberShopView(gameHandler && gameHandler->isBarberShopOpen() &&
-                                   cam->isSeatedInChair());
+                                   cam->isSeatedInChair(), barberDistance);
+            if (gameHandler && gameHandler->isInWorld()) {
+                const auto idle = game::idleSteps({.idleMs = Input::getInstance().idleMs(),
+                                                   .standing = gameHandler->getStandState() == 0,
+                                                   .fighting = gameHandler->playerFights(),
+                                                   .mounted = gameHandler->isMounted(),
+                                                   .walking = gameHandler->clickToMoveUnderWay(),
+                                                   .onTaxi = onTaxi,
+                                                   .away = gameHandler->isAfk(),
+                                                   .loggingOut = gameHandler->isLoggingOut()});
+                if (idle.sit) cam->sitDown();
+                if (idle.away) gameHandler->toggleAfk();
+                if (idle.logout) gameHandler->logoutIdle();
+            }
         }
     }
     if (renderer && renderer->getTerrainManager()) {
     renderer->getTerrainManager()->setStreamingEnabled(true);
-    // Taxi flights move fast (32 u/s) - load further ahead so terrain is ready
-    // before the camera arrives.  Keep updates frequent to spot new tiles early.
-    renderer->getTerrainManager()->setUpdateInterval(onTaxi ? 0.033f : 0.033f);
-    const int configuredLoadRadius = renderer->getTerrainLoadRadius();
-    const int configuredUnloadRadius = renderer->getTerrainUnloadRadius();
-    renderer->getTerrainManager()->setLoadRadius(
-        onTaxi ? std::max(8, configuredLoadRadius) : configuredLoadRadius);
-    renderer->getTerrainManager()->setUnloadRadius(
-        onTaxi ? std::max(12, configuredUnloadRadius) : configuredUnloadRadius);
-    renderer->getTerrainManager()->setTaxiStreamingMode(onTaxi);
+    renderer->getTerrainManager()->setUpdateInterval(0.033f);
+    // The same square about the camera in flight as on foot. It was eight tiles
+    // each way and twelve to keep on a flight path, and the route besides: 450
+    // tiles in by Orgrimmar, 100000 terrain meshes for the rays, and 16 GB in
+    // all.
+    renderer->getTerrainManager()->setLoadReach(renderer->getTerrainLoadReach());
+    renderer->getTerrainManager()->setUnloadReach(renderer->getTerrainUnloadReach());
     }
     if (worldEntryCallbacks_) worldEntryCallbacks_->setLastTaxiFlight(actuallyFlying);
 
-    // Sync character render position ↔ canonical WoW coords each frame
-    if (renderer && gameHandler) {
+    // Sync character render position ↔ canonical WoW coords each frame. Not
+    // between the server's word of a new world and the end of its load: there
+    // is no player in a world until then, and the place drawn is the old
+    // world's. Told of, it put the character there on the new map - whatever
+    // lay at those coordinates - for as long as the load took.
+    const bool enteringWorld = worldLoader_ && worldLoader_->isWorldEntryUnderway();
+    if (enteringWorld) {
+        lastSentCanonicalYaw_ = kFacingFromServer;
+        // The rider's last place on a transport was in the world left; the
+        // new one starts from the offset the server gives (car_ride::Lock).
+        m2RideLock_.worldEntered();
+        hasWMORideLock_ = false;
+    }
+    // Whether what the camera looks at is on a flight path.
+    if (renderer && renderer->getCameraController() && gameHandler && !enteringWorld) {
+        if (const auto unit = std::dynamic_pointer_cast<game::Unit>(
+                gameHandler->getEntityManager().getEntity(gameHandler->cameraTarget())))
+            renderer->getCameraController()->setOnFlight((unit->getUnitFlags() & game::UNIT_FLAG_TAXI_FLIGHT) != 0);
+    }
+    if (renderer && gameHandler && !enteringWorld) {
     // For position sync branching, only WMO transports use the dedicated
     // onTransport branch. M2 transports use the normal movement else branch
     // with a position-delta correction applied on top.
@@ -3041,6 +5714,45 @@ void Application::applyServerMovementState(float deltaTime) {
             if (!sameRideFrame && !tr->isM2) {
                 deckFloorPending_ = true;
             }
+            // Carried to another map on it: the hull flew on through the load,
+            // and the ground the camera remembers is where the transfer set the
+            // rider down, at the edge of the map. Its floor probe reached up
+            // from there and stood the rider on the top of the zeppelin's
+            // envelope, inside it. The rider is where the offset on the deck
+            // puts them now, and the ground with them.
+            if (!tr->isM2 && gameHandler->takeTransportTransferArrival()) {
+                if (auto* cc = renderer->getCameraController()) cc->teleportTo(expectedRender, true);
+            }
+            // The rider's facing is kept on the deck, not in the world: the
+            // world one is the ship's plus it, so as the ship turns, so does
+            // whoever is standing on it, and the camera behind.
+            if (sameRideFrame) {
+                const float turnDeg = glm::degrees(
+                    core::coords::normalizeAngleRad(tr->facing - lastWMORideFacing_));
+                auto* cc = renderer->getCameraController();
+                if (cc && std::abs(turnDeg) > 1e-4f) {
+                    cc->turnWithVehicle(turnDeg);
+                    cc->setFacingYaw(cc->getFacingYaw() + turnDeg);
+                    renderer->setCharacterYaw(cc->getFacingYaw());
+                    renderer->turnCharacterBody(turnDeg);
+                }
+                static const bool kRideTurnDebug = [] {
+                    const char* v = std::getenv("WOWEE_FLOOR_DEBUG");
+                    return v && v[0] && v[0] != '0';
+                }();
+                static float rideTurnLogTimer = 0.0f;
+                rideTurnLogTimer += deltaTime;
+                if (kRideTurnDebug && cc && rideTurnLogTimer >= 1.0f) {
+                    rideTurnLogTimer = 0.0f;
+                    const auto* ac = renderer->getAnimationController();
+                    const int shuffle = ac ? static_cast<int>(ac->turnShuffle()) : -1;
+                    LOG_WARNING("RIDE TURN: facing=", tr->facing, " turnDeg=", turnDeg, " camYaw=", cc->getYaw(),
+                                " facingYaw=", cc->getFacingYaw(), " body=", renderer->getCharacterBodyYaw(),
+                                " shuffle=", shuffle, " clientAnim=", tr->useClientAnimation,
+                                " serverYaw=", tr->hasServerYaw);
+                }
+            }
+            lastWMORideFacing_ = tr->facing;
             if (sameRideFrame && renderer->getCameraController()) {
                 const glm::vec3 localMotion =
                     tentativeRender - lastWMORideLockedRender_;
@@ -3065,6 +5777,11 @@ void Application::applyServerMovementState(float deltaTime) {
             // walking up onto a higher deck just follows the collision. An upward
             // jump remains fully controlled by vertical physics (skipped below).
             auto* cameraController = renderer->getCameraController();
+            // Standing still on it: the deck alone places the rider.
+            if (cameraController) {
+                cameraController->setRideHeld(!tr->isM2 && !cameraController->isMoving() &&
+                                              cameraController->isGrounded());
+            }
             if (!tr->isM2 && cameraController &&
                 !cameraController->isJumping()) {
                 const glm::vec3 intendedCanonical =
@@ -3114,21 +5831,84 @@ void Application::applyServerMovementState(float deltaTime) {
         lastWMORideTransportGuid_ = gameHandler->getPlayerTransportGuid();
         lastWMORideMapId_ = gameHandler->getCurrentMapId();
         gameHandler->setPosition(canonical.x, canonical.y, canonical.z);
+        // The facing in the world, which turns with the ship (the turn is added
+        // to the character's yaw above): the client's unit facing is the
+        // transport's plus the one kept on it, and GetPlayerFacing reads that.
+        // Left as it was at boarding, it stood still while the hull turned, and
+        // the facing on the deck worked out from it for the wire
+        // (transportFacingToWire) drifted the other way.
+        gameHandler->setOrientation(core::coords::characterYawDegToCanonical(renderer->getCharacterYaw()));
         if (renderer->getCameraController()) {
             glm::vec3* followTarget = renderer->getCameraController()->getFollowTargetMutable();
             if (followTarget) {
                 *followTarget = renderPos;
             }
         }
+        {
+            // WOWEE_TRANSPORT_POSE: every tenth of a second on a transport,
+            // the hull, the rider (world and on the deck) and the camera.
+            static const bool kRideTrace = [] {
+                const char* v = std::getenv("WOWEE_TRANSPORT_POSE");
+                return v && v[0] && v[0] != '0';
+            }();
+            static auto lastRideLog = std::chrono::steady_clock::time_point{};
+            const auto nowRide = std::chrono::steady_clock::now();
+            if (kRideTrace && nowRide - lastRideLog >= std::chrono::milliseconds(100)) {
+                lastRideLog = nowRide;
+                const auto* trLog = gameHandler->getTransportManager()
+                    ? gameHandler->getTransportManager()->getTransport(gameHandler->getPlayerTransportGuid()) : nullptr;
+                const auto* camLog = renderer->getCamera();
+                const glm::vec3 off = gameHandler->getPlayerTransportOffset();
+                const glm::vec3 cp = camLog ? camLog->getPosition() : glm::vec3(0.0f);
+                const glm::vec3 cf = camLog ? camLog->getForward() : glm::vec3(0.0f);
+                LOG_WARNING("RIDE POSE: hull=(", trLog ? trLog->position.x : 0.0f, ", ", trLog ? trLog->position.y : 0.0f,
+                            ", ", trLog ? trLog->position.z : 0.0f, ") yaw=", trLog ? trLog->facing : 0.0f,
+                            " player=(", canonical.x, ", ", canonical.y, ", ", canonical.z, ") off=(", off.x, ", ",
+                            off.y, ", ", off.z, ") cam=(", cp.x, ", ", cp.y, ", ", cp.z, ") fwd=(", cf.x, ", ", cf.y,
+                            ", ", cf.z, ")");
+            }
+        }
         gameHandler->updateM2TransportBoarding(canonical);
-    } else if (animationCallbacks_ && animationCallbacks_->isCharging()) {
-        // Warrior Charge: interpolation delegated to AnimationCallbackHandler
-        animationCallbacks_->updateCharge(deltaTime);
+    } else if (splineCarried) {
+        // Where the spline has the player's own entity, or that of the unit
+        // moved in its stead, to its end once it has run out, and facing as it
+        // does.
+        if (auto carried = gameHandler->getEntityManager().getEntity(characterUnit)) {
+            const glm::vec3 canonical = splineUnit != 0
+                ? glm::vec3(carried->getX(), carried->getY(), carried->getZ())
+                : glm::vec3(carried->getLatestX(), carried->getLatestY(), carried->getLatestZ());
+            const glm::vec3 renderPos = core::coords::canonicalToRender(canonical);
+            renderer->getCharacterPosition() = renderPos;
+            const float yawDeg = core::coords::canonicalToCharacterYawDeg(carried->getOrientation());
+            renderer->setCharacterYaw(yawDeg);
+            renderer->getCameraController()->setFacingYaw(yawDeg);
+            // The movement the client keeps goes with it; the entity is not
+            // set, which would end its spline.
+            auto& move = gameHandler->movementInfoRef();
+            move.x = canonical.x;
+            move.y = canonical.y;
+            move.z = canonical.z;
+            gameHandler->setOrientation(carried->getOrientation());
+            if (glm::vec3* followTarget = renderer->getCameraController()->getFollowTargetMutable())
+                *followTarget = renderPos;
+        }
     } else {
+        if (auto* cc = renderer ? renderer->getCameraController() : nullptr) cc->setRideHeld(false);
         hasWMORideLock_ = false;
         lastWMORideTransportGuid_ = 0;
         lastWMORideMapId_ = 0xFFFFFFFFu;
         deckFloorPending_ = false;
+        // In a vehicle's seat the player is its place there, and stands there
+        // when it is let go: what the camera's character and the keys had was
+        // the place it got on at. So is a driven unit that rides a vehicle
+        // itself - the mechanic seat on the demolisher - wherever its vehicle
+        // takes it (T682).
+        if (auto* movement = gameHandler->getMovementHandler()) {
+            const uint64_t mover = gameHandler->activeMover();
+            const uint64_t seated = mover == 0 ? gameHandler->getPlayerGuid() : mover;
+            if (const auto seat = movement->seatPlace(seated))
+                renderer->getCharacterPosition() = core::coords::canonicalToRender(*seat);
+        }
         glm::vec3 renderPos = renderer->getCharacterPosition();
 
         // M2 transport riding: resolve in canonical space and lock once per frame.
@@ -3147,93 +5927,63 @@ void Application::applyServerMovementState(float deltaTime) {
                 // still moves the player, instead of either (a) fully locking
                 // movement or (b) recomputing offset from the absolute position,
                 // which is a no-op identity once fed back into
-                // lockedCanonical = tr->position + offset: the character's render
+                // lockedCanonical = transport matrix * offset: the character's render
                 // position could never actually change due to the tram moving, so
                 // riding appeared to "float" in place no matter how far the tram
                 // traveled underneath.
-                const bool isDeeprunTram =
-                    game::TransportManager::isDeeprunTramTransport(*tr);
-                glm::vec3 localOffset = gameHandler->getPlayerTransportOffset();
-                glm::vec3 tentativeCanonical = core::coords::renderToCanonical(renderPos);
-                if (hasM2RideLock_) {
-                    glm::vec3 walkDelta = tentativeCanonical - lastM2RideLockedCanonical_;
-                    // Root cause found: the 60-unit clamp added last round was a backstop
-                    // that treated the symptom, not the cause - live data showed it
-                    // getting maxed out exactly (horizDist=60.0 at the eventual disembark),
-                    // meaning the runaway drift reaches whatever ceiling is set as long as
-                    // that ceiling is above the 18-unit disembark threshold, so it still
-                    // ended the ride ("I still got kicked off... but at least I didn't die
-                    // this time" reported live). The actual bug: there's no real floor
-                    // under a moving M2 car, so gravity keeps trying to pull the character
-                    // down every frame even while standing still; since Z is locked, that
-                    // shows up as horizontal render-position drift, and this code
-                    // previously couldn't tell that apart from real WASD input - it baked
-                    // ANY frame-to-frame position change into localOffset, compounding
-                    // forever. Gate on genuine movement input (the same signal driving the
-                    // walking animation) so gravity noise while stationary is ignored
-                    // instead of accumulated; only apply the delta when the player is
-                    // actually pressing a movement key.
-                    const bool hasMovementInput = renderer->getCameraController() &&
-                        renderer->getCameraController()->isMoving();
-                    if (hasMovementInput) {
-                        localOffset.x += walkDelta.x;
-                        localOffset.y += walkDelta.y;
-                    }
-                    // Keep a generous distance clamp as a secondary backstop for any
-                    // other source of drift (e.g. knockback, server-forced movement)
-                    // this input gate doesn't cover.
-                    if (isDeeprunTram) {
-                        constexpr float kMaxRideOffsetDist = 60.0f;
-                        const float offsetLen = std::sqrt(localOffset.x * localOffset.x + localOffset.y * localOffset.y);
-                        if (offsetLen > kMaxRideOffsetDist) {
-                            const float scale = kMaxRideOffsetDist / offsetLen;
-                            localOffset.x *= scale;
-                            localOffset.y *= scale;
-                        }
-                    }
-                }
-                // Z is fully locked for the Deeprun tram (see below), so
-                // CameraController's own gravity integration never sees a
-                // grounded frame and silently accumulates fall velocity the
-                // entire ride - reported live as clipping through the world
-                // "at a weird angle" right after disembarking, and as being
-                // unable to jump while riding (coyote time never has a
-                // grounded frame to key off). Suppress it every frame the
-                // lock is active so nothing is queued up to unleash later.
-                if (isDeeprunTram && renderer->getCameraController()) {
-                    renderer->getCameraController()->suppressVerticalPhysics();
-                }
-                // Thunder Bluff lifts have real floor at both ends of their travel,
-                // so letting Z track physics while airborne (jumping) is recoverable -
-                // the player lands back on the platform. The Deeprun Tram tunnel has
-                // no floor at all except at the two station platforms; if this ran for
-                // it, isGrounded() ever reporting false mid-tunnel (e.g. because M2
-                // collision for a moving instance isn't recognized as ground the same
-                // way static terrain is) would let gravity pull the player away from
-                // the tram with nothing to land on - reported live as falling through
-                // the tram/tunnel and dying. Keep Z fully locked for the tram; only
-                // lifts get the airborne exception.
-                if (!isDeeprunTram && renderer->getCameraController() &&
-                    !renderer->getCameraController()->isGrounded()) {
-                    // While airborne (jump/fall), let vertical offset track normal
-                    // physics instead of staying pinned to the boarding-time value.
-                    // Without this, floor clamping can hold world-Z static unless the
-                    // player is jumping, which makes lifts appear to not move vertically.
-                    localOffset.z = tentativeCanonical.z - tr->position.z;
-                }
+                auto* transports = gameHandler->getTransportManager();
+                const uint64_t rideGuid = gameHandler->getPlayerTransportGuid();
+                // The offset is in the car's own frame; the walking below is
+                // in the world's, so it is done to the place the offset puts
+                // the rider and taken back into the car's frame after.
+                const glm::vec3 heldOffset = gameHandler->getPlayerTransportOffset();
+                // Where the offset alone puts the rider: if nothing below moves
+                // them from there, the offset is kept as it is.
+                const glm::vec3 carriedCanonical = transports->getPlayerWorldPosition(rideGuid, heldOffset);
+                // A rider moves in the car's frame, as the client moves a
+                // passenger (its place on the transport is what it steps and
+                // falls by): the car carries it, and only its own movement
+                // this frame - the camera's, from where it was put last frame -
+                // is added. Taking the camera's world height instead read the
+                // car's own travel as a fall or a climb: a lift running down at
+                // 27 yd/s left its rider floating above the floor, one running
+                // up left it below, where the floor underfoot is the world's
+                // and the ride ended.
+                //
+                // The camera's own locomotion this frame counts as well as
+                // the keys: for two seconds after a teleport the keys are
+                // let go every frame (the world-entry grace) while the
+                // camera still walks the character on them, and a walk on
+                // a lift's car then went nowhere - the car held its rider
+                // at the middle while the character ran on the spot.
+                auto* rider = renderer->getCameraController();
+                const game::car_ride::Step step = m2RideLock_.step(
+                    carriedCanonical, core::coords::renderToCanonical(renderPos),
+                    rider ? rider->isGrounded() : true, rider && rider->isJumping(),
+                    rider && (rider->isMoving() || rider->getLocomotionSpeed() > 0.0f));
+                const game::car_ride::Place place = game::car_ride::place(
+                    step, [&](const glm::vec3& at) { return transports->m2DeckFloorHeight(rideGuid, at); });
+                const glm::vec3 riderCanonical = place.at;
+                if (rider && place.onFloor) rider->suppressVerticalPhysics();
+                // The offset is the passenger's place on the transport and the
+                // client changes it only by moving the passenger. Taken back
+                // out of the world each frame instead, it drifted: through the
+                // inverse of a car pitched on the tram's slopes, two thousand
+                // yards from the origin, the round trip loses a little the same
+                // way every frame - a rider standing still slid half a yard
+                // along the car in a trip.
+                glm::vec3 localOffset = riderCanonical == carriedCanonical
+                    ? heldOffset
+                    : transports->worldToTransportLocal(rideGuid, riderCanonical).value_or(glm::vec3(0.0f));
                 gameHandler->setPlayerTransportOffset(localOffset);
 
-                glm::vec3 lockedCanonical = tr->position + localOffset;
+                glm::vec3 lockedCanonical = transports->getPlayerWorldPosition(rideGuid, localOffset);
                 renderPos = core::coords::canonicalToRender(lockedCanonical);
                 renderer->getCharacterPosition() = renderPos;
-                lastM2RideLockedCanonical_ = lockedCanonical;
-                hasM2RideLock_ = true;
+                m2RideLock_.put(lockedCanonical);
             }
         } else {
-            hasM2RideLock_ = false;
-        }
-        if (auto* ac = renderer->getAnimationController()) {
-            ac->setM2TransportRiding(hasM2RideLock_);
+            m2RideLock_.drop();
         }
 
         // Model-Z reversal probe: the floor-selection log stays
@@ -3295,6 +6045,8 @@ void Application::applyServerMovementState(float deltaTime) {
             static_cast<uint32_t>(game::MovementFlags::TURN_LEFT) |
             static_cast<uint32_t>(game::MovementFlags::TURN_RIGHT);
         bool keyboardTurning = (mi.flags & kTurnFlags) != 0;
+        // The facing a world is entered with is the server's own.
+        if (lastSentCanonicalYaw_ == kFacingFromServer) lastSentCanonicalYaw_ = canonicalYaw;
         if (!keyboardTurning && facingSendCooldown_ <= 0.0f) {
             float yawDiff = core::coords::normalizeAngleRad(canonicalYaw - lastSentCanonicalYaw_);
             if (std::abs(yawDiff) > glm::radians(3.0f)) {
@@ -3322,15 +6074,311 @@ void Application::applyServerMovementState(float deltaTime) {
 // ring sliding off an NPC that never moved. Player instances need the same for
 // a different reason: without it they never leave the run animation when they
 // stop.
+rendering::upper_body::Unit Application::playerAnimationState(const game::Unit& self) const {
+    namespace ub = rendering::upper_body;
+    ub::Unit u;
+    // Its own movement flags, the ones it sends (+0x7cc). In the air as
+    // The client has it: falling with a jump's vertical speed, or falling
+    // far - which a drop off a ledge is here once it has lasted as long as a
+    // fall the landing is told of. Its own while another unit is the mover
+    // - one it possesses, or the vehicle it drives from its seat: the keys
+    // move that one, not the player, whose own say it stands (T679).
+    const auto& movement = gameHandler->playerMovementInfo();
+    u.moveFlags = movement.flags;
+    const bool launched = (u.moveFlags & ub::kMoveFalling) != 0 && movement.jumpVelocity != 0.0f;
+    if (playerFallsFar()) u.moveFlags |= ub::kMoveFalling | kMoveFallingFar;
+    u.leaping = launched || (u.moveFlags & kMoveFallingFar) != 0;
+    u.standState = gameHandler->getStandState();
+    u.mounted = self.getMountDisplayId() != 0;
+    u.alive = self.getHealth() > 0;
+    u.channeling = gameHandler->isChanneling();
+    u.castTimed = gameHandler->isCasting() && !u.channeling && gameHandler->getCastTimeTotal() > 0.0f;
+    u.autoAttacking = gameHandler->isAutoAttacking();
+    u.rangedDrawn = appearanceComposer_ && appearanceComposer_->sheathState() == SheathState::Ranged;
+    u.wholeBodyOnly = entitySpawner_ &&
+        (entitySpawner_->creatureModelFlags(self.getDisplayId()).value_or(0) & 0x8u) != 0;
+    if (auto* ac = renderer ? renderer->getAnimationController() : nullptr) {
+        // Turning on the spot shuffles it round (+0xa38 0x1800, 0x800 to
+        // the left).
+        u.turningInPlace = ac->turnShuffle() != rendering::body_yaw::TurnShuffle::None;
+        u.turningLeft = ac->turnShuffle() == rendering::body_yaw::TurnShuffle::Left;
+        u.riding = ac->isMounted();
+    }
+    // What its base animation reads besides: its health, feigning death,
+    // stealth, its walk speed, hovering or gravity off, and the ready for the
+    // weapons in its hands.
+    u.alive = self.getHealth() > 0;
+    if (const uint16_t f2 = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS_2); f2 != 0xFFFF)
+        u.feignDeath = (self.getField(f2) & 0x1u) != 0;
+    if (const uint16_t b1 = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_1); b1 != 0xFFFF)
+        u.stealthed = ((self.getField(b1) >> 16) & 0x2u) != 0;
+    u.walkSpeed = gameHandler->getServerWalkSpeed();
+    unitSplineState(u, *gameHandler, gameHandler->getPlayerGuid(), u.moveFlags);
+    // On a flight path: along a flying spline, forward as one moves a unit.
+    if (auto* ac = renderer ? renderer->getAnimationController() : nullptr; ac && ac->isMounted() && ac->isTaxiFlight()) {
+        u.splineFlying = true;
+        u.leaping = false;
+        u.moveFlags = (u.moveFlags & ~(ub::kMoveSwimOrFly | ub::kMoveFalling | kMoveFallingFar)) | 0x1u;
+    }
+    // Looting, in combat, an auto-repeating shot (+0xa38 0x200).
+    u.looting = u.canLoot = gameHandler->isLootWindowOpen();
+    if (const uint16_t f = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS); f != 0xFFFF)
+        u.inCombat = (self.getField(f) & 0x800u) != 0;
+    u.inCombat = u.inCombat || u.autoAttacking;
+    u.autoRepeat = gameHandler->isAutoRepeating();
+    // Its emote state.
+    if (const uint32_t emote = self.getNpcEmoteState(); emote != 0) {
+        if (const uint32_t anim = rendering::AnimationController::getEmoteAnimByEmotesId(emote); anim != 0)
+            u.emoteStateAnim = anim;
+    }
+    {
+        namespace ba = rendering::base_animation;
+        const auto& inventory = gameHandler->getInventory();
+        const auto hand = [this, &inventory](game::EquipSlot slot) -> std::optional<ba::HandItem> {
+            const auto& equipped = inventory.getEquipSlot(slot);
+            if (equipped.empty()) return std::nullopt;
+            const auto* info = gameHandler->getItemInfo(equipped.item.itemId);
+            if (!info || !info->valid) return ba::HandItem{};
+            return ba::HandItem{info->itemClass, info->subClass};
+        };
+        const auto mainHand = hand(game::EquipSlot::MAIN_HAND);
+        const auto offHand = hand(game::EquipSlot::OFF_HAND);
+        u.meleeReady = ba::meleeReady(mainHand ? &*mainHand : nullptr, offHand ? &*offHand : nullptr);
+        // The ranged weapon's subclass, for its ready.
+        if (const auto ranged = hand(game::EquipSlot::RANGED); ranged && ranged->itemClass == 2)
+            u.rangedSubClass = ranged->subClass;
+    }
+    unitKitAnimationState(u, renderer ? renderer->getSpellVisualSystem() : nullptr, gameHandler->getPlayerGuid(),
+                          gameHandler->isCasting() && !u.channeling ? gameHandler->getCurrentCastSpellId() : 0u,
+                          unitChannelSpell(self));
+    // The pose it rides in, as the animation controller puts it in it.
+    if (u.riding && renderer && renderer->getCharacterRenderer()) {
+        if (auto* svs = renderer->getSpellVisualSystem()) {
+            const uint32_t pose = svs->activePlayerRiderPose();
+            if (renderer->getCharacterRenderer()->hasAnimation(renderer->getCharacterInstanceId(), pose))
+                u.riderPose = pose;
+        }
+    }
+    return u;
+}
+
+// A text emote the player sends: a stand-state emote asks for its stand state;
+// any other animation plays at once only where the client lets it - on the move
+// - and otherwise waits for the server's SMSG_EMOTE.
+void Application::playTextEmoteLocally(uint32_t textEmoteId) {
+    if (!appearanceComposer_ || !gameHandler) return;
+    const TextEmoteSheathInput row = appearanceComposer_->textEmoteRow(textEmoteId);
+    if (!row.emoteKnown) return;
+    if (textEmoteSetsStandState(row.specProc, row.specProcParam)) {
+        gameHandler->setStandState(static_cast<uint8_t>(row.specProcParam));
+        return;
+    }
+    if (row.animId == 0) return;
+    auto* cr = renderer ? renderer->getCharacterRenderer() : nullptr;
+    const uint32_t instanceId = renderer ? renderer->getCharacterInstanceId() : 0;
+    auto entity = gameHandler->getEntityManager().getEntity(gameHandler->getPlayerGuid());
+    const auto* self = dynamic_cast<const game::Unit*>(entity.get());
+    if (!cr || instanceId == 0 || !self) return;
+    rendering::upper_body::Unit u = playerAnimationState(*self);
+    if (const auto seen = cr->unitStandStateSeen(instanceId)) u.standStateSeen = *seen;
+    // A ghost (PLAYER_FLAGS 0x10) is dead to it.
+    bool ghost = false;
+    if (const uint16_t pf = game::fieldIndex(game::UF::PLAYER_FLAGS); pf != 0xFFFF)
+        ghost = (self->getField(pf) & 0x10u) != 0;
+    if (!rendering::upper_body::localEmotePlays(u, ghost)) return;
+    cr->playAnimation(instanceId, row.animId, row.specProc == 2);
+}
+
+// The player's collision height (+0x854): what the server gave last, else its
+// model's, or its mount's under it.
+float Application::playerCollisionHeight() {
+    if (const auto* mh = gameHandler->getMovementHandler(); mh && mh->collisionHeightGiven())
+        return *mh->collisionHeightGiven();
+    if (auto self = gameHandler->getEntityManager().getEntity(gameHandler->getPlayerGuid()); self && self->isUnit()) {
+        const uint32_t mount = static_cast<const game::Unit&>(*self).getMountDisplayId();
+        if (mount != 0) {
+            if (const float h = entitySpawner_->playerMountedCollisionHeight(mount); h > 0.0f) return h;
+        }
+    }
+    return entitySpawner_->playerCollisionHeight();
+}
+
+// MOVEMENTFLAG_FALLING_FAR as the fall step sets it (CameraController::
+// isFallingFar), which the fall's animation and its landing go by.
+bool Application::playerFallsFar() const {
+    const auto* cc = renderer ? renderer->getCameraController() : nullptr;
+    return cc && cc->isFallingFar() && !m2RideLock_.held();
+}
+
+// The player's unit, onto its instance each frame, and its base animation asked
+// again where what it reads has changed: a turn on the spot started or stopped,
+// alive or dead, looting, stealth, a melee target taken or dropped, into or out
+// of water or the air. Its movement events ask it as they come
+// (animatePlayerMovement), and falling far Fall.
+void Application::syncPlayerDisplayModel(const game::Unit& self) {
+    if (!playerCharacterSpawned || !renderer || !entitySpawner_ || !gameHandler) return;
+    auto* cr = renderer->getCharacterRenderer();
+    if (!cr) return;
+    const auto field = [&](game::UF f) {
+        const uint16_t i = game::fieldIndex(f);
+        return i == 0xFFFF ? 0u : self.getField(i);
+    };
+    const uint32_t display = field(game::UF::UNIT_FIELD_DISPLAYID);
+    const uint32_t native = field(game::UF::UNIT_FIELD_NATIVEDISPLAYID);
+    const uint32_t want = display != 0 && native != 0 && display != native ? display : 0;
+    if (want == shownPlayerDisplay_) return;
+    const glm::vec3 pos = renderer->getCharacterPosition();
+    // The character, or one of another race's body that wears the player's own
+    // things: built again from the look, with its gear.
+    if (want == 0 || gameHandler->ownEquipmentDisplay(want)) {
+        if (const uint32_t old = renderer->getCharacterInstanceId(); old != 0) {
+            renderer->setCharacterFollow(0);
+            cr->removeInstance(old);
+        }
+        renderer->setCharacterShownAsDisplay(false);
+        playerCharacterSpawned = false;
+        spawnedPlayerGuid_ = 0;
+        spawnSnapToGround = false;
+        spawnPlayerCharacter();
+        renderer->getCharacterPosition() = pos;
+        gameHandler->resetEquipmentDirtyTracking();
+        return;
+    }
+    float scale = 1.0f;
+    if (const uint32_t raw = field(game::UF::OBJECT_FIELD_SCALE_X); raw != 0) {
+        float f = 1.0f;
+        std::memcpy(&f, &raw, sizeof(f));
+        if (f > 0.01f && f < 100.0f) scale = f;
+    }
+    const uint32_t instanceId = entitySpawner_->createDisplayInstance(want, pos, 0.0f, scale);
+    shownPlayerDisplay_ = want;
+    if (instanceId == 0) {
+        LOG_WARNING("Player display ", want, " has no model to draw; the character stays");
+        return;
+    }
+    if (const uint32_t old = renderer->getCharacterInstanceId(); old != 0) {
+        renderer->setCharacterFollow(0);
+        if (auto* ac = renderer->getAnimationController()) ac->clearMount();
+        cr->removeInstance(old);
+    }
+    renderer->setCharacterShownAsDisplay(true);
+    renderer->getCharacterPosition() = pos;
+    renderer->setCharacterFollow(instanceId);
+    if (renderer->getCameraController()) renderer->getCameraController()->setCharacterRenderer(cr, instanceId);
+    cr->playAnimation(instanceId, rendering::anim::STAND, true);
+    playerAnimationSeen_ = {};
+    LOG_INFO("Player shown as display ", want, " (native ", native, ")");
+}
+
+void Application::syncPlayerAnimation(const game::Unit& self) {
+    auto* cr = renderer ? renderer->getCharacterRenderer() : nullptr;
+    const uint32_t instanceId = renderer ? renderer->getCharacterInstanceId() : 0;
+    if (!cr || instanceId == 0) return;
+    cr->setAnimationTier(instanceId, unitAnimationTier(self));
+    const rendering::upper_body::Unit u = playerAnimationState(self);
+    // The mount under it, which plays what the player is asked.
+    cr->setRiderMount(instanceId, u.riding && entitySpawner_ ? entitySpawner_->getMountInstanceId() : 0u);
+    cr->setUnitAnimationState(instanceId, u);
+    const rendering::PlayerAnimationSeen now{.instanceId = instanceId,
+                                  .fellFar = (u.moveFlags & kMoveFallingFar) != 0,
+                                  .turning = u.turningInPlace,
+                                  .turningLeft = u.turningLeft,
+                                  .alive = u.alive,
+                                  .looting = u.looting,
+                                  .stealthed = u.stealthed,
+                                  .autoAttacking = u.autoAttacking,
+                                  .swimming = (u.moveFlags & rendering::upper_body::kMoveSwimOrFly) != 0,
+                                  .onFlightPath = u.splineFlying,
+                                  .splineMoves = playerSplineMoves_};
+    const rendering::PlayerAnimationSeen before = std::exchange(playerAnimationSeen_, now);
+    if (rendering::asksBaseAgain(before, now)) cr->playBaseAnimation(instanceId);
+    if (before.instanceId == instanceId && now.fellFar && !before.fellFar && now.alive) cr->playAnimation(instanceId, rendering::anim::FALL, true);
+}
+
+// What an event of the player's own movement does to its animation: the
+// client's switch for it (mover_event), and for a landing.
+void Application::animatePlayerMovement(game::Opcode op, uint32_t flagsBefore, bool launchedBefore) {
+    namespace me = rendering::mover_event;
+    auto* cr = renderer ? renderer->getCharacterRenderer() : nullptr;
+    const uint32_t instanceId = renderer ? renderer->getCharacterInstanceId() : 0;
+    if (!cr || instanceId == 0 || !gameHandler) return;
+    // The events of a unit the player possesses are that unit's, not the
+    // player's own (the mover is the unit the event is for).
+    if (gameHandler->moverPossessed()) return;
+    auto self = gameHandler->getEntityManager().getEntity(gameHandler->getPlayerGuid());
+    if (!self || !self->isUnit()) return;
+    // Carried along a flight path it moves by no event of its own.
+    auto* ac = renderer->getAnimationController();
+    const bool mounted = ac && ac->isMounted();
+    if (mounted && ac->isTaxiFlight()) return;
+    // The state the event leaves it in, and the speed its flags move it at.
+    const uint32_t flags = gameHandler->playerMovementInfo().flags;
+    game::MovementSpeeds speeds;
+    speeds.walk = gameHandler->getServerWalkSpeed();
+    speeds.run = gameHandler->getServerRunSpeed();
+    speeds.runBack = gameHandler->getServerRunBackSpeed();
+    speeds.swim = gameHandler->getServerSwimSpeed();
+    speeds.swimBack = gameHandler->getServerSwimBackSpeed();
+    speeds.flight = gameHandler->getServerFlightSpeed();
+    speeds.flightBack = gameHandler->getServerFlightBackSpeed();
+    const float speed = game::Entity::speedForFlags(speeds, flags);
+    // Mounted, it is the mount's stride that goes at it.
+    const uint32_t mountInstance = mounted && entitySpawner_ ? entitySpawner_->getMountInstanceId() : 0u;
+    cr->setLocomotionSpeed(mountInstance != 0 ? mountInstance : instanceId, speed);
+    const bool fellFar = playerAnimationSeen_.fellFar;
+    syncPlayerAnimation(static_cast<const game::Unit&>(*self));
+    // The jump's own sound, its mount's where it rides one.
+    const auto jumpSound = [&](uint32_t slot) {
+        if (entitySpawner_) entitySpawner_->playUnitJumpSound(static_cast<const game::Unit&>(*self), slot);
+    };
+    if (op == game::Opcode::MSG_MOVE_FALL_LAND) {
+        const auto landed = rendering::landed(flagsBefore | (fellFar ? kMoveFallingFar : 0u), flags,
+                                              launchedBefore, speed > speeds.walk + speeds.walk);
+        switch (landed) {
+            case rendering::Landed::Nothing: break;
+            case rendering::Landed::Base: cr->playBaseAnimation(instanceId); break;
+            case rendering::Landed::End:
+                jumpSound(rendering::unit_event::kSlotJumpEnd);
+                cr->playAnimation(instanceId, rendering::anim::JUMP_END, false);
+                break;
+            case rendering::Landed::LandRun:
+                jumpSound(rendering::unit_event::kSlotJumpEnd);
+                cr->playAnimation(instanceId, rendering::anim::JUMP_LAND_RUN, false);
+                break;
+        }
+        return;
+    }
+    uint32_t current = 0;
+    float time = 0.0f, duration = 0.0f;
+    bool fallPlaying = cr->getAnimationState(instanceId, current, time, duration) &&
+                       current == rendering::anim::FALL;
+    if (mountInstance != 0 && cr->getAnimationState(mountInstance, current, time, duration))
+        fallPlaying = fallPlaying || current == rendering::anim::FALL;
+    // In a vehicle's seat that keeps the jump's animations from it
+    // (VehicleFlags 0x4000000).
+    const auto& movement = gameHandler->getMovementInfo();
+    const bool seatHolds = movement.transportSeat >= 0 && entitySpawner_ &&
+                           (entitySpawner_->vehicleFlags(movement.transportGuid) & 0x4000000u) != 0;
+    const me::Reaction r = me::react(op, flags, fallPlaying, seatHolds);
+    if (r.sound != me::Sound::None)
+        jumpSound(r.sound == me::Sound::JumpStart ? rendering::unit_event::kSlotJumpStart
+                                                  : rendering::unit_event::kSlotJumpEnd);
+    switch (r.play) {
+        case me::Play::Nothing: break;
+        case me::Play::Base: cr->playBaseAnimation(instanceId); break;
+        case me::Play::JumpStart: cr->playAnimation(instanceId, rendering::anim::JUMP_START, false); break;
+        case me::Play::Fall: cr->playAnimation(instanceId, rendering::anim::FALL, true); break;
+        case me::Play::JumpLandRun: cr->playAnimation(instanceId, rendering::anim::JUMP_LAND_RUN, false); break;
+    }
+}
+
 void Application::syncRenderInstancesToEntities(float deltaTime) {
     auto creatureSyncStart = std::chrono::steady_clock::now();
     if (renderer && gameHandler && renderer->getCharacterRenderer()) {
         auto* charRenderer = renderer->getCharacterRenderer();
-        static float npcWeaponRetryTimer = 0.0f;
-        npcWeaponRetryTimer += deltaTime;
-        const bool npcWeaponRetryTick = (npcWeaponRetryTimer >= 1.0f);
-        if (npcWeaponRetryTick) npcWeaponRetryTimer = 0.0f;
-        int weaponAttachesThisTick = 0;
+        // Weapons drawn or put away as each unit's items and sheath state say.
+        entitySpawner_->updateUnitWeapons();
+        entitySpawner_->refreshGuildTabards();
         glm::vec3 playerPos(0.0f);
         glm::vec3 playerRenderPos(0.0f);
         bool havePlayerPos = false;
@@ -3344,14 +6392,26 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
             playerPos = glm::vec3(movement.x, movement.y, movement.z);
             playerRenderPos = core::coords::canonicalToRender(playerPos);
             havePlayerPos = true;
+            if (auto self = gameHandler->getEntityManager().getEntity(gameHandler->getPlayerGuid());
+                self && self->isUnit()) {
+                syncPlayerDisplayModel(static_cast<const game::Unit&>(*self));
+                syncPlayerAnimation(static_cast<const game::Unit&>(*self));
+                // A new model of the player's shows its ammunition
+                // (PLAYER_AMMO_ID) again.
+                if (const uint32_t inst = renderer ? renderer->getCharacterInstanceId() : 0;
+                    inst != 0 && inst != ammoInstanceSeen_) {
+                    ammoInstanceSeen_ = inst;
+                    entitySpawner_->showUnitAmmo(gameHandler->getPlayerGuid(), inst,
+                                                 entitySpawner_->itemDisplayId(gameHandler->getAmmoId()),
+                                                 kAmmoAskForRanged);
+                }
+            }
         }
         const float syncRadiusSq = 320.0f * 320.0f;
         auto& _creatureInstances = entitySpawner_->getCreatureInstances();
         auto& _creatureRenderPosCache = entitySpawner_->getCreatureRenderPosCache();
         auto& _creatureSwimmingState = entitySpawner_->getCreatureSwimmingState();
-        auto& _creatureWalkingState = entitySpawner_->getCreatureWalkingState();
         auto& _creatureFlyingState = entitySpawner_->getCreatureFlyingState();
-        auto& _creatureActiveEmotes = entitySpawner_->getCreatureActiveEmotes();
         auto& _creatureWasMoving = entitySpawner_->getCreatureWasMoving();
         auto& _creatureWasSwimming = entitySpawner_->getCreatureWasSwimming();
         auto& _creatureWasFlying = entitySpawner_->getCreatureWasFlying();
@@ -3359,42 +6419,25 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
         const uint64_t currentTargetGuid = gameHandler->hasTarget()
             ? gameHandler->getTargetGuid() : 0;
         const uint64_t autoAttackGuid = gameHandler->getAutoAttackTargetGuid();
+        static uint32_t creatureFloorFrame = 0;
+        const uint32_t floorFrameNo = ++creatureFloorFrame;
         for (const auto& [guid, instanceId] : _creatureInstances) {
             auto entity = gameHandler->getEntityManager().getEntity(guid);
-            if (!entity || entity->getType() != game::ObjectType::UNIT) continue;
+            // A unit, or a player drawn as its display (a form or a morph).
+            if (!entity || !entity->isUnit()) continue;
 
-            if (npcWeaponRetryTick &&
-                weaponAttachesThisTick < EntitySpawner::MAX_WEAPON_ATTACHES_PER_TICK) {
-                if (entitySpawner_->retryCreatureVirtualWeapons(guid, instanceId, 30)) {
-                    weaponAttachesThisTick++;
-                }
-            }
-
-            // Distance check uses getLatestX/Y/Z (server-authoritative destination) to
-            // avoid false-culling entities that moved while getX/Y/Z was stale.
-            // Position sync still uses getX/Y/Z to preserve smooth interpolation for
-            // nearby entities; distant entities (> 150u) have planarDist≈0 anyway
-            // so the renderer remains driven correctly by creatureMoveCallback_.
-            glm::vec3 latestCanonical(entity->getLatestX(), entity->getLatestY(), entity->getLatestZ());
+            // By where it is, not by where its path ends: the end of one that
+            // goes round a city is out of the radius while the unit walks by.
+            const glm::vec3 canonical(entity->getX(), entity->getY(), entity->getZ());
             float canonDistSq = 0.0f;
             if (havePlayerPos) {
-                glm::vec3 d = latestCanonical - playerPos;
+                glm::vec3 d = canonical - playerPos;
                 canonDistSq = glm::dot(d, d);
                 const bool activeCombatTarget =
                     guid == currentTargetGuid || guid == autoAttackGuid;
                 if (canonDistSq > syncRadiusSq && !activeCombatTarget) continue;
             }
 
-            // Use the destination position once the entity has reached its
-            // target.  During the dead-reckoning overrun window getX/Y/Z
-            // drifts past the destination at the last known velocity;
-            // using getLatest (== moveEnd while isMoving_) avoids the
-            // visible forward-drift followed by a backward snap.
-            const bool inOverrun = entity->isEntityMoving() && !entity->isActivelyMoving();
-            glm::vec3 canonical(
-                inOverrun ? entity->getLatestX() : entity->getX(),
-                inOverrun ? entity->getLatestY() : entity->getY(),
-                inOverrun ? entity->getLatestZ() : entity->getZ());
             glm::vec3 renderPos = core::coords::canonicalToRender(canonical);
             auto posIt = _creatureRenderPosCache.find(guid);
             const std::optional<glm::vec3> previousRenderPos =
@@ -3402,17 +6445,24 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                     ? std::optional<glm::vec3>(posIt->second)
                     : std::nullopt;
 
-            // Ground-moving entities need client floor projection between server
-            // spline points. Use the floor nearest server Z so outdoor terrain
-            // above a tunnel cannot move the model into/onto the WMO shell.
+            // On the ground only a unit moved on by its flags is put on the
+            // floor (unitOnFloorWhileMoving); one on a spline is drawn at the
+            // spline's height. A creature riding (UNIT_FIELD_MOUNTDISPLAYID) is
+            // drawn on its mount as a player is: the mount where the unit
+            // stands, the rider up on its seat.
+            const auto* creatureMount = entitySpawner_->getRemotePlayerMount(guid);
+            std::optional<glm::vec3> previousGroundPos = previousRenderPos;
+            if (creatureMount && previousGroundPos) previousGroundPos->z -= creatureMount->riderHeight;
             const bool groundCreature = !_creatureFlyingState.count(guid) &&
                                         !_creatureSwimmingState.count(guid);
-            if (entity->isActivelyMoving() && groundCreature) {
-                if (auto floorZ = movingEntityFloor(renderer.get(), renderPos,
-                                                    previousRenderPos)) {
-                    renderPos.z = *floorZ;
+            if (unitOnFloorWhileMoving(*entity) && groundCreature) {
+                if (auto floorZ = unitMovingFloor(guid, renderer.get(), renderPos,
+                                                  previousGroundPos, floorFrameNo)) {
+                    renderPos.z = heightOverFloor(*entity, renderPos.z, *floorZ);
                 }
             }
+            const glm::vec3 creatureMountPos = renderPos;
+            if (creatureMount) renderPos.z += creatureMount->riderHeight;
 
             // No visual collision guard here any more.
             //
@@ -3425,8 +6475,11 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
             // also drew every affected creature somewhere other than where it
             // actually was.
 
+            // The model turns towards the movement facing.
+            float bodyYaw = entity->getModelFacing() + glm::radians(90.0f);
             if (posIt == _creatureRenderPosCache.end()) {
                 charRenderer->setInstancePosition(instanceId, renderPos);
+                if (creatureMount) charRenderer->setInstancePosition(creatureMount->instanceId, creatureMountPos);
                 _creatureRenderPosCache[guid] = renderPos;
             } else {
                 const glm::vec3 prevPos = posIt->second;
@@ -3439,11 +6492,9 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 const bool deadOrCorpse = unitPtr->getHealth() == 0;
                 const bool largeCorrection = (planarDistSq > 36.0f) || (dz > 3.0f);
                 // Use isActivelyMoving() so Run/Walk animation stops when the
-                // creature reaches its destination. Don't use position-change
-                // (planarDistSq) as a movement indicator when the entity is in
-                // the dead-reckoning overrun window - the residual velocity
-                // drift would keep the walk/run animation playing long after
-                // the creature has actually arrived. Only fall back to position-
+                // creature reaches its destination, and not the change of
+                // position (planarDistSq) while it has a move of its own. Only
+                // fall back to position-
                 // change detection for entities with no active movement tracking
                 // (e.g. teleports or position-only updates from the server).
                 const bool entityIsMoving = entity->isActivelyMoving();
@@ -3457,11 +6508,18 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 // transport-local spline movement still reports actively moving.
                 const bool positionOnlyLocomotion =
                     posChanging && !entity->isEntityMoving() && !transportAttached;
-                const bool isMovingNow =
-                    !deadOrCorpse && (entityIsMoving || positionOnlyLocomotion);
+                // In a seat its own movement flags carry no direction: its
+                // vehicle moves it.
+                const bool isMovingNow = !deadOrCorpse && !charRenderer->isInstanceSeated(instanceId) &&
+                                         !entity->fallsInPlace() && (entityIsMoving || positionOnlyLocomotion);
+                if (creatureMount) charRenderer->setInstancePosition(creatureMount->instanceId, creatureMountPos);
                 if (deadOrCorpse || largeCorrection) {
                     charRenderer->setInstancePosition(instanceId, renderPos);
-                } else if (planarDistSq > kMoveThreshSq || dz > 0.08f) {
+                } else if (renderPos != prevPos) {
+                    // Every step, however small: a threshold here compares one
+                    // frame's step, and a cockroach at under a yard a second
+                    // stays below it frame after frame. It stood still and then
+                    // jumped whenever a long frame made one step big enough.
                     // Entity::updateMovement already evaluates the server spline for
                     // this frame. Starting another renderer interpolation here resets
                     // that interpolation every frame and leaves the model trailing its
@@ -3474,13 +6532,35 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 // the renderer to the correct destination via the spline packet.
                 posIt->second = renderPos;
 
+                feedUnitRipple(*renderer, *entitySpawner_, guid, instanceId, *unitPtr, creatureMountPos,
+                               isMovingNow && !deadOrCorpse, deadOrCorpse, deltaTime);
+
+                // The speed its movement animation plays to: the spline's,
+                // as the client's GetCurrentSpeed gives it for a unit on one.
+                charRenderer->setLocomotionSpeed(
+                    instanceId, isMovingNow ? entity->getMoveSpeed() : 0.0f);
+                if (creatureMount)
+                    charRenderer->setLocomotionSpeed(creatureMount->instanceId,
+                                                     isMovingNow ? entity->getMoveSpeed() : 0.0f);
+                syncUnitAnimation(*charRenderer, *gameHandler, *entitySpawner_, renderer->getSpellVisualSystem(), guid,
+                                  instanceId, *unitPtr,
+                                  isMovingNow, _creatureSwimmingState.count(guid) > 0, _creatureFlyingState.count(guid) > 0,
+                                  creatureMount ? creatureMount->instanceId : 0u);
+
                 // Drive movement animation: Walk/Run/Swim (4/5/42) when moving,
                 // Stand/SwimIdle (0/41) when idle. Walk(4) selected when WALKING flag is set.
                 // WoW M2 animation IDs: 4=Walk, 5=Run, 41=SwimIdle, 42=Swim.
                 // Only switch on transitions to avoid resetting animation time.
                 // Don't override Death (1) animation.
                 const bool isSwimmingNow = _creatureSwimmingState.count(guid) > 0;
-                const bool isWalkingNow  = _creatureWalkingState.count(guid) > 0;
+                // Walk or Run by the pace, as the client picks it: Run when the
+                // current speed is more than twice the unit's walk speed, Walk
+                // otherwise. The speed is the spline's own (length over
+                // duration), and no flag enters into it - the client never
+                // copies a spline's walk mode into the unit's flags. Patrolling
+                // guards are moved at walk pace with no WALKING flag at all,
+                // and played Run slowed to that pace.
+                const bool isWalkingNow  = (isMovingNow && entity->movesAtWalkPace());
                 const bool isFlyingNow   = _creatureFlyingState.count(guid) > 0;
                 bool prevMoving   = _creatureWasMoving[guid];
                 bool prevSwimming = _creatureWasSwimming[guid];
@@ -3489,10 +6569,22 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 // Trigger animation update on any locomotion-state transition, not just
                 // moving/idle - e.g. creature lands while still moving → FlyForward→Run,
                 // or server changes WALKING flag while creature is already running → Walk.
-                const bool stateChanged = (isMovingNow  != prevMoving)   ||
-                                          (isSwimmingNow != prevSwimming) ||
-                                          (isFlyingNow   != prevFlying)   ||
-                                          (isWalkingNow  != prevWalking && isMovingNow);
+                // A jump keeps its animations until it is down and landed.
+                bool jumpRefresh = false;
+                const bool locomotionAsked = entity->takeLocomotionRequest();
+                const bool baseAsked = entity->takeBaseAnimationRequest();
+                const bool jumpHolds = !deadOrCorpse &&
+                    jumpHoldsAnimation(*charRenderer, creatureMount ? creatureMount->instanceId : instanceId,
+                                       *entity, isFlyingNow, locomotionAsked, jumpRefresh);
+                // A rider's mount is asked again on each movement packet that
+                // asks it, so one swimming on to the side turns to it.
+                const bool stateChanged = !jumpHolds &&
+                                          (jumpRefresh || baseAsked ||
+                                           (isMovingNow  != prevMoving)   ||
+                                           (isSwimmingNow != prevSwimming) ||
+                                           (isFlyingNow   != prevFlying)   ||
+                                           (isWalkingNow  != prevWalking && isMovingNow) ||
+                                           (creatureMount && locomotionAsked));
                 if (stateChanged) {
                     _creatureWasMoving[guid]   = isMovingNow;
                     _creatureWasSwimming[guid] = isSwimmingNow;
@@ -3501,34 +6593,64 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                     uint32_t curAnimId = 0; float curT = 0.0f, curDur = 0.0f;
                     bool gotState = charRenderer->getAnimationState(instanceId, curAnimId, curT, curDur);
                     if (!gotState || curAnimId != rendering::anim::DEATH) {
-                        uint32_t targetAnim;
-                        if (isMovingNow) {
-                            if (isFlyingNow)        targetAnim = rendering::anim::FLY_FORWARD;
-                            else if (isSwimmingNow) targetAnim = rendering::anim::SWIM;
-                            else if (isWalkingNow)  targetAnim = rendering::anim::WALK;
-                            else                    targetAnim = rendering::anim::RUN;
-                        } else {
-                            if (isFlyingNow)        targetAnim = rendering::anim::FLY_IDLE;
-                            else if (isSwimmingNow) targetAnim = rendering::anim::SWIM_IDLE;
-                            else {
-                                // Resume a retained state emote (work/chop loop),
-                                // but only if this model ships the animation -
-                                // display swaps can land on models without it
-                                // (the log-carrying peasant has no chop anim).
-                                targetAnim = rendering::anim::STAND;
-                                auto emoteIt = _creatureActiveEmotes.find(guid);
-                                if (emoteIt != _creatureActiveEmotes.end() &&
-                                    charRenderer->hasAnimation(instanceId, emoteIt->second)) {
-                                    targetAnim = emoteIt->second;
-                                }
-                            }
-                        }
-                        charRenderer->playAnimation(instanceId, targetAnim, /*loop=*/true);
+                        // What it is in now, as the client asks it on each such
+                        // change: the walk, run, swim or fall; its ready in a
+                        // fight; its stand state's loop; its emote state's; the
+                        // stand. A rider's mount plays it, the rider holds its
+                        // pose (+0xb7c).
+                        charRenderer->playBaseAnimation(instanceId);
                     }
                 }
+                // A rider's seat pose outlasts emotes and state updates.
+                if (creatureMount) {
+                    const uint32_t pose = entitySpawner_->riderPose(guid, instanceId);
+                    uint32_t riderAnim = 0;
+                    float riderTime = 0.0f, riderDuration = 0.0f;
+                    const bool haveRiderState =
+                        charRenderer->getAnimationState(instanceId, riderAnim, riderTime, riderDuration);
+                    if ((!haveRiderState || riderAnim != pose) &&
+                        riderAnim != rendering::anim::DEATH) {
+                        charRenderer->playAnimation(instanceId, pose, /*loop=*/true);
+                    }
+                }
+                // Its body, behind or aside of that facing.
+                bodyYaw = turnUnitBody(*charRenderer, instanceId, entitySpawner_->getUnitBodies()[guid],
+                                       bodyYaw,
+                                       unitBodyFlags(*entity, isMovingNow, isSwimmingNow, isFlyingNow),
+                                       deltaTime, deadOrCorpse,
+                                       !jumpHolds && !isMovingNow && !deadOrCorpse &&
+                                           unitPtr->getStandState() == 0,
+                                       creatureMount ? creatureMount->instanceId : 0u,
+                                       unitRideOf(*gameHandler, guid), unitRideGuidOf(*gameHandler, guid));
             }
-            float renderYaw = entity->getOrientation() + glm::radians(90.0f);
-            charRenderer->setInstanceRotation(instanceId, glm::vec3(0.0f, 0.0f, renderYaw));
+            // Tilted by its pitch while it swims or flies forward or back
+            // (swim_pitch::otherUnit): the model's own Y axis, nose up
+            // positive, as the player's (Renderer).
+            const bool swimsOrFlies = _creatureSwimmingState.count(guid) > 0 ||
+                                      _creatureFlyingState.count(guid) > 0;
+            const float unitTilt = unitSwimTilt(*gameHandler, *entity, guid, swimsOrFlies);
+            glm::vec3 unitRotation(0.0f, -unitTilt, bodyYaw);
+            // On the ground (not swimming or flying): the ground normal it
+            // stands on eased into +0x9d8, the model tilted on it by its M2
+            // global flags & 3 - a catapult or demolisher (flags 0x1b) leans
+            // with the slope.
+            const pipeline::M2Model* unitModel = charRenderer->getInstanceModelData(instanceId);
+            if (!swimsOrFlies && !creatureMount && unitModel && (unitModel->globalFlags & 3u) != 0) {
+                auto& eased = entitySpawner_->getUnitGroundNormals();
+                const glm::vec3 feet = renderPos;
+                const glm::vec3 up(0.0f, 0.0f, 2.0f);
+                const auto known = eased.find(guid);
+                glm::vec3 normal = known != eased.end() ? known->second : glm::vec3(0.0f, 0.0f, 1.0f);
+                if (const auto hit = groundUnder(renderer.get(), feet + up, feet - up))
+                    normal = known != eased.end()
+                                 ? rendering::mount_transition::easeGroundNormal(normal, hit->normal, deltaTime)
+                                 : hit->normal;
+                eased[guid] = normal;
+                unitRotation = rendering::mount_transition::tiltedRotation(normal, bodyYaw, unitModel->globalFlags);
+            }
+            charRenderer->setInstanceRotation(instanceId, unitRotation);
+            if (creatureMount)
+                charRenderer->setInstanceRotation(creatureMount->instanceId, glm::vec3(0.0f, -unitTilt, bodyYaw));
         }
     }
     {
@@ -3562,32 +6684,26 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
         auto& _pCreatureWasFlying = entitySpawner_->getCreatureWasFlying();
         auto& _pCreatureWasWalking = entitySpawner_->getCreatureWasWalking();
         auto& _pCreatureSwimmingState = entitySpawner_->getCreatureSwimmingState();
-        auto& _pCreatureWalkingState = entitySpawner_->getCreatureWalkingState();
         auto& _pCreatureFlyingState = entitySpawner_->getCreatureFlyingState();
         auto& _pCreatureRenderPosCache = entitySpawner_->getCreatureRenderPosCache();
         const uint64_t playerTargetGuid = gameHandler->hasTarget()
             ? gameHandler->getTargetGuid() : 0;
         const uint64_t playerAutoAttackGuid = gameHandler->getAutoAttackTargetGuid();
+        static uint32_t playerFloorFrame = 0;
+        const uint32_t floorFrameNo = ++playerFloorFrame;
         for (const auto& [guid, instanceId] : _playerInstances) {
             auto entity = gameHandler->getEntityManager().getEntity(guid);
             if (!entity || entity->getType() != game::ObjectType::PLAYER) continue;
 
-            // Distance cull
+            // Distance cull, by where it is (as above).
+            const glm::vec3 canonical(entity->getX(), entity->getY(), entity->getZ());
             if (havePPos) {
-                glm::vec3 latestCanonical(entity->getLatestX(), entity->getLatestY(), entity->getLatestZ());
-                glm::vec3 d = latestCanonical - pPos;
+                glm::vec3 d = canonical - pPos;
                 const bool activeCombatTarget =
                     guid == playerTargetGuid || guid == playerAutoAttackGuid;
                 if (glm::dot(d, d) > pSyncRadiusSq && !activeCombatTarget) continue;
             }
 
-            // Position sync - clamp to destination during dead-reckoning
-            // overrun to avoid drift + backward snap (same as creature loop).
-            const bool inOverrun = entity->isEntityMoving() && !entity->isActivelyMoving();
-            glm::vec3 canonical(
-                inOverrun ? entity->getLatestX() : entity->getX(),
-                inOverrun ? entity->getLatestY() : entity->getY(),
-                inOverrun ? entity->getLatestZ() : entity->getZ());
             glm::vec3 renderPos = core::coords::canonicalToRender(canonical);
             auto posIt = _pCreatureRenderPosCache.find(guid);
             const std::optional<glm::vec3> previousRenderPos =
@@ -3600,20 +6716,22 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 previousMountPos->z -= remoteMount->riderHeight;
             }
 
-            // Match creature projection: terrain alone is not a valid floor in
-            // WMO overlap regions (tunnels, buildings, bridges).
+            // As the creatures: on the floor only while moved on by its flags.
             const bool groundPlayer = !_pCreatureFlyingState.count(guid) &&
                                       !_pCreatureSwimmingState.count(guid);
-            if (entity->isActivelyMoving() && groundPlayer) {
-                if (auto floorZ = movingEntityFloor(renderer.get(), renderPos,
-                                                    previousMountPos)) {
-                    renderPos.z = *floorZ;
+            if (unitOnFloorWhileMoving(*entity) && groundPlayer) {
+                if (auto floorZ = unitMovingFloor(guid, renderer.get(), renderPos,
+                                                  previousMountPos, floorFrameNo)) {
+                    renderPos.z = heightOverFloor(*entity, renderPos.z, *floorZ);
                 }
             }
 
             const glm::vec3 mountRenderPos = renderPos;
             if (remoteMount) renderPos.z += remoteMount->riderHeight;
 
+            // Orientation sync: the model turns towards the movement facing
+            // rather than snapping to it, as the client draws other players.
+            float bodyYaw = entity->getModelFacing() + glm::radians(90.0f);
             if (posIt == _pCreatureRenderPosCache.end()) {
                 charRenderer->setInstancePosition(instanceId, renderPos);
                 if (remoteMount) {
@@ -3637,15 +6755,17 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                     gameHandler->transportAttachmentsRef().count(guid) != 0;
                 const bool positionOnlyLocomotion =
                     posChanging2 && !entity->isEntityMoving() && !transportAttached;
-                const bool isMovingNow =
-                    !deadOrCorpse && (entityIsMoving || positionOnlyLocomotion);
+                // In a seat its own movement flags carry no direction: its
+                // vehicle moves it.
+                const bool isMovingNow = !deadOrCorpse && !charRenderer->isInstanceSeated(instanceId) &&
+                                         !entity->fallsInPlace() && (entityIsMoving || positionOnlyLocomotion);
 
                 if (deadOrCorpse || largeCorrection) {
                     charRenderer->setInstancePosition(instanceId, renderPos);
                     if (remoteMount) {
                         charRenderer->setInstancePosition(remoteMount->instanceId, mountRenderPos);
                     }
-                } else if (planarDistSq > kMoveThreshSq2 || dz > 0.08f) {
+                } else if (renderPos != prevPos) {
                     float planarDist = std::sqrt(planarDistSq);
                     float duration = std::clamp(planarDist / 5.5f, 0.05f, 0.22f);
                     charRenderer->moveInstanceTo(instanceId, renderPos, duration);
@@ -3654,21 +6774,49 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                     }
                 }
                 posIt->second = renderPos;
+                feedUnitRipple(*renderer, *entitySpawner_, guid, instanceId, *unitPtr, mountRenderPos,
+                               isMovingNow && !deadOrCorpse, deadOrCorpse, deltaTime);
+
+                // The speed the player's (or its mount's) movement animation
+                // plays to - see the creature loop above.
+                const float locomotionSpeed = isMovingNow ? entity->getMoveSpeed() : 0.0f;
+                charRenderer->setLocomotionSpeed(instanceId, locomotionSpeed);
+                if (remoteMount) {
+                    charRenderer->setLocomotionSpeed(remoteMount->instanceId, locomotionSpeed);
+                }
+                syncUnitAnimation(*charRenderer, *gameHandler, *entitySpawner_, renderer->getSpellVisualSystem(), guid,
+                                  instanceId, *unitPtr,
+                                  isMovingNow, _pCreatureSwimmingState.count(guid) > 0, _pCreatureFlyingState.count(guid) > 0,
+                                  remoteMount ? remoteMount->instanceId : 0u);
 
                 // Drive movement animation (same logic as creatures)
                 const bool isSwimmingNow = _pCreatureSwimmingState.count(guid) > 0;
-                const bool isWalkingNow  = _pCreatureWalkingState.count(guid) > 0;
+                const bool isWalkingNow  = (isMovingNow && entity->movesAtWalkPace());
                 const bool isFlyingNow   = _pCreatureFlyingState.count(guid) > 0;
-                // In Mount in the air too: 3.3.5 has no rider flight poses.
-                const uint32_t mountedRiderAnim = rendering::anim::MOUNT;
+                // In its rider pose (+0xb7c, Mount unless a mount aura's
+                // kit gave another), in the air too: 3.3.5 has no rider
+                // flight poses.
+                const uint32_t mountedRiderAnim = entitySpawner_->riderPose(guid, instanceId);
                 bool prevMoving   = _pCreatureWasMoving[guid];
                 bool prevSwimming = _pCreatureWasSwimming[guid];
                 bool prevFlying   = _pCreatureWasFlying[guid];
                 bool prevWalking  = _pCreatureWasWalking[guid];
-                const bool stateChanged = (isMovingNow  != prevMoving)   ||
-                                          (isSwimmingNow != prevSwimming) ||
-                                          (isFlyingNow   != prevFlying)   ||
-                                          (isWalkingNow  != prevWalking && isMovingNow);
+                // A jump keeps its animations until it is down and landed -
+                // a mounted player's on the mount, the rider keeping the
+                // seat pose.
+                bool jumpRefresh = false;
+                const bool locomotionAsked = entity->takeLocomotionRequest();
+                const bool jumpHolds = !deadOrCorpse &&
+                    jumpHoldsAnimation(*charRenderer,
+                                       remoteMount ? remoteMount->instanceId : instanceId,
+                                       *entity, isFlyingNow, locomotionAsked, jumpRefresh);
+                const bool stateChanged = !jumpHolds &&
+                                          (jumpRefresh ||
+                                           (isMovingNow  != prevMoving)   ||
+                                           (isSwimmingNow != prevSwimming) ||
+                                           (isFlyingNow   != prevFlying)   ||
+                                           (isWalkingNow  != prevWalking && isMovingNow) ||
+                                           (remoteMount && locomotionAsked));
                 if (stateChanged) {
                     _pCreatureWasMoving[guid]   = isMovingNow;
                     _pCreatureWasSwimming[guid] = isSwimmingNow;
@@ -3677,34 +6825,8 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                     uint32_t curAnimId = 0; float curT = 0.0f, curDur = 0.0f;
                     bool gotState = charRenderer->getAnimationState(instanceId, curAnimId, curT, curDur);
                     if (!gotState || curAnimId != rendering::anim::DEATH) {
-                        uint32_t targetAnim;
-                        if (remoteMount) {
-                            // The rider keeps the mounted seat pose; locomotion
-                            // belongs to the separately rendered mount model.
-                            targetAnim = mountedRiderAnim;
-                            uint32_t mountAnim = rendering::anim::STAND;
-                            if (isMovingNow) {
-                                if (isFlyingNow) mountAnim = rendering::anim::FLY_FORWARD;
-                                else if (isWalkingNow) mountAnim = rendering::anim::WALK;
-                                else mountAnim = rendering::anim::RUN;
-                            } else if (isFlyingNow) {
-                                mountAnim = rendering::anim::FLY_IDLE;
-                            }
-                            if (!charRenderer->hasAnimation(remoteMount->instanceId, mountAnim)) {
-                                mountAnim = isMovingNow ? rendering::anim::RUN : rendering::anim::STAND;
-                            }
-                            charRenderer->playAnimation(remoteMount->instanceId, mountAnim, true);
-                        } else if (isMovingNow) {
-                            if (isFlyingNow)        targetAnim = rendering::anim::FLY_FORWARD;
-                            else if (isSwimmingNow) targetAnim = rendering::anim::SWIM;
-                            else if (isWalkingNow)  targetAnim = rendering::anim::WALK;
-                            else                    targetAnim = rendering::anim::RUN;
-                        } else {
-                            if (isFlyingNow)        targetAnim = rendering::anim::FLY_IDLE;
-                            else if (isSwimmingNow) targetAnim = rendering::anim::SWIM_IDLE;
-                            else                    targetAnim = rendering::anim::STAND;
-                        }
-                        charRenderer->playAnimation(instanceId, targetAnim, /*loop=*/true);
+                        // What it is in now, on its mount where it rides.
+                        charRenderer->playBaseAnimation(instanceId);
                     }
                 }
 
@@ -3723,14 +6845,24 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                                                     /*loop=*/true);
                     }
                 }
+                // Its body, behind or aside of that facing: a strafing player's
+                // turned to the side, a turn on the spot shuffled.
+                bodyYaw = turnUnitBody(*charRenderer, instanceId, entitySpawner_->getUnitBodies()[guid],
+                                       bodyYaw,
+                                       unitBodyFlags(*entity, isMovingNow, isSwimmingNow, isFlyingNow),
+                                       deltaTime, deadOrCorpse,
+                                       !jumpHolds && !isMovingNow && !deadOrCorpse &&
+                                           unitPtr->getStandState() == 0,
+                                       remoteMount ? remoteMount->instanceId : 0u,
+                                       unitRideOf(*gameHandler, guid), unitRideGuidOf(*gameHandler, guid));
             }
-
-            // Orientation sync
-            float renderYaw = entity->getOrientation() + glm::radians(90.0f);
-            charRenderer->setInstanceRotation(instanceId, glm::vec3(0.0f, 0.0f, renderYaw));
+            const float unitTilt = unitSwimTilt(*gameHandler, *entity, guid,
+                                                _pCreatureSwimmingState.count(guid) > 0 ||
+                                                    _pCreatureFlyingState.count(guid) > 0);
+            charRenderer->setInstanceRotation(instanceId, glm::vec3(0.0f, -unitTilt, bodyYaw));
             if (remoteMount) {
                 charRenderer->setInstanceRotation(remoteMount->instanceId,
-                                                  glm::vec3(0.0f, 0.0f, renderYaw));
+                                                  glm::vec3(0.0f, -unitTilt, bodyYaw));
             }
         }
     }
@@ -3743,6 +6875,15 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
         }
     }
 
+    // Which units have a blob shadow under them this frame, and how big;
+    // and what their models' events play.
+    if (entitySpawner_ && renderer) {
+        entitySpawner_->updateBlobShadows(renderer->getCharacterInstanceId());
+        entitySpawner_->playUnitModelEvents(renderer->getCharacterInstanceId());
+        entitySpawner_->playUnitSplashes(renderer->getCharacterInstanceId());
+        entitySpawner_->updateObjectEffects(deltaTime);
+        entitySpawner_->updateUnitLoopSounds();
+    }
 }
 
 void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
@@ -3751,6 +6892,8 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
     try {
     auto runInGameStage = [&](const char* stageName, auto&& fn) {
         auto stageStart = std::chrono::steady_clock::now();
+        const core::ProfileScope profileScope(stageName, core::ProfileKind::Cpu);
+        const stall_report::StageScope stallStage(stageName);
         try {
             fn();
         } catch (const std::bad_alloc& e) {
@@ -3769,96 +6912,56 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
     };
     inGameStep = "gameHandler update";
     updateCheckpoint = "in_game: gameHandler update";
-#ifdef __ANDROID__
-    ui::touchControls().update();
-    if (renderer && renderer->getCameraController()) {
-        auto* cam = renderer->getCameraController();
-        ui::touchControls().setCameraController(cam);
-        // The touch controls turn the view themselves, from whichever finger is
-        // doing it. SDL's own translation of the first finger must not turn it
-        // as well, or a drag counts twice and the stick swings the camera.
-        cam->setRotationSuppressed(true);
-        cam->setSteering(ui::touchControls().isSteering() ||
-                         ui::gamepadControls().isSteering());
-    }
+    if (ui::touchControls().active()) {
+        ui::touchControls().update();
+        if (renderer && renderer->getCameraController()) {
+            auto* cam = renderer->getCameraController();
+            ui::touchControls().setCameraController(cam);
+            // The touch controls turn the view themselves, from whichever finger is
+            // doing it. SDL's own translation of the first finger must not turn it
+            // as well, or a drag counts twice and the stick swings the camera.
+            // A desktop's touch screen (the MCP server's) only while a finger is
+            // down: its mouse turns the view the rest of the time.
+#ifdef WOWEE_MOBILE
+            cam->setRotationSuppressed(true);
+#else
+            cam->setRotationSuppressed(ui::touchControls().anyFingerDown());
 #endif
+            cam->setSteering(ui::touchControls().isSteering() ||
+                             ui::gamepadControls().isSteering());
+        }
+    }
     runInGameStage("gameHandler->update", [&] {
         if (gameHandler) {
             gameHandler->update(deltaTime);
         }
     });
-    if (addonManager_ && addonsLoaded_) {
+    // Not behind the loading screen. The client loads a world inside one call
+    // whose progress callbacks pump the sound and draw the loading screen and
+    // nothing else: no frame's OnUpdate runs until the screen is gone. The
+    // world settling behind it here (stepWorldSettle) ran them, and a script's
+    // timer ran out there - a jump it pressed went to a mover held still behind
+    // the screen, and neither the jump nor its MSG_MOVE_JUMP happened.
+    if (addonManager_ && addonsLoaded_ && !settleScreen_) {
         addonManager_->update(deltaTime);
     }
-    // Always unsheath on combat engage.
     inGameStep = "auto-unsheathe";
     updateCheckpoint = "in_game: auto-unsheathe";
     if (gameHandler) {
-        const bool autoAttacking = gameHandler->isAutoAttacking();
-        // Keep the attachment state consistent with the ongoing attack, not
-        // just the initial false -> true transition. Z can be pressed after
-        // combat has already started, and pre-WotLK servers briefly send
-        // ATTACKSTOP while the client retains attack intent for a retry.
-        const bool attackWeaponNeeded = autoAttacking || gameHandler->hasAutoAttackIntent();
-        const auto& inventory = gameHandler->getInventory();
-        const auto& mainHand = inventory.getEquipSlot(game::EquipSlot::MAIN_HAND);
-        const auto& offHand = inventory.getEquipSlot(game::EquipSlot::OFF_HAND);
-        const auto& ranged = inventory.getEquipSlot(game::EquipSlot::RANGED);
-        const bool hasOffHandWeapon = !offHand.empty() &&
-            game::isOffHandWeaponInventoryType(offHand.item.inventoryType);
-        const bool hasRangedWeapon = !ranged.empty() &&
-            (ranged.item.inventoryType == game::InvType::RANGED_BOW ||
-             ranged.item.inventoryType == game::InvType::RANGED_GUN ||
-             ranged.item.inventoryType == game::InvType::THROWN);
-        const bool hasDrawableWeapon = !mainHand.empty() || hasOffHandWeapon || hasRangedWeapon;
-        if (attackWeaponNeeded && hasDrawableWeapon && appearanceComposer_ &&
-            appearanceComposer_->isWeaponsSheathed()) {
-            if (renderer && renderer->getAnimationController()) {
-                renderer->getAnimationController()->playWeaponSheathAnimation(
-                    appearanceComposer_->sheathSpot(game::EquipSlot::MAIN_HAND),
-                    appearanceComposer_->sheathSpot(game::EquipSlot::OFF_HAND));
-            }
-            appearanceComposer_->setWeaponsSheathed(false);
-            appearanceComposer_->loadEquippedWeapons();
+        const bool attackWeaponNeeded = gameHandler->isAutoAttacking();
+        // Starting an attack draws melee (with no sheath animation).
+        if (attackWeaponNeeded && !wasAutoAttacking_ && appearanceComposer_) {
+            appearanceComposer_->requestSheathState(core::SheathState::Melee);
         }
-        // Swap back to melee weapon when auto-attack stops
-        if (!autoAttacking && wasAutoAttacking_ && appearanceComposer_ && appearanceComposer_->isShowingRanged()) {
-            appearanceComposer_->showRangedWeapon(false);
-        }
-        wasAutoAttacking_ = autoAttacking;
+        wasAutoAttacking_ = attackWeaponNeeded;
     }
 
-    // Weapons go away on entering the water. You cannot swim with a sword out,
-    // and retail puts them away for you rather than leaving them drawn through
-    // the swim cycle. No reach animation: the character is already swimming, and
-    // the sheathe reach would be played over a stroke it does not fit.
-    {
-        auto* cc = renderer ? renderer->getCameraController() : nullptr;
-        const bool swimmingNow = cc && cc->isSwimming();
-        if (swimmingNow && !wasSwimmingForSheath_ && appearanceComposer_
-            && !appearanceComposer_->isWeaponsSheathed()) {
-            appearanceComposer_->setWeaponsSheathed(true);
-            appearanceComposer_->loadEquippedWeapons();
-        }
-        wasSwimmingForSheath_ = swimmingNow;
-    }
-
-    // Toggle weapon sheathe state with Z (ignored while UI captures keyboard).
+    // The weapons as the fields hold them. Z itself is the TOGGLESHEATH
+    // binding, run through the interface's bindings like any other key
+    // (Bindings.xml, ToggleSheath).
     inGameStep = "weapon-toggle input";
     updateCheckpoint = "in_game: weapon-toggle input";
-    {
-        const bool uiWantsKeyboard = ImGui::GetIO().WantCaptureKeyboard ||
-                                     ui::interfaceTakingTypedInput();
-        if (!uiWantsKeyboard && ui::KeybindingManager::getInstance().isCommandPressed("TOGGLESHEATH") && appearanceComposer_) {
-            if (renderer && renderer->getAnimationController()) {
-                renderer->getAnimationController()->playWeaponSheathAnimation(
-                    appearanceComposer_->sheathSpot(game::EquipSlot::MAIN_HAND),
-                    appearanceComposer_->sheathSpot(game::EquipSlot::OFF_HAND));
-            }
-            appearanceComposer_->toggleWeaponsSheathed();
-            appearanceComposer_->loadEquippedWeapons();
-        }
-    }
+    if (appearanceComposer_) appearanceComposer_->updateWeaponsFromFields();
 
     inGameStep = "world update";
     updateCheckpoint = "in_game: world update";
@@ -3874,7 +6977,61 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
         if (auto* cr = renderer ? renderer->getCharacterRenderer() : nullptr) {
             cr->processPendingNormalMaps(4);
         }
+        if (auto* wr = renderer ? renderer->getWMORenderer() : nullptr) {
+            wr->processNormalMapBackfill();
+        }
     });
+    // Every unit's channel, whose ChannelKit it holds while the channel lasts.
+    if (auto* svs = renderer ? renderer->getSpellVisualSystem() : nullptr; svs && gameHandler) {
+        std::vector<rendering::SpellVisualSystem::ChannelState> channels;
+        const uint16_t channelField = game::fieldIndex(game::UF::UNIT_FIELD_CHANNEL_OBJECT);
+        const uint16_t spellField = game::fieldIndex(game::UF::UNIT_CHANNEL_SPELL);
+        if (channelField != 0xFFFF && spellField != 0xFFFF) {
+            for (const auto& [guid, entity] : gameHandler->getEntityManager().getEntities()) {
+                if (!entity || !entity->isUnit()) continue;
+                const uint32_t spell = entity->getField(spellField);
+                if (spell == 0) continue;
+                const uint64_t object = static_cast<uint64_t>(entity->getField(channelField)) |
+                    (static_cast<uint64_t>(entity->getField(static_cast<uint16_t>(channelField + 1))) << 32);
+                channels.push_back({.unitGuid = guid, .spellId = spell, .channelObject = object});
+            }
+        }
+        svs->setUnitChannels(channels);
+    }
+    // Fishing lines: every unit channelling a spell at a bobber - its
+    // UNIT_FIELD_CHANNEL_OBJECT a game object of type 17 - with something in
+    // its right hand.
+    if (auto* lines = renderer ? renderer->getFishingLineRenderer() : nullptr; lines && gameHandler && entitySpawner_) {
+        std::vector<rendering::FishingLineRenderer::Line> found;
+        const uint16_t channelField = game::fieldIndex(game::UF::UNIT_FIELD_CHANNEL_OBJECT);
+        const uint16_t spellField = game::fieldIndex(game::UF::UNIT_CHANNEL_SPELL);
+        const uint16_t goBytes1 = game::fieldIndex(game::UF::GAMEOBJECT_BYTES_1);
+        auto& entities = gameHandler->getEntityManager();
+        if (channelField != 0xFFFF && spellField != 0xFFFF) {
+            for (const auto& [guid, entity] : entities.getEntities()) {
+                if (!entity || (entity->getType() != game::ObjectType::UNIT &&
+                                entity->getType() != game::ObjectType::PLAYER)) continue;
+                if (entity->getField(spellField) == 0) continue;
+                const uint64_t object = static_cast<uint64_t>(entity->getField(channelField)) |
+                    (static_cast<uint64_t>(entity->getField(static_cast<uint16_t>(channelField + 1))) << 32);
+                if (object == 0) continue;
+                auto bobber = entities.getEntity(object);
+                if (!bobber || bobber->getType() != game::ObjectType::GAMEOBJECT) continue;
+                const auto* info = gameHandler->getCachedGameObjectInfo(
+                    static_cast<const game::GameObject&>(*bobber).getEntry());
+                const uint32_t type = info ? info->type
+                                           : (goBytes1 != 0xFFFF ? (bobber->getField(goBytes1) >> 8) & 0xFFu : 0);
+                if (type != core::kGameObjectTypeFishingNode) continue;
+                const auto& objects = entitySpawner_->getGameObjectInstances();
+                auto goIt = objects.find(object);
+                if (goIt == objects.end() || goIt->second.isWmo) continue;
+                const uint32_t unitInstance = gameHandler->resolveUnitRenderInstance(guid);
+                if (unitInstance == 0) continue;
+                found.push_back({.unitInstance = unitInstance, .bobberInstance = goIt->second.instanceId});
+            }
+        }
+        lines->setLines(std::move(found));
+    }
     // Self-heal missing creature visuals: if a nearby UNIT exists in
     // entity state but has no render instance, queue a spawn retry.
     inGameStep = "creature resync scan";
@@ -3972,6 +7129,10 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
     updateCheckpoint = "in_game: quest markers";
     runInGameStage("updateQuestMarkers", [&] {
         updateQuestMarkers();
+        updateWorldFloorSound();
+    });
+    runInGameStage("updateFlightCeiling", [&] {
+        updateFlightCeiling();
     });
     runInGameStage("updateLootSparkles", [&] {
         updateLootSparkles();
@@ -3986,7 +7147,9 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
     // creature models remain at stale spawn positions.
     inGameStep = "creature render sync";
     updateCheckpoint = "in_game: creature render sync";
-    syncRenderInstancesToEntities(deltaTime);
+    { WOWEE_PROFILE_SCOPE("render sync: units", Cpu); syncRenderInstancesToEntities(deltaTime); }
+    // Passengers onto their vehicles' seats, over where the sync put them.
+    if (entitySpawner_) entitySpawner_->updateVehiclePassengers();
     // Movement heartbeat is sent from GameHandler::update() to avoid
     // duplicate packets from multiple update loops.
 
@@ -4009,6 +7172,11 @@ void Application::update(float deltaTime) {
     if (reloadUiPending_) {
         reloadUiPending_ = false;
         if (addonManager_) {
+            // ReloadUI only sets a reload flag; the frame then takes the
+            // interface down exactly as logout does before loading it again, so
+            // the interface hears it leave the world and log out - and saves
+            // what it saves on PLAYER_LOGOUT - before its state is gone.
+            if (addonsLoaded_) fireInterfaceLeaving();
             addonManager_->reload();
             // The same three the /reload command sends, so an interface
             // reloaded from a popup comes up in the same state as one reloaded
@@ -4022,24 +7190,70 @@ void Application::update(float deltaTime) {
             // here. See LuaEngine::setUiSoundsSuppressed.
             addons::LuaEngine::setUiSoundsSuppressed(true);
             addonManager_->fireEvent("VARIABLES_LOADED");
+            // Then the keys and the macros.
+            addonManager_->readBindingsAndMacros();
             // After VARIABLES_LOADED, which is when the chat window
             // settings are available to be read. Every chat frame
             // answers this by applying its saved font, colour, size
             // and docked state; without it they keep the defaults
             // they were built with however much was saved.
             addonManager_->fireEvent("UPDATE_CHAT_WINDOWS");
+            // And after it every chat colour, from the chat cache.
+            addonManager_->readChatCache();
             addonManager_->fireEvent("PLAYER_LOGIN");
             addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
+            // MINIMAP_UPDATE_ZOOM.
+            takeMinimapZoomOnEntry();
+            // ...and further down the vehicle frame's events.
+            if (gameHandler && gameHandler->getState() == game::WorldState::IN_WORLD)
+                gameHandler->sayVehicleOnEntry();
+            // The new interface has not heard the login's UPDATE_FACTION either
+            // (see WorldLoader::loadOnlineWorldTerrain): the experience bar
+            // against the max-level bar and the watched faction.
+            addonManager_->fireEvent("UPDATE_FACTION");
+            // The client runs again for the new interface, and with it the
+            // queue questions whose answers set up the dungeon finder.
+            if (gameHandler && gameHandler->getState() == game::WorldState::IN_WORLD)
+                gameHandler->requestEntryQueueStatus();
+            // A player still fighting is told so again, which is what puts the
+            // new interface into combat lockdown - the other half of what
+            // fireInterfaceLeaving says on the way out.
+            if (gameHandler) gameHandler->sayFightOnEntry();
+            // Then the player's vehicle seat, said again.
+            if (entitySpawner_) entitySpawner_->refirePlayerSeatEvents();
             addons::LuaEngine::setUiSoundsSuppressed(false);
         }
     }
     // Update based on current state
+    // Streaming: what was fetched, every ten seconds while it changes.
+    if (pipeline::DataStream::instance().active()) {
+        static auto lastReport = std::chrono::steady_clock::now();
+        static uint64_t lastFetched = ~0ull;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastReport > std::chrono::seconds(10)) {
+            lastReport = now;
+            // Which chunks were read, for the cache limit; kept now and then
+            // so a crash loses little of it.
+            pipeline::DataStream::instance().saveUse();
+            const auto t = pipeline::DataStream::instance().totals();
+            if (t.fetchedBytes != lastFetched) {
+                lastFetched = t.fetchedBytes;
+                LOG_WARNING("STREAM: fetched ", t.fetchedBytes, " bytes in ", t.requests,
+                            " requests this run; cache holds ", t.localBytes, " of ", t.mpqBytes,
+                            " MPQ bytes (", t.totalBytes, " listed)");
+            }
+        }
+    }
     updateCheckpoint = "state switch";
     switch (state) {
         case AppState::FIRST_RUN:
             // Drawn, not driven: the extraction runs on its own thread and
             // the screen reads its progress while laying itself out.
             updateCheckpoint = "first_run: enter";
+            break;
+        case AppState::DATA_FOLDER:
+            updateCheckpoint = "data_folder: enter";
+            pollStreamStart();
             break;
 
         case AppState::AUTHENTICATION:
@@ -4089,15 +7303,29 @@ void Application::update(float deltaTime) {
             break;
     }
 
+    releaseMemoryForSystem();
+
     // Process any pending world entry request via WorldLoader
+    updateCheckpoint = "world entry";
     if (worldLoader_ && state != AppState::DISCONNECTED) {
         worldLoader_->processPendingEntry();
+    }
+
+    // A cinematic's camera, sounds and fades, ahead of the renderer that
+    // shows its camera (game/cinematic.hpp).
+    if (cinematicPlayer_ && state == AppState::IN_GAME) {
+        cinematicPlayer_->update();
+        if (uiManager) uiManager->setScreenFade(cinematicPlayer_->fadeAlpha());
+    } else if (uiManager) {
+        uiManager->setScreenFade(0.0f);
     }
 
     // Update renderer (camera, etc.) only when in-game
     updateCheckpoint = "renderer update";
     if (renderer && state == AppState::IN_GAME) {
         auto rendererUpdateStart = std::chrono::steady_clock::now();
+        WOWEE_PROFILE_SCOPE("renderer->update", Cpu);
+        (void)core::takeSlowestStep();
         try {
             renderer->update(deltaTime);
         } catch (const std::bad_alloc& e) {
@@ -4109,13 +7337,47 @@ void Application::update(float deltaTime) {
         }
         float ruMs = std::chrono::duration<float, std::milli>(
             std::chrono::steady_clock::now() - rendererUpdateStart).count();
+        const core::SlowestStep slowest = core::takeSlowestStep();
         if (ruMs > 50.0f) {
-            LOG_WARNING("SLOW update stage 'renderer->update': ", ruMs, "ms");
+            // Which step it was (core/slow_step.hpp): the U25 log had 518 ms
+            // here and nothing to say where.
+            if (slowest.name) {
+                LOG_WARNING("SLOW update stage 'renderer->update': ", ruMs, "ms (slowest step '",
+                            slowest.name, "' ", slowest.ms, "ms)");
+            } else {
+                LOG_WARNING("SLOW update stage 'renderer->update': ", ruMs, "ms");
+            }
+        }
+    }
+    {
+        // WOWEE_TRANSPORT_POSE: on a transport, every tenth of a second, the
+        // frame as it is drawn - the hull, the character and the camera, all
+        // placed for this frame.
+        static const bool kViewTrace = [] {
+            const char* v = std::getenv("WOWEE_TRANSPORT_POSE");
+            return v && v[0] && v[0] != '0';
+        }();
+        static auto lastViewLog = std::chrono::steady_clock::time_point{};
+        const auto nowView = std::chrono::steady_clock::now();
+        if (kViewTrace && renderer && gameHandler && gameHandler->isOnTransport() &&
+            nowView - lastViewLog >= std::chrono::milliseconds(100)) {
+            lastViewLog = nowView;
+            auto* tm = gameHandler->getTransportManager();
+            const auto* tr = tm ? tm->getTransport(gameHandler->getPlayerTransportGuid()) : nullptr;
+            const glm::vec3 hull = tr ? core::coords::canonicalToRender(tr->position) : glm::vec3(0.0f);
+            const glm::vec3 ch = renderer->getCharacterPosition();
+            const auto* cam = renderer->getCamera();
+            const glm::vec3 cp = cam ? cam->getPosition() : glm::vec3(0.0f);
+            const glm::vec3 cf = cam ? cam->getForward() : glm::vec3(0.0f);
+            LOG_WARNING("RIDE VIEW: hull=(", hull.x, ", ", hull.y, ", ", hull.z, ") yaw=", tr ? tr->facing : 0.0f,
+                        " char=(", ch.x, ", ", ch.y, ", ", ch.z, ") cam=(", cp.x, ", ", cp.y, ", ", cp.z,
+                        ") fwd=(", cf.x, ", ", cf.y, ", ", cf.z, ")");
         }
     }
     // Update UI
     updateCheckpoint = "ui update";
     if (uiManager) {
+        WOWEE_PROFILE_SCOPE("uiManager->update", Cpu);
         try {
             uiManager->update(deltaTime);
         } catch (const std::bad_alloc& e) {
@@ -4135,6 +7397,18 @@ void Application::update(float deltaTime) {
     }
 }
 
+void Application::pumpMcpWhileLoading(const char* status, float progress) {
+#ifndef WOWEE_MOBILE
+    if (!mcp_) return;
+    if (status) mcpLoadingStatus_ = status;
+    if (progress >= 0.0f) mcpLoadingProgress_ = progress;
+    mcp_->pumpWhileLoading(mcpLoadingStatus_.c_str(), mcpLoadingProgress_);
+#else
+    (void)status;
+    (void)progress;
+#endif
+}
+
 void Application::beatWatchdog() {
     watchdogHeartbeatMs_.store(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -4142,29 +7416,97 @@ void Application::beatWatchdog() {
         std::memory_order_release);
 }
 
+void Application::releaseMemoryForSystem() {
+    if (!renderer) return;
+    const double lowAt = renderer->systemLowMemoryAt();
+    if (!(lowAt > systemLowReleasedAt_)) return;  // one atomic read a frame otherwise
+    systemLowReleasedAt_ = lowAt;
+    // Renderer::update also drops the file cache (with the unused models) once
+    // it runs; behind a loading screen it does not, so this does it too.
+    uint64_t fileBytes = 0;
+    if (assetManager) {
+        fileBytes = assetManager->getFileCacheSize();
+        assetManager->clearFileCache();
+    }
+    uint64_t luaBefore = 0, luaAfter = 0;
+    if (addonManager_) {
+        if (auto* engine = addonManager_->getLuaEngine(); engine && engine->getState()) {
+            lua_State* L = engine->getState();
+            luaBefore = static_cast<uint64_t>(lua_gc(L, LUA_GCCOUNT, 0));
+            lua_gc(L, LUA_GCCOLLECT, 0);
+            luaAfter = static_cast<uint64_t>(lua_gc(L, LUA_GCCOUNT, 0));
+        }
+    }
+    const uint64_t soundBytes = audio::AudioEngine::clearDecodedCache();
+    LOG_WARNING("Low memory: released file cache ", fileBytes / (1024 * 1024), " MB, Lua ",
+                (luaBefore > luaAfter ? luaBefore - luaAfter : 0) / 1024, " MB, decoded sounds ",
+                soundBytes / (1024 * 1024), " MB");
+}
+
+int Application::stepLuaGarbageUntil(std::chrono::steady_clock::time_point until) {
+    if (!addonManager_) return 0;
+    auto* engine = addonManager_->getLuaEngine();
+    lua_State* L = engine ? engine->getState() : nullptr;
+    if (!L) return 0;
+    // One basic step each (data 0): a few thousand work units, well under a
+    // millisecond apart from the cycle's atomic phase.
+    while (std::chrono::steady_clock::now() < until) {
+        if (lua_gc(L, LUA_GCSTEP, 0) == 1) return 1;
+    }
+    return 0;
+}
+
 void Application::render() {
-#ifdef __ANDROID__
-    // Nothing to draw to between the activity leaving the foreground and coming
-    // back. Acquiring an image from a destroyed swapchain is undefined, and the
-    // frame would be thrown away regardless.
+#ifdef WOWEE_VR
+    // However this returns, the headset's frame is ended - a begun frame
+    // left open stops the compositor taking the next.
+    struct VrFrameEnd {
+        ~VrFrameEnd() { vr::Runtime::get().endFrame(); }
+    } vrFrameEnd;
+#endif
+    // Nothing to draw to between the app leaving the foreground and its
+    // surface being rebuilt, and nothing is drawn in the background at all.
+    // syncSurface is also where a surface the driver reported lost, or one
+    // whose native window was not there yet on resume, is rebuilt - so this is
+    // asked every frame rather than only between the lifecycle events.
     //
     // update() has already opened an ImGui frame by this point, and ImGui wants
     // every frame closed before the next is opened - returning without doing so
     // aborted on the following NewFrame rather than on anything to do with the
     // surface. EndFrame closes it without drawing it.
-    if (window && window->getVkContext() && window->getVkContext()->isSurfaceLost()) {
-        if (ImGui::GetCurrentContext() && ImGui::GetFrameCount() > 0) {
+    if (rendering::VkContext* vk = window ? window->getVkContext() : nullptr;
+        vk && !vk->syncSurface()) {
+        if (ImGui::GetCurrentContext() && ImGui::GetCurrentContext()->WithinFrameScope) {
             ImGui::EndFrame();
+        }
+        // Said once a second, so the log shows a client that is waiting
+        // rather than one that has stopped.
+        static auto lastSaid = std::chrono::steady_clock::time_point{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastSaid > std::chrono::seconds(1)) {
+            lastSaid = now;
+            LOG_INFO("Not drawing: ", vk->isDeviceLost()   ? "device lost"
+                                      : vk->inBackground() ? "in the background"
+                                                           : "no surface yet");
         }
         // The loop still runs, to keep reading the socket. It does not need to
         // run at frame rate to do that, and a phone in someone's pocket should
-        // not be spending a core on it.
+        // not be spending a core on it. A lost device stops here only for the
+        // frame it was lost in; the loop then runs runWhileDeviceLost instead
+        // until it is rebuilt.
         SDL_Delay(50);
         return;
     }
-#endif
 
     if (!renderer) {
+        return;
+    }
+
+    // A difficulty change's loading screen is all there is to see while it is
+    // up; it has no world to stay over once the game is left.
+    if (difficultyLoadingScreen_ && state != AppState::IN_GAME) difficultyLoadingScreen_.reset();
+    if (difficultyLoadingScreen_) {
+        difficultyLoadingScreen_->render();
         return;
     }
 
@@ -4172,7 +7514,14 @@ void Application::render() {
     // watchdog needs to say which phase did it.
     auto runRenderStage = [this](const char* stageName, auto&& fn) {
         auto stageStart = std::chrono::steady_clock::now();
-        fn();
+        const core::ProfileScope profileScope(stageName, core::ProfileKind::Cpu);
+        const stall_report::StageScope stallStage(stageName);
+        try {
+            fn();
+        } catch (const std::bad_alloc&) {
+            LOG_ERROR("Out of memory in render stage '", stageName, "'");
+            throw;
+        }
         float stageMs = std::chrono::duration<float, std::milli>(
             std::chrono::steady_clock::now() - stageStart).count();
         noteStageTime(stageName, stageMs);
@@ -4181,11 +7530,21 @@ void Application::render() {
         }
     };
 
-#ifdef __ANDROID__
     // Drawn into the background list, under everything the interface puts on
     // screen, and only while a thumb is holding it.
-    ui::touchControls().setInWorld(state == AppState::IN_GAME);
-    ui::touchControls().draw();
+    if (ui::touchControls().active()) {
+        ui::touchControls().setInWorld(state == AppState::IN_GAME);
+        ui::touchControls().draw();
+    }
+
+#ifdef WOWEE_VR
+    // In the world, the frame below is the left eye's and the right eye's
+    // follows it; in the menus it is drawn only for the interface.
+    vr::Runtime& vrRuntime = vr::Runtime::get();
+    rendering::Camera* vrCamera = renderer->getCamera();
+    const int vrEyes = vrCamera ? vrRuntime.eyesToRender(state == AppState::IN_GAME) : 0;
+    vrRuntime.setRecordingEye(vrEyes > 0 ? 0 : -1);
+    if (vrEyes > 0) vrRuntime.applyEyeCamera(0, *vrCamera);
 #endif
 
     renderingFrame_ = true;
@@ -4193,6 +7552,11 @@ void Application::render() {
 
     // Only render 3D world when in-game
     if (state == AppState::IN_GAME) {
+        // The names laid out last frame, moved with their units to where
+        // they are drawn now (see WorldTextRenderer::followUnits).
+        if (auto* worldText = renderer->getWorldTextRenderer()) {
+            worldText->followUnits([this](uint64_t guid, glm::vec3& at) { return getRenderPositionForGuid(guid, at); });
+        }
         runRenderStage("renderWorld", [&] {
             renderer->renderWorld(world ? world.get() : nullptr, gameHandler.get());
         });
@@ -4254,10 +7618,8 @@ void Application::render() {
                 // a picture. The detail frame, not the outer one: that is the
                 // map area inside the panel FrameXML drew.
                 if (auto* wmap = renderer->getWorldMap()) {
-                    // The map settles on the player's zone a frame after the
-                    // interface asked where it was, so it says when it has and
-                    // the dropdowns are rebuilt from the answer rather than
-                    // from the one before it.
+                    // Where the map has come to be on the player's zone as it
+                    // was drawn, it says so and the dropdowns are rebuilt.
                     if (wmap->takeViewChanged() && gameHandler) {
                         gameHandler->fireAddonEvent("WORLD_MAP_UPDATE", {});
                     }
@@ -4284,6 +7646,11 @@ void Application::render() {
                         mm = widgets.findByName("Minimap");
                         minimapWidgetId_ = mm ? mm->id : 0;
                     }
+                    // The interface owns the map: with its frame hidden (the
+                    // interface toggled off, UIParent:Hide()) nothing of the
+                    // map is drawn - not the bare disc in the corner.
+                    map->setFrameHidden(mm && !mm->visible);
+                    map->setFrameAlpha(mm ? widgets.effectiveAlpha(*mm) : 1.0f);
                     if (mm && mm->visible && mm->rectW > 0.0f && mm->rectH > 0.0f) {
                         const float sc = widgets.uiScale();
                         map->setScreenRect(mm->left * sc,
@@ -4292,17 +7659,23 @@ void Application::render() {
 
                         // The zoom buttons move a number on the frame, and the
                         // map has to be told: Minimap:SetZoom is the interface
-                        // saying what it wants, not the map changing. Five
-                        // levels as WoW has them, zero furthest out.
-                        static int appliedZoom = -1;
-                        if (mm->zoomLevel != appliedZoom) {
-                            appliedZoom = mm->zoomLevel;
-                            static const float kRadius[5] = {
-                                800.0f, 620.0f, 460.0f, 320.0f, 200.0f
-                            };
-                            const int lvl = (mm->zoomLevel < 0) ? 0
-                                          : (mm->zoomLevel > 4 ? 4 : mm->zoomLevel);
-                            map->setViewRadius(kRadius[lvl]);
+                        // saying what it wants, not the map changing. The
+                        // client's six levels, zero furthest out.
+                        //
+                        // Except as the player goes in or out: the client keeps
+                        // a level for each and fires MINIMAP_UPDATE_ZOOM when
+                        // the map changes over, so the frame takes the map's
+                        // level then.
+                        //
+                        // A /reload makes the frame anew and the map keeps its
+                        // levels (T368); the saved ones come at each world
+                        // entry (takeMinimapZoomOnEntry): see
+                        // minimap_zoom::syncFrame.
+                        if (rendering::minimap_zoom::syncFrame({mm->zoomLevel, mm->zoomIndoors},
+                                                               minimapWasIndoors_, map->isIndoors(),
+                                                               map->getZoomLevel())
+                            && gameHandler) {
+                            gameHandler->fireAddonEvent("MINIMAP_UPDATE_ZOOM", {});
                         }
 
                         // Minimap:PingLocation, which is all Minimap_OnClick
@@ -4363,264 +7736,163 @@ void Application::render() {
                                        clampDim(frame->rectH * scale));
                 };
 
-            runRenderStage("addonWidgets/paperdoll", [&] {
-                // The paperdoll's figure, on the same terms as the portrait:
-                // rendered only while a frame is there to show it, and told to
-                // the widget every frame because the render target is rebuilt
-                // whenever the model is.
-                ui::Widget* doll = paperdollWidgetId_
-                    ? widgets.get(paperdollWidgetId_) : nullptr;
-                if (!doll || doll->name != "CharacterModelFrame") {
-                    doll = widgets.findByName("CharacterModelFrame");
-                    paperdollWidgetId_ = doll ? doll->id : 0;
-                }
-                if (doll && doll->visible) {
-                    sizeFor(paperdollModel_, doll);
-                    paperdollModel_.setFraming(ui::UnitPortrait::Framing::FullBody);
-                    // The rotate buttons keep their own running total and set
-                    // it as an absolute facing, so the turn to apply is the
-                    // change since last frame.
-                    if (doll->modelFacing != paperdollFacing_) {
-                        paperdollModel_.rotate(doll->modelFacing - paperdollFacing_);
-                        paperdollFacing_ = doll->modelFacing;
+            runRenderStage("addonWidgets/modelFiles", [&] {
+                // Hidden model frames whose views are kept (T477).
+                constexpr size_t kKeptHiddenViews = 4;
+                // Model frames given a model file: each its own
+                // off-screen view of the frame's size, posed and projected as
+                // the client does in DDC, the screen with a diagonal of 1 - a
+                // frame's rect, SetPosition and model scale all measured in it.
+                const float screenW = io.DisplaySize.x, screenH = io.DisplaySize.y;
+                const float uiScale = widgets.uiScale();
+                std::unordered_set<uint32_t> shown;
+                std::vector<uint32_t> modelsUpdated;
+                if (screenW > 0.0f && screenH > 0.0f && uiScale > 0.0f) {
+                    const float ddcH = rendering::model_frame::ddcHeight(screenW / screenH);
+                    const float ddcPerUnit = ddcH / (screenH / uiScale);
+                    // Views kept for hidden frames (see below), and room for
+                    // more made ahead of a frame's first showing.
+                    size_t hiddenViews = 0;
+                    for (const auto& [viewId, kept] : modelFrameViews_) {
+                        const ui::Widget* f = widgets.get(viewId);
+                        if (f && !f->visible) ++hiddenViews;
                     }
-                    paperdollModel_.update(*gameHandler, assetManager.get(),
-                                           renderer.get(), io.DeltaTime);
-                    doll->externalTexture = paperdollModel_.textureId();
-                } else if (doll) {
-                    doll->externalTexture = 0;
-                }
-
-                // The dressing room. The player as they are, plus whatever
-                // has been tried on - which is the player's own paperdoll with
-                // an overlay, so it is built from the same character record.
-                //
-                // Two of them: the auction house has a dressing room of its
-                // own, with its own try-on list, and a view each rather than a
-                // shared one because sharing would let whichever drew last
-                // decide what the other showed.
-                struct DressUp {
-                    const char* name;
-                    ui::UnitPortrait* model;
-                    uint32_t* widgetId;
-                };
-                // NOLINTBEGIN(modernize-use-designated-initializers) - a table
-                // whose columns are its field names, with the struct in view
-                // directly above.
-                const DressUp kDressUps[] = {
-                    {"DressUpModel",        &dressUpModel_,        &dressUpWidgetId_},
-                    {"AuctionDressUpModel", &auctionDressUpModel_, &auctionDressUpWidgetId_},
-                };
-                // NOLINTEND(modernize-use-designated-initializers)
-                for (const DressUp& room : kDressUps) {
-                    ui::Widget* dressUp = *room.widgetId
-                        ? widgets.get(*room.widgetId) : nullptr;
-                    if (!dressUp || dressUp->name != room.name) {
-                        dressUp = widgets.findByName(room.name);
-                        *room.widgetId = dressUp ? dressUp->id : 0;
-                    }
-                    bool shown = false;
-                    if (dressUp && dressUp->visible) {
-                        const game::Character* self = nullptr;
-                        for (const auto& c : gameHandler->getCharacters()) {
-                            if (c.guid == gameHandler->getPlayerGuid()) { self = &c; break; }
-                        }
-                        if (self) {
-                            // What they are wearing, with a tried-on piece
-                            // standing in for the slot it belongs to. Replaced
-                            // rather than appended: wearing two chests is
-                            // wearing the second.
-                            //
-                            // Now rather than at login, and from the same place
-                            // the portrait beside it reads: the character list
-                            // holds the equipment SMSG_CHAR_ENUM described and
-                            // is never updated, so a dressing room built from it
-                            // showed the gear worn at the select screen under
-                            // whatever was being tried on.
-                            std::vector<game::EquipmentItem> worn;
-                            {
-                                std::array<uint32_t, 19> displayIds{};
-                                std::array<uint8_t, 19> invTypes{};
-                                if (gameHandler->getOtherPlayerEquipment(
-                                        self->guid, displayIds, invTypes)) {
-                                    for (size_t slot = 0; slot < displayIds.size(); ++slot) {
-                                        if (displayIds[slot] == 0) continue;
-                                        worn.push_back({.displayModel = displayIds[slot],
-                                                        .inventoryType = invTypes[slot],
-                                                        .enchantment = 0u});
-                                    }
-                                }
-                                if (worn.empty()) worn = self->equipment;
+                    for (const uint32_t id : widgets.modelFileFrames()) {
+                        ui::Widget* frame = widgets.get(id);
+                        if (!frame || frame->modelFile.empty()) continue;
+                        if (!frame->visible) {
+                            // A hidden frame's view is made, and its model
+                            // loaded, before it is first shown: the world
+                            // map's PlayerArrowFrame is there at once on the
+                            // first opening too, as in the client (T477).
+                            if (hiddenViews < kKeptHiddenViews && !modelFrameViews_.count(id)) {
+                                ++hiddenViews;
+                                auto& made = modelFrameViews_[id];
+                                made = std::make_unique<rendering::ModelFrameView>();
                             }
-                            for (const auto& tried : dressUp->tryOnItems) {
-                                bool replaced = false;
-                                for (auto& item : worn) {
-                                    if (item.inventoryType != tried.inventoryType) continue;
-                                    item.displayModel = tried.displayInfoId;
-                                    replaced = true;
-                                    break;
-                                }
-                                if (!replaced) {
-                                    worn.push_back({.displayModel = tried.displayInfoId,
-                                                    .inventoryType = tried.inventoryType,
-                                                    .enchantment = 0u});
-                                }
+                            auto found = modelFrameViews_.find(id);
+                            if (found != modelFrameViews_.end() && !found->second->hasModel()) {
+                                const auto dim = [uiScale](float v) {
+                                    return std::max(64, static_cast<int>(v * uiScale + 0.5f));
+                                };
+                                if (found->second->ensureSize(assetManager.get(), dim(frame->rectW),
+                                                              dim(frame->rectH)))
+                                    found->second->setModel(frame->modelFile, frame->modelIconTexture);
                             }
-                            const uint8_t gender =
-                                (self->gender == game::Gender::FEMALE ||
-                                 (self->gender == game::Gender::NONBINARY &&
-                                  self->useFemaleModel)) ? 1 : 0;
-                            sizeFor(*room.model, dressUp);
-                            room.model->setFraming(ui::UnitPortrait::Framing::FullBody);
-                            shown = room.model->updatePlayer(
-                                static_cast<uint8_t>(self->race), gender,
-                                self->appearanceBytes, self->facialFeatures, worn,
-                                assetManager.get(), renderer.get(), io.DeltaTime);
+                            continue;
                         }
-                    }
-                    if (dressUp) {
-                        dressUp->externalTexture = shown ? room.model->textureId() : 0;
+                        // One held in the middle of a frame without a size is
+                        // drawn about that point.
+                        constexpr float kPointPad = 32.0f;
+                        frame->modelPad =
+                            frame->modelCentered && (frame->rectW <= 0.0f || frame->rectH <= 0.0f) ? kPointPad : 0.0f;
+                        const float viewW = frame->rectW + 2.0f * frame->modelPad;
+                        const float viewH = frame->rectH + 2.0f * frame->modelPad;
+                        if (viewW <= 0.0f || viewH <= 0.0f) continue;
+                        auto& view = modelFrameViews_[id];
+                        if (!view) view = std::make_unique<rendering::ModelFrameView>();
+                        const int pw = static_cast<int>(viewW * uiScale + 0.5f);
+                        const int ph = static_cast<int>(viewH * uiScale + 0.5f);
+                        if (!view->ensureSize(assetManager.get(), pw, ph) || !view->setModel(frame->modelFile, frame->modelIconTexture)) {
+                            frame->externalTexture = 0;
+                            // Kept while its renderer is made beside the frames
+                            // (or its model will not load): let go, it was made
+                            // anew each frame and never got there (T360).
+                            shown.insert(id);
+                            continue;
+                        }
+                        rendering::model_frame::Pose pose;
+                        // Held at the frame's middle, in its own units: half its
+                        // width and height.
+                        if (frame->modelCentered) {
+                            const float eff = frame->effScale > 0.0f ? widgets.trueScale(*frame) : 1.0f;
+                            frame->modelPosition[0] = viewW * ddcPerUnit / eff * 0.5f;
+                            frame->modelPosition[1] = viewH * ddcPerUnit / eff * 0.5f;
+                            frame->modelPosition[2] = 0.0f;
+                        }
+                        pose.position = glm::vec3(frame->modelPosition[0], frame->modelPosition[1],
+                                                  frame->modelPosition[2]);
+                        pose.facing = frame->modelFacing;
+                        pose.modelScale = frame->modelScale;
+                        pose.effectiveScale = widgets.trueScale(*frame);
+                        // A PlayerModel's camera stays where the model came.
+                        std::optional<rendering::model_frame::Pose> came;
+                        if (frame->isPlayerModel() && frame->modelCamera < 0) {
+                            came = pose;
+                            came->position = glm::vec3(frame->modelCameAt[0], frame->modelCameAt[1], frame->modelCameAt[2]);
+                            came->facing = 0.0f;
+                            came->modelScale = frame->modelCameScale;
+                        }
+                        view->setFrame(viewW * ddcPerUnit, viewH * ddcPerUnit, pose, ddcH,
+                                       frame->modelCamera, frame->modelSequence, frame->modelSequenceTime,
+                                       frame->modelSequenceSerial, came ? &*came : nullptr);
+                        view->setLight(rendering::model_frame::lightOf(*frame));
+                        view->setFog(rendering::model_frame::fogOf(*frame));
+                        view->update(io.DeltaTime);
+                        view->requestComposite();
+                        modelsUpdated.push_back(id);
+                        frame->externalTexture = view->textureId();
+                        frame->externalPremultiplied = true;
+                        shown.insert(id);
                     }
                 }
-
-                // Frames that have been *told* which creature to show, rather
-                // than frames that can work it out. The stable's paperdoll is
-                // told a slot and the companion preview a mount or critter, and
-                // in both cases only the binding knows which - so the id is
-                // written onto the frame and this builds whatever it finds.
-                struct CreatureModel {
-                    const char* name;
-                    ui::UnitPortrait* model;
-                    uint32_t* widgetId;
-                };
-                // NOLINTBEGIN(modernize-use-designated-initializers) - a table
-                // whose columns are its field names, with the struct in view
-                // directly above.
-                const CreatureModel kCreatureModels[] = {
-                    {"PetStableModel",      &stableModel_,    &stableModelWidgetId_},
-                    {"CompanionModelFrame", &companionModel_, &companionModelWidgetId_},
-                };
-                // NOLINTEND(modernize-use-designated-initializers)
-                for (const CreatureModel& cm : kCreatureModels) {
-                    ui::Widget* frame = *cm.widgetId ? widgets.get(*cm.widgetId) : nullptr;
-                    if (!frame || frame->name != cm.name) {
-                        frame = widgets.findByName(cm.name);
-                        *cm.widgetId = frame ? frame->id : 0;
-                    }
-                    bool shown = false;
-                    if (frame && frame->visible && frame->modelDisplayId != 0 &&
-                        entitySpawner_) {
-                        const std::string modelPath =
-                            entitySpawner_->getModelPathForDisplayId(frame->modelDisplayId);
-                        if (!modelPath.empty()) {
-                            sizeFor(*cm.model, frame);
-                            cm.model->setFraming(ui::UnitPortrait::Framing::FullBody);
-                            shown = cm.model->updateCreature(
-                                modelPath,
-                                entitySpawner_->getCreatureSkinPaths(
-                                    frame->modelDisplayId, modelPath),
-                                assetManager.get(), renderer.get(), io.DeltaTime);
-                        }
-                    }
+                // The interface's own player arrow on the world map: the map shows
+                // none of its own - where that is hidden, on another floor, neither,
+                // and while its model view is still being made (about a second and a
+                // half after each opening) neither: the client has no other arrow, and
+                // the map's fallback marker, placed by the zone's WorldMapArea
+                // bounds rather than the dungeon floor, stood in the wrong place in
+                // instances meanwhile (T477).
+                if (auto* wm = renderer ? renderer->getWorldMap() : nullptr) {
+                    wm->setInterfaceDrawsPlayerArrow(widgets.findByName("PlayerArrowFrame") != nullptr);
+                }
+                // OnUpdateModel, once all are placed: a script may make frames.
+                for (const uint32_t id : modelsUpdated) engine->runFrameScript(id, "OnUpdateModel");
+                // A frame gone or cleared lets its view go. One only hidden
+                // keeps it, as the client's the model keeps its model while
+                // hidden: made anew, the view's renderer took about a second
+                // and a half, so the world map's PlayerArrowFrame showed
+                // nothing for that long after every opening (T477). A few at
+                // most - a kept view costs its renderer's buffers, nothing
+                // per frame (it is drawn only when asked).
+                size_t keptHidden = 0;
+                for (auto it = modelFrameViews_.begin(); it != modelFrameViews_.end();) {
+                    if (shown.count(it->first)) { ++it; continue; }
+                    ui::Widget* frame = widgets.get(it->first);
                     if (frame) {
-                        frame->externalTexture = shown ? cm.model->textureId() : 0;
+                        frame->externalTexture = 0;
+                        frame->externalPremultiplied = false;
                     }
+                    if (frame && !frame->modelFile.empty() &&
+                        keptHidden < kKeptHiddenViews) {
+                        ++keptHidden;
+                        ++it;
+                        continue;
+                    }
+                    it = modelFrameViews_.erase(it);
                 }
+            });
 
-                // The pet tab's figure: the pet at full length, from the same
-                // display id its portrait is drawn from.
-                {
-                    ui::Widget* petModel = petModelWidgetId_
-                        ? widgets.get(petModelWidgetId_) : nullptr;
-                    if (!petModel || petModel->name != "PetModelFrame") {
-                        petModel = widgets.findByName("PetModelFrame");
-                        petModelWidgetId_ = petModel ? petModel->id : 0;
-                    }
-                    bool shown = false;
-                    if (petModel && petModel->visible) {
-                        std::string modelPath;
-                        uint32_t petDisplayId = 0;
-                        if (const uint64_t petGuid = gameHandler->getPetGuid()) {
-                            if (game::Unit* u = gameHandler->getUnitByGuid(petGuid)) {
-                                petDisplayId = u->getDisplayId();
-                                if (petDisplayId != 0 && entitySpawner_) {
-                                    modelPath =
-                                        entitySpawner_->getModelPathForDisplayId(petDisplayId);
-                                }
-                            }
-                        }
-                        if (!modelPath.empty()) {
-                            sizeFor(petModel_, petModel);
-                            petModel_.setFraming(ui::UnitPortrait::Framing::FullBody);
-                            shown = petModel_.updateCreature(
-                                modelPath,
-                                entitySpawner_->getCreatureSkinPaths(petDisplayId, modelPath),
-                                assetManager.get(), renderer.get(), io.DeltaTime);
-                        }
-                    }
-                    if (petModel) {
-                        petModel->externalTexture = shown ? petModel_.textureId() : 0;
-                    }
-                }
-
-                // The inspect window's figure, on the same terms as the
-                // paperdoll's - a whole model rather than a face, and only
-                // while the frame is up. Whoever was inspected rather than
-                // whoever is targeted: the interface keeps showing the player
-                // it was opened on while the target moves on, and the inspect
-                // result is where that guid already lives.
-                {
-                    ui::Widget* inspectModel = inspectModelWidgetId_
-                        ? widgets.get(inspectModelWidgetId_) : nullptr;
-                    if (!inspectModel || inspectModel->name != "InspectModelFrame") {
-                        inspectModel = widgets.findByName("InspectModelFrame");
-                        inspectModelWidgetId_ = inspectModel ? inspectModel->id : 0;
-                    }
-                    bool shown = false;
-                    if (inspectModel && inspectModel->visible) {
-                        const auto* result = gameHandler->getInspectResult();
-                        uint8_t race = 0, gender = 0, facial = 0;
-                        uint32_t appearance = 0;
-                        if (result && result->guid != 0 &&
-                            gameHandler->getPlayerAppearance(result->guid, race, gender,
-                                                             appearance, facial)) {
-                            std::vector<game::EquipmentItem> worn;
-                            std::array<uint32_t, 19> displayIds{};
-                            std::array<uint8_t, 19> invTypes{};
-                            if (gameHandler->getOtherPlayerEquipment(result->guid, displayIds,
-                                                                     invTypes)) {
-                                for (size_t slot = 0; slot < displayIds.size(); ++slot) {
-                                    if (displayIds[slot] == 0) continue;
-                                    worn.push_back({.displayModel = displayIds[slot],
-                                                    .inventoryType = invTypes[slot],
-                                                    .enchantment = 0u});
-                                }
-                            }
-                            sizeFor(inspectModel_, inspectModel);
-                            inspectModel_.setFraming(ui::UnitPortrait::Framing::FullBody);
-                            shown = inspectModel_.updatePlayer(
-                                race, gender, appearance, facial, worn,
-                                assetManager.get(), renderer.get(), io.DeltaTime);
-                        }
-                    }
-                    if (inspectModel) {
-                        inspectModel->externalTexture = shown ? inspectModel_.textureId() : 0;
-                    }
-                }
-
+            runRenderStage("addonWidgets/paperdoll", [&] {
+                drawUnitModels(widgets, io.DisplaySize.x, io.DisplaySize.y, io.DeltaTime);
             });
             runRenderStage("addonWidgets/portrait", [&] {
+                // A portrait is a still picture, drawn once, unless the setting
+                // asks for live ones.
+                const bool animatedPortraits =
+                    uiManager && uiManager->getGameScreen().getSettingsPanel().animatedPortraits_;
+                unitPortrait_.setAnimated(animatedPortraits);
                 if (portrait) {
                     sizeFor(unitPortrait_, portrait);
-                    unitPortrait_.update(*gameHandler, assetManager.get(),
-                                         renderer.get(), io.DeltaTime);
+                    const bool drawn = unitPortrait_.show(unitLook(gameHandler->getPlayerGuid()), assetManager.get(),
+                                                          renderer.get(), io.DeltaTime);
                     // Assigned every frame including when it is zero. Keeping
                     // the last good handle instead would leave the widget
                     // pointing at a descriptor set that has been destroyed -
                     // the render target is torn down whenever the model is
                     // rebuilt - and drawing from that is a use-after-free
                     // rather than a stale picture.
-                    portrait->externalTexture = unitPortrait_.textureId();
+                    portrait->externalTexture = drawn ? unitPortrait_.textureId() : 0;
                 }
 
                 // Every texture SetPortraitTexture was told to fill with the
@@ -4636,165 +7908,61 @@ void Application::render() {
                     }
                 }
 
-                // The target's face and the pet's, on the same terms as the
-                // player's, and only while a frame is asking for one - each is
-                // a whole offscreen model pass, and running it for a portrait
-                // nothing draws costs a render and a composite every frame to
-                // produce a picture nobody sees.
+                // The other faces, on the same terms as the player's: one to
+                // each unit a texture was given, and only while one of its
+                // textures is on screen. Each is a whole offscreen model pass.
                 //
                 // A player from their appearance and anything else from its
                 // display id. Both are read from what the world already has:
                 // a creature is a model path, and a player's skin, face and
                 // hair come off the update fields their spawn was built from.
-                struct UnitFace {
-                    const char* unit;
-                    ui::UnitPortrait* portrait;
-                    uint64_t guid;
-                    /// A second name for the same unit, drawn from the same
-                    /// view. "npc" and "questnpc" are one face under two names,
-                    /// and giving each its own row would render it twice a
-                    /// frame to produce the same picture.
-                    const char* alias = nullptr;
-                };
-                // Party guids in the interface's order, which excludes the
-                // player - party1 is the first other member.
-                std::array<uint64_t, 4> partyGuids{};
-                {
-                    int found = 0;
-                    for (const auto& m : gameHandler->getPartyData().members) {
-                        if (m.guid == gameHandler->getPlayerGuid()) continue;
-                        if (found >= 4) break;
-                        partyGuids[static_cast<size_t>(found++)] = m.guid;
+                std::vector<std::string> faces;
+                for (auto& claim : widgets.portraitClaims()) {
+                    if (!ui::portrait_claims::unitOf(claim)) continue;
+                    const auto& ids = widgets.portraitsFor(claim);
+                    if (std::any_of(ids.begin(), ids.end(), [&widgets](uint32_t id) {
+                            const ui::Widget* w = widgets.get(id);
+                            return w && w->visible;
+                        })) {
+                        faces.push_back(std::move(claim));
+                    } else {
+                        // Its view may draw another by the time it is back.
+                        for (uint32_t id : ids)
+                            if (ui::Widget* w = widgets.get(id)) w->externalTexture = 0;
                     }
                 }
-                const uint64_t npcGuid = gameHandler->getInteractNpcGuid();
-                // NOLINTBEGIN(modernize-use-designated-initializers) - a table
-                // whose columns are its field names, with the struct in view
-                // directly above.
-                const UnitFace kFaces[] = {
-                    // "npc" and "questnpc" are the same unit under two names -
-                    // whoever the open window belongs to. The interface uses
-                    // the second only in questframe and means nothing different
-                    // by it.
-                    {"npc", &npcPortrait_, npcGuid, "questnpc"},
-                    {"target", &targetPortrait_,   gameHandler->getTargetGuid()},
-                    {"pet",    &petPortrait_,      gameHandler->getPetGuid()},
-                    {"focus",  &focusPortrait_,    gameHandler->getFocusGuid()},
-                    {"party1", &partyPortraits_[0], partyGuids[0]},
-                    {"party2", &partyPortraits_[1], partyGuids[1]},
-                    {"party3", &partyPortraits_[2], partyGuids[2]},
-                    {"party4", &partyPortraits_[3], partyGuids[3]},
-                };
-                // NOLINTEND(modernize-use-designated-initializers)
-                for (const UnitFace& face : kFaces) {
-                    static const std::vector<uint32_t> kNoAlias;
-                    const auto& claimed = widgets.portraitsFor(face.unit);
-                    const auto& alsoClaimed = face.alias
-                        ? widgets.portraitsFor(face.alias) : kNoAlias;
-                    if (claimed.empty() && alsoClaimed.empty()) continue;
+                facePool_.assign(faces);
+                faceViews_.resize(facePool_.views());
+                facePictures_.resize(facePool_.views());
+                for (const std::string& claim : faces) {
+                    const auto guid = ui::portrait_claims::unitOf(claim);
+                    const auto view = facePool_.viewOf(claim);
+                    if (!guid || !view) continue;
+                    if (!faceViews_[*view]) faceViews_[*view] = std::make_unique<ui::UnitPortrait>();
+                    struct UnitFace {
+                        ui::UnitPortrait* portrait;
+                        uint64_t guid;
+                    };
+                    const UnitFace face{faceViews_[*view].get(), *guid};
+                    const auto& claimed = widgets.portraitsFor(claim);
+                    const bool there = gameHandler->getEntityManager().getEntity(face.guid) != nullptr;
 
-                    bool built = false;
-                    face.portrait->setFraming(ui::UnitPortrait::Framing::Face);
-                    // Sized for the circle it is drawn into rather than for the
-                    // paperdoll - the shape as much as the scale, since a
-                    // portrait frame is square and the old target was not.
-                    sizeFor(*face.portrait,
-                            widgets.get(claimed.empty() ? alsoClaimed.front()
-                                                        : claimed.front()));
-
-                    // A player first, because a player has a display id too and
-                    // it is the wrong thing to draw them from: it names the
-                    // naked race model, with none of their skin, face or hair.
-                    // The world already reads all three off their update
-                    // fields, and now so does this.
-                    uint8_t race = 0, gender = 0, facial = 0;
-                    uint32_t appearance = 0;
-                    if (face.guid != 0 &&
-                        gameHandler->getPlayerAppearance(face.guid, race, gender,
-                                                         appearance, facial)) {
-                        // What they are visibly wearing, where it is known.
-                        // Empty means the item queries have not come back, and
-                        // the portrait leaves the model dressed as it was
-                        // rather than stripping it.
-                        // A real player composites their own skin; no bake.
-                        face.portrait->setBakedSkin("");
-                        std::vector<game::EquipmentItem> worn;
-                        std::array<uint32_t, 19> displayIds{};
-                        std::array<uint8_t, 19> invTypes{};
-                        if (gameHandler->getOtherPlayerEquipment(face.guid, displayIds,
-                                                                 invTypes)) {
-                            for (size_t slot = 0; slot < displayIds.size(); ++slot) {
-                                if (displayIds[slot] == 0) continue;
-                                worn.push_back({.displayModel = displayIds[slot],
-                                                .inventoryType = invTypes[slot],
-                                                .enchantment = 0u});
-                            }
-                        }
-                        // Whether a model actually loaded, not whether one was
-                        // asked for. A failed load leaves the view holding the
-                        // last unit's face, and a frame that has just changed
-                        // unit would go on showing it.
-                        built = face.portrait->updatePlayer(
-                            race, gender, appearance, facial, worn,
-                            assetManager.get(), renderer.get(), io.DeltaTime);
-                    } else {
-                        uint32_t displayId = 0;
-                        if (face.guid != 0) {
-                            // A unit, not any entity: the display id lives on
-                            // Unit and on GameObject, and a targeted game
-                            // object has no portrait to put one in.
-                            if (game::Unit* u = gameHandler->getUnitByGuid(face.guid)) {
-                                displayId = u->getDisplayId();
-                            }
-                        }
-                        // A humanoid NPC - a guard, a questgiver, an innkeeper -
-                        // is drawn the way a character is, from a race and the
-                        // same skin, face and hair choices a player has.
-                        // CreatureDisplayInfo leaves the skin fields empty for
-                        // these, so loading one as a creature gives a shape with
-                        // nothing on it. Tried first for that reason.
-                        uint8_t nRace = 0, nSex = 0, nFacial = 0;
-                        uint32_t nBytes = 0;
-                        if (displayId != 0 && entitySpawner_ &&
-                            entitySpawner_->getHumanoidAppearance(displayId, nRace, nSex,
-                                                                  nBytes, nFacial)) {
-                            // Dressed, from the same row. A questgiver's helm
-                            // and shoulders are most of what a portrait framed
-                            // on the head can show of them.
-                            std::vector<game::EquipmentItem> npcWorn;
-                            for (const auto& [did, invType] :
-                                     entitySpawner_->getHumanoidEquipment(displayId)) {
-                                npcWorn.push_back({.displayModel = did, .inventoryType = invType,
-                                                   .enchantment = 0u});
-                            }
-                            // The bake, where there is one - nearly always.
-                            // It is the whole appearance already composited,
-                            // armour included, which is the half this client
-                            // cannot build for an NPC. The equipment above
-                            // still matters: it decides the geosets, and the
-                            // bake only paints what they draw.
-                            face.portrait->setBakedSkin(
-                                entitySpawner_->getHumanoidBakePath(displayId));
-                            built = face.portrait->updatePlayer(
-                                nRace, nSex, nBytes, nFacial, npcWorn,
-                                assetManager.get(), renderer.get(), io.DeltaTime);
-                        }
-                        std::string modelPath;
-                        if (!built && displayId != 0 && entitySpawner_) {
-                            modelPath = entitySpawner_->getModelPathForDisplayId(displayId);
-                        }
-                        if (!modelPath.empty()) {
-                            built = face.portrait->updateCreature(
-                                modelPath,
-                                entitySpawner_->getCreatureSkinPaths(displayId, modelPath),
-                                assetManager.get(), renderer.get(), io.DeltaTime);
-                        }
-                    }
-                    const uint64_t drawn = built ? face.portrait->textureId() : 0;
+                    // Draws it, and answers whether the picture is that unit's.
+                    const auto draw = [&]() -> bool {
+                        face.portrait->setFraming(ui::UnitPortrait::Framing::Face);
+                        face.portrait->setAnimated(animatedPortraits);
+                        // Sized for the circle it is drawn into rather than for the
+                        // paperdoll, and no smaller than another circle the view
+                        // may draw later wants: the client's are 64.
+                        face.portrait->setTargetSize(128, 128);
+                        sizeFor(*face.portrait, widgets.get(claimed.front()));
+                        return face.portrait->show(unitLook(face.guid), assetManager.get(), renderer.get(),
+                                                   io.DeltaTime);
+                    };
+                    // A unit gone out of sight keeps the picture taken of it.
+                    if (there) facePictures_[*view] = draw() ? claim : std::string();
+                    const uint64_t drawn = facePictures_[*view] == claim ? face.portrait->textureId() : 0;
                     for (uint32_t id : claimed) {
-                        if (ui::Widget* w = widgets.get(id)) w->externalTexture = drawn;
-                    }
-                    for (uint32_t id : alsoClaimed) {
                         if (ui::Widget* w = widgets.get(id)) w->externalTexture = drawn;
                     }
                 }
@@ -4813,28 +7981,13 @@ void Application::render() {
             // showed through the bags and the auction house.
             });
             runRenderStage("addonWidgets/layout", [&] {
-#ifdef __ANDROID__
-            // The panel is filled edge to edge, cutout and rounded corners
-            // included. Keep the interface out of what they cover.
-            if (window) {
-                SDL_Window* sdl = window->getSDLWindow();
-                SDL_Rect safe{};
-                int w = 0, h = 0;
-                SDL_GetWindowSize(sdl, &w, &h);
-                if (SDL_GetWindowSafeArea(sdl, &safe) && safe.w > 0 && safe.h > 0) {
-                    static bool logged = false;
-                    if (!logged) {
-                        logged = true;
-                        LOG_WARNING("Safe area ", safe.x, ",", safe.y, " ", safe.w, "x", safe.h,
-                                    " of a ", w, "x", h, " window");
-                    }
-                    engine->widgets().setSafeInsets(
-                        static_cast<float>(safe.x), static_cast<float>(safe.y),
-                        static_cast<float>(std::max(w - (safe.x + safe.w), 0)),
-                        static_cast<float>(std::max(h - (safe.y + safe.h), 0)));
-                }
+            // The display's safe area, in the window units DisplaySize is
+            // in (UIManager, from SDL). The whole window everywhere but a
+            // phone with a notch.
+            {
+                const ui::safe_area::Insets& safe = ui::safe_area::current();
+                engine->widgets().setSafeArea(safe.left, safe.right, safe.top, safe.bottom);
             }
-#endif
             widgetRenderer_.layout(engine->widgets(), io.DisplaySize.x, io.DisplaySize.y);
             });
 
@@ -4858,8 +8011,25 @@ void Application::render() {
             // live on the release path and the release is never seen. That is
             // the whole of "cannot drag a spell to the action bar"; every link
             // in the chain below this one was already correct.
-            const bool overClientUi = ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow) &&
-                                      !engine->holdsMousePress();
+            //
+            // Hovered even while one of the windows' own items is held: without
+            // AllowWhenBlockedByActiveItem a pressed ImGui button made this
+            // false for as long as it was held, so the press and the release
+            // went to whatever FrameXML button lay behind it (T630: the
+            // settings window's 'Back to Game' cast the pet's Phase Shift).
+            const bool overClientUi =
+                ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow |
+                                       ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                !engine->holdsMousePress();
+            // And a press that went down over one of those windows is the
+            // window's to the release, wherever the cursor goes and whether
+            // the window is still there when it comes up (T630).
+            const bool leftDown   = clientUiPresses_.interfaceSeesDown(0, ImGui::IsMouseDown(ImGuiMouseButton_Left), overClientUi);
+            const bool rightDown  = clientUiPresses_.interfaceSeesDown(1, ImGui::IsMouseDown(ImGuiMouseButton_Right), overClientUi);
+            const bool middleDown = clientUiPresses_.interfaceSeesDown(2, ImGui::IsMouseDown(ImGuiMouseButton_Middle), overClientUi);
+            // ImGui's SDL3 backend numbers the side buttons 3 and 4.
+            const bool button4Down = clientUiPresses_.interfaceSeesDown(3, ImGui::IsMouseDown(3), overClientUi);
+            const bool button5Down = clientUiPresses_.interfaceSeesDown(4, ImGui::IsMouseDown(4), overClientUi);
 
             // The keys that open what FrameXML now owns.
             //
@@ -4974,34 +8144,13 @@ void Application::render() {
                 engine->releaseMouseHover();
             } else {
                 addons::LuaEngine::MouseButtons buttons;
-                buttons.left   = ImGui::IsMouseDown(ImGuiMouseButton_Left);
-                buttons.right  = ImGui::IsMouseDown(ImGuiMouseButton_Right);
-                buttons.middle = ImGui::IsMouseDown(ImGuiMouseButton_Middle);
-                buttons.button4 = ImGui::IsKeyDown(ImGuiKey_MouseX1);
-                buttons.button5 = ImGui::IsKeyDown(ImGuiKey_MouseX2);
+                buttons.left    = leftDown;
+                buttons.right   = rightDown;
+                buttons.middle  = middleDown;
+                buttons.button4 = button4Down;
+                buttons.button5 = button5Down;
                 engine->dispatchMouse(io.MousePos.x, io.MousePos.y,
                                       io.DisplaySize.y, buttons);
-
-                // Letting a carried item go over the world is how an item is
-                // destroyed. The C client raises DELETE_ITEM_CONFIRM for it and
-                // uiparent.lua answers with the delete prompt, choosing the
-                // sterner wording by quality; nothing fired it, so dragging an
-                // item out of a bag and dropping it did nothing at all.
-                //
-                // Only when the release landed on no widget: over a frame the
-                // drop belongs to that frame, which has already had its say
-                // above.
-                if (ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
-                    !engine->mouseOverFrameXml()) {
-                    const uint32_t carried = addons::cursorItemId();
-                    if (carried != 0 && gameHandler) {
-                        const auto* info = gameHandler->getItemInfo(carried);
-                        const std::string name = info ? info->name : std::string();
-                        const uint32_t quality = info ? info->quality : 0u;
-                        gameHandler->fireAddonEvent(
-                            "DELETE_ITEM_CONFIRM", {name, std::to_string(quality)});
-                    }
-                }
             }
         });
     }
@@ -5050,7 +8199,61 @@ void Application::render() {
         runRenderStage("mapWindow", [&] { updateMapWindow(); });
     }
 
+    // The world, put into the frame only now. renderWorld left the doodads
+    // recording on a worker, and everything above - the HUD, the addon
+    // widgets, the game screen and FrameXML - is CPU work on draw lists and
+    // offscreen views that neither records into this frame's command buffer
+    // nor reads what the world recorded, so it runs while that worker does.
+    // What in it would change the model or character renderers reaches them
+    // through Renderer's getters, which wait for the worker first.
+    runRenderStage("finishWorld", [&] { renderer->finishRenderWorld(); });
     runRenderStage("endFrame", [&] { renderer->endFrame(); });
+
+#ifdef WOWEE_VR
+    // Where the pointer is, for the next frame's clicks: on one of the
+    // client's own windows or a FrameXML frame, or on nothing of the
+    // interface - which makes a click a click into the world.
+    {
+        const bool overFrameXml = drawWidgets && addonManager_ && addonManager_->getLuaEngine() &&
+                                  addonManager_->getLuaEngine()->mouseOverFrameXml();
+        // FrameXML's own lines, drawn wider for a controller: a press has to
+        // travel 16 interface units to be a drag, and a second click may come
+        // 0.55 s after the first.
+        if (addonManager_ && addonManager_->getLuaEngine()) {
+            addonManager_->getLuaEngine()->setPointerTolerance(16.0f, 0.55);
+        }
+        vrRuntime.setPointerOverInterface(ImGui::GetIO().WantCaptureMouse || overFrameXml);
+    }
+    // A click into the world: what the desktop's left click (target) and
+    // right click (target and interact) do, along the controller's ray.
+    if (auto click = vrRuntime.takeWorldClick(); click && gameHandler && uiManager && state == AppState::IN_GAME) {
+        const rendering::Ray ray{.origin = click->origin, .direction = click->direction};
+        const ui::ScenePick pick = ui::pickScene(*gameHandler, ray, ui::ScenePickParams{});
+        const uint64_t guid = pick.resolve();
+        auto* engine = addonManager_ ? addonManager_->getLuaEngine() : nullptr;
+        // What is held goes first, as on the desktop.
+        const bool taken = engine && (click->interact ? engine->rightPressPutsCursorDown()
+                                                      : engine->worldLeftClickTakenByCursor(guid != 0));
+        if (!taken && guid != 0) {
+            gameHandler->setTarget(guid);
+            if (click->interact) uiManager->getGameScreen().interactWithTarget(*gameHandler);
+        }
+    }
+    if (vrEyes > 0) {
+        vrRuntime.restoreCamera(*vrCamera);
+        // The right eye: the same world from its place, without the
+        // interface, which went onto its own quad with the left.
+        vrRuntime.setRecordingEye(1);
+        vrRuntime.applyEyeCamera(1, *vrCamera);
+        runRenderStage("vr: right eye", [&] {
+            renderer->beginFrame();
+            renderer->renderWorld(world ? world.get() : nullptr, gameHandler.get());
+            renderer->finishRenderWorld();
+            renderer->endFrame();
+        });
+        vrRuntime.restoreCamera(*vrCamera);
+    }
+#endif
 
     // A picture of the client, written once and then done with.
     //
@@ -5059,13 +8262,132 @@ void Application::render() {
     // row counted in one place and not the other comes out as a sheet taller
     // than what is on it, which nothing but looking will catch. The in-game
     // screenshot key cannot reach the login screen, which is where that card is.
+    if (!testFrameShotPath.empty()) {
+        renderer->captureScreenshot(testFrameShotPath);
+        testFrameShotPath.clear();
+    }
+#ifndef WOWEE_MOBILE
+    if (mcp_) mcp_->afterFrame(*renderer);
+#endif
     if (const char* shot = std::getenv("WOWEE_SCREENSHOT"); shot != nullptr) {
         // Let the interface settle first: ImGui sizes much of its layout from
         // what it measured last frame, and hides a window outright for its
-        // first frame or two while it fits itself.
-        if (++screenshotFrames_ == kScreenshotFrame) {
+        // first frame or two while it fits itself. WOWEE_SCREENSHOT_FRAME
+        // takes it later, for a screen reached after a while (the login after
+        // a streaming start from the data screen).
+        int frame = kScreenshotFrame;
+        if (const char* at = std::getenv("WOWEE_SCREENSHOT_FRAME"); at != nullptr && std::atoi(at) > 0) {
+            frame = std::atoi(at);
+        }
+        if (++screenshotFrames_ == frame) {
             renderer->captureScreenshot(shot);
             running = false;
+        }
+    }
+
+    // A line of Lua run in the world without anyone at the keys, for checking
+    // what only a cast or a click shows: WOWEE_AUTO_LUA=<code>, run
+    // WOWEE_AUTO_LUA_DELAY seconds (ten by default) after entering the world
+    // and again every WOWEE_AUTO_LUA_REPEAT seconds if that is set. With
+    // WOWEE_AUTO_LOGIN=2 a run needs no one there at all. __WoweeWarn(text)
+    // puts a line in the log, where print() puts it in the chat.
+    if (const char* autoLua = std::getenv("WOWEE_AUTO_LUA"); autoLua != nullptr && *autoLua != '\0') {
+        static double inWorldSince = -1.0;
+        static double nextRun = -1.0;
+        // Which world entry of this process the run is in, for a run that
+        // logs out and back in: __WoweeTestSession, set before each run.
+        static int session = 0;
+        const bool inWorld = gameHandler && gameHandler->getState() == game::WorldState::IN_WORLD;
+        const double now = core::appTimeSeconds();
+        if (!inWorld) {
+            inWorldSince = -1.0;
+        } else if (inWorldSince < 0.0) {
+            inWorldSince = now;
+            ++session;
+            const char* delay = std::getenv("WOWEE_AUTO_LUA_DELAY");
+            nextRun = now + ((delay && *delay) ? std::atof(delay) : 10.0);
+        } else if (nextRun >= 0.0 && now >= nextRun && addonManager_ && addonManager_->getLuaEngine()) {
+            LOG_WARNING("WOWEE_AUTO_LUA: running ", autoLua);
+            addonManager_->getLuaEngine()->executeString("__WoweeTestSession=" + std::to_string(session));
+            // Under /run's taint, not none. The line is typed by someone, not
+            // shipped by Blizzard: run with no taint it was the interface's own
+            // code, so whatever it reached through an addon's function -
+            // CloseAllBags is WoweeAllBags's - took that addon's taint into the
+            // script's own state, and a protected call it made seconds later
+            // was ADDON_ACTION_FORBIDDEN against WoweeAllBags. A closure /run
+            // makes holds its taint while it runs, so the refusal now names the
+            // script: MACRO_ACTION_FORBIDDEN, as a typed /run
+            // InteractUnit("target") is. Protected actions are for the keys
+            // (__WoweePressKey), whose bindings run secure.
+            addonManager_->getLuaEngine()->runScriptAs(autoLua, addons::taint::macro());
+            const char* repeat = std::getenv("WOWEE_AUTO_LUA_REPEAT");
+            const double every = (repeat && *repeat) ? std::atof(repeat) : 0.0;
+            nextRun = every > 0.0 ? now + every : -1.0;
+        }
+    }
+
+    // Bursts of consecutive frames, for measuring what changes from one frame
+    // to the next (the traced light's flicker, tools/rt_flicker.py):
+    // WOWEE_BURST_DIR=<folder>, one burst per entry of WOWEE_BURST_VIEWS (the
+    // RT debug view to show, 0 the picture, below 0 a pause; "0,5,6,7,11" by default), the
+    // first WOWEE_BURST_AT seconds after entering the world (60), then every
+    // WOWEE_BURST_EVERY (12), each WOWEE_BURST_FRAMES frames long (8). The
+    // view is switched three seconds before its burst so the history has
+    // settled. Files: <folder>/<WOWEE_BURST_TAG>_v<view>_<burst>_<frame>.png.
+    if (const char* burstDir = std::getenv("WOWEE_BURST_DIR"); burstDir != nullptr && *burstDir != '\0') {
+        static double burstWorldSince = -1.0;
+        static int burstIndex = 0;
+        static int burstFrame = -1;
+        auto envNumber = [](const char* name, double fallback) {
+            const char* v = std::getenv(name);
+            return (v && *v) ? std::atof(v) : fallback;
+        };
+        std::vector<int> views;
+        {
+            const char* v = std::getenv("WOWEE_BURST_VIEWS");
+            const std::string list = (v && *v) ? v : "0,5,6,7,11";
+            size_t start = 0;
+            while (start <= list.size()) {
+                const size_t comma = list.find(',', start);
+                const std::string item =
+                    list.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                if (!item.empty()) views.push_back(std::atoi(item.c_str()));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        }
+        const bool inWorld = gameHandler && gameHandler->getState() == game::WorldState::IN_WORLD;
+        const double now = core::appTimeSeconds();
+        if (!inWorld) {
+            burstWorldSince = -1.0;
+        } else if (burstWorldSince < 0.0) {
+            burstWorldSince = now;
+        } else if (burstIndex < static_cast<int>(views.size())) {
+            const double at = envNumber("WOWEE_BURST_AT", 60.0) + envNumber("WOWEE_BURST_EVERY", 12.0) * burstIndex;
+            const double since = now - burstWorldSince;
+            if (burstFrame < 0 && since >= at - 3.0 && views[static_cast<size_t>(burstIndex)] >= 0) {
+                renderer->setRtDebugView(views[static_cast<size_t>(burstIndex)]);
+            }
+            // A view below 0 is a pause: nothing is captured.
+            if (burstFrame < 0 && since >= at && views[static_cast<size_t>(burstIndex)] < 0) {
+                ++burstIndex;
+            } else if (burstFrame < 0 && since >= at) {
+                burstFrame = 0;
+            }
+            if (burstFrame >= 0) {
+                const char* tag = std::getenv("WOWEE_BURST_TAG");
+                char name[512];
+                std::snprintf(name, sizeof(name), "%s/%s_v%d_%d_%02d.png", burstDir, (tag && *tag) ? tag : "burst",
+                              views[static_cast<size_t>(burstIndex)], burstIndex, burstFrame);
+                renderer->captureScreenshot(name);
+                ++burstFrame;
+                if (burstFrame >= static_cast<int>(envNumber("WOWEE_BURST_FRAMES", 8.0))) {
+                    burstFrame = -1;
+                    ++burstIndex;
+                    LOG_WARNING("WOWEE_BURST: burst ", burstIndex, " of ", views.size(), " written");
+                    if (burstIndex >= static_cast<int>(views.size())) renderer->setRtDebugView(0);
+                }
+            }
         }
     }
 
@@ -5096,7 +8418,7 @@ void Application::render() {
     stageStatFrames_ += 1;
     reportStageTimes();
     renderingFrame_ = false;
-    processDeferredLogoutToLogin();
+    processDeferredLeaveWorld();
 }
 
 void Application::noteStageTime(const char* stage, float milliseconds) {
@@ -5250,12 +8572,12 @@ void Application::setupUICallbacks() {
 
     // ── Animation: death, respawn, swing, hit, spell, emote, charge, etc. ──
     animationCallbacks_ = std::make_unique<AnimationCallbackHandler>(
-        *entitySpawner_, *renderer, *gameHandler, *appearanceComposer_);
+        *entitySpawner_, *renderer, *gameHandler);
     animationCallbacks_->setupCallbacks();
 
     // ── NPC interaction: greeting, farewell, vendor, aggro voice ──
     npcInteractionCallbacks_ = std::make_unique<NPCInteractionCallbackHandler>(
-        *entitySpawner_, renderer.get(), *gameHandler, audioCoordinator_.get());
+        *gameHandler, audioCoordinator_.get());
     npcInteractionCallbacks_->setupCallbacks();
 
     // ── Audio: music, sound effects, level-up, achievement, LFG ──
@@ -5266,12 +8588,28 @@ void Application::setupUICallbacks() {
 
     // ── Transport: mount, taxi, transport spawn/move ──
     transportCallbacks_ = std::make_unique<TransportCallbackHandler>(
-        *entitySpawner_, *renderer, *gameHandler, appearanceComposer_.get());
+        *entitySpawner_, *renderer, *gameHandler);
     transportCallbacks_->setupCallbacks();
+
+    // ── Cinematics: SMSG_TRIGGER_CINEMATIC and StopCinematic ──
+    cinematicPlayer_ = std::make_unique<CinematicPlayer>(*gameHandler, *renderer, *assetManager);
+    gameHandler->setCinematicCallbacks(
+        [this](uint32_t sequenceId) { if (cinematicPlayer_) cinematicPlayer_->start(sequenceId); },
+        [this] { if (cinematicPlayer_) cinematicPlayer_->stop(); });
+    gameHandler->setCinematicAbandonCallback([this] { if (cinematicPlayer_) cinematicPlayer_->abandon(); });
+    gameHandler->setWorldLoadingProbe([this] { return worldLoader_ && worldLoader_->isLoadingWorld(); });
 }
 
 void Application::spawnPlayerCharacter() {
     if (playerCharacterSpawned) return;
+    // The character, whatever the display: a form or a morph is put back on it
+    // by syncPlayerDisplayModel the next frame. In the body of a display it
+    // wears its own things in, it is that one's character.
+    if (renderer) renderer->setCharacterShownAsDisplay(false);
+    const auto body = gameHandler ? gameHandler->getShownBody(gameHandler->getPlayerGuid()) : std::nullopt;
+    shownPlayerDisplay_ = body ? body->displayId : 0;
+    const game::Race race = body ? static_cast<game::Race>(body->race) : playerRace_;
+    const game::Gender gender = !body ? playerGender_ : body->sex == 1 ? game::Gender::FEMALE : game::Gender::MALE;
     if (!renderer || !renderer->getCharacterRenderer() || !renderer->getCamera()) return;
 
     auto* charRenderer = renderer->getCharacterRenderer();
@@ -5283,13 +8621,13 @@ void Application::spawnPlayerCharacter() {
     // character screen showed the body the player picked and the world showed
     // the other one. The voice below already resolves it this way.
     bool useFemaleModel = false;
-    if (playerGender_ == game::Gender::NONBINARY && gameHandler) {
+    if (gender == game::Gender::NONBINARY && gameHandler) {
         if (const game::Character* ch = gameHandler->getActiveCharacter()) {
             useFemaleModel = ch->useFemaleModel;
         }
     }
     std::string m2Path =
-        game::getPlayerModelPath(playerRace_, playerGender_, useFemaleModel);
+        game::getPlayerModelPath(race, gender, useFemaleModel);
 
     // Try loading selected character model from MPQ
     if (assetManager && assetManager->isInitialized()) {
@@ -5317,14 +8655,16 @@ void Application::spawnPlayerCharacter() {
                 bool useCharSections = true;
                 if (appearanceComposer_) {
                     uint32_t appearanceBytes = 0;
+                    int facialHairId = -1;
                     if (gameHandler) {
                         const game::Character* activeChar = gameHandler->getActiveCharacter();
                         if (activeChar) {
                             appearanceBytes = activeChar->appearanceBytes;
+                            facialHairId = activeChar->facialFeatures;
                         }
                     }
                     texInfo = appearanceComposer_->resolvePlayerTextures(
-                        model, playerRace_, playerGender_, appearanceBytes, useFemaleModel);
+                        model, race, gender, appearanceBytes, useFemaleModel, facialHairId);
                 }
 
                 // Load external .anim files for sequences with external data.
@@ -5417,23 +8757,14 @@ void Application::spawnPlayerCharacter() {
 	        renderer->getCharacterPosition() = spawnPos;
 	        renderer->setCharacterFollow(instanceId);
 
-	        // Build default geosets for the active character via AppearanceComposer
-	        uint8_t hairStyleId = 0;
-	        uint8_t facialId = 0;
-	        uint8_t raceId = 0;
-	        uint8_t sexId = 0;
-	        if (gameHandler) {
+	        // The character component's geosets before the equipment is known.
+	        if (appearanceComposer_ && gameHandler) {
 	            if (const game::Character* ch = gameHandler->getActiveCharacter()) {
-	                hairStyleId = static_cast<uint8_t>((ch->appearanceBytes >> 16) & 0xFF);
-	                facialId = ch->facialFeatures;
-	                raceId = static_cast<uint8_t>(ch->race);
-	                sexId = static_cast<uint8_t>(ch->gender);
+	                charRenderer->setActiveGeosets(
+	                    instanceId, appearanceComposer_->playerGeosets(
+	                                    appearanceComposer_->playerLook(gameHandler->getShownCharacter(*ch)), instanceId));
 	            }
 	        }
-	        auto activeGeosets = appearanceComposer_
-	            ? appearanceComposer_->buildDefaultPlayerGeosets(raceId, sexId, hairStyleId, facialId)
-	            : std::unordered_set<uint16_t>{};
-	        charRenderer->setActiveGeosets(instanceId, activeGeosets);
 	        // The player's type 8 slot is filled from CharSections by
 	        // resolvePlayerTextures above, so the head-detail batch has art to
 	        // draw and is worth drawing. Nothing else is set up for it.
@@ -5447,21 +8778,6 @@ void Application::spawnPlayerCharacter() {
                 static_cast<int>(spawnPos.z), ")");
         playerCharacterSpawned = true;
 
-        // Set voice profile to match character race/gender
-        if (auto* asm_ = audioCoordinator_ ? audioCoordinator_->getActivitySoundManager() : nullptr) {
-            // Voice art is filed under the same race folder as the models -
-            // Scourge for the Undead - so it comes from the one table in
-            // core/character_paths.hpp. The two names here were always equal.
-            const char* raceFolder = core::raceModelFolder(static_cast<uint32_t>(playerRace_));
-            const char* raceBase = raceFolder;
-            bool useFemaleVoice = (playerGender_ == game::Gender::FEMALE);
-            if (playerGender_ == game::Gender::NONBINARY && gameHandler) {
-                if (const game::Character* ch = gameHandler->getActiveCharacter()) {
-                    useFemaleVoice = ch->useFemaleModel;
-                }
-            }
-            asm_->setCharacterVoiceProfile(std::string(raceFolder), std::string(raceBase), !useFemaleVoice);
-        }
 
         // Track which character's appearance this instance represents so we can
         // respawn if the user logs into a different character without restarting.
@@ -5516,10 +8832,19 @@ void Application::refreshPlayerCharacterModel() {
     spawnedFacialFeatures_ = 0;
 
     spawnSnapToGround = false; // don't snap Z - stay at the current position
-    if (appearanceComposer_) appearanceComposer_->setWeaponsSheathed(false);
     spawnPlayerCharacter();
 
     if (renderer) renderer->getCharacterPosition() = savedPos;
+
+    // As it sat: the client changes the seated model, the new one stood up on
+    // the chair.
+    if (gameHandler && renderer) {
+        const uint8_t stand = gameHandler->getStandState();
+        if (auto* cc = renderer->getCameraController()) cc->applyServerStandState(stand);
+        auto* cr = renderer->getCharacterRenderer();
+        if (cr && renderer->getCharacterInstanceId() != 0)
+            cr->standStateChanged(renderer->getCharacterInstanceId(), stand);
+    }
 
     // Force equipment geosets/textures to be re-composited onto the fresh model
     // next frame - the respawn only builds the base body, and equipment isn't
@@ -5538,47 +8863,94 @@ bool Application::getRenderBoundsForGuid(uint64_t guid, glm::vec3& outCenter, fl
     return false;
 }
 
-bool Application::getRenderFootZForGuid(uint64_t guid, float& outFootZ) const {
-    if (entitySpawner_) return entitySpawner_->getRenderFootZForGuid(guid, outFootZ);
-    return false;
+bool Application::getGameObjectPickBounds(uint64_t guid, glm::vec3& outCenter, float& outRadius) const {
+    return entitySpawner_ && entitySpawner_->getGameObjectPickBounds(guid, outCenter, outRadius);
 }
 
-void Application::setPressedGameObject(uint64_t guid) {
+bool Application::gameObjectDrawsNothing(uint64_t guid) const {
+    return entitySpawner_ && entitySpawner_->gameObjectDrawsNothing(guid);
+}
+
+uint64_t Application::gameObjectOfFace(bool building, uint32_t owner, const glm::vec3& at) const {
+    return entitySpawner_ ? entitySpawner_->gameObjectOfFace(building, owner, at) : 0;
+}
+
+rendering::pointer_pick::ObjectHit Application::rayHitGameObject(uint64_t guid, const glm::vec3& origin,
+                                                                const glm::vec3& direction, float maxDistance) const {
+    if (!entitySpawner_) return {};
+    return entitySpawner_->rayHitGameObject(guid, origin, direction, maxDistance);
+}
+
+std::optional<float> Application::rayHitUnit(uint64_t guid, const glm::vec3& origin, const glm::vec3& direction,
+                                             float maxDistance) const {
+    if (!entitySpawner_) return std::nullopt;
+    return entitySpawner_->rayHitUnit(guid, origin, direction, maxDistance);
+}
+
+void Application::setHighlightedGameObject(uint64_t guid) {
     if (!renderer) return;
+    // Resolved every frame: the object's model can arrive, or be replaced,
+    // while the pointer rests on it.
+    uint32_t instance = 0;
+    int kind = 0;
+    if (guid != 0 && entitySpawner_) {
+        const auto& objects = entitySpawner_->getGameObjectInstances();
+        auto it = objects.find(guid);
+        if (it != objects.end()) {
+            instance = it->second.instanceId;
+            kind = it->second.isWmo ? 2 : 1;
+        } else if (auto c = entitySpawner_->getCreatureInstances().find(guid);
+                   c != entitySpawner_->getCreatureInstances().end()) {
+            // A unit's model, in the character renderer.
+            instance = c->second;
+            kind = 3;
+        } else if (auto p = entitySpawner_->getPlayerInstances().find(guid);
+                   p != entitySpawner_->getPlayerInstances().end()) {
+            instance = p->second;
+            kind = 3;
+        }
+    }
+    if (instance == highlightedInstance_ && kind == highlightedKind_) return;
+    highlightedInstance_ = instance;
+    highlightedKind_ = kind;
+    // Only now, with a change to make. This runs from the interface every
+    // frame, and asking for the model renderer waits for the world's doodads
+    // to finish recording - which the highlight they draw does need.
     auto* m2 = renderer->getM2Renderer();
-    if (!m2) return;
-    // Cleared first, always: a press that moves from one object to another has
-    // to take the light off the first, and the release clears with guid 0.
-    m2->clearInstanceHighlights();
-    if (guid == 0 || !entitySpawner_) return;
-    const auto& objects = entitySpawner_->getGameObjectInstances();
-    auto it = objects.find(guid);
-    // A building drawn as a WMO has no M2 instance to light; it keeps the
-    // cursor and the name, which is what it had before.
-    if (it == objects.end() || it->second.isWmo) return;
-    m2->setInstanceHighlight(it->second.instanceId, 1.0f);
+    auto* wmo = renderer->getWMORenderer();
+    // A walk rather than the remembered id, which a despawn could have handed
+    // to another model.
+    if (m2) m2->clearInstanceHighlights();
+    if (wmo) wmo->clearInstanceHighlights();
+    if (auto* cr = renderer->getCharacterRenderer()) cr->setHighlightedInstance(kind == 3 ? instance : 0);
+    // On the new one. A WMO gets the light's ambient added into its c29; an M2
+    // gets it in +0x18c..0x194, added to its ambient.
+    if (kind == 2 && wmo) wmo->setInstanceHighlight(instance, true);
+    if (kind == 1 && m2) m2->setInstanceHighlight(instance, 1.0f);
+}
+
+std::optional<glm::vec3> Application::getUnitNamePosition(uint64_t guid) const {
+    return entitySpawner_ ? entitySpawner_->unitNamePosition(guid) : std::nullopt;
+}
+
+std::optional<float> Application::getUnitNameModelHeight(uint64_t guid) const {
+    return entitySpawner_ ? entitySpawner_->unitNameModelHeight(guid) : std::nullopt;
+}
+
+std::optional<std::pair<glm::vec3, float>> Application::getSelectionCircle(uint64_t guid) const {
+    if (!entitySpawner_) return std::nullopt;
+    const auto placement = entitySpawner_->selectionCircle(guid);
+    if (!placement) return std::nullopt;
+    return std::make_pair(placement->position, placement->radius);
+}
+
+bool Application::isUnitHeldForMount(uint64_t guid) const {
+    return entitySpawner_ && entitySpawner_->isUnitHeldForMount(guid);
 }
 
 bool Application::getRenderPositionForGuid(uint64_t guid, glm::vec3& outPos) const {
     if (entitySpawner_) return entitySpawner_->getRenderPositionForGuid(guid, outPos);
     return false;
-}
-
-void Application::loadQuestMarkerModels() {
-    if (!assetManager || !renderer) return;
-
-    // Quest markers are billboard sprites; the renderer's QuestMarkerRenderer handles
-    // texture loading and pipeline setup during world initialization.
-    // Calling initialize() here is a no-op if already done; harmless if called early.
-    if (auto* qmr = renderer->getQuestMarkerRenderer()) {
-        if (auto* vkCtx = renderer->getVkContext()) {
-            VkDescriptorSetLayout pfl = renderer->getPerFrameSetLayout();
-            if (pfl != VK_NULL_HANDLE) {
-                if (!qmr->initialize(vkCtx, pfl, assetManager.get()))
-                    LOG_WARNING("Quest marker renderer re-init failed (non-fatal)");
-            }
-        }
-    }
 }
 
 void Application::updateLootSparkles() {
@@ -5598,112 +8970,112 @@ void Application::updateLootSparkles() {
     sparkles->update(renderer->getM2Renderer(), assetManager.get(), corpses);
 }
 
+void Application::updateWorldFloorSound() {
+    // The camera's target against the floor under the world - the tile's lower
+    // MFBO plane, or -500 where there is none. At or above it the target has
+    // ground; below it, having had ground, the sound of falling out of the
+    // world plays once.
+    if (!gameHandler || !renderer || gameHandler->getState() != game::WorldState::IN_WORLD) return;
+    auto* terrain = renderer->getTerrainManager();
+    if (!terrain) return;
+    const auto& mi = gameHandler->getMovementInfo();
+    const glm::vec3 wire = core::coords::canonicalToServer(glm::vec3(mi.x, mi.y, mi.z));
+    const float floor = terrain->flightFloorAt(wire.x, wire.y).value_or(-500.0f);
+    if (floor <= wire.z) {
+        aboveWorldFloor_ = true;
+        return;
+    }
+    if (aboveWorldFloor_) {
+        if (auto* ac = getAudioCoordinator(); ac && ac->getUiSoundManager())
+            ac->getUiSoundManager()->playByName("SpaceDeathUniversal");
+    }
+    aboveWorldFloor_ = false;
+}
+
+void Application::updateFlightCeiling() {
+    // The active player flying (CAN_FLY and FLYING): two seconds after its
+    // first flight, and every two seconds after each bump, it is held against
+    // the tile's upper MFBO plane. Where its top - its position plus its
+    // collision height - is within two yards of the ceiling, it swims backwards
+    // and takes a wound that is not critical - not while its own vehicle kit
+    // holds its animation - and its sound row's exertion plays.
+    if (!gameHandler || !renderer || gameHandler->getState() != game::WorldState::IN_WORLD) return;
+    const auto& mi = gameHandler->getMovementInfo();
+    constexpr uint32_t kFlyingFlags = static_cast<uint32_t>(game::MovementFlags::CAN_FLY) |
+                                      static_cast<uint32_t>(game::MovementFlags::FLYING);
+    if ((mi.flags & kFlyingFlags) != kFlyingFlags) return;
+    const auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 std::chrono::steady_clock::now().time_since_epoch())
+                                                 .count());
+    constexpr uint64_t kBumpIntervalMs = 2000;
+    if (!flightCeilingArmed_) {
+        flightCeilingArmed_ = true;
+        flightCeilingDueMs_ = nowMs + kBumpIntervalMs;
+    }
+    if (nowMs < flightCeilingDueMs_) return;
+    auto* terrain = renderer->getTerrainManager();
+    if (!terrain) return;
+    const glm::vec3 wire = core::coords::canonicalToServer(glm::vec3(mi.x, mi.y, mi.z));
+    const auto ceiling = terrain->flightCeilingAt(wire.x, wire.y);
+    if (!ceiling) return;
+    auto* cc = renderer->getCameraController();
+    const float height = cc ? cc->collisionHeight() : 0.0f;
+    if (!(*ceiling - 2.0f < wire.z + height)) return;
+    if (!entitySpawner_ || !entitySpawner_->vehicleKitBusy(gameHandler->getPlayerGuid())) {
+        auto* cr = renderer->getCharacterRenderer();
+        const uint32_t instance = renderer->getCharacterInstanceId();
+        if (cr && instance != 0) {
+            cr->playAnimation(instance, rendering::anim::SWIM_BACKWARDS, false);
+            if (const auto wound = cr->woundFor(instance, false)) cr->playWound(instance, *wound);
+        }
+    }
+    if (entitySpawner_) {
+        if (auto entity = gameHandler->getEntityManager().getEntity(gameHandler->getPlayerGuid());
+            entity && entity->isUnit())
+            entitySpawner_->playFlightCeilingSound(static_cast<const game::Unit&>(*entity));
+    }
+    flightCeilingDueMs_ = nowMs + kBumpIntervalMs;
+}
+
 void Application::updateQuestMarkers() {
-    if (!gameHandler || !renderer) {
-        return;
+    auto* markers = renderer ? renderer->getQuestGiverMarkers() : nullptr;
+    if (!markers || !gameHandler) return;
+
+    // The low-level marks are hung only while the minimap tracks trivial
+    // quests.
+    const int tracked = gameHandler->minimapOtherTracking();
+    const bool trivial =
+        tracked >= 0 && tracked < static_cast<int>(game::minimap_tracking::kOther.size()) &&
+        game::minimap_tracking::kOther[static_cast<size_t>(tracked)].kind ==
+            game::minimap_tracking::Kind::TrivialQuests;
+
+    const rendering::Camera* camera = renderer->getCamera();
+    std::vector<rendering::QuestGiverMarkers::Marker> wanted;
+    // Not with the interface hidden (Alt-Z): SetUIVisibility re-flags every
+    // unit's TalkToMe model by it.
+    std::unordered_map<uint64_t, game::QuestGiverStatus> statuses;
+    if (gameHandler->isUiVisible()) {
+        statuses = gameHandler->getNpcQuestStatuses();
+        for (const auto& [guid, known] : gameHandler->taxiNodeStatuses())
+            if (!known) statuses.try_emplace(guid, game::QuestGiverStatus::NONE);
     }
-
-    auto* questMarkerRenderer = renderer->getQuestMarkerRenderer();
-    if (!questMarkerRenderer) {
-        static bool logged = false;
-        if (!logged) {
-            LOG_WARNING("QuestMarkerRenderer not available!");
-            logged = true;
-        }
-        return;
-    }
-
-    const auto& questStatuses = gameHandler->getNpcQuestStatuses();
-
-    // Clear all markers (we'll re-add active ones)
-    questMarkerRenderer->clear();
-
-    static bool firstRun = true;
-    int markersAdded = 0;
-
-    // Add markers for NPCs with quest status
-    for (const auto& [guid, status] : questStatuses) {
-        // Determine marker type
-        int markerType = -1;  // -1 = no marker
-
-        // One mapping for all five places that draw this - see
-        // quest_giver_status.hpp. Five of the eleven statuses the server can
-        // send had no name here, so an NPC whose quests you have out-levelled
-        // got no marker at all.
-        const auto marker = game::questGiverMarker(status);
-        float markerGrayscale = marker.dim ? 1.0f : 0.0f;
-        if (marker.symbol) {
-            const bool bang = marker.symbol[0] == '!';
-            // 0 is the exclamation texture, 1 the gold question mark and 2 the
-            // grey one; the shader desaturates from markerGrayscale.
-            markerType = bang ? 0 : (marker.dim ? 2 : 1);
-        }
-
-        if (markerType < 0) continue;
-
-        // Get NPC entity position
+    for (const auto& [guid, status] : statuses) {
+        const char* model = game::questGiverMarkerModel(status, trivial, gameHandler->isTaxiNodeUnknown(guid));
+        if (!model) continue;
         auto entity = gameHandler->getEntityManager().getEntity(guid);
-        if (!entity) {
-            static std::unordered_set<uint64_t> said;
-            if (said.insert(guid).second) {
-                LOG_WARNING("Quest marker: status ", static_cast<int>(status), " for 0x",
-                            std::hex, guid, std::dec, " but no such entity");
-            }
+        if (!entity) continue;
+        // A unit's mark is put up only while it lives.
+        if (entity->getType() == game::ObjectType::UNIT &&
+            static_cast<const game::Unit&>(*entity).getHealth() == 0) {
             continue;
         }
-        if (entity->getType() == game::ObjectType::UNIT) {
-            auto unit = std::static_pointer_cast<game::Unit>(entity);
-            const std::string& name = unit->getName();
-            // Case-insensitive substring scan without copying or lowercasing the
-            // whole name into a fresh std::string every frame. Spirit healers
-            // and spirit guides use their own white visual cue, so skip them.
-            auto containsCI = [&](const char* needle, size_t nlen) {
-                if (name.size() < nlen) return false;
-                const size_t last = name.size() - nlen;
-                for (size_t i = 0; i <= last; ++i) {
-                    bool match = true;
-                    for (size_t j = 0; j < nlen; ++j) {
-                        unsigned char a = static_cast<unsigned char>(name[i + j]);
-                        unsigned char b = static_cast<unsigned char>(needle[j]);
-                        if (std::tolower(a) != b) { match = false; break; }
-                    }
-                    if (match) return true;
-                }
-                return false;
-            };
-            if (containsCI("spirit healer", 13) || containsCI("spirit guide", 12)) {
-                continue;
-            }
-        }
-
-        glm::vec3 canonical(entity->getX(), entity->getY(), entity->getZ());
-        glm::vec3 renderPos = coords::canonicalToRender(canonical);
-
-        // Get NPC bounding height for proper marker positioning
-        glm::vec3 boundsCenter;
-        float boundsRadius = 0.0f;
-        float boundingHeight = 2.0f;  // Default
-        if (getRenderBoundsForGuid(guid, boundsCenter, boundsRadius)) {
-            boundingHeight = boundsRadius * 2.0f;
-        }
-
-        // Set the marker (renderer will handle positioning, bob, glow, etc.)
-        questMarkerRenderer->setMarker(guid, renderPos, markerType, boundingHeight, markerGrayscale);
-        {
-            static std::unordered_set<uint64_t> said;
-            if (said.insert(guid).second) {
-                LOG_INFO("Quest marker: 0x", std::hex, guid, std::dec, " type ", markerType,
-                         " at ", renderPos.x, ",", renderPos.y, ",", renderPos.z,
-                         " height ", boundingHeight);
-            }
-        }
-        markersAdded++;
+        const auto frame = entitySpawner_ ? entitySpawner_->questMarkerFrame(guid) : std::nullopt;
+        if (!frame) continue;
+        // Turned to the camera, whichever way the questgiver faces.
+        wanted.push_back({guid, model,
+                          camera ? rendering::markerFrameFacing(*frame, camera->getPosition()) : *frame});
     }
-
-    if (firstRun && markersAdded > 0) {
-        LOG_DEBUG("Quest markers: Added ", markersAdded, " markers on first run");
-        firstRun = false;
-    }
+    markers->update(renderer->getM2Renderer(), assetManager.get(), wanted);
 }
 
 void Application::setupTestTransport() {

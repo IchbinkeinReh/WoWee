@@ -1,5 +1,9 @@
+#include "core/character_component.hpp"
 #include "rendering/character_preview.hpp"
+#include "rendering/glue_scene.hpp"
 #include "rendering/imgui_texture.hpp"
+#include "rendering/vk_utils.hpp"
+#include "rendering/m2_renderer.hpp"
 #include "rendering/character_renderer.hpp"
 #include "rendering/animation/animation_ids.hpp"
 #include "rendering/vk_render_target.hpp"
@@ -7,6 +11,7 @@
 #include "rendering/vk_context.hpp"
 #include "rendering/vk_frame_data.hpp"
 #include "rendering/camera.hpp"
+#include "rendering/portrait_camera.hpp"
 #include "rendering/renderer.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/m2_loader.hpp"
@@ -15,6 +20,7 @@
 #include "pipeline/dbc_layout.hpp"
 #include "core/appearance_composer.hpp"
 #include "core/geoset_rules.hpp"
+#include "core/item_attachments.hpp"
 #include "pipeline/item_textures.hpp"
 #include "pipeline/m2_asset_loader.hpp"
 #include "core/logger.hpp"
@@ -79,103 +85,40 @@ CharacterPreview::~CharacterPreview() {
     shutdown();
 }
 
-void CharacterPreview::ensureAppearanceGeosetsLoaded() {
-    if (appearanceGeosetsLoaded_ || !assetManager_) {
-        return;
+core::CharacterLook CharacterPreview::characterLook() {
+    if (!appearanceGeosetsLoaded_ && assetManager_) {
+        appearanceTables_ = core::loadAppearanceGeosetTables(*assetManager_);
+        appearanceGeosetsLoaded_ = true;
     }
-
-    appearanceGeosetsLoaded_ = true;
-    hairGeosetMap_.clear();
-    facialHairGeosetMap_.clear();
-
-    // CharHairGeosets.dbc maps (race, sex, hairStyleId) to the group-0
-    // scalp/hair submesh. Activating every group-0 submesh draws all hair
-    // variants at once, which shows up as flickering magenta patches.
-    if (auto chg = assetManager_->loadDBC("CharHairGeosets.dbc"); chg && chg->isLoaded()) {
-        const auto* chgL = pipeline::getActiveDBCLayout()
-            ? pipeline::getActiveDBCLayout()->getLayout("CharHairGeosets") : nullptr;
-        for (uint32_t i = 0; i < chg->getRecordCount(); i++) {
-            uint32_t raceId = chg->getUInt32(i, chgL ? (*chgL)["RaceID"] : 1);
-            uint32_t sexId = chg->getUInt32(i, chgL ? (*chgL)["SexID"] : 2);
-            uint32_t variation = chg->getUInt32(i, chgL ? (*chgL)["Variation"] : 3);
-            uint32_t geosetId = chg->getUInt32(i, chgL ? (*chgL)["GeosetID"] : 4);
-            const bool useDefaultScalp = chg->getFieldCount() > 5 && chg->getUInt32(i, 5) != 0;
-            const uint32_t key = core::appearanceKey(static_cast<uint8_t>(raceId),
-                                                    static_cast<uint8_t>(sexId),
-                                                    static_cast<uint8_t>(variation));
-            hairGeosetMap_[key] = static_cast<uint16_t>(useDefaultScalp ? 1 : geosetId);
-        }
-        LOG_INFO("CharacterPreview: loaded ", hairGeosetMap_.size(), " hair geoset mappings");
+    core::CharacterLook look;
+    look.raceId = static_cast<uint8_t>(race_);
+    look.genderId = (gender_ == game::Gender::FEMALE ||
+                     (gender_ == game::Gender::NONBINARY && useFemaleModel_)) ? 1u : 0u;
+    look.classId = classId_;
+    look.tabardDesigner = tabardDesigner_;
+    look.skinId = skin_;
+    look.faceId = face_;
+    look.hairGeoset = appearanceTables_.hairGeoset(look.raceId, look.genderId, hairStyle_);
+    if (const auto* f = appearanceTables_.facialColumns(look.raceId, look.genderId, facialHair_)) {
+        look.facial = *f;
     }
-
-    if (auto cfh = assetManager_->loadDBC("CharacterFacialHairStyles.dbc"); cfh && cfh->isLoaded()) {
-        const auto* cfhL = pipeline::getActiveDBCLayout()
-            ? pipeline::getActiveDBCLayout()->getLayout("CharacterFacialHairStyles") : nullptr;
-        const auto fhF = pipeline::detectFacialHairFields(cfh.get(), cfhL);
-        for (uint32_t i = 0; i < cfh->getRecordCount(); i++) {
-            uint32_t raceId = cfh->getUInt32(i, cfhL ? (*cfhL)["RaceID"] : 0);
-            uint32_t sexId = cfh->getUInt32(i, cfhL ? (*cfhL)["SexID"] : 1);
-            uint32_t variation = cfh->getUInt32(i, cfhL ? (*cfhL)["Variation"] : 2);
-            const uint32_t key = core::appearanceKey(static_cast<uint8_t>(raceId),
-                                                    static_cast<uint8_t>(sexId),
-                                                    static_cast<uint8_t>(variation));
-
-            FacialHairGeosets geosets;
-            // Whichever columns this copy of the DBC keeps them in - see
-            // detectFacialHairFields, and the same read in EntitySpawner.
-            geosets.geoset100 = static_cast<uint16_t>(cfh->getUInt32(i, fhF.geoset100));
-            geosets.geoset300 = static_cast<uint16_t>(cfh->getUInt32(i, fhF.geoset300));
-            geosets.geoset200 = static_cast<uint16_t>(cfh->getUInt32(i, fhF.geoset200));
-            facialHairGeosetMap_[key] = geosets;
-        }
-        LOG_INFO("CharacterPreview: loaded ", facialHairGeosetMap_.size(), " facial hair geoset mappings");
-    }
+    return look;
 }
 
-uint16_t CharacterPreview::selectedHairScalpGeoset() const {
-    const uint8_t raceId = static_cast<uint8_t>(race_);
-    const uint8_t sexId = (gender_ == game::Gender::FEMALE ||
-                           (gender_ == game::Gender::NONBINARY && useFemaleModel_)) ? 1u : 0u;
-    const uint32_t key = core::appearanceKey(raceId, sexId, static_cast<uint8_t>(hairStyle_));
-
-    auto it = hairGeosetMap_.find(key);
-    if (it != hairGeosetMap_.end() && it->second > 0) {
-        return it->second;
+std::unordered_set<uint16_t> CharacterPreview::lookGeosets(const core::CharacterLook& look) {
+    std::vector<uint16_t> ids;
+    if (const auto* md = charRenderer_ ? charRenderer_->getModelData(PREVIEW_MODEL_ID) : nullptr) {
+        for (const auto& batch : md->batches) ids.push_back(batch.submeshId);
     }
-
-    // Last-resort heuristic for incomplete data sets. The DBC path above is
-    // expected for real clients and is much more reliable than this fallback.
-    return static_cast<uint16_t>(std::max<uint8_t>(hairStyle_ + 1, 1));
-}
-
-std::unordered_set<uint16_t> CharacterPreview::buildBaseGeosets() {
-    ensureAppearanceGeosetsLoaded();
-
-    const uint8_t raceId = static_cast<uint8_t>(race_);
-    const uint8_t sexId = (gender_ == game::Gender::FEMALE ||
-                           (gender_ == game::Gender::NONBINARY && useFemaleModel_)) ? 1u : 0u;
-    const uint16_t selectedHairScalp = selectedHairScalpGeoset();
-
-    uint16_t facial100 = 1, facial200 = 1, facial300 = 1;
-    auto itFacial = facialHairGeosetMap_.find(
-        core::appearanceKey(raceId, sexId, static_cast<uint8_t>(facialHair_)));
-    if (itFacial != facialHairGeosetMap_.end()) {
-        facial100 = itFacial->second.geoset100;
-        facial200 = itFacial->second.geoset200;
-        facial300 = itFacial->second.geoset300;
-    }
-
-    // The same bare set the player gets. This used to be its own list and had
-    // drifted: it named one of the two feet variants, so an HD model spelling
-    // its feet the other way stood in the portrait without them, and it named
-    // the no-cloak panel, which the HD models do not carry.
-    std::unordered_set<uint16_t> activeGeosets =
-        core::bareCharacterGeosets(selectedHairScalp, facial100, facial200, facial300, raceId);
-
-    return activeGeosets;
+    if (!assetManager_) return {};
+    return core::modelGeosetsShown(core::characterLookGeosets(*assetManager_, look), ids);
 }
 
 bool CharacterPreview::initialize(pipeline::AssetManager* am, int width, int height) {
+    return beginInitialize(am, width, height) && initializeDone(true);
+}
+
+bool CharacterPreview::beginInitialize(pipeline::AssetManager* am, int width, int height) {
     assetManager_ = am;
     // If already initialized with valid resources, reuse them.
     // This avoids destroying GPU resources that may still be referenced by
@@ -185,6 +128,9 @@ bool CharacterPreview::initialize(pipeline::AssetManager* am, int width, int hei
         modelLoaded_ = false;
         return true;
     }
+    // On its way already.
+    if (rendererBuilding_.started()) return true;
+    initializeFailed_ = false;
 
     // Only where the view is actually being built. The render target, the
     // camera's aspect ratio and the composite are all sized from these, so
@@ -209,11 +155,28 @@ bool CharacterPreview::initialize(pipeline::AssetManager* am, int width, int hei
         return false;
     }
 
-    // Initialize CharacterRenderer with our off-screen render pass
-    charRenderer_ = std::make_unique<CharacterRenderer>();
-    if (!charRenderer_->initialize(vkCtx_, perFrameLayout, am, renderTarget_->getRenderPass(),
-                                   renderTarget_->getSampleCount())) {
-        LOG_ERROR("CharacterPreview: failed to initialize CharacterRenderer");
+    // The CharacterRenderer with our off-screen render pass, on a thread of
+    // its own: its pipelines are the driver's work of seconds with its cache
+    // empty (BuiltBeside). Everything it is given outlives it: the target is
+    // destroyed only after shutdown has taken it.
+    rendererBuilding_.begin([ctx = vkCtx_, perFrameLayout, am, pass = renderTarget_->getRenderPass(),
+                             samples = renderTarget_->getSampleCount()]() -> std::unique_ptr<CharacterRenderer> {
+        auto renderer = std::make_unique<CharacterRenderer>();
+        if (!renderer->initialize(ctx, perFrameLayout, am, pass, samples)) {
+            LOG_ERROR("CharacterPreview: failed to initialize CharacterRenderer");
+            return nullptr;
+        }
+        return renderer;
+    });
+    return true;
+}
+
+bool CharacterPreview::initializeDone(bool wait) {
+    if (charRenderer_ && camera_) return true;
+    if (!rendererBuilding_.started() || (!wait && rendererBuilding_.pending())) return false;
+    charRenderer_ = rendererBuilding_.take(true);
+    if (!charRenderer_) {
+        initializeFailed_ = true;
         return false;
     }
 
@@ -239,6 +202,16 @@ void CharacterPreview::shutdown() {
     auto* appRenderer = core::Application::getInstance().getRenderer();
     if (appRenderer) appRenderer->unregisterPreview(this);
 
+    // What is still being made is taken first: it was given the target.
+    (void)rendererBuilding_.take(true);
+    if (!effects_) effects_ = effectsBuilding_.take(true);
+    effectsFailed_ = false;
+    if (effects_) {
+        effects_->shutdown();
+        effects_.reset();
+    }
+    effectTwins_.clear();
+    effectless_.clear();
     if (charRenderer_) {
         charRenderer_->shutdown();
         charRenderer_.reset();
@@ -329,6 +302,7 @@ void CharacterPreview::createFBO() {
             LOG_ERROR("CharacterPreview: failed to create dummy shadow image");
             return;
         }
+        setObjectName(vkCtx_->getDevice(), VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(dummyShadowImage_), "character preview dummy shadow");
         VkImageViewCreateInfo viewCI{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         viewCI.image = dummyShadowImage_;
         viewCI.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -383,7 +357,7 @@ void CharacterPreview::createFBO() {
         sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         sizes[0].descriptorCount = MAX_FRAMES;
         sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        sizes[1].descriptorCount = MAX_FRAMES * 4;
+        sizes[1].descriptorCount = MAX_FRAMES * 5;
 
         VkDescriptorPoolCreateInfo ci{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         ci.maxSets = MAX_FRAMES;
@@ -410,7 +384,7 @@ void CharacterPreview::createFBO() {
         allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
 
         VmaAllocationInfo mapInfo{};
-        if (vmaCreateBuffer(allocator, &bufInfo, &allocInfo,
+        if (createVmaBuffer(allocator, &bufInfo, &allocInfo,
                 &previewUBO_[i], &previewUBOAlloc_[i], &mapInfo) != VK_SUCCESS) {
             LOG_ERROR("CharacterPreview: failed to create UBO ", i);
             return;
@@ -446,13 +420,13 @@ void CharacterPreview::createFBO() {
         fogImg.imageView = appRenderer->getNeutralFogVolumeView();
         fogImg.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-        // Bindings 3 and 4 are the world's ray traced lighting; the neutral
+        // Bindings 3 to 5 are the world's ray traced lighting; the neutral
         // image, with the block's switch left at zero.
         VkDescriptorImageInfo rtImg{};
         rtImg.imageView = appRenderer->getNeutralRtLightingView();
         rtImg.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-        VkWriteDescriptorSet writes[5]{};
+        VkWriteDescriptorSet writes[6]{};
         writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[0].dstSet = previewPerFrameSet_[i];
         writes[0].dstBinding = 0;
@@ -471,7 +445,7 @@ void CharacterPreview::createFBO() {
         writes[2].descriptorCount = 1;
         writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         writes[2].pImageInfo = &fogImg;
-        for (uint32_t b = 3; b <= 4; ++b) {
+        for (uint32_t b = 3; b <= 5; ++b) {
             writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[b].dstSet = previewPerFrameSet_[i];
             writes[b].dstBinding = b;
@@ -480,7 +454,7 @@ void CharacterPreview::createFBO() {
             writes[b].pImageInfo = &rtImg;
         }
 
-        vkUpdateDescriptorSets(device, 5, writes, 0, nullptr);
+        vkUpdateDescriptorSets(device, 6, writes, 0, nullptr);
     }
 
     // 5. Register the color attachment as an ImGui texture
@@ -526,10 +500,11 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
     }
 
     // Remove existing instance.
-    // Must wait for GPU to finish - compositePass() may have recorded draw commands
-    // referencing this instance's bone buffers earlier in the current frame.
+    // Must wait for GPU to finish - an earlier frame's compositePass() may still
+    // be drawing this instance's bone buffers. This frame's is recorded after
+    // the interface, so it sees the instance as it is left here.
     if (instanceId_ > 0) {
-        if (vkCtx_) vkDeviceWaitIdle(vkCtx_->getDevice());
+        if (vkCtx_) ::wowee::rendering::deviceWaitIdle(vkCtx_->getDevice());
         charRenderer_->removeInstance(instanceId_);
         instanceId_ = 0;
         modelLoaded_ = false;
@@ -586,10 +561,10 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
             }
         }
         fullBodyDistance_ = camera_->getPosition().y;
-        // A player model is framed by its bounds; no creature portrait camera
-        // is in play, and a stale one from the shared preview must not be.
-        portraitCameraValid_ = false;
     }
+    // A portrait looks through the model's own portrait camera, a player's as
+    // much as a creature's: on the race models it is the head and nothing else.
+    readModelCameras(model, true);
 
     // Look up CharSections.dbc for all appearance textures
     uint32_t targetRaceId = static_cast<uint32_t>(race);
@@ -599,6 +574,7 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
     std::string faceLowerPath;
     std::string faceUpperPath;
     std::string hairScalpPath;
+    std::vector<pipeline::FaceRegionLayer> faceLayers;
     std::vector<std::string> underwearPaths;
     bodySkinPath_.clear();
     baseLayers_.clear();
@@ -622,6 +598,7 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
         who.faceId = static_cast<uint8_t>(face);
         who.hairStyleId = static_cast<uint8_t>(hairStyle);
         who.hairColorId = static_cast<uint8_t>(hairColor);
+        who.facialHairId = facialHair;
 
         const auto sections = pipeline::resolveCharacterSections(
             charSectionsDbc.get(), csF, who,
@@ -634,6 +611,7 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
         skinExtraPath_  = sections.skinExtra;
         faceLowerPath   = sections.faceLower;
         faceUpperPath   = sections.faceUpper;
+        faceLayers      = pipeline::faceRegionLayers(sections);
         hairScalpPath   = sections.hair;
         underwearPaths  = sections.underwear;
 
@@ -686,12 +664,10 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
     if (!bodySkinPath_.empty()) {
         std::vector<std::string> layers;
         layers.push_back(bodySkinPath_);
-        // Face lower texture composited onto body at the face region
-        if (!faceLowerPath.empty()) {
-            layers.push_back(faceLowerPath);
-        }
-        if (!faceUpperPath.empty()) {
-            layers.push_back(faceUpperPath);
+        // The head's layers - face, facial hair, scalp - on its two regions.
+        for (const auto& fl : faceLayers) {
+            charRenderer_->setFaceRegionLayer(fl.path, fl.lower);
+            layers.push_back(fl.path);
         }
         for (const auto& up : underwearPaths) {
             layers.push_back(up);
@@ -699,8 +675,7 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
 
         // Cache for later equipment compositing.
         // Keep baseLayers_ without the base skin (compositeWithRegions takes basePath separately).
-        if (!faceLowerPath.empty()) baseLayers_.push_back(faceLowerPath);
-        if (!faceUpperPath.empty()) baseLayers_.push_back(faceUpperPath);
+        for (const auto& fl : faceLayers) baseLayers_.push_back(fl.path);
         for (const auto& up : underwearPaths) baseLayers_.push_back(up);
 
         if (layers.size() > 1) {
@@ -743,7 +718,7 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
     // Create instance at origin with current yaw
     instanceId_ = charRenderer_->createInstance(PREVIEW_MODEL_ID,
         glm::vec3(0.0f, 0.0f, 0.0f),
-        glm::vec3(0.0f, 0.0f, modelYaw_),
+        glm::vec3(0.0f, 0.0f, standsTurned()),
         1.0f);
 
     if (instanceId_ == 0) {
@@ -757,9 +732,11 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
     useFemaleModel_ = useFemaleModel;
     hairStyle_ = hairStyle;
     facialHair_ = facialHair;
+    skin_ = skin;
+    face_ = face;
 
-    std::unordered_set<uint16_t> activeGeosets = buildBaseGeosets();
-    charRenderer_->setActiveGeosets(instanceId_, activeGeosets);
+    // The character component's geosets before the equipment.
+    charRenderer_->setActiveGeosets(instanceId_, lookGeosets(characterLook()));
 
     // Play idle animation (Stand = animation ID 0)
     charRenderer_->playAnimation(instanceId_, rendering::anim::STAND, true);
@@ -782,19 +759,100 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
     return true;
 }
 
-bool CharacterPreview::applyEquipment(const std::vector<game::EquipmentItem>& equipment) {
+namespace {
+std::vector<core::PreviewItem> previewItems(const std::vector<game::EquipmentItem>& items) {
+    std::vector<core::PreviewItem> out;
+    out.reserve(items.size());
+    for (const auto& it : items) {
+        out.push_back({.display = it.displayModel, .inventoryType = it.inventoryType, .enchant = it.enchantment,
+                       .hand = it.hand == game::EquipmentItem::Hand::Main  ? core::PreviewItem::Hand::Main
+                               : it.hand == game::EquipmentItem::Hand::Off ? core::PreviewItem::Hand::Off
+                                                                           : core::PreviewItem::Hand::ByKind});
+    }
+    return out;
+}
+std::vector<game::EquipmentItem> equipmentItems(const std::vector<core::PreviewItem>& items) {
+    std::vector<game::EquipmentItem> out;
+    out.reserve(items.size());
+    for (const auto& it : items) {
+        out.push_back({.displayModel = it.display, .inventoryType = it.inventoryType, .enchantment = it.enchant});
+    }
+    return out;
+}
+}  // namespace
+
+bool CharacterPreview::applyEquipment(const std::vector<game::EquipmentItem>& equipment, bool paintArmour) {
+    const core::PreviewDress d = core::wornDress(previewItems(equipment));
+    return dress(equipmentItems(d.worn), d.head, d.held, {}, paintArmour);
+}
+
+bool CharacterPreview::applyCharacterSelectEquipment(const std::vector<game::EquipmentItem>& slots,
+                                                     uint32_t characterFlags) {
+    const core::PreviewDress d = core::characterSelectDress(previewItems(slots), classId_, characterFlags);
+    return dress(equipmentItems(d.worn), d.head, d.held, d.quivers);
+}
+
+bool CharacterPreview::applyStartOutfit() {
+    if (!assetManager_ || !assetManager_->isInitialized()) return false;
+    // CharStartOutfit.dbc: id, then race, class, sex and outfit as the bytes of
+    // one field, then 24 item ids, 24 displays and 24 inventory types.
+    auto dbc = assetManager_->loadDBCOptional("CharStartOutfit.dbc");
+    std::vector<core::PreviewItem> outfit;
+    if (dbc && dbc->isLoaded() && dbc->getFieldCount() >= 74) {
+        const uint32_t race = static_cast<uint8_t>(race_);
+        const uint32_t sex = (gender_ == game::Gender::FEMALE ||
+                              (gender_ == game::Gender::NONBINARY && useFemaleModel_)) ? 1u : 0u;
+        for (uint32_t r = 0; r < dbc->getRecordCount(); ++r) {
+            const uint32_t key = dbc->getUInt32(r, 1);
+            if ((key & 0xFFu) != race || ((key >> 8) & 0xFFu) != classId_ || ((key >> 16) & 0xFFu) != sex) continue;
+            for (uint32_t i = 0; i < 24; ++i) {
+                const auto display = static_cast<int32_t>(dbc->getUInt32(r, 26 + i));
+                if (display <= 0) continue;
+                outfit.push_back({.display = static_cast<uint32_t>(display),
+                                  .inventoryType = static_cast<uint8_t>(dbc->getUInt32(r, 50 + i))});
+            }
+            break;
+        }
+    }
+    const core::PreviewDress d = core::characterCreateDress(outfit, classId_);
+    return dress(equipmentItems(d.worn), d.head, d.held, d.quivers);
+}
+
+bool CharacterPreview::dress(const std::vector<game::EquipmentItem>& equipment, uint32_t headDisplay,
+                             const std::vector<core::PreviewWeapon>& held, const std::vector<uint32_t>& quivers,
+                             bool paintArmour) {
     if (!modelLoaded_ || instanceId_ == 0 || !charRenderer_ || !assetManager_ || !assetManager_->isInitialized()) {
         return false;
     }
 
     // Weapons first, and unconditionally: they depend on nothing below, while the
     // geoset/skin work that follows bails out early on characters whose body skin
-    // could not be composited. Attaching last meant those characters showed no
-    // weapon at all - and kept the previously selected character's weapon and
-    // enchant, since detaching happens here too.
-    attachWeapons(equipment);
+    // could not be composited.
+    attachWeapons(held);
+    attachQuiver(quivers);
 
-    charRenderer_->clearTextureSlotOverride(instanceId_, static_cast<uint16_t>(skinTextureSlotIndex_));
+    // The helmet and shoulders, each by its display; none clears the point.
+    const uint8_t raceId = static_cast<uint8_t>(race_);
+    const uint8_t sexId = (gender_ == game::Gender::FEMALE ||
+                           (gender_ == game::Gender::NONBINARY && useFemaleModel_)) ? 1u : 0u;
+    core::attachHelm(*charRenderer_, *assetManager_, instanceId_, headDisplay, raceId, sexId,
+                     [this, headDisplay, raceId, sexId] {
+                         return previewModelIdFor("helm:" + std::to_string(headDisplay) + ":" +
+                                                  std::to_string(raceId) + ":" + std::to_string(sexId));
+                     });
+    uint32_t shoulderDisplay = 0;
+    for (const auto& it : equipment) {
+        if (it.displayModel != 0 && it.inventoryType == 3) { shoulderDisplay = it.displayModel; break; }
+    }
+    int shoulderModel = 0;
+    core::attachShoulders(*charRenderer_, *assetManager_, instanceId_, shoulderDisplay,
+                          [this, shoulderDisplay, &shoulderModel] {
+                              return previewModelIdFor("shoulder:" + std::to_string(shoulderDisplay) + ":" +
+                                                       std::to_string(shoulderModel++));
+                          });
+
+    // A baked skin stays: the component paints nothing over it.
+    if (paintArmour) charRenderer_->clearTextureSlotOverride(instanceId_, static_cast<uint16_t>(skinTextureSlotIndex_));
     charRenderer_->setGroupTextureOverride(instanceId_, 15, nullptr);
 
     auto displayInfoDbc = assetManager_->loadDBC("ItemDisplayInfo.dbc");
@@ -823,162 +881,35 @@ bool CharacterPreview::applyEquipment(const std::vector<game::EquipmentItem>& eq
         return 0;
     };
 
-    const auto* idiL = pipeline::getActiveDBCLayout()
-        ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
-    const uint32_t geosetGroup1Field = idiL ? (*idiL)["GeosetGroup1"] : 7u;
-    const uint32_t geosetGroup3Field = idiL ? (*idiL)["GeosetGroup3"] : 9u;
-
-    auto getGeosetGroup = [&](uint32_t displayInfoId, uint32_t fieldIdx) -> uint32_t {
-        if (displayInfoId == 0) return 0;
-        int32_t recIdx = displayInfoDbc->findRecordById(displayInfoId);
-        if (recIdx < 0) return 0;
-        return displayInfoDbc->getUInt32(static_cast<uint32_t>(recIdx), fieldIdx);
-    };
-
     // --- Geosets ---
-    // M2 geoset IDs encode body part group × 100 + variant (e.g., 801 = group 8
-    // (sleeves) variant 1, 1301 = group 13 (pants) variant 1). ItemDisplayInfo.dbc
-    // provides the variant offset per equipped item; base IDs are per-group constants.
-    std::unordered_set<uint16_t> geosets = buildBaseGeosets();
-
-    auto eraseGroup = [&](uint16_t group) {
-        for (auto it = geosets.begin(); it != geosets.end();) {
-            if ((*it / 100) == group) {
-                it = geosets.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    };
-
-    // CharGeosets: group 4=gloves(forearm), 5=boots(shin), 8=sleeves, 13=pants
-    std::unordered_set<uint16_t> modelGeosets;
-    if (const auto* modelData = charRenderer_->getModelData(PREVIEW_MODEL_ID)) {
-        for (const auto& batch : modelData->batches) {
-            modelGeosets.insert(batch.submeshId);
-        }
-    }
-
-    // core/geoset_rules.hpp, the same rule the world paths use.
-    //
-    // This copy took a second id as its fallback rather than looking inside the
-    // group, so where the two ids given were the same - which every call below
-    // does - it could only answer "the model has it" or "nothing", and a model
-    // spelling that part with a different variant lost it entirely.
-    auto pickGeoset = [&](uint16_t preferred, uint16_t fallback) -> uint16_t {
-        const uint16_t chosen = core::resolveGeoset(preferred, modelGeosets);
-        if (chosen != 0) return chosen;
-        return (fallback != 0 && modelGeosets.count(fallback) > 0) ? fallback : 0;
-    };
-
-    auto lowestInGroup = [&](uint16_t group) -> uint16_t {
-        return core::resolveGeoset(static_cast<uint16_t>(group * 100 + 2), modelGeosets);
-    };
-
-    uint16_t geosetGloves = pickGeoset(core::kGeosetBareForearms, core::kGeosetBareForearms);
-    uint16_t geosetBoots = pickGeoset(core::kGeosetBareShins, lowestInGroup(5));
-    uint16_t geosetSleeves = pickGeoset(core::kGeosetBareSleeves, core::kGeosetBareSleeves);
-    uint16_t geosetPants = pickGeoset(core::kGeosetBarePants, core::kGeosetBarePants);
-
-    // Chest/Shirt/Robe → group 8 (sleeves)
-    {
-        uint32_t did = findDisplayId({4, 5, 20});
-        uint32_t gg = getGeosetGroup(did, geosetGroup1Field);
-        if (gg > 0) geosetSleeves = pickGeoset(core::equippedGeoset(core::equipment::kChestBare, gg), core::kGeosetBareSleeves);
-        // Robe kilt legs
-        uint32_t gg3 = getGeosetGroup(did, geosetGroup3Field);
-        if (gg3 > 0) geosetPants = pickGeoset(core::equippedGeoset(core::equipment::kRobeKiltBare, gg3), core::kGeosetBarePants);
-    }
-    // Legs → group 13 (trousers)
-    {
-        uint32_t did = findDisplayId({7});
-        uint32_t gg = getGeosetGroup(did, geosetGroup1Field);
-        if (gg > 0) geosetPants = pickGeoset(core::equippedGeoset(core::equipment::kLegsBare, gg), core::kGeosetBarePants);
-    }
-    // Boots → group 5 (shins)
-    {
-        uint32_t did = findDisplayId({8});
-        uint32_t gg = getGeosetGroup(did, geosetGroup1Field);
-        if (gg > 0) geosetBoots = pickGeoset(core::equippedGeoset(core::equipment::kBootsBare, gg), lowestInGroup(5));
-    }
-    // Gloves → group 4 (forearms)
-    {
-        uint32_t did = findDisplayId({10});
-        uint32_t gg = getGeosetGroup(did, geosetGroup1Field);
-        if (gg > 0) geosetGloves = pickGeoset(core::equippedGeoset(core::equipment::kGlovesBare, gg), core::kGeosetBareForearms);
-    }
-    // Wrists/Bracers → group 8 (sleeves, only if chest/shirt didn't set it)
-    {
-        uint32_t did = findDisplayId({9});
-        if (did != 0 && geosetSleeves == pickGeoset(core::kGeosetBareSleeves, core::kGeosetBareSleeves)) {
-            uint32_t gg = getGeosetGroup(did, geosetGroup1Field);
-            if (gg > 0) geosetSleeves = pickGeoset(core::equippedGeoset(core::equipment::kChestBare, gg), core::kGeosetBareSleeves);
-        }
-    }
-    // Belt → group 18 (buckle), falling back to the base variant so the waist
-    // is not left empty - see the spawner's copy for what that costs.
-    uint16_t geosetBelt = 0;
-    {
-        uint32_t did = findDisplayId({6});
-        uint32_t gg = getGeosetGroup(did, geosetGroup1Field);
-        geosetBelt = pickGeoset(
-            gg > 0 ? core::equippedGeoset(core::equipment::kBeltBase, gg) : 0,
-            core::equipment::kBeltBase);
-    }
-
-    eraseGroup(4);
-    eraseGroup(5);
-    eraseGroup(8);
-    eraseGroup(13);
-    eraseGroup(15);
-    eraseGroup(18);
-    if (geosetGloves != 0) geosets.insert(geosetGloves);
-    if (geosetBoots != 0) geosets.insert(geosetBoots);
-    if (geosetSleeves != 0) geosets.insert(geosetSleeves);
-    if (geosetPants != 0) geosets.insert(geosetPants);
-    if (geosetBelt != 0) geosets.insert(geosetBelt);
-    uint32_t capeGG = getGeosetGroup(findDisplayId({16}), geosetGroup1Field);
-    uint16_t geosetCape = pickGeoset(
-        hasInvType({16}) ? core::cloakGeoset(capeGG) : core::kGeosetNoCape,
-        core::kGeosetNoCape);
-    if (geosetCape != 0) geosets.insert(geosetCape); // Cloak mesh toggle (visual may still be limited)
-    if (hasInvType({19})) {
-        uint16_t geosetTabard = pickGeoset(core::kGeosetDefaultTabard, 0);
-        if (geosetTabard != 0) geosets.insert(geosetTabard);
-    }
-
-    // Keep hair visible in the preview. The in-world renderer can hide hair
-    // because it attaches helmet models, but this preview path does not yet
-    // render head-slot attachments; hiding hair here leaves bald characters.
-
-    charRenderer_->setActiveGeosets(instanceId_, geosets);
+    // The client's character component, by inventory type, and the helmet's
+    // masks when it wears one.
+    core::CharacterLook look = characterLook();
+    look.worn.head = headDisplay;
+    look.worn.shirt = findDisplayId({4});
+    look.worn.chest = findDisplayId({5, 20});
+    look.worn.belt = findDisplayId({6});
+    look.worn.legs = findDisplayId({7});
+    look.worn.boots = findDisplayId({8});
+    look.worn.gloves = findDisplayId({10});
+    look.worn.cape = findDisplayId({16});
+    look.worn.tabard = findDisplayId({19});
+    charRenderer_->setActiveGeosets(instanceId_, lookGeosets(look));
 
     // --- Textures (equipment overlays onto body skin) ---
     if (bodySkinPath_.empty()) return true; // geosets applied, but can't composite
 
 
-    // Texture component region fields - use DBC layout when available, fall back to binary offsets.
-    uint32_t texRegionFields[8];
-    pipeline::getItemDisplayInfoTextureFields(*displayInfoDbc, idiL, texRegionFields);
-
-    std::vector<std::pair<int, std::string>> regionLayers;
-    regionLayers.reserve(32);
-
+    // The character component's layers, with a guild tabard's emblem from the
+    // guild's design; none on a baked component.
+    std::vector<core::ComponentItem> componentItems;
     for (const auto& it : equipment) {
-        if (it.displayModel == 0) continue;
-        int32_t recIdx = displayInfoDbc->findRecordById(it.displayModel);
-        if (recIdx < 0) continue;
-
-        for (int region = 0; region < 8; region++) {
-            std::string texName = displayInfoDbc->getString(static_cast<uint32_t>(recIdx), texRegionFields[region]);
-            if (texName.empty()) continue;
-
-            const std::string fullPath = pipeline::resolveItemRegionTexture(
-                *assetManager_, region, texName, gender_ == game::Gender::FEMALE);
-            if (fullPath.empty()) continue;
-            regionLayers.emplace_back(region, fullPath);
-        }
+        if (it.displayModel == 0 || !paintArmour) continue;
+        componentItems.push_back({core::componentItemForInventoryType(it.inventoryType), it.displayModel});
     }
+    const std::vector<std::pair<int, std::string>> regionLayers = core::characterComponentLayers(
+        *assetManager_, *displayInfoDbc, componentItems, gender_ == game::Gender::FEMALE, guildEmblem_,
+        tabardDesigner_);
 
     if (!regionLayers.empty()) {
         VkTexture* newTex = charRenderer_->compositeWithRegions(bodySkinPath_, baseLayers_, regionLayers);
@@ -999,15 +930,8 @@ bool CharacterPreview::applyEquipment(const std::vector<game::EquipmentItem>& eq
                         capeNames.push_back(n);
                     }
                 };
-                std::string leftName = displayInfoDbc->getString(static_cast<uint32_t>(capeRecIdx), 3);
-                std::string rightName = displayInfoDbc->getString(static_cast<uint32_t>(capeRecIdx), 4);
-                if (gender_ == game::Gender::FEMALE) {
-                    addName(rightName);
-                    addName(leftName);
-                } else {
-                    addName(leftName);
-                    addName(rightName);
-                }
+                // LeftModelTexture only, whoever wears it.
+                addName(displayInfoDbc->getString(static_cast<uint32_t>(capeRecIdx), 3));
 
                 // pipeline/item_textures.hpp knows where a cape's art is and
                 // in what order to try for it.
@@ -1079,7 +1003,7 @@ bool CharacterPreview::setBakedSkin(const std::string& bakePath) {
 
 bool CharacterPreview::loadCreature(
         const std::string& m2Path,
-        const std::vector<std::pair<uint32_t, std::string>>& skins) {
+        const std::vector<std::pair<uint32_t, std::string>>& skins, uint32_t geosetData) {
     if (!charRenderer_ || !assetManager_ || !assetManager_->isInitialized()) {
         return false;
     }
@@ -1090,11 +1014,23 @@ bool CharacterPreview::loadCreature(
         instanceId_ = 0;
     }
 
-    pipeline::M2Model model;
-    if (!loadPreviewM2(m2Path, model)) {
+    // The world's own parse of the file while it holds one (a portrait shows
+    // what is in the world): the same model, kept once (shareModel). Else
+    // this preview's own, which the world never takes - it has no .anim.
+    std::shared_ptr<const pipeline::M2Model> shared = CharacterRenderer::sharedModel(m2Path);
+    if (shared && !shared->hasDrawableContent()) {
         LOG_WARNING("CharacterPreview: could not read creature model: ", m2Path);
         return false;
     }
+    if (!shared) {
+        pipeline::M2Model parsed;
+        if (!loadPreviewM2(m2Path, parsed)) {
+            LOG_WARNING("CharacterPreview: could not read creature model: ", m2Path);
+            return false;
+        }
+        shared = std::make_shared<const pipeline::M2Model>(std::move(parsed));
+    }
+    const pipeline::M2Model& model = *shared;
 
     if (camera_) {
         // The declared bounds where there are any, and the vertices where
@@ -1130,26 +1066,16 @@ bool CharacterPreview::loadCreature(
     }
 
     // The artist's own portrait framing, where the model carries one.
-    portraitCameraValid_ = false;
-    for (const auto& cam : model.cameras) {
-        if (cam.type != 0) continue;
-        if (!isFiniteVec3(cam.positionBase) || !isFiniteVec3(cam.targetBase)) break;
-        portraitCameraPos_ = cam.positionBase;
-        portraitCameraTarget_ = cam.targetBase;
-        portraitCameraFovDegrees_ =
-            (cam.fov > 0.0f && cam.fov < 3.14159f) ? glm::degrees(cam.fov) : 0.0f;
-        portraitCameraValid_ = true;
-        break;
-    }
+    readModelCameras(model, false);
 
-    if (!charRenderer_->loadModel(model, PREVIEW_MODEL_ID)) {
+    if (!charRenderer_->loadModel(std::move(shared), PREVIEW_MODEL_ID)) {
         LOG_WARNING("CharacterPreview: failed to upload creature model");
         return false;
     }
 
     instanceId_ = charRenderer_->createInstance(PREVIEW_MODEL_ID,
         glm::vec3(0.0f, 0.0f, 0.0f),
-        glm::vec3(0.0f, 0.0f, modelYaw_),
+        glm::vec3(0.0f, 0.0f, standsTurned()),
         1.0f);
     if (instanceId_ == 0) {
         LOG_WARNING("CharacterPreview: failed to create creature instance");
@@ -1172,8 +1098,14 @@ bool CharacterPreview::loadCreature(
         }
     }
 
-    // No geoset selection: a creature shows every submesh its skin declares,
-    // which is what leaving the active set alone means.
+    // A creature shows every submesh its skin declares, which is what leaving
+    // the active set alone means, but for those its display picks.
+    if (const auto* data = geosetData != 0 ? charRenderer_->getModelData(PREVIEW_MODEL_ID) : nullptr) {
+        std::vector<uint16_t> ids;
+        for (const auto& batch : data->batches) ids.push_back(batch.submeshId);
+        const auto shown = core::creatureGeosets(ids, geosetData);
+        if (!shown.empty()) charRenderer_->setActiveGeosets(instanceId_, shown);
+    }
     charRenderer_->playAnimation(instanceId_, rendering::anim::STAND, true);
     modelLoaded_ = true;
     return true;
@@ -1184,78 +1116,79 @@ bool CharacterPreview::loadPreviewM2(const std::string& m2Path, pipeline::M2Mode
     return pipeline::loadM2WithSkin(*assetManager_, m2Path, outModel);  // m2_asset_loader.hpp
 }
 
-void CharacterPreview::attachWeapons(const std::vector<game::EquipmentItem>& equipment) {
+void CharacterPreview::attachWeapons(const std::vector<core::PreviewWeapon>& held) {
     if (!charRenderer_ || !assetManager_ || instanceId_ == 0) return;
 
-    // Attachment 1 = right hand, 2 = left hand.
-    charRenderer_->detachWeapon(instanceId_, 1);
-    charRenderer_->detachWeapon(instanceId_, 2);
+    for (uint32_t point : {core::attachment::kShield, core::attachment::kHandRight, core::attachment::kHandLeft}) {
+        charRenderer_->detachWeapon(instanceId_, point);
+    }
 
     auto displayInfoDbc = assetManager_->loadDBC("ItemDisplayInfo.dbc");
     if (!displayInfoDbc || !displayInfoDbc->isLoaded()) return;
 
-
-    struct WeaponSlot {
-        std::initializer_list<uint8_t> invTypes;
-        uint32_t attachmentId;
-    };
-    // Main hand also covers two-handers and ranged; off hand covers shields and held items.
-    const WeaponSlot slots[] = {
-        { .invTypes = {13, 17, 21, 15, 25, 26}, .attachmentId = 1 },
-        { .invTypes = {14, 22, 23},             .attachmentId = 2 },
-    };
-
-    for (const auto& ws : slots) {
-        uint32_t displayId = 0;
-        uint32_t itemVisualId = 0;
-        for (const auto& item : equipment) {
-            if (item.displayModel == 0) continue;
-            for (uint8_t t : ws.invTypes) {
-                if (item.inventoryType == t) {
-                    displayId = item.displayModel;
-                    // SMSG_CHAR_ENUM already reports the enchant as its ItemVisual id.
-                    itemVisualId = item.enchantment;
-                    break;
-                }
-            }
-            if (displayId != 0) break;
-        }
-        if (displayId == 0) continue;
-
-        int32_t recIdx = displayInfoDbc->findRecordById(displayId);
+    for (const auto& w : held) {
+        if (w.display == 0 || w.point == core::attachment::kNone) continue;
+        const int32_t recIdx = displayInfoDbc->findRecordById(w.display);
         if (recIdx < 0) continue;
-
-        const auto art = pipeline::readItemDisplayArt(*displayInfoDbc,
-                                                      static_cast<uint32_t>(recIdx));
+        const auto art = pipeline::readItemDisplayArt(*displayInfoDbc, static_cast<uint32_t>(recIdx));
         if (art.modelFile.empty()) continue;
-        const std::string& modelFile = art.modelFile;
-        const std::string& textureName = art.textureName;
 
+        // A shield's model from the Shield folder, the rest from Weapon.
+        const std::string dir = w.shield ? "Item\\ObjectComponents\\Shield\\"
+                                         : "Item\\ObjectComponents\\Weapon\\";
+        const std::string m2Path = dir + art.modelFile;
         pipeline::M2Model weaponModel;
-        std::string m2Path = "Item\\ObjectComponents\\Weapon\\" + modelFile;
         if (!loadPreviewM2(m2Path, weaponModel)) {
-            m2Path = "Item\\ObjectComponents\\Shield\\" + modelFile;
-            if (!loadPreviewM2(m2Path, weaponModel)) {
-                LOG_WARNING("CharacterPreview: failed to load weapon model ", modelFile);
-                continue;
-            }
-        }
-
-        std::string texturePath;
-        if (!textureName.empty()) {
-            texturePath = "Item\\ObjectComponents\\Weapon\\" + textureName + ".blp";
-            if (!assetManager_->fileExists(texturePath)) {
-                texturePath = "Item\\ObjectComponents\\Shield\\" + textureName + ".blp";
-            }
-        }
-
-        const uint32_t weaponModelId = previewModelIdFor(m2Path);
-        if (!charRenderer_->attachWeapon(instanceId_, ws.attachmentId, weaponModel,
-                                         weaponModelId, texturePath)) {
+            LOG_WARNING("CharacterPreview: failed to load weapon model ", m2Path);
             continue;
         }
-        attachWeaponEnchantVisual(ws.attachmentId, itemVisualId);
+        const std::string texturePath = art.textureName.empty() ? std::string() : dir + art.textureName + ".blp";
+        if (!charRenderer_->attachWeapon(instanceId_, w.point, weaponModel, previewModelIdFor(m2Path),
+                                         texturePath)) {
+            continue;
+        }
+        // An ItemVisuals row, as SMSG_CHAR_ENUM has an enchant's; none is the display's
+        // own.
+        attachWeaponEnchantVisual(
+            w.point, w.enchant != 0 ? w.enchant : pipeline::displayItemVisual(*displayInfoDbc, w.display));
     }
+}
+
+void CharacterPreview::attachQuiver(const std::vector<uint32_t>& displays) {
+    if (!charRenderer_ || !assetManager_ || instanceId_ == 0) return;
+    charRenderer_->detachWeapon(instanceId_, core::attachment::kSheathMainHand);
+    auto displayInfoDbc = assetManager_->loadDBC("ItemDisplayInfo.dbc");
+    if (!displayInfoDbc || !displayInfoDbc->isLoaded()) return;
+    const auto* layout = pipeline::getActiveDBCLayout()
+        ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
+    const uint32_t modelField = layout ? (*layout)["LeftModel"] : 1u;
+    const uint32_t textureField = layout ? (*layout)["LeftModelTexture"] : 3u;
+    // A display without a left model (+4) puts nothing on, and leaves what an
+    // earlier one put there.
+    std::string modelName;
+    std::string textureName;
+    for (uint32_t display : displays) {
+        const int32_t rec = displayInfoDbc->findRecordById(display);
+        if (rec < 0) continue;
+        std::string model = displayInfoDbc->getString(static_cast<uint32_t>(rec), modelField);
+        if (model.empty()) continue;
+        modelName = std::move(model);
+        textureName = displayInfoDbc->getString(static_cast<uint32_t>(rec), textureField);
+    }
+    if (modelName.empty()) return;
+    const size_t dot = modelName.rfind('.');
+    if (dot != std::string::npos) modelName.resize(dot);
+    // The model and its texture (+0xc) from the Quiver folder.
+    const std::string dir = "Item\\ObjectComponents\\Quiver\\";
+    const std::string m2Path = dir + modelName + ".m2";
+    pipeline::M2Model quiverModel;
+    if (!loadPreviewM2(m2Path, quiverModel)) {
+        LOG_WARNING("CharacterPreview: failed to load quiver model ", m2Path);
+        return;
+    }
+    const std::string texturePath = textureName.empty() ? std::string() : dir + textureName + ".blp";
+    charRenderer_->attachWeapon(instanceId_, core::attachment::kSheathMainHand, quiverModel,
+                                previewModelIdFor(m2Path), texturePath);
 }
 
 uint32_t CharacterPreview::previewModelIdFor(const std::string& assetKey) {
@@ -1301,8 +1234,14 @@ void CharacterPreview::loadRacialBackdrop(game::Race race) {
     if (transparentBackground_) return;
 
     if (!charRenderer_ || !assetManager_) return;
-    if (backdropRace_ == static_cast<int>(race) && backdropInstanceId_ != 0) {
-        // Appearance changes recreate the character instance but keep the racial
+
+    // The scene GetSelectBackgroundModel and GetCreateBackgroundModel name: a
+    // death knight's is its class's (ChrClasses 6 +0x1c), anyone else's its
+    // race's ClientFileString (ChrRaces +0x2c) - a gnome's the dwarf's and a
+    // troll's the orc's.
+    const char* sceneName = glue_scene::backgroundScene(race, classId_);
+    if (backdropScene_ == (sceneName ? sceneName : "") && backdropInstanceId_ != 0) {
+        // Appearance changes recreate the character instance but keep the
         // scene. Reapply its stand mark and camera rig to the new instance.
         applyPreviewView();
         return;
@@ -1312,31 +1251,10 @@ void CharacterPreview::loadRacialBackdrop(game::Race race) {
         charRenderer_->removeInstance(backdropInstanceId_);
         backdropInstanceId_ = 0;
     }
-    backdropRace_ = static_cast<int>(race);
+    backdropScene_ = sceneName ? sceneName : "";
     previewStandPosition_ = glm::vec3(0.0f);
     previewViewDirection_ = glm::vec3(0.0f, 1.0f, 0.0f);
-    modelYaw_ = 90.0f;
     applyPreviewView();
-
-    // The glue screens each stand the character in their racial home - humans in
-    // Stormwind, orcs in Durotar, and so on. Undead reuse the Scourge scene.
-    const char* sceneName = nullptr;
-    switch (race) {
-        case game::Race::HUMAN:     sceneName = "UI_Human";    break;
-        case game::Race::ORC:       sceneName = "UI_Orc";      break;
-        case game::Race::DWARF:     sceneName = "UI_Dwarf";    break;
-        case game::Race::NIGHT_ELF: sceneName = "UI_NightElf"; break;
-        case game::Race::UNDEAD:    sceneName = "UI_Scourge";  break;
-        case game::Race::TAUREN:    sceneName = "UI_Tauren";   break;
-        // Blizzard does not ship separate Gnome or Troll glue scenes in the
-        // Classic/TBC/WotLK asset sets. These races intentionally share their
-        // faction partner's authored selection backdrop.
-        case game::Race::GNOME:     sceneName = "UI_Dwarf";    break;
-        case game::Race::TROLL:     sceneName = "UI_Orc";      break;
-        case game::Race::BLOOD_ELF: sceneName = "UI_BloodElf"; break;
-        case game::Race::DRAENEI:   sceneName = "UI_Draenei";  break;
-        default: break;
-    }
     if (!sceneName) return;
 
     std::string scenePath = std::string("Interface\\Glues\\Models\\") + sceneName + "\\" +
@@ -1379,7 +1297,6 @@ void CharacterPreview::loadRacialBackdrop(game::Race race) {
     if (glm::length(toCamera) < 0.001f) toCamera = glm::vec3(0.0f, 1.0f, 0.0f);
     previewStandPosition_ = standPos;
     previewViewDirection_ = glm::normalize(toCamera);
-    modelYaw_ = glm::degrees(std::atan2(previewViewDirection_.y, previewViewDirection_.x));
     applyPreviewView();
 
     LOG_INFO("CharacterPreview: racial backdrop ", scenePath,
@@ -1396,11 +1313,98 @@ void CharacterPreview::update(float deltaTime) {
         const glm::vec3 cameraPos = camera_ ? camera_->getPosition()
                                             : previewStandPosition_;
         charRenderer_->update(deltaTime, cameraPos);
+        syncEffects(deltaTime);
     }
 }
 
+CharacterPreview::EffectsState CharacterPreview::makeEffects() {
+    if (effects_) return EffectsState::Ready;
+    if (effectsBuilding_.started()) {
+        if (effectsBuilding_.pending()) return EffectsState::Pending;
+        effects_ = effectsBuilding_.take();
+        if (!effects_) {
+            effectsFailed_ = true;
+            return EffectsState::Failed;
+        }
+        effects_->setForceNoCull(true);
+        return EffectsState::Ready;
+    }
+    if (effectsFailed_) return EffectsState::Failed;
+    auto* appRenderer = core::Application::getInstance().getRenderer();
+    if (!appRenderer || !renderTarget_ || !vkCtx_) return EffectsState::Failed;
+    // On a thread of its own (BuiltBeside): some hundred pipelines.
+    effectsBuilding_.begin([ctx = vkCtx_, perFrameLayout = appRenderer->getPerFrameSetLayout(), am = assetManager_,
+                            pass = renderTarget_->getRenderPass(),
+                            samples = renderTarget_->getSampleCount()]() -> std::unique_ptr<M2Renderer> {
+        auto effects = std::make_unique<M2Renderer>();
+        effects->setRenderPassOverride(pass, samples);
+        effects->setOverNothing(true);
+        if (!effects->initialize(ctx, perFrameLayout, am)) {
+            LOG_ERROR("CharacterPreview: no renderer for its particles");
+            return nullptr;
+        }
+        return effects;
+    });
+    return EffectsState::Pending;
+}
+
+void CharacterPreview::syncEffects(float deltaTime) {
+    // A portrait is of the face, and a still.
+    std::vector<CharacterRenderer::AttachedInstance> shown;
+    if (!portraitFraming_ && instanceId_ != 0) {
+        charRenderer_->collectAttachedInstances(shown);
+        shown.push_back({.instanceId = instanceId_, .modelId = PREVIEW_MODEL_ID, .alpha = 1.0f});
+    }
+    std::unordered_set<uint32_t> present;
+    for (const auto& a : shown) present.insert(a.instanceId);
+    std::erase_if(effectless_, [&](uint32_t id) { return !present.count(id); });
+    for (auto it = effectTwins_.begin(); it != effectTwins_.end();) {
+        if (present.count(it->first)) {
+            ++it;
+            continue;
+        }
+        effects_->removeInstance(it->second.instance);
+        effects_->unloadModel(it->second.model);
+        it = effectTwins_.erase(it);
+    }
+    for (const auto& a : shown) {
+        if (effectTwins_.count(a.instanceId) || effectless_.count(a.instanceId)) continue;
+        const auto* data = charRenderer_->getModelData(a.modelId);
+        if (!data) continue;
+        const bool any = !data->particleEmitters.empty() || !data->ribbonEmitters.empty();
+        const uint32_t model = nextEffectModel_;
+        const EffectsState effects = any ? makeEffects() : EffectsState::Failed;
+        // Asked again next frame while its renderer is made.
+        if (effects == EffectsState::Pending) continue;
+        if (effects == EffectsState::Failed || !effects_->loadModel(*data, model)) {
+            effectless_.insert(a.instanceId);
+            continue;
+        }
+        ++nextEffectModel_;
+        effects_->setModelParticlesOnly(model);
+        const uint32_t twin = effects_->createInstance(model, glm::vec3(0.0f), glm::vec3(0.0f), 1.0f, false);
+        if (a.instanceId == instanceId_ && particleColors_) effects_->setInstanceParticleColors(twin, *particleColors_);
+        effectTwins_[a.instanceId] = {.instance = twin, .model = model};
+    }
+    if (effectTwins_.empty() || !camera_) return;
+    effects_->update(deltaTime, camera_->getPosition(), camera_->getViewProjectionMatrix());
+    for (const auto& a : shown) {
+        const auto it = effectTwins_.find(a.instanceId);
+        if (it == effectTwins_.end()) continue;
+        glm::mat4 model(1.0f);
+        const std::vector<glm::mat4>* bones = nullptr;
+        int sequence = 0;
+        float time = 0.0f, globalTime = 0.0f;
+        if (charRenderer_->getInstancePose(a.instanceId, model, bones, sequence, time, globalTime) && bones)
+            effects_->setInstanceExternalPose(it->second.instance, model, *bones, sequence, time, globalTime);
+        effects_->setInstanceFade(it->second.instance, a.alpha);
+    }
+    effects_->stepPosedParticles(deltaTime);
+}
+
 void CharacterPreview::render() {
-    // No-op - actual rendering happens in compositePass() called from Renderer::beginFrame()
+    // No-op - actual rendering happens in compositePass(), which Renderer::endFrame
+    // records after the scene's passes
 }
 
 void CharacterPreview::compositePass(VkCommandBuffer cmd, uint32_t frameIndex) {
@@ -1425,12 +1429,40 @@ void CharacterPreview::compositePass(VkCommandBuffer cmd, uint32_t frameIndex) {
     ubo.ambientColor = glm::vec4(0.35f, 0.35f, 0.4f, 0.0f);
     ubo.viewPos = glm::vec4(camera_->getPosition(), 0.0f);
     // No fog in preview
-    ubo.fogColor = glm::vec4(0.05f, 0.05f, 0.1f, 0.0f);
+    ubo.fogColor = glm::vec4(0.05f, 0.05f, 0.1f, 1.0f);
     ubo.fogParams = glm::vec4(9999.0f, 10000.0f, 0.0f, 0.0f);
+    // A model frame's figure: the frame's own. A portrait: its own.
+    if (figureFraming_) {
+        model_frame::put(figureLight_, figureFog_, ubo);
+    } else if (portraitFraming_) {
+        model_lights::Lighting light = model_lights::portrait();
+        light.direction = glm::vec3(glm::rotate(glm::mat4(1.0f), portraitYaw_, glm::vec3(0.0f, 0.0f, 1.0f)) *
+                                    glm::vec4(light.direction, 0.0f));
+        model_frame::put(light, {}, ubo);
+    }
+    // A character screen's: its scene's.
+    charRenderer_->setFogScenesOnly(false);
+    if (!figureFraming_ && !portraitFraming_) {
+        if (const auto light = glue_scene::lighting(backdropScene_)) {
+            model_frame::Fog fog;
+            if (const auto* f = glue_scene::fog(backdropScene_))
+                fog = {.enabled = true, .color = f->color, .nearDist = 0.0f, .farDist = f->farDist};
+            model_frame::put(*light, fog, ubo);
+            charRenderer_->setFogScenesOnly(true);
+        }
+    }
+    // The models' own point lights, as everywhere (m2_vertex_lights.hpp).
+    vertexLights_.clear();
+    charRenderer_->addVertexLights(vertexLights_);
+    charRenderer_->setVertexLightGrid(&vertexLights_);
     // Off-screen preview has no real shadow pass/light-space setup. Sampling
     // the global shadow binding here can produce unstable fragments on some
     // drivers, so keep the portrait on studio lighting only.
     ubo.shadowParams = glm::vec4(0.0f);
+    // No cascades either (ubo{} has zeroed their matrices and tiles): with a
+    // count of 0 shadow_csm.glsli reads everything as lit, whatever the
+    // binding holds.
+    ubo.cascadeInfo = glm::vec4(0.0f);
 
     std::memcpy(previewUBOMapped_[fi], &ubo, sizeof(GPUPerFrameData));
 
@@ -1438,7 +1470,7 @@ void CharacterPreview::compositePass(VkCommandBuffer cmd, uint32_t frameIndex) {
     // Nothing at all behind a portrait, so the frame art around it shows
     // through; the studio backdrop everywhere else.
     VkClearColorValue clearColor = transparentBackground_
-        ? VkClearColorValue{{0.0f, 0.0f, 0.0f, 0.0f}}
+        ? VkClearColorValue{{0.0f, 0.0f, 0.0f, opaqueBlackBackground_ ? 1.0f : 0.0f}}
         : VkClearColorValue{{0.05f, 0.05f, 0.1f, 1.0f}};
     renderTarget_->beginPass(cmd, clearColor);
 
@@ -1450,54 +1482,136 @@ void CharacterPreview::compositePass(VkCommandBuffer cmd, uint32_t frameIndex) {
 
     // Render the character model
     charRenderer_->render(cmd, previewPerFrameSet_[fi], *camera_);
+    if (effects_ && !effectTwins_.empty()) {
+        effects_->prepareRender(fi);
+        effects_->render(cmd, previewPerFrameSet_[fi], *camera_);
+        effects_->renderM2Particles(cmd, previewPerFrameSet_[fi]);
+        effects_->renderClientRibbons(cmd, previewPerFrameSet_[fi]);
+    }
 
     renderTarget_->endPass(cmd);
 
     compositeRendered_ = true;
 }
 
-void CharacterPreview::rotate(float yawDelta) {
-    modelYaw_ += yawDelta;
-    if (instanceId_ > 0 && charRenderer_) {
-        charRenderer_->setInstanceRotation(instanceId_, glm::vec3(0.0f, 0.0f, modelYaw_));
-    }
+float CharacterPreview::standsTurned() const {
+    return glue_scene::standsTurned(previewViewDirection_, facingDegrees_);
+}
+
+void CharacterPreview::rotate(float degrees) { setFacing(facingDegrees_ + degrees); }
+
+void CharacterPreview::setFacing(float degrees) {
+    facingDegrees_ = degrees;
+    if (instanceId_ > 0 && charRenderer_)
+        charRenderer_->setInstanceRotation(instanceId_, glm::vec3(0.0f, 0.0f, standsTurned()));
 }
 
 void CharacterPreview::zoom(float wheelDelta) {
     if (!std::isfinite(wheelDelta) || wheelDelta == 0.0f) return;
     zoomLevel_ = std::clamp(zoomLevel_ + wheelDelta * 0.12f, 0.0f, 1.0f);
+    portraitFraming_ = false;
     applyPreviewView();
 }
 
-void CharacterPreview::setTransparentBackground(bool transparent) {
+void CharacterPreview::setTransparentBackground(bool transparent, bool opaqueBlack) {
     transparentBackground_ = transparent;
+    opaqueBlackBackground_ = transparent && opaqueBlack;
     // The scene model behind the character is as opaque as the clear colour,
     // so it goes as well.
     if (transparent && backdropInstanceId_ != 0 && charRenderer_) {
         charRenderer_->removeInstance(backdropInstanceId_);
         backdropInstanceId_ = 0;
-        backdropRace_ = -1;
+        backdropScene_.clear();
+    }
+}
+
+void CharacterPreview::readModelCameras(const pipeline::M2Model& model, bool playerModel) {
+    portraitCameraValid_ = false;
+    portraitCameraOnPlayer_ = playerModel;
+    modelCameras_ = model.cameras;
+    std::erase_if(modelCameras_, [](const pipeline::M2Camera& cam) {
+        return !isFiniteVec3(cam.positionBase) || !isFiniteVec3(cam.targetBase);
+    });
+    modelBoxMiddle_ = (model.vertexBoxMin + model.vertexBoxMax) * 0.5f;
+    for (const auto& cam : modelCameras_) {
+        if (cam.type != 0) continue;
+        portraitCamera_ = figure_camera::of(cam);
+        portraitCameraValid_ = true;
+        return;
+    }
+    // A model without one: by the bounds of its stand.
+    for (const auto& seq : model.sequences) {
+        if (seq.id != rendering::anim::STAND || seq.boundRadius <= 0.01f) continue;
+        portraitCamera_ = figure_camera::portraitWithoutOne((seq.boundMin + seq.boundMax) * 0.5f, seq.boundRadius);
+        portraitCameraValid_ = true;
+        return;
     }
 }
 
 void CharacterPreview::setPortraitFraming() {
     zoomLevel_ = 1.0f;
-    // Straight at the character. The model is turned to face the camera in the
-    // same breath, which is the part loadRacialBackdrop would otherwise be the
-    // only place to do.
+    portraitFraming_ = true;
+    figureFraming_ = false;
+    // Straight at the character, which is turned to face the camera by it
+    // (standsTurned).
     previewViewDirection_ = glm::vec3(0.0f, 1.0f, 0.0f);
-    modelYaw_ = glm::degrees(std::atan2(previewViewDirection_.y,
-                                        previewViewDirection_.x));
+    facingDegrees_ = 0.0f;
     applyPreviewView();
+}
+
+void CharacterPreview::setFigureFraming(int index, const figure_camera::Pose& pose) {
+    figureFraming_ = true;
+    portraitFraming_ = false;
+    figureCamera_ = index;
+    figurePose_ = pose;
+    applyPreviewView();
+}
+
+void CharacterPreview::playModelAnimation(uint32_t animationId, bool loop) {
+    if (charRenderer_ && instanceId_ > 0 && charRenderer_->hasAnimation(instanceId_, animationId))
+        charRenderer_->playAnimation(instanceId_, animationId, loop);
 }
 
 void CharacterPreview::resetView() {
     zoomLevel_ = 0.0f;
+    portraitFraming_ = false;
+    figureFraming_ = false;
     applyPreviewView();
+}
+
+void CharacterPreview::lookThrough(const figure_camera::Camera& camera, float headroom) {
+    const glm::vec3 focus = previewStandPosition_ + camera.target;
+    const glm::vec3 camPos = focus + (camera.eye - camera.target) * headroom;
+    camera_->setPosition(camPos);
+    const glm::vec3 forward = glm::normalize(focus - camPos);
+    camera_->setRotation(glm::degrees(std::atan2(forward.y, forward.x)),
+                         glm::degrees(std::asin(std::clamp(forward.z, -1.0f, 1.0f))));
+    // Diagonal, as every camera's is; the vertical one is taken against the
+    // target's shape.
+    if (camera.diagonalFov > 0.0f && camera.diagonalFov < 3.14159f) {
+        if (defaultFovDegrees_ <= 0.0f) defaultFovDegrees_ = camera_->getFovDegrees();
+        const float aspect = static_cast<float>(fboWidth_) / static_cast<float>(std::max(fboHeight_, 1));
+        camera_->setFov(glm::degrees(portrait_camera::verticalFov(camera.diagonalFov, aspect)));
+    }
 }
 
 void CharacterPreview::applyPreviewView() {
     if (!camera_) return;
+
+    // A model frame's, whatever the model is.
+    if (figureFraming_) {
+        const bool own = figureCamera_ >= 0 && static_cast<size_t>(figureCamera_) < modelCameras_.size();
+        lookThrough(own ? figure_camera::of(modelCameras_[static_cast<size_t>(figureCamera_)])
+                        : figure_camera::asItComes(modelCameras_, modelBoxMiddle_),
+                    1.0f);
+        if (instanceId_ > 0 && charRenderer_) {
+            const figure_camera::Pose stands = own ? figure_camera::Pose{} : figurePose_;
+            charRenderer_->setInstancePosition(instanceId_, previewStandPosition_ + stands.offset);
+            charRenderer_->setInstanceRotation(instanceId_, glm::vec3(0.0f, 0.0f, stands.facing));
+            charRenderer_->setInstanceScale(instanceId_, stands.scale);
+        }
+        return;
+    }
 
     // A model that carries its own portrait camera is framed by it. The
     // fraction-of-height guess below assumes the bind pose is the drawn pose,
@@ -1506,31 +1620,23 @@ void CharacterPreview::applyPreviewView() {
     // artist's own camera looks at 0.96, and the portrait showed the top of
     // its head. The camera is placed in model space, so it is offset by where
     // the model stands and the model is left in its own orientation.
-    if (zoomLevel_ >= 1.0f && portraitCameraValid_) {
-        // Room for the idle to move in.
+    // A player model's camera only for a portrait: the character screens
+    // zoom a player in by its bounds, as they always have.
+    if (zoomLevel_ >= 1.0f && portraitCameraValid_ && (portraitFraming_ || !portraitCameraOnPlayer_)) {
+        // Room for the idle to move in, when it moves.
         //
         // The artist's camera frames the pose Stand opens on, tightly. Left at
         // exactly that, a gnoll swings its head out of shot for most of the
         // loop. Backing off along the same axis keeps the framing the artist
         // chose - the angle, the target, the whole composition - and only
         // loosens the crop, which is the one thing an animated portrait needs
-        // and a still one does not. One number, tune it by eye.
-        constexpr float kPortraitHeadroom = 1.35f;
-        const glm::vec3 focus = previewStandPosition_ + portraitCameraTarget_;
-        const glm::vec3 camPos =
-            focus + (portraitCameraPos_ - portraitCameraTarget_) * kPortraitHeadroom;
-        camera_->setPosition(camPos);
-        const glm::vec3 forward = glm::normalize(focus - camPos);
-        camera_->setRotation(glm::degrees(std::atan2(forward.y, forward.x)),
-                             glm::degrees(std::asin(std::clamp(forward.z, -1.0f, 1.0f))));
-        if (portraitCameraFovDegrees_ > 0.0f) {
-            if (defaultFovDegrees_ <= 0.0f) defaultFovDegrees_ = camera_->getFovDegrees();
-            camera_->setFov(portraitCameraFovDegrees_);
-        }
+        // and a still one does not (portrait_camera::kAnimatedHeadroom).
+        lookThrough(portraitCamera_, portraitHeadroom_);
         if (instanceId_ > 0 && charRenderer_) {
             charRenderer_->setInstancePosition(instanceId_, previewStandPosition_);
             charRenderer_->setInstanceRotation(instanceId_, glm::vec3(0.0f));
         }
+        portraitYaw_ = 0.0f;
         return;
     }
 
@@ -1574,8 +1680,9 @@ void CharacterPreview::applyPreviewView() {
 
     if (instanceId_ > 0 && charRenderer_) {
         charRenderer_->setInstancePosition(instanceId_, previewStandPosition_);
-        charRenderer_->setInstanceRotation(instanceId_, glm::vec3(0.0f, 0.0f, modelYaw_));
+        charRenderer_->setInstanceRotation(instanceId_, glm::vec3(0.0f, 0.0f, standsTurned()));
     }
+    portraitYaw_ = standsTurned();
 }
 
 } // namespace rendering

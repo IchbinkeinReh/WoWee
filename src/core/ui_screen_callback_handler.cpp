@@ -83,6 +83,7 @@ void UIScreenCallbackHandler::setupCallbacks() {
 
         uint32_t realmId = 0;
         uint16_t realmBuild = 0;
+        uint8_t realmType = 0;
         {
             // WotLK AUTH_SESSION includes a RealmID field; some servers reject if it's wrong/zero.
             const auto& realms = authHandler_.getRealms();
@@ -90,6 +91,7 @@ void UIScreenCallbackHandler::setupCallbacks() {
                 if (r.name == realmName && r.address == realmAddress) {
                     realmId = r.id;
                     realmBuild = r.build;
+                    realmType = r.icon;
                     break;
                 }
             }
@@ -107,6 +109,10 @@ void UIScreenCallbackHandler::setupCallbacks() {
             clientBuild = realmBuild;
             LOG_INFO("Using realm-reported build: ", clientBuild);
         }
+        // The client keeps the realm's list name as realmName on choosing it;
+        // GetRealmName reads it back.
+        gameHandler_.setRealmName(realmName);
+        gameHandler_.setRealmType(realmType);
         if (gameHandler_.connect(host, port, sessionKey, accountName, clientBuild, realmId)) {
             LOG_INFO("Connected to world server, transitioning to character selection");
             setState_(AppState::CHARACTER_SELECTION);
@@ -119,6 +125,17 @@ void UIScreenCallbackHandler::setupCallbacks() {
     uiManager_.getRealmScreen().setOnBack([this]() {
         authHandler_.disconnect();
         uiManager_.getRealmScreen().reset();
+        setState_(AppState::AUTHENTICATION);
+    });
+
+    // The login session failed or the auth server dropped it at the realm
+    // list: back to login, saying so, as the client's DISCONNECTED dialog does.
+    uiManager_.getRealmScreen().setOnSessionLost([this]() {
+        LOG_WARNING("Realm list: the login session is gone (auth state ",
+                    static_cast<int>(authHandler_.getState()), "); back to login");
+        authHandler_.disconnect();
+        uiManager_.getRealmScreen().reset();
+        uiManager_.getAuthScreen().setStatus("Disconnected from server.", true, true);
         setState_(AppState::AUTHENTICATION);
     });
 

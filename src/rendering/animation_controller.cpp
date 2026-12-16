@@ -1,10 +1,8 @@
 #include <span>
 
-#include "rendering/animation/melee_anim_chains.hpp"
 #include "rendering/animation_controller.hpp"
 #include "rendering/animation/emote_registry.hpp"
-#include "rendering/animation/anim_capability_probe.hpp"
-#include "rendering/animation/mount_fsm.hpp"
+#include "rendering/animation/mount_motion.hpp"
 #include "rendering/animation/animation_ids.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/camera.hpp"
@@ -15,7 +13,6 @@
 #include "rendering/water_renderer.hpp"
 #include "rendering/m2_renderer.hpp"
 #include "rendering/levelup_effect.hpp"
-#include "rendering/charge_effect.hpp"
 #include "rendering/spell_visual_system.hpp"
 #include "pipeline/m2_loader.hpp"
 #include "pipeline/asset_manager.hpp"
@@ -25,10 +22,7 @@
 #include "audio/audio_coordinator.hpp"
 #include "audio/audio_engine.hpp"
 #include "audio/footstep_manager.hpp"
-#include "audio/activity_sound_manager.hpp"
-#include "audio/mount_sound_manager.hpp"
 #include "audio/music_manager.hpp"
-#include "audio/movement_sound_manager.hpp"
 #include "rendering/swim_effects.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -51,90 +45,27 @@ void AnimationController::initialize(Renderer* renderer) {
     renderer_ = renderer;
 }
 
-void AnimationController::probeCapabilities() {
-    if (!renderer_) return;
-    uint32_t instanceId = renderer_->getCharacterInstanceId();
-    if (instanceId == 0) return;
-    auto caps = AnimCapabilityProbe::probe(renderer_, instanceId);
-    characterAnimator_.setCapabilities(caps);
-    capabilitiesProbed_ = true;
-}
-
-void AnimationController::onCharacterFollow(uint32_t /*instanceId*/) {
-    // Reset animation state when follow target changes
-    capabilitiesProbed_ = false;
-}
-
 // ── Emote support ────────────────────────────────────────────────────────────
 
+// An emote the player does: its Emotes row's animation, asked as any animation
+// of the unit's is - looped for a state emote, once for the rest, which ends
+// into the unit's base animation.
 void AnimationController::playEmote(const std::string& emoteName) {
     auto& registry = EmoteRegistry::instance();
     registry.loadFromDbc();
     auto result = registry.findEmote(emoteName);
     if (!result) return;
 
-    uint32_t animId = result->animId;
-    bool loop = result->loop;
-
+    auto* characterRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    const uint32_t characterInstanceId = renderer_ ? renderer_->getCharacterInstanceId() : 0;
+    if (!characterRenderer || characterInstanceId == 0) return;
     // What an emote resolved to, and whether the model can play it. An emote
     // that does nothing is either a name that resolved to no animation or an
     // animation the model does not carry, and from outside those look the same.
-    {
-        auto* cr = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
-        uint32_t ci = renderer_ ? renderer_->getCharacterInstanceId() : 0;
-        const bool has = (cr && ci > 0) ? cr->hasAnimation(ci, animId) : false;
-        LOG_WARNING("Emote '", emoteName, "' -> animation ", animId,
-                    (loop ? " (looping)" : " (one shot)"),
-                    " model has it: ", (has ? "yes" : "NO"));
-    }
-
-    // Forward to CharacterAnimator (ActivityFSM handles emote state)
-    characterAnimator_.playEmote(animId, loop);
-
-    // Immediately play the emote animation on the renderer
-    auto* characterRenderer = renderer_->getCharacterRenderer();
-    uint32_t characterInstanceId = renderer_->getCharacterInstanceId();
-    if (characterRenderer && characterInstanceId > 0) {
-        characterRenderer->playAnimation(characterInstanceId, animId, loop);
-        lastPlayerAnimRequest_ = animId;
-        lastPlayerAnimLoopRequest_ = loop;
-    }
-}
-
-void AnimationController::playWeaponSheathAnimation(SheathSpot mainHand, SheathSpot offHand) {
-    if (!renderer_) return;
-    auto* characterRenderer = renderer_->getCharacterRenderer();
-    const uint32_t characterInstanceId = renderer_->getCharacterInstanceId();
-    if (!characterRenderer || characterInstanceId == 0) return;
-
-    // One animation both ways: 3.3.5 has Sheath and HipSheath and no unsheathe,
-    // and plays the reach for drawing as well as for putting away. Each arm
-    // reaches for its own hand's item and an empty hand stays still; the rest
-    // of the body follows whichever hand holds something.
-    auto reach = [](SheathSpot spot) {
-        return spot == SheathSpot::HIP  ? anim::HIP_SHEATHE
-             : spot == SheathSpot::BACK ? anim::SHEATHE
-                                        : anim::STAND;
-    };
-    const SheathSpot body = mainHand != SheathSpot::NONE ? mainHand : offHand;
-    if (body == SheathSpot::NONE) return;
-    uint32_t animId = reach(body);
-    if (!characterRenderer->hasAnimation(characterInstanceId, animId)) {
-        animId = body == SheathSpot::HIP ? anim::SHEATHE : anim::HIP_SHEATHE;
-        if (!characterRenderer->hasAnimation(characterInstanceId, animId)) return;
-    }
-
-    // ActivityFSM owns the one-shot until completion so locomotion/combat does
-    // not replace the reach animation on the next frame.
-    characterAnimator_.playEmote(animId, false);
-    characterRenderer->playAnimation(characterInstanceId, animId, false);
-    characterRenderer->setArmAnimations(characterInstanceId, reach(offHand), reach(mainHand));
-    lastPlayerAnimRequest_ = animId;
-    lastPlayerAnimLoopRequest_ = false;
-}
-
-void AnimationController::cancelEmote() {
-    characterAnimator_.cancelEmote();
+    LOG_WARNING("Emote '", emoteName, "' -> animation ", result->animId,
+                (result->loop ? " (looping)" : " (one shot)"),
+                " model has it: ", (characterRenderer->hasAnimation(characterInstanceId, result->animId) ? "yes" : "NO"));
+    characterRenderer->playAnimation(characterInstanceId, result->animId, result->loop);
 }
 
 std::string AnimationController::getEmoteText(const std::string& emoteName, const std::string* targetName) {
@@ -149,16 +80,31 @@ uint32_t AnimationController::getEmoteDbcId(const std::string& emoteName) {
     return registry.dbcIdFor(emoteName);
 }
 
-std::string AnimationController::getEmoteTextByDbcId(uint32_t dbcId, const std::string& senderName,
-                                                      const std::string* targetName) {
+std::string AnimationController::getEmoteLineByDbcId(uint32_t dbcId, bool senderIsMe,
+                                                     const std::string& senderName,
+                                                     const std::string& targetName,
+                                                     const std::string& playerName, bool female) {
     auto& registry = EmoteRegistry::instance();
     registry.loadFromDbc();
-    return registry.textByDbcId(dbcId, senderName, targetName);
+    return registry.lineByDbcId(dbcId, senderIsMe, senderName, targetName, playerName, female);
 }
+
 uint32_t AnimationController::getEmoteAnimByEmotesId(uint32_t emoteId) {
     auto& registry = EmoteRegistry::instance();
     registry.loadFromDbc();
     return registry.animByEmotesId(emoteId);
+}
+
+uint32_t AnimationController::getChatGestureEmote(int kind) {
+    auto& registry = EmoteRegistry::instance();
+    registry.loadFromDbc();
+    return registry.chatGestureEmote(kind);
+}
+
+uint32_t AnimationController::getEmoteFlagsByEmotesId(uint32_t emoteId) {
+    auto& registry = EmoteRegistry::instance();
+    registry.loadFromDbc();
+    return registry.flagsByEmotesId(emoteId);
 }
 
 bool AnimationController::isStateEmoteById(uint32_t emoteId) {
@@ -167,393 +113,13 @@ bool AnimationController::isStateEmoteById(uint32_t emoteId) {
     return registry.isStateEmote(emoteId);
 }
 
-// ── Spell casting ────────────────────────────────────────────────────────────
-
-void AnimationController::startSpellCast(uint32_t precastAnimId, uint32_t castAnimId, bool castLoop,
-                                         uint32_t finalizeAnimId) {
-    characterAnimator_.startSpellCast(precastAnimId, castAnimId, castLoop, finalizeAnimId);
-}
-
-void AnimationController::stopSpellCast() {
-    characterAnimator_.stopSpellCast();
-}
-
-void AnimationController::setSeatedLoopAnimation(uint32_t animationId) {
-    characterAnimator_.getActivity().setSeatedLoopAnimation(animationId);
-}
-
-// ── Loot animation ───────────────────────────────────────────────────────────
-
-void AnimationController::startLooting() {
-    characterAnimator_.startLooting();
-}
-
-void AnimationController::stopLooting() {
-    characterAnimator_.stopLooting();
-}
-
-// ── Hit reactions ────────────────────────────────────────────────────────────
-
-void AnimationController::triggerHitReaction(uint32_t animId) {
-    characterAnimator_.triggerHitReaction(animId);
-}
-
-// ── Crowd control ────────────────────────────────────────────────────────────
-
-void AnimationController::setStunned(bool stunned) {
-    stunned_ = stunned;
-    characterAnimator_.setStunned(stunned);
-}
-
-// ── Health-based idle ────────────────────────────────────────────────────────
-
-void AnimationController::setLowHealth(bool low) {
-    characterAnimator_.setLowHealth(low);
-}
-
-// ── Stand state ──────────────────────────────────────────────────────────────
-
-void AnimationController::setStandState(uint8_t state) {
-    characterAnimator_.setStandState(state);
-}
-
-// ── Stealth ──────────────────────────────────────────────────────────────────
-
-void AnimationController::setStealthed(bool stealth) {
-    characterAnimator_.setStealthed(stealth);
-}
-
-// ── Sprint aura ──────────────────────────────────────────────────────────────
-
-void AnimationController::setSprintAuraActive(bool active) {
-    // Straight through. The animator keeps the copy the locomotion state
-    // machine reads; this class kept one of its own and read it nowhere.
-    characterAnimator_.setSprintAuraActive(active);
-}
-
-// ── Targeting / combat ───────────────────────────────────────────────────────
-
-void AnimationController::setTargetPosition(const glm::vec3* pos) {
-    targetPosition_ = pos;
-}
-
-void AnimationController::setInCombat(bool combat) {
-    inCombat_ = combat;
-    characterAnimator_.setInCombat(combat);
-}
-
 void AnimationController::resetCombatVisualState() {
-    inCombat_ = false;
-    targetPosition_ = nullptr;
-    meleeSwingTimer_ = 0.0f;
-    meleeSwingCooldown_ = 0.0f;
-    specialAttackAnimId_ = 0;
-    rangedShootTimer_ = 0.0f;
-    rangedAnimId_ = 0;
-    restoreWeaponAfterRangedShot_ = false;
-    characterAnimator_.setRangedWeaponActive(false);
-    stunned_ = false;
-    charging_ = false;
-
-    // Reset all CharacterAnimator combat state
-    characterAnimator_.setInCombat(false);
-    characterAnimator_.setStunned(false);
-    characterAnimator_.setCharging(false);
-    characterAnimator_.setLowHealth(false);
-    characterAnimator_.stopSpellCast();
-    characterAnimator_.triggerHitReaction(0);  // Clear hit reaction
-
     if (auto* svs = renderer_->getSpellVisualSystem()) svs->reset();
-}
-
-bool AnimationController::isMoving() const {
-    auto* cameraController = renderer_->getCameraController();
-    return cameraController && cameraController->isMoving();
-}
-
-// ── Melee combat ─────────────────────────────────────────────────────────────
-
-void AnimationController::triggerMeleeSwing() {
-    auto* characterRenderer = renderer_->getCharacterRenderer();
-    uint32_t characterInstanceId = renderer_->getCharacterInstanceId();
-    if (!characterRenderer || characterInstanceId == 0) return;
-    if (meleeSwingCooldown_ > 0.0f) return;
-    if (characterAnimator_.getActivity().isEmoteActive()) {
-        characterAnimator_.cancelEmote();
-    }
-    specialAttackAnimId_ = 0;  // Clear any special attack override
-    resolveMeleeAnimId();
-    meleeSwingCooldown_ = 0.1f;
-    float durationSec = meleeAnimDurationMs_ > 0.0f ? meleeAnimDurationMs_ / 1000.0f : 0.6f;
-    if (durationSec < 0.25f) durationSec = 0.25f;
-    if (durationSec > 1.0f) durationSec = 1.0f;
-    meleeSwingTimer_ = durationSec;
-
-    if (renderer_->getAudioCoordinator()->getActivitySoundManager()) {
-        renderer_->getAudioCoordinator()->getActivitySoundManager()->playMeleeSwing();
-    }
-}
-
-void AnimationController::setEquippedWeaponType(uint32_t inventoryType, bool is2HLoose,
-                                                 bool isFist, bool isDagger,
-                                                 bool hasOffHand, bool hasShield,
-                                                 bool offHandIsFist,
-                                                 bool offHandIsDagger) {
-    weaponLoadout_.inventoryType = inventoryType;
-    weaponLoadout_.is2HLoose = is2HLoose;
-    weaponLoadout_.isFist = isFist;
-    weaponLoadout_.isDagger = isDagger;
-    weaponLoadout_.hasOffHand = hasOffHand;
-    weaponLoadout_.offHandIsFist = offHandIsFist;
-    weaponLoadout_.offHandIsDagger = offHandIsDagger;
-    weaponLoadout_.hasShield = hasShield;
-    meleeAnimId_ = 0;  // Force re-resolve on next swing
-    characterAnimator_.setEquippedWeaponType(weaponLoadout_);
-}
-
-void AnimationController::triggerSpecialAttack(uint32_t /*spellId*/) {
-    auto* characterRenderer = renderer_->getCharacterRenderer();
-    uint32_t characterInstanceId = renderer_->getCharacterInstanceId();
-    if (!characterRenderer || characterInstanceId == 0) return;
-    if (meleeSwingCooldown_ > 0.0f) return;
-    if (characterAnimator_.getActivity().isEmoteActive()) {
-        characterAnimator_.cancelEmote();
-    }
-
-    auto has = [&](uint32_t id) { return characterRenderer->hasAnimation(characterInstanceId, id); };
-
-    // Choose special attack animation based on equipped weapon type
-    uint32_t specAnim = 0;
-    if (weaponLoadout_.hasShield && has(anim::SHIELD_BASH)) {
-        specAnim = anim::SHIELD_BASH;
-    } else if ((weaponLoadout_.inventoryType == game::InvType::TWO_HAND || weaponLoadout_.is2HLoose) && has(anim::SPECIAL_2H)) {
-        specAnim = anim::SPECIAL_2H;
-    } else if (weaponLoadout_.inventoryType != game::InvType::NON_EQUIP && has(anim::SPECIAL_1H)) {
-        specAnim = anim::SPECIAL_1H;
-    } else if (has(anim::SPECIAL_UNARMED)) {
-        specAnim = anim::SPECIAL_UNARMED;
-    } else if (has(anim::SPECIAL_1H)) {
-        specAnim = anim::SPECIAL_1H;
-    }
-
-    if (specAnim == 0) {
-        // No special animation available - fall back to regular melee swing
-        triggerMeleeSwing();
-        return;
-    }
-
-    specialAttackAnimId_ = specAnim;
-    meleeSwingCooldown_ = 0.1f;
-    // Query the special attack animation duration
-    std::vector<pipeline::M2Sequence> sequences;
-    float dur = 0.6f;
-    if (characterRenderer->getAnimationSequences(characterInstanceId, sequences)) {
-        for (const auto& seq : sequences) {
-            if (seq.id == specAnim && seq.duration > 0) {
-                dur = static_cast<float>(seq.duration) / 1000.0f;
-                break;
-            }
-        }
-    }
-    if (dur < 0.25f) dur = 0.25f;
-    if (dur > 1.0f) dur = 1.0f;
-    meleeSwingTimer_ = dur;
-    if (renderer_->getAudioCoordinator()->getActivitySoundManager()) {
-        renderer_->getAudioCoordinator()->getActivitySoundManager()->playMeleeSwing();
-    }
-}
-
-// ── Ranged combat ────────────────────────────────────────────────────────────
-
-void AnimationController::setEquippedRangedType(RangedWeaponType type) {
-    weaponLoadout_.rangedType = type;
-    rangedAnimId_ = 0;
-    characterAnimator_.setEquippedRangedType(type);
-}
-
-void AnimationController::setRangedWeaponActive(bool active) {
-    characterAnimator_.setRangedWeaponActive(active);
-}
-
-void AnimationController::setCharging(bool c) {
-    charging_ = c;
-    characterAnimator_.setCharging(c);
-}
-
-void AnimationController::triggerRangedShot() {
-    auto* characterRenderer = renderer_->getCharacterRenderer();
-    uint32_t characterInstanceId = renderer_->getCharacterInstanceId();
-    if (!characterRenderer || characterInstanceId == 0) return;
-    if (rangedShootTimer_ > 0.0f) return;
-    if (characterAnimator_.getActivity().isEmoteActive()) characterAnimator_.cancelEmote();
-
-    auto has = [&](uint32_t id) { return characterRenderer->hasAnimation(characterInstanceId, id); };
-
-    // Resolve ranged attack animation based on weapon type
-    uint32_t shootAnim = 0;
-    switch (weaponLoadout_.rangedType) {
-        case RangedWeaponType::BOW:
-            if (has(anim::FIRE_BOW))        shootAnim = anim::FIRE_BOW;
-            else if (has(anim::ATTACK_BOW)) shootAnim = anim::ATTACK_BOW;
-            break;
-        case RangedWeaponType::GUN:
-            if (has(anim::ATTACK_RIFLE))    shootAnim = anim::ATTACK_RIFLE;
-            break;
-        case RangedWeaponType::CROSSBOW:
-            if (has(anim::ATTACK_BOW)) shootAnim = anim::ATTACK_BOW;
-            break;
-        case RangedWeaponType::THROWN:
-            if (has(anim::ATTACK_THROWN))    shootAnim = anim::ATTACK_THROWN;
-            break;
-        case RangedWeaponType::WAND: {
-            // WOWEE_WAND_ANIM=<id> overrides the shot animation, for comparing
-            // candidates on screen: 32 cast, 49 rifle, 53 directed, 54 omni.
-            static const uint32_t kForced = []() -> uint32_t {
-                const char* v = std::getenv("WOWEE_WAND_ANIM");
-                return v ? static_cast<uint32_t>(std::atoi(v)) : 0;
-            }();
-            if (kForced != 0 && has(kForced))        shootAnim = kForced;
-            else if (has(anim::SPELL_CAST_DIRECTED)) shootAnim = anim::SPELL_CAST_DIRECTED;
-            else if (has(anim::ATTACK_RIFLE))        shootAnim = anim::ATTACK_RIFLE;
-            break;
-        }
-        default: break;
-    }
-    if (shootAnim == 0) return;  // Model has no ranged animation
-
-    rangedAnimId_ = shootAnim;
-
-    // Query animation duration
-    std::vector<pipeline::M2Sequence> sequences;
-    float dur = 0.6f;
-    if (characterRenderer->getAnimationSequences(characterInstanceId, sequences)) {
-        for (const auto& seq : sequences) {
-            if (seq.id == shootAnim && seq.duration > 0) {
-                dur = static_cast<float>(seq.duration) / 1000.0f;
-                break;
-            }
-        }
-    }
-    if (dur < 0.25f) dur = 0.25f;
-    if (dur > 1.5f) dur = 1.5f;
-    rangedShootTimer_ = dur;
-    restoreWeaponAfterRangedShot_ =
-        (weaponLoadout_.rangedType == RangedWeaponType::THROWN);
-}
-
-uint32_t AnimationController::resolveMeleeAnimId() {
-    auto* characterRenderer = renderer_->getCharacterRenderer();
-    uint32_t characterInstanceId = renderer_->getCharacterInstanceId();
-    if (!characterRenderer || characterInstanceId == 0) {
-        meleeAnimId_ = 0;
-        meleeAnimDurationMs_ = 0.0f;
-        return 0;
-    }
-
-    // When dual-wielding, bypass cache to alternate main/off-hand animations
-    if (!weaponLoadout_.hasOffHand && meleeAnimId_ != 0 && characterRenderer->hasAnimation(characterInstanceId, meleeAnimId_)) {
-        return meleeAnimId_;
-    }
-
-    std::vector<pipeline::M2Sequence> sequences;
-    if (!characterRenderer->getAnimationSequences(characterInstanceId, sequences)) {
-        meleeAnimId_ = 0;
-        meleeAnimDurationMs_ = 0.0f;
-        return 0;
-    }
-
-    auto findDuration = [&](uint32_t id) -> float {
-        for (const auto& seq : sequences) {
-            if (seq.id == id && seq.duration > 0) {
-                return static_cast<float>(seq.duration);
-            }
-        }
-        return 0.0f;
-    };
-
-    std::span<const uint32_t> chain;
-    // The chains live in melee_anim_chains.hpp, which the capability probe
-    // reads too - it used to keep its own copies under a comment saying they
-    // matched these.
-    using anim::MeleeChain;
-
-    // Dual-wield: alternate main-hand and off-hand swings
-    bool useOffHand = weaponLoadout_.hasOffHand && meleeOffHandTurn_;
-    meleeOffHandTurn_ = weaponLoadout_.hasOffHand ? !meleeOffHandTurn_ : false;
-
-    if (useOffHand) {
-        // The off-hand weapon's kind, not the main hand's.
-        if (weaponLoadout_.offHandIsFist) {
-            chain = anim::meleeAnimChain(MeleeChain::OffHandFist);
-        } else if (weaponLoadout_.offHandIsDagger) {
-            chain = anim::meleeAnimChain(MeleeChain::OffHandPierce);
-        } else if (weaponLoadout_.inventoryType == game::InvType::NON_EQUIP) {
-            chain = anim::meleeAnimChain(MeleeChain::OffHandUnarmed);
-        } else {
-            chain = anim::meleeAnimChain(MeleeChain::OffHand);
-        }
-    } else if (weaponLoadout_.isFist) {
-        chain = anim::meleeAnimChain(MeleeChain::Fist);
-    } else if (weaponLoadout_.isDagger) {
-        chain = anim::meleeAnimChain(MeleeChain::Dagger);
-    } else if (weaponLoadout_.is2HLoose) {
-        // Polearm thrust uses pierce variant
-        chain = anim::meleeAnimChain(MeleeChain::TwoHandLoose);
-    } else if (weaponLoadout_.inventoryType == game::InvType::TWO_HAND) {
-        chain = anim::meleeAnimChain(MeleeChain::TwoHand);
-    } else if (weaponLoadout_.inventoryType == game::InvType::NON_EQUIP) {
-        chain = anim::meleeAnimChain(MeleeChain::Unarmed);
-    } else {
-        chain = anim::meleeAnimChain(MeleeChain::OneHand);
-    }
-    for (uint32_t id : chain) {
-        if (characterRenderer->hasAnimation(characterInstanceId, id)) {
-            meleeAnimId_ = id;
-            meleeAnimDurationMs_ = findDuration(id);
-            return meleeAnimId_;
-        }
-    }
-
-    const uint32_t avoidIds[] = {anim::STAND, anim::DEATH, anim::WALK, anim::RUN, anim::SHUFFLE_LEFT, anim::SHUFFLE_RIGHT, anim::WALK_BACKWARDS, anim::JUMP_START, anim::JUMP, anim::JUMP_END, anim::SWIM_IDLE, anim::SWIM, anim::SITTING};
-    auto isAvoid = [&](uint32_t id) -> bool {
-        for (uint32_t avoid : avoidIds) {
-            if (id == avoid) return true;
-        }
-        return false;
-    };
-
-    uint32_t bestId = 0;
-    uint32_t bestDuration = 0;
-    for (const auto& seq : sequences) {
-        if (seq.duration == 0) continue;
-        if (isAvoid(seq.id)) continue;
-        if (seq.movingSpeed > 0.1f) continue;
-        if (seq.duration < 150 || seq.duration > 2000) continue;
-        if (bestId == 0 || seq.duration < bestDuration) {
-            bestId = seq.id;
-            bestDuration = seq.duration;
-        }
-    }
-
-    if (bestId == 0) {
-        for (const auto& seq : sequences) {
-            if (seq.duration == 0) continue;
-            if (isAvoid(seq.id)) continue;
-            if (bestId == 0 || seq.duration < bestDuration) {
-                bestId = seq.id;
-                bestDuration = seq.duration;
-            }
-        }
-    }
-
-    meleeAnimId_ = bestId;
-    meleeAnimDurationMs_ = static_cast<float>(bestDuration);
-    return meleeAnimId_;
 }
 
 // ── Effect triggers ──────────────────────────────────────────────────────────
 
-void AnimationController::triggerLevelUpEffect(const glm::vec3& position) {
+void AnimationController::triggerLevelUpEffect(const glm::vec3& position, uint32_t unitInstanceId) {
     auto* levelUpEffect = renderer_->getLevelUpEffect();
     if (!levelUpEffect) return;
 
@@ -576,36 +142,7 @@ void AnimationController::triggerLevelUpEffect(const glm::vec3& position) {
         }
     }
 
-    levelUpEffect->trigger(position);
-}
-
-void AnimationController::startChargeEffect(const glm::vec3& position, const glm::vec3& direction) {
-    auto* chargeEffect = renderer_->getChargeEffect();
-    if (!chargeEffect) return;
-
-    if (!chargeEffect->isActive()) {
-        auto* m2Renderer = renderer_->getM2Renderer();
-        if (m2Renderer) {
-            auto* assetManager = core::Application::getInstance().getAssetManager();
-            if (assetManager) {
-                chargeEffect->tryLoadM2Models(m2Renderer, assetManager);
-            }
-        }
-    }
-
-    chargeEffect->start(position, direction);
-}
-
-void AnimationController::emitChargeEffect(const glm::vec3& position, const glm::vec3& direction) {
-    if (auto* chargeEffect = renderer_->getChargeEffect()) {
-        chargeEffect->emit(position, direction);
-    }
-}
-
-void AnimationController::stopChargeEffect() {
-    if (auto* chargeEffect = renderer_->getChargeEffect()) {
-        chargeEffect->stop();
-    }
+    levelUpEffect->trigger(position, unitInstanceId);
 }
 
 // ── Mount ────────────────────────────────────────────────────────────────────
@@ -626,227 +163,12 @@ void AnimationController::setMounted(uint32_t mountInstId, uint32_t mountDisplay
         cameraController->setMountHeightOffset(heightOffset);
     }
 
-    if (characterRenderer && mountInstId > 0) {
-        characterRenderer->dumpAnimations(mountInstId);
-    }
+    if (characterRenderer && mountInstId > 0) characterRenderer->dumpAnimations(mountInstId);
 
-    // Discover mount animation capabilities (property-based, not hardcoded IDs)
-    LOG_DEBUG("=== Mount Animation Dump (Display ID ", mountDisplayId, ") ===");
-    if (characterRenderer) characterRenderer->dumpAnimations(mountInstId);
-
-    std::vector<pipeline::M2Sequence> sequences;
-    if (!characterRenderer || !characterRenderer->getAnimationSequences(mountInstId, sequences)) {
-        LOG_WARNING("Failed to get animation sequences for mount, using fallback IDs");
-        sequences.clear();
-    }
-
-    auto findFirst = [&](std::initializer_list<uint32_t> candidates) -> uint32_t {
-        for (uint32_t id : candidates) {
-            if (characterRenderer && characterRenderer->hasAnimation(mountInstId, id)) {
-                return id;
-            }
-        }
-        return 0;
-    };
-
-    // Property-based jump animation discovery with chain-based scoring
-    auto discoverJumpSet = [&]() {
-        LOG_DEBUG("=== Full sequence table for mount ===");
-        for (const auto& seq : sequences) {
-            LOG_DEBUG("SEQ id=", seq.id,
-                     " dur=", seq.duration,
-                     " flags=0x", std::hex, seq.flags, std::dec,
-                     " moveSpd=", seq.movingSpeed,
-                     " blend=", seq.blendTime,
-                     " next=", seq.nextAnimation,
-                     " alias=", seq.aliasNext);
-        }
-        LOG_DEBUG("=== End sequence table ===");
-
-        std::set<uint32_t> forbiddenIds = {53, 54, 16};
-
-        auto scoreNear = [](int a, int b) -> int {
-            int d = std::abs(a - b);
-            return (d <= 8) ? (20 - d) : 0;
-        };
-
-        auto isForbidden = [&](uint32_t id) {
-            return forbiddenIds.count(id) != 0;
-        };
-
-        auto findSeqById = [&](uint32_t id) -> const pipeline::M2Sequence* {
-            for (const auto& s : sequences) {
-                if (s.id == id) return &s;
-            }
-            return nullptr;
-        };
-
-        uint32_t runId = findFirst({anim::RUN, anim::WALK});
-        uint32_t standId = findFirst({anim::STAND});
-
-        std::vector<uint32_t> loops;
-        for (const auto& seq : sequences) {
-            if (isForbidden(seq.id)) continue;
-            bool isLoop = (seq.flags & 0x01) == 0;
-            if (isLoop && seq.duration >= 350 && seq.duration <= 1000 &&
-                seq.id != runId && seq.id != standId) {
-                loops.push_back(seq.id);
-            }
-        }
-
-        uint32_t loop = 0;
-        if (!loops.empty()) {
-            uint32_t best = loops[0];
-            int bestScore = -999;
-            for (uint32_t id : loops) {
-                int sc = 0;
-                sc += scoreNear(static_cast<int>(id), 38);
-                const auto* s = findSeqById(id);
-                if (s) sc += (s->duration >= 500 && s->duration <= 800) ? 5 : 0;
-                if (sc > bestScore) {
-                    bestScore = sc;
-                    best = id;
-                }
-            }
-            loop = best;
-        }
-
-        uint32_t start = 0, end = 0;
-        int bestStart = -999, bestEnd = -999;
-
-        for (const auto& seq : sequences) {
-            if (isForbidden(seq.id)) continue;
-            bool isLoop = (seq.flags & 0x01) == 0;
-            if (isLoop) continue;
-
-            if (seq.duration >= 450 && seq.duration <= 1100) {
-                int sc = 0;
-                if (loop) sc += scoreNear(static_cast<int>(seq.id), static_cast<int>(loop));
-                if (loop && (seq.nextAnimation == static_cast<int16_t>(loop) || seq.aliasNext == loop)) sc += 30;
-                if (loop && scoreNear(seq.nextAnimation, static_cast<int>(loop)) > 0) sc += 10;
-                if (seq.blendTime > 400) sc -= 5;
-
-                if (sc > bestStart) {
-                    bestStart = sc;
-                    start = seq.id;
-                }
-            }
-
-            if (seq.duration >= 650 && seq.duration <= 1600) {
-                int sc = 0;
-                if (loop) sc += scoreNear(static_cast<int>(seq.id), static_cast<int>(loop));
-                if (seq.nextAnimation == static_cast<int16_t>(runId) || seq.nextAnimation == static_cast<int16_t>(standId)) sc += 10;
-                if (seq.nextAnimation < 0) sc += 5;
-                if (sc > bestEnd) {
-                    bestEnd = sc;
-                    end = seq.id;
-                }
-            }
-        }
-
-        LOG_DEBUG("Property-based jump discovery: start=", start, " loop=", loop, " end=", end,
-                 " scores: start=", bestStart, " end=", bestEnd);
-        return std::make_tuple(start, loop, end);
-    };
-
-    auto [discoveredStart, discoveredLoop, discoveredEnd] = discoverJumpSet();
-
-    // Build MountAnimSet for MountFSM
-    MountFSM::MountAnimSet mountAnims;
-    mountAnims.jumpStart = discoveredStart > 0 ? discoveredStart : findFirst({anim::FALL, anim::JUMP_START});
-    mountAnims.jumpLoop  = discoveredLoop > 0 ? discoveredLoop : findFirst({anim::JUMP});
-    mountAnims.jumpEnd   = discoveredEnd > 0 ? discoveredEnd : findFirst({anim::JUMP_END});
-    mountAnims.rearUp    = findFirst({anim::MOUNT_SPECIAL, anim::RUN_RIGHT, anim::FALL});
-    mountAnims.run       = findFirst({anim::RUN, anim::WALK});
-    mountAnims.stand     = findFirst({anim::STAND});
-    // Discover flight animations (flying mounts only - may all be 0 for ground mounts)
-    //
-    // A 3.3.5 flying mount has Fly for moving and Hover for staying put - or
-    // Fly for that too, when it has no Hover (the wyvern) - and RunRight and
-    // RunLeft for strafing. Those two are the bank it leans into in the air:
-    // three or four seconds long, moving nothing, and carried by fliers alone -
-    // no ground mount has them - so they are strafing in flight, not on the
-    // ground. It has nothing for climbing, diving or backing up, so those stay
-    // empty and the FSM falls back.
-    mountAnims.flyForward   = findFirst({anim::FLY_FORWARD});
-    mountAnims.flyIdle      = findFirst({anim::FLY_IDLE, anim::FLY_FORWARD});
-    mountAnims.flyLeft      = findFirst({anim::RUN_LEFT});
-    mountAnims.flyRight     = findFirst({anim::RUN_RIGHT});
-
-    // Discover idle fidget animations using proper WoW M2 metadata
-    core::Logger::getInstance().debug("Scanning for fidget animations in ", sequences.size(), " sequences");
-
-    core::Logger::getInstance().debug("=== ALL potential fidgets (no metadata filter) ===");
-    for (const auto& seq : sequences) {
-        bool isLoop = (seq.flags & 0x01) == 0;
-        bool isStationary = std::abs(seq.movingSpeed) < 0.05f;
-        bool reasonableDuration = seq.duration >= 400 && seq.duration <= 2500;
-
-        if (!isLoop && reasonableDuration && isStationary) {
-            core::Logger::getInstance().debug("  ALL: id=", seq.id,
-                " dur=", seq.duration, "ms",
-                " freq=", seq.frequency,
-                " replay=", seq.replayMin, "-", seq.replayMax,
-                " flags=0x", std::hex, seq.flags, std::dec,
-                " next=", seq.nextAnimation);
-        }
-    }
-
-    for (const auto& seq : sequences) {
-        bool isLoop = (seq.flags & 0x01) == 0;
-        bool hasFrequency = seq.frequency > 0;
-        bool hasReplay = seq.replayMax > 0;
-        bool isStationary = std::abs(seq.movingSpeed) < 0.05f;
-        bool reasonableDuration = seq.duration >= 400 && seq.duration <= 2500;
-
-        if (!isLoop && reasonableDuration && isStationary && (hasFrequency || hasReplay)) {
-            core::Logger::getInstance().debug("  Candidate: id=", seq.id,
-                " dur=", seq.duration, "ms",
-                " freq=", seq.frequency,
-                " replay=", seq.replayMin, "-", seq.replayMax,
-                " next=", seq.nextAnimation,
-                " speed=", seq.movingSpeed);
-        }
-
-        bool isDeathOrWound = (seq.id >= 5 && seq.id <= 9);
-        bool isAttackOrCombat = (seq.id >= 11 && seq.id <= 21);
-        bool isSpecial = (seq.id == 2 || seq.id == 3);
-
-        if (!isLoop && (hasFrequency || hasReplay) && isStationary && reasonableDuration &&
-            !isDeathOrWound && !isAttackOrCombat && !isSpecial) {
-            bool chainsToStand = (seq.nextAnimation == static_cast<int16_t>(mountAnims.stand)) ||
-                                 (seq.aliasNext == mountAnims.stand) ||
-                                 (seq.nextAnimation == -1);
-
-            mountAnims.fidgets.push_back(seq.id);
-            core::Logger::getInstance().debug("  >> Selected fidget: id=", seq.id,
-                (chainsToStand ? " (chains to stand)" : ""));
-        }
-    }
-
-    if (mountAnims.run == 0) mountAnims.run = mountAnims.stand;
-
-    core::Logger::getInstance().debug("Mount animation set: jumpStart=", mountAnims.jumpStart,
-        " jumpLoop=", mountAnims.jumpLoop,
-        " jumpEnd=", mountAnims.jumpEnd,
-        " rearUp=", mountAnims.rearUp,
-        " run=", mountAnims.run,
-        " stand=", mountAnims.stand,
-        " fidgets=", mountAnims.fidgets.size());
-
-    // Configure MountFSM via CharacterAnimator.
-    //
-    // What is passed here is only what was true at this moment. The FSM takes
-    // the per-frame answer as well now, and either counts - a taxi sets the
-    // mount up before it says the flight has begun, so this one is false on
-    // every flight.
     LOG_INFO("Mount configured: displayId=", mountDisplayId, " taxiFlight=", taxiFlight_);
-    characterAnimator_.configureMountFSM(mountAnims, taxiFlight_);
+    mountMotion_.reset();
 
-    if (renderer_->getAudioCoordinator()->getMountSoundManager()) {
-        bool isFlying = taxiFlight_;
-        renderer_->getAudioCoordinator()->getMountSoundManager()->onMount(mountDisplayId, isFlying, modelPath);
-    }
+    footstepDriver_.setMountModel(modelPath);
 }
 
 void AnimationController::clearMount() {
@@ -859,43 +181,10 @@ void AnimationController::clearMount() {
     smoothedMountSeatPos_ = glm::vec3(0.0f);
     mountSeatSmoothingInit_ = false;
 
-    // Clear MountFSM via CharacterAnimator
-    characterAnimator_.clearMountFSM();
-
     if (auto* cameraController = renderer_->getCameraController()) {
         cameraController->setMounted(false);
         cameraController->setMountHeightOffset(0.0f);
-    }
-
-    if (renderer_->getAudioCoordinator()->getMountSoundManager()) {
-        renderer_->getAudioCoordinator()->getMountSoundManager()->onDismount();
-    }
-}
-
-// ── Query helpers ────────────────────────────────────────────────────────────
-
-bool AnimationController::isFootstepAnimationState() const {
-    auto state = characterAnimator_.getLocomotion().getState();
-    return state == LocomotionFSM::State::WALK || state == LocomotionFSM::State::RUN;
-}
-
-// ── Melee timers ─────────────────────────────────────────────────────────────
-
-void AnimationController::updateMeleeTimers(float deltaTime) {
-    if (meleeSwingCooldown_ > 0.0f) {
-        meleeSwingCooldown_ = std::max(0.0f, meleeSwingCooldown_ - deltaTime);
-    }
-    if (meleeSwingTimer_ > 0.0f) {
-        meleeSwingTimer_ = std::max(0.0f, meleeSwingTimer_ - deltaTime);
-        if (meleeSwingTimer_ <= 0.0f) specialAttackAnimId_ = 0;
-    }
-    // Ranged shot timer (same pattern as melee)
-    if (rangedShootTimer_ > 0.0f) {
-        rangedShootTimer_ = std::max(0.0f, rangedShootTimer_ - deltaTime);
-        if (rangedShootTimer_ <= 0.0f && restoreWeaponAfterRangedShot_) {
-            restoreWeaponAfterRangedShot_ = false;
-            if (rangedShotCompleteCallback_) rangedShotCompleteCallback_();
-        }
+        cameraController->setMountPivot(std::nullopt);
     }
 }
 
@@ -917,7 +206,9 @@ void AnimationController::applyMountPositioning(float mountBob, float mountRoll,
     if (mountInstanceId_ > 0) {
         const glm::vec3& characterPosition = renderer_->getCharacterPosition();
         characterRenderer->setInstancePosition(mountInstanceId_, characterPosition);
-        characterRenderer->setInstanceRotation(mountInstanceId_, glm::vec3(mountPitch_, mountRoll, mountYawRad));
+        // (roll, pitch, yaw) as the renderer takes them: a model facing +X
+        // noses up about Y the negative way, and banks about X.
+        characterRenderer->setInstanceRotation(mountInstanceId_, glm::vec3(mountRoll, -mountPitch_, mountYawRad));
     }
 
     // Use mount's attachment point for proper bone-driven rider positioning.
@@ -950,7 +241,7 @@ void AnimationController::applyMountPositioning(float mountBob, float mountRoll,
 
         float riderPitch = mountPitch_ * 0.35f;
         float riderRoll = mountRoll * 0.35f;
-        characterRenderer->setInstanceRotation(characterInstanceId, glm::vec3(riderPitch, riderRoll, mountYawRad));
+        characterRenderer->setInstanceRotation(characterInstanceId, glm::vec3(riderRoll, -riderPitch, mountYawRad));
         return;
     }
 
@@ -1011,67 +302,71 @@ void AnimationController::applyMountPositioning(float mountBob, float mountRoll,
 
         characterRenderer->setInstancePosition(characterInstanceId, smoothedMountSeatPos_);
 
+        // It hangs on the mount (attachment 0): pitched and rolled as that is.
         float yawRad = glm::radians(characterYaw);
-        float riderPitch = mountPitch_ * 0.35f;
-        float riderRoll = mountRoll * 0.35f;
-        characterRenderer->setInstanceRotation(characterInstanceId, glm::vec3(riderPitch, riderRoll, yawRad));
+        characterRenderer->setInstanceRotation(characterInstanceId, glm::vec3(mountRoll, -mountPitch_, yawRad));
     } else {
         mountSeatSmoothingInit_ = false;
         float yawRad = glm::radians(characterYaw);
         glm::mat4 mountRotation = glm::mat4(1.0f);
         mountRotation = glm::rotate(mountRotation, yawRad, glm::vec3(0.0f, 0.0f, 1.0f));
+        mountRotation = glm::rotate(mountRotation, -mountPitch_, glm::vec3(0.0f, 1.0f, 0.0f));
         mountRotation = glm::rotate(mountRotation, mountRoll, glm::vec3(1.0f, 0.0f, 0.0f));
-        mountRotation = glm::rotate(mountRotation, mountPitch_, glm::vec3(0.0f, 1.0f, 0.0f));
         glm::vec3 localOffset(0.0f, 0.0f, mountHeightOffset_ + mountBob);
         glm::vec3 worldOffset = glm::vec3(mountRotation * glm::vec4(localOffset, 0.0f));
         glm::vec3 playerPos = characterPosition + worldOffset;
         characterRenderer->setInstancePosition(characterInstanceId, playerPos);
-        characterRenderer->setInstanceRotation(characterInstanceId, glm::vec3(mountPitch_, mountRoll, yawRad));
+        characterRenderer->setInstanceRotation(characterInstanceId, glm::vec3(mountRoll, -mountPitch_, yawRad));
     }
 }
 
-// ── Mounted animation update (uses MountFSM) ────────────────────────────────
+// ── The mount each frame ────────────────────────────────────────────────────
 
-void AnimationController::updateMountedAnimation(float deltaTime) {
+// What the mount plays is its rider's unit's (CharacterRenderer::
+// setRiderMount, rider_mount.hpp); here it goes where the player is, banks
+// in flight and carries its rider.
+void AnimationController::updateMount(float deltaTime) {
     auto* characterRenderer = renderer_->getCharacterRenderer();
     auto* cameraController = renderer_->getCameraController();
     uint32_t characterInstanceId = renderer_->getCharacterInstanceId();
-    float characterYaw = renderer_->getCharacterYaw();
-    auto& mountFSM = characterAnimator_.getMountFSM();
+    // The body's yaw rather than the facing, so mount and rider turn after
+    // the player the way a unit on foot does. A taxi has no body lag.
+    float characterYaw = (hasMountBodyYaw_ && !taxiFlight_) ? mountBodyYawDeg_
+                                                            : renderer_->getCharacterYaw();
+    hasMountBodyYaw_ = false;
 
-    // Build MountFSM input
-    MountFSM::Input mountIn;
-    mountIn.moving = cameraController->isMoving();
-    mountIn.movingBackward = cameraController->isMovingBackward();
-    mountIn.strafeLeft = cameraController->isStrafingLeft();
-    mountIn.strafeRight = cameraController->isStrafingRight();
-    mountIn.grounded = cameraController->isGrounded();
-    mountIn.jumpKeyPressed = cameraController->isJumpKeyPressed();
+    MountMotion::Input in;
+    in.moving = cameraController->isMoving();
+    in.forwardOrBack = cameraController->isMovingForward() || cameraController->isMovingBackward();
     // In the air, not allowed to be: on the ground a flying mount runs.
-    mountIn.flying = cameraController->isFlightAirborne();
-    mountIn.swimming = cameraController->isSwimming();
-    mountIn.ascending = cameraController->isAscending();
-    mountIn.descending = cameraController->isDescending();
-    mountIn.taxiFlight = taxiFlight_;
-    mountIn.deltaTime = deltaTime;
-    mountIn.characterYaw = characterYaw;
-    // Mount animation state query
+    in.flying = cameraController->isFlightAirborne();
+    in.taxiFlight = taxiFlight_;
+    in.deltaTime = deltaTime;
+    in.characterYaw = characterYaw;
+    uint32_t mountAnim = 0;
     if (mountInstanceId_ > 0 && characterRenderer) {
-        mountIn.haveMountState = characterRenderer->getAnimationState(
-            mountInstanceId_, mountIn.curMountAnim, mountIn.curMountTime, mountIn.curMountDuration);
+        in.haveAnimation = characterRenderer->getAnimationState(mountInstanceId_, mountAnim, in.animationTime,
+                                                                in.animationDuration);
+    }
+    const MountMotion::Output out = mountMotion_.update(in);
+
+    // The mount's stride follows the speed the player moves at, the rider's
+    // does not move.
+    if (characterRenderer) {
+        if (mountInstanceId_ > 0) {
+            characterRenderer->setLocomotionSpeed(mountInstanceId_,
+                                                  cameraController->getLocomotionSpeed());
+        }
+        characterRenderer->setLocomotionSpeed(characterInstanceId, 0.0f);
     }
 
-    // Evaluate MountFSM
-    auto mountOut = mountFSM.evaluate(mountIn);
-
-    // Apply mount animation if changed
-    if (mountOut.mountAnimChanged && mountInstanceId_ > 0 && characterRenderer) {
-        characterRenderer->playAnimation(mountInstanceId_, mountOut.mountAnimId, mountOut.mountAnimLoop);
+    // The rider holds its pose (+0xb7c: Mount, or a mount aura kit's), in the
+    // air as on the ground: 3.3.5 has no flight poses for a rider.
+    uint32_t riderAnim = anim::MOUNT;
+    if (auto* svs = renderer_->getSpellVisualSystem()) {
+        const uint32_t pose = svs->activePlayerRiderPose();
+        if (characterRenderer->hasAnimation(characterInstanceId, pose)) riderAnim = pose;
     }
-
-    // The rider sits in Mount, in the air as on the ground: 3.3.5 has no
-    // flight poses for a rider.
-    const uint32_t riderAnim = anim::MOUNT;
 
     // Apply rider animation
     uint32_t currentAnimId = 0;
@@ -1079,136 +374,28 @@ void AnimationController::updateMountedAnimation(float deltaTime) {
     bool haveState = characterRenderer->getAnimationState(characterInstanceId, currentAnimId, currentAnimTimeMs, currentAnimDurationMs);
     if (!haveState || currentAnimId != riderAnim) {
         characterRenderer->playAnimation(characterInstanceId, riderAnim, true);
-        lastPlayerAnimRequest_ = riderAnim;
-        lastPlayerAnimLoopRequest_ = true;
     }
 
-    // Handle mount sounds
-    auto* mountSoundMgr = renderer_->getAudioCoordinator()->getMountSoundManager();
-    if (mountOut.playJumpSound && mountSoundMgr) {
-        mountSoundMgr->playJumpSound();
-    }
-    if (mountOut.playLandSound && mountSoundMgr) {
-        mountSoundMgr->playLandSound();
-    }
-    if (mountOut.playRearUpSound && mountSoundMgr) {
-        mountSoundMgr->playRearUpSound();
-    }
-    if (mountOut.playIdleSound && mountSoundMgr) {
-        mountSoundMgr->playIdleSound();
-    }
-    if (mountOut.triggerMountJump && cameraController) {
-        cameraController->triggerMountJump();
-    }
-
-    // Apply positioning (uses mountBob and mountRoll from MountFSM)
-    // For taxi flights, use external mountRoll_ set by setMountPitchRoll
-    // For ground mounts, use MountFSM's computed lean roll
-    float finalRoll = taxiFlight_ ? mountRoll_ : mountOut.mountRoll;
-    applyMountPositioning(mountOut.mountBob, finalRoll, characterYaw);
+    // On a taxi the roll is the route's (setMountPitchRoll).
+    applyMountPositioning(out.bob, taxiFlight_ ? mountRoll_ : out.roll, characterYaw);
 }
 
-// ── Character animation state machine (delegates to CharacterAnimator) ──────────
+// ── The player's animation ───────────────────────────────────────────────────
 
+// The player is animated as any unit is: its base animation asked on each event
+// of its movement (Application), its swings, emotes, kits and wounds as they
+// come, and what follows a one-shot by the CharacterRenderer. Each frame leaves
+// only the speed its movement animation plays at, and where its mount goes.
 void AnimationController::updateCharacterAnimation() {
-    auto* characterRenderer = renderer_->getCharacterRenderer();
-    auto* cameraController = renderer_->getCameraController();
-    uint32_t characterInstanceId = renderer_->getCharacterInstanceId();
-
-    // Lazy probe: populate capability set once per model.
-    // Re-probe if melee capabilities are missing (model may not have been fully
-    // loaded on the first probe attempt).
-    if (characterRenderer && characterInstanceId != 0) {
-        if (!capabilitiesProbed_) {
-            probeCapabilities();
-        } else if (meleeSwingTimer_ > 0.0f && !characterAnimator_.getCapabilities().hasMelee) {
-            capabilitiesProbed_ = false;
-            probeCapabilities();
-        }
-    }
-
-    // When mounted, delegate to MountFSM and handle positioning
     if (isMounted()) {
-        updateMountedAnimation(lastDeltaTime_);
+        updateMount(lastDeltaTime_);
         return;
     }
-
-    // Build FrameInput for CharacterAnimator from camera/renderer state
-    CharacterAnimator::FrameInput fi;
-    fi.moving = cameraController->isMoving();
-    fi.sprinting = cameraController->isSprinting();
-    fi.movingForward = cameraController->isMovingForward();
-    fi.movingBackward = cameraController->isMovingBackward();
-    fi.strafeLeft = cameraController->isStrafingLeft();
-    fi.strafeRight = cameraController->isStrafingRight();
-    // See setM2TransportRiding() comment: real physics correctly reports "not grounded"
-    // over open track under a moving platform, but the animation FSM needs "grounded"
-    // to avoid playing a falling animation for the whole ride.
-    fi.grounded = m2TransportRiding_ ? true : cameraController->isGrounded();
-    fi.jumping = cameraController->isJumping();
-    fi.swimming = cameraController->isSwimming();
-    fi.sitting = cameraController->isSitting();
-    fi.ascending = cameraController->isAscending();
-    fi.descending = cameraController->isDescending();
-    fi.jumpKeyPressed = cameraController->isJumpKeyPressed();
-    fi.characterYaw = renderer_->getCharacterYaw();
-    // Melee/ranged timers
-    fi.meleeSwingTimer = meleeSwingTimer_;
-    fi.rangedShootTimer = rangedShootTimer_;
-    fi.specialAttackAnimId = specialAttackAnimId_;
-    fi.rangedAnimId = rangedAnimId_;
-    // Animation state query for one-shot completion detection
-    if (characterRenderer && characterInstanceId > 0) {
-        fi.haveAnimState = characterRenderer->getAnimationState(
-            characterInstanceId, fi.currentAnimId, fi.currentAnimTime, fi.currentAnimDuration);
-    }
-
-    // Inject FrameInput and resolve animation via CharacterAnimator
-    characterAnimator_.setFrameInput(fi);
-    characterAnimator_.update(lastDeltaTime_);
-
-    // Read the resolved animation output
-    AnimOutput output = characterAnimator_.getLastOutput();
-
-    // STAY policy: if CharacterAnimator returns invalid, keep current animation
-    if (!output.valid) return;
-
-    uint32_t animId = output.animId;
-    bool loop = output.loop;
-
-    // Apply animation to the character renderer
-    uint32_t currentAnimId = 0;
-    float currentAnimTimeMs = 0.0f;
-    float currentAnimDurationMs = 0.0f;
-    bool haveState = characterRenderer->getAnimationState(characterInstanceId, currentAnimId, currentAnimTimeMs, currentAnimDurationMs);
-    const bool requestChanged = (lastPlayerAnimRequest_ != animId) || (lastPlayerAnimLoopRequest_ != loop);
-    // Only re-assert looping animations if the renderer drifted (e.g., external
-    // playAnimation call).  One-shot animations must NOT be re-asserted after the
-    // renderer auto-resets them to STAND on completion - the FSM detects the ID
-    // change via oneShotComplete and transitions to the next state in the same frame.
-    const bool drifted = haveState && currentAnimId != animId && loop;
-    const bool shouldPlay = requestChanged || drifted;
-
-    // Debug: log animation decisions (only when animation changes or replays)
-    static uint32_t dbgLastAnim = UINT32_MAX;
-    if (shouldPlay || animId != dbgLastAnim) {
-        LOG_DEBUG("[AnimDbg] FSM→", animId, " loop=", loop,
-                  " cur=", currentAnimId, " t=", currentAnimTimeMs, "/", currentAnimDurationMs,
-                  " haveState=", haveState,
-                  " reqChanged=", requestChanged, " drifted=", drifted, " shouldPlay=", shouldPlay,
-                  " lastReq=", lastPlayerAnimRequest_,
-                  " locoState=", static_cast<int>(characterAnimator_.getLocomotion().getState()),
-                  " actState=", static_cast<int>(characterAnimator_.getActivity().getState()),
-                  " fwd=", fi.movingForward, " back=", fi.movingBackward,
-                  " strafeL=", fi.strafeLeft, " strafeR=", fi.strafeRight,
-                  " moving=", fi.moving, " sprinting=", fi.sprinting);
-        dbgLastAnim = animId;
-    }
-
-    if (shouldPlay) {
-        characterRenderer->playAnimation(characterInstanceId, animId, loop);
-        lastPlayerAnimRequest_ = animId;
-        lastPlayerAnimLoopRequest_ = loop;
+    auto* characterRenderer = renderer_->getCharacterRenderer();
+    auto* cameraController = renderer_->getCameraController();
+    const uint32_t characterInstanceId = renderer_->getCharacterInstanceId();
+    if (characterRenderer && cameraController && characterInstanceId > 0) {
+        characterRenderer->setLocomotionSpeed(characterInstanceId, cameraController->getLocomotionSpeed());
     }
 }
 
@@ -1216,14 +403,8 @@ void AnimationController::updateCharacterAnimation() {
 
 void AnimationController::updateFootsteps(float deltaTime) {
     footstepDriver_.update(deltaTime, renderer_, isMounted(), mountInstanceId_,
-                            taxiFlight_, isFootstepAnimationState());
-}
-
-// ── Activity SFX state tracking ──────────────────────────────────────────────
-
-void AnimationController::updateSfxState(float deltaTime) {
-    sfxStateDriver_.update(deltaTime, renderer_, isMounted(), taxiFlight_,
-                           footstepDriver_);
+                            taxiFlight_,
+                            renderer_->getCameraController() && renderer_->getCameraController()->isMoving());
 }
 
 } // namespace rendering

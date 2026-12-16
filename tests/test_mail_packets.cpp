@@ -1,6 +1,7 @@
 #include <catch_amalgamated.hpp>
 
 #include "core/application.hpp"
+#include "game/mail_template.hpp"
 #include "game/packet_parsers.hpp"
 #include "game/world_packets.hpp"
 
@@ -41,13 +42,34 @@ TEST_CASE("Auction mail subjects decode into localized-style item text", "[mail]
     CHECK(formatAuctionMailSubject(subject, "Test Boots") == "Auction expired: Test Boots");
 }
 
+TEST_CASE("Auction mail subjects are worded by the interface's global strings", "[mail][auction]") {
+    AuctionMailSubject subject;
+    REQUIRE(parseAuctionMailSubject("2589:0:5:1:1", subject));
+    const auto deDE = [](const char* key, const char* enUS) -> std::string {
+        if (std::string(key) == "AUCTION_REMOVED_MAIL_SUBJECT") return "Auktion abgebrochen: %s";
+        if (std::string(key) == "AUCTION_OUTBID_MAIL_SUBJECT") return "Höheres Gebot für %s";
+        return enUS;
+    };
+    // 4 and 5 share AUCTION_REMOVED_MAIL_SUBJECT.
+    CHECK(formatAuctionMailSubject(subject, "Leinenstoff", deDE) == "Auktion abgebrochen: Leinenstoff");
+    subject.response = 4;
+    CHECK(formatAuctionMailSubject(subject, "Leinenstoff", deDE) == "Auktion abgebrochen: Leinenstoff");
+    subject.response = 0;
+    CHECK(formatAuctionMailSubject(subject, "Leinenstoff", deDE) == "Höheres Gebot für Leinenstoff");
+    // A string the interface does not carry falls back to the English one.
+    subject.response = 6;
+    CHECK(formatAuctionMailSubject(subject, "Leinenstoff", deDE) == "Sale Pending: Leinenstoff");
+    const auto none = [](const char*, const char*) { return std::string(); };
+    CHECK(formatAuctionMailSubject(subject, "Leinenstoff", none) == "Sale Pending: Leinenstoff");
+}
+
 TEST_CASE("Auction mail invoice body decodes into a money breakdown", "[mail][auction]") {
     AuctionMailInvoice invoice;
 
     // Auction-won body: ownerGuid:bid:buyout, with the width-16 space padding
     // and trailing zero fields some cores append.
     REQUIRE(parseAuctionMailBody("           88a79:6000:6000:0:0:0:0", invoice));
-    CHECK(invoice.ownerGuidLow == 0x88a79);
+    CHECK(invoice.ownerGuid == 0x88a79);
     CHECK(invoice.bid == 6000);
     CHECK(invoice.buyout == 6000);
     CHECK(invoice.deposit == 0);
@@ -55,7 +77,7 @@ TEST_CASE("Auction mail invoice body decodes into a money breakdown", "[mail][au
 
     // Minimal three-field won body (legacy cores).
     REQUIRE(parseAuctionMailBody("1a2b:500:0", invoice));
-    CHECK(invoice.ownerGuidLow == 0x1a2b);
+    CHECK(invoice.ownerGuid == 0x1a2b);
     CHECK(invoice.bid == 500);
     CHECK(invoice.buyout == 0);
 
@@ -331,15 +353,14 @@ TEST_CASE("Vanilla auction list parses id-only enchant, no flags, no delay", "[a
     CHECK(packet.getRemainingSize() == 0);
 }
 
-// SMSG_ITEM_QUERY_SINGLE_RESPONSE comes in two shapes: some servers send
-// BuyCount between Flags2 and BuyPrice, some do not, and the client has to work
-// out which from the bytes. Guessing from InventoryType alone does not work - on
-// a server without BuyCount that read lands on AllowableClass, and a
-// class-restricted item's mask is a small, plausible-looking number. Priest-only
-// is 16, which is INVTYPE_CLOAK, so a priest robe claimed to be a cloak.
+// SMSG_ITEM_QUERY_SINGLE_RESPONSE has one shape in 3.3.5: Flags, Flags2,
+// BuyPrice, SellPrice, InventoryType, as the client reads the record - no
+// BuyCount. A class-restricted item's mask read one place early is a small,
+// plausible-looking number: priest-only is 16, INVTYPE_CLOAK, so a priest robe
+// read with a BuyCount claimed to be a cloak.
 namespace {
 
-// Everything up to and including Quality; identical in both layouts.
+// Everything up to and including Quality.
 void writeItemHeader(wowee::network::Packet& p, uint32_t entry) {
     p.writeUInt32(entry);
     p.writeUInt32(4);     // Class: Armor
@@ -353,7 +374,7 @@ void writeItemHeader(wowee::network::Packet& p, uint32_t entry) {
     p.writeUInt32(2);     // Quality: Uncommon
 }
 
-// The fields after InventoryType, which is what makes a wrong guess detectable.
+// The fields after InventoryType, which a read one place out would shift.
 void writeItemTail(wowee::network::Packet& p, uint32_t allowableClass) {
     p.writeUInt32(allowableClass);
     p.writeUInt32(0xFFFFFFFF);  // AllowableRace: all
@@ -365,19 +386,19 @@ void writeItemTail(wowee::network::Packet& p, uint32_t allowableClass) {
 
 } // namespace
 
-TEST_CASE("item query detects the BuyCount layout from more than one field",
+TEST_CASE("item query reads the price fields with no BuyCount",
           "[packet][item]") {
     using namespace wowee::game;
 
     constexpr uint32_t kPriestOnly = 16;   // the mask that reads as INVTYPE_CLOAK
     constexpr uint32_t kRobe = 20;
 
-    SECTION("server without BuyCount, class-restricted item") {
+    SECTION("a class-restricted item") {
         wowee::network::Packet p;
         writeItemHeader(p, 7048);
         p.writeUInt32(0);        // Flags
         p.writeUInt32(0);        // Flags2
-        p.writeUInt32(1000);     // BuyPrice   (no BuyCount on this server)
+        p.writeUInt32(1000);     // BuyPrice
         p.writeUInt32(250);      // SellPrice
         p.writeUInt32(kRobe);    // InventoryType
         writeItemTail(p, kPriestOnly);
@@ -390,41 +411,19 @@ TEST_CASE("item query detects the BuyCount layout from more than one field",
         CHECK(data.requiredLevel == 24);
     }
 
-    SECTION("server with BuyCount, same item") {
+    SECTION("an item usable by every class") {
         wowee::network::Packet p;
-        writeItemHeader(p, 7048);
-        p.writeUInt32(0);        // Flags
-        p.writeUInt32(0);        // Flags2
-        p.writeUInt32(1);        // BuyCount
-        p.writeUInt32(1000);     // BuyPrice
-        p.writeUInt32(250);      // SellPrice
-        p.writeUInt32(kRobe);    // InventoryType
-        writeItemTail(p, kPriestOnly);
+        writeItemHeader(p, 7049);
+        p.writeUInt32(0);
+        p.writeUInt32(0);
+        p.writeUInt32(1000);
+        p.writeUInt32(250);
+        p.writeUInt32(5);            // InventoryType: Chest
+        writeItemTail(p, 0xFFFFFFFF);  // all classes
 
         ItemQueryResponseData data;
         REQUIRE(ItemQueryResponseParser::parse(p, data));
-        CHECK(data.inventoryType == kRobe);
-        CHECK(data.allowableClass == kPriestOnly);
-        CHECK(data.itemLevel == 29);
-    }
-
-    SECTION("an item usable by every class still resolves either way") {
-        for (bool withBuyCount : {false, true}) {
-            wowee::network::Packet p;
-            writeItemHeader(p, 7049);
-            p.writeUInt32(0);
-            p.writeUInt32(0);
-            if (withBuyCount) p.writeUInt32(1);
-            p.writeUInt32(1000);
-            p.writeUInt32(250);
-            p.writeUInt32(5);            // InventoryType: Chest
-            writeItemTail(p, 0xFFFFFFFF);  // all classes
-
-            ItemQueryResponseData data;
-            INFO("withBuyCount: " << withBuyCount);
-            REQUIRE(ItemQueryResponseParser::parse(p, data));
-            CHECK(data.inventoryType == 5);
-        }
+        CHECK(data.inventoryType == 5);
     }
 }
 
@@ -447,7 +446,7 @@ TEST_CASE("A won auction's invoice carries the guid and the two prices",
     AuctionMailInvoice invoice;
     // Field zero is the other party's guid low in hex; the rest are copper.
     REQUIRE(parseAuctionMailBody("1a2b:5000:12000", invoice));
-    CHECK(invoice.ownerGuidLow == 0x1a2b);
+    CHECK(invoice.ownerGuid == 0x1a2b);
     CHECK(invoice.bid == 5000);
     CHECK(invoice.buyout == 12000);
     // No deposit and no cut: this is what tells the buyer's panel from the
@@ -460,7 +459,7 @@ TEST_CASE("A completed sale adds the deposit and the house's cut",
           "[mail][auction][invoice]") {
     AuctionMailInvoice invoice;
     REQUIRE(parseAuctionMailBody("ff:9000:9000:250:450", invoice));
-    CHECK(invoice.ownerGuidLow == 0xff);
+    CHECK(invoice.ownerGuid == 0xff);
     CHECK(invoice.bid == 9000);
     CHECK(invoice.buyout == 9000);
     CHECK(invoice.deposit == 250);
@@ -472,7 +471,7 @@ TEST_CASE("The guid field is padded on the wire and read anyway",
     AuctionMailInvoice invoice;
     // AzerothCore writes that field to width sixteen, space padded.
     REQUIRE(parseAuctionMailBody("            1a2b:5000:12000", invoice));
-    CHECK(invoice.ownerGuidLow == 0x1a2b);
+    CHECK(invoice.ownerGuid == 0x1a2b);
 }
 
 TEST_CASE("Fields past the fifth are ignored rather than refused",
@@ -496,4 +495,14 @@ TEST_CASE("A body that is not an invoice is refused", "[mail][auction][invoice]"
     CHECK_FALSE(parseAuctionMailBody("", invoice));
     // Decimal fields are decimal: hex only applies to the guid.
     CHECK_FALSE(parseAuctionMailBody("1a2b:5000:1f", invoice));
+}
+
+// A quest giver's letters had no subject in the inbox.
+TEST_CASE("a template letter's subject is its template's", "[mail]") {
+    using wowee::game::MailTemplateText;
+    using wowee::game::mailSubject;
+    const MailTemplateText text{"Man hat Euch wollig gemacht!", "..."};
+    CHECK(mailSubject("", &text) == text.subject);
+    CHECK(mailSubject("sent", &text) == text.subject);
+    CHECK(mailSubject("sent", nullptr) == "sent");
 }

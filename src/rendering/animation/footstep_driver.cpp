@@ -9,8 +9,7 @@
 #include "rendering/footprint_renderer.hpp"
 #include "audio/audio_coordinator.hpp"
 #include "audio/footstep_manager.hpp"
-#include "audio/mount_sound_manager.hpp"
-#include "audio/movement_sound_manager.hpp"
+#include "addons/lua_api_registrations.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -33,36 +32,15 @@ bool containsAnyToken(const std::string& text, std::initializer_list<const char*
     return false;
 }
 
-FootprintFallback fallbackForMount(audio::MountFamily family) {
-    switch (family) {
-        case audio::MountFamily::HORSE:
-        case audio::MountFamily::UNDEAD_HORSE:
-        case audio::MountFamily::RAM:
-        case audio::MountFamily::MECHANOSTRIDER:
-            return FootprintFallback::HOOF;
-        case audio::MountFamily::WOLF:
-        case audio::MountFamily::TIGER:
-            return FootprintFallback::PAW;
-        case audio::MountFamily::RAPTOR:
-        case audio::MountFamily::TALLSTRIDER:
-        case audio::MountFamily::DRAGON:
-            return FootprintFallback::CLAW;
-        case audio::MountFamily::KODO:
-            return FootprintFallback::CLOVEN;
-        case audio::MountFamily::UNKNOWN:
-            return FootprintFallback::BIPED;
-    }
-    return FootprintFallback::BIPED;
-}
-
 void spawnFootprint(Renderer* renderer, CharacterRenderer* characterRenderer,
                     uint32_t instanceId, bool leftFoot, FootprintFallback fallback) {
     auto* footprints = renderer->getFootprintRenderer();
     if (!footprints || !characterRenderer || instanceId == 0) return;
     std::string modelName;
     characterRenderer->getInstanceModelName(instanceId, modelName);
+    // Along the drawn feet: the body yaw, which strafing turns to the side.
     footprints->spawn(modelName, renderer->getCharacterPosition(),
-                      glm::radians(renderer->getCharacterYaw()), leftFoot, fallback);
+                      glm::radians(renderer->getCharacterBodyYaw()), leftFoot, fallback);
 }
 
 } // namespace
@@ -139,13 +117,9 @@ audio::FootstepSurface FootstepDriver::resolveFootstepSurface(Renderer* renderer
         return audio::FootstepSurface::WATER;
     }
 
-    auto* waterRenderer = renderer->getWaterRenderer();
-    if (waterRenderer) {
-        auto waterH = waterRenderer->getWaterHeightAt(p.x, p.y);
-        if (waterH && p.z < (*waterH + 0.25f)) {
-            cachedFootstepSurface_ = audio::FootstepSurface::WATER;
-            return audio::FootstepSurface::WATER;
-        }
+    if (liquid_query::atUnit(renderer->liquidWorld(), p, 0.25f)) {
+        cachedFootstepSurface_ = audio::FootstepSurface::WATER;
+        return audio::FootstepSurface::WATER;
     }
 
     auto* wmoRenderer = renderer->getWMORenderer();
@@ -182,14 +156,10 @@ audio::FootstepSurface FootstepDriver::resolveFootstepSurface(Renderer* renderer
 }
 
 void FootstepDriver::playWaterStepExtras(Renderer* renderer) const {
-    if (renderer->getAudioCoordinator()->getMovementSoundManager()) {
-        renderer->getAudioCoordinator()->getMovementSoundManager()->playWaterFootstep(audio::MovementSoundManager::CharacterSize::MEDIUM);
-    }
     auto* swimEffects = renderer->getSwimEffects();
-    auto* waterRenderer = renderer->getWaterRenderer();
-    if (swimEffects && waterRenderer) {
+    if (swimEffects) {
         const glm::vec3& characterPosition = renderer->getCharacterPosition();
-        auto wh = waterRenderer->getWaterHeightAt(characterPosition.x, characterPosition.y);
+        const auto wh = liquid_query::surfaceOverUnit(renderer->liquidWorld(), characterPosition, 0.25f);
         if (wh) {
             swimEffects->spawnFootSplash(characterPosition, *wh);
         }
@@ -197,6 +167,22 @@ void FootstepDriver::playWaterStepExtras(Renderer* renderer) const {
 }
 
 // ── Footstep update (moved from AnimationController::updateFootsteps) ────────
+
+// What prints a mount's model leaves where the data names none, and whether
+// it strides on two legs, by its model's path.
+void FootstepDriver::setMountModel(const std::string& modelPath) {
+    std::string path = modelPath;
+    for (char& ch : path) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    const auto has = [&](std::initializer_list<const char*> tokens) { return containsAnyToken(path, tokens); };
+    if (has({"tallstrider", "plainstrider", "hawkstrider"})) mountPrints_ = {FootprintFallback::CLAW, true};
+    else if (has({"wolf", "tiger", "nightsaber", "panther", "frostsaber"})) mountPrints_ = {FootprintFallback::PAW, false};
+    else if (has({"raptor"})) mountPrints_ = {FootprintFallback::CLAW, false};
+    else if (has({"kodo"})) mountPrints_ = {FootprintFallback::CLOVEN, false};
+    else if (has({"mechastrider", "mechanostrider"})) mountPrints_ = {FootprintFallback::HOOF, true};
+    else if (has({"ram", "horse"})) mountPrints_ = {FootprintFallback::HOOF, false};
+    else if (has({"dragon", "drake", "gryphon", "wyvern"})) mountPrints_ = {FootprintFallback::CLAW, true};
+    else mountPrints_ = {FootprintFallback::BIPED, false};
+}
 
 void FootstepDriver::update(float deltaTime, Renderer* renderer,
                              bool mounted, uint32_t mountInstanceId, bool taxiFlight,
@@ -214,6 +200,12 @@ void FootstepDriver::update(float deltaTime, Renderer* renderer,
     bool canPlayFootsteps = characterRenderer && characterInstanceId > 0 &&
         cameraController && cameraController->isThirdPerson() &&
         cameraController->isGrounded() && !cameraController->isSwimming();
+
+    // "showfootprints", and the reason a sweep for the name finds nothing to
+    // read: the setter keeps no value, it only flips bit 0x400 of a flag word
+    // that the step update then tests before a print is queued. A step's print
+    // is what is toggled here, never its sound.
+    const bool showPrints = addons::storedCVarValue("showfootprints", "1") != "0";
 
     if (canPlayFootsteps && mounted && mountInstanceId > 0 && !taxiFlight) {
         // Mount footsteps: use mount's animation for timing
@@ -243,27 +235,6 @@ void FootstepDriver::update(float deltaTime, Renderer* renderer,
                     return mountFootstepLastNormTime_ < eventNorm || eventNorm <= norm;
                 };
 
-                auto* mountSounds = renderer->getAudioCoordinator()->getMountSoundManager();
-                const auto family = mountSounds
-                    ? mountSounds->getCurrentMountFamily()
-                    : audio::MountFamily::UNKNOWN;
-
-                // Bank: hooves for horse-like mounts, heavy thuds for kodos,
-                // softened character steps for padded paws and everything else.
-                audio::FootstepBank bank = audio::FootstepBank::CHARACTER;
-                switch (family) {
-                    case audio::MountFamily::HORSE:
-                    case audio::MountFamily::UNDEAD_HORSE:
-                    case audio::MountFamily::RAM:
-                        bank = audio::FootstepBank::HORSE;
-                        break;
-                    case audio::MountFamily::KODO:
-                        bank = audio::FootstepBank::HEAVY;
-                        break;
-                    default:
-                        break;
-                }
-
                 // Beat timing: prefer the model's authored $FSD footfall
                 // keyframes (exact hoof-strike sync). Models without them fall
                 // back to a synthetic gait: quadrupeds gallop - four beats
@@ -281,22 +252,22 @@ void FootstepDriver::update(float deltaTime, Renderer* renderer,
                         }
                     }
                 } else {
-                    const bool biped = family == audio::MountFamily::MECHANOSTRIDER ||
-                                       family == audio::MountFamily::TALLSTRIDER ||
-                                       family == audio::MountFamily::DRAGON;
+                    const bool biped = mountPrints_.biped;
                     beat = biped
                         ? (crossed(0.25f) || crossed(0.75f))
                         : (crossed(0.05f) || crossed(0.20f) || crossed(0.35f) || crossed(0.50f));
                 }
 
                 if (beat) {
+                    // The sound is the mount model's $FSD, through its rider
+                    // (EntitySpawner::playUnitModelEvents); this leaves the
+                    // print and the splash.
                     const auto surface = resolveFootstepSurface(renderer);
-                    footstepManager->playMountFootstep(surface, bank);
                     if (surface == audio::FootstepSurface::WATER) {
                         playWaterStepExtras(renderer);
-                    } else {
+                    } else if (showPrints) {
                         spawnFootprint(renderer, characterRenderer, mountInstanceId,
-                                       nextMountFootLeft_, fallbackForMount(family));
+                                       nextMountFootLeft_, mountPrints_.shape);
                         nextMountFootLeft_ = !nextMountFootLeft_;
                     }
                 }
@@ -313,11 +284,12 @@ void FootstepDriver::update(float deltaTime, Renderer* renderer,
         if (characterRenderer->getAnimationState(characterInstanceId, animId, animTimeMs, animDurationMs) &&
             shouldTriggerFootstepEvent(animId, animTimeMs, animDurationMs,
                                        characterRenderer->getFootstepEventTimes(characterInstanceId))) {
+            // The sound is the model's $FSD (EntitySpawner::
+            // playUnitModelEvents); this leaves the print and the splash.
             auto surface = resolveFootstepSurface(renderer);
-            footstepManager->playFootstep(surface, cameraController->isSprinting());
             if (surface == audio::FootstepSurface::WATER) {
                 playWaterStepExtras(renderer);
-            } else {
+            } else if (showPrints) {
                 spawnFootprint(renderer, characterRenderer, characterInstanceId,
                                nextPlayerFootLeft_, FootprintFallback::BIPED);
                 nextPlayerFootLeft_ = !nextPlayerFootLeft_;

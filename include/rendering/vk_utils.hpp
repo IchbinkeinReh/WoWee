@@ -103,11 +103,67 @@ inline void destroyParticleResources(VkDevice device, VmaAllocator allocator,
     destroy(allocator, vertexBuffer, vertexAllocation);
 }
 
-// Buffer creation
+// Buffer creation. `pool`: a custom VMA pool to take it from (VK_NULL_HANDLE
+// for the default ones). A buffer of kDedicatedBytes or more has memory of its
+// own, so freeing it gives the memory back: in a shared block, what the
+// streaming placed beside it after it kept the block - some 800 MB of the
+// ray tracing's held on after it was switched off.
+inline constexpr VkDeviceSize kDedicatedBytes = 32ull << 20;
 AllocatedBuffer createBuffer(VmaAllocator allocator, VkDeviceSize size,
-    VkBufferUsageFlags usage, VmaMemoryUsage memoryUsage);
+    VkBufferUsageFlags usage, VmaMemoryUsage memoryUsage, VmaPool pool = VK_NULL_HANDLE);
 
 void destroyBuffer(VmaAllocator allocator, AllocatedBuffer& buffer);
+
+// Buffers the CPU writes and the GPU reads (VMA_MEMORY_USAGE_CPU_TO_GPU) on a
+// GPU with a small host-visible video memory window (the 214-256 MB "BAR"
+// heap of a discrete card without resizable BAR). Drivers report that heap as
+// wholly used, so VMA sees no budget there and gives every such buffer a
+// vkAllocateMemory of its own - some 5400 device-memory objects in Dalaran,
+// past the 4096 maxMemoryAllocationCount many drivers report. VkContext then
+// makes a custom pool of fixed-size blocks on that same memory type, and
+// these take their buffers from it: the same memory, far fewer objects.
+struct HostWritePool {
+    VmaAllocator allocator = VK_NULL_HANDLE;
+    VmaPool pool = VK_NULL_HANDLE;
+    uint32_t memoryType = 0;
+    VkMemoryPropertyFlags flags = 0;  ///< the memory type's property flags
+    VkBufferUsageFlags usage = 0;     ///< buffers of these usages (or fewer) can take the type
+    VkDeviceSize blockSize = 0;
+    uint32_t maxBlocks = 0;
+};
+/// Set once the allocator exists (pool VK_NULL_HANDLE: none - the GPU has no
+/// such window), and cleared again before the allocator goes.
+void setHostWritePool(const HostWritePool& pool);
+HostWritePool hostWritePool();
+/// How often a buffer found the pool full and it could not grow (the driver
+/// refused a block, or the cap); /mem.
+uint32_t hostWritePoolGrowthRefusals();
+
+/// vmaCreateBuffer, taking a CPU_TO_GPU buffer from the host-write pool when
+/// there is one and the buffer fits it; anything else - and whatever the pool
+/// cannot take (full, too big) - goes the default way, as before.
+VkResult createVmaBuffer(VmaAllocator allocator, const VkBufferCreateInfo* bufferInfo,
+                         const VmaAllocationCreateInfo* allocInfo, ::VkBuffer* buffer,
+                         VmaAllocation* allocation, VmaAllocationInfo* info);
+
+/// The last allocation createBuffer or createImage could not make for want
+/// of memory (VK_ERROR_OUT_OF_DEVICE_MEMORY or _HOST_MEMORY): which, how many
+/// bytes, and a serial that counts them, 0 for none yet. What turns the ray
+/// tracing off with a reason rather than leaving it half made.
+struct AllocationFailure {
+    VkResult result = VK_SUCCESS;
+    uint64_t bytes = 0;
+    uint64_t serial = 0;
+};
+AllocationFailure lastAllocationFailure();
+
+/// The same for the uploads alone - a staging buffer, or the buffer or image
+/// the data goes into, that could not be made (uploadBuffer, VkTexture's
+/// uploads, CubeTexture). An upload that fails leaves its owner without what
+/// it draws; the application takes it as the world not fitting in memory and
+/// goes back to the login screen rather than carry on with holes in it.
+AllocationFailure lastUploadFailure();
+void noteUploadFailure(uint64_t bytes);
 
 // Image creation
 AllocatedImage createImage(VkDevice device, VmaAllocator allocator,
@@ -167,16 +223,23 @@ AllocatedBuffer uploadBuffer(VkContext& ctx, const void* data, VkDeviceSize size
 /// The same, into a buffer that already exists.
 ///
 /// The staging buffer outlives the call. immediateSubmit does not submit while
-/// an upload batch is open - and one is open for the whole frame - so it
-/// records the copy and returns; destroying the source at that point frees
-/// memory the GPU has not read yet, and what lands in the target is whatever
-/// the allocator handed back. The grass field found that one: it came out of
-/// the copy in patches that popped in and out as it was rebuilt.
+/// an upload batch is open, so it records the copy and returns; destroying the
+/// source at that point frees memory the GPU has not read yet, and what lands
+/// in the target is whatever the allocator handed back. The grass field found
+/// that one: it came out of the copy in patches that popped in and out as it
+/// was rebuilt.
+///
+/// Inside a batch the staging goes with the batch, as uploadBuffer's does:
+/// freed once the batch's own fence has passed, and counted so the batch is
+/// submitted at all (a batch holding no staging is dropped unsubmitted). A
+/// frame slot's fence was not enough - the streaming finalize submits its
+/// batch before beginFrame, which frees the slot's queue after waiting for a
+/// frame that came before the batch.
 ///
 /// False when the staging buffer could not be made or mapped, in which case
-/// the target is untouched.
+/// the target is untouched. `targetOffset`: where in the target it lands.
 bool uploadIntoBuffer(VkContext& ctx, const void* data, VkDeviceSize size,
-    VkBuffer target);
+    VkBuffer target, VkDeviceSize targetOffset = 0);
 
 // Environment variable utility functions
 inline size_t envSizeMBOrDefault(const char* name, size_t defMb) {

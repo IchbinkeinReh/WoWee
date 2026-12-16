@@ -7,8 +7,15 @@
                   android:version="0x00401000" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- A foreground service keeps the session open while the app is in the
-         background; see WoweeSessionService. -->
+    <!-- The game data is in the app's own folder, which needs no permission.
+         Kept for a folder outside it (/sdcard/wowee) chosen with the
+         pre-launch screen older builds had: the access granted then still
+         lets the client open it by path (WoweeActivity.dataDir). Nothing asks
+         for it any more. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- The session stays open while the client is in the background: a
+         process holding a foreground service is not frozen, so its socket to
+         the world server is not dropped. See WoweeSessionService. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
@@ -21,6 +28,9 @@
         android:hardwareAccelerated="true"
         android:hasFragileUserData="true">
 
+        <!-- The launcher entry is the client itself, as on iOS: where there is
+             no game data it shows its own "Game data" screen (folder help and
+             a streaming server's address and key). -->
         <activity
             android:name="com.wowee.client.WoweeActivity"
             android:label="@string/app_name"
@@ -36,6 +46,9 @@
             </intent-filter>
         </activity>
 
+        <!-- Started and stopped by WoweeActivity only. specialUse, because
+             none of the named types (media, location, data sync...) is what
+             keeping a game connection open is. -->
         <service
             android:name="com.wowee.client.WoweeSessionService"
             android:exported="false"

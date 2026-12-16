@@ -1,56 +1,210 @@
 #include "game/combat_handler.hpp"
-#include "game/combat_log_event.hpp"
-#include "game/classic_combat_chat.hpp"
+#include "game/reaction_refresh.hpp"
+#include "game/spell_handler.hpp"
 #include "audio/ui_sound_manager.hpp"
 #include "addons/lua_api_registrations.hpp"
+#include "game/cast_failure_error.hpp"
+#include "game/cast_failure_names.hpp"
 #include "game/combat_text_filter.hpp"
+#include "game/threat_table.hpp"
+#include "game/unit_combat.hpp"
 #include "ui/framexml_takeover.hpp"
 #include "game/game_handler.hpp"
 #include "game/game_utils.hpp"
 #include "game/packet_parsers.hpp"
 #include "game/entity.hpp"
-#include "game/tab_target.hpp"
+#include "game/click_to_move.hpp"
+#include "game/nearest_enemy_filter.hpp"
 #include "game/update_field_table.hpp"
+#include "game/spell_unit_target.hpp"
 #include "game/opcode_table.hpp"
 #include "rendering/renderer.hpp"
 #include "audio/audio_coordinator.hpp"
-#include "audio/combat_sound_manager.hpp"
-#include "audio/activity_sound_manager.hpp"
 #include "audio/npc_voice_manager.hpp"
 #include "core/application.hpp"
 #include "core/coordinates.hpp"
 #include "core/logger.hpp"
 #include "network/world_socket.hpp"
+#include "game/interface_text.hpp"
+#include "pipeline/asset_manager.hpp"
 #include <algorithm>
 #include <cmath>
 #include <ctime>
+#include <iterator>
 #include <random>
 
 namespace wowee {
 namespace game {
 
 namespace {
-/// Who a unit is to the player, in the terms 1.12 splits its combat chat by.
-/// Another player counts as friendly unless the client knows otherwise, as
-/// the combat log event's flags take them.
-CombatRelation combatRelationOf(GameHandler& gh, uint64_t guid) {
-    if (guid == 0) return CombatRelation::Creature;
-    if (guid == gh.getPlayerGuid()) return CombatRelation::Self;
-    if (guid == gh.getPetGuid()) return CombatRelation::Pet;
-    if (gh.isInGroup()) {
-        for (const auto& m : gh.getPartyData().members) {
-            if (m.guid == guid) return CombatRelation::Party;
-        }
-    }
-    if ((guid >> 48) != 0) return CombatRelation::Creature;
-    const Unit* unit = gh.getUnitByGuid(guid);
-    return (unit && gh.unitReactionToPlayer(*unit) <= 3)
-        ? CombatRelation::HostilePlayer : CombatRelation::FriendlyPlayer;
+
+/// The client's clock.
+int64_t steadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
+
+float distanceSqTo(const MovementInfo& from, const Entity& to) {
+    const float dx = from.x - to.getX();
+    const float dy = from.y - to.getY();
+    const float dz = from.z - to.getZ();
+    return dx * dx + dy * dy + dz * dz;
+}
+
+/// The on-screen line for the pet's failed cast, as the client words it: its
+/// own ERR_PET_SPELL_* lines for the results it has one for, the cooldown and
+/// power lines, and otherwise the SPELL_FAILED_ text through
+/// ERR_SPELL_FAILED_S. What that names - an area, a focus object, a kind of
+/// item, a form, a mechanic - is named from the ids after the result, as
+/// SMSG_CAST_FAILED's are (cast_failure_names.hpp), and nothing is shown when
+/// it is not known.
+std::string petCastFailureMessage(const GameHandler& owner, uint32_t spellId, uint8_t result,
+                                  uint32_t miscArg, uint32_t miscArg2) {
+    const auto table = [&owner](const char* file) -> std::shared_ptr<pipeline::DBCFile> {
+        auto* am = owner.services().assetManager;
+        return am ? am->loadDBCOptional(file) : nullptr;
+    };
+    const auto named = [result](const std::string& name, const char* error = "ERR_SPELL_FAILED_S") -> std::string {
+        if (name.empty()) return {};
+        const std::string key = cast_failure::spellFailedKey(result);
+        const char* enUS = getSpellCastResultString(result);
+        const std::string text = chat_channels::luaFormat(interfaceGetText(key.c_str(), enUS ? enUS : "%s"), {name});
+        return chat_channels::luaFormat(interfaceString(error, "%s"), {text});
+    };
+    owner.loadSpellNameCache();
+    const auto row = owner.spellNameCacheRef().find(spellId);
+    const auto* spell = row != owner.spellNameCacheRef().end() ? &row->second : nullptr;
+    switch (result) {
+        case 0x65: return named(miscArg != 0 ? owner.getAreaName(miscArg) : std::string());
+        case 0x66: return named(miscArg != 0 ? std::string(owner.getSpellFocusName(miscArg)) : std::string());
+        case 0x1d: case 0x1e: case 0x1f:
+            return named(cast_failure::itemClassName(table("ItemSubClassMask.dbc").get(), table("ItemSubClass.dbc").get(),
+                                                     miscArg, miscArg2));
+        case 0x5e:
+            return named(spell ? cast_failure::formNames(table("SpellShapeshiftForm.dbc").get(), spell->stances, 1)
+                               : std::string(),
+                         "ERR_SPELL_FAILED_SHAPESHIFT_FORM_S");
+        case 0x93: return named(cast_failure::rowName(table("SpellMechanic.dbc").get(), miscArg));
+        case 0xac: {  // CUSTOM_ERROR: the interface's line for its id, "" for an id it has none for
+            const std::string key = "SPELL_FAILED_CUSTOM_ERROR_" + std::to_string(miscArg);
+            return chat_channels::luaFormat(interfaceString("ERR_SPELL_FAILED_S", "%s"),
+                                            {interfaceGetText(key.c_str(), key.c_str())});
+        }
+        case 0x01: return interfaceString("ERR_PET_SPELL_AFFECTING_COMBAT", "Your pet is in combat");
+        case 0x17: return interfaceString("ERR_PET_SPELL_DEAD", "Your pet is dead");
+        // Row 0x167: the client's GlobalStrings has no ERR_PET_SPELL_NOPATH, so it
+        // says nothing (and plays nothing) here.
+        case 0x38: return interfaceString("ERR_PET_SPELL_NOPATH", nullptr);
+        case 0x39: return interfaceString("ERR_PET_SPELL_NOT_BEHIND", "Your pet must be behind its target");
+        case 0x43: {
+            const auto attrs = owner.getSpellAttributes(spellId);
+            if (attrs && (*attrs & 0x10u) != 0)
+                return interfaceString("ERR_ABILITY_COOLDOWN", "Ability is not ready yet.");
+            return interfaceString("ERR_SPELL_COOLDOWN", "Spell is not ready yet.");
+        }
+        case 0x55: {  // by the spell's power type
+            static constexpr const char* kOutOf[][2] = {
+                {"ERR_OUT_OF_MANA", "Not enough mana"},   {"ERR_OUT_OF_RAGE", "Not enough rage"},
+                {"ERR_OUT_OF_FOCUS", "Not enough focus"}, {"ERR_OUT_OF_ENERGY", "Not enough energy"},
+                {"ERR_NOT_HAPPY_ENOUGH", nullptr},  // row 0x180, not in the client's GlobalStrings: silent
+                {"ERR_OUT_OF_RUNES", "Not enough runes"}, {"ERR_OUT_OF_RUNIC_POWER", "Not enough runic power"},
+            };
+            const int32_t power = spell ? static_cast<int32_t>(spell->powerType) : owner.getSpellData(spellId).powerType;
+            if (power == -2) return interfaceString("ERR_OUT_OF_HEALTH", "Not enough health");
+            if (power >= 0 && power < 7) return interfaceString(kOutOf[power][0], kOutOf[power][1]);
+            break;
+        }
+        case 0x61: return interfaceString("ERR_PET_SPELL_OUT_OF_RANGE", "Your pet is out of range");
+        case 0x67: return interfaceString("ERR_PET_SPELL_ROOTED", "Your pet can't move");
+        case 0x6d: return interfaceString("ERR_PET_SPELL_TARGETS_DEAD", "Your pet's target is dead");
+        default:
+            break;
+    }
+    // A SPELL_FAILED_ key the client's GlobalStrings lack words nothing.
+    const std::string key = cast_failure::spellFailedKey(result);
+    const char* enUS = getSpellCastResultString(result);
+    return chat_channels::luaFormat(interfaceString("ERR_SPELL_FAILED_S", "%s"),
+                                    {interfaceGetText(key.c_str(), enUS ? enUS : "Unknown reason")});
+}
+
+/// A pet spell's name as its learn lines give it, "Name (Rank)" where it has a
+/// rank.
+std::string petSpellNameWithRank(const GameHandler& owner, uint32_t spellId) {
+    const std::string& name = owner.getSpellName(spellId);
+    const std::string& rank = owner.getSpellRank(spellId);
+    return rank.empty() ? name : name + " (" + rank + ")";
+}
+
 }  // namespace
 
 CombatHandler::CombatHandler(GameHandler& owner)
     : owner_(owner) {}
+
+/// An event of a unit, queued once however often it comes.
+void CombatHandler::queueUnitEvent(const char* event, uint64_t guid) {
+    if (guid == 0) return;
+    std::pair<uint64_t, std::string> e{guid, event};
+    if (std::find(unitEvents_.begin(), unitEvents_.end(), e) == unitEvents_.end()) unitEvents_.push_back(std::move(e));
+}
+
+/// Once a frame: each is raised for every unit token its unit has, and not at
+/// all for a unit without one.
+void CombatHandler::raiseUnitEvents() {
+    const auto events = std::exchange(unitEvents_, {});
+    if (!owner_.addonEventCallbackRef()) return;
+    for (const auto& [guid, event] : events)
+        for (const auto& unitId : owner_.unitTokensForGuid(guid)) owner_.addonEventCallbackRef()(event, {unitId});
+}
+
+/// What a change of `unit`'s threat list calls for (threat_table.hpp).
+void CombatHandler::applyThreatChanges(uint64_t unit, const ThreatTable::Changes& c) {
+    for (const uint64_t guid : c.situations) queueUnitEvent("UNIT_THREAT_SITUATION_UPDATE", guid);
+    if (c.list) {
+        queueUnitEvent("UNIT_THREAT_LIST_UPDATE", unit);
+        owner_.noteUnitTooltip(unit);
+    }
+    for (const auto& [before, now] : c.floaters) raiseThreatFloater(unit, before, now);
+    if (!c.sounds.empty() && addons::storedCVarValue("threatPlaySounds", "1") != "0") {
+        if (auto* ac = owner_.services().audioCoordinator)
+            if (auto* sfx = ac->getUiSoundManager())
+                for (const uint32_t id : c.sounds) sfx->playById(id);
+    }
+    // The player new to a list while threat is shown and above level 13,
+    // tutorial 0x35.
+    if (std::find(c.joined.begin(), c.joined.end(), owner_.getPlayerGuid()) != c.joined.end() &&
+        threatWarningWanted() && owner_.getPlayerLevel() > 13)
+        owner_.triggerTutorial(0x35);
+}
+
+const ThreatTable* CombatHandler::getThreatTable(uint64_t unit) const {
+    const auto it = threatTables_.find(unit);
+    return it != threatTables_.end() ? &it->second : nullptr;
+}
+
+CombatHandler::ThreatSituation CombatHandler::threatSituation(uint64_t victim, uint64_t unit) const {
+    ThreatSituation out;
+    const auto mob = owner_.getEntityManager().getEntity(unit);
+    const ThreatTable* table = mob && mob->isUnit() ? getThreatTable(unit) : nullptr;
+    if (!table) return out;
+    out.standing = table->standing(victim);
+    bool inReach = false;
+    if (const auto it = owner_.getEntityManager().getEntity(victim); it && it->isUnit()) {
+        const auto& a = static_cast<const Unit&>(*mob);
+        const auto& b = static_cast<const Unit&>(*it);
+        const float reach = click_to_move::meleeReach(a.getCombatReach(), b.getCombatReach());
+        const float dx = a.getX() - b.getX(), dy = a.getY() - b.getY(), dz = a.getZ() - b.getZ();
+        inReach = dx * dx + dy * dy + dz * dz <= reach * reach;
+    }
+    out.scaledPercent = scaledThreatPercent(out.standing, inReach);
+    return out;
+}
+
+uint8_t CombatHandler::threatStatus(uint64_t victim) const {
+    uint8_t worst = 0;
+    for (const auto& [unit, table] : threatTables_) worst = worstThreatStatus(worst, table.standing(victim).status);
+    return worst;
+}
 
 /// The same rule the threat indicator uses, kept in step with it.
 ///
@@ -72,86 +226,69 @@ bool CombatHandler::threatWarningWanted() const {
 
 void CombatHandler::registerOpcodes(DispatchTable& table) {
     // ---- Combat clearing ----
-    table[Opcode::SMSG_ATTACKSWING_DEADTARGET] = [this](network::Packet& /*packet*/) {
-        autoAttacking_ = false;
-        autoAttackTarget_ = 0;
-    };
-    table[Opcode::SMSG_THREAT_CLEAR] = [this](network::Packet& /*packet*/) {
-        threatLists_.clear();
-        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("UNIT_THREAT_LIST_UPDATE", {});
+    // The client hands both of these.
+    table[Opcode::SMSG_ATTACKSWING_DEADTARGET] = [this](network::Packet& /*packet*/) { stopAutoAttack(); };
+    table[Opcode::SMSG_THREAT_CLEAR] = [this](network::Packet& packet) {
+        // A unit in the world.
+        if (!packet.hasRemaining(1)) return;
+        const uint64_t unitGuid = packet.readPackedGuid();
+        if (owner_.getEntityManager().getEntity(unitGuid)) clearThreat(unitGuid);
     };
     table[Opcode::SMSG_THREAT_REMOVE] = [this](network::Packet& packet) {
+        // Only for a unit in the world (mask 8); for any other the rest is
+        // skipped.
         if (!packet.hasRemaining(1)) return;
-        uint64_t unitGuid   = packet.readPackedGuid();
+        const uint64_t unitGuid = packet.readPackedGuid();
+        if (!owner_.getUnitByGuid(unitGuid)) { packet.skipAll(); return; }
         if (!packet.hasRemaining(1)) return;
-        uint64_t victimGuid = packet.readPackedGuid();
-        auto it = threatLists_.find(unitGuid);
-        if (it != threatLists_.end()) {
-            auto& list = it->second;
-            list.erase(std::remove_if(list.begin(), list.end(),
-                [victimGuid](const ThreatEntry& e){ return e.victimGuid == victimGuid; }),
-                list.end());
-            if (list.empty()) threatLists_.erase(it);
-        }
+        const uint64_t victimGuid = packet.readPackedGuid();
+        const auto it = threatTables_.find(unitGuid);
+        if (it == threatTables_.end()) return;
+        const auto changes = it->second.remove(victimGuid, owner_.getPlayerGuid());
+        if (it->second.entries().empty()) threatTables_.erase(it);
+        applyThreatChanges(unitGuid, changes);
     };
+    // The attack stopped as the player stops it.
     table[Opcode::SMSG_CANCEL_COMBAT] = [this](network::Packet& /*packet*/) {
-        autoAttacking_ = false;
-        autoAttackTarget_ = 0;
-        autoAttackRequested_ = false;
-        autoAttackRetryPending_ = false;
+        stopAutoAttack();
         hostileAttackers_.clear();
     };
 
     // ---- Attack/combat delegates ----
     table[Opcode::SMSG_ATTACKSTART] = [this](network::Packet& packet) { handleAttackStart(packet); };
     table[Opcode::SMSG_ATTACKSTOP] = [this](network::Packet& packet) { handleAttackStop(packet); };
+    // The same packet under another opcode: the client compares for 0x261 and
+    // jumps into its SMSG_ATTACKSTOP case, so the two read and do alike.
+    table[Opcode::SMSG_COMBAT_EVENT_FAILED] = [this](network::Packet& packet) { handleAttackStop(packet); };
+    // Kept, and said by updateAutoAttack.
     table[Opcode::SMSG_ATTACKSWING_NOTINRANGE] = [this](network::Packet& /*packet*/) {
-        autoAttackOutOfRange_ = true;
-        if (autoAttackRangeWarnCooldown_ <= 0.0f) {
-            owner_.raiseUiError("Target is too far away.");
-            autoAttackRangeWarnCooldown_ = 1.25f;
-        }
+        swingRefusal_.refused(SwingRefusal::Why::Distance, steadyMs());
     };
+    // Reported, not corrected: the facing is the player's. Turned to the target
+    // here, the character running away from something with the attack still on
+    // was spun round to face it each time the server said so.
     table[Opcode::SMSG_ATTACKSWING_BADFACING] = [this](network::Packet& /*packet*/) {
-        // Reported, not corrected. This used to turn the character to face the
-        // target, which is not something the server may do to a player: the
-        // facing is the player's. Running away from something with auto-attack
-        // still on had the server say "not facing" every swing timer and the
-        // character spin round to face it each time, fighting the player for
-        // control of their own heading.
-        //
-        // The real client says so and leaves the heading alone - the swing
-        // simply does not land until the player turns back.
-        if (autoAttackRangeWarnCooldown_ <= 0.0f) {
-            owner_.raiseUiError("You are facing the wrong way!");
-            autoAttackRangeWarnCooldown_ = 1.25f;
-        }
+        swingRefusal_.refused(SwingRefusal::Why::Facing, steadyMs());
     };
-    table[Opcode::SMSG_ATTACKSWING_NOTSTANDING] = [this](network::Packet& /*packet*/) {
-        autoAttackOutOfRange_ = false;
-        autoAttackOutOfRangeTime_ = 0.0f;
-        if (autoAttackRangeWarnCooldown_ <= 0.0f) {
-            owner_.raiseUiError("You need to stand up to fight.");
-            autoAttackRangeWarnCooldown_ = 1.25f;
-        }
-    };
+    // Opcode 0x147, "not standing", has no case.
+    table[Opcode::SMSG_ATTACKSWING_NOTSTANDING] = [](network::Packet& packet) { packet.skipAll(); };
     table[Opcode::SMSG_ATTACKSWING_CANT_ATTACK] = [this](network::Packet& /*packet*/) {
+        // The swing stops and nothing is said: the client hands this, which
+        // ends the attack and only plays a voice line. This was an English
+        // line.
         stopAutoAttack();
-        if (autoAttackRangeWarnCooldown_ <= 0.0f) {
-            owner_.raiseUiError("You can't attack that.");
-            autoAttackRangeWarnCooldown_ = 1.25f;
-        }
     };
     table[Opcode::SMSG_ATTACKERSTATEUPDATE] = [this](network::Packet& packet) { handleAttackerStateUpdate(packet); };
     table[Opcode::SMSG_AI_REACTION] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(12)) return;
         uint64_t guid = packet.readUInt64();
         uint32_t reaction = packet.readUInt32();
-        if (reaction == 2 && owner_.npcAggroCallbackRef()) {
-            auto entity = owner_.getEntityManager().getEntity(guid);
-            if (entity)
-                owner_.npcAggroCallbackRef()(guid, glm::vec3(entity->getX(), entity->getY(), entity->getZ()));
-        }
+        // The client's handler asks one thing per reaction and nothing else: a
+        // HATE reaction the unit's PreAggro sound slot, an UNFRIENDLY one its
+        // Aggro voice line. Both are asked of the unit, so the packet's own two
+        // values are all there is to hand on.
+        if (owner_.unitReactionSoundCallbackRef())
+            owner_.unitReactionSoundCallbackRef()(guid, reaction);
     };
     table[Opcode::SMSG_SPELLNONMELEEDAMAGELOG] = [this](network::Packet& packet) { handleSpellDamageLog(packet); };
     table[Opcode::SMSG_SPELLHEALLOG] = [this](network::Packet& packet) { handleSpellHealLog(packet); };
@@ -166,6 +303,21 @@ void CombatHandler::registerOpcodes(DispatchTable& table) {
         uint32_t dmg         = packet.readUInt32();
         uint32_t envAbs      = packet.readUInt32();
         uint32_t envRes      = packet.readUInt32();
+        // Nothing for a victim not a unit in sight.
+        if (const auto victim = owner_.getEntityManager().getEntity(victimGuid); !victim || !victim->isUnit()) {
+            packet.skipAll();
+            return;
+        }
+        // The combat log has it for anyone.
+        owner_.combatLogFeed().environmental(victimGuid, envType, static_cast<int32_t>(dmg),
+                                             static_cast<int32_t>(envAbs), static_cast<int32_t>(envRes));
+        // UNIT_COMBAT when it is the player's own: a WOUND in the school the
+        // damage type names.
+        if (victimGuid == owner_.getPlayerGuid() && (dmg != 0 || envAbs != 0 || envRes != 0)) {
+            const auto school = static_cast<int32_t>(unit_combat::environmentSchoolMask(envType));
+            owner_.fireUnitCombat(victimGuid, "WOUND", static_cast<int32_t>(dmg), school,
+                                  unit_combat::hitInfoFromLog(envAbs, envRes, 0, false));
+        }
         if (victimGuid == owner_.getPlayerGuid()) {
             // Environmental damage: pass envType via powerType field for display differentiation
             if (dmg > 0)
@@ -195,71 +347,25 @@ void CombatHandler::registerOpcodes(DispatchTable& table) {
         const bool hasVictimGuid = (op == Opcode::SMSG_HIGHEST_THREAT_UPDATE);
         table[op] = [this, hasVictimGuid](network::Packet& packet) {
             if (!packet.hasRemaining(1)) return;
-            uint64_t unitGuid = packet.readPackedGuid();
+            const uint64_t unitGuid = packet.readPackedGuid();
+            std::optional<uint64_t> victim;
             if (hasVictimGuid) {
                 if (!packet.hasRemaining(1)) return;
-                (void)packet.readPackedGuid();  // the new highest-threat target
+                victim = packet.readPackedGuid();
             }
             if (!packet.hasRemaining(4)) return;
-            uint32_t cnt = packet.readUInt32();
-            if (cnt > 100) { packet.skipAll(); return; } // sanity
-            std::vector<ThreatEntry> list;
-            list.reserve(cnt);
+            const uint32_t cnt = packet.readUInt32();
+            std::vector<std::pair<uint64_t, int32_t>> threats;
             for (uint32_t i = 0; i < cnt; ++i) {
                 if (!packet.hasRemaining(1)) return;
-                ThreatEntry entry;
-                entry.victimGuid = packet.readPackedGuid();
+                const uint64_t guid = packet.readPackedGuid();
                 if (!packet.hasRemaining(4)) return;
-                entry.threat = packet.readUInt32();
-                list.push_back(entry);
+                threats.emplace_back(guid, static_cast<int32_t>(packet.readUInt32()));
             }
-            // Sort descending by threat so highest is first
-            std::sort(list.begin(), list.end(),
-                [](const ThreatEntry& a, const ThreatEntry& b){ return a.threat > b.threat; });
-            // Play Aggro Sounds, which the panel offers and nothing read -
-            // here or in the interface. The threat indicator FrameXML draws is
-            // silent by design; in the real client the warning noise is the
-            // client's, which is why nothing in this tree ever made it.
-            //
-            // The sound marks the moment the player becomes the one being
-            // fought, not every update while they are: the list arrives on
-            // every threat change and a warning per packet would be a siren.
-            const bool topNow = !list.empty() &&
-                                list.front().victimGuid == owner_.getPlayerGuid();
-            const bool topBefore = playerTopThreatOn_.count(unitGuid) != 0;
-            if (topNow != topBefore) {
-                if (topNow) playerTopThreatOn_.insert(unitGuid);
-                else        playerTopThreatOn_.erase(unitGuid);
-                if (topNow && threatWarningWanted() &&
-                    addons::storedCVarValue("threatPlaySounds", "0") != "0") {
-                    if (auto* ac = owner_.services().audioCoordinator) {
-                        if (auto* sfx = ac->getUiSoundManager()) sfx->playError();
-                    }
-                }
-            }
-
-            threatLists_[unitGuid] = std::move(list);
-            if (!owner_.addonEventCallbackRef()) return;
-            auto fire = owner_.addonEventCallbackRef();
-            // The list changed, and separately: whether each unit on it is
-            // tanking. They are different events and unit frames read the
-            // second one - UnitFrameThreatIndicator_OnEvent is registered for
-            // UNIT_THREAT_SITUATION_UPDATE alone, and it is what puts the aggro
-            // border on a frame. It was never fired, so no frame ever showed
-            // one, and the list it would have been read from was misparsed
-            // anyway.
-            fire("UNIT_THREAT_LIST_UPDATE", {owner_.guidToUnitId(unitGuid)});
-            // Named per unit, because the indicator compares the argument
-            // against its own frame's unit and ignores anything else. Every
-            // unit on the list that the interface has a token for, plus the mob
-            // itself - a target frame's indicator is fed by the player's
-            // situation against the target, so both ends have to be told.
-            for (const ThreatEntry& e : threatLists_[unitGuid]) {
-                const std::string who = owner_.guidToUnitId(e.victimGuid);
-                if (!who.empty()) fire("UNIT_THREAT_SITUATION_UPDATE", {who});
-            }
-            if (const std::string mob = owner_.guidToUnitId(unitGuid); !mob.empty())
-                fire("UNIT_THREAT_SITUATION_UPDATE", {mob});
+            // A unit that is not in the world has no list.
+            const auto mob = owner_.getEntityManager().getEntity(unitGuid);
+            if (!mob || !mob->isUnit()) return;
+            applyThreatChanges(unitGuid, threatTables_[unitGuid].update(victim, threats, owner_.getPlayerGuid()));
         };
     }
 
@@ -270,6 +376,7 @@ void CombatHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_HEALTH_UPDATE] = [this](network::Packet& p) { handleHealthUpdate(p); };
     table[Opcode::SMSG_POWER_UPDATE] = [this](network::Packet& p) { handlePowerUpdate(p); };
     table[Opcode::SMSG_UPDATE_COMBO_POINTS] = [this](network::Packet& p) { handleUpdateComboPoints(p); };
+    table[Opcode::SMSG_PET_UPDATE_COMBO_POINTS] = [this](network::Packet& p) { handlePetUpdateComboPoints(p); };
     table[Opcode::SMSG_PVP_CREDIT] = [this](network::Packet& p) { handlePvpCredit(p); };
     table[Opcode::SMSG_PROCRESIST] = [this](network::Packet& p) { handleProcResist(p); };
 
@@ -296,95 +403,147 @@ void CombatHandler::registerOpcodes(DispatchTable& table) {
 // Auto-attack
 // ============================================================
 
-void CombatHandler::startAutoAttack(uint64_t targetGuid) {
+bool CombatHandler::startAutoAttack(uint64_t targetGuid) {
     // Can't attack yourself
-    if (targetGuid == owner_.getPlayerGuid()) return;
-    if (targetGuid == 0) return;
+    if (targetGuid == owner_.getPlayerGuid()) return false;
+    if (targetGuid == 0) return false;
 
-    // Assist Attack: swinging at a friendly unit attacks whatever they are
-    // fighting instead. The panel offers this and nothing read it, so an
-    // attack on an ally was simply sent and refused by the server - a tank
-    // pressing attack with a healer selected got nothing and no reason for it.
-    //
-    // Only when the friend has a target of their own, and only when that
-    // target is hostile: assisting somebody who is fighting nothing, or who
-    // has a friendly unit selected, would turn one refusal into another.
-    if (addons::storedCVarValue("assistAttack", "0") != "0") {
-        auto entity = owner_.getEntityManager().getEntity(targetGuid);
-        if (auto* unit = dynamic_cast<Unit*>(entity.get())) {
-            if (!unit->isHostile() && !isAggressiveTowardPlayer(targetGuid)) {
-                const uint64_t theirTarget = unitTargetGuid(entity);
-                auto their = owner_.getEntityManager().getEntity(theirTarget);
-                auto* theirUnit = dynamic_cast<Unit*>(their.get());
-                if (theirUnit && (theirUnit->isHostile() ||
-                                  isAggressiveTowardPlayer(theirTarget))) {
-                    targetGuid = theirTarget;
-                } else {
-                    return;   // nothing of theirs worth swinging at
-                }
-            }
-        }
-    }
-
-    // Client-side range gate to avoid starting "swing forever" loops when
-    // target is already clearly out of range.
-    if (auto target = owner_.getEntityManager().getEntity(targetGuid)) {
-        float dx = owner_.movementInfoRef().x - target->getLatestX();
-        float dy = owner_.movementInfoRef().y - target->getLatestY();
-        float dz = owner_.movementInfoRef().z - target->getLatestZ();
-        float dist3d = std::sqrt(dx * dx + dy * dy + dz * dz);
-        // Use longer range limit when a ranged weapon is equipped
-        const auto& rangedSlot = owner_.getInventory().getEquipSlot(game::EquipSlot::RANGED);
-        bool hasRangedWeapon = !rangedSlot.empty() &&
-            (rangedSlot.item.inventoryType == game::InvType::RANGED_BOW ||
-             rangedSlot.item.inventoryType == game::InvType::RANGED_GUN ||
-             rangedSlot.item.inventoryType == game::InvType::THROWN);
-        float maxRange = hasRangedWeapon ? 40.0f : 8.0f;
-        if (dist3d > maxRange) {
-            if (autoAttackRangeWarnCooldown_ <= 0.0f) {
-                owner_.raiseUiError("Target is too far away.");
-                autoAttackRangeWarnCooldown_ = 1.25f;
-            }
+    // What the player's own state forbids, said as the client says it, in its
+    // order: dead (ERR_ATTACK_DEAD); charmed by someone else; then
+    // UNIT_FIELD_FLAGS stunned (0x40000), pacified (0x20000), fleeing
+    // (0x800000) and confused (0x400000). Each looks for the aura behind it
+    //  and, where
+    // that aura has a mechanic, names it with ERR_ATTACK_PREVENTED_BY_MECHANIC_S
+    // - "UNKNOWN" for a mechanic SpellMechanic.dbc has no row for.
+    const auto refuse = [&](std::initializer_list<uint32_t> auraTypes, const char* key, const char* enUS) {
+        const uint32_t mechanic = owner_.playerAuraMechanic(auraTypes);
+        if (mechanic == 0) {
+            owner_.addUIError(interfaceString(key, enUS));
             return;
         }
+        const std::string* name = owner_.getSpellMechanicName(mechanic);
+        owner_.addUIError(chat_channels::luaFormat(
+            interfaceString("ERR_ATTACK_PREVENTED_BY_MECHANIC_S", "Can't attack while %s."),
+            {name ? *name : std::string("UNKNOWN")}));
+    };
+    if (owner_.isPlayerDead() || owner_.isPlayerGhost()) {
+        owner_.addUIError(interfaceString("ERR_ATTACK_DEAD", "You can't attack while dead."));
+        return false;
+    }
+    if (auto self = owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) {
+        const uint16_t charmedBy = fieldIndex(UF::UNIT_FIELD_CHARMEDBY);
+        const uint64_t charmer = charmedBy == 0xFFFF ? 0
+            : (static_cast<uint64_t>(self->getField(static_cast<uint16_t>(charmedBy + 1))) << 32) |
+                  self->getField(charmedBy);
+        if (charmer != 0 && charmer != owner_.getPlayerGuid()) {
+            refuse({6u, 177u, 2u}, "ERR_ATTACK_CHARMED", "You can't attack while charmed.");
+            return false;
+        }
+        const uint16_t flagsIdx = fieldIndex(UF::UNIT_FIELD_FLAGS);
+        const uint32_t flags = flagsIdx == 0xFFFF ? 0 : self->getField(flagsIdx);
+        if ((flags & 0x00040000u) != 0) {
+            refuse({12u}, "ERR_ATTACK_STUNNED", "You can't attack while stunned.");
+            return false;
+        }
+        if ((flags & 0x00020000u) != 0) {
+            refuse({25u, 60u}, "ERR_ATTACK_PACIFIED", "You can't attack while pacified.");
+            return false;
+        }
+        if ((flags & 0x00800000u) != 0) {
+            refuse({7u}, "ERR_ATTACK_FLEEING", "You can't attack while fleeing.");
+            return false;
+        }
+        if ((flags & 0x00400000u) != 0) {
+            refuse({5u}, "ERR_ATTACK_CONFUSED", "You can't attack while confused.");
+            return false;
+        }
+        // Then a channel in progress (UNIT_CHANNEL_SPELL): no attack starts
+        // while one runs, and ERR_ATTACK_CHANNEL says so when the channel is
+        // one an attack would break (ChannelInterruptFlags 0x1000).
+        const uint16_t channelIdx = fieldIndex(UF::UNIT_CHANNEL_SPELL);
+        if (const uint32_t channel = channelIdx == 0xFFFF ? 0 : self->getField(channelIdx); channel != 0) {
+            const auto& cache = owner_.spellNameCacheRef();
+            if (const auto it = cache.find(channel); it != cache.end()) {
+                if ((it->second.channelInterruptFlags & 0x1000u) != 0)
+                    owner_.addUIError(interfaceString("ERR_ATTACK_CHANNEL", "You can't attack while channeling."));
+                return false;
+            }
+        }
     }
 
-    // Only dismount once this is a valid attack attempt. Doing it before the
-    // target/range gate knocked the player off a mount even though no combat
-    // request was sent.
+    // assistAttack is read only by AssistUnit; the client has no assist
+    // redirection of its own (T503).
+
+    // From a mount: out of the swing's reach it is refused, and the player
+    // stays mounted; in it, down they get. On foot it is asked for at any
+    // distance, and the server says where it is too far.
     //
     // Never in the air, unless Auto Dismount in Flight asks for it: a hostile
     // right-clicked from a flying mount dropped the player out of the sky.
+    const auto victim = std::dynamic_pointer_cast<Unit>(owner_.getEntityManager().getEntity(targetGuid));
+    const auto me = std::dynamic_pointer_cast<Unit>(owner_.getEntityManager().getEntity(owner_.getPlayerGuid()));
     if (owner_.isMounted()) {
         if (owner_.isPlayerFlying() && !owner_.isTaxiMountActive() &&
             addons::storedCVarValue("autoDismountFlying", "0") == "0") {
-            owner_.addUIError("You can't do that while flying.");
-            return;
+            // ERR_ATTACK_MOUNTED, as the client refuses an attack it will not
+            // dismount for. This was English.
+            owner_.addUIError(interfaceString("ERR_ATTACK_MOUNTED", "Can't attack while mounted."));
+            return false;
+        }
+        if (victim && me) {
+            const uint32_t ranged = owner_.autoRangedAttackSpell();
+            auto* sh = owner_.getSpellHandler();
+            const float reach = ranged != 0 && sh
+                                    ? sh->spellReachAt(ranged, owner_.getPlayerGuid(), targetGuid).max
+                                    : click_to_move::meleeReach(me->getCombatReach(), victim->getCombatReach());
+            if (reach * reach < distanceSqTo(owner_.movementInfoRef(), *victim)) {
+                owner_.raiseUiError(interfaceString("ERR_OUT_OF_RANGE", "Out of range."));
+                return true;
+            }
         }
         owner_.dismount();
     }
+    // One that may not be attacked now ends a running attack and starts none.
+    if (!victim || !me) return true;
+    if (!unit_target::mayAttackNow(owner_.isPlayerDead(), owner_.isMounted(), true, victim->getHealth(),
+                                   victim->getDynamicFlags(),
+                                   owner_.unitMayAttack(owner_.getPlayerGuid(), targetGuid))) {
+        if (attack_.attacking()) stopAutoAttack();
+        return true;
+    }
+    // The player's pending ranged casts (Attributes 0x2) are cancelled, the
+    // server told of one with a cast time; then up from a seat, and the one
+    // attacked is the target.
+    if (auto* sh = owner_.getSpellHandler()) sh->cancelPendingCasts(0x2u);
+    if (owner_.getStandState() != 0) owner_.setStandState(0);
+    setTarget(targetGuid);
 
-    autoAttackRequested_ = true;
-    autoAttackRetryPending_ = true;
-    // Keep combat animation/state server-authoritative. We only flip autoAttacking
-    // on SMSG_ATTACKSTART where attackerGuid == playerGuid.
-    autoAttacking_ = false;
-    autoAttackTarget_ = targetGuid;
-    autoAttackOutOfRange_ = false;
-    autoAttackOutOfRangeTime_ = 0.0f;
-    autoAttackResendTimer_ = 0.0f;
+    // While one of the player's own casts in progress is one an attack would
+    // interrupt (Spell.dbc InterruptFlags 0x8), the attack start the client
+    // sends no CMSG_ATTACKSWING and starts nothing, unless an attack is already
+    // under way. Nothing sends the held swing when the cast ends: none of the
+    // client's callers is reached from a cast finishing, so the player asks
+    // again.
+    if (!attack_.attacking() && owner_.isCasting() && !owner_.isChanneling()) {
+        owner_.loadSpellNameCache();
+        const auto& cache = owner_.spellNameCacheRef();
+        if (const auto it = cache.find(owner_.getCurrentCastSpellId());
+            it != cache.end() && (it->second.interruptFlags & 0x8u) != 0)
+            return true;
+    }
+
     // Face the target, once, on the command to attack it. This is the only
     // place combat turns the player: it used to be re-aimed every fifth of a
     // second for as long as the attack lasted.
     //
-    // Only with the Combat page's debug setting on. The original client does
+    // Only with the Combat page's debug setting on. The client does
     // not turn the player at all; attacking something behind them is refused
     // until they face it themselves.
     auto target = owner_.isAutoFaceTarget() ? owner_.getEntityManager().getEntity(targetGuid)
                                             : nullptr;
     if (target) {
-        const float toTargetX = target->getLatestX() - owner_.movementInfoRef().x;
-        const float toTargetY = target->getLatestY() - owner_.movementInfoRef().y;
+        const float toTargetX = target->getX() - owner_.movementInfoRef().x;
+        const float toTargetY = target->getY() - owner_.movementInfoRef().y;
         if (std::abs(toTargetX) > 0.01f || std::abs(toTargetY) > 0.01f) {
             owner_.movementInfoRef().orientation = std::atan2(-toTargetY, toTargetX);
             if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
@@ -392,43 +551,109 @@ void CombatHandler::startAutoAttack(uint64_t targetGuid) {
             }
         }
     }
-    if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
-        auto packet = AttackSwingPacket::build(targetGuid);
-        owner_.getSocket()->send(packet);
+    // None while one is on or asked for, unless its stop is.
+    if (attack_.maySwing() && owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
+        owner_.getSocket()->send(AttackSwingPacket::build(targetGuid));
+        attack_.swingSent(targetGuid);
     }
+    // Swinging ends a repeating shot, the server told.
+    owner_.stopAutoRepeat(true);
     LOG_INFO("Starting auto-attack on 0x", std::hex, targetGuid, std::dec);
+    return true;
 }
 
 void CombatHandler::stopAutoAttack() {
-    if (!autoAttacking_ && !autoAttackRequested_) return;
-    autoAttackRequested_ = false;
-    autoAttacking_ = false;
-    autoAttackRetryPending_ = false;
-    autoAttackTarget_ = 0;
-    autoAttackOutOfRange_ = false;
-    autoAttackOutOfRangeTime_ = 0.0f;
-    autoAttackResendTimer_ = 0.0f;
-    if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
-        auto packet = AttackStopPacket::build();
-        owner_.getSocket()->send(packet);
+    // With autoRangedCombat on, an attack stopped stops Auto Shot with it - the
+    // repeating spell the client recorded off a spell carrying AttributesEx4
+    // 0x01000000 - whether or not a swing was going.
+    if (const uint32_t repeating = owner_.autoRepeatSpellId();
+        repeating != 0 && addons::storedCVarValue("autoRangedCombat", "1") != "0") {
+        const auto& cache = owner_.spellNameCacheRef();
+        if (const auto it = cache.find(repeating);
+            it != cache.end() && (it->second.attrEx4 & 0x01000000u) != 0) {
+            owner_.stopAutoRepeat(true);
+        }
     }
+    if (!attack_.mayStop()) return;
+    sendAttackStop();
+    // A cast waiting on the next swing (Attributes 0x404) is cancelled with
+    // CMSG_CANCEL_CAST.
+    if (auto* sh = owner_.getSpellHandler()) sh->cancelPendingCasts(0x404u);
     LOG_INFO("Stopping auto-attack");
-    if (owner_.addonEventCallbackRef())
-        owner_.addonEventCallbackRef()("PLAYER_LEAVE_COMBAT", {});
+    // The stop's tutorials.
+    for (uint32_t id : attackStops_.note(owner_.getPlayerLevel(), owner_.tutorials())) owner_.triggerTutorial(id);
+}
+
+// The attack itself ends with the server's SMSG_ATTACKSTOP.
+void CombatHandler::sendAttackStop() {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) {
+        attack_.stopped();
+        return;
+    }
+    owner_.getSocket()->send(AttackStopPacket::build());
+    attack_.stopSent();
 }
 
 // ============================================================
 // Combat text
 // ============================================================
 
+namespace {
+// The kinds of combat text that take health from their target.
+bool combatTextIsDamage(CombatTextEntry::Type type) {
+    switch (type) {
+        case CombatTextEntry::MELEE_DAMAGE:
+        case CombatTextEntry::SPELL_DAMAGE:
+        case CombatTextEntry::CRIT_DAMAGE:
+        case CombatTextEntry::PERIODIC_DAMAGE:
+        case CombatTextEntry::ENVIRONMENTAL:
+        case CombatTextEntry::GLANCING:
+        case CombatTextEntry::CRUSHING:
+            return true;
+        default:
+            return false;
+    }
+}
+}  // namespace
+
 void CombatHandler::addCombatText(CombatTextEntry::Type type, int32_t amount, uint32_t spellId, bool isPlayerSource, uint8_t powerType,
-                                  uint64_t srcGuid, uint64_t dstGuid) {
-    // The panel's filters, before anything is built or announced. The mapping
-    // lives in combat_text_filter.hpp so it can be tested without a settings
-    // store; only the lookup is here.
-    const auto rule = combatTextFilterFor(type, isPlayerSource, srcGuid, dstGuid,
-                                          owner_.getPetGuid(), owner_.getTargetGuid());
-    if (rule.cvar && addons::storedCVarValue(rule.cvar, rule.fallback) == "0") return;
+                                  uint64_t srcGuid, uint64_t dstGuid, bool spellFlag, bool periodic) {
+    // A hit that did the player damage (playerDamageHits), before the
+    // filters: the player is its target (by guid, or by no target given and
+    // the player not its source), and it took health.
+    if (amount > 0 && combatTextIsDamage(type) &&
+        (dstGuid == owner_.getPlayerGuid() || (dstGuid == 0 && !isPlayerSource))) {
+        ++playerDamageHits_;
+    }
+    // Over the world, only what the client would draw, under their settings
+    // (combat_text_filter.hpp). The rest - what happens to the character - is
+    // Blizzard_CombatText's, and the log and UNIT_COMBAT below are not filtered
+    // by these.
+    bool floater = false;
+    uint32_t floaterArgb = 0;
+    if (dstGuid != 0) {
+        const auto on = [](const char* cvar) { return addons::storedCVarValue(cvar, "1") != "0"; };
+        FloaterSettings settings;
+        settings.combatDamage = on("CombatDamage");
+        settings.periodicSpells = on("CombatLogPeriodicSpells");
+        settings.petMeleeDamage = on("PetMeleeDamage");
+        settings.petSpellDamage = on("PetSpellDamage");
+        settings.combatHealing = on("CombatHealing");
+        // A swing: no maker's flag, and no spell or a weapon one.
+        bool meleeLike = false;
+        if (!spellFlag) {
+            meleeLike = spellId == 0;
+            if (!meleeLike) {
+                owner_.getSpellName(spellId);  // loads the cache
+                const auto it = owner_.spellNameCacheRef().find(spellId);
+                meleeLike = it != owner_.spellNameCacheRef().end() &&
+                            floaterIsSwing(false, true, it->second.attrEx3);
+            }
+        }
+        const auto source = static_cast<FloaterSource>(floaterSourceOf(srcGuid, isPlayerSource));
+        floater = worldFloaterShown(type, source, dstGuid == owner_.getPlayerGuid(), periodic, meleeLike, settings);
+        floaterArgb = floaterColour(type, source, meleeLike);
+    }
 
     CombatTextEntry entry;
     entry.type = type;
@@ -439,54 +664,14 @@ void CombatHandler::addCombatText(CombatTextEntry::Type type, int32_t amount, ui
     entry.powerType = powerType;
     entry.srcGuid = srcGuid;
     entry.dstGuid = dstGuid;
-    // Random horizontal stagger so simultaneous hits don't stack vertically
-    static std::mt19937 rng(std::random_device{}());
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    entry.xSeed = dist(rng);
-    combatText_.push_back(entry);
+    // Drawn as its kind; the client staggers nothing.
+    entry.kind = floaterKindOf(type);
+    entry.colour = floaterArgb;
+    if (floater) combatText_.push_back(entry);
 
-    // UNIT_COMBAT - the same hit, for the frames that draw their own feedback
-    // over a portrait. This client renders the floating numbers itself from the
-    // list above; the interface's unit frames render theirs from this event and
-    // were never told, so a pet or target frame showed nothing while the world
-    // filled with numbers.
-    //
-    // The tokens are not invented: CombatFeedback_OnCombatEvent enumerates the
-    // ones it acts on, and everything else falls through its final else to a
-    // blank. Only a unit the interface has a token for is worth announcing -
-    // the frame compares the first argument against its own unit.
-    if (dstGuid != 0 && owner_.addonEventCallbackRef()) {
-        const std::string unitId = owner_.guidToUnitId(dstGuid);
-        if (!unitId.empty()) {
-            const char* action = nullptr;
-            const char* flags  = "";
-            switch (type) {
-                case CombatTextEntry::MELEE_DAMAGE:
-                case CombatTextEntry::SPELL_DAMAGE:
-                case CombatTextEntry::PERIODIC_DAMAGE: action = "WOUND"; break;
-                case CombatTextEntry::CRIT_DAMAGE: action = "WOUND"; flags = "CRITICAL"; break;
-                case CombatTextEntry::GLANCING:    action = "WOUND"; flags = "GLANCING"; break;
-                case CombatTextEntry::CRUSHING:    action = "WOUND"; flags = "CRUSHING"; break;
-                case CombatTextEntry::ABSORB:      action = "WOUND"; flags = "ABSORB";   break;
-                case CombatTextEntry::MISS:   action = "MISS";   break;
-                case CombatTextEntry::DODGE:  action = "DODGE";  break;
-                case CombatTextEntry::PARRY:  action = "PARRY";  break;
-                case CombatTextEntry::BLOCK:  action = "BLOCK";  break;
-                case CombatTextEntry::EVADE:  action = "EVADE";  break;
-                case CombatTextEntry::IMMUNE: action = "IMMUNE"; break;
-                case CombatTextEntry::RESIST: action = "RESIST"; break;
-                case CombatTextEntry::HEAL:
-                case CombatTextEntry::PERIODIC_HEAL: action = "HEAL"; break;
-                case CombatTextEntry::CRIT_HEAL: action = "HEAL"; flags = "CRITICAL"; break;
-                default: break;  // energize, xp, honour - not combat feedback
-            }
-            if (action) {
-                owner_.addonEventCallbackRef()(
-                    "UNIT_COMBAT",
-                    {unitId, action, flags, std::to_string(amount), "0"});
-            }
-        }
-    }
+    // UNIT_COMBAT is not raised from here: the client raises it from each
+    // log packet (GameHandler::fireUnitCombat), whatever the floating-text
+    // settings, for every unit with a token.
 
     // Persistent combat log - use explicit GUIDs if provided, else fall back to
     // player/current-target (the old behaviour for events without specific participants).
@@ -506,65 +691,129 @@ void CombatHandler::addCombatText(CombatTextEntry::Type type, int32_t amount, ui
                           : (isPlayerSource ? owner_.getTargetGuid() : owner_.getPlayerGuid());
     log.sourceName = owner_.lookupName(effectiveSrc);
     log.targetName = (effectiveDst != 0) ? owner_.lookupName(effectiveDst) : std::string{};
-    // Held for the addon event below. log is moved into combatLog_ here, which
-    // leaves both name strings empty, so reading them afterwards sent every
-    // COMBAT_LOG_EVENT_UNFILTERED to Lua with a blank source and target.
-    const std::string sourceName = log.sourceName;
-    const std::string targetName = log.targetName;
     if (combatLog_.size() >= MAX_COMBAT_LOG)
         combatLog_.pop_front();
     combatLog_.push_back(std::move(log));
-    ++combatLogAppended_;
+    // The interface's combat log is not this one: it is filled by the log
+    // packets themselves (CombatLogFeed), whether or not a line is drawn here.
+}
 
-    // The combat log's own events, in the layout Blizzard_CombatLog parses.
-    // The unfiltered one is what addons listen for; the filtered one is what the
-    // log window itself is registered to, and nothing fired it, so the window
-    // was empty however much fighting there was. No filter is applied here: the
-    // window applies its own settings to what it is given.
-    // 1.12 has no combat log event, so Classic and Turtle are not sent one.
-    if (owner_.addonEventCallbackRef() && !isClassicLikeExpansion()) {
-        CombatLogEventInput input;
-        input.layout = isActiveExpansion("tbc") ? CombatLogLayout::Tbc : CombatLogLayout::Wotlk;
-        input.type = type;
-        input.amount = amount;
-        input.spellId = spellId;
-        input.powerType = powerType;
-        input.srcGuid = effectiveSrc;
-        input.dstGuid = effectiveDst;
-        input.playerGuid = owner_.getPlayerGuid();
-        input.petGuid = owner_.getPetGuid();
-        input.srcName = sourceName;
-        input.dstName = targetName;
-        input.spellName = (spellId != 0) ? owner_.getSpellName(spellId) : std::string{};
-        input.timestamp = static_cast<int64_t>(std::time(nullptr));
-        const std::vector<std::string> args = buildCombatLogEvent(input);
-        if (!args.empty()) {
-            owner_.addonEventCallbackRef()("COMBAT_LOG_EVENT_UNFILTERED", args);
-            owner_.addonEventCallbackRef()("COMBAT_LOG_EVENT", args);
-        }
-    }
+int CombatHandler::floaterSourceOf(uint64_t src, bool isPlayerSource) const {
+    const uint64_t player = owner_.getPlayerGuid();
+    if (src == 0) src = isPlayerSource ? player : 0;
+    if (src == 0) return static_cast<int>(FloaterSource::Other);
+    if (src == player) return static_cast<int>(FloaterSource::Player);
+    // CHARMEDBY, else CREATEDBY.
+    const auto ownerOf = [this](uint64_t guid) -> uint64_t {
+        const auto e = owner_.getEntityManager().getEntity(guid);
+        if (!e) return 0;
+        const auto at = [&](UF f) -> uint64_t {
+            const uint16_t i = fieldIndex(f);
+            if (i == 0xFFFF) return 0;
+            return e->getField(i) | (static_cast<uint64_t>(e->getField(static_cast<uint16_t>(i + 1))) << 32);
+        };
+        const uint64_t charmer = at(UF::UNIT_FIELD_CHARMEDBY);
+        return charmer != 0 ? charmer : at(UF::UNIT_FIELD_CREATEDBY);
+    };
+    const uint64_t master = ownerOf(src);
+    if (master == 0) return static_cast<int>(FloaterSource::Other);
+    if (master == player || ownerOf(master) == player) return static_cast<int>(FloaterSource::PlayersUnit);
+    return static_cast<int>(FloaterSource::Other);
+}
 
-    // 1.12's combat log is chat: a sentence on one of its CHAT_MSG_COMBAT_*
-    // and CHAT_MSG_SPELL_* events, which the Combat Log tab and the damage
-    // meters written for 1.12 both read.
-    if (owner_.addonEventCallbackRef() && isClassicLikeExpansion()) {
-        ClassicCombatInput in;
-        in.type = type;
-        in.amount = amount;
-        in.powerType = powerType;
-        in.schoolMask = (spellId != 0) ? owner_.getSpellSchoolMask(spellId) : 0;
-        in.spellName = (spellId != 0) ? owner_.getSpellName(spellId) : std::string{};
-        in.srcName = sourceName.empty() ? classic_combat::global("UNKNOWN") : sourceName;
-        in.dstName = targetName.empty() ? classic_combat::global("UNKNOWN") : targetName;
-        in.src = combatRelationOf(owner_, effectiveSrc);
-        in.dst = combatRelationOf(owner_, effectiveDst);
-        const ClassicCombatMessage line = buildClassicCombatMessage(in);
-        if (!line.event.empty()) {
-            std::vector<std::string> args{line.event, line.pattern};
-            args.insert(args.end(), line.args.begin(), line.args.end());
-            owner_.addonEventCallbackRef()(classic_combat::kLineEvent, args);
-        }
+void CombatHandler::addWorldText(uint64_t unit, uint8_t kind, const std::string& text, bool replace, uint32_t rank) {
+    if (unit == 0 || text.empty()) return;
+    if (replace) {
+        combatText_.erase(std::remove_if(combatText_.begin(), combatText_.end(),
+                                         [&](const CombatTextEntry& e) {
+                                             return e.type == CombatTextEntry::WORLD_TEXT && e.dstGuid == unit &&
+                                                    e.worldKind == kind;
+                                         }),
+                          combatText_.end());
     }
+    CombatTextEntry entry;
+    entry.type = CombatTextEntry::WORLD_TEXT;
+    entry.dstGuid = unit;
+    entry.text = text;
+    entry.worldKind = kind;
+    entry.kind = kind;
+    entry.rank = rank;
+    // A spell mechanic's line is the spell colour; the rest take their kind's.
+    if (kind == static_cast<uint8_t>(FloaterKind::Mechanic)) entry.colour = world_text::kSpellColour;
+    combatText_.push_back(std::move(entry));
+}
+
+void CombatHandler::addMechanicFloater(uint64_t unit, uint64_t caster, uint32_t spellAttrEx6, uint32_t mechanicId) {
+    // AttributesEx6 0x200000 and the fct settings.
+    if ((spellAttrEx6 & 0x200000u) == 0) return;
+    const auto on = [](const char* cvar) {
+        try { return std::stoi(addons::storedCVarValue(cvar, "0")); } catch (...) { return 0; }
+    };
+    const bool concernsPlayer = caster == owner_.getPlayerGuid();
+    if (!mechanicFloaterShown(on("fctAllSpellMechanics") > 0, on("fctSpellMechanics") != 0,
+                              on("fctSpellMechanicsOther") != 0, concernsPlayer))
+        return;
+    const std::string* name = owner_.getSpellMechanicName(mechanicId);
+    if (!name || name->empty()) return;
+    // The first letter upper-cased.
+    std::string text = *name;
+    if (static_cast<unsigned char>(text[0]) < 0x80) text[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(text[0])));
+    // "%s (%s)" with the caster's name, unless the caster is the player.
+    if (!concernsPlayer) text += " (" + owner_.lookupName(caster) + ")";
+    addWorldText(unit, static_cast<uint8_t>(FloaterKind::Mechanic), text);
+}
+
+void CombatHandler::addMechanicFloaters(uint64_t unit, uint64_t caster, uint32_t spellId) {
+    owner_.getSpellName(spellId);
+    const auto it = owner_.spellNameCacheRef().find(spellId);
+    if (it == owner_.spellNameCacheRef().end()) return;
+    const auto& s = it->second;
+    // Not a spell hidden from the log, one that teaches a spell (effect 36),
+    // nor one with AttributesEx4 0x1.
+    if ((s.attr & 0x180u) != 0 || s.name.empty() || (s.attrEx4 & 0x1u) != 0) return;
+    for (uint32_t e : s.effectIds) {
+        if (e == 36) return;
+        if (e == 33) return;  // An opening spell shows none
+    }
+    // Each effect's mechanic once, then the spell's own where no effect has
+    // it; never SpellMechanic 26.
+    constexpr uint32_t kMechanicInterrupt = 26;
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t m = s.effectMechanic[i];
+        if (m == 0 || m == kMechanicInterrupt) continue;
+        bool seen = false;
+        for (int j = 0; j < i; ++j) seen = seen || s.effectMechanic[j] == m;
+        if (!seen) addMechanicFloater(unit, caster, s.attrEx6, m);
+    }
+    const uint32_t own = s.mechanic;
+    if (own != 0 && own != kMechanicInterrupt && own != s.effectMechanic[0] && own != s.effectMechanic[1] &&
+        own != s.effectMechanic[2])
+        addMechanicFloater(unit, caster, s.attrEx6, own);
+}
+
+void CombatHandler::addInterruptFloater(uint64_t unit, uint64_t caster, uint32_t spellId) {
+    owner_.getSpellName(spellId);
+    const auto it = owner_.spellNameCacheRef().find(spellId);
+    if (it == owner_.spellNameCacheRef().end()) return;
+    addMechanicFloater(unit, caster, it->second.attrEx6, 26);
+}
+
+void CombatHandler::clearThreat(uint64_t unit) {
+    const auto it = threatTables_.find(unit);
+    if (it == threatTables_.end()) return;
+    const auto changes = it->second.clear();
+    threatTables_.erase(it);
+    applyThreatChanges(unit, changes);
+}
+
+void CombatHandler::raiseThreatFloater(uint64_t unit, int before, int now) {
+    // While threat warnings apply and threatWorldText is on.
+    if (!threatWarningWanted() || addons::storedCVarValue("threatWorldText", "1") == "0") return;
+    if (!threatFloaterShown(before, now)) return;
+    const std::string key = std::string("COMBAT_THREAT_") + (now > before ? "INCREASE" : "DECREASE") + "_" +
+                            std::to_string(now);
+    const std::string text = interfaceString(key.c_str(), nullptr);
+    if (!text.empty()) addWorldText(unit, static_cast<uint8_t>(FloaterKind::Threat), text, true);
 }
 
 bool CombatHandler::shouldLogSpellstealAura(uint64_t casterGuid, uint64_t victimGuid, uint32_t spellId) {
@@ -610,12 +859,16 @@ void CombatHandler::autoTargetAttacker(uint64_t attackerGuid) {
     if (attackerGuid == 0 || attackerGuid == owner_.getPlayerGuid()) return;
     if (owner_.getTargetGuid() != 0) return;
     if (!owner_.getEntityManager().hasEntity(attackerGuid)) return;
-    owner_.setTarget(attackerGuid);
+    // At a swing at the player and a cast begun at the player
+    // (SMSG_SPELL_START).
+    targetUnit(attackerGuid);
 }
 
 void CombatHandler::handleAttackStart(network::Packet& packet) {
     AttackStartData data;
     if (!AttackStartParser::parse(packet, data)) return;
+    // Nothing at all for an attacker that is not a unit in sight.
+    if (!owner_.getUnitByGuid(data.attackerGuid)) return;
 
     // CREEP is a client presentation flag, not an instruction to keep a unit
     // translucent after it has openly engaged. The stock client reveals both
@@ -637,224 +890,196 @@ void CombatHandler::handleAttackStart(network::Packet& packet) {
         auto unit = std::static_pointer_cast<Unit>(entity);
         if (!unit->hasCreepVisibility()) return;
         unit->clearCreepVisibility();
-        if (guid == owner_.getPlayerGuid() && owner_.stealthStateCallbackRef()) {
-            owner_.stealthStateCallbackRef()(false);
-        }
     };
     revealCombatant(data.attackerGuid);
     revealCombatant(data.victimGuid);
+    // The attacker's melee target.
+    if (data.attackerGuid != owner_.getPlayerGuid()) unitMeleeTargets_[data.attackerGuid] = data.victimGuid;
 
     if (data.attackerGuid == owner_.getPlayerGuid()) {
-        autoAttackRequested_ = true;
-        autoAttacking_ = true;
-        autoAttackRetryPending_ = false;
-        autoAttackTarget_ = data.victimGuid;
+        attack_.started(data.victimGuid);
         if (owner_.addonEventCallbackRef())
             owner_.addonEventCallbackRef()("PLAYER_ENTER_COMBAT", {});
+        // Then the binding mode judged.
+        owner_.judgeBindingMode();
     } else if (data.victimGuid == owner_.getPlayerGuid() && data.attackerGuid != 0) {
+        // The attacker is kept as a hostile one. The attack-start handler
+        // asks nothing to be said here - a unit reaching for the player says
+        // nothing about it; the line only a reaction change brings
+        // (SMSG_AI_REACTION) is where an angry unit speaks. Nor is it taken for
+        // the target before it has swung.
         hostileAttackers_.insert(data.attackerGuid);
-        autoTargetAttacker(data.attackerGuid);
-
-        // Play aggro sound when NPC attacks player
-        if (owner_.npcAggroCallbackRef()) {
-            auto entity = owner_.getEntityManager().getEntity(data.attackerGuid);
-            if (entity && entity->getType() == ObjectType::UNIT) {
-                glm::vec3 pos(entity->getX(), entity->getY(), entity->getZ());
-                owner_.npcAggroCallbackRef()(data.attackerGuid, pos);
-            }
-        }
     }
-
-    // Force both participants to face each other at combat start.
-    // Uses atan2(-dy, dx): canonical orientation convention where the West/Y
-    // component is negated (renderYaw = orientation + 90°, model-forward = render+X).
-    auto attackerEnt = owner_.getEntityManager().getEntity(data.attackerGuid);
-    auto victimEnt   = owner_.getEntityManager().getEntity(data.victimGuid);
-    if (attackerEnt && victimEnt) {
-        float dx = victimEnt->getX() - attackerEnt->getX();
-        float dy = victimEnt->getY() - attackerEnt->getY();
-        if (std::abs(dx) > 0.01f || std::abs(dy) > 0.01f) {
-            attackerEnt->setOrientation(std::atan2(-dy,  dx));   // attacker → victim
-            victimEnt->setOrientation  (std::atan2( dy, -dx));   // victim   → attacker
-        }
-    }
+    // Neither unit is turned: the attack-start handler only sets the melee
+    // target; a unit's facing comes from its movement (MONSTER_MOVE facing, the
+    // realm turns a creature at each swing).
 }
 
 void CombatHandler::handleAttackStop(network::Packet& packet) {
     AttackStopData data;
     if (!AttackStopParser::parse(packet, data)) return;
+    // Likewise only for a unit in sight.
+    if (!owner_.getUnitByGuid(data.attackerGuid)) return;
 
-    // Keep intent, but clear server-confirmed active state until ATTACKSTART resumes.
+    // The attacker's melee target is gone, and the hit it kept settled.
+    unitMeleeTargets_.erase(data.attackerGuid);
+    if (owner_.attackStopCallbackRef()) owner_.attackStopCallbackRef()(data.attackerGuid);
     if (data.attackerGuid == owner_.getPlayerGuid()) {
-        autoAttacking_ = false;
-        autoAttackRetryPending_ = autoAttackRequested_;
-        autoAttackResendTimer_ = 0.0f;
-        LOG_DEBUG("SMSG_ATTACKSTOP received (keeping auto-attack intent)");
+        attack_.stopped();
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PLAYER_LEAVE_COMBAT", {});
+        owner_.judgeBindingMode();
     } else if (data.victimGuid == owner_.getPlayerGuid()) {
         hostileAttackers_.erase(data.attackerGuid);
     }
 }
 
-// VictimState, the same in every expansion's servers.
-constexpr uint32_t VICTIMSTATE_DODGE = 2, VICTIMSTATE_PARRY = 3, VICTIMSTATE_BLOCKS = 5,
-                   VICTIMSTATE_EVADES = 6, VICTIMSTATE_IS_IMMUNE = 7, VICTIMSTATE_DEFLECTS = 8;
-
 void CombatHandler::handleAttackerStateUpdate(network::Packet& packet) {
     AttackerStateUpdateData data;
     if (!owner_.getPacketParsers()->parseAttackerStateUpdate(packet, data)) return;
-
+    // The client's last word: a unit victim that took nothing of a blocked
+    // swing blocked it.
+    if (data.totalDamage == 0 && data.blocked != 0 && owner_.getUnitByGuid(data.targetGuid)) data.victimState = 5;
+    // First of all: the rage a swing gave goes on the attacker's predicted
+    // rage, whoever the attacker is.
+    if ((data.hitInfo & 0x800000u) != 0) owner_.addPredictedPower(data.attackerGuid, 1, data.rageGained);
+    // Then the combat log, whoever fought.
+    owner_.combatLogFeed().swing(data);
     bool isPlayerAttacker = (data.attackerGuid == owner_.getPlayerGuid());
     bool isPlayerTarget = (data.targetGuid == owner_.getPlayerGuid());
+    // Any attacker's swing draws its melee weapons.
+    if (data.attackerGuid != 0 && owner_.unitAttackSwingCallbackRef()) {
+        owner_.unitAttackSwingCallbackRef()(data.attackerGuid);
+    }
+    // Kept on the attacker for its model's events (game/melee_landing.hpp),
+    // which settle it and land it.
+    if (owner_.meleeHitCallbackRef()) {
+        owner_.meleeHitCallbackRef()(data);
+    } else {
+        const melee_landing::Blow blow = data.blow();
+        settleMeleeBlow(blow);
+        bleedFromMeleeBlow(blow);
+    }
     if (!isPlayerAttacker && !isPlayerTarget) return;  // Not our combat
 
+    // The player's swing came off.
+    if (isPlayerAttacker) {
+        const auto victim = std::dynamic_pointer_cast<Unit>(owner_.getEntityManager().getEntity(data.targetGuid));
+        const auto me = std::dynamic_pointer_cast<Unit>(owner_.getEntityManager().getEntity(data.attackerGuid));
+        if (victim && me) {
+            swingRefusal_.clear(steadyMs());
+            if (swingLeftBehind(distanceSqTo(owner_.movementInfoRef(), *victim), me->getCombatReach(),
+                                victim->getCombatReach())) {
+                sendAttackStop();
+            }
+        }
+    }
     if (isPlayerAttacker) {
         lastMeleeSwingMs_ = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count());
-        // Skip melee animation if a ranged shot was just triggered from
-        // SMSG_SPELL_GO (Auto Shot / Shoot / Throw).  The ranged animation
-        // is already playing; firing the melee callback here would override it.
-        if (owner_.consumeSuppressMeleeSwingAnim()) {
-            LOG_DEBUG("Suppressed melee swing anim - ranged shot already triggered");
-        } else {
-            if (owner_.meleeSwingCallbackRef()) owner_.meleeSwingCallbackRef()(0);
-        }
     }
-    if (!isPlayerAttacker && owner_.npcSwingCallbackRef()) {
-        owner_.npcSwingCallbackRef()(data.attackerGuid);
-    }
-    if (!isPlayerAttacker) {
-        auto entity = owner_.getEntityManager().getEntity(data.attackerGuid);
-        auto* audioCoordinator = owner_.services().audioCoordinator;
-        auto* voiceManager = audioCoordinator ? audioCoordinator->getNpcVoiceManager() : nullptr;
-        if (entity && entity->getType() == ObjectType::UNIT && voiceManager) {
-            auto unit = std::static_pointer_cast<Unit>(entity);
-            const glm::vec3 canonical(unit->getLatestX(), unit->getLatestY(), unit->getLatestZ());
-            voiceManager->playCombatAttack(
-                data.attackerGuid, unit->getDisplayId(), core::coords::canonicalToRender(canonical));
-        }
-    }
+    // Its voice as the hit arrives, and its victim's as it lands, are their
+    // sound slots', played with the swing's sounds (rendering/melee_sound.hpp).
 
     if (isPlayerTarget && data.attackerGuid != 0) {
         hostileAttackers_.insert(data.attackerGuid);
         autoTargetAttacker(data.attackerGuid);
     }
+}
 
-    // Play combat sounds via CombatSoundManager + character vocalizations
-    if (auto* ac = owner_.services().audioCoordinator) {
-        if (auto* csm = ac->getCombatSoundManager()) {
-            auto weaponSize = audio::CombatSoundManager::WeaponSize::MEDIUM;
-            if (data.isMiss()) {
-                csm->playWeaponMiss(false);
-            } else if (data.victimState == VICTIMSTATE_DODGE || data.victimState == VICTIMSTATE_PARRY) {
-                // Dodge/parry - swing whoosh but no impact
-                csm->playWeaponSwing(weaponSize, false);
-            } else {
-                // Hit - swing + flesh impact
-                csm->playWeaponSwing(weaponSize, data.isCrit());
-                csm->playImpact(weaponSize, audio::CombatSoundManager::ImpactType::FLESH, data.isCrit());
-            }
-        }
-        // Character vocalizations
-        if (auto* asm_ = ac->getActivitySoundManager()) {
-            if (isPlayerAttacker && !data.isMiss() && data.victimState != VICTIMSTATE_DODGE &&
-                data.victimState != VICTIMSTATE_PARRY) {
-                asm_->playAttackGrunt();
-            }
-            if (isPlayerTarget && !data.isMiss() && data.victimState != VICTIMSTATE_DODGE &&
-                data.victimState != VICTIMSTATE_PARRY) {
-                asm_->playWound(data.isCrit());
-            }
-        }
-    }
+bool CombatHandler::combatTextOurs(uint64_t src, uint64_t dst) const {
+    const uint64_t player = owner_.getPlayerGuid();
+    return src == player || dst == player ||
+           floaterSourceOf(src, false) != static_cast<int>(FloaterSource::Other);
+}
 
-    // An evade comes with the miss flag set as well, so it is asked first.
-    if (data.victimState == VICTIMSTATE_EVADES) {
-        addCombatText(CombatTextEntry::EVADE, 0, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-    } else if (data.isMiss()) {
-        addCombatText(CombatTextEntry::MISS, 0, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-    } else if (data.victimState == VICTIMSTATE_DODGE) {
-        addCombatText(CombatTextEntry::DODGE, 0, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-    } else if (data.victimState == VICTIMSTATE_PARRY) {
-        addCombatText(CombatTextEntry::PARRY, 0, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-    } else if (data.victimState == VICTIMSTATE_BLOCKS) {
-        addCombatText(CombatTextEntry::BLOCK, static_cast<int32_t>(data.blocked), 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-    } else if (data.victimState == VICTIMSTATE_IS_IMMUNE) {
-        addCombatText(CombatTextEntry::IMMUNE, 0, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-    } else if (data.victimState == VICTIMSTATE_DEFLECTS) {
-        addCombatText(CombatTextEntry::DEFLECT, 0, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-    } else {
-        CombatTextEntry::Type type;
-        if (data.isCrit())
-            type = CombatTextEntry::CRIT_DAMAGE;
-        else if (data.isCrushing())
-            type = CombatTextEntry::CRUSHING;
-        else if (data.isGlancing())
-            type = CombatTextEntry::GLANCING;
-        else
-            type = CombatTextEntry::MELEE_DAMAGE;
-        addCombatText(type, data.totalDamage, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-        // Show partial absorb/resist from sub-damage entries
-        uint32_t totalAbsorbed = 0, totalResisted = 0;
-        for (const auto& sub : data.subDamages) {
-            totalAbsorbed += sub.absorbed;
-            totalResisted += sub.resisted;
-        }
-        if (totalAbsorbed > 0)
-            addCombatText(CombatTextEntry::ABSORB, static_cast<int32_t>(totalAbsorbed), 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-        if (totalResisted > 0)
-            addCombatText(CombatTextEntry::RESIST, static_cast<int32_t>(totalResisted), 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-        // A partial block is a hit like any other, with the blocked part beside it.
-        if (data.blocked > 0)
-            addCombatText(CombatTextEntry::BLOCK, static_cast<int32_t>(data.blocked), 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-    }
+void CombatHandler::settleMeleeBlow(const melee_landing::Blow& blow) {
+    if (!melee_landing::said(blow)) return;
+    const bool onPlayer = blow.target == owner_.getPlayerGuid();
+    if (const auto type = melee_landing::text(blow, onPlayer); type && combatTextOurs(blow.attacker, blow.target))
+        addCombatText(*type, blow.damage, 0, blow.attacker == owner_.getPlayerGuid(), 0, blow.attacker, blow.target);
+    owner_.fireUnitCombat(blow.target, unit_combat::meleeAction(blow.victimState), blow.damage, blow.school, blow.hitInfo);
+}
 
-    // Fire hit reaction animation on the victim
-    if (owner_.hitReactionCallbackRef() && !data.isMiss()) {
-        using HR = GameHandler::HitReaction;
-        HR reaction = HR::WOUND;
-        if (data.victimState == VICTIMSTATE_DODGE) reaction = HR::DODGE;
-        else if (data.victimState == VICTIMSTATE_PARRY) reaction = HR::PARRY;
-        else if (data.victimState == VICTIMSTATE_BLOCKS || data.blocked > 0) reaction = HR::BLOCK;
-        else if (data.isCrit()) reaction = HR::CRIT_WOUND;
-        owner_.hitReactionCallbackRef()(data.targetGuid, reaction);
-    }
-
+void CombatHandler::bleedFromMeleeBlow(const melee_landing::Blow& blow) {
+    if (!owner_.bloodSpurtCallbackRef() || !melee_landing::bleeds(blow)) return;
+    const auto victim = std::dynamic_pointer_cast<Unit>(owner_.getEntityManager().getEntity(blow.target));
+    if (victim && (victim->getDynamicFlags() & UNIT_DYNFLAG_LOOTABLE) == 0)
+        owner_.bloodSpurtCallbackRef()(blow.target, blow.attacker, (blow.hitInfo & melee_landing::kCrushing) != 0);
 }
 
 void CombatHandler::handleSpellDamageLog(network::Packet& packet) {
     SpellDamageLogData data;
     if (!owner_.getPacketParsers()->parseSpellDamageLog(packet, data)) return;
 
-    bool isPlayerSource = (data.attackerGuid == owner_.getPlayerGuid());
-    bool isPlayerTarget = (data.targetGuid == owner_.getPlayerGuid());
-    if (!isPlayerSource && !isPlayerTarget) return;  // Not our combat
-
-    if (isPlayerTarget && data.attackerGuid != 0) {
-        hostileAttackers_.insert(data.attackerGuid);
-        autoTargetAttacker(data.attackerGuid);
+    // Split damage is logged as such; otherwise the caster is the source, or
+    // the target itself under hit flag 0x10.
+    if (isActiveExpansion("wotlk")) {
+        auto& feed = owner_.combatLogFeed();
+        if ((data.hitFlags & 0x8u) != 0) {
+            feed.damageSplit(data.attackerGuid, data.targetGuid, data.spellId, static_cast<int32_t>(data.damage),
+                             static_cast<int32_t>(data.overkill), data.schoolMask, static_cast<int32_t>(data.absorbed),
+                             static_cast<int32_t>(data.resisted), static_cast<int32_t>(data.blocked), data.hitFlags);
+        } else {
+            const uint64_t src = (data.hitFlags & 0x10u) != 0 ? data.targetGuid : data.attackerGuid;
+            feed.spellDamage(src, data.targetGuid, data.spellId, static_cast<int32_t>(data.damage),
+                             static_cast<int32_t>(data.overkill), data.schoolMask, static_cast<int32_t>(data.absorbed),
+                             static_cast<int32_t>(data.resisted), static_cast<int32_t>(data.blocked), data.hitFlags,
+                             data.periodicLog != 0);
+        }
     }
 
-    auto type = data.isCrit ? CombatTextEntry::CRIT_DAMAGE : CombatTextEntry::SPELL_DAMAGE;
-    if (data.damage > 0)
-        addCombatText(type, static_cast<int32_t>(data.damage), data.spellId, isPlayerSource, 0, data.attackerGuid, data.targetGuid);
-    if (data.absorbed > 0)
-        addCombatText(CombatTextEntry::ABSORB, static_cast<int32_t>(data.absorbed), data.spellId, isPlayerSource, 0, data.attackerGuid, data.targetGuid);
-    if (data.resisted > 0)
-        addCombatText(CombatTextEntry::RESIST, static_cast<int32_t>(data.resisted), data.spellId, isPlayerSource, 0, data.attackerGuid, data.targetGuid);
+    // UNIT_COMBAT for the target, whoever cast: a WOUND of the damage in the
+    // spell's school, for a spell the client knows that is not hidden from the
+    // log (Attributes 0x100).
+    if (unit_combat::spellRaises(owner_.getSpellAttributes(data.spellId)))
+        owner_.fireUnitCombat(data.targetGuid, "WOUND", static_cast<int32_t>(data.damage), data.schoolMask,
+                              unit_combat::hitInfoFromLog(data.absorbed, data.resisted, data.blocked,
+                                                          (data.hitFlags & 0x2u) != 0));
+
+    bool isPlayerSource = (data.attackerGuid == owner_.getPlayerGuid());
+    bool isPlayerTarget = (data.targetGuid == owner_.getPlayerGuid());
+    // Not taken for the target here: the client selects nothing - the caster
+    // becomes the target as its cast at the player begins (SMSG_SPELL_START).
+    if (isPlayerTarget && data.attackerGuid != 0) hostileAttackers_.insert(data.attackerGuid);
+
+    // One text over the target, the damage or why there was none; none of a
+    // share of split damage, nor of a spell the log hides.
+    if ((data.hitFlags & 0x8u) != 0 || !unit_combat::spellRaises(owner_.getSpellAttributes(data.spellId))) return;
+    if (!combatTextOurs(data.attackerGuid, data.targetGuid)) return;
+    if (const auto type = spellDamageText(data.damage, data.absorbed, data.blocked, data.resisted, data.isCrit))
+        addCombatText(*type, static_cast<int32_t>(data.damage), data.spellId, isPlayerSource, 0, data.attackerGuid,
+                      data.targetGuid);
 }
 
 void CombatHandler::handleSpellHealLog(network::Packet& packet) {
     SpellHealLogData data;
     if (!owner_.getPacketParsers()->parseSpellHealLog(packet, data)) return;
+    // Periodic by the spell's AttributesEx3.
+    if (isActiveExpansion("wotlk")) {
+        owner_.combatLogFeed().spellHeal(data.casterGuid, data.targetGuid, data.spellId,
+                                         static_cast<int32_t>(data.heal), static_cast<int32_t>(data.overheal),
+                                         static_cast<int32_t>(data.absorbed), data.isCrit,
+                                         owner_.combatLogFeed().periodicByAttribute(data.spellId));
+    }
+
+    // UNIT_COMBAT for the target: a HEAL of a non-zero amount, physical school,
+    // CRITICAL when it crit.
+    if (data.heal != 0 && unit_combat::spellRaises(owner_.getSpellAttributes(data.spellId)))
+        owner_.fireUnitCombat(data.targetGuid, "HEAL", static_cast<int32_t>(data.heal),
+                              unit_combat::kPhysicalSchoolMask, data.isCrit ? 0x200u : 0u);
 
     bool isPlayerSource = (data.casterGuid == owner_.getPlayerGuid());
-    bool isPlayerTarget = (data.targetGuid == owner_.getPlayerGuid());
-    if (!isPlayerSource && !isPlayerTarget) return;  // Not our combat
+    if (!combatTextOurs(data.casterGuid, data.targetGuid)) return;
 
-    auto type = data.isCrit ? CombatTextEntry::CRIT_HEAL : CombatTextEntry::HEAL;
-    addCombatText(type, static_cast<int32_t>(data.heal), data.spellId, isPlayerSource, 0, data.casterGuid, data.targetGuid);
-    if (data.absorbed > 0)
+    // The amount, or an absorb that left none.
+    const auto attributes = owner_.getSpellAttributes(data.spellId);
+    if (data.heal > 0) {
+        if (healTextShown(attributes, false, 0))
+            addCombatText(data.isCrit ? CombatTextEntry::CRIT_HEAL : CombatTextEntry::HEAL,
+                          static_cast<int32_t>(data.heal), data.spellId, isPlayerSource, 0, data.casterGuid,
+                          data.targetGuid);
+    } else if (data.absorbed > 0 && unit_combat::spellRaises(attributes))
         addCombatText(CombatTextEntry::ABSORB, static_cast<int32_t>(data.absorbed), data.spellId, isPlayerSource, 0, data.casterGuid, data.targetGuid);
 }
 
@@ -874,113 +1099,51 @@ void CombatHandler::handleSetForcedReactions(network::Packet& packet) {
         forcedReactions_[factionId] = static_cast<uint8_t>(reaction);
     }
     LOG_INFO("SMSG_SET_FORCED_REACTIONS: ", forcedReactions_.size(), " faction overrides");
+    // The client answers before the standings: units are judged again, and with
+    // the player there the client says so.
+    reactionsChanged(owner_);
 }
 
 // ============================================================
 // Per-frame update
 // ============================================================
 
-void CombatHandler::updateAutoAttack(float deltaTime) {
-    // Decrement range warn cooldown
-    if (autoAttackRangeWarnCooldown_ > 0.0f) {
-        autoAttackRangeWarnCooldown_ = std::max(0.0f, autoAttackRangeWarnCooldown_ - deltaTime);
+void CombatHandler::updateAutoAttack() {
+    // ERR_BADATTACKPOS and ERR_BADATTACKFACING, from the server's refusal on.
+    // No reach of the client's own has a say: measured from centre to centre
+    // here, a large creature hit at its edge was "too far away" every four
+    // seconds, and a swing at one was never asked for.
+    switch (swingRefusal_.due(attack_.attacking(), steadyMs())) {
+        case SwingRefusal::Why::Distance:
+            owner_.raiseUiError(interfaceString("ERR_BADATTACKPOS", "You are too far away!"));
+            break;
+        case SwingRefusal::Why::Facing:
+            owner_.raiseUiError(interfaceString("ERR_BADATTACKFACING", "You are facing the wrong way!"));
+            break;
+        case SwingRefusal::Why::None:
+            break;
     }
-
-    // Leave combat if auto-attack target is too far away (leash range)
-    // and keep melee intent tightly synced while stationary.
-    if (autoAttackRequested_ && autoAttackTarget_ != 0) {
-        auto targetEntity = owner_.getEntityManager().getEntity(autoAttackTarget_);
-        if (targetEntity) {
-            const float targetX = targetEntity->getLatestX();
-            const float targetY = targetEntity->getLatestY();
-            const float targetZ = targetEntity->getLatestZ();
-            float dx = owner_.movementInfoRef().x - targetX;
-            float dy = owner_.movementInfoRef().y - targetY;
-            float dz = owner_.movementInfoRef().z - targetZ;
-            float dist = std::sqrt(dx * dx + dy * dy);
-            float dist3d = std::sqrt(dx * dx + dy * dy + dz * dz);
-            const bool classicLike = isPreWotlk();
-            if (dist > 40.0f) {
-                stopAutoAttack();
-                LOG_INFO("Left combat: target too far (", dist, " yards)");
-            } else if (owner_.isInWorld()) {
-                bool allowResync = true;
-                const float meleeRange = classicLike ? 5.25f : 5.75f;
-                if (dist3d > meleeRange) {
-                    autoAttackOutOfRange_ = true;
-                    autoAttackOutOfRangeTime_ += deltaTime;
-                    if (autoAttackRangeWarnCooldown_ <= 0.0f) {
-                        owner_.raiseUiError("Target is too far away.");
-                        owner_.addUIError("Target is too far away.");
-                        autoAttackRangeWarnCooldown_ = 1.25f;
-                    }
-                    // Stop chasing stale swings when the target remains out of range.
-                    if (autoAttackOutOfRangeTime_ > 2.0f && dist3d > 9.0f) {
-                        stopAutoAttack();
-                        owner_.raiseUiError("Auto-attack stopped: target out of range.");
-                        allowResync = false;
-                    }
-                } else {
-                    autoAttackOutOfRange_ = false;
-                    autoAttackOutOfRangeTime_ = 0.0f;
-                }
-
-                if (allowResync) {
-                    autoAttackResendTimer_ += deltaTime;
-
-                    // Classic/Turtle servers do not tolerate steady attack-start
-                    // reissues well. Only retry once after local start or an
-                    // explicit server-side attack stop while intent is still set.
-                    const float resendInterval = classicLike ? 1.0f : 0.50f;
-                    if (!autoAttacking_ && !autoAttackOutOfRange_ && autoAttackRetryPending_ &&
-                        autoAttackResendTimer_ >= resendInterval) {
-                        autoAttackResendTimer_ = 0.0f;
-                        autoAttackRetryPending_ = false;
-                        auto pkt = AttackSwingPacket::build(autoAttackTarget_);
-                        owner_.getSocket()->send(pkt);
-                    }
-
-                    // No periodic facing sync. The player is turned to face the
-                    // target once, where the attack is commanded, and after
-                    // that their facing is theirs: turning away mid-fight
-                    // means the swing misses, which is what it means in the
-                    // real client. Re-aiming them every fifth of a second so
-                    // the server would accept the swing fought the mouse for
-                    // the whole fight and made it impossible to back away from
-                    // something while attacked by it.
-                }
-            }
-        }
-    }
-
-    // Keep active melee attackers visually facing the player as positions change.
-    if (!hostileAttackers_.empty()) {
-        for (uint64_t attackerGuid : hostileAttackers_) {
-            auto attacker = owner_.getEntityManager().getEntity(attackerGuid);
-            if (!attacker) continue;
-            float dx = owner_.movementInfoRef().x - attacker->getX();
-            float dy = owner_.movementInfoRef().y - attacker->getY();
-            if (std::abs(dx) < 0.01f && std::abs(dy) < 0.01f) continue;
-            attacker->setOrientation(std::atan2(-dy, dx));
-        }
-    }
+    // Attackers are not turned toward the player here either: the client has no
+    // facing of its own for a unit's melee target (+0xa20 is read only for
+    // stance/animation).
 }
 
 // ============================================================
 // State management
 // ============================================================
 
+void CombatHandler::forgetAttack() {
+    attack_.stopped();
+    swingRefusal_.clear(steadyMs());
+}
+
 void CombatHandler::resetAllCombatState() {
     hostileAttackers_.clear();
+    unitMeleeTargets_.clear();
+    threatTables_.clear();
+    unitEvents_.clear();
     combatText_.clear();
-    autoAttacking_ = false;
-    autoAttackRequested_ = false;
-    autoAttackRetryPending_ = false;
-    autoAttackTarget_ = 0;
-    autoAttackOutOfRange_ = false;
-    autoAttackOutOfRangeTime_ = 0.0f;
-    autoAttackRangeWarnCooldown_ = 0.0f;
-    autoAttackResendTimer_ = 0.0f;
+    forgetAttack();
     lastMeleeSwingMs_ = 0;
 }
 
@@ -1011,11 +1174,10 @@ void CombatHandler::handleHealthUpdate(network::Packet& packet) {
     uint64_t guid = huTbc ? packet.readUInt64() : packet.readPackedGuid();
     if (!packet.hasRemaining(4)) return;
     uint32_t hp = packet.readUInt32();
-    if (auto* unit = owner_.getUnitByGuid(guid)) unit->setHealth(hp);
-    if (guid != 0) {
-        auto unitId = owner_.guidToUnitId(guid);
-        if (!unitId.empty()) owner_.fireAddonEvent("UNIT_HEALTH", {unitId});
-    }
+    // The predicted health alone, and no event - the field and UNIT_HEALTH are
+    // the update's. The frames that show it poll it while predictedHealth is
+    // on.
+    if (auto* unit = owner_.getUnitByGuid(guid)) unit->setPredictedHealth(static_cast<int32_t>(hp));
 }
 
 void CombatHandler::handlePowerUpdate(network::Packet& packet) {
@@ -1025,17 +1187,8 @@ void CombatHandler::handlePowerUpdate(network::Packet& packet) {
     if (!packet.hasRemaining(5)) return;
     uint8_t  powerType = packet.readUInt8();
     uint32_t value     = packet.readUInt32();
-    if (auto* unit = owner_.getUnitByGuid(guid)) unit->setPowerByType(powerType, value);
-    if (guid != 0) {
-        auto unitId = owner_.guidToUnitId(guid);
-        if (!unitId.empty()) {
-            owner_.fireAddonEvent("UNIT_POWER", {unitId});
-            if (guid == owner_.getPlayerGuid()) {
-                owner_.fireAddonEvent("ACTIONBAR_UPDATE_USABLE", {});
-                owner_.fireAddonEvent("SPELL_UPDATE_USABLE", {});
-            }
-        }
-    }
+    // The predicted power alone; the field is the update's.
+    if (auto* unit = owner_.getUnitByGuid(guid)) owner_.setPredictedPower(*unit, powerType, static_cast<int32_t>(value));
 }
 
 void CombatHandler::handleUpdateComboPoints(network::Packet& packet) {
@@ -1047,7 +1200,54 @@ void CombatHandler::handleUpdateComboPoints(network::Packet& packet) {
     owner_.comboTargetRef() = target;
     LOG_DEBUG("SMSG_UPDATE_COMBO_POINTS: target=0x", std::hex, target,
               std::dec, " points=", static_cast<int>(owner_.comboPointsRef()));
-    owner_.fireAddonEvent("PLAYER_COMBO_POINTS", {});
+    // The count and its unit are stored, every action and form is re-checked
+    // through the whole cast check, and UNIT_COMBO_POINTS (149) goes out with
+    // the player's own token as its one argument. ComboFrame_OnEvent ignores
+    // the event unless that token is the one PlayerFrame is showing, so the
+    // argument is not decoration: "PLAYER_COMBO_POINTS" carried none, is not a
+    // name the client has at all (unlike UNIT_COMBO_POINTS), and nothing in
+    // the shipped interface registers it -
+    // the combo points only ever lit up when the target changed, which is the
+    // other event ComboFrame listens for.
+    //
+    // The rescan that comes with the store: what can be cast now, ending in
+    // SPELL_UPDATE_USABLE.
+    owner_.castCheckRescan();
+    // Once for every token of the player ('target'/'focus' too when the player
+    // is that).
+    for (const auto& token : owner_.unitTokensForGuid(owner_.getPlayerGuid()))
+        owner_.fireAddonEvent("UNIT_COMBO_POINTS", {token});
+}
+
+void CombatHandler::announceReactiveSpells() {
+    // The target's sites run the whole rescan: reactive spells, forms,
+    // SPELL_UPDATE_USABLE.
+    owner_.castCheckRescan();
+}
+
+void CombatHandler::handlePetUpdateComboPoints(network::Packet& packet) {
+    // The pet's packed guid, the unit's, the points - kept for the first pet
+    // only.
+    if (!packet.hasRemaining(2)) return;
+    const uint64_t pet = packet.readPackedGuid();
+    if (!packet.hasRemaining(2)) return;
+    const uint64_t target = packet.readPackedGuid();
+    if (!packet.hasRemaining(1)) return;
+    const uint8_t points = packet.readUInt8();
+    if (pet != owner_.getPetGuid()) return;
+    owner_.petComboTargetRef() = target;
+    owner_.petComboPointsRef() = points;
+    // The same store for the pet, the same rescan, then UNIT_COMBO_POINTS (149)
+    // with the pet's token and PET_BAR_UPDATE_USABLE (0x15e). The second is
+    // what the pet bar waits for - the buttons it holds re-read their state on
+    // that name alone (petactionbarframe.lua:26,:47), and this site used to
+    // announce neither, so a pet working its combo points up left its bar
+    // untouched.
+    owner_.castCheckRescan();
+    // Every token of the pet, as for the player.
+    for (const auto& token : owner_.unitTokensForGuid(pet))
+        owner_.fireAddonEvent("UNIT_COMBO_POINTS", {token});
+    owner_.fireAddonEvent("PET_BAR_UPDATE_USABLE", {});
 }
 
 void CombatHandler::handlePvpCredit(network::Packet& packet) {
@@ -1056,13 +1256,77 @@ void CombatHandler::handlePvpCredit(network::Packet& packet) {
         uint64_t victimGuid = packet.readUInt64();
         uint32_t rank       = packet.readUInt32();
         LOG_INFO("SMSG_PVP_CREDIT: honor=", honor, " victim=0x", std::hex, victimGuid, std::dec, " rank=", rank);
-        std::string msg = "You gain " + std::to_string(honor) + " honor points.";
-        owner_.addLocalChatLine(ChatType::COMBAT_HONOR_GAIN, msg);
+        // As the client words it, as CHAT_MSG_COMBAT_HONOR_GAIN: with no
+        // victim, COMBATLOG_HONORAWARD; for a victim it can see and some
+        // honour, COMBATLOG_HONORGAIN_NO_RANK where the rank is negative. This
+        // was "You gain N honor points." in English.
+        //
+        // A ranked kill is COMBATLOG_HONORGAIN with the victim's title,
+        // PVP_RANK_<rank>_<n>: n by the victim's FactionTemplate group, 0 for the
+        // Horde's (4), 1 for the Alliance's (2), none else.
+        std::string title;
+        const auto victim = victimGuid != 0 ? owner_.getEntityManager().getEntity(victimGuid) : nullptr;
+        if (victim && static_cast<int32_t>(honor) > 0 && static_cast<int32_t>(rank) >= 0) {
+            const uint16_t ft = fieldIndex(UF::UNIT_FIELD_FACTIONTEMPLATE);
+            auto* am = owner_.services().assetManager;
+            auto templates = am && am->isInitialized() ? am->loadDBCOptional("FactionTemplate.dbc") : nullptr;
+            const int32_t row = templates && templates->isLoaded() && ft != 0xFFFF
+                ? templates->findRecordById(victim->getField(ft)) : -1;
+            if (row >= 0) {
+                const uint32_t group = templates->getUInt32(static_cast<uint32_t>(row), 3);
+                const int side = (group & 4u) != 0 ? 0 : ((group & 2u) != 0 ? 1 : -1);
+                if (side >= 0) {
+                    const std::string key = "PVP_RANK_" + std::to_string(rank) + "_" + std::to_string(side);
+                    title = interfaceString(key.c_str(), nullptr);
+                }
+            }
+        }
+        std::string msg;
+        if (victimGuid == 0) {
+            msg = interfaceFormat("COMBATLOG_HONORAWARD", "You have been awarded %d honor points.",
+                                  {std::to_string(honor)});
+        } else if (static_cast<int32_t>(honor) > 0 && victim) {
+            const std::string victimName = owner_.lookupName(victimGuid);
+            msg = static_cast<int32_t>(rank) < 0
+                ? interfaceFormat("COMBATLOG_HONORGAIN_NO_RANK", "%s dies, honorable kill (%d Honor Points)",
+                                  {victimName, std::to_string(honor)})
+                : interfaceFormat("COMBATLOG_HONORGAIN", "%s dies, honorable kill Rank: %s (%d Honor Points)",
+                                  {victimName, title, std::to_string(honor)});
+        }
+        if (!msg.empty()) {
+            owner_.addLocalChatLine(ChatType::COMBAT_HONOR_GAIN, msg);
+            owner_.fireAddonEventValues("COMBAT_TEXT_UPDATE",
+                                        {combat_log::Arg::str("HONOR_GAINED"), combat_log::Arg::num(honor)});
+        }
         if (honor > 0) addCombatText(CombatTextEntry::HONOR_GAIN, static_cast<int32_t>(honor), 0, true);
+        // A ranked victim this client has, for some honour, gets "HK: <rank
+        // title>" over it (world text kind 5). The title is
+        // PVP_RANK_<rank>_<n>, n by the victim's FactionTemplate group: 0 for
+        // the Horde's (4), 1 for the Alliance's (2), none else. The DK form
+        // needs an honour below 1, which never gets this far.
+        if (static_cast<int32_t>(honor) > 0 && static_cast<int32_t>(rank) >= 0) {
+            if (victim) {
+                std::string hk = interfaceString("HK", nullptr);
+                if (hk.empty()) hk = "HK";
+                // The victim's rank goes with it, for its badge.
+                addWorldText(victimGuid, static_cast<uint8_t>(FloaterKind::Honor), hk + ": " + title, false,
+                             static_cast<uint32_t>(rank));
+            }
+        }
+        if (owner_.pvpHonorCallbackRef()) owner_.pvpHonorCallbackRef()(honor, victimGuid, rank);
     }
 }
 
 void CombatHandler::handleProcResist(network::Packet& packet) {
+    // Full guids, the spell and a debug byte.
+    if (isActiveExpansion("wotlk")) {
+        SpellLogGuidsData d;
+        if (SpellLogGuidsParser::parse(packet, d, true)) {
+            owner_.combatLogFeed().procResist(d.casterGuid, d.victimGuid, d.spellId);
+        }
+        packet.skipAll();
+        return;
+    }
     const bool prUsesFullGuid = isActiveExpansion("tbc");
     auto readPrGuid = [&]() -> uint64_t {
         if (prUsesFullGuid)
@@ -1088,7 +1352,28 @@ void CombatHandler::handleProcResist(network::Packet& packet) {
 void CombatHandler::handleSpellDamageShield(network::Packet& packet) {
     // Classic: packed_guid victim + packed_guid caster + spellId(4) + damage(4) + schoolMask(4)
     // TBC:     uint64 victim + uint64 caster + spellId(4) + damage(4) + schoolMask(4)
-    // WotLK:   packed_guid victim + packed_guid caster + spellId(4) + damage(4) + absorbed(4) + schoolMask(4)
+    // WotLK:   uint64 victim + uint64 caster + spellId(4) + damage(4) + overkill(4) + schoolMask(4)
+    if (isActiveExpansion("wotlk")) {
+        SpellDamageShieldData d;
+        if (!SpellDamageShieldParser::parse(packet, d)) {
+            packet.skipAll();
+            return;
+        }
+        // The first guid deals it, the second takes it.
+        owner_.combatLogFeed().damageShield(d.victimGuid, d.casterGuid, d.spellId, static_cast<int32_t>(d.damage),
+                                            static_cast<int32_t>(d.overkill), d.schoolMask);
+        // UNIT_COMBAT for the one it struck.
+        owner_.fireUnitCombat(d.casterGuid, "WOUND", static_cast<int32_t>(d.damage),
+                              static_cast<int32_t>(d.schoolMask), 0);
+        // The number over the one it struck, from the shield's owner, with the
+        // client's input flag set and no spell record: a spell's line, gated
+        // and coloured as one, whatever the shield's spell.
+        if (combatTextOurs(d.victimGuid, d.casterGuid))
+            addCombatText(CombatTextEntry::SPELL_DAMAGE, static_cast<int32_t>(d.damage), d.spellId,
+                          d.victimGuid == owner_.getPlayerGuid(), 0, d.victimGuid, d.casterGuid,
+                          /*spellFlag=*/true);
+        return;
+    }
     const bool shieldTbc = isActiveExpansion("tbc");
     const bool shieldWotlkLike = !isClassicLikeExpansion() && !shieldTbc;
     const auto shieldRem = [&]() { return packet.getRemainingSize(); };
@@ -1126,8 +1411,20 @@ void CombatHandler::handleSpellDamageShield(network::Packet& packet) {
 }
 
 void CombatHandler::handleSpellOrDamageImmune(network::Packet& packet) {
-    // WotLK/Classic/Turtle: packed casterGuid + packed victimGuid + uint32 spellId + uint8 saveType
-    // TBC:                  full uint64 casterGuid + full uint64 victimGuid + uint32 + uint8
+    // Classic/Turtle: packed casterGuid + packed victimGuid + uint32 spellId + uint8 saveType
+    // TBC:            full uint64 casterGuid + full uint64 victimGuid + uint32 + uint8 WotLK:
+    // as TBC.
+    if (isActiveExpansion("wotlk")) {
+        SpellLogGuidsData d;
+        const bool parsed = SpellLogGuidsParser::parse(packet, d, true);
+        // An IMMUNE miss - a periodic one under the byte, a damage shield's
+        // otherwise.
+        if (parsed)
+            owner_.combatLogFeed().spellMissed(d.casterGuid, d.victimGuid, d.spellId, combat_log::miss::kImmune,
+                                               d.debug == 0, d.debug != 0);
+        packet.skipAll();
+        return;
+    }
     const bool immuneUsesFullGuid = isActiveExpansion("tbc");
     const size_t minSz = immuneUsesFullGuid ? 21u : 2u;
     if (!packet.hasRemaining(minSz)) {
@@ -1155,6 +1452,12 @@ void CombatHandler::handleSpellOrDamageImmune(network::Packet& packet) {
 }
 
 void CombatHandler::handleResistLog(network::Packet& packet) {
+    // 3.3.5 registers nothing for SMSG_RESISTLOG, so the packet says nothing
+    // there.
+    if (isActiveExpansion("wotlk")) {
+        packet.skipAll();
+        return;
+    }
     // WotLK/Classic/Turtle: uint32 hitInfo + packed_guid attacker + packed_guid victim + uint32 spellId
     //                      + float resistFactor + uint32 targetRes + uint32 resistedValue + ...
     // TBC:                 same layout but full uint64 GUIDs
@@ -1199,31 +1502,70 @@ void CombatHandler::handleResistLog(network::Packet& packet) {
 // ============================================================
 
 void CombatHandler::handlePetTameFailure(network::Packet& packet) {
-    static const char* reasons[] = {
-        "Invalid creature", "Too many pets", "Already tamed",
-        "Wrong faction", "Level too low", "Creature not tameable",
-        "Can't control", "Can't command"
+    // ERR_TAME_FAILED on screen with the PETTAME_ reason, as the client picks
+    // it. This was English, in chat as well, and its reasons were off by one
+    // against the codes.
+    static constexpr const char* kReasons[][2] = {
+        {"PETTAME_UNKNOWNERROR", "Unknown taming error"},
+        {"PETTAME_INVALIDCREATURE", "Invalid creature"},
+        {"PETTAME_TOOMANY", "You have too many pets"},
+        {"PETTAME_CREATUREALREADYOWNED", "Creature already owned"},
+        {"PETTAME_NOTTAMEABLE", "Creature not tameable"},
+        {"PETTAME_ANOTHERSUMMONACTIVE", "You already have a summon active"},
+        {"PETTAME_UNITSCANTTAME", "You cannot tame creatures"},
+        {"PETTAME_NOPETAVAILABLE", "You have no pet available to summon"},
+        {"PETTAME_INTERNALERROR", "Internal pet error"},
+        {"PETTAME_TOOHIGHLEVEL", "Creature is too high level"},
+        {"PETTAME_DEAD", "Your pet is dead"},
+        {"PETTAME_NOTDEAD", "Your pet is not dead"},
+        {"PETTAME_CANTCONTROLEXOTIC", "You cannot control exotic creatures"},
     };
     if (packet.hasRemaining(1)) {
         uint8_t reason = packet.readUInt8();
-        const char* msg = (reason < 8) ? reasons[reason] : "Unknown reason";
-        std::string s = std::string("Failed to tame: ") + msg;
-        owner_.addUIError(s);
-        owner_.addSystemChatMessage(s);
+        if (reason >= std::size(kReasons)) reason = 0;
+        owner_.addUIError(interfaceFormat("ERR_TAME_FAILED", "%s.",
+                                          {interfaceString(kReasons[reason][0], kReasons[reason][1])}));
     }
 }
 
 void CombatHandler::handlePetActionFeedback(network::Packet& packet) {
-    static const char* kPetFeedback[] = {
-        nullptr,
-        "Your pet is dead.", "Your pet has nothing to attack.",
-        "Your pet cannot attack that target.", "That target is too far away.",
-        "Your pet cannot find a path to the target.",
-        "Your pet cannot attack an immune target.",
-    };
+    // On screen, as the client words it: 1 ERR_PET_SPELL_DEAD; 2, with the
+    // spell, ERR_NO_ATTACK_TARGET - or ERR_GENERIC_NO_VALID_TARGETS for a spell
+    // aimed at friends; 3, with the spell, ERR_INVALID_ATTACK_TARGET; 4
+    // ERR_PET_SPELL_NOPATH; nothing else. These were English chat lines.
     if (!packet.hasRemaining(1)) return;
-    uint8_t msg = packet.readUInt8();
-    if (msg > 0 && msg < 7 && kPetFeedback[msg]) owner_.addSystemChatMessage(kPetFeedback[msg]);
+    const uint8_t msg = packet.readUInt8();
+    switch (msg) {
+        case 1:
+            owner_.addUIError(interfaceString("ERR_PET_SPELL_DEAD", "Your pet is dead"));
+            break;
+        case 2: {
+            const uint32_t spellId = packet.hasRemaining(4) ? packet.readUInt32() : 0;
+            const bool friendly = spellId != 0 && owner_.getSpellTargetKind(spellId) == 1;
+            const char* key = friendly ? "ERR_GENERIC_NO_VALID_TARGETS" : "ERR_NO_ATTACK_TARGET";
+            owner_.addUIError(friendly ? interfaceString(key, "No valid targets.")
+                                       : interfaceString(key, "There is nothing to attack."));
+            owner_.playGameErrorSound(key);
+            // The spell's global cooldown comes off the pet's bar, as for a
+            // failed pet cast.
+            if (auto* spells = owner_.getSpellHandler()) spells->notePetCastFailed(spellId);
+            break;
+        }
+        case 3: {
+            owner_.addUIError(interfaceString("ERR_INVALID_ATTACK_TARGET", "You cannot attack that target."));
+            owner_.playGameErrorSound("ERR_INVALID_ATTACK_TARGET");
+            // The spell follows the message here too, and is let go the same way.
+            const uint32_t spellId = packet.hasRemaining(4) ? packet.readUInt32() : 0;
+            if (auto* spells = owner_.getSpellHandler()) spells->notePetCastFailed(spellId);
+            break;
+        }
+        case 4:
+            // Nothing on screen, no sound.
+            owner_.addUIError(interfaceString("ERR_PET_SPELL_NOPATH", nullptr));
+            break;
+        default:
+            break;
+    }
     packet.skipAll();
 }
 
@@ -1233,40 +1575,64 @@ void CombatHandler::handlePetCastFailed(network::Packet& packet) {
     const bool hasCount = isActiveExpansion("wotlk");
     const size_t minSize = hasCount ? 6u : 5u;
     if (packet.hasRemaining(minSize)) {
-        if (hasCount) /*uint8_t castCount =*/ packet.readUInt8();
+        const uint8_t castCount = hasCount ? packet.readUInt8() : 0;
         uint32_t spellId   = packet.readUInt32();
+        // The cast of that count by the player's charm, else its summon, ends.
+        // That routine is also what raises the events, and it names the pet -
+        // whose own cast bar is bound to the "pet" token (petframe.lua:182,
+        // CastingBarFrame_OnLoad(self, "pet", false, false)). Nothing here told
+        // that bar anything: a pet cast the realm refused left its bar running
+        // to the end of its own clock, and the frames listening for a failure
+        // saw nothing at all.
+        uint64_t pet = 0;
+        if (auto player = owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) {
+            const auto guidAt = [&](UF f) -> uint64_t {
+                const uint16_t i = fieldIndex(f);
+                if (i == 0xFFFF) return 0;
+                return (static_cast<uint64_t>(player->getField(static_cast<uint16_t>(i + 1))) << 32) |
+                       player->getField(i);
+            };
+            pet = guidAt(UF::UNIT_FIELD_CHARM);
+            if (pet == 0) pet = guidAt(UF::UNIT_FIELD_SUMMON);
+            if (pet != 0 && hasCount) owner_.castVisualEnded(pet, castCount, spellId);
+            if (pet != 0 && hasCount)
+                if (SpellHandler* spells = owner_.getSpellHandler()) spells->castEnded(pet, castCount, spellId);
+        }
         uint8_t  reason    = (packet.hasRemaining(1))
                                  ? packet.readUInt8() : 0;
+        // Up to two ids after the result, read when present, as
+        // SMSG_CAST_FAILED's are.
+        const uint32_t miscArg = packet.hasRemaining(4) ? packet.readUInt32() : 0;
+        const uint32_t miscArg2 = packet.hasRemaining(4) ? packet.readUInt32() : 0;
         LOG_DEBUG("SMSG_PET_CAST_FAILED: spell=", spellId,
                   " reason=", static_cast<int>(reason));
+        // Its global cooldown off the pet's history.
+        if (auto* spells = owner_.getSpellHandler()) spells->notePetCastFailed(spellId);
+        // On screen and not in chat, as the client says it; see
+        // petCastFailureMessage. This was "Spell: reason" in English, in chat.
         if (reason != 0) {
-            const char* reasonStr = getSpellCastResultString(reason);
-            const std::string& sName = owner_.getSpellName(spellId);
-            std::string errMsg;
-            if (reasonStr && *reasonStr)
-                errMsg = sName.empty() ? reasonStr : (sName + ": " + reasonStr);
-            else
-                errMsg = sName.empty() ? "Pet spell failed." : (sName + ": Pet spell failed.");
-            owner_.addSystemChatMessage(errMsg);
+            const std::string errMsg = petCastFailureMessage(owner_, spellId, reason, miscArg, miscArg2);
+            if (!errMsg.empty()) owner_.addUIError(errMsg);
+            // And the player's line for it, where the game error has one.
+            if (!errMsg.empty())
+                if (auto* spells = owner_.getSpellHandler()) spells->sayPetCastFailure(spellId, reason);
         }
+        // The event that same routine raises, which is the reason's choice:
+        // FAILED_QUIET for the three refusals that leave a cast running,
+        // INTERRUPTED for 0x28/0x29, plain FAILED for everything else - and
+        // the stop after it, this being the cast that was shown.
+        if (pet != 0)
+            if (auto* spells = owner_.getSpellHandler()) spells->raiseCastEnd(pet, castCount, spellId, reason);
     }
     packet.skipAll();
 }
 
 void CombatHandler::handlePetBroken(network::Packet& packet) {
-    // Pet bond broken (died or forcibly dismissed) - clear pet state
-    owner_.petGuidRef() = 0;
-    owner_.petSpellListRef().clear();
-    owner_.petAutocastSpellsRef().clear();
-    memset(owner_.petActionSlotsRef(), 0, sizeof(owner_.petActionSlotsRef()));
-    owner_.addSystemChatMessage("Your pet has died.");
-    // The same pair SMSG_PET_SPELLS fires, because the same two things have to
-    // be redrawn - the pet frame and the pet action bar. Losing the pet
-    // outright announced nothing while *learning one spell* announced
-    // PET_BAR_UPDATE, so a dead pet's frame and its whole ability bar stayed on
-    // screen until the next login.
-    owner_.fireAddonEvent("UNIT_PET", {"player"});
-    owner_.fireAddonEvent("PET_UI_UPDATE", {});
+    // ERR_PET_BROKEN on screen, which is all the client does: push 0x1c4, call,
+    // return 1. The pet's state and its events come from what the realm sends
+    // with the loss - SMSG_PET_SPELLS with guid 0 and the player's
+    // UNIT_FIELD_SUMMON (UNIT_PET by its watcher) - not from here.
+    owner_.addUIError(interfaceString("ERR_PET_BROKEN", "Your pet has run away"));
     LOG_INFO("SMSG_PET_BROKEN: pet bond broken");
     packet.skipAll();
 }
@@ -1274,11 +1640,19 @@ void CombatHandler::handlePetBroken(network::Packet& packet) {
 void CombatHandler::handlePetLearnedSpell(network::Packet& packet) {
     if (packet.hasRemaining(4)) {
         uint32_t spellId = packet.readUInt32();
-        owner_.petSpellListRef().push_back(spellId);
-        const std::string& sname = owner_.getSpellName(spellId);
-        owner_.addSystemChatMessage("Your pet has learned " + (sname.empty() ? "a new ability." : sname + "."));
+        // ERR_PET_LEARN_ABILITY_S (Attributes 0x10) or ERR_PET_LEARN_SPELL_S
+        // with "Name (Rank)", in chat; nothing for a spell not in Spell.dbc.
+        // This was English. That is all: the pet's list and bar stay as
+        // SMSG_PET_SPELLS set them.
+        if (const auto attrs = owner_.getSpellAttributes(spellId);
+            attrs && !owner_.getSpellName(spellId).empty()) {
+            const bool ability = (*attrs & 0x10u) != 0;
+            owner_.addSystemChatMessage(interfaceFormat(
+                ability ? "ERR_PET_LEARN_ABILITY_S" : "ERR_PET_LEARN_SPELL_S",
+                ability ? "Your pet has learned a new ability: %s." : "Your pet has learned a new spell: %s.",
+                {petSpellNameWithRank(owner_, spellId)}));
+        }
         LOG_DEBUG("SMSG_PET_LEARNED_SPELL: spellId=", spellId);
-        owner_.fireAddonEvent("PET_BAR_UPDATE", {});
     }
     packet.skipAll();
 }
@@ -1286,35 +1660,31 @@ void CombatHandler::handlePetLearnedSpell(network::Packet& packet) {
 void CombatHandler::handlePetUnlearnedSpell(network::Packet& packet) {
     if (packet.hasRemaining(4)) {
         uint32_t spellId = packet.readUInt32();
-        owner_.petSpellListRef().erase(
-            std::remove(owner_.petSpellListRef().begin(), owner_.petSpellListRef().end(), spellId),
-            owner_.petSpellListRef().end());
-        owner_.petAutocastSpellsRef().erase(spellId);
+        // ERR_PET_SPELL_UNLEARNED_S in chat, which was missing - and only that:
+        // the list, its autocasts and the bar wait for the next
+        // SMSG_PET_SPELLS.
+        if (owner_.getSpellAttributes(spellId) && !owner_.getSpellName(spellId).empty()) {
+            owner_.addSystemChatMessage(interfaceFormat("ERR_PET_SPELL_UNLEARNED_S",
+                "Your pet has unlearned %s.", {petSpellNameWithRank(owner_, spellId)}));
+        }
         LOG_DEBUG("SMSG_PET_UNLEARNED_SPELL: spellId=", spellId);
     }
     packet.skipAll();
 }
 
 void CombatHandler::handlePetMode(network::Packet& packet) {
-    // uint64 petGuid, uint32 mode
-    // mode bits: low byte = command state, next byte = react state
+    // The pet's guid and its mode word, kept only for the pet the player has,
+    // then PET_BAR_UPDATE. The word is SMSG_PET_SPELLS's: the react state in
+    // the low byte and the command above it - read the other way round, a
+    // change of stance lit the wrong button. Attacking is the pet's combat flag
+    // (UNIT_FLAG_PET_IN_COMBAT), not this.
     if (packet.hasRemaining(12)) {
         uint64_t modeGuid = packet.readUInt64();
         uint32_t mode     = packet.readUInt32();
         if (modeGuid == owner_.petGuidRef()) {
-            // COMMAND_ATTACK is 2. The pet frame lights its attack indicator on
-            // the start and clears it on the stop, so only the crossing matters
-            // - this packet arrives for every mode change, and firing on each
-            // would relight an indicator that is already lit.
-            constexpr uint8_t kCommandAttack = 2;
-            const bool wasAttacking = owner_.petCommandRef() == kCommandAttack;
-            owner_.petCommandRef() = static_cast<uint8_t>(mode & 0xFF);
-            owner_.petReactRef()   = static_cast<uint8_t>((mode >> 8) & 0xFF);
-            const bool nowAttacking = owner_.petCommandRef() == kCommandAttack;
-            if (nowAttacking != wasAttacking && owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()(
-                    nowAttacking ? "PET_ATTACK_START" : "PET_ATTACK_STOP", {});
-            }
+            owner_.petReactRef()   = static_cast<uint8_t>(mode & 0xFF);
+            owner_.petCommandRef() = static_cast<uint8_t>((mode >> 8) & 0xFF);
+            owner_.fireAddonEvent("PET_BAR_UPDATE", {});
             LOG_DEBUG("SMSG_PET_MODE: command=", static_cast<int>(owner_.petCommandRef()),
                       " react=", static_cast<int>(owner_.petReactRef()));
         }
@@ -1327,14 +1697,9 @@ void CombatHandler::handlePetMode(network::Packet& packet) {
 // ============================================================
 
 void CombatHandler::handleResurrectFailed(network::Packet& packet) {
-    if (packet.hasRemaining(4)) {
-        uint32_t reason = packet.readUInt32();
-        const char* msg = (reason == 1) ? "The target cannot be resurrected right now."
-                        : (reason == 2) ? "Cannot resurrect in this area."
-                        : "Resurrection failed.";
-        owner_.addUIError(msg);
-        owner_.addSystemChatMessage(msg);
-    }
+    // Nothing said: the client only raises an event. These were English lines,
+    // on screen and in chat.
+    if (packet.hasRemaining(4)) packet.readUInt32();
 }
 
 // ============================================================
@@ -1355,6 +1720,20 @@ bool CombatHandler::isSelectableUnit(uint64_t guid) const {
         if (type == ObjectType::GAMEOBJECT || type == ObjectType::DYNAMICOBJECT) {
             return false;
         }
+        // T599: the client asks the unit and leaves the target alone for one
+        // flagged NOT_SELECTABLE - an invisible trigger found by /target NAME
+        // among them - but for the player's own pet.
+        if (auto* unit = dynamic_cast<const Unit*>(entity.get())) {
+            const uint16_t madeAt = fieldIndex(UF::UNIT_FIELD_CREATEDBY);
+            const uint64_t createdBy =
+                madeAt == 0xFFFF ? 0
+                                 : (static_cast<uint64_t>(unit->getField(madeAt)) |
+                                    (static_cast<uint64_t>(unit->getField(static_cast<uint16_t>(madeAt + 1))) << 32));
+            if (!unit_target::unitSelectable(unit->getUnitFlags(), createdBy, owner_.getPlayerGuid(), guid,
+                                             owner_.getPetGuid())) {
+                return false;
+            }
+        }
     }
 
     // Everything the player clicks is selectable; the server arbitrates whether a
@@ -1372,9 +1751,16 @@ bool CombatHandler::isSelectableUnit(uint64_t guid) const {
     // Not re-gated here, because that would be trading a working behaviour for
     // a theory. Anyone who wants the gate back should first confirm against a
     // live corpse that the flag now reads what it should.
-    // Empty, fully-looted corpses are already removed locally by the
-    // lootableCleared -> despawnCreatureLocally path (see
-    // EntityController::onValuesUpdateUnit), so they don't return as click targets.
+    // A looted corpse stays a target until the server removes it, as in the client.
+    return true;
+}
+
+bool CombatHandler::targetUnit(uint64_t guid) {
+    if (guid != 0 && owner_.isUnitTargeting() && owner_.getEntityManager().getEntity(guid)) {
+        owner_.spellTargetUnit(guid);
+        return false;
+    }
+    setTarget(guid);
     return true;
 }
 
@@ -1382,36 +1768,64 @@ void CombatHandler::setTarget(uint64_t guid) {
     if (guid == owner_.getTargetGuid()) return;
     // Looted-out, unskinnable corpses cannot be selected.
     if (!isSelectableUnit(guid)) return;
+    // A unit not in view - a far party member taken through its frame - is
+    // taken with igCharacterSelect; the target frame's own sounds
+    // (TargetFrame.lua) only come for one that exists.
+    if (guid != 0 && !owner_.getEntityManager().getEntity(guid)) {
+        if (auto* ac = owner_.services().audioCoordinator)
+            if (auto* sfx = ac->getUiSoundManager()) sfx->playByName("igCharacterSelect");
+    }
 
-    // Save previous target - once as "the last one whatever it was", which is
-    // what TargetLastTarget flips back to, and once under its kind, which is
-    // what makes TargetLastEnemy and TargetLastFriend worth having: a healer's
-    // last friendly target survives half a fight's worth of tab-targeting.
-    if (owner_.getTargetGuid() != 0) {
-        const uint64_t previous = owner_.getTargetGuid();
-        owner_.lastTargetGuidRef() = previous;
-        auto entity = owner_.getEntityManager().getEntity(previous);
+    // The last target, which TargetLastTarget flips back to, is the one left -
+    // none included.
+    owner_.lastTargetGuidRef() =
+        unit_target::lastTargetAfter(owner_.getTargetGuid(), guid, owner_.lastTargetGuidRef());
+    // The unit now taken, one in view, is remembered as the last enemy where
+    // the player may attack it now, else as the last friend where it may help
+    // it - the target chosen, not the one left, so TargetLastEnemy and
+    // TargetLastFriend go back to the last of each the player picked.
+    const uint64_t me = owner_.getPlayerGuid();
+    auto player = std::dynamic_pointer_cast<Unit>(owner_.getEntityManager().getEntity(me));
+    if (guid != 0 && player) {
+        auto entity = owner_.getEntityManager().getEntity(guid);
         if (auto* unit = dynamic_cast<Unit*>(entity.get())) {
-            if (!owner_.isFriendlyFaction(unit->getFactionTemplate()) ||
-                isAggressiveTowardPlayer(previous)) {
-                lastEnemyTargetGuid_ = previous;
-            } else {
-                lastFriendTargetGuid_ = previous;
+            const bool wouldDismount = unit_target::wouldDismount(
+                player->getUnitFlags(), owner_.isPlayerFlying(),
+                addons::storedCVarValue("autoDismount", "1") != "0",
+                addons::storedCVarValue("autoDismountFlying", "0") != "0");
+            if (unit_target::mayAttackNow(owner_.isPlayerDead(), owner_.isMounted(), wouldDismount,
+                                          unit->getHealth(), unit->getDynamicFlags(),
+                                          owner_.unitMayAttack(me, guid))) {
+                lastEnemyTargetGuid_ = guid;
+            } else if (owner_.unitMayAssist(me, guid)) {
+                lastFriendTargetGuid_ = guid;
+            }
+            // Then the tutorials the choice opens: another player, the first
+            // time; else a player of the player's side at level 5 and up; else
+            // one that may be attacked; else a flight master; else a quest
+            // giver with nothing yet.
+            const bool isPlayer = entity->getType() == ObjectType::PLAYER;
+            if (isPlayer && guid != me && owner_.tutorials().awaiting(0x12)) {
+                owner_.triggerTutorial(0x12);
+            } else if (isPlayer && owner_.unitsCooperate(me, guid) && owner_.getPlayerLevel() >= 5) {
+                owner_.triggerTutorial(0x11);
+            } else if (owner_.unitMayAttack(me, guid)) {
+                owner_.triggerTutorial(4);
+            } else if ((unit->getNpcFlags() & 0x2000u) != 0) {
+                owner_.triggerTutorial(0x22);
+            } else if (owner_.getQuestGiverStatus(guid) == QuestGiverStatus::UNAVAILABLE) {
+                owner_.triggerTutorial(0x2a);
             }
         }
     }
 
-    // Stop Auto Attack On Target Change, which the panel offers and nothing
-    // read. Changing target left the swing running - correct for the setting's
-    // default, and the only behaviour available whatever it said.
-    //
-    // Only when the target actually changes, and only when something is being
-    // swung at: re-selecting the same unit is not a change, and stopping an
-    // attack nobody started would send a cancel for nothing.
-    if (guid != owner_.getTargetGuid() && autoAttacking_ &&
-        addons::storedCVarValue("stopAutoAttackOnTargetChange", "0") != "0") {
-        stopAutoAttack();
-    }
+    // The old target let go ends the attack on it, and the new one is attacked
+    // in its stead, below - unless Stop Auto Attack On Target Change is on,
+    // which stops a repeating shot too, and tells the server.
+    const bool wasAttacking = attack_.attacking();
+    if (wasAttacking && owner_.getTargetGuid() != 0) stopAutoAttack();
+    const bool stopsOnChange = addons::storedCVarValue("stopAutoAttackOnTargetChange", "0") != "0";
+    if (stopsOnChange) owner_.stopAutoRepeat(true);
 
     owner_.setTargetGuidRaw(guid);
 
@@ -1421,6 +1835,9 @@ void CombatHandler::setTarget(uint64_t guid) {
 
     // Clear previous target's cast bar on target change
     // (the new target's cast state is naturally fetched from spellHandler_->unitCastStates_ by GUID)
+    // The new target's cast, else its channel, is judged for
+    // whether the player can interrupt it.
+    if (owner_.getSpellHandler()) owner_.getSpellHandler()->reevaluateTargetCastLock(guid);
 
     // Inform server of target selection
     if (owner_.isInWorld()) {
@@ -1431,7 +1848,11 @@ void CombatHandler::setTarget(uint64_t guid) {
     if (guid != 0) {
         LOG_INFO("Target set: 0x", std::hex, guid, std::dec);
     }
+    // The cast check rescan, then PLAYER_TARGET_CHANGED (0x9d).
+    announceReactiveSpells();
     owner_.fireAddonEvent("PLAYER_TARGET_CHANGED", {});
+    // At the new target.
+    if (wasAttacking && !stopsOnChange && guid != 0) startAutoAttack(guid);
 
     // Report the interface once, the first time there is a target to report it
     // against. A target frame is only right or wrong with something targeted,
@@ -1456,18 +1877,101 @@ void CombatHandler::setTarget(uint64_t guid) {
 }
 
 void CombatHandler::clearTarget() {
+    nearestTargets_.targetCleared();   // With none
+    // Nothing targeted is nothing attacked.
+    if (owner_.getTargetGuid() != 0) stopAutoAttack();
+    // The target let go is the last target.
+    owner_.lastTargetGuidRef() = unit_target::lastTargetAfter(owner_.getTargetGuid(), 0, owner_.lastTargetGuidRef());
     if (owner_.getTargetGuid() != 0) {
         LOG_INFO("Target cleared");
         // Zero the GUID before firing the event so callbacks/addons that query
         // the current target see null (consistent with setTarget which updates
         // targetGuid before the event).
         owner_.setTargetGuidRaw(0);
+        // The server told there is no selection any more (CMSG_SET_SELECTION
+        // 0x13d with 0). Without it the server kept the old one, and anything
+        // aimed at "the selected unit" - a GM command among them - still went
+        // at a creature long let go.
+        if (owner_.isInWorld() && owner_.getSocket()) owner_.getSocket()->send(SetSelectionPacket::build(0));
+        announceReactiveSpells();
         owner_.fireAddonEvent("PLAYER_TARGET_CHANGED", {});
+        // A repeating shot has nothing left to shoot at.
+        owner_.stopAutoRepeat(true);
     } else {
         owner_.setTargetGuidRaw(0);
     }
     owner_.tabCycleIndexRef() = -1;
     owner_.tabCycleStaleRef() = true;
+}
+
+void CombatHandler::forgetUnit(uint64_t guid) {
+    if (guid == 0) return;
+    // The client first: the target forgotten ends a repeating shot, the server
+    // told.
+    if (guid == owner_.getTargetGuid()) owner_.stopAutoRepeat(true);
+    if (guid == owner_.getTargetGuid()) {
+        // Let go, the server told (CMSG_SET_SELECTION) and
+        // PLAYER_TARGET_CHANGED.
+        owner_.setTargetGuidRaw(0);
+        if (owner_.isInWorld() && owner_.getSocket()) owner_.getSocket()->send(SetSelectionPacket::build(0));
+        announceReactiveSpells();
+        owner_.fireAddonEvent("PLAYER_TARGET_CHANGED", {});
+    }
+    if (owner_.lastTargetGuidRef() == guid) owner_.lastTargetGuidRef() = 0;
+    if (lastEnemyTargetGuid_ == guid) lastEnemyTargetGuid_ = 0;
+    if (lastFriendTargetGuid_ == guid) lastFriendTargetGuid_ = 0;
+    if (owner_.focusGuidRef() == guid) {
+        // PLAYER_FOCUS_CHANGED.
+        owner_.focusGuidRef() = 0;
+        owner_.fireAddonEvent("PLAYER_FOCUS_CHANGED", {});
+    }
+}
+
+void CombatHandler::unitLeavesView(uint64_t guid) {
+    clearThreat(guid);
+    breakTarget(guid);
+    // One of the player's totems gone from the world: DestroyTotem for its slot
+    // - CMSG_TOTEM_DESTROYED, the slot emptied, PLAYER_TOTEM_UPDATE. A totem
+    // killed or out of sight kept its slot on the bar till its time ran out.
+    for (int slot = 0; slot < GameHandler::NUM_TOTEM_SLOTS; ++slot) {
+        if (owner_.getTotemSlot(slot).guid == guid) owner_.destroyTotem(slot);
+    }
+}
+
+void CombatHandler::breakTarget(uint64_t guid) {
+    const bool group = isGroupMemberGuid(guid);
+    bool duel = false;
+    if (group) {
+        auto& em = owner_.getEntityManager();
+        const auto me = em.getEntity(owner_.getPlayerGuid());
+        const auto it = em.getEntity(guid);
+        const auto field = [](const Entity& e, UF f) {
+            const uint16_t i = fieldIndex(f);
+            return i != 0xFFFF ? e.getField(i) : 0u;
+        };
+        const auto guidField = [&](const Entity& e, UF f) {
+            const uint16_t i = fieldIndex(f);
+            return i != 0xFFFF ? e.getField(i) | (static_cast<uint64_t>(e.getField(static_cast<uint16_t>(i + 1))) << 32)
+                               : 0ull;
+        };
+        if (me && it && it->getType() == ObjectType::PLAYER) {
+            duel = unit_target::duelOpponents(guidField(*me, UF::PLAYER_DUEL_ARBITER), field(*me, UF::PLAYER_DUEL_TEAM),
+                                              guidField(*it, UF::PLAYER_DUEL_ARBITER), field(*it, UF::PLAYER_DUEL_TEAM));
+        }
+    }
+    if (unit_target::forgottenOnLeaving(group, duel)) forgetUnit(guid);
+}
+
+void CombatHandler::leaveWorld() {
+    const uint64_t me = owner_.getPlayerGuid();
+    const auto kept = [&](uint64_t guid) { return unit_target::keptOnLeavingWorld(guid == me, isGroupMemberGuid(guid)); };
+    // The target goes as a unit leaving does, and the focus with none
+    // (PLAYER_FOCUS_CHANGED).
+    if (const uint64_t target = owner_.getTargetGuid(); target != 0 && !kept(target)) forgetUnit(target);
+    if (const uint64_t focus = owner_.focusGuidRef(); focus != 0 && !kept(focus)) forgetUnit(focus);
+    owner_.lastTargetGuidRef() = 0;
+    lastEnemyTargetGuid_ = 0;
+    lastFriendTargetGuid_ = 0;
 }
 
 std::shared_ptr<Entity> CombatHandler::getTarget() const {
@@ -1476,6 +1980,8 @@ std::shared_ptr<Entity> CombatHandler::getTarget() const {
 }
 
 void CombatHandler::setFocus(uint64_t guid) {
+    // Nothing at all when it is the focus already (T387).
+    if (owner_.focusGuidRef() == guid) return;
     owner_.focusGuidRef() = guid;
     owner_.fireAddonEvent("PLAYER_FOCUS_CHANGED", {});
     if (guid != 0) {
@@ -1487,18 +1993,17 @@ void CombatHandler::setFocus(uint64_t guid) {
                 name = unit->getName();
             }
             if (name.empty()) name = owner_.lookupName(guid);
-            if (name.empty()) name = "Unknown";
-            owner_.addSystemChatMessage("Focus set: " + name);
-            LOG_INFO("Focus set: 0x", std::hex, guid, std::dec);
+            // No line: FocusUnit says nothing. This printed "Focus set: X" in
+            // English.
+            LOG_INFO("Focus set: 0x", std::hex, guid, std::dec, " (", name, ")");
         }
     }
 }
 
 void CombatHandler::clearFocus() {
-    if (owner_.focusGuidRef() != 0) {
-        owner_.addSystemChatMessage("Focus cleared.");
-        LOG_INFO("Focus cleared");
-    }
+    // No line: ClearFocus says nothing; with no focus it does nothing at all.
+    if (owner_.focusGuidRef() == 0) return;
+    LOG_INFO("Focus cleared");
     owner_.focusGuidRef() = 0;
     owner_.fireAddonEvent("PLAYER_FOCUS_CHANGED", {});
 }
@@ -1511,67 +2016,103 @@ std::shared_ptr<Entity> CombatHandler::getFocus() const {
 void CombatHandler::setMouseoverGuid(uint64_t guid) {
     if (owner_.mouseoverGuidRef() != guid) {
         owner_.mouseoverGuidRef() = guid;
-        owner_.fireAddonEvent("UPDATE_MOUSEOVER_UNIT", {});
+        // Said only for a unit or a player now under the pointer (object type 9
+        // / 0x19) - not when the pointer leaves one, nor for a game object or a
+        // corpse.
+        const auto entity = guid != 0 ? owner_.getEntityManager().getEntity(guid) : nullptr;
+        if (entity && (entity->getType() == ObjectType::UNIT || entity->getType() == ObjectType::PLAYER))
+            owner_.fireAddonEvent("UPDATE_MOUSEOVER_UNIT", {});
     }
 }
 
 void CombatHandler::targetLastTarget() {
+    // Silent with none, as TargetLastTarget is.
     if (owner_.lastTargetGuidRef() == 0) {
-        owner_.addSystemChatMessage("No previous target.");
         return;
     }
 
-    // Swap current and last target
+    // Swap current and last target - unless a spell waiting for a unit takes it
+    // (TargetLastTarget).
     uint64_t temp = owner_.getTargetGuid();
-    setTarget(owner_.lastTargetGuidRef());
+    if (!targetUnit(owner_.lastTargetGuidRef())) return;
     owner_.lastTargetGuidRef() = temp;
 }
 
-void CombatHandler::cycleTarget(bool reverse, const char* noneMessage,
-                                const std::function<bool(uint64_t, Entity&)>& wanted) {
-    constexpr float kRangeSq = 40.0f * 40.0f;
-
-    float px = 0.0f, py = 0.0f, pz = 0.0f;
-    if (auto self = owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) {
-        px = self->getX(); py = self->getY(); pz = self->getZ();
+bool CombatHandler::nearestCandidate(NearestMode mode, uint64_t guid) const {
+    const auto e = owner_.getEntityManager().getEntity(guid);
+    if (!e || !e->isUnit()) return false;
+    const bool player = e->getType() == ObjectType::PLAYER;
+    const auto& unit = static_cast<const Unit&>(*e);
+    switch (mode) {
+        case NearestMode::EnemyPlayer:
+            if (!player) return false;
+            [[fallthrough]];
+        case NearestMode::Enemy:
+            // One the player may attack, alive, not flagged dead, not lying
+            // dead (nearest_enemy_filter.hpp).
+            return nearestEnemyCandidate(owner_.unitMayAttack(owner_.getPlayerGuid(), guid), unit.getHealth(),
+                                         unit.getDynamicFlags(), unit.getStandState());
+        case NearestMode::FriendPlayer:
+            if (!player) return false;
+            [[fallthrough]];
+        case NearestMode::Friend:
+            // One the player may help, with health.
+            return unit.getHealth() > 0 && owner_.unitMayAssist(owner_.getPlayerGuid(), guid);
+        case NearestMode::PartyMember:
+        case NearestMode::RaidMember:
+            // The same roster: a raid is what the group list calls itself when
+            // it has grown past five.
+            return isGroupMemberGuid(guid);
+        case NearestMode::Any: break;
     }
+    return true;
+}
 
-    struct Cand { uint64_t guid; float distSq; };
-    std::vector<Cand> cands;
-    for (const auto& [guid, entity] : owner_.getEntityManager().getEntities()) {
-        if (!entity || guid == owner_.getPlayerGuid()) continue;
-        const float dx = entity->getX() - px;
-        const float dy = entity->getY() - py;
-        const float dz = entity->getZ() - pz;
-        const float distSq = dx * dx + dy * dy + dz * dz;
-        if (distSq > kRangeSq) continue;
-        if (!wanted(guid, *entity)) continue;
-        cands.push_back({.guid = guid, .distSq = distSq});
+void CombatHandler::targetNext(NearestMode mode, bool reverse) {
+    const uint64_t me = owner_.getPlayerGuid();
+    // From the unit the player possesses, where there is one.
+    uint64_t fromGuid = owner_.possessedUnit();
+    auto from = fromGuid != 0 ? owner_.getEntityManager().getEntity(fromGuid) : nullptr;
+    if (!from) {
+        fromGuid = me;
+        from = owner_.getEntityManager().getEntity(me);
     }
-    std::sort(cands.begin(), cands.end(),
-              [](const Cand& a, const Cand& b) { return a.distSq < b.distSq; });
+    if (!from) return;
+    const glm::vec3 at = core::coords::canonicalToServer(glm::vec3(from->getX(), from->getY(), from->getZ()));
+    const float facing = core::coords::canonicalToServerYaw(
+        fromGuid == me ? owner_.movementInfoRef().orientation : from->getOrientation());
 
-    if (cands.empty()) {
-        owner_.addSystemChatMessage(noneMessage);
-        return;
-    }
-
-    std::vector<uint64_t> order;
-    order.reserve(cands.size());
-    for (const auto& c : cands) order.push_back(c.guid);
-
-    // Not on the list: start at the near end, or the far one going backwards.
-    auto it = std::find(order.begin(), order.end(), owner_.getTargetGuid());
-    if (it == order.end()) {
-        setTarget(reverse ? order.back() : order.front());
-        return;
-    }
-    if (reverse) {
-        setTarget(it == order.begin() ? order.back() : *(it - 1));
-    } else {
-        auto next = it + 1;
-        setTarget(next == order.end() ? order.front() : *next);
-    }
+    // Ahead or near, of no creature type that is passed over
+    // (CreatureType.dbc's flag 1), drawn, and no commentator.
+    const auto collect = [&] {
+        std::vector<NearestTarget> out;
+        for (const auto& [guid, entity] : owner_.getEntityManager().getEntities()) {
+            if (!entity || guid == fromGuid || !nearestCandidate(mode, guid)) continue;
+            const glm::vec3 to =
+                core::coords::canonicalToServer(glm::vec3(entity->getX(), entity->getY(), entity->getZ())) - at;
+            const auto place = nearestTargetAt(guid, to.x, to.y, to.z, facing);
+            if (!place) continue;
+            if (entity->getType() == ObjectType::UNIT) {
+                const uint32_t type = owner_.getCreatureType(static_cast<const Unit&>(*entity).getEntry());
+                if ((owner_.creatureTypeFlags(type) & 1u) != 0) continue;
+            } else {
+                // PLAYER_FLAGS 0x80000 with 0x400000, or in an arena.
+                const uint32_t flags = entity->getField(fieldIndex(UF::PLAYER_FLAGS));
+                if ((flags & 0x80000u) != 0 &&
+                    ((flags & 0x400000u) != 0 || owner_.mapInstanceType(owner_.getCurrentMapId()) == 4))
+                    continue;
+            }
+            if (!owner_.unitDrawn(guid)) continue;
+            out.push_back(*place);
+        }
+        return out;
+    };
+    const uint64_t nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    const uint64_t next = nearestTargets_.next(mode, reverse, owner_.getTargetGuid(), nowMs, collect,
+                                               [&](uint64_t guid) { return nearestCandidate(mode, guid); });
+    // Silent with none. The family ends.
+    if (next != 0) targetUnit(next);
 }
 
 bool CombatHandler::isGroupMemberGuid(uint64_t guid) const {
@@ -1581,77 +2122,31 @@ bool CombatHandler::isGroupMemberGuid(uint64_t guid) const {
     return false;
 }
 
-void CombatHandler::targetEnemy(bool reverse) {
-    // Corpses are never candidates - that is what mouse looting is for.
-    cycleTarget(reverse, "No enemies in range.", [this](uint64_t guid, Entity& e) {
-        const auto t = e.getType();
-        if (t != ObjectType::UNIT && t != ObjectType::PLAYER) return false;
-        auto* unit = dynamic_cast<Unit*>(&e);
-        if (!unit || unit->getHealth() == 0) return false;
-        return isEnemyTarget(guid, *unit);
-    });
-}
+// The TargetNearest family, each the one nearest-target walk with its own mode.
+void CombatHandler::targetEnemy(bool reverse) { targetNext(NearestMode::Enemy, reverse); }
+void CombatHandler::targetNearest(bool reverse) { targetNext(NearestMode::Any, reverse); }
+void CombatHandler::targetFriend(bool reverse) { targetNext(NearestMode::Friend, reverse); }
+void CombatHandler::targetNearestEnemyPlayer(bool reverse) { targetNext(NearestMode::EnemyPlayer, reverse); }
+void CombatHandler::targetNearestFriendPlayer(bool reverse) { targetNext(NearestMode::FriendPlayer, reverse); }
+void CombatHandler::targetNearestPartyMember(bool reverse) { targetNext(NearestMode::PartyMember, reverse); }
+void CombatHandler::targetNearestRaidMember(bool reverse) { targetNext(NearestMode::RaidMember, reverse); }
 
-bool CombatHandler::isEnemyTarget(uint64_t guid, const Unit& unit) const {
-    return isTabTargetable(unit.isHostile(),
-                           owner_.isFriendlyFaction(unit.getFactionTemplate()),
-                           isAggressiveTowardPlayer(guid),
-                           owner_.getCreatureType(unit.getEntry()),
-                           unit.getUnitFlags());
-}
-
-void CombatHandler::targetFriend(bool reverse) {
-    // Dead friends stay targetable - you need to select them to resurrect them.
-    cycleTarget(reverse, "No friendly targets in range.", [](uint64_t, Entity& e) {
-        return e.getType() == ObjectType::PLAYER;
-    });
-}
-
-void CombatHandler::targetNearestEnemyPlayer(bool reverse) {
-    cycleTarget(reverse, "No enemy players in range.", [this](uint64_t guid, Entity& e) {
-        if (e.getType() != ObjectType::PLAYER) return false;
-        auto* unit = dynamic_cast<Unit*>(&e);
-        if (!unit || unit->getHealth() == 0) return false;
-        return unit->isHostile() || isAggressiveTowardPlayer(guid);
-    });
-}
-
-void CombatHandler::targetNearestFriendPlayer(bool reverse) {
-    cycleTarget(reverse, "No friendly players in range.", [](uint64_t, Entity& e) {
-        if (e.getType() != ObjectType::PLAYER) return false;
-        auto* unit = dynamic_cast<Unit*>(&e);
-        return unit && !unit->isHostile();
-    });
-}
-
-void CombatHandler::targetNearestPartyMember(bool reverse) {
-    cycleTarget(reverse, "No party members in range.", [this](uint64_t guid, Entity&) {
-        return isGroupMemberGuid(guid);
-    });
-}
-
-void CombatHandler::targetNearestRaidMember(bool reverse) {
-    // The same roster: a raid is what the group list calls itself when it has
-    // grown past five, and the members arrive in the same list either way.
-    cycleTarget(reverse, "No raid members in range.", [this](uint64_t guid, Entity&) {
-        return isGroupMemberGuid(guid);
-    });
+bool CombatHandler::rememberedTargetReachable(uint64_t guid) const {
+    // A unit in view, else the player, its pet or one of its group. Silent
+    // otherwise.
+    if (guid == 0) return false;
+    if (auto e = owner_.getEntityManager().getEntity(guid); e && e->isUnit()) return true;
+    return guid == owner_.getPlayerGuid() || guid == owner_.getPetGuid() || isGroupMemberGuid(guid);
 }
 
 void CombatHandler::targetLastEnemy() {
-    if (lastEnemyTargetGuid_ == 0) {
-        owner_.addSystemChatMessage("No previous enemy target.");
-        return;
-    }
-    setTarget(lastEnemyTargetGuid_);
+    if (!rememberedTargetReachable(lastEnemyTargetGuid_)) return;
+    targetUnit(lastEnemyTargetGuid_);
 }
 
 void CombatHandler::targetLastFriend() {
-    if (lastFriendTargetGuid_ == 0) {
-        owner_.addSystemChatMessage("No previous friendly target.");
-        return;
-    }
-    setTarget(lastFriendTargetGuid_);
+    if (!rememberedTargetReachable(lastFriendTargetGuid_)) return;
+    targetUnit(lastFriendTargetGuid_);
 }
 
 void CombatHandler::tabTarget(float playerX, float playerY, float playerZ) {
@@ -1664,7 +2159,7 @@ void CombatHandler::tabTarget(float playerX, float playerY, float playerZ) {
 
     const bool playerInCombat = owner_.isInCombat();
 
-    // Helper: returns true if the entity is an enemy that can be tab-targeted.
+    // Helper: returns true if the entity is a hostile that can be tab-targeted.
     // Corpses are never tab targets while fighting; out of combat they only
     // qualify when they still hold loot.
     auto isValidTabTarget = [&](const std::shared_ptr<Entity>& e) -> bool {
@@ -1678,7 +2173,9 @@ void CombatHandler::tabTarget(float playerX, float playerY, float playerZ) {
             return lootIt != owner_.localLootStateRef().end() &&
                    !lootIt->second.data.items.empty();
         }
-        return isEnemyTarget(guid, *unit);
+        // The nearest-enemy filter (nearest_enemy_filter.hpp).
+        return nearestEnemyCandidate(owner_.unitMayAttack(owner_.getPlayerGuid(), guid),
+                                     unit->getHealth(), unit->getDynamicFlags(), unit->getStandState());
     };
 
     // Restart the cycle after a pause - the player has moved on; the next tab
@@ -1758,7 +2255,7 @@ void CombatHandler::tabTarget(float playerX, float playerY, float playerZ) {
         uint64_t guid = owner_.tabCycleListRef()[owner_.tabCycleIndexRef()];
         auto entity = owner_.getEntityManager().getEntity(guid);
         if (isValidTabTarget(entity)) {
-            setTarget(guid);
+            targetUnit(guid);  // TargetNearestEnemy
             return;
         }
     }
@@ -1774,14 +2271,18 @@ void CombatHandler::assistTarget() {
         return;
     }
 
+    // ERR_GENERIC_NO_TARGET with nobody to assist, as AssistUnit says it for
+    // /assist on its own. These were English.
     if (owner_.getTargetGuid() == 0) {
-        owner_.raiseUiError("You must target someone to assist.");
+        owner_.raiseUiError(interfaceString("ERR_GENERIC_NO_TARGET", "You have no target."));
+        owner_.playGameErrorSound("ERR_GENERIC_NO_TARGET");
         return;
     }
 
     auto target = getTarget();
     if (!target) {
-        owner_.raiseUiError("Invalid target.");
+        owner_.raiseUiError(interfaceString("ERR_GENERIC_NO_TARGET", "You have no target."));
+        owner_.playGameErrorSound("ERR_GENERIC_NO_TARGET");
         return;
     }
 
@@ -1800,14 +2301,14 @@ void CombatHandler::assistTarget() {
     // Who they have selected, read the one way it is read. See targetGuidOfUnit.
     const uint64_t assistTargetGuid = unitTargetGuid(target);
 
+    // Silent when they have no target, as the client is.
     if (assistTargetGuid == 0) {
-        owner_.addSystemChatMessage(targetName + " has no target.");
         LOG_INFO("Assist: ", targetName, " has no target");
         return;
     }
 
-    // Set our target to their target
-    setTarget(assistTargetGuid);
+    // Set our target to their target (AssistUnit)
+    targetUnit(assistTargetGuid);
     LOG_INFO("Assisting ", targetName, ", now targeting GUID: 0x", std::hex, assistTargetGuid, std::dec);
 }
 
@@ -1829,20 +2330,37 @@ void CombatHandler::togglePvp() {
         // UNIT_FIELD_FLAGS (index 59), bit 0x1000 = UNIT_FLAG_PVP
         currentlyPvp = (entity->getField(59) & 0x00001000) != 0;
     }
-    if (currentlyPvp) {
-        owner_.addSystemChatMessage("PvP flag disabled.");
-    } else {
-        owner_.addSystemChatMessage("PvP flag enabled.");
-    }
-    LOG_INFO("Toggled PvP flag");
+    // No line here: TogglePVP only sends. The client speaks when the flag
+    // comes back changed. These were English.
+    LOG_INFO("Toggled PvP flag (was ", currentlyPvp ? "on" : "off", ")");
+}
+
+void CombatHandler::setPvpState(uint8_t state) {
+    if (!owner_.isInWorld()) return;
+    auto packet = TogglePvpPacket::build(state);
+    owner_.getSocket()->send(packet);
 }
 
 // ============================================================
 // Death / Resurrection
 // ============================================================
 
+/// As RepopMe and UseSoulstone ask it: a prevent-resurrection aura refuses,
+/// said on screen, and nothing is sent.
+bool CombatHandler::resurrectionRefused() {
+    auto* spells = owner_.getSpellHandler();
+    if (!spells) return false;
+    const auto refusal = spells->resurrectionRefusal(owner_.getSelfResSpellId());
+    if (!refusal) return false;
+    if (!refusal->empty()) owner_.raiseUiError(*refusal);
+    return true;
+}
+
 void CombatHandler::releaseSpirit() {
     if (owner_.getSocket() && owner_.getState() == WorldState::IN_WORLD) {
+        // Only for a player dead or a ghost - alive, nothing (T499).
+        if (!owner_.isPlayerDead() && !owner_.isPlayerGhost()) return;
+        if (resurrectionRefused()) return;
         auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         if (owner_.repopPendingRef() && now - static_cast<int64_t>(owner_.lastRepopRequestMsRef()) < 1000) {
@@ -1853,20 +2371,9 @@ void CombatHandler::releaseSpirit() {
         owner_.selfResAvailableRef() = false;
         owner_.repopPendingRef() = true;
         owner_.lastRepopRequestMsRef() = static_cast<uint64_t>(now);
+        // The corpse is asked for as the ghost flag comes.
         LOG_INFO("Sent CMSG_REPOP_REQUEST (Release Spirit)");
-        network::Packet cq(wireOpcode(Opcode::MSG_CORPSE_QUERY));
-        owner_.getSocket()->send(cq);
     }
-}
-
-bool CombatHandler::canReclaimCorpse() const {
-    if (!owner_.releasedSpiritRef() || owner_.corpseGuidRef() == 0 ||
-        !owner_.corpsePositionValidRef()) return false;
-    if (owner_.currentMapIdRef() != owner_.corpseMapIdRef()) return false;
-    float dx = owner_.movementInfoRef().x - owner_.corpseYRef();
-    float dy = owner_.movementInfoRef().y - owner_.corpseXRef();
-    float dz = owner_.movementInfoRef().z - owner_.corpseZRef();
-    return (dx*dx + dy*dy + dz*dz) <= (40.0f * 40.0f);
 }
 
 float CombatHandler::getCorpseReclaimDelaySec() const {
@@ -1878,19 +2385,24 @@ float CombatHandler::getCorpseReclaimDelaySec() const {
     return static_cast<float>(owner_.corpseReclaimAvailableMsRef() - nowMs) / 1000.0f;
 }
 
+// A resurrection on offer is declined first, and the corpse is named where it
+// is in sight; the server judges.
 void CombatHandler::reclaimCorpse() {
-    if (!canReclaimCorpse() || !owner_.getSocket()) return;
-    if (owner_.corpseGuidRef() == 0) {
-        LOG_WARNING("reclaimCorpse: corpse GUID not yet known (corpse object not received); cannot reclaim");
-        return;
-    }
-    auto packet = ReclaimCorpsePacket::build(owner_.corpseGuidRef());
-    owner_.getSocket()->send(packet);
+    if (!owner_.getSocket()) return;
+    declineResurrect();
+    owner_.getSocket()->send(ReclaimCorpsePacket::build(owner_.corpseGuidRef()));
     LOG_INFO("Sent CMSG_RECLAIM_CORPSE for corpse guid=0x", std::hex, owner_.corpseGuidRef(), std::dec);
 }
 
 void CombatHandler::useSelfRes() {
-    if (!owner_.selfResAvailableRef() || !owner_.getSocket()) return;
+    // canSelfRes rather than the packet flag alone: the soulstone half of the
+    // answer is PLAYER_SELF_RES_SPELL, which arrives as a field and is never
+    // announced.  What is cleared here is the SMSG_PRE_RESURRECT flag; the realm
+    // clears its own field when the resurrection is spent, and a death popup is
+    // gone once its button has been pressed, so there is nothing here to latch.
+    if (!owner_.canSelfRes() || !owner_.getSocket()) return;
+    // The client asks the client only for the PLAYER_SELF_RES_SPELL half.
+    if (owner_.getSelfResSpellId() != 0 && resurrectionRefused()) return;
     network::Packet pkt(wireOpcode(Opcode::CMSG_SELF_RES));
     owner_.getSocket()->send(pkt);
     owner_.selfResAvailableRef() = false;
@@ -1919,17 +2431,12 @@ void CombatHandler::acceptResurrect() {
                     " offerPending=", owner_.resurrectRequestPendingRef());
         return;
     }
-    if (owner_.resurrectIsSpiritHealerRef()) {
-        auto activate = SpiritHealerActivatePacket::build(owner_.resurrectCasterGuidRef());
-        owner_.getSocket()->send(activate);
-        LOG_INFO("Sent CMSG_SPIRIT_HEALER_ACTIVATE for 0x",
-                 std::hex, owner_.resurrectCasterGuidRef(), std::dec);
-    } else {
-        auto resp = ResurrectResponsePacket::build(owner_.resurrectCasterGuidRef(), true);
-        owner_.getSocket()->send(resp);
-        LOG_INFO("Sent CMSG_RESURRECT_RESPONSE (accept) for 0x",
-                 std::hex, owner_.resurrectCasterGuidRef(), std::dec);
-    }
+    // AcceptResurrect: CMSG_RESURRECT_RESPONSE to the offerer, never the spirit
+    // healer - that is AcceptXPLoss's.
+    auto resp = ResurrectResponsePacket::build(owner_.resurrectCasterGuidRef(), true);
+    owner_.getSocket()->send(resp);
+    LOG_INFO("Sent CMSG_RESURRECT_RESPONSE (accept) for 0x",
+             std::hex, owner_.resurrectCasterGuidRef(), std::dec);
     owner_.resurrectRequestPendingRef() = false;
     owner_.resurrectPendingRef() = true;
 }
@@ -1968,24 +2475,67 @@ uint32_t CombatHandler::killXp(uint32_t playerLevel, uint32_t victimLevel) {
     return static_cast<uint32_t>(baseXp * multiplier);
 }
 
+// An Exhaustion.dbc row: its factor (+8) and its localized name (+0x14).
+xp_gain_line::ExhaustionRow CombatHandler::exhaustionRow(int id) {
+    if (!exhaustionLoaded_) {
+        auto* am = owner_.services().assetManager;
+        if (am && am->isInitialized()) {
+            exhaustionLoaded_ = true;
+            if (auto dbc = am->loadDBC("Exhaustion.dbc"); dbc && dbc->isLoaded()) {
+                // ID, XP, Factor, OutdoorHours, InnHours, Name_lang.
+                for (uint32_t i = 0; i < dbc->getRecordCount(); ++i) {
+                    xp_gain_line::ExhaustionRow r;
+                    r.found = true;
+                    r.factor = dbc->getFloat(i, 2);
+                    r.name = dbc->getString(i, 5);
+                    exhaustionRows_[static_cast<int>(dbc->getUInt32(i, 0))] = std::move(r);
+                }
+            }
+        }
+    }
+    const auto it = exhaustionRows_.find(id);
+    return it == exhaustionRows_.end() ? xp_gain_line::ExhaustionRow{} : it->second;
+}
+
 void CombatHandler::handleXpGain(network::Packet& packet) {
     XpGainData data;
     if (!XpGainParser::parse(packet, data)) return;
 
     addCombatText(CombatTextEntry::XP_GAIN, static_cast<int32_t>(data.totalXp), 0, true);
-
-    std::string msg;
-    if (data.victimGuid != 0 && data.type == 0) {
-        std::string victimName = owner_.lookupName(data.victimGuid);
-        if (!victimName.empty())
-            msg = victimName + " dies, you gain " + std::to_string(data.totalXp) + " experience.";
-        else
-            msg = "You gain " + std::to_string(data.totalXp) + " experience.";
-    } else {
-        msg = "You gain " + std::to_string(data.totalXp) + " experience.";
+    // "XP: <amount>" over the player, world text kind 4.
+    if (data.victimGuid != owner_.getPlayerGuid() && owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) {
+        addWorldText(owner_.getPlayerGuid(), static_cast<uint8_t>(FloaterKind::Experience),
+                     interfaceString("XP", "XP") + ": " + std::to_string(data.totalXp));
     }
-    if (data.groupBonus > 0) {
-        msg += " (+" + std::to_string(data.groupBonus) + " group bonus)";
+
+    // As the client words it, as CHAT_MSG_COMBAT_XP_GAIN: the player's own guid
+    // as the victim is COMBATLOG_XPLOSS_FIRSTPERSON_UNNAMED; anything else
+    // goes, which picks among the rested and tired forms, the group-bonus and
+    // raid-penalty forms, the Recruit-a-Friend quest form and the plain ones
+    // (game/xp_gain_line.hpp).
+    const std::string xp = std::to_string(data.totalXp);
+    std::string msg;
+    if (data.victimGuid != 0 && data.victimGuid == owner_.getPlayerGuid()) {
+        msg = interfaceFormat("COMBATLOG_XPLOSS_FIRSTPERSON_UNNAMED", "You lose %d experience.", {xp});
+    } else {
+        // Nothing at all without the player's own object.
+        if (!owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) return;
+        xp_gain_line::Gain g;
+        g.xp = static_cast<int32_t>(data.totalXp);
+        g.type = data.type;
+        g.restlessXp = static_cast<int32_t>(data.restlessXp);
+        g.groupRate = data.groupRate;
+        g.referAFriend = data.referAFriend;
+        g.restState = owner_.getPlayerRestState();
+        if (data.victimGuid != 0) {
+            if (auto victim = owner_.getEntityManager().getEntity(data.victimGuid)) {
+                g.haveVictim = true;
+                g.victimIsUnit = victim->getType() == ObjectType::UNIT || victim->getType() == ObjectType::PLAYER;
+                g.victimName = owner_.lookupName(data.victimGuid);
+            }
+        }
+        const xp_gain_line::Line line = xp_gain_line::choose(g, [this](int id) { return exhaustionRow(id); });
+        msg = interfaceFormat(line.key, line.enUS, line.args);
     }
     owner_.addLocalChatLine(ChatType::COMBAT_XP_GAIN, msg);
 }

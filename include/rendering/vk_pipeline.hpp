@@ -1,6 +1,10 @@
 #pragma once
 
 #include <vulkan/vulkan.h>
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <unordered_map>
 #include <vector>
 #include <string>
 
@@ -8,6 +12,16 @@
 
 namespace wowee {
 namespace rendering {
+
+/// Called after each graphics pipeline made on the thread that sets it, while it is set: the
+/// first world entry makes some hundred of them, for many seconds, and the loading screen
+/// draws its bar between them.
+void setPipelineBuiltHook(std::function<void()> hook);
+/// How many graphics pipelines were made so far, on any thread.
+[[nodiscard]] uint64_t pipelinesBuilt();
+/// Calls this thread's hook as a pipeline made would, without one: the thread that waits
+/// for pipelines made on others keeps the loading screen going so.
+void pulsePipelineBuiltHook();
 
 // Builder pattern for VkGraphicsPipeline creation.
 // Usage:
@@ -35,6 +49,12 @@ public:
         const std::vector<VkVertexInputBindingDescription>& bindings,
         const std::vector<VkVertexInputAttributeDescription>& attributes);
 
+
+    /// Tessellation control and evaluation stages, drawn from patches of
+    /// `controlPoints` vertices (the topology is then a patch list). Kept
+    /// apart from setShaders, which may be called before or after.
+    PipelineBuilder& setTessellation(VkPipelineShaderStageCreateInfo control,
+        VkPipelineShaderStageCreateInfo evaluation, uint32_t controlPoints);
 
     // Input assembly
     PipelineBuilder& setTopology(VkPrimitiveTopology topology,
@@ -65,6 +85,15 @@ public:
     // Multisampling
     PipelineBuilder& setMultisample(VkSampleCountFlagBits samples);
     PipelineBuilder& setAlphaToCoverage(bool enable);
+    /// Shade every sample on its own (sampleRateShading), as the ray traced
+    /// lighting's apply pass does under MSAA.
+    PipelineBuilder& setSampleShading(bool enable);
+
+    /// For the ray traced lighting's G-buffer pass (VkContext::getGbufferRenderPass):
+    /// the two G-buffer targets after the colour, written unblended whatever
+    /// the colour's blend, and the fragment shader's specialization constant
+    /// 0 (kGbuffer, rt_gbuffer.glsli) set, so the same shader writes them.
+    PipelineBuilder& setGbufferOutputs();
 
     // Pipeline layout
     PipelineBuilder& setLayout(VkPipelineLayout layout);
@@ -102,9 +131,16 @@ public:
     static VkPipelineColorBlendAttachmentState blendDisabled();
     static VkPipelineColorBlendAttachmentState blendAlpha();
     static VkPipelineColorBlendAttachmentState blendAdditive();
+    /// Of a picture whose colours have their alpha in them already.
+    static VkPipelineColorBlendAttachmentState blendPremultiplied();
+    /// A blend as it goes into a picture that has nothing behind it and is drawn over
+    /// something later by blendPremultiplied: what is added or multiplied covers nothing.
+    static VkPipelineColorBlendAttachmentState overNothing(VkPipelineColorBlendAttachmentState state);
 
 private:
     std::vector<VkPipelineShaderStageCreateInfo> shaderStages_;
+    std::vector<VkPipelineShaderStageCreateInfo> tessellationStages_;
+    uint32_t patchControlPoints_ = 0;  ///< 0: no tessellation
     std::vector<VkVertexInputBindingDescription> vertexBindings_;
     std::vector<VkVertexInputAttributeDescription> vertexAttributes_;
     VkPrimitiveTopology topology_ = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -120,6 +156,8 @@ private:
     float depthBiasSlope_ = 0.0f;
     VkSampleCountFlagBits msaaSamples_ = VK_SAMPLE_COUNT_1_BIT;
     bool alphaToCoverage_ = false;
+    bool sampleShading_ = false;
+    bool gbufferOutputs_ = false;
     std::vector<VkPipelineColorBlendAttachmentState> colorBlendAttachments_;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkRenderPass renderPass_ = VK_NULL_HANDLE;
@@ -187,16 +225,20 @@ inline std::vector<VkDynamicState> viewportAndScissorDynamic() {
 
 /// A vertex attribute description, from the layout stated without Vulkan.
 ///
-/// The component count is the whole mapping: every vertex attribute in this
-/// renderer is floats, so 2, 3 and 4 are the only widths there are.
+/// Floats by their count, 2, 3 or 4; four unsigned bytes as integers
+/// (R8G8B8A8_UINT, which every device reads as a vertex format).
 inline VkVertexInputAttributeDescription toVkAttribute(const VertexAttribute& attribute,
                                                        uint32_t binding = 0) {
     VkFormat format = VK_FORMAT_UNDEFINED;
-    switch (attribute.componentCount) {
-        case 2: format = VK_FORMAT_R32G32_SFLOAT; break;
-        case 3: format = VK_FORMAT_R32G32B32_SFLOAT; break;
-        case 4: format = VK_FORMAT_R32G32B32A32_SFLOAT; break;
-        default: break;
+    if (attribute.uintBytes) {
+        if (attribute.componentCount == 4) format = VK_FORMAT_R8G8B8A8_UINT;
+    } else {
+        switch (attribute.componentCount) {
+            case 2: format = VK_FORMAT_R32G32_SFLOAT; break;
+            case 3: format = VK_FORMAT_R32G32B32_SFLOAT; break;
+            case 4: format = VK_FORMAT_R32G32B32A32_SFLOAT; break;
+            default: break;
+        }
     }
     return VkVertexInputAttributeDescription{.location = attribute.location, .binding = binding, .format = format,
                                              .offset = attribute.offset};
@@ -238,6 +280,17 @@ inline constexpr VkFormat kShadowDepthFormat = VK_FORMAT_D32_SFLOAT;
 /// Culling is off rather than front-face, because foliage and leaf cards are
 /// effectively two-sided and front-face culling drops them out of the shadow
 /// map depending on where the light is.
+/// The fragment stage of a depth-only pipeline: none (PipelineBuilder leaves
+/// a null module out). A shadow caster that never alpha-tests is cheaper
+/// without shadow.frag: its discard, even untaken, keeps the GPU from testing
+/// and writing depth before the shader runs.
+inline VkPipelineShaderStageCreateInfo noFragmentStage() {
+    VkPipelineShaderStageCreateInfo stage{};
+    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    return stage;
+}
+
 inline VkPipeline buildShadowPipeline(
         VkDevice device, VkPipelineCache cache,
         const VkPipelineShaderStageCreateInfo& vertStage,
@@ -277,6 +330,21 @@ VkPipelineLayout createPipelineLayout(VkDevice device,
 // Helper to create a descriptor set layout from bindings
 VkDescriptorSetLayout createDescriptorSetLayout(VkDevice device,
     const std::vector<VkDescriptorSetLayoutBinding>& bindings);
+
+/// Destroy every pipeline in a map of per-state variants (cull, depth test,
+/// depth write) built over base pipelines, and empty it. The bases themselves
+/// are owned and destroyed elsewhere; the variants never include them.
+template <std::size_t N>
+void destroyPipelineVariants(VkDevice device,
+    std::unordered_map<VkPipeline, std::array<VkPipeline, N>>& variants) {
+    for (auto& [base, set] : variants) {
+        for (VkPipeline& p : set) {
+            if (p) vkDestroyPipeline(device, p, nullptr);
+            p = VK_NULL_HANDLE;
+        }
+    }
+    variants.clear();
+}
 
 } // namespace rendering
 } // namespace wowee

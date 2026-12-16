@@ -35,8 +35,10 @@ void TransportAnimator::evaluateAndApply(
 {
     const auto& spline = pathEntry.spline;
 
-    // Evaluate position from time via CatmullRomSpline (path is local offsets, add base position)
-    glm::vec3 pathOffset = spline.evaluatePosition(pathTimeMs);
+    // The path's offset at this time (local offsets, added to the base
+    // position): straight between TransportAnimation keys, as the client
+    // runs them, or along the spline for a taxi route.
+    glm::vec3 pathOffset = pathEntry.positionAt(pathTimeMs);
 
     // Catmull-Rom splines aren't constrained to the convex hull of their control
     // points. TransportAnimation.dbc uses sparse keyframes near each Deeprun Tram
@@ -201,9 +203,9 @@ void TransportAnimator::evaluateAndApply(
         transport.rotation =
             glm::angleAxis(transport.spawnYaw, glm::vec3(0.0f, 0.0f, 1.0f));
     } else if (transport.hasServerYaw && !transport.useClientAnimation) {
-        float effectiveYaw = transport.serverYaw +
-            (transport.serverYawFlipped180 ? glm::pi<float>() : 0.0f);
-        transport.rotation = glm::angleAxis(effectiveYaw, glm::vec3(0.0f, 0.0f, 1.0f));
+        // Drawn by the facing the server gave it, which its passengers' facings
+        // are kept to.
+        transport.rotation = glm::angleAxis(transport.facing, glm::vec3(0.0f, 0.0f, 1.0f));
     } else if (xyClamped) {
         // The tangent below comes from a separate, unclamped evaluation of the same
         // spline - it doesn't know the position is currently pinned at the keyframe
@@ -267,6 +269,10 @@ void TransportAnimator::evaluateAndApply(
                 const float effectiveYaw = routeYaw;
                 transport.rotation = glm::angleAxis(
                     effectiveYaw, glm::vec3(0.0f, 0.0f, 1.0f));
+                // Which is the client's own facing for a ship on its route:
+                // atan2 of the route's direction reversed, on the wire's axes,
+                // its passengers' facings kept to it.
+                transport.facing = core::coords::normalizeAngleRad(routeYaw);
                 if (shipDockBlend > 0.999f && needsSideOnDock) {
                     static std::unordered_set<uint64_t> loggedDockGuids;
                     if (loggedDockGuids.insert(transport.guid).second) {
@@ -301,7 +307,7 @@ void TransportAnimator::evaluateAndApply(
 }
 
 float TransportAnimator::clampZOffset(float z, bool worldCoords, bool clientAnim,
-                                       int serverUpdateCount, bool hasServerClock)
+                                       uint32_t serverUpdateCount, bool hasServerClock)
 {
     // Skip Z clamping for world-coordinate paths (TaxiPathNode) where values are absolute positions.
     if (worldCoords) return z;

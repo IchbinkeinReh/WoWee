@@ -1,0 +1,286 @@
+// The ray traced water's optics (rt_water.hpp, water_rt.glsli).
+#include <catch_amalgamated.hpp>
+#include "rendering/rt_water.hpp"
+#include "test_support.hpp"
+
+#include <cmath>
+#include <algorithm>
+#include <string>
+#include <vector>
+
+using namespace wowee::rendering::rt_water;
+
+TEST_CASE("RT water: Fresnel from 2% straight down to all at grazing", "[rt][water]") {
+    CHECK(fresnel(1.0f) == Catch::Approx(kF0));
+    CHECK(fresnel(0.0f) == Catch::Approx(1.0f));
+    float last = fresnel(1.0f);
+    for (float c = 0.95f; c >= 0.0f; c -= 0.05f) {
+        const float f = fresnel(c);
+        CHECK(f >= last);
+        last = f;
+    }
+}
+
+TEST_CASE("RT water: refraction bends toward the normal going in, and reflects past the critical angle",
+          "[rt][water]") {
+    const glm::vec3 up(0.0f, 0.0f, 1.0f);
+    // Into the water at 45 degrees: Snell, sin 45 / 1.333.
+    const glm::vec3 in45 = glm::normalize(glm::vec3(1.0f, 0.0f, -1.0f));
+    const glm::vec3 t = refractDir(in45, up, 1.0f / kIor);
+    REQUIRE(glm::length(t) == Catch::Approx(1.0f));
+    CHECK(t.x == Catch::Approx(std::sin(glm::radians(45.0f)) / kIor));
+    CHECK(t.z < 0.0f);
+    // Straight down goes straight on.
+    const glm::vec3 down = refractDir(glm::vec3(0.0f, 0.0f, -1.0f), up, 1.0f / kIor);
+    CHECK(down.z == Catch::Approx(-1.0f));
+    // Out of the water: past 48.6 degrees there is no way through.
+    const glm::vec3 below(0.0f, 0.0f, -1.0f);  // the normal, facing the swimmer
+    const glm::vec3 steep = glm::normalize(glm::vec3(std::sin(glm::radians(40.0f)), 0.0f, std::cos(glm::radians(40.0f))));
+    const glm::vec3 grazing = glm::normalize(glm::vec3(std::sin(glm::radians(60.0f)), 0.0f, std::cos(glm::radians(60.0f))));
+    CHECK(glm::length(refractDir(steep, below, kIor)) == Catch::Approx(1.0f));
+    CHECK(glm::length(refractDir(grazing, below, kIor)) == 0.0f);
+}
+
+TEST_CASE("RT water: deeper is darker and more the water's own colour", "[rt][water]") {
+    const glm::vec3 bed(0.8f, 0.7f, 0.5f);       // sand
+    const glm::vec3 water(0.05f, 0.15f, 0.25f);  // the body colour, lit
+    const glm::vec3 sigma(0.46f, 0.09f, 0.06f);  // red goes first
+    const glm::vec3 shallow = throughWater(bed, water, sigma, 0.2f);
+    const glm::vec3 deep = throughWater(bed, water, sigma, 120.0f);  // blue goes last: e^-7
+    CHECK(shallow.r > deep.r);
+    CHECK(glm::length(shallow - bed) < 0.1f);
+    CHECK(glm::length(deep - water) < 0.02f);
+    // Red is lost first: bluer with depth.
+    const glm::vec3 mid = throughWater(bed, water, sigma, 4.0f);
+    CHECK(mid.b / mid.r > bed.b / bed.r);
+    // No path, no change.
+    CHECK(glm::length(throughWater(bed, water, sigma, 0.0f) - bed) < 1e-6f);
+}
+
+TEST_CASE("RT water: the sky from horizon to zenith", "[rt][water]") {
+    const glm::vec3 horizon(0.8f, 0.8f, 0.7f), top(0.2f, 0.4f, 0.9f);
+    CHECK(glm::length(sky(glm::vec3(1.0f, 0.0f, 0.0f), horizon, top) - horizon) < 1e-6f);
+    CHECK(glm::length(sky(glm::vec3(0.0f, 0.0f, 1.0f), horizon, top) - top) < 1e-6f);
+    CHECK(glm::length(sky(glm::vec3(1.0f, 0.0f, -0.5f), horizon, top) - horizon) < 1e-6f);
+}
+
+TEST_CASE("RT water: the sun's path to the bed stays short however low it stands", "[rt_water]") {
+    // Overhead: straight down.
+    CHECK(sunPathInWater(2.0f, glm::vec3(0.0f, 0.0f, 1.0f)) == Catch::Approx(2.0f));
+    // On the horizon it still enters at no more than the critical angle,
+    // 48.6 degrees from the vertical: 2 / cos(48.6).
+    const glm::vec3 low = glm::normalize(glm::vec3(1.0f, 0.0f, 0.01f));
+    CHECK(sunPathInWater(2.0f, low) == Catch::Approx(3.02f).margin(0.03f));
+}
+
+// Stonebull Lake, the camera 5.5 yards back at 20.76 degrees: the shallows in
+// front of the character were drawn as deep water over a bed shown bare, and
+// the shore's wet band and fade were squeezed into the waterline, with a dark
+// line along it where the refraction started under the bed. The shore's masks
+// went by the screen's depth, which is the bed's depth where the view's ray
+// meets it.
+TEST_CASE("RT water: the screen's depth overstates a beach seen from a low camera", "[rt][water][shore]") {
+    // Looking down at about 22 degrees over a beach falling at 0.3.
+    const float viewSlope = std::tan(glm::radians(22.0f));
+    CHECK(screenShoreDepth(0.1f, viewSlope, 0.3f) > 0.35f);
+    // Exact over a flat bed, and close looking almost straight down.
+    CHECK(screenShoreDepth(0.3f, viewSlope, 0.0f) == Catch::Approx(0.3f));
+    CHECK(screenShoreDepth(0.3f, std::tan(glm::radians(80.0f)), 0.25f) < 0.32f);
+}
+
+TEST_CASE("RT water: the shore's masks go by the bed straight down", "[rt][water][shore]") {
+    const std::string frag = wowee::test::slurp("assets/shaders/water.frag.glsl");
+    const std::string rt = wowee::test::slurp("assets/shaders/water_rt.glsli");
+    REQUIRE(frag.size() > 1000);
+    REQUIRE(rt.size() > 1000);
+    // One ray down, the ground and buildings only.
+    CHECK(rt.find("float rtwDepthBelow(vec3 p, float reach, inout uint rng)") != std::string::npos);
+    CHECK(rt.find("vec3(0.0, 0.0, -1.0)") != std::string::npos);
+    // Asked before the refraction starts half of it under the surface, and
+    // not overruled by the refracted hit's depth, which is deeper on a beach.
+    const size_t asked = frag.find("float under = rtwDepthBelow(FragPos, RTW_SHORE_DEPTH_REACH, rng);");
+    const size_t refraction = frag.find("rtwRefraction(FragPos - n * min(0.05, 0.5 * shoreDepth)");
+    REQUIRE(asked != std::string::npos);
+    REQUIRE(refraction != std::string::npos);
+    CHECK(asked < refraction);
+    CHECK(frag.find("if (!depthBelowKnown) shoreDepth = max(shoreDepth, rtwBedDepth);") != std::string::npos);
+}
+
+TEST_CASE("RT water: the shaded normal faces up, whatever the detail's share", "[rt][water][glint]") {
+    // Still water: the waves' tangent and binormal along X and Y.
+    const glm::vec3 tangent(1.0f, 0.0f, 0.0f);
+    const glm::vec3 binormal(0.0f, 1.0f, 0.0f);
+    const glm::vec3 up = waveNormalUp(tangent, binormal);
+    CHECK(up.z == Catch::Approx(1.0f));
+    // A wave sloping up along +X: its normal leans back toward -X.
+    const glm::vec3 slope = waveNormalUp(glm::vec3(1.0f, 0.0f, 0.2f), binormal);
+    CHECK(slope.x < -0.1f);
+    CHECK(slope.z > 0.9f);
+    // The detail normal at the physics waves' calm share (0.55 x 0.25) and at
+    // none (past its fade): the normal still faces up. Left facing down, the
+    // cross product mixed with an upward detail at less than half its say
+    // came out facing down (z < 0), and NdotL killed the glint.
+    const glm::vec3 detail = glm::normalize(glm::vec3(0.05f, -0.03f, 1.0f));
+    for (float share : {0.0f, 0.55f * 0.25f, 0.55f}) {
+        CHECK(shadedNormal(up, detail, share).z > 0.99f);
+    }
+    const glm::vec3 down = glm::normalize(glm::cross(binormal, tangent));
+    CHECK(glm::normalize(glm::mix(down, detail, 0.55f * 0.25f)).z < 0.0f);
+}
+
+TEST_CASE("RT water: the sun's glint on calm physics waves, at the mirror angle", "[rt][water][glint]") {
+    // The sun 40 degrees up; the view from the mirror direction.
+    const glm::vec3 toSun = glm::normalize(glm::vec3(std::cos(glm::radians(40.0f)), 0.0f, std::sin(glm::radians(40.0f))));
+    const glm::vec3 toEye(-toSun.x, -toSun.y, toSun.z);
+    const glm::vec3 n = shadedNormal(waveNormalUp(glm::vec3(1.0f, 0.0f, 0.0f), glm::vec3(0.0f, 1.0f, 0.0f)),
+                                     glm::vec3(0.0f, 0.0f, 1.0f), 0.55f * 0.25f);
+    const glm::vec3 h = glm::normalize(toSun + toEye);
+    CHECK(glm::dot(n, toSun) > 0.6f);
+    CHECK(ggx(n, h, 0.18f) > 100.0f);
+}
+
+TEST_CASE("RT water: the glint is the sun's by day and the moon's by night", "[rt][water][glint]") {
+    const glm::vec3 sunHigh = glm::normalize(glm::vec3(0.3f, 0.2f, 0.9f));
+    const glm::vec3 sunDown = glm::normalize(glm::vec3(0.3f, 0.2f, -0.6f));
+    const glm::vec3 moonUp = glm::normalize(glm::vec3(-0.5f, 0.4f, 0.5f));
+    const glm::vec3 moonDown = glm::normalize(glm::vec3(-0.5f, 0.4f, -0.5f));
+    const GlintBody day = glintBody(sunHigh, moonDown);
+    CHECK(day.strength == Catch::Approx(1.0f));
+    CHECK(glm::dot(day.dir, sunHigh) == Catch::Approx(1.0f));
+    const GlintBody night = glintBody(sunDown, moonUp);
+    CHECK(night.strength == Catch::Approx(1.0f));
+    CHECK(glm::dot(night.dir, moonUp) == Catch::Approx(1.0f));
+    CHECK(glintBody(sunDown, moonDown).strength == 0.0f);
+    // Rising: in by degrees, not switched on.
+    const float rising = glintBody(glm::normalize(glm::vec3(1.0f, 0.0f, 0.015f)), moonDown).strength;
+    CHECK(rising > 0.0f);
+    CHECK(rising < 1.0f);
+}
+
+TEST_CASE("RT water: the shader turns the waves' normal up and mirrors the glint's body", "[rt][water][glint]") {
+    const std::string frag = wowee::test::slurp("assets/shaders/water.frag.glsl");
+    const std::string frame = wowee::test::slurp("assets/shaders/water_frame.glsli");
+    REQUIRE(frag.size() > 1000);
+    const size_t turned = frag.find("if (meshNorm.z < 0.0) meshNorm = -meshNorm;");
+    const size_t mixed = frag.find("vec3 norm = normalize(mix(meshNorm, detailNorm");
+    REQUIRE(turned != std::string::npos);
+    REQUIRE(mixed != std::string::npos);
+    CHECK(turned < mixed);
+    CHECK(frag.find("vec3 glintDir = normalize(rtGlint.xyz);") != std::string::npos);
+    CHECK(frag.find("specular = min(specular, vec3(2.0)) * rtGlint.w;") != std::string::npos);
+    CHECK(frame.find("vec4 rtGlint;") != std::string::npos);
+}
+
+// A swimmer's submerged body drawn a second time, unbent, under the bent one
+// (Stonebull Lake at 19:30 in the rain): the bed's hits reused the frame
+// where it showed the robe hanging within the depth's tolerance of the bed,
+// and the hidden bed took the frame straight under the pixel - the body.
+// Every reuse of the frame for the bed asks that what it shows is the bed
+// (not in front of the hit's face, as deep as the bed straight under); the
+// water's colour and the shore's masks go by depths no unit is in.
+TEST_CASE("RT water: the frame is reused for the bed only where it shows the bed, not a swimmer",
+          "[rt][water][swimmer]") {
+    const std::string frag = wowee::test::slurp("assets/shaders/water.frag.glsl");
+    const std::string rt = wowee::test::slurp("assets/shaders/water_rt.glsli");
+    REQUIRE(rt.size() > 1000);
+    auto has = [](const std::string& text, const char* what) { return text.find(what) != std::string::npos; };
+    CHECK(has(rt, "if (dot(shown - hit, hitNormal) > max(RTW_FRAME_IN_FRONT, 0.01 * clip.w)) return 0.0;"));
+    CHECK(has(rt, "if (p.z - rtwFramePoint(p, clip.w, uv).z < RTW_BEHIND_BED_SHARE * bedDepth) return false;"));
+    CHECK(has(rt, "rtwBehindSurface(origin, depth, under)"));
+    CHECK_FALSE(has(rt, "rtwBehindSurface(origin, under)"));
+    // The bed's depth for the colours: any hit but a unit's (120dd2e5e) -
+    // the bent ray passes every unit by looking down (T653).
+    CHECK(has(rt, "rtSkipUnits = dir.z < 0.0;\n    bool met = rtClosest(origin, dir, reach, rng, t, hn, hs);\n    rtSkipUnits = false;"));
+    CHECK(has(rt, "rtwBedDepth = depth;"));
+    // T653 + T665: a unit under the surface is the frame's, refracted on the
+    // screen - the bent ray walked over the frame's depth - never its traced
+    // stand-in (a pale and a dark copy) nor the straight view's (unbent, full
+    // length at a grazing angle).
+    const size_t refr = rt.find("vec4 rtwRefraction(");
+    REQUIRE(refr != std::string::npos);
+    const size_t bent = rt.find("bool met = rtClosest(origin, dir, reach", refr);
+    const size_t screen = rt.find("rtwScreenRefraction(origin, dir, met ? t : reach, drawn, rng)", refr);
+    REQUIRE(bent != std::string::npos);
+    REQUIRE(screen != std::string::npos);
+    CHECK(bent < screen);
+    CHECK_FALSE(has(rt, "rtwFrameUnderSurface"));
+    CHECK(rt.find("rtInstances[rtHitInstance].group != 0u", refr) == std::string::npos);
+    const size_t walk = rt.find("float rtwScreenRefraction(");
+    REQUIRE(walk != std::string::npos);
+    // Looking down only; short of the traced bed; under the surface only;
+    // and never what the traced scene holds itself.
+    CHECK(rt.find("dir.z >= 0.0) return -1.0;", walk) < rt.find("for (int i = 1; i <= RTW_SCREEN_STEPS; ++i)", walk));
+    CHECK(rt.find("float reach = min(traced - 0.25, RTW_SCREEN_REACH);", walk) != std::string::npos);
+    CHECK(rt.find("if (gap > 0.0 && gap < thick && under) {", walk) != std::string::npos);
+    CHECK(rt.find("if (structure) return -1.0;", walk) != std::string::npos);
+    // The bed hidden behind the drawn body: the frame's bed about the hit
+    // before the frame straight under the pixel (the pale ragged copy).
+    const size_t around = rt.find("rtwBedAround(hit, hn, around)", refr);
+    const size_t straightDown = rt.find("rtwBehindSurface(origin, depth, under)", refr);
+    REQUIRE(around != std::string::npos);
+    REQUIRE(straightDown != std::string::npos);
+    CHECK(around < straightDown);
+    // Filled in from the outline, read texel by texel: the bed round a
+    // body showed a faint second silhouette (T653, camera 2.55 / 34.65 / 43.83).
+    CHECK(has(rt, "float w = 1.0 / (r * r + 1e-6);"));
+    CHECK(has(rt, "return texelFetch(SceneColor, px, 0).rgb;"));
+    CHECK(has(rt, "sum += rtwFrameColorAt(tap) * w;"));
+    CHECK_FALSE(has(rt, "sum += texture(SceneColor, tap)"));
+    // The shore's depth straight down: the ground and the buildings only.
+    const size_t below = rt.find("float rtwDepthBelow(");
+    REQUIRE(below != std::string::npos);
+    CHECK(rt.find("rtStructureOnly = true;", below) < rt.find("}", rt.find("rtClosestEx", below)));
+    // The swash keys on the bed under the vertex, never a screen depth.
+    CHECK(has(frag, "float uprush = 0.5 + 0.5 * SwashInfo.y / (abs(SwashInfo.y) + 0.03);"));
+    const std::string waves = wowee::test::slurp("assets/shaders/water_waves.glsli");
+    CHECK(has(waves, "return swSwashEnd(sum, seaHeight, bed.x);"));
+    CHECK_FALSE(has(waves, "SceneDepth"));
+}
+
+// U12: without ray queries (MoltenVK, iOS, macOS) the water is traced by the
+// compute tracer's walk of its BVH (rt_trace_sw.glsli in water.frag); it
+// reaches as far as the ray queries do, so it looks the same.
+TEST_CASE("the traced water reaches as far without ray queries", "[rt_water]") {
+    using wowee::rendering::rt_water::reach;
+    CHECK(reach(false).reflect == reach(true).reflect);
+    CHECK(reach(false).refract == reach(true).refract);
+    CHECK(reach(true).reflect == 400.0f);
+    CHECK(reach(true).refract == 80.0f);
+}
+
+namespace {
+// The SPIR-V capabilities a module declares (OpCapability, opcode 17).
+std::vector<uint32_t> spirvCapabilities(const std::vector<uint8_t>& bytes) {
+    std::vector<uint32_t> caps;
+    if (bytes.size() < 20) return caps;
+    const auto word = [&](size_t i) { return wowee::test::readU32(bytes, i * 4); };
+    const size_t words = bytes.size() / 4;
+    for (size_t i = 5; i < words;) {
+        const uint32_t w = word(i);
+        const uint32_t count = w >> 16, op = w & 0xFFFFu;
+        if (count == 0) break;
+        if (op == 17 && i + 1 < words) caps.push_back(word(i + 1));
+        i += count;
+    }
+    return caps;
+}
+}  // namespace
+
+// U12: the water a device without ray queries draws is the module without
+// them - MoltenVK refuses one that asks for RayQueryKHR (4472) - and the one
+// with them is the other.
+TEST_CASE("the traced water without ray queries asks for none", "[rt_water]") {
+    const auto sw = wowee::test::readFile("assets/shaders/water.frag.spv");
+    const auto hw = wowee::test::readFile("assets/shaders/water_rt_hw.frag.spv");
+    REQUIRE_FALSE(sw.empty());
+    REQUIRE_FALSE(hw.empty());
+    const auto swCaps = spirvCapabilities(sw);
+    const auto hwCaps = spirvCapabilities(hw);
+    REQUIRE_FALSE(swCaps.empty());
+    constexpr uint32_t kRayQuery = 4472;
+    CHECK(std::find(swCaps.begin(), swCaps.end(), kRayQuery) == swCaps.end());
+    CHECK(std::find(hwCaps.begin(), hwCaps.end(), kRayQuery) != hwCaps.end());
+    // And it walks the scene's buffers: the compute tracer's BVH.
+    const std::string source = wowee::test::slurp("assets/shaders/water.frag.glsl");
+    CHECK(source.find("#include \"rt_trace_sw.glsli\"") != std::string::npos);
+}

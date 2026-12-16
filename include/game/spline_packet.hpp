@@ -36,8 +36,14 @@ struct SplineBlockData {
     // Timing (movement update only)
     uint32_t timePassed = 0;
     uint32_t splineId = 0;
+    // WotLK's create block: what its duration is multiplied by, and what a
+    // cyclic one's next round's is.
+    float durationFactor = 1.0f;
+    float nextDurationFactor = 1.0f;
 
-    // Waypoints (server coordinates, decoded from packed-delta if compressed)
+    // Waypoints (server coordinates, decoded from packed-delta if compressed).
+    // A WotLK create block's are the spline's points as the client keeps them,
+    // its first and last among them.
     std::vector<glm::vec3> waypoints;
     glm::vec3 destination{0};
     bool hasDest = false;
@@ -97,8 +103,14 @@ namespace SplineFlagWotlk {
     constexpr uint32_t ENTER_CYCLE     = 0x00100000;
     constexpr uint32_t ANIMATION       = 0x00200000;
     constexpr uint32_t FROZEN          = 0x00400000;
+    constexpr uint32_t ORIENT_INVERSED = 0x08000000;
 
-    constexpr uint32_t UNCOMPRESSED_MASK = CATMULLROM | CYCLIC | ENTER_CYCLE;
+    /// Either of these and SMSG_MONSTER_MOVE's points are whole, twelve bytes
+    /// each; without both, the last is and the others are packed. CYCLIC only
+    /// closes the path in the whole branch, ENTER_CYCLE is asked after nowhere
+    /// in it. A flight and a flying creature are FLYING alone: read as packed,
+    /// their points were somewhere within 256 yards of the way.
+    constexpr uint32_t UNCOMPRESSED_MASK = FLYING | CATMULLROM;
 } // namespace SplineFlagWotlk
 
 [[nodiscard]] constexpr bool isPreWotlkSplineWalking(uint32_t splineFlags) {
@@ -163,13 +175,12 @@ enum class SplineFlagSet { PreWotlk, Wotlk };
     network::Packet& packet,
     SplineBlockData& out);
 
-/// Parse a WotLK movement update spline block.
-/// Format: splineFlags, FINAL_POINT/TARGET/ANGLE, timePassed, duration, splineId,
-/// then WotLK header (durationMod, durationModNext, [Animation], [Parabolic],
-/// pointCount, splineMode, endPoint) with multi-strategy fallback.
+/// Parse a WotLK movement update spline block. Format: splineFlags,
+/// FINAL_POINT/TARGET/ANGLE, timePassed, duration, splineId, durationMod,
+/// durationModNext, vertical acceleration and its start, pointCount, the points
+/// (12 bytes each), splineMode, endPoint.
 [[nodiscard]] bool parseWotlkMoveUpdateSpline(
     network::Packet& packet,
-    SplineBlockData& out,
-    const glm::vec3& entityPos = glm::vec3(0));
+    SplineBlockData& out);
 
 } // namespace wowee::game

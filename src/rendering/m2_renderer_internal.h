@@ -2,6 +2,7 @@
 // All functions are inline to allow inclusion in multiple translation units.
 #pragma once
 
+#include "rendering/m2_billboard.hpp"
 #include "rendering/collision_geometry.hpp"
 #include "rendering/m2_renderer.hpp"
 #include "rendering/m2_track_sampler.hpp"
@@ -36,68 +37,9 @@ inline float randFloat(float lo, float hi) {
     return std::uniform_real_distribution<float>(lo, hi)(rng());
 }
 
-// World-space center of a skinned batch. Glow cards on swinging lanterns are
-// bone animated; using only modelMatrix * bind-pose center leaves both their
-// sprite and the pool of local light fixed at the fixture origin.
-inline glm::vec3 animatedBatchWorldCenter(const M2Instance& instance,
-                                          const M2ModelGPU::BatchGPU& batch) {
-    if (batch.lightBoneAnchors.empty()) {
-        return glm::vec3(instance.modelMatrix * glm::vec4(batch.center, 1.0f));
-    }
-
-    glm::vec4 animatedCenter(0.0f);
-    for (const auto& anchor : batch.lightBoneAnchors) {
-        if (anchor.bone < instance.boneMatrices.size()) {
-            animatedCenter += instance.boneMatrices[anchor.bone] * anchor.weightedPoint;
-        } else {
-            animatedCenter += anchor.weightedPoint;
-        }
-    }
-    return glm::vec3(instance.modelMatrix * animatedCenter);
-}
-
-// Lanterns are broad point lights, so the small physical displacement of a
-// swinging bulb is almost invisible on the ground. Follow the authored hanging
-// chain from its fixed suspension pivot to the animated glow tip, then project
-// that direction toward the model's ground plane. The glow sprite remains at
-// animatedBatchWorldCenter(); only the pool of light uses this projected center.
-inline glm::vec3 animatedBatchLightWorldCenter(const M2Instance& instance,
-                                               const M2ModelGPU::BatchGPU& batch) {
-    glm::vec3 tip = animatedBatchWorldCenter(instance, batch);
-    if (batch.lightSuspensionBone == UINT16_MAX ||
-        batch.lightSuspensionBone >= instance.boneMatrices.size()) {
-        return tip;
-    }
-
-    const glm::vec3 suspension = glm::vec3(
-        instance.modelMatrix * instance.boneMatrices[batch.lightSuspensionBone] *
-        glm::vec4(batch.lightSuspensionPoint, 1.0f));
-    const glm::vec3 chain = tip - suspension;
-    if (chain.z >= -0.05f) return tip;
-
-    const float groundZ = glm::vec3(instance.modelMatrix[3]).z;
-    const float groundDrop = tip.z - groundZ;
-    if (groundDrop <= 0.0f) return tip;
-
-    // Deliberately amplify the projected travel. At the authored Darkshire
-    // swing amplitude a physically exact pool moves less than one terrain unit,
-    // which disappears inside the broad local-light falloff.
-    constexpr float kLanternPoolSwingExaggeration = 3.0f;
-    glm::vec2 projectedOffset(chain.x, chain.y);
-    projectedOffset *= (groundDrop / -chain.z) * kLanternPoolSwingExaggeration;
-    const float offsetLength = glm::length(projectedOffset);
-    const float maxOffset = std::max(0.75f, 4.0f * instance.scale);
-    if (offsetLength > maxOffset) projectedOffset *= maxOffset / offsetLength;
-    tip.x += projectedOffset.x;
-    tip.y += projectedOffset.y;
-    return tip;
-}
-
 // ---- Constants ----
-inline const auto kLavaAnimStart = std::chrono::steady_clock::now();
 inline constexpr uint32_t kParticleFlagRandomized = 0x40;
 inline constexpr uint32_t kParticleFlagTiled = 0x80;
-inline constexpr float kSmokeEmitInterval = 1.0f / 48.0f;
 
 // ---- Geometry / collision helpers ----
 
@@ -139,6 +81,30 @@ inline void getTightCollisionBounds(const M2ModelGPU& model, glm::vec3& outMin, 
 
     outMin = center - half;
     outMax = center + half;
+}
+
+/// The model-space box an instance's world bounds are made from: the tight
+/// box above, grown to take in the whole of the authored collision mesh.
+///
+/// The world bounds are what every collision query culls instances by - the
+/// spatial grid they are filed in, the collision focus, the broad-phase test
+/// in checkCollision and getFloorHeight. The tight box is a guess at the solid
+/// part from the render bounds, and for a tree it is a trunk-sized box about
+/// the middle of the crown: elwynntreecanopy04's is 2.6 yards either side of
+/// the crown's centre and 7 tall, where its collision mesh - roots and trunk -
+/// reaches 6 to 7.5 yards out and 27 up; canopylesstree04's is 0.66 either
+/// side against a mesh 6 to 7.5 out. So the faces of the trunk outside the box
+/// were never asked: from one side the tree held, from another the character
+/// walked into the bark until the box's margin began, and above the box's top
+/// - 2 yards over the roots - not at all. The client gathers a doodad's faces
+/// by its collision mesh (the client outcodes each of its vertices against the
+/// query box), so the mesh is what has to be inside the bounds.
+inline void getCollisionQueryBounds(const M2ModelGPU& model, glm::vec3& outMin, glm::vec3& outMax) {
+    getTightCollisionBounds(model, outMin, outMax);
+    if (model.collision.valid()) {
+        outMin = glm::min(outMin, model.collision.boundsMin);
+        outMax = glm::max(outMax, model.collision.boundsMax);
+    }
 }
 
 inline float getEffectiveCollisionTopLocal(const M2ModelGPU& model,
@@ -229,38 +195,8 @@ inline void transformAABB(const glm::mat4& modelMatrix,
     }
 }
 
-// Closest point on triangle to a point (Ericson, Real-Time Collision Detection §5.1.5).
-inline glm::vec3 closestPointOnTriangle(const glm::vec3& p,
-                                         const glm::vec3& a, const glm::vec3& b, const glm::vec3& c) {
-    glm::vec3 ab = b - a, ac = c - a, ap = p - a;
-    float d1 = glm::dot(ab, ap), d2 = glm::dot(ac, ap);
-    if (d1 <= 0.0f && d2 <= 0.0f) return a;
-    glm::vec3 bp = p - b;
-    float d3 = glm::dot(ab, bp), d4 = glm::dot(ac, bp);
-    if (d3 >= 0.0f && d4 <= d3) return b;
-    float vc = d1 * d4 - d3 * d2;
-    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
-        float v = d1 / (d1 - d3);
-        return a + v * ab;
-    }
-    glm::vec3 cp = p - c;
-    float d5 = glm::dot(ab, cp), d6 = glm::dot(ac, cp);
-    if (d6 >= 0.0f && d5 <= d6) return c;
-    float vb = d5 * d2 - d1 * d6;
-    if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
-        float w = d2 / (d2 - d6);
-        return a + w * ac;
-    }
-    float va = d3 * d6 - d5 * d4;
-    if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
-        float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return b + w * (c - b);
-    }
-    float denom = 1.0f / (va + vb + vc);
-    float v = vb * denom;
-    float w = vc * denom;
-    return a + ab * v + ac * w;
-}
+// closestPointOnTriangle lives in rendering/collision_geometry.hpp, beside
+// the wall test that is built on it.
 
 // ---- Thread-local scratch buffers for collision queries ----
 // Defined in m2_renderer_instance.cpp (inline thread_local causes LLD linker
@@ -273,7 +209,21 @@ inline glm::vec3 closestPointOnTriangle(const glm::vec3& p,
 /// loaded and never read, so those cards rendered at whatever angle the artist
 /// left them at and cut through the model they belong to. Orgrimmar's bonfire
 /// keeps its glow on bone 0, flagged 0x8.
-constexpr uint32_t kM2BoneSphericalBillboard = 0x8;
+
+/// Note a switch from the instance's sequence to `newSequence`, so its bones
+/// blend out of the old pose over the new sequence's blendTime - the doodad's
+/// model goes through the same blend a unit does, the idle
+/// variations included. Call before the sequence changes.
+inline void blendIntoSequence(const M2ModelGPU& model, M2Instance& instance, int newSequence) {
+    if (newSequence < 0 || static_cast<size_t>(newSequence) >= model.sequences.size()) return;
+    const bool loops = !instance.holdAtEnd && !instance.playingVariation;
+    const bool finished = !loops && instance.animDuration > 0.0f &&
+                          instance.animTime >= instance.animDuration;
+    m2_track::beginSequenceBlend(instance.sequenceBlend, instance.globalSequenceTime,
+                                 instance.currentSequenceIndex, instance.animTime, loops, finished,
+                                 newSequence, model.sequences[newSequence].blendTime,
+                                 model.sequences);
+}
 
 /// Bone transforms for one instance.
 ///
@@ -286,29 +236,19 @@ inline void computeBoneMatrices(const M2ModelGPU& model, M2Instance& instance,
     if (numBones == 0) return;
     instance.boneMatrices.resize(numBones);
     const auto& gsd = model.globalSequenceDurations;
+    // The pose of the sequence being left, for every bone alike.
+    const m2_track::BlendSample blend = m2_track::currentBlend(
+        instance.sequenceBlend, instance.globalSequenceTime, model.sequences,
+        instance.currentSequenceIndex, instance.animTime);
 
     for (size_t i = 0; i < numBones; i++) {
         const auto& bone = model.bones[i];
-        // Two clocks on one skeleton.
-        //
-        // A searchlight sweeps out and back, and wrapping its sequence threw
-        // the beam across its arc in one frame. Reversing the instance's whole
-        // timeline fixed that and turned the zeppelin's propeller backwards
-        // with it, because both are posed from the same animation. The bones
-        // the beam is skinned to - and only those - read the reversing clock.
-        const float boneTime =
-            (i < model.pingPongBones.size() && model.pingPongBones[i])
-                ? instance.animTimeAlt
-                : instance.animTime;
-        glm::vec3 trans = m2_track::sampleVec3(
-            bone.translation, instance.currentSequenceIndex, boneTime,
-            instance.globalSequenceTime, gsd, glm::vec3(0.0f));
-        glm::quat rot = m2_track::sampleQuat(
-            bone.rotation, instance.currentSequenceIndex, boneTime,
-            instance.globalSequenceTime, gsd);
-        glm::vec3 scl = m2_track::sampleVec3(
-            bone.scale, instance.currentSequenceIndex, boneTime,
-            instance.globalSequenceTime, gsd, glm::vec3(1.0f));
+        const m2_track::BoneTRS trs = m2_track::sampleBone(
+            bone, instance.currentSequenceIndex, instance.animTime,
+            instance.globalSequenceTime, gsd, blend);
+        const glm::vec3& trans = trs.translation;
+        const glm::quat& rot = trs.rotation;
+        glm::vec3 scl = trs.scale;
 
         if (scl.x < 0.001f) scl.x = 1.0f;
         if (scl.y < 0.001f) scl.y = 1.0f;
@@ -316,81 +256,66 @@ inline void computeBoneMatrices(const M2ModelGPU& model, M2Instance& instance,
 
         glm::mat4 local = glm::translate(glm::mat4(1.0f), bone.pivot);
         local = glm::translate(local, trans);
-        if (cameraPosWorld && (bone.flags & kM2BoneSphericalBillboard) != 0) {
-            // Turn the bone to face the camera instead of using its authored
-            // rotation. Everything is done in model space, so the instance's
-            // own rotation and scale still apply on top.
-            //
-            // M2 model space is X forward, Y left, Z up, and a card is
-            // authored in the plane facing +X, so that axis is the one aimed
-            // at the viewer.
-            const glm::vec3 camModel =
-                glm::vec3(instance.invModelMatrix * glm::vec4(*cameraPosWorld, 1.0f));
-            glm::vec3 toCamera = camModel - bone.pivot;
-            const float len2 = glm::dot(toCamera, toCamera);
-            if (len2 > 1e-8f) {
-                toCamera *= glm::inversesqrt(len2);
-                // Up is model +Z unless the view is nearly along it, where the
-                // cross product collapses and the card would spin.
-                glm::vec3 up(0.0f, 0.0f, 1.0f);
-                if (std::abs(toCamera.z) > 0.999f) up = glm::vec3(0.0f, 1.0f, 0.0f);
-                const glm::vec3 right = glm::normalize(glm::cross(up, toCamera));
-                const glm::vec3 trueUp = glm::cross(toCamera, right);
-                glm::mat4 face(1.0f);
-                face[0] = glm::vec4(toCamera, 0.0f);
-                face[1] = glm::vec4(right, 0.0f);
-                face[2] = glm::vec4(trueUp, 0.0f);
-                local *= face;
-            } else {
-                local *= glm::toMat4(rot);
-            }
-        } else {
-            local *= glm::toMat4(rot);
-        }
+        local *= glm::toMat4(rot);
         local = glm::scale(local, scl);
         local = glm::translate(local, -bone.pivot);
 
+        glm::mat4 m = local;
         if (bone.parentBone >= 0 && static_cast<size_t>(bone.parentBone) < numBones) {
-            instance.boneMatrices[i] = instance.boneMatrices[bone.parentBone] * local;
-        } else {
-            instance.boneMatrices[i] = local;
+            m = instance.boneMatrices[bone.parentBone] * local;
         }
+        if (cameraPosWorld && (bone.flags & kM2BoneAnyBillboard) != 0) {
+            const glm::vec3 camModel =
+                glm::vec3(instance.invModelMatrix * glm::vec4(*cameraPosWorld, 1.0f));
+            m = billboardBoneMatrix(bone.flags, m, rot, bone.pivot, camModel);
+        }
+        instance.boneMatrices[i] = m;
     }
     instance.bonesDirty[0] = instance.bonesDirty[1] = true;
 }
 
-// Firelight guttering for lamps, torches and braziers.
-//
-// The phase is hashed from the fixture's world position so no two lights ever
-// pulse together - a synchronised row of street lamps reads as a rendering
-// artifact rather than firelight - and it stays stable frame to frame because
-// it derives from a fixed position rather than a counter.
-//
-// Two detuned sines with periods of roughly 3.7 and 1.6 seconds, sharing no
-// common multiple over any watchable span. Slower than this and the eye adapts
-// to the change and stops seeing it at all - a 15-second swell is invisible no
-// matter how deep it goes - while faster reads as a strobe.
-//
-// phaseSeed must be a position that does not move frame to frame - the fixture's
-// placement, never an animated bone centre or a sprite offset toward the camera.
-// The hash is chaotic by design, so a seed that drifts even slightly re-rolls the
-// phase every frame and the result is a strobe rather than a flicker. It is also
-// quantised to a one-unit grid here as insurance against a caller passing
-// something that creeps.
-inline float lampFlicker(const glm::vec3& phaseSeed, float seconds,
-                         float base, float slowAmp, float fastAmp) {
-    const glm::vec3 cell = glm::floor(phaseSeed);
-    float h = std::sin(cell.x * 12.9898f + cell.y * 78.233f +
-                       cell.z * 37.719f) * 43758.5453f;
-    const float phase = (h - std::floor(h)) * 6.2831853f;
-    return base + slowAmp * std::sin(seconds * 1.70f + phase)
-                + fastAmp * std::sin(seconds * 3.90f + phase * 1.7f);
+// A batch's colour and alpha for one instance's frame, for the shader's
+// colorMul; alpha -1 leaves the material's static values in charge. The client
+// samples both tracks on every draw.
+inline glm::vec4 batchColorMul(const M2ModelGPU& model, const M2ModelGPU::BatchGPU& batch,
+                        int sequenceIndex, float animTime, float globalTime) {
+    if (!batch.colorAnimated) return glm::vec4(1.0f, 1.0f, 1.0f, -1.0f);
+    glm::vec3 rgb = batch.tint;
+    float alpha = 1.0f;
+    if (batch.colorTrackIndex < model.colorRGBTracks.size()) {
+        rgb = m2_track::sampleVec3(model.colorRGBTracks[batch.colorTrackIndex], sequenceIndex,
+                                   animTime, globalTime, model.globalSequenceDurations, rgb);
+    }
+    if (batch.colorTrackIndex < model.colorAlphaTracks.size()) {
+        alpha *= m2_track::sampleFloat(model.colorAlphaTracks[batch.colorTrackIndex], sequenceIndex,
+                                       animTime, globalTime, model.globalSequenceDurations, 1.0f);
+    }
+    if (batch.weightTrackIndex < model.textureWeightTracks.size()) {
+        alpha *= m2_track::sampleFloat(model.textureWeightTracks[batch.weightTrackIndex], sequenceIndex,
+                                       animTime, globalTime, model.globalSequenceDurations, 1.0f);
+    }
+    return glm::vec4(glm::max(rgb, glm::vec3(0.0f)), glm::clamp(alpha, 0.0f, 1.0f));
 }
 
-/// Seconds since process start, shared by the flicker animations.
-inline float lampFlickerClockSeconds() {
-    static const auto start = std::chrono::steady_clock::now();
-    return std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+// batchColorMul's mean over the batch's tracks (m2_track::meanVec3 and
+// meanFloat): what its animated colour and alpha give on average.
+inline glm::vec4 batchColorMulMean(const M2ModelGPU& model, const M2ModelGPU::BatchGPU& batch, int sequenceIndex) {
+    if (!batch.colorAnimated) return glm::vec4(1.0f, 1.0f, 1.0f, -1.0f);
+    glm::vec3 rgb = batch.tint;
+    float alpha = 1.0f;
+    if (batch.colorTrackIndex < model.colorRGBTracks.size()) {
+        rgb = m2_track::meanVec3(model.colorRGBTracks[batch.colorTrackIndex], sequenceIndex,
+                                 model.globalSequenceDurations, rgb);
+    }
+    if (batch.colorTrackIndex < model.colorAlphaTracks.size()) {
+        alpha *= m2_track::meanFloat(model.colorAlphaTracks[batch.colorTrackIndex], sequenceIndex,
+                                     model.globalSequenceDurations, 1.0f);
+    }
+    if (batch.weightTrackIndex < model.textureWeightTracks.size()) {
+        alpha *= m2_track::meanFloat(model.textureWeightTracks[batch.weightTrackIndex], sequenceIndex,
+                                     model.globalSequenceDurations, 1.0f);
+    }
+    return glm::vec4(glm::max(rgb, glm::vec3(0.0f)), glm::clamp(alpha, 0.0f, 1.0f));
 }
 
 } // namespace m2_internal

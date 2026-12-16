@@ -1,5 +1,9 @@
 #pragma once
 
+#include "game/guild_emblem.hpp"
+#include <optional>
+#include <atomic>
+#include <thread>
 #include "ui/paper_ui.hpp"
 #include "ui/ui_services.hpp"
 #include "game/game_handler.hpp"
@@ -22,6 +26,9 @@ namespace ui {
 class CharacterScreen {
 public:
     CharacterScreen();
+    ~CharacterScreen();
+    CharacterScreen(const CharacterScreen&) = delete;
+    CharacterScreen& operator=(const CharacterScreen&) = delete;
 
     /**
      * Render the UI
@@ -50,9 +57,21 @@ public:
     void setOnCreateCharacter(std::function<void()> cb) { onCreateCharacter = std::move(cb); }
     void setOnBack(std::function<void()> cb) { onBack = std::move(cb); }
     void setOnDeleteCharacter(std::function<void(uint64_t)> cb) { onDeleteCharacter = std::move(cb); }
+    /// The game's own settings window (GameScreen::openSettings), drawn over
+    /// this screen by UIManager - every tab and row the world has (user
+    /// 2026-12-05). `shown` says whether it is up, so the list underneath
+    /// takes no clicks or keys meanwhile.
+    void setSettingsWindow(std::function<void()> open, std::function<bool()> shown) {
+        openSettings_ = std::move(open);
+        settingsShown_ = std::move(shown);
+    }
 
     /// Set services (dependency injection)
     void setServices(const UIServices& services) { services_ = services; }
+
+    /// Lets go of the 3D preview, for a Vulkan device about to be replaced.
+    /// It is built and dressed again the next time the screen is drawn.
+    void releasePreview();
 
     /**
      * Reset selection state (e.g., when switching servers)
@@ -113,6 +132,8 @@ private:
     std::function<void()> onCreateCharacter;
     std::function<void()> onBack;
     std::function<void(uint64_t)> onDeleteCharacter;
+    std::function<void()> openSettings_;
+    std::function<bool()> settingsShown_;
     int deleteConfirmStage = 0;  // 0=none, 1=first warning, 2=final warning
 
     /**
@@ -155,6 +176,21 @@ private:
     uint8_t previewFacialFeatures_ = 0;
     bool previewUseFemaleModel_ = false;
     uint64_t previewEquipHash_ = 0;
+    std::optional<game::GuildEmblem> previewEmblem_;
+
+    // The streaming data mode: the preview's files read on a worker first
+    // (rendering/character_preview_warm), so a cache that lacks them costs
+    // the screen nothing while they come from the server. True once the
+    // files for `key` are read; until then the preview is not rebuilt.
+    bool previewFilesReady(uint64_t key, const game::Character& character,
+                           const std::optional<game::GuildEmblem>& emblem);
+    struct PreviewWarm {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+        uint64_t key = 0;
+    };
+    PreviewWarm previewWarm_;
+    uint64_t previewWarmedKey_ = 0;
 };
 
 } // namespace ui

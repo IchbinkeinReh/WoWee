@@ -5,6 +5,7 @@
 // relies on without re-checking: every triangle reachable exactly once, and
 // every box enclosing what is under it.
 #include <catch_amalgamated.hpp>
+#include <bit>
 
 #include <cmath>
 #include <random>
@@ -15,6 +16,9 @@
 #include "rendering/collision_geometry.hpp"
 #include "rendering/rt_bvh.hpp"
 #include "rendering/rt_range_allocator.hpp"
+#include "test_support.hpp"
+
+#include <string>
 
 using namespace wowee::rendering;
 
@@ -177,4 +181,93 @@ TEST_CASE("RT range allocator reuses and coalesces freed ranges", "[rt_bvh]") {
     CHECK(a.allocate(110) == 90);  // old tail and new space are one range
     a.release(z, 90);
     CHECK(a.allocate(0) == RtRangeAllocator::kFailed);
+}
+
+// The pool kept the size of the largest place seen.
+TEST_CASE("a pool mostly empty is packed into a smaller one") {
+    using wowee::rendering::packedPoolCapacity;
+    using wowee::rendering::poolWorthPacking;
+    constexpr uint32_t kInitial = 1u << 18;
+    CHECK_FALSE(poolWorthPacking(0, kInitial, kInitial));
+    CHECK(poolWorthPacking(0, kInitial * 2, kInitial));
+    CHECK(poolWorthPacking(3'000'000, 10'000'000, kInitial));
+    CHECK_FALSE(poolWorthPacking(4'000'000, 10'000'000, kInitial));
+    CHECK(packedPoolCapacity(0, kInitial) == kInitial);
+    CHECK(packedPoolCapacity(3'000'000, kInitial) == 4'500'000);
+    // Packed once, not again.
+    CHECK_FALSE(poolWorthPacking(3'000'000, packedPoolCapacity(3'000'000, kInitial), kInitial));
+}
+
+TEST_CASE("A triangle's face word says its front and its room's light apart", "[rt]") {
+    const auto bits = [](float f) { return std::bit_cast<uint32_t>(f); };
+    CHECK(bits(packRtFace(false, 0)) == 0u);
+    CHECK(bits(packRtFace(true, 0)) == kRtFaceFront);
+    const uint32_t room = packRtRoomLight(200, 30, 10);
+    CHECK((bits(packRtFace(false, room)) & kRtFaceFront) == 0u);
+    CHECK((bits(packRtFace(true, room)) & kRtFaceFront) != 0u);
+    CHECK((bits(packRtFace(true, room)) & kRtFaceRoomLight) != 0u);
+    CHECK((bits(packRtFace(true, room)) & 0xFFu) == 200u);
+    CHECK(((bits(packRtFace(true, room)) >> 8) & 0xFFu) == 30u);
+    CHECK(((bits(packRtFace(true, room)) >> 16) & 0xFFu) == 10u);
+    // A black room is a room's light all the same.
+    CHECK(bits(packRtFace(false, packRtRoomLight(0, 0, 0))) == kRtFaceRoomLight);
+    CHECK(bits(packRtFace(true, kRtFaceOpenAir)) == (kRtFaceFront | kRtFaceOpenAir));
+    CHECK((kRtFaceOpenAir & (kRtFaceRoomLight | kRtFaceFront | 0xFFFFFFu)) == 0u);
+}
+
+// T658: a lamp's glowing glass lets the lamp's own light through. Cast by its
+// faces turned toward the light, the glass round the light's point stopped
+// every ray of it, and a street lamp lit nothing round it. The face bit is
+// one of its own, the shaders' constant agrees, both tracers pass the glass
+// in the fixture-faces test only, and the mesh goes to the shader's loop.
+TEST_CASE("RT: a lamp's glass lets the lamp's light through", "[rt_bvh][lamp]") {
+    using namespace wowee::rendering;
+    CHECK((kRtFaceLampGlass & (kRtFaceFront | kRtFaceRoomLight | kRtFaceOpenAir | 0x00FFFFFFu)) == 0u);
+    CHECK(std::isfinite(packRtFace(true, kRtFaceLampGlass)));
+    const std::string sampling = wowee::test::slurp("assets/shaders/rt_sampling.glsli");
+    CHECK(sampling.find("const uint RT_FACE_LAMP_GLASS = 0x08000000u;") != std::string::npos);
+    const std::string hw = wowee::test::slurp("assets/shaders/rt_trace_hw.glsli");
+    const size_t along = hw.find("bool rtFacesAlongRay(");
+    REQUIRE(along != std::string::npos);
+    CHECK(hw.find("if (rtFaceLampGlass(tri.v1.w)) return false;", along) < hw.find("return dot(n, dir) > 0.0;", along));
+    const std::string sw = wowee::test::slurp("assets/shaders/rt_trace_sw.glsli");
+    CHECK(sw.find("if (rtFacesAlong && rtFaceLampGlass(tri.v1.w)) continue;") != std::string::npos);
+    const std::string scene = wowee::test::slurp("src/rendering/rt_scene.cpp");
+    CHECK(scene.find("(src.roomLight[t] & kRtFaceLampGlass) != 0u) m.hasTranslucent = true;") != std::string::npos);
+    const std::string m2 = wowee::test::slurp("src/rendering/m2_renderer.cpp");
+    CHECK(m2.find("gpuModel.isLamp && glowBatch(batch) ? kRtFaceLampGlass : 0u") != std::string::npos);
+}
+
+// T664: a lamp's own faces but its glass stop its light whichever way they
+// face - the cap over Undercity's lanterns shades the wall and the ceiling
+// above - in both tracers and in the volumetric light; a lamp whose point its
+// own faces close in keeps the faces-only rule (storey y -1), as fires do.
+TEST_CASE("RT: a lamp's light leaves its lantern through the glass alone", "[rt_bvh][lamp]") {
+    const std::string alpha = wowee::test::slurp("assets/shaders/rt_trace_alpha.glsli");
+    CHECK(alpha.find("bool rtFixtureAllFaces = false;") != std::string::npos);
+    const std::string hw = wowee::test::slurp("assets/shaders/rt_trace_hw.glsli");
+    const size_t along = hw.find("bool rtFacesAlongRay(");
+    REQUIRE(along != std::string::npos);
+    const size_t glass = hw.find("if (rtFaceLampGlass(tri.v1.w)) return false;", along);
+    const size_t all = hw.find("if (rtFixtureAllFaces) return true;", along);
+    REQUIRE(glass != std::string::npos);
+    REQUIRE(all != std::string::npos);
+    CHECK(glass < all);
+    CHECK(hw.find("(rtFixtureAllFaces ? 0u : gl_RayFlagsCullBackFacingTrianglesEXT)") != std::string::npos);
+    const std::string sw = wowee::test::slurp("assets/shaders/rt_trace_sw.glsli");
+    CHECK(sw.find("if (rtFacesAlong && !rtFixtureAllFaces &&") != std::string::npos);
+    for (const char* file : {"assets/shaders/rt_trace.comp.glsl", "assets/shaders/volumetric_light.comp.glsl"}) {
+        CAPTURE(file);
+        const std::string src = wowee::test::slurp(file);
+        CHECK(src.find("const int RT_LIGHT_KIND_LAMP = 2;") != std::string::npos);
+        // A lamp in a building too, whose storey takes y (T664: Undercity).
+        CHECK(src.find("rtFixtureAllFaces = rtLampMeetsAllFaces(") != std::string::npos);
+        CHECK(src.find("rtFixtureAllFaces = false;") != std::string::npos);
+    }
+    const std::string alphaSrc = wowee::test::slurp("assets/shaders/rt_trace_alpha.glsli");
+    CHECK(alphaSrc.find("return storey.z > 0.5 ? storey.z < 1.5 : storey.y > -0.5;") != std::string::npos);
+    const std::string m2 = wowee::test::slurp("src/rendering/m2_renderer.cpp");
+    CHECK(m2.find("l.fixtureFacesOnly = model->lampEnclosed;") != std::string::npos);
+    // A swaying lantern, cut into pieces by bone, keeps its glass.
+    CHECK(m2.find("if (!src.roomLight.empty()) piece.roomLight.push_back(src.roomLight[t]);") != std::string::npos);
 }

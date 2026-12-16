@@ -1,5 +1,15 @@
 cmake_minimum_required(VERSION 3.15)
 project(wowee VERSION 1.0.0 LANGUAGES C CXX)
+# iOS: Objective-C and Objective-C++ from the top, before anything else. SDL3
+# (FetchContent, its own directory scope) enables OBJC there, and the client
+# needs OBJCXX (audio_engine.cpp, data_folder_picker_ios.mm). A language
+# enabled later or only in a sub-scope leaves its compile / link rule
+# variables unset in the other scopes; Xcode never asked for them, but Ninja
+# does ("required internal CMake variable not set" at configure).
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    enable_language(OBJC)
+    enable_language(OBJCXX)
+endif()
 include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -26,8 +36,71 @@ endif()
 # Options
 option(BUILD_SHARED_LIBS "Build shared libraries" OFF)
 option(WOWEE_BUILD_TESTS "Build tests" ON)
+# One self-contained wowee.exe for the drop-in (wowee_dropin): the C and C++
+# runtimes, winpthread, SDL3, zlib and OpenSSL linked in, so it imports only
+# the system's DLLs and vulkan-1.dll, the system's Vulkan loader. FFmpeg (the
+# screen recorder) is left out. MinGW only; its own build directory.
+option(WOWEE_STATIC_RUNTIME "Link the runtime and the libraries statically (drop-in executable)" OFF)
 option(WOWEE_ENABLE_ASAN "Enable AddressSanitizer + UBSan (applied to all build configs; pairs well with Debug)" OFF)
 option(WOWEE_ENABLE_TRACY "Enable Tracy profiler instrumentation" OFF)
+
+# ── Faster local builds: ccache, LLD and its ThinLTO cache ──────────────
+# ccache, when it is installed and no launcher was given (CI sets its own
+# through CMAKE_<LANG>_COMPILER_LAUNCHER): a branch switch or a clean rebuild
+# recompiles only what changed.
+option(WOWEE_USE_CCACHE "Compile through ccache when it is installed" ON)
+if(WOWEE_USE_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER AND NOT CMAKE_C_COMPILER_LAUNCHER)
+    find_program(WOWEE_CCACHE_PROGRAM ccache)
+    if(WOWEE_CCACHE_PROGRAM)
+        set(CMAKE_C_COMPILER_LAUNCHER "${WOWEE_CCACHE_PROGRAM}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${WOWEE_CCACHE_PROGRAM}")
+        message(STATUS "ccache: ${WOWEE_CCACHE_PROGRAM}")
+    endif()
+endif()
+
+# Release builds link wowee with ThinLTO, which re-optimises the whole program
+# on every link: ~105 s with GNU ld's plugin. LLD keeps a ThinLTO cache, so a
+# relink re-optimises only the modules that changed and their importers (1 s
+# with nothing changed). With Clang (not Apple's, whose ld64 has a cache of its
+# own) and ld.lld found, and no linker chosen already, LLD is used and its
+# cache kept in the build directory, at most 2 GB, entries dropped after a week.
+option(WOWEE_FAST_LINK "Link with LLD and keep a ThinLTO cache when Clang and LLD are available" ON)
+set(WOWEE_THINLTO_CACHE_DIR "${CMAKE_BINARY_DIR}/thinlto-cache")
+if(WOWEE_FAST_LINK AND NOT MSVC)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        set(_wowee_ld_chosen FALSE)
+        if(CMAKE_EXE_LINKER_FLAGS MATCHES "-fuse-ld=" OR CMAKE_LINKER_TYPE)
+            set(_wowee_ld_chosen TRUE)
+        endif()
+        if(NOT _wowee_ld_chosen)
+            get_filename_component(_wowee_cxx_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+            string(REGEX MATCH "[0-9]+$" _wowee_cxx_ver "${CMAKE_CXX_COMPILER}")
+            find_program(WOWEE_LLD_PROGRAM NAMES ld.lld ld.lld-${_wowee_cxx_ver}
+                         HINTS "${_wowee_cxx_dir}")
+            if(WOWEE_LLD_PROGRAM)
+                include(CheckLinkerFlag)
+                check_linker_flag(CXX "-fuse-ld=lld" WOWEE_HAS_FUSE_LD_LLD)
+                if(WOWEE_HAS_FUSE_LD_LLD)
+                    string(APPEND CMAKE_EXE_LINKER_FLAGS " -fuse-ld=lld")
+                    string(APPEND CMAKE_SHARED_LINKER_FLAGS " -fuse-ld=lld")
+                    string(APPEND CMAKE_MODULE_LINKER_FLAGS " -fuse-ld=lld")
+                    set(_wowee_ld_chosen TRUE)
+                    message(STATUS "Linker: LLD (${WOWEE_LLD_PROGRAM})")
+                endif()
+            endif()
+        endif()
+        if(CMAKE_EXE_LINKER_FLAGS MATCHES "-fuse-ld=lld" OR CMAKE_LINKER_TYPE STREQUAL "LLD")
+            add_link_options(
+                "LINKER:--thinlto-cache-dir=${WOWEE_THINLTO_CACHE_DIR}"
+                "LINKER:--thinlto-cache-policy=cache_size_bytes=2g:prune_after=604800s")
+            message(STATUS "ThinLTO cache: ${WOWEE_THINLTO_CACHE_DIR}")
+        endif()
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+        # ld64's own: -cache_path_lto (ThinLTO incremental cache).
+        add_link_options("LINKER:-cache_path_lto,${WOWEE_THINLTO_CACHE_DIR}")
+        message(STATUS "ThinLTO cache: ${WOWEE_THINLTO_CACHE_DIR}")
+    endif()
+endif()
 # AMD's FidelityFX SDK backends, off by default.
 #
 # They give neither a performance nor a quality gain here today, and FSR3 frame
@@ -274,10 +347,34 @@ endif()
 #
 # SDL3 installs its headers as <SDL3/SDL.h>, which is the spelling the sources
 # use, so unlike the SDL2 build there is no include shim to arrange here.
-if(ANDROID)
+if(ANDROID OR IOS)
     include(FetchContent)
-    set(SDL_SHARED ON  CACHE BOOL "" FORCE)   # SDLActivity loads libSDL3.so
-    set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+    if(IOS)
+        # One binary: an iOS app links SDL in.
+        set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+        set(SDL_STATIC ON  CACHE BOOL "" FORCE)
+        # Libraries and headers from the iPhoneOS SDK and the prefixes named
+        # (OpenSSL's), never the build Mac's own: a Homebrew zlib or StormLib
+        # is a macOS library and fails the link. The NDK's toolchain file does
+        # this for Android.
+        set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+        set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+        set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+        # CMake makes every iOS executable an app bundle unless told not to.
+        # Only the client is one (its add_executable says so); the command
+        # line tools stay plain programs, which their install rules expect.
+        set(CMAKE_MACOSX_BUNDLE OFF)
+        # Xcode's own default turns on -Wshorten-64-to-32, which no other
+        # build of this client has; with -Werror every size_t that goes into
+        # a uint32_t stopped the build. The same warnings as macOS instead.
+        set(CMAKE_XCODE_ATTRIBUTE_GCC_WARN_64_TO_32_BIT_CONVERSION NO)
+        if(OPENSSL_ROOT_DIR)
+            list(APPEND CMAKE_FIND_ROOT_PATH "${OPENSSL_ROOT_DIR}")
+        endif()
+    else()
+        set(SDL_SHARED ON  CACHE BOOL "" FORCE)   # SDLActivity loads libSDL3.so
+        set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+    endif()
     set(SDL_TEST   OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(SDL3
         GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
@@ -285,7 +382,7 @@ if(ANDROID)
         GIT_SHALLOW    TRUE)
     FetchContent_MakeAvailable(SDL3)
 
-    # Header-only, and there is no system copy to find on Android.
+    # Header-only, and there is no system copy to find on Android or iOS.
     FetchContent_Declare(glm
         GIT_REPOSITORY https://github.com/g-truc/glm.git
         GIT_TAG        1.0.1
@@ -293,21 +390,50 @@ if(ANDROID)
     FetchContent_MakeAvailable(glm)
     include_directories(${glm_SOURCE_DIR})
 
-    # log is Android's logging, which Catch2 writes through as well as this
-    # client; android carries ANativeWindow and the asset manager. Directory
-    # scope, so every target below gets them without being named.
-    link_libraries(log android)
+    if(ANDROID)
+        # log is Android's logging, which Catch2 writes through as well as this
+        # client; android carries ANativeWindow and the asset manager. Directory
+        # scope, so every target below gets them without being named.
+        link_libraries(log android)
 
-    # miniaudio's OpenSL and AAudio backends are only compiled on Android, and
-    # they have unused parameters that this build treats as errors. It is
-    # vendored, so the warning is turned off for the one unit that compiles it
-    # rather than patched out of the header.
-    set_source_files_properties(src/audio/audio_engine.cpp PROPERTIES
-                                COMPILE_OPTIONS "-Wno-unused-parameter")
+        # miniaudio's OpenSL and AAudio backends are only compiled on Android, and
+        # they have unused parameters that this build treats as errors. It is
+        # vendored, so the warning is turned off for the one unit that compiles it
+        # rather than patched out of the header.
+        set_source_files_properties(src/audio/audio_engine.cpp PROPERTIES
+                                    COMPILE_OPTIONS "-Wno-unused-parameter")
+    endif()
 else()
-    find_package(SDL3 REQUIRED CONFIG)
+    if(WOWEE_STATIC_RUNTIME)
+        # SDL3Config makes SDL3::SDL3 the shared library when there is one,
+        # unless the target exists already: here it is the static one.
+        add_library(SDL3::SDL3 INTERFACE IMPORTED)
+        find_package(SDL3 REQUIRED CONFIG COMPONENTS SDL3-static)
+        set_property(TARGET SDL3::SDL3 PROPERTY INTERFACE_LINK_LIBRARIES SDL3::SDL3-static)
+    else()
+        find_package(SDL3 REQUIRED CONFIG)
+    endif()
 endif()
-find_package(Vulkan QUIET)
+if(IOS)
+    # An iOS app loads no code of its own beyond its binary, so there is no
+    # Vulkan loader: MoltenVK is linked in, and vk-bootstrap is handed its
+    # vkGetInstanceProcAddr (VkContext::createInstance). The static library
+    # and the headers come from MoltenVK's release package
+    # (tools/build-ios-deps.sh prints both paths).
+    set(WOWEE_MOLTENVK_LIB "" CACHE FILEPATH "MoltenVK.xcframework/ios-arm64/libMoltenVK.a")
+    set(WOWEE_VULKAN_INCLUDE_DIR "" CACHE PATH "The include directory holding vulkan/vulkan.h")
+    if(NOT EXISTS "${WOWEE_MOLTENVK_LIB}" OR NOT EXISTS "${WOWEE_VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
+        message(FATAL_ERROR "iOS needs MoltenVK: run tools/build-ios-deps.sh and pass "
+                            "-DWOWEE_MOLTENVK_LIB and -DWOWEE_VULKAN_INCLUDE_DIR as it says.")
+    endif()
+    add_library(Vulkan::Vulkan INTERFACE IMPORTED)
+    set_target_properties(Vulkan::Vulkan PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${WOWEE_VULKAN_INCLUDE_DIR}"
+        INTERFACE_LINK_LIBRARIES "${WOWEE_MOLTENVK_LIB};-framework Metal;-framework QuartzCore;-framework IOSurface;-framework UIKit;-framework Foundation;-framework CoreGraphics")
+    set(Vulkan_FOUND TRUE)
+else()
+    find_package(Vulkan QUIET)
+endif()
 if(NOT Vulkan_FOUND)
     # For Windows cross-compilation the host pkg-config finds the Linux libvulkan-dev
     # and injects /usr/include as an INTERFACE_INCLUDE_DIRECTORY, which causes
@@ -401,6 +527,17 @@ endif()
 if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     set(WOWEE_MACOS_CROSS_COMPILE TRUE)
 endif()
+if(WOWEE_STATIC_RUNTIME)
+    set(OPENSSL_USE_STATIC_LIBS TRUE)
+    set(ZLIB_USE_STATIC_LIBS ON)
+    if(MINGW)
+        # find_library takes libX.dll.a before libX.a, and a full path to an
+        # import library makes the exe need the DLL whatever -static says:
+        # StormLib's bzip2 and LibTomCrypt did (libbz2-1.dll, libtomcrypt-1.dll
+        # in CI). Archives only.
+        set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+    endif()
+endif()
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 find_package(ZLIB REQUIRED)
@@ -409,7 +546,7 @@ if(WIN32)
 else()
     find_package(PkgConfig REQUIRED)
 endif()
-if(ANDROID)
+if(ANDROID OR IOS)
     # Not through pkg-config. There is no Android FFmpeg to find and the host's
     # copy answers with the host's include path, which puts glibc headers in
     # front of the NDK sysroot and fails on the first system header. The same
@@ -437,6 +574,26 @@ elseif(FFMPEG_FOUND)
 else()
     set(HAVE_FFMPEG FALSE)
     message(WARNING "FFmpeg not found - video_player will be disabled. Install via vcpkg: ffmpeg:x64-windows")
+endif()
+# The static drop-in build takes FFmpeg only from WOWEE_FFMPEG_ROOT: the
+# install prefix of tools/build-ffmpeg-minimal.sh (an LGPL build with just the
+# recorder's encoders and the movies' decoders). Without it, no FFmpeg.
+set(WOWEE_FFMPEG_ROOT "" CACHE PATH "Prefix of a static minimal FFmpeg (tools/build-ffmpeg-minimal.sh)")
+if(WOWEE_STATIC_RUNTIME)
+    if(WOWEE_FFMPEG_ROOT AND EXISTS "${WOWEE_FFMPEG_ROOT}/lib/libavcodec.a")
+        set(HAVE_FFMPEG TRUE)
+        set(FFMPEG_INCLUDE_DIRS "${WOWEE_FFMPEG_ROOT}/include")
+        set(FFMPEG_LIBRARY_DIRS "")
+        set(FFMPEG_LIBRARIES
+            "${WOWEE_FFMPEG_ROOT}/lib/libavformat.a" "${WOWEE_FFMPEG_ROOT}/lib/libavcodec.a"
+            "${WOWEE_FFMPEG_ROOT}/lib/libswscale.a" "${WOWEE_FFMPEG_ROOT}/lib/libswresample.a"
+            "${WOWEE_FFMPEG_ROOT}/lib/libavutil.a"
+            mfplat mfuuid strmiids ole32 oleaut32 user32 bcrypt)
+        message(STATUS "FFmpeg: the static minimal build in ${WOWEE_FFMPEG_ROOT}")
+    else()
+        set(HAVE_FFMPEG FALSE)
+        message(STATUS "FFmpeg left out of the static drop-in build (no WOWEE_FFMPEG_ROOT)")
+    endif()
 endif()
 
 # Unicorn Engine (x86 emulator for cross-platform Warden module execution)
@@ -517,6 +674,12 @@ function(compile_shaders TARGET_NAME)
             set(SHADER_STAGE compute)
         elseif(FILE_NAME MATCHES "\\.geom\\.glsl$")
             set(SHADER_STAGE geometry)
+        # The tessellated water's control and evaluation stages (water.tesc,
+        # water.tese).
+        elseif(FILE_NAME MATCHES "\\.tesc\\.glsl$")
+            set(SHADER_STAGE tesscontrol)
+        elseif(FILE_NAME MATCHES "\\.tese\\.glsl$")
+            set(SHADER_STAGE tesseval)
         else()
             message(WARNING "Cannot determine shader stage for: ${FILE_NAME}")
             continue()
@@ -538,21 +701,34 @@ function(compile_shaders TARGET_NAME)
     endforeach()
 
     # Extra builds of one source with different definitions: source, output,
-    # then the extra glslc arguments. Ray queries need SPIR-V 1.4 or later,
-    # hence the target environment on the hardware tracer.
-    set(SHADER_VARIANTS
-        "rt_prepare.comp.glsl|rt_prepare_ms.comp.spv|-DRT_MSAA"
-        "rt_trace.comp.glsl|rt_trace_hw.comp.spv|-DRT_HARDWARE --target-env=vulkan1.2"
-    )
+    # then the extra glslc arguments, one per line of cmake/shader_variants.txt
+    # - the same file android/app/build.gradle reads, so the APK gets every
+    # variant the desktop does (the two lists had drifted apart).
+    set(SHADER_VARIANTS_FILE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/shader_variants.txt)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SHADER_VARIANTS_FILE})
+    file(STRINGS ${SHADER_VARIANTS_FILE} SHADER_VARIANT_LINES)
+    set(SHADER_VARIANTS)
+    foreach(VARIANT_LINE ${SHADER_VARIANT_LINES})
+        string(STRIP "${VARIANT_LINE}" VARIANT_LINE)
+        if(VARIANT_LINE STREQUAL "" OR VARIANT_LINE MATCHES "^#")
+            continue()
+        endif()
+        list(APPEND SHADER_VARIANTS "${VARIANT_LINE}")
+    endforeach()
     foreach(VARIANT ${SHADER_VARIANTS})
         string(REPLACE "|" ";" VARIANT_PARTS "${VARIANT}")
         list(GET VARIANT_PARTS 0 VARIANT_SRC)
         list(GET VARIANT_PARTS 1 VARIANT_OUT)
         list(GET VARIANT_PARTS 2 VARIANT_ARGS)
         separate_arguments(VARIANT_ARGS UNIX_COMMAND "${VARIANT_ARGS}")
+        # The stage from the source's name, as for the plain builds above.
+        set(VARIANT_STAGE compute)
+        if(VARIANT_SRC MATCHES "\.frag\.glsl$")
+            set(VARIANT_STAGE frag)
+        endif()
         add_custom_command(
             OUTPUT ${SPV_DIR}/${VARIANT_OUT}
-            COMMAND ${GLSLC} -fshader-stage=compute ${VARIANT_ARGS} -O
+            COMMAND ${GLSLC} -fshader-stage=${VARIANT_STAGE} ${VARIANT_ARGS} -O
                     ${SHADER_DIR}/${VARIANT_SRC} -o ${SPV_DIR}/${VARIANT_OUT}
             DEPENDS ${SHADER_DIR}/${VARIANT_SRC} ${GLSL_INCLUDES}
             COMMENT "Compiling SPIR-V: ${VARIANT_SRC} -> ${VARIANT_OUT}"
@@ -608,15 +784,34 @@ endif()
 set(WOWEE_SOURCES
     # Core
     src/core/application.cpp
+    src/core/application_unit_models.cpp
+    src/core/stall_report.cpp
+    src/core/android_crash.cpp
+    src/core/android_gpu_driver.cpp
+    src/core/pointer_speed.cpp
     src/core/screen_recorder.cpp
+    src/ui/movie_playback.cpp
     src/core/entity_spawner.cpp
     src/core/entity_spawner_player.cpp
+    src/core/entity_spawner_artkit.cpp
+    src/core/entity_spawner_object_effect.cpp
+    src/core/entity_spawner_destructible.cpp
+    src/core/entity_spawner_blob.cpp
+    src/core/entity_spawner_unit_events.cpp
+    src/core/entity_spawner_melee_sounds.cpp
+    src/core/entity_spawner_corpse.cpp
+    src/core/entity_spawner_vehicle.cpp
     src/core/entity_spawner_processing.cpp
     src/core/appearance_composer.cpp
     src/core/helm_visual.cpp
+    src/core/character_geosets.cpp
+    src/core/item_attachments.cpp
+    src/core/asset_prefetch.cpp
+    src/core/character_component.cpp
     src/core/world_loader.cpp
     src/core/npc_interaction_callback_handler.cpp
     src/core/audio_callback_handler.cpp
+    src/core/cinematic_player.cpp
     src/core/entity_spawn_callback_handler.cpp
     src/core/animation_callback_handler.cpp
     src/core/transport_callback_handler.cpp
@@ -629,8 +824,12 @@ set(WOWEE_SOURCES
     src/core/memory_monitor.cpp
     src/core/app_clock.cpp
     src/core/config_paths.cpp
+    src/core/dropin.cpp
+    src/core/original_client_login.cpp
     src/core/frame_pacer.cpp
+    src/core/frame_profiler.cpp
     src/core/https_get.cpp
+    src/core/tls_trust.cpp
     src/core/update_check.cpp
 
     # Math
@@ -658,18 +857,44 @@ set(WOWEE_SOURCES
     src/game/expansion_profile.cpp
     src/game/opcode_table.cpp
     src/game/update_field_table.cpp
+    src/game/cinematic.cpp
     src/game/game_handler.cpp
     src/game/game_handler_packets.cpp
+    src/game/game_handler_movie.cpp
     src/game/game_handler_callbacks.cpp
+    src/game/wdb_cache.cpp
+    src/game/game_handler_tabard.cpp
+    src/game/bug_report.cpp
+    src/game/game_handler_account_data.cpp
+    src/game/game_handler_corpse.cpp
+    src/game/game_handler_world_state_ui.cpp
     src/game/chat_handler.cpp
+    src/game/chat_spam_filter.cpp
+    src/game/interface_text.cpp
+    src/game/chr_names.cpp
     src/game/text_tokens.cpp
     src/game/text_tokens_subject.cpp
     src/game/movement_handler.cpp
     src/game/combat_handler.cpp
+    src/game/combat_log.cpp
+    src/game/combat_log_feed.cpp
     src/game/spell_handler.cpp
     src/game/spell_description_eval.cpp
     src/game/inventory_handler.cpp
     src/game/social_handler.cpp
+    src/game/skill_ups.cpp
+    src/game/trainer_service_list.cpp
+    src/game/quest_poi_icons.cpp
+    src/game/quest_poi_blobs.cpp
+    src/game/gem_conditions.cpp
+    src/game/chat_language.cpp
+    src/game/chat_profanity.cpp
+    src/game/game_handler_object_use.cpp
+    src/game/game_handler_unit_pointer.cpp
+    src/game/game_handler_click_to_move.cpp
+    src/game/macro_eval.cpp
+    src/game/macro_options.cpp
+    src/game/game_handler_skill_ups.cpp
     src/game/quest_handler.cpp
     src/game/quest_objectives.cpp
     src/game/entity_controller.cpp
@@ -681,9 +906,12 @@ set(WOWEE_SOURCES
     src/game/warden_emulator.cpp
     src/game/warden_memory.cpp
     src/game/transport_manager.cpp
+    src/game/vehicle.cpp
     src/game/transport_path_repository.cpp
     src/game/transport_clock_sync.cpp
+    src/game/transport_route_clock.cpp
     src/game/transport_animator.cpp
+    src/game/ship_path.cpp
     src/game/world.cpp
     src/game/player.cpp
     src/game/entity.cpp
@@ -696,6 +924,7 @@ set(WOWEE_SOURCES
     src/game/spline_packet.cpp
     src/game/shapeshift_forms.cpp
     src/game/calendar_data.cpp
+    src/game/lfg_update.cpp
     src/game/faction_hostility.cpp
     src/game/packet_parsers_tbc.cpp
     src/game/packet_parsers_classic.cpp
@@ -708,28 +937,33 @@ set(WOWEE_SOURCES
     src/audio/audio_coordinator.cpp
     src/audio/music_manager.cpp
     src/audio/footstep_manager.cpp
-    src/audio/activity_sound_manager.cpp
-    src/audio/mount_sound_manager.cpp
     src/audio/npc_voice_manager.cpp
     src/audio/player_voice_manager.cpp
+    src/audio/sound_filter.cpp
+    src/audio/eax_reverb.cpp
     src/audio/ambient_sound_manager.cpp
     src/audio/ui_sound_manager.cpp
     src/audio/combat_sound_manager.cpp
-    src/audio/spell_sound_manager.cpp
-    src/audio/movement_sound_manager.cpp
+    src/audio/advanced_kit.cpp
 
     # Pipeline (asset loaders)
     src/pipeline/blp_loader.cpp
+    src/pipeline/tga_image.cpp
+    src/pipeline/bc_encode.cpp
     src/pipeline/dds_loader.cpp
     src/pipeline/dbc_loader.cpp
     src/pipeline/asset_manager.cpp
     src/pipeline/asset_inventory.cpp
     src/pipeline/asset_manifest.cpp
+    src/pipeline/mpq_archive_set.cpp
+    src/pipeline/chunk_cache.cpp
+    src/pipeline/data_stream.cpp
     src/pipeline/loose_file_reader.cpp
     src/pipeline/m2_loader.cpp
     src/pipeline/wmo_loader.cpp
     src/pipeline/adt_loader.cpp
     src/pipeline/wdt_loader.cpp
+    src/pipeline/wdl_loader.cpp
     src/pipeline/wowee_terrain_loader.cpp
     src/pipeline/wowee_model.cpp
     src/pipeline/wowee_model_fromm2.cpp
@@ -879,6 +1113,7 @@ set(WOWEE_SOURCES
     src/pipeline/custom_zone_discovery.cpp
     src/pipeline/char_sections.cpp
     src/ui/settings_schema.cpp
+    src/ui/settings_i18n.cpp
     src/pipeline/item_textures.cpp
     src/pipeline/m2_asset_loader.cpp
     src/pipeline/dbc_layout.cpp
@@ -891,6 +1126,11 @@ set(WOWEE_SOURCES
     src/rendering/vk_context.cpp
     src/rendering/vk_utils.cpp
     src/rendering/polygon_triangulate.cpp
+    src/rendering/collision_sweep.cpp
+    src/rendering/collision_walk.cpp
+    src/rendering/collision_fall.cpp
+    src/rendering/collision_swim.cpp
+    src/rendering/collision_hover.cpp
     src/rendering/vk_shader.cpp
     src/rendering/vk_texture.cpp
     src/rendering/vk_buffer.cpp
@@ -899,9 +1139,11 @@ set(WOWEE_SOURCES
 
     # Rendering
     src/rendering/renderer.cpp
+    src/rendering/renderer_wave_ride.cpp
     src/rendering/amd_fsr3_runtime.cpp
     src/rendering/camera.cpp
     src/rendering/camera_controller.cpp
+    src/rendering/liquid_query.cpp
     src/rendering/material.cpp
     src/rendering/terrain_renderer.cpp
     src/rendering/shadow_params.cpp
@@ -909,7 +1151,9 @@ set(WOWEE_SOURCES
     src/rendering/frustum.cpp
     src/rendering/rt_bvh.cpp
     src/rendering/rt_scene.cpp
+    src/rendering/rt_detail.cpp
     src/rendering/rt_lighting.cpp
+    src/rendering/rt_gi_probes.cpp
     src/rendering/performance_hud.cpp
     src/rendering/water_renderer.cpp
     src/rendering/skybox.cpp
@@ -917,26 +1161,37 @@ set(WOWEE_SOURCES
     src/rendering/starfield.cpp
     src/rendering/clouds.cpp
     src/rendering/lens_flare.cpp
+    src/rendering/water_motes_renderer.cpp
     src/rendering/weather.cpp
     src/rendering/lightning.cpp
     src/rendering/lighting_manager.cpp
-    src/rendering/zone_ambience.cpp
     src/rendering/sky_system.cpp
     src/rendering/character_renderer.cpp
+    src/rendering/character_renderer_rt.cpp
     src/rendering/character_preview.cpp
+    src/rendering/character_preview_warm.cpp
+    src/rendering/model_frame_view.cpp
     src/rendering/wmo_renderer.cpp
     src/rendering/imgui_texture.cpp
+    src/rendering/imgui_blend.cpp
     src/rendering/bone_slots.cpp
     src/rendering/normal_map.cpp
     src/rendering/m2_renderer.cpp
     src/rendering/m2_renderer_render.cpp
     src/rendering/m2_renderer_particles.cpp
+    src/rendering/m2_renderer_ribbons.cpp
+    src/rendering/m2_renderer_clutter.cpp
     src/rendering/m2_renderer_instance.cpp
+    src/rendering/m2_event_sounds.cpp
     src/rendering/m2_model_classifier.cpp
     src/rendering/render_graph.cpp
     src/rendering/hiz_system.cpp
     src/rendering/volumetric_fog.cpp
     src/rendering/sun_shafts.cpp
+    src/rendering/volumetric_light.cpp
+    src/rendering/eye_adaptation_pass.cpp
+    src/rendering/screen_effects.cpp
+    src/rendering/cube_texture.cpp
     src/rendering/screen_capture.cpp
     src/rendering/loot_sparkles.cpp
     src/rendering/grass_renderer.cpp
@@ -946,8 +1201,9 @@ set(WOWEE_SOURCES
     src/pipeline/grass_profile.cpp
     src/pipeline/grass_biomes.cpp
     src/pipeline/grass_clearing.cpp
-    src/rendering/quest_marker_renderer.cpp
+    src/rendering/quest_giver_markers.cpp
     src/rendering/footprint_renderer.cpp
+    src/rendering/blob_shadow_renderer.cpp
     src/rendering/minimap.cpp
     src/rendering/aux_swapchain.cpp
     src/rendering/world_map/coordinate_projection.cpp
@@ -966,29 +1222,31 @@ set(WOWEE_SOURCES
     src/rendering/world_map/layers/poi_marker_layer.cpp
     src/rendering/world_map/layers/quest_poi_layer.cpp
     src/rendering/world_map/layers/corpse_marker_layer.cpp
-    src/rendering/world_map/layers/rare_tracker_layer.cpp
     src/rendering/world_map/layers/zone_highlight_layer.cpp
     src/rendering/world_map/layers/coordinate_display.cpp
     src/rendering/world_map/layers/subzone_tooltip_layer.cpp
     src/rendering/swim_effects.cpp
     src/rendering/mount_dust.cpp
+    src/rendering/fishing_line.cpp
+    src/rendering/vehicle_aim_arc_renderer.cpp
+    src/rendering/horizon_renderer.cpp
+    src/rendering/world_text_renderer.cpp
     src/rendering/levelup_effect.cpp
-    src/rendering/charge_effect.cpp
     src/rendering/spell_visual_system.cpp
+    src/rendering/missile_motion.cpp
     src/rendering/post_process_pipeline.cpp
     src/rendering/overlay_system.cpp
     src/rendering/animation_controller.cpp
     src/rendering/animation/animation_ids.cpp
+    src/rendering/animation/animation_data.cpp
+    src/rendering/animation/upper_body.cpp
+    src/rendering/animation/base_animation.cpp
+    src/rendering/animation/kit_animation.cpp
+    src/rendering/animation/mover_event.cpp
     src/rendering/animation/emote_registry.cpp
     src/rendering/animation/footstep_driver.cpp
-    src/rendering/animation/sfx_state_driver.cpp
-    src/rendering/animation/anim_capability_probe.cpp
-    src/rendering/animation/locomotion_fsm.cpp
-    src/rendering/animation/combat_fsm.cpp
-    src/rendering/animation/activity_fsm.cpp
-    src/rendering/animation/mount_fsm.cpp
-    src/rendering/animation/character_animator.cpp  # Renamed from player_animator.cpp; npc_animator.cpp removed
-    src/rendering/animation/animation_manager.cpp
+    src/rendering/animation/mount_motion.cpp
+    src/rendering/animation/rider_mount.cpp
     src/rendering/loading_screen.cpp
 
     # UI
@@ -996,6 +1254,7 @@ set(WOWEE_SOURCES
     src/ui/map_window.cpp
     src/ui/ui_upload_budget.cpp
     src/ui/widget_tree.cpp
+    src/ui/tooltip_line_strings.cpp
     src/ui/xml_parser.cpp
     src/ui/framexml_emitter.cpp
     src/ui/framexml_takeover.cpp
@@ -1008,6 +1267,9 @@ set(WOWEE_SOURCES
     src/ui/ui_texture_load.cpp
     src/ui/auth_screen.cpp
     src/ui/first_run_screen.cpp
+    src/ui/data_folder_picker.cpp
+    src/ui/data_folder_screen.cpp
+    src/ui/stream_progress.cpp
     src/ui/realm_screen.cpp
     src/ui/character_create_screen.cpp
     src/ui/character_screen.cpp
@@ -1016,15 +1278,20 @@ set(WOWEE_SOURCES
     src/ui/scene_pick.cpp
     src/ui/game_screen_frames.cpp
     src/ui/game_screen_hud.cpp
+    src/ui/game_screen_names.cpp
     src/ui/game_screen_minimap.cpp
+    src/ui/draw_list_append.cpp
     src/ui/chat_panel.cpp
     src/ui/macro_text.cpp
+    src/ui/chat/chat_settings.cpp
     src/ui/chat/chat_utils.cpp
     src/ui/chat/chat_bubble_manager.cpp
     src/ui/chat/chat_markup_parser.cpp
     src/ui/plural_escape.cpp
+    src/ui/chat/chat_markup_renderer.cpp
     src/core/open_url.cpp
     src/core/click_drag.cpp
+    src/ui/chat/item_tooltip_renderer.cpp
     src/ui/chat/chat_command_registry.cpp
     src/ui/chat/macro_evaluator.cpp
     src/ui/chat/macro_eval_convenience.cpp
@@ -1042,27 +1309,41 @@ set(WOWEE_SOURCES
     src/ui/chat/commands/help_commands.cpp
     src/ui/chat/commands/gm_commands.cpp
     src/ui/toast_manager.cpp
+    src/ui/dialog_manager.cpp
     src/ui/settings_panel.cpp
     src/ui/gamepad_bindings.cpp
     src/ui/gamepad_controls.cpp
     src/ui/touch_controls.cpp
+    src/ui/android_ime.cpp
     src/ui/combat_ui.cpp
     src/ui/window_manager.cpp
     src/ui/bis_gear_data.cpp
     src/ui/inventory_screen.cpp
+    src/ui/item_tooltip.cpp
     src/ui/spellbook_screen.cpp
     src/ui/keybinding_manager.cpp
 
     # Addons
     src/addons/addon_manager.cpp
+    src/addons/interface_prefetch.cpp
     src/addons/lua_engine.cpp
+    src/addons/lua_std_libs.cpp
+    src/addons/lua_arg_guard.cpp
+    src/addons/lua_frame_handle.cpp
+    src/addons/lua_frame_attributes.cpp
     src/addons/lua_handler_globals.cpp
+    src/addons/lua_taint.cpp
     src/addons/lua_unit_api.cpp
     src/addons/lua_spell_api.cpp
     src/addons/lua_inventory_api.cpp
     src/addons/lua_quest_api.cpp
     src/addons/lua_lfg_api.cpp
     src/addons/lua_socket_api.cpp
+    src/addons/lua_absent_api.cpp
+    src/addons/lua_item_query_api.cpp
+    src/addons/lua_commentator_api.cpp
+    src/addons/lua_tabard_api.cpp
+    src/addons/client_cvar_registry.cpp
     src/addons/lua_social_api.cpp
     src/addons/lua_system_api.cpp
     src/addons/lua_action_api.cpp
@@ -1077,6 +1358,7 @@ set(WOWEE_HEADERS
     include/core/window.hpp
     include/core/input.hpp
     include/core/logger.hpp
+    include/core/frame_profiler.hpp
 
     include/network/socket.hpp
     include/network/packet.hpp
@@ -1084,7 +1366,6 @@ set(WOWEE_HEADERS
     include/network/world_socket.hpp
     include/network/net_platform.hpp
 
-    include/platform/process.hpp
 
     include/auth/auth_handler.hpp
     include/auth/auth_opcodes.hpp
@@ -1108,15 +1389,12 @@ set(WOWEE_HEADERS
     include/audio/audio_engine.hpp
     include/audio/music_manager.hpp
     include/audio/footstep_manager.hpp
-    include/audio/activity_sound_manager.hpp
-    include/audio/mount_sound_manager.hpp
     include/audio/npc_voice_manager.hpp
     include/audio/player_voice_manager.hpp
     include/audio/ambient_sound_manager.hpp
     include/audio/ui_sound_manager.hpp
     include/audio/combat_sound_manager.hpp
-    include/audio/spell_sound_manager.hpp
-    include/audio/movement_sound_manager.hpp
+    include/audio/advanced_kit.hpp
 
     include/pipeline/blp_loader.hpp
     include/pipeline/asset_manifest.hpp
@@ -1125,6 +1403,8 @@ set(WOWEE_HEADERS
     include/pipeline/wmo_loader.hpp
     include/pipeline/adt_loader.hpp
     include/pipeline/wdt_loader.hpp
+    include/pipeline/wdl_loader.hpp
+    include/rendering/horizon_renderer.hpp
     include/pipeline/dbc_loader.hpp
     include/pipeline/terrain_mesh.hpp
 
@@ -1170,7 +1450,6 @@ set(WOWEE_HEADERS
     include/rendering/world_map/layers/poi_marker_layer.hpp
     include/rendering/world_map/layers/quest_poi_layer.hpp
     include/rendering/world_map/layers/corpse_marker_layer.hpp
-    include/rendering/world_map/layers/rare_tracker_layer.hpp
     include/rendering/world_map/layers/zone_highlight_layer.hpp
     include/rendering/world_map/layers/coordinate_display.hpp
     include/rendering/world_map/layers/subzone_tooltip_layer.hpp
@@ -1181,6 +1460,9 @@ set(WOWEE_HEADERS
 
     include/ui/ui_manager.hpp
     include/ui/auth_screen.hpp
+    include/ui/data_folder_picker.hpp
+    include/ui/data_folder_screen.hpp
+    include/core/data_prompt.hpp
     include/ui/realm_screen.hpp
     include/ui/character_create_screen.hpp
     include/ui/character_screen.hpp
@@ -1190,16 +1472,75 @@ set(WOWEE_HEADERS
     include/ui/keybinding_manager.hpp
 )
 
+# HTTPS on Apple platforms asks the system whether a server's certificate is
+# trusted (core/tls_trust.cpp): OpenSSL there has no root store of its own -
+# on iOS none at all, so the streaming data mode could never start. Wherever
+# tls_trust.cpp goes, so does this, and the Security framework with it.
+if(APPLE)
+    list(APPEND WOWEE_SOURCES src/core/tls_trust_apple.cpp)
+endif()
+
 # macOS needs an Objective-C++ shim for AppKit behavior that has no SDL
 # equivalent (press-and-hold accents).  window.cpp calls into it, so every
 # target that compiles window.cpp must link it.
 set(WOWEE_MACOS_SOURCES)
-if(APPLE)
+if(APPLE AND NOT IOS)
     enable_language(OBJCXX)
     set(WOWEE_MACOS_SOURCES src/core/macos_platform.mm)
 endif()
 
 set(WOWEE_PLATFORM_SOURCES)
+if(NOT ANDROID AND NOT IOS)
+    # The MCP server (--mcp, docs/MCP_SERVER.md), which is the desktop's only.
+    list(APPEND WOWEE_SOURCES
+        src/mcp/game_view.cpp
+        src/mcp/hands.cpp
+        src/mcp/http_auth.cpp
+        src/mcp/http_message.cpp
+        src/mcp/http_server.cpp
+        src/mcp/image.cpp
+        src/mcp/image_encode.cpp
+        src/mcp/input_driver.cpp
+        src/mcp/json_rpc.cpp
+        src/mcp/lua_error.cpp
+        src/mcp/lua_json.cpp
+        src/mcp/main_queue.cpp
+        src/mcp/options.cpp
+        src/mcp/redact.cpp
+        src/mcp/schema.cpp
+        src/mcp/script.cpp
+        src/mcp/send_guard.cpp
+        src/mcp/server.cpp
+        src/mcp/social.cpp
+        src/mcp/token_file.cpp
+        src/mcp/tools_actions.cpp
+        src/mcp/tools_character.cpp
+        src/mcp/tools_client.cpp
+        src/mcp/tools_entities.cpp
+        src/mcp/tools_keys.cpp
+        src/mcp/tools_logs.cpp
+        src/mcp/tools_move.cpp
+        src/mcp/tools_point.cpp
+        src/mcp/tools_shot.cpp
+        src/mcp/tools_sound.cpp
+        src/mcp/tools_state.cpp
+        src/mcp/tools_terrain.cpp
+        src/mcp/tools_ui.cpp
+        src/mcp/tools_wait.cpp
+        src/mcp/ui_view.cpp
+        src/mcp/walk.cpp
+        src/mcp/walk_planner.cpp
+        src/mcp/world_probe.cpp)
+endif()
+if(IOS)
+    # The data folder screen's "Choose folder..." on iOS: the system's
+    # document picker and the folder's access bookmark (SDL has no folder
+    # dialog there). ARC on, outside the C++ precompiled header.
+    enable_language(OBJCXX)
+    list(APPEND WOWEE_PLATFORM_SOURCES src/ui/data_folder_picker_ios.mm)
+    set_source_files_properties(src/ui/data_folder_picker_ios.mm PROPERTIES
+        COMPILE_FLAGS "-fobjc-arc" SKIP_PRECOMPILE_HEADERS ON)
+endif()
 if(WIN32)
     # Copy icon into build tree so windres can find it via the relative path
     # in wowee.rc ("assets\\wowee.ico").  Tell the RC compiler to also search
@@ -1245,6 +1586,11 @@ if(ANDROID)
     # it. The bound is wrong, not the read.
     target_compile_options(lua51 PRIVATE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
 endif()
+if(IOS)
+    # The iOS SDK marks system() unavailable; loslib.c's os.execute fails
+    # instead.
+    target_compile_definitions(lua51 PRIVATE LUA_NO_SYSTEM)
+endif()
 
 # Create executable
 # On Android the client is a shared library, not a program: SDLActivity loads
@@ -1252,6 +1598,28 @@ endif()
 # an executable link asks for a main that no longer exists.
 if(ANDROID)
     add_library(wowee SHARED ${WOWEE_SOURCES} ${WOWEE_HEADERS} ${WOWEE_PLATFORM_SOURCES} ${WOWEE_MACOS_SOURCES})
+elseif(IOS)
+    add_executable(wowee MACOSX_BUNDLE ${WOWEE_SOURCES} ${WOWEE_HEADERS} ${WOWEE_PLATFORM_SOURCES})
+    set_target_properties(wowee PROPERTIES
+        OUTPUT_NAME Wowee
+        MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/ios/Info.plist.in
+        MACOSX_BUNDLE_GUI_IDENTIFIER com.wowee.client
+        MACOSX_BUNDLE_BUNDLE_NAME Wowee
+        MACOSX_BUNDLE_EXECUTABLE_NAME Wowee
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0"
+        MACOSX_BUNDLE_BUNDLE_VERSION "1"
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER com.wowee.client
+        XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET 15.0
+        # iPhone and iPad.
+        XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
+        XCODE_ATTRIBUTE_ENABLE_BITCODE NO)
+    # The increased memory limit (ios/wowee.entitlements): only for a signing
+    # identity whose App ID has the capability, which a free team's has not.
+    option(WOWEE_IOS_INCREASED_MEMORY "Sign the iOS app with the increased memory limit entitlement" OFF)
+    if(WOWEE_IOS_INCREASED_MEMORY)
+        set_target_properties(wowee PROPERTIES
+            XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS ${CMAKE_CURRENT_SOURCE_DIR}/ios/wowee.entitlements)
+    endif()
 else()
     add_executable(wowee ${WOWEE_SOURCES} ${WOWEE_HEADERS} ${WOWEE_PLATFORM_SOURCES} ${WOWEE_MACOS_SOURCES})
 endif()
@@ -1361,6 +1729,12 @@ target_precompile_headers(wowee PRIVATE
     <glm/glm.hpp>
     ${CMAKE_CURRENT_SOURCE_DIR}/include/core/logger.hpp
 )
+# Clang writes the build time into a precompiled header, so every object that
+# uses it looks new to ccache and none is ever reused: 553 of 1378 compiles
+# missed on the macOS CI with a warm cache. ccache asks Clang users for this.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(wowee PRIVATE "SHELL:-Xclang -fno-pch-timestamp")
+endif()
 # Vendored headers as SYSTEM to suppress third-party warnings
 target_include_directories(wowee SYSTEM PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/extern
@@ -1382,6 +1756,20 @@ target_link_libraries(wowee PRIVATE
     ${CMAKE_DL_LIBS}
 )
 
+if(WIN32)
+    # crypt32: HTTPS (the update check and the streaming data mode) verifies
+    # against the system's root certificates (core/tls_trust.cpp).
+    target_link_libraries(wowee PRIVATE crypt32)
+endif()
+if(WOWEE_STATIC_RUNTIME AND MINGW)
+    # Every library by its archive, the C++ runtime and winpthread included;
+    # the system's import libraries are archives too, and the Vulkan loader
+    # is named by the path of its import library, so it stays a DLL.
+    target_link_options(wowee PRIVATE -static -static-libgcc -static-libstdc++)
+    if(TARGET OpenSSL::Crypto)
+        set_property(TARGET OpenSSL::Crypto APPEND PROPERTY INTERFACE_LINK_LIBRARIES ws2_32 crypt32 bcrypt)
+    endif()
+endif()
 if(HAVE_FFMPEG)
     target_compile_definitions(wowee PRIVATE HAVE_FFMPEG)
     target_link_libraries(wowee PRIVATE ${FFMPEG_LIBRARIES})
@@ -1396,8 +1784,52 @@ endif()
 if(UNIX AND NOT APPLE AND NOT ANDROID)
     target_link_libraries(wowee PRIVATE X11)
 endif()
+if(ANDROID)
+    # A custom Vulkan driver the player picks (user 2026-12-05, e.g. Mesa
+    # Turnip for Adreno), opened the way the emulators open theirs: libadrenotools
+    # (BSD-2-Clause, its LICENSE comes with the fetched source) loads a private
+    # copy of libvulkan in its own linker namespace with the driver hooked in.
+    # src/core/android_gpu_driver.cpp. Pinned to a commit: it has no releases.
+    FetchContent_Declare(adrenotools
+        GIT_REPOSITORY https://github.com/bylaws/libadrenotools.git
+        GIT_TAG        8fae8ce254dfc1344527e05301e43f37dea2df80)
+    FetchContent_MakeAvailable(adrenotools)
+    target_link_libraries(wowee PRIVATE adrenotools)
+    # Vendored code: its warnings are not this build's to fix.
+    foreach(lib adrenotools linkernsbypass main_hook file_redirect_hook gsl_alloc_hook)
+        if(TARGET ${lib})
+            target_compile_options(${lib} PRIVATE -w)
+        endif()
+    endforeach()
+    # The hook libraries are opened from the APK's native library directory
+    # at run time, so they are built with the client and packaged beside it
+    # (the build puts every shared library in the directory gradle packages).
+    foreach(hook main_hook file_redirect_hook gsl_alloc_hook)
+        if(TARGET ${hook})
+            add_dependencies(wowee ${hook})
+        endif()
+    endforeach()
+endif()
 if(APPLE)
-    target_link_libraries(wowee PRIVATE "-framework Foundation")
+    target_link_libraries(wowee PRIVATE "-framework Foundation" "-framework Security")
+endif()
+if(IOS)
+    # miniaudio's iOS backend talks to AVAudioSession, which is Objective-C:
+    # the one unit that compiles it is Objective-C++ there, outside the C++
+    # precompiled header. Vendored, and its iOS paths have the unused
+    # parameters Android's had, and AVAudioSession calls newer SDKs deprecate.
+    set_source_files_properties(src/audio/audio_engine.cpp PROPERTIES
+        XCODE_EXPLICIT_FILE_TYPE sourcecode.cpp.objcpp
+        SKIP_PRECOMPILE_HEADERS ON
+        COMPILE_OPTIONS "-Wno-unused-parameter;-Wno-deprecated-declarations")
+    # Xcode reads the file type above; Ninja and Makefiles (CI builds iOS with
+    # Ninja) need the language.
+    if(NOT CMAKE_GENERATOR STREQUAL "Xcode")
+        set_source_files_properties(src/audio/audio_engine.cpp PROPERTIES LANGUAGE OBJCXX)
+    endif()
+    target_link_libraries(wowee PRIVATE
+        "-framework AVFoundation" "-framework AudioToolbox" "-framework CoreAudio"
+        "-framework UniformTypeIdentifiers")
 endif()
 if(WIN32)
     # winmm: timeBeginPeriod/timeEndPeriod, which the frame pacer uses to ask
@@ -1407,7 +1839,7 @@ if(WIN32)
     #
     # No SDL main library: SDL3 has none, its WinMain shim being header-only
     # in SDL_main.h, where SDL2 kept it in a separate SDL2main.
-    target_link_libraries(wowee PRIVATE ws2_32 winmm crypt32)
+    target_link_libraries(wowee PRIVATE ws2_32 winmm)
 endif()
 
 # Link ImGui if available
@@ -1556,6 +1988,7 @@ endfunction()
 
 if(WOWEE_BUILD_TESTS)
     enable_testing()
+    include(cmake/WoweeTestSandbox.cmake)
     add_subdirectory(tests)
 endif()
 
@@ -1579,8 +2012,35 @@ endif()
 # Release build optimizations
 include(CheckIPOSupported)
 check_ipo_supported(RESULT _ipo_supported OUTPUT _ipo_error)
+# GCC's LTO objects carry GIMPLE that only GNU ld (or gold) can read through
+# GCC's linker plugin; LLD links them as empty, so main is lost and the link
+# fails on WinMain. With GCC and -fuse-ld=lld, LTO stays off.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_EXE_LINKER_FLAGS MATCHES "-fuse-ld=lld")
+    set(_ipo_supported FALSE)
+    message(STATUS "LTO: off (GCC with LLD cannot link GCC's LTO objects)")
+endif()
+# Clang on MinGW (MSYS2 UCRT64/MINGW64) links with GNU ld unless told
+# -fuse-ld=lld, and GNU ld cannot read Clang's bitcode. check_ipo_supported's
+# test project is given neither CMAKE_EXE_LINKER_FLAGS nor CMAKE_LINKER_TYPE,
+# so it links with GNU ld - and archives with llvm-ar, which those
+# environments' Clang does not bring - and fails, while this build links with
+# LLD, which does ThinLTO. The LTO targets here are executables linked from
+# their own objects, never from a bitcode archive, so llvm-ar is not needed.
+if(NOT _ipo_supported AND MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+   AND (CMAKE_EXE_LINKER_FLAGS MATCHES "-fuse-ld=lld" OR CMAKE_LINKER_TYPE STREQUAL "LLD"))
+    set(_ipo_supported TRUE)
+    message(STATUS "LTO: on (ThinLTO: Clang with LLD, which CMake's own check does not link with)")
+endif()
 if(_ipo_supported)
     set_property(TARGET wowee PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    # test_game_replay links wowee's own objects (tests/CMakeLists.txt), which
+    # are LTO here: its link has to be an LTO link too. Clang's are bitcode,
+    # which a link without -flto hands to the linker as they are, and GNU ld
+    # does not read them ("file format not recognized"). Set here, not with
+    # the test: the tests directory is added before this property is.
+    if(TARGET test_game_replay)
+        set_property(TARGET test_game_replay PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    endif()
 endif()
 if(NOT MSVC)
     # -O3: more aggressive inlining and auto-vectorization vs CMake's default -O2
@@ -1599,15 +2059,41 @@ add_custom_command(TARGET wowee POST_BUILD
         $<TARGET_FILE_DIR:wowee>/assets
     COMMENT "Syncing assets to $<TARGET_FILE_DIR:wowee>/assets"
 )
+# And on every build of its own: a POST_BUILD step runs only when wowee is
+# linked again, so a build that changed only shaders - their .spv rebuilt
+# under assets/ by wowee_shaders - left the client running the old ones from
+# beside the executable, with nothing to say so.
+add_custom_target(wowee_assets_sync ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        ${CMAKE_CURRENT_SOURCE_DIR}/assets
+        $<TARGET_FILE_DIR:wowee>/assets
+    COMMENT "Syncing assets to $<TARGET_FILE_DIR:wowee>/assets"
+)
+add_dependencies(wowee_assets_sync wowee)
 
 # Symlink Data/ next to the executable so expansion profiles, opcode tables,
 # and other runtime data files are found when running from the build directory.
-if(NOT WIN32)
+# Copied on iOS, where "next to the executable" is inside the app bundle and a
+# link would point at the machine that built it.
+if(NOT WIN32 AND NOT IOS)
     add_custom_command(TARGET wowee POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E create_symlink
             ${CMAKE_CURRENT_SOURCE_DIR}/Data
             $<TARGET_FILE_DIR:wowee>/Data
         COMMENT "Symlinking Data to $<TARGET_FILE_DIR:wowee>/Data"
+    )
+else()
+    # Copied on Windows, where a symlink needs rights a build does not have.
+    # Without it a build ran with no Data/ beside it, so syncClientTables had
+    # nothing to copy into the extraction, and the extraction's own tables -
+    # copied by whatever build last had them - went on answering: a
+    # dbc_layouts.json from before Spell.dbc's Speed column was named left
+    # every missile speed at zero, and no spell missile ever flew.
+    add_custom_command(TARGET wowee POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_CURRENT_SOURCE_DIR}/Data
+            $<TARGET_FILE_DIR:wowee>/Data
+        COMMENT "Syncing Data to $<TARGET_FILE_DIR:wowee>/Data"
     )
 endif()
 
@@ -1632,6 +2118,8 @@ endif()
 # Install targets
 install(TARGETS wowee
     RUNTIME DESTINATION bin
+    # The iOS app (MACOSX_BUNDLE).
+    BUNDLE DESTINATION .
     LIBRARY DESTINATION lib
     ARCHIVE DESTINATION lib
 )
@@ -1742,6 +2230,86 @@ if(WOWEE_BUILD_FRAMEXML_RUN)
     if(TARGET opcodes-generate)
         add_dependencies(framexml_run opcodes-generate)
     endif()
+
+    # Ordinary play under the taint system, against the real interface: a key
+    # binding and a click on an action button, a right-click on a bag slot in
+    # the interface's bags and in WoweeAllBags, targeting from a binding, an
+    # addon's secure macro button, the same in combat lockdown, and a reload -
+    # each protected call reached secure and nothing refused. See
+    # tools/taint_play/watch.lua.
+    #
+    # The interface is game data, so it is named rather than found: an
+    # expansion directory holding interface/FrameXML. Unset or without one,
+    # the test is skipped, not passed.
+    set(WOWEE_FRAMEXML_TEST_DATA "" CACHE PATH
+        "Expansion directory with interface/FrameXML for the FrameXML run tests")
+    if(WOWEE_BUILD_TESTS)
+        # Where this client's own addons are found beside the working
+        # directory, so WoweeAllBags loads as it does in the client; the run's
+        # logs and settings stay in the build tree.
+        set(_taint_play_dir ${CMAKE_CURRENT_BINARY_DIR}/framexml_taint_play)
+        file(MAKE_DIRECTORY ${_taint_play_dir})
+        file(CREATE_LINK ${CMAKE_CURRENT_SOURCE_DIR}/addons ${_taint_play_dir}/addons
+             SYMBOLIC COPY_ON_ERROR)
+        set(_tp ${CMAKE_CURRENT_SOURCE_DIR}/tools/taint_play)
+        set(_tp_data "${WOWEE_FRAMEXML_TEST_DATA}")
+        if(_tp_data STREQUAL "")
+            set(_tp_data ${_taint_play_dir}/no-interface)
+        endif()
+        add_test(NAME framexml_taint_play
+            COMMAND framexml_run ${_tp_data}
+                "--skip-unless:ActionButton1 ~= nil and ContainerFrame1 ~= nil"
+                --player --chunk:${_tp}/watch.lua
+                --fire:PLAYER_LOGIN --fire:VARIABLES_LOADED --fire:PLAYER_ENTERING_WORLD
+                --tick:30
+                --binding:ACTIONBUTTON1 --click:ActionButton1
+                "--expect:WoweeSetSetting('separatebags', '1') or true"
+                --binding:TOGGLEBACKPACK --tick:2 --click:ContainerFrame1Item16,R
+                --binding:TOGGLEBACKPACK
+                "--expect:WoweeSetSetting('separatebags', '0') or true"
+                --binding:TOGGLEBACKPACK --tick:2 --click:WoweeAllBagsItem1,R
+                --binding:TARGETPARTYMEMBER1
+                --chunk:${_tp}/macro_button.lua --click:TaintPlayMacroButton
+                --fire:PLAYER_REGEN_DISABLED "--expect:InCombatLockdown()"
+                --binding:ACTIONBUTTON1 --click:ActionButton1
+                --click:WoweeAllBagsItem1,R --binding:TARGETPARTYMEMBER1
+                --click:TaintPlayMacroButton --tick:30
+                --fire:PLAYER_REGEN_ENABLED "--expect:not InCombatLockdown()"
+                "--lua:TaintPlay_Clean('UseAction', 'UseContainerItem', 'TargetUnit', 'RunMacroText')"
+                --reload --player --chunk:${_tp}/watch.lua
+                --fire:PLAYER_LOGIN --fire:VARIABLES_LOADED --fire:PLAYER_ENTERING_WORLD
+                --tick:30 --binding:ACTIONBUTTON1 --click:ActionButton1
+                "--lua:TaintPlay_Clean('UseAction')"
+            WORKING_DIRECTORY ${_taint_play_dir})
+        set_tests_properties(framexml_taint_play PROPERTIES
+            SKIP_RETURN_CODE 77
+            ENVIRONMENT "WOWEE_CONFIG_ROOT=${_taint_play_dir}/config;WOWEE_LOG_FILE=${_taint_play_dir}/framexml_run.log")
+        # The game menu's three options windows, their category lists clicked
+        # through: the first by the pointer, then every visible one in each
+        # window, each having to put its panel up and become the selection
+        # (tools/options_tabs/check.lua). Every category in all three once lit
+        # up under the pointer and opened nothing - their buttons are made by
+        # CreateFrame("BUTTON", ...) and kept that spelling as their type, so
+        # their template's OnClick was refused - with nothing raised and every
+        # other test passing.
+        add_test(NAME framexml_options_tabs
+            COMMAND framexml_run ${_tp_data}
+                "--skip-unless:VideoOptionsFrame ~= nil and OptionsList_DisplayPanel ~= nil"
+                --chunk:${CMAKE_CURRENT_SOURCE_DIR}/tools/options_tabs/check.lua
+                "--lua:VideoOptionsFrame:Show()" --tick:2
+                --click:VideoOptionsFrameCategoryFrameButton2 --tick:1
+                "--expect:OptionsTabs_Shows('VideoOptionsFrame', 2)"
+                "--lua:VideoOptionsFrame:Hide()"
+                "--expect:OptionsTabs_ClickEach('VideoOptionsFrame')"
+                "--expect:OptionsTabs_ClickEach('AudioOptionsFrame')"
+                "--expect:OptionsTabs_ClickEach('InterfaceOptionsFrame', 'InterfaceOptionsFrameCategories')"
+            WORKING_DIRECTORY ${_taint_play_dir})
+        set_tests_properties(framexml_options_tabs PROPERTIES
+            SKIP_RETURN_CODE 77
+            ENVIRONMENT "WOWEE_CONFIG_ROOT=${_taint_play_dir}/config_options;WOWEE_LOG_FILE=${_taint_play_dir}/framexml_options_tabs.log")
+        # Their own per-user folders, like every test (WoweeTestSandbox.cmake).
+        wowee_sandbox_directory_tests()
+    endif()
 endif()
 
 
@@ -1815,6 +2383,7 @@ if(STORMLIB_LIBRARY AND STORMLIB_INCLUDE_DIR)
         ${WOWEE_PLATFORM_SOURCES}
         tools/asset_extract/main.cpp
         tools/asset_extract/extractor.cpp
+        tools/asset_extract/loose_movies.cpp
         tools/asset_extract/path_mapper.cpp
         tools/asset_extract/manifest_writer.cpp
         tools/asset_extract/open_format_emitter.cpp
@@ -1824,6 +2393,7 @@ if(STORMLIB_LIBRARY AND STORMLIB_INCLUDE_DIR)
         src/pipeline/m2_loader.cpp
         src/pipeline/wmo_loader.cpp
         src/pipeline/adt_loader.cpp
+        src/core/frame_profiler.cpp  # adt_loader times its parse
         src/pipeline/wowee_model.cpp
         src/pipeline/wowee_building.cpp
         src/pipeline/wowee_collision.cpp
@@ -1854,9 +2424,9 @@ endif()
 
 # ---- Tool: wowee_assets (the asset manager window) ----
 #
-# A native window for building this client's assets: SDL3, the client's own
-# paper controls - the login screen's - drawn through ImGui's draw lists, and
-# Extractor::run called in this process. It replaces a Tkinter window that drove shell scripts that drove
+# A native window for building this client's assets: SDL3 and Dear ImGui, both
+# of which the client already carries, and Extractor::run called in this
+# process. It replaces a Tkinter window that drove shell scripts that drove
 # Python scripts - a chain where every link was a thing to have installed, and
 # where a `python3` without Tkinter meant the window simply did not appear.
 #
@@ -1899,13 +2469,10 @@ if(STORMLIB_LIBRARY AND STORMLIB_INCLUDE_DIR AND SDL3_FOUND AND EXISTS ${IMGUI_D
         tools/asset_manager/model_import.cpp
         tools/asset_manager/model_source.cpp
         tools/asset_manager/folder_picker.cpp
-        # The client's paper controls, which the panel is drawn with.
-        src/ui/paper_ui.cpp
-        src/ui/text_edit.cpp
-        src/ui/interface_fonts.cpp
         src/pipeline/asset_inventory.cpp
         src/rendering/m2_model_classifier.cpp
         tools/asset_extract/extractor.cpp
+        tools/asset_extract/loose_movies.cpp
         tools/asset_extract/path_mapper.cpp
         tools/asset_extract/manifest_writer.cpp
         tools/asset_extract/open_format_emitter.cpp
@@ -1915,6 +2482,7 @@ if(STORMLIB_LIBRARY AND STORMLIB_INCLUDE_DIR AND SDL3_FOUND AND EXISTS ${IMGUI_D
         src/pipeline/m2_loader.cpp
         src/pipeline/wmo_loader.cpp
         src/pipeline/adt_loader.cpp
+        src/core/frame_profiler.cpp  # adt_loader times its parse
         src/pipeline/wowee_model.cpp
         src/pipeline/wowee_building.cpp
         src/pipeline/wowee_collision.cpp
@@ -1966,7 +2534,7 @@ endif()
 # through are the ones that need assets, so they can type an account and
 # nothing happens. The program that fixes that was a separate executable they
 # had to know to go and find. The client carries it now, drawn from the same
-# panel.cpp the window draws, with the same paper controls as its login card.
+# panel.cpp the window draws, through its own Vulkan-backed ImGui.
 #
 # Gated on what the window is gated on. Without StormLib there is nothing to
 # extract with, and a client built without it should still be a client - the
@@ -1986,12 +2554,13 @@ if(TARGET wowee AND STORMLIB_LIBRARY AND STORMLIB_INCLUDE_DIR AND EXISTS ${IMGUI
         tools/asset_manager/model_source.cpp
         tools/asset_manager/folder_picker.cpp
         tools/asset_extract/extractor.cpp
+        tools/asset_extract/loose_movies.cpp
         tools/asset_extract/path_mapper.cpp
         tools/asset_extract/manifest_writer.cpp
         tools/asset_extract/open_format_emitter.cpp
     )
     # The same per-platform choice the window makes, for the same reasons.
-    if(APPLE)
+    if(APPLE AND NOT IOS)
         target_sources(wowee PRIVATE tools/asset_manager/folder_picker_mac.mm)
         # SKIP_PRECOMPILE_HEADERS: the client's objcxx PCH is built without
         # ARC and this file needs it on, which the compiler refuses to mix.
@@ -2019,6 +2588,29 @@ if(TARGET wowee AND STORMLIB_LIBRARY AND STORMLIB_INCLUDE_DIR AND EXISTS ${IMGUI
 else()
     message(STATUS "  asset panel in the client: DISABLED (needs StormLib and extern/imgui)")
 endif()
+
+# ---- Tool: wowee_pack and the drop-in executable ----
+# wowee_dropin (not built by default) writes dropin/wowee.exe: the client
+# without its debug information and with its own files (assets/, addons/,
+# Data/) appended, to be copied alone into an original 3.3.5a folder
+# (include/core/dropin.hpp). The DLLs it links against are not inside it.
+add_executable(wowee_pack tools/wowee_pack/main.cpp)
+set_target_properties(wowee_pack PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+if(CMAKE_STRIP)
+    set(WOWEE_DROPIN_STRIP ${CMAKE_STRIP} --strip-debug -o ${CMAKE_BINARY_DIR}/dropin/wowee.stripped.exe $<TARGET_FILE:wowee>)
+else()
+    set(WOWEE_DROPIN_STRIP ${CMAKE_COMMAND} -E copy $<TARGET_FILE:wowee> ${CMAKE_BINARY_DIR}/dropin/wowee.stripped.exe)
+endif()
+add_custom_target(wowee_dropin
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/dropin
+    COMMAND ${WOWEE_DROPIN_STRIP}
+    COMMAND wowee_pack ${CMAKE_BINARY_DIR}/dropin/wowee.stripped.exe ${CMAKE_BINARY_DIR}/dropin/$<TARGET_FILE_NAME:wowee>
+            $<TARGET_FILE_DIR:wowee> assets addons Data
+    COMMAND ${CMAKE_COMMAND} -E remove ${CMAKE_BINARY_DIR}/dropin/wowee.stripped.exe
+    DEPENDS wowee wowee_pack wowee_assets_sync
+    COMMENT "Drop-in executable: ${CMAKE_BINARY_DIR}/dropin/$<TARGET_FILE_NAME:wowee>"
+    VERBATIM
+)
 
 # ---- Tool: dbc_to_csv (DBC → CSV text) ----
 add_executable(dbc_to_csv
@@ -2368,6 +2960,7 @@ add_executable(wowee_editor
     src/pipeline/dbc_loader.cpp
     src/pipeline/char_sections.cpp
     src/ui/settings_schema.cpp
+    src/ui/settings_i18n.cpp
     src/pipeline/item_textures.cpp
     src/pipeline/m2_asset_loader.cpp
     src/pipeline/dbc_layout.cpp
@@ -2375,10 +2968,12 @@ add_executable(wowee_editor
     src/pipeline/asset_manager.cpp
     src/pipeline/asset_inventory.cpp
     src/pipeline/asset_manifest.cpp
+    src/pipeline/mpq_archive_set.cpp
     src/pipeline/loose_file_reader.cpp
     src/pipeline/m2_loader.cpp
     src/pipeline/wmo_loader.cpp
     src/pipeline/adt_loader.cpp
+    src/core/frame_profiler.cpp  # adt_loader times its parse
     src/pipeline/wdt_loader.cpp
     src/pipeline/wowee_terrain_loader.cpp
     src/pipeline/wowee_model.cpp
@@ -2534,16 +3129,25 @@ add_executable(wowee_editor
     src/rendering/vk_context.cpp
     src/rendering/vk_utils.cpp
     src/rendering/polygon_triangulate.cpp
+    src/rendering/collision_sweep.cpp
+    src/rendering/collision_walk.cpp
+    src/rendering/collision_fall.cpp
+    src/rendering/collision_swim.cpp
+    src/rendering/collision_hover.cpp
     src/rendering/vk_shader.cpp
     src/rendering/vk_texture.cpp
     src/rendering/vk_buffer.cpp
     src/rendering/vk_pipeline.cpp
     src/rendering/camera.cpp
     src/rendering/terrain_renderer.cpp
+    src/rendering/cube_texture.cpp
     src/rendering/shadow_params.cpp
     src/rendering/m2_renderer.cpp
     src/rendering/m2_renderer_instance.cpp
+    src/rendering/animation/animation_data.cpp
     src/rendering/m2_renderer_particles.cpp
+    src/rendering/m2_renderer_ribbons.cpp
+    src/rendering/m2_renderer_clutter.cpp
     src/rendering/m2_renderer_render.cpp
     src/rendering/m2_model_classifier.cpp
     src/rendering/wmo_renderer.cpp
@@ -2553,7 +3157,9 @@ add_executable(wowee_editor
     src/rendering/frustum.cpp
     src/rendering/rt_bvh.cpp
     src/rendering/rt_scene.cpp
+    src/rendering/rt_detail.cpp
     src/rendering/rt_lighting.cpp
+    src/rendering/rt_gi_probes.cpp
     src/rendering/volumetric_fog.cpp
 
     # Core
@@ -2658,6 +3264,34 @@ if(APPLE)
 endif()
 message(STATUS "")
 
+# The headset client, beside wowee (cmake/WoweeVr.cmake). After everything
+# that sets a property of wowee, which it copies, and before the packaging,
+# which installs it and gives it a shortcut.
+include(cmake/WoweeVr.cmake)
+
+# wowee_vr_dropin (not built by default) writes dropin/wowee_vr.exe, the
+# headset client packed the way wowee_dropin packs wowee: no debug
+# information, the same payload appended. With WOWEE_STATIC_RUNTIME it copies
+# wowee's link options, so it too imports only the system's DLLs and
+# vulkan-1.dll, and runs alone from an original 3.3.5a folder.
+if(TARGET wowee_vr)
+    if(CMAKE_STRIP)
+        set(WOWEE_VR_DROPIN_STRIP ${CMAKE_STRIP} --strip-debug -o ${CMAKE_BINARY_DIR}/dropin/wowee_vr.stripped.exe $<TARGET_FILE:wowee_vr>)
+    else()
+        set(WOWEE_VR_DROPIN_STRIP ${CMAKE_COMMAND} -E copy $<TARGET_FILE:wowee_vr> ${CMAKE_BINARY_DIR}/dropin/wowee_vr.stripped.exe)
+    endif()
+    add_custom_target(wowee_vr_dropin
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/dropin
+        COMMAND ${WOWEE_VR_DROPIN_STRIP}
+        COMMAND wowee_pack ${CMAKE_BINARY_DIR}/dropin/wowee_vr.stripped.exe ${CMAKE_BINARY_DIR}/dropin/$<TARGET_FILE_NAME:wowee_vr>
+                $<TARGET_FILE_DIR:wowee> assets addons Data
+        COMMAND ${CMAKE_COMMAND} -E remove ${CMAKE_BINARY_DIR}/dropin/wowee_vr.stripped.exe
+        DEPENDS wowee_vr wowee_pack wowee_assets_sync
+        COMMENT "Drop-in headset executable: ${CMAKE_BINARY_DIR}/dropin/$<TARGET_FILE_NAME:wowee_vr>"
+        VERBATIM
+    )
+endif()
+
 # ---- CPack packaging ----
 set(CPACK_PACKAGE_NAME "wowee")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
@@ -2692,6 +3326,13 @@ if(WIN32)
         "SetOutPath '$INSTDIR\\\\bin'\nCreateShortCut '$SMPROGRAMS\\\\$STARTMENU_FOLDER\\\\Wowee.lnk' '$INSTDIR\\\\bin\\\\wowee.exe'\nCreateShortCut '$SMPROGRAMS\\\\$STARTMENU_FOLDER\\\\Wowee Asset Manager.lnk' '$INSTDIR\\\\bin\\\\wowee_assets.exe'")
     set(CPACK_NSIS_DELETE_ICONS_EXTRA
         "Delete '$SMPROGRAMS\\\\$STARTMENU_FOLDER\\\\Wowee.lnk'\nDelete '$SMPROGRAMS\\\\$STARTMENU_FOLDER\\\\Wowee Asset Manager.lnk'")
+    # And the headset client, where it is built (cmake/WoweeVr.cmake).
+    if(TARGET wowee_vr)
+        string(APPEND CPACK_NSIS_CREATE_ICONS_EXTRA
+            "\nCreateShortCut '$SMPROGRAMS\\\\$STARTMENU_FOLDER\\\\WoWee VR.lnk' '$INSTDIR\\\\bin\\\\wowee_vr.exe'")
+        string(APPEND CPACK_NSIS_DELETE_ICONS_EXTRA
+            "\nDelete '$SMPROGRAMS\\\\$STARTMENU_FOLDER\\\\WoWee VR.lnk'")
+    endif()
 elseif(APPLE)
     set(CPACK_GENERATOR "DragNDrop")
 else()
@@ -2752,3 +3393,12 @@ add_custom_target(copy_bundled_addons ALL
             -P ${CMAKE_SOURCE_DIR}/cmake/strip_saved_vars.cmake
     COMMENT "Copying bundled addons")
 add_dependencies(copy_bundled_addons wowee)
+# The drop-in executable carries the bundled addons too: packed after they
+# are copied, not from whatever an earlier build left (or nothing at all).
+if(TARGET wowee_dropin)
+    add_dependencies(wowee_dropin copy_bundled_addons)
+endif()
+if(TARGET wowee_vr_dropin)
+    add_dependencies(wowee_vr_dropin copy_bundled_addons)
+endif()
+

@@ -1,17 +1,23 @@
 #include <atomic>
+#include "rendering/depth_convention.hpp"
 #include "rendering/placement_transform.hpp"
 #include "rendering/m2_renderer.hpp"
+#include "rendering/rt_fire_color.hpp"
+#include "rendering/model_memory.hpp"
 #include "rendering/rt_bvh.hpp"
+#include "rendering/rt_point_lights.hpp"
+#include "rendering/rt_rigid_parts.hpp"
 #include "rendering/rt_scene.hpp"
 #include "core/env_flag.hpp"
+#include "core/frame_profiler.hpp"
 #include "rendering/m2_renderer_internal.h"
 #include "rendering/m2_blend_mode.hpp"
-#include "rendering/m2_foliage_culling.hpp"
+#include "rendering/m2_texture_combiner.hpp"
+#include "rendering/m2_view_distance.hpp"
 #include "pipeline/model_bounds.hpp"
 #include "rendering/render_constants.hpp"
 #include "rendering/m2_model_classifier.hpp"
 #include "rendering/vk_context.hpp"
-#include "rendering/bone_slots.hpp"
 #include "rendering/vk_buffer.hpp"
 #include "rendering/vk_texture.hpp"
 #include "rendering/vk_pipeline.hpp"
@@ -43,11 +49,6 @@
 
 namespace wowee {
 namespace rendering {
-
-namespace {
-
-
-} // namespace
 
 void M2Instance::updateModelMatrix() {
     // Doodads and buildings compose this identically, in placement_transform.hpp
@@ -81,18 +82,27 @@ void M2Instance::recomputeCachedCullFactors() {
         }
         cachedCullCenter = (visualMin + visualMax) * 0.5f;
         cachedVisualRadius = glm::length(visualMax - visualMin) * 0.5f;
+        cachedVisualExtent = visualMax - visualMin;
     } else {
         cachedCullCenter = position;
         cachedVisualRadius = cachedBoundRadius * scale;
     }
 
+    // The size class by the largest side of the header's vertex box in the
+    // world; a model with no header box, by its own vertices.
+    if (cachedModel && cachedModel->hasVertexBox) {
+        cachedSizeClass = m2DoodadSizeClassOfBox(modelMatrix, cachedModel->vertexBoxMin,
+                                                 cachedModel->vertexBoxMax);
+    } else if (cachedModel) {
+        const glm::vec3 ext = cachedVisualExtent;
+        cachedSizeClass = m2DoodadSizeClass(std::max({ext.x, ext.y, ext.z}));
+    } else {
+        cachedSizeClass = m2DoodadSizeClass(cachedVisualRadius * 2.0f);
+    }
+
     float worldRadius = cachedVisualRadius;
     float cullRadius = worldRadius;
     if (cachedDisableAnimation) cullRadius = std::max(cullRadius, 3.0f);
-    float factor = std::max(1.0f, cullRadius / rendering::M2_CULL_RADIUS_SCALE_DIVISOR);
-    if (cachedDisableAnimation) factor *= 2.6f;
-    if (cachedIsGroundDetail)   factor *= 0.9f;
-    cachedEffectiveMaxDistSqFactor = factor;
     cachedPaddedRadius = std::max(cullRadius * rendering::M2_PADDED_RADIUS_SCALE,
                                   cullRadius + rendering::M2_PADDED_RADIUS_MIN_MARGIN);
 }
@@ -102,153 +112,6 @@ M2Renderer::M2Renderer() {
 
 M2Renderer::~M2Renderer() {
     shutdown();
-}
-
-uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
-                                       glm::vec4* outPosRadius,
-                                       glm::vec4* outColorIntensity,
-                                       uint32_t maxLights) const {
-    if (!outPosRadius || !outColorIntensity || maxLights == 0) return 0;
-
-    struct Candidate {
-        float distSq;
-        glm::vec4 posRadius;
-        glm::vec4 colorIntensity;
-        bool flame = false;  // lamps/torches/braziers gutter; lava burns steady
-        // Fixture placement, used only to seed the flicker phase. The light's own
-        // position animates with the flame, which would re-roll the phase every frame.
-        glm::vec3 phaseSeed{0.0f};
-    };
-    std::vector<Candidate> candidates;
-
-    for (const auto& instance : instances) {
-        const M2ModelGPU* model = instance.cachedModel;
-        if (!model || (!model->isLanternLike && !model->isTorch &&
-                       !model->isBrazierOrFire && !model->isForge &&
-                       !model->isLavaModel)) continue;
-
-        if (model->isLavaModel) {
-            const glm::vec3 worldPos = instance.cachedCullCenter;
-            const glm::vec3 delta = worldPos - cameraPos;
-            const float distSq = glm::dot(delta, delta);
-            if (distSq <= 300.0f * 300.0f) {
-                const float radius = std::clamp(instance.cachedVisualRadius * 0.8f,
-                                                10.0f, 35.0f);
-                candidates.push_back({.distSq = distSq, .posRadius = glm::vec4(worldPos, radius),
-                                      .colorIntensity = glm::vec4(1.0f, 0.28f, 0.035f, 1.75f),
-                                      .flame = false, .phaseSeed = instance.position});
-            }
-        }
-
-        bool hasBatchLight = false;
-        for (const auto& batch : model->batches) {
-            if (!batch.glowCardLike || !batch.lanternGlowHint) continue;
-
-            glm::vec3 worldPos;
-            if (model->isGroundFire &&
-                !model->particleEmitters.empty()) {
-                worldPos = glm::vec3(std::numeric_limits<float>::max());
-                for (const auto& emitter : model->particleEmitters) {
-                    glm::mat4 boneXform(1.0f);
-                    if (emitter.bone < instance.boneMatrices.size()) {
-                        boneXform = instance.boneMatrices[emitter.bone];
-                    }
-                    const glm::vec3 emitterWorld = glm::vec3(
-                        instance.modelMatrix * boneXform * glm::vec4(emitter.position, 1.0f));
-                    if (emitterWorld.z < worldPos.z) worldPos = emitterWorld;
-                }
-            } else {
-                worldPos = animatedBatchLightWorldCenter(instance, batch);
-            }
-            const glm::vec3 delta = worldPos - cameraPos;
-            const float distSq = glm::dot(delta, delta);
-            // Keep tunnel/interior fixtures resident well before their lit
-            // surfaces enter view; the shader's radius still bounds the work.
-            if (distSq > 300.0f * 300.0f) continue;
-
-            const float radius = std::clamp(batch.glowSize * instance.scale * 8.0f,
-                                            5.0f, 12.0f);
-            glm::vec3 color(1.0f, 0.58f, 0.22f);
-            if (batch.glowTint == 1) color = glm::vec3(0.42f, 0.68f, 1.0f);
-            else if (batch.glowTint == 2) color = glm::vec3(1.0f, 0.24f, 0.14f);
-            candidates.push_back({.distSq = distSq, .posRadius = glm::vec4(worldPos, radius),
-                                  .colorIntensity = glm::vec4(color, 1.35f), .flame = true,
-                                  .phaseSeed = instance.position});
-            hasBatchLight = true;
-        }
-
-        // Candles, hearth fires, campfires, torches and forges express their
-        // flame purely as particle emitters, with no glow-card batch for the
-        // path above - so without this they lit nothing at all. One light at
-        // the emitter centroid; chandeliers with an authored glow batch stay
-        // represented by that batch rather than by five separate lights.
-        const bool openFlame = model->isBrazierOrFire || model->isTorch ||
-                               model->isGroundFire || model->isForge;
-        if (!hasBatchLight && (model->isLanternLike || openFlame) &&
-            !model->particleEmitters.empty()) {
-            glm::vec3 worldPos(0.0f);
-            uint32_t emitterCount = 0;
-            for (const auto& emitter : model->particleEmitters) {
-                glm::mat4 boneXform(1.0f);
-                if (emitter.bone < instance.boneMatrices.size()) {
-                    boneXform = instance.boneMatrices[emitter.bone];
-                }
-                worldPos += glm::vec3(instance.modelMatrix * boneXform *
-                                      glm::vec4(emitter.position, 1.0f));
-                emitterCount++;
-            }
-            if (emitterCount > 0) {
-                worldPos /= static_cast<float>(emitterCount);
-                const glm::vec3 delta = worldPos - cameraPos;
-                const float distSq = glm::dot(delta, delta);
-                if (distSq <= 300.0f * 300.0f) {
-                    const bool chandelier =
-                        model->name.find("Chandelier") != std::string::npos ||
-                        model->name.find("chandelier") != std::string::npos;
-                    // A hearth or campfire throws light much further than a
-                    // candle, and burns oranger than a lamp wick.
-                    float radius    = chandelier ? 10.0f : 5.0f;
-                    float intensity = chandelier ? 1.25f : 0.85f;
-                    glm::vec3 color(1.0f, 0.58f, 0.22f);
-                    if (openFlame) {
-                        // Local lights are not shadowed, so this radius is the
-                        // distance the glow reaches straight through whatever
-                        // surrounds the fire. At 11 a hearth fire lit its entire
-                        // chimney from the inside out and the brickwork read as
-                        // though it were glowing. Keep the reach close to the
-                        // firebox and let the sprite and flames carry the rest.
-                        radius    = model->isTorch ? 3.0f : 3.5f;
-                        intensity = model->isTorch ? 0.95f : 1.05f;
-                        color     = glm::vec3(1.0f, 0.50f, 0.18f);
-                    }
-                    candidates.push_back({.distSq = distSq,
-                        .posRadius = glm::vec4(worldPos, radius),
-                        .colorIntensity = glm::vec4(color, intensity),
-                        .flame = true, .phaseSeed = instance.position});
-                }
-            }
-        }
-    }
-
-    const uint32_t count = std::min<uint32_t>(maxLights,
-        static_cast<uint32_t>(candidates.size()));
-    if (count == 0) return 0;
-    std::partial_sort(candidates.begin(), candidates.begin() + count, candidates.end(),
-        [](const Candidate& a, const Candidate& b) { return a.distSq < b.distSq; });
-    // Guttering is applied to the light itself, not just the glow sprite: the
-    // pool of light a lamp throws on the ground and nearby walls is what the eye
-    // actually reads as firelight, so modulating the sprite alone was too subtle
-    // to notice.
-    const float flickerSeconds = lampFlickerClockSeconds();
-    for (uint32_t i = 0; i < count; ++i) {
-        outPosRadius[i] = candidates[i].posRadius;
-        outColorIntensity[i] = candidates[i].colorIntensity;
-        if (candidates[i].flame) {
-            outColorIntensity[i].w *= lampFlicker(candidates[i].phaseSeed,
-                                                  flickerSeconds, 0.82f, 0.12f, 0.06f);
-        }
-    }
-    return count;
 }
 
 /// The nine main-pass pipelines, built once at startup and again after a
@@ -270,21 +133,22 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
     // --- Load shaders ---
     rendering::VkShaderModule m2Vert, m2Frag;
     rendering::VkShaderModule particleVert, particleFrag;
-    rendering::VkShaderModule smokeVert, smokeFrag;
 
     (void)m2Vert.loadFromFile(device, "assets/shaders/m2.vert.spv");
     (void)m2Frag.loadFromFile(device, "assets/shaders/m2.frag.spv");
     (void)particleVert.loadFromFile(device, "assets/shaders/m2_particle.vert.spv");
     (void)particleFrag.loadFromFile(device, "assets/shaders/m2_particle.frag.spv");
-    (void)smokeVert.loadFromFile(device, "assets/shaders/m2_smoke.vert.spv");
-    (void)smokeFrag.loadFromFile(device, "assets/shaders/m2_smoke.frag.spv");
 
     if (!m2Vert.isValid() || !m2Frag.isValid()) {
         LOG_ERROR("M2: Missing required shaders, cannot build pipelines");
         return false;
     }
 
-    VkRenderPass mainPass = vkCtx_->getImGuiRenderPass();
+    // The scene's pass, or an off-screen one this renderer was given (a UI
+    // model frame's view, ui/model_frame_view).
+    VkRenderPass mainPass = renderPassOverride_ ? renderPassOverride_ : vkCtx_->getImGuiRenderPass();
+    const VkSampleCountFlagBits passSamples =
+        renderPassOverride_ ? samplesOverride_ : vkCtx_->getMsaaSamples();
 
     // --- Build M2 model pipelines ---
     // Vertex input: 18 floats = 72 bytes stride
@@ -309,26 +173,27 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
                                VkPipelineCreateFlags flags = 0, VkPipeline basePipeline = VK_NULL_HANDLE,
                                bool alphaToCoverage = false,
                                VkCullModeFlags cullMode = VK_CULL_MODE_NONE,
-                               VkFrontFace frontFace = VK_FRONT_FACE_CLOCKWISE) -> VkPipeline {
+                               bool depthTest = true, bool gbuffer = false) -> VkPipeline {
         auto builder = PipelineBuilder()
             .setShaders(m2Vert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
                         m2Frag.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
             .setVertexInput({m2Binding}, m2Attrs)
             .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
-            .setRasterization(VK_POLYGON_MODE_FILL, cullMode, frontFace)
+            .setRasterization(VK_POLYGON_MODE_FILL, cullMode, VK_FRONT_FACE_COUNTER_CLOCKWISE)
             // The sky model tests depth but never writes it. Its vertices are
             // pushed to the far plane, so the test is what lets ground drawn
             // before it occlude it, and a write would put the far plane over
             // everything drawn after.
-            .setDepthTest(true, skyMode_ ? false : depthWrite, VK_COMPARE_OP_LESS_OR_EQUAL)
-            .setColorBlendAttachment(blendState)
-            .setMultisample(vkCtx_->getMsaaSamples());
+            .setDepthTest(depthTest, skyMode_ ? false : depthWrite, depth::kNearerOrEqual)
+            .setColorBlendAttachment(overNothing_ ? PipelineBuilder::overNothing(blendState) : blendState)
+            .setMultisample(passSamples);
         // MSAA alpha-to-coverage dithers the shader's sharpened cutout alpha
         // across samples for smooth foliage/leaf silhouettes.
         if (alphaToCoverage) builder.setAlphaToCoverage(true);
+        if (gbuffer) builder.setGbufferOutputs();
         return builder
             .setLayout(pipelineLayout_)
-            .setRenderPass(mainPass)
+            .setRenderPass(gbuffer ? vkCtx_->getGbufferRenderPass() : mainPass)
             .setDynamicStates(viewportAndScissorDynamic())
             .setFlags(flags)
             .setBasePipeline(basePipeline)
@@ -337,6 +202,9 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
 
     opaquePipeline_ = buildM2Pipeline(PipelineBuilder::blendDisabled(), true,
                                       VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT);
+    // Counter-clockwise is the front face for every M2 pipeline: the camera
+    // flips Y for Vulkan, which turns the model's outward winding around. The
+    // culled variants (see below) rely on it.
     alphaTestPipeline_ = buildM2Pipeline(PipelineBuilder::blendAlpha(), true,
                                          VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_);
     // Every alpha-tested batch - a canopy, a fern, a tuft of clutter - is drawn
@@ -351,43 +219,100 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
     cutoutPipeline_ = buildM2Pipeline(PipelineBuilder::blendDisabled(), true,
                                       VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_,
                                       /*alphaToCoverage=*/true);
-    // This experiment is still opt-in until other foliage and viewpoints have
-    // been visually checked. Wind remains an independent diagnostic.
-    if (!skyMode_ && core::envFlagEnabled("WOWEE_M2_NO_FOLIAGE_WIND")) {
-        LOG_WARNING("M2 foliage diagnostic: procedural tree wind disabled");
-    }
-    const bool enableFoliageCull = core::envFlagEnabled("WOWEE_M2_FOLIAGE_CULL_DIAG") &&
-                                   !core::envFlagEnabled("WOWEE_M2_NO_FOLIAGE_CULL");
-    if (!skyMode_ && enableFoliageCull) {
-        foliageCullOpaquePipeline_ = buildM2Pipeline(
-            PipelineBuilder::blendDisabled(), true, VK_PIPELINE_CREATE_DERIVATIVE_BIT,
-            opaquePipeline_, false, VK_CULL_MODE_BACK_BIT, kM2FoliageFrontFace);
-        foliageCullCutoutPipeline_ = buildM2Pipeline(
-            PipelineBuilder::blendDisabled(), true, VK_PIPELINE_CREATE_DERIVATIVE_BIT,
-            opaquePipeline_, true, VK_CULL_MODE_BACK_BIT, kM2FoliageFrontFace);
-        if (foliageCullOpaquePipeline_ && foliageCullCutoutPipeline_) {
-            LOG_WARNING("M2 foliage diagnostic: authored one-sided solid/cutout batches cull back faces (counter-clockwise front)");
-        } else {
-            LOG_WARNING("M2: failed to build one or more foliage culling pipelines; using two-sided pipeline where unavailable");
-        }
-    }
     alphaPipeline_ = buildM2Pipeline(PipelineBuilder::blendAlpha(), false,
                                      VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_);
     additivePipeline_ = buildM2Pipeline(PipelineBuilder::blendAdditive(), false,
                                         VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_);
+    // Colour-only blends; the destination's alpha is left as it is.
+    auto colourBlend = [](VkBlendFactor src, VkBlendFactor dst) {
+        VkPipelineColorBlendAttachmentState st = PipelineBuilder::blendAdditive();
+        st.srcColorBlendFactor = src;
+        st.dstColorBlendFactor = dst;
+        st.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        st.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        return st;
+    };
+    noAlphaAddPipeline_ = buildM2Pipeline(colourBlend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE), false,
+                                          VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_);
+    modPipeline_ = buildM2Pipeline(colourBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO), false,
+                                   VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_);
+    mod2xPipeline_ = buildM2Pipeline(colourBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_SRC_COLOR), false,
+                                     VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_);
+
+    // The per-batch state the 3.3.5a client sets from an M2 material's flags:
+    // back faces culled unless 0x4 (two-sided), depth test off with 0x8, depth
+    // write off with 0x10 - for every blend mode alike. Each base above gets
+    // one variant per combination; pipelineVariant picks it at draw time. The
+    // bases themselves stay as they were for the paths that bind them directly.
+    struct VariantSpec {
+        VkPipeline base;
+        VkPipelineColorBlendAttachmentState blend;
+        bool alphaToCoverage;
+    };
+    const VariantSpec variantSpecs[] = {
+        {.base = opaquePipeline_, .blend = PipelineBuilder::blendDisabled(), .alphaToCoverage = false},
+        {.base = alphaTestPipeline_, .blend = PipelineBuilder::blendAlpha(), .alphaToCoverage = false},
+        {.base = cutoutPipeline_, .blend = PipelineBuilder::blendDisabled(), .alphaToCoverage = true},
+        {.base = alphaPipeline_, .blend = PipelineBuilder::blendAlpha(), .alphaToCoverage = false},
+        {.base = additivePipeline_, .blend = PipelineBuilder::blendAdditive(), .alphaToCoverage = false},
+        {.base = noAlphaAddPipeline_, .blend = colourBlend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE), .alphaToCoverage = false},
+        {.base = modPipeline_, .blend = colourBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO), .alphaToCoverage = false},
+        {.base = mod2xPipeline_, .blend = colourBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_SRC_COLOR), .alphaToCoverage = false},
+    };
+    for (const auto& spec : variantSpecs) {
+        if (!spec.base) continue;
+        std::array<VkPipeline, kPipelineVariantCount> variants{};
+        for (uint32_t v = 0; v < kPipelineVariantCount; ++v) {
+            const bool cull = (v & kVariantCull) != 0;
+            const bool noTest = (v & kVariantNoDepthTest) != 0;
+            const bool noWrite = (v & kVariantNoDepthWrite) != 0;
+            variants[v] = buildM2Pipeline(spec.blend, !noWrite,
+                                          VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_,
+                                          spec.alphaToCoverage,
+                                          cull ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE,
+                                          !noTest);
+        }
+        pipelineVariants_[spec.base] = variants;
+    }
+
+    // The opaque half's three - opaque, cutout, ground clutter's - once more,
+    // with all their variants, for the ray traced lighting's G-buffer pass
+    // (gbufferVariant). The sky's models never draw there.
+    if (vkCtx_->getGbufferRenderPass() && !skyMode_) {
+        for (const auto& spec : variantSpecs) {
+            if (!spec.base || (spec.base != opaquePipeline_ && spec.base != alphaTestPipeline_ &&
+                               spec.base != cutoutPipeline_)) {
+                continue;
+            }
+            std::array<VkPipeline, kPipelineVariantCount> variants{};
+            for (uint32_t v = 0; v < kPipelineVariantCount; ++v) {
+                variants[v] = buildM2Pipeline(spec.blend, (v & kVariantNoDepthWrite) == 0, 0, VK_NULL_HANDLE,
+                                              spec.alphaToCoverage,
+                                              (v & kVariantCull) ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE,
+                                              (v & kVariantNoDepthTest) == 0, true);
+            }
+            gbufferVariants_[spec.base] = variants;
+        }
+    }
 
     // --- Build particle pipelines ---
     if (particleVert.isValid() && particleFrag.isValid()) {
         VkVertexInputBindingDescription pBind{};
         pBind.binding = 0;
-        pBind.stride = 9 * sizeof(float); // pos3 + color4 + size1 + tile1
-        pBind.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+        pBind.stride = kParticleVertexFloats * sizeof(float); // pos3 + color4 + size1 + tile1 + turn2 + axes6
+        // One record a particle, read per instance: the vertex shader draws each
+        // as a camera-facing quad, the way the client does, not as a point
+        // sprite - which a driver clamps in size and draws as a square.
+        pBind.inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
 
         std::vector<VkVertexInputAttributeDescription> pAttrs = {
             {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},                    // position
             {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 3 * sizeof(float)}, // color
             {.location = 2, .binding = 0, .format = VK_FORMAT_R32_SFLOAT, .offset = 7 * sizeof(float)},          // size
             {.location = 3, .binding = 0, .format = VK_FORMAT_R32_SFLOAT, .offset = 8 * sizeof(float)},          // tile
+            {.location = 4, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 9 * sizeof(float)},       // turn: sin, cos
+            {.location = 5, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 11 * sizeof(float)},   // flat: X axis
+            {.location = 6, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 14 * sizeof(float)},   // flat: Y axis
         };
 
         auto buildParticlePipeline = [&](VkPipelineColorBlendAttachmentState blend) -> VkPipeline {
@@ -395,11 +320,11 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
                 .setShaders(particleVert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
                             particleFrag.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
                 .setVertexInput({pBind}, pAttrs)
-                .setTopology(VK_PRIMITIVE_TOPOLOGY_POINT_LIST)
+                .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP)
                 .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
-                .setDepthTest(true, false, VK_COMPARE_OP_LESS_OR_EQUAL)
-                .setColorBlendAttachment(blend)
-                .setMultisample(vkCtx_->getMsaaSamples())
+                .setDepthTest(true, false, depth::kNearerOrEqual)
+                .setColorBlendAttachment(overNothing_ ? PipelineBuilder::overNothing(blend) : blend)
+                .setMultisample(passSamples)
                 .setLayout(particlePipelineLayout_)
                 .setRenderPass(mainPass)
                 .setDynamicStates(viewportAndScissorDynamic())
@@ -408,35 +333,20 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
 
         particlePipeline_ = buildParticlePipeline(PipelineBuilder::blendAlpha());
         particleAdditivePipeline_ = buildParticlePipeline(PipelineBuilder::blendAdditive());
-    }
-
-    // --- Build smoke pipeline ---
-    if (smokeVert.isValid() && smokeFrag.isValid()) {
-        VkVertexInputBindingDescription sBind{};
-        sBind.binding = 0;
-        sBind.stride = 6 * sizeof(float); // pos3 + lifeRatio1 + size1 + isSpark1
-        sBind.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-
-        std::vector<VkVertexInputAttributeDescription> sAttrs = {
-            {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},           // position
-            {.location = 1, .binding = 0, .format = VK_FORMAT_R32_SFLOAT, .offset = 3 * sizeof(float)}, // lifeRatio
-            {.location = 2, .binding = 0, .format = VK_FORMAT_R32_SFLOAT, .offset = 4 * sizeof(float)}, // size
-            {.location = 3, .binding = 0, .format = VK_FORMAT_R32_SFLOAT, .offset = 5 * sizeof(float)}, // isSpark
+        // The client's blend factors for the rest: type 3 is (one, one); 5 is
+        // (destination colour, zero); 6 is (destination colour, source colour).
+        const auto customBlend = [](VkBlendFactor src, VkBlendFactor dst) {
+            VkPipelineColorBlendAttachmentState state = PipelineBuilder::blendAlpha();
+            state.srcColorBlendFactor = src;
+            state.dstColorBlendFactor = dst;
+            return state;
         };
-
-        smokePipeline_ = PipelineBuilder()
-            .setShaders(smokeVert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
-                        smokeFrag.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
-            .setVertexInput({sBind}, sAttrs)
-            .setTopology(VK_PRIMITIVE_TOPOLOGY_POINT_LIST)
-            .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
-            .setDepthTest(true, false, VK_COMPARE_OP_LESS_OR_EQUAL)
-            .setColorBlendAttachment(PipelineBuilder::blendAlpha())
-            .setMultisample(vkCtx_->getMsaaSamples())
-            .setLayout(smokePipelineLayout_)
-            .setRenderPass(mainPass)
-            .setDynamicStates(viewportAndScissorDynamic())
-            .build(device, vkCtx_->getPipelineCache());
+        particleNoAlphaAddPipeline_ = buildParticlePipeline(
+            customBlend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE));
+        particleModPipeline_ = buildParticlePipeline(
+            customBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO));
+        particleMod2xPipeline_ = buildParticlePipeline(
+            customBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_SRC_COLOR));
     }
 
     // --- Build ribbon pipelines ---
@@ -457,6 +367,12 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
                 VkPipelineLayoutCreateInfo lci{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
                 lci.setLayoutCount = 2;
                 lci.pSetLayouts = ribLayouts;
+                // The material's alpha reference, lit and fogged bits.
+                VkPushConstantRange pcr{};
+                pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+                pcr.size = 4 * sizeof(float);
+                lci.pushConstantRangeCount = 1;
+                lci.pPushConstantRanges = &pcr;
                 vkCreatePipelineLayout(device, &lci, nullptr, &ribbonPipelineLayout_);
             }
 
@@ -472,24 +388,41 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
                 {.location = 3, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT,    .offset = 7 * sizeof(float)},    // uv
             };
 
-            auto buildRibbonPipeline = [&](VkPipelineColorBlendAttachmentState blend) -> VkPipeline {
+            auto buildRibbonPipeline = [&](VkPipelineColorBlendAttachmentState blend, VkCullModeFlags cull,
+                                           bool depthTest, bool depthWrite) -> VkPipeline {
                 return PipelineBuilder()
                     .setShaders(ribVert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
                                 ribFrag.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
                     .setVertexInput({rBind}, rAttrs)
                     .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP)
-                    .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
-                    .setDepthTest(true, false, VK_COMPARE_OP_LESS_OR_EQUAL)
-                    .setColorBlendAttachment(blend)
-                    .setMultisample(vkCtx_->getMsaaSamples())
+                    .setRasterization(VK_POLYGON_MODE_FILL, cull, VK_FRONT_FACE_COUNTER_CLOCKWISE)
+                    .setDepthTest(depthTest, depthWrite, depth::kNearerOrEqual)
+                    .setColorBlendAttachment(overNothing_ ? PipelineBuilder::overNothing(blend) : blend)
+                    .setMultisample(passSamples)
                     .setLayout(ribbonPipelineLayout_)
                     .setRenderPass(mainPass)
                     .setDynamicStates(viewportAndScissorDynamic())
                     .build(device, vkCtx_->getPipelineCache());
             };
-
-            ribbonPipeline_         = buildRibbonPipeline(PipelineBuilder::blendAlpha());
-            ribbonAdditivePipeline_ = buildRibbonPipeline(PipelineBuilder::blendAdditive());
+            // Each M2 blend's Gx blend and its factors: opaque and alpha key
+            // (one, zero), alpha, add by alpha, no-alpha add (one, one), mod,
+            // mod2x.
+            const VkPipelineColorBlendAttachmentState ribbonBlends[kRibbonBlends] = {
+                PipelineBuilder::blendDisabled(),
+                PipelineBuilder::blendDisabled(),
+                PipelineBuilder::blendAlpha(),
+                colourBlend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE),
+                PipelineBuilder::blendAdditive(),
+                colourBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO),
+                colourBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_SRC_COLOR),
+            };
+            for (uint32_t b = 0; b < kRibbonBlends; ++b) {
+                for (uint32_t v = 0; v < kPipelineVariantCount; ++v) {
+                    ribbonPipelines_[b * kPipelineVariantCount + v] = buildRibbonPipeline(
+                        ribbonBlends[b], (v & kVariantCull) ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE,
+                        (v & kVariantNoDepthTest) == 0, (v & kVariantNoDepthWrite) == 0);
+                }
+            }
         }
         ribVert.destroy(); ribFrag.destroy();
     }
@@ -497,7 +430,6 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
     // Clean up shader modules
     m2Vert.destroy(); m2Frag.destroy();
     particleVert.destroy(); particleFrag.destroy();
-    smokeVert.destroy(); smokeFrag.destroy();
 
     return true;
 }
@@ -535,10 +467,11 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
 
     // --- Descriptor set layouts ---
 
-    // Material set layout (set 1): binding 0 = sampler2D, binding 2 = M2Material UBO
+    // Material set layout (set 1): binding 0 = sampler2D, binding 2 = M2Material UBO,
+    // binding 3 = the second texture stage's sampler2D
     // (M2Params moved to push constants alongside model matrix)
     {
-        VkDescriptorSetLayoutBinding bindings[2] = {};
+        VkDescriptorSetLayoutBinding bindings[3] = {};
         bindings[0].binding = 0;
         bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[0].descriptorCount = 1;
@@ -547,9 +480,13 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
         bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         bindings[1].descriptorCount = 1;
         bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        bindings[2].binding = 3;
+        bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[2].descriptorCount = 1;
+        bindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
         VkDescriptorSetLayoutCreateInfo ci{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        ci.bindingCount = 2;
+        ci.bindingCount = 3;
         ci.pBindings = bindings;
         vkCreateDescriptorSetLayout(device, &ci, nullptr, &materialSetLayout_);
     }
@@ -568,17 +505,22 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
         vkCreateDescriptorSetLayout(device, &ci, nullptr, &boneSetLayout_);
     }
 
-    // Instance data set layout (set 3): binding 0 = STORAGE_BUFFER (per-instance data)
+    // Instance data set layout (set 3): binding 0 = STORAGE_BUFFER (per-instance
+    // data), 1 = this frame's chunked ground cover list, 2 = the ground cover's
+    // static entries (registerDetailChunk), 3 = the client's point lights
+    // outside the ray traced lighting (m2_vertex_lights.hpp).
     {
-        VkDescriptorSetLayoutBinding binding{};
-        binding.binding = 0;
-        binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        binding.descriptorCount = 1;
-        binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        VkDescriptorSetLayoutBinding bindings[4]{};
+        for (uint32_t b = 0; b < 4; ++b) {
+            bindings[b].binding = b;
+            bindings[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings[b].descriptorCount = 1;
+            bindings[b].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        }
 
         VkDescriptorSetLayoutCreateInfo ci{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        ci.bindingCount = 1;
-        ci.pBindings = &binding;
+        ci.bindingCount = 4;
+        ci.pBindings = bindings;
         vkCreateDescriptorSetLayout(device, &ci, nullptr, &instanceSetLayout_);
     }
 
@@ -599,7 +541,7 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
     // --- Descriptor pools ---
     {
         VkDescriptorPoolSize sizes[] = {
-            {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = MAX_MATERIAL_SETS + 256},
+            {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 2 * MAX_MATERIAL_SETS + 256},
             {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = MAX_MATERIAL_SETS + 256},
         };
         VkDescriptorPoolCreateInfo ci{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -634,7 +576,7 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
         aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
         aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
         VmaAllocationInfo allocInfo{};
-        vmaCreateBuffer(ctx->getAllocator(), &bci, &aci,
+        createVmaBuffer(ctx->getAllocator(), &bci, &aci,
                         &dummyBoneBuffer_, &dummyBoneAlloc_, &allocInfo);
         if (allocInfo.pMappedData) {
             memcpy(allocInfo.pMappedData, &identity, sizeof(identity));
@@ -659,9 +601,12 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
     // Mega bone SSBO - consolidates all animated instance bones into one buffer per frame.
     // Slot 0 = identity matrix (for non-animated instances), slots 1..N = animated instances.
     {
-        const VkDeviceSize megaSize = VkDeviceSize(MEGA_BONE_MATRIX_CAPACITY) * sizeof(glm::mat4);
+        // Each slot starts small and grows on demand (growSlotBuffers).
+        const uint32_t boneStart = std::min(boneCapacity_, kBoneStartCapacity);
+        const VkDeviceSize megaSize = VkDeviceSize(boneStart) * sizeof(glm::mat4);
         glm::mat4 identity(1.0f);
         for (int i = 0; i < 2; i++) {
+            boneSlotCapacity_[i] = boneStart;
             VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
             bci.size = megaSize;
             bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -669,7 +614,7 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
             aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
             aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
             VmaAllocationInfo allocInfo{};
-            vmaCreateBuffer(ctx->getAllocator(), &bci, &aci,
+            createVmaBuffer(ctx->getAllocator(), &bci, &aci,
                             &megaBoneBuffer_[i], &megaBoneAlloc_[i], &allocInfo);
             megaBoneMapped_[i] = allocInfo.pMappedData;
 
@@ -705,11 +650,16 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
     // Instance data SSBO - per-frame buffer holding per-instance transforms, fade, bones.
     // Shader reads instanceData[push.instanceDataOffset + gl_InstanceIndex].
     {
-        static_assert(sizeof(M2InstanceGPU) == 96, "M2InstanceGPU must be 96 bytes (std430)");
-        const VkDeviceSize instBufSize = MAX_INSTANCE_DATA * sizeof(M2InstanceGPU);
+        static_assert(sizeof(M2InstanceGPU) == 192, "M2InstanceGPU must be 192 bytes (std430)");
+        // Each slot starts small and grows on demand (growSlotBuffers).
+        const uint32_t instanceStart = std::min(instanceCapacity_, kInstanceStartCapacity);
+        const VkDeviceSize instBufSize = VkDeviceSize(instanceStart) * sizeof(M2InstanceGPU);
+        instanceSlotCapacity_[0] = instanceSlotCapacity_[1] = instanceStart;
+        instanceDemandPeak_ = 0;
+        instanceShort_ = 0;
 
-        // Descriptor pool for 2 sets (double-buffered)
-        VkDescriptorPoolSize poolSize{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2};
+        // Descriptor pool for 2 sets (double-buffered), four buffers each
+        VkDescriptorPoolSize poolSize{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 8};
         VkDescriptorPoolCreateInfo poolCi{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         poolCi.maxSets = 2;
         poolCi.poolSizeCount = 1;
@@ -724,7 +674,7 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
             aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
             aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
             VmaAllocationInfo allocInfo{};
-            vmaCreateBuffer(ctx->getAllocator(), &bci, &aci,
+            createVmaBuffer(ctx->getAllocator(), &bci, &aci,
                             &instanceBuffer_[i], &instanceAlloc_[i], &allocInfo);
             instanceMapped_[i] = allocInfo.pMappedData;
 
@@ -734,10 +684,7 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
             setAi.pSetLayouts = &instanceSetLayout_;
             vkAllocateDescriptorSets(device, &setAi, &instanceSet_[i]);
 
-            VkDescriptorBufferInfo bufInfo{};
-            bufInfo.buffer = instanceBuffer_[i];
-            bufInfo.offset = 0;
-            bufInfo.range = instBufSize;
+            const VkDescriptorBufferInfo bufInfo{instanceBuffer_[i], 0, instBufSize};
             VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             write.dstSet = instanceSet_[i];
             write.dstBinding = 0;
@@ -745,194 +692,28 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
             write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             write.pBufferInfo = &bufInfo;
             vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+
+            // The vertex lights: every entry's set (0, none, to start), then
+            // the sets.
+            const VkDeviceSize vlSize = VkDeviceSize(MAX_INSTANCE_DATA) * sizeof(int32_t) +
+                                        VkDeviceSize(kMaxVertexLightSets) * kVertexLightSetVec4s * sizeof(glm::vec4);
+            VkBufferCreateInfo vbci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            vbci.size = vlSize;
+            vbci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            VmaAllocationInfo vlInfo{};
+            createVmaBuffer(ctx->getAllocator(), &vbci, &aci, &vertexLightBuffer_[i], &vertexLightAlloc_[i], &vlInfo);
+            vertexLightMapped_[i] = vlInfo.pMappedData;
+            if (vertexLightMapped_[i]) std::memset(vertexLightMapped_[i], 0, static_cast<size_t>(vlSize));
+            const VkDescriptorBufferInfo vlBufInfo{vertexLightBuffer_[i], 0, vlSize};
+            VkWriteDescriptorSet vlWrite = write;
+            vlWrite.dstBinding = 3;
+            vlWrite.pBufferInfo = &vlBufInfo;
+            vkUpdateDescriptorSets(device, 1, &vlWrite, 0, nullptr);
         }
-    }
-
-    // GPU frustum culling - compute pipeline, buffers, descriptors.
-    // Compute shader tests each instance bounding sphere against 6 frustum planes + distance.
-    // Output: uint visibility[] read back by CPU to skip culled instances in sortedVisible_ build.
-    {
-        static_assert(sizeof(CullInstanceGPU) == 32, "CullInstanceGPU must be 32 bytes (std430)");
-        static_assert(sizeof(CullUniformsGPU) == 272, "CullUniformsGPU must be 272 bytes (std140)");
-
-        // Descriptor set layout: binding 0 = UBO (frustum+camera), 1 = SSBO (input), 2 = SSBO (output)
-        VkDescriptorSetLayoutBinding bindings[3] = {};
-        bindings[0].binding = 0;
-        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        bindings[0].descriptorCount = 1;
-        bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        bindings[1].binding = 1;
-        bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        bindings[1].descriptorCount = 1;
-        bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        bindings[2].binding = 2;
-        bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        bindings[2].descriptorCount = 1;
-        bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-
-        VkDescriptorSetLayoutCreateInfo layoutCi{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        layoutCi.bindingCount = 3;
-        layoutCi.pBindings = bindings;
-        vkCreateDescriptorSetLayout(device, &layoutCi, nullptr, &cullSetLayout_);
-
-        // Pipeline layout (no push constants - everything via UBO)
-        VkPipelineLayoutCreateInfo plCi{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        plCi.setLayoutCount = 1;
-        plCi.pSetLayouts = &cullSetLayout_;
-        vkCreatePipelineLayout(device, &plCi, nullptr, &cullPipelineLayout_);
-
-        // Load compute shader
-        rendering::VkShaderModule cullComp;
-        if (!cullComp.loadFromFile(device, "assets/shaders/m2_cull.comp.spv")) {
-            LOG_ERROR("M2Renderer: failed to load m2_cull.comp.spv - GPU culling disabled");
-        } else {
-            VkComputePipelineCreateInfo cpCi{.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            cpCi.stage = cullComp.stageInfo(VK_SHADER_STAGE_COMPUTE_BIT);
-            cpCi.layout = cullPipelineLayout_;
-            if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpCi, nullptr, &cullPipeline_) != VK_SUCCESS) {
-                LOG_ERROR("M2Renderer: failed to create cull compute pipeline");
-                cullPipeline_ = VK_NULL_HANDLE;
-            }
-            cullComp.destroy();
-        }
-
-        // HiZ-aware cull pipeline (Phase 6.3 Option B)
-        // Uses set 0 (same as frustum-only) + set 1 (HiZ pyramid sampler from HiZSystem).
-        // The HiZ descriptor set layout is created lazily when hizSystem_ is set, but the
-        // pipeline layout and shader are created now if the shader is available.
-        rendering::VkShaderModule cullHiZComp;
-        if (cullHiZComp.loadFromFile(device, "assets/shaders/m2_cull_hiz.comp.spv")) {
-            // HiZ cull set 1 layout: single combined image sampler (the HiZ pyramid)
-            VkDescriptorSetLayoutBinding hizBinding{};
-            hizBinding.binding = 0;
-            hizBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            hizBinding.descriptorCount = 1;
-            hizBinding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-
-            VkDescriptorSetLayout hizSamplerLayout = VK_NULL_HANDLE;
-            VkDescriptorSetLayoutCreateInfo hizLayoutCi{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            hizLayoutCi.bindingCount = 1;
-            hizLayoutCi.pBindings = &hizBinding;
-            vkCreateDescriptorSetLayout(device, &hizLayoutCi, nullptr, &hizSamplerLayout);
-
-            VkDescriptorSetLayout hizSetLayouts[2] = {cullSetLayout_, hizSamplerLayout};
-            VkPipelineLayoutCreateInfo hizPlCi{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-            hizPlCi.setLayoutCount = 2;
-            hizPlCi.pSetLayouts = hizSetLayouts;
-            vkCreatePipelineLayout(device, &hizPlCi, nullptr, &cullHiZPipelineLayout_);
-
-            VkComputePipelineCreateInfo hizCpCi{.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            hizCpCi.stage = cullHiZComp.stageInfo(VK_SHADER_STAGE_COMPUTE_BIT);
-            hizCpCi.layout = cullHiZPipelineLayout_;
-            if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &hizCpCi, nullptr, &cullHiZPipeline_) != VK_SUCCESS) {
-                LOG_WARNING("M2Renderer: failed to create HiZ cull compute pipeline - HiZ disabled");
-                cullHiZPipeline_ = VK_NULL_HANDLE;
-                vkDestroyPipelineLayout(device, cullHiZPipelineLayout_, nullptr);
-                cullHiZPipelineLayout_ = VK_NULL_HANDLE;
-            } else {
-                LOG_INFO("M2Renderer: HiZ occlusion cull pipeline created");
-            }
-
-            // The hizSamplerLayout is now owned by the pipeline layout; we don't track it
-            // separately because the pipeline layout keeps a ref. But actually Vulkan
-            // requires us to keep it alive. Store it where HiZSystem will provide it.
-            // For now, we can destroy it since the pipeline layout was already created.
-            vkDestroyDescriptorSetLayout(device, hizSamplerLayout, nullptr);
-
-            cullHiZComp.destroy();
-        } else {
-            LOG_INFO("M2Renderer: m2_cull_hiz.comp.spv not found - HiZ occlusion culling not available");
-        }
-
-        // Descriptor pool: 2 sets × 3 descriptors each (1 UBO + 2 SSBO)
-        VkDescriptorPoolSize poolSizes[2] = {};
-        poolSizes[0] = {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 2};
-        poolSizes[1] = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 4};  // 2 input + 2 output
-        VkDescriptorPoolCreateInfo poolCi{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        poolCi.maxSets = 2;
-        poolCi.poolSizeCount = 2;
-        poolCi.pPoolSizes = poolSizes;
-        vkCreateDescriptorPool(device, &poolCi, nullptr, &cullDescPool_);
-
-        const VkDeviceSize uniformSize = sizeof(CullUniformsGPU);
-        const VkDeviceSize inputSize   = MAX_CULL_INSTANCES * sizeof(CullInstanceGPU);
-        const VkDeviceSize outputSize  = MAX_CULL_INSTANCES * sizeof(uint32_t);
-
-        for (int i = 0; i < 2; i++) {
-            // Uniform buffer (frustum planes + camera)
-            {
-                VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-                bci.size = uniformSize;
-                bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-                VmaAllocationCreateInfo aci{};
-                aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
-                aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
-                VmaAllocationInfo ai{};
-                vmaCreateBuffer(ctx->getAllocator(), &bci, &aci,
-                                &cullUniformBuffer_[i], &cullUniformAlloc_[i], &ai);
-                cullUniformMapped_[i] = ai.pMappedData;
-            }
-            // Input SSBO (per-instance cull data)
-            {
-                VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-                bci.size = inputSize;
-                bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-                VmaAllocationCreateInfo aci{};
-                aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
-                aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
-                VmaAllocationInfo ai{};
-                vmaCreateBuffer(ctx->getAllocator(), &bci, &aci,
-                                &cullInputBuffer_[i], &cullInputAlloc_[i], &ai);
-                cullInputMapped_[i] = ai.pMappedData;
-            }
-            // Output SSBO (visibility flags - GPU writes, CPU reads)
-            {
-                VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-                bci.size = outputSize;
-                bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-                VmaAllocationCreateInfo aci{};
-                aci.usage = VMA_MEMORY_USAGE_GPU_TO_CPU;
-                aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
-                VmaAllocationInfo ai{};
-                vmaCreateBuffer(ctx->getAllocator(), &bci, &aci,
-                                &cullOutputBuffer_[i], &cullOutputAlloc_[i], &ai);
-                cullOutputMapped_[i] = ai.pMappedData;
-            }
-
-            // Allocate and write descriptor set
-            VkDescriptorSetAllocateInfo setAi{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-            setAi.descriptorPool = cullDescPool_;
-            setAi.descriptorSetCount = 1;
-            setAi.pSetLayouts = &cullSetLayout_;
-            vkAllocateDescriptorSets(device, &setAi, &cullSet_[i]);
-
-            VkDescriptorBufferInfo uboInfo{.buffer = cullUniformBuffer_[i], .offset = 0, .range = uniformSize};
-            VkDescriptorBufferInfo inputInfo{.buffer = cullInputBuffer_[i], .offset = 0, .range = inputSize};
-            VkDescriptorBufferInfo outputInfo{.buffer = cullOutputBuffer_[i], .offset = 0, .range = outputSize};
-
-            VkWriteDescriptorSet writes[3] = {};
-            writes[0] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            writes[0].dstSet = cullSet_[i];
-            writes[0].dstBinding = 0;
-            writes[0].descriptorCount = 1;
-            writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            writes[0].pBufferInfo = &uboInfo;
-
-            writes[1] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            writes[1].dstSet = cullSet_[i];
-            writes[1].dstBinding = 1;
-            writes[1].descriptorCount = 1;
-            writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[1].pBufferInfo = &inputInfo;
-
-            writes[2] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            writes[2].dstSet = cullSet_[i];
-            writes[2].dstBinding = 2;
-            writes[2].descriptorCount = 1;
-            writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[2].pBufferInfo = &outputInfo;
-
-            vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+        // The ground cover's buffers, a slot each until clutter is placed, so
+        // bindings 1 and 2 are never left unwritten.
+        if (initClutterBuffers()) {
+            for (uint32_t i = 0; i < 2; ++i) bindClutterBuffers(i);
         }
     }
 
@@ -940,13 +721,14 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
 
     // Main M2 pipeline layout: set 0 = perFrame, set 1 = material, set 2 = bones, set 3 = instances
     // Push constant: int texCoordSet + int isFoliage + int instanceDataOffset
-    //              + float swayRefHeight + float swayAmp + float plantHeight (24 bytes)
+    //              + int clutterList + float clutterDistSq + vec3 centre as floats
+    //              + a chunk draw's two texture matrices (80 bytes)
     {
         VkDescriptorSetLayout setLayouts[] = {perFrameLayout, materialSetLayout_, boneSetLayout_, instanceSetLayout_};
         VkPushConstantRange pushRange{};
         pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
         pushRange.offset = 0;
-        pushRange.size = 24;
+        pushRange.size = 80;
 
         VkPipelineLayoutCreateInfo ci{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         ci.setLayoutCount = 4;
@@ -961,9 +743,9 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
     {
         VkDescriptorSetLayout setLayouts[] = {perFrameLayout, particleTexLayout_};
         VkPushConstantRange pushRange{};
-        pushRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
         pushRange.offset = 0;
-        pushRange.size = 12; // vec2 + int
+        pushRange.size = 20; // vec2 tileCount + int alphaKey + int lit + int fogMode
 
         VkPipelineLayoutCreateInfo ci{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         ci.setLayoutCount = 2;
@@ -971,23 +753,6 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
         ci.pushConstantRangeCount = 1;
         ci.pPushConstantRanges = &pushRange;
         vkCreatePipelineLayout(device, &ci, nullptr, &particlePipelineLayout_);
-    }
-
-    // Smoke pipeline layout: set 0 = perFrame
-    // Push constant: float screenHeight (4 bytes)
-    {
-        VkDescriptorSetLayout setLayouts[] = {perFrameLayout};
-        VkPushConstantRange pushRange{};
-        pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
-        pushRange.offset = 0;
-        pushRange.size = 4;
-
-        VkPipelineLayoutCreateInfo ci{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        ci.setLayoutCount = 1;
-        ci.pSetLayouts = setLayouts;
-        ci.pushConstantRangeCount = 1;
-        ci.pPushConstantRanges = &pushRange;
-        vkCreatePipelineLayout(device, &ci, nullptr, &smokePipelineLayout_);
     }
 
     perFrameLayout_ = perFrameLayout;
@@ -1004,25 +769,21 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
 
         VmaAllocationInfo allocInfo{};
 
-        // Smoke particle buffer
-        bci.size = MAX_SMOKE_PARTICLES * 6 * sizeof(float);
-        vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &smokeVB_, &smokeVBAlloc_, &allocInfo);
-        smokeVBMapped_ = allocInfo.pMappedData;
-
         // M2 particle buffer
-        bci.size = MAX_M2_PARTICLE_VERTS * 9 * sizeof(float);
-        vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &m2ParticleVB_, &m2ParticleVBAlloc_, &allocInfo);
-        m2ParticleVBMapped_ = allocInfo.pMappedData;
-
-        // Dedicated glow sprite buffer (separate from particle VB to avoid data race)
-        bci.size = MAX_GLOW_SPRITES * 9 * sizeof(float);
-        vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &glowVB_, &glowVBAlloc_, &allocInfo);
-        glowVBMapped_ = allocInfo.pMappedData;
+        // One per frame in flight (see kDynamicVBSlots): with a single
+        // buffer the CPU rewrote what the GPU was still drawing from, and the
+        // particles flickered whenever the two overlapped.
+        static_assert(kDynamicVBSlots == MAX_FRAMES_IN_FLIGHT);
+        for (uint32_t i = 0; i < kDynamicVBSlots; ++i) {
+            bci.size = particleCapacity_ * kParticleVertexFloats * sizeof(float);
+            createVmaBuffer(vkCtx_->getAllocator(), &bci, &aci, &m2ParticleVB_[i], &m2ParticleVBAlloc_[i], &allocInfo);
+            m2ParticleVBMapped_[i] = allocInfo.pMappedData;
 
         // Ribbon vertex buffer - triangle strip: pos(3)+color(3)+alpha(1)+uv(2)=9 floats/vert
-        bci.size = MAX_RIBBON_VERTS * 9 * sizeof(float);
-        vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &ribbonVB_, &ribbonVBAlloc_, &allocInfo);
-        ribbonVBMapped_ = allocInfo.pMappedData;
+            bci.size = MAX_RIBBON_VERTS * 9 * sizeof(float);
+            createVmaBuffer(vkCtx_->getAllocator(), &bci, &aci, &ribbonVB_[i], &ribbonVBAlloc_[i], &allocInfo);
+            ribbonVBMapped_[i] = allocInfo.pMappedData;
+        }
     }
 
     // --- Create white fallback texture ---
@@ -1033,52 +794,6 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
         whiteTexture_->createSampler(device, VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT);
     }
 
-    // --- Generate soft radial gradient glow texture ---
-    {
-        static constexpr int SZ = 64;
-        std::vector<uint8_t> px(SZ * SZ * 4);
-        float half = SZ / 2.0f;
-        for (int y = 0; y < SZ; y++) {
-            for (int x = 0; x < SZ; x++) {
-                float dx = (x + 0.5f - half) / half;
-                float dy = (y + 0.5f - half) / half;
-                float r = std::sqrt(dx * dx + dy * dy);
-                float a = std::max(0.0f, 1.0f - r);
-                a = a * a; // Quadratic falloff
-                int idx = (y * SZ + x) * 4;
-                px[idx + 0] = 255;
-                px[idx + 1] = 255;
-                px[idx + 2] = 255;
-                px[idx + 3] = static_cast<uint8_t>(a * 255);
-            }
-        }
-        glowTexture_ = std::make_unique<VkTexture>();
-        glowTexture_->upload(*vkCtx_, px.data(), SZ, SZ, VK_FORMAT_R8G8B8A8_UNORM);
-        glowTexture_->createSampler(device, VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
-        // Pre-allocate glow texture descriptor set (reused every frame).
-        //
-        // Valid, not merely built: upload and createSampler both answer nothing
-        // here, and a texture missing either writes a null view and sampler
-        // into this set for the glow pass to sample. The bind site already
-        // skips a null set, so leaving it unallocated loses the glow sprites
-        // rather than the device.
-        if (glowTexture_->isValid() && particleTexLayout_ && materialDescPool_) {
-            VkDescriptorSetAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-            ai.descriptorPool = materialDescPool_;
-            ai.descriptorSetCount = 1;
-            ai.pSetLayouts = &particleTexLayout_;
-            if (vkAllocateDescriptorSets(device, &ai, &glowTexDescSet_) == VK_SUCCESS) {
-                VkDescriptorImageInfo imgInfo = glowTexture_->descriptorInfo();
-                VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                write.dstSet = glowTexDescSet_;
-                write.dstBinding = 0;
-                write.descriptorCount = 1;
-                write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                write.pImageInfo = &imgInfo;
-                vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
-            }
-        }
-    }
     textureCacheBudgetBytes_ =
         envSizeMBOrDefault("WOWEE_M2_TEX_CACHE_MB", 4096) * 1024ull * 1024ull;
     modelCacheLimit_ = envSizeMBOrDefault("WOWEE_M2_MODEL_LIMIT", 6000);
@@ -1090,11 +805,17 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
     return true;
 }
 
-void M2Renderer::invalidateCullOutput(uint32_t frameIndex) {
-    // On non-HOST_COHERENT memory, VMA-mapped GPU→CPU buffers need explicit
-    // invalidation so the CPU cache sees the latest GPU writes.
-    if (frameIndex < 2 && cullOutputAlloc_[frameIndex]) {
-        vmaInvalidateAllocation(vkCtx_->getAllocator(), cullOutputAlloc_[frameIndex], 0, VK_WHOLE_SIZE);
+void M2Renderer::destroyPipelineVariants() {
+    if (!vkCtx_) return;
+    rendering::destroyPipelineVariants(vkCtx_->getDevice(), pipelineVariants_);
+    rendering::destroyPipelineVariants(vkCtx_->getDevice(), gbufferVariants_);
+}
+
+void M2Renderer::destroyRibbonPipelines() {
+    if (!vkCtx_) return;
+    for (VkPipeline& p : ribbonPipelines_) {
+        if (p) vkDestroyPipeline(vkCtx_->getDevice(), p, nullptr);
+        p = VK_NULL_HANDLE;
     }
 }
 
@@ -1102,7 +823,7 @@ void M2Renderer::shutdown() {
     LOG_INFO("Shutting down M2 renderer...");
     if (!vkCtx_) return;
 
-    vkDeviceWaitIdle(vkCtx_->getDevice());
+    ::wowee::rendering::deviceWaitIdle(vkCtx_->getDevice());
     VkDevice device = vkCtx_->getDevice();
     VmaAllocator alloc = vkCtx_->getAllocator();
 
@@ -1113,14 +834,11 @@ void M2Renderer::shutdown() {
     models.clear();
     pinnedModelIds_.clear();
 
-    // Destroy instance bone buffers
-    for (auto& inst : instances) {
-        destroyInstanceBones(inst);
-    }
     instances.clear();
+    shadowCullDirty_ = true;
     spatialGrid.clear();
     instanceIndexById.clear();
-    instanceDedupMap_.clear();
+    instanceDedup_.clear();
     // Model and bone destruction above is deferred; drain it now while the
     // descriptor pools are still alive.
     vkCtx_->flushDeferredCleanup();
@@ -1132,10 +850,12 @@ void M2Renderer::shutdown() {
         if (entry.texture) entry.texture->destroy(device, alloc);
     }
     textureCache.clear();
+    stripTextures_.clear();
+    clientStrips_.clear();
+    clientStripSets_.clear();
     // The singletons the cache never held. Same reason as above: a
     // unique_ptr<VkTexture> releases nothing on its own.
     if (whiteTexture_) { whiteTexture_->destroy(device, alloc); whiteTexture_.reset(); }
-    if (glowTexture_)  { glowTexture_->destroy(device, alloc);  glowTexture_.reset(); }
     textureCacheBytes_ = 0;
     textureCacheCounter_ = 0;
     texturePropsByPtr_.clear();
@@ -1145,33 +865,33 @@ void M2Renderer::shutdown() {
     textureLookupSerial_ = 0;
     textureBudgetRejectWarnings_ = 0;
     whiteTexture_.reset();
-    glowTexture_.reset();
 
     // Clean up particle/ribbon buffers
-    destroy(alloc, smokeVB_, smokeVBAlloc_);
-    destroy(alloc, m2ParticleVB_, m2ParticleVBAlloc_);
-    destroy(alloc, glowVB_, glowVBAlloc_);
-    destroy(alloc, ribbonVB_, ribbonVBAlloc_);
-    smokeParticles.clear();
+    for (uint32_t i = 0; i < kDynamicVBSlots; ++i) {
+        destroy(alloc, m2ParticleVB_[i], m2ParticleVBAlloc_[i]);
+        destroy(alloc, ribbonVB_[i], ribbonVBAlloc_[i]);
+    }
 
     // Destroy pipelines
     auto destroyPipeline = [&](VkPipeline& p) { if (p) { vkDestroyPipeline(device, p, nullptr); p = VK_NULL_HANDLE; } };
     destroyPipeline(opaquePipeline_);
     destroyPipeline(cutoutPipeline_);
-    destroyPipeline(foliageCullOpaquePipeline_);
-    destroyPipeline(foliageCullCutoutPipeline_);
     destroyPipeline(alphaTestPipeline_);
     destroyPipeline(alphaPipeline_);
     destroyPipeline(additivePipeline_);
+    destroyPipelineVariants();
+    destroyPipeline(noAlphaAddPipeline_);
+    destroyPipeline(modPipeline_);
+    destroyPipeline(mod2xPipeline_);
     destroyPipeline(particlePipeline_);
     destroyPipeline(particleAdditivePipeline_);
-    destroyPipeline(smokePipeline_);
-    destroyPipeline(ribbonPipeline_);
-    destroyPipeline(ribbonAdditivePipeline_);
+    destroyPipeline(particleNoAlphaAddPipeline_);
+    destroyPipeline(particleModPipeline_);
+    destroyPipeline(particleMod2xPipeline_);
+    destroyRibbonPipelines();
 
     destroy(device, pipelineLayout_);
     destroy(device, particlePipelineLayout_);
-    destroy(device, smokePipelineLayout_);
     destroy(device, ribbonPipelineLayout_);
 
     // Destroy descriptor pools and layouts
@@ -1194,24 +914,12 @@ void M2Renderer::shutdown() {
     for (int i = 0; i < 2; i++) {
         destroy(alloc, instanceBuffer_[i], instanceAlloc_[i]);
         instanceMapped_[i] = nullptr;
+        destroy(alloc, vertexLightBuffer_[i], vertexLightAlloc_[i]);
+        vertexLightMapped_[i] = nullptr;
         instanceSet_[i] = VK_NULL_HANDLE;
     }
     destroy(device, instanceDescPool_);
-
-    // GPU frustum culling compute pipeline + buffers cleanup
-    destroy(device, cullHiZPipeline_);
-    destroy(device, cullHiZPipelineLayout_);
-    destroy(device, cullPipeline_);
-    destroy(device, cullPipelineLayout_);
-    for (int i = 0; i < 2; i++) {
-        destroy(alloc, cullUniformBuffer_[i], cullUniformAlloc_[i]);
-        destroy(alloc, cullInputBuffer_[i], cullInputAlloc_[i]);
-        destroy(alloc, cullOutputBuffer_[i], cullOutputAlloc_[i]);
-        cullUniformMapped_[i] = cullInputMapped_[i] = cullOutputMapped_[i] = nullptr;
-        cullSet_[i] = VK_NULL_HANDLE;
-    }
-    destroy(device, cullDescPool_);
-    destroy(device, cullSetLayout_);
+    destroyClutterBuffers();
 
     destroy(device, materialSetLayout_);
     destroy(device, boneSetLayout_);
@@ -1221,6 +929,17 @@ void M2Renderer::shutdown() {
     // Destroy shadow resources
     destroyPipeline(shadowPipeline_);
     destroy(device, shadowPipelineLayout_);
+    destroyPipeline(shadowInstancedPipeline_);
+    destroyPipeline(shadowInstancedDepthOnlyPipeline_);
+    destroy(device, shadowInstancedLayout_);
+    destroyPipeline(shadowSkinnedPipeline_);
+    destroy(device, shadowSkinnedLayout_);
+    for (int i = 0; i < 2; i++) {
+        destroy(alloc, shadowInstanceBuffer_[i], shadowInstanceAlloc_[i]);
+        shadowInstanceMapped_[i] = nullptr;
+        shadowInstanceSet_[i] = VK_NULL_HANDLE;  // freed with the pool
+    }
+    destroy(device, shadowInstanceDescPool_);
     for (auto& pool : shadowTexPool_) { if (pool) { vkDestroyDescriptorPool(device, pool, nullptr); pool = VK_NULL_HANDLE; } }
     destroyShadowParamsSet(device, alloc, shadowParams_);
 
@@ -1248,11 +967,6 @@ void M2Renderer::destroyModelGPU(M2ModelGPU& model) {
         if (rSet) { vkFreeDescriptorSets(device, materialDescPool_, 1, &rSet); rSet = VK_NULL_HANDLE; }
     }
     model.ribbonTexSets.clear();
-}
-
-void M2Renderer::destroyInstanceBones(M2Instance& inst, bool defer) {
-    if (!vkCtx_) return;
-    releaseInstanceBones(*vkCtx_, boneDescPool_, boneDescPoolGeneration_, inst, defer);
 }
 
 VkDescriptorSet M2Renderer::allocateMaterialSet() {
@@ -1297,6 +1011,8 @@ void M2ModelGPU::CollisionMesh::build() {
         bmin = glm::min(bmin, v);
         bmax = glm::max(bmax, v);
     }
+    boundsMin = bmin;
+    boundsMax = bmax;
 
     gridOrigin = glm::vec2(bmin.x, bmin.y);
     gridCellsX = std::max(1, std::min(32, static_cast<int>(std::ceil((bmax.x - bmin.x) / CELL_SIZE))));
@@ -1393,26 +1109,12 @@ bool M2Renderer::hasModel(uint32_t modelId) const {
     return models.find(modelId) != models.end();
 }
 
-namespace {
-
-// Which batches of a forge are the fire, as opposed to the stone and iron it is
-// built from. classifyBatchTexture already recognises flame and glow cards; the
-// forge adds coals, lava and the reflect textures Blizzard uses for hot metal,
-// none of which carry a flame token in their name.
-bool isForgeFireTexture(const std::string& texKeyLower,
-                        const M2BatchTexClassification& tcls) {
-    if (tcls.hasFlameToken || tcls.likelyFlame || tcls.hasGlowToken
-        || tcls.hasGlowCardToken) {
-        return true;
-    }
-    static constexpr std::string_view kEmberTokens[] = {
-        "cinder", "coal", "ember", "lava", "magma", "reflect", "smoke",
-    };
-    for (auto tok : kEmberTokens) {
-        if (texKeyLower.find(tok) != std::string::npos) return true;
-    }
-    return false;
+float M2Renderer::getModelVertexRadius(uint32_t modelId) const {
+    const auto it = models.find(modelId);
+    return it != models.end() ? it->second.vertexRadius : 0.0f;
 }
+
+namespace {
 
 } // namespace
 
@@ -1420,9 +1122,8 @@ void M2Renderer::markModelAsSpellEffect(uint32_t modelId) {
     auto it = models.find(modelId);
     if (it != models.end()) {
         it->second.isSpellEffect = true;
+        it->second.isSpellKit = true;
         // Spell effects MUST have bone animation for ribbons/particles to work.
-        // The classifier may have set disableAnimation=true based on name tokens
-        // (e.g. "chest" in HolySmite_Low_Chest.m2) - override that for spell effects.
         if (it->second.disableAnimation && it->second.hasAnimation) {
             it->second.disableAnimation = false;
             LOG_INFO("SpellEffect: re-enabled animation for '", it->second.name, "'");
@@ -1444,7 +1145,32 @@ void M2Renderer::censusInstance(const M2Instance& instance) {
                 " top=", instance.position.z + gpu.boundMax.z * instance.scale);
 }
 
+namespace {
+// A part of the parse for the loaded model: moved out of it when the caller
+// gave it over (`own` is the parse itself), copied otherwise.
+template <typename T>
+T takePart(const pipeline::M2Model& model, pipeline::M2Model* own, T pipeline::M2Model::*part) {
+    if (own) return std::move(own->*part);
+    return model.*part;
+}
+} // namespace
+
 bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
+    return loadModelFrom(model, nullptr, modelId);
+}
+
+bool M2Renderer::loadModel(pipeline::M2Model&& model, uint32_t modelId) {
+    const bool loaded = loadModelFrom(model, &model, modelId);
+    // The parse is the caller's no longer: what was not moved into the loaded
+    // model (vertices, indices, texture names, ...) is let go here, not when
+    // the tile or the spawn that held it is done.
+    model = pipeline::M2Model{};
+    return loaded;
+}
+
+bool M2Renderer::loadModelFrom(const pipeline::M2Model& model, pipeline::M2Model* own, uint32_t modelId) {
+    // From the copies below on, `model` reads only what was not taken from it:
+    // what was is read from gpuModel, which holds the same.
     if (models.find(modelId) != models.end()) {
         // Already loaded
         return true;
@@ -1501,7 +1227,7 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
     bool hasGeometry = !model.vertices.empty() && !model.indices.empty();
     bool hasParticles = !model.particleEmitters.empty();
     bool hasRibbons   = !model.ribbonEmitters.empty();
-    if (!hasGeometry && !hasParticles && !hasRibbons) {
+    if (!hasGeometry && !hasParticles && !hasRibbons && model.collisionIndices.empty()) {
         LOG_WARNING("M2 model has no renderable content: id=", modelId,
                     " name=", model.name.empty() ? "<unnamed>" : model.name);
         return false;
@@ -1534,12 +1260,21 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
         }
     }
 
+    // One of collision without geometry is as large as that.
+    if (!hasGeometry && !model.collisionVertices.empty()) {
+        tightMin = glm::vec3(std::numeric_limits<float>::max());
+        tightMax = glm::vec3(-std::numeric_limits<float>::max());
+        for (const glm::vec3& v : model.collisionVertices) {
+            tightMin = glm::min(tightMin, v);
+            tightMax = glm::max(tightMax, v);
+        }
+    }
+
     // Classify model from name and geometry - pure function, no GPU dependencies.
     auto cls = classifyM2Model(model.name, tightMin, tightMax,
                                 model.vertices.size(),
                                 model.particleEmitters.size());
     const bool isInvisibleTrap   = cls.isInvisibleTrap;
-    const bool groundDetailModel = cls.isGroundDetail;
     if (isInvisibleTrap) {
         LOG_INFO("Loading InvisibleTrap model: ", model.name, " (will be invisible, no collision)");
     }
@@ -1556,137 +1291,36 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
     gpuModel.collisionNoBlock            = cls.collisionNoBlock;
     gpuModel.isGroundDetail              = cls.isGroundDetail;
     gpuModel.isFoliageLike               = cls.isFoliageLike;
-    gpuModel.disableAnimation            = cls.disableAnimation;
     gpuModel.shadowWindFoliage           = cls.shadowWindFoliage;
-    // A banner whose own bones move its cloth does not want the procedural
-    // sway on top of it. forsakenbanner01 at the Undercity gate is the shape:
-    // 51 of its 85 vertices sit on a root bone with no keys at all - the pole
-    // - and the other 34 hang off a four-bone chain the artist animated. The
-    // sway is weighted by how far a vertex is below the model's top, which on
-    // a planted standard throws the foot of the pole furthest and the cloth
-    // least. That is the pole swinging like the banner.
-    //
-    // A tapestry with no animation of its own still gets the sway; it is the
-    // only motion it will ever have.
-    // A banner with no cloth anywhere in its texture list is a post.
-    //
-    // flagpole01, which carries the blue standards at the Undercity gate, is
-    // one bone, no animation, and a single texture called POLE1 - ten yards of
-    // timber that the name test claimed because "flagpole" contains "flag".
-    // Nothing about its geometry says otherwise either: it is uniform top to
-    // bottom, so the foot-width test below reads it as a hanging sheet.
-    //
-    // What does say so is what it is painted with. Over every cloth-named
-    // model the client ships, four have a texture list that names only
-    // structure and no cloth at all - this pole, a signpost, a wooden banner
-    // stand and a stone banner post - and every genuine banner names its own
-    // cloth. There are no near misses to trade off.
-    bool allStructure = false;
-    if (cls.isHangingCloth) {
-        static constexpr std::string_view kStructure[] = {
-            "pole", "post", "wood", "timber", "plank", "iron", "metal",
-            "stone", "rim", "chain", "rope",
-        };
-        static constexpr std::string_view kCloth[] = {
-            "banner", "flag", "tapestry", "pennant", "cloth", "silk",
-            "fabric", "drape",
-        };
-        bool anyNamed = false, everyOneStructure = true, anyCloth = false;
-        for (const auto& tex : model.textures) {
-            if (tex.filename.empty()) continue;
-            anyNamed = true;
-            std::string file = tex.filename;
-            if (const size_t slash = file.find_last_of("\\/"); slash != std::string::npos) {
-                file = file.substr(slash + 1);
-            }
-            for (char& c : file) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            const auto names = [&file](const auto& list) {
-                for (std::string_view token : list) {
-                    if (file.find(token) != std::string_view::npos) return true;
-                }
-                return false;
-            };
-            if (!names(kStructure)) everyOneStructure = false;
-            if (names(kCloth)) anyCloth = true;
-        }
-        allStructure = anyNamed && everyOneStructure && !anyCloth;
-        if (allStructure) {
-            LOG_INFO("Not cloth: '", model.name,
-                     "' is named for a banner but painted only as structure");
-        }
-    }
-
-    bool clothMovesItself = false;
-    if (cls.isHangingCloth && !allStructure) {
-        const auto keyed = [](const pipeline::M2AnimationTrack& track) {
-            for (const auto& seq : track.sequences) {
-                if (seq.timestamps.size() > 1) return true;
-            }
-            return false;
-        };
-        for (const auto& bone : model.bones) {
-            if (keyed(bone.rotation) || keyed(bone.translation)) {
-                clothMovesItself = true;
-                break;
-            }
-        }
-    }
-    gpuModel.isHangingCloth              =
-        cls.isHangingCloth && !clothMovesItself && !allStructure;
-
-    // Held at the foot, not the head.
-    //
-    // A tapestry nailed to a bar and a standard on a planted pole both reach
-    // z=0 and neither bound says which is which, so the geometry does: down at
-    // the ground a standard has only the cross-section of its pole, while a
-    // hanging cloth still has its full hem. Measured over the shipped models
-    // the two do not overlap - forsakenbanner01 is 0.10 of its width down
-    // there and diremaul_banner_post 0.04, against 0.35 and up for everything
-    // that hangs - so a quarter separates them with room on both sides.
-    if (gpuModel.isHangingCloth) {
-        const float span = tightMax.z - tightMin.z;
-        if (span > 0.01f) {
-            const float footTop = tightMin.z + span * 0.15f;
-            float footW = 0.0f;
-            bool anyFoot = false;
-            glm::vec2 footMin(std::numeric_limits<float>::max());
-            glm::vec2 footMax(-std::numeric_limits<float>::max());
-            for (const auto& v : model.vertices) {
-                if (!std::isfinite(v.position.z) || v.position.z > footTop) continue;
-                if (!std::isfinite(v.position.x) || !std::isfinite(v.position.y)) continue;
-                footMin = glm::min(footMin, glm::vec2(v.position));
-                footMax = glm::max(footMax, glm::vec2(v.position));
-                anyFoot = true;
-            }
-            const float fullW = std::max(tightMax.x - tightMin.x, tightMax.y - tightMin.y);
-            if (anyFoot && fullW > 0.01f) {
-                footW = std::max(footMax.x - footMin.x, footMax.y - footMin.y);
-                gpuModel.isStandingCloth = (footW / fullW) < 0.25f;
-            }
-        }
-    }
     gpuModel.isFireflyEffect             = cls.isFireflyEffect;
     gpuModel.isSmallFoliage              = cls.isSmallFoliage;
-    gpuModel.isSmoke                     = cls.isSmoke;
     gpuModel.isSpellEffect               = cls.isSpellEffect;
-    gpuModel.isLavaModel                 = cls.isLavaModel;
-    gpuModel.isInstancePortal            = cls.isInstancePortal;
     gpuModel.isWaterVegetation           = cls.isWaterVegetation;
-    gpuModel.isElvenLike                 = cls.isElvenLike;
     gpuModel.isLanternLike               = cls.isLanternLike;
     gpuModel.isKoboldFlame               = cls.isKoboldFlame;
     gpuModel.isWaterfall                 = cls.isWaterfall;
     gpuModel.isBrazierOrFire             = cls.isBrazierOrFire;
-    gpuModel.isGroundFire                = cls.isGroundFire;
-    gpuModel.isForge                     = cls.isForge;
     gpuModel.isTorch                     = cls.isTorch;
+    // Named a torch, a lantern by what it is made of: Undercity's hanging
+    // Undead_Torch01/02 are glass on a chain with no flame (torchIsLantern).
+    // A lamp, then (detectLamp), not a fire.
+    if (cls.isTorch && model.lights.empty()) {
+        std::vector<std::string> texNames;
+        texNames.reserve(model.textures.size());
+        for (const auto& t : model.textures) texNames.push_back(t.filename);
+        if (torchIsLantern(model.particleEmitters.size(), texNames)) {
+            gpuModel.isTorch = false;
+            gpuModel.isLanternLike = true;
+            gpuModel.torchLantern = true;
+        }
+    }
     // Data-driven flight-path detection: name tokens miss many flying doodads
     // (buzzards, swallows, bird swarms, ...). A small mesh whose bone animation
     // translates it tens of units is a flight-path doodad - it visibly freezes
     // mid-air whenever distance culling stops its bone updates, so give it the
     // same treatment as named sky birds.
     bool flightPathDoodad = cls.isSkyBird;
-    if (!flightPathDoodad && !cls.disableAnimation) {
+    if (!flightPathDoodad) {
         glm::vec3 meshExtent = tightMax - tightMin;
         const bool smallMesh = meshExtent.x < 6.0f && meshExtent.y < 6.0f &&
                                meshExtent.z < 6.0f;
@@ -1713,7 +1347,6 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
     }
     gpuModel.isSkyBird                   = flightPathDoodad;
     gpuModel.isLightBeam                 = cls.isLightBeam;
-    gpuModel.isVolumetricBeam            = cls.isVolumetricBeam;
     // WOWEE_M2_CENSUS=1: every model that loads, once, with what it is made
     // of and what the classifier made of it.
     //
@@ -1737,27 +1370,15 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
                     " torch=", cls.isTorch ? 1 : 0,
                     " spellFx=", cls.isSpellEffect ? 1 : 0);
     }
-    if (cls.isVolumetricBeam) {
-        // Said once per model, because "the beams look the same" has no way
-        // of telling a softening that did nothing from one that never ran.
-        LOG_INFO("Volumetric beam: '", gpuModel.name,
-                 "' will be softened and hazed");
-    }
     gpuModel.isTransportDoodad           = cls.isTransportDoodad;
-    gpuModel.isBoat                      = cls.isBoat;
-    gpuModel.ambientEmitterType          = cls.ambientEmitterType;
     gpuModel.boundMin = tightMin;
     gpuModel.boundMax = tightMax;
-    if (gpuModel.isHangingCloth) {
-        // Named, once each, so a banner that does not move can be told from a
-        // banner this never saw: cloth built into a building's own mesh is not
-        // an M2 at all and nothing here can sway it.
-        static core::LogBudget clothBudget(12, "Cloth models given a sway");
-        if (clothBudget.take()) {
-            LOG_INFO("Cloth sway: '", model.name, "' drop=",
-                        tightMax.z - tightMin.z, " yards");
-        }
-    }
+    gpuModel.vertexBoxMin = model.vertexBoxMin;
+    gpuModel.vertexBoxMax = model.vertexBoxMax;
+    gpuModel.hasVertexBox = model.hasVertexBox;
+    gpuModel.vertexRadius = model.vertexRadius;
+    gpuModel.collisionBoxMin = model.boundMin;
+    gpuModel.collisionBoxMax = model.boundMax;
     gpuModel.boundRadius = model.boundRadius;
     // Fallback when the M2 header reports 0. Measured from the model origin,
     // like the header value it stands in for: the sphere this feeds is centred
@@ -1774,32 +1395,48 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
     gpuModel.vertexCount = static_cast<uint32_t>(model.vertices.size());
 
     // Store bone/sequence data for animation
-    gpuModel.bones = model.bones;
-    gpuModel.sequences = model.sequences;
-    gpuModel.globalSequenceDurations = model.globalSequenceDurations;
+    gpuModel.bones = takePart(model, own, &pipeline::M2Model::bones);
+    gpuModel.attachments = takePart(model, own, &pipeline::M2Model::attachments);
+    gpuModel.attachmentLookup = takePart(model, own, &pipeline::M2Model::attachmentLookup);
+    gpuModel.sequences = takePart(model, own, &pipeline::M2Model::sequences);
+    gpuModel.events = takePart(model, own, &pipeline::M2Model::events);
+    gpuModel.globalSequenceDurations = takePart(model, own, &pipeline::M2Model::globalSequenceDurations);
     gpuModel.hasAnimation = false;
-    for (const auto& bone : model.bones) {
-        if (bone.translation.hasData() || bone.rotation.hasData() || bone.scale.hasData()) {
+    for (const auto& bone : gpuModel.bones) {
+        // A billboard bone turns toward the camera every frame, so a model
+        // that has one is animated even when no track moves anything. Without
+        // this the bones were posed once at spawn, and a glow card or a face
+        // such as the demon crystal's eyes stayed turned to wherever the
+        // camera was then - edge-on, and so invisible, from everywhere else.
+        if (bone.translation.hasData() || bone.rotation.hasData() || bone.scale.hasData() ||
+            (bone.flags & kM2BoneAnyBillboard) != 0) {
             gpuModel.hasAnimation = true;
             break;
         }
     }
+    {
+        std::vector<int16_t> parents(gpuModel.bones.size());
+        std::vector<bool> billboard(gpuModel.bones.size());
+        bool any = false;
+        for (size_t b = 0; b < gpuModel.bones.size(); ++b) {
+            parents[b] = gpuModel.bones[b].parentBone;
+            billboard[b] = (gpuModel.bones[b].flags & kM2BoneAnyBillboard) != 0;
+            any = any || billboard[b];
+        }
+        gpuModel.billboardOwner.clear();
+        if (any) gpuModel.billboardOwner = rt_lights::billboardOwners(parents, billboard);
+    }
 
     // Build collision mesh + spatial grid from M2 bounding geometry
-    gpuModel.collision.vertices = model.collisionVertices;
-    gpuModel.collision.indices = model.collisionIndices;
+    gpuModel.collision.vertices = takePart(model, own, &pipeline::M2Model::collisionVertices);
+    gpuModel.collision.indices = takePart(model, own, &pipeline::M2Model::collisionIndices);
+    gpuModel.collision.normals = takePart(model, own, &pipeline::M2Model::collisionNormals);
     gpuModel.collision.build();
     if (gpuModel.collision.valid()) {
         core::Logger::getInstance().debug("  M2 collision mesh: ", gpuModel.collision.triCount,
             " tris, grid ", gpuModel.collision.gridCellsX, "x", gpuModel.collision.gridCellsY);
     }
 
-    // Identify idle variation sequences (animation ID 0 = Stand)
-    for (int i = 0; i < static_cast<int>(model.sequences.size()); i++) {
-        if (model.sequences[i].id == 0 && model.sequences[i].duration > 0) {
-            gpuModel.idleVariationIndices.push_back(i);
-        }
-    }
 
     // Batch all GPU uploads (VB, IB, textures) into a single command buffer
     // submission with one fence wait, instead of one fence wait per upload.
@@ -1839,9 +1476,11 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
 
         // Upload vertex buffer to GPU
         {
+            // Readable back: the ray traced scene registers the model again
+            // from it, keeping no copy of its own (onRtActive).
             auto buf = uploadBuffer(*vkCtx_,
                 vertexData.data(), vertexData.size() * sizeof(float),
-                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             gpuModel.vertexBuffer = buf.buffer;
             gpuModel.vertexAlloc = buf.allocation;
         }
@@ -1850,7 +1489,7 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
         {
             auto buf = uploadBuffer(*vkCtx_,
                 model.indices.data(), model.indices.size() * sizeof(uint16_t),
-                VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+                VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             gpuModel.indexBuffer = buf.buffer;
             gpuModel.indexAlloc = buf.allocation;
         }
@@ -1944,22 +1583,17 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
         }
     }
 
-    static const bool kGlowDiag = core::envFlagEnabled("WOWEE_M2_GLOW_DIAG", false);
-    if (kGlowDiag) {
-        if (gpuModel.isLanternLike) {
-            for (size_t ti = 0; ti < model.textures.size(); ++ti) {
-                const std::string key = (ti < textureKeysLower.size()) ? textureKeysLower[ti] : std::string();
-                LOG_DEBUG("M2 GLOW TEX '", model.name, "' tex[", ti, "]='", key, "' flags=0x",
-                          std::hex, model.textures[ti].flags, std::dec);
-            }
+    // Copy particle emitter data and resolve textures
+    gpuModel.particleEmitters = takePart(model, own, &pipeline::M2Model::particleEmitters);
+    gpuModel.particleSplines.resize(gpuModel.particleEmitters.size());
+    for (size_t i = 0; i < gpuModel.particleEmitters.size(); ++i) {
+        if (gpuModel.particleEmitters[i].emitterType == 3) {
+            gpuModel.particleSplines[i].setPoints(gpuModel.particleEmitters[i].splinePoints);
         }
     }
-
-    // Copy particle emitter data and resolve textures
-    gpuModel.particleEmitters = model.particleEmitters;
-    gpuModel.particleTextures.resize(model.particleEmitters.size(), whiteTexture_.get());
-    for (size_t ei = 0; ei < model.particleEmitters.size(); ei++) {
-        uint16_t texIdx = model.particleEmitters[ei].texture;
+    gpuModel.particleTextures.resize(gpuModel.particleEmitters.size(), whiteTexture_.get());
+    for (size_t ei = 0; ei < gpuModel.particleEmitters.size(); ei++) {
+        uint16_t texIdx = gpuModel.particleEmitters[ei].texture;
         if (texIdx < allTextures.size() && allTextures[texIdx] != nullptr) {
             gpuModel.particleTextures[ei] = allTextures[texIdx];
         } else {
@@ -1971,10 +1605,10 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
 
     // Pre-allocate one stable descriptor set per particle emitter to avoid per-frame allocation.
     // This prevents materialDescPool_ exhaustion when many emitters are active each frame.
-    if (particleTexLayout_ && materialDescPool_ && !model.particleEmitters.empty()) {
+    if (particleTexLayout_ && materialDescPool_ && !gpuModel.particleEmitters.empty()) {
         VkDevice device = vkCtx_->getDevice();
-        gpuModel.particleTexSets.resize(model.particleEmitters.size(), VK_NULL_HANDLE);
-        for (size_t ei = 0; ei < model.particleEmitters.size(); ei++) {
+        gpuModel.particleTexSets.resize(gpuModel.particleEmitters.size(), VK_NULL_HANDLE);
+        for (size_t ei = 0; ei < gpuModel.particleEmitters.size(); ei++) {
             VkDescriptorSetAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             ai.descriptorPool = materialDescPool_;
             ai.descriptorSetCount = 1;
@@ -2000,66 +1634,64 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
         }
     }
 
-    // Copy ribbon emitter data and resolve textures
-    gpuModel.ribbonEmitters = model.ribbonEmitters;
-    if (!model.ribbonEmitters.empty()) {
+    // Copy ribbon emitter data and resolve each texture and material pair: the
+    // texture a direct index into the model's textures.
+    gpuModel.ribbonEmitters = takePart(model, own, &pipeline::M2Model::ribbonEmitters);
+    gpuModel.lights = takePart(model, own, &pipeline::M2Model::lights);
+    if (!gpuModel.ribbonEmitters.empty()) {
         VkDevice device = vkCtx_->getDevice();
-        gpuModel.ribbonTextures.resize(model.ribbonEmitters.size(), whiteTexture_.get());
-        gpuModel.ribbonTexSets.resize(model.ribbonEmitters.size(), VK_NULL_HANDLE);
-        for (size_t ri = 0; ri < model.ribbonEmitters.size(); ri++) {
-            // Resolve texture: ribbon textureIndex is a direct index into the
-            // model's texture array (NOT through the textureLookup table).
-            uint16_t texDirect = model.ribbonEmitters[ri].textureIndex;
-            if (texDirect < allTextures.size() && allTextures[texDirect] != nullptr) {
-                gpuModel.ribbonTextures[ri] = allTextures[texDirect];
-            } else {
-                // Fallback: try through textureLookup table
-                uint32_t texIdx = (texDirect < model.textureLookup.size())
-                                  ? model.textureLookup[texDirect] : UINT32_MAX;
-                if (texIdx < allTextures.size() && allTextures[texIdx] != nullptr) {
-                    gpuModel.ribbonTextures[ri] = allTextures[texIdx];
-                } else {
-                    LOG_WARNING("M2 '", model.name, "' ribbon emitter[", ri,
-                                "] texIndex=", texDirect, " lookup failed"
-                                " (direct=", (texDirect < allTextures.size() ? "yes" : "OOB"),
-                                " lookup=", texIdx,
-                                " textures=", allTextures.size(),
-                                ") - using white fallback");
+        gpuModel.ribbonMaterialStart.assign(1, 0u);
+        for (size_t ri = 0; ri < gpuModel.ribbonEmitters.size(); ri++) {
+            for (const auto& rm : gpuModel.ribbonEmitters[ri].materials) {
+                VkTexture* tex = rm.textureIndex < allTextures.size() ? allTextures[rm.textureIndex] : nullptr;
+                if (!tex) {
+                    LOG_WARNING("M2 '", model.name, "' ribbon emitter[", ri, "] texture ", rm.textureIndex,
+                                " of ", allTextures.size(), " missing - using white");
+                    tex = whiteTexture_.get();
                 }
-            }
-            // Allocate descriptor set (reuse particleTexLayout_ = single sampler)
-            if (particleTexLayout_ && materialDescPool_) {
-                VkDescriptorSetAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-                ai.descriptorPool = materialDescPool_;
-                ai.descriptorSetCount = 1;
-                ai.pSetLayouts = &particleTexLayout_;
-                if (vkAllocateDescriptorSets(device, &ai, &gpuModel.ribbonTexSets[ri]) == VK_SUCCESS) {
-                    VkTexture* tex = gpuModel.ribbonTextures[ri];
-                    if (!tex || !tex->isValid()) tex = whiteTexture_.get();
-                    if (!tex || !tex->isValid()) continue;
-                    VkDescriptorImageInfo imgInfo = tex->descriptorInfo();
-                    VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                    write.dstSet = gpuModel.ribbonTexSets[ri];
-                    write.dstBinding = 0;
-                    write.descriptorCount = 1;
-                    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                    write.pImageInfo = &imgInfo;
-                    vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+                VkDescriptorSet set = VK_NULL_HANDLE;
+                // A set of its own (particleTexLayout_: a single sampler).
+                if (particleTexLayout_ && materialDescPool_) {
+                    VkDescriptorSetAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                    ai.descriptorPool = materialDescPool_;
+                    ai.descriptorSetCount = 1;
+                    ai.pSetLayouts = &particleTexLayout_;
+                    VkTexture* bound = (tex && tex->isValid()) ? tex : whiteTexture_.get();
+                    if (bound && bound->isValid() &&
+                        vkAllocateDescriptorSets(device, &ai, &set) == VK_SUCCESS) {
+                        VkDescriptorImageInfo imgInfo = bound->descriptorInfo();
+                        VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                        write.dstSet = set;
+                        write.dstBinding = 0;
+                        write.descriptorCount = 1;
+                        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                        write.pImageInfo = &imgInfo;
+                        vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+                    }
                 }
+                gpuModel.ribbonTextures.push_back(tex);
+                gpuModel.ribbonTexSets.push_back(set);
+                gpuModel.ribbonMaterials.push_back(client_ribbon::materialState(rm.flags, rm.blendMode));
             }
+            gpuModel.ribbonMaterialStart.push_back(static_cast<uint32_t>(gpuModel.ribbonTexSets.size()));
         }
-        LOG_DEBUG("  Ribbon emitters loaded: ", model.ribbonEmitters.size());
+        LOG_DEBUG("  Ribbon emitters loaded: ", gpuModel.ribbonEmitters.size());
     }
 
     // Copy texture transform data for UV animation
-    gpuModel.textureTransforms = model.textureTransforms;
-    gpuModel.textureTransformLookup = model.textureTransformLookup;
+    gpuModel.textureTransforms = takePart(model, own, &pipeline::M2Model::textureTransforms);
+    gpuModel.textureTransformLookup = takePart(model, own, &pipeline::M2Model::textureTransformLookup);
+    gpuModel.colorRGBTracks = takePart(model, own, &pipeline::M2Model::colorRGBTracks);
+    gpuModel.colorAlphaTracks = takePart(model, own, &pipeline::M2Model::colorAlphaTracks);
+    gpuModel.textureWeightTracks = takePart(model, own, &pipeline::M2Model::textureWeightTracks);
     gpuModel.hasTextureAnimation = false;
+
+    // What of it hides what is behind it from the pointer: the batches that
+    // draw opaque, one of them with nothing to draw left out.
+    std::vector<std::pair<uint32_t, uint32_t>> hidingRanges;
 
     // Build per-batch GPU entries
     if (!model.batches.empty()) {
-        bool beamBatchSeen = false;
         for (const auto& batch : model.batches) {
             // A submesh that reaches past the model's own indices is not drawn.
             //
@@ -2094,7 +1726,6 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
             if (batch.materialIndex < model.materials.size()) {
                 bgpu.blendMode = model.materials[batch.materialIndex].blendMode;
                 bgpu.materialFlags = model.materials[batch.materialIndex].flags;
-                bgpu.hasAuthoredMaterial = true;
                 if (bgpu.blendMode >= 2) gpuModel.hasTransparentBatches = true;
             }
 
@@ -2128,74 +1759,21 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
                 }
             }
 
-            if (texFailed && groundDetailModel) {
-                static const std::string kDetailFallbackTexture = "World\\NoDXT\\Detail\\8des_detaildoodads01.blp";
-                VkTexture* fallbackTex = loadTexture(kDetailFallbackTexture, 0);
-                if (fallbackTex != nullptr && fallbackTex != whiteTexture_.get()) {
-                    tex = fallbackTex;
-                    texFailed = false;
-                }
-            }
             bgpu.texture = tex;
-            // The searchlight's cone.
-            //
-            // It took a texture dump to find: the beam is a batch of
-            // HordeZepAnimation drawn additively with particles\gradient64b,
-            // a generic gradient shared by all sorts of effects. Nothing in
-            // the model's name, the batch's name or the material says light,
-            // which is why looking for spotlights, light shafts, additive
-            // materials and blended WMO geometry all missed it.
-            //
-            // Scoped to the model, because that gradient on its own would
-            // catch half the spell effects in the game. glow.blp beside it is
-            // the lens at the emitter - already a small bright card, and
-            // hidden behind the cone, so it is left alone.
-            {
-                const bool zepModel =
-                    gpuModel.name.find("ZepAnimation") != std::string::npos ||
-                    gpuModel.name.find("zepanimation") != std::string::npos;
-                bgpu.volumetricBeam =
-                    zepModel &&
-                    batchTexKeyLower.find("gradient64b") != std::string::npos;
-                // A swept beam wants its sweep to come back the way it went -
-                // but only the beam. Walk this batch's own indices into the
-                // model's vertices and mark every bone they are weighted to,
-                // so the reversal reaches the light and not the propeller
-                // turning beside it on the same timeline.
-                if (bgpu.volumetricBeam) {
-                    gpuModel.pingPongAnim = true;
-                    beamBatchSeen = true;
-                    if (gpuModel.pingPongBones.size() < model.bones.size()) {
-                        gpuModel.pingPongBones.assign(model.bones.size(), 0);
-                    }
-                    for (uint32_t i = batch.indexStart;
-                         i < batch.indexStart + batch.indexCount && i < model.indices.size();
-                         ++i) {
-                        const uint16_t vi = model.indices[i];
-                        if (vi >= model.vertices.size()) continue;
-                        const auto& v = model.vertices[vi];
-                        for (int b = 0; b < 4; ++b) {
-                            if (v.boneWeights[b] == 0) continue;
-                            const uint8_t bi = v.boneIndices[b];
-                            if (bi < gpuModel.pingPongBones.size()) {
-                                gpuModel.pingPongBones[bi] = 1;
-                            }
-                        }
-                    }
-                }
-            }
             const auto tcls = classifyBatchTexture(batchTexKeyLower);
             bgpu.starLayer = tcls.starPointLayer;
+            // A flat emissive card: a lantern's glow, or the GLOW32 card a
+            // torch, fire pit or brazier pairs with its flame mesh. Both are
+            // drawn by their material; this only keeps them out of the ray
+            // traced scene, where a card would cast a shadow. The client
+            // places no light at them - its WMO light is baked into the
+            // vertex colours.
             const bool modelLanternFamily = gpuModel.isLanternLike;
             const bool torchGlowCard = gpuModel.isTorch &&
                 tcls.hasGlowToken && tcls.hasGlowCardToken;
-            // Fire pits and braziers commonly pair an authored flame mesh
-            // (for example FLAMELICKSMALL) with a separate flat GLOW32 card.
-            // Replace only that glow-textured card; retaining the flame mesh
-            // preserves the intended animated fire shape.
             const bool fireGlowCard = gpuModel.isBrazierOrFire &&
                 tcls.hasGlowToken && tcls.hasGlowCardToken;
-            bgpu.lanternGlowHint =
+            const bool lanternGlowHint =
                 tcls.softGlowSurface ||
                 tcls.exactLanternGlowTex ||
                 torchGlowCard ||
@@ -2203,53 +1781,45 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
                 ((tcls.hasGlowToken || (modelLanternFamily && tcls.hasFlameToken)) &&
                  (tcls.lanternFamily || modelLanternFamily) &&
                  (!tcls.likelyFlame || modelLanternFamily));
-            bgpu.glowCardLike = bgpu.lanternGlowHint &&
+            bgpu.glowCardLike = lanternGlowHint &&
                 (tcls.hasGlowCardToken || tcls.softGlowSurface);
-            // A flame texture is the fire itself, not a flat card standing in for
-            // one, so swapping it for a featureless sprite deletes the visible
-            // flame - chandeliers and candelabra lit their surroundings while
-            // their candles sat unlit. Braziers already keep their flame mesh for
-            // this reason (see fireGlowCard above); FLAMELICK counts as a
-            // glow-card token, so lantern-family models were not getting the same
-            // treatment. Keep the mesh and let the sprite glow behind it.
-            const bool flameCard = tcls.hasFlameToken || tcls.likelyFlame;
-            bgpu.preserveGlowMesh = tcls.softGlowSurface ||
-                                    (bgpu.lanternGlowHint && flameCard);
-            bgpu.glowTint = tcls.glowTint;
             if (tex != nullptr && tex != whiteTexture_.get()) {
                 auto pit = texturePropsByPtr_.find(tex);
                 if (pit != texturePropsByPtr_.end()) {
                     bgpu.hasAlpha = pit->second.hasAlpha;
                     bgpu.alphaIsSilhouette = pit->second.alphaIsSilhouette;
-                    bgpu.colorKeyBlack = pit->second.colorKeyBlack;
-                    // Forge fire is drawn on cards with a black backing that has
-                    // to be keyed out, and some of them use effect textures
-                    // carrying none of the flame/glow tokens the hint looks for
-                    // - coals, lava lumps, ARMORREFLECT/ORBREFLECT. Keying the
-                    // whole model instead made the masonry and ironwork
-                    // translucent, since a forge is mostly those.
-                    // And a bonfire's, which is the same thing at a different
-                    // scale: OrcBonFire draws its flame on cards textured with
-                    // LavaLump2 and FlameLickSmall over a black backing, with
-                    // the material marked opaque. Drawn as the material asks,
-                    // the black backing is a solid rectangle around the flame -
-                    // which is the hard-edged slab standing over Grom'gol. The
-                    // wood and ash batches carry neither an ember nor a flame
-                    // token, so they stay solid.
-                    if ((gpuModel.isForge || gpuModel.isBrazierOrFire) &&
-                        isForgeFireTexture(batchTexKeyLower, tcls)) {
-                        bgpu.colorKeyBlack = true;
-                        bgpu.forgeFireCard = true;
+                }
+            }
+            // The batch's shader: how many textures it combines, by what, and
+            // where each one's coordinates come from.
+            bool shaderless = false;
+            {
+                const uint16_t shaderId = m2ShaderIdOf(model, batch);
+                const uint16_t firstCoord = batch.textureUnit < model.textureCoordCombos.size()
+                    ? model.textureCoordCombos[batch.textureUnit] : 0;
+                const M2BatchCombiner comb = m2ResolveCombiner(shaderId, batch.textureCount, firstCoord);
+                shaderless = !comb.drawn;
+                bgpu.combinerModes = m2PackCombinerModes(comb);
+                bgpu.coordSources = m2PackCoordSources(comb);
+                if (comb.stages > 1) {
+                    // The second texture, through the same lookup.
+                    bgpu.texture2 = whiteTexture_.get();
+                    const uint32_t li = static_cast<uint32_t>(batch.textureIndex) + 1;
+                    if (li < model.textureLookup.size()) {
+                        const uint16_t texIdx2 = model.textureLookup[li];
+                        if (texIdx2 < allTextures.size() && allTextures[texIdx2]) {
+                            bgpu.texture2 = allTextures[texIdx2];
+                        }
                     }
                 }
             }
-            // textureCoordIndex is an index into a texture coord combo table, not directly
-            // a UV set selector. Most batches have index=0 (UV set 0). We always use UV set 0
-            // since we don't have the full combo table - dual-UV effects are rare edge cases.
-            bgpu.textureUnit = 0;
 
             // Start at full opacity; hide only if texture failed to load.
-            bgpu.batchOpacity = (texFailed && !groundDetailModel) ? 0.0f : 1.0f;
+            bgpu.batchOpacity = texFailed ? 0.0f : 1.0f;
+            bgpu.priorityPlane = batch.priorityPlane;
+            // Shader id 0x8000 gets no shader, and a batch with none is not
+            // drawn.
+            if (shaderless) bgpu.batchOpacity = 0.0f;
 
             // And say so, because invisible is indistinguishable from absent.
             //
@@ -2260,7 +1830,7 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
             // invisible three steps later on the strength of that flag said
             // nothing at all, so the search went to the texture files - which
             // were all present and correct - instead of to the batch.
-            if (texFailed && !groundDetailModel) {
+            if (texFailed) {
                 static core::LogBudget hiddenBatchBudget(
                     16, "M2 batches hidden because their texture did not load");
                 if (hiddenBatchBudget.take()) {
@@ -2270,102 +1840,57 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
                 }
             }
 
-            // Apply at-rest transparency and color alpha from the M2 animation tracks.
-            // These provide per-batch opacity for ghosts, ethereal effects, fading doodads, etc.
-            // Skip zero values: some animated tracks start at 0 and animate up, and baking
-            // that first keyframe would make the entire batch permanently invisible.
+            // The batch's colour and transparency, which the client takes on
+            // every draw: a track that moves is sampled per frame at draw time,
+            // one that does not is its one value here - zero included, which
+            // the client draws as nothing.
             if (bgpu.batchOpacity > 0.0f) {
-                float animAlpha = 1.0f;
                 if (batch.colorIndex < model.colorRGB.size()) {
                     // The batch's authored colour. A glow card is painted
                     // white and coloured here, so without it every fire in the
                     // world burns white: Orgrimmar's carries (1.0, 0.329, 0.0).
                     bgpu.tint = model.colorRGB[batch.colorIndex];
                 }
-                if (batch.colorIndex < model.colorAlphas.size()) {
-                    float ca = model.colorAlphas[batch.colorIndex];
-                    if (ca > 0.001f) animAlpha *= ca;
+                // Through the lookup, as the client resolves it: the batch's
+                // index names a lookup entry, which names the track.
+                uint16_t weightIdx = 0xFFFF;
+                if (batch.transparencyIndex < model.textureWeightLookup.size()) {
+                    weightIdx = model.textureWeightLookup[batch.transparencyIndex];
                 }
-                if (batch.transparencyIndex < model.textureWeights.size()) {
-                    float tw = model.textureWeights[batch.transparencyIndex];
-                    if (tw > 0.001f) animAlpha *= tw;
-                }
-                bgpu.batchOpacity *= animAlpha;
-            }
+                if (batch.colorIndex < gpuModel.colorAlphaTracks.size()) bgpu.colorTrackIndex = batch.colorIndex;
+                if (weightIdx < gpuModel.textureWeightTracks.size()) bgpu.weightTrackIndex = weightIdx;
 
-            // Compute batch center and radius for glow sprite positioning
-            if ((bgpu.blendMode >= 3 || bgpu.colorKeyBlack || bgpu.glowCardLike) && batch.indexCount > 0) {
-                glm::vec3 sum(0.0f);
-                uint32_t counted = 0;
-                std::unordered_map<uint16_t, glm::vec4> boneAnchorSums;
-                for (uint32_t j = batch.indexStart; j < batch.indexStart + batch.indexCount; j++) {
-                    if (j < model.indices.size()) {
-                        uint16_t vi = model.indices[j];
-                        if (vi < model.vertices.size()) {
-                            const auto& vertex = model.vertices[vi];
-                            sum += vertex.position;
-                            for (size_t influence = 0; influence < 4; ++influence) {
-                                const float weight = static_cast<float>(vertex.boneWeights[influence]) / 255.0f;
-                                if (weight <= 0.0f) continue;
-                                const uint16_t bone = vertex.boneIndices[influence];
-                                boneAnchorSums[bone] += glm::vec4(vertex.position * weight, weight);
-                            }
-                            counted++;
-                        }
+                // A track moves if a sequence has more than one key, two
+                // sequences hold keys (each its own value), it runs on a
+                // global clock - or some sequences hold a key and others none,
+                // since an empty one is the default (1) rather than the key.
+                // Dalaran's fountain is that: its water, basin and crystals
+                // are keyed to 0 in sequence 149 alone and so visible in
+                // Stand, its Tirion statue keyed to 0 in Stand and visible in
+                // 149. Taken as still, each batch got the one key there was,
+                // 0 for nearly all of it, and the fountain drew as nothing but
+                // its particles.
+                auto animates = [](const std::vector<pipeline::M2AnimationTrack>& tracks, uint16_t idx) {
+                    if (idx >= tracks.size()) return false;
+                    const auto& t = tracks[idx];
+                    if (t.globalSequence >= 0) return true;
+                    int keyed = 0;
+                    int empty = 0;
+                    for (const auto& seq : t.sequences) {
+                        if (seq.timestamps.size() > 1) return true;
+                        if (!seq.timestamps.empty()) ++keyed; else ++empty;
                     }
-                }
-                if (counted > 0) {
-                    bgpu.center = sum / static_cast<float>(counted);
-                    bgpu.lightBoneAnchors.reserve(boneAnchorSums.size());
-                    for (const auto& [bone, weightedPoint] : boneAnchorSums) {
-                        bgpu.lightBoneAnchors.push_back({
-                            .bone = bone, .weightedPoint = weightedPoint / static_cast<float>(counted)});
-                    }
-                    if (!boneAnchorSums.empty() && !model.bones.empty()) {
-                        const auto dominant = std::max_element(
-                            boneAnchorSums.begin(), boneAnchorSums.end(),
-                            [](const auto& a, const auto& b) {
-                                return a.second.w < b.second.w;
-                            });
-                        size_t suspensionBone = dominant->first;
-                        while (suspensionBone < model.bones.size()) {
-                            const int16_t parent = model.bones[suspensionBone].parentBone;
-                            if (parent < 0 || static_cast<size_t>(parent) >= model.bones.size()) break;
-                            const glm::vec3 span = model.bones[parent].pivot -
-                                                   model.bones[suspensionBone].pivot;
-                            // A hanging chain climbs through parents above the
-                            // bulb. Stop before a generic model/root bone at the
-                            // placement origin poisons the projection direction.
-                            if (span.z <= 0.01f || glm::length(span) > 5.0f) break;
-                            suspensionBone = static_cast<size_t>(parent);
-                        }
-                        if (suspensionBone < model.bones.size() &&
-                            suspensionBone != dominant->first) {
-                            bgpu.lightSuspensionBone = static_cast<uint16_t>(suspensionBone);
-                            bgpu.lightSuspensionPoint = model.bones[suspensionBone].pivot;
-                        }
-                    }
-                    float maxDist = 0.0f;
-                    for (uint32_t j = batch.indexStart; j < batch.indexStart + batch.indexCount; j++) {
-                        if (j < model.indices.size()) {
-                            uint16_t vi = model.indices[j];
-                            if (vi < model.vertices.size()) {
-                                float d = glm::length(model.vertices[vi].position - bgpu.center);
-                                maxDist = std::max(maxDist, d);
-                            }
-                        }
-                    }
-                    bgpu.glowSize = std::max(maxDist, 0.5f);
-                    // Upright fire glow cards are deliberately tall, so their
-                    // geometric center floats above a small ground fire. Keep
-                    // the radial halo near the fuel/flame base instead.
-                    if (fireGlowCard && gpuModel.isGroundFire) {
-                        // Ground-fire sprites follow a particle emitter and its
-                        // animated bone at render time. Origin is the fallback
-                        // for unusual fire models without an emitter.
-                        bgpu.center = glm::vec3(0.0f);
-                    }
-                }
+                    return keyed > 1 || (keyed > 0 && empty > 0);
+                };
+                bgpu.colorAnimated = animates(gpuModel.colorAlphaTracks, bgpu.colorTrackIndex) ||
+                                     animates(gpuModel.colorRGBTracks, bgpu.colorTrackIndex) ||
+                                     animates(gpuModel.textureWeightTracks, bgpu.weightTrackIndex);
+
+                float staticAlpha = 1.0f;
+                if (batch.colorIndex < model.colorAlphas.size()) staticAlpha *= model.colorAlphas[batch.colorIndex];
+                if (weightIdx < model.textureWeights.size()) staticAlpha *= model.textureWeights[weightIdx];
+                bgpu.staticAlpha = std::clamp(staticAlpha, 0.0f, 1.0f);
+                if (!bgpu.colorAnimated && bgpu.staticAlpha < 0.004f) bgpu.batchOpacity = 0.0f;
             }
 
             // Why a batch of a named model came out the way it did.
@@ -2401,59 +1926,20 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
                              m2BatchNeedsAlphaTest(bgpu.blendMode, bgpu.hasAlpha) ? 1 : 0,
                              " hasAlpha=", bgpu.hasAlpha ? "Y" : "N",
                              " alphaIsSilhouette=", bgpu.alphaIsSilhouette ? "Y" : "N",
-                             " colorKey=", bgpu.colorKeyBlack ? "Y" : "N",
                              " glowCardLike=", bgpu.glowCardLike ? "Y" : "N",
-                             " preserveGlowMesh=", bgpu.preserveGlowMesh ? "Y" : "N",
                              " opacity=", bgpu.batchOpacity,
                              " idxCount=", bgpu.indexCount,
                              " texFailed=", texFailed ? "Y" : "N");
                 }
             }
 
-            // Optional diagnostics for glow/light batches (disabled by default).
-            if (kGlowDiag && gpuModel.isLanternLike) {
-                LOG_DEBUG("M2 GLOW DIAG '", model.name, "' batch ", gpuModel.batches.size(),
-                          ": blend=", bgpu.blendMode, " matFlags=0x",
-                          std::hex, bgpu.materialFlags, std::dec,
-                          " colorKey=", bgpu.colorKeyBlack ? "Y" : "N",
-                          " hasAlpha=", bgpu.hasAlpha ? "Y" : "N",
-                          " unlit=", (bgpu.materialFlags & 0x01) ? "Y" : "N",
-                          " lanternHint=", bgpu.lanternGlowHint ? "Y" : "N",
-                          " glowSize=", bgpu.glowSize,
-                          " tex=", bgpu.texture,
-                          " idxCount=", bgpu.indexCount);
+            if (pointer_pick::doodadBatchHides(batch.flags, batch.materialLayer, bgpu.blendMode,
+                                               bgpu.materialFlags, bgpu.batchOpacity > 0.0f)) {
+                hidingRanges.emplace_back(batch.indexStart, batch.indexCount);
             }
             gpuModel.batches.push_back(bgpu);
         }
-        if (beamBatchSeen) {
-            // A bone's world transform is its parent's times its own, so a
-            // beam bone on the reversing clock still snaps at the loop if the
-            // arm it hangs off is on the looping one. Four of the zeppelin's
-            // 125 bones carry the searchlight and none of them is the mast
-            // that swings it. Carry the flag up every ancestor chain.
-            const std::size_t boneCount = gpuModel.pingPongBones.size();
-            for (std::size_t i = 0; i < boneCount; ++i) {
-                if (!gpuModel.pingPongBones[i]) continue;
-                int32_t parent = (i < model.bones.size())
-                    ? model.bones[i].parentBone : -1;
-                // Bounded by the bone count: a malformed parent cycle would
-                // otherwise spin here forever.
-                for (std::size_t guard = 0; parent >= 0 && guard < boneCount; ++guard) {
-                    const std::size_t p = static_cast<std::size_t>(parent);
-                    if (p >= boneCount || p >= model.bones.size()) break;
-                    gpuModel.pingPongBones[p] = 1;
-                    parent = model.bones[p].parentBone;
-                }
-            }
-            // How many bones the reversal actually reaches. An empty set
-            // means every bone reads the looping clock and the sweep snaps
-            // back exactly as it did before - which is what happened when
-            // the ping-pong was moved off animTime onto its own clock.
-            std::size_t marked = 0;
-            for (uint8_t b : gpuModel.pingPongBones) marked += b ? 1 : 0;
-            LOG_INFO("Beam sweep: '", gpuModel.name, "' reverses ", marked,
-                     " of ", gpuModel.pingPongBones.size(), " bones");
-        }
+        gpuModel.pickMesh = pointer_pick::doodadMesh(model.vertices, model.indices, hidingRanges);
     } else {
         // Fallback: single batch covering all indices with first texture
         M2ModelGPU::BatchGPU bgpu;
@@ -2465,25 +1951,9 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
             if (pit != texturePropsByPtr_.end()) {
                 bgpu.hasAlpha = pit->second.hasAlpha;
                 bgpu.alphaIsSilhouette = pit->second.alphaIsSilhouette;
-                bgpu.colorKeyBlack = pit->second.colorKeyBlack;
             }
         }
         gpuModel.batches.push_back(bgpu);
-    }
-
-    // Detect particle emitter volume models: box mesh (24 verts, 36 indices)
-    // with disproportionately large bounds. These are invisible bounding volumes
-    // that only exist to spawn particles - their mesh should never be rendered.
-    if (!isInvisibleTrap && !groundDetailModel &&
-        gpuModel.vertexCount <= 24 && gpuModel.indexCount <= 36
-        && !model.particleEmitters.empty()) {
-        glm::vec3 size = gpuModel.boundMax - gpuModel.boundMin;
-        float maxDim = std::max({size.x, size.y, size.z});
-        if (maxDim > 5.0f) {
-            gpuModel.isInvisibleTrap = true;
-            LOG_DEBUG("M2 emitter volume hidden: '", model.name, "' size=(",
-                      size.x, " x ", size.y, " x ", size.z, ")");
-        }
     }
 
     vkCtx_->endUploadBatch();
@@ -2500,25 +1970,22 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
             VmaAllocationCreateInfo aci{};
             aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
             aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
-            vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &bgpu.materialUBO, &bgpu.materialUBOAlloc, &matAllocInfo);
+            createVmaBuffer(vkCtx_->getAllocator(), &bci, &aci, &bgpu.materialUBO, &bgpu.materialUBOAlloc, &matAllocInfo);
 
-            // Write initial material data (static per-batch - fadeAlpha/interiorDarken updated at draw time)
+            // Write initial material data (static per-batch - fadeAlpha updated at draw time)
             M2MaterialUBO mat{};
             mat.hasTexture = (bgpu.texture != nullptr && bgpu.texture != whiteTexture_.get()) ? 1 : 0;
+            mat.combiners = bgpu.combinerModes;
             mat.alphaTest = m2BatchNeedsAlphaTest(bgpu.blendMode, bgpu.hasAlpha) ? 1 : 0;
-            mat.colorKeyBlack =
-                m2BatchWantsColorKey(bgpu.blendMode, bgpu.colorKeyBlack) ? 1 : 0;
             mat.tintR = bgpu.tint.r;
             mat.tintG = bgpu.tint.g;
             mat.tintB = bgpu.tint.b;
-            mat.colorKeyThreshold = 0.08f;
             mat.unlit = (bgpu.materialFlags & 0x01) ? 1 : 0;
+            mat.unfogged = (bgpu.materialFlags & 0x02) ? 1 : 0;
             mat.blendMode = bgpu.blendMode;
-            mat.volumetricBeam = bgpu.volumetricBeam ? 1 : 0;
-            mat.fadeAlpha = 1.0f;
-            mat.interiorDarken = 0.0f;
+            mat.fadeAlpha = bgpu.staticAlpha;
             mat.specularIntensity = 0.5f;
-            mat.emissiveBoost = bgpu.preserveGlowMesh ? 2.4f : 1.0f;
+            mat.emissiveBoost = 1.0f;
             memcpy(matAllocInfo.pMappedData, &mat, sizeof(mat));
             bgpu.materialUBOMapped = matAllocInfo.pMappedData;
 
@@ -2534,12 +2001,9 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
                 LOG_INFO("skyM2 batch ", &bgpu - gpuModel.batches.data(),
                          ": blend=", static_cast<int>(bgpu.blendMode),
                          " alphaTest=", mat.alphaTest,
-                         " colorKey=", mat.colorKeyBlack,
                          " hasAlpha=", bgpu.hasAlpha ? 1 : 0,
                          " unlit=", mat.unlit,
                          " glowCardLike=", bgpu.glowCardLike ? 1 : 0,
-                         " lanternHint=", bgpu.lanternGlowHint ? 1 : 0,
-                         " preserveGlowMesh=", bgpu.preserveGlowMesh ? 1 : 0,
                          " texAnim=", bgpu.textureAnimIndex,
                          " tint=(", bgpu.tint.r, ",", bgpu.tint.g, ",", bgpu.tint.b, ")");
             }
@@ -2568,7 +2032,16 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
             matBufInfo.offset = 0;
             matBufInfo.range = sizeof(M2MaterialUBO);
 
-            VkWriteDescriptorSet writes[2] = {};
+            // The second stage's texture, white for a batch of one (it is not
+            // sampled then) or one that would not load.
+            VkTexture* batchTex2 = (bgpu.texture2 && bgpu.texture2->isValid())
+                ? bgpu.texture2 : batchTex;
+            if (!bgpu.texture2 && whiteTexture_ && whiteTexture_->isValid()) {
+                batchTex2 = whiteTexture_.get();
+            }
+            VkDescriptorImageInfo imgInfo2 = batchTex2->descriptorInfo();
+
+            VkWriteDescriptorSet writes[3] = {};
             // binding 0: texture
             writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[0].dstSet = bgpu.materialSet;
@@ -2583,17 +2056,26 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
             writes[1].descriptorCount = 1;
             writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             writes[1].pBufferInfo = &matBufInfo;
+            // binding 3: the second stage's texture
+            writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[2].dstSet = bgpu.materialSet;
+            writes[2].dstBinding = 3;
+            writes[2].descriptorCount = 1;
+            writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[2].pImageInfo = &imgInfo2;
 
-            vkUpdateDescriptorSets(vkCtx_->getDevice(), 2, writes, 0, nullptr);
+            vkUpdateDescriptorSets(vkCtx_->getDevice(), 3, writes, 0, nullptr);
         }
     }
 
-    // Pre-compute available LOD levels to avoid per-instance batch iteration
-    gpuModel.availableLODs = 0;
-    for (const auto& b : gpuModel.batches) {
-        if (b.submeshLevel < 8) gpuModel.availableLODs |= (1u << b.submeshLevel);
-    }
 
+    // The lamp's light and what glows first: the ray traced scene leaves the
+    // models that give light out of its occluders (registerRtModel).
+    if (!skyMode_) {
+        detectLamp(gpuModel, model);
+        computeGlow(gpuModel, model, whiteTexture_.get());
+        computeFlameClouds(gpuModel);
+    }
     registerRtModel(gpuModel, model);
     models[modelId] = std::move(gpuModel);
     spatialIndexDirty_ = true;  // Map may have rehashed - refresh cachedModel pointers
@@ -2611,34 +2093,505 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
 namespace wowee {
 namespace rendering {
 
-void M2Renderer::registerRtModel(M2ModelGPU& gpuModel, const pipeline::M2Model& model) {
-    if (!rtScene_ || model.vertices.empty() || model.indices.empty()) return;
-    // What the renderer never draws, what is too small and numerous to be
-    // worth its triangles (ground clutter), and what moves: an animated model
-    // would cast its bind pose, not the pose on screen.
-    if (gpuModel.isInvisibleTrap || gpuModel.isSmoke || gpuModel.isSpellEffect ||
-        gpuModel.isGroundDetail || gpuModel.isSkyBird || gpuModel.isLightBeam) {
+struct M2ModelGPU::RtSkin {
+    RtScene::MeshSource bind;
+    std::vector<std::array<uint8_t, 4>> boneIdx, boneWgt;  // per position, as the vertices have them
+};
+
+// Where the traced lighting takes a point of `model` carried by `bone`
+// (rt_lights::steadyBoneCarried): by this frame's pose, but not turned with
+// the camera by a billboard bone above it.
+static glm::mat4 rtSteadyCarried(const M2ModelGPU& model, const M2Instance& inst, uint32_t bone) {
+    const uint32_t owner = bone < model.billboardOwner.size() ? model.billboardOwner[bone] : ~0u;
+    const glm::vec3 pivot = owner < model.bones.size() ? model.bones[owner].pivot : glm::vec3(0.0f);
+    return rt_lights::steadyBoneCarried(inst.drawMatrix(), inst.boneMatrices, bone, owner, pivot);
+}
+
+namespace {
+/// What of a model visibly gives off light as it stands now - the rule for
+/// every light a model carries while ray tracing (the user's; the client lights
+/// nothing with these at runtime): a light shines exactly while its source
+/// shows that it emits. Its particles: an emitter on and emitting in the
+/// sequence it plays (the on/off track as the particle pass reads it, and a
+/// rate above nothing), or flames it emitted still alive. Or its glowing
+/// surface: a batch drawn to glow - a glow card, an unlit material (flag 0x01)
+/// or an additive one (blend 3, 4) - whose colour and transparency tracks leave
+/// it showing. A cold log pile, a goober bonfire before it is lit (Thunder
+/// Bluff's G_Bonfire, whose flames are on only in the sequence its game
+/// object's state plays), a lamp whose glass is dark by day: nothing burns,
+/// nothing lights. Where the model's own glow or emitter follows the hour, its
+/// light does with it. No hour of its own.
+struct Emission {
+    bool emitting = false;  ///< an emitter on and emitting
+    bool live = false;      ///< particles still alive
+    bool glowing = false;   ///< a glow batch showing
+    bool hasSource = false; ///< any emitter or glow batch at all
+    bool any() const { return emitting || live || glowing; }
+};
+
+bool glowBatch(const M2ModelGPU::BatchGPU& batch) {
+    return batch.glowCardLike || (batch.materialFlags & 0x01u) != 0 || batch.blendMode == 3 ||
+           batch.blendMode == 4;
+}
+
+Emission emission(const M2ModelGPU& model, const M2Instance& inst) {
+    Emission e;
+    e.hasSource = !model.particleEmitters.empty();
+    for (const auto& em : model.particleEmitters) {
+        if (!em.enabled) continue;
+        if (m2_track::sampleFloat(em.enabledTrack, inst.currentSequenceIndex, inst.animTime,
+                                  inst.globalSequenceTime, model.globalSequenceDurations, 1.0f) < 0.5f) {
+            continue;
+        }
+        const float rate = m2_track::sampleFloat(em.emissionRate, inst.currentSequenceIndex, inst.animTime,
+                                                 inst.globalSequenceTime, model.globalSequenceDurations, 0.0f);
+        if (rate + std::max(0.0f, em.emissionRateVary) > 0.0f) {
+            e.emitting = true;
+            break;
+        }
+    }
+    e.live = !inst.fxView().particles.empty();
+    for (const auto& batch : model.batches) {
+        if (!glowBatch(batch) || batch.batchOpacity < 0.01f) continue;
+        e.hasSource = true;
+        const glm::vec4 mul = m2_internal::batchColorMul(model, batch, inst.currentSequenceIndex, inst.animTime,
+                                                         inst.globalSequenceTime);
+        if (mul.a < 0.0f || (mul.a > 0.01f && std::max(mul.r, std::max(mul.g, mul.b)) > 0.01f)) {
+            e.glowing = true;
+            break;
+        }
+    }
+    return e;
+}
+}  // namespace
+
+namespace {
+// Every batch the traced mesh holds (registerRtModel's: not blended, not
+// hidden, no star layer) has its colour alpha at zero in the instance's frame:
+// the model is not drawn at all, and casts nothing in the traced scene either.
+// A destroyed Ulduar storm beacon's collapse (ULDUAR_BUILDING01DFX) ends on
+// Stand, every piece's alpha 0, its bones in the bind pose - the whole intact
+// tower, unseen, that went on shadowing the ground as the tower (T672).
+// One batch unseen in the instance's frame: colour-animated and at alpha
+// zero (the main pass draws it so).
+bool rtBatchUnseen(const M2ModelGPU& model, const M2Instance& inst, uint16_t index) {
+    if (index >= model.batches.size()) return false;
+    const auto& batch = model.batches[index];
+    if (!batch.colorAnimated) return false;
+    return m2_internal::batchColorMul(model, batch, inst.currentSequenceIndex, inst.animTime, inst.globalSequenceTime)
+               .a < 0.004f;
+}
+
+// Whether any traced batch can fade out by its colour alpha.
+bool rtFades(const M2ModelGPU& model) {
+    for (const auto& batch : model.batches) {
+        if (batch.blendMode >= 2 || batch.batchOpacity < 0.01f || batch.starLayer) continue;
+        if (batch.colorAnimated) return true;
+    }
+    return false;
+}
+
+bool rtUnseenWhole(const M2ModelGPU& model, const M2Instance& inst) {
+    bool any = false;
+    for (const auto& batch : model.batches) {
+        if (batch.blendMode >= 2 || batch.batchOpacity < 0.01f || batch.starLayer) continue;
+        if (!batch.colorAnimated) return false;
+        any = true;
+    }
+    if (!any) return false;
+    for (const auto& batch : model.batches) {
+        if (batch.blendMode >= 2 || batch.batchOpacity < 0.01f || batch.starLayer) continue;
+        if (m2_internal::batchColorMul(model, batch, inst.currentSequenceIndex, inst.animTime,
+                                       inst.globalSequenceTime)
+                .a >= 0.004f)
+            return false;
+    }
+    return true;
+}
+}  // namespace
+
+void M2Renderer::logRtLightDiag(const glm::vec3& eye, float radius) const {
+    for (const M2Instance& inst : instances) {
+        const M2ModelGPU* model = inst.cachedModel;
+        if (!model) continue;
+        // Every fixture with a light of its own out to the lights' range;
+        // the rest within the radius.
+        const bool fixture = !model->lights.empty() || model->isLamp || model->isBrazierOrFire || model->isTorch;
+        if (glm::length(inst.position - eye) > (fixture ? std::max(radius, 120.0f) : radius)) continue;
+        const bool listed = std::find(rtLitInstances_.begin(), rtLitInstances_.end(), inst.id) != rtLitInstances_.end();
+        LOG_WARNING("RT doodad '", model->name, "' at ", glm::length(inst.position - eye), " yd (", inst.position.x, ", ", inst.position.y, ", ", inst.position.z, "): lights ",
+                 model->lights.size(), model->isBrazierOrFire ? " fire" : "", model->isTorch ? " torch" : "",
+                 model->isLamp ? " lamp" : "", " glow ", model->glowPatches.size(), " emitters ",
+                 model->particleEmitters.size(), " live ", inst.fxView().particles.size(),
+                 inst.interiorLit ? " interior" : "", listed ? " listed" : "", " lampBone ", model->lampBone, " bones ", inst.boneMatrices.size());
+        {
+            const Emission e = emission(*model, inst);
+            int glowBatches = 0;
+            for (const auto& batch : model->batches) glowBatches += glowBatch(batch) && batch.batchOpacity >= 0.01f;
+            LOG_WARNING("RT doodad emits: ", e.any() ? "yes" : "NO", " (emitting ", e.emitting, ", live ", e.live,
+                        ", glow ", e.glowing, " of ", glowBatches, " glow batches", e.hasSource ? "" : ", no source at all", ")");
+        }
+        if (model->lights.empty() && model->isLamp) {
+            // A lamp with no light of its own (T658): the light collectRtLights
+            // makes of it - where, how far, what colour, whether its emission
+            // gate lets it shine and whether a WMO interior's bake holds it -
+            // and the glass it is tinted by.
+            rt_lights::PointLight l = rt_lights::lampLight(model->lampLocal,
+                                                           rtSteadyCarried(*model, inst, model->lampBone));
+            const float fade = std::clamp(inst.fade, 0.0f, 1.0f);
+            l.color *= lampTint(*model) * fade;
+            const glm::vec3 glass = model->lampGlass;
+            LOG_WARNING("RT doodad lamp light at (", l.position.x, ", ", l.position.y, ", ", l.position.z, ") reach ",
+                        l.attenuationEnd, " start ", l.attenuationStart, " colour (", l.color.r, ", ", l.color.g, ", ",
+                        l.color.b, ") fade ", fade, " glass (", glass.r, ", ", glass.g, ", ", glass.b, ")",
+                        " tint (", lampTint(*model).r, ", ", lampTint(*model).g, ", ", lampTint(*model).b, ") gate ", emission(*model, inst).any() ? "SHINES" : "OFF",
+                        inst.interiorLit && !inst.isGameObject ? " baked (shadows only)" : " adds light",
+                        listed ? "" : " NOT in the lit list");
+        }
+        if (model->lights.empty() && (model->isBrazierOrFire || model->isTorch)) {
+            const glm::vec3 bmin = model->hasVertexBox ? model->vertexBoxMin : model->boundMin;
+            const glm::vec3 bmax = model->hasVertexBox ? model->vertexBoxMax : model->boundMax;
+            const rt_lights::PointLight l = rt_lights::fireLight(bmin, bmax, inst.modelMatrix, model->isTorch, 0.0f, 0.0f);
+            const auto flame = rt_lights::flameCentre(
+                model->particleEmitters, [&](uint32_t bone) { return rtSteadyCarried(*model, inst, bone); }, &model->flameClouds);
+            const glm::vec3 at = flame ? *flame : l.position;
+            LOG_WARNING("RT doodad fire light at (", at.x, ", ", at.y, ", ", at.z, ")", flame ? " flames" : " box top",
+                        " reach ", l.attenuationEnd, " fade ", inst.fade,
+                        emission(*model, inst).any() ? " burning" : " NOT burning (no light)");
+        }
+    }
+}
+
+void M2Renderer::computeGlow(M2ModelGPU& gpuModel, const pipeline::M2Model& model, const VkTexture* standIn) {
+    gpuModel.glowPatches.clear();
+    gpuModel.glowPulseBone = ~0u;
+    // The bones are the loaded model's: a parse given over has none left.
+    gpuModel.pulsingBones = rt_lights::pulsingBones(gpuModel.bones);
+    if (model.vertices.empty() || model.indices.empty()) return;
+    const bool anyPulse = std::find(gpuModel.pulsingBones.begin(), gpuModel.pulsingBones.end(), uint8_t{1}) !=
+                          gpuModel.pulsingBones.end();
+    // What of a glowing batch each vertex's bone carries, by area.
+    auto forEachGlowTriangle = [&](auto&& onTriangle) {
+        for (uint32_t bi = 0; bi < gpuModel.batches.size(); ++bi) {
+            const auto& batch = gpuModel.batches[bi];
+            // A batch on the white stand-in says nothing of its colour: a slot
+            // somebody else fills (an item's or a creature's skin, which a
+            // unit's particle twin never gets - those batches are the character
+            // renderer's to draw) or a texture that did not load. Taken as white
+            // it gave Perdition's Blade, whose unlit blade is orange, a white
+            // light on the ground under it.
+            if (!batch.texture || batch.texture == standIn) continue;
+            // What it shows (rt_lights::batchGlowColor): the texture's mean over
+            // what of it is visible, times the batch's colour - here where it
+            // does not move, per frame where it does (collectRtLights).
+            const glm::vec3 texel = batch.texture->averageColor();
+            const float coverage = batch.texture->alphaCoverage();
+            const glm::vec3 tint = batch.colorAnimated ? glm::vec3(1.0f) : batch.tint * batch.staticAlpha;
+            const auto glow = rt_lights::batchGlowColor(batch.blendMode, (batch.materialFlags & 0x01u) != 0,
+                                                        batch.glowCardLike, batch.batchOpacity, texel, coverage, tint);
+            // One that shows nothing - a texture all but transparent, its
+            // coverage 0 - glows over none of its area. Counted, its area
+            // halved the mean of the glow it shares a cell with: Penance's
+            // hand (Holy_Precast_High_Hand) has a yellow card (0.146) and a
+            // clear one, and the two at 0.07 fell under kMinGlowBrightness,
+            // so the hand gave no glow light at all (T684).
+            if (!glow || !(std::max(glow->r, std::max(glow->g, glow->b)) > 0.0f)) continue;
+            const size_t end = std::min<size_t>(size_t(batch.indexStart) + batch.indexCount, model.indices.size());
+            for (size_t i = batch.indexStart; i + 2 < end; i += 3) {
+                const uint16_t a = model.indices[i], b = model.indices[i + 1], c = model.indices[i + 2];
+                if (a >= model.vertices.size() || b >= model.vertices.size() || c >= model.vertices.size()) continue;
+                // The bone of the triangle's first vertex, heaviest weight.
+                const auto& va = model.vertices[a];
+                int heaviest = -1;
+                for (int k = 0; k < 4; ++k) {
+                    if (va.boneWeights[k] > 0 && (heaviest < 0 || va.boneWeights[k] > va.boneWeights[heaviest])) heaviest = k;
+                }
+                const uint32_t bone = heaviest >= 0 ? va.boneIndices[heaviest] : ~0u;
+                onTriangle(bi, batch, *glow, model.vertices[a].position, model.vertices[b].position,
+                           model.vertices[c].position, bone);
+            }
+        }
+    };
+    // The pulsing bone that carries most glowing area: a lamp's or a torch's
+    // card, whose light (given by the model's own light, a lamp's or a
+    // fire's) follows its pulse (rt_glow_pulse.hpp).
+    if (anyPulse) {
+        std::unordered_map<uint32_t, float> areaByBone;
+        forEachGlowTriangle([&](uint32_t, const auto&, const glm::vec3&, const glm::vec3& a, const glm::vec3& b,
+                                const glm::vec3& c, uint32_t bone) {
+            if (bone >= gpuModel.pulsingBones.size() || !gpuModel.pulsingBones[bone]) return;
+            areaByBone[bone] += 0.5f * glm::length(glm::cross(b - a, c - a));
+        });
+        float best = 0.0f;
+        for (const auto& [bone, area] : areaByBone) {
+            if (area > best) {
+                best = area;
+                gpuModel.glowPulseBone = bone;
+            }
+        }
+    }
+    // A fire's flames that are cards and no particles (fireTint).
+    gpuModel.flameCards = glm::vec3(0.0f);
+    if (gpuModel.lights.empty() && (gpuModel.isBrazierOrFire || gpuModel.isTorch)) {
+        forEachGlowTriangle([&](uint32_t, const auto& batch, const glm::vec3& color, const glm::vec3& a,
+                                const glm::vec3& b, const glm::vec3& c, uint32_t) {
+            if (batch.blendMode == 3 || batch.blendMode == 4)
+                gpuModel.flameCards += color * (0.5f * glm::length(glm::cross(b - a, c - a)));
+        });
+    }
+    // A lamp's glass and glowing cards (lampTint).
+    gpuModel.lampGlass = glm::vec3(0.0f);
+    gpuModel.lampTint.reset();
+    if (gpuModel.isLamp) {
+        forEachGlowTriangle([&](uint32_t, const auto&, const glm::vec3& color, const glm::vec3& a,
+                                const glm::vec3& b, const glm::vec3& c, uint32_t) {
+            gpuModel.lampGlass += color * (0.5f * glm::length(glm::cross(b - a, c - a)));
+        });
+    }
+    // What gives a light already (an M2 light, fireLight, lampLight) - its
+    // glow is that light, and a second would light it twice - and a trap the
+    // renderer never draws. Nothing else is left out by what it is or what
+    // it is called (a crop, a tree, grass, falling water, a beam): whatever
+    // has a batch that glows lights, by how bright and how large that glow
+    // is (rt_lights::batchGlowColor) - a jack-o'-lantern's candle, a
+    // glowing mushroom, a crystal.
+    if (!gpuModel.lights.empty() || gpuModel.isLamp || gpuModel.isBrazierOrFire || gpuModel.isTorch ||
+        gpuModel.isInvisibleTrap) {
         return;
     }
-    if (gpuModel.hasAnimation && !gpuModel.disableAnimation && !gpuModel.isTransportDoodad) return;
+    rt_lights::GlowBuilder builder;
+    forEachGlowTriangle([&](uint32_t bi, const auto& batch, const glm::vec3& color, const glm::vec3& a,
+                            const glm::vec3& b, const glm::vec3& c, uint32_t bone) {
+        builder.addTriangle(a, b, c, color, bi, batch.colorAnimated, bone);
+    });
+    gpuModel.glowPatches = builder.finish();
+}
+
+glm::vec3 M2Renderer::fireTint(const M2ModelGPU& model) const {
+    if (model.fireTint) return *model.fireTint;
+    rt_lights::FlameColor flames;
+    flames.added = model.flameCards;
+    const auto at0 = [&](const pipeline::M2AnimationTrack& t) {
+        return interpFloat(t, 0.0f, 0.0f, 0, model.globalSequenceDurations);
+    };
+    for (size_t i = 0; i < model.particleEmitters.size(); ++i) {
+        const pipeline::M2ParticleEmitter& e = model.particleEmitters[i];
+        const VkTexture* tex = i < model.particleTextures.size() ? model.particleTextures[i] : nullptr;
+        flames.addEmitter(e, at0(e.emissionRate), at0(e.lifespan),
+                          tex ? tex->averageColor() * tex->alphaCoverage() : glm::vec3(1.0f));
+    }
+    const glm::vec3 own = model.isTorch ? rt_lights::kTorchColor : rt_lights::kFireColor;
+    model.fireTint = rt_lights::fireColor(model.isTorch, flames.color()) / own;
+    return *model.fireTint;
+}
+
+glm::vec3 M2Renderer::lampTint(const M2ModelGPU& model) const {
+    if (model.lampTint) return *model.lampTint;
+    // Its glass and cards, and its flames' particles where it has any (a
+    // candle's, a brazier lamp's), summed as a fire's are.
+    rt_lights::FlameColor glass;
+    glass.added = model.lampGlass;
+    const auto at0 = [&](const pipeline::M2AnimationTrack& t) {
+        return interpFloat(t, 0.0f, 0.0f, 0, model.globalSequenceDurations);
+    };
+    for (size_t i = 0; i < model.particleEmitters.size(); ++i) {
+        const pipeline::M2ParticleEmitter& e = model.particleEmitters[i];
+        const VkTexture* tex = i < model.particleTextures.size() ? model.particleTextures[i] : nullptr;
+        glass.addEmitter(e, at0(e.emissionRate), at0(e.lifespan),
+                         tex ? tex->averageColor() * tex->alphaCoverage() : glm::vec3(1.0f));
+    }
+    model.lampTint = rt_lights::lampColor(glass.color()) / rt_lights::kLampColor;
+    return *model.lampTint;
+}
+
+void M2Renderer::computeFlameClouds(M2ModelGPU& gpuModel) {
+    gpuModel.flameClouds.clear();
+    if (gpuModel.particleEmitters.empty()) return;
+    if (gpuModel.lights.size() > 0 || !(gpuModel.isLamp || gpuModel.isBrazierOrFire || gpuModel.isTorch)) return;
+    gpuModel.flameClouds.reserve(gpuModel.particleEmitters.size());
+    for (const pipeline::M2ParticleEmitter& em : gpuModel.particleEmitters) {
+        const auto at0 = [&](const pipeline::M2AnimationTrack& t) {
+            return interpFloat(t, 0.0f, 0.0f, 0, gpuModel.globalSequenceDurations);
+        };
+        rt_lights::EmitterStart start;
+        start.speed = at0(em.emissionSpeed);
+        start.verticalRange = at0(em.verticalRange);
+        start.horizontalRange = at0(em.horizontalRange);
+        start.gravity = at0(em.gravity);
+        start.lifespan = at0(em.lifespan);
+        start.areaLength = at0(em.emissionAreaLength);
+        start.areaWidth = at0(em.emissionAreaWidth);
+        start.zSource = at0(em.zSource);
+        gpuModel.flameClouds.push_back(rt_lights::particleCloudOffset(em, start, em.drag));
+    }
+}
+
+void M2Renderer::detectLamp(M2ModelGPU& gpuModel, const pipeline::M2Model& model) {
+    if (model.vertices.empty() || model.indices.empty()) return;
+    // A lamp with no light of its own gets one at its glowing glass
+    // (rt_lights::lampLight) - not a broken one, nor one put out.
+    if (gpuModel.lights.empty() && gpuModel.isLanternLike && !gpuModel.isBrazierOrFire && !gpuModel.isTorch) {
+        std::string lower = gpuModel.name;
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        // Not the classifier's bare "light", which also takes twilight and
+        // moonlight; the fixtures by name.
+        const bool fixture = lower.find("lamp") != std::string::npos ||
+                             lower.find("lantern") != std::string::npos ||
+                             lower.find("sconce") != std::string::npos ||
+                             lower.find("candle") != std::string::npos ||
+                             lower.find("chandelier") != std::string::npos ||
+                             gpuModel.torchLantern;
+        const bool dark = !fixture || lower.find("broken") != std::string::npos ||
+                          (lower.size() >= 3 && lower.compare(lower.size() - 3, 3, "off") == 0) ||
+                          lower.find("off.m2") != std::string::npos;
+        if (!dark) {
+            std::vector<uint8_t> glows(model.indices.size(), 0);
+            bool any = false;
+            for (const auto& batch : gpuModel.batches) {
+                const bool glow = batch.glowCardLike || (batch.materialFlags & 0x01u) != 0 ||
+                                  batch.blendMode == 3 || batch.blendMode == 4;
+                if (!glow || batch.batchOpacity < 0.01f) continue;
+                const size_t end = std::min<size_t>(size_t(batch.indexStart) + batch.indexCount, glows.size());
+                for (size_t i = batch.indexStart; i < end; ++i) glows[i] = 1;
+                any = true;
+            }
+            std::vector<glm::vec3> positions;
+            positions.reserve(model.vertices.size());
+            for (const auto& v : model.vertices) positions.push_back(v.position);
+            const glm::vec3 bmin = gpuModel.hasVertexBox ? gpuModel.vertexBoxMin : gpuModel.boundMin;
+            const glm::vec3 bmax = gpuModel.hasVertexBox ? gpuModel.vertexBoxMax : gpuModel.boundMax;
+            gpuModel.lampLocal = rt_lights::lampGlowCentre(
+                positions, model.indices, [&](size_t i) { return any && glows[i] != 0; }, bmin, bmax);
+            // The bone that holds the glass, or with none glowing the one
+            // that holds most of the lamp.
+            gpuModel.lampBone = rt_lights::dominantBone(model.vertices, model.indices,
+                                                        [&](size_t i) { return !any || glows[i] != 0; });
+            gpuModel.isLamp = true;
+            // Its own faces but its glass stop its light, whichever way they
+            // face (T664: the cap over Undercity's lanterns let it through
+            // onto the wall and ceiling above). Where those faces close the
+            // light's point in, the lamp would light nothing: then, as a
+            // fire, only its faces turned toward the light stop it. What the
+            // ray traced scene holds of it (registerRtModel): not blended,
+            // not hidden, and a cutout's holes as open.
+            std::vector<uint8_t> solid(model.indices.size(), 0);
+            for (const auto& batch : gpuModel.batches) {
+                if (batch.blendMode >= 2 || batch.batchOpacity < 0.01f || batch.starLayer) continue;
+                if (batch.glowCardLike || (batch.materialFlags & 0x01u) != 0) continue;
+                if (m2BatchNeedsAlphaTest(static_cast<uint8_t>(batch.blendMode), batch.hasAlpha)) continue;
+                const size_t end = std::min<size_t>(size_t(batch.indexStart) + batch.indexCount, solid.size());
+                for (size_t i = batch.indexStart; i < end; ++i) solid[i] = 1;
+            }
+            const float closed = rt_lights::enclosedShare(positions, model.indices,
+                                                          [&](size_t i) { return solid[i] != 0; },
+                                                          gpuModel.lampLocal);
+            gpuModel.lampEnclosed = closed >= rt_lights::kLampEnclosedShare;
+            if (gpuModel.lampEnclosed) {
+                LOG_INFO("RT lamp enclosed by its own faces (", static_cast<int>(closed * 100.0f + 0.5f),
+                         "% closed): ", gpuModel.name, " - its own fixture stops it only by the faces turned toward it");
+            }
+        }
+    }
+}
+
+void M2Renderer::registerRtModel(M2ModelGPU& gpuModel, const pipeline::M2Model& model) {
+    // Only while tracing; switched on, every loaded model is registered then
+    // (onRtActive).
+    if (!rtScene_ || !rtScene_->isActive() || model.vertices.empty() || model.indices.empty()) return;
+    // What the renderer never draws, a spell's model and a light shaft cast
+    // no shadow (the user's rule for the ray traced lighting: those are
+    // effects, not things). Everything else drawn casts while tracing -
+    // ground clutter, a bird, a rug - but what is see-through: a blended
+    // batch, and an alpha key's cut-away texels (below).
+    if (gpuModel.isInvisibleTrap || gpuModel.isSpellKit || gpuModel.isLightBeam) return;
+    // An animated model - a door, a chest, a banner, a lantern on its chain -
+    // as one mesh would cast its bind pose, not the pose on screen. It is
+    // cut into pieces by bone instead, which syncRtScene places by this
+    // frame's bones while the instance is near.
+    const bool animated = gpuModel.hasAnimation && !gpuModel.disableAnimation && !gpuModel.isTransportDoodad;
+
+    // What gives light from inside itself - a lamp, a lantern, a candelabra
+    // (detectLamp), a glowing crystal or lava (glowPatches), a model carrying
+    // its own M2 light - casts no shadow of its own light: the light sits in
+    // its glass, its flame or its glow, and the model's frame, cap and bars
+    // around it took most of its rays and threw them as hard wedges across
+    // the room (a hanging lantern in the Goldshire inn lit its floor through
+    // the gaps between its bars). So fixed lights pass a fixture by, and it
+    // stands in the scene for the sun and for what units carry: left out, a
+    // mailbox with a crystal in it cast no shadow from a torch beside it.
+    gpuModel.rtFixture = gpuModel.isLamp || !gpuModel.glowPatches.empty() || !gpuModel.lights.empty();
+
 
     RtScene::MeshSource src;
     src.positions.reserve(model.vertices.size());
-    for (const auto& v : model.vertices) src.positions.push_back(v.position);
+    src.normals.reserve(model.vertices.size());
+    for (const auto& v : model.vertices) {
+        src.positions.push_back(v.position);
+        src.normals.push_back(v.normal);
+    }
+    src.uvs.assign(model.vertices.size(), glm::vec2(0.0f));
+    for (size_t i = 0; i < model.vertices.size(); ++i) src.uvs[i] = model.vertices[i].texCoords[0];
+    // Each traced triangle's batch, for the pieces' (RtPiece::batches).
+    std::vector<uint16_t> triBatch;
     for (const auto& batch : gpuModel.batches) {
-        if (batch.submeshLevel != 0 || batch.blendMode >= 2 || batch.batchOpacity < 0.01f ||
-            batch.starLayer || batch.glowCardLike) {
+        const auto batchIndex = static_cast<uint16_t>(&batch - gpuModel.batches.data());
+        // See-through: blended, or not shown at all.
+        if (batch.blendMode >= 2 || batch.batchOpacity < 0.01f || batch.starLayer) {
             continue;
         }
         glm::vec3 albedo = batch.tint;
         float opacity = 1.0f;
+        uint32_t mask = RtScene::kInvalid;
+        uint32_t detail = RtScene::kInvalid;
         if (batch.texture) {
             albedo *= batch.texture->averageColor();
-            if (m2BatchNeedsAlphaTest(static_cast<uint8_t>(batch.blendMode), batch.hasAlpha)) {
+            // What a traced hit is textured by, at the batch's UVs; an
+            // environment-mapped batch has none to read it at.
+            const int coordSource = batch.coordSources & 3;  // 0 UV0, 1 UV1, 2 env
+            if (batch.texture->rtDetail() && coordSource < 2) {
+                detail = rtScene_->addDetail(*batch.texture->rtDetail());
+                if (coordSource == 1) {
+                    const size_t endUv = std::min<size_t>(size_t(batch.indexStart) + batch.indexCount,
+                                                          model.indices.size());
+                    for (size_t i = batch.indexStart; i < endUv; ++i) {
+                        const uint16_t vi = model.indices[i];
+                        if (vi < model.vertices.size()) src.uvs[vi] = model.vertices[vi].texCoords[1];
+                    }
+                }
+            }
+            // Cut out where the shadow map cuts it out: an alpha-key batch,
+            // and on a model whose shadow is drawn in the foliage pass any
+            // batch with alpha (renderShadow's foliage pass binds its
+            // texture and tests it at half).
+            const bool cutout =
+                m2BatchNeedsAlphaTest(static_cast<uint8_t>(batch.blendMode), batch.hasAlpha) ||
+                (gpuModel.shadowWindFoliage && batch.hasAlpha);
+            if (cutout) {
                 opacity = batch.texture->alphaCoverage();
+                const int coordSource = batch.coordSources & 3;  // 0 UV0, 1 UV1, 2 env
+                if (opacity < 1.0f && batch.texture->alphaMask() && coordSource < 2) {
+                    mask = rtScene_->addAlphaMask(*batch.texture->alphaMask());
+                    if (coordSource == 1) {
+                        const size_t endUv = std::min<size_t>(size_t(batch.indexStart) + batch.indexCount,
+                                                              model.indices.size());
+                        for (size_t i = batch.indexStart; i < endUv; ++i) {
+                            const uint16_t vi = model.indices[i];
+                            if (vi < model.vertices.size()) src.uvs[vi] = model.vertices[vi].texCoords[1];
+                        }
+                    }
+                }
             }
         }
         const float surface = packRtSurface(albedo, opacity);
+        // Material flag 0x04: two-sided, no front to be behind.
+        const uint8_t oneSided = (batch.materialFlags & 0x04u) ? 0 : 1;
+        // A lamp's glowing glass - what its light (lampLight) comes out of:
+        // the lamp's own light passes it (kRtFaceLampGlass). Cast by its
+        // faces turned toward the light (rtFixtureFacesOnly), the glass round
+        // the light's point stopped every ray of it with the lights shadowing
+        // themselves (the default), and a lantern lit nothing round it - not
+        // the wall beside a Stratholme street lamp nor Undercity's walls (T658).
+        const uint32_t face = gpuModel.isLamp && glowBatch(batch) ? kRtFaceLampGlass : 0u;
         const size_t end = std::min<size_t>(size_t(batch.indexStart) + batch.indexCount,
                                             model.indices.size());
         for (size_t i = batch.indexStart; i + 2 < end; i += 3) {
@@ -2646,81 +2599,995 @@ void M2Renderer::registerRtModel(M2ModelGPU& gpuModel, const pipeline::M2Model& 
             src.indices.push_back(model.indices[i + 1]);
             src.indices.push_back(model.indices[i + 2]);
             src.surfaces.push_back(surface);
+            triBatch.push_back(batchIndex);
+            src.oneSided.push_back(oneSided);
+            src.masks.push_back(mask);
+            src.details.push_back(detail);
+            src.roomLight.push_back(face);
         }
     }
-    gpuModel.rtMesh = rtScene_->addMesh(std::move(src));
+    if (gpuModel.rtFixture) src.flags |= RtScene::kMeshFixture;
+    if (!animated) {
+        gpuModel.rtMesh = rtScene_->addMesh(std::move(src));
+        // Instances of it made before its mesh (a model loaded while the
+        // tracing was off, then switched on, is done by onRtActive): placed
+        // by the next sync.
+        for (const auto& [mid, gm] : models) {
+            if (&gm == &gpuModel) { rtModelsToResettle_.insert(mid); break; }
+        }
+        return;
+    }
+    // The bones are the loaded model's: a parse given over has none left, and
+    // onRtActive's read-back carries none.
+    if (src.indices.empty() || gpuModel.bones.empty()) return;
+    std::vector<std::array<uint8_t, 4>> boneIdx(model.vertices.size()), boneWgt(model.vertices.size());
+    for (size_t i = 0; i < model.vertices.size(); ++i) {
+        for (int k = 0; k < 4; ++k) {
+            boneIdx[i][k] = model.vertices[i].boneIndices[k];
+            boneWgt[i][k] = model.vertices[i].boneWeights[k];
+        }
+    }
+    // Skinned - a vertex the casting triangles use hangs on more than one
+    // bone: a banner, a flag, cloth - and small enough to skin every frame:
+    // traced as drawn, per vertex (syncRtSkinned), not cut into rigid pieces.
+    {
+        constexpr size_t kMaxSkinnedTriangles = 4000;
+        bool blended = false;
+        for (uint32_t v : src.indices) {
+            int bones = 0;
+            for (int k = 0; k < 4; ++k) bones += boneWgt[v][k] != 0 ? 1 : 0;
+            if (bones > 1) { blended = true; break; }
+        }
+        if (blended && src.indices.size() / 3 <= kMaxSkinnedTriangles) {
+            auto skin = std::make_shared<M2ModelGPU::RtSkin>();
+            skin->bind = std::move(src);
+            skin->boneIdx = std::move(boneIdx);
+            skin->boneWgt = std::move(boneWgt);
+            gpuModel.rtSkin = std::move(skin);
+            return;
+        }
+    }
+    std::vector<int16_t> parents(gpuModel.bones.size());
+    for (size_t b = 0; b < gpuModel.bones.size(); ++b) parents[b] = gpuModel.bones[b].parentBone;
+    constexpr uint32_t kMinPieceTriangles = 16;
+    const auto parts = rt_parts::splitByBone(boneIdx, boneWgt, src.indices, parents, kMinPieceTriangles);
+    // The parts on bones that never move are the model as it stands in every
+    // pose: one mesh, placed with the instance like any unanimated model's
+    // and traced at every distance (syncOne). Only the parts that move are
+    // pieces, placed by their bones near the camera. Cut all into pieces, a
+    // Teldrassil tree - animated for its wisp's turning bone - cast its
+    // trunk and its 260-yard canopy only within 60 yards of the camera, and
+    // the traced sun came through where the canopy stands (T447).
+    std::vector<bool> moves(gpuModel.bones.size(), false);
+    for (size_t b = 0; b < gpuModel.bones.size(); ++b) {
+        const auto& bone = gpuModel.bones[b];
+        moves[b] = bone.translation.hasData() || bone.rotation.hasData() || bone.scale.hasData() ||
+                   (bone.flags & kM2BoneAnyBillboard) != 0;
+    }
+    const std::vector<bool> steady = rt_parts::steadyBones(parents, moves);
+    // The still mesh numbers its vertices once across all its parts, so it
+    // keeps a numbering of its own; each moving piece starts afresh.
+    std::vector<uint32_t> movingRemap(src.positions.size(), RtScene::kInvalid);
+    std::vector<uint32_t> stillRemap(src.positions.size(), RtScene::kInvalid);
+    RtScene::MeshSource still;
+    still.flags = src.flags;
+    for (const auto& part : parts) {
+        const bool partSteady = part.bone < steady.size() && steady[part.bone];
+        RtScene::MeshSource movingPiece;
+        movingPiece.flags = src.flags;
+        RtScene::MeshSource& piece = partSteady ? still : movingPiece;
+        std::vector<uint32_t>& remap = partSteady ? stillRemap : movingRemap;
+        for (uint32_t t : part.triangles) {
+            for (int c = 0; c < 3; ++c) {
+                const uint32_t v = src.indices[t * 3 + c];
+                if (remap[v] == RtScene::kInvalid) {
+                    remap[v] = static_cast<uint32_t>(piece.positions.size());
+                    piece.positions.push_back(src.positions[v]);
+                    piece.normals.push_back(src.normals[v]);
+                    piece.uvs.push_back(src.uvs[v]);
+                }
+                piece.indices.push_back(remap[v]);
+            }
+            piece.surfaces.push_back(src.surfaces[t]);
+            piece.oneSided.push_back(src.oneSided[t]);
+            piece.masks.push_back(src.masks[t]);
+            piece.details.push_back(src.details[t]);
+            // A lamp's glass, on a lantern that sways on its chain too (T664).
+            if (!src.roomLight.empty()) piece.roomLight.push_back(src.roomLight[t]);
+        }
+        if (partSteady) continue;
+        for (uint32_t t : part.triangles) {
+            for (int c = 0; c < 3; ++c) remap[src.indices[t * 3 + c]] = RtScene::kInvalid;
+        }
+        std::vector<uint16_t> batches;
+        for (uint32_t t : part.triangles) {
+            if (t < triBatch.size() && std::find(batches.begin(), batches.end(), triBatch[t]) == batches.end())
+                batches.push_back(triBatch[t]);
+        }
+        const uint32_t mesh = rtScene_->addMesh(std::move(piece));
+        if (mesh != RtScene::kInvalid) gpuModel.rtPieces.push_back({part.bone, mesh, std::move(batches)});
+    }
+    if (!still.indices.empty()) {
+        gpuModel.rtMesh = rtScene_->addMesh(std::move(still));
+        for (const auto& [mid, gm] : models) {
+            if (&gm == &gpuModel) { rtModelsToResettle_.insert(mid); break; }
+        }
+    }
+}
+
+void M2Renderer::onRtActive(bool on) {
+    if (!rtScene_ || !vkCtx_) return;
+    if (!on) {
+        releaseRtSkinned();
+        for (auto& [id, gm] : models) releaseRtModel(gm);
+        for (RtTracking* tr : {&rtStatic_, &rtDynamic_}) {
+            const uint32_t bit = tr == &rtDynamic_ ? RtScene::kDynamicBit : 0u;
+            for (uint32_t slot : tr->owned) rtScene_->removeInstance(slot | bit);
+            *tr = RtTracking{};
+        }
+        rtDynamicOwnerIds_.clear();
+        rtUnsettledIds_.clear();
+        rtModelsToResettle_.clear();
+        for (auto& inst : instances) {
+            inst.rtInstance = RtScene::kInvalid;
+            inst.rtPieceInstances.clear();
+            inst.rtUnsettled = false;
+        }
+        return;
+    }
+    // The models' vertices and indices are on the GPU only: read back in
+    // batches of up to 64 MB, through one host buffer each, and registered
+    // from that, as at load. Their own uploads first, which may be in flight.
+    vkCtx_->waitAllUploads();
+    std::vector<M2ModelGPU*> todo;
+    for (auto& [id, gm] : models) {
+        if (!gm.vertexBuffer || !gm.indexBuffer || gm.vertexCount == 0 || gm.indexCount == 0) continue;
+        if (gm.rtMesh != RtScene::kInvalid || !gm.rtPieces.empty() || gm.rtSkin) continue;
+        todo.push_back(&gm);
+    }
+    constexpr VkDeviceSize kVertexBytes = 18 * sizeof(float);  // loadModel's interleaved vertex
+    constexpr VkDeviceSize kBatchBytes = 64ull << 20;
+    VmaAllocator alloc = vkCtx_->getAllocator();
+    size_t next = 0;
+    while (next < todo.size()) {
+        struct Region {
+            M2ModelGPU* gm;
+            VkDeviceSize vertexAt, indexAt;
+        };
+        std::vector<Region> regions;
+        VkDeviceSize total = 0;
+        while (next < todo.size()) {
+            M2ModelGPU* gm = todo[next];
+            const VkDeviceSize vb = gm->vertexCount * kVertexBytes;
+            const VkDeviceSize ib = (VkDeviceSize(gm->indexCount) * sizeof(uint16_t) + 3) & ~VkDeviceSize(3);
+            if (!regions.empty() && total + vb + ib > kBatchBytes) break;
+            regions.push_back({gm, total, total + vb});
+            total += vb + ib;
+            ++next;
+        }
+        AllocatedBuffer host = createBuffer(alloc, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_GPU_TO_CPU);
+        if (!host.buffer) break;
+        VkCommandBuffer cmd = vkCtx_->beginSingleTimeCommands();
+        for (const Region& r : regions) {
+            const VkBufferCopy v{0, r.vertexAt, r.gm->vertexCount * kVertexBytes};
+            vkCmdCopyBuffer(cmd, r.gm->vertexBuffer, host.buffer, 1, &v);
+            const VkBufferCopy i{0, r.indexAt, VkDeviceSize(r.gm->indexCount) * sizeof(uint16_t)};
+            vkCmdCopyBuffer(cmd, r.gm->indexBuffer, host.buffer, 1, &i);
+        }
+        vkCtx_->endSingleTimeCommands(cmd);
+        void* mapped = nullptr;
+        if (vmaMapMemory(alloc, host.allocation, &mapped) == VK_SUCCESS) {
+            vmaInvalidateAllocation(alloc, host.allocation, 0, VK_WHOLE_SIZE);
+            const auto* bytes = static_cast<const uint8_t*>(mapped);
+            for (const Region& r : regions) {
+                pipeline::M2Model model;
+                model.vertices.resize(r.gm->vertexCount);
+                const auto* f = reinterpret_cast<const float*>(bytes + r.vertexAt);
+                for (uint32_t k = 0; k < r.gm->vertexCount; ++k, f += 18) {
+                    pipeline::M2Vertex& v = model.vertices[k];
+                    v.position = glm::vec3(f[0], f[1], f[2]);
+                    v.normal = glm::vec3(f[3], f[4], f[5]);
+                    v.texCoords[0] = glm::vec2(f[6], f[7]);
+                    v.texCoords[1] = glm::vec2(f[8], f[9]);
+                    for (int b = 0; b < 4; ++b) {
+                        v.boneWeights[b] = static_cast<uint8_t>(std::lround(std::clamp(f[10 + b], 0.0f, 1.0f) * 255.0f));
+                        v.boneIndices[b] = static_cast<uint8_t>(std::lround(std::max(f[14 + b], 0.0f)));
+                    }
+                }
+                model.indices.resize(r.gm->indexCount);
+                std::memcpy(model.indices.data(), bytes + r.indexAt, model.indices.size() * sizeof(uint16_t));
+                registerRtModel(*r.gm, model);
+            }
+            vmaUnmapMemory(alloc, host.allocation);
+        }
+        destroyBuffer(alloc, host);
+    }
+    // Every instance placed afresh (syncRtScene), the lit ones listed.
+    rtModelsToResettle_.clear();
+    rtLitInstances_.clear();
+    for (auto& inst : instances) {
+        inst.rtLit = false;
+        markRtUnsettled(inst);
+        if (inst.cachedModel) noteRtLit(inst, *inst.cachedModel);
+    }
+}
+
+bool M2Renderer::rtModelLit(const M2ModelGPU& model) {
+    return !model.lights.empty() || model.isBrazierOrFire || model.isTorch || model.isLamp ||
+           !model.glowPatches.empty();
+}
+
+void M2Renderer::noteRtLit(M2Instance& inst, const M2ModelGPU& model) {
+    if (inst.rtLit || !rtModelLit(model)) return;
+    inst.rtLit = true;
+    rtLitInstances_.push_back(inst.id);
+}
+
+void M2Renderer::forgetRtLit(M2Instance& inst) {
+    if (!inst.rtLit) return;
+    inst.rtLit = false;
+    auto it = std::find(rtLitInstances_.begin(), rtLitInstances_.end(), inst.id);
+    if (it != rtLitInstances_.end()) {
+        *it = rtLitInstances_.back();
+        rtLitInstances_.pop_back();
+    }
 }
 
 void M2Renderer::releaseRtModel(M2ModelGPU& gpuModel) {
-    if (!rtScene_ || gpuModel.rtMesh == RtScene::kInvalid) return;
+    gpuModel.rtSkin.reset();
+    if (!rtScene_ || (gpuModel.rtMesh == RtScene::kInvalid && gpuModel.rtPieces.empty())) return;
     // Instances of it are normally gone already; any left are dropped here,
     // and the M2Instance that still names one re-registers on the next sync
     // if its model comes back.
-    for (size_t i = 0; i < rtOwned_.size();) {
-        const uint32_t id = rtOwned_[i];
-        if (rtMeshOf_[id] == gpuModel.rtMesh) {
-            rtScene_->removeInstance(id);
-            rtSeen_[id] = 0;
-            rtOwned_[i] = rtOwned_.back();
-            rtOwned_.pop_back();
-        } else {
-            ++i;
+    std::vector<uint32_t> meshes;
+    if (gpuModel.rtMesh != RtScene::kInvalid) meshes.push_back(gpuModel.rtMesh);
+    for (const auto& piece : gpuModel.rtPieces) meshes.push_back(piece.mesh);
+    for (RtTracking* tr : {&rtStatic_, &rtDynamic_}) {
+        const uint32_t bit = tr == &rtDynamic_ ? RtScene::kDynamicBit : 0u;
+        for (size_t i = 0; i < tr->owned.size();) {
+            const uint32_t slot = tr->owned[i];
+            if (std::find(meshes.begin(), meshes.end(), tr->meshOf[slot]) != meshes.end()) {
+                rtScene_->removeInstance(slot | bit);
+                tr->seen[slot] = 0;
+                tr->owned[i] = tr->owned.back();
+                tr->ownedPos[tr->owned[i]] = static_cast<uint32_t>(i);
+                tr->owned.pop_back();
+            } else {
+                ++i;
+            }
         }
     }
-    rtScene_->removeMesh(gpuModel.rtMesh);
+    for (uint32_t mesh : meshes) rtScene_->removeMesh(mesh);
     gpuModel.rtMesh = RtScene::kInvalid;
+    gpuModel.rtPieces.clear();
+}
+
+M2Renderer::RtTracking& M2Renderer::rtTrackingOf(uint32_t rtId) {
+    return RtScene::isDynamic(rtId) ? rtDynamic_ : rtStatic_;
+}
+
+// A slot of the RtScene this renderer placed, out of the scene and out of the
+// tracking now, not at the end of a pass: the event-driven sync has no pass
+// over every instance to find what is gone.
+void M2Renderer::dropRtSlot(uint32_t rtId) {
+    if (rtId == RtScene::kInvalid || !rtScene_) return;
+    RtTracking& tr = rtTrackingOf(rtId);
+    const uint32_t slot = rtId & ~RtScene::kDynamicBit;
+    if (slot >= tr.seen.size() || tr.seen[slot] == 0) return;  // not ours, or gone already
+    rtScene_->removeInstance(rtId);
+    tr.seen[slot] = 0;
+    const uint32_t pos = tr.ownedPos[slot];
+    if (pos < tr.owned.size() && tr.owned[pos] == slot) {
+        const uint32_t moved = tr.owned.back();
+        tr.owned[pos] = moved;
+        tr.ownedPos[moved] = pos;
+        tr.owned.pop_back();
+    }
+}
+
+void M2Renderer::trackRtSlot(uint32_t rtId, uint32_t mesh, uint32_t owner) {
+    RtTracking& tr = rtTrackingOf(rtId);
+    const uint32_t s = rtId & ~RtScene::kDynamicBit;
+    if (s >= tr.seen.size()) {
+        tr.seen.resize(s + 1, 0);
+        tr.meshOf.resize(s + 1, RtScene::kInvalid);
+        tr.ownerOf.resize(s + 1, 0);
+        tr.ownedPos.resize(s + 1, ~0u);
+    }
+    if (tr.seen[s] == 0) {
+        tr.ownedPos[s] = static_cast<uint32_t>(tr.owned.size());
+        tr.owned.push_back(s);
+    }
+    tr.seen[s] = 1;
+    tr.meshOf[s] = mesh;
+    tr.ownerOf[s] = owner;
+}
+
+bool M2Renderer::ownsRtSlot(uint32_t rtId, uint32_t mesh, uint32_t owner) const {
+    const RtTracking& tr = RtScene::isDynamic(rtId) ? rtDynamic_ : rtStatic_;
+    const uint32_t s = rtId & ~RtScene::kDynamicBit;
+    return s < tr.seen.size() && tr.seen[s] != 0 && tr.meshOf[s] == mesh && tr.ownerOf[s] == owner;
+}
+
+uint32_t M2Renderer::rtTrackedMeshOf(uint32_t rtId) const {
+    const RtTracking& tr = RtScene::isDynamic(rtId) ? rtDynamic_ : rtStatic_;
+    const uint32_t s = rtId & ~RtScene::kDynamicBit;
+    return s < tr.meshOf.size() ? tr.meshOf[s] : RtScene::kInvalid;
+}
+
+// An instance going: its slots out of the scene at once.
+void M2Renderer::releaseRtOf(M2Instance& inst) {
+    if (inst.rtInstance != RtScene::kInvalid &&
+        ownsRtSlot(inst.rtInstance, rtTrackedMeshOf(inst.rtInstance), inst.id)) {
+        dropRtSlot(inst.rtInstance);
+    }
+    inst.rtInstance = RtScene::kInvalid;
+    for (uint32_t id : inst.rtPieceInstances) {
+        if (id != RtScene::kInvalid && ownsRtSlot(id, rtTrackedMeshOf(id), inst.id)) dropRtSlot(id);
+    }
+    inst.rtPieceInstances.clear();
+}
+
+void M2Renderer::markRtUnsettled(M2Instance& inst) {
+    if (inst.rtUnsettled) return;
+    inst.rtUnsettled = true;
+    rtUnsettledIds_.push_back(inst.id);
 }
 
 void M2Renderer::syncRtScene() {
     if (!rtScene_ || !rtScene_->isActive()) return;
-    const uint64_t gen = ++rtSyncGeneration_;
-    auto track = [&](uint32_t id, uint32_t mesh) {
-        if (id >= rtSeen_.size()) {
-            rtSeen_.resize(id + 1, 0);
-            rtMeshOf_.resize(id + 1, RtScene::kInvalid);
+    // Event-driven. A walk over every instance - 120 000 in a city, a quarter
+    // a frame - took 5 to 8 ms in a Mulgore forest at the user's clutter, only
+    // to find nearly all of them as they were. An instance is looked at here
+    // while it is unsettled (rtUnsettledIds_): created, fading in, moved, its
+    // model's traced mesh come, the tracing switched on. Once it stands in the
+    // scene as it should, it drops off the list and costs nothing until one
+    // of those puts it back (markRtUnsettled). What moves every frame is kept
+    // in the dynamic level (rtDynamicOwnerIds_), animated models near the
+    // camera in pieces, and an instance that goes takes its slots out at once
+    // (releaseRtOf, from removeInstance(s)).
+    if (!rtModelsToResettle_.empty()) {
+        // A model's traced mesh came (registerRtModel) after instances of it
+        // were made: those instances, once.
+        for (auto& inst : instances) {
+            if (rtModelsToResettle_.count(inst.modelId)) markRtUnsettled(inst);
         }
-        rtSeen_[id] = gen;
-        rtMeshOf_[id] = mesh;
-    };
-    for (auto& inst : instances) {
+        rtModelsToResettle_.clear();
+    }
+    rtAnimatedPieces_ = 0;
+    const bool cachedModelsValid = !spatialIndexDirty_;
+    auto modelOf = [&](const M2Instance& inst) -> const M2ModelGPU* {
+        if (cachedModelsValid) return inst.cachedModel;
         auto it = models.find(inst.modelId);
-        const uint32_t mesh = it != models.end() ? it->second.rtMesh : RtScene::kInvalid;
-        const bool wanted = mesh != RtScene::kInvalid && inst.fade >= 1.0f;
-        // Still ours, not claimed by another instance this pass (a copied
-        // M2Instance carries its original's id), and placing the same mesh.
-        const bool valid = inst.rtInstance != RtScene::kInvalid &&
-                           inst.rtInstance < rtSeen_.size() && rtSeen_[inst.rtInstance] != 0 &&
-                           rtSeen_[inst.rtInstance] != gen && rtMeshOf_[inst.rtInstance] == mesh;
+        return it != models.end() ? &it->second : nullptr;
+    };
+    auto add = [&](M2Instance& inst, uint32_t mesh, bool dynamic) {
+        const glm::mat4 drawn = inst.drawMatrix();
+        inst.rtInstance = dynamic ? rtScene_->addDynamicInstance(mesh, drawn) : rtScene_->addInstance(mesh, drawn);
+        if (inst.rtInstance == RtScene::kInvalid) return;
+        inst.rtMatrix = drawn;
+        trackRtSlot(inst.rtInstance, mesh, inst.id);
+        if (dynamic) rtDynamicOwnerIds_.push_back(inst.id);
+    };
+    // One instance brought to where it should stand; whether it is settled -
+    // nothing left to wait for (a fade, a slot the scene was out of) - after.
+    auto syncOne = [&](M2Instance& inst) -> bool {
+        const M2ModelGPU* model = modelOf(inst);
+        // A fixture that moves is carried, and its light's rays would meet it.
+        if (model && model->rtFixture) {
+            if (inst.rtSeen && inst.rtSeenAt != inst.position) inst.rtMoved = true;
+            inst.rtSeen = true;
+            inst.rtSeenAt = inst.position;
+        }
+        const uint32_t mesh = model ? model->rtMesh : RtScene::kInvalid;
+        // Unseen by its own colour alpha: out, and looked at again each frame
+        // until it shows (rtUnseenWhole).
+        const bool unseen = mesh != RtScene::kInvalid && model->hasAnimation && rtUnseenWhole(*model, inst);
+        const bool wanted = mesh != RtScene::kInvalid && inst.fade >= 1.0f && !inst.rtMoved && !unseen;
+        const bool valid = inst.rtInstance != RtScene::kInvalid && ownsRtSlot(inst.rtInstance, mesh, inst.id);
         if (!wanted) {
-            inst.rtInstance = RtScene::kInvalid;  // an unseen id is removed below
-            continue;
+            if (valid) dropRtSlot(inst.rtInstance);
+            inst.rtInstance = RtScene::kInvalid;
+            if (unseen) return false;
+            // Fading in: looked at again next frame. No mesh, or a moved
+            // fixture: nothing to wait for.
+            return !(mesh != RtScene::kInvalid && inst.fade < 1.0f && !inst.rtMoved);
         }
         if (!valid) {
-            inst.rtInstance = rtScene_->addInstance(mesh, inst.modelMatrix);
-            if (inst.rtInstance == RtScene::kInvalid) continue;
-            inst.rtMatrix = inst.modelMatrix;
-            rtOwned_.push_back(inst.rtInstance);
-            track(inst.rtInstance, mesh);
+            add(inst, mesh, false);
+            return inst.rtInstance != RtScene::kInvalid;
+        }
+        if (inst.rtMatrix != inst.drawMatrix()) {
+            if (RtScene::isDynamic(inst.rtInstance)) {
+                rtScene_->setInstanceTransform(inst.rtInstance, inst.drawMatrix());
+                inst.rtMatrix = inst.drawMatrix();
+            } else {
+                // It moves: a transport, or a doodad riding one. Moved in the
+                // static set it would rebuild the whole city's top level
+                // every frame; it goes to the dynamic one.
+                dropRtSlot(inst.rtInstance);
+                add(inst, mesh, true);
+            }
+        }
+        return true;
+    };
+    {
+        WOWEE_PROFILE_SCOPE("rt: unsettled", Cpu);
+        for (size_t k = 0; k < rtUnsettledIds_.size();) {
+            auto it = instanceIndexById.find(rtUnsettledIds_[k]);
+            bool drop = it == instanceIndexById.end() || it->second >= instances.size();
+            if (!drop) {
+                M2Instance& inst = instances[it->second];
+                if (syncOne(inst)) {
+                    inst.rtUnsettled = false;
+                    drop = true;
+                }
+            }
+            if (drop) {
+                rtUnsettledIds_[k] = rtUnsettledIds_.back();
+                rtUnsettledIds_.pop_back();
+            } else {
+                ++k;
+            }
+        }
+    }
+    // Every frame, what has been seen to move.
+    for (size_t k = 0; k < rtDynamicOwnerIds_.size();) {
+        auto it = instanceIndexById.find(rtDynamicOwnerIds_[k]);
+        if (it == instanceIndexById.end() || it->second >= instances.size() ||
+            instances[it->second].rtInstance == RtScene::kInvalid ||
+            !RtScene::isDynamic(instances[it->second].rtInstance)) {
+            rtDynamicOwnerIds_[k] = rtDynamicOwnerIds_.back();
+            rtDynamicOwnerIds_.pop_back();
             continue;
         }
-        if (inst.rtMatrix != inst.modelMatrix) {
-            rtScene_->setInstanceTransform(inst.rtInstance, inst.modelMatrix);
-            inst.rtMatrix = inst.modelMatrix;
-        }
-        track(inst.rtInstance, mesh);
+        syncOne(instances[it->second]);
+        ++k;
     }
-    for (size_t i = 0; i < rtOwned_.size();) {
-        const uint32_t id = rtOwned_[i];
-        if (rtSeen_[id] != gen) {
-            rtScene_->removeInstance(id);
-            rtSeen_[id] = 0;
-            rtOwned_[i] = rtOwned_.back();
-            rtOwned_.pop_back();
-        } else {
-            ++i;
+
+    // The animated models near the camera, piece by piece as their bones
+    // hold them this frame. Nearer than this they cast; the bones of those
+    // farther are not kept up to date anyway unless they are in view.
+    WOWEE_PROFILE_SCOPE("rt: animated doodads", Cpu);
+    constexpr float kAnimatedCastRadius = 60.0f;
+    constexpr float kFadingCastRadius = 250.0f;
+    constexpr uint32_t kMaxAnimatedPieces = 3000;
+    // A fixture farther out - a brazier, a lamp post: a model carrying its own
+    // light - still stands in the scene, its pieces where its pose last put
+    // them (its bind pose if it never had one), placed once and left. Its
+    // light reaches as far as the traced lights go, and its own faces stop
+    // that light from every distance alike: dropped at 60 yards, the Durotar
+    // brazier's light went out past its bowl onto the floor round its post
+    // from farther, and under the bowl's shadow nearer (U24).
+    constexpr uint32_t kMaxFarFixturePieces = 3000;
+    uint32_t farFixturePieces = 0;
+    for (size_t idx : animatedInstanceIndices_) {
+        if (idx >= instances.size()) continue;
+        M2Instance& inst = instances[idx];
+        const M2ModelGPU* model = modelOf(inst);
+        const glm::vec3 d = inst.position - cachedCamPos_;
+        // Unseen by its own colour alpha (rtUnseenWhole): no pieces, and its
+        // still mesh out by syncOne.
+        const bool unseen = model && (!model->rtPieces.empty() || model->rtMesh != RtScene::kInvalid) &&
+                            rtUnseenWhole(*model, inst);
+        if (unseen && inst.rtInstance != RtScene::kInvalid) markRtUnsettled(inst);
+        const bool placeable =
+            model && !model->rtPieces.empty() && inst.fade >= 1.0f && !inst.rtMoved && !unseen;
+        // A model whose pieces fade - a destroyed building's collapse - is
+        // traced as it falls from farther: its own shadow is the event, and
+        // a siege engine watches it from catapult range (T672).
+        const float castRadius = model && rtFades(*model) ? kFadingCastRadius : kAnimatedCastRadius;
+        const bool wanted = placeable && !inst.boneMatrices.empty() &&
+                            glm::dot(d, d) < castRadius * castRadius &&
+                            rtAnimatedPieces_ + model->rtPieces.size() <= kMaxAnimatedPieces;
+        if (!wanted && placeable && model->rtFixture &&
+            farFixturePieces + model->rtPieces.size() <= kMaxFarFixturePieces) {
+            inst.rtPieceInstances.resize(model->rtPieces.size(), RtScene::kInvalid);
+            for (size_t i = 0; i < model->rtPieces.size(); ++i) {
+                const auto& piece = model->rtPieces[i];
+                uint32_t& id = inst.rtPieceInstances[i];
+                if (id != RtScene::kInvalid && ownsRtSlot(id, piece.mesh, inst.id)) continue;
+                id = rtScene_->addDynamicInstance(piece.mesh, rtSteadyCarried(*model, inst, piece.bone));
+                if (id != RtScene::kInvalid) trackRtSlot(id, piece.mesh, inst.id);
+            }
+            farFixturePieces += static_cast<uint32_t>(model->rtPieces.size());
+            continue;
         }
+        if (!wanted) {
+            for (uint32_t id : inst.rtPieceInstances) {
+                if (id != RtScene::kInvalid && ownsRtSlot(id, rtTrackedMeshOf(id), inst.id)) dropRtSlot(id);
+            }
+            inst.rtPieceInstances.clear();
+            continue;
+        }
+        inst.rtPieceInstances.resize(model->rtPieces.size(), RtScene::kInvalid);
+        const bool fades = rtFades(*model);
+        for (size_t i = 0; i < model->rtPieces.size(); ++i) {
+            const auto& piece = model->rtPieces[i];
+            uint32_t& id = inst.rtPieceInstances[i];
+            // A piece whose every batch is at alpha zero this frame is not
+            // drawn, and casts nothing (T672: the collapse's pieces fading
+            // as they fall).
+            if (fades && !piece.batches.empty() &&
+                std::all_of(piece.batches.begin(), piece.batches.end(),
+                            [&](uint16_t b) { return rtBatchUnseen(*model, inst, b); })) {
+                if (id != RtScene::kInvalid && ownsRtSlot(id, piece.mesh, inst.id)) dropRtSlot(id);
+                id = RtScene::kInvalid;
+                continue;
+            }
+            const glm::mat4 m = rtSteadyCarried(*model, inst, piece.bone);
+            if (id != RtScene::kInvalid && ownsRtSlot(id, piece.mesh, inst.id)) {
+                rtScene_->setInstanceTransform(id, m);
+            } else {
+                id = rtScene_->addDynamicInstance(piece.mesh, m);
+                if (id == RtScene::kInvalid) continue;
+                trackRtSlot(id, piece.mesh, inst.id);
+            }
+        }
+        rtAnimatedPieces_ += static_cast<uint32_t>(model->rtPieces.size());
+    }
+
+    syncRtSkinned();
+}
+
+// The skinned models near the camera (M2ModelGPU::rtSkin): each traced in
+// this frame's pose, every vertex by its bones as m2.vert draws it, in a mesh
+// made for this frame and built before this frame's trace (RtScene::addMesh,
+// urgent). The last frame's mesh and instance go as this frame's come, so no
+// pose but this frame's is ever in the scene: cut into rigid pieces, a
+// banner's pieces stood out of the waving cloth and shadowed it from the deck
+// lanterns in hard bands that came and went (the Thundercaller at Tirisfal).
+void M2Renderer::syncRtSkinned() {
+    ++rtSkinFrame_;
+    constexpr float kSkinCastRadius = 60.0f;  // as the rigid pieces'
+    constexpr size_t kSkinTrianglesPerFrame = 40000;
+    size_t triangles = 0;
+    const bool cachedModelsValid = !spatialIndexDirty_;
+    for (size_t idx : animatedInstanceIndices_) {
+        if (idx >= instances.size()) continue;
+        M2Instance& inst = instances[idx];
+        const M2ModelGPU* model = cachedModelsValid ? inst.cachedModel : nullptr;
+        if (!cachedModelsValid) {
+            if (auto it = models.find(inst.modelId); it != models.end()) model = &it->second;
+        }
+        if (!model || !model->rtSkin) continue;
+        const auto& skin = *model->rtSkin;
+        const glm::vec3 d = inst.position - cachedCamPos_;
+        const size_t tris = skin.bind.indices.size() / 3;
+        if (inst.fade < 1.0f || inst.rtMoved || inst.boneMatrices.empty() ||
+            glm::dot(d, d) >= kSkinCastRadius * kSkinCastRadius || triangles + tris > kSkinTrianglesPerFrame ||
+            rtUnseenWhole(*model, inst)) {
+            continue;  // let go below
+        }
+        RtScene::MeshSource src = skin.bind;
+        const size_t boneCount = inst.boneMatrices.size();
+        for (size_t v = 0; v < src.positions.size() && v < skin.boneIdx.size(); ++v) {
+            glm::mat4 m(0.0f);
+            float total = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                const float w = static_cast<float>(skin.boneWgt[v][k]) / 255.0f;
+                if (w <= 0.0f) continue;
+                const size_t b = std::min<size_t>(skin.boneIdx[v][k], boneCount - 1);
+                m += inst.boneMatrices[b] * w;
+                total += w;
+            }
+            if (total <= 0.0f) continue;
+            src.positions[v] = glm::vec3(m * glm::vec4(src.positions[v], 1.0f));
+            if (v < src.normals.size()) {
+                const glm::vec3 n = glm::mat3(m) * src.normals[v];
+                const float len = glm::length(n);
+                if (len > 1e-6f) src.normals[v] = n / len;
+            }
+        }
+        const uint32_t mesh = rtScene_->addMesh(std::move(src), /*urgent=*/true);
+        if (mesh == RtScene::kInvalid) continue;
+        const uint32_t instance = rtScene_->addDynamicInstance(mesh, inst.drawMatrix());
+        if (instance == RtScene::kInvalid) {
+            rtScene_->removeMesh(mesh);
+            continue;
+        }
+        triangles += tris;
+        RtSkinned& entry = rtSkinned_[inst.id];
+        // The last frame's pose goes as this frame's comes.
+        if (entry.instance != RtScene::kInvalid) rtScene_->removeInstance(entry.instance);
+        if (entry.mesh != RtScene::kInvalid) rtScene_->removeMesh(entry.mesh);
+        entry.mesh = mesh;
+        entry.instance = instance;
+        entry.frame = rtSkinFrame_;
+    }
+    // Not skinned this frame - out of reach, faded, gone: not in the scene.
+    for (auto it = rtSkinned_.begin(); it != rtSkinned_.end();) {
+        if (it->second.frame == rtSkinFrame_) {
+            ++it;
+            continue;
+        }
+        if (it->second.instance != RtScene::kInvalid) rtScene_->removeInstance(it->second.instance);
+        if (it->second.mesh != RtScene::kInvalid) rtScene_->removeMesh(it->second.mesh);
+        it = rtSkinned_.erase(it);
+    }
+}
+
+void M2Renderer::releaseRtSkinned() {
+    if (rtScene_) {
+        for (auto& [id, e] : rtSkinned_) {
+            if (e.instance != RtScene::kInvalid) rtScene_->removeInstance(e.instance);
+            if (e.mesh != RtScene::kInvalid) rtScene_->removeMesh(e.mesh);
+        }
+    }
+    rtSkinned_.clear();
+}
+
+
+
+void M2Renderer::pushAlongParticles(const rt_lights::PointLight& light, const M2ModelGPU& model,
+                                    const M2Instance& inst, std::vector<rt_lights::PointLight>& out) const {
+    // A model's own light - an M2 light, a lamp's, a fire's - shines while
+    // its particles emit (emission): it is their light, and it is placed as a
+    // particle light is (rt_particle_lights.hpp, the Debug Glow "Point
+    // lights per particle light", N): N lights along the mean path of the
+    // emitters that are on, spaced evenly from the emitter to the
+    // particles' mean end - at N = 1 the one light at the middle of the
+    // path, the user's decision - the first the strongest, together the one
+    // light's colour. Its flame emitters' paths where it has any (blending 3
+    // and 4, as flameCentre takes them) - not its smoke's, which gives no
+    // light - else all of them that are on; the light shared out over them
+    // equally. A model with no emitter on - a lamp that only glows - keeps
+    // its light where the model gives it.
+    const int n = particleLightsPerEmitter_;
+    if (model.particleEmitters.empty()) {
+        out.push_back(light);
+        return;
+    }
+    const auto on = [&](const pipeline::M2ParticleEmitter& em) {
+        if (!em.enabled) return false;
+        return m2_track::sampleFloat(em.enabledTrack, inst.currentSequenceIndex, inst.animTime,
+                                     inst.globalSequenceTime, model.globalSequenceDurations, 1.0f) >= 0.5f;
+    };
+    bool anyFlame = false;
+    for (const auto& em : model.particleEmitters) anyFlame = anyFlame || (on(em) && rt_lights::isFlameEmitter(em));
+    std::vector<ParticleMeanPath> paths;
+    std::vector<size_t> pathEmitter;
+    for (size_t ei = 0; ei < model.particleEmitters.size(); ++ei) {
+        const auto& em = model.particleEmitters[ei];
+        if (!on(em) || (anyFlame && !rt_lights::isFlameEmitter(em))) continue;
+        if (auto path = particleMeanPath(inst, model, ei)) {
+            paths.push_back(*path);
+            pathEmitter.push_back(ei);
+        }
+    }
+    if (paths.empty()) {
+        if (rtNoteNow_) rtNoteNow_->noEmitterOn = true;
+        out.push_back(light);
+        return;
+    }
+    if (rtNoteNow_)
+        rtNoteNow_->flamePaths = std::max(rtNoteNow_->flamePaths, static_cast<uint16_t>(paths.size()));
+    const std::vector<float> weights = rt_lights::particleLightWeights(n);
+    const float share = 1.0f / static_cast<float>(paths.size());
+    // Parts in one place are one light, summed (rt_lights::addSplitPart);
+    // one too faint for the trace (selectLights) gives its share to its
+    // path's first - so all of them together stay the one light.
+    const size_t splitFirst = out.size();
+    for (size_t pi = 0; pi < paths.size(); ++pi) {
+        const ParticleMeanPath& path = paths[pi];
+        const auto& em = model.particleEmitters[pathEmitter[pi]];
+        // The flame's own size in the world (rt_lights::flameVolumeAt), for a
+        // flame's path only: its area by the emitter's world matrix, a
+        // particle's half size by it where flagged 0x20 (as the particles
+        // are drawn).
+        const float frameScale = glm::length(glm::vec3(path.toWorld[0]));
+        const float sizeScale = (em.flags & 0x20) ? frameScale : 1.0f;
+        const auto track = [&](const pipeline::M2AnimationTrack& t) {
+            return m2_track::sampleFloat(t, inst.currentSequenceIndex, inst.animTime, inst.globalSequenceTime,
+                                         model.globalSequenceDurations, 0.0f);
+        };
+        const float areaL = std::fabs(track(em.emissionAreaLength));
+        const float areaW = std::fabs(track(em.emissionAreaWidth));
+        const float areaHalf = (em.emitterType == 2 ? std::max(areaL, areaW)
+                                : em.emitterType == 1 ? 0.5f * std::max(areaL, areaW) : 0.0f) * frameScale;
+        const auto halfSize = [&](float age) {
+            const float lifeShare = path.life > 0.0f ? age / path.life : 0.0f;
+            return rt_lights::overLife(em.particleScale.timestamps, em.particleScale.floatValues, lifeShare, 1.0f) *
+                   sizeScale;
+        };
+        const auto at = [&](float age) { return path.at(age); };
+        std::optional<size_t> anchor;
+        for (int k = 0; k < static_cast<int>(weights.size()); ++k) {
+            rt_lights::PointLight part = light;
+            const float age = rt_lights::particleLightAge(k, static_cast<int>(weights.size()), path.life);
+            part.position = path.at(age);
+            part.color = light.color * (weights[static_cast<size_t>(k)] * share);
+            if (rt_lights::isFlameEmitter(em)) {
+                const rt_lights::FlameVolume v = rt_lights::flameVolumeAt(at, halfSize, areaHalf, age, path.life);
+                part.flameRadius = v.radius;
+                part.flameRise = v.rise;
+            }
+            const size_t before = out.size();
+            const size_t at = rt_lights::addSplitPart(out, splitFirst, anchor, part);
+            if (rtNoteNow_ && out.size() == before) ++rtNoteNow_->partsSummed;
+            if (!anchor) anchor = at;
+        }
+    }
+}
+
+namespace {
+/// The lights pushed while it lives, from where it was made on, as one
+/// source's (PointLight::group), each with its place among them.
+struct SourceTag {
+    std::vector<rt_lights::PointLight>& out;
+    size_t first;
+    uint32_t group;
+    SourceTag(std::vector<rt_lights::PointLight>& lights, uint32_t g) : out(lights), first(lights.size()), group(g) {}
+    SourceTag(const SourceTag&) = delete;
+    SourceTag& operator=(const SourceTag&) = delete;
+    ~SourceTag() {
+        for (size_t k = first; k < out.size(); ++k) {
+            out[k].group = group;
+            out[k].groupPart = static_cast<uint32_t>(k - first);
+        }
+    }
+};
+}  // namespace
+
+void M2Renderer::collectRtLights(const glm::vec3& eye, float range,
+                                 std::vector<rt_lights::PointLight>& out) const {
+    for (uint32_t id : rtLitInstances_) {
+        auto found = instanceIndexById.find(id);
+        if (found == instanceIndexById.end() || found->second >= instances.size()) continue;
+        const M2Instance& inst = instances[found->second];
+        const M2ModelGPU* model = inst.cachedModel;
+        if (!model) continue;
+        // Whatever lights this instance gives, one source (U21): the group
+        // and each one's place in it, set as the iteration ends.
+        const SourceTag tag(out, rt_lights::m2SourceGroup(inst.id));
+        // The model's own reach plus what its lights could add to it.
+        const float reach = range + model->boundRadius * inst.scale + 30.0f;
+        const glm::vec3 d = inst.position - eye;
+        if (glm::dot(d, d) > reach * reach) continue;
+        // The source's note for rt_lights (setRtSourceNotes), written below
+        // and by pushAlongParticles.
+        rtNoteNow_ = nullptr;
+        if (rtNotesOn_) {
+            rtNoteNow_ = &rtNotes_[rt_lights::m2SourceGroup(inst.id)];
+            *rtNoteNow_ = {};
+            rtNoteNow_->position = inst.position;
+            rtNoteNow_->modelLights = static_cast<uint16_t>(model->lights.size());
+        }
+        const float fade = std::clamp(inst.fade, 0.0f, 1.0f);
+        // The pulse of a glow card's bone (rt_glow_pulse.hpp): the area the
+        // bone's matrix, with its parents', draws it at this frame.
+        const auto pulseOf = [&](uint32_t bone) {
+            return bone < inst.boneMatrices.size()
+                       ? rt_lights::scaledPulse(rt_lights::boneAreaFactor(inst.boneMatrices[bone]), rtGlowPulseStrength_)
+                       : 1.0f;
+        };
+        // The light a model gives of its own (a lamp's, a fire's, an M2
+        // light whose tracks hold still) follows its card's pulse.
+        const float cardPulse = model->glowPulseBone != ~0u ? pulseOf(model->glowPulseBone) : 1.0f;
+        // Every light here shines only while its source shows that it emits
+        // (emission): its particles, or its glowing surface. Glow patches
+        // below carry the same rule batch by batch.
+        if ((model->isLamp || !model->lights.empty()) && !emission(*model, inst).any()) {
+            if (rtNoteNow_) rtNoteNow_->notShown = true;
+            continue;
+        }
+        if (model->lights.empty() && model->isLamp) {
+            // A lamp with no light of its own (rt_lights::lampLight).
+            // Where the bones hold the glass this frame (a lantern swings).
+            rt_lights::PointLight l = rt_lights::lampLight(
+                model->lampLocal, rtSteadyCarried(*model, inst, model->lampBone));
+            // A lamp with particles - a brazier's flames, a candle's - gives
+            // its light among them (rt_lights::particleCloudOffset), its
+            // flames' where it has any: Camp Narache's tauren lamp posts lit
+            // the ground from their foot.
+            if (!model->flameClouds.empty()) {
+                if (const auto flame = rt_lights::flameCentre(
+                        model->particleEmitters,
+                        [&](uint32_t bone) { return rtSteadyCarried(*model, inst, bone); },
+                        &model->flameClouds)) {
+                    l.position = *flame;
+                }
+            }
+            // In the colour of its glass and flames (rt_lights::lampColor).
+            l.color *= lampTint(*model) * fade * cardPulse;
+            l.cardPulse = cardPulse;
+            l.fixtureFacesOnly = model->lampEnclosed;
+            // A lamp of a WMO interior is in the interior's baked colours
+            // already: there it only casts its shadows (PointLight::baked).
+            // Not a game object's: a server's object (Hallow's End's lit
+            // pumpkins in Undercity) was never in the bake, so it adds its light.
+            l.baked = inst.interiorLit && !inst.isGameObject;
+            pushAlongParticles(l, *model, inst, out);
+            continue;
+        }
+        if (model->lights.empty() && (model->isBrazierOrFire || model->isTorch)) {
+            // A fire with no light of its own (rt_lights::fireLight), while
+            // it burns (emission).
+            if (!emission(*model, inst).any()) {
+                if (rtNoteNow_) rtNoteNow_->notShown = true;
+                continue;
+            }
+            const glm::vec3 bmin = model->hasVertexBox ? model->vertexBoxMin : model->boundMin;
+            const glm::vec3 bmax = model->hasVertexBox ? model->vertexBoxMax : model->boundMax;
+            rt_lights::PointLight l = rt_lights::fireLight(bmin, bmax, inst.modelMatrix, model->isTorch,
+                                                           inst.globalSequenceTime,
+                                                           rt_lights::lightPhaseRadians(glm::vec3(inst.modelMatrix[3])),
+                                                           rtFireFlickerStrength_);
+            // In the colour of its own flames (rt_fire_color.hpp), as strong as
+            // what of them is drawn this moment (visibleFlameShare: the
+            // twinkle's sizes; the user's answer to V417).
+            // WOWEE_RT_FLAME_SHARE=0: the share left at 1, to tell whether
+            // it is what makes fires' light jump (T443) or fall off near (U24).
+            static const bool flameShare = core::envFlagEnabled("WOWEE_RT_FLAME_SHARE", true);
+            l.flameShare = flameShare ? rt_lights::visibleFlameShare(model->particleEmitters, inst.fxView().particles) : 1.0f;
+            l.color *= fireTint(*model) * l.flameShare;
+            // At its flames where it has any (rt_lights::flameCentre).
+            if (const auto flame = rt_lights::flameCentre(
+                    model->particleEmitters,
+                    [&](uint32_t bone) { return rtSteadyCarried(*model, inst, bone); },
+                    &model->flameClouds)) {
+                l.position = *flame;
+            }
+            l.color *= fade * cardPulse;
+            l.cardPulse = cardPulse;
+            pushAlongParticles(l, *model, inst, out);
+            continue;
+        }
+        if (model->lights.empty()) {
+            // What glows of it (M2ModelGPU::glowPatches): a light at each
+            // patch, its colour times its batch's colour and transparency
+            // where those move.
+            const size_t firstOfInstance = out.size();
+            const float scale2 = glm::dot(glm::vec3(inst.modelMatrix[0]), glm::vec3(inst.modelMatrix[0]));
+            for (const rt_lights::GlowPatch& patch : model->glowPatches) {
+                glm::vec3 color = patch.color * fade;
+                if (patch.bone < model->pulsingBones.size() && model->pulsingBones[patch.bone]) {
+                    color *= pulseOf(patch.bone);
+                }
+                if (patch.animatedBatch < model->batches.size()) {
+                    const glm::vec4 mul = batchColorMul(*model, model->batches[patch.animatedBatch],
+                                                        inst.currentSequenceIndex, inst.animTime,
+                                                        inst.globalSequenceTime);
+                    if (mul.a >= 0.0f) {
+                        // Debug Glow, "Glow colour animation strength": the
+                        // swing about the tracks' own means scaled.
+                        glm::vec4 m = mul;
+                        if (rtGlowAnimationStrength_ != 1.0f) {
+                            const glm::vec4 mean = batchColorMulMean(*model, model->batches[patch.animatedBatch],
+                                                                     inst.currentSequenceIndex);
+                            m = glm::vec4(rt_lights::scaledAboutMean(glm::vec3(mul), glm::vec3(mean),
+                                                                     rtGlowAnimationStrength_),
+                                          rt_lights::scaledAboutMean(mul.a, mean.a, rtGlowAnimationStrength_));
+                        }
+                        color *= glm::vec3(m) * m.a;
+                    }
+                }
+                const glm::mat4 carried = rtSteadyCarried(*model, inst, patch.bone);
+                rt_lights::PointLight l = rt_lights::glowLight(glm::vec3(carried * glm::vec4(patch.centre, 1.0f)), color,
+                                                               patch.area * scale2, rt_lights::Source::Emissive,
+                                                               std::sqrt(scale2));
+                // Inside, the glow is in the baked colours as a lamp's is -
+                // a doodad's, not a game object's.
+                l.baked = inst.interiorLit && !inst.isGameObject;
+                // Patches a bone carries stand where it does: one glow, not
+                // several in one place.
+                auto same = std::find_if(out.begin() + static_cast<std::ptrdiff_t>(firstOfInstance), out.end(),
+                                         [&](const rt_lights::PointLight& o) {
+                                             return rt_lights::coincide(o.position, l.position);
+                                         });
+                if (same != out.end()) {
+                    if (rtNoteNow_) ++rtNoteNow_->partsSummed;
+                    same->color += l.color;
+                    same->attenuationEnd = std::max(same->attenuationEnd, l.attenuationEnd);
+                    same->attenuationStart = std::max(same->attenuationStart, l.attenuationStart);
+                } else {
+                    out.push_back(l);
+                }
+            }
+            // The model's patches together no stronger than its emitters may
+            // be (user decision 2026-11-29, rt_lights::capModelGlow).
+            rt_lights::capModelGlow(out, firstOfInstance);
+            continue;
+        }
+        for (const auto& light : model->lights) {
+            // On a billboard bone, carried as rtSteadyCarried has it - the
+            // pose given as the model's matrix, with no bones to add to it.
+            const bool turned = light.bone >= 0 && static_cast<size_t>(light.bone) < model->billboardOwner.size() &&
+                                model->billboardOwner[static_cast<size_t>(light.bone)] != ~0u;
+            static const std::vector<glm::mat4> kNoBones;
+            auto l = rt_lights::evaluateM2Light(
+                light, inst.currentSequenceIndex, inst.animTime, inst.globalSequenceTime,
+                model->globalSequenceDurations,
+                turned ? rtSteadyCarried(*model, inst, static_cast<uint32_t>(light.bone)) : inst.modelMatrix,
+                turned ? kNoBones : inst.boneMatrices, rtModelFlickerStrength_, inst.animDuration,
+                rt_lights::lightPhaseMs(glm::vec3(inst.modelMatrix[3])));
+            if (!l) {
+                if (rtNoteNow_) ++rtNoteNow_->lightsOff;
+                continue;
+            }
+            l->color *= fade;
+            // A light whose own colour and strength hold still pulses with
+            // its glow card (rt_glow_pulse.hpp).
+            if (cardPulse != 1.0f && !rt_lights::trackMoves(light.diffuseColor) &&
+                !rt_lights::trackMoves(light.diffuseIntensity)) {
+                l->color *= cardPulse;
+                l->cardPulse = cardPulse;
+            }
+            // Carried: it meets the fixtures, as a character's own lights do.
+            l->carried = inst.rtMoved;
+            pushAlongParticles(*l, *model, inst, out);
+        }
+    }
+    rtNoteNow_ = nullptr;
+    // The particle emitters' (prepareM2Particles), within the range.
+    for (const rt_lights::PointLight& l : rtParticleLights_) {
+        if (glm::length(l.position - eye) - l.attenuationEnd > range) continue;
+        out.push_back(l);
     }
 }
 
 } // namespace rendering
 } // namespace wowee
+
+namespace wowee {
+namespace rendering {
+
+void M2Renderer::memoryReport(std::vector<MemoryEntry>& out) const {
+    VmaAllocator alloc = vkCtx_ ? vkCtx_->getAllocator() : VK_NULL_HANDLE;
+    uint64_t gpu = 0, anim = 0, particles = 0, collision = 0, other = 0, ubo = 0;
+    size_t ubos = 0;
+    for (const auto& [id, m] : models) {
+        (void)id;
+        gpu += allocationBytes(alloc, m.vertexAlloc) + allocationBytes(alloc, m.indexAlloc);
+        for (const auto& b : m.batches) {
+            if (b.materialUBOAlloc) {
+                ubo += allocationBytes(alloc, b.materialUBOAlloc);
+                ++ubos;
+            }
+        }
+        anim += bonesBytes(m.bones) + vectorBytes(m.sequences) + tracksBytes(m.colorRGBTracks) +
+                tracksBytes(m.colorAlphaTracks) + tracksBytes(m.textureWeightTracks) +
+                vectorBytes(m.globalSequenceDurations) + vectorBytes(m.textureTransforms);
+        for (const auto& tt : m.textureTransforms) {
+            anim += trackBytes(tt.translation) + trackBytes(tt.rotation) + trackBytes(tt.scale);
+        }
+        particles += emittersBytes(m.particleEmitters) + vectorBytes(m.ribbonEmitters) +
+                     vectorBytes(m.particleSplines);
+        for (const auto& r : m.ribbonEmitters) {
+            particles += trackBytes(r.colorTrack) + trackBytes(r.alphaTrack) +
+                         trackBytes(r.heightAboveTrack) + trackBytes(r.heightBelowTrack) +
+                         trackBytes(r.visibilityTrack) + trackBytes(r.texSlotTrack);
+        }
+        const auto& c = m.collision;
+        collision += vectorBytes(m.pickMesh.vertices) + vectorBytes(m.pickMesh.indices);
+        collision += vectorBytes(c.vertices) + vectorBytes(c.indices) + vectorBytes(c.normals) +
+                     vectorBytes(c.triBounds) + vectorBytes(c.cellFloorTris) + vectorBytes(c.cellWallTris);
+        for (const auto& cell : c.cellFloorTris) collision += vectorBytes(cell);
+        for (const auto& cell : c.cellWallTris) collision += vectorBytes(cell);
+        other += vectorBytes(m.batches) + vectorBytes(m.attachments) + vectorBytes(m.lights) +
+                 vectorBytes(m.glowPatches) + vectorBytes(m.rtPieces) + vectorBytes(m.events);
+    }
+    uint64_t inst = vectorBytes(instances);
+    for (const auto& i : instances) inst += vectorBytes(i.boneMatrices) + vectorBytes(i.rtPieceInstances);
+    char name[192];
+    std::snprintf(name, sizeof(name), "Doodad models (%zu): geometry", models.size());
+    out.push_back({name, gpu, 0});
+    std::snprintf(name, sizeof(name), "Doodad material buffers (%zu, host-visible)", ubos);
+    out.push_back({name, ubo, 0});
+    out.push_back({"Doodad models: animation", 0, anim});
+    out.push_back({"Doodad models: particles and ribbons", 0, particles});
+    out.push_back({"Doodad models: collision", 0, collision});
+    out.push_back({"Doodad models: batches and the rest", 0, other});
+    std::snprintf(name, sizeof(name), "Doodad instances (%zu)", instances.size());
+    out.push_back({name, 0, inst});
+    std::snprintf(name, sizeof(name), "Doodad textures (%zu)", textureCache.size());
+    out.push_back({name, static_cast<uint64_t>(textureCacheBytes_), 0});
+    std::snprintf(name, sizeof(name),
+                  "Doodad textures evicted (idle 5+ min) %llu, %.1f MB in all, read again on the main thread %llu",
+                  static_cast<unsigned long long>(idleTrimEvicted_), idleTrimEvictedBytes_ / (1024.0 * 1024.0),
+                  static_cast<unsigned long long>(idleTrimMainThreadRereads_));
+    out.push_back({name, 0, 0});
+}
+
+}  // namespace rendering
+}  // namespace wowee

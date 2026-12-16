@@ -20,29 +20,8 @@
 #include "rendering/m2_blend_mode.hpp"
 
 using wowee::rendering::m2BatchNeedsAlphaTest;
-using wowee::rendering::m2BatchWantsColorKey;
 using wowee::rendering::m2BlendIsAdditive;
-using wowee::rendering::m2UseFoliageCull;
-
-TEST_CASE("foliage culling respects the material, transform and pass", "[m2]") {
-    // The Storm Peaks snow trees in the Icecrown recording use flags=0,
-    // blend 1 for their needles and blend 0 for their trunks.
-    CHECK(m2UseFoliageCull(true, true, false, true, true, 0, 1));
-    CHECK(m2UseFoliageCull(true, true, false, true, true, 0, 0));
-    CHECK(m2UseFoliageCull(true, true, false, true, true, 0x01, 1));
-    CHECK_FALSE(m2UseFoliageCull(false, true, false, true, true, 0, 1));
-    CHECK_FALSE(m2UseFoliageCull(true, false, false, true, true, 0, 1));
-    CHECK_FALSE(m2UseFoliageCull(true, true, true, true, true, 0, 1));
-    CHECK_FALSE(m2UseFoliageCull(true, true, false, false, true, 0, 1));
-    CHECK_FALSE(m2UseFoliageCull(true, true, false, true, false, 0, 1));
-    // Grizzly Hills and Silverpine have foliage materials with the two-sided
-    // flag set; other material bits must not mask it.
-    CHECK_FALSE(m2UseFoliageCull(true, true, false, true, true, 0x04, 1));
-    CHECK_FALSE(m2UseFoliageCull(true, true, false, true, true, 0x05, 1));
-    CHECK_FALSE(m2UseFoliageCull(true, true, false, true, true, 0, 2));
-    CHECK_FALSE(m2UseFoliageCull(true, true, false, true, true, 0, 3));
-    CHECK_FALSE(m2UseFoliageCull(true, true, false, true, true, 0, 256));
-}
+using wowee::rendering::m2BlendIsModulate;
 
 TEST_CASE("the Orgrimmar bonfire's glow card is not alpha tested", "[m2]") {
     // Blend mode 4, no alpha channel: the case that showed it.
@@ -61,23 +40,18 @@ TEST_CASE("no additive batch is alpha tested", "[m2]") {
     }
 }
 
-TEST_CASE("alpha key is tested where there is alpha to key on", "[m2]") {
+TEST_CASE("alpha key is tested, whatever the texture", "[m2]") {
+    // The 3.3.5a client sets the alpha reference from the blend mode alone. An
+    // alpha-key texture with no alpha passes the test everywhere, so testing it
+    // costs nothing and decides nothing.
     CHECK(m2BatchNeedsAlphaTest(1, true));
-    // And not where there is none. Every texel passes a test against an alpha
-    // that is 1 everywhere, so the test decides nothing - but it still puts
-    // the batch on the cutout pipeline and its alpha-to-coverage. Tirisfal's
-    // canopy trunks are drawn alpha-keyed over a DXT1 texture with no
-    // punch-through block in it; the one of the seven whose trunk is plain
-    // opaque is the one that renders right.
-    CHECK_FALSE(m2BatchNeedsAlphaTest(1, false));
+    CHECK(m2BatchNeedsAlphaTest(1, false));
 }
 
-TEST_CASE("a blended batch with no alpha still falls back to cutout",
-          "[m2]") {
-    // The reason the rule existed. Blending by an alpha that is 1 everywhere
-    // draws the quad solid, so testing gives the silhouette a chance.
-    CHECK(m2BatchNeedsAlphaTest(2, false));
-    // With a real alpha channel it blends, as authored.
+TEST_CASE("a blended batch is blended, not cut out", "[m2]") {
+    // The client blends a mode-2 batch whatever its texture: without alpha
+    // that is an alpha of 1, which is opaque, and it does not cut it out.
+    CHECK_FALSE(m2BatchNeedsAlphaTest(2, false));
     CHECK_FALSE(m2BatchNeedsAlphaTest(2, true));
 }
 
@@ -89,37 +63,23 @@ TEST_CASE("opaque is never tested", "[m2]") {
     CHECK_FALSE(m2BlendIsAdditive(2));
 }
 
-TEST_CASE("the modulate modes keep the old fallback", "[m2]") {
-    // They cover what is behind rather than adding to it, so a missing alpha
-    // is the same problem it is for blending.
-    CHECK(m2BatchNeedsAlphaTest(5, false));
-    CHECK(m2BatchNeedsAlphaTest(6, false));
+TEST_CASE("the modulate modes are never alpha tested", "[m2]") {
+    // The 3.3.5a client draws 5 as Mod (DST_COLOR, ZERO) and 6 as Mod2x
+    // (DST_COLOR, SRC_COLOR): factors that never read alpha, so there is
+    // nothing missing for a cutout to stand in for. Forced onto the cutout
+    // pipeline a tint layer is drawn as a solid sheet.
+    CHECK(m2BlendIsModulate(5));
+    CHECK(m2BlendIsModulate(6));
+    CHECK_FALSE(m2BatchNeedsAlphaTest(5, false));
+    CHECK_FALSE(m2BatchNeedsAlphaTest(6, false));
     CHECK_FALSE(m2BatchNeedsAlphaTest(5, true));
     CHECK_FALSE(m2BatchNeedsAlphaTest(6, true));
 }
 
-TEST_CASE("an additive card is not colour keyed", "[m2]") {
-    // The key discards every texel below a threshold so a card with a black
-    // backing can be drawn opaquely. Additive has no such problem, and the key
-    // ruins it: the transparent pass raised the threshold to 0.7 for blend
-    // mode 4, and a glow card is a radial gradient from black to white, so
-    // everything below the bright core was thrown away and the soft falloff
-    // became a hard-edged disc. That is what Orgrimmar's bonfires were.
-    CHECK_FALSE(m2BatchWantsColorKey(4, true));
-    CHECK_FALSE(m2BatchWantsColorKey(3, true));
-}
-
-TEST_CASE("everything else that asked for the key still gets it", "[m2]") {
-    // The key is how a black-backed card survives being drawn opaquely, which
-    // is still what happens for every non-additive mode.
-    CHECK(m2BatchWantsColorKey(0, true));
-    CHECK(m2BatchWantsColorKey(1, true));
-    CHECK(m2BatchWantsColorKey(2, true));
-    CHECK(m2BatchWantsColorKey(5, true));
-
-    // And a texture nothing marked is never keyed, whatever it blends as.
-    for (uint8_t mode = 0; mode <= 6; ++mode) {
-        INFO("blend mode " << int(mode));
-        CHECK_FALSE(m2BatchWantsColorKey(mode, false));
-    }
+TEST_CASE("blend mode 7 is plain alpha", "[m2]") {
+    // The client's M2 -> Gx table maps 7 to Alpha, not to an additive blend.
+    CHECK_FALSE(m2BlendIsAdditive(7));
+    CHECK_FALSE(m2BlendIsModulate(7));
+    CHECK_FALSE(m2BatchNeedsAlphaTest(7, false));
+    CHECK_FALSE(m2BatchNeedsAlphaTest(7, true));
 }

@@ -71,6 +71,12 @@ private:
     // Asset manager for icons and preview
     pipeline::AssetManager* assetManager_ = nullptr;
 
+    // Item icon cache: displayInfoId -> GL texture
+public:
+    VkDescriptorSet getItemIcon(uint32_t displayInfoId);
+    void renderItemTooltip(const game::ItemQueryResponseData& info, const game::Inventory* inventory = nullptr, uint64_t itemGuid = 0);
+    void renderItemTooltip(const game::ItemDef& item, const game::Inventory* inventory = nullptr, uint64_t itemGuid = 0);
+private:
 
     // Character model preview
 
@@ -99,6 +105,7 @@ private:
     int itemTargetArmedFrame_ = -1;
     /// The targeting cursor's own art. See castCursorTexture().
     VkDescriptorSet castCursorTexture_ = VK_NULL_HANDLE;
+    uint32_t castCursorGenerationSeen_ = 0;  ///< see uiTexturesReplaced
     VkDescriptorSet castCursorTexture();
 
     // Click-and-hold pickup tracking

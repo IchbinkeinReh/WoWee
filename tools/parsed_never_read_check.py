@@ -114,6 +114,26 @@ EXPECTED = {
     # Same field on the per-charter struct inside that list, for the same
     # reason.
     ("Charter", "requiredSigs"): "shown from SMSG_PETITION_SHOW, not the list",
+    # A swing's line takes its amount from the total that sits *ahead* of the
+    # sub-damage run, and the client sums at most two entries of it -
+    # the client walks the absorb run and the resist run,
+    # breaking on a zero school - which is what combat_log_feed.cpp:400 does.
+    # The integer per entry is on the wire (school, float, integer, twelve
+    # bytes) and neither client puts it in a log line: it is read so the run
+    # ends where the next run starts. The count itself sizes that run and the
+    # length checks around it, both inside the parser, and the two consumers
+    # iterate the vector.
+    ("SubDamage", "intDamage"): "the log line's amount is the total, not the entry",
+    ("AttackerStateUpdateData", "subDamageCount"): "the parser's own loop bound",
+    # The subject of an auction mail is a colon record, and the display line
+    # needs two of its five fields: the entry, to look the name up, and the
+    # response, to pick the wording. The lot id is the realm's handle for the
+    # item *instance* - the enchant it carried, the roll it made - and a mail
+    # list row gives the client no instance fields to pair it with, since the
+    # attachment that comes with it carries its own. So it is decoded with the
+    # rest of the record and used by nothing: with no instance data beside it,
+    # there is nothing the lot id could be asked about.
+    ("AuctionMailSubject", "lotId"): "a handle to instance data the mail never sends",
 }
 
 
@@ -141,17 +161,21 @@ def structs_and_accessors():
 
 
 def mentions(skip=None):
-    """(parser counts, everywhere-else counts) - the header is neither."""
+    """(parser mentions, everywhere-else mentions) - the header is neither."""
     parser, other = collections.Counter(), collections.Counter()
     sources = list((ROOT / "src").rglob("*.cpp")) + list((ROOT / "include").rglob("*.hpp"))
     for p in sources:
-        if p.name == skip or p.resolve() == HDR.resolve():
+        if (skip and p.name in skip) or p.resolve() == HDR.resolve():
             continue
         # A name that appears only in a comment is not a read.
         s = re.sub(r"//[^\n]*|/\*.*?\*/", "", p.read_text(errors="ignore"), flags=re.S)
         tgt = parser if PARSER.search(str(p)) else other
-        for w in set(re.findall(r"\b\w+\b", s)):
-            tgt[w] += s.count(w)
+        # The files that mention each word. Only whether a name is mentioned
+        # is ever asked of these, and every word found here is - so counting
+        # each one's occurrences, a str.count over the whole file for every
+        # distinct word in it, was twenty seconds of sweep_guard spent on a
+        # number nothing reads.
+        tgt.update(set(re.findall(r"\b\w+\b", s)))
     return parser, other
 
 
@@ -172,11 +196,12 @@ def unread(fields, accessors, skip=None):
 def main():
     fields, accessors = structs_and_accessors()
 
-    # The canary. GetLootSlotInfo is the one reader of LootItem.lootSlotType,
-    # so hiding its file must bring that field back. If it does not, the
-    # comparison is broken and the empty report below means nothing - which is
-    # precisely how the first version of this passed while seeing nothing.
-    hidden, _ = unread(fields, accessors, skip="lua_inventory_api.cpp")
+    # The canary. GetLootSlotInfo and the auto loot are the two readers of
+    # LootItem.lootSlotType, so hiding their files must bring that field back.
+    # If it does not, the comparison is broken and the empty report below means
+    # nothing - which is precisely how the first version of this passed while
+    # seeing nothing.
+    hidden, _ = unread(fields, accessors, skip=("lua_inventory_api.cpp", "inventory_handler.cpp"))
     if not any(f == "lootSlotType" for _, f, _ in hidden):
         print("  CANARY FAILED: hiding the one reader did not surface the field.")
         print("  Every count below is meaningless. Do not believe the zero.\n")

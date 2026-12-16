@@ -1,10 +1,18 @@
 #include "ui/widget_tree.hpp"
+#include "ui/text_markup.hpp"
+#include "ui/layout_cache.hpp"
+#include "core/memory_estimate.hpp"
 
+#include <unordered_map>
+#include <map>
+#include <compare>
 #include <chrono>
 
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <limits>
+#include <cstring>
 #include <ranges>
 
 namespace wowee {
@@ -12,13 +20,22 @@ namespace ui {
 
 namespace {
 
-bool contains(const std::string& s, const char* sub) {
-    return s.find(sub) != std::string::npos;
-}
-
 std::string upper(std::string s) {
     for (char& c : s) c = static_cast<char>(::toupper(static_cast<unsigned char>(c)));
     return s;
+}
+
+/// contains(upper(s), sub) for an upper-case `sub`, without the copy.
+bool containsUpper(const std::string& s, const char* sub) {
+    const size_t n = std::strlen(sub);
+    if (n == 0) return true;
+    if (s.size() < n) return false;
+    for (size_t i = 0; i + n <= s.size(); ++i) {
+        size_t k = 0;
+        while (k < n && static_cast<char>(::toupper(static_cast<unsigned char>(s[i + k]))) == sub[k]) ++k;
+        if (k == n) return true;
+    }
+    return false;
 }
 
 int strataRank(FrameStrata s) { return static_cast<int>(s); }
@@ -26,18 +43,20 @@ int layerRank(DrawLayer l) { return static_cast<int>(l); }
 
 } // namespace
 
-AnchorPoint resolveAnchorPoint(const std::string& rawName) {
-    const std::string name = upper(rawName);
+AnchorPoint resolveAnchorPoint(const std::string& name) {
     AnchorPoint p;
     // Vertical: TOP is 1, BOTTOM is 0, neither is centred. Tested before the
     // horizontal half because the names combine (TOPLEFT is both).
-    if (contains(name, "TOP"))         p.fy = 1.0f;
-    else if (contains(name, "BOTTOM")) p.fy = 0.0f;
-    else                               p.fy = 0.5f;
+    // Asked of the name as written, each character upper-cased as compared:
+    // the same answers as upper-casing a copy first, without the copy. The
+    // layout asks this of every anchor of every frame it places, each frame.
+    if (containsUpper(name, "TOP"))         p.fy = 1.0f;
+    else if (containsUpper(name, "BOTTOM")) p.fy = 0.0f;
+    else                                    p.fy = 0.5f;
 
-    if (contains(name, "LEFT"))        p.fx = 0.0f;
-    else if (contains(name, "RIGHT"))  p.fx = 1.0f;
-    else                               p.fx = 0.5f;
+    if (containsUpper(name, "LEFT"))        p.fx = 0.0f;
+    else if (containsUpper(name, "RIGHT"))  p.fx = 1.0f;
+    else                                    p.fx = 0.5f;
     return p;
 }
 
@@ -53,6 +72,14 @@ bool anchorsSpanAxis(const std::vector<Anchor>& anchors, bool xAxis) {
     // The same 0-and-1 test the solve uses. An edge and a centre are two
     // different fractions and size nothing.
     return lo < 0.01f && hi > 0.99f;
+}
+
+FontStringReach fontStringReach(const std::vector<Anchor>& anchors, float textWidth) {
+    for (const Anchor& a : anchors) {
+        if (a.point.find("LEFT") != std::string::npos) return {0.0f, textWidth};
+        if (a.point.find("RIGHT") != std::string::npos) return {textWidth, 0.0f};
+    }
+    return {textWidth * 0.5f, textWidth * 0.5f};
 }
 
 DrawLayer parseDrawLayer(const std::string& rawName) {
@@ -96,20 +123,58 @@ WidgetTree::WidgetTree() {
     reset();
 }
 
+WidgetTree::MemoryUse WidgetTree::memoryUse() const {
+    namespace me = core::memory_estimate;
+    MemoryUse use;
+    use.bytes = uint64_t(widgets_.size()) * sizeof(Widget);
+    for (const Widget& w : widgets_) {
+        if (w.id == 0) continue;   // the placeholder at index 0
+        switch (w.kind) {
+            case WidgetKind::Frame: ++use.frames; break;
+            case WidgetKind::Texture: ++use.textures; break;
+            case WidgetKind::FontString: ++use.fontStrings; break;
+        }
+        uint64_t b = me::vectorHeap(w.children) + me::vectorHeap(w.anchors) + me::vectorHeap(w.editStarts) +
+                     me::vectorHeap(w.tooltipLines) + me::vectorHeap(w.tooltipLineAnchors) +
+                     me::vectorHeap(w.tooltipRightStrings) + me::vectorHeap(w.tryOnItems) +
+                     me::vectorHeap(w.tryOnAsked);
+        for (const Anchor& a : w.anchors) b += me::stringHeap(a.point) + me::stringHeap(a.relativePoint);
+        for (const std::string* s : std::initializer_list<const std::string*>
+             {&w.name, &w.objectType, &w.measuredText, &w.measuredFace, &w.texturePath, &w.bgFile, &w.edgeFile,
+              &w.editText, &w.editStartsText, &w.editStartsFace, &w.thumbTexture, &w.barTexture, &w.htmlLinkFormat,
+              &w.tooltipUnit, &w.text, &w.modelShown, &w.modelFile, &w.modelIconTexture, &w.fontObjectName,
+              &w.fontFace, &w.fontOutline, &w.fittedText, &w.fittedFrom, &w.fittedFace, &w.justifyH, &w.justifyV}) {
+            b += me::stringHeap(*s);
+        }
+        b += uint64_t(w.messages.size()) * sizeof(Widget::Message);
+        for (const auto& m : w.messages) b += me::stringHeap(m.text) + me::stringHeap(m.extra);
+        for (const auto& l : w.tooltipLines) {
+            b += me::stringHeap(l.left) + me::stringHeap(l.right) + me::stringHeap(l.icon);
+        }
+        use.bytes += b;
+    }
+    use.bytes += me::vectorHeap(drawOrder_) + me::vectorHeap(drawParts_) + me::vectorHeap(drawEntries_) +
+                 me::vectorHeap(linkRects_) + me::vectorHeap(protectedMarks_) + me::treeHeap(nameMemo_);
+    for (const auto& [name, memo] : nameMemo_) use.bytes += me::stringHeap(name);
+    return use;
+}
+
 void WidgetTree::reset() {
     widgets_.clear();
+    nameMemo_.clear();
     drawOrder_.clear();
     linkRects_.clear();
     scrollFrames_.clear();
-    keyboardFrames_.clear();
+    cooldownFrames_.clear();
     ownedTooltips_.clear();
     portraitsByUnit_.clear();
     portraitUnitOf_.clear();
+    modelFileFrames_.clear();
+    unitModelFrames_.clear();
     // Every one of these names a widget by id, and the ids are about to mean
     // something else. A drag or a focus held across the reset would be held on
     // whatever frame the new load happens to give that number to.
     hoveredId_ = 0;
-    pressedId_ = 0;
     movingWid_ = 0;
     sizingWid_ = 0;
     sizingPoint_.clear();
@@ -119,6 +184,10 @@ void WidgetTree::reset() {
     lastPixelW_ = 0.0f;
     lastPixelH_ = 0.0f;
     layingOut_ = false;
+    measureDirty_.clear();
+    visibilityPending_.clear();
+    resizePending_.clear();
+    mayBeVisible_.clear();
     markLayoutDirty();
 
     widgets_.emplace_back();          // id 0 is "none"
@@ -138,6 +207,12 @@ uint32_t WidgetTree::create(WidgetKind kind, uint32_t parent, const std::string&
     w.kind = kind;
     w.name = name;
     w.creationOrder = nextOrder_++;
+    // New, so everything about it is unmeasured and unreported: a label or
+    // texture that sizes itself has not done so, and a frame has never had
+    // its first size recorded - updateSizeChanges has to see it once to know
+    // what a later change is a change from.
+    measureDirty_.set(id);
+    resizePending_.set(id);
     // Regions belong to the frame that made them; a widget with no parent
     // hangs off the screen, which is the root and sits above UIParent.
     if (parent == 0 && id != rootId_ && rootId_ != 0) parent = rootId_;
@@ -153,10 +228,43 @@ uint32_t WidgetTree::create(WidgetKind kind, uint32_t parent, const std::string&
         // itself to 1 rather than to one above its parent, its buttons
         // followed, and the bar they sit on stayed above all of them and took
         // every click. Elsewhere the same sum went negative.
-        w.effLevel = widgets_[parent].effLevel + 1;
+        w.effLevel = levelIn(widgets_[parent]);
         w.effStrata = widgets_[parent].effStrata;
     }
     return id;
+}
+
+bool WidgetTree::frameProtected(uint32_t id) const {
+    if (protectedMarksGeneration_ != layoutGeneration_ || protectedMarksKey_ != protectedKey_ ||
+        protectedMarks_.size() != widgets_.size()) {
+        protectedMarksGeneration_ = layoutGeneration_;
+        protectedMarksKey_ = protectedKey_;
+        const auto n = static_cast<uint32_t>(widgets_.size());
+        protectedMarks_.assign(n, 0);
+        std::vector<uint32_t> work;
+        for (uint32_t i = 1; i < n; ++i) {
+            if (const Widget* x = get(i); x && x->protectedFrame) {
+                protectedMarks_[i] = 1;
+                work.push_back(i);
+            }
+        }
+        // From each protected region: what it is anchored to (none named = its
+        // parent), and for a frame its parent.
+        const auto mark = [&](uint32_t to) {
+            if (to != 0 && to < n && !protectedMarks_[to]) {
+                protectedMarks_[to] = 1;
+                work.push_back(to);
+            }
+        };
+        while (!work.empty()) {
+            const Widget* x = get(work.back());
+            work.pop_back();
+            if (!x) continue;
+            if (x->kind == WidgetKind::Frame) mark(x->parent);
+            for (const auto& a : x->anchors) mark(a.relativeTo != 0 ? a.relativeTo : x->parent);
+        }
+    }
+    return id < protectedMarks_.size() && protectedMarks_[id] != 0;
 }
 
 void WidgetTree::setParent(uint32_t id, uint32_t newParent) {
@@ -187,6 +295,16 @@ void WidgetTree::setParent(uint32_t id, uint32_t newParent) {
     }
     w->parent = newParent;
     get(newParent)->children.push_back(id);
+    // The new parent's strata and the level above it, with all that is in it,
+    // whatever it had set itself; off every parent MEDIUM, at the bottom.
+    if (w->kind == WidgetKind::Frame) {
+        const Widget* p = get(newParent);
+        setFrameStrata(id, newParent == rootId_ ? FrameStrata::Medium : p->effStrata);
+        setFrameLevel(id, levelIn(*p));
+    }
+    // Moved under a hidden frame still marked visible: the next pass has to
+    // walk whichever hidden subtree it landed in.
+    ++visibilityRaises_;
 }
 
 void WidgetTree::markScrollFrame(uint32_t id) {
@@ -196,13 +314,11 @@ void WidgetTree::markScrollFrame(uint32_t id) {
     scrollFrames_.push_back(id);
 }
 
-void WidgetTree::setKeyboardEnabled(uint32_t id, bool enabled) {
+void WidgetTree::markCooldownFrame(uint32_t id) {
     Widget* w = get(id);
-    if (!w) return;
-    w->keyboardEnabled = enabled;
-    if (!enabled) return;
-    const auto at = std::ranges::lower_bound(keyboardFrames_, id);
-    if (at == keyboardFrames_.end() || *at != id) keyboardFrames_.insert(at, id);
+    if (!w || w->isCooldown) return;
+    w->isCooldown = true;
+    cooldownFrames_.push_back(id);
 }
 
 void WidgetTree::setTooltipOwner(uint32_t tooltipId, uint32_t ownerId) {
@@ -230,9 +346,106 @@ void WidgetTree::hideOrphanedTooltips() {
         // own right after LootFrame hides above it.
         if (owner && owner->visibleChain) continue;
         tip->shown = false;
-        tip->visible = false;
+        setVisible(*tip, false);
         tip->visibleChain = false;
     }
+}
+
+void WidgetTree::followCursorTooltips(float x, float y) {
+    for (uint32_t id : ownedTooltips_) {
+        Widget* tip = get(id);
+        if (!tip || !tip->shown) continue;
+        const int type = tip->tooltipAnchorType;
+        if (type != 8 && type != 11) continue;
+        // In the tooltip's own units, as an anchor offset is (1 / its scale).
+        const float es = tip->effScale > 0.0f ? tip->effScale : 1.0f;
+        Anchor a;
+        a.relativeTo = rootId();
+        a.relativePoint = "BOTTOMLEFT";
+        if (type == 8) {
+            a.point = "BOTTOM";
+            a.x = x / es;
+            a.y = y / es;
+        } else {
+            a.point = "BOTTOMLEFT";
+            a.x = x / es + tip->tooltipAnchorX;
+            a.y = y / es + tip->tooltipAnchorY;
+        }
+        if (tip->anchors.size() == 1) {
+            const Anchor& now = tip->anchors.front();
+            if (now.point == a.point && now.relativeTo == a.relativeTo &&
+                now.relativePoint == a.relativePoint && now.x == a.x && now.y == a.y)
+                continue;
+        }
+        clearPoints(id);
+        addPoint(id, a);
+    }
+}
+
+void WidgetTree::setModelSource(Widget& w, Widget::ModelSource source) {
+    using Source = Widget::ModelSource;
+    w.modelSource = source;
+    w.modelShown.clear();
+    if (source != Source::File) {
+        w.modelFile.clear();
+        modelFileFrames_.erase(w.id);
+    }
+    if (source == Source::Unit || source == Source::Creature) unitModelFrames_.insert(w.id);
+    else unitModelFrames_.erase(w.id);
+    w.externalTexture = 0;
+    if (!w.isPlayerModel()) return;
+    w.modelCamera = -1;
+    std::copy(std::begin(w.modelPosition), std::end(w.modelPosition), std::begin(w.modelCameAt));
+    w.modelCameScale = w.modelScale;
+}
+
+void WidgetTree::setModelFile(uint32_t id, const std::string& file) {
+    auto* w = get(id);
+    if (!w) return;
+    if (file.empty()) {
+        clearModel(id);
+        return;
+    }
+    setModelSource(*w, Widget::ModelSource::File);
+    w->modelFile = file;
+    modelFileFrames_.insert(id);
+}
+
+void WidgetTree::showModelUnit(uint32_t id, uint64_t guid) {
+    auto* w = get(id);
+    if (!w || !w->isPlayerModel()) return;
+    w->modelUnit = guid;
+    w->setModelCreature(0);
+    w->tryOnItems.clear();
+    w->undressed = false;
+    setModelSource(*w, Widget::ModelSource::Unit);
+}
+
+void WidgetTree::refreshModelUnit(uint32_t id) {
+    if (const auto* w = get(id); w && w->modelUnit != 0) showModelUnit(id, w->modelUnit);
+}
+
+void WidgetTree::showModelCreature(uint32_t id, uint32_t entry) {
+    auto* w = get(id);
+    if (!w || !w->isPlayerModel()) return;
+    w->modelUnit = 0;
+    w->setModelCreature(entry);
+    setModelSource(*w, entry != 0 ? Widget::ModelSource::Creature : Widget::ModelSource::None);
+}
+
+void WidgetTree::clearModel(uint32_t id) {
+    if (auto* w = get(id)) setModelSource(*w, Widget::ModelSource::None);
+}
+
+void WidgetTree::modelFrameVisible(uint32_t id, bool visible) {
+    auto* w = get(id);
+    if (!w || !w->isPlayerModel()) return;
+    if (!visible) {
+        clearModel(id);
+        return;
+    }
+    if (w->modelUnit != 0) showModelUnit(id, w->modelUnit);
+    else if (w->modelCreature != 0) setModelSource(*w, Widget::ModelSource::Creature);
 }
 
 void WidgetTree::setPortraitUnit(uint32_t id, const std::string& unit) {
@@ -266,6 +479,13 @@ void WidgetTree::setPortraitUnit(uint32_t id, const std::string& unit) {
     if (auto* w = get(id)) w->isUnitPortrait = true;
 }
 
+std::vector<std::string> WidgetTree::portraitClaims() const {
+    std::vector<std::string> claims;
+    for (const auto& [unit, ids] : portraitsByUnit_)
+        if (!ids.empty()) claims.push_back(unit);
+    return claims;
+}
+
 const std::vector<uint32_t>& WidgetTree::portraitsFor(const std::string& unit) const {
     static const std::vector<uint32_t> kNone;
     auto it = portraitsByUnit_.find(unit);
@@ -288,9 +508,32 @@ const std::vector<uint32_t>& WidgetTree::portraitsFor(const std::string& unit) c
 Widget* WidgetTree::findByName(std::string_view name) {
     if (name.empty()) return nullptr;
     // Backwards, so the last frame to take the name is the one found - the
-    // same rule as the global it was published under.
-    for (auto& widget : std::views::reverse(widgets_)) {
-        if (widget.id != 0 && widget.name == name) return &widget;
+    // same rule as the global it was published under. Only the widgets made
+    // since the last lookup of this name can change the answer (nameMemo_):
+    // widgets are only ever appended, and a name is given at creation.
+    auto it = nameMemo_.find(name);
+    if (it == nameMemo_.end()) it = nameMemo_.emplace(std::string(name), NameMemo{}).first;
+    NameMemo& memo = it->second;
+    const auto matches = [&](size_t i) {
+        return widgets_[i].id != 0 && widgets_[i].name == name;
+    };
+    for (size_t i = widgets_.size(); i > memo.scanned; --i) {
+        if (matches(i - 1)) {
+            memo.id = static_cast<uint32_t>(i - 1);
+            memo.scanned = widgets_.size();
+            return &widgets_[memo.id];
+        }
+    }
+    memo.scanned = widgets_.size();
+    if (memo.id == 0) return nullptr;
+    if (memo.id < widgets_.size() && matches(memo.id)) return &widgets_[memo.id];
+    // The remembered one no longer answers to it: look through the rest.
+    memo.id = 0;
+    for (size_t i = widgets_.size(); i > 1; --i) {
+        if (matches(i - 1)) {
+            memo.id = static_cast<uint32_t>(i - 1);
+            return &widgets_[memo.id];
+        }
     }
     return nullptr;
 }
@@ -311,11 +554,14 @@ const Widget* WidgetTree::get(uint32_t id) const {
 
 void WidgetTree::clearPoints(uint32_t id) {
     markLayoutDirty();
+    markMeasureDirty(id);
     if (Widget* w = get(id)) w->anchors.clear();
 }
 
 void WidgetTree::setWidth(uint32_t id, float width) {
     markLayoutDirty();
+    markMeasureDirty(id);
+    markResizePending(id);
     Widget* w = get(id);
     if (!w || !std::isfinite(width)) return;
     // Zero on a font string means "as wide as your text", not "no width".
@@ -336,7 +582,10 @@ void WidgetTree::setWidth(uint32_t id, float width) {
         // inside, which is the whole of what that meant.
         w->wrapsToWidth = false;
     }
+    // One of its own: its text is not its width any more.
+    if (width > 0.0f && w->kind == WidgetKind::FontString) w->autoSized = false;
     w->width = width;
+    w->widthFromImage = false;
     // Provisional, so a read before the next layout sees what was just set.
     // The layout overwrites it from the anchors, which is the final answer
     // where anchors decide the size.
@@ -345,6 +594,8 @@ void WidgetTree::setWidth(uint32_t id, float width) {
 
 void WidgetTree::setHeight(uint32_t id, float height) {
     markLayoutDirty();
+    markMeasureDirty(id);
+    markResizePending(id);
     Widget* w = get(id);
     if (!w || !std::isfinite(height)) return;
     // Zero height on a font string is "be as tall as your text needs", the
@@ -366,12 +617,16 @@ void WidgetTree::setHeight(uint32_t id, float height) {
     if (height <= 0.0f && w->kind == WidgetKind::FontString) {
         w->measuredText.clear();
     }
+    w->wrapsBetweenAnchors = false;
+    w->heightGiven = height > 0.0f;
     w->height = height;
+    w->heightFromImage = false;
     w->rectH = height;
 }
 
 void WidgetTree::pinToCurrentPosition(uint32_t id) {
     markLayoutDirty();
+    markMeasureDirty(id);
     Widget* w = get(id);
     if (!w) return;
     const Widget* parent = get(w->parent);
@@ -401,32 +656,48 @@ void WidgetTree::pinToCurrentPosition(uint32_t id) {
     w->userMoved = true;
 }
 
+void WidgetTree::placeNearest(uint32_t id) {
+    resolveWidget(id);
+    Widget* w = get(id);
+    const Widget* screen = get(rootId_);
+    if (!w || !screen || id == rootId_ || !placed(id)) return;
+    const float es = w->effScale > 0.0f ? w->effScale : 1.0f;
+    float nearest = std::numeric_limits<float>::max();
+    Anchor a;
+    for (int i = 0; i < 9; ++i) {
+        const float fx = static_cast<float>(i % 3) * 0.5f, fy = 1.0f - static_cast<float>(i / 3) * 0.5f;
+        const float x = w->left + fx * w->rectW - (screen->left + fx * screen->rectW);
+        const float y = w->bottom + fy * w->rectH - (screen->bottom + fy * screen->rectH);
+        const float apart = x * x + y * y;
+        if (!(apart < nearest)) continue;
+        nearest = apart;
+        a.point = a.relativePoint = layout_cache::kPoints[static_cast<size_t>(i)];
+        a.x = x / es;
+        a.y = y / es;
+    }
+    a.relativeTo = rootId_;
+    if (w->width <= 0.0f)  w->width  = w->rectW / es;
+    if (w->height <= 0.0f) w->height = w->rectH / es;
+    w->anchors.assign(1, a);
+    markLayoutDirty();
+    markMeasureDirty(id);
+}
+
 namespace {
-/// Pulls a frame inside the screen it must stay within.
-///
-/// An axis where the frame is larger than the screen is left alone: there is
-/// no position that satisfies both edges, and snapping to one of them moves
-/// the frame for no benefit.
-/// Keep a frame on screen, allowing for the insets it declared.
-///
-/// The insets move the edges of the rectangle that has to stay on screen,
-/// which is not the same as the frame's own rectangle. Positive is inward, as
-/// everywhere else in WoW: a positive right inset lets that much of the frame
-/// hang past the right edge, and a negative one holds it that much clear of it.
+/// Keep a frame on screen, its edges moved in or out by the insets it declared, in its
+/// own units: the left edge no further than minus its inset, the right one no further
+/// than the screen's less its own, and so on - one larger than the screen is held by its
+/// right and its upper edge.
 ///
 /// The world map names the case exactly - SetClampRectInsets(0, 0, 0, -60)
 /// with "don't overlap the xp/rep bars" beside it, so a negative bottom keeps
 /// the frame sixty above the bottom edge rather than letting it reach.
-void clampInside(const Widget& screen, float rectW, float rectH,
-                 float& left, float& bottom,
-                 float insetL = 0.0f, float insetR = 0.0f,
-                 float insetT = 0.0f, float insetB = 0.0f) {
-    const float loX = screen.left - insetL;
-    const float hiX = screen.left + screen.rectW - rectW + insetR;
-    const float loY = screen.bottom - insetB;
-    const float hiY = screen.bottom + screen.rectH - rectH + insetT;
-    if (hiX >= loX) left   = std::clamp(left,   loX, hiX);
-    if (hiY >= loY) bottom = std::clamp(bottom, loY, hiY);
+void clampInside(const Widget& screen, const Widget& w, float& left, float& bottom) {
+    const float scale = w.effScale > 0.0f ? w.effScale : 1.0f;
+    left = std::max(left, screen.left - scale * w.clampInsetL);
+    bottom = std::max(bottom, screen.bottom - scale * w.clampInsetB);
+    left = std::min(left, screen.left + screen.rectW - scale * w.clampInsetR - w.rectW);
+    bottom = std::min(bottom, screen.bottom + screen.rectH - scale * w.clampInsetT - w.rectH);
 }
 }  // namespace
 
@@ -440,6 +711,7 @@ void clampInside(const Widget& screen, float rectW, float rectH,
 void WidgetTree::resizeBy(uint32_t id, const std::string& point,
                           float dx, float dy) {
     markLayoutDirty();
+    markMeasureDirty(id);
     Widget* w = get(id);
     if (!w) return;
 
@@ -486,6 +758,7 @@ void WidgetTree::resizeBy(uint32_t id, const std::string& point,
 
 void WidgetTree::nudge(uint32_t id, float dx, float dy) {
     markLayoutDirty();
+    markMeasureDirty(id);
     Widget* w = get(id);
     if (!w) return;
     // A clamped frame stops at the screen edge. The rect used is the one the
@@ -501,8 +774,7 @@ void WidgetTree::nudge(uint32_t id, float dx, float dy) {
             // the rect: the clamped position is what the anchors have to add
             // up to, not something that can be written to left/bottom here.
             float left = w->left + dx, bottom = w->bottom + dy;
-            clampInside(*screen, w->rectW, w->rectH, left, bottom,
-                        w->clampInsetL, w->clampInsetR, w->clampInsetT, w->clampInsetB);
+            clampInside(*screen, *w, left, bottom);
             dx = left - w->left;
             dy = bottom - w->bottom;
         }
@@ -515,80 +787,157 @@ void WidgetTree::nudge(uint32_t id, float dx, float dy) {
     for (Anchor& a : w->anchors) { a.x += dx / es; a.y += dy / es; }
 }
 
-/// Move every descendant that carries its own level by the same amount.
-///
-/// A child's level is relative to its parent in WoW, and FrameXML sets levels
-/// freely - RaiseFrameLevelByTwo alone is used throughout. Without this, a
-/// raised window keeps its own art in front but leaves anything that set its
-/// own level behind: the character sheet's name label sat at 6 while the panel
-/// it belongs to went to 174, and sorting by level drew the name underneath
-/// the panel, where it cannot be seen.
-void WidgetTree::shiftExplicitLevels(uint32_t id, int delta) {
-    if (delta == 0) return;
-    const Widget* w = get(id);
+void WidgetTree::setFrameLevel(uint32_t id, int level) {
+    Widget* w = get(id);
     if (!w) return;
-    // A copy, because get() invalidates nothing but the recursion below may.
+    const int delta = std::min(std::max(level, 0) - w->effLevel, 0x80);
+    w->level = w->effLevel += delta;
+    w->levelExplicit = true;
+    markLayoutDirty();
+    if (delta == 0) return;
+    // A copy: the calls below may not move it, but none of this says so.
     const std::vector<uint32_t> kids = w->children;
-    for (uint32_t child : kids) {
-        if (Widget* c = get(child)) {
-            if (c->levelExplicit) c->level += delta;
+    for (const uint32_t kid : kids) {
+        Widget* child = get(kid);
+        if (!child || child->kind != WidgetKind::Frame) continue;
+        if (child->effStrata == get(id)->effStrata) {
+            setFrameLevel(kid, child->effLevel + delta);
+        } else {
+            child->level = child->effLevel;
+            child->levelExplicit = true;
         }
-        shiftExplicitLevels(child, delta);
     }
+}
+
+void WidgetTree::setFrameStrata(uint32_t id, FrameStrata strata) {
+    Widget* w = get(id);
+    if (!w) return;
+    w->strata = w->effStrata = strata;
+    w->strataExplicit = true;
+    markLayoutDirty();
+    const std::vector<uint32_t> kids = w->children;
+    for (const uint32_t kid : kids)
+        if (const Widget* child = get(kid); child && child->kind == WidgetKind::Frame) setFrameStrata(kid, strata);
 }
 
 void WidgetTree::raise(uint32_t id) {
-    Widget* w = get(id);
-    if (!w) return;
-    // The highest of the *others*, not of everything including this frame.
-    //
-    // Seeded with w->effLevel, a frame already on top still came out one
-    // higher, so every call added one whether or not anything was above it -
-    // and ShowUIPanel raises on every panel open. Levels ratcheted all session:
-    // a quest frame that starts at 3 was found at 344 in a play session, and
-    // two frames raising alternately climb without bound.
-    int highest = 0;
-    for (const Widget& other : widgets_) {
-        if (other.id == 0 || other.id == id) continue;
-        if (other.effStrata != w->effStrata) continue;
-        if (other.effLevel > highest) highest = other.effLevel;
-    }
-    // Already above everything: raising is what was asked for and it is
-    // already true, so leave the level alone. Raise has to be idempotent or
-    // repeating it is a slow leak.
-    if (w->effLevel > highest) return;
-    // Explicit from here on, or the next layout would recompute it from the
-    // parent and undo the raise immediately.
-    const int newLevel = highest + 1;
-    shiftExplicitLevels(id, newLevel - w->effLevel);
-    w->level = newLevel;
-    w->levelExplicit = true;
+    Widget* top = get(id);
+    while (top && !top->topLevel) top = get(top->parent);
+    if (!top) return;
+    id = top->id;
+    resolveWidget(id);
+    if (!occluded(id)) return;
+    const int levels = compactLevels(get(id)->effStrata);
+    setFrameLevel(id, levels);
 }
 
-void WidgetTree::lower(uint32_t id) {
+bool WidgetTree::occluded(uint32_t id) const {
+    const Widget* w = get(id);
+    if (!w) return false;
+    for (const Widget& other : widgets_) {
+        if (other.id == 0 || other.id == id || other.kind != WidgetKind::Frame || !other.visible) continue;
+        if (other.effStrata != w->effStrata || other.effLevel < w->effLevel) continue;
+        if (std::max(w->left, other.left) >= std::min(w->left + w->rectW, other.left + other.rectW) ||
+            std::max(w->bottom, other.bottom) >= std::min(w->bottom + w->rectH, other.bottom + other.rectH))
+            continue;
+        const Widget* in = get(other.parent);
+        while (in && in->id != id) in = get(in->parent);
+        if (!in) return true;
+    }
+    return false;
+}
+
+int WidgetTree::compactLevels(FrameStrata strata) {
+    std::map<int, int> levels;
+    const auto has = [strata](const Widget& w) {
+        return w.id != 0 && w.kind == WidgetKind::Frame && w.effStrata == strata;
+    };
+    for (const Widget& w : widgets_)
+        if (has(w)) levels.emplace(w.effLevel, 0);
+    int next = 0;
+    for (auto& [level, place] : levels) place = next++;
+    for (Widget& w : widgets_) {
+        if (!has(w)) {
+            // One in another strata keeps its level whatever its parent's is.
+            if (w.kind == WidgetKind::Frame && w.id != 0 && !w.levelExplicit) {
+                w.level = w.effLevel;
+                w.levelExplicit = true;
+            }
+            continue;
+        }
+        w.level = w.effLevel = levels[w.effLevel];
+        w.levelExplicit = true;
+    }
+    markLayoutDirty();
+    return next;
+}
+
+const Anchor* WidgetTree::pointAt(uint32_t id, int index) const {
+    const Widget* w = get(id);
+    if (!w) return nullptr;
+    std::vector<const Anchor*> points;
+    for (const Anchor& a : w->anchors) points.push_back(&a);
+    const auto slot = [](const Anchor* a) { return layout_cache::pointIndex(a->point); };
+    std::stable_sort(points.begin(), points.end(),
+                     [&](const Anchor* a, const Anchor* b) { return slot(a) < slot(b); });
+    const size_t at = index > 0 ? static_cast<size_t>(index) : 0;
+    return at < points.size() ? points[at] : nullptr;
+}
+
+bool WidgetTree::placedBy(const Widget& w, const std::function<bool(uint32_t)>& other) const {
+    if (w.anchors.empty()) {
+        // What the client places itself: the art and the text of a frame, a
+        // scroll frame's child, a tooltip at the cursor, whose points come with
+        // the next frame (followCursorTooltips). One of ANCHOR_NONE is nowhere
+        // until somebody gives it a point - where addons keep the ones they
+        // read.
+        const Widget* parent = get(w.parent);
+        const bool atCursor = w.isTooltip && (w.tooltipAnchorType == 8 || w.tooltipAnchorType == 11);
+        const bool bySelf = w.needsPoint || (w.kind == WidgetKind::Frame && !atCursor &&
+                                             !(parent && parent->scrollChild == w.id));
+        return !bySelf && other(w.parent);
+    }
+    return std::all_of(w.anchors.begin(), w.anchors.end(),
+                       [&](const Anchor& a) { return other(a.relativeTo != 0 ? a.relativeTo : w.parent); });
+}
+
+bool WidgetTree::placed(uint32_t id) const {
+    // Each is asked once: rows held by two points of the one before are a chain
+    // that would else be asked twice as often with each.
+    std::unordered_map<uint32_t, bool> known;
+    const std::function<bool(uint32_t, int)> ask = [&](uint32_t at, int depth) {
+        const Widget* w = get(at);
+        if (!w || at == rootId_ || at == uiParentId_ || depth > 256) return true;
+        const auto [it, fresh] = known.try_emplace(at, true);   // before its own, which may come back to it
+        if (!fresh) return it->second;
+        const bool is = placedBy(*w, [&](uint32_t other) { return ask(other, depth + 1); });
+        known[at] = is;
+        return is;
+    };
+    return ask(id, 0);
+}
+
+bool WidgetTree::placedOnce(uint32_t id, int depth) {
+    Widget* w = get(id);
+    if (!w || id == rootId_ || id == uiParentId_ || depth > 256) return true;
+    if (w->placedAt == placedKey_) return w->placedThen;
+    w->placedAt = placedKey_;   // before its own, which may come back to it
+    w->placedThen = true;
+    const bool is = placedBy(*w, [this, depth](uint32_t other) { return placedOnce(other, depth + 1); });
+    w->placedThen = is;
+    return is;
+}
+
+void WidgetTree::pinPoints(uint32_t id) {
     Widget* w = get(id);
     if (!w) return;
-    // The lowest of the others, for the same reason raise takes the highest of
-    // the others: seeded with this frame's own level, a frame already at the
-    // bottom went one lower on every call, and level zero is the floor - so
-    // this leaked in the other direction until it hit it.
-    int lowest = INT_MAX;
-    for (const Widget& other : widgets_) {
-        if (other.id == 0 || other.id == id) continue;
-        if (other.effStrata != w->effStrata) continue;
-        if (other.effLevel < lowest) lowest = other.effLevel;
-    }
-    if (lowest == INT_MAX || w->effLevel < lowest) return;
-    // Never below zero: a negative level sorts under the root and the frame
-    // stops being drawn at all.
-    const int newLevel = (lowest > 0) ? lowest - 1 : 0;
-    shiftExplicitLevels(id, newLevel - w->effLevel);
-    w->level = newLevel;
-    w->levelExplicit = true;
+    for (Anchor& a : w->anchors)
+        if (a.relativeTo == 0) a.relativeTo = w->parent;
 }
 
 void WidgetTree::addPoint(uint32_t id, const Anchor& anchor) {
     markLayoutDirty();
+    markMeasureDirty(id);
     Widget* w = get(id);
     if (!w) return;
     // Geometry that is not a number never enters the tree. Once one does it
@@ -626,6 +975,7 @@ void WidgetTree::addPoint(uint32_t id, const Anchor& anchor) {
 
 void WidgetTree::setAllPoints(uint32_t id, uint32_t relativeTo) {
     markLayoutDirty();
+    markMeasureDirty(id);
     Widget* w = get(id);
     if (!w) return;
     w->anchors.clear();
@@ -637,9 +987,10 @@ void WidgetTree::setAllPoints(uint32_t id, uint32_t relativeTo) {
     w->anchors.push_back(br);
 }
 
-void WidgetTree::scrollContentExtent(uint32_t childId, float& outW, float& outH) const {
+void WidgetTree::scrollContentExtent(uint32_t childId, float& outW, float& outH) {
     outW = 0.0f;
     outH = 0.0f;
+    resolveWidget(childId);
     const Widget* child = get(childId);
     if (!child) return;
 
@@ -647,6 +998,13 @@ void WidgetTree::scrollContentExtent(uint32_t childId, float& outW, float& outH)
     // than it declares, never less.
     float minX = child->left,   maxX = child->left + child->rectW;
     float minY = child->bottom, maxY = child->bottom + child->rectH;
+    // A SimpleHTML's paragraphs hang from its top, and they are what is in it
+    // as much as any frame.
+    const auto htmlText = [&](const Widget& w) {
+        if (w.isSimpleHtml && w.htmlTextHeight > 0.0f && !w.text.empty())
+            minY = std::min(minY, w.bottom + w.rectH - w.htmlTextHeight);
+    };
+    htmlText(*child);
 
     // Measured against the child's own frame rather than the screen: everything
     // under a scroll child moves with it, so the span between the outermost
@@ -656,6 +1014,9 @@ void WidgetTree::scrollContentExtent(uint32_t childId, float& outW, float& outH)
     while (!stack.empty()) {
         const uint32_t id = stack.back();
         stack.pop_back();
+        // As it is placed now, not as the last frame had it: what asks may have
+        // moved or made it just before.
+        resolveWidget(id);
         const Widget* w = get(id);
         if (!w || !w->shown) continue;
         if (w->rectW > 0.0f || w->rectH > 0.0f) {
@@ -664,6 +1025,7 @@ void WidgetTree::scrollContentExtent(uint32_t childId, float& outW, float& outH)
             minY = std::min(minY, w->bottom);
             maxY = std::max(maxY, w->bottom + w->rectH);
         }
+        htmlText(*w);
         stack.insert(stack.end(), w->children.begin(), w->children.end());
     }
 
@@ -673,12 +1035,74 @@ void WidgetTree::scrollContentExtent(uint32_t childId, float& outW, float& outH)
 
 void WidgetTree::noteScreenSize(float pixelW, float pixelH) {
     if (pixelW <= 0.0f || pixelH <= 0.0f) return;
+    // A new size for a screen already laid out raises
+    // UPDATE_FLOATING_CHAT_WINDOWS.
+    if (lastPixelW_ > 0.0f && (lastPixelW_ != pixelW || lastPixelH_ != pixelH)) {
+        floatingChatUpdateDue_ = true;
+        scaledByScript_ = false;
+    }
     lastPixelW_ = pixelW;
     lastPixelH_ = pixelH;
+    applyDefaultUserScale(pixelW, pixelH);
     // The same scale the full pass works out, so a rect resolved before that
     // pass is in the units everything else will be in.
     uiScale_ = (pixelH / kInterfaceHeight) * userScale_;
     markLayoutDirty();
+    // And what everything is measured from: a rect asked for before the first
+    // pass walks up to the screen and UIParent and takes them as they stand.
+    placeScreen();
+}
+
+void WidgetTree::rescaled() {
+    if (lastPixelW_ > 0.0f && lastPixelH_ > 0.0f && !layingOut_) {
+        uiScale_ = (lastPixelH_ / kInterfaceHeight) * userScale_;
+        placeScreen();
+    }
+    markLayoutDirty();
+}
+
+void WidgetTree::placeScreen() {
+    const float units = uiScale_ > 0.0f ? uiScale_ : 1.0f;
+    const float screenW = lastPixelW_ / units;
+    const float screenH = lastPixelH_ / units;
+    if (Widget* screen = get(rootId_)) {
+        screen->left = screen->bottom = 0.0f;
+        if (screen->rectW != screenW || screen->rectH != screenH) markResizePending(rootId_);
+        screen->rectW = screenW;
+        screen->rectH = screenH;
+        screen->effScale = userScale_ > 0.0f ? 1.0f / userScale_ : 1.0f;   // trueScale
+    }
+    // UIParent inside the safe area, where the display has one: in landscape
+    // an iPhone's notch covers one side and its home indicator the bottom.
+    if (Widget* ui = get(uiParentId_); ui && uiParentId_ != rootId_) {
+        const float insetL = safeLeft_ / units, insetR = safeRight_ / units;
+        const float insetT = safeTop_ / units, insetB = safeBottom_ / units;
+        const float uiW = std::max(1.0f, screenW - insetL - insetR);
+        const float uiH = std::max(1.0f, screenH - insetT - insetB);
+        if (ui->left != insetL || ui->bottom != insetB) ++layoutGeneration_;
+        ui->left = insetL;
+        ui->bottom = insetB;
+        if (ui->rectW != uiW || ui->rectH != uiH) markResizePending(ui->id);
+        ui->rectW = uiW;
+        ui->rectH = uiH;
+        ui->effScale = 1.0f;
+    }
+}
+
+void WidgetTree::sizeTooltip(uint32_t id) {
+    Widget* w = get(id);
+    if (!w || !w->isTooltip || w->tooltipLines.empty() || !tooltipSizer_ || layingOut_) return;
+    const float width = w->width, height = w->height;
+    tooltipSizer_(*w);
+    if (w->width != width || w->height != height) markLayoutDirty();
+}
+
+void WidgetTree::sizeTexture(uint32_t id) {
+    Widget* w = get(id);
+    if (!w || w->kind != WidgetKind::Texture || !textureSizer_ || layingOut_ || !measureDirty_.test(id)) return;
+    const float width = w->width, height = w->height;
+    textureSizer_(*w);
+    if (w->width != width || w->height != height) markLayoutDirty();
 }
 
 void WidgetTree::resolveWidget(uint32_t id) {
@@ -738,14 +1162,22 @@ void WidgetTree::layout(float pixelW, float pixelH) {
     if (layingOut_) return;
     layingOut_ = true;
     struct Done { bool& f; ~Done() { f = false; } } done{layingOut_};
+    if (lastPixelW_ > 0.0f && (lastPixelW_ != pixelW || lastPixelH_ != pixelH)) {
+        floatingChatUpdateDue_ = true;
+        scaledByScript_ = false;
+    }
     lastPixelW_ = pixelW;
     lastPixelH_ = pixelH;
     // How many pixels one interface unit is worth. Everything below works in
     // units; only the renderer and hit testing convert.
     // The screen's height decides the base, and the player's UI Scale
     // multiplies it. A smaller scale means a smaller interface and more units
-    // of room, which is what the slider is understood to do.
+    // of room, which is what the slider is understood to do. Where no scale
+    // was chosen and the default is the largest that fits, it is worked out
+    // here, for this screen and this safe area.
+    applyDefaultUserScale(pixelW, pixelH);
     uiScale_ = ((pixelH > 0.0f) ? (pixelH / kInterfaceHeight) : 1.0f) * userScale_;
+    textScreen() = {pixelW > 0.0f && pixelH > 0.0f ? pixelW / pixelH : 4.0f / 3.0f, userScale_};
     const float screenW = (uiScale_ > 0.0f) ? (pixelW / uiScale_) : pixelW;
     // The same division as the width, and it used to be the constant instead.
     // The two agree at a user scale of 1 and only there: the screen shows
@@ -757,35 +1189,29 @@ void WidgetTree::layout(float pixelW, float pixelH) {
 
     const auto solveStart = std::chrono::steady_clock::now();
     visibleThisPass_ = 0;
+    ++placedKey_;
 
+    placeScreen();
     Widget& rootW = widgets_[rootId_];
-    rootW.left = 0.0f;
-    rootW.bottom = 0.0f;
-    rootW.rectW = screenW;
-    rootW.rectH = screenH;
+    if ((!rootW.visibleChain || !rootW.visible) && rootW.shown) ++visibilityRaises_;
     rootW.visibleChain = rootW.shown;
-    rootW.visible = rootW.shown;
+    setVisible(rootW, rootW.shown);
+    if (rootW.visible) mayBeVisible_.set(rootId_);
     rootW.effStrata = rootW.strata;
     rootW.effLevel = 0;
-    rootW.effScale = 1.0f;
 
     // UIParent fills the screen and is laid out here rather than by anchors:
     // it is created before any XML is read, so it has none, and a frame with
     // no anchors is not displayed. Its own shown flag still decides whether
     // anything under it is, which is the whole point of it being a frame.
     if (Widget* ui = get(uiParentId_); ui && ui != &rootW) {
-        // Inside the safe area, which is nothing on a screen with none.
-        const float inL = safeLeft_ / uiScale_;
-        const float inB = safeBottom_ / uiScale_;
-        ui->left = inL;
-        ui->bottom = inB;
-        ui->rectW = std::max(screenW - inL - safeRight_ / uiScale_, 1.0f);
-        ui->rectH = std::max(screenH - inB - safeTop_ / uiScale_, 1.0f);
-        ui->visibleChain = rootW.visible && ui->shown;
-        ui->visible = ui->visibleChain;
+        const bool uiVisible = rootW.visible && ui->shown;
+        if (uiVisible && (!ui->visibleChain || !ui->visible)) ++visibilityRaises_;
+        ui->visibleChain = uiVisible;
+        setVisible(*ui, uiVisible);
+        if (ui->visible) mayBeVisible_.set(ui->id);
         ui->effStrata = ui->strata;
         ui->effLevel = 0;
-        ui->effScale = 1.0f;
         for (uint32_t child : ui->children) layoutWidget(child, screenW, screenH);
     }
 
@@ -816,6 +1242,17 @@ void WidgetTree::layout(float pixelW, float pixelH) {
     generationAtLastPass_ = layoutGeneration_;
 }
 
+bool WidgetTree::shownNow(uint32_t id) const {
+    // A chain of parents is finite; one gone wrong ends here.
+    for (int depth = 0; depth < 256; ++depth) {
+        const Widget* w = get(id);
+        if (!w || !w->shown) return false;
+        if (w->parent == 0 || id == rootId_) return true;
+        id = w->parent;
+    }
+    return false;
+}
+
 void WidgetTree::markSubtreeHidden(uint32_t id) {
     const Widget* w = get(id);
     if (!w) return;
@@ -832,7 +1269,7 @@ void WidgetTree::markSubtreeHidden(uint32_t id) {
             // answer, because resolveWidget re-derives whatever the last full
             // pass did not claim.
             c->visibleChain = false;
-            c->visible = false;
+            setVisible(*c, false);
         }
         markSubtreeHidden(child);
     }
@@ -845,8 +1282,16 @@ void WidgetTree::layoutWidget(uint32_t id, float screenW, float screenH) {
     // and every ancestor shown - so placing them is arithmetic for something
     // that is neither drawn nor measured against. Of the 28018 widgets this
     // pass walked, 666 were visible; the other 97% were the 3.4ms.
-    if (const Widget* self = get(id); self && !self->visibleChain) {
+    //
+    // Marking them is itself a walk of the whole hidden subtree, and it was
+    // most of what this pass cost: every frame, every hidden widget set to
+    // the hidden it already was. Once a subtree is marked it stays marked
+    // until something turns visible, so walk it again only then.
+    if (Widget* self = get(id); self && !self->visibleChain) {
+        if (self->hiddenMarkedAt == visibilityRaises_) return;
+        const uint64_t raises = visibilityRaises_;
         markSubtreeHidden(id);
+        if (Widget* again = get(id)) again->hiddenMarkedAt = raises;
         return;
     }
 
@@ -874,46 +1319,38 @@ void WidgetTree::layoutWidgetSelf(uint32_t id, float screenW, float screenH) {
     Widget* w = get(id);
     if (!w) return;
     w->resolvedGen = layoutGeneration_;
+    // Compared at the end, so OnSizeChanged is considered for this widget only
+    // when the solve below gave it a different size. A nan compares unequal to
+    // itself and so is marked every time, which is what the full walk did too.
+    const float oldRectW = w->rectW, oldRectH = w->rectH;
     const Widget* parent = get(w->parent);
 
-    // A frame with no anchor points is not displayed. That is WoW's rule, and
-    // without it every frame FrameXML declares without anchors - a money
+    // What has no rect is not displayed: a frame without points, a region a
+    // script made without one, and what is placed by them - but for what the
+    // client places itself, a scroll frame's child among it. That is WoW's rule,
+    // and without it every frame FrameXML declares without anchors - a money
     // frame, a dropdown, a quest reward panel - falls to the centre-on-parent
     // default and sits in the middle of the screen looking like a bug in
-    // something else. Regions differ: an unanchored one fills its parent, and
-    // that is handled below.
-    //
-    // The root is the exception: it is the screen, and has nothing to anchor
-    // to.
-    // A scroll frame's scroll child is the other exception: it carries no
-    // anchors because SetScrollChild positions it, not the anchor solver - the
-    // scroll frame places it at its own top-left and slides it by the scroll
-    // offset. Treating it as unanchored marked it, and therefore every element
-    // inside it, invisible: the quest dialog's title, description and
-    // objectives are all children of QuestDetailScrollChildFrame, so the whole
-    // dialog read as blank while every frame in it measured correct. It draws
-    // where it is placed like any other frame, so it must not be hidden for
-    // lacking anchors it was never meant to have.
-    const bool isScrollChild = parent && parent->isScrollFrame &&
-                               parent->scrollChild == id;
-    const bool unanchoredFrame = (w->kind == WidgetKind::Frame) &&
-                                 w->anchors.empty() && id != rootId_ &&
-                                 !isScrollChild;
+    // something else. A child or region of such a frame with a point elsewhere
+    // has a rect and is displayed: the tabard designer's rows are in a frame
+    // without points.
+    const bool nowhere = !placedOnce(id);
     // Two questions, and they are not the same one. Running is shown with
     // every ancestor shown; drawing additionally needs somewhere to be drawn.
-    // Inherited from the parent's chain rather than its `visible`, or a child
-    // of an unanchored driver frame would stop running too.
+    // Both by the parent's chain alone.
+    const bool wasChain = w->visibleChain;
+    const bool wasVisible = w->visible;
     w->visibleChain = w->shown && (!parent || parent->visibleChain);
     // How much of the tree the walk placed that nobody can see. The whole
     // pass is 3.4ms over 28018 widgets every frame, and a hidden frame's rect
     // is already re-derived on demand by resolveWidget when something asks
     // for it - so if most of these are hidden, not walking them is the fix.
     if (w->visibleChain) ++visibleThisPass_;
-    // Drawing inherits from the parent's *drawing*, not from the chain: an
-    // anchored child of an unanchored frame has nowhere to be either, because
-    // the thing it is anchored to has no position. Deriving this from the
-    // chain instead put those children back on screen.
-    w->visible = w->shown && (!parent || parent->visible) && !unanchoredFrame;
+    setVisible(*w, w->visibleChain && !nowhere);
+    // Every pass and not only on the change, so the draw order cannot lose a
+    // widget whose flag was written some other way - a test sets it directly.
+    if (w->visible) mayBeVisible_.set(id);
+    if ((w->visibleChain && !wasChain) || (w->visible && !wasVisible)) ++visibilityRaises_;
     // Clipping is inherited: anything under a scroll frame is bounded by it,
     // however deep, because a scroll child holds frames of its own.
     //
@@ -934,25 +1371,9 @@ void WidgetTree::layoutWidgetSelf(uint32_t id, float screenW, float screenH) {
     // frame sits one level above its parent so it draws over it, which is what
     // makes a button's own regions land on top of the frame holding it.
     w->effStrata = w->strataExplicit ? w->strata : (parent ? parent->effStrata : FrameStrata::Medium);
-    w->effLevel  = w->levelExplicit  ? w->level  : (parent ? parent->effLevel + 1 : 0);
-    // ...and never below the parent, whatever the two lines above worked out.
-    //
-    // The level a child inherits is read off the parent, so a parent raised
-    // after its children were resolved leaves them at a level computed from
-    // where it used to be. A dropdown list is raised as it opens, and its item
-    // buttons kept the old answer: the list came out at level 3 with its
-    // buttons at 2 and its own backdrop at 4. The backdrop then painted over
-    // the items, which is why they looked greyed, and the hit test - which
-    // takes the highest level under the cursor - answered the list rather than
-    // the button, which is why clicking one did nothing.
-    //
-    // Ties are settled by creation order, so a backdrop declared before the
-    // buttons still sits behind them once all three are on the same level.
-    if (parent && w->effLevel < parent->effLevel) {
-        w->effLevel = parent->effLevel + 1;
-    }
+    w->effLevel  = w->levelExplicit  ? w->level  : (parent ? levelIn(*parent) : 0);
     // Multiplied down the chain, so scaling a window scales everything in it.
-    w->effScale  = (parent ? parent->effScale : 1.0f) * w->scale;
+    w->effScale  = (parent ? parent->effScale : userScale_ > 0.0f ? 1.0f / userScale_ : 1.0f) * ownScale(*w);
     const float es = w->effScale;
 
     // Solve each axis from the anchors. An anchor says "this fraction of my rect
@@ -961,9 +1382,24 @@ void WidgetTree::layoutWidgetSelf(uint32_t id, float screenW, float screenH) {
     // a frame pinned at two opposing corners gets sized without anyone calling
     // SetSize.
     struct Constraint { float f; float target; };
-    std::vector<Constraint> cx, cy;
-    cx.reserve(w->anchors.size());
-    cy.reserve(w->anchors.size());
+    // A frame has a handful of anchors (nine points at most, as a rule): the
+    // constraints are kept in place rather than in two heap vectors a frame
+    // per widget, and only spill to the heap past that.
+    struct Constraints {
+        Constraint inline_[9];
+        std::vector<Constraint> spill;
+        size_t n = 0;
+        void push_back(const Constraint& c) {
+            if (n < 9 && spill.empty()) { inline_[n++] = c; return; }
+            if (spill.empty()) spill.assign(inline_, inline_ + n);
+            spill.push_back(c);
+            ++n;
+        }
+        [[nodiscard]] bool empty() const { return n == 0; }
+        [[nodiscard]] size_t size() const { return n; }
+        const Constraint& operator[](size_t i) const { return spill.empty() ? inline_[i] : spill[i]; }
+    };
+    Constraints cx, cy;
 
     for (const Anchor& a : w->anchors) {
         const Widget* rel = (a.relativeTo != 0) ? get(a.relativeTo) : parent;
@@ -981,7 +1417,7 @@ void WidgetTree::layoutWidgetSelf(uint32_t id, float screenW, float screenH) {
         cy.push_back({.f = mp.fy, .target = relBottom + rp.fy * relH + a.y * es});
     }
 
-    auto solveAxis = [](const std::vector<Constraint>& cs, float explicitSize,
+    auto solveAxis = [](const Constraints& cs, float explicitSize,
                         float parentOrigin, float parentSize,
                         float& outOrigin, float& outSize) {
         if (cs.empty()) {
@@ -1084,6 +1520,12 @@ void WidgetTree::layoutWidgetSelf(uint32_t id, float screenW, float screenH) {
     } else {
         solveAxis(cx, w->width * es,  pLeft,   pW, w->left,   w->rectW);
         solveAxis(cy, w->height * es, pBottom, pH, w->bottom, w->rectH);
+        // A font string without points is loaded onto the side it is justified
+        // to, or the middle.
+        if (w->kind == WidgetKind::FontString && w->anchors.empty()) {
+            if (w->justifyH == "LEFT") w->left = pLeft;
+            else if (w->justifyH == "RIGHT") w->left = pLeft + pW - w->rectW;
+        }
         // A button's art fills the button on any axis its anchors left open.
         //
         // The rule above covers art that says nothing at all about where it
@@ -1111,11 +1553,12 @@ void WidgetTree::layoutWidgetSelf(uint32_t id, float screenW, float screenH) {
     w->bottom += w->animOffsetY;
 
     // The scroll offset, applied to the child a scroll frame holds. Scrolling
-    // down means seeing content further down a taller child, which is the
-    // child moving up - and up is a larger bottom in these coordinates.
+    // down means seeing content further down a taller child, which is the child
+    // moving up - and up is a larger bottom in these coordinates. It is the
+    // offset of the child's own point, so in its scale.
     if (parent && parent->isScrollFrame && parent->scrollChild == id) {
-        w->left   -= parent->scrollX;
-        w->bottom += parent->scrollY;
+        w->left   -= parent->scrollX * w->effScale;
+        w->bottom += parent->scrollY * w->effScale;
     }
 
     // A slider's grip goes where its value says. <ThumbTexture> declares a size
@@ -1158,30 +1601,55 @@ void WidgetTree::layoutWidgetSelf(uint32_t id, float screenW, float screenH) {
     if (w->clampedToScreen && id != rootId_ &&
         w->rectW > 0.0f && w->rectH > 0.0f) {
         if (const Widget* screen = get(rootId_)) {
-            clampInside(*screen, w->rectW, w->rectH, w->left, w->bottom,
-                        w->clampInsetL, w->clampInsetR, w->clampInsetT, w->clampInsetB);
+            clampInside(*screen, *w, w->left, w->bottom);
         }
     }
 
+    if (w->rectW != oldRectW || w->rectH != oldRectH) resizePending_.set(id);
 }
+
+namespace {
+/// Whether `a` is above `b`: the draw order's comparison read the other way
+/// round, the last thing painted being the first reached.
+bool drawnAbove(const Widget& a, const Widget& b) {
+    const int sa = strataRank(a.effStrata), sb = strataRank(b.effStrata);
+    if (sa != sb) return sa > sb;
+    if (a.effLevel != b.effLevel) return a.effLevel > b.effLevel;
+    return a.creationOrder > b.creationOrder;
+}
+}  // namespace
 
 uint32_t WidgetTree::hitTest(float x, float y) const {
-    return hitTestFor(x, y, false);
-}
-
-uint32_t WidgetTree::hitTestWheel(float x, float y) const {
-    return hitTestFor(x, y, true);
-}
-
-uint32_t WidgetTree::hitTestFor(float x, float y, bool forWheel) const {
     const Widget* best = nullptr;
-    for (const Widget& w : widgets_) {
+    framesAt(x, y, false, [&](const Widget& w) {
+        if (!best || drawnAbove(w, *best)) best = &w;
+    });
+    return best ? best->id : 0;
+}
+
+std::vector<uint32_t> WidgetTree::wheelFramesAt(float x, float y) const {
+    std::vector<const Widget*> found;
+    framesAt(x, y, true, [&](const Widget& w) { found.push_back(&w); });
+    std::sort(found.begin(), found.end(), [](const Widget* a, const Widget* b) { return drawnAbove(*a, *b); });
+    std::vector<uint32_t> ids;
+    ids.reserve(found.size());
+    for (const Widget* w : found) ids.push_back(w->id);
+    return ids;
+}
+
+void WidgetTree::framesAt(float x, float y, bool forWheel, const std::function<void(const Widget&)>& take) const {
+    // Over the widgets that may be visible, in id order as the walk over all
+    // of them went: only a visible frame takes the mouse, and touching every
+    // one of 28,000 widgets to find the few hundred was ~1.4 ms a frame.
+    for (uint32_t id = mayBeVisible_.nextFrom(1); id != 0; id = mayBeVisible_.nextFrom(id + 1)) {
+        if (id >= widgets_.size()) break;
+        const Widget& w = widgets_[id];
         if (w.id == 0 || w.kind != WidgetKind::Frame) continue;
         if (!w.visible) continue;
-        // The wheel is enabled separately from the mouse and a scroll frame
-        // asks for only the wheel, so requiring mouseEnabled for both hid
-        // every one of them from the cursor.
-        if (!w.mouseEnabled && !(forWheel && w.wheelEnabled)) continue;
+        // The wheel is enabled separately from the mouse, and one is nothing to
+        // the other: the client keeps a list of frames for each kind of event
+        // and the wheel goes down its own.
+        if (forWheel ? !w.wheelEnabled : !w.mouseEnabled) continue;
         if (w.rectW <= 0.0f || w.rectH <= 0.0f) continue;
         // A rect with a NaN in it matches *everything*. Every comparison
         // against a NaN is false, so both `x < left` and `x > right` are false
@@ -1214,19 +1682,28 @@ uint32_t WidgetTree::hitTestFor(float x, float y, bool forWheel) const {
                 continue;
             }
         }
-        if (!best) { best = &w; continue; }
-        // Same comparison the draw order uses, read the other way round: the
-        // last thing painted is the first thing clicked.
-        const int sa = strataRank(w.effStrata), sb = strataRank(best->effStrata);
-        if (sa != sb) { if (sa > sb) best = &w; continue; }
-        if (w.effLevel != best->effLevel) { if (w.effLevel > best->effLevel) best = &w; continue; }
-        if (w.creationOrder > best->creationOrder) best = &w;
+        take(w);
     }
-    return best ? best->id : 0;
+}
+
+bool WidgetTree::hasButtonArt(const Widget& owner, ButtonArt kind) const {
+    return std::any_of(owner.children.begin(), owner.children.end(), [&](uint32_t id) {
+        const Widget* region = get(id);
+        return region && region->buttonArt == kind;
+    });
 }
 
 bool WidgetTree::buttonArtVisible(const Widget& w) const {
-    if (w.buttonArt == ButtonArt::None) return true;
+    if (w.buttonArt == ButtonArt::None) {
+        // The HIGHLIGHT layer of a frame is there while the mouse is on it - a
+        // frame that takes the mouse - or while a button's highlight is locked.
+        if (w.kind == WidgetKind::Frame || w.layer != DrawLayer::Highlight) return true;
+        const Widget* owner = get(w.parent);
+        if (!owner) return true;
+        const Widget* on = get(hoveredId_);
+        while (on && on->kind != WidgetKind::Frame) on = on->parent != 0 ? get(on->parent) : nullptr;
+        return owner->highlightLocked || owner->highlightLayerOn || (owner->mouseEnabled && on == owner);
+    }
 
     // The art belongs to the frame holding it, not to itself: it is the button
     // that is hovered, pressed or disabled.
@@ -1242,41 +1719,48 @@ bool WidgetTree::buttonArtVisible(const Widget& w) const {
         if (!a) break;
         at = a->parent;
     }
-    bool pressed = false;
-    for (uint32_t at = pressedId_; at != 0; ) {
-        if (at == owner->id) { pressed = true; break; }
-        const Widget* a = get(at);
-        if (!a) break;
-        at = a->parent;
-    }
-
-    // A state asked for outright wins over what the cursor is doing.
-    switch (owner->forcedState) {
-        case Widget::Forced::Pushed:   pressed = true;  break;
-        case Widget::Forced::Normal:   pressed = false; break;
-        case Widget::Forced::Disabled: break;
-        case Widget::Forced::None:     break;
-    }
-    const bool usable = owner->enabled &&
-                        owner->forcedState != Widget::Forced::Disabled;
+    const bool usable = owner->enabled;
 
     switch (w.buttonArt) {
         case ButtonArt::Highlight:       return (hovered || owner->highlightLocked) && usable;
-        case ButtonArt::Disabled:        return !usable;
-        case ButtonArt::Pushed:          return usable && pressed;
-        case ButtonArt::Normal:          return usable && !pressed;
-        case ButtonArt::Checked:         return owner->checked && usable;
+        case ButtonArt::Disabled:        return owner->artShown.shown() == ButtonArtShown::Disabled;
+        case ButtonArt::Pushed:          return owner->artShown.shown() == ButtonArtShown::Pushed;
+        case ButtonArt::Normal:          return owner->artShown.shown() == ButtonArtShown::Normal;
+        // The check mark where there is no disabled one, too.
+        case ButtonArt::Checked:
+            return owner->checked && (usable || !hasButtonArt(*owner, ButtonArt::DisabledChecked));
         case ButtonArt::DisabledChecked: return owner->checked && !usable;
         default:                         return true;
     }
 }
 
+/// A slider whose grip was given as a file: it paints the grip itself, where
+/// one with a region has that drawn like any other.
+static bool paintsThumb(const Widget& w) {
+    return w.isSlider && w.thumbRegion == 0 && !w.thumbTexture.empty();
+}
+
 void WidgetTree::collectDrawOrder() {
     drawOrder_.clear();
-    for (const Widget& w : widgets_) {
-        if (w.id == 0) continue;
-        if (!w.visible) continue;
-        if (w.alpha <= 0.001f) continue;
+    drawParts_.clear();
+    drawEntries_.clear();
+    // Only what has been visible since the last look, in id order - the order
+    // the walk over every widget went in, so the sort below is handed the same
+    // list it always was. That walk was most of a millisecond a frame to find
+    // the few hundred widgets on screen among 28,000. A widget found hidden
+    // here leaves the set until something makes it visible again.
+    for (uint32_t id = mayBeVisible_.nextFrom(1); id != 0;
+         id = mayBeVisible_.nextFrom(id + 1)) {
+        const Widget* wp = get(id);
+        if (!wp || !wp->visible) { mayBeVisible_.reset(id); continue; }
+        const Widget& w = *wp;
+        w.drawAlpha = effectiveAlpha(w);
+        if (w.drawAlpha <= 0.001f) continue;
+        // A texture or a string whose own colour lets nothing be seen; what does not blend by it
+        // is there all the same.
+        if (w.kind != WidgetKind::Frame && !w.gradient && w.color[3] <= 0.001f &&
+            (w.kind == WidgetKind::FontString || w.blend == TextureBlend::Blend || w.blend == TextureBlend::Add))
+            continue;
         // Frames are containers, except when they carry a backdrop or are a
         // status bar - then the frame itself has something to paint, and it
         // paints underneath its own regions because they sit a level above it.
@@ -1296,15 +1780,19 @@ void WidgetTree::collectDrawOrder() {
         //
         // Not gated on holding text. The caret is what says which box is
         // listening, and an empty box still has to show it.
-        // A cooldown paints its sweep while it has a duration set; drawCooldown
-        // draws nothing once that time has passed.
         if (w.kind == WidgetKind::Frame && !w.hasBackdrop && !w.isStatusBar &&
-            !w.isEditBox && w.externalTexture == 0 &&
-            !(w.isCooldown && w.cooldownDuration > 0.0) &&
+            !w.isEditBox && w.externalTexture == 0 && !w.isMovieFrame && !w.isQuestAreas && !w.isMinimap &&
+            // A cooldown paints its shade and its star. It was missing here, so
+            // no sweep was ever drawn: the frames were shown, sized and timed,
+            // and never reached the renderer.
+            !(w.isCooldown && w.cooldown.drawn) &&
+            // And a slider whose grip is a file rather than a region.
+            !paintsThumb(w) &&
             !(w.isSimpleHtml && !w.text.empty()) &&
             !(w.isMessageFrame && !w.messages.empty()) &&
             !(w.isTooltip && !w.tooltipLines.empty())) continue;
-        if (w.rectW <= 0.0f || w.rectH <= 0.0f) continue;
+        if ((w.rectW <= 0.0f || w.rectH <= 0.0f) && w.modelPad <= 0.0f) continue;
+        if (w.isBarFill) continue;
         // A texture with nothing to show is dropped - unless it is the colour
         // picker's, whose art is generated rather than loaded.
         //
@@ -1323,56 +1811,65 @@ void WidgetTree::collectDrawOrder() {
         if (w.kind == WidgetKind::FontString && w.text.empty()) continue;
         // A button shows one of its state textures, not all of them.
         if (!buttonArtVisible(w)) continue;
-        drawOrder_.push_back(&w);
+        const bool backdrop = w.kind == WidgetKind::Frame && w.hasBackdrop;
+        const bool border = backdrop && !w.edgeFile.empty() && w.edgeSize > 0.0f;
+        if (backdrop && (!border || !w.bgFile.empty())) drawEntries_.emplace_back(&w, DrawPart::Ground);
+        if (border) drawEntries_.emplace_back(&w, DrawPart::Border);
+        // And what else the frame paints.
+        if (backdrop && !w.isStatusBar && !w.isSlider && !w.isEditBox && w.externalTexture == 0 && !w.isMovieFrame &&
+            !w.isQuestAreas && !w.isMinimap && !w.isCooldown && !w.isSimpleHtml && !w.isMessageFrame && !w.isTooltip) continue;
+        drawEntries_.emplace_back(&w, DrawPart::Own);
     }
 
-    // A status bar draws its own fill, where the real client makes the fill a
-    // region of the bar like any other. So the bar sorts where its fill
-    // belongs rather than where the frame does: one level in, among the bar's
-    // own regions, ranked by the layer the fill asked for.
-    //
-    // Without this the fill went under everything the bar owns, whatever it
-    // declared - and a bar with a dark backing of its own wore it over the
-    // fill. The cast bar is exactly that: a BACKGROUND backing, a BORDER fill
-    // and ARTWORK border art, which has to come out in that order.
-    // An edit box draws its own text, the way a status bar draws its own fill,
-    // and it sorts the same way and for the same reason: one level in, among
-    // its own regions.
-    //
-    // Left at the frame's own level the text goes under everything the box
-    // owns - and a chat input box owns UI-ChatInputBorder-Mid2, a dark strip
-    // across its whole width in the BACKGROUND layer. So what you typed was
-    // painted at full white and then shaded to a third of it, while the "Say:"
-    // header beside it stayed bright: that one is a font string in ARTWORK and
-    // is drawn after the strip rather than under it. Measured at the pixel:
-    // (255,255,255) for the header, (81,82,81) for the text.
-    //
-    // ARTWORK, so it lands above the box's background and border art and
-    // alongside the header rather than over it - the two never overlap, the
-    // insets see to that.
-    auto sortLevel = [](const Widget* w) {
-        return ((w->isStatusBar && !w->barTexture.empty()) || w->isEditBox)
-                   ? w->effLevel + 1
-                   : w->effLevel;
+    // The client draws level by level, the layers of a level one after the other, and
+    // of a layer its textures, then its strings, then what is drawn by callback -
+    // models. What a frame draws of its own here is put where that stands there: a
+    // status bar's fill is a texture of its layer, an edit box's, a message frame's
+    // and a tooltip's text are strings in ARTWORK, a model the layer's callback. A
+    // backdrop's border is the first of its frame's textures in BORDER, its ground is
+    // under all of the frame's own regions, which are a level above it in this tree
+    // (effLevel), and over all of its parent's.
+    struct Place {
+        int level, layer, kind;
+        auto operator<=>(const Place&) const = default;
     };
-    auto sortLayer = [](const Widget* w) {
-        if (w->isEditBox) return layerRank(DrawLayer::Artwork);
-        return layerRank((w->isStatusBar && !w->barTexture.empty()) ? w->barLayer : w->layer);
+    const auto placeOf = [](const std::pair<const Widget*, DrawPart>& entry) -> Place {
+        constexpr int kTexture = 0, kString = 1, kCallback = 2;
+        const Widget* w = entry.first;
+        const int artwork = layerRank(DrawLayer::Artwork);
+        if (entry.second == DrawPart::Ground) return {2 * w->effLevel, layerRank(w->layer), kTexture};
+        if (entry.second == DrawPart::Border) return {2 * w->effLevel + 1, layerRank(DrawLayer::Border), kTexture};
+        if (w->kind != WidgetKind::Frame)
+            return {2 * w->effLevel - 1, layerRank(w->layer), w->kind == WidgetKind::FontString ? kString : kTexture};
+        if (w->isStatusBar && !w->barTexture.empty()) return {2 * w->effLevel + 1, layerRank(w->barLayer), kTexture};
+        // A cooldown's shade and star (layer 2), over all that the button under it owns; a
+        // slider's grip given as a file is a texture in OVERLAY.
+        if (w->isCooldown) return {2 * w->effLevel + 1, artwork, kTexture};
+        if (paintsThumb(*w)) return {2 * w->effLevel + 1, layerRank(DrawLayer::Overlay), kTexture};
+        if (w->isEditBox || w->isMessageFrame || w->isSimpleHtml || (w->isTooltip && w->objectType == "GameTooltip"))
+            return {2 * w->effLevel + 1, artwork, kString};
+        if (w->externalTexture != 0) return {2 * w->effLevel + 1, artwork, kCallback};
+        if (w->isQuestAreas) return {2 * w->effLevel + 1, layerRank(DrawLayer::Overlay), kCallback};
+        // T603: the minimap's map is the Minimap frame's own drawing, at its
+        // strata and level, under the frame's regions and children - a frame
+        // below it (a lower level, the WORLD strata) is covered by the map.
+        if (w->isMinimap) return {2 * w->effLevel, layerRank(DrawLayer::Background), kCallback};
+        return {2 * w->effLevel, layerRank(w->layer), kTexture};
     };
-    std::sort(drawOrder_.begin(), drawOrder_.end(),
-              [&](const Widget* a, const Widget* b) {
-                  const int sa = strataRank(a->effStrata), sb = strataRank(b->effStrata);
-                  if (sa != sb) return sa < sb;
-                  const int va = sortLevel(a), vb = sortLevel(b);
-                  if (va != vb) return va < vb;
-                  const int la = sortLayer(a), lb = sortLayer(b);
-                  if (la != lb) return la < lb;
-                  if (a->subLevel != b->subLevel) return a->subLevel < b->subLevel;
-                  // Ties resolve by creation order, so a region added later sits
-                  // on top of one added earlier - the same rule the real client
-                  // uses within a layer.
-                  return a->creationOrder < b->creationOrder;
-              });
+    using Entry = std::pair<const Widget*, DrawPart>;
+    std::sort(drawEntries_.begin(), drawEntries_.end(), [&](const Entry& a, const Entry& b) {
+        const int sa = strataRank(a.first->effStrata), sb = strataRank(b.first->effStrata);
+        if (sa != sb) return sa < sb;
+        if (const Place pa = placeOf(a), pb = placeOf(b); pa != pb) return pa < pb;
+        // Ties resolve by creation order, so a region added later sits
+        // on top of one added earlier - the same rule the real client
+        // uses within a layer.
+        return a.first->creationOrder < b.first->creationOrder;
+    });
+    for (const auto& [w, part] : drawEntries_) {
+        drawOrder_.push_back(w);
+        drawParts_.push_back(part);
+    }
 }
 
 void hsvToRgb(const float hsv[3], float rgb[3]) {

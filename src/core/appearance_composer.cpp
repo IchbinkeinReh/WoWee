@@ -1,5 +1,6 @@
 #include "core/appearance_composer.hpp"
 #include "core/geoset_rules.hpp"
+#include "pipeline/item_visual.hpp"
 #include "pipeline/item_textures.hpp"
 #include "pipeline/m2_asset_loader.hpp"
 #include "core/character_paths.hpp"
@@ -8,78 +9,20 @@
 #include "core/logger.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/character_renderer.hpp"
-#include "rendering/animation_controller.hpp"
+#include "rendering/spell_visual_system.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/m2_loader.hpp"
 #include "pipeline/dbc_loader.hpp"
 #include "pipeline/char_sections.hpp"
 #include "pipeline/dbc_layout.hpp"
+#include "game/barber_dress.hpp"
 #include "game/game_handler.hpp"
+#include "core/item_attachments.hpp"
+#include "core/weapon_attachment.hpp"
 #include <glm/gtc/matrix_transform.hpp>
 
 namespace wowee {
 namespace core {
-
-namespace {
-
-constexpr uint32_t kAttachShield = 0;
-// M2 attachment 11 is the helm; 0 is the shield mount, which is where head
-// gear was going - attached successfully, on the forearm, invisible on the head.
-constexpr uint32_t kAttachRightHand = 1;
-constexpr uint32_t kAttachLeftHand = 2;
-constexpr uint32_t kAttachBack = 12;
-// The model's own sheath points, which carry the sheathed orientation. Its
-// plain hip points do not, and some models name a second hip point at the
-// feet.
-constexpr uint32_t kAttachSheathShield = 28;
-constexpr uint32_t kAttachHipWeaponLeft = 32;
-constexpr uint32_t kAttachHipWeaponRight = 33;
-
-uint32_t weaponAttachment(bool sheathed, game::EquipSlot slot, uint8_t inventoryType) {
-    if (!sheathed) {
-        if (inventoryType == game::InvType::SHIELD) return kAttachShield;
-        return slot == game::EquipSlot::OFF_HAND ? kAttachLeftHand : kAttachRightHand;
-    }
-
-    if (inventoryType == game::InvType::TWO_HAND) return kAttachBack;
-    if (inventoryType == game::InvType::SHIELD) return kAttachSheathShield;
-    if (inventoryType == game::InvType::ONE_HAND ||
-        inventoryType == game::InvType::MAIN_HAND) {
-        // Main hand on the left hip, drawn across the body.
-        return slot == game::EquipSlot::OFF_HAND ? kAttachHipWeaponRight : kAttachHipWeaponLeft;
-    }
-
-    // Holdables and other items with no sheath position are hidden, matching
-    // the original client rather than pinning books/orbs to an arbitrary bone.
-    return UINT32_MAX;
-}
-
-glm::mat4 weaponLocalTransform(bool sheathed, game::EquipSlot /*slot*/,
-                               uint8_t inventoryType) {
-    glm::mat4 transform(1.0f);
-    if (!sheathed || inventoryType == game::InvType::SHIELD) return transform;
-
-    if (inventoryType == game::InvType::TWO_HAND) {
-        // Weapon models are authored for a hand with their long axis pointing
-        // forward. Stand that axis up, cant it across the back, and move it off
-        // the spine so the grip sits below the opposite shoulder.
-        // Weapon models are authored along local X, which is also the character's
-        // front/back axis. First rotate weapon X completely onto character Z, then
-        // cant that vertical axis within the Y/Z back plane. This ordering is
-        // important: rotating around X cannot change an X-aligned blade.
-        // The final innermost roll spins the blade about its own long axis so
-        // the flat rests against the back instead of the sharp edge.
-        // Values tuned against the live attachment frame. Its Z axis moves the
-        // weapon laterally rather than vertically.
-        transform = glm::translate(transform, glm::vec3(-0.03f, -0.10f, 0.0f));
-        transform = glm::rotate(transform, glm::radians(33.0f), glm::vec3(1, 0, 0));
-        transform = glm::rotate(transform, glm::radians(90.0f), glm::vec3(0, 1, 0));
-        transform = glm::rotate(transform, glm::radians(90.0f), glm::vec3(1, 0, 0));
-    }
-    return transform;
-}
-
-} // namespace
 
 AppearanceComposer::AppearanceComposer(rendering::Renderer* renderer,
                                        pipeline::AssetManager* assetManager,
@@ -95,7 +38,8 @@ AppearanceComposer::AppearanceComposer(rendering::Renderer* renderer,
 PlayerTextureInfo AppearanceComposer::resolvePlayerTextures(pipeline::M2Model& model,
                                                             game::Race race, game::Gender gender,
                                                             uint32_t appearanceBytes,
-                                                            bool useFemaleModel) {
+                                                            bool useFemaleModel,
+                                                            int facialHairId) {
     PlayerTextureInfo result;
 
     uint32_t targetRaceId = static_cast<uint32_t>(race);
@@ -137,6 +81,7 @@ PlayerTextureInfo AppearanceComposer::resolvePlayerTextures(pipeline::M2Model& m
         who.faceId = charFaceId;
         who.hairStyleId = charHairStyleId;
         who.hairColorId = charHairColorId;
+        who.facialHairId = facialHairId;
 
         // The underwear rows name art that is not always on disk, and this
         // caller can ask.
@@ -151,6 +96,7 @@ PlayerTextureInfo AppearanceComposer::resolvePlayerTextures(pipeline::M2Model& m
         result.skinExtraPath = sections.skinExtra;
         result.faceLowerPath = sections.faceLower;
         result.faceUpperPath = sections.faceUpper;
+        result.faceLayers = pipeline::faceRegionLayers(sections);
         if (!sections.hair.empty()) result.hairTexturePath = sections.hair;
         result.underwearPaths = sections.underwear;
 
@@ -211,16 +157,18 @@ void AppearanceComposer::compositePlayerSkin(uint32_t modelSlotId, const PlayerT
     // Include face textures so compositeWithRegions can rebuild the full base
     bodySkinPath_ = texInfo.bodySkinPath;
     underwearPaths_.clear();
-    if (!texInfo.faceLowerPath.empty()) underwearPaths_.push_back(texInfo.faceLowerPath);
-    if (!texInfo.faceUpperPath.empty()) underwearPaths_.push_back(texInfo.faceUpperPath);
+    // The head's layers - face, facial hair, scalp - on its two regions.
+    for (const auto& fl : texInfo.faceLayers) {
+        charRenderer->setFaceRegionLayer(fl.path, fl.lower);
+        underwearPaths_.push_back(fl.path);
+    }
     for (const auto& up : texInfo.underwearPaths) underwearPaths_.push_back(up);
 
     // Composite body skin + face + underwear overlays
     {
         std::vector<std::string> layers;
         layers.push_back(texInfo.bodySkinPath);
-        if (!texInfo.faceLowerPath.empty()) layers.push_back(texInfo.faceLowerPath);
-        if (!texInfo.faceUpperPath.empty()) layers.push_back(texInfo.faceUpperPath);
+        for (const auto& fl : texInfo.faceLayers) layers.push_back(fl.path);
         for (const auto& up : texInfo.underwearPaths) {
             layers.push_back(up);
         }
@@ -245,11 +193,17 @@ void AppearanceComposer::compositePlayerSkin(uint32_t modelSlotId, const PlayerT
         }
     }
 
-    // Override hair texture on GPU (type-6 slot) after model load
-    if (!texInfo.hairTexturePath.empty()) {
+    // Override hair texture on GPU (type-6 slot) after model load - for a
+    // model that has one: a Tauren does not, and its hair rows name art no
+    // 3.3.5a archive carries (see EntitySpawner's humanoid overrides).
+    const auto* hairModel = charRenderer->getModelData(modelSlotId);
+    const bool hasHairSlot = hairModel &&
+        std::any_of(hairModel->textures.begin(), hairModel->textures.end(),
+                    [](const auto& t) { return t.type == 6; });
+    if (!texInfo.hairTexturePath.empty() && hasHairSlot) {
         rendering::VkTexture* hairTex = charRenderer->loadTexture(texInfo.hairTexturePath);
         if (hairTex) {
-            auto* modelData = charRenderer->getModelData(modelSlotId);
+            const auto* modelData = hairModel;
             if (modelData) {
                 for (size_t ti = 0; ti < modelData->textures.size(); ti++) {
                     if (modelData->textures[ti].type == 6) {
@@ -277,90 +231,49 @@ void AppearanceComposer::compositePlayerSkin(uint32_t modelSlotId, const PlayerT
     }
 }
 
-std::unordered_set<uint16_t> AppearanceComposer::buildDefaultPlayerGeosets(uint8_t raceId, uint8_t sexId,
-                                                                           uint8_t hairStyleId, uint8_t facialId) {
-    // Look up the hair scalp and the facial features this character wears, then
-    // ask for the bare set around them. Which geosets a character shows with
-    // nothing equipped is one answer, in core/geoset_rules.hpp, shared with the
-    // portrait - the two used to keep their own and had drifted.
-    uint16_t selectedHairScalp = 1;
-    uint16_t facial100 = 0, facial200 = 0, facial300 = 0;
-    bool haveFacial = false;
+core::CharacterLook AppearanceComposer::playerLook(const game::Character& ch) const {
+    core::CharacterLook look;
+    look.raceId = static_cast<uint8_t>(ch.race);
+    look.genderId = static_cast<uint8_t>(ch.gender);
+    look.classId = static_cast<uint8_t>(ch.characterClass);
+    // PLAYER_BYTES: skin, face, hair style, hair colour.
+    look.skinId = static_cast<uint8_t>(ch.appearanceBytes & 0xFF);
+    look.faceId = static_cast<uint8_t>((ch.appearanceBytes >> 8) & 0xFF);
+    const auto hairStyle = static_cast<uint8_t>((ch.appearanceBytes >> 16) & 0xFF);
     if (entitySpawner_) {
-        const auto& hairMap = entitySpawner_->getHairGeosetMap();
-        auto itHair = hairMap.find(appearanceKey(raceId, sexId, hairStyleId));
-        if (itHair != hairMap.end() && itHair->second > 0) selectedHairScalp = itHair->second;
-
-        const auto& facialMap = entitySpawner_->getFacialHairGeosetMap();
-        auto itFacial = facialMap.find(appearanceKey(raceId, sexId, facialId));
-        if (itFacial != facialMap.end()) {
-            facial100 = itFacial->second.geoset100;
-            facial200 = itFacial->second.geoset200;
-            facial300 = itFacial->second.geoset300;
-            haveFacial = true;
+        const auto& tables = entitySpawner_->getAppearanceGeosetTables();
+        look.hairGeoset = tables.hairGeoset(look.raceId, look.genderId, hairStyle);
+        if (const auto* f = tables.facialColumns(look.raceId, look.genderId, ch.facialFeatures)) {
+            look.facial = *f;
         }
     }
-    if (!haveFacial) {
-        // No row for this character: the "none" variant of all three channels.
-        facial100 = facial200 = facial300 = 1;
-    }
-
-    std::unordered_set<uint16_t> activeGeosets =
-        bareCharacterGeosets(selectedHairScalp, facial100, facial200, facial300, raceId);
-
-    return activeGeosets;
+    return look;
 }
 
-void AppearanceComposer::applyEnchantVisuals(uint32_t charInstanceId, int equipSlotIndex,
-                                             uint32_t attachmentId) {
+std::unordered_set<uint16_t> AppearanceComposer::playerGeosets(const core::CharacterLook& look,
+                                                               uint32_t instanceId) const {
+    auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    if (!charRenderer || !assetManager_) return {};
+    std::vector<uint16_t> ids;
+    if (const auto* md = charRenderer->getInstanceModelData(instanceId)) {
+        for (const auto& batch : md->batches) ids.push_back(batch.submeshId);
+    }
+    return core::modelGeosetsShown(core::characterLookGeosets(*assetManager_, look), ids);
+}
+
+void AppearanceComposer::applyItemVisual(uint32_t charInstanceId, game::EquipSlot slot, uint32_t displayId,
+                                         uint32_t attachmentId) {
     auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
     if (!charRenderer || !gameHandler_ || !assetManager_ || !entitySpawner_) return;
-
     charRenderer->detachWeaponEffects(charInstanceId, attachmentId);
-
-    uint64_t itemGuid = gameHandler_->getEquipSlotGuid(equipSlotIndex);
-    if (itemGuid == 0) return;
-
-    // A temporary enchant (sharpening stone, oil) masks the permanent one's visual.
-    auto [permEnchantId, tempEnchantId] = gameHandler_->getItemEnchantIds(itemGuid);
-    uint32_t enchantId = (tempEnchantId != 0) ? tempEnchantId : permEnchantId;
-    if (enchantId == 0) return;
-
-    auto sieDbc     = assetManager_->loadDBC("SpellItemEnchantment.dbc");
-    auto visualsDbc = assetManager_->loadDBC("ItemVisuals.dbc");
-    auto effectsDbc = assetManager_->loadDBC("ItemVisualEffects.dbc");
-    if (!sieDbc || !sieDbc->isLoaded() || !visualsDbc || !visualsDbc->isLoaded() ||
-        !effectsDbc || !effectsDbc->isLoaded()) {
-        return;
+    std::array<uint32_t, 2> enchants{};
+    if (slot == game::EquipSlot::MAIN_HAND || slot == game::EquipSlot::OFF_HAND) {
+        const auto [permanent, temporary] =
+            gameHandler_->getItemEnchantIds(gameHandler_->getEquipSlotGuid(static_cast<int>(slot)));
+        enchants = {permanent, temporary};
     }
-
-    const auto* sieL = pipeline::getActiveDBCLayout()
-        ? pipeline::getActiveDBCLayout()->getLayout("SpellItemEnchantment") : nullptr;
-    auto effectModels = pipeline::resolveEnchantItemVisuals(enchantId, sieDbc.get(),
-                                                            visualsDbc.get(), effectsDbc.get(), sieL);
-
-    for (uint32_t visualSlot = 0; visualSlot < effectModels.size(); ++visualSlot) {
-        const std::string& modelName = effectModels[visualSlot];
-        if (modelName.empty()) continue;
-
-        // DBC stores .mdx paths; the shipped assets are .m2.
-        std::string m2Path = modelName;
-        size_t dotPos = m2Path.rfind('.');
-        m2Path = (dotPos != std::string::npos ? m2Path.substr(0, dotPos) : m2Path) + ".m2";
-
-        pipeline::M2Model effectModel;
-        if (!loadWeaponM2(m2Path, effectModel)) {
-            LOG_WARNING("Enchant visual: failed to load ", m2Path);
-            continue;
-        }
-
-        uint32_t effectModelId = entitySpawner_->allocateWeaponModelId();
-        if (charRenderer->attachWeaponEffect(charInstanceId, attachmentId, visualSlot,
-                                             effectModel, effectModelId)) {
-            LOG_INFO("Enchant visual: ", m2Path, " on attachment ", attachmentId,
-                     " (enchant ", enchantId, ", visual slot ", visualSlot, ")");
-        }
-    }
+    entitySpawner_->attachDisplayItemVisual(charInstanceId, attachmentId,
+                                            pipeline::itemVisualOf(*assetManager_, displayId, enchants));
 }
 
 bool AppearanceComposer::loadWeaponM2(const std::string& m2Path, pipeline::M2Model& outModel) {
@@ -373,30 +286,62 @@ bool AppearanceComposer::loadWeaponM2(const std::string& m2Path, pipeline::M2Mod
 // appearance is assembled here while everyone else's goes through
 // EntitySpawner, and the head slot was simply missing from this side: no
 // helmet model, and hair left showing through where one should be.
+void AppearanceComposer::setItemOverride(int equipSlot, uint32_t displayId, uint8_t inventoryType) {
+    if (displayId == 0) itemOverrides_.erase(equipSlot);
+    else itemOverrides_[equipSlot] = {displayId, inventoryType};
+}
+
+std::optional<uint32_t> AppearanceComposer::itemOverrideDisplay(int equipSlot) const {
+    auto it = itemOverrides_.find(equipSlot);
+    if (it == itemOverrides_.end()) return std::nullopt;
+    return it->second.first;
+}
+
+game::Inventory AppearanceComposer::dressedInventory(const game::Inventory& inventory) const {
+    game::Inventory dressed = inventory;
+    for (const auto& [equipSlot, worn] : itemOverrides_) {
+        const auto slot = static_cast<game::EquipSlot>(equipSlot);
+        game::ItemDef item = inventory.getEquipSlot(slot).item;
+        // Shown, whether or not anything is equipped there: only the
+        // display and inventory type are read to draw it.
+        if (item.itemId == 0) item.itemId = 1;
+        item.displayInfoId = worn.first;
+        item.inventoryType = worn.second;
+        dressed.setEquipSlot(slot, item);
+    }
+    if (barberDress_) game::barber_dress::apply(dressed);
+    return dressed;
+}
+
 void AppearanceComposer::loadEquippedHelm(game::Inventory& inventory) {
     auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
     const uint32_t charInstanceId = renderer_ ? renderer_->getCharacterInstanceId() : 0;
     if (!charRenderer || charInstanceId == 0 || !assetManager_ || !gameHandler_) return;
+    if (renderer_->characterShownAsDisplay()) return;
 
     // Only the helm point. Detaching 0 as well would drop the shield.
     charRenderer->detachWeapon(charInstanceId, kAttachHelm);
 
     // Hiding the helm is a display choice, not an unequip: the item stays on,
     // the model comes off, and the hair comes back.
-    if (!gameHandler_->isHelmVisible()) return;
+    if (!gameHandler_->isHelmVisible() || barberDress_) return;
 
     const auto& headSlot = inventory.getEquipSlot(game::EquipSlot::HEAD);
-    if (headSlot.empty()) return;
-    const auto* info = gameHandler_->getItemInfo(headSlot.item.itemId);
-    const uint32_t displayId = info && info->valid ? info->displayInfoId
-                                                   : headSlot.item.displayInfoId;
+    // A spell's worn helm (CharProc 17) over the equipped one.
+    uint32_t displayId = itemOverrideDisplay(static_cast<int>(game::EquipSlot::HEAD)).value_or(0);
+    if (displayId == 0) {
+        if (headSlot.empty()) return;
+        const auto* info = gameHandler_->getItemInfo(headSlot.item.itemId);
+        displayId = info && info->valid ? info->displayInfoId : headSlot.item.displayInfoId;
+    }
     if (displayId == 0) return;
 
     uint8_t raceId = 0;
     uint8_t genderId = 0;
     if (const auto* ch = gameHandler_->getActiveCharacter()) {
-        raceId = static_cast<uint8_t>(ch->race);
-        genderId = static_cast<uint8_t>(ch->gender);
+        const game::Character shown = gameHandler_->getShownCharacter(*ch);
+        raceId = static_cast<uint8_t>(shown.race);
+        genderId = static_cast<uint8_t>(shown.gender);
     }
 
     const core::HelmVisual helm =
@@ -409,7 +354,7 @@ void AppearanceComposer::loadEquippedHelm(game::Inventory& inventory) {
         helmPath = helm.racialModelPath;
         if (!loadWeaponM2(helmPath, helmModel)) helmModel = {};
     }
-    if (!helmModel.isValid()) {
+    if (!helmModel.hasDrawableContent()) {
         helmPath = helm.baseModelPath;
         if (!loadWeaponM2(helmPath, helmModel)) return;
     }
@@ -422,416 +367,500 @@ void AppearanceComposer::loadEquippedHelm(game::Inventory& inventory) {
     }
 }
 
-rendering::SheathSpot AppearanceComposer::sheathSpot(game::EquipSlot slot) const {
-    if (!gameHandler_) return rendering::SheathSpot::NONE;
-    const auto& equipped = gameHandler_->getInventory().getEquipSlot(slot);
-    if (equipped.empty()) return rendering::SheathSpot::NONE;
-    switch (weaponAttachment(true, slot, equipped.item.inventoryType)) {
-        case kAttachHipWeaponLeft:
-        case kAttachHipWeaponRight: return rendering::SheathSpot::HIP;
-        case kAttachBack:
-        case kAttachSheathShield:   return rendering::SheathSpot::BACK;
-        default:                    return rendering::SheathSpot::NONE;
-    }
+void AppearanceComposer::loadEquippedWeapons() {
+    attachEquippedWeapons();
 }
 
-void AppearanceComposer::loadEquippedWeapons() {
-    // Equipment refreshes can arrive during a gather cast. Keep the temporary
-    // tool authoritative until the cast-end callback restores real equipment.
-    const uint32_t currentInstanceId = renderer_ ? renderer_->getCharacterInstanceId() : 0;
-    if (showingMiningPick_ && currentInstanceId == miningPickInstanceId_) return;
-    if (showingMiningPick_) {
-        showingMiningPick_ = false;
-        miningPickInstanceId_ = 0;
+UnitWeaponItems AppearanceComposer::playerWeaponItems(std::array<UnitWeaponItem, 3>& storage) const {
+    UnitWeaponItems present{};
+    if (!gameHandler_) return present;
+    constexpr game::EquipSlot kSlots[3] = {game::EquipSlot::MAIN_HAND, game::EquipSlot::OFF_HAND,
+                                           game::EquipSlot::RANGED};
+    const auto& inventory = gameHandler_->getInventory();
+    for (size_t i = 0; i < 3; ++i) {
+        const auto& equipSlot = inventory.getEquipSlot(kSlots[i]);
+        storage[i] = {};
+        if (equipSlot.empty()) continue;
+        const auto* info = gameHandler_->getItemInfo(equipSlot.item.itemId);
+        const bool known = info && info->valid;
+        storage[i] = {.sheath = known ? info->sheath : 0,
+                      .inventoryType = static_cast<uint8_t>(equipSlot.item.inventoryType),
+                      .itemClass = known ? info->itemClass : 0,
+                      .subClass = known ? info->subClass : 0,
+                      .material = static_cast<uint8_t>(known ? info->material : 0)};
+        present[i] = &storage[i];
     }
-    showingRanged_ = false;
-    if (renderer_ && renderer_->getAnimationController())
-        renderer_->getAnimationController()->setRangedWeaponActive(false);
+    return present;
+}
+
+void AppearanceComposer::attachEquippedWeapons() {
     if (!renderer_ || !renderer_->getCharacterRenderer() || !assetManager_ || !assetManager_->isInitialized())
         return;
-    if (!gameHandler_) return;
+    if (!gameHandler_ || !entitySpawner_) return;
 
     auto* charRenderer = renderer_->getCharacterRenderer();
     uint32_t charInstanceId = renderer_->getCharacterInstanceId();
-    if (charInstanceId == 0) return;
+    if (charInstanceId == 0 || renderer_->characterShownAsDisplay()) return;
 
     auto& inventory = gameHandler_->getInventory();
 
     loadEquippedHelm(inventory);
+    // The shoulders.
+    {
+        const auto& shoulders = inventory.getEquipSlot(game::EquipSlot::SHOULDERS);
+        uint32_t shoulderDisplay = itemOverrideDisplay(static_cast<int>(game::EquipSlot::SHOULDERS)).value_or(0);
+        if (shoulderDisplay == 0 && !shoulders.empty()) {
+            const auto* info = gameHandler_->getItemInfo(shoulders.item.itemId);
+            shoulderDisplay = info && info->valid ? info->displayInfoId : shoulders.item.displayInfoId;
+        }
+        if (barberDress_) shoulderDisplay = 0;
+        attachShoulders(*charRenderer, *assetManager_, charInstanceId, shoulderDisplay,
+                        [this] { return entitySpawner_->allocateWeaponModelId(); });
+    }
 
-    // Load ItemDisplayInfo.dbc
     auto displayInfoDbc = assetManager_->loadDBC("ItemDisplayInfo.dbc");
     if (!displayInfoDbc) {
         LOG_WARNING("loadEquippedWeapons: failed to load ItemDisplayInfo.dbc");
         return;
     }
-    // Mapping: EquipSlot → held attachment. Sheathed attachment is resolved
-    // from the item's InventoryType below.
-    struct WeaponSlot {
-        game::EquipSlot slot;
-        uint32_t attachmentId;
-    };
-    // NOLINTBEGIN(modernize-use-designated-initializers) - a table whose
-    // columns are its field names, with the struct in view directly above.
-    WeaponSlot weaponSlots[] = {
-        { game::EquipSlot::MAIN_HAND, kAttachRightHand },
-        { game::EquipSlot::OFF_HAND,  kAttachLeftHand },
-    };
-    // NOLINTEND(modernize-use-designated-initializers)
 
-    // Equipment reloads and Z toggles can move models between these points.
-    // Clear both held and sheathed locations so old copies never remain behind.
-    const uint32_t weaponAttachmentPoints[] = {
-        kAttachShield, kAttachRightHand, kAttachLeftHand, kAttachBack,
-        kAttachSheathShield, kAttachHipWeaponLeft, kAttachHipWeaponRight
-    };
-    for (uint32_t attachmentId : weaponAttachmentPoints) {
-        charRenderer->detachWeapon(charInstanceId, attachmentId);
+    // Equipment reloads and sheath changes move models between these points;
+    // clear every one so no old copy stays behind.
+    for (uint32_t point : {attachment::kShield, attachment::kHandRight, attachment::kHandLeft,
+                           attachment::kSheathMainHand, attachment::kSheathOffHand,
+                           attachment::kSheathShield, attachment::kLargeWeaponLeft,
+                           attachment::kLargeWeaponRight, attachment::kHipWeaponLeft,
+                           attachment::kHipWeaponRight}) {
+        charRenderer->detachWeapon(charInstanceId, point);
     }
 
-    bool rightHandFilled = false;
+    // The three items, the sheath state and the rest of what it reads.
+    constexpr game::EquipSlot kSlots[3] = {game::EquipSlot::MAIN_HAND, game::EquipSlot::OFF_HAND,
+                                           game::EquipSlot::RANGED};
+    constexpr WeaponSlot kWeaponSlots[3] = {WeaponSlot::MainHand, WeaponSlot::OffHand, WeaponSlot::Ranged};
+    std::array<UnitWeaponItem, 3> items{};
+    const UnitWeaponItems present = playerWeaponItems(items);
+    const DressedKey key = currentDressKey();
+    const UnitWeaponDress dress{
+        .state = static_cast<SheathState>(key.state),
+        .rangedJustPutAway = rangedJustPutAway_,
+        .isPlayer = true,
+        .unitFlags = key.unitFlags,
+        .unitFlags2 = key.unitFlags2,
+        .offHandFollowsAnimation = key.offHandFollowsAnimation,
+        .reachShown = reach_ ? std::optional<WeaponsShown>(reach_->shown) : std::nullopt};
+    dressedKey_ = key;
+    rangedJustPutAway_ = false;
 
-    for (const auto& ws : weaponSlots) {
-        const auto& equipSlot = inventory.getEquipSlot(ws.slot);
+    for (size_t i = 0; i < 3; ++i) {
+        const game::EquipSlot slot = kSlots[i];
+        const auto& equipSlot = inventory.getEquipSlot(slot);
+        if (!present[i] || equipSlot.item.displayInfoId == 0) continue;
+        if (barberDress_ && game::barber_dress::hides(slot, items[i].inventoryType)) continue;
 
-        // If slot is empty or has no displayInfoId, detach any existing weapon
-        if (equipSlot.empty() || equipSlot.item.displayInfoId == 0) {
-            charRenderer->detachWeapon(charInstanceId, ws.attachmentId);
-            continue;
-        }
+        const uint32_t attachmentId = unitWeaponPoint(kWeaponSlots[i], present, dress);
+        if (attachmentId == attachment::kNone) continue;
 
-        const uint32_t attachmentId = weaponAttachment(
-            weaponsSheathed_, ws.slot, equipSlot.item.inventoryType);
-        if (attachmentId == UINT32_MAX) continue;
+        const int32_t recIdx = displayInfoDbc->findRecordById(equipSlot.item.displayInfoId);
+        if (recIdx < 0) continue;
+        const auto art = pipeline::readItemDisplayArt(*displayInfoDbc, static_cast<uint32_t>(recIdx));
+        if (art.modelFile.empty()) continue;
 
-        uint32_t displayInfoId = equipSlot.item.displayInfoId;
-        int32_t recIdx = displayInfoDbc->findRecordById(displayInfoId);
-        if (recIdx < 0) {
-            LOG_WARNING("loadEquippedWeapons: displayInfoId ", displayInfoId, " not found in DBC");
-            charRenderer->detachWeapon(charInstanceId, ws.attachmentId);
-            continue;
-        }
-
-        // The left pair first, the right one when there is none - the rule this
-        // copy did not have, which is why a weapon whose display names only the
-        // right model rendered on an NPC and not on the player holding it.
-        const auto art = pipeline::readItemDisplayArt(*displayInfoDbc,
-                                                      static_cast<uint32_t>(recIdx));
-        const std::string& textureName = art.textureName;
-
-        if (art.modelFile.empty()) {
-            LOG_WARNING("loadEquippedWeapons: empty model name for displayInfoId ", displayInfoId);
-            charRenderer->detachWeapon(charInstanceId, ws.attachmentId);
-            continue;
-        }
-
-        const std::string& modelFile = art.modelFile;
-
-        // Try Weapon directory first, then Shield
-        std::string m2Path = "Item\\ObjectComponents\\Weapon\\" + modelFile;
+        // A shield in the off hand is a shield model; the rest are weapons -
+        // with the shield folder still tried for anything else.
+        const bool shield = items[i].inventoryType == 14 && kWeaponSlots[i] == WeaponSlot::OffHand;
+        const char* firstDir = shield ? "Item\\ObjectComponents\\Shield\\" : "Item\\ObjectComponents\\Weapon\\";
+        const char* secondDir = shield ? "Item\\ObjectComponents\\Weapon\\" : "Item\\ObjectComponents\\Shield\\";
+        std::string m2Path = firstDir + art.modelFile;
+        std::string dir = firstDir;
         pipeline::M2Model weaponModel;
         if (!loadWeaponM2(m2Path, weaponModel)) {
-            m2Path = "Item\\ObjectComponents\\Shield\\" + modelFile;
+            m2Path = secondDir + art.modelFile;
+            dir = secondDir;
             if (!loadWeaponM2(m2Path, weaponModel)) {
-                LOG_WARNING("loadEquippedWeapons: failed to load ", modelFile);
-                charRenderer->detachWeapon(charInstanceId, ws.attachmentId);
+                LOG_WARNING("loadEquippedWeapons: failed to load ", art.modelFile);
                 continue;
             }
         }
-
-        // Build texture path
         std::string texturePath;
-        if (!textureName.empty()) {
-            texturePath = "Item\\ObjectComponents\\Weapon\\" + textureName + ".blp";
+        if (!art.textureName.empty()) {
+            texturePath = dir + art.textureName + ".blp";
             if (!assetManager_->fileExists(texturePath)) {
-                texturePath = "Item\\ObjectComponents\\Shield\\" + textureName + ".blp";
+                texturePath = (dir == firstDir ? secondDir : firstDir) + art.textureName + ".blp";
             }
         }
 
-        uint32_t weaponModelId = entitySpawner_->allocateWeaponModelId();
-        const glm::mat4 localTransform = weaponLocalTransform(
-            weaponsSheathed_, ws.slot, equipSlot.item.inventoryType);
-        bool ok = charRenderer->attachWeapon(charInstanceId, attachmentId,
-                                              weaponModel, weaponModelId, texturePath,
-                                              localTransform);
-        if (ok) {
-            LOG_INFO("Equipped weapon: ", m2Path, " at attachment ", attachmentId,
-                     weaponsSheathed_ ? " (sheathed)" : " (held)");
-            if (ws.slot == game::EquipSlot::MAIN_HAND) rightHandFilled = true;
-            applyEnchantVisuals(charInstanceId, static_cast<int>(ws.slot), attachmentId);
-        }
-    }
-
-    // --- RANGED slot (bow, gun, crossbow, thrown) ---
-    // Show ranged weapon in right hand when main hand is empty.
-    const auto& rangedSlot = inventory.getEquipSlot(game::EquipSlot::RANGED);
-    if (!rightHandFilled && !rangedSlot.empty() && rangedSlot.item.displayInfoId != 0) {
-        uint32_t displayInfoId = rangedSlot.item.displayInfoId;
-        int32_t recIdx = displayInfoDbc->findRecordById(displayInfoId);
-        if (recIdx >= 0) {
-            const auto art = pipeline::readItemDisplayArt(*displayInfoDbc,
-                                                          static_cast<uint32_t>(recIdx));
-            const std::string& textureName = art.textureName;
-
-            if (!art.modelFile.empty()) {
-                const std::string& modelFile = art.modelFile;
-
-                std::string m2Path = "Item\\ObjectComponents\\Weapon\\" + modelFile;
-                pipeline::M2Model weaponModel;
-                if (!loadWeaponM2(m2Path, weaponModel)) {
-                    m2Path = "Item\\ObjectComponents\\Shield\\" + modelFile;
-                    loadWeaponM2(m2Path, weaponModel);
-                }
-
-                if (!weaponModel.vertices.empty()) {
-                    std::string texturePath;
-                    if (!textureName.empty()) {
-                        texturePath = "Item\\ObjectComponents\\Weapon\\" + textureName + ".blp";
-                        if (!assetManager_->fileExists(texturePath)) {
-                            texturePath = "Item\\ObjectComponents\\Shield\\" + textureName + ".blp";
-                        }
-                    }
-
-                    uint32_t weaponModelId = entitySpawner_->allocateWeaponModelId();
-                    const uint32_t rangedAttachment = weaponsSheathed_
-                        ? kAttachBack : kAttachRightHand;
-                    const glm::mat4 localTransform = weaponsSheathed_
-                        ? weaponLocalTransform(true, game::EquipSlot::MAIN_HAND,
-                                               game::InvType::TWO_HAND)
-                        : glm::mat4(1.0f);
-                    bool ok = charRenderer->attachWeapon(charInstanceId, rangedAttachment,
-                                                          weaponModel, weaponModelId, texturePath,
-                                                          localTransform);
-                    if (ok) {
-                        LOG_INFO("Equipped ranged weapon: ", m2Path, " at attachment ",
-                                 rangedAttachment, weaponsSheathed_ ? " (sheathed)" : " (held)");
-                    }
-                }
-            }
+        const uint32_t weaponModelId = entitySpawner_->allocateWeaponModelId();
+        if (charRenderer->attachWeapon(charInstanceId, attachmentId, weaponModel, weaponModelId,
+                                       texturePath)) {
+            LOG_INFO("Equipped weapon: ", m2Path, " at attachment ", attachmentId);
+            applyItemVisual(charInstanceId, slot, equipSlot.item.displayInfoId, attachmentId);
         }
     }
 }
 
-void AppearanceComposer::showMiningPick(bool show) {
-    if (show == showingMiningPick_) return;
+AppearanceComposer::DressedKey AppearanceComposer::currentDressKey() const {
+    DressedKey key;
+    key.instanceId = renderer_ ? renderer_->getCharacterInstanceId() : 0;
+    key.state = static_cast<uint8_t>(sheath_);
+    if (!gameHandler_) return key;
+    auto entity = gameHandler_->getEntityManager().getEntity(gameHandler_->getPlayerGuid());
+    if (entity) {
+        const uint16_t flags = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS);
+        const uint16_t flags2 = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS_2);
+        if (flags != 0xFFFF) key.unitFlags = entity->getField(flags) & kUnitFlagDisarmed;
+        if (flags2 != 0xFFFF) key.unitFlags2 = entity->getField(flags2) & kUnitFlag2DisarmOffhand;
+    }
+    if (entitySpawner_ && key.instanceId != 0) {
+        const bool hasMainHand = !gameHandler_->getInventory().getEquipSlot(game::EquipSlot::MAIN_HAND).empty();
+        key.offHandFollowsAnimation =
+            offHandFollowsAnimation(entitySpawner_->animationBehavior(key.instanceId), hasMainHand);
+    }
+    return key;
+}
 
-    if (!show) {
-        showingMiningPick_ = false;
-        miningPickInstanceId_ = 0;
-        loadEquippedWeapons();
+std::optional<SheathState> AppearanceComposer::fieldSheathState() const {
+    if (!gameHandler_) return std::nullopt;
+    const uint16_t bytes2 = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_2);
+    if (bytes2 == 0xFFFF) return std::nullopt;
+    auto entity = gameHandler_->getEntityManager().getEntity(gameHandler_->getPlayerGuid());
+    if (!entity) return std::nullopt;
+    return static_cast<SheathState>(entity->getField(bytes2) & 0xFFu);
+}
+
+uint64_t AppearanceComposer::playerChannelObject() const {
+    if (!gameHandler_) return 0;
+    const uint16_t field = game::fieldIndex(game::UF::UNIT_FIELD_CHANNEL_OBJECT);
+    auto entity = gameHandler_->getEntityManager().getEntity(gameHandler_->getPlayerGuid());
+    if (!entity || field == 0xFFFF) return 0;
+    return static_cast<uint64_t>(entity->getField(field)) |
+           (static_cast<uint64_t>(entity->getField(static_cast<uint16_t>(field + 1))) << 32);
+}
+
+bool AppearanceComposer::classMayDrawRanged() const {
+    if (!gameHandler_ || !entitySpawner_) return false;
+    auto entity = gameHandler_->getEntityManager().getEntity(gameHandler_->getPlayerGuid());
+    if (!entity) return false;
+    const uint16_t bytes0 = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0);
+    const uint32_t classId = bytes0 != 0xFFFF ? (entity->getField(bytes0) >> 8) & 0xFFu : 0;
+    return entitySpawner_->classMayDrawRanged(classId);
+}
+
+void AppearanceComposer::setSheathState(SheathState state, bool fromServer, bool animated) {
+    // A player, never a creature.
+    SheathSetInput in{.current = sheath_,
+                      .isPlayer = true,
+                      .classMayDrawRanged = state == SheathState::Ranged && classMayDrawRanged(),
+                      .fromServer = fromServer,
+                      .hasModel = sheathInstanceId_ != 0};
+    std::array<UnitWeaponItem, 3> storage{};
+    const UnitWeaponItems items = playerWeaponItems(storage);
+    if (entitySpawner_ && sheathInstanceId_ != 0) {
+        in.offHandFollowsAnimation =
+            offHandFollowsAnimation(entitySpawner_->animationBehavior(sheathInstanceId_), items[0] != nullptr);
+    }
+    const auto next = sheathStateChange(state, items, in);
+    if (!next) return;
+    const SheathState from = sheath_;
+    sheath_ = *next;
+    if (!fromServer && gameHandler_) gameHandler_->requestSheathState(static_cast<uint8_t>(*next));
+    if (!animated) {
+        // An immediate change stops the shoulders' reaches and dresses the
+        // weapons at once.
+        stopSheathReach();
         return;
     }
+    // The arms reach; the weapons move with them.
+    ReachPlay play;
+    reach_ = beginSheathReach(from, *next, items, play);
+    playReach(play, items);
+    loadEquippedWeapons();
+}
 
-    if (!renderer_ || !renderer_->getCharacterRenderer() || !assetManager_ ||
-        !assetManager_->isInitialized() || !entitySpawner_) {
-        return;
+void AppearanceComposer::playReach(const ReachPlay& play, const UnitWeaponItems& items) {
+    auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    const uint32_t instanceId = renderer_ ? renderer_->getCharacterInstanceId() : 0;
+    for (int hand = 0; hand < 2; ++hand) {
+        if (!play.play[hand] || !reach_) continue;
+        reachSounded_[hand] = false;
+        // Hand 0 is the right arm, the renderer's arm 1.
+        const bool playing = charRenderer && instanceId != 0 &&
+            charRenderer->playArmAnimation(instanceId, 1 - hand, play.animId[hand],
+                                           hand == 0 ? kEventSheathRight : kEventSheathLeft);
+        if (!playing) reachHandEvent(hand, true, items);
     }
+}
 
+void AppearanceComposer::reachHandEvent(int hand, bool ended, const UnitWeaponItems& items) {
+    if (!reach_) return;
+    sheathReachSwap(*reach_, hand, items);
+    if (!reachSounded_[hand]) {
+        reachSounded_[hand] = true;
+        playSheathSwapSound(hand, items);
+    }
+    if (ended) playReach(sheathReachEnded(*reach_, hand, items), items);
+}
+
+void AppearanceComposer::playSheathSwapSound(int hand, const UnitWeaponItems& items) {
+    const SheathSwapSound sound = sheathSwapSound(*reach_, hand, items);
+    if (!sound.item || !assetManager_ || !renderer_) return;
+    auto* visuals = renderer_->getSpellVisualSystem();
     auto* charRenderer = renderer_->getCharacterRenderer();
-    const uint32_t charInstanceId = renderer_->getCharacterInstanceId();
-    if (charInstanceId == 0) return;
+    const uint32_t instanceId = renderer_->getCharacterInstanceId();
+    glm::vec3 position;
+    if (!visuals || !charRenderer || instanceId == 0 || !charRenderer->getInstancePosition(instanceId, position)) return;
+    // Material.dbc, indexed by the item's material byte.
+    auto material = assetManager_->loadDBCOptional("Material.dbc");
+    const int32_t row = material && material->getFieldCount() >= 5 ? material->findRecordById(sound.item->material) : -1;
+    if (row < 0) return;
+    const uint32_t soundId =
+        material->getUInt32(static_cast<uint32_t>(row), materialSheathSoundField(sound.sheathing));
+    // The unit's position, 2 higher; kept over a crowd's (0x6e) while the
+    // player is the active mover.
+    const bool mover = gameHandler_ && gameHandler_->activeMover() == gameHandler_->getPlayerGuid();
+    visuals->playSoundAt(soundId, position + glm::vec3(0.0f, 0.0f, 2.0f),
+                         mover ? audio::voice_priority::kActiveMover : audio::voice_priority::kDefault);
+}
 
-    // Item 2901 (Mining Pick) resolves to ItemDisplayInfo 6568 in the WotLK DBC.
-    constexpr uint32_t kMiningPickDisplayId = 6568;
-    auto displayInfoDbc = assetManager_->loadDBC("ItemDisplayInfo.dbc");
-    if (!displayInfoDbc) return;
-
-    const int32_t recIdx = displayInfoDbc->findRecordById(kMiningPickDisplayId);
-    if (recIdx < 0) {
-        LOG_WARNING("showMiningPick: displayInfoId ", kMiningPickDisplayId,
-                    " not found in DBC");
-        return;
+void AppearanceComposer::updateSheathReach() {
+    if (!reach_) return;
+    auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    const uint32_t instanceId = renderer_ ? renderer_->getCharacterInstanceId() : 0;
+    std::array<UnitWeaponItem, 3> storage{};
+    const UnitWeaponItems items = playerWeaponItems(storage);
+    const WeaponsShown before = reach_->shown;
+    if (charRenderer && instanceId != 0) {
+        using CR = rendering::CharacterRenderer;
+        const uint8_t events = charRenderer->takeArmAnimationEvents(instanceId);
+        // The right arm is hand 0.
+        if (events & CR::kArmEventRight) reachHandEvent(0, false, items);
+        if (events & CR::kArmEventLeft) reachHandEvent(1, false, items);
+        if (events & CR::kArmEndRight) reachHandEvent(0, true, items);
+        if (events & CR::kArmEndLeft) reachHandEvent(1, true, items);
     }
-
-    const auto* idiL = pipeline::getActiveDBCLayout()
-        ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
-    std::string modelName = displayInfoDbc->getString(
-        static_cast<uint32_t>(recIdx), idiL ? (*idiL)["LeftModel"] : 1);
-    std::string textureName = displayInfoDbc->getString(
-        static_cast<uint32_t>(recIdx), idiL ? (*idiL)["LeftModelTexture"] : 3);
-    if (modelName.empty()) return;
-
-    const size_t dotPos = modelName.rfind('.');
-    std::string modelFile = dotPos == std::string::npos
-        ? modelName + ".m2" : modelName.substr(0, dotPos) + ".m2";
-    const std::string m2Path = "Item\\ObjectComponents\\Weapon\\" + modelFile;
-
-    pipeline::M2Model pickModel;
-    if (!loadWeaponM2(m2Path, pickModel)) {
-        LOG_WARNING("showMiningPick: failed to load ", m2Path);
-        return;
-    }
-
-    std::string texturePath;
-    if (!textureName.empty()) {
-        texturePath = "Item\\ObjectComponents\\Weapon\\" + textureName + ".blp";
-    }
-
-    charRenderer->detachWeapon(charInstanceId, kAttachRightHand);
-    const uint32_t modelId = entitySpawner_->allocateWeaponModelId();
-    if (charRenderer->attachWeapon(charInstanceId, kAttachRightHand, pickModel,
-                                   modelId, texturePath)) {
-        showingMiningPick_ = true;
-        miningPickInstanceId_ = charInstanceId;
-        showingRanged_ = false;
-        if (renderer_->getAnimationController())
-            renderer_->getAnimationController()->setRangedWeaponActive(false);
-        LOG_INFO("Mining pick attached at right hand: ", m2Path);
-    } else {
-        // Do not leave the player empty-handed if the temporary model failed.
+    const bool armsIdle = !charRenderer || instanceId == 0 ||
+                          (!charRenderer->armAnimation(instanceId, 0) && !charRenderer->armAnimation(instanceId, 1));
+    if (armsIdle) {
+        // Done: the weapons stay where the reach left them - a ranged
+        // weapon put away until the next dressing.
+        rangedJustPutAway_ = reach_->shown.ranged == RangedShown::Away && sheath_ == SheathState::Melee;
+        reach_.reset();
+        loadEquippedWeapons();
+    } else if (!(reach_->shown == before)) {
         loadEquippedWeapons();
     }
 }
 
-void AppearanceComposer::showFishingPole(bool show) {
-    if (show == showingFishingPole_) return;
-
-    if (!show) {
-        showingFishingPole_ = false;
-        loadEquippedWeapons();
-        return;
+void AppearanceComposer::stopSheathReach() {
+    if (!reach_) return;
+    reach_.reset();
+    if (renderer_ && renderer_->getCharacterRenderer() && renderer_->getCharacterInstanceId() != 0) {
+        renderer_->getCharacterRenderer()->stopArmAnimations(renderer_->getCharacterInstanceId());
     }
-    if (!renderer_ || !renderer_->getCharacterRenderer() || !gameHandler_ ||
-        !assetManager_ || !assetManager_->isInitialized() || !entitySpawner_) {
-        return;
-    }
+}
 
-    const auto isFishingPole = [this](const game::ItemSlot& slot) {
-        if (slot.empty()) return false;
-        if (slot.item.subclassName == "Fishing Pole") return true;
-        const auto* info = gameHandler_->getItemInfo(slot.item.itemId);
-        return info && info->valid && info->itemClass == 2 && info->subClass == 20;
-    };
+bool AppearanceComposer::toggleSheath() {
+    if (!gameHandler_) return false;
+    // Not while channelling (+0x40) or casting, stunned (UNIT_FIELD_FLAGS
+    // 0x40000) or dead (health +0x48 below 1).
+    if (gameHandler_->isCasting() || gameHandler_->isChanneling()) return false;
+    auto entity = gameHandler_->getEntityManager().getEntity(gameHandler_->getPlayerGuid());
+    if (!entity) return false;
+    const uint16_t flags = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS);
+    const uint16_t health = game::fieldIndex(game::UF::UNIT_FIELD_HEALTH);
+    if (flags != 0xFFFF && (entity->getField(flags) & 0x40000u) != 0) return false;
+    if (health != 0xFFFF && entity->getField(health) == 0) return false;
 
-    const game::ItemSlot* pole = nullptr;
     const auto& inventory = gameHandler_->getInventory();
-    const auto& mainHand = inventory.getEquipSlot(game::EquipSlot::MAIN_HAND);
-    if (isFishingPole(mainHand)) pole = &mainHand;
-    for (int i = 0; !pole && i < inventory.getBackpackSize(); ++i) {
-        const auto& slot = inventory.getBackpackSlot(i);
-        if (isFishingPole(slot)) pole = &slot;
-    }
-    for (int bag = 0; !pole && bag < game::Inventory::NUM_BAG_SLOTS; ++bag) {
-        for (int slotIndex = 0; !pole && slotIndex < inventory.getBagSize(bag); ++slotIndex) {
-            const auto& slot = inventory.getBagSlot(bag, slotIndex);
-            if (isFishingPole(slot)) pole = &slot;
+    const bool hasMainOrOff = !inventory.getEquipSlot(game::EquipSlot::MAIN_HAND).empty() ||
+                              !inventory.getEquipSlot(game::EquipSlot::OFF_HAND).empty();
+    // The ranged weapon counts when the class's ChrClasses row (+0x24, the
+    // Flags column) does not have 8.
+    const bool rangedDrawable =
+        !inventory.getEquipSlot(game::EquipSlot::RANGED).empty() && classMayDrawRanged();
+    // Not without both reaches, Sheath and HipSheath, and both shoulders
+    // (key bones 3 and 2), nor while either shoulder reaches.
+    if (auto* cr = renderer_ ? renderer_->getCharacterRenderer() : nullptr) {
+        const uint32_t instanceId = renderer_->getCharacterInstanceId();
+        if (instanceId == 0) return false;
+        if (!cr->hasAnimation(instanceId, kAnimHipSheath) || !cr->hasAnimation(instanceId, kAnimSheath)) return false;
+        if (!cr->hasKeyBone(instanceId, 3) || !cr->hasKeyBone(instanceId, 2)) return false;
+        for (int arm = 0; arm < 2; ++arm) {
+            const auto playing = cr->armAnimation(instanceId, arm);
+            if (playing && (*playing == kAnimSheath || *playing == kAnimHipSheath)) return false;
         }
     }
-    if (!pole || pole->item.displayInfoId == 0) {
-        LOG_WARNING("showFishingPole: no fishing pole with display data found in inventory");
-        return;
-    }
+    const SheathState current = sheath_;
+    const SheathState next = toggledSheathState(current, hasMainOrOff, rangedDrawable);
+    if (next == current) return false;
+    setSheathState(next, false, true);
+    return sheath_ != current;
+}
 
-    auto displayInfoDbc = assetManager_->loadDBC("ItemDisplayInfo.dbc");
-    if (!displayInfoDbc) return;
-    const int32_t recIdx = displayInfoDbc->findRecordById(pole->item.displayInfoId);
-    if (recIdx < 0) return;
-
-    const auto* idiL = pipeline::getActiveDBCLayout()
-        ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
-    std::string modelName = displayInfoDbc->getString(
-        static_cast<uint32_t>(recIdx), idiL ? (*idiL)["LeftModel"] : 1);
-    std::string textureName = displayInfoDbc->getString(
-        static_cast<uint32_t>(recIdx), idiL ? (*idiL)["LeftModelTexture"] : 3);
-    if (modelName.empty()) return;
-
-    const size_t dotPos = modelName.rfind('.');
-    const std::string modelFile = dotPos == std::string::npos
-        ? modelName + ".m2" : modelName.substr(0, dotPos) + ".m2";
-    std::string m2Path = "Item\\ObjectComponents\\Weapon\\" + modelFile;
-    pipeline::M2Model poleModel;
-    if (!loadWeaponM2(m2Path, poleModel)) return;
-
-    std::string texturePath;
-    if (!textureName.empty()) {
-        texturePath = "Item\\ObjectComponents\\Weapon\\" + textureName + ".blp";
-    }
-
-    auto* charRenderer = renderer_->getCharacterRenderer();
-    const uint32_t charInstanceId = renderer_->getCharacterInstanceId();
-    if (charInstanceId == 0) return;
-    charRenderer->detachWeapon(charInstanceId, kAttachRightHand);
-    const uint32_t modelId = entitySpawner_->allocateWeaponModelId();
-    if (charRenderer->attachWeapon(charInstanceId, kAttachRightHand, poleModel,
-                                   modelId, texturePath)) {
-        showingFishingPole_ = true;
-        showingRanged_ = false;
-        if (renderer_->getAnimationController())
-            renderer_->getAnimationController()->setRangedWeaponActive(false);
-        LOG_INFO("Fishing pole attached at right hand: ", m2Path);
-    } else {
-        loadEquippedWeapons();
+void AppearanceComposer::onSpellCastBegin(uint32_t spellId) {
+    if (!gameHandler_ || !entitySpawner_ || sheathInstanceId_ == 0) return;
+    uint32_t displayId = 0;
+    auto entity = gameHandler_->getEntityManager().getEntity(gameHandler_->getPlayerGuid());
+    const uint16_t displayField = game::fieldIndex(game::UF::UNIT_FIELD_DISPLAYID);
+    if (entity && displayField != 0xFFFF) displayId = entity->getField(displayField);
+    if (const auto state = spellSheathState(entitySpawner_->spellSheathInput(spellId, displayId))) {
+        setSheathState(*state);
     }
 }
 
-void AppearanceComposer::showRangedWeapon(bool show) {
-    if (show == showingRanged_) return;
+TextEmoteSheathInput AppearanceComposer::textEmoteRow(uint32_t textEmoteId) const {
+    TextEmoteSheathInput in;
+    if (!assetManager_) return in;
+    // EmotesText +8 (EmoteRef) names the Emotes row: its AnimID (+8),
+    // EmoteFlags (+0xc), EmoteSpecProc (+0x10) and its param (+0x14).
+    const auto* layouts = pipeline::getActiveDBCLayout();
+    const auto* textLayout = layouts ? layouts->getLayout("EmotesText") : nullptr;
+    const auto* emoteLayout = layouts ? layouts->getLayout("Emotes") : nullptr;
+    auto texts = assetManager_->loadDBCOptional("EmotesText.dbc");
+    auto emotes = assetManager_->loadDBCOptional("Emotes.dbc");
+    if (!texts || !emotes) return in;
+    const int32_t textRow = texts->findRecordById(textEmoteId);
+    const uint32_t refField = textLayout ? textLayout->tryField("EmoteRef") : 2;
+    if (textRow >= 0 && refField < texts->getFieldCount()) {
+        const int32_t emoteRow =
+            emotes->findRecordById(texts->getUInt32(static_cast<uint32_t>(textRow), refField));
+        if (emoteRow >= 0) {
+            in.emoteKnown = true;
+            const uint32_t animField = emoteLayout ? emoteLayout->tryField("AnimID") : 2;
+            const uint32_t flagsField = emoteLayout ? emoteLayout->tryField("EmoteFlags") : 3;
+            const uint32_t procField = emoteLayout ? emoteLayout->tryField("EmoteSpecProc") : 4;
+            const uint32_t paramField = procField + 1;
+            const auto r = static_cast<uint32_t>(emoteRow);
+            if (animField < emotes->getFieldCount()) in.animId = emotes->getUInt32(r, animField);
+            if (flagsField < emotes->getFieldCount()) in.emoteFlags = emotes->getUInt32(r, flagsField);
+            if (procField < emotes->getFieldCount()) in.specProc = emotes->getUInt32(r, procField);
+            if (paramField < emotes->getFieldCount()) in.specProcParam = emotes->getUInt32(r, paramField);
+        }
+    }
+    return in;
+}
 
-    if (!renderer_ || !renderer_->getCharacterRenderer() || !gameHandler_ || !assetManager_ || !assetManager_->isInitialized())
-        return;
+TextEmoteVerdict AppearanceComposer::onTextEmote(uint32_t textEmoteId) {
+    // Without the player or the tables there is nothing to judge it by.
+    if (!gameHandler_ || !assetManager_) return TextEmoteVerdict::Send;
+    auto entity = gameHandler_->getEntityManager().getEntity(gameHandler_->getPlayerGuid());
+    if (!entity) return TextEmoteVerdict::Send;
+    if (!assetManager_->loadDBCOptional("EmotesText.dbc") || !assetManager_->loadDBCOptional("Emotes.dbc"))
+        return TextEmoteVerdict::Send;
+    TextEmoteSheathInput in = textEmoteRow(textEmoteId);
+    in.standState = gameHandler_->getStandState();
+    in.moveFlags = gameHandler_->getMovementInfo().flags;
+    // A flight path is the server's flying spline on the player.
+    in.onFlyingSpline = gameHandler_->isOnTaxiFlight();
+    const uint16_t flags = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS);
+    if (flags != 0xFFFF) in.unitFlags = entity->getField(flags);
+    if (const uint16_t charmedBy = game::fieldIndex(game::UF::UNIT_FIELD_CHARMEDBY); charmedBy != 0xFFFF) {
+        in.charmed = entity->getField(charmedBy) != 0 || entity->getField(static_cast<uint16_t>(charmedBy + 1)) != 0;
+    }
+    const TextEmoteVerdict verdict = textEmoteVerdict(in);
+    if (verdict == TextEmoteVerdict::Send && sheathInstanceId_ != 0) setSheathState(SheathState::Unarmed);
+    return verdict;
+}
 
-    auto* charRenderer = renderer_->getCharacterRenderer();
-    uint32_t charInstanceId = renderer_->getCharacterInstanceId();
-    if (charInstanceId == 0) return;
+void AppearanceComposer::updateWeaponsFromFields() {
+    const uint32_t instanceId = renderer_ ? renderer_->getCharacterInstanceId() : 0;
+    const std::optional<SheathState> field = fieldSheathState();
+    if (instanceId != sheathInstanceId_) {
+        // A new model starts in the field's state; held without the field.
+        sheathInstanceId_ = instanceId;
+        // A new model has no reach going: its shoulders start on the body.
+        reach_.reset();
+        sheath_ = field.value_or(SheathState::Melee);
+        fieldSheathSeen_ = field;
+        animationSheathKey_ = {};
+        standSeen_ = gameHandler_ ? gameHandler_->getStandState() : 0;
+        channelObjectSeen_ = playerChannelObject();
+        // The player's own model come in, UNIT_PORTRAIT_UPDATE then
+        // UNIT_MODEL_CHANGED for each token naming it.
+        if (instanceId != 0 && gameHandler_) {
+            for (const auto& unit : gameHandler_->unitTokensForGuid(gameHandler_->getPlayerGuid())) {
+                gameHandler_->fireAddonEvent("UNIT_PORTRAIT_UPDATE", {unit});
+                gameHandler_->fireAddonEvent("UNIT_MODEL_CHANGED", {unit});
+            }
+        }
+    } else if (field && fieldSheathSeen_ && *field != *fieldSheathSeen_) {
+        // The server's change, taken when the player was in the state it
+        // changed from.
+        LOG_INFO("Sheath field: ", static_cast<int>(*fieldSheathSeen_), " -> ", static_cast<int>(*field),
+                 " (shown ", static_cast<int>(sheath_), ")");
+        if (const auto state = fieldSheathChange(sheath_, *fieldSheathSeen_, *field, true)) {
+            setSheathState(*state, true);
+        }
+        fieldSheathSeen_ = field;
+    } else if (field && !fieldSheathSeen_) {
+        fieldSheathSeen_ = field;
+    }
+    if (instanceId == 0) return;
 
-    if (!show) {
-        showingRanged_ = false;
-        if (renderer_->getAnimationController())
-            renderer_->getAnimationController()->setRangedWeaponActive(false);
-        // Swap back to normal melee weapons
-        loadEquippedWeapons();
-        return;
+    if (gameHandler_) {
+        // Its own or the server's (SMSG_STANDSTATE_UPDATE).
+        if (const uint8_t stand = gameHandler_->getStandState(); stand != standSeen_) {
+            standSeen_ = stand;
+            if (standStateSheathes(sheath_, stand)) setSheathState(SheathState::Unarmed);
+        }
+        // A channel at a fishing bobber draws the pole.
+        if (const uint64_t channelObject = playerChannelObject(); channelObject != channelObjectSeen_) {
+            channelObjectSeen_ = channelObject;
+            uint32_t objectType = 0;
+            if (auto object = channelObject ? gameHandler_->getEntityManager().getEntity(channelObject) : nullptr;
+                object && object->getType() == game::ObjectType::GAMEOBJECT) {
+                const auto* info = gameHandler_->getCachedGameObjectInfo(
+                    static_cast<const game::GameObject&>(*object).getEntry());
+                const uint16_t goBytes1 = game::fieldIndex(game::UF::GAMEOBJECT_BYTES_1);
+                objectType = info ? info->type : (goBytes1 != 0xFFFF ? (object->getField(goBytes1) >> 8) & 0xFFu : 0);
+            }
+            uint32_t channelSpell = 0;
+            const uint16_t spellField = game::fieldIndex(game::UF::UNIT_CHANNEL_SPELL);
+            auto self = gameHandler_->getEntityManager().getEntity(gameHandler_->getPlayerGuid());
+            if (self && spellField != 0xFFFF) channelSpell = self->getField(spellField);
+            if (const auto state = channelSheathState(sheath_, objectType, channelSpell)) setSheathState(*state);
+        }
     }
 
-    auto& inventory = gameHandler_->getInventory();
-    const auto& rangedSlot = inventory.getEquipSlot(game::EquipSlot::RANGED);
-    if (rangedSlot.empty() || rangedSlot.item.displayInfoId == 0) return;
+    // The sheath key's reach: its arms' events and ends.
+    updateSheathReach();
 
-    auto displayInfoDbc = assetManager_->loadDBC("ItemDisplayInfo.dbc");
-    if (!displayInfoDbc) return;
-
-    uint32_t displayInfoId = rangedSlot.item.displayInfoId;
-    int32_t recIdx = displayInfoDbc->findRecordById(displayInfoId);
-    if (recIdx < 0) return;
-
-    const auto* idiL = pipeline::getActiveDBCLayout() ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
-    std::string modelName = displayInfoDbc->getString(static_cast<uint32_t>(recIdx), idiL ? (*idiL)["LeftModel"] : 1);
-    std::string textureName = displayInfoDbc->getString(static_cast<uint32_t>(recIdx), idiL ? (*idiL)["LeftModelTexture"] : 3);
-    if (modelName.empty()) return;
-
-    std::string modelFile = modelName;
-    {
-        size_t dotPos = modelFile.rfind('.');
-        if (dotPos != std::string::npos)
-            modelFile = modelFile.substr(0, dotPos) + ".m2";
-        else
-            modelFile += ".m2";
+    // After each change of animation, cast or attack.
+    if (gameHandler_ && entitySpawner_) {
+        const auto anim = entitySpawner_->animationRecord(instanceId);
+        uint32_t castSpellId = gameHandler_->isCasting() || gameHandler_->isChanneling()
+                                   ? gameHandler_->getCurrentCastSpellId()
+                                   : 0;
+        const AnimationSheathKey key{.animId = anim.animId,
+                                     .castSpellId = castSpellId,
+                                     .attacking = gameHandler_->isAutoAttacking()};
+        if (!(key == animationSheathKey_)) {
+            animationSheathKey_ = key;
+            AnimationSheathInput in{.current = sheath_,
+                                    .animId = anim.animId,
+                                    .animKnown = anim.known,
+                                    .weaponFlags = anim.weaponFlags,
+                                    .behavior = anim.behavior,
+                                    .casting = castSpellId != 0,
+                                    .attacking = key.attacking,
+                                    .activePlayer = true,
+                                    .field = field.value_or(sheath_)};
+            if (castSpellId != 0) {
+                const auto attributes = gameHandler_->getSpellAttributes(castSpellId);
+                in.castSheathes = attributes && (*attributes & 0x40000u) == 0;
+            }
+            if (const auto state = animationSheathState(in)) setSheathState(*state);
+            if (const auto idle = animationKitIdle(in)) kitIdle_ = *idle;
+        }
     }
 
-    std::string m2Path = "Item\\ObjectComponents\\Weapon\\" + modelFile;
-    pipeline::M2Model weaponModel;
-    if (!loadWeaponM2(m2Path, weaponModel)) {
-        m2Path = "Item\\ObjectComponents\\Shield\\" + modelFile;
-        if (!loadWeaponM2(m2Path, weaponModel)) return;
-    }
-
-    std::string texturePath;
-    if (!textureName.empty()) {
-        texturePath = "Item\\ObjectComponents\\Weapon\\" + textureName + ".blp";
-        if (!assetManager_->fileExists(texturePath))
-            texturePath = "Item\\ObjectComponents\\Shield\\" + textureName + ".blp";
-    }
-
-    // Detach current right-hand weapon and attach ranged weapon
-    charRenderer->detachWeapon(charInstanceId, 1);
-    uint32_t weaponModelId = entitySpawner_->allocateWeaponModelId();
-    bool ok = charRenderer->attachWeapon(charInstanceId, 1, weaponModel, weaponModelId, texturePath);
-    if (ok) {
-        showingRanged_ = true;
-        if (renderer_->getAnimationController())
-            renderer_->getAnimationController()->setRangedWeaponActive(true);
-        LOG_INFO("Swapped to ranged weapon: ", m2Path, " at attachment 1 (right hand)");
-    }
+    const DressedKey key = currentDressKey();
+    if (key == dressedKey_) return;
+    // From ranged to melee the ranged weapon is put away.
+    rangedJustPutAway_ = dressedKey_.instanceId == key.instanceId &&
+                         dressedKey_.state == static_cast<uint8_t>(SheathState::Ranged) &&
+                         key.state == static_cast<uint8_t>(SheathState::Melee);
+    loadEquippedWeapons();
 }
 
 } // namespace core

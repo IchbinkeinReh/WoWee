@@ -11,6 +11,8 @@
 // is shipped; it is the player's own install being drawn.
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -24,16 +26,28 @@ struct ImVec2;
 
 namespace wowee {
 namespace pipeline { class AssetManager; }
-namespace rendering { class VkContext; }
+namespace rendering { class VkContext; struct ImGuiTexture; }
 
 namespace ui {
 
 class WidgetTree;
 struct Widget;
+enum class DrawPart : uint8_t;
 
 class WidgetRenderer {
 public:
+    WidgetRenderer() = default;
+    WidgetRenderer(const WidgetRenderer&) = delete;
+    WidgetRenderer& operator=(const WidgetRenderer&) = delete;
+    ~WidgetRenderer();
     void initialize(pipeline::AssetManager* assets, rendering::VkContext* vkCtx);
+
+    /// What draws the quests' areas in their frame (a QuestPOIFrame's, which the interface
+    /// keeps under the quests' buttons: worldmapframe.lua 1417).
+    void setQuestAreaDrawer(std::function<void(ImDrawList*)> drawer) { questAreaDrawer_ = std::move(drawer); }
+    /// What draws the minimap's map in the Minimap frame, at that frame's place
+    /// in the interface's order (T603).
+    void setMinimapDrawer(std::function<void(ImDrawList*)> drawer) { minimapDrawer_ = std::move(drawer); }
 
     /// Lay the tree out for this screen and draw it. Safe to call with no
     /// device or assets - it simply does nothing, which is what the headless
@@ -76,9 +90,12 @@ private:
     /// Descriptor set for an Interface\ path, loading it on first use. Returns
     /// VK_NULL_HANDLE for anything missing, and remembers the failure so a
     /// mistyped path is not re-read every frame.
-    VkDescriptorSet texture(const std::string& path, bool add = false);
+    ///
+    /// `variant` picks how the art is prepared (kVariantDesaturate and the
+    /// others), each its own upload.
+    VkDescriptorSet texture(const std::string& path, uint8_t variant = 0);
     /// Already-uploaded texture for a path, without triggering an upload.
-    [[nodiscard]] VkDescriptorSet resident(const std::string& path, bool add = false) const;
+    [[nodiscard]] VkDescriptorSet resident(const std::string& path, uint8_t variant = 0) const;
 
     /// scale is pixels per interface unit. The rect arrives in pixels, but a
     /// backdrop's insets and edge size are authored in units like everything
@@ -100,6 +117,9 @@ private:
     void sizeTextureWidget(Widget* w);
     void sizeFontStringWidget(Widget* w, ImFont* font);
     void sizeTooltipWidget(Widget* w, ImFont* font, WidgetTree& tree);
+    std::function<void(ImDrawList*)> questAreaDrawer_;
+    std::function<void(ImDrawList*)> minimapDrawer_;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     /// How big the picture is, without uploading it. No Vulkan context needed:
     /// asking a file its dimensions does not require a GPU, and requiring one
     /// would put this beyond the reach of the headless harness.
@@ -119,21 +139,31 @@ private:
     /// wrapWidth of zero draws one line, which is what an auto-sized label
     /// and a tooltip row want; a positive one breaks the text to fit.
     /// Answers the height it drew, in pixels.
-    float drawMarkupText(ImDrawList* dl, ImFont* font, float size, ImVec2 at,
+    float drawMarkupText(ImDrawList* dl, ImFont* font, float size, float frameScale, ImVec2 at,
                         uint32_t fallback, float alpha, const std::string& text,
                         float wrapWidth = 0.0f, bool nonSpaceWrap = false,
                         const char* justifyH = nullptr, bool forceColor = false,
-                        WidgetTree* linkSink = nullptr, uint32_t linkOwner = 0);
+                        WidgetTree* linkSink = nullptr, uint32_t linkOwner = 0,
+                        float indent = 0.0f, float spacing = 0.0f);
     /// A SimpleHTML page holding a document rather than a string: its blocks
     /// stacked down the frame, text justified per block and each picture on a
     /// line of its own. See simple_html.hpp.
-    void drawSimpleHtml(ImDrawList* dl, WidgetTree& tree, const Widget& w,
-                        float ws, float x0, float y0, float x1);
+    /// Answers the height it took, in pixels; with no draw list it only
+    /// measures.
+    float drawSimpleHtml(ImDrawList* dl, WidgetTree& tree, const Widget& w,
+                         float ws, float x0, float y0, float x1);
+    /// A SimpleHTML's text height (Widget::htmlTextHeight), in the sizing pass.
+    void sizeSimpleHtmlWidget(WidgetTree& tree, Widget* w);
     /// Screen height and interface scale of the pass in flight, so a link rect
     /// can be filed in the coordinates the click will arrive in.
     float linkScreenH_ = 0.0f;
     float linkScale_ = 1.0f;
-    void drawBackdrop(ImDrawList* dl, const Widget& w, float scale,
+    /// The alpha gradient of the font string being drawn (start -1 for
+    /// none) and the glyph count reached, for drawMarkupText.
+    int gradientStart_ = -1;
+    int gradientLength_ = 0;
+    int gradientGlyph_ = 0;
+    void drawBackdrop(ImDrawList* dl, const Widget& w, DrawPart part, float scale,
                       float x0, float y0, float x1, float y1);
     void drawStatusBar(ImDrawList* dl, const Widget& w,
                        float x0, float y0, float x1, float y1);
@@ -151,6 +181,15 @@ private:
                    float x0, float y0, float x1, float y1);
     void drawCooldown(ImDrawList* dl, const Widget& w,
                       float x0, float y0, float x1, float y1);
+    /// A MovieFrame's movie (ui/movie_playback): black, and the newest
+    /// picture fitted inside it at its own aspect.
+    void drawMovie(ImDrawList* dl, const Widget& w, float x0, float y0, float x1, float y1);
+    std::shared_ptr<rendering::ImGuiTexture> movieTexture_;
+    /// The movie's last picture handed back to the device once the movie is
+    /// over (after the frames in flight).
+    void retireMovieTexture();
+    uint32_t movieGeneration_ = 0;
+    std::vector<uint8_t> movieScratch_;
 
     pipeline::AssetManager* assets_ = nullptr;
     rendering::VkContext* vkCtx_ = nullptr;
@@ -158,17 +197,36 @@ private:
     /// The cached set for a path, or null when nothing is cached for it -
     /// which is different from a cached kMissing, and both callers care.
     ///
-    /// Here rather than through cacheKey because cacheKey returns a string by
+    /// Here rather than through textureKey because textureKey returns a string by
     /// value, so the ordinary case copied the path onto the heap purely to
     /// look it up. The draw pass does that twice for every texture on screen,
     /// every frame.
     [[nodiscard]] const VkDescriptorSet* cachedTexture(const std::string& path,
-                                                       bool add) const;
+                                                       uint8_t variant) const;
     /// Image dimensions by path, including the ones that could not be read -
     /// stored as zero so a missing file is looked for once and not once a frame.
     std::unordered_map<std::string, std::pair<float, float>> textureSizes_;
     /// Which incarnation of ImGui's backend the cache above belongs to.
     uint32_t uiTextureGenerationSeen_ = 0;
+
+    /// Everything a measurement depends on that is not a field of the widget
+    /// being measured. When any of it moves, every label and texture is
+    /// measured again; see sizeArtAndText.
+    struct SizingInputs {
+        const WidgetTree* tree = nullptr;
+        const pipeline::AssetManager* assets = nullptr;
+        const ImFont* defaultFace = nullptr;
+        const ImFont* currentFont = nullptr;
+        float currentFontSize = 0.0f;
+        float uiScale = 0.0f;
+        uint64_t faceGeneration = ~uint64_t{0};
+        bool operator==(const SizingInputs&) const = default;
+    };
+    SizingInputs sizingInputs_;
+    /// Where the round-robin re-measure in sizeArtAndText picks up next.
+    uint32_t sizingSweepAt_ = 1;
+    /// Ids sizeArtAndText could not measure this frame, put back after it.
+    std::vector<uint32_t> measureDeferred_;
 };
 
 } // namespace ui

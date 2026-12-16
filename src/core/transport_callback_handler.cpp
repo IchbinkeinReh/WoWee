@@ -1,5 +1,4 @@
 #include "core/transport_callback_handler.hpp"
-#include "core/appearance_composer.hpp"
 #include "core/entity_spawner.hpp"
 #include "core/world_loader.hpp"
 #include "core/coordinates.hpp"
@@ -20,12 +19,10 @@ namespace wowee { namespace core {
 TransportCallbackHandler::TransportCallbackHandler(
     EntitySpawner& entitySpawner,
     rendering::Renderer& renderer,
-    game::GameHandler& gameHandler,
-    AppearanceComposer* appearanceComposer)
+    game::GameHandler& gameHandler)
     : entitySpawner_(entitySpawner)
     , renderer_(renderer)
     , gameHandler_(gameHandler)
-    , appearanceComposer_(appearanceComposer)
 {
 }
 
@@ -35,6 +32,8 @@ void TransportCallbackHandler::setupCallbacks() {
         if (mountDisplayId == 0) {
             // Dismount is instant (no loading needed)
             if (renderer_.getCharacterRenderer() && entitySpawner_.getMountInstanceId() != 0) {
+                // The mount let go: its sound.
+                entitySpawner_.playDismountSound(0, true);
                 renderer_.getCharacterRenderer()->removeInstance(entitySpawner_.getMountInstanceId());
                 entitySpawner_.clearMountState();
             }
@@ -46,64 +45,6 @@ void TransportCallbackHandler::setupCallbacks() {
         // Queue the mount for processing in the next update() frame
         entitySpawner_.setMountDisplayId(mountDisplayId);
 
-        // Mounting stows drawn weapons, matching the original client.
-        if (appearanceComposer_ && !appearanceComposer_->isWeaponsSheathed()) {
-            appearanceComposer_->setWeaponsSheathed(true);
-            appearanceComposer_->loadEquippedWeapons();
-        }
-    });
-
-    // Taxi precache callback - preload terrain tiles along flight path
-    gameHandler_.setTaxiPrecacheCallback([this](const std::vector<glm::vec3>& path) {
-        if (!renderer_.getTerrainManager()) return;
-
-        std::set<std::pair<int, int>> uniqueTiles;
-
-        // Sample waypoints along path and gather tiles.
-        // Denser sampling + neighbor coverage reduces in-flight stream spikes.
-        const size_t stride = 2;
-        for (size_t i = 0; i < path.size(); i += stride) {
-            const auto& waypoint = path[i];
-            glm::vec3 renderPos = core::coords::canonicalToRender(waypoint);
-            int tileX = static_cast<int>(32 - (renderPos.x / core::coords::TILE_SIZE));
-            int tileY = static_cast<int>(32 - (renderPos.y / core::coords::TILE_SIZE));
-
-            if (tileX >= 0 && tileX <= 63 && tileY >= 0 && tileY <= 63) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    for (int dy = -1; dy <= 1; ++dy) {
-                        int nx = tileX + dx;
-                        int ny = tileY + dy;
-                        if (nx >= 0 && nx <= 63 && ny >= 0 && ny <= 63) {
-                            uniqueTiles.insert({nx, ny});
-                        }
-                    }
-                }
-            }
-        }
-        // Ensure final destination tile is included.
-        if (!path.empty()) {
-            glm::vec3 renderPos = core::coords::canonicalToRender(path.back());
-            int tileX = static_cast<int>(32 - (renderPos.x / core::coords::TILE_SIZE));
-            int tileY = static_cast<int>(32 - (renderPos.y / core::coords::TILE_SIZE));
-            if (tileX >= 0 && tileX <= 63 && tileY >= 0 && tileY <= 63) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    for (int dy = -1; dy <= 1; ++dy) {
-                        int nx = tileX + dx;
-                        int ny = tileY + dy;
-                        if (nx >= 0 && nx <= 63 && ny >= 0 && ny <= 63) {
-                            uniqueTiles.insert({nx, ny});
-                        }
-                    }
-                }
-            }
-        }
-
-        std::vector<std::pair<int, int>> tilesToLoad(uniqueTiles.begin(), uniqueTiles.end());
-        if (tilesToLoad.size() > 512) {
-            tilesToLoad.resize(512);
-        }
-        LOG_INFO("Precaching ", tilesToLoad.size(), " tiles for taxi route");
-        renderer_.getTerrainManager()->precacheTiles(tilesToLoad);
     });
 
     // Taxi orientation callback - update mount rotation during flight
@@ -111,7 +52,8 @@ void TransportCallbackHandler::setupCallbacks() {
         if (renderer_.getCameraController()) {
             // Taxi callback now provides render-space yaw directly.
             float yawDegrees = glm::degrees(yaw);
-            renderer_.getCameraController()->setFacingYaw(yawDegrees);
+            // The camera's yaw is off the facing, and turns with it.
+            renderer_.getCameraController()->faceInFlight(yawDegrees);
             renderer_.setCharacterYaw(yawDegrees);
             // Set mount pitch and roll for realistic flight animation
             if (auto* ac = renderer_.getAnimationController()) ac->setMountPitchRoll(pitch, roll);
@@ -141,6 +83,11 @@ void TransportCallbackHandler::setupCallbacks() {
             LOG_INFO("Current M2 VRAM state: ", m2Count, " models (", instCount, " instances)");
         }
     });
+
+    // What a transport is whose model is not here yet.
+    if (auto* transports = gameHandler_.getTransportManager()) {
+        transports->setDisplayIsWmo([this](uint64_t guid) { return entitySpawner_.gameObjectIsWmo(guid); });
+    }
 
     // Transport spawn callback (online mode) - register transports with TransportManager
     gameHandler_.setTransportSpawnCallback([this](uint64_t guid, uint32_t entry, uint32_t displayId, float x, float y, float z, float orientation) {

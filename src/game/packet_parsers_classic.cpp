@@ -389,6 +389,19 @@ network::Packet ClassicPacketParsers::buildCastSpell(uint32_t spellId, uint64_t 
     return packet;
 }
 
+// Vanilla: spellId, a uint16 target mask, and for a destination the three
+// floats.
+network::Packet ClassicPacketParsers::buildCastSpellAtLocation(uint32_t spellId, float x, float y, float z,
+                                                               uint8_t /*castCount*/, uint64_t /*transportGuid*/) {
+    network::Packet packet(wireOpcode(LogicalOpcode::CMSG_CAST_SPELL));
+    packet.writeUInt32(spellId);
+    packet.writeUInt16(0x40); // TARGET_FLAG_DEST_LOCATION
+    packet.writeFloat(x);
+    packet.writeFloat(y);
+    packet.writeFloat(z);
+    return packet;
+}
+
 network::Packet ClassicPacketParsers::buildCastGameObjectSpell(uint32_t spellId, uint64_t targetGuid, uint8_t /*castCount*/) {
     network::Packet packet(wireOpcode(LogicalOpcode::CMSG_CAST_SPELL));
     packet.writeUInt32(spellId);
@@ -407,7 +420,7 @@ network::Packet ClassicPacketParsers::buildCastGameObjectSpell(uint32_t spellId,
 network::Packet ClassicPacketParsers::buildUseItem(uint8_t bagIndex, uint8_t slotIndex,
                                                    uint64_t /*itemGuid*/, uint32_t /*spellId*/,
                                                    uint64_t targetGuid, uint64_t itemTargetGuid,
-                                                   uint64_t gameObjectGuid) {
+                                               uint8_t /*castCount*/) {
     network::Packet packet(wireOpcode(LogicalOpcode::CMSG_USE_ITEM));
     packet.writeUInt8(bagIndex);
     packet.writeUInt8(slotIndex);
@@ -415,9 +428,6 @@ network::Packet ClassicPacketParsers::buildUseItem(uint8_t bagIndex, uint8_t slo
     if (itemTargetGuid != 0) {
         packet.writeUInt16(0x0010); // TARGET_FLAG_ITEM
         packet.writePackedGuid(itemTargetGuid);
-    } else if (gameObjectGuid != 0) {
-        packet.writeUInt16(0x0800); // TARGET_FLAG_OBJECT
-        packet.writePackedGuid(gameObjectGuid);
     } else if (targetGuid != 0) {
         packet.writeUInt16(0x0002); // TARGET_FLAG_UNIT
         packet.writePackedGuid(targetGuid);
@@ -1115,10 +1125,11 @@ bool ClassicPacketParsers::parseMessageChat(network::Packet& packet, MessageChat
 
 // ============================================================================
 // Classic CMSG_JOIN_CHANNEL / CMSG_LEAVE_CHANNEL
-// Classic format: just string channelName + string password (no channelId/hasVoice/joinedByZone)
+// Classic format: just string channelName + string password (no channelId and no flags byte)
 // ============================================================================
 
-network::Packet ClassicPacketParsers::buildJoinChannel(const std::string& channelName, const std::string& password) {
+network::Packet ClassicPacketParsers::buildJoinChannel(const std::string& channelName, const std::string& password, uint32_t channelId, uint8_t byClient, uint8_t byPlayer) {
+    (void)channelId; (void)byClient; (void)byPlayer;
     network::Packet packet(wireOpcode(Opcode::CMSG_JOIN_CHANNEL));
     packet.writeString(channelName);
     packet.writeString(password);
@@ -1126,7 +1137,8 @@ network::Packet ClassicPacketParsers::buildJoinChannel(const std::string& channe
     return packet;
 }
 
-network::Packet ClassicPacketParsers::buildLeaveChannel(const std::string& channelName) {
+network::Packet ClassicPacketParsers::buildLeaveChannel(const std::string& channelName, uint32_t channelId) {
+    (void)channelId;
     network::Packet packet(wireOpcode(Opcode::CMSG_LEAVE_CHANNEL));
     packet.writeString(channelName);
     LOG_DEBUG("[Classic] Built CMSG_LEAVE_CHANNEL: channel=", channelName);
@@ -1285,13 +1297,15 @@ network::Packet ClassicPacketParsers::buildSendMail(uint64_t mailboxGuid,
                                                      const std::string& subject,
                                                      const std::string& body,
                                                      uint64_t money, uint64_t cod,
-                                                     const std::vector<uint64_t>& itemGuids) {
+                                                     uint32_t stationeryId,
+                                                     const std::vector<uint64_t>& itemGuids,
+                                                     uint32_t /*packageId: Classic carries none*/) {
     network::Packet packet(wireOpcode(Opcode::CMSG_SEND_MAIL));
     packet.writeUInt64(mailboxGuid);
     packet.writeString(recipient);
     packet.writeString(subject);
     packet.writeString(body);
-    packet.writeUInt32(0);       // stationery
+    packet.writeUInt32(stationeryId);  // stationery (vanilla had letterheads too)
     packet.writeUInt32(0);       // unknown
     // Vanilla supports only one item attachment (single uint64 GUID)
     uint64_t singleItemGuid = itemGuids.empty() ? 0 : itemGuids[0];
@@ -1319,6 +1333,7 @@ bool ClassicPacketParsers::parseMailList(network::Packet& packet,
     if (remaining < 1) return false;
 
     uint8_t count = packet.readUInt8();
+    mailListTotal_ = count;
     LOG_INFO("SMSG_MAIL_LIST_RESULT (Classic): count=", static_cast<int>(count));
 
     inbox.clear();
@@ -1487,8 +1502,7 @@ bool parseItemQueryPreWotlk(network::Packet& packet, ItemQueryResponseData& data
     }
 
     data.itemFlags = packet.readUInt32(); // Flags
-    // Vanilla: NO Flags2
-    packet.readUInt32(); // BuyPrice
+    data.buyPrice = packet.readUInt32();  // BuyPrice (Vanilla sends no Flags2)
     data.sellPrice = packet.readUInt32(); // SellPrice
 
     data.inventoryType = packet.readUInt32();
@@ -1562,8 +1576,8 @@ bool parseItemQueryPreWotlk(network::Packet& packet, ItemQueryResponseData& data
 
     // AmmoType + RangedModRange (2 fields, 8 bytes)
     if (packet.hasRemaining(8)) {
-        packet.readUInt32(); // AmmoType
-        packet.readFloat();  // RangedModRange
+        data.ammoType = packet.readUInt32();
+        data.rangedModRange = packet.readFloat();
     }
 
     // 2 item spells in Vanilla (3 fields each: SpellId, Trigger, Charges)
@@ -1589,7 +1603,7 @@ bool parseItemQueryPreWotlk(network::Packet& packet, ItemQueryResponseData& data
     // Post-description: PageText, LanguageID, PageMaterial, StartQuest
     if (packet.hasRemaining(16)) {
         data.pageTextId = packet.readUInt32(); // PageText
-        packet.readUInt32(); // LanguageID
+        data.languageId = packet.readUInt32(); // LanguageID
         data.pageMaterial = packet.readUInt32(); // PageMaterial
         data.startQuestId = packet.readUInt32(); // StartQuest
     }

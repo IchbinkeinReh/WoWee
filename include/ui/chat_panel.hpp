@@ -6,6 +6,7 @@
 #include "ui/chat/chat_bubble_manager.hpp"
 #include "ui/chat/cast_sequence_tracker.hpp"
 #include "ui/chat/chat_markup_parser.hpp"
+#include "ui/chat/chat_markup_renderer.hpp"
 #include "ui/chat/chat_command_registry.hpp"
 #include <vulkan/vulkan.h>
 #include <imgui.h>
@@ -62,8 +63,6 @@ public:
 
     /** Request that the chat input be focused next frame. */
 
-    /** Set up a whisper to the given player name and focus input. */
-    void setWhisperTarget(const std::string& name);
 
     /** Execute a macro body (one line per 'click'). */
     void executeMacroText(game::GameHandler& gameHandler,
@@ -89,6 +88,7 @@ public:
 
     struct SlashCommands {
         bool showInspect   = false;
+        bool toggleThreat  = false;
         bool showBgScore   = false;
         bool showGmTicket  = false;
         bool showWho       = false;
@@ -120,6 +120,18 @@ public:
 
     /** Spell icon lookup callback - set by GameScreen each frame before render(). */
     std::function<VkDescriptorSet(uint32_t, pipeline::AssetManager*)> getSpellIcon;
+
+    /** Persist-settings callback - set once by GameScreen so the in-window
+     *  quick menu can save appearance changes immediately. */
+    std::function<void()> saveSettingsFn;
+
+    /** Render the "Chat" tab inside the Settings window (delegates to settings). */
+    void renderSettingsTab(const std::function<void()>& saveSettingsFn) {
+        settings.renderSettingsTab(saveSettingsFn);
+    }
+
+    /** Reset all chat settings to defaults (delegates to settings). */
+    void restoreDefaults() { settings.restoreDefaults(); }
 
     // UIServices injection (Phase B singleton breaking)
     void setServices(const UIServices& services) { services_ = services; }

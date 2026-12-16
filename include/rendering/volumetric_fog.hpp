@@ -75,17 +75,26 @@ public:
         float layerFloor = 0.1f;
         /// 0 is even mist; 1 lets it thin to nothing and pile to double.
         float noiseAmount = 0.6f;
+        /// The way the sunlight travels (Renderer::sunTravelDirection), so the
+        /// shafts lean from the sun the sky draws.
+        glm::vec3 sunTravel{0.0f, 0.0f, -1.0f};
+        /// The sine of the drawn sun's elevation: its light fades out of the
+        /// air as this reaches the horizon.
+        float sunHeight = 1.0f;
         /// Brightness of the sunlit air. Most of it goes forward, so this is
         /// mostly what the air toward the sun does.
-        float sunScatter = 0.8f;
+        float sunScatter = 0.4f;
+        /// How much of the sun can be seen from the eye, 0 to 1 (1 - the
+        /// renderer's eased sun occlusion: the terrain and building line and
+        /// the sun's occlusion query). The forward lobe - the glow round the
+        /// sun and the shafts toward it - goes with it, so a sun behind a
+        /// tree or a roof leaves no glow standing in the mist; the air still
+        /// takes its sunlight evenly.
+        float sunSeen = 1.0f;
         /// Brightness of the air the sun does not reach, lit by the zone's fog
         /// colour. Half, so a shaft stands against the shade beside it rather
         /// than against a haze nearly as bright.
         float ambientScatter = 0.5f;
-        /// Brightness of the glow around local lights. Well above one because
-        /// a torch's reach is a dozen yards, and that little air scatters
-        /// little of it.
-        float localLightScatter = 8.0f;
     };
 
     VolumetricFog() = default;
@@ -103,6 +112,11 @@ public:
                                        const VkImageView shadowViews[2]);
 
     void shutdown();
+
+    /// The shadow maps again, after the renderer has made them at another
+    /// size. Rewrites the compute sets when there are volumes to bind them
+    /// with; the caller has already waited for the device.
+    void setShadowViews(const VkImageView shadowViews[2]);
 
     /// Takes effect at the next applyPendingQuality().
     void setQuality(Quality quality) { pendingQuality_ = quality; }
@@ -148,20 +162,25 @@ private:
     void destroyVolume(Volume& v);
     bool createVolumes(glm::uvec3 size);
     void destroyVolumes();
-    void writeComputeSets();
+    /// False, writing nothing, while any view the passes use is missing.
+    bool writeComputeSets();
 
     VkContext* ctx_ = nullptr;
     VkSampler sampler_ = VK_NULL_HANDLE;       // trilinear, clamped; owned by the context cache
     VkSampler depthSampler_ = VK_NULL_HANDLE;  // nearest, for reading the shadow map's depth
     Volume neutral_;                           // 1x1x1: no light scattered, everything through
 
-    // Per frame slot: the lit cells and their running sum.
+    // Per frame slot: the lit cells (each frame reads the other slot's as its
+    // history). Their running sum is one volume (user memory item (10),
+    // 2026-12-03): record()'s first barrier orders this frame's integrate
+    // after the last frame's vertex / fragment reads of it, on the one queue.
     Volume scatter_[MAX_FRAMES];
-    Volume integrated_[MAX_FRAMES];
+    Volume integrated_;
     glm::uvec3 size_{0};
     bool volumesReady_ = false;
     bool formatSupported_ = true;
     bool pipelinesReady_ = false;
+    bool computeSetsWritten_ = false;  // both slots' sets name real views
 
     Quality pendingQuality_ = Quality::Off;
     Quality builtQuality_ = Quality::Off;

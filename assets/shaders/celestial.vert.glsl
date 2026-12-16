@@ -13,25 +13,30 @@ layout(set = 0, binding = 0) uniform PerFrame {
     vec4 shadowParams;
 };
 
+// One of the client's sky sprites: a quad facing the camera, push.dirSize.w
+// units across, twelve units from the eye toward the body.
 layout(push_constant) uniform Push {
-    mat4 model;
-    vec4 celestialColor; // xyz = color, w = unused
-    float intensity;
-    float moonPhase;
-    float animTime;
+    vec4 dirSize;  // xyz = toward the body, w = size
+    vec4 color;
+    vec4 params;   // x = 1 for a body, 0 for glare
 } push;
 
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec2 aTexCoord;
 
 layout(location = 0) out vec2 TexCoord;
+// Above the eye, in the client's units, as the client measures it: the body's
+// height plus the quad's own up offset, unrotated by the camera's pitch.
+layout(location = 1) out float vHeight;
 
 void main() {
     TexCoord = aTexCoord;
-    // Sky object: remove camera translation so celestial bodies are at infinite distance
-    mat4 rotView = mat4(mat3(view));
-    vec4 clip = projection * rotView * push.model * vec4(aPos, 1.0);
+    mat3 rot = mat3(view);
+    vec3 viewPos = rot * (push.dirSize.xyz * 12.0) + vec3(aPos.xy * push.dirSize.w, 0.0);
+    vHeight = push.dirSize.z * 12.0 + aPos.y * push.dirSize.w;
+    vec4 clip = projection * vec4(viewPos, 1.0);
     // On the far plane, as the clouds are, so the depth test the sky is now
     // drawn under rejects it wherever the world has already been drawn.
-    gl_Position = vec4(clip.xy, clip.w, clip.w);
+    // Depth is reversed: the far plane is 0.
+    gl_Position = vec4(clip.xy, 0.0, clip.w);
 }

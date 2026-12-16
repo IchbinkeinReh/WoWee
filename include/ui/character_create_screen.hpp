@@ -30,6 +30,10 @@ public:
     void setStatus(const std::string& msg, bool isError = false);
     void reset();
     void initializePreview(pipeline::AssetManager* am);
+    /// Lets go of the 3D preview for a Vulkan device about to be replaced,
+    /// and builds it again on the new one, dressed as it was.
+    void releasePreview();
+    void restorePreview();
 
     /** Set allowed races/classes from expansion profile. Empty = allow all (WotLK default). */
     void setExpansionConstraints(const std::vector<uint32_t>& races, const std::vector<uint32_t>& classes);
@@ -71,6 +75,12 @@ private:
 
     // 3D model preview
     std::unique_ptr<rendering::CharacterPreview> preview_;
+    /// Whether the preview's renderer, made beside the frames, is there and
+    /// the preview registered: taken when it is, dropped where it failed.
+    bool previewReady();
+    bool previewRegistered_ = false;
+    /// Released by releasePreview, to be built again by restorePreview.
+    bool previewReleased_ = false;
     pipeline::AssetManager* assetManager_ = nullptr;
     int prevRaceIndex_ = -1;
     int prevGenderIndex_ = -1;
@@ -80,6 +90,8 @@ private:
     int prevHairStyle_ = -1;
     int prevHairColor_ = -1;
     int prevFacialHair_ = -1;
+    /// The class the preview was dressed for.
+    int prevClass_ = -1;
     int prevRangeRace_ = -1;
     int prevRangeGender_ = -1;
     int prevRangeBodyType_ = -1;

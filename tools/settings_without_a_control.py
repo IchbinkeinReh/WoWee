@@ -25,10 +25,6 @@ CVARS = ROOT / "src/addons/lua_system_api.cpp"
 
 # Reachable by nothing, on purpose. Each names the file that says why.
 KNOWN = {
-    "waterrefraction": "not a choice: the shoreline and underwater work assume it "
-                       "(settings_schema.cpp)",
-    "dpsmeterleft": "set by dragging the damage meter (lua_engine.cpp)",
-    "dpsmetertop": "set by dragging the damage meter (lua_engine.cpp)",
 }
 
 # Floors, so a regex that stops matching reports an empty world rather than a
@@ -42,18 +38,22 @@ def main():
             print(f"{path.name} is missing - nothing checked.")
             return 1
 
-    bound = set(re.findall(r'\{\.key = "([a-z0-9_]+)"', PANEL.read_text()))
+    bound = set(re.findall(r'\{\.key = "([a-z0-9_]+)"', PANEL.read_text(encoding="utf-8")))
     # Rows on the game's own store - "cvar:", "click:", "lua:" - have no field
     # to be bound to; see SettingDesc::store.
     rows = set()
     for m in re.finditer(r'\{(?:\.\w+\s*=\s*)?"([a-z0-9_]+)", "[^"]*", SettingKind::.*?\},\n',
-                         SCHEMA.read_text(), re.S):
+                         SCHEMA.read_text(encoding="utf-8"), re.S):
         if not re.search(r'"(cvar|click|lua):', m.group(0)):
             rows.add(m.group(1))
 
-    text = CVARS.read_text()
-    at = text.find("kClientCVars")
-    block = text[at:at + 6000] if at != -1 else ""
+    text = CVARS.read_text(encoding="utf-8")
+    # The table, not the name: the name is written in prose as often as it is
+    # declared, and a paragraph above the declaration would otherwise be the
+    # 6000 characters read as the whole table.
+    at = text.find("kClientCVars[] = {")
+    end = text.find("};", at) if at != -1 else -1
+    block = text[at:end] if at != -1 and end != -1 else ""
     driven = set(re.findall(r'\{(?:\.\w+\s*=\s*)?"[a-z0-9_]+",\s*(?:\.\w+\s*=\s*)?"([a-z0-9_]+)"', block))
 
     if len(bound) < MIN_BOUND or len(rows) < MIN_ROWS or len(driven) < MIN_CVARS:

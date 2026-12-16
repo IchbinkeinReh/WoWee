@@ -87,6 +87,7 @@ void ChatPanel::renderBubbles(game::GameHandler& gameHandler) {
     // The setting is the chat panel's; the manager only needs to know. Told
     // every frame rather than on change, so there is no change to miss.
     bubbleManager_.setBubblesShown(settings.showBubbles);
+    bubbleManager_.setPartyBubblesShown(settings.partyBubbles);
     bubbleManager_.render(gameHandler, services_);
 }
 
@@ -126,12 +127,6 @@ void ChatPanel::insertChatLink(const std::string& link) {
 }
 
 
-
-void ChatPanel::setWhisperTarget(const std::string& name) {
-    selectedChatType_ = 4;  // WHISPER
-    strncpy(whisperTargetBuffer_, name.c_str(), sizeof(whisperTargetBuffer_) - 1);
-    whisperTargetBuffer_[sizeof(whisperTargetBuffer_) - 1] = '\0';
-}
 
 ChatPanel::SlashCommands ChatPanel::consumeSlashCommands() {
     SlashCommands result = slashCmds_;
@@ -226,14 +221,14 @@ void ChatPanel::sendChatMessage(game::GameHandler& gameHandler) {
             if (am) {
                 am->runScript(luaCode);
             } else {
-                gameHandler.addUIError("Addon system not initialized.");
+                gameHandler.addUIError("Addon-System nicht bereit.");
             }
             chatInputBuffer_[0] = '\0';
             return;
         }
 
         // /dump <expression>
-        if ((cmdLower == "dump" || cmdLower == "print") && spacePos != std::string::npos) {
+        if (cmdLower == "dump" && spacePos != std::string::npos) {
             std::string expr = command.substr(spacePos + 1);
             auto* am = services_.addonManager;
             if (am && am->isInitialized()) {
@@ -248,7 +243,7 @@ void ChatPanel::sendChatMessage(game::GameHandler& gameHandler) {
                 game::MessageChatData errMsg;
                 errMsg.type = game::ChatType::SYSTEM;
                 errMsg.language = game::ChatLanguage::UNIVERSAL;
-                errMsg.message = "Addon system not initialized.";
+                errMsg.message = "Addon-System nicht bereit.";
                 gameHandler.addLocalChatMessage(errMsg);
             }
             chatInputBuffer_[0] = '\0';
@@ -295,31 +290,49 @@ void ChatPanel::sendChatMessage(game::GameHandler& gameHandler) {
             }
 
             std::string emoteText = rendering::AnimationController::getEmoteText(cmdLower, targetNamePtr);
-            if (!emoteText.empty()) {
-                auto* renderer = services_.renderer;
-                if (renderer) {
+            // An emote is known by its row, not its line: STAND and SIT have
+            // no text and are still sent (T453).
+            const uint32_t knownDbcId = rendering::AnimationController::getEmoteDbcId(cmdLower);
+            if (!emoteText.empty() || knownDbcId != 0) {
+                uint32_t dbcId = knownDbcId;
+                bool played = true;
+                if (dbcId != 0) {
+                    // The server's echo is the line, as it is for an emote sent
+                    // from the interface; one made here as well was the same
+                    // emote twice. One the client does not send it does not
+                    // play either.
+                    uint64_t targetGuid = gameHandler.hasTarget() ? gameHandler.getTargetGuid() : 0;
+                    // Its animation is sendTextEmote's to play or the server's
+                    // echo's.
+                    gameHandler.sendTextEmote(dbcId, targetGuid);
+                    played = false;
+                }
+                if (auto* renderer = services_.renderer; renderer && played) {
                     if (auto* ac = renderer->getAnimationController()) ac->playEmote(cmdLower);
                 }
-
-                uint32_t dbcId = rendering::AnimationController::getEmoteDbcId(cmdLower);
-                if (dbcId != 0) {
-                    uint64_t targetGuid = gameHandler.hasTarget() ? gameHandler.getTargetGuid() : 0;
-                    gameHandler.sendTextEmote(dbcId, targetGuid);
+                if (dbcId == 0 && !emoteText.empty()) {
+                    game::MessageChatData msg;
+                    msg.type = game::ChatType::TEXT_EMOTE;
+                    msg.language = game::ChatLanguage::UNIVERSAL;
+                    msg.message = emoteText;
+                    gameHandler.addLocalChatMessage(msg);
                 }
-
-                game::MessageChatData msg;
-                msg.type = game::ChatType::TEXT_EMOTE;
-                msg.language = game::ChatLanguage::COMMON;
-                msg.message = emoteText;
-                gameHandler.addLocalChatMessage(msg);
 
                 chatInputBuffer_[0] = '\0';
                 return;
             }
         }
 
-        // Unrecognized slash command - fall through to dropdown chat type
-        message = input;
+        // Nothing answers the line - not the interface's SlashCmdList, not the
+        // registry, not the emote list - and it is still not said. Only a macro
+        // body gets here any more (typed chat is FrameXML's edit box, whose own
+        // ChatEdit_ParseText answers an unknown command with HELP_TEXT_SIMPLE and
+        // clears the box, so nothing reaches SendChatMessage there either), and
+        // what a macro says with a plain-text line is exactly that: a plain-text
+        // line. A line with a slash in front of it is a command to the client,
+        // and one it cannot find is not chat.
+        chatInputBuffer_[0] = '\0';
+        return;
     }
 
     // Determine chat type from dropdown selection

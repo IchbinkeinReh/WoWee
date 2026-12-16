@@ -18,15 +18,18 @@ class TransportClockSync {
 public:
     /// Compute pathTimeMs for a transport given current elapsed time and deltaTime.
     /// Returns false if the transport should use raw server position (no interpolation).
+    /// steadyNowMs is the steady clock the server's route and path clocks are
+    /// anchored to; negative means the elapsed time stands in for it.
     [[nodiscard]] bool computePathTime(
         ActiveTransport& transport,
         const math::CatmullRomSpline& spline,
         double elapsedTime,
         float deltaTime,
-        uint32_t& outPathTimeMs) const;
+        uint32_t& outPathTimeMs,
+        int64_t steadyNowMs = -1) const;
 
-    /// Process a server position update: update clock offset, detect yaw flips,
-    /// bootstrap velocity, and switch between client/server driven modes.
+    /// Process a server position update: update clock offset, bootstrap
+    /// velocity, and switch between client/server driven modes.
     void processServerUpdate(
         ActiveTransport& transport,
         const PathEntry* pathEntry,
@@ -35,10 +38,6 @@ public:
         double elapsedTime);
 
 private:
-    /// Detect and apply 180-degree yaw correction based on movement vs heading alignment.
-    void updateYawAlignment(
-        ActiveTransport& transport,
-        const glm::vec3& velocity) const;
 
     /// Bootstrap velocity from nearest DBC path segment on first authoritative sample.
     void bootstrapVelocityFromPath(

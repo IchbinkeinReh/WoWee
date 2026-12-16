@@ -3,6 +3,8 @@
 #include <algorithm>
 
 #include "rendering/vk_utils.hpp"
+#include "rendering/surface_lifecycle.hpp"
+#include "rendering/rt_capability.hpp"
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 #include <VkBootstrap.h>
@@ -12,15 +14,48 @@
 #include <cstdint>
 #include <unordered_map>
 #include <mutex>
+#include <atomic>
+#include <memory>
+#include <thread>
+
+struct ImDrawData;
 
 namespace wowee {
 namespace rendering {
+
+// Queue access. A VkQueue is externally synchronised, and vkDeviceWaitIdle
+// counts as access to every queue of the device: these take one process-wide
+// lock around the call alone, so the main thread's frame and the other
+// threads' uploads never enter a queue together. Anything that submits,
+// presents or waits a queue or the device idle goes through them.
+std::mutex& queueAccessMutex();
+VkResult queueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence);
+VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info);
+VkResult deviceWaitIdle(VkDevice device);
+/// ImGui's pending texture uploads for this draw data, each under the queue
+/// lock - called before ImGui_ImplVulkan_RenderDrawData, which would
+/// otherwise submit them itself, unlocked.
+void updateImGuiTextures(ImDrawData* drawData);
+
+namespace detail {
+struct ImmediateSlot;
+struct ImmediateRegistry;
+}  // namespace detail
+
 
 static constexpr uint32_t MAX_FRAMES_IN_FLIGHT = 2;
 
 struct FrameData {
     VkCommandPool commandPool = VK_NULL_HANDLE;
     VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+    /// Submitted ahead of commandBuffer, in the same batch. It holds what
+    /// the frame opens with - the timestamp reset, the first mark, the upload
+    /// barrier - and then whatever the renderer records into it from another
+    /// thread while the main thread records commandBuffer: the shadow pass,
+    /// which everything in commandBuffer reads. Its own pool, because one
+    /// pool's buffers may not be recorded from two threads at once.
+    VkCommandPool prologuePool = VK_NULL_HANDLE;
+    VkCommandBuffer prologueBuffer = VK_NULL_HANDLE;
     /// Signalled by this slot's submit. Unused when the timeline is available.
     VkFence inFlightFence = VK_NULL_HANDLE;
     /// The timeline value this slot's last submit signals. Reaching it means
@@ -45,9 +80,6 @@ public:
     /// Waits for the device, signals every fence, and starts again at slot
     /// zero. Only safe between frames, which is where the rebuild happens.
     void resetFrameSyncState();
-    /// Says once when the shared immediate-submit fence is reached from more
-    /// than one thread, which is unsafe and matches what validation reports.
-    void noteImmediateSubmitThread(const char* who);
 
     /// Which incarnation of the UI textures is current. Anything holding a
     /// descriptor set from uploadImGuiTexture caches this alongside it and
@@ -70,7 +102,19 @@ public:
     void shutdown();
 
     // Swapchain management
+    /// False without touching anything - the old swapchain and every target
+    /// sized from it stay as they were - when the surface has no area to
+    /// build at (see surfaceHasArea). The swapchain stays dirty, so the
+    /// first frame that has a window again rebuilds it.
     [[nodiscard]] bool recreateSwapchain(int width, int height);
+
+    /// Whether the surface can hold a swapchain at all.
+    ///
+    /// A minimised window on Windows reports a current extent of 0x0, and so
+    /// can one that something has hidden for a moment. vk-bootstrap takes that
+    /// extent over the size it is asked for, so a rebuild then builds a 0x0
+    /// swapchain and every image sized from it fails to create.
+    [[nodiscard]] bool surfaceHasArea() const;
 
     /// Gives up the swapchain and the surface.
     ///
@@ -79,15 +123,55 @@ public:
     /// is what left the client on a black screen that never came back.
     void releaseSurface();
 
-    /// Builds both again against the window's new native surface.
-    [[nodiscard]] bool restoreSurface(SDL_Window* window, int width, int height);
+    /// Builds the surface again against the window's current native window.
+    /// The swapchain is left dirty, for the renderer's own rebuild path.
+    [[nodiscard]] bool restoreSurface();
 
-    /// True between the two, when there is nothing to draw to.
-    [[nodiscard]] bool isSurfaceLost() const { return surfaceLost_; }
+    /// The app leaving the foreground and coming back - SDL's
+    /// WILL/DID_ENTER_BACKGROUND and DID_ENTER_FOREGROUND. Leaving releases the
+    /// surface at once; coming back rebuilds it if the native window is there
+    /// already, and syncSurface keeps trying each frame if it is not.
+    void enterBackground(const char* why);
+    void enterForeground(const char* why);
+
+    /// Carries out whatever SurfaceLifecycle says is due: a release after the
+    /// app went away or the driver reported VK_ERROR_SURFACE_LOST_KHR, or a
+    /// restore once it is back with a native window. Cheap when there is
+    /// nothing to do, and called before every frame by every path that draws
+    /// one. Answers canRender().
+    bool syncSurface();
+
+    /// Whether a frame can be drawn at all: a live surface, in the
+    /// foreground, on a device that is still there.
+    [[nodiscard]] bool canRender() const { return lifecycle_.canRender() && !deviceLost_; }
+    [[nodiscard]] bool inBackground() const { return lifecycle_.inBackground(); }
+
+    /// True between a release and a restore, when there is nothing to draw to.
+    [[nodiscard]] bool isSurfaceLost() const { return !lifecycle_.surfaceLive(); }
+
+    /// Counts successful swapchain rebuilds. Anything holding views of the
+    /// swapchain or targets sized from it - the renderer's water, post-process
+    /// and HiZ resources, and the descriptor sets that point at them -
+    /// compares this against the value it was built for, so a rebuild made by
+    /// someone else (the loading screen, a resume) is not missed.
+    [[nodiscard]] uint64_t swapchainGeneration() const { return swapchainGeneration_; }
 
     // Frame operations
     VkCommandBuffer beginFrame(uint32_t& imageIndex);
     void endFrame(VkCommandBuffer cmd, uint32_t imageIndex);
+    /// Ends a frame whose recording was given up part way (out of memory in
+    /// the middle of it): whatever the frame and its prologue hold - a pass
+    /// left open, half a scene - is thrown away, and an empty frame that only
+    /// hands the acquired image back for presenting is submitted in its
+    /// place, so the image, the acquire semaphore and the frame's timeline
+    /// value move on as after any other frame.
+    void endAbandonedFrame(VkCommandBuffer cmd, uint32_t imageIndex);
+    /// The current frame's prologue (FrameData::prologueBuffer), recording
+    /// from beginFrame until endFrame ends it and submits it ahead of the
+    /// frame's own buffer. What is recorded into it executes before anything
+    /// in that buffer, whenever in the frame it was recorded. A thread that
+    /// records into it has to be done before endFrame.
+    [[nodiscard]] VkCommandBuffer getFramePrologue() const { return frames[currentFrame].prologueBuffer; }
 
     /// A second window presented by this frame, recorded into its command buffer.
     ///
@@ -128,14 +212,33 @@ public:
     void ensureBatchCmd();
     void endUploadBatch();       // Async: submits but does NOT wait for fence
     void endUploadBatchSync();   // Sync: submits and waits (for load screens)
-    [[nodiscard]] bool isInUploadBatch() const { return inUploadBatch_; }
+    /// Whether an upload batch is open on the calling thread: only the thread
+    /// that opened one records into it.
+    [[nodiscard]] bool isInUploadBatch() const;
     /// Hands a plainly-allocated staging buffer to the current batch, which
     /// frees it once its copies have actually run.
     void deferRawStagingCleanup(VkBuffer buffer, VkDeviceMemory memory);
     void freeRawStaging();
     void deferStagingCleanup(AllocatedBuffer staging);
+    /// For /mem: staging buffers the upload batches still hold (the one being
+    /// built and those in flight), how many batches are in flight, and how
+    /// many deferred destructions are queued across the frame slots.
+    struct UploadStats {
+        uint64_t stagingBytes = 0;
+        size_t stagingBuffers = 0;
+        size_t batchesInFlight = 0;
+        size_t deferredCleanups = 0;
+    };
+    [[nodiscard]] UploadStats uploadStats() const;
+    /// Write the allocator's detailed statistics (every allocation, with its
+    /// size and usage) to a JSON file, for /mem dump. Returns the path, or
+    /// empty when it could not be written.
+    std::string dumpAllocatorJson() const;
     void pollUploadBatches();    // Check completed async uploads, free staging buffers
     void waitAllUploads();       // Block until all in-flight uploads complete
+    /// beginFrame's GPU waits, and what the frames waited on carried when
+    /// they were long (frame_gpu_ledger.hpp).
+    void noteFrameGpuWait(int frameNo, double fenceWaitMs, double uploadWaitMs);
 
     // Defer resource destruction until it is safe with multiple frames in flight.
     //
@@ -179,6 +282,26 @@ public:
     /// cannot timestamp, which is checked once at device selection.
     void gpuMark(VkCommandBuffer cmd, const char* label);
     [[nodiscard]] bool gpuTimingSupported() const { return gpuTimingSupported_; }
+
+    // Marks recorded into secondary command buffers.
+    //
+    // A pass recorded on a worker thread cannot be marked from the primary:
+    // the scene pass is begun with SECONDARY_COMMAND_BUFFERS contents, inside
+    // which vkCmdExecuteCommands is the only command the primary may record.
+    // The secondary writes its own timestamp instead. Workers record in no
+    // particular order, so the main thread reserves the query indices up front
+    // in the order the secondaries will execute, and each worker writes into
+    // the indices it was handed. Indices then read back in execution order, and
+    // the gap between consecutive marks is still the cost of what lies between.
+    static constexpr uint32_t kNoGpuMark = UINT32_MAX;
+    /// `count` consecutive indices, or kNoGpuMark when nothing is recorded this
+    /// frame - timestamps are written only while the frame profiler or
+    /// WOWEE_FRAME_PROFILE wants them. Main thread, in execution order
+    /// relative to gpuMark.
+    uint32_t gpuReserveMarks(uint32_t count);
+    /// Writes a reserved index. Any thread; each index from one thread only.
+    /// An index that is never written is skipped at readback.
+    void gpuMarkAt(VkCommandBuffer cmd, uint32_t index, const char* label);
     /// A named point the driver reports as the last one each queue reached
     /// when the device is lost. Nothing without
     /// VK_NV_device_diagnostic_checkpoints, which is NVIDIA - where every
@@ -200,12 +323,21 @@ public:
     /// enabled. False on MoltenVK, which exposes none of them; the ray traced
     /// lighting then uses its compute-shader tracer instead.
     [[nodiscard]] bool hardwareRayQueryEnabled() const { return hardwareRayQuery_; }
+    /// What the device reported for the ray traced lighting, gathered once
+    /// when it was chosen (rt_capability.hpp).
+    [[nodiscard]] const rt_capability::Input& rtCapabilityInput() const { return rtCapabilityInput_; }
+    /// Whether the ray traced lighting can run at the current sample count,
+    /// and what the device lacks if not.
+    [[nodiscard]] rt_capability::Result rtCapability() const {
+        return rt_capability::evaluate(rtCapabilityInput_, static_cast<uint32_t>(msaaSamples_));
+    }
     /// The last completed frame's marks, as (label, milliseconds since the
     /// previous mark). Empty until a frame has come round and been read back.
     [[nodiscard]] const std::vector<std::pair<const char*, double>>&
         gpuTimings() const { return gpuTimings_; }
     [[nodiscard]] bool hasDedicatedTransferQueue() const { return hasDedicatedTransfer_; }
     [[nodiscard]] VmaAllocator getAllocator() const { return allocator; }
+    [[nodiscard]] bool memoryBudgetSupported() const { return memoryBudgetSupported_; }
     [[nodiscard]] VkSurfaceKHR getSurface() const { return surface; }
     [[nodiscard]] VkPipelineCache getPipelineCache() const { return pipelineCache_; }
 
@@ -221,6 +353,10 @@ public:
 
     // For ImGui
     [[nodiscard]] VkRenderPass getImGuiRenderPass() const { return imguiRenderPass; }
+    /// Called before the scene's passes are destroyed, to be made again or for
+    /// good: whoever compiles a pipeline against them on a thread of its own
+    /// waits for it there.
+    void setBeforePassesDestroyed(std::function<void()> fn) { beforePassesDestroyed_ = std::move(fn); }
     // Single-sampled, colour-only pass that loads the swapchain. The UI draws
     // here, after the scene has resolved and after water refraction has copied
     // it, so the capture never contains the UI.
@@ -233,6 +369,29 @@ public:
     // clearing it, so drawing can continue into the same framebuffer after the
     // pass has been closed for a copy. Null under MSAA.
     [[nodiscard]] VkRenderPass getSceneContinueRenderPass() const { return sceneContinueRenderPass; }
+    /// The ray traced lighting's opaque phase: the scene's colour and depth at
+    /// its sample count, plus the two G-buffer targets (kGbufferFormat),
+    /// stored for the trace and the apply pass. Null where the lighting cannot
+    /// run (createDeferredScenePasses).
+    [[nodiscard]] VkRenderPass getGbufferRenderPass() const { return gbufferRenderPass_; }
+    /// The pass the scene resumes in after the G-buffer pass, compatible with
+    /// getImGuiRenderPass() and begun on its framebuffers: it loads the colour
+    /// and depth, and under MSAA resolves at its end.
+    [[nodiscard]] VkRenderPass getSceneResumeRenderPass() const {
+        return msaaSamples_ > VK_SAMPLE_COUNT_1_BIT ? sceneResumeMsaaRenderPass_ : sceneContinueRenderPass;
+    }
+    /// The multisampled scene closed under the water and carried on, all three
+    /// compatible with getImGuiRenderPass() on its framebuffers (Renderer::
+    /// cutSceneForWater). Open begins a frame's scene and Resume takes it up after
+    /// the G-buffer pass, both keeping the colour for Close, which loads it, draws
+    /// the water and all that follows it, and resolves. Null without MSAA.
+    [[nodiscard]] VkRenderPass getSceneCutOpenRenderPass() const { return sceneCutOpenRenderPass_; }
+    [[nodiscard]] VkRenderPass getSceneCutResumeRenderPass() const { return sceneCutResumeRenderPass_; }
+    [[nodiscard]] VkRenderPass getSceneCutCloseRenderPass() const { return sceneCutCloseRenderPass_; }
+    static constexpr VkFormat kGbufferFormat = VK_FORMAT_R16G16B16A16_UNORM;
+    [[nodiscard]] bool isSampleRateShadingSupported() const { return sampleRateShadingSupported_; }
+    /// Whether the RT scene's set may be written after it is bound.
+    [[nodiscard]] bool rtSetUpdateAfterBind() const { return rtSetUpdateAfterBind_; }
     [[nodiscard]] VkDescriptorPool getImGuiDescriptorPool() const { return imguiDescriptorPool; }
     [[nodiscard]] const std::vector<VkFramebuffer>& getSwapchainFramebuffers() const { return swapchainFramebuffers; }
 
@@ -244,6 +403,28 @@ public:
     void setVsync(bool enabled) { vsync_ = enabled; }
 
     [[nodiscard]] bool isDeviceLost() const { return deviceLost_; }
+
+    /// Whether a device could be built now: in the foreground, with a native
+    /// window to make the surface on. Asked before rebuildAfterDeviceLoss.
+    [[nodiscard]] bool canRebuildDevice() const {
+        return !lifecycle_.inBackground() && nativeWindowPresent();
+    }
+
+    /// After VK_ERROR_DEVICE_LOST: destroys the instance, the device and
+    /// everything this context made from them, and builds them again on the
+    /// same window, as initialize does.
+    ///
+    /// Everything else made on the old device - every renderer's pipelines,
+    /// buffers, images and descriptor sets, and the UI backend's - has to be
+    /// released first; see Application::recoverFromDeviceLoss. This object
+    /// stays where it is, so the pointers to it held all over the client stay
+    /// good. A failure leaves the context torn down and still lost, and it can
+    /// be asked again.
+    [[nodiscard]] bool rebuildAfterDeviceLoss();
+    /// Takes the device for lost without the driver saying so, for
+    /// WOWEE_SIMULATE_DEVICE_LOSS: the whole rebuild runs as it would after a
+    /// real loss, on a machine whose driver never loses one.
+    void simulateDeviceLoss();
 
     // MSAA
     [[nodiscard]] VkSampleCountFlagBits getMsaaSamples() const { return msaaSamples_; }
@@ -263,6 +444,8 @@ public:
     /// while MSAA is on, so this is the question to ask before turning it on.
     [[nodiscard]] bool isDepthResolveSupported() const { return depthResolveSupported_; }
     [[nodiscard]] VkImageView getDepthImageView() const { return depthImageView; }
+    /// The multisampled colour the swapchain's scene pass draws into under MSAA.
+    [[nodiscard]] VkImageView getMsaaColorImageView() const { return msaaColorView_; }
 
     // Sampler cache: returns a shared VkSampler matching the given create info.
     // Callers must NOT destroy the returned sampler - it is owned by VkContext.
@@ -274,6 +457,14 @@ public:
     /// False on hardware without fillModeNonSolid, where a VK_POLYGON_MODE_LINE
     /// pipeline cannot be built and the wireframe views are unavailable.
     [[nodiscard]] bool isWireframeSupported() const { return fillModeNonSolidSupported_; }
+    [[nodiscard]] bool isMultiDrawIndirectSupported() const { return multiDrawIndirectSupported_; }
+    /// Whether the device has (and was given) tessellation shaders: the
+    /// tessellated water's (WaterRenderer). Without, the water is drawn from
+    /// its grid as it is.
+    [[nodiscard]] bool isTessellationSupported() const { return tessellationShaderSupported_; }
+    /// Whether an occlusion query may be asked for an exact sample count.
+    [[nodiscard]] bool isOcclusionQueryPreciseSupported() const { return occlusionQueryPreciseSupported_; }
+    [[nodiscard]] uint32_t getMaxDrawIndirectCount() const { return maxDrawIndirectCount_; }
     /// False on hardware missing shaderStorageImageWriteWithoutFormat or
     /// shaderInt16, which the FSR2 compute shaders both need.
     [[nodiscard]] bool areFsr2ComputeFeaturesSupported() const {
@@ -332,15 +523,30 @@ public:
     // Global sampler cache accessor (set during VkContext::initialize, cleared on shutdown).
     // Used by VkTexture and other code that only has a VkDevice handle.
     static VkContext* globalInstance() { return sInstance_; }
-    /// The external dependency into the scene pass. Shared by every pass that
-    /// has to stay compatible with it.
-    static VkSubpassDependency sceneEntryDependency();
 
     // UI texture upload: creates a Vulkan texture from RGBA data and returns
     // a VkDescriptorSet suitable for use as ImTextureID.
     // The caller does NOT need to free the result - resources are tracked and
     // cleaned up when the VkContext is destroyed.
-    VkDescriptorSet uploadImGuiTexture(const uint8_t* rgba, int width, int height);
+    /// `repeatU`, `repeatV`: past its edges across and down the image goes on
+    /// from its other side, rather than its last pixel.
+    VkDescriptorSet uploadImGuiTexture(const uint8_t* rgba, int width, int height, bool repeatU = false,
+                                       bool repeatV = false);
+    /// The UI textures held and their device memory - allocated directly, not
+    /// through the allocator, so no Vulkan heap row of /mem's counts them.
+    [[nodiscard]] size_t uiTextureCount() const { return uiTextures_.size(); }
+    [[nodiscard]] VkDeviceSize uiTextureBytes() const { return uiTextureBytes_; }
+    /// The shared scene targets' memory, for /mem: the depth buffer, the MSAA
+    /// colour image and the depth resolve image (0 for any not held).
+    struct SceneTargetBytes {
+        VkDeviceSize depth = 0, msaaColor = 0, depthResolve = 0;
+    };
+    [[nodiscard]] SceneTargetBytes sceneTargetBytes() const;
+
+public:
+    /// Writes the pipeline cache to its file (also done at shutdown, and on
+    /// a phone when the app goes to the background). No-op without a cache.
+    void savePipelineCache();
 
 private:
     bool createInstance(SDL_Window* window);
@@ -349,12 +555,14 @@ private:
     void reportUnsuitableDevices() const;
     bool createLogicalDevice();
     bool createAllocator();
+    /// The host-write pool on a small device-local host-visible heap (the BAR
+    /// window), when the GPU has one (vk_utils.hpp HostWritePool).
+    void createHostWritePool();
     bool createSwapchain(int width, int height);
     void destroySwapchain();
     bool createCommandPools();
     bool createSyncObjects();
     bool createPipelineCache();
-    void savePipelineCache();
     /// Depth buffer, MSAA images, the main render pass and the swapchain
     /// framebuffers: everything that depends on the swapchain's size and
     /// sample count.
@@ -391,7 +599,9 @@ private:
     /// One pool per frame slot, read back when that slot comes round again -
     /// by then its fence has been waited on, so the results are ready and the
     /// read never blocks.
-    static constexpr uint32_t kMaxGpuMarks = 32;
+    /// Room for every cascade, the scene secondaries' sub-passes and the post
+    /// chain with some to spare; a timestamp query costs a few bytes.
+    static constexpr uint32_t kMaxGpuMarks = 128;
     VkQueryPool gpuQueryPools_[MAX_FRAMES_IN_FLIGHT]{};
     const char* gpuMarkLabels_[MAX_FRAMES_IN_FLIGHT][kMaxGpuMarks]{};
     uint32_t gpuMarkCount_[MAX_FRAMES_IN_FLIGHT]{};
@@ -401,13 +611,15 @@ private:
     std::vector<std::pair<const char*, double>> gpuTimings_;
     float timestampPeriodNs_ = 0.0f;
     bool gpuTimingSupported_ = false;
+    /// WOWEE_FRAME_PROFILE keeps its ten-second GPU breakdown with the
+    /// profiler itself off.
+    bool gpuTimingForStageReport_ = false;
     void createGpuQueryPools();
     void readGpuTimings(uint32_t slot);
     uint32_t presentQueueFamily = 0;
 
     // Dedicated transfer queue (second queue from same graphics family)
     VkQueue transferQueue_ = VK_NULL_HANDLE;
-    VkCommandPool transferCommandPool_ = VK_NULL_HANDLE;
     bool hasDedicatedTransfer_ = false;
     uint32_t graphicsQueueFamilyQueueCount_ = 1; // queried in selectPhysicalDevice
 
@@ -419,7 +631,14 @@ private:
     std::vector<VkImageView> swapchainImageViews;
     std::vector<VkFramebuffer> swapchainFramebuffers;
     bool swapchainDirty = false;
-    bool surfaceLost_ = false;
+    SurfaceLifecycle lifecycle_;
+    /// The window the surface is built on, kept from initialize so the
+    /// surface can be rebuilt without the caller having to hand it back.
+    SDL_Window* sdlWindow_ = nullptr;
+    uint64_t swapchainGeneration_ = 0;
+    /// Whether the window has a native window behind it right now. Always on
+    /// a desktop; on Android, only between surfaceCreated and surfaceDestroyed.
+    [[nodiscard]] bool nativeWindowPresent() const;
     bool deviceLost_ = false;
     bool vsync_ = true;
     /// The vsync state the present-mode line last reported, so a rebuild
@@ -479,7 +698,9 @@ private:
     /// and what address it touched when it died.
     bool deviceFaultSupported_ = false;
     bool checkpointsSupported_ = false;
+    bool memoryBudgetSupported_ = false;  ///< VK_EXT_memory_budget enabled
     bool hardwareRayQuery_ = false;
+    rt_capability::Input rtCapabilityInput_;
 #if defined(VK_EXT_device_fault)
     PFN_vkGetDeviceFaultInfoEXT getDeviceFaultInfo_ = nullptr;
 #endif
@@ -498,18 +719,35 @@ private:
     VkSemaphore nextAcquireSemaphore_ = VK_NULL_HANDLE;  // free semaphore for next acquire
     VkSemaphore currentAcquireSemaphore_ = VK_NULL_HANDLE; // the one used for the current frame
 
-    // Immediate submit resources
-    VkCommandPool immCommandPool = VK_NULL_HANDLE;
-    VkFence immFence = VK_NULL_HANDLE;
-    // Cached, reusable cmd buffer for beginSingleTimeCommands. Pool was created
-    // with RESET_COMMAND_BUFFER_BIT so we can reset and reuse instead of
-    // round-tripping through vkAllocateCommandBuffers + vkFreeCommandBuffers
-    // every immediate submit (the M2 frustum-cull dispatch fires this per frame).
-    VkCommandBuffer immCmdBuf_ = VK_NULL_HANDLE;
+    // Immediate submit resources: a command pool, buffer and fence per
+    // thread (detail::ImmediateSlot, made on first use), listed here so the
+    // device's teardown can destroy them all.
+    std::shared_ptr<detail::ImmediateRegistry> immRegistry_;
+    detail::ImmediateSlot* immediateSlot();
+    void releaseImmediateSlots();
 
-    // Batch upload state (nesting-safe via depth counter)
+    /// Ends and frees the open batch's command buffer and staging without
+    /// submitting it: the end of a batch recorded against a lost device.
+    void dropUploadBatch();
+    /// Destroys the open batch's pool, and its command buffer with it.
+    void destroyBatchPool();
+    /// The end of an upload batch on the calling thread: true when it closes
+    /// the batch this thread owns, false for an inner end or for the end of a
+    /// begin that found another thread's batch open.
+    bool endsOwnBatch();
+    /// Gives the batch up at the end of its last end call, whichever way that
+    /// returns.
+    struct BatchRelease {
+        VkContext* ctx;
+        ~BatchRelease() { ctx->batchOwner_.store(std::thread::id{}); }
+    };
+
+    // Batch upload state (nesting-safe via depth counter). Touched only by
+    // the thread in batchOwner_.
     int uploadBatchDepth_ = 0;
     bool inUploadBatch_ = false;
+    std::atomic<std::thread::id> batchOwner_{};
+    VkCommandPool batchPool_ = VK_NULL_HANDLE;
     VkCommandBuffer batchCmd_ = VK_NULL_HANDLE;
     std::vector<AllocatedBuffer> batchStagingBuffers_;
     /// Staging allocated with plain Vulkan calls rather than the allocator.
@@ -521,13 +759,18 @@ private:
     // Async upload: in-flight batches awaiting GPU completion
     struct InFlightBatch {
         VkFence fence = VK_NULL_HANDLE;
-        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        /// The batch's own pool; its command buffer goes with it.
+        VkCommandPool pool = VK_NULL_HANDLE;
         std::vector<AllocatedBuffer> stagingBuffers;
         /// Plainly-allocated staging, which has to outlive the submit just as
         /// the allocator's does.
         std::vector<RawStaging> rawStaging;
     };
     std::vector<InFlightBatch> inFlightBatches_;
+    /// Guards inFlightBatches_: added to by a batch's thread, retired by
+    /// whichever thread polls.
+    mutable std::mutex inFlightMutex_;
+    void retireBatch(InFlightBatch& batch);
 
     void runDeferredCleanup(uint32_t frameIndex);
 public:
@@ -574,17 +817,31 @@ private:
 
     // ImGui resources
     VkRenderPass imguiRenderPass = VK_NULL_HANDLE;
+    std::function<void()> beforePassesDestroyed_;
     VkRenderPass overlayRenderPass = VK_NULL_HANDLE;
     VkRenderPass overlayClearRenderPass = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> overlayFramebuffers;
     VkRenderPass sceneContinueRenderPass = VK_NULL_HANDLE;
     bool createOverlayRenderPass();
     bool createSceneContinueRenderPass();
+    void createDeferredScenePasses();
+    /// The external dependency into the scene pass. Shared by every pass that
+    /// has to stay compatible with it.
+    static VkSubpassDependency sceneEntryDependency();
+    bool createMsaaScenePass(VkRenderPass& out, bool loadScene, bool keepColour = false);
+    VkRenderPass gbufferRenderPass_ = VK_NULL_HANDLE;
+    VkRenderPass sceneResumeMsaaRenderPass_ = VK_NULL_HANDLE;
+    void destroySceneCutPasses();
+    bool rtSetUpdateAfterBind_ = false;
+    VkRenderPass sceneCutOpenRenderPass_ = VK_NULL_HANDLE;
+    VkRenderPass sceneCutResumeRenderPass_ = VK_NULL_HANDLE;
+    VkRenderPass sceneCutCloseRenderPass_ = VK_NULL_HANDLE;
     void destroyOverlayRenderPass();
     VkDescriptorPool imguiDescriptorPool = VK_NULL_HANDLE;
 
     // Shared sampler for UI textures (created on first uploadImGuiTexture call)
     VkSampler uiTextureSampler_ = VK_NULL_HANDLE;
+    VkSampler uiTileSamplers_[3] = {};  ///< repeated across, down, both
     /// Bumped whenever the UI textures and the pool their descriptor sets came
     /// from are destroyed.
     ///
@@ -615,14 +872,23 @@ private:
         VkImage image;
         VkDeviceMemory memory;
         VkImageView view;
+        VkDeviceSize bytes = 0;   ///< the memory's size, for /mem
     };
     std::vector<UiTexture> uiTextures_;
+    VkDeviceSize uiTextureBytes_ = 0;
 
     // Sampler cache - deduplicates VkSamplers by configuration hash.
     std::mutex samplerCacheMutex_;
     std::unordered_map<uint64_t, VkSampler> samplerCache_;
     bool samplerAnisotropySupported_ = false;
+    bool dualSrcBlendSupported_ = false;
+    bool independentBlendSupported_ = false;
+    bool sampleRateShadingSupported_ = false;
     bool fillModeNonSolidSupported_ = false;
+    bool multiDrawIndirectSupported_ = false;
+    bool occlusionQueryPreciseSupported_ = false;
+    bool tessellationShaderSupported_ = false;
+    uint32_t maxDrawIndirectCount_ = 1;
     bool fsr2ComputeFeaturesSupported_ = false;
     bool blockCompressionSupported_ = false;
     /// True when the swapchain was built with a transform the surface is not

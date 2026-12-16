@@ -1,11 +1,18 @@
 #include "core/memory_monitor.hpp"
 #include "core/logger.hpp"
+#include <algorithm>
 #include <fstream>
 #include <string>
 #include <sstream>
+#include <cstdlib>
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
 #elif defined(__APPLE__)
+#include "core/platform.hpp"
+#ifdef WOWEE_IOS
+#include <os/proc.h>
+#endif
 #include <mach/mach.h>
 #include <sys/types.h>
 #include <sys/sysctl.h>
@@ -80,6 +87,83 @@ void MemoryMonitor::initialize() {
 #endif
 }
 
+MemoryMonitor::HeapUse MemoryMonitor::heapUse() {
+    HeapUse use;
+#ifdef _WIN32
+    HANDLE heaps[256]{};
+    const DWORD count = std::min<DWORD>(GetProcessHeaps(256, heaps), 256);
+    for (DWORD i = 0; i < count; ++i) {
+        HEAP_SUMMARY s{};
+        s.cb = sizeof(s);
+        if (!HeapSummary(heaps[i], 0, &s)) continue;
+        ++use.heaps;
+        use.allocatedBytes += s.cbAllocated;
+        use.committedBytes += s.cbCommitted;
+    }
+    MEMORY_BASIC_INFORMATION m{};
+    for (const char* at = nullptr; VirtualQuery(at, &m, sizeof(m)) == sizeof(m);
+         at = static_cast<const char*>(m.BaseAddress) + m.RegionSize) {
+        if (m.State != MEM_COMMIT) continue;
+        if (m.Type == MEM_PRIVATE) use.privateBytes += m.RegionSize;
+        else if (m.Type == MEM_MAPPED) use.mappedBytes += m.RegionSize;
+        if (m.Type != MEM_IMAGE && (m.Protect & PAGE_WRITECOMBINE) != 0) use.writeCombinedBytes += m.RegionSize;
+    }
+#endif
+    return use;
+}
+
+MemoryMonitor::ProcessMemory MemoryMonitor::processMemory() {
+    ProcessMemory pm;
+#ifdef _WIN32
+    // PROCESS_MEMORY_COUNTERS_EX2, which Windows has from 10 22H2 on and the
+    // headers here do not.
+    struct {
+        PROCESS_MEMORY_COUNTERS_EX ex;
+        SIZE_T privateWorkingSetSize;
+        ULONG64 sharedCommitUsage;
+    } c2{};
+    c2.ex.cb = sizeof(c2);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&c2), sizeof(c2))) {
+        pm.residentBytes = c2.ex.WorkingSetSize;
+        pm.privateBytes = c2.ex.PrivateUsage;
+        pm.residentPrivateBytes = c2.privateWorkingSetSize;
+        pm.residentSharedBytes = pm.residentBytes - std::min<uint64_t>(pm.residentBytes, c2.privateWorkingSetSize);
+        return pm;
+    }
+    PROCESS_MEMORY_COUNTERS_EX c{};
+    c.cb = sizeof(c);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&c), sizeof(c))) {
+        pm.residentBytes = c.WorkingSetSize;
+        pm.privateBytes = c.PrivateUsage;
+    }
+#elif defined(__APPLE__)
+    mach_task_basic_info info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) ==
+        KERN_SUCCESS) {
+        pm.residentBytes = info.resident_size;
+        pm.privateBytes = info.resident_size;
+    }
+#else
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    uint64_t anon = 0, shmem = 0;
+    auto kb = [](const std::string& l) {
+        std::istringstream iss(l.substr(l.find(':') + 1));
+        uint64_t v = 0;
+        iss >> v;
+        return v * 1024ull;
+    };
+    while (std::getline(status, line)) {
+        if (line.rfind("VmRSS:", 0) == 0) pm.residentBytes = kb(line);
+        else if (line.rfind("RssAnon:", 0) == 0) anon = kb(line);
+        else if (line.rfind("RssShmem:", 0) == 0) shmem = kb(line);
+    }
+    pm.privateBytes = anon + shmem;
+#endif
+    return pm;
+}
+
 size_t MemoryMonitor::getAvailableRAM() const {
 #ifdef _WIN32
     MEMORYSTATUSEX status;
@@ -89,6 +173,13 @@ size_t MemoryMonitor::getAvailableRAM() const {
     }
     return totalRAM_ / 2;
 #elif defined(__APPLE__)
+#ifdef WOWEE_IOS
+    // What this app may still allocate before the system ends it: iOS gives
+    // each app a limit far below the device's memory (a 6 GB phone lets a
+    // game have some 3 GB), and exceeding it is a kill, not a swap. The free
+    // pages below would answer with the device's memory instead.
+    if (const size_t left = os_proc_available_memory(); left > 0) return left;
+#endif
     // hw.usermem is a 32-bit kernel sysctl on macOS: on systems with ≥16 GB RAM
     // the value overflows signed int32, truncating to ~2 GB and causing false
     // severe-pressure reports.  Use the Mach VM statistics API instead, which

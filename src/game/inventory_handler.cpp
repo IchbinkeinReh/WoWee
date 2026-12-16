@@ -1,8 +1,23 @@
+#include "game/replace_enchant.hpp"
+#include "game/quest_handler.hpp"
 #include "game/inventory_handler.hpp"
+#include "game/spell_unit_target.hpp"
+#include "game/mail_ignore.hpp"
+#include "game/stationery.hpp"
+#include "game/text_tokens.hpp"
+#include "game/tutorials.hpp"
+#include "game/totem_bar.hpp"
+#include "game/spell_handler.hpp"
+#include "game/auction_pending_sales.hpp"
 #include "addons/lua_api_registrations.hpp"
+#include "addons/lua_api_helpers.hpp"
 #include "game/spell_classification.hpp"
+#include "game/glyph_socket.hpp"
 #include "game/item_text.hpp"
+#include "game/loot_error.hpp"
+#include "game/interface_text.hpp"
 #include "game/inventory_slots.hpp"
+#include "game/player_display_flags.hpp"
 #include "core/app_clock.hpp"
 #include "game/game_handler.hpp"
 #include "game/game_utils.hpp"
@@ -12,10 +27,10 @@
 #include "rendering/renderer.hpp"
 #include "audio/audio_coordinator.hpp"
 #include "audio/ui_sound_manager.hpp"
-#include "audio/player_voice_manager.hpp"
 #include "core/application.hpp"
 #include "core/logger.hpp"
 #include "game/sell_count.hpp"
+#include "game/go_interaction_anim.hpp"
 #include "network/world_socket.hpp"
 #include "network/packet.hpp"
 #include "pipeline/asset_manager.hpp"
@@ -23,9 +38,11 @@
 #include "pipeline/dbc_layout.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <chrono>
 #include <cstdlib>
 #include <sstream>
+#include <utility>
 
 namespace wowee {
 namespace game {
@@ -37,6 +54,207 @@ InventoryHandler::InventoryHandler(GameHandler& owner)
     : owner_(owner) {}
 
 namespace {
+/// The interface's strings, for the interface_text choosers.
+std::string uiText(const char* key, const char* enUS) { return interfaceString(key, enUS); }
+
+/// One of the client's game errors: a GlobalStrings key and its enUS words. The
+/// real client keeps these in a table that also says where each one goes -
+/// nearly all of these are UI_ERROR_MESSAGE, the red line.
+struct GameErrorText {
+    const char* key = nullptr;
+    const char* enUS = nullptr;
+};
+
+/// SMSG_INVENTORY_CHANGE_FAILURE's code as the client turns it into a game
+/// error. Codes 0, 81 (a bind confirmation) and 83 have none.
+GameErrorText inventoryChangeError(uint8_t code);
+}  // namespace
+
+std::string InventoryHandler::wrongBagFamilyName(uint8_t slot) const {
+    // The bag in that inventory slot: one worn (19..22) or one in the bank's
+    // bag slots (67..73).
+    const Inventory& inv = owner_.getInventory();
+    const ItemSlot* bag = nullptr;
+    if (slot >= 19 && slot <= 22) bag = &inv.getEquipSlot(static_cast<EquipSlot>(slot));
+    else if (slot >= 67 && slot < 67 + Inventory::BANK_BAG_SLOTS) bag = &inv.getBankBagItem(slot - 67);
+    if (!bag || bag->empty()) return {};
+    const auto* info = owner_.getItemInfo(bag->item.itemId);
+    if (!info || info->bagFamily == 0) return {};
+    const int row = static_cast<int>(std::lround(std::log2(static_cast<double>(info->bagFamily)))) + 1;
+    auto* am = owner_.services().assetManager;
+    auto dbc = am && am->isInitialized() ? am->loadDBC("ItemBagFamily.dbc") : nullptr;
+    if (!dbc || !dbc->isLoaded()) return {};
+    const int32_t r = dbc->findRecordById(static_cast<uint32_t>(row));
+    return r < 0 ? std::string() : dbc->getString(static_cast<uint32_t>(r), 1);
+}
+
+namespace {
+GameErrorText inventoryChangeError(uint8_t code) {
+    switch (code) {
+        case 0: case 81: case 83: return {};
+        case 1:  return {"ERR_CANT_EQUIP_LEVEL_I", "You must reach level %d to use that item."};
+        case 2:  return {"ERR_CANT_EQUIP_SKILL", "You aren't skilled enough to use that item."};
+        case 3:  return {"ERR_WRONG_SLOT", "That item doesn't go in that slot."};
+        case 5:  return {"ERR_BAG_IN_BAG", "Can't put non-empty bags in other bags."};
+        case 6:  return {"ERR_TRADE_EQUIPPED_BAG", "You can't trade equipped bags."};
+        case 7:  return {"ERR_AMMO_ONLY", "Only ammo can go there."};
+        case 8:  return {"ERR_PROFICIENCY_NEEDED", "You do not have the required proficiency for that item."};
+        case 9: case 12: case 18:
+                 return {"ERR_NO_SLOT_AVAILABLE", "No equipment slot is available for that item."};
+        case 10: case 11:
+                 return {"ERR_CANT_EQUIP_EVER", "You can never use that item."};
+        case 13: return {"ERR_2HANDED_EQUIPPED", "Cannot equip that with a two-handed weapon."};
+        case 14: return {"ERR_2HSKILLNOTFOUND", "You cannot dual-wield"};
+        case 15: case 16:
+                 return {"ERR_WRONG_BAG_TYPE", "That item doesn't go in that container."};
+        case 17: return {"ERR_ITEM_MAX_COUNT", "You can't carry any more of those items."};
+        case 19: case 55:
+                 return {"ERR_CANT_STACK", "This item cannot stack."};
+        case 20: return {"ERR_NOT_EQUIPPABLE", "This item cannot be equipped."};
+        case 21: return {"ERR_CANT_SWAP", "These items can't be swapped."};
+        case 22: return {"ERR_SLOT_EMPTY", "That slot is empty."};
+        case 23: case 54:
+                 return {"ERR_ITEM_NOT_FOUND", "The item was not found."};
+        case 24: return {"ERR_DROP_BOUND_ITEM", "You can't drop a soulbound item."};
+        case 25: return {"ERR_OUT_OF_RANGE", "Out of range."};
+        case 26: return {"ERR_TOO_FEW_TO_SPLIT", "Tried to split more than number in stack."};
+        case 27: return {"ERR_SPLIT_FAILED", "Couldn't split those items."};
+        case 28: return {"ERR_SPELL_FAILED_REAGENTS_GENERIC", "Missing reagent"};
+        case 29: return {"ERR_NOT_ENOUGH_MONEY", "You don't have enough money."};
+        case 30: return {"ERR_NOT_A_BAG", "Not a bag."};
+        case 31: return {"ERR_DESTROY_NONEMPTY_BAG", "You can only do that with empty bags."};
+        case 32: return {"ERR_NOT_OWNER", "You don't own that item."};
+        case 33: return {"ERR_ONLY_ONE_QUIVER", "You can only equip one quiver."};
+        case 34: return {"ERR_NO_BANK_SLOT", "You must purchase that bag slot first"};
+        case 35: return {"ERR_NO_BANK_HERE", "You are too far away from a bank."};
+        case 36: return {"ERR_ITEM_LOCKED", "Item is locked."};
+        case 37: return {"ERR_GENERIC_STUNNED", "You are stunned"};
+        case 38: return {"ERR_PLAYER_DEAD", "You can't do that when you're dead."};
+        case 39: return {"ERR_CLIENT_LOCKED_OUT", "You can't do that right now."};
+        case 40: case 73:
+                 return {"ERR_INTERNAL_BAG_ERROR", "Internal Bag Error"};
+        case 41: return {"ERR_ONLY_ONE_BOLT", "You can only equip one quiver."};
+        case 42: return {"ERR_ONLY_ONE_AMMO", "You can only equip one ammo pouch."};
+        case 43: return {"ERR_CANT_WRAP_STACKABLE", "Stackable items can't be wrapped."};
+        case 44: return {"ERR_CANT_WRAP_EQUIPPED", "Equipped items can't be wrapped."};
+        case 45: return {"ERR_CANT_WRAP_WRAPPED", "Wrapped items can't be wrapped."};
+        case 46: return {"ERR_CANT_WRAP_BOUND", "Bound items can't be wrapped."};
+        case 47: return {"ERR_CANT_WRAP_UNIQUE", "Unique items can't be wrapped."};
+        case 48: return {"ERR_CANT_WRAP_BAGS", "Bags can't be wrapped."};
+        case 49: return {"ERR_LOOT_GONE", "Already looted"};
+        case 50: return {"ERR_INV_FULL", "Inventory is full."};
+        case 51: return {"ERR_BANK_FULL", "Your bank is full"};
+        case 52: case 57:
+                 return {"ERR_VENDOR_SOLD_OUT", "That item is currently sold out."};
+        case 58: return {"ERR_OBJECT_IS_BUSY", "That object is busy."};
+        // 0x3b -> game error 0x182, ERR_CANT_BE_DISENCHANTED - a name the
+        // interface's GlobalStrings do not carry, so the client answers "" and
+        // the client says no line (the sound only). No English stand-in.
+        case 59: return {"ERR_CANT_BE_DISENCHANTED", nullptr};
+        case 60: return {"ERR_NOT_IN_COMBAT", "You can't do that while in combat"};
+        case 61: return {"ERR_NOT_WHILE_DISARMED", "You can't do that while disarmed"};
+        case 63: return {"ERR_CANT_EQUIP_RANK", "You don't have the required rank for that item"};
+        case 64: return {"ERR_CANT_EQUIP_REPUTATION", "You don't have the required reputation for that item"};
+        case 65: return {"ERR_TOO_MANY_SPECIAL_BAGS", "You cannot equip another bag of that type"};
+        case 66: return {"ERR_LOOT_CANT_LOOT_THAT_NOW", "You can't loot that item now."};
+        case 67: return {"ERR_ITEM_UNIQUE_EQUIPPABLE", "You cannot equip more than one of those."};
+        case 68: return {"ERR_VENDOR_MISSING_TURNINS", "You do not have the required items for that purchase"};
+        case 69: return {"ERR_NOT_ENOUGH_HONOR_POINTS", "You don't have enough honor points"};
+        case 70: return {"ERR_NOT_ENOUGH_ARENA_POINTS", "You don't have enough arena points"};
+        case 71: return {"ERR_ITEM_MAX_COUNT_SOCKETED", "You have the maximum number of those gems in your inventory or socketed into items."};
+        case 72: return {"ERR_MAIL_BOUND_ITEM", "You can't mail soulbound items."};
+        case 75: return {"ERR_ITEM_MAX_COUNT_EQUIPPED_SOCKETED", "You have the maximum number of those gems socketed into equipped items."};
+        case 76: return {"ERR_ITEM_UNIQUE_EQUIPPABLE_SOCKETED", "You cannot socket more than one of those gems into a single item."};
+        case 77: return {"ERR_TOO_MUCH_GOLD", "At gold limit"};
+        case 78: return {"ERR_NOT_DURING_ARENA_MATCH", "You can't do that while in an arena match"};
+        case 79: return {"ERR_TRADE_BOUND_ITEM", "You can't trade a soulbound item."};
+        case 80: return {"ERR_CANT_EQUIP_RATING", "You don't have the personal, team, or battleground rating required to buy that item"};
+        case 82: return {"ERR_NOT_SAME_ACCOUNT", "Account-bound items can only be given to your own characters."};
+        case 84: return {"ERR_ITEM_MAX_LIMIT_CATEGORY_COUNT_EXCEEDED_IS", "You can only carry %d %s"};
+        case 85: return {"ERR_ITEM_MAX_LIMIT_CATEGORY_SOCKETED_EXCEEDED_IS", "You can only equip %d |4item:items in the %s category"};
+        case 86: return {"ERR_SCALING_STAT_ITEM_LEVEL_EXCEEDED", "Your level is too high to use that item"};
+        case 87: return {"ERR_PURCHASE_LEVEL_TOO_LOW", "You must reach level %d to purchase that item."};
+        case 88: return {"ERR_CANT_EQUIP_NEED_TALENT", "You do not have the required talent to equip that."};
+        case 89: return {"ERR_ITEM_MAX_LIMIT_CATEGORY_EQUIPPED_EXCEEDED_IS", "You can only equip %d |4item:items in the %s category"};
+        case 90: return {"ERR_SHAPESHIFT_FORM_CANNOT_EQUIP", "Cannot equip item in this form"};
+        case 91: return {"ERR_ITEM_INVENTORY_FULL_SATCHEL", "Your inventory is full. Your satchel has been delivered to your mailbox."};
+        // Everything else - 4 and the server's other bag-full codes among
+        // them - is ERR_BAG_FULL, the switch's default.
+        default: return {"ERR_BAG_FULL", "That bag is full."};
+    }
+}
+
+/// SMSG_SEND_MAIL_RESULT's error as the client turns it into a game error. 1
+/// carries an inventory code of its own and 20 says nothing.
+GameErrorText mailError(uint32_t error) {
+    switch (error) {
+        case 2:  return {"ERR_MAIL_TO_SELF", "You can't send mail to yourself."};
+        case 3:  return {"ERR_NOT_ENOUGH_MONEY", "You don't have enough money."};
+        case 4:  return {"ERR_MAIL_TARGET_NOT_FOUND", "Cannot find mail recipient."};
+        case 5:  return {"ERR_PLAYER_WRONG_FACTION", "Target is unfriendly."};
+        case 14: return {"ERR_RESTRICTED_ACCOUNT", "Starter Edition accounts can't perform that action"};
+        case 15: return {"ERR_MAIL_REACHED_CAP", "You have reached the maximum number of mail recipients in-game"};
+        case 16: return {"ERR_MAIL_WRAPPED_COD", "You can't send wrapped items COD."};
+        case 17: return {"ERR_USER_SQUELCHED", "Your mail and chat privileges have been suspended pending a review by a Game Master."};
+        case 18: return {"ERR_MAIL_TOO_MANY_ATTACHMENTS", "Too many attachments in mail."};
+        case 19: return {"ERR_MAIL_INVALID_ATTACHMENT", "Invalid attachment in mail."};
+        case 21: return {"ERR_MAIL_ATTACHMENT_EXPIRED", "That item has expired."};
+        default: return {"ERR_MAIL_DATABASE_ERROR", "Internal mail database error."};
+    }
+}
+
+/// ItemLimitCategory.dbc's name and quantity for a limit category, which the
+/// "you can only carry N of these" errors name. Empty where the table or the
+/// row is missing.
+std::pair<std::string, uint32_t> itemLimitCategory(GameHandler& owner, uint32_t id) {
+    auto* am = owner.services().assetManager;
+    if (!am || !am->isInitialized() || id == 0) return {};
+    auto dbc = am->loadDBC("ItemLimitCategory.dbc");
+    // ID, Name (16 locales + flags), Quantity, Flags.
+    if (!dbc || !dbc->isLoaded() || dbc->getFieldCount() < 19) return {};
+    const int32_t row = dbc->findRecordById(id);
+    if (row < 0) return {};
+    return {dbc->getString(static_cast<uint32_t>(row), 1),
+            dbc->getUInt32(static_cast<uint32_t>(row), 18)};
+}
+
+/// The name of the player this client last asked to trade, which the busy and
+/// ignoring refusals name. Here rather than in the trade state, which holds a
+/// peer only once a trade begins.
+std::string& tradeRequestName() {
+    static std::string name;
+    return name;
+}
+
+/// An auction line waiting on its item's name, as the real client parks one -
+/// ERR_AUCTION_*_S names the item, so it can only be printed once the item
+/// query has answered. There is one InventoryHandler.
+struct PendingAuctionLine {
+    uint32_t itemEntry = 0;
+    int32_t randomProp = 0;
+    const char* key = nullptr;
+    const char* enUS = nullptr;
+};
+std::vector<PendingAuctionLine>& pendingAuctionLines() {
+    static std::vector<PendingAuctionLine> lines;
+    return lines;
+}
+
+/// ERR_AUCTION_SOLD_S, _EXPIRED_S, _OUTBID_S, _WON_S and _REMOVED_S, which
+/// the game error table sends as system chat - now if the item's name is
+/// known, else when its query answers.
+void auctionItemLine(GameHandler& owner, uint32_t itemEntry, int32_t randomProp,
+                     const char* key, const char* enUS) {
+    const ItemQueryResponseData* info = owner.getItemInfo(itemEntry);
+    if (info && !info->name.empty()) {
+        owner.addSystemChatMessage(interfaceFormat(key, enUS,
+            {owner.itemNameWithProperty(info->name, randomProp)}));
+        return;
+    }
+    pendingAuctionLines().push_back({itemEntry, randomProp, key, enUS});
+    owner.ensureItemInfo(itemEntry);
+}
+
 constexpr uint32_t kConsumableSubclassItemEnhancement = 6;
 // SpellCastTargetFlags bit set by Spell.dbc for spells cast onto another item.
 constexpr uint32_t kSpellTargetFlagItem = 0x10;
@@ -184,8 +402,10 @@ uint64_t targetGuidForUseItem(GameHandler& owner, const ItemQueryResponseData* i
             bool allowed = true;
             auto entity = owner.getEntityManager().getEntity(target);
             if (auto unit = std::dynamic_pointer_cast<Unit>(entity)) {
-                if (spellclass::requiresFriendlyTarget(aim))      allowed = !unit->isHostile();
-                else if (aim == spellclass::kImplicitTargetEnemy) allowed = unit->isHostile();
+                // The player helping it or attacking it.
+                const uint64_t me = owner.getPlayerGuid();
+                if (spellclass::requiresFriendlyTarget(aim))      allowed = owner.unitMayAssist(me, target);
+                else if (aim == spellclass::kImplicitTargetEnemy) allowed = owner.unitMayAttack(me, target);
             }
             if (allowed) return target;
         }
@@ -210,20 +430,18 @@ uint64_t targetGuidForUseItem(GameHandler& owner, const ItemQueryResponseData* i
 /// Both paths that learn about looted money end here - the server's notify and
 /// the fallback timer for servers that do not send one - so the line and the
 /// coin cannot differ between them.
-void InventoryHandler::announceLootMoney(uint64_t lootGuid, uint32_t amount) {
+void InventoryHandler::announceLootMoney(uint64_t lootGuid, uint32_t amount, bool soleLooter) {
     if (amount == 0) return;
     auto it = localLootState_.find(lootGuid);
     if (it != localLootState_.end()) {
         if (it->second.moneyTaken) return;
         it->second.moneyTaken = true;
     }
-    owner_.addSystemChatMessage("Looted: " + formatCopperAmount(amount));
-    if (auto* ac = owner_.services().audioCoordinator) {
-        if (auto* sfx = ac->getUiSoundManager()) {
-            if (amount >= 10000) sfx->playLootCoinLarge();
-            else sfx->playLootCoinSmall();
-        }
-    }
+    // YOU_LOOT_MONEY, or LOOT_MONEY_SPLIT for a share, with the amount in
+    // GOLD_AMOUNT/SILVER_AMOUNT/COPPER_AMOUNT, as CHAT_MSG_MONEY
+    // - "Ihr plündert 5 Kupfer". This printed "Looted: 5c" as a system line.
+    owner_.addLocalChatLine(ChatType::MONEY,
+                            interface_text::lootMoneyLine(amount, soleLooter, uiText));
     if (lootGuid != 0) recentLootMoneyAnnounceCooldowns_[lootGuid] = 1.5f;
 }
 
@@ -240,7 +458,9 @@ void InventoryHandler::tickLootMoneyFallback(float deltaTime) {
 void InventoryHandler::registerOpcodes(DispatchTable& table) {
     // ---- Item query response ----
     table[Opcode::SMSG_ITEM_QUERY_SINGLE_RESPONSE] = [this](network::Packet& packet) { handleItemQueryResponse(packet); };
-    table[Opcode::SMSG_ITEM_QUERY_MULTIPLE_RESPONSE] = [this](network::Packet& packet) { handleItemQueryResponse(packet); };
+    table[Opcode::SMSG_ITEM_QUERY_MULTIPLE_RESPONSE] = [this](network::Packet& packet) { handleItemQueryMultipleResponse(packet); };
+    // 0x39b goes to the single answer's handler too (one record).
+    table[Opcode::SMSG_CHEAT_DUMP_ITEMS_DEBUG_ONLY_RESPONSE] = [this](network::Packet& packet) { handleItemQueryResponse(packet); };
 
     // ---- Loot ----
     table[Opcode::SMSG_LOOT_RESPONSE] = [this](network::Packet& packet) { handleLootResponse(packet); };
@@ -249,62 +469,114 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_LOOT_ROLL] = [this](network::Packet& packet) { handleLootRoll(packet); };
     table[Opcode::SMSG_LOOT_ROLL_WON] = [this](network::Packet& packet) { handleLootRollWon(packet); };
     table[Opcode::SMSG_LOOT_MASTER_LIST] = [this](network::Packet& packet) {
-        masterLootCandidates_.clear();
+        // A table of 40, emptied, then filled. In a party in the order sent; in
+        // a raid each candidate takes the first free place of its subgroup's
+        // five (places 5g..5g+4), one not in the raid none - the menu walks the
+        // raid by groups of five (GroupLootDropDown_Initialize),
+        // GetMasterLootCandidate answers nil for an empty place.
+        masterLootCandidates_.assign(40, 0);
         if (!packet.hasRemaining(1)) return;
         uint8_t mlCount = packet.readUInt8();
-        masterLootCandidates_.reserve(mlCount);
+        const auto& party = owner_.getPartyData();
+        const bool raid = groupIsRaid(party.groupType);
         for (uint8_t i = 0; i < mlCount; ++i) {
             if (!packet.hasRemaining(8)) break;
-            masterLootCandidates_.push_back(packet.readUInt64());
+            const uint64_t guid = packet.readUInt64();
+            if (!raid) {
+                if (i < masterLootCandidates_.size()) masterLootCandidates_[i] = guid;
+                continue;
+            }
+            std::optional<uint8_t> subGroup;
+            if (guid == owner_.getPlayerGuid()) {
+                subGroup = party.subGroup;
+            } else {
+                for (const auto& m : party.members)
+                    if (m.guid == guid) { subGroup = m.subGroup; break; }
+            }
+            if (!subGroup) continue;
+            for (size_t place = *subGroup * 5u; place < *subGroup * 5u + 5u && place < 40u; ++place) {
+                if (masterLootCandidates_[place] != 0) continue;
+                masterLootCandidates_[place] = guid;
+                break;
+            }
         }
-        // The candidate list arrives because the master looter picked an item,
-        // and the menu that assigns it is built from exactly this. Parsed and
-        // stored already; nothing was told it had come, so the menu never
-        // opened. Both events: one opens it, one fills it, and they are the
-        // same frame rather than two.
-        if (owner_.addonEventCallbackRef()) {
-            owner_.addonEventCallbackRef()("OPEN_MASTER_LOOT_LIST", {});
-            owner_.addonEventCallbackRef()("UPDATE_MASTER_LOOT_LIST", {});
-        }
+        // Kept and nothing more. The menu that assigns an item is opened by
+        // LootSlot on a master looter's slot; a list arriving with the loot is
+        // not an item picked.
     };
 
     // ---- Loot money / misc consume ----
     table[Opcode::SMSG_LOOT_MONEY_NOTIFY] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(4)) return;
         uint32_t amount = packet.readUInt32();
-        if (packet.hasRemaining(1))
-            /*uint8_t soleLooter =*/ packet.readUInt8();
-        owner_.playerMoneyCopperRef() += amount;
+        bool soleLooter = true;
+        if (packet.hasRemaining(1)) soleLooter = packet.readUInt8() != 0;
+        // The line and nothing else - every notify, a share as much as a whole
+        // purse. The money itself comes with the coinage field (PLAYER_MONEY
+        // from its watcher), the coin slot goes with SMSG_LOOT_CLEAR_MONEY.
+        // This added the amount to the money itself, raised a PLAYER_MONEY of
+        // its own, cleared the coin of whatever loot was open when the amount
+        // matched, and printed one line per loot - a party member's share
+        // arriving over the player's own taken corpse was swallowed. (Kept for
+        // the coinage field's index detection only.)
         owner_.pendingMoneyDeltaRef() = amount;
         owner_.pendingMoneyDeltaTimerRef() = 2.0f;
-        uint64_t notifyGuid = pendingLootMoneyGuid_ != 0 ? pendingLootMoneyGuid_ : currentLoot_.lootGuid;
+        // The fallback line for a realm that sends no notify is not wanted
+        // now: this is the line.
+        const uint64_t notifyGuid = pendingLootMoneyGuid_ != 0 ? pendingLootMoneyGuid_ : currentLoot_.lootGuid;
         pendingLootMoneyGuid_ = 0;
         pendingLootMoneyAmount_ = 0;
         pendingLootMoneyNotifyTimer_ = 0.0f;
-        announceLootMoney(notifyGuid, amount);
-        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
-        // Both packets report the same thing and a server may send either, so
-        // the coin goes on whichever arrives first.
-        //
-        // Only for an amount that is this corpse's whole purse, though: in a
-        // group this notify carries one player's share and reaches everyone,
-        // including someone standing over a different corpse of their own.
-        // SMSG_LOOT_CLEAR_MONEY is the one that names the loot itself, and it
-        // is what clears the coin in that case.
-        if (amount == currentLoot_.gold) clearLootMoney();
+        if (amount == 0) return;
+        if (auto it = localLootState_.find(notifyGuid); it != localLootState_.end()) it->second.moneyTaken = true;
+        owner_.addLocalChatLine(ChatType::MONEY, interface_text::lootMoneyLine(amount, soleLooter, uiText));
+        if (notifyGuid != 0) recentLootMoneyAnnounceCooldowns_[notifyGuid] = 1.5f;
     };
     table[Opcode::SMSG_LOOT_CLEAR_MONEY] = [this](network::Packet& /*packet*/) {
         clearLootMoney();
     };
 
     // ---- Read item (books) (moved from GameHandler) ----
-    table[Opcode::SMSG_READ_ITEM_OK] = [](network::Packet& packet) {
-        packet.skipAll();
+    table[Opcode::SMSG_READ_ITEM_OK] = [this](network::Packet& packet) {
+        // The item is marked read - nothing more without its object - and its
+        // page drawn again if it is the one being read.
+        if (!packet.hasRemaining(8)) return;
+        const uint64_t itemGuid = packet.readUInt64();
+        if (!owner_.markItemRead(itemGuid)) return;
+        owner_.refreshReadItemPage(itemGuid);
     };
     table[Opcode::SMSG_READ_ITEM_FAILED] = [this](network::Packet& packet) {
-        owner_.addUIError("You cannot read this item.");
-        owner_.raiseUiError("You cannot read this item.");
-        packet.skipAll();
+        // No words: the client answers a refusal with ITEM_TEXT_TRANSLATION or
+        // ITEM_TEXT_CLOSED and nothing on screen. This printed "You cannot read
+        // this item." twice, red and in chat.
+        //
+        // The item's guid and a reason. 0 draws the item's page again, as
+        // SMSG_READ_ITEM_OK does but without marking it read. 1 is a text in
+        // a language still being worked out: the page drawn, then ITEM_TEXT_TRANSLATION with the
+        // uint32 after it in seconds ("%f" of milliseconds * 0.001), which is
+        // what runs the frame's progress bar. Anything else closes the reading
+        // window, if it is this item's.
+        if (!packet.hasRemaining(9)) return;
+        const uint64_t itemGuid = packet.readUInt64();
+        switch (server_notice::readItemFailure(packet.readUInt8())) {
+            case server_notice::ReadItemFailure::Readable:
+                owner_.refreshReadItemPage(itemGuid);
+                break;
+            case server_notice::ReadItemFailure::Translate: {
+                // The page drawn at no skill in its language first.
+                owner_.refreshReadItemPage(itemGuid, false);
+                if (!packet.hasRemaining(4)) return;
+                char seconds[32];
+                std::snprintf(seconds, sizeof(seconds), "%f",
+                              static_cast<double>(static_cast<float>(static_cast<int32_t>(packet.readUInt32())) * 0.001f));
+                owner_.fireAddonEvent("ITEM_TEXT_TRANSLATION", {seconds});
+                break;
+            }
+            case server_notice::ReadItemFailure::Close:
+                if (itemGuid != 0 && itemGuid == owner_.getBookObject())
+                    owner_.fireAddonEvent("ITEM_TEXT_CLOSED", {});
+                break;
+        }
     };
 
     // ---- Loot roll start / notifications ----
@@ -326,12 +598,16 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         if (packet.getRemainingSize() < baseSz) return;
         const bool hasItemCount = packet.getRemainingSize() >= baseSz + 4;
         uint64_t objectGuid = packet.readUInt64();
-        if (hasMapId) packet.readUInt32(); // mapId
+        // A roll for loot on another map than the player's is dropped unopened.
+        if (hasMapId && packet.readUInt32() != owner_.getCurrentMapId()) {
+            packet.skipAll();
+            return;
+        }
         uint32_t lootSlot = packet.readUInt32();
         uint32_t itemId   = packet.readUInt32();
-        /*uint32_t randSuffix =*/ packet.readUInt32();
-        (void)packet.readUInt32(); // random property
-        if (hasItemCount) (void)packet.readUInt32(); // items in stack
+        const uint32_t randomSuffix = packet.readUInt32();
+        const auto randomProperty = static_cast<int32_t>(packet.readUInt32());
+        const uint32_t itemCount = hasItemCount ? packet.readUInt32() : 1;
         uint32_t countdown = packet.readUInt32();
         uint8_t  voteMask  = packet.readUInt8();
 
@@ -347,93 +623,150 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         LootRollEntry& roll = beginLootRoll(objectGuid, lootSlot);
         roll.itemId = itemId;
         roll.itemName = itemName;
+        roll.randomPropertyId = randomProperty;
+        roll.randomSuffix = randomSuffix;
         roll.itemQuality = quality;
         roll.rollCountdownMs = countdown;
         roll.voteMask = voteMask;
+        roll.itemCount = itemCount;
         roll.rollStartedAt = std::chrono::steady_clock::now();
-        std::string link = buildItemLink(itemId, quality, itemName);
-        owner_.addSystemChatMessage("Loot roll started for " + link + ".");
-        // The roll id the interface will ask every later question by. Its own
-        // number: the slot plus one was unique only while one roll was open,
-        // and two corpses both rolling their first item shared it.
-        if (owner_.addonEventCallbackRef()) {
-            // ...and the time to roll in, which the packet carried all along
-            // and this read past. GroupLootFrame_OpenNewFrame takes it as the
-            // second argument and sizes the countdown bar from it; without one
-            // the bar had no length and the window could not time out.
-            owner_.addonEventCallbackRef()("START_LOOT_ROLL",
-                                           {std::to_string(roll.rollId),
-                                            std::to_string(countdown)});
+        // No line: the client opens the roll window and says nothing. "Loot
+        // roll started for..." was this client's own. The roll id the interface
+        // will ask every later question by. Its own number: the slot plus one
+        // was unique only while one roll was open, and two corpses both rolling
+        // their first item shared it.
+        //
+        // Only once the item is known: an item not cached yet is asked for, the
+        // found answer opens the frame, and one that found nothing drops the
+        // roll unseen.
+        if (info && info->valid) {
+            assessLootRoll(roll, *info);
+            openLootRollFrame(roll.rollId);
+        } else {
+            const int rollId = roll.rollId;
+            owner_.askItemThen(itemId, "start loot roll " + std::to_string(rollId),
+                               [this, rollId](bool found) {
+                for (auto it = lootRolls_.begin(); it != lootRolls_.end(); ++it) {
+                    if (it->rollId != rollId) continue;
+                    if (!found) {
+                        lootRolls_.erase(it);
+                        return;
+                    }
+                    if (const auto* got = owner_.getItemInfo(it->itemId)) {
+                        it->itemName = got->name;
+                        it->itemQuality = static_cast<uint8_t>(got->quality);
+                        assessLootRoll(*it, *got);
+                    }
+                    openLootRollFrame(rollId);
+                    return;
+                }
+            });
         }
     };
 
     table[Opcode::SMSG_LOOT_ALL_PASSED] = [this](network::Packet& packet) {
-        // objectGuid(8) + lootSlot(4) + itemId(4) + randSuffix(4) + randProp(4)
+        // objectGuid(8) + lootSlot(4) + itemId(4) + randProp(4) + randSuffix(4):
+        // the client reads the property before the seed (record +0x20, then
+        // +0x24), the other way round from START_ROLL, ROLL and ROLL_WON.
         if (!packet.hasRemaining(24)) return;
         const uint64_t passedGuid = packet.readUInt64();
         const uint32_t passedSlot = packet.readUInt32();
         uint32_t itemId     = packet.readUInt32();
-        /*uint32_t randSuffix =*/ packet.readUInt32();
-        (void)packet.readUInt32(); // random property
-        owner_.ensureItemInfo(itemId);
-        auto* allPassInfo = owner_.getItemInfo(itemId);
-        std::string allPassName = (allPassInfo && !allPassInfo->name.empty())
-            ? allPassInfo->name : ("Item #" + std::to_string(itemId));
-        uint32_t allPassQuality = allPassInfo ? allPassInfo->quality : 1u;
-        owner_.addSystemChatMessage("Everyone passed on " + buildItemLink(itemId, allPassQuality, allPassName) + ".");
+        const int32_t randProp = static_cast<int32_t>(packet.readUInt32());
+        const uint32_t randSuffix = packet.readUInt32();
+        // LOOT_ROLL_ALL_PASSED as CHAT_MSG_LOOT, its link with the item's
+        // random property and seed - once the item is known (nothing for one
+        // not found).
+        const auto print = [this, itemId, randProp, randSuffix]() {
+            owner_.addLocalChatLine(ChatType::LOOT, interfaceFormat("LOOT_ROLL_ALL_PASSED", "Everyone passed on: %s",
+                {rollItemLink(itemId, randProp, randSuffix)}));
+        };
+        if (owner_.getItemInfo(itemId) && owner_.getItemInfo(itemId)->valid) {
+            print();
+        } else {
+            owner_.askItemThen(itemId, "loot all passed " + std::to_string(passedGuid) + ":" + std::to_string(passedSlot),
+                               [print](bool found) { if (found) print(); });
+        }
         endLootRoll(passedGuid, passedSlot);
+        // The open loot's slot is free to take.
+        lootSlotRollDecided(passedGuid, passedSlot);
     };
 
-    table[Opcode::SMSG_LOOT_ITEM_NOTIFY] = [this](network::Packet& packet) {
-        // objectGuid(8) + lootSlot(1) [Classic: uint32; WotLK: uint8]
-        if (!packet.hasRemaining(9)) return;
-        /*uint64_t objectGuid =*/ packet.readUInt64();
-        uint32_t lootSlot;
-        if (isActiveExpansion("wotlk")) {
-            lootSlot = packet.readUInt8();
-        } else {
-            if (!packet.hasRemaining(4)) return;
-            lootSlot = packet.readUInt32();
-        }
-        // Try to resolve item name
-        uint32_t itemId = 0;
-        for (const auto& lootItem : currentLoot_.items) {
-            if (lootItem.slotIndex == static_cast<uint8_t>(lootSlot)) {
-                itemId = lootItem.itemId;
-                break;
-            }
-        }
-        if (itemId != 0) {
-            auto* notifInfo = owner_.getItemInfo(itemId);
-            std::string itemName = (notifInfo && !notifInfo->name.empty())
-                ? notifInfo->name : ("Item #" + std::to_string(itemId));
-            uint32_t notifyQuality = notifInfo ? notifInfo->quality : 1u;
-            std::string itemLink2 = buildItemLink(itemId, notifyQuality, itemName);
-            // Show Loot Spam, which the panel offers and nothing read - so the
-            // line went to chat for every item however it was set, which is
-            // what the setting is named after. Default on: it is what this
-            // client has always printed, and a player who does not want it
-            // has now got the switch that says so.
-            if (addons::storedCVarValue("showLootSpam", "1") != "0") {
-                owner_.addSystemChatMessage("You receive loot: " + itemLink2 + ".");
-            }
-        }
+    table[Opcode::SMSG_LOOT_ITEM_NOTIFY] = [](network::Packet& packet) {
+        // Read and dropped, as the client does: the line about an item is
+        // SMSG_ITEM_PUSH_RESULT's. This printed "You receive loot:" a second
+        // time, in English, for every item.
+        packet.skipAll();
     };
 
     table[Opcode::SMSG_LOOT_SLOT_CHANGED] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(1)) {
-            uint8_t slotIdx = packet.readUInt8();
-            LOG_DEBUG("SMSG_LOOT_SLOT_CHANGED: slot=", (int)slotIdx);
-            // The loot frame redraws the one row from this. It carries the
-            // slot, and the slot is what the event carries - the interface
-            // reads arg1 to know which button to refresh, so a bare fire would
-            // make it redraw the wrong one.
-            //
-            // Slots are zero-based on the wire and one-based in the interface.
-            if (owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()("LOOT_SLOT_CHANGED",
-                                               {std::to_string(slotIdx + 1)});
-            }
+        // The loot object's guid and the slot, then - only for the loot open
+        // now - the item, its display, suffix, property and count, which take
+        // the row of that slot or else the first empty one. Read the slot first
+        // before, so the guid's low byte was taken for it and the item was
+        // never put in.
+        if (!packet.hasRemaining(9)) { packet.skipAll(); return; }
+        const uint64_t lootGuid = packet.readUInt64();
+        const uint8_t slotIdx = packet.readUInt8();
+        if (!lootWindowOpen_ || lootGuid != currentLoot_.lootGuid || !packet.hasRemaining(20)) {
+            packet.skipAll();
+            return;
+        }
+        LootItem changed;
+        changed.slotIndex = slotIdx;
+        changed.itemId = packet.readUInt32();
+        changed.displayInfoId = packet.readUInt32();
+        changed.randomSuffix = packet.readUInt32();
+        changed.randomPropertyId = packet.readUInt32();
+        changed.count = packet.readUInt32();
+        auto& items = currentLoot_.items;
+        auto row = std::find_if(items.begin(), items.end(), [&](const LootItem& it) {
+            return !it.looted && it.slotIndex == slotIdx;
+        });
+        if (row == items.end())
+            row = std::find_if(items.begin(), items.end(), [](const LootItem& it) { return it.looted; });
+        if (row == items.end()) {
+            if (items.size() >= 18) return;
+            items.push_back(LootItem{});
+            row = items.end() - 1;
+        }
+        changed.lootSlotType = row->lootSlotType;
+        *row = changed;
+        const size_t rowIndex = static_cast<size_t>(row - items.begin());
+        LOG_DEBUG("SMSG_LOOT_SLOT_CHANGED: slot=", (int)slotIdx);
+        // The row's item is asked of the item cache with a loot callback. One
+        // it does not hold is counted with the loot's other awaited
+        // items and marked (0xfb); its answer raises the row's
+        // LOOT_SLOT_CHANGED, and the last answer the loot's LOOT_OPENED 0 again
+        // (or the auto loot). LOOT_SLOT_CHANGED is raised here only while
+        // nothing is awaited - a known item changed while others are still
+        // asked for is drawn by that LOOT_OPENED. The interface's slot is the
+        // row's place in the list, after the coin when there is one, not the
+        // server's number.
+        const int coin = currentLoot_.hasCoinSlot() ? 1 : 0;
+        const auto* info = changed.itemId != 0 ? owner_.getItemInfo(changed.itemId) : nullptr;
+        if (changed.itemId != 0 && (!info || !info->valid) && rowIndex < lootRowsChangedUnknown_.size()) {
+            lootRowsChangedUnknown_[rowIndex] = true;
+            ++lootItemsAwaited_;
+            const uint64_t lootGuid = currentLoot_.lootGuid;
+            const uint32_t itemId = changed.itemId;
+            owner_.askItemThen(itemId, "loot slot " + std::to_string(lootGuid) + " " + std::to_string(rowIndex),
+                               [this, lootGuid, itemId](bool found) {
+                if (!found || !lootWindowOpen_ || currentLoot_.lootGuid != lootGuid) return;
+                const int coinSlots = currentLoot_.hasCoinSlot() ? 1 : 0;
+                for (size_t i = 0; i < currentLoot_.items.size() && i < lootRowsChangedUnknown_.size(); ++i) {
+                    if (!lootRowsChangedUnknown_[i] || currentLoot_.items[i].itemId != itemId) continue;
+                    lootRowsChangedUnknown_[i] = false;
+                    if (owner_.addonEventCallbackRef())
+                        owner_.addonEventCallbackRef()("LOOT_SLOT_CHANGED",
+                                                       {std::to_string(coinSlots + static_cast<int>(i) + 1)});
+                }
+                if (--lootItemsAwaited_ != 0) return;
+                lootReady();
+            });
+        } else if (lootItemsAwaited_ == 0 && owner_.addonEventCallbackRef()) {
+            owner_.addonEventCallbackRef()("LOOT_SLOT_CHANGED",
+                                           {std::to_string(coin + static_cast<int>(rowIndex) + 1)});
         }
     };
 
@@ -444,16 +777,24 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         // TBC and WotLK then add countInInventory(4); classic does not.
         if (!packet.hasRemaining(41)) return;
         uint64_t guid = packet.readUInt64();
-        if (guid != owner_.getPlayerGuid()) { packet.skipAll(); return; }
-        /*uint32_t received      =*/ packet.readUInt32();
-        /*uint32_t created       =*/ packet.readUInt32();
-        /*uint32_t displayInChat =*/ packet.readUInt32();
+        const bool self = guid == owner_.getPlayerGuid();
+        const bool received   = packet.readUInt32() != 0;
+        const bool created    = packet.readUInt32() != 0;
+        const bool showInChat = packet.readUInt32() != 0;
         const uint8_t bagSlot = packet.readUInt8();
-        /*uint32_t slot          =*/ packet.readUInt32();
+        const uint32_t slot = packet.readUInt32();
         uint32_t itemId = packet.readUInt32();
         /*uint32_t suffixFactor  =*/ packet.readUInt32();
         int32_t randomProp = static_cast<int32_t>(packet.readUInt32());
         uint32_t count = packet.readUInt32();
+        const uint32_t totalCount = packet.readUInt32();
+
+        // A party member's push is a line in chat and nothing else: "X bekommt
+        // Beute:..." for loot, "X stellt her:..." for a creation. This dropped
+        // them unread.
+        interface_text::ItemPush push{.self = self, .received = received, .created = created,
+                                      .showInChat = showInChat, .count = count};
+        const std::string who = self ? std::string() : owner_.lookupName(guid);
 
         auto* info = owner_.getItemInfo(itemId);
         // Which bag button the item landed in, in the numbering the interface
@@ -462,30 +803,27 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         // the backpack. FrameXML's buttons take their ids from
         // GetInventorySlotInfo("Bag0Slot") and friends, which are 20 to 23,
         // with MainMenuBarBackpackButton declared id="0" in the XML. So the
-        // worn bags are one apart and the backpack is a special case.
-        const int bagButtonId = (bagSlot == 255) ? 0 : (static_cast<int>(bagSlot) + 1);
+        // worn bags are one apart and the backpack is a special case. A key
+        // pushed into the keyring (bag 255, slots 86 to 117) is -2, which no
+        // bag button has (-3 for those slots, else -1) - before, the backpack
+        // flashed for it.
+        const int bagButtonId = bagSlot != 255 ? static_cast<int>(bagSlot) + 1
+                                : (slot >= 86 && slot < 118) ? -2 : 0;
 
         if (!info || info->name.empty()) {
             // Item info not yet cached - defer notification
-            owner_.pendingItemPushNotifsRef().push_back({.itemId = itemId, .count = count, .bagButtonId = bagButtonId});
+            owner_.pendingItemPushNotifsRef().push_back({.itemId = itemId, .count = count,
+                .bagButtonId = bagButtonId, .self = self, .received = received,
+                .created = created, .showInChat = showInChat, .randomProp = randomProp, .who = who,
+                .receiver = guid, .bagSlot = bagSlot, .slot = slot, .totalCount = totalCount});
             owner_.ensureItemInfo(itemId);
             return;
         }
-        std::string itemName = info->name;
-        if (randomProp != 0) {
-            std::string suffix = owner_.getRandomPropertyName(randomProp);
-            if (!suffix.empty()) itemName += " " + suffix;
-        }
+        std::string itemName = owner_.itemNameWithProperty(info->name, randomProp);
         uint32_t quality = info->quality;
-        std::string link = buildItemLink(itemId, quality, itemName);
-        std::string msg = "Received item: " + link;
-        if (count > 1) msg += " x" + std::to_string(count);
-        owner_.addSystemChatMessage(msg);
-        if (auto* ac = owner_.services().audioCoordinator) {
-            if (auto* sfx = ac->getUiSoundManager())
-                sfx->playLootItem();
-        }
-        if (owner_.addonEventCallbackRef()) {
+        std::string link = buildItemLink(itemId, quality, itemName, owner_.getPlayerLevel());
+        // Before the line.
+        if (self && owner_.addonEventCallbackRef()) {
             fireBagUpdates();
             // ITEM_PUSH(bagSlot, icon), which is what the bag button's flash
             // animation reads: mainmenubarbagbuttons compares its own GetID
@@ -497,14 +835,68 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
                     {std::to_string(bagButtonId),
                      owner_.getItemIconPath(info->displayInfoId)});
         }
+        // LOOT_ITEM_SELF, LOOT_ITEM_PUSHED_SELF or LOOT_ITEM_CREATED_SELF (and
+        // their _MULTIPLE) as CHAT_MSG_LOOT, as the client picks them from the
+        // packet's flags - and none when the server says not to show it. This
+        // printed "Received item: [x] x2" as a system line for all of them.
+        owner_.addLocalChatLine(ChatType::LOOT, interface_text::itemPushLine(push, link, who, uiText));
+        triggerItemPushTutorials(guid, *info, bagSlot, slot);
+        if (!self) return;
+        if (auto* qh = owner_.getQuestHandler())
+            qh->announceQuestItemPushed(itemId, count, totalCount, info->name);
+        if (owner_.itemLootCallbackRef())
+            owner_.itemLootCallbackRef()(itemId, count, quality, itemName);
     };
 
     // ---- Open container ----
-    table[Opcode::SMSG_OPEN_CONTAINER] = [](network::Packet& packet) {
-        if (packet.hasRemaining(8)) {
-            uint64_t containerGuid = packet.readUInt64();
-            LOG_DEBUG("SMSG_OPEN_CONTAINER: guid=0x", std::hex, containerGuid, std::dec);
+    //
+    // The realm names a container, never a slot, and the client turns that
+    // name into a window: if the guid is the local player's own it
+    // raises BAG_OPEN with 0, because the player object *is* the backpack's
+    // container; otherwise it walks the eleven containers the player carries and
+    // raises BAG_OPEN with that container's number for each one the guid matches.
+    // The number is the interface's own - worn bags from one, the purchased bank
+    // bags straight after them, the same numbering fireBagUpdates below uses for
+    // BAG_UPDATE - and ContainerFrame_OnEvent answers it with `self:Show` when it
+    // is the frame's own GetID. That is how a bag the realm has just put on the
+    // character opens a window by itself, and how each bank bag opens with the
+    // bank.
+    //
+    // WoWee read the guid and logged it, so no window ever came from this
+    // packet: bags had to be asked for by hand, one click at a time, and a bag
+    // bought at a vendor stayed windowless until the bag key was pressed.  The
+    // counterpart notice, BAG_CLOSED, has been sent since the bag-swap fix -
+    // which made the gap worse than it looks, because a swap hides two windows
+    // and nothing here brings either back.
+    table[Opcode::SMSG_OPEN_CONTAINER] = [this](network::Packet& packet) {
+        if (!packet.hasRemaining(8)) return;
+        const uint64_t containerGuid = packet.readUInt64();
+        LOG_DEBUG("SMSG_OPEN_CONTAINER: guid=0x", std::hex, containerGuid, std::dec);
+
+        int bagId = -1;
+        if (containerGuid == owner_.getPlayerGuid()) {
+            bagId = 0;  // the player object is the backpack's container
+        } else {
+            for (int i = 0; i < game::Inventory::NUM_BAG_SLOTS; ++i) {
+                const uint64_t worn =
+                    owner_.equipSlotGuidsRef()[game::Inventory::FIRST_BAG_EQUIP_SLOT + i];
+                if (worn != 0 && worn == containerGuid) { bagId = i + 1; break; }
+            }
+            if (bagId < 0) {
+                for (int i = 0; i < effectiveBankBagSlots_; ++i) {
+                    const uint64_t bankBag = bankBagSlotGuids_[static_cast<size_t>(i)];
+                    if (bankBag != 0 && bankBag == containerGuid) {
+                        bagId = game::Inventory::NUM_BAG_SLOTS + 1 + i;
+                        break;
+                    }
+                }
+            }
         }
+        // A guid matching no container of ours asks for a window nothing here
+        // can number - a bag the client has not been told about yet, which the
+        // client itself leaves unopened.
+        if (bagId < 0) return;
+        if (auto& fire = owner_.addonEventCallbackRef()) fire("BAG_OPEN", {std::to_string(bagId)});
     };
 
     // ---- Sell / Buy / Inventory ----
@@ -525,14 +917,9 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
                     LOG_WARNING("Successful sale had no pending buyback entry: itemGuid=0x",
                                 std::hex, itemGuid, std::dec);
                 }
-                if (auto* ac = owner_.services().audioCoordinator) {
-                    if (auto* sfx = ac->getUiSoundManager())
-                        sfx->playDropOnGround();
-                }
-                if (owner_.addonEventCallbackRef()) {
-                    fireBagUpdates();
-                    owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
-                }
+                // No PLAYER_MONEY: the client raises nothing for a sale; the
+                // price comes with the coinage field.
+                if (owner_.addonEventCallbackRef()) fireBagUpdates();
             } else {
                 auto it = pendingSellToBuyback_.find(itemGuid);
                 if (it != pendingSellToBuyback_.end()) {
@@ -544,21 +931,34 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
                         return item.itemGuid == itemGuid;
                     });
                 if (rejected != buybackItems_.end()) {
+                    // A row the interface showed (ring slot known) going away
+                    // is news; the hidden one of this sale is not.
+                    const bool shown = rejected->wireSlot != 0;
                     buybackItems_.erase(rejected);
-                    notifyBuybackChanged();
+                    if (shown) notifyBuybackChanged();
                 }
-                static const char* sellErrors[] = {
-                    "OK", "Can't find item", "Can't sell item",
-                    "Can't find vendor", "You don't own that item",
-                    "Unknown error", "Only empty bag"
-                };
-                const char* msg = (result < 7) ? sellErrors[result] : "Unknown sell error";
-                owner_.addUIError(std::string("Sell failed: ") + msg);
-                owner_.addSystemChatMessage(std::string("Sell failed: ") + msg);
-                if (auto* ac = owner_.services().audioCoordinator) {
-                    if (auto* sfx = ac->getUiSoundManager())
-                        sfx->playError();
+                // The game error the client picks for the code, on screen only.
+                // This printed "Sell failed: Can't sell item" in English, red
+                // and in chat both; 5 and anything past 9 say nothing at all.
+                GameErrorText err;
+                switch (result) {
+                    case 1: err = {"ERR_ITEM_NOT_FOUND", "The item was not found."}; break;
+                    case 2: err = {"ERR_VENDOR_NOT_INTERESTED", "The merchant doesn't want that item."}; break;
+                    case 3: err = {"ERR_VENDOR_HATES_YOU", "That merchant doesn't like you."}; break;
+                    case 4: err = {"ERR_NOT_OWNER", "You don't own that item."}; break;
+                    case 6: err = {"ERR_DESTROY_NONEMPTY_BAG", "You can only do that with empty bags."}; break;
+                    case 7: err = {"ERR_VENDOR_DOESNT_BUY", "You can't sell items to that merchant."}; break;
+                    case 8: err = {"ERR_MUST_REPAIR_DURABILITY", "You must repair that item's durability to use it."}; break;
+                    case 9: err = {"ERR_INTERNAL_BAG_ERROR", "Internal Bag Error"}; break;
+                    default: break;
                 }
+                // Said only while the vendor is a unit in sight; the item is
+                // let go either way.
+                if (!owner_.getUnitByGuid(vendorGuid)) err = {};
+                std::erase(awaitingRealm_, itemGuid);
+                const char* msg = err.key ? err.key : "no error text";
+                if (err.key) owner_.addUIError(uiText(err.key, err.enUS));
+                if (err.key) owner_.playGameErrorSound(err.key);
                 LOG_WARNING("SMSG_SELL_ITEM error: ", (int)result, " (", msg,
                             ") itemGuid=0x", std::hex, itemGuid,
                             " vendorGuid=0x", vendorGuid, std::dec);
@@ -572,158 +972,78 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         if (error == 0) return;
 
         LOG_WARNING("SMSG_INVENTORY_CHANGE_FAILURE: error=", (int)error);
-        uint32_t requiredLevel = 0;
+        // Two item guids and a bag byte, then what this error names: the level
+        // wanted (1, 87) or the ItemLimitCategory (84, 85, 89) - the client
+        // reads them in that order.
+        uint32_t arg = 0;
+        uint8_t bagSlot = 0xFF;
+        uint64_t item = 0;
+        uint64_t other = 0;
         if (packet.hasRemaining(17)) {
-            packet.readUInt64();
-            packet.readUInt64();
-            packet.readUInt8();
-            if (error == 1 && packet.hasRemaining(4))
-                requiredLevel = packet.readUInt32();
+            item = packet.readUInt64();
+            other = packet.readUInt64();
+            bagSlot = packet.readUInt8();
+            if ((error == 1 || error == 87 || error == 84 || error == 85 || error == 89) &&
+                packet.hasRemaining(4))
+                arg = packet.readUInt32();
         }
+        // Code 81 (EQUIP_ERR_EVENT_AUTOEQUIP_BIND_CONFIRM) would go on with a
+        // container guid, a slot and a second container guid and park that swap
+        // behind AUTOEQUIP_BIND_CONFIRM; a realm of this client writes nothing
+        // after the bag byte for it, so it stays silent here (it says no error
+        // line in the client either).
 
-        // Level requirement has its own formatting
-        if (error == 1) {
-            char levelBuf[64];
-            if (requiredLevel > 0) {
-                std::snprintf(levelBuf, sizeof(levelBuf),
-                              "You must reach level %u to use that item.", requiredLevel);
+        // The game error the client picks for the code, on screen only and in
+        // the interface's words. This had its own English for each code -
+        // "Cannot loot item: Inventory is full.", "Inventory error (N)." - and
+        // wrote every one to the chat log as well.
+        [&] {
+            const GameErrorText err = inventoryChangeError(error);
+            if (!err.key) return;
+            std::string msg;
+            const char* shownKey = err.key;
+            if (error == 1 || error == 87) {
+                msg = interfaceFormat(err.key, err.enUS, {std::to_string(arg)});
+            } else if (error == 84 || error == 85 || error == 89) {
+                // The category's quantity and name, in that order. The real
+                // client cannot be without the row; without it here there is
+                // nothing to say.
+                const auto [name, quantity] = itemLimitCategory(owner_, arg);
+                if (name.empty()) return;
+                msg = interfaceFormat(err.key, err.enUS, {std::to_string(quantity), name});
+            } else if (const std::string family = error == 16 ? wrongBagFamilyName(bagSlot) : std::string();
+                       !family.empty()) {
+                // The bag the item was put in names what it holds - ItemBagFamily
+                // round(log2(its BagFamily)) + 1, in its own words.
+                msg = interfaceFormat("ERR_WRONG_BAG_TYPE_SUBCLASS", "Only %s can be placed in that bag.", {family});
+                shownKey = "ERR_WRONG_BAG_TYPE_SUBCLASS";
             } else {
-                std::snprintf(levelBuf, sizeof(levelBuf),
-                              "You must reach a higher level to use that item.");
+                msg = uiText(err.key, err.enUS);
             }
-            owner_.addUIError(levelBuf);
-            owner_.addSystemChatMessage(levelBuf);
-            owner_.playErrorSpeech(audio::PlayerErrorSpeech::CANT_EQUIP_LEVEL);
-            return;
-        }
+            // The client raises UI_ERROR_MESSAGE only for a line that has
+            // words; the sound comes either way.
+            if (!msg.empty()) owner_.addUIError(msg);
+            // And the line the game error speaks, where the client's table gives
+            // it one: a full bag's for every code that ends in ERR_BAG_FULL, a
+            // missing proficiency's own, none for a full bank.
+            owner_.playGameErrorSound(shownKey);
+        }();
 
-        const char* errMsg = nullptr;
-        switch (error) {
-                    // 1 and 2 name a requirement rather than a mistake, and
-                    // both were missing: a recipe above your profession skill
-                    // answered "Inventory error (2)".
-                    case 1:  errMsg = "You must reach a higher level to use that."; break;
-                    case 2:  errMsg = "You aren't skilled enough to use that."; break;
-                    case 3:  errMsg = "That item doesn't go in that slot."; break;
-                    case 4:  errMsg = "That bag is full."; break;
-                    case 5:  errMsg = "Can't put bags in bags."; break;
-                    case 6:  errMsg = "Can't trade equipped bags."; break;
-                    case 7:  errMsg = "That slot only holds ammo."; break;
-                    case 8:  errMsg = "You can't use that item."; break;
-                    case 9:  errMsg = "No equipment slot available."; break;
-                    case 10: errMsg = "You can never use that item."; break;
-                    case 11: errMsg = "You can never use that item."; break;
-                    case 12: errMsg = "No equipment slot available."; break;
-                    case 13: errMsg = "Can't equip with a two-handed weapon."; break;
-                    case 14: errMsg = "Can't dual-wield."; break;
-                    case 15: errMsg = "That item doesn't go in that bag."; break;
-                    case 16: errMsg = "That item doesn't go in that bag."; break;
-                    case 17: errMsg = "You can't carry any more of those."; break;
-                    case 18: errMsg = "No equipment slot available."; break;
-                    case 19: errMsg = "Can't stack those items."; break;
-                    case 20: errMsg = "That item can't be equipped."; break;
-                    case 21: errMsg = "Can't swap items."; break;
-                    case 22: errMsg = "That slot is empty."; break;
-                    case 23: errMsg = "Item not found."; break;
-                    case 24: errMsg = "Can't drop soulbound items."; break;
-                    case 25: errMsg = "Out of range."; break;
-                    case 26: errMsg = "Need to split more than 1."; break;
-                    case 27: errMsg = "Split failed."; break;
-                    case 28: errMsg = "Not enough reagents."; break;
-                    case 29: errMsg = "Not enough money."; break;
-                    case 30: errMsg = "Not a bag."; break;
-                    case 31: errMsg = "Can't destroy non-empty bag."; break;
-                    case 32: errMsg = "You don't own that item."; break;
-                    case 33: errMsg = "You can only have one quiver."; break;
-                    case 34: errMsg = "No free bank slots."; break;
-                    case 35: errMsg = "No bank here."; break;
-                    case 36: errMsg = "Item is locked."; break;
-                    case 37: errMsg = "You are stunned."; break;
-                    case 38: errMsg = "You are dead."; break;
-                    case 39: errMsg = "Can't do that right now."; break;
-                    case 40: errMsg = "Internal bag error."; break;
-                    case 41: errMsg = "You can only equip one bolt."; break;
-                    case 42: errMsg = "You can only equip one ammo pouch."; break;
-                    case 43: errMsg = "Stackable items can't be wrapped."; break;
-                    case 44: errMsg = "Equipped items can't be wrapped."; break;
-                    case 45: errMsg = "Wrapped items can't be wrapped."; break;
-                    case 46: errMsg = "Soulbound items can't be wrapped."; break;
-                    case 47: errMsg = "Unique items can't be wrapped."; break;
-                    case 48: errMsg = "Bags can't be wrapped."; break;
-                    case 49: errMsg = "Loot is gone."; break;
-                    case 50: errMsg = "Inventory is full."; break;
-                    case 51: errMsg = "Bank is full."; break;
-                    case 52: errMsg = "That item is sold out."; break;
-                    // The server has several codes for one condition - four
-                    // separate bag-full values, two for item-not-found - so
-                    // these repeat a message rather than inventing a new one.
-                    case 53: errMsg = "That bag is full."; break;
-                    case 54: errMsg = "Item not found."; break;
-                    case 55: errMsg = "Can't stack those items."; break;
-                    case 56: errMsg = "That bag is full."; break;
-                    case 57: errMsg = "That item is sold out."; break;
-                    case 58: errMsg = "That object is busy."; break;
-                    case 60: errMsg = "Can't do that in combat."; break;
-                    case 61: errMsg = "Can't do that while disarmed."; break;
-                    case 62: errMsg = "That bag is full."; break;
-                    case 63: errMsg = "Requires a higher rank."; break;
-                    case 64: errMsg = "Requires higher reputation."; break;
-                    case 65: errMsg = "You can't carry any more special bags."; break;
-                    case 66: errMsg = "You can't loot that now."; break;
-                    case 67: errMsg = "That item is unique-equipped."; break;
-                    case 68: errMsg = "You are missing required items."; break;
-                    case 69: errMsg = "Not enough honor points."; break;
-                    case 70: errMsg = "Not enough arena points."; break;
-                    case 71: errMsg = "You can't carry any more of those."; break;
-                    case 72: errMsg = "Soulbound items can't be mailed."; break;
-                    case 73: errMsg = "Can't split a stack while prospecting."; break;
-                    case 75: errMsg = "You can't equip any more of those."; break;
-                    case 76: errMsg = "That item is unique-equipped."; break;
-                    case 77: errMsg = "Too much gold."; break;
-                    case 78: errMsg = "Can't do that during arena match."; break;
-                    case 79: errMsg = "You can't trade that."; break;
-                    case 80: errMsg = "Requires a personal arena rating."; break;
-                    case 82: errMsg = "That belongs to another character."; break;
-                    case 84: errMsg = "You can't carry any more of that kind."; break;
-                    case 85: errMsg = "You can't socket any more of that kind."; break;
-                    case 86: errMsg = "That item's level is too high."; break;
-                    case 87: errMsg = "Requires a higher level."; break;
-                    case 88: errMsg = "Requires the right talent."; break;
-                    case 89: errMsg = "You can't equip any more of that kind."; break;
-                    // 59 is NONE and 81 asks for a bind confirmation rather
-                    // than reporting a failure. Neither is an error to show.
-                    default: break;
-                }
-        std::string msg = errMsg ? errMsg : "Inventory error (" + std::to_string(error) + ").";
-        if (error == 50 && currentLoot_.lootGuid != 0) {
-            msg = "Cannot loot item: Inventory is full.";
+        const bool player = owner_.getPlayerGuid() != 0;
+        if (item != 0 && player) {
+            // The item the player asked to loot (+0x18e0 - an opened item)
+            // refused: the open loot is let go.
+            if (item == pendingLootGuid_ && lootWindowOpen_) closeLoot();
+            // And each cast the item began is cancelled.
+            if (auto* spells = owner_.getSpellHandler()) spells->cancelCastsOfItem(item);
         }
-        owner_.addUIError(msg);
-        owner_.addSystemChatMessage(msg);
-        if (auto* ac = owner_.services().audioCoordinator) {
-            if (auto* sfx = ac->getUiSoundManager())
-                sfx->playError();
-        }
-
-        // Character speech response for errors with a matching voice line
-        using audio::PlayerErrorSpeech;
-        switch (error) {
-            case 4:  owner_.playErrorSpeech(PlayerErrorSpeech::BAG_FULL); break;
-            case 7:  owner_.playErrorSpeech(PlayerErrorSpeech::AMMO_ONLY); break;
-            case 8:  owner_.playErrorSpeech(PlayerErrorSpeech::CANT_USE_ITEM); break;
-            case 10:
-            case 11: owner_.playErrorSpeech(PlayerErrorSpeech::CANT_EQUIP_EVER); break;
-            case 17: owner_.playErrorSpeech(PlayerErrorSpeech::ITEM_MAX_COUNT); break;
-            case 20: owner_.playErrorSpeech(PlayerErrorSpeech::NOT_EQUIPPABLE); break;
-            case 24: owner_.playErrorSpeech(PlayerErrorSpeech::CANT_DROP_SOULBOUND); break;
-            case 25: owner_.playErrorSpeech(PlayerErrorSpeech::OUT_OF_RANGE); break;
-            case 29: owner_.playErrorSpeech(PlayerErrorSpeech::NOT_ENOUGH_MONEY); break;
-            case 30: owner_.playErrorSpeech(PlayerErrorSpeech::NOT_A_BAG); break;
-            case 36: owner_.playErrorSpeech(PlayerErrorSpeech::ITEM_LOCKED); break;
-            case 50:
-            case 51: owner_.playErrorSpeech(PlayerErrorSpeech::INVENTORY_FULL); break;
-            default: break;
-        }
+        // Both items named are let go.
+        if (item != 0) std::erase(awaitingRealm_, item);
+        if (other != 0) std::erase(awaitingRealm_, other);
+        // A loot still waiting to be taken at once (+0x18e8 - its items not
+        // all known yet) is shown instead: event 0xf9 with 1.
+        if (lootWindowOpen_ && autoLoot_ && player && owner_.addonEventCallbackRef())
+            owner_.addonEventCallbackRef()("LOOT_OPENED", {"1"});
     };
 
     table[Opcode::SMSG_BUY_FAILED] = [this](network::Packet& packet) {
@@ -757,40 +1077,55 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
                         auto pkt = ListInventoryPacket::build(currentVendorItems_.vendorGuid);
                         owner_.getSocket()->send(pkt);
                     }
-                    owner_.addUIError("That buyback item is no longer available.");
+                    // Code 0 is ERR_ITEM_NOT_FOUND for a buyback as for a
+                    // purchase - this said "That buyback item is no longer
+                    // available." in English.
+                    owner_.addUIError(uiText("ERR_ITEM_NOT_FOUND", "The item was not found."));
+                    owner_.playGameErrorSound("ERR_ITEM_NOT_FOUND");
                     return;
                 }
                 pendingBuybackSlot_ = -1;
                 pendingBuybackWireSlot_ = 0;
             }
-            const char* msg = "Purchase failed.";
+            // Sold out (1) at the open merchant: the client looks the number up
+            // among the list's row numbers, and each row that has it is left
+            // with none and raises MERCHANT_UPDATE. A realm naming the item id
+            // here matches no row: no change, no event.
+            if (errCode == 1 && vendorGuid != 0 && vendorGuid == currentVendorItems_.vendorGuid) {
+                for (auto& vi : currentVendorItems_.items) {
+                    if (vi.slot != itemIdOrSlot) continue;
+                    vi.maxCount = 0;
+                    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
+                }
+            }
+            // The game error the client picks for the code, on screen only.
+            // This had English of its own for five codes - two of them on the
+            // wrong numbers - and "Purchase failed." for the rest, in chat as
+            // well; 6 says nothing.
+            GameErrorText err;
             switch (errCode) {
-                case 0: msg = "Purchase failed: item not found."; break;
-                case 2: msg = "You don't have enough money."; break;
-                case 4: msg = "Seller is too far away."; break;
-                case 5: msg = "That item is sold out."; break;
-                case 6: msg = "You can't carry any more items."; break;
-                default: break;
+                case 1: case 7: err = {"ERR_VENDOR_SOLD_OUT", "That item is currently sold out."}; break;
+                case 2:  err = {"ERR_NOT_ENOUGH_MONEY", "You don't have enough money."}; break;
+                case 4:  err = {"ERR_VENDOR_HATES_YOU", "That merchant doesn't like you."}; break;
+                case 5:  err = {"ERR_VENDOR_TOO_FAR", "You are too far away."}; break;
+                case 6:  break;
+                case 8:  err = {"ERR_ITEM_MAX_COUNT", "You can't carry any more of those items."}; break;
+                case 11: err = {"ERR_CANT_EQUIP_RANK", "You don't have the required rank for that item"}; break;
+                case 12: err = {"ERR_CANT_EQUIP_REPUTATION", "You don't have the required reputation for that item"}; break;
+                default: err = {"ERR_ITEM_NOT_FOUND", "The item was not found."}; break;
             }
-            owner_.addUIError(msg);
-            owner_.addSystemChatMessage(msg);
-            if (auto* ac = owner_.services().audioCoordinator) {
-                if (auto* sfx = ac->getUiSoundManager())
-                    sfx->playError();
-            }
-            if (errCode == 2)
-                owner_.playErrorSpeech(audio::PlayerErrorSpeech::NOT_ENOUGH_MONEY);
-            else if (errCode == 6)
-                owner_.playErrorSpeech(audio::PlayerErrorSpeech::INVENTORY_FULL);
+            if (!err.key) return;
+            owner_.addUIError(uiText(err.key, err.enUS));
+            owner_.playGameErrorSound(err.key);
         }
     };
 
     table[Opcode::SMSG_BUY_ITEM] = [this](network::Packet& packet) {
         if (packet.hasRemaining(20)) {
-            /*uint64_t vendorGuid =*/ packet.readUInt64();
+            const uint64_t vendorGuid = packet.readUInt64();
             const uint32_t vendorSlot = packet.readUInt32();   // 1-based, as the list numbers them
             const uint32_t newCount   = packet.readUInt32();   // 0xFFFFFFFF for an unlimited item
-            uint32_t itemCount  = packet.readUInt32();
+            /*uint32_t itemCount =*/ packet.readUInt32();
 
             // The stock left, said now rather than at the next reopen.
             //
@@ -802,8 +1137,11 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
             // closing and reopening the vendor pulled a fresh one. The server
             // numbers the slot the same way here and in the list, so the two
             // match directly; 0xFFFFFFFF is its way of saying unlimited, which
-            // is -1 here.
+            // is -1 here. Only the open merchant's, and MERCHANT_UPDATE only
+            // for it, once - this raised it for any merchant's packet.
+            const bool atMerchant = vendorGuid != 0 && vendorGuid == currentVendorItems_.vendorGuid;
             for (auto& vi : currentVendorItems_.items) {
+                if (!atMerchant) break;
                 if (vi.slot != vendorSlot) continue;
                 vi.maxCount = (newCount == 0xFFFFFFFFu)
                                   ? -1 : static_cast<int32_t>(newCount);
@@ -818,47 +1156,24 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
                     [this](const BuybackItem& item) {
                         return item.wireSlot == pendingBuybackWireSlot_;
                     });
-                if (bought != buybackItems_.end()) {
-                    const auto& entry = *bought;
-                    std::string label = entry.item.name.empty()
-                        ? "item #" + std::to_string(entry.item.itemId) : entry.item.name;
-                    owner_.addSystemChatMessage("Bought back: " +
-                        buildItemLink(entry.item.itemId,
-                                      static_cast<uint32_t>(entry.item.quality), label));
-                    buybackItems_.erase(bought);
-                }
+                // No line: the client only updates the merchant's stock. This
+                // printed "Bought back: [item]" in English; the item's own
+                // SMSG_ITEM_PUSH_RESULT line is what the real client shows.
+                if (bought != buybackItems_.end()) buybackItems_.erase(bought);
                 pendingBuybackSlot_ = -1;
                 pendingBuybackWireSlot_ = 0;
-                if (auto* ac = owner_.services().audioCoordinator) {
-                    if (auto* sfx = ac->getUiSoundManager())
-                        sfx->playPickupBag();
-                }
                 if (owner_.addonEventCallbackRef()) {
-                    owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
+                    if (atMerchant) owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
                     fireBagUpdates();
                 }
                 return;
             }
-            if (pendingBuyItemId_ != 0) {
-                std::string itemLabel;
-                uint32_t buyQuality = 1;
-                if (const ItemQueryResponseData* info = owner_.getItemInfo(pendingBuyItemId_)) {
-                    if (!info->name.empty()) itemLabel = info->name;
-                    buyQuality = info->quality;
-                }
-                if (itemLabel.empty()) itemLabel = "item #" + std::to_string(pendingBuyItemId_);
-                std::string msg = "Purchased: " + buildItemLink(pendingBuyItemId_, buyQuality, itemLabel);
-                if (itemCount > 1) msg += " x" + std::to_string(itemCount);
-                owner_.addSystemChatMessage(msg);
-                if (auto* ac = owner_.services().audioCoordinator) {
-                    if (auto* sfx = ac->getUiSoundManager())
-                        sfx->playPickupBag();
-                }
-            }
+            // Nor for a purchase - "Purchased: [item] xN" was this client's
+            // own English; the push result says what arrived.
             pendingBuyItemId_   = 0;
             pendingBuyItemSlot_ = 0;
             if (owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
+                if (atMerchant) owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
                 fireBagUpdates();
             }
         }
@@ -881,11 +1196,21 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- Guild Bank ----
     table[Opcode::SMSG_GUILD_BANK_LIST] = [this](network::Packet& packet) { handleGuildBankList(packet); };
+    // The money the player may still take today, an int32 (-1 no limit), and
+    // GUILDBANK_UPDATE_WITHDRAWMONEY.
+    table[Opcode::MSG_GUILD_BANK_MONEY_WITHDRAWN] = [this](network::Packet& packet) {
+        if (GuildBankMoneyWithdrawnParser::parse(packet, guildBankWithdrawMoney_)) {
+            if (owner_.addonEventCallbackRef())
+                owner_.addonEventCallbackRef()("GUILDBANK_UPDATE_WITHDRAWMONEY", {});
+        }
+        packet.skipAll();
+    };
     // The reply shares its opcode with the request: a tab id and its text.
     table[Opcode::MSG_QUERY_GUILD_BANK_TEXT] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(1)) return;
         const uint8_t tabId = packet.readUInt8();
-        std::string text = packet.readString();
+        // Kept as the client keeps it.
+        std::string text = clientTextCopy(packet.readString(), 0x800, 0x2000, false);
         if (tabId < guildBankTabText_.size()) guildBankTabText_[tabId] = std::move(text);
         // The panel asked for this text and was never told it arrived, so the
         // info box kept whatever it was drawn with. Its handler reads the tab
@@ -898,6 +1223,7 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::MSG_AUCTION_HELLO] = [this](network::Packet& packet) { handleAuctionHello(packet); };
     table[Opcode::SMSG_AUCTION_LIST_RESULT] = [this](network::Packet& packet) { handleAuctionListResult(packet); };
     table[Opcode::SMSG_AUCTION_OWNER_LIST_RESULT] = [this](network::Packet& packet) { handleAuctionOwnerListResult(packet); };
+    table[Opcode::SMSG_AUCTION_LIST_PENDING_SALES] = [this](network::Packet& packet) { handleAuctionPendingSales(packet); };
     table[Opcode::SMSG_AUCTION_BIDDER_LIST_RESULT] = [this](network::Packet& packet) { handleAuctionBidderListResult(packet); };
     table[Opcode::SMSG_AUCTION_COMMAND_RESULT] = [this](network::Packet& packet) { handleAuctionCommandResult(packet); };
 
@@ -916,18 +1242,40 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         // one word, not three words. Written out properly here so the next
         // person to add a field does not count from a layout that is not the
         // one on the wire.
-        if (packet.hasRemaining(24)) {
-            /*uint32_t auctionId =*/ packet.readUInt32();
-            /*uint32_t bid       =*/ packet.readUInt32();
-            /*uint32_t unk       =*/ packet.readUInt32();
-            /*uint64_t unkGuid   =*/ packet.readUInt64();
-            uint32_t itemEntry = packet.readUInt32();
-            owner_.ensureItemInfo(itemEntry);
-            auto* info = owner_.getItemInfo(itemEntry);
-            std::string rawName = info && !info->name.empty() ? info->name : ("Item #" + std::to_string(itemEntry));
-            uint32_t aucQuality = info ? info->quality : 1u;
-            std::string itemLink = buildItemLink(itemEntry, aucQuality, rawName);
-            owner_.addSystemChatMessage("Your auction of " + itemLink + " has sold!");
+        //
+        // The client speaks only when the guid is zero, and then by the bid:
+        // ERR_AUCTION_SOLD_S for a sale, ERR_AUCTION_EXPIRED_S for none -
+        // system chat, the item named plainly. A non-zero guid is a new bidder
+        // on one of the player's auctions, which only updates the list. This
+        // printed "Your auction of [item] has sold!" in English for every one
+        // of them.
+        if (packet.hasRemaining(28)) {
+            const uint32_t auctionId = packet.readUInt32();
+            const uint32_t bid = packet.readUInt32();
+            const uint32_t increment = packet.readUInt32();
+            const uint64_t bidderGuid = packet.readUInt64();
+            const uint32_t itemEntry = packet.readUInt32();
+            const int32_t randomProp = static_cast<int32_t>(packet.readUInt32());
+            const float delay = packet.hasRemaining(4) ? packet.readFloat() : 0.0f;
+            if (bidderGuid == 0) {
+                if (bid != 0)
+                    auctionItemLine(owner_, itemEntry, randomProp, "ERR_AUCTION_SOLD_S",
+                                    "A buyer has been found for your auction of %s.");
+                else
+                    auctionItemLine(owner_, itemEntry, randomProp, "ERR_AUCTION_EXPIRED_S",
+                                    "Your auction of %s has expired.");
+                // The mail is looked at again, a sale's money after the
+                // packet's delay, an expired item's return at once; then the
+                // auction is in no list any more. Both were left out: the mail
+                // icon waited for the next mail-time answer and the sold row
+                // stayed listed.
+                checkForMail(bid != 0 ? delay : 0.0f);
+                forgetAuction(auctionId);
+            } else if (auctioneerGuid_ != 0) {
+                // A new bid on an own auction while a house is open: its own
+                // row and the search's take it (AC never sends).
+                auctionBidIs(auctionId, bid, increment, bidderGuid, /*inSearch=*/true, /*ownAuction=*/true);
+            }
         }
         packet.skipAll();
     };
@@ -938,40 +1286,53 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         // Previously read auctionHouseId as auctionId and auctionId as itemEntry,
         // so outbid messages always referenced the wrong item.
         if (!packet.hasRemaining(32)) { packet.skipAll(); return; }
-        /*uint32_t auctionHouseId =*/ packet.readUInt32();
-        /*uint32_t auctionId      =*/ packet.readUInt32();
-        /*uint64_t bidderGuid     =*/ packet.readUInt64();
-        /*uint32_t bidAmount      =*/ packet.readUInt32();
-        /*uint32_t outbidAmount   =*/ packet.readUInt32();
+        const uint32_t auctionHouseId = packet.readUInt32();
+        const uint32_t auctionId = packet.readUInt32();
+        const uint64_t bidderGuid = packet.readUInt64();
+        const uint32_t bidAmount = packet.readUInt32();
+        const uint32_t outbidAmount = packet.readUInt32();
         uint32_t itemEntry = packet.readUInt32();
         int32_t bidRandProp = static_cast<int32_t>(packet.readUInt32());
-        owner_.ensureItemInfo(itemEntry);
-        auto* info = owner_.getItemInfo(itemEntry);
-        std::string rawName = info && !info->name.empty() ? info->name : ("Item #" + std::to_string(itemEntry));
-        if (bidRandProp != 0) {
-            std::string suffix = owner_.getRandomPropertyName(bidRandProp);
-            if (!suffix.empty()) rawName += " " + suffix;
+        // A bid of zero is an auction won, ERR_AUCTION_WON_S; anything else is
+        // ERR_AUCTION_OUTBID_S - system chat, the item named plainly. This said
+        // "You have been outbid on [item]." in English for both, so a won
+        // auction read as a lost one.
+        if (bidAmount == 0)
+            auctionItemLine(owner_, itemEntry, bidRandProp, "ERR_AUCTION_WON_S",
+                            "You won an auction for %s");
+        else
+            auctionItemLine(owner_, itemEntry, bidRandProp, "ERR_AUCTION_OUTBID_S",
+                            "You have been outbid on %s.");
+        // Won, it is in no list any more; outbid, it is kept for the next
+        // asking, and its rows are told - only while that house is the one
+        // open.
+        if (bidAmount == 0) {
+            forgetAuction(auctionId);
+        } else {
+            const std::pair outbid{auctionHouseId, auctionId};
+            if (std::find(auctionsOutbid_.begin(), auctionsOutbid_.end(), outbid) == auctionsOutbid_.end())
+                auctionsOutbid_.push_back(outbid);
+            if (auctionHouseId_ != 0 && auctionHouseId_ == auctionHouseId)
+                auctionBidIs(auctionId, bidAmount, outbidAmount, bidderGuid, /*inSearch=*/true);
         }
-        uint32_t bidQuality = info ? info->quality : 1u;
-        owner_.addSystemChatMessage("You have been outbid on " + buildItemLink(itemEntry, bidQuality, rawName) + ".");
         packet.skipAll();
+        // Either way the mail is looked at again: asked with
+        // MSG_QUERY_NEXT_MAIL_TIME and UPDATE_PENDING_MAIL, or once the mailbox
+        // closes - the won item or the returned bid comes by mail.
+        checkForMail(0.0f);
     };
 
     table[Opcode::SMSG_AUCTION_REMOVED_NOTIFICATION] = [this](network::Packet& packet) {
         if (packet.hasRemaining(12)) {
-            /*uint32_t auctionId =*/ packet.readUInt32();
+            const uint32_t auctionId = packet.readUInt32();
             uint32_t itemEntry = packet.readUInt32();
             int32_t itemRandom = static_cast<int32_t>(packet.readUInt32());
-            owner_.ensureItemInfo(itemEntry);
-            auto* info = owner_.getItemInfo(itemEntry);
-            std::string rawName3 = info && !info->name.empty() ? info->name : ("Item #" + std::to_string(itemEntry));
-            if (itemRandom != 0) {
-                std::string suffix = owner_.getRandomPropertyName(itemRandom);
-                if (!suffix.empty()) rawName3 += " " + suffix;
-            }
-            uint32_t remQuality = info ? info->quality : 1u;
-            std::string remLink = buildItemLink(itemEntry, remQuality, rawName3);
-            owner_.addSystemChatMessage("Your auction of " + remLink + " has expired.");
+            forgetAuction(auctionId);
+            // ERR_AUCTION_REMOVED_S, system chat - the seller took the auction
+            // down. This said "Your auction of [item] has expired." in English,
+            // which is a different line.
+            auctionItemLine(owner_, itemEntry, itemRandom, "ERR_AUCTION_REMOVED_S",
+                            "Your auction of %s has been cancelled by the seller.");
         }
         packet.skipAll();
     };
@@ -993,61 +1354,43 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         //
         // The old guard wanted twelve bytes for a packet whose shortest valid
         // form is five, so an all-zero guid was dropped rather than read.
-        std::string setName;
-        if (packet.hasRemaining(5)) {
-            uint32_t setIndex = packet.readUInt32();
-            uint64_t setGuid  = packet.readPackedGuid();
-            bool found = false;
-            for (auto& es : equipmentSets_) {
-                if (es.setGuid == setGuid || es.setId == setIndex) {
-                    es.setGuid = setGuid;
-                    setName = es.name;
-                    found = true;
-                    break;
-                }
-            }
-            for (auto& info : equipmentSetInfo_) {
-                if (info.setGuid == setGuid || info.setId == setIndex) {
-                    info.setGuid = setGuid;
-                    break;
-                }
-            }
-            if (!found && setGuid != 0) {
-                EquipmentSet newEs;
-                newEs.setGuid = setGuid;
-                newEs.setId   = setIndex;
-                newEs.name    = pendingSaveSetName_;
-                newEs.iconName = pendingSaveSetIcon_;
-                for (int s = 0; s < 19; ++s)
-                    newEs.itemGuids[s] = owner_.getEquipSlotGuid(s);
-                equipmentSets_.push_back(std::move(newEs));
-                EquipmentSetInfo newInfo;
-                newInfo.setGuid = setGuid;
-                newInfo.setId   = setIndex;
-                newInfo.name    = pendingSaveSetName_;
-                newInfo.iconName = pendingSaveSetIcon_;
-                equipmentSetInfo_.push_back(std::move(newInfo));
-                setName = pendingSaveSetName_;
-            }
-            pendingSaveSetName_.clear();
-            pendingSaveSetIcon_.clear();
-            LOG_INFO("SMSG_EQUIPMENT_SET_SAVED: index=", setIndex,
-                     " guid=", setGuid, " name=", setName);
-        }
-        owner_.addSystemChatMessage(setName.empty()
-            ? std::string("Equipment set saved.")
-            : "Equipment set \"" + setName + "\" saved.");
-        // The set list just gained a row, or an existing row gained the guid
-        // the server knows it by. The equipment manager rebuilds its list only
-        // on this event, so without it a set saved this session is missing
-        // from the frame until the next login.
-        owner_.addonEventCallbackRef()("EQUIPMENT_SETS_CHANGED", {});
+        //
+        // No line and no event: the client only stores the guid, or takes the
+        // set the server would not keep (a guid of none) off the list. What the
+        // save changed was told as it was sent.
+        if (!packet.hasRemaining(5)) return;
+        const uint32_t setIndex = packet.readUInt32();
+        const uint64_t setGuid = packet.readPackedGuid();
+        equipment_sets::saved(equipmentSets_, setIndex, setGuid);
+        rebuildEquipmentSetInfo();
+        LOG_INFO("SMSG_EQUIPMENT_SET_SAVED: index=", setIndex, " guid=", setGuid);
     };
 
     table[Opcode::SMSG_EQUIPMENT_SET_USE_RESULT] = [this](network::Packet& packet) {
         if (packet.hasRemaining(1)) {
             uint8_t result = packet.readUInt8();
-            if (result != 0) { owner_.addUIError("Failed to equip item set."); owner_.addSystemChatMessage("Failed to equip item set."); }
+            equipmentSwapPending_ = false;
+            // EQUIPMENT_SWAP_FINISHED - 1 for a swap that went through, 0 for
+            // one that did not - with the set's name.
+            std::string setName = kEventNil;
+            for (const auto& es : equipmentSets_) {
+                if (es.setId == pendingUseSetId_) { setName = es.name; break; }
+            }
+            pendingUseSetId_ = 0;
+            // The event, the bags-full line for 4, then the bars' usability
+            // rewrite - after the line, so the engine waits for it
+            // (equipmentSwapErrorFollows).
+            equipmentSwapErrorFollows_ = result == 4;
+            if (owner_.addonEventCallbackRef())
+                owner_.addonEventCallbackRef()("EQUIPMENT_SWAP_FINISHED", {result == 0 ? "1" : "0", setName});
+            // The client has words for one failure only - bags too full to take
+            // what comes off, EQUIPMENT_MANAGER_BAGS_FULL on screen - and none
+            // for the rest. This printed "Failed to equip item set." in
+            // English, red and in chat, for every one.
+            if (result == 4)
+                owner_.addUIError(uiText("EQUIPMENT_MANAGER_BAGS_FULL",
+                                         "Equipment swap failed. Inventory is full."));
+            equipmentSwapErrorFollows_ = false;
         }
     };
 
@@ -1070,6 +1413,7 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
 void InventoryHandler::lootTarget(uint64_t targetGuid) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     currentLoot_.items.clear();
+    pendingLootGuid_ = targetGuid;
     LOG_INFO("Looting target 0x", std::hex, targetGuid, std::dec);
     auto packet = LootPacket::build(targetGuid);
     owner_.getSocket()->send(packet);
@@ -1079,17 +1423,22 @@ void InventoryHandler::lootItem(uint8_t slotIndex, bool confirmed) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
 
     if (!confirmed) {
-        // Bind-on-pickup, and the warning neither interface gave. The slot the
-        // event carries is the one on screen, not the server's: uiparent.lua
-        // answers it with GetLootSlotInfo, which counts the coin as a slot of
-        // its own and the items after it.
+        // A bind-on-pickup item better than common that is not party loot
+        // (template flag 0x800), in a slot that is not the player's own (4), is
+        // asked about - once one more of it can be owned; when it cannot, that
+        // is said and nothing is taken. The slot the event carries is the one
+        // on screen, not the server's: uiparent.lua answers it with
+        // GetLootSlotInfo, which counts the coin as a slot of its own and the
+        // items after it.
         const auto& loot = owner_.getCurrentLoot();
         int display = loot.hasCoinSlot() ? 1 : 0;
         for (const auto& item : loot.items) {
             ++display;
             if (item.slotIndex != slotIndex) continue;
             const auto* info = owner_.getItemInfo(item.itemId);
-            if (info && info->valid && info->bindType == 1) {
+            if (info && info->valid && info->bindType == 1 && info->quality > 1 &&
+                (info->itemFlags & 0x800u) == 0 && item.lootSlotType != 4) {
+                if (!canOwnMore(*info, item.count, true)) return;
                 pendingLootActive_ = true;
                 pendingLootSlot_ = slotIndex;
                 if (owner_.addonEventCallbackRef())
@@ -1102,6 +1451,13 @@ void InventoryHandler::lootItem(uint8_t slotIndex, bool confirmed) {
     }
 
     pendingLootActive_ = false;
+    // The item's pick-up sound as it is taken.
+    for (const auto& item : owner_.getCurrentLoot().items) {
+        if (item.slotIndex != slotIndex) continue;
+        if (const auto* info = owner_.getItemInfo(item.itemId); info && info->valid)
+            playItemSound(info->displayInfoId, 0);
+        break;
+    }
     auto packet = AutostoreLootItemPacket::build(slotIndex);
     owner_.getSocket()->send(packet);
 }
@@ -1117,15 +1473,25 @@ void InventoryHandler::lootMoney() {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     auto packet = LootMoneyPacket::build();
     owner_.getSocket()->send(packet);
+    // The client empties the coin slot at once (money -1, LOOT_SLOT_CLEARED,
+    // the loot closed when nothing is left); SMSG_LOOT_CLEAR_MONEY then finds
+    // nothing to clear.
+    clearLootMoney();
 }
 
 void InventoryHandler::cancelTempEnchantment(uint8_t handIndex) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     if (handIndex > 1) return;      // only the two weapon hands carry one
+    // The hand's equipment slot, 15 the main hand and 16 the off hand, and only
+    // where a weapon there has a temporary enchant. The hand's 0 or 1 was the
+    // head's slot to the realm, which left the enchant on (T344).
+    const int slot = static_cast<int>(EquipSlot::MAIN_HAND) + handIndex;
+    const uint64_t guid = owner_.getEquipSlotGuid(slot);
+    if (guid == 0 || owner_.getItemEnchantIds(guid).second == 0) return;
     const uint16_t wireOp = wireOpcode(Opcode::CMSG_CANCEL_TEMP_ENCHANTMENT);
     if (wireOp == 0xFFFF) return;
     network::Packet packet(wireOp);
-    packet.writeUInt32(handIndex);
+    packet.writeUInt32(static_cast<uint32_t>(slot));
     owner_.getSocket()->send(packet);
 }
 
@@ -1144,15 +1510,23 @@ void InventoryHandler::clearLootMoney() {
     if (lootWindowOpen_ && currentLoot_.nothingLeft()) closeLoot();
 }
 
-void InventoryHandler::closeLoot() {
+void InventoryHandler::closeLoot(bool takeRest) {
     if (!lootWindowOpen_) return;
+    // A disenchanted, prospected or milled item's loot with anything left in it
+    // is taken at once before the release - the realm destroys the item on
+    // release and with it whatever was not taken. Not when the close comes from
+    // moving.
+    if (const uint8_t type = currentLoot_.lootType;
+        takeRest && (type == 4 || type == 7 || type == 8) && !currentLoot_.nothingLeft())
+        autoTakeLoot(true);
     const uint64_t lootGuid = currentLoot_.lootGuid;
     if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
         auto packet = LootReleasePacket::build(lootGuid);
         owner_.getSocket()->send(packet);
     }
     lootWindowOpen_ = false;
-    if (owner_.lootWindowCallbackRef()) owner_.lootWindowCallbackRef()(false);
+    // The asked loot is let go with the open one.
+    pendingLootGuid_ = 0;
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("LOOT_CLOSED", {});
     // Do NOT locally despawn a gather node on loot-close. Node lifetime is
     // server-authoritative: a mineral vein / herb can still hold charges for another
@@ -1172,100 +1546,191 @@ void InventoryHandler::lootMasterGive(uint8_t lootSlot, uint64_t targetGuid) {
 }
 
 void InventoryHandler::handleLootResponse(network::Packet& packet) {
-    const bool wotlkLoot = isActiveExpansion("wotlk");
-    if (!LootResponseParser::parse(packet, currentLoot_, wotlkLoot)) return;
-    const bool hasLoot = !currentLoot_.items.empty() || currentLoot_.gold > 0;
+    // A refusal - loot type 0 and the reason after it - as the client shows it:
+    // by its game error, with its sound, for the loot the player asked for; for
+    // anything else only an already picked pocket. The parse below finds
+    // nothing in it and goes no further.
+    //
+    // Before anything, whether the answer is taken at all: one for a loot the
+    // player did not ask for is released again (CMSG_LOOT_RELEASE unless it is
+    // a refusal), and the asked loot forgotten.
+    if (const size_t start = packet.getReadPos(); packet.hasRemaining(9)) {
+        const uint64_t guid = packet.readUInt64();
+        const uint8_t lootType = packet.readUInt8();
+        const bool asked = loot_error::answerTaken(pendingLootGuid_, guid, lootType);
+        if (!asked) {
+            if (lootType == 0) {
+                if (packet.hasRemaining(1) && packet.readUInt8() == loot_error::kAlreadyPickpocketed) {
+                    const loot_error::Line line = loot_error::alreadyPickpocketed();
+                    owner_.addUIError(uiText(line.key, line.enUS));
+                    owner_.playGameErrorSound(line.key);
+                }
+            } else if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
+                LOG_INFO("SMSG_LOOT_RESPONSE for loot not asked for: guid=0x", std::hex, guid, std::dec,
+                         " type=", static_cast<int>(lootType), " - released");
+                owner_.getSocket()->send(LootReleasePacket::build(guid));
+            }
+            pendingLootGuid_ = 0;
+            std::erase(awaitingRealm_, guid);
+            packet.skipAll();
+            return;
+        }
+        if (lootType == 0) {
+            const uint8_t reason = packet.hasRemaining(1) ? packet.readUInt8() : 0;
+            const loot_error::Line line = loot_error::forReason(reason);
+            owner_.addUIError(uiText(line.key, line.enUS));
+            owner_.playGameErrorSound(line.key);
+            if (!loot_error::refusalKeepsAsked(reason)) {
+                pendingLootGuid_ = 0;
+                std::erase(awaitingRealm_, guid);
+            }
+            packet.skipAll();
+            return;
+        }
+        // A loot of something not in sight is the DIDNT_KILL line and released
+        // again.
+        if (!owner_.getEntityManager().getEntity(guid) &&
+            owner_.onlineItemsRef().find(guid) == owner_.onlineItemsRef().end()) {
+            const loot_error::Line line = loot_error::forReason(0);
+            owner_.addUIError(uiText(line.key, line.enUS));
+            owner_.playGameErrorSound(line.key);
+            if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket())
+                owner_.getSocket()->send(LootReleasePacket::build(guid));
+            packet.skipAll();
+            return;
+        }
+        // Taken: it is the asked loot from now on, until it is let go.
+        pendingLootGuid_ = guid;
+        packet.setReadPos(start);
+    }
+    if (!LootResponseParser::parse(packet, currentLoot_)) return;
     LOG_INFO("SMSG_LOOT_RESPONSE: guid=0x", std::hex, currentLoot_.lootGuid, std::dec,
              " items=", currentLoot_.items.size(), " gold=", currentLoot_.gold);
-    auto& lastInteractedGoGuid = owner_.lastInteractedGoGuidRef();
-    const bool isLastInteractedGoLoot =
-        lastInteractedGoGuid != 0 && currentLoot_.lootGuid == lastInteractedGoGuid;
-    if (!hasLoot && isLastInteractedGoLoot &&
-        ((owner_.isCasting() && owner_.getCurrentCastSpellId() != 0) ||
-         owner_.hasPendingGameObjectLootOpen(currentLoot_.lootGuid))) {
-        LOG_DEBUG("Ignoring empty SMSG_LOOT_RESPONSE during pending gather/open");
-        return;
-    }
     lootWindowOpen_ = true;
-    if (owner_.lootWindowCallbackRef()) owner_.lootWindowCallbackRef()(true);
-    if (owner_.addonEventCallbackRef()) {
-        // Carries whether this loot is being taken automatically. The loot
-        // frame reads it on the path where it could not show itself, and
-        // closes with CloseLoot(autoLoot == 0) - so an absent argument
-        // compares false and tells the server the window opened when it did
-        // not.
-        owner_.addonEventCallbackRef()("LOOT_OPENED", {autoLoot_ ? "1" : "0"});
-        owner_.addonEventCallbackRef()("LOOT_READY", {});
-    }
-    if (currentLoot_.lootGuid == lastInteractedGoGuid) {
-        lastInteractedGoGuid = 0;
-    }
-    owner_.clearPendingGameObjectLootOpen(currentLoot_.lootGuid);
     auto& localLoot = localLootState_[currentLoot_.lootGuid];
     localLoot.data = currentLoot_;
-
+    // Only once every item in it is known: each the item cache does not hold is
+    // asked for and counted, and the answer that found it takes one off the
+    // count, the last making the loot ready. An answer that found nothing
+    // leaves it counted, as there.
+    std::vector<uint32_t> unknown;
     for (const auto& item : currentLoot_.items) {
-        owner_.queryItemInfo(item.itemId, 0);
-    }
-
-    if (currentLoot_.gold > 0) {
-        if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
-            bool suppressFallback = false;
-            auto cooldownIt = recentLootMoneyAnnounceCooldowns_.find(currentLoot_.lootGuid);
-            if (cooldownIt != recentLootMoneyAnnounceCooldowns_.end() && cooldownIt->second > 0.0f) {
-                suppressFallback = true;
-            }
-            pendingLootMoneyGuid_ = suppressFallback ? 0 : currentLoot_.lootGuid;
-            pendingLootMoneyAmount_ = suppressFallback ? 0 : currentLoot_.gold;
-            pendingLootMoneyNotifyTimer_ = suppressFallback ? 0.0f : 0.4f;
-            auto pkt = LootMoneyPacket::build();
-            owner_.getSocket()->send(pkt);
-            // The coin stays in the window until the server says it is taken.
-            //
-            // Clearing it here emptied the slot the interface had just been
-            // told about: the loot frame builds its buttons on LOOT_OPENED,
-            // which fires above, and the coin is display slot one with the
-            // items after it. Dropping the coin out from under that renumbered
-            // every item - GetLootSlotInfo(2) answered the *second* item, or
-            // nothing at all - so the window went on showing a coin that had
-            // been taken and an item button that did nothing when clicked.
+        const auto* info = owner_.getItemInfo(item.itemId);
+        if (item.itemId != 0 && (!info || !info->valid) &&
+            std::find(unknown.begin(), unknown.end(), item.itemId) == unknown.end()) {
+            unknown.push_back(item.itemId);
         }
     }
-
-    // Game-object quest containers are single-action pickups in normal play.
-    // Autostore their returned items even when general creature auto-loot is off;
-    // otherwise right-click opens server loot but never grants the objective item.
-    const bool autoStoreGameObjectLoot = isLastInteractedGoLoot;
-    if ((autoLoot_ || autoStoreGameObjectLoot) &&
-        owner_.getState() == WorldState::IN_WORLD && owner_.getSocket() &&
-        !localLoot.itemAutoLootSent) {
-        for (const auto& item : currentLoot_.items) {
-            LOG_INFO("Autostoring loot slot=", static_cast<int>(item.slotIndex),
-                     " item=", item.itemId, " count=", item.count,
-                     " fromGuid=0x", std::hex, currentLoot_.lootGuid, std::dec,
-                     " gameObject=", autoStoreGameObjectLoot);
-            auto pkt = AutostoreLootItemPacket::build(item.slotIndex);
-            owner_.getSocket()->send(pkt);
+    lootItemsAwaited_ = static_cast<int>(unknown.size());
+    // The rows the opening asks for are marked 1, not 0xfb: their answers
+    // raise no LOOT_SLOT_CHANGED, only the LOOT_OPENED of the last one.
+    lootRowsChangedUnknown_ = {};
+    if (unknown.empty()) {
+        lootReady();
+    } else {
+        const uint64_t lootGuid = currentLoot_.lootGuid;
+        for (uint32_t itemId : unknown) {
+            owner_.askItemThen(itemId, "loot open " + std::to_string(lootGuid),
+                               [this, lootGuid](bool found) {
+                if (!found || !lootWindowOpen_ || currentLoot_.lootGuid != lootGuid) return;
+                if (--lootItemsAwaited_ != 0) return;
+                lootReady();
+            });
         }
-        localLoot.itemAutoLootSent = true;
-    }
-
-    // A corpse that held only money is already empty, so close it here rather
-    // than waiting for a slot to clear that will never clear. Only when there
-    // are no items: an item loot's slots have not been confirmed cleared yet,
-    // and releasing before the server stores them would drop them - that case
-    // closes from handleLootRemoved once the last slot is gone.
-    if (lootWindowOpen_ && currentLoot_.items.empty() && currentLoot_.gold == 0) {
-        closeLoot();
     }
 }
 
+void InventoryHandler::lootReady() {
+    // Taken at once where this loot is auto looted (the player's +0x18e8, set
+    // by what began it), else LOOT_OPENED with a 0.
+    //
+    // The argument is a number, not text: the client fires LOOT_OPENED (249)
+    // with "%d", and LootFrame_OnEvent's `autoLoot == 0` compares it as one.
+    if (autoLoot_) {
+        autoTakeLoot();
+        return;
+    }
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("LOOT_OPENED", {"0"});
+}
+
+void InventoryHandler::setAutoLoot(bool enabled) {
+    autoLoot_ = enabled;
+    if (enabled && lootWindowOpen_ && currentLoot_.lootGuid != 0) autoTakeLoot();
+}
+
+void InventoryHandler::autoTakeLoot(bool closing) {
+    // Once every item is known: the coin, then each slot the player may take -
+    // free (type 0) or the player's own (4). A bind-on-pickup item better than
+    // common that is not party loot (template flag 0x800), in a free slot, is
+    // asked about instead - the first such only, LOOT_BIND_CONFIRM with its
+    // slot on screen - and the rest are stored (CMSG_AUTOSTORE_LOOT_ITEM). The
+    // loot is then no longer auto looted; with nothing in it at all it is let
+    // go, else it opens with a 1.
+    if (lootItemsAwaited_ != 0) return;
+    if (!lootWindowOpen_ || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) {
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("LOOT_OPENED", {"1"});
+        return;
+    }
+    if (currentLoot_.goldLeft()) {
+        // A 3.3.5a realm always tells the money taken; the stand-in line is
+        // for the older realms that may not.
+        bool suppressFallback = !isPreWotlk();
+        auto cooldownIt = recentLootMoneyAnnounceCooldowns_.find(currentLoot_.lootGuid);
+        if (cooldownIt != recentLootMoneyAnnounceCooldowns_.end() && cooldownIt->second > 0.0f)
+            suppressFallback = true;
+        pendingLootMoneyGuid_ = suppressFallback ? 0 : currentLoot_.lootGuid;
+        pendingLootMoneyAmount_ = suppressFallback ? 0 : currentLoot_.gold;
+        pendingLootMoneyNotifyTimer_ = suppressFallback ? 0.0f : 0.4f;
+        owner_.getSocket()->send(LootMoneyPacket::build());
+    }
+    bool asked = false;
+    int display = currentLoot_.hasCoinSlot() ? 1 : 0;
+    for (const auto& item : currentLoot_.items) {
+        ++display;
+        if (item.looted || (item.lootSlotType != 0 && item.lootSlotType != 4)) continue;
+        const auto* info = owner_.getItemInfo(item.itemId);
+        const bool confirm = info && info->valid && info->bindType == 1 && info->quality > 1 &&
+                             (info->itemFlags & 0x800u) == 0 && item.lootSlotType != 4;
+        if (confirm) {
+            if (!asked) {
+                asked = true;
+                pendingLootActive_ = true;
+                pendingLootSlot_ = item.slotIndex;
+                if (owner_.addonEventCallbackRef())
+                    owner_.addonEventCallbackRef()("LOOT_BIND_CONFIRM", {std::to_string(display)});
+            }
+            continue;
+        }
+        // Its pick-up sound, then the take.
+        if (info && info->valid) playItemSound(info->displayInfoId, 0);
+        owner_.getSocket()->send(AutostoreLootItemPacket::build(item.slotIndex));
+    }
+    autoLoot_ = false;
+    // Called by the close itself (argument 1): it lets the loot go next.
+    if (closing) return;
+    if (!currentLoot_.hasCoinSlot() && currentLoot_.items.empty()) {
+        closeLoot();
+        return;
+    }
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("LOOT_OPENED", {"1"});
+}
+
 void InventoryHandler::handleLootReleaseResponse(network::Packet& packet) {
-    (void)packet;
+    // The server's answer to a release - which this client has usually already
+    // acted on: CloseLoot let the loot go and said LOOT_CLOSED. The client
+    // says it once, from the call that sets or clears the loot object (the
+    // fires 0xfc only while one is set), so an answer for loot no longer open
+    // - or for other loot than what is open now - closes nothing.
+    const uint64_t released = packet.hasRemaining(8) ? packet.readUInt64() : 0;
+    const uint8_t releasedOk = packet.hasRemaining(1) ? packet.readUInt8() : 0;
+    packet.skipAll();
+    // A release of the asked loot (its byte set) forgets it.
+    if (releasedOk != 0 && released == pendingLootGuid_) pendingLootGuid_ = 0;
+    if (released != 0) localLootState_.erase(released);
+    if (!lootWindowOpen_ || (released != 0 && released != currentLoot_.lootGuid)) return;
     const uint64_t lootGuid = currentLoot_.lootGuid;
     localLootState_.erase(lootGuid);
     lootWindowOpen_ = false;
-    if (owner_.lootWindowCallbackRef()) owner_.lootWindowCallbackRef()(false);
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("LOOT_CLOSED", {});
     // Node lifetime is server-authoritative - see closeLoot(). The server despawns a
     // depleted gather node via SMSG_DESTROY_OBJECT; don't predict it here or a node the
@@ -1282,8 +1747,15 @@ void InventoryHandler::handleLootRemoved(network::Packet& packet) {
             // updates the open loot window; announcing here duplicated chat and
             // the loot sound for the same item.
             it->looted = true;
+            // The slot the interface knows, not the server's: the item's place
+            // in the list, after the coin when there is one. The server's
+            // number skips slots the player is not shown, and with coin on the
+            // corpse it named the button before the item's - taking the first
+            // item hid the money and left the item drawn.
+            const int display = static_cast<int>(it - currentLoot_.items.begin()) + 1 +
+                                (currentLoot_.hasCoinSlot() ? 1 : 0);
             if (owner_.addonEventCallbackRef())
-                owner_.addonEventCallbackRef()("LOOT_SLOT_CLEARED", {std::to_string(slotIndex + 1)});
+                owner_.addonEventCallbackRef()("LOOT_SLOT_CLEARED", {std::to_string(display)});
             break;
         }
     }
@@ -1340,18 +1812,74 @@ LootRollEntry* InventoryHandler::findLootRoll(uint64_t objectGuid, uint32_t slot
     return nullptr;
 }
 
+/// Why a button the roll's mask leaves out is out - need (0x02) because one
+/// more cannot be owned (2) or the item refuses a need roll (Flags2 0x100: 5)
+/// or else the class (1); greed (0x04) 2; disenchant (0x08) because the item
+/// has a disenchanting skill (4) or none (3).
+void InventoryHandler::assessLootRoll(LootRollEntry& roll, const ItemQueryResponseData& item) {
+    constexpr uint8_t kNeed = 0x02, kGreed = 0x04, kDisenchant = 0x08;
+    constexpr uint32_t kNoNeedRoll = 0x100;
+    if (roll.voteMask & kNeed) roll.reasonNeed = 0;
+    else if (!canOwnMore(item, roll.itemCount, false)) roll.reasonNeed = 2;
+    else roll.reasonNeed = (item.itemFlags2 & kNoNeedRoll) ? 5 : 1;
+    roll.reasonGreed = (roll.voteMask & kGreed) ? 0 : 2;
+    if (roll.voteMask & kDisenchant) roll.reasonDisenchant = 0;
+    else roll.reasonDisenchant = item.requiredDisenchantSkill >= 0 ? 4 : 3;
+}
+
 /// Close one roll and take its window down with it.
+void InventoryHandler::openLootRollFrame(int rollId) {
+    for (auto& roll : lootRolls_) {
+        if (roll.rollId != rollId) continue;
+        roll.started = true;
+        if (lootRollFramesUp_ >= 4) {
+            roll.queued = true;
+            return;
+        }
+        ++lootRollFramesUp_;
+        roll.queued = false;
+        // ...and the time to roll in, which the packet carried all along and
+        // this read past. GroupLootFrame_OpenNewFrame takes it as the second
+        // argument and sizes the countdown bar from it; without one the bar
+        // had no length and the window could not time out.
+        if (owner_.addonEventCallbackRef()) {
+            owner_.addonEventCallbackRef()("START_LOOT_ROLL",
+                                           {std::to_string(roll.rollId),
+                                            std::to_string(roll.rollCountdownMs)});
+        }
+        return;
+    }
+}
+
 void InventoryHandler::endLootRoll(uint64_t objectGuid, uint32_t slot) {
     for (auto it = lootRolls_.begin(); it != lootRolls_.end(); ++it) {
         if (it->objectGuid != objectGuid || it->slot != slot) continue;
         const int rollId = it->rollId;
+        // An answered roll's window went down with the answer.
+        const bool started = it->started && !it->answered;
+        const bool answered = it->answered;
         lootRolls_.erase(it);
+        if (answered) {
+            for (auto& next : lootRolls_) {
+                if (lootRollFramesUp_ >= 4) break;
+                if (next.queued) openLootRollFrame(next.rollId);
+            }
+            return;
+        }
         // Named, so the window that closes is the one this roll opened. It was
         // the slot plus one here as well, which closed a different roll's
-        // window whenever two were up.
+        // window whenever two were up. Only for a roll whose start was raised -
+        // queued ones as well, which count off the frames the same way in the
+        // client - and then the next queued roll takes the frame.
+        if (!started) return;
         if (owner_.addonEventCallbackRef()) {
             owner_.addonEventCallbackRef()("CANCEL_LOOT_ROLL",
                                            {std::to_string(rollId)});
+        }
+        if (lootRollFramesUp_ > 0) --lootRollFramesUp_;
+        for (auto& next : lootRolls_) {
+            if (lootRollFramesUp_ >= 4) break;
+            if (next.queued) openLootRollFrame(next.rollId);
         }
         return;
     }
@@ -1359,14 +1887,53 @@ void InventoryHandler::endLootRoll(uint64_t objectGuid, uint32_t slot) {
 
 void InventoryHandler::sendLootRoll(uint64_t objectGuid, uint32_t slot, uint8_t rollType) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    LootRollEntry* roll = findLootRoll(objectGuid, slot);
+    // Once per roll (+0x42), and only a choice the realm offered
+    // - the vote mask of SMSG_LOOT_START_ROLL (+0x48) has the type's bit;
+    // anything else is dropped without a word and the window stays.
+    if (!roll || roll->answered || rollType > 7 || (roll->voteMask & (1u << rollType)) == 0) return;
     network::Packet pkt(wireOpcode(Opcode::CMSG_LOOT_ROLL));
     pkt.writeUInt64(objectGuid);
     pkt.writeUInt32(slot);
     pkt.writeUInt8(rollType);
     owner_.getSocket()->send(pkt);
-    // Once we've sent any choice (pass/need/greed/disenchant), close the dialog
-    // - this roll's, and only this roll's.
-    endLootRoll(objectGuid, slot);
+    // Its window comes down, but the roll stays until it is decided.
+    roll->answered = true;
+    const int rollId = roll->rollId;
+    if (roll->started && !roll->queued) {
+        if (owner_.addonEventCallbackRef())
+            owner_.addonEventCallbackRef()("CANCEL_LOOT_ROLL", {std::to_string(rollId)});
+        if (lootRollFramesUp_ > 0) --lootRollFramesUp_;
+    }
+    for (auto& next : lootRolls_) {
+        if (lootRollFramesUp_ >= 4) break;
+        if (next.queued) openLootRollFrame(next.rollId);
+    }
+}
+
+void InventoryHandler::passLootRollsForWorldport() {
+    // A roll answered has already gone from the list (sendLootRoll), so all
+    // that are left are the unanswered ones the client passes. Each window this
+    // client shows comes down by its id, as the client says it for a window
+    // shown (+0x41 clear).
+    const std::vector<LootRollEntry> rolls = std::move(lootRolls_);
+    lootRolls_.clear();
+    lootRollFramesUp_ = 0;
+    for (const LootRollEntry& roll : rolls) {
+        if (roll.answered) continue;
+        if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
+            network::Packet pkt(wireOpcode(Opcode::CMSG_LOOT_ROLL));
+            pkt.writeUInt64(roll.objectGuid);
+            pkt.writeUInt32(roll.slot);
+            pkt.writeUInt8(0);  // pass
+            owner_.getSocket()->send(pkt);
+        }
+        if (roll.started && !roll.queued && owner_.addonEventCallbackRef()) {
+            owner_.addonEventCallbackRef()("CANCEL_LOOT_ROLL", {std::to_string(roll.rollId)});
+        }
+    }
+    // Every frame is down.
+    lootRollFramesUp_ = 0;
 }
 
 void InventoryHandler::handleLootRoll(network::Packet& packet) {
@@ -1376,18 +1943,18 @@ void InventoryHandler::handleLootRoll(network::Packet& packet) {
     uint64_t objectGuid = packet.readUInt64();
     uint32_t lootSlot   = packet.readUInt32();
     uint64_t playerGuid = packet.readUInt64();
-    /*uint32_t itemId     =*/ packet.readUInt32();
-    /*uint32_t randSuffix =*/ packet.readUInt32();
-    (void)packet.readUInt32(); // random property
+    uint32_t itemId     = packet.readUInt32();
+    const uint32_t randSuffix = packet.readUInt32();
+    const int32_t randProp = static_cast<int32_t>(packet.readUInt32());
     uint8_t rollNumber  = packet.readUInt8();
     uint8_t rollType    = packet.readUInt8();
-    /*uint8_t autoPass   =*/ packet.readUInt8();
+    const bool autoPass = packet.readUInt8() != 0;
 
     // Resolve player name
     std::string playerName;
     auto nit = owner_.getPlayerNameCache().find(playerGuid);
     if (nit != owner_.getPlayerNameCache().end()) playerName = nit->second;
-    if (playerName.empty()) playerName = "Player";
+    if (playerName.empty()) playerName = owner_.lookupName(playerGuid);
 
     if (LootRollEntry* roll = findLootRoll(objectGuid, lootSlot)) {
         LootRollEntry::PlayerRollResult result;
@@ -1397,16 +1964,68 @@ void InventoryHandler::handleLootRoll(network::Packet& packet) {
         roll->playerRolls.push_back(result);
     }
 
-    // RollVote enum: 0=Pass, 1=Need, 2=Greed, 3=Disenchant.
-    const char* typeStr = "passed on";
-    if (rollType == 1) typeStr = "rolled Need";
-    else if (rollType == 2) typeStr = "rolled Greed";
-    else if (rollType == 3) typeStr = "rolled Disenchant";
-    if (rollType >= 1 && rollType <= 3) {
-        owner_.addSystemChatMessage(playerName + " " + typeStr + " - " + std::to_string(rollNumber));
-    } else {
-        owner_.addSystemChatMessage(playerName + " passed.");
+    // The interface's LOOT_ROLL_* line as CHAT_MSG_LOOT, chosen the way the
+    // client chooses it: a choice (need, greed, disenchant, pass) or a die
+    // cast, this player's own or someone else's, and only an automatic pass of
+    // one's own without showLootSpam. This printed "X rolled Need - 85".
+    interface_text::LootRoll r;
+    r.self = playerGuid == owner_.getPlayerGuid();
+    r.rollNumber = static_cast<int8_t>(rollNumber);
+    r.rollType = rollType;
+    r.autoPass = autoPass;
+    r.lootSpam = addons::storedCVarValue("showLootSpam", "1") != "0";
+    if (auto ent = owner_.getEntityManager().getEntity(playerGuid)) {
+        if (ent->getType() == ObjectType::PLAYER) {
+            // UNIT_FIELD_BYTES_0's third byte, 1 for female.
+            const uint32_t bytes0 = ent->getField(fieldIndex(UF::UNIT_FIELD_BYTES_0));
+            r.female = ((bytes0 >> 16) & 0xFF) == 1;
+        }
     }
+    // Printed once the item and the roller are both known: either one not known
+    // yet is asked for and the line waits on it. An answer that found nothing
+    // lets the line go.
+    const auto print = [this, r, itemId, randProp, randSuffix](const std::string& name) {
+        owner_.addLocalChatLine(ChatType::LOOT,
+                                interface_text::lootRollLine(r, rollItemLink(itemId, randProp, randSuffix), name, uiText));
+    };
+    const std::string key = "loot roll " + std::to_string(objectGuid) + ":" + std::to_string(lootSlot) +
+                            ":" + std::to_string(playerGuid) + ":" + std::to_string(rollType) +
+                            ":" + std::to_string(rollNumber);
+    const auto withName = [this, playerGuid, print, key]() {
+        if (const std::string& name = owner_.lookupName(playerGuid); !name.empty()) {
+            print(name);
+            return;
+        }
+        owner_.askNameThen(playerGuid, key, [print](bool found, const std::string& name) {
+            if (found && !name.empty()) print(name);
+        });
+    };
+    if (owner_.getItemInfo(itemId) && owner_.getItemInfo(itemId)->valid) {
+        withName();
+    } else {
+        owner_.askItemThen(itemId, key, [withName](bool found) {
+            if (found) withName();
+        });
+    }
+}
+
+std::string InventoryHandler::rollItemLink(uint32_t itemId, int32_t randomProp, uint32_t seed) {
+    owner_.ensureItemInfo(itemId);
+    auto* info = owner_.getItemInfo(itemId);
+    // The link's own text, so through the client's name builder rather than a
+    // joined space: a rolled property is put beside the name by
+    // ITEM_SUFFIX_TEMPLATE, which is how the client does it for every link and
+    // chat line that knows the id.
+    std::string itemName = owner_.itemNameWithProperty(
+        (info && !info->name.empty()) ? info->name : ("Item #" + std::to_string(itemId)),
+        randomProp);
+    // The link itself carries the property and its seed, so its tooltip is the
+    // item that dropped rather than the bare template.
+    ItemLinkInstance rolled;
+    rolled.randomPropertyId = randomProp;
+    rolled.seed = seed;
+    const uint32_t quality = info ? info->quality : 1u;
+    return itemChatLink(itemId, quality < 8 ? quality : 1u, itemName, rolled, owner_.getPlayerLevel());
 }
 
 void InventoryHandler::handleLootRollWon(network::Packet& packet) {
@@ -1415,34 +2034,51 @@ void InventoryHandler::handleLootRollWon(network::Packet& packet) {
     const uint64_t wonGuid = packet.readUInt64();
     const uint32_t wonSlot = packet.readUInt32();
     uint32_t itemId     = packet.readUInt32();
-    /*uint32_t randSuffix =*/ packet.readUInt32();
+    const uint32_t wonRandSuffix = packet.readUInt32();
     int32_t wonRandProp = static_cast<int32_t>(packet.readUInt32());
     uint64_t winnerGuid = packet.readUInt64();
     uint8_t rollNumber  = packet.readUInt8();
     uint8_t rollType    = packet.readUInt8();
 
-    std::string winnerName;
-    auto nit = owner_.getPlayerNameCache().find(winnerGuid);
-    if (nit != owner_.getPlayerNameCache().end()) winnerName = nit->second;
-    if (winnerName.empty()) winnerName = "Player";
 
-    owner_.ensureItemInfo(itemId);
-    auto* info = owner_.getItemInfo(itemId);
-    std::string itemName = (info && !info->name.empty()) ? info->name : ("Item #" + std::to_string(itemId));
-    if (wonRandProp != 0) {
-        std::string suffix = owner_.getRandomPropertyName(wonRandProp);
-        if (!suffix.empty()) itemName += " " + suffix;
+    // LOOT_ROLL_WON / LOOT_ROLL_YOU_WON, or their _NO_SPAM lines naming the
+    // winning roll without showLootSpam, as CHAT_MSG_LOOT. This printed "X won
+    // [item] (Need - 85)" in English. Waits for the item and the winner the way
+    // the roll line does.
+    const bool self = winnerGuid == owner_.getPlayerGuid();
+    const bool spam = addons::storedCVarValue("showLootSpam", "1") != "0";
+    const auto print = [this, self, rollNumber, rollType, spam, itemId, wonRandProp, wonRandSuffix](const std::string& name) {
+        owner_.addLocalChatLine(ChatType::LOOT, interface_text::lootRollWonLine(
+            self, rollNumber, rollType, spam, rollItemLink(itemId, wonRandProp, wonRandSuffix), name, uiText));
+    };
+    const std::string key = "loot won " + std::to_string(wonGuid) + ":" + std::to_string(wonSlot);
+    const auto withName = [this, winnerGuid, print, key]() {
+        if (const std::string& name = owner_.lookupName(winnerGuid); !name.empty()) {
+            print(name);
+            return;
+        }
+        owner_.askNameThen(winnerGuid, key, [print](bool found, const std::string& name) {
+            if (found && !name.empty()) print(name);
+        });
+    };
+    if (owner_.getItemInfo(itemId) && owner_.getItemInfo(itemId)->valid) {
+        withName();
+    } else {
+        owner_.askItemThen(itemId, key, [withName](bool found) {
+            if (found) withName();
+        });
     }
-    uint32_t wonQuality = info ? info->quality : 1u;
-    std::string link = buildItemLink(itemId, wonQuality, itemName);
-
-    // RollVote enum: 1=Need, 2=Greed, 3=Disenchant (0=Pass cannot win).
-    const char* typeStr = "Need";
-    if (rollType == 2) typeStr = "Greed";
-    else if (rollType == 3) typeStr = "Disenchant";
-
-    owner_.addSystemChatMessage(winnerName + " won " + link + " (" + typeStr + " - " + std::to_string(rollNumber) + ")");
     endLootRoll(wonGuid, wonSlot);
+    // The open loot's slot is no longer rolled for.
+    lootSlotRollDecided(wonGuid, wonSlot);
+}
+
+void InventoryHandler::lootSlotRollDecided(uint64_t lootGuid, uint32_t slot) {
+    // For the loot the player asked for (+0x18e0), the slot's type in the loot
+    // table becomes 0 - no roll pending, LootSlot takes it. Nothing is raised.
+    if (slot >= 0x12 || lootGuid == 0 || currentLoot_.lootGuid != lootGuid) return;
+    for (auto& item : currentLoot_.items)
+        if (item.slotIndex == slot) item.lootSlotType = 0;
 }
 
 // ============================================================
@@ -1455,9 +2091,35 @@ void InventoryHandler::openVendor(uint64_t npcGuid) {
     owner_.getSocket()->send(packet);
 }
 
+void InventoryHandler::askMerchantItem(uint32_t itemId) {
+    if (itemId == 0 || owner_.getItemInfo(itemId)) return;
+    merchantWaits_.insert(itemId);
+    owner_.ensureItemInfo(itemId);
+}
+
+void InventoryHandler::askMerchantRecord(uint32_t itemId, bool join) {
+    if (itemId == 0 || owner_.getItemInfo(itemId)) return;
+    int& waiting = merchantRecordWaits_[itemId];
+    if (!join || waiting == 0) ++waiting;
+    owner_.ensureItemInfo(itemId);
+}
+
+void InventoryHandler::merchantItemAnswered(uint32_t itemId) {
+    // Once per callback askMerchantRecord left for the item.
+    if (const auto rec = merchantRecordWaits_.find(itemId); rec != merchantRecordWaits_.end()) {
+        const int calls = rec->second;
+        merchantRecordWaits_.erase(rec);
+        if (owner_.addonEventCallbackRef())
+            for (int i = 0; i < calls; ++i) owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
+    }
+    if (merchantWaits_.erase(itemId) == 0 || !merchantWaits_.empty() || !vendorWindowOpen_) return;
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
+}
+
 void InventoryHandler::closeVendor() {
     bool wasOpen = vendorWindowOpen_;
     vendorWindowOpen_ = false;
+    merchantWaits_.clear();
     currentVendorItems_ = ListInventoryData{};
     // Keep buybackItems_ and pendingSellToBuyback_: buyback slots live on the
     // player server-side (wire slots 74-85) and persist across vendor windows,
@@ -1474,6 +2136,10 @@ void InventoryHandler::clearBuybackState() {
     buybackItems_.clear();
     pendingSellToBuyback_.clear();
     buybackSlotGuids_.fill(0);
+    // The ring's prices and timestamps go with it: they describe that ring, and
+    // the next character's block fills them in again from its own first update.
+    buybackPrices_.fill(0);
+    buybackTimestamps_.fill(0);
     pendingBuybackSlot_ = -1;
     pendingBuybackWireSlot_ = 0;
 }
@@ -1487,7 +2153,16 @@ void InventoryHandler::notifyBuybackChanged() {
     }
 }
 
-void InventoryHandler::reconcileBuybackSlots() {
+// Whether a mirror row is one of the interface's rows at all: its ring slot has
+// to be known, which is the server having said that slot holds the item. The
+// original client tests that slot's price as well when it admits a row; this
+// does not, because the layouts naming no PLAYER_FIELD_BUYBACK_PRICE_1 have no
+// prices to test, and their sales are real rows priced from the mirror instead.
+bool inBuybackRing(uint32_t wireSlot) {
+    return wireSlot >= kBuybackWireSlotStart && wireSlot < kBuybackWireSlotEnd;
+}
+
+void InventoryHandler::reconcileBuybackSlots(bool notify) {
     // What the list looked like before, so this can say whether it changed.
     // The server owns the ring, and this is where a sale becomes a real
     // buyback row and where a purchase takes one away - both of which the
@@ -1515,6 +2190,45 @@ void InventoryHandler::reconcileBuybackSlots() {
         }
     }
 
+    // A ring slot the realm filled that this session never sold.  The client
+    // builds its rows out of the ring - the guid pairs, the prices and the
+    // timestamps - and never out of a memory of the sale, so it shows what a
+    // previous session sold: clearBuybackState drops the mirror on world entry
+    // and the realm's ring does not.  What stands behind such a guid is an item
+    // object the client already has, which is where the entry, the stack and the
+    // durability come from - the same table the tooltips answer from.
+    {
+        const auto& online = owner_.onlineItemsRef();
+        for (size_t i = 0; i < buybackSlotGuids_.size(); ++i) {
+            const uint64_t guid = buybackSlotGuids_[i];
+            if (guid == 0) continue;
+            const uint32_t wire = kBuybackWireSlotStart + static_cast<uint32_t>(i);
+            const bool taken = std::any_of(buybackItems_.begin(), buybackItems_.end(),
+                                           [guid, wire](const BuybackItem& row) {
+                return row.itemGuid == guid || row.wireSlot == wire;
+            });
+            if (taken) continue;
+            const auto found = online.find(guid);
+            if (found == online.end()) continue;   // the instance itself is not known yet
+            const auto& oi = found->second;
+            if (!owner_.getItemInfo(oi.entry)) {
+                // Nothing to name the row with.  Ask, and let the answer run
+                // this scan again (handleItemQueryResponse) - the client's row
+                // has no name either until its own query comes back, but it has
+                // asked long before the tab is drawn.
+                owner_.ensureItemInfo(oi.entry);
+                continue;
+            }
+            BuybackItem row;
+            row.itemGuid = guid;
+            row.wireSlot = wire;
+            row.count = oi.stackCount ? oi.stackCount : 1u;
+            row.item = buildItemDef(oi.entry, row.count, oi.curDurability, oi.maxDurability,
+                                    guid, oi.flags, oi.randomPropertyId, oi.suffixFactor);
+            buybackItems_.push_back(row);
+        }
+    }
+
     // A ring slot can only identify one entry. Remove any stale duplicate that
     // may remain after a replacement update.
     for (uint32_t wire = kBuybackWireSlotStart; wire < kBuybackWireSlotEnd; ++wire) {
@@ -1533,10 +2247,60 @@ void InventoryHandler::reconcileBuybackSlots() {
         }
     }
 
+    // Row order, as the client publishes it.  The row builder sorts the ring
+    // slots ascending by their timestamp field (see the members above), so the
+    // oldest sale is row 1 and the newest is the one merchantframe.lua's
+    // "sell your last sale" button reaches by asking for
+    // GetNumBuybackItems().  This mirror is appended in sale order, which
+    // matches for one continuous session - the point at which it did not was a
+    // reconnect, where the ring survives and the mirror does not.  Stable, so
+    // a realm that sent no timestamps keeps the order rows were appended in.
+    std::stable_sort(buybackItems_.begin(), buybackItems_.end(),
+                     [this](const BuybackItem& a, const BuybackItem& b) {
+        // A row whose ring slot is not known yet has nothing to sort on - and
+        // the client has no row for it at all - so it stays behind the real
+        // ones rather than drifting among them.
+        const bool aMapped = inBuybackRing(a.wireSlot), bMapped = inBuybackRing(b.wireSlot);
+        if (aMapped != bMapped) return aMapped;
+        if (!aMapped) return false;
+        return buybackTimestamps_[a.wireSlot - kBuybackWireSlotStart] <
+               buybackTimestamps_[b.wireSlot - kBuybackWireSlotStart];
+    });
+
     std::vector<std::pair<uint64_t, uint32_t>> after;
     after.reserve(buybackItems_.size());
     for (const auto& item : buybackItems_) after.emplace_back(item.itemGuid, item.wireSlot);
-    if (after != before) notifyBuybackChanged();
+    if (notify && after != before) notifyBuybackChanged();
+}
+
+uint32_t InventoryHandler::buybackFieldPrice(uint32_t wireSlot) const {
+    // The client answers 0 for an index past eleven; the same here, so a row
+    // that never had a ring slot reads as free rather than as someone else's
+    // price.
+    if (!inBuybackRing(wireSlot)) return 0u;
+    return buybackPrices_[wireSlot - kBuybackWireSlotStart];
+}
+
+uint32_t InventoryHandler::buybackRowCount() const {
+    // The merchant guid pair the client tests is simply "a merchant is open".
+    // Nothing is drawing the tab otherwise.
+    if (!vendorWindowOpen_) return 0;
+    uint32_t rows = 0;
+    for (const auto& item : buybackItems_)
+        if (inBuybackRing(item.wireSlot)) ++rows;
+    return rows;
+}
+
+const InventoryHandler::BuybackItem* InventoryHandler::buybackRow(uint32_t row) const {
+    // The rows are the confirmed ones in publish order, which is the order
+    // reconcileBuybackSlots left the mirror in - so this walks the mirror and
+    // skips what never made it into the ring.
+    for (const auto& item : buybackItems_) {
+        if (!inBuybackRing(item.wireSlot)) continue;
+        if (row == 0) return &item;
+        --row;
+    }
+    return nullptr;
 }
 
 void InventoryHandler::buyItem(uint64_t vendorGuid, uint32_t itemId, uint32_t slot, uint32_t count) {
@@ -1553,8 +2317,50 @@ void InventoryHandler::buyItem(uint64_t vendorGuid, uint32_t itemId, uint32_t sl
     packet.writeUInt32(count);
     const bool isWotLk = isActiveExpansion("wotlk");
     if (isWotLk) {
-        packet.writeUInt8(0);
+        // BuyMerchantItem's one call of the client passes 1 for this byte.
+        packet.writeUInt8(1);
     }
+    owner_.getSocket()->send(packet);
+}
+
+void InventoryHandler::wrapItemAt(uint8_t wireBag, uint8_t wireSlot) {
+    // The paper's place, then the item's, each a bag and a slot byte; then
+    // wrapping ends.
+    if (wrapPaperGuid_ == 0) return;
+    if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket() &&
+        wireOpcode(Opcode::CMSG_WRAP_ITEM) != 0xFFFF) {
+        network::Packet packet(wireOpcode(Opcode::CMSG_WRAP_ITEM));
+        packet.writeUInt8(wrapPaperBag_);
+        packet.writeUInt8(wrapPaperSlot_);
+        packet.writeUInt8(wireBag);
+        packet.writeUInt8(wireSlot);
+        owner_.getSocket()->send(packet);
+    }
+    wrapPaperGuid_ = 0;
+}
+
+uint64_t InventoryHandler::containerGuid(uint8_t wireBag) const {
+    if (wireBag == slots::kNoContainer) return owner_.getPlayerGuid();
+    const int bank = static_cast<int>(wireBag) - slots::bankBagFirst();
+    if (bank >= 0 && bank < static_cast<int>(bankBagSlotGuids_.size())) return bankBagSlotGuids_[static_cast<size_t>(bank)];
+    return owner_.getEquipSlotGuid(wireBag);
+}
+
+void InventoryHandler::buyItemInSlot(uint64_t vendorGuid, uint32_t itemId, uint32_t vendorSlot,
+                                     uint8_t wireBag, uint8_t wireSlot, uint32_t count) {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    if (wireOpcode(Opcode::CMSG_BUY_ITEM_IN_SLOT) == 0xFFFF) return;
+    const uint64_t bagGuid = containerGuid(wireBag);
+    if (bagGuid == 0) return;
+    pendingBuyItemId_ = itemId;
+    pendingBuyItemSlot_ = vendorSlot;
+    network::Packet packet(wireOpcode(Opcode::CMSG_BUY_ITEM_IN_SLOT));
+    packet.writeUInt64(vendorGuid);
+    packet.writeUInt32(itemId);
+    packet.writeUInt32(vendorSlot);
+    packet.writeUInt64(bagGuid);
+    packet.writeUInt8(wireSlot);
+    packet.writeUInt32(count);
     owner_.getSocket()->send(packet);
 }
 
@@ -1578,10 +2384,9 @@ void InventoryHandler::sellItemBySlot(int backpackIndex) {
             sellPrice = info->sellPrice;
         }
     }
-    if (sellPrice == 0) {
-        owner_.raiseUiError("Cannot sell: this item has no vendor value.");
-        return;
-    }
+    // No price is no reason not to ask: the client's sell has no price test, and the
+    // realm's SELL_ERR_CANT_SELL_ITEM is what the client shows as
+    // ERR_VENDOR_NOT_INTERESTED. Such a sale only gets no early buyback row.
 
     uint64_t itemGuid = slot.item.guid;
     if (itemGuid == 0) itemGuid = owner_.backpackSlotGuidsRef()[backpackIndex];
@@ -1592,21 +2397,24 @@ void InventoryHandler::sellItemBySlot(int backpackIndex) {
               " vendorGuid=0x", std::hex, currentVendorItems_.vendorGuid, std::dec);
     if (itemGuid != 0 && currentVendorItems_.vendorGuid != 0) {
         const uint32_t count = sellCountForStack(slot.item.stackCount);
-        BuybackItem sold;
-        sold.itemGuid = itemGuid;
-        sold.item = slot.item;
-        sold.count = count;
-        pendingSellToBuyback_[itemGuid] = sold;
-        buybackItems_.push_back(sold);
-        // Shown straight away rather than when the server's ring update lands:
-        // the row is what tells the player the sale went through.
-        notifyBuybackChanged();
+        if (sellPrice != 0) {
+            BuybackItem sold;
+            sold.itemGuid = itemGuid;
+            sold.item = slot.item;
+            sold.count = count;
+            pendingSellToBuyback_[itemGuid] = sold;
+            buybackItems_.push_back(sold);
+            // No MERCHANT_UPDATE here: the row is no row of the interface's
+            // until its ring slot is known, and the client raises the event only
+            // from the player's field change - reconcileBuybackSlots does, once
+            // it lands.
+        }
         sellItem(currentVendorItems_.vendorGuid, itemGuid, count);
     } else if (itemGuid == 0) {
-        owner_.raiseUiError("Cannot sell: item not found in inventory.");
+        // This client's own bookkeeping failing, which the real one has no
+        // words for; logged, not shown. Nor is selling with no merchant open,
+        // which the client simply does not do.
         LOG_WARNING("Sell failed: missing item GUID for slot ", backpackIndex);
-    } else {
-        owner_.raiseUiError("Cannot sell: no vendor.");
     }
 }
 
@@ -1622,10 +2430,7 @@ void InventoryHandler::sellItemInBag(int bagIndex, int slotIndex) {
             sellPrice = info->sellPrice;
         }
     }
-    if (sellPrice == 0) {
-        owner_.raiseUiError("Cannot sell: this item has no vendor value.");
-        return;
-    }
+    // No price test, as above.
 
     uint64_t itemGuid = slot.item.guid;
     uint64_t bagGuid = owner_.equipSlotGuidsRef()[Inventory::FIRST_BAG_EQUIP_SLOT + bagIndex];
@@ -1641,49 +2446,46 @@ void InventoryHandler::sellItemInBag(int bagIndex, int slotIndex) {
 
     if (itemGuid != 0 && currentVendorItems_.vendorGuid != 0) {
         const uint32_t count = sellCountForStack(slot.item.stackCount);
-        BuybackItem sold;
-        sold.itemGuid = itemGuid;
-        sold.item = slot.item;
-        sold.count = count;
-        pendingSellToBuyback_[itemGuid] = sold;
-        buybackItems_.push_back(sold);
-        // Shown straight away rather than when the server's ring update lands:
-        // the row is what tells the player the sale went through.
-        notifyBuybackChanged();
+        if (sellPrice != 0) {
+            BuybackItem sold;
+            sold.itemGuid = itemGuid;
+            sold.item = slot.item;
+            sold.count = count;
+            pendingSellToBuyback_[itemGuid] = sold;
+            buybackItems_.push_back(sold);
+            // No MERCHANT_UPDATE yet, as above.
+        }
         sellItem(currentVendorItems_.vendorGuid, itemGuid, count);
     } else if (itemGuid == 0) {
-        owner_.raiseUiError("Cannot sell: item not found.");
-    } else {
-        owner_.raiseUiError("Cannot sell: no vendor.");
+        // As above: nothing the real client could say.
+        LOG_WARNING("Sell failed: missing item GUID for bag ", bagIndex, " slot ", slotIndex);
     }
 }
 
-void InventoryHandler::buyBackItem(uint32_t buybackSlot) {
+void InventoryHandler::buyBackItem(uint32_t row) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || currentVendorItems_.vendorGuid == 0) return;
-    if (buybackSlot >= buybackItems_.size()) return;
-    const uint32_t wireSlot = buybackItems_[buybackSlot].wireSlot;
-    if (wireSlot < kBuybackWireSlotStart || wireSlot >= kBuybackWireSlotEnd) {
-        LOG_WARNING("Buyback request rejected: row ", buybackSlot,
-                    " has invalid wire slot ", wireSlot);
+    // The row the interface numbered, not a slot in the mirror: the client
+    // looks its slot up in the published list too, and sends the ring slot it
+    // found there - so a row that is not in the ring cannot be clicked here any
+    // more than it can be clicked there.
+    const BuybackItem* item = buybackRow(row);
+    if (!item) {
+        LOG_WARNING("Buyback request rejected: no row ", row);
         return;
     }
+    const uint32_t wireSlot = item->wireSlot;
     pendingBuyItemId_ = 0;
     pendingBuyItemSlot_ = 0;
     LOG_INFO("Buyback request: vendorGuid=0x", std::hex, currentVendorItems_.vendorGuid,
-             std::dec, " uiSlot=", buybackSlot, " wireSlot=", wireSlot);
-    pendingBuybackSlot_ = static_cast<int>(buybackSlot);
+             std::dec, " uiRow=", row, " wireSlot=", wireSlot);
+    // The row number, kept only as "a buyback is waiting" plus the log: both
+    // replies find the row by its wire slot, so a row number that moved under
+    // it - which the publish order can do - costs nothing.
+    pendingBuybackSlot_ = static_cast<int>(row);
     pendingBuybackWireSlot_ = wireSlot;
     // Use the expansion-agnostic packet builder so the opcode resolves from
     // the active expansion's JSON mapping rather than a hardcoded WotLK value.
     owner_.getSocket()->send(BuybackItemPacket::build(currentVendorItems_.vendorGuid, wireSlot));
-}
-
-// The armour indicator and the merchant's repair buttons both redraw from an
-// event rather than by polling. The optimistic repair below changes durability
-// without the server having said so yet, so it has to say so itself.
-void InventoryHandler::announceDurabilityChange() {
-    owner_.fireAddonEvent("UPDATE_INVENTORY_ALERTS", {});
-    owner_.fireAddonEvent("UPDATE_INVENTORY_DURABILITY", {});
 }
 
 void InventoryHandler::repairItem(uint64_t vendorGuid, uint64_t itemGuid) {
@@ -1691,26 +2493,23 @@ void InventoryHandler::repairItem(uint64_t vendorGuid, uint64_t itemGuid) {
 
     uint32_t cost = estimateItemRepairCost(itemGuid);
     if (cost > 0 && owner_.getMoneyCopper() < cost) {
-        owner_.addUIError("Not enough money");
+        // ERR_NOT_ENOUGH_MONEY, as the repair cursor checks it.
+        owner_.addUIError(uiText("ERR_NOT_ENOUGH_MONEY", "You don't have enough money."));
+        owner_.playGameErrorSound("ERR_NOT_ENOUGH_MONEY");
         return;
     }
+    // The anvil, as the request goes.
+    if (auto* ac = owner_.services().audioCoordinator)
+        if (auto* sfx = ac->getUiSoundManager()) sfx->playByName("ITEM_REPAIR");
 
     network::Packet packet(wireOpcode(Opcode::CMSG_REPAIR_ITEM));
     packet.writeUInt64(vendorGuid);
     packet.writeUInt64(itemGuid);
     if (!isClassicLikeExpansion()) packet.writeUInt8(0);
     owner_.getSocket()->send(packet);
-
-    // Only do optimistic update if we verified the player can afford it
-    if (cost > 0) {
-        owner_.playerMoneyCopperRef() -= cost;
-        auto it = owner_.onlineItemsRef().find(itemGuid);
-        if (it != owner_.onlineItemsRef().end()) {
-            it->second.curDurability = it->second.maxDurability;
-            rebuildOnlineInventory();
-            announceDurabilityChange();
-        }
-    }
+    // Nothing more: the client changes neither the money nor the durability here -
+    // the server's field updates do, and they raise the alerts
+    // (entity_controller.cpp, durabilityChanged).
 }
 
 void InventoryHandler::repairAll(uint64_t vendorGuid, bool useGuildBank) {
@@ -1719,7 +2518,9 @@ void InventoryHandler::repairAll(uint64_t vendorGuid, bool useGuildBank) {
     uint32_t totalCost = estimateRepairAllCost();
 
     if (!useGuildBank && totalCost > 0 && owner_.getMoneyCopper() < totalCost) {
-        owner_.addUIError("Not enough money");
+        // ERR_NOT_ENOUGH_MONEY, as RepairAllItems checks it.
+        owner_.addUIError(uiText("ERR_NOT_ENOUGH_MONEY", "You don't have enough money."));
+        owner_.playGameErrorSound("ERR_NOT_ENOUGH_MONEY");
         return;
     }
 
@@ -1728,35 +2529,48 @@ void InventoryHandler::repairAll(uint64_t vendorGuid, bool useGuildBank) {
     packet.writeUInt64(0);
     if (!isClassicLikeExpansion()) packet.writeUInt8(useGuildBank ? 1 : 0);
     owner_.getSocket()->send(packet);
-
-    // Only do optimistic update for the player-funded path: we verified the
-    // player has the gold, so server acceptance is essentially guaranteed.
-    //
-    // Guild-bank repair (useGuildBank=true) cannot be confirmed client-side:
-    // the server silently rejects when the player has no guild, no
-    // GUILD_BANK_RIGHT_REPAIR permission, or the guild bank lacks funds -
-    // in all those cases Player::DurabilityRepair returns early WITHOUT
-    // setting durability and WITHOUT sending an UPDATE_OBJECT, so any
-    // optimistic durability bump would persist on screen until relog
-    // (when the server's actual state reloads). Wait for the server's
-    // UPDATE_OBJECT to confirm instead.
-    if (totalCost > 0 && !useGuildBank) {
-        owner_.playerMoneyCopperRef() -= totalCost;
-        for (auto& [guid, info] : owner_.onlineItemsRef()) {
-            if (info.maxDurability > 0 && info.curDurability < info.maxDurability) {
-                info.curDurability = info.maxDurability;
-            }
-        }
-        rebuildOnlineInventory();
-        announceDurabilityChange();
-    }
+    // Nothing more, as RepairAllItems: money and durability change only with
+    // the server's field updates.
 }
+
+namespace {
+
+/// SpellItemEnchantment `enchantId` gives a use spell: an Effect 7 with its
+/// EffectArg (+0x2c) set and the client read the row (types fields 2-4, args
+/// 11-13).
+bool enchantGivesUseSpell(GameHandler& owner, uint32_t enchantId) {
+    if (enchantId == 0) return false;
+    auto* am = owner.services().assetManager;
+    if (!am || !am->isInitialized()) return false;
+    auto dbc = am->loadDBC("SpellItemEnchantment.dbc");
+    if (!dbc || !dbc->isLoaded() || dbc->getFieldCount() < 14) return false;
+    const int32_t row = dbc->findRecordById(enchantId);
+    if (row < 0) return false;
+    for (uint32_t k = 0; k < 3; ++k) {
+        if (dbc->getUInt32(static_cast<uint32_t>(row), 2 + k) == 7 &&
+            dbc->getUInt32(static_cast<uint32_t>(row), 11 + k) != 0)
+            return true;
+    }
+    return false;
+}
+
+/// T572: the bind prompt is asked only for an item CanUseItem passes - auto
+/// equip, equip to a slot and a swap onto the character all test it after the
+/// bond type.
+/// One the player may not use goes to the realm unasked, and the realm refuses
+/// it with its own error (ERR_PROFICIENCY_NEEDED and the like).
+bool usableForBindPrompt(const GameHandler& owner, uint32_t itemId) {
+    const auto* info = owner.getItemInfo(itemId);
+    return !info || !info->valid || owner.judgeItemRequirements(*info).usable();
+}
+
+}  // namespace
 
 bool InventoryHandler::equipWouldBindFromBackpack(int backpackIndex) const {
     const auto& inv = owner_.getInventory();
     if (backpackIndex < 0 || backpackIndex >= inv.getBackpackSize()) return false;
     const auto& slot = inv.getBackpackSlot(backpackIndex);
-    return !slot.empty() && slot.item.wouldBindOnEquip();
+    return !slot.empty() && slot.item.wouldBindOnEquip() && usableForBindPrompt(owner_, slot.item.itemId);
 }
 
 bool InventoryHandler::equipWouldBindFromBag(int bagIndex, int slotIndex) const {
@@ -1764,7 +2578,7 @@ bool InventoryHandler::equipWouldBindFromBag(int bagIndex, int slotIndex) const 
     if (bagIndex < 0 || bagIndex >= Inventory::NUM_BAG_SLOTS) return false;
     if (slotIndex < 0 || slotIndex >= inv.getBagSize(bagIndex)) return false;
     const auto& slot = inv.getBagSlot(bagIndex, slotIndex);
-    return !slot.empty() && slot.item.wouldBindOnEquip();
+    return !slot.empty() && slot.item.wouldBindOnEquip() && usableForBindPrompt(owner_, slot.item.itemId);
 }
 
 // Equip a specific item into a specific equipment slot, rather than letting the
@@ -1775,13 +2589,50 @@ bool InventoryHandler::equipWouldBindFromBag(int bagIndex, int slotIndex) const 
 // reads exactly that - and the destination is the server's own 0-based
 // equipment slot, which is what this client's EquipSlot enum counts in too.
 // The interface counts from one, so the caller takes the one off.
-void InventoryHandler::equipItemToSlot(uint64_t itemGuid, uint8_t equipSlot) {
+void InventoryHandler::equipItemToSlot(uint64_t itemGuid, uint8_t equipSlot, bool confirmed) {
     if (itemGuid == 0) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     // Refused above the equipment slots rather than sent: AzerothCore drops the
     // packet outright when the destination is not an equipment position, and a
     // dropped request is indistinguishable from one that was never built.
     if (equipSlot >= static_cast<uint8_t>(Inventory::FIRST_BAG_EQUIP_SLOT)) return;
+    // An item on the trade table is not put on.
+    if (itemInTrade(itemGuid)) {
+        owner_.playGameErrorSound("ERR_EQUIP_TRADE_ITEM");
+        owner_.addUIError(interfaceString("ERR_EQUIP_TRADE_ITEM", "You can't equip an item you are trading."));
+        return;
+    }
+
+    // Asked before the packet is built, so a bind-on-equip item named into a slot
+    // no longer binds itself without the player saying so. EquipItemByName reaches
+    // AutoEquipItem, which holds the item's record and asks two things of it:
+    // that the item's bond type be 2 - bind when equipped - and that CanUseItem
+    // say it is not already bound. Then the
+    // request is parked in the client's queue of pending equips and nothing goes
+    // on the wire; EQUIP_BIND_CONFIRM (0x10f) is fired with that index as its one
+    // argument, which is what FrameXML's uiparent.lua:590 turns into the
+    // EQUIP_BIND popup and hands back to EquipPendingItem / CancelPendingEquip -
+    // the client's own usage strings read "Usage: EquipPendingItem(index)", so the
+    // number is the queue index and never the slot. WoWee holds one pending equip,
+    // so its index is 0.
+    //
+    // The client gates the prompt on one more thing, which says no for an item
+    // sitting in a container of its own rather than in the
+    // player's bags - a guild bank, a keyring. Nothing can name such an item
+    // here: the guid comes out of the carried-item search, which looks only in
+    // the backpack and the player's own bags.
+    if (!confirmed) {
+        const uint32_t entry = owner_.getItemEntryByGuid(itemGuid);
+        const auto* info = entry ? owner_.getItemInfo(entry) : nullptr;
+        if (info && info->bindType == 2 && !owner_.isItemSoulbound(itemGuid) &&
+            usableForBindPrompt(owner_, entry)) {
+            parkPendingMove({.equip = PendingEquip{.active = true, .fromBag = false, .toSlot = true,
+                                                   .wireSlot = equipSlot, .itemGuid = itemGuid}},
+                            "EQUIP_BIND_CONFIRM");
+            return;
+        }
+    }
+
     const uint32_t wire = wireOpcode(Opcode::CMSG_AUTOEQUIP_ITEM_SLOT);
     if (wire == 0xFFFF) return;
     network::Packet pkt(static_cast<uint16_t>(wire));
@@ -1790,21 +2641,50 @@ void InventoryHandler::equipItemToSlot(uint64_t itemGuid, uint8_t equipSlot) {
     owner_.getSocket()->send(pkt);
 }
 
+void InventoryHandler::setAmmo(uint32_t itemId) {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() ||
+        wireOpcode(Opcode::CMSG_SET_AMMO) == 0xFFFF) {
+        return;
+    }
+    network::Packet packet(wireOpcode(Opcode::CMSG_SET_AMMO));
+    packet.writeUInt32(itemId);
+    owner_.getSocket()->send(packet);
+}
+
+bool InventoryHandler::setAmmoInstead(uint32_t itemId) {
+    const auto* info = owner_.getItemInfo(itemId);
+    if (!info || !info->valid || info->itemClass != ITEM_CLASS_PROJECTILE) return false;
+    if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket() &&
+        wireOpcode(Opcode::CMSG_SET_AMMO) != 0xFFFF) {
+        network::Packet packet(wireOpcode(Opcode::CMSG_SET_AMMO));
+        packet.writeUInt32(itemId);
+        owner_.getSocket()->send(packet);
+    }
+    return true;
+}
+
 void InventoryHandler::autoEquipItemBySlot(int backpackIndex, bool confirmed) {
     if (backpackIndex < 0 || backpackIndex >= owner_.inventoryRef().getBackpackSize()) return;
     const auto& slot = owner_.inventoryRef().getBackpackSlot(backpackIndex);
     if (slot.empty()) return;
+    if (setAmmoInstead(slot.item.itemId)) return;
 
     const uint8_t wireSlot = static_cast<uint8_t>(Inventory::NUM_EQUIP_SLOTS + backpackIndex);
-    if (!confirmed && slot.item.wouldBindOnEquip()) {
-        pendingEquip_ = PendingEquip{.active = true, .fromBag = false, .bag = 0, .slot = backpackIndex, .wireSlot = wireSlot};
-        // The auto-equip form of the prompt: right-clicking an item rather
-        // than dropping it on a slot. FrameXML hides whichever of the two is
-        // already up before showing the other, so firing the wrong one leaves
-        // both on screen.
-        if (owner_.addonEventCallbackRef())
-            owner_.addonEventCallbackRef()("AUTOEQUIP_BIND_CONFIRM",
-                                           {std::to_string(wireSlot)});
+    if (itemInTrade(itemGuidAtWire(0xFF, wireSlot))) {
+        owner_.playGameErrorSound("ERR_EQUIP_TRADE_ITEM");
+        owner_.addUIError(interfaceString("ERR_EQUIP_TRADE_ITEM", "You can't equip an item you are trading."));
+        return;
+    }
+    if (!confirmed && equipWouldBindFromBackpack(backpackIndex)) {
+        // The auto-equip form of the prompt: right-clicking an item rather than
+        // dropping it on a slot. FrameXML hides whichever of the two is already
+        // up before showing the other, so firing the wrong one leaves both on
+        // screen. The argument is the pending queue's index, as it is for
+        // EQUIP_BIND_CONFIRM - the client fires 0x110 with the client's free
+        // entry, not with the slot.
+        parkPendingMove({.equip = PendingEquip{.active = true, .fromBag = false, .bag = 0,
+                                               .slot = backpackIndex, .wireSlot = wireSlot}},
+                        "AUTOEQUIP_BIND_CONFIRM");
         return;
     }
 
@@ -1817,13 +2697,22 @@ void InventoryHandler::autoEquipItemBySlot(int backpackIndex, bool confirmed) {
 void InventoryHandler::autoEquipItemInBag(int bagIndex, int slotIndex, bool confirmed) {
     if (bagIndex < 0 || bagIndex >= owner_.inventoryRef().NUM_BAG_SLOTS) return;
     if (slotIndex < 0 || slotIndex >= owner_.inventoryRef().getBagSize(bagIndex)) return;
+    if (const auto& bagSlot = owner_.inventoryRef().getBagSlot(bagIndex, slotIndex);
+        !bagSlot.empty() && setAmmoInstead(bagSlot.item.itemId))
+        return;
+    if (itemInTrade(itemGuidAtWire(static_cast<uint8_t>(Inventory::FIRST_BAG_EQUIP_SLOT + bagIndex),
+                                   static_cast<uint8_t>(slotIndex)))) {
+        owner_.playGameErrorSound("ERR_EQUIP_TRADE_ITEM");
+        owner_.addUIError(interfaceString("ERR_EQUIP_TRADE_ITEM", "You can't equip an item you are trading."));
+        return;
+    }
 
     if (!confirmed && equipWouldBindFromBag(bagIndex, slotIndex)) {
-        pendingEquip_ = PendingEquip{.active = true, .fromBag = true, .bag = bagIndex, .slot = slotIndex,
-                                     .wireSlot = static_cast<uint8_t>(slotIndex)};
-        if (owner_.addonEventCallbackRef())
-            owner_.addonEventCallbackRef()("AUTOEQUIP_BIND_CONFIRM",
-                                           {std::to_string(slotIndex)});
+        // The same queue-index argument as the backpack form above.
+        parkPendingMove({.equip = PendingEquip{.active = true, .fromBag = true, .bag = bagIndex,
+                                               .slot = slotIndex,
+                                               .wireSlot = static_cast<uint8_t>(slotIndex)}},
+                        "AUTOEQUIP_BIND_CONFIRM");
         return;
     }
 
@@ -1834,52 +2723,140 @@ void InventoryHandler::autoEquipItemInBag(int bagIndex, int slotIndex, bool conf
     }
 }
 
-void InventoryHandler::equipPendingItem() {
-    const PendingEquip pending = pendingEquip_;
-    pendingEquip_ = PendingEquip{};
-    if (!pending.active) return;
-    if (pending.fromBag) autoEquipItemInBag(pending.bag, pending.slot, true);
-    else                 autoEquipItemBySlot(pending.slot, true);
+void InventoryHandler::parkPendingMove(const PendingMove& move, const char* event) {
+    // The first entry with nothing in it, the queue grown by one when there is
+    // none.
+    size_t index = 0;
+    while (index < pendingMoves_.size() && pendingMoves_[index].active()) ++index;
+    if (index == pendingMoves_.size()) pendingMoves_.emplace_back();
+    pendingMoves_[index] = move;
+    if (owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()(event, {std::to_string(index)});
 }
 
-void InventoryHandler::cancelPendingEquip() {
-    pendingEquip_ = PendingEquip{};
+void InventoryHandler::equipPendingItem(int index) {
+    // An index past the queue does nothing; the entry is taken and emptied,
+    // then replayed with the question already answered, for an
+    // exchange, a named slot or the auto-equip one.
+    if (index < 0 || static_cast<size_t>(index) >= pendingMoves_.size()) return;
+    const PendingMove move = pendingMoves_[static_cast<size_t>(index)];
+    pendingMoves_[static_cast<size_t>(index)] = PendingMove{};
+    if (move.swap.active) {
+        const auto& held = move.swap;
+        swapContainerItems(held.fromBag, held.fromSlot, held.toBag, held.toSlot,
+                           held.applyLocally, true);
+        return;
+    }
+    const auto& pending = move.equip;
+    if (!pending.active) return;
+    if (pending.toSlot)       equipItemToSlot(pending.itemGuid, pending.wireSlot, true);
+    else if (pending.fromBag) autoEquipItemInBag(pending.bag, pending.slot, true);
+    else                      autoEquipItemBySlot(pending.slot, true);
+}
+
+void InventoryHandler::cancelPendingEquip(int index) {
+    // The entry let go. The dialog cancels on OnCancel and on OnHide both, so
+    // one dismissed with Escape equips nothing.
+    if (index < 0 || static_cast<size_t>(index) >= pendingMoves_.size()) return;
+    pendingMoves_[static_cast<size_t>(index)] = PendingMove{};
 }
 
 // Dispatches CMSG_USE_ITEM for an item already located at (wowBag, wowSlot).
 // Spells that enchant another item (sharpening stones, weightstones, weapon oils)
 // cannot be sent immediately: they need the target item's GUID, so the use is
-// parked and completed by completeItemUseOnItem() once the player picks a target.
+// parked and completed by completeItemUseOnItem once the player picks a target.
+// ConfirmBindOnUse: the item held used with the unit kept beside it, confirmed,
+// if it is still there; the held item let go either way.
 void InventoryHandler::confirmBindOnUse() {
     const PendingUse pending = pendingUse_;
     pendingUse_ = PendingUse{};
     if (!pending.active) return;
-    dispatchUseItem(pending.wowBag, pending.wowSlot, pending.itemGuid, pending.item, true);
+    if (pending.itemGuid != 0 && owner_.onlineItemsRef().count(pending.itemGuid) == 0) return;
+    dispatchUseItem(pending.wowBag, pending.wowSlot, pending.itemGuid, pending.item, true, pending.unitTarget);
 }
 
 void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t itemGuid,
                                        const ItemDef& item, bool confirmed,
                                        uint64_t unitTarget) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    if (owner_.isRestoring()) owner_.cancelCast();
 
-    // Bind-on-use, and not yet bound. Same warning as the equip prompt, one
-    // step earlier: using the item is what binds it.
-    if (!confirmed && item.bindType == 3 && !item.soulbound) {
-        pendingUse_ = PendingUse{.active = true, .wowBag = wowBag, .wowSlot = wowSlot, .itemGuid = itemGuid, .item = item};
-        if (owner_.addonEventCallbackRef())
-            owner_.addonEventCallbackRef()("USE_BIND_CONFIRM", {});
+    // T583: an item that begins a quest (its record's StartQuest, +0x18c) is
+    // not used but asked about - the item's guid as the giver - before
+    // CanUseItem and any spell, for every way an item is used
+    // (bag click, UseItemByName, /use, an action button). Only the bag click
+    // did it, so /use sent CMSG_USE_ITEM and the realm said nothing.
+    if (item.startQuestId != 0 && itemGuid != 0) {
+        owner_.offerQuestFromItem(itemGuid, item.startQuestId);
         return;
+    }
+
+    // T482: the client asks CanUseItem before anything goes out
+    // - a wrapper (ItemFlags 0x200) aside - and stops with its game error:
+    // level, class or race, then the proficiency (8, ERR_PROFICIENCY_NEEDED),
+    // then skill and rank, spell, honor rank, city rank and reputation (0xa9,
+    // ERR_CANT_USE_ITEM). Before it, on an arena map, its arena test (0xaa,
+    // ERR_CANT_USE_ITEM_IN_ARENA; itemRefusedInArena). Nothing sent, no
+    // UNIT_SPELLCAST_SENT.
+    if (const auto* need = owner_.getItemInfo(item.itemId);
+        need && need->valid && (need->itemFlags & 0x200u) == 0) {
+        if (owner_.itemRefusedInArena(*need, itemGuid)) {
+            owner_.playGameErrorSound("ERR_CANT_USE_ITEM_IN_ARENA");
+            owner_.addUIError(interfaceString("ERR_CANT_USE_ITEM_IN_ARENA", "You can't use that item in an arena."));
+            return;
+        }
+        const ItemRequirementVerdict v = owner_.judgeItemRequirements(*need);
+        const bool first = v.levelOk && v.classOk && v.raceOk;
+        if (!v.usable()) {
+            const bool proficiency = first && !v.subclassOk;
+            const char* key = proficiency ? "ERR_PROFICIENCY_NEEDED" : "ERR_CANT_USE_ITEM";
+            owner_.playGameErrorSound(key);
+            owner_.addUIError(interfaceString(key, proficiency
+                                                       ? "You do not have the required proficiency for that item."
+                                                       : "You can't use that item."));
+            return;
+        }
     }
 
     if (itemGuid == 0) {
         LOG_WARNING("useItem: itemGuid=0 for item='", item.name, "' entry=", item.itemId,
                     " - cannot use");
-        owner_.raiseUiError("Cannot use that item right now.");
+        // This client not knowing the item's guid, which the real one always
+        // does - nothing it could have said. Logged, not shown.
         return;
     }
 
     const auto* itemInfo = owner_.getItemInfo(item.itemId);
+    // A wrapper (ItemFlags 0x200) is no spell. A wrapped gift (ITEM_FIELD_FLAGS
+    // 0x8) is opened, CMSG_OPEN_ITEM; paper is taken up to wrap the next item
+    // clicked.
+    constexpr uint32_t kItemFlagWrapper = 0x200;
+    constexpr uint32_t kItemFieldFlagWrapped = 0x8;
+    if (itemInfo && itemInfo->valid && (itemInfo->itemFlags & kItemFlagWrapper) != 0) {
+        if ((owner_.getItemFieldFlags(itemGuid) & kItemFieldFlagWrapped) != 0) {
+            beginOpenItem(0);
+            // The paper torn, as the request goes.
+            if (auto* ac = owner_.services().audioCoordinator)
+                if (auto* sfx = ac->getUiSoundManager()) sfx->playByName("UnwrapGift");
+            owner_.getSocket()->send(OpenItemPacket::build(wowBag, wowSlot));
+        } else {
+            wrapPaperGuid_ = itemGuid;
+            wrapPaperBag_ = wowBag;
+            wrapPaperSlot_ = wowSlot;
+        }
+        return;
+    }
+    // A charter (ItemFlags 0x2000, ITEM_FLAG_PETITION) is read, not cast:
+    // CMSG_PETITION_SHOW_SIGNATURES with its guid, answered with the signatures
+    // it carries.
+    constexpr uint32_t kItemFlagPetition = 0x2000;
+    if (itemInfo && itemInfo->valid && (itemInfo->itemFlags & kItemFlagPetition) != 0) {
+        if (wireOpcode(Opcode::CMSG_PETITION_SHOW_SIGNATURES) != 0xFFFF) {
+            network::Packet packet(wireOpcode(Opcode::CMSG_PETITION_SHOW_SIGNATURES));
+            packet.writeUInt64(itemGuid);
+            owner_.getSocket()->send(packet);
+        }
+        return;
+    }
     uint32_t useSpellId = 0;
     if (itemInfo) {
         for (const auto& sp : itemInfo->spells) {
@@ -1891,6 +2868,67 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
     }
     LOG_DEBUG("useItem: bag=", (int)wowBag, " slot=", (int)wowSlot, " entry=", item.itemId,
               " spellId=", useSpellId);
+    // T602: an item with nothing to use - no use spell of its own or of an
+    // enchantment, no text to read (+0x180), no loot (ItemFlags 0x4) - is no
+    // cast: the client returns there and sends nothing. With the player's
+    // control lost it says game error 0x88, ERR_CLIENT_LOCKED_OUT, first. Flour
+    // sent CMSG_USE_ITEM with spell 0.
+    constexpr uint32_t kItemFlagHasLoot = 0x4;
+    if (useSpellId == 0 && itemInfo && itemInfo->valid && itemInfo->pageTextId == 0 &&
+        (itemInfo->itemFlags & kItemFlagHasLoot) == 0 &&
+        owner_.itemCopyEnchantUseSpell(item.itemId, itemGuid) == 0) {
+        if (!owner_.isServerMovementAllowed()) {
+            owner_.playGameErrorSound("ERR_CLIENT_LOCKED_OUT");
+            owner_.addUIError(interfaceString("ERR_CLIENT_LOCKED_OUT", "You can't do that right now."));
+        }
+        return;
+    }
+    if (useSpellId != 0 && itemInfo && itemInfo->valid &&
+        !itemUseAllowed(wowBag, wowSlot, itemGuid, *itemInfo, useSpellId))
+        return;
+    // Bind-on-use (Bonding 3) and not yet bound: the client asks
+    // USE_BIND_CONFIRM (0x111) only here, after its own refusals - the wrapper,
+    // a charter, nothing to use, something worn, a form - and before the cast
+    // routine. It was asked right after CanUseItem, so a confirmed use could
+    // still be refused by those.
+    if (!confirmed && item.bindType == 3 && !item.soulbound) {
+        pendingUse_ = PendingUse{.active = true, .wowBag = wowBag, .wowSlot = wowSlot, .itemGuid = itemGuid,
+                                 .item = item, .unitTarget = unitTarget};
+        if (owner_.addonEventCallbackRef())
+            owner_.addonEventCallbackRef()("USE_BIND_CONFIRM", {});
+        return;
+    }
+    // T478: the use goes through the cast routine,
+    // whose checks refuse a spell still in the history - its own cooldown,
+    // its category's (the item's template may give it one), the global one,
+    // and the equip cooldown the realm puts on the item (SMSG_ITEM_COOLDOWN)
+    // - and nothing is sent. With an item the check is the client's item leg
+    // whose result is
+    // SPELL_FAILED_ITEM_NOT_READY (0x2d: ERR_ITEM_COOLDOWN, or the potion's
+    // / food's), not the spell's NOT_READY (0x43, T624).
+    if (useSpellId != 0 && owner_.getSpellHandler() &&
+        owner_.getSpellHandler()->historyCooldown(useSpellId, item.itemId, false).running) {
+        constexpr uint8_t kSpellFailedItemNotReady = 0x2d;
+        owner_.getSpellHandler()->reportLocalCastFailure(useSpellId, kSpellFailedItemNotReady);
+        return;
+    }
+    // T486: the use goes through the cast routine, whose vehicle seat test
+    // refuses it as it would the spell (0xad), nothing sent.
+    if (useSpellId != 0 && owner_.getSpellHandler() &&
+        owner_.getSpellHandler()->vehicleSeatRefuses(useSpellId)) {
+        constexpr uint8_t kSpellFailedCantDoThatRightNow = 0xad;
+        owner_.getSpellHandler()->reportLocalCastFailure(useSpellId, kSpellFailedCantDoThatRightNow);
+        return;
+    }
+    // Something worn is used only from the equipment slots 0-18. One in a
+    // bag-bar slot (19-22) - a bag with a use - passes the checks above and
+    // fails its cast here with 0x1c, nothing sent.
+    if (useSpellId != 0 && itemInfo && itemInfo->valid && itemInfo->inventoryType != 0 && wowBag == 0xFF &&
+        wowSlot > 18 && wowSlot <= 22 && owner_.getSpellHandler()) {
+        constexpr uint8_t kSpellFailedEquippedItem = 0x1c;   // SPELL_FAILED_EQUIPPED_ITEM
+        owner_.getSpellHandler()->reportLocalCastFailure(useSpellId, kSpellFailedEquippedItem);
+        return;
+    }
 
     // Pre-WotLK mounts are items, so the same rule applies to them: using the
     // one you are riding dismounts you rather than re-summoning it.
@@ -1904,12 +2942,44 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
     if (useSpellId != 0 && !owner_.isMounted() && owner_.getSpellHandler()) {
         owner_.getSpellHandler()->noteGroundCastSpell(useSpellId);
     }
+    // The item's use sound, where a spell cast plays GAMESPELLACTIVATE.
+    if (useSpellId != 0 && itemInfo && itemInfo->valid) playItemSound(itemInfo->displayInfoId, 2);
+
+    // A glyph opens the glyph frame and its spell waits for a socket (Targets
+    // 0x20000) rather than going out.
+    constexpr uint32_t kItemClassGlyph = 16;
+    if (itemInfo && itemInfo->valid && itemInfo->itemClass == kItemClassGlyph &&
+        owner_.addonEventCallbackRef()) {
+        owner_.addonEventCallbackRef()("USE_GLYPH", {});
+    }
+    if (useSpellId != 0 &&
+        (owner_.getSpellTargetFlags(useSpellId) & glyph_socket::kTargetFlagGlyph) != 0) {
+        pendingItemTarget_.reset();
+        pendingUnitTarget_.reset();
+        pendingGlyphTarget_ = PendingItemTarget{.bag = wowBag, .slot = wowSlot, .itemGuid = itemGuid,
+                                                .spellId = useSpellId, .itemId = item.itemId,
+                                                .itemName = item.name};
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CURSOR_UPDATE", {});
+        return;
+    }
 
     if (useSpellId != 0 &&
         (owner_.getSpellTargetFlags(useSpellId) & kSpellTargetFlagItem) != 0) {
         pendingItemTarget_ = PendingItemTarget{.bag = wowBag, .slot = wowSlot, .itemGuid = itemGuid, .spellId = useSpellId,
                                                .itemId = item.itemId, .itemName = item.name};
-        owner_.addSystemChatMessage("Choose an item to apply " + item.name + " to.");
+        // The real client turns the cursor into the spell's and says nothing;
+        // "Choose an item to apply X to." was this client's own English.
+        return;
+    }
+
+    // T622: a spell that wants a place on the ground (Raw Dynamite, spell
+    // 4054) goes through the cast routine as a spell's does: the cursor holds
+    // the cast with its item
+    // until the world is clicked, and only then is CMSG_USE_ITEM sent, at
+    // that place. It went at once with no place and was used up for nothing.
+    if (useSpellId != 0 && owner_.getSpellHandler() &&
+        owner_.getSpellHandler()->armGroundTargetForItem(useSpellId, wowBag, wowSlot, itemGuid)) {
+        pendingUnitTarget_.reset();
         return;
     }
 
@@ -1923,46 +2993,103 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
         const bool wantsUnit =
             (useSpellId != 0 && spellNeedsAUnit(owner_.getSpellImplicitTargetA(useSpellId))) ||
             (useSpellId != 0 && !owner_.isSpellKnownToClient(useSpellId));
+        // T625: the cursor holds the cast with its item as it does a spell's:
+        // SpellIsTargeting, the cast cursor (CURSOR_UPDATE), SpellTargetUnit /
+        // a click sends it, SpellStopTargeting puts it down. A spell Spell.dbc
+        // does not give is parked here as before.
+        const auto holdForUnit = [&] {
+            if (auto* spells = owner_.getSpellHandler();
+                spells && spells->armUnitTargetForItem(useSpellId, wowBag, wowSlot, itemGuid, item.itemId)) {
+                pendingUnitTarget_.reset();
+                return;
+            }
+            pendingUnitTarget_ = PendingItemTarget{.bag = wowBag, .slot = wowSlot, .itemGuid = itemGuid, .spellId = useSpellId,
+                                                   .itemId = item.itemId, .itemName = item.name, .fromSpell = false};
+        };
+        // A unit named that is not there, and "none": as a spell's.
+        if (unit_target::askedNoUnit(unitTarget)) {
+            if (wantsUnit && unitTarget == unit_target::kAskedNobody) {
+                if (auto* spells = owner_.getSpellHandler())
+                    spells->reportLocalCastFailure(useSpellId, unit_target::kFailedNoTarget);
+                return;
+            }
+            if (wantsUnit) {
+                holdForUnit();
+                return;
+            }
+            unitTarget = 0;
+        }
         const uint64_t chosen = unitTarget != 0
             ? unitTarget : targetGuidForUseItem(owner_, itemInfo, useSpellId);
-        // Bandages and scrolls. Using either with nothing selected puts it on
-        // you: a Scroll of Protection buffs whoever read it, and asking them to
-        // click somebody first is a cursor over a decision that has already
-        // been made. Food, drink and potions never reach here at all - their
-        // spells aim at the caster, so spellNeedsAUnit is already false for
-        // them - so naming the whole consumable class here would have caught
-        // nothing but treats and the other items that do need somebody picked.
+        // With no unit asked and nothing targeted, the client takes the player
+        // only with autoSelfCast on, and only where the spell takes the player
+        // - a bandage or a scroll does, a treat for a beast does not; otherwise
+        // the client's cursor (V877 (b): a bandage went on the player with
+        // autoSelfCast 0). A spell Spell.dbc does not give is told by the item:
+        // bandages and scrolls go on the player. Food, drink and potions never
+        // reach here - their spells aim at the caster, so spellNeedsAUnit is
+        // already false for them.
         const bool selfIsImplicit =
             isBandageItem(itemInfo) ||
             (itemInfo && itemInfo->valid &&
              itemInfo->itemClass == ITEM_CLASS_CONSUMABLE &&
              itemInfo->subClass == ITEM_SUBCLASS_SCROLL);
-        if (wantsUnit && !selfIsImplicit && chosen == owner_.getPlayerGuid() &&
+        const auto* spells = owner_.getSpellHandler();
+        const bool selfTaken =
+            owner_.isAutoSelfCast() &&
+            (spells && owner_.isSpellKnownToClient(useSpellId)
+                 ? spells->itemSpellTakesUnit(useSpellId, owner_.getPlayerGuid())
+                 : selfIsImplicit);
+        if (wantsUnit && !selfTaken && chosen == owner_.getPlayerGuid() &&
             owner_.getTargetGuid() == 0) {
-            pendingUnitTarget_ = PendingItemTarget{.bag = wowBag, .slot = wowSlot, .itemGuid = itemGuid, .spellId = useSpellId,
-                                                   .itemId = item.itemId, .itemName = item.name, .fromSpell = false};
-            owner_.addSystemChatMessage("Choose a target for " + item.name + ".");
+            // The targeting cursor, without words - as for the item target.
+            holdForUnit();
             return;
         }
     }
 
-    if (isBandageItem(itemInfo)) synchronizeStationaryBandageCast(owner_);
     // A unit the caller named wins over the default the item's class implies.
     // Only the interface's /use handling passes one, and it is the whole of
     // what `/use [target=Bob] <bandage>` means - targetGuidForUseItem answers
     // the player for every consumable, so without this the bandage went on
     // whoever asked for it rather than on whoever was named.
-    sendUseItem(wowBag, wowSlot, itemGuid, useSpellId,
-                unitTarget != 0 ? unitTarget
-                                : targetGuidForUseItem(owner_, itemInfo, useSpellId), 0);
+    const uint64_t useTarget = unitTarget != 0 ? unitTarget : targetGuidForUseItem(owner_, itemInfo, useSpellId);
+    // T623: the use goes through the cast routine's checks as a spell's does:
+    // the unit held to the spell's reach and the cast check - on the move a
+    // spell with a cast time (a bandage, the hearthstone) is refused (0x33).
+    // Refused there, it is said and nothing is sent; it went to the realm
+    // instead.
+    if (useSpellId != 0 && owner_.getSpellHandler() &&
+        !owner_.getSpellHandler()->itemUseChecksPass(useSpellId, useTarget, itemGuid))
+        return;
+    if (isBandageItem(itemInfo)) synchronizeStationaryBandageCast(owner_);
+    sendUseItem(wowBag, wowSlot, itemGuid, useSpellId, useTarget, 0);
 }
 
 void InventoryHandler::sendUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t itemGuid,
                                    uint32_t spellId, uint64_t targetGuid, uint64_t itemTargetGuid) {
+    // T580: the use goes out as a cast does, so the player stands, gets down
+    // (autoDismount, unless the spell has Attributes 0x1000000) and leaves a
+    // form first - a hearthstone from the saddle. Mounted, only where the cast
+    // check lets it get down (autoDismount, autoDismountFlying); else it goes
+    // as before and the realm refuses it.
+    bool mayReady = !owner_.isMounted();
+    if (!mayReady) {
+        const auto me = owner_.getEntityManager().getEntity(owner_.getPlayerGuid());
+        const auto* unit = me && me->isUnit() ? static_cast<const Unit*>(me.get()) : nullptr;
+        mayReady = unit && unit_target::wouldDismount(unit->getUnitFlags(), owner_.isPlayerFlying(),
+                                                      addons::storedCVarValue("autoDismount", "1") != "0",
+                                                      addons::storedCVarValue("autoDismountFlying", "0") != "0");
+    }
+    if (spellId != 0 && mayReady && owner_.getSpellHandler()) owner_.getSpellHandler()->readyPlayerForCast(spellId);
+    // The use carries the pending cast's count, the counter the spell casts
+    // step.
+    const uint8_t castCount = owner_.getSpellHandler() ? owner_.getSpellHandler()->nextCastCount() : 0;
     auto packet = owner_.getPacketParsers()
         ? owner_.getPacketParsers()->buildUseItem(wowBag, wowSlot, itemGuid, spellId,
-                                                  targetGuid, itemTargetGuid)
-        : UseItemPacket::build(wowBag, wowSlot, itemGuid, spellId, targetGuid, itemTargetGuid);
+                                                  targetGuid, itemTargetGuid, castCount)
+        : UseItemPacket::build(wowBag, wowSlot, itemGuid, spellId, targetGuid, itemTargetGuid,
+                               0, 0, 0, castCount);
     // The unit target and how it was decided, because "the item did nothing"
     // is a question about exactly this and the packet is where it is answered.
     // WOWEE_LOG_LEVEL=info opens it.
@@ -1975,6 +3102,26 @@ void InventoryHandler::sendUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t ite
              " selected=", owner_.getTargetGuid() != 0 ? 1 : 0,
              " packetSize=", packet.getSize());
     owner_.getSocket()->send(packet);
+    // The use is a pending cast of that count with its item,
+    // which the client cancels when the item is refused or gone.
+    if (auto* spells = owner_.getSpellHandler()) spells->itemUseSent(castCount, spellId, targetGuid, itemGuid);
+    // T423: the use goes out through the cast routine, which ends with
+    // UNIT_SPELLCAST_SENT ("player", the spell's name and rank, the unit
+    // target's name or ""). The cast-sequence manager advances on it, so a
+    // /castsequence holding an item's spell never moved past it.
+    if (spellId != 0 && owner_.addonEventCallbackRef()) {
+        // A spell aimed at its caster (TARGET_UNIT_CASTER) carries no unit
+        // in its targets, so its SENT names nobody, as a spell's does.
+        const bool atCaster = targetGuid == owner_.getPlayerGuid() && owner_.getSpellImplicitTargetA(spellId) == 1;
+        const std::string targetName =
+            targetGuid != 0 && !atCaster ? owner_.lookupName(targetGuid) : std::string();
+        owner_.addonEventCallbackRef()("UNIT_SPELLCAST_SENT",
+            {"player", owner_.getSpellName(spellId), owner_.getSpellRank(spellId), targetName});
+    }
+    // Then the client's close: ACTIONBAR_UPDATE_STATE,
+    // CURRENT_SPELL_CAST_CHANGED.
+    if (auto* spells = owner_.getSpellHandler(); spells && spellId != 0)
+        spells->sayCurrentCastChanged(owner_.getPlayerGuid(), castCount);
 }
 
 bool InventoryHandler::isAwaitingUnitTarget() const {
@@ -2000,12 +3147,25 @@ void InventoryHandler::completeItemUseOnUnit(uint64_t targetUnitGuid) {
     if (!isAwaitingUnitTarget()) return;
     const PendingItemTarget pending = *pendingUnitTarget_;
     pendingUnitTarget_.reset();
-    if (targetUnitGuid == 0) return;
+    useItemOnClickedUnit(pending.bag, pending.slot, pending.itemGuid, pending.spellId, pending.itemId,
+                         targetUnitGuid);
+}
 
-    const auto* itemInfo = owner_.getItemInfo(pending.itemId);
+void InventoryHandler::useItemOnClickedUnit(uint8_t bag, uint8_t slot, uint64_t itemGuid, uint32_t spellId,
+                                            uint32_t itemId, uint64_t targetUnitGuid) {
+    if (targetUnitGuid == 0) return;
+    // T623: the unit clicked goes through the cast routine's checks as the use
+    // does.
+    if (spellId != 0 && owner_.getSpellHandler() &&
+        !owner_.getSpellHandler()->itemUseChecksPass(spellId, targetUnitGuid, itemGuid))
+        return;
+    const auto* itemInfo = owner_.getItemInfo(itemId);
     if (isBandageItem(itemInfo)) synchronizeStationaryBandageCast(owner_);
-    sendUseItem(pending.bag, pending.slot, pending.itemGuid, pending.spellId,
-                targetUnitGuid, 0);
+    sendUseItem(bag, slot, itemGuid, spellId, targetUnitGuid, 0);
+}
+
+uint32_t InventoryHandler::getPendingItemTargetSpellId() const {
+    return isAwaitingItemTarget() && pendingItemTarget_->fromSpell ? pendingItemTarget_->spellId : 0u;
 }
 
 bool InventoryHandler::isAwaitingItemTarget() const {
@@ -2025,6 +3185,9 @@ uint32_t InventoryHandler::getPendingItemTargetSourceItemId() const {
 
 void InventoryHandler::cancelItemTargeting() {
     pendingItemTarget_.reset();
+    // One spell waits at a time: putting the cursor down drops whichever it
+    // was.
+    pendingGlyphTarget_.reset();
 }
 
 void InventoryHandler::beginSpellItemTargeting(uint32_t spellId, const std::string& spellName) {
@@ -2033,26 +3196,93 @@ void InventoryHandler::beginSpellItemTargeting(uint32_t spellId, const std::stri
     pending.itemName = spellName;
     pending.fromSpell = true;
     pendingItemTarget_ = pending;
-    owner_.addSystemChatMessage("Choose an item to use " + spellName + " on.");
+    // The targeting cursor, without words: "Choose an item to use X on." was
+    // this client's own English.
 }
 
-void InventoryHandler::replaceEnchant() {
+void InventoryHandler::replaceEnchant(bool askReplace) {
     const PendingEnchant pending = pendingEnchant_;
     pendingEnchant_ = PendingEnchant{};
     if (!pending.active) return;
     // Put the request back only to answer it, so a refusal leaves nothing
     // waiting for a target.
     pendingItemTarget_ = pending.request;
-    completeItemUseOnItem(pending.targetItemGuid, true);
+    completeItemUseOnItem(pending.targetItemGuid, true, askReplace);
 }
 
-void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confirmed) {
+void InventoryHandler::clickPartnerNonTradedSlot() {
+    if (!isAwaitingItemTarget()) return;
+    const PendingItemTarget& pending = *pendingItemTarget_;
+    const auto& cache = owner_.spellNameCacheRef();
+    if (auto it = cache.find(pending.spellId); it != cache.end()) {
+        const uint32_t existing = peerTradeSlots_[TRADE_SLOT_NONTRADED].inst.enchantId;
+        for (int i = 0; i < 3; ++i) {
+            if (it->second.effectIds[i] != 53 || existing == 0) continue;
+            // Both enchants have to be rows of SpellItemEnchantment for the
+            // question to be asked; without either the spell just goes.
+            const std::string oldName = owner_.getEnchantName(existing);
+            const std::string newName = owner_.getEnchantName(it->second.effectMiscValues[i]);
+            if (oldName.empty() || newName.empty()) continue;
+            owner_.fireAddonEvent("TRADE_REPLACE_ENCHANT", {oldName, newName});
+            return;
+        }
+    }
+    castPendingAtTradeSlot();
+}
+
+bool InventoryHandler::castPendingAtTradeSlot(bool endOnceSent) {
+    if (!isAwaitingItemTarget() || !owner_.getSocket()) return false;
+    const PendingItemTarget pending = *pendingItemTarget_;
+    pendingItemTarget_.reset();
+    // The targets the client writes for it: the mask, then a packed guid that
+    // is the trade slot rather than an item - TrinityCore and its kin look the
+    // item up in the partner's half by that number.
+    constexpr uint32_t kTargetFlagTradeItem = 0x1000;
+    auto* spells = owner_.getSpellHandler();
+    uint8_t castCount = 0;
+    if (pending.fromSpell) {
+        // The waiting spell's record is sent as any cast: its own count,
+        // pending, UNIT_SPELLCAST_SENT (was count 0 and nothing kept, so the
+        // realm's answer matched no pending cast).
+        if (spells) {
+            spells->castSpellAtTradeSlot(pending.spellId);
+            castCount = spells->lastCastCount();
+        } else {
+            owner_.getSocket()->send(CastSpellPacket::buildTradeItemTarget(pending.spellId, 0));
+        }
+    } else {
+        // An item's use carries the same targets after its own header; the
+        // builder writes the mask alone when nothing else is named, and the
+        // slot follows it.
+        castCount = spells ? spells->nextCastCount() : 0;
+        network::Packet packet = UseItemPacket::build(pending.bag, pending.slot, pending.itemGuid,
+                                                      pending.spellId, 0, 0, 0, 0,
+                                                      kTargetFlagTradeItem, castCount);
+        packet.writePackedGuid(static_cast<uint64_t>(TRADE_SLOT_NONTRADED));
+        owner_.getSocket()->send(packet);
+        // A pending cast with its item, as sendUseItem.
+        if (spells) spells->itemUseSent(castCount, pending.spellId, 0, pending.itemGuid);
+        if (spells) spells->sayCurrentCastChanged(owner_.getPlayerGuid(), castCount);
+    }
+    LOG_INFO("Casting ", pending.itemName, " (spell ", pending.spellId,
+             ") at the trade window's untraded slot");
+    // ReplaceTradeEnchant's the client then ends the cast it sent: the client's
+    // code - no CMSG_CANCEL_CAST, the trade skill repeat left alone,
+    // UNIT_SPELLCAST_FAILED_QUIET for the player and the pending cast gone.
+    if (endOnceSent && spells) {
+        spells->raiseCastEnd(owner_.getPlayerGuid(), castCount, pending.spellId, 0x1b);
+        spells->pendingCastEnded(castCount);
+    }
+    return true;
+}
+
+void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confirmed, bool askReplace) {
     if (!isAwaitingItemTarget()) return;
     const PendingItemTarget pending = *pendingItemTarget_;
 
     if (targetItemGuid == 0 || !owner_.getSocket()) {
         pendingItemTarget_.reset();
-        owner_.raiseUiError("That is not a valid target.");
+        owner_.raiseUiError(uiText("SPELL_FAILED_BAD_TARGETS", "Invalid target"));
         return;
     }
 
@@ -2068,6 +3298,49 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
         if (auto it = cache.find(pending.spellId); it != cache.end()) {
             destroysTarget = spellclass::destroysTargetItem(it->second.effectIds, 3);
             isDisenchant = spellclass::hasDisenchantEffect(it->second.effectIds, 3);
+        }
+    }
+
+    // The spell's item class and subclass, and its inventory types, before
+    // anything else: an item outside them is a bad target,
+    // SPELL_FAILED_BAD_TARGETS and nothing sent (T342: a firestone on a
+    // healthstone went to the realm). The failed cast is the one the cursor
+    // holds, so the client puts the cursor down with it and frees the cast.
+    {
+        const auto& cache = owner_.spellNameCacheRef();
+        const uint32_t targetEntry = owner_.getItemEntryByGuid(targetItemGuid);
+        const auto* targetInfo = targetEntry ? owner_.getItemInfo(targetEntry) : nullptr;
+        if (const auto it = cache.find(pending.spellId); it != cache.end() && targetInfo && targetInfo->valid &&
+            unit_target::badItemTarget(it->second.equippedItemClass, it->second.equippedItemSubClassMask,
+                                       it->second.equippedItemInventoryTypes, targetInfo->itemClass,
+                                       targetInfo->subClass, targetInfo->inventoryType)) {
+            cancelItemTargeting();
+            if (auto* spells = owner_.getSpellHandler()) spells->reportLocalCastFailure(pending.spellId, 0x0c);
+            return;
+        }
+    }
+
+    // Prospecting (effect 127) wants an item flagged prospectable (0x40000) and
+    // milling (158) one flagged millable (0x20000000); anything else is the
+    // cast's own failure before it is sent - SPELL_FAILED_CANT_BE_- PROSPECTED
+    // (0x11) or _MILLED (0x10).
+    {
+        const auto& cache = owner_.spellNameCacheRef();
+        const uint32_t targetEntry = owner_.getItemEntryByGuid(targetItemGuid);
+        const auto* targetInfo = targetEntry ? owner_.getItemInfo(targetEntry) : nullptr;
+        if (const auto it = cache.find(pending.spellId); it != cache.end() && targetInfo && targetInfo->valid) {
+            uint8_t refusal = 0;
+            for (uint32_t effect : it->second.effectIds) {
+                if (effect == 127 && (targetInfo->itemFlags & 0x40000u) == 0) refusal = 0x11;
+                if (effect == 158 && (targetInfo->itemFlags & 0x20000000u) == 0) refusal = 0x10;
+            }
+            // As the class check above: the client says it through the client
+            // alike, and the cursor goes down for each.
+            if (refusal != 0) {
+                cancelItemTargeting();
+                if (auto* spells = owner_.getSpellHandler()) spells->reportLocalCastFailure(pending.spellId, refusal);
+                return;
+            }
         }
     }
 
@@ -2099,7 +3372,9 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
             (targetInfo->itemClass == kItemClassWeapon ||
              targetInfo->itemClass == kItemClassArmor);
         if (!canDisenchant) {
-            owner_.raiseUiError("Item cannot be disenchanted");
+            // The server's answer to the cast, said before it is sent:
+            // SPELL_FAILED_CANT_BE_DISENCHANTED, on screen like any failed cast.
+            owner_.raiseUiError(uiText("SPELL_FAILED_CANT_BE_DISENCHANTED", "Item cannot be disenchanted"));
             return;
         }
 
@@ -2114,20 +3389,30 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
         return;
     }
 
-    // Something permanent is already on it, and applying this destroys it.
-    //
-    // Only the permanent slot. A weapon carrying a sharpening stone is not
-    // warned about, because the temporary slot is minutes of a stone rather
-    // than an enchanter, and naming a permanent enchant that is not being
-    // replaced would be a warning about the wrong thing.
-    if (!confirmed && !destroysTarget) {
-        // Enchanting an unbound item binds it. Same family as the equip, use
-        // and loot warnings, and the one of the five that was missed: the
-        // interface has raised BIND_ENCHANT for it all along and nothing ever
-        // fired it.
+    // Something is already on it, and applying this takes its place.
+    // askReplace: the item-enchant cast with its third argument set passes the
+    // bind, refund and bound-tradeable questions and still asks the replace
+    // one.
+    if ((!confirmed || askReplace) && !destroysTarget) {
+        // An enchant that binds (SpellItemEnchantment Flags 0x1) going onto an
+        // item not bound yet asks BIND_ENCHANT first: for each enchanting
+        // effect (53, 54, 156) by its EffectMiscValue, not for a template with
+        // 0x2000, and only for an item with an InventoryType - whatever its
+        // bind type.
         const uint32_t targetEntry = owner_.getItemEntryByGuid(targetItemGuid);
         const auto* targetInfo = targetEntry ? owner_.getItemInfo(targetEntry) : nullptr;
-        if (targetInfo && targetInfo->bindType == 2 &&
+        // A template with 0x2000 is asked none of the four questions.
+        const bool asksNothing = targetInfo && targetInfo->valid && (targetInfo->itemFlags & 0x2000u) != 0;
+        bool bindingEnchant = false;
+        if (const auto it = owner_.spellNameCacheRef().find(pending.spellId); it != owner_.spellNameCacheRef().end())
+            for (int i = 0; i < 3 && !bindingEnchant; ++i) {
+                const uint32_t effect = it->second.effectIds[i];
+                if ((effect == 53 || effect == 54 || effect == 156) &&
+                    owner_.enchantSoulbinds(it->second.effectMiscValues[i]))
+                    bindingEnchant = true;
+            }
+        if (!confirmed && bindingEnchant && !asksNothing && targetInfo && targetInfo->valid &&
+            targetInfo->inventoryType != 0 &&
             !owner_.isItemSoulbound(targetItemGuid)) {
             pendingItemTarget_.reset();
             pendingEnchant_ = PendingEnchant{.active = true, .targetItemGuid = targetItemGuid, .request = pending};
@@ -2136,18 +3421,94 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
             return;
         }
 
+        // An enchant on an item that can still be handed back asks first: one
+        // bought within the refund window, for a permanent enchant, raises
+        // END_REFUND with 1; one bound but still tradeable (ITEM_FIELD_FLAGS
+        // 0x1 with 0x100), END_BOUND_TRADEABLE with "itemenchant" - for the
+        // cursor's waiting spell as for an item's use: the client has only that
+        // literal, and EndBoundTradeable answers it, the replace question still
+        // to come. Only for an enchanting spell - effects 53, 54 and 156 - and
+        // before the replace question.
+        bool enchanting = false, temporary = false;
+        {
+            const auto& cache = owner_.spellNameCacheRef();
+            if (auto it = cache.find(pending.spellId); it != cache.end()) {
+                for (uint32_t effect : it->second.effectIds) {
+                    if (effect == 53 || effect == 156) enchanting = true;
+                    if (effect == 54) enchanting = temporary = true;
+                }
+            }
+        }
+        if (enchanting && !confirmed && !asksNothing) {
+            // The window is two hours of played time (0x1c20 s), as
+            // noteMailAttachRefundable counts it.
+            const auto* refund = owner_.getItemRefundInfo(targetItemGuid);
+            if (!temporary && refund && owner_.itemRefundLeft(targetItemGuid) > 0) {
+                pendingItemTarget_.reset();
+                pendingEnchant_ = PendingEnchant{.active = true, .targetItemGuid = targetItemGuid, .request = pending};
+                if (owner_.addonEventCallbackRef())
+                    owner_.addonEventCallbackRef()("END_REFUND", {"1"});
+                return;
+            }
+            // Bound and still tradeable: the server takes 0x100 away when the
+            // trade window closes. A temporary enchant asks only when it binds,
+            // which none here is known to.
+            const uint32_t flags = owner_.getItemFieldFlags(targetItemGuid);
+            if (!temporary && (flags & 0x1u) && (flags & 0x100u)) {
+                pendingItemTarget_.reset();
+                pendingEnchant_ = PendingEnchant{.active = true, .targetItemGuid = targetItemGuid, .request = pending};
+                if (owner_.addonEventCallbackRef())
+                    owner_.addonEventCallbackRef()("END_BOUND_TRADEABLE", {"itemenchant"});
+                return;
+            }
+        }
+
+        // An enchant that gives a use spell (Effect 7 with a spell) going onto
+        // an item whose template has a use spell of its own, and no enchant on
+        // it that gives one, is refused here - SPELL_FAILED_ON_USE_ENCHANT
+        // (0xaa), nothing sent.
+        if (!asksNothing && targetInfo && targetInfo->valid) {
+            bool templateUse = false;
+            for (const auto& sp : targetInfo->spells)
+                if (sp.spellId != 0 && sp.spellTrigger == 0) templateUse = true;
+            bool enchantUse = false;
+            if (templateUse) {
+                if (const auto it = owner_.onlineItemsRef().find(targetItemGuid); it != owner_.onlineItemsRef().end())
+                    for (const uint32_t id : it->second.enchantIds)
+                        if (enchantGivesUseSpell(owner_, id)) enchantUse = true;
+            }
+            bool incomingUse = false;
+            if (templateUse && !enchantUse)
+                if (const auto it = owner_.spellNameCacheRef().find(pending.spellId); it != owner_.spellNameCacheRef().end())
+                    for (int i = 0; i < 3; ++i) {
+                        const uint32_t effect = it->second.effectIds[i];
+                        if ((effect == 53 || effect == 54 || effect == 156) &&
+                            enchantGivesUseSpell(owner_, it->second.effectMiscValues[i]))
+                            incomingUse = true;
+                    }
+            if (incomingUse) {
+                cancelItemTargeting();
+                if (auto* spells = owner_.getSpellHandler()) spells->reportLocalCastFailure(pending.spellId, 0xaa);
+                return;
+            }
+        }
+
+        // What it replaces, by the names of both enchants; an enchant the client
+        // has no row of is not asked about.
         const auto enchants = owner_.getItemEnchantIds(targetItemGuid);
-        if (enchants.first != 0) {
+        ReplacedEnchant replaced;
+        if (const auto it = owner_.spellNameCacheRef().find(pending.spellId); it != owner_.spellNameCacheRef().end())
+            for (int i = 0; i < 3 && !replaced.asks(); ++i)
+                replaced = replacedEnchant(it->second.effectIds[i], it->second.effectMiscValues[i], enchants.first,
+                                           enchants.second);
+        const std::string existing = replaced.asks() ? owner_.getEnchantName(replaced.existing) : std::string();
+        const std::string incoming = replaced.asks() ? owner_.getEnchantName(replaced.incoming) : std::string();
+        if (!asksNothing && !existing.empty() && !incoming.empty()) {
             // Taken out of the parked slot entirely: see PendingEnchant.
             pendingItemTarget_.reset();
             pendingEnchant_ = PendingEnchant{.active = true, .targetItemGuid = targetItemGuid, .request = pending};
-            const std::string existing = owner_.getEnchantName(enchants.first);
-            if (owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()(
-                    "REPLACE_ENCHANT",
-                    {existing.empty() ? std::string("an enchantment") : existing,
-                     pending.itemName});
-            }
+            if (owner_.addonEventCallbackRef())
+                owner_.addonEventCallbackRef()("REPLACE_ENCHANT", {existing, incoming});
             return;
         }
     }
@@ -2155,20 +3516,17 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
     pendingItemTarget_.reset();
 
     if (pending.fromSpell) {
-        auto packet = owner_.getPacketParsers()
-            ? owner_.getPacketParsers()->buildCastSpellOnItem(pending.spellId, targetItemGuid)
-            : CastSpellPacket::buildItemTarget(pending.spellId, targetItemGuid, 0);
-        owner_.getSocket()->send(packet);
+        // As for any cast: the record's own count, pending,
+        // UNIT_SPELLCAST_SENT, the global cooldown (was count 0, nothing kept).
+        if (auto* spells = owner_.getSpellHandler()) {
+            spells->castSpellAtItem(pending.spellId, targetItemGuid);
+        } else {
+            owner_.getSocket()->send(CastSpellPacket::buildItemTarget(pending.spellId, targetItemGuid, 0));
+        }
         LOG_INFO("Casting ", pending.itemName, " (spell ", pending.spellId, ") on item 0x",
                  std::hex, targetItemGuid, std::dec);
         return;
     }
-    // Applying to itself is never valid and the server would silently drop it.
-    if (targetItemGuid == pending.itemGuid) {
-        owner_.addSystemChatMessage("You cannot apply " + pending.itemName + " to itself.");
-        return;
-    }
-
     sendUseItem(pending.bag, pending.slot, pending.itemGuid, pending.spellId, 0, targetItemGuid);
 }
 
@@ -2240,25 +3598,76 @@ void InventoryHandler::useItemInBag(int bagIndex, int slotIndex, bool confirmed,
                     unitTarget);
 }
 
-void InventoryHandler::placeGlyphFromBag(uint8_t wireBag, uint8_t wireSlot,
-                                         uint32_t socketIndex) {
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    // The server refuses the whole use when the index is past the last socket,
-    // so a bad one loses the item use as well as the placement.
-    if (socketIndex >= 6) return;
-    auto packet = UseItemPacket::build(wireBag, wireSlot, /*itemGuid=*/0,
-                                       /*spellId=*/0, /*targetGuid=*/0,
-                                       /*itemTargetGuid=*/0, /*gameObjectGuid=*/0,
-                                       socketIndex);
-    LOG_INFO("placeGlyphFromBag: bag=", (int)wireBag, " slot=", (int)wireSlot,
-             " socket=", socketIndex);
+bool InventoryHandler::isAwaitingGlyphTarget() const {
+    if (!pendingGlyphTarget_) return false;
+    if (owner_.getState() != WorldState::IN_WORLD) {
+        pendingGlyphTarget_.reset();
+        return false;
+    }
+    return true;
+}
+
+uint32_t InventoryHandler::getPendingGlyphSpellId() const {
+    return isAwaitingGlyphTarget() ? pendingGlyphTarget_->spellId : 0;
+}
+
+void InventoryHandler::cancelGlyphTargeting() {
+    pendingGlyphTarget_.reset();
+}
+
+bool InventoryHandler::placePendingGlyph(uint32_t socketIndex) {
+    if (!isAwaitingGlyphTarget() || !owner_.getSocket()) return false;
+    const PendingItemTarget pending = *pendingGlyphTarget_;
+    const auto& cache = owner_.spellNameCacheRef();
+    const auto it = cache.find(pending.spellId);
+    if (it == cache.end()) return false;
+    owner_.ensureGlyphPropertiesLoaded();
+    glyph_socket::Sockets sockets;
+    if (!owner_.getGlyphSocketFields(sockets.slotIds, sockets.glyphs, sockets.enabledMask)) {
+        return false;
+    }
+    const uint8_t result = glyph_socket::placement(
+        it->second.effectIds, it->second.effectMiscValues, static_cast<int>(socketIndex), sockets,
+        [this](uint32_t id, uint32_t& type) { return owner_.getGlyphPropertiesType(id, type); },
+        [this](uint32_t id, uint32_t& type) { return owner_.getGlyphSlotType(id, type); });
+    pendingGlyphTarget_.reset();
+    if (result != glyph_socket::kResultOk) {
+        // Through the cast's failure, which drops the spell.
+        if (auto* spells = owner_.getSpellHandler()) spells->reportLocalCastFailure(pending.spellId, result);
+        return false;
+    }
+    // The socket is the use's glyph index, and the cast is aimed at a glyph
+    // socket.
+    auto* spells = owner_.getSpellHandler();
+    const uint8_t castCount = spells ? spells->nextCastCount() : 0;
+    auto packet = UseItemPacket::build(pending.bag, pending.slot, pending.itemGuid, pending.spellId,
+                                       0, 0, 0, socketIndex, glyph_socket::kTargetFlagGlyph, castCount);
+    LOG_INFO("Placing glyph: bag=", static_cast<int>(pending.bag), " slot=",
+             static_cast<int>(pending.slot), " spell=", pending.spellId, " socket=", socketIndex);
     owner_.getSocket()->send(packet);
+    // A pending cast with its item, as sendUseItem.
+    if (spells) spells->itemUseSent(castCount, pending.spellId, 0, pending.itemGuid);
+    if (spells) spells->sayCurrentCastChanged(owner_.getPlayerGuid(), castCount);
+    return true;
+}
+
+void InventoryHandler::beginOpenItem(uint64_t itemGuid) {
+    // The open loot let go, and whether what the item holds is taken at once;
+    // the item is the asked loot from now on (+0x18e0), which its loot answer
+    // must name. A wrapped gift asks no loot: itemGuid 0.
+    closeLoot();
+    autoLoot_ = owner_.clickAutoLoots();
+    if (itemGuid != 0) pendingLootGuid_ = itemGuid;
 }
 
 void InventoryHandler::openItemBySlot(int backpackIndex) {
     if (backpackIndex < 0 || backpackIndex >= owner_.inventoryRef().getBackpackSize()) return;
-    if (owner_.inventoryRef().getBackpackSlot(backpackIndex).empty()) return;
+    const auto& slot = owner_.inventoryRef().getBackpackSlot(backpackIndex);
+    if (slot.empty()) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    uint64_t itemGuid = slot.item.guid;
+    if (itemGuid == 0) itemGuid = owner_.backpackSlotGuidsRef()[backpackIndex];
+    beginOpenItem(itemGuid);
     auto packet = OpenItemPacket::build(0xFF, static_cast<uint8_t>(Inventory::NUM_EQUIP_SLOTS + backpackIndex));
     LOG_INFO("openItemBySlot: CMSG_OPEN_ITEM bag=0xFF slot=", (Inventory::NUM_EQUIP_SLOTS + backpackIndex));
     owner_.getSocket()->send(packet);
@@ -2267,9 +3676,18 @@ void InventoryHandler::openItemBySlot(int backpackIndex) {
 void InventoryHandler::openItemInBag(int bagIndex, int slotIndex) {
     if (bagIndex < 0 || bagIndex >= owner_.inventoryRef().NUM_BAG_SLOTS) return;
     if (slotIndex < 0 || slotIndex >= owner_.inventoryRef().getBagSize(bagIndex)) return;
-    if (owner_.inventoryRef().getBagSlot(bagIndex, slotIndex).empty()) return;
+    const auto& slot = owner_.inventoryRef().getBagSlot(bagIndex, slotIndex);
+    if (slot.empty()) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     uint8_t wowBag = static_cast<uint8_t>(Inventory::FIRST_BAG_EQUIP_SLOT + bagIndex);
+    uint64_t itemGuid = slot.item.guid;
+    if (const uint64_t bagGuid = owner_.equipSlotGuidsRef()[Inventory::FIRST_BAG_EQUIP_SLOT + bagIndex];
+        itemGuid == 0 && bagGuid != 0) {
+        auto it = owner_.containerContentsRef().find(bagGuid);
+        if (it != owner_.containerContentsRef().end() && slotIndex < static_cast<int>(it->second.numSlots))
+            itemGuid = it->second.slotGuids[slotIndex];
+    }
+    beginOpenItem(itemGuid);
     auto packet = OpenItemPacket::build(wowBag, static_cast<uint8_t>(slotIndex));
     LOG_INFO("openItemInBag: CMSG_OPEN_ITEM bag=", (int)wowBag, " slot=", slotIndex);
     owner_.getSocket()->send(packet);
@@ -2299,13 +3717,12 @@ void InventoryHandler::readItemBySlot(int backpackIndex) {
     uint64_t itemGuid = owner_.backpackSlotGuidsRef()[backpackIndex];
     if (itemGuid == 0) itemGuid = owner_.resolveOnlineItemGuid(slot.item.itemId);
 
-    owner_.bookPagesRef().clear();
     owner_.setBookTitle(info ? info->name : std::string());
     owner_.setBookMaterial(info ? info->pageMaterial : 0u);
     auto readPacket = ReadItemPacket::build(0xFF, static_cast<uint8_t>(Inventory::NUM_EQUIP_SLOTS + backpackIndex));
     owner_.getSocket()->send(readPacket);
-    auto pagePacket = PageTextQueryPacket::build(pageTextId, itemGuid != 0 ? itemGuid : owner_.getPlayerGuid());
-    owner_.getSocket()->send(pagePacket);
+    // The reading window opens with the item.
+    owner_.openBook(pageTextId, itemGuid);
     LOG_INFO("readItemBySlot: CMSG_READ_ITEM pageTextId=", pageTextId,
              " bag=0xFF slot=", (Inventory::NUM_EQUIP_SLOTS + backpackIndex));
 }
@@ -2337,13 +3754,12 @@ void InventoryHandler::readItemInBag(int bagIndex, int slotIndex) {
     if (itemGuid == 0) itemGuid = owner_.resolveOnlineItemGuid(slot.item.itemId);
 
     uint8_t wowBag = static_cast<uint8_t>(Inventory::FIRST_BAG_EQUIP_SLOT + bagIndex);
-    owner_.bookPagesRef().clear();
     owner_.setBookTitle(info ? info->name : std::string());
     owner_.setBookMaterial(info ? info->pageMaterial : 0u);
     auto readPacket = ReadItemPacket::build(wowBag, static_cast<uint8_t>(slotIndex));
     owner_.getSocket()->send(readPacket);
-    auto pagePacket = PageTextQueryPacket::build(pageTextId, itemGuid != 0 ? itemGuid : owner_.getPlayerGuid());
-    owner_.getSocket()->send(pagePacket);
+    // The reading window opens with the item.
+    owner_.openBook(pageTextId, itemGuid);
     LOG_INFO("readItemInBag: CMSG_READ_ITEM pageTextId=", pageTextId,
              " bag=", static_cast<int>(wowBag), " slot=", slotIndex);
 }
@@ -2366,16 +3782,16 @@ void InventoryHandler::destroyItem(uint8_t bag, uint8_t slot, uint8_t count) {
 }
 
 void InventoryHandler::splitItemTo(uint8_t srcBag, uint8_t srcSlot,
-                                   uint8_t dstBag, uint8_t dstSlot, uint8_t count) {
+                                   uint8_t dstBag, uint8_t dstSlot, uint32_t count) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     if (count == 0) return;
     LOG_INFO("splitItem: src(bag=", (int)srcBag, " slot=", (int)srcSlot,
-             ") count=", (int)count, " -> dst(bag=", (int)dstBag,
+             ") count=", count, " -> dst(bag=", (int)dstBag,
              " slot=", (int)dstSlot, ")");
-    owner_.getSocket()->send(SplitItemPacket::build(srcBag, srcSlot, dstBag, dstSlot, count));
+    owner_.getSocket()->send(SplitItemPacket::build(srcBag, srcSlot, dstBag, dstSlot, count, !isPreWotlk()));
 }
 
-void InventoryHandler::splitItem(uint8_t srcBag, uint8_t srcSlot, uint8_t count) {
+void InventoryHandler::splitItem(uint8_t srcBag, uint8_t srcSlot, uint32_t count) {
     // No destination given: the first free slot, which is what this client's
     // own bag window means by a split. The interface means something else and
     // says where it wants it - see splitItemTo.
@@ -2398,27 +3814,153 @@ void InventoryHandler::splitItem(uint8_t srcBag, uint8_t srcSlot, uint8_t count)
     owner_.raiseUiError("Cannot split: no free inventory slots.");
 }
 
+void InventoryHandler::playItemSound(uint32_t displayInfoId, int which) {
+    if (auto* ac = owner_.services().audioCoordinator)
+        if (auto* sfx = ac->getUiSoundManager()) sfx->playItemSound(displayInfoId, which);
+}
+
+void InventoryHandler::triggerItemPushTutorials(uint64_t receiver, const ItemQueryResponseData& info,
+                                                uint8_t bagSlot, uint32_t slot) {
+    // Only for a receiver this client knows.
+    const bool self = receiver == owner_.getPlayerGuid();
+    if (!self && !owner_.getEntityManager().getEntity(receiver)) return;
+    ItemPushTutorialInput in;
+    in.self = self;
+    in.itemId = info.entry;
+    in.itemClass = info.itemClass;
+    in.subClass = info.subClass;
+    in.inventoryType = info.inventoryType;
+    for (const auto& sp : info.spells) {
+        if (sp.spellId != 0 && sp.spellTrigger == 0) in.hasUseSpell = true;
+    }
+    in.bagSlot = bagSlot;
+    in.slot = slot;
+    in.playerLevel = owner_.getPlayerLevel();
+    in.playerClass = owner_.getPlayerClass();
+    in.equipTutorialSeen = owner_.tutorials().flagged(0x37);
+    for (uint32_t id : itemPushTutorials(in)) owner_.triggerTutorial(id);
+    // The item's put-down sound as it arrives in the player's bags.
+    if (self) playItemSound(info.displayInfoId, 1);
+    // From the container slot's handler: an item of a totem category arriving
+    // while that element's totem bar list holds spells triggers tutorial 0x2e.
+    if (self && info.totemCategory != 0) {
+        const uint32_t mask = totem_bar::elementMask(info.totemCategory);
+        auto* sh = owner_.getSpellHandler();
+        for (int e = 0; sh && e < totem_bar::kElements; ++e) {
+            if ((mask & (1u << e)) != 0 && !sh->multiCastSpells(e).empty()) {
+                owner_.triggerTutorial(0x2e);
+                break;
+            }
+        }
+        // The client ends with the bar's update.
+        if (sh && mask != 0) sh->updateMultiCastBar();
+    }
+}
+
 void InventoryHandler::fireBagUpdates() {
     auto& fire = owner_.addonEventCallbackRef();
     if (!fire) return;
-    // Every bag, because the callers that reach here know the inventory changed
-    // without always knowing which bag it was, and an interface that redraws a
-    // bag it did not need to is cheaper than one that never redraws at all.
+    // What differs from what was told last, as the client tells the bag an
+    // item is in (inventory_change.hpp): the callers that reach here know the
+    // inventory changed without knowing where. The bank's own twenty-eight
+    // slots are not here: they are told through PLAYERBANKSLOTS_CHANGED.
+    const InventoryChange change =
+        inventoryChange(announcedInventory_, owner_.inventoryRef(), isActiveExpansion("wotlk"));
+    if (!change.any()) return;
+    diffTold_.merge(change);
+    announcedInventory_ = owner_.inventoryRef();
+    announceInventoryChange(change);
+}
+
+void InventoryHandler::announceItemDestroyed(uint64_t itemGuid) {
+    // Worn, a worn bag or in one, or the ammunition. No BAG_UPDATE of its own -
+    // the bag's slot field says that. Older layouts tell a worn slot's change
+    // from the diff (inventoryChange) instead. In the bank, its slot or its
+    // bag's slot says PLAYERBANKSLOTS_CHANGED there (the same routine's bank
+    // branch).
+    auto& fire = owner_.addonEventCallbackRef();
+    if (!fire || !isActiveExpansion("wotlk")) return;
+    const InventoryChange place = placeOfItem(owner_.inventoryRef(), itemGuid, owner_.getAmmoId());
+    for (const int slot : place.bankSlotNumbers()) fire("PLAYERBANKSLOTS_CHANGED", {std::to_string(slot)});
+    if (place.worn) fire("UNIT_INVENTORY_CHANGED", {"player"});
+}
+
+void InventoryHandler::announceItemChanged(uint64_t itemGuid) {
+    // An item of the player's that is in one of the trade window's own slots
+    // says TRADE_PLAYER_ITEM_CHANGED with that slot + 1, before the bags hear
+    // of it.
+    if (itemGuid != 0 && owner_.addonEventCallbackRef()) {
+        for (size_t slot = 0; slot < myTradeItemGuids_.size(); ++slot) {
+            if (myTradeItemGuids_[slot] != itemGuid) continue;
+            owner_.addonEventCallbackRef()("TRADE_PLAYER_ITEM_CHANGED", {std::to_string(slot + 1)});
+            break;
+        }
+    }
+    // One BAG_UPDATE per bag: the rebuild just before this told the bags whose
+    // slots show something else (a stack count among them), and the client's handler
+    // says the item's bag once.
+    InventoryChange change = placeOfItem(owner_.inventoryRef(), itemGuid, owner_.getAmmoId());
+    // Not consumed: several items of one batch follow the same rebuild, which
+    // starts it afresh (rebuildOnlineInventory).
+    change.dropBagsTold(diffTold_);
+    if (change.any()) announceInventoryChange(change);
+}
+
+uint64_t InventoryHandler::currencySignatureNow() const {
+    uint64_t signature = 0;
+    // The slots the inventory model holds (bags, backpack, keyring, worn, bank)
+    // - an item of class 10 there is what the client asks about. The currency
+    // token slots are not among them: their own change raises the event where
+    // the player's fields are read (EntityController, T611), and counting their
+    // objects here said it again a bag change late.
+    const Inventory& inv = owner_.inventoryRef();
+    const auto add = [&](const ItemSlot& s) {
+        const ItemDef& item = s.item;
+        if (item.itemId == 0) return;
+        const auto* info = owner_.getItemInfo(item.itemId);
+        if (!info || info->itemClass != 10) return;
+        signature = signature * 1099511628211ull ^ (item.guid + (uint64_t(item.itemId) << 32) + item.stackCount);
+    };
+    for (int i = 0; i < Inventory::BACKPACK_SLOTS; ++i) add(inv.getBackpackSlot(i));
+    for (int i = 0; i < Inventory::KEYRING_SLOTS; ++i) add(inv.getKeyringSlot(i));
+    for (int i = 0; i < Inventory::NUM_EQUIP_SLOTS; ++i) add(inv.getEquipSlot(static_cast<EquipSlot>(i)));
+    for (int b = 0; b < Inventory::NUM_BAG_SLOTS; ++b)
+        for (int i = 0; i < inv.getBagSize(b); ++i) add(inv.getBagSlot(b, i));
+    for (int i = 0; i < Inventory::BANK_SLOTS; ++i) add(inv.getBankSlot(i));
+    for (int b = 0; b < Inventory::BANK_BAG_SLOTS; ++b)
+        for (int i = 0; i < inv.getBankBagSize(b); ++i) add(inv.getBankBagSlot(b, i));
+    return signature;
+}
+
+void InventoryHandler::announceInventoryChange(const InventoryChange& change) {
+    auto& fire = owner_.addonEventCallbackRef();
+    if (!fire) return;
+    for (const int bag : change.bagNumbers()) fire("BAG_UPDATE", {std::to_string(bag)});
+    // An item's own change in the bank: the bank window's slot (after the bag's
+    // BAG_UPDATE, BankFrame hears no BAG_UPDATE for its own slots).
+    for (const int slot : change.bankSlotNumbers()) fire("PLAYERBANKSLOTS_CHANGED", {std::to_string(slot)});
+    // The character sheet redraws from this one rather than from BAG_UPDATE.
+    if (change.worn) fire("UNIT_INVENTORY_CHANGED", {"player"});
+    // ...and the token counters beside the bags, which no bag event reaches:
+    // MainMenuBar registers BAG_UPDATE but its branch for it only handles the
+    // keyring, and the branch that calls TokenFrame_Update and
+    // BackpackTokenFrame_Update at all answers KNOWN_CURRENCY_TYPES_UPDATE or
+    // CURRENCY_DISPLAY_UPDATE (mainmenubar.lua:193,225-234). The client raises
+    // 605 alongside the slot repaint from its container-slot handler, so a stack
+    // spent or looted moves the number beside the bags in the same breath. The
+    // same raise goes out from the field path, where a container's slots changed
+    // on their own; this is the path where the model did.
     //
-    // Every bag means the seven bank bags as well. The interface numbers them
-    // straight after the four worn ones - NUM_BAG_SLOTS + 1 upward - and each
-    // bank bag's frame redraws from BAG_UPDATE carrying its own number, exactly
-    // as a worn bag's does. Stopping at four left them out, so an item moved
-    // into or out of a purchased bank bag sat on screen where it had been until
-    // the bank was closed and reopened. The bank's own twenty-eight slots are
-    // not here: they are player fields rather than a container, and they are
-    // told through PLAYERBANKSLOTS_CHANGED.
-    constexpr int kLastWornBag = game::Inventory::NUM_BAG_SLOTS;          // 1..4
-    const int kLastBankBag = kLastWornBag + game::slots::bankBagCount();  // 5..11, or 5..10
-    for (int bag = 0; bag <= kLastBankBag; ++bag) fire("BAG_UPDATE", {std::to_string(bag)});
-    // The character sheet redraws from this one rather than from BAG_UPDATE, so
-    // both go out together - equipping something changes a bag and a slot.
-    fire("UNIT_INVENTORY_CHANGED", {"player"});
+    // Only when a currency moved, as the client asks only when an item of class
+    // 10 is on either side of the change: every bag refresh raising it rebuilt
+    // the currency list several times over for a potion drunk. What the player
+    // holds of class-10 items is summed into one signature, and the event goes
+    // out when that changes.
+    const uint64_t signature = currencySignatureNow();
+    if (signature != currencySignature_) {
+        currencySignature_ = signature;
+        fire("CURRENCY_DISPLAY_UPDATE", {});
+    }
     // An open trade skill window is looking at the bags too, and it does not
     // watch them: TradeSkillFrame_OnLoad registers TRADE_SKILL_UPDATE,
     // TRADE_SKILL_FILTER_UPDATE, UNIT_PORTRAIT_UPDATE and
@@ -2428,24 +3970,10 @@ void InventoryHandler::fireBagUpdates() {
     // numbers that never moved, until the window was closed and reopened.
     //
     // It also releases the row list, whose canMake comes from the same bag
-    // counts and is otherwise held between redraws.
+    // counts and is otherwise held between redraws. Closed, the rows are let go
+    // all the same.
     if (owner_.isCraftingWindowOpen()) fire("TRADE_SKILL_UPDATE", {});
-    // The first few only: enough to tell "the event never goes out" from "it
-    // goes out and the interface ignores it", without a line every time the
-    // inventory is rebuilt.
-    // Rate-limited rather than counted: the first few are the inventory being
-    // loaded at startup, and capping the count spent them all there - leaving
-    // nothing to say for the drag that prompted the question.
-    static double lastSaid = 0.0;
-    // ...and an end to it. The rate limit keeps the startup burst from
-    // spending the count, and the budget keeps a session of looting from
-    // writing this every two seconds until the player logs out.
-    static core::LogBudget bagUpdateBudget(8, "BAG_UPDATE + UNIT_INVENTORY_CHANGED");
-    const double now = core::appTimeSeconds();
-    if (now - lastSaid > 2.0 && bagUpdateBudget.take()) {
-        lastSaid = now;
-        LOG_WARNING("BAG_UPDATE + UNIT_INVENTORY_CHANGED fired");
-    }
+    else if (auto* spells = owner_.getSpellHandler()) spells->tradeSkillsChanged();
 }
 
 /// Read and write a model slot by the wire's numbering.
@@ -2487,11 +4015,42 @@ bool InventoryHandler::writeWireSlot(uint8_t container, uint8_t slot,
 
 void InventoryHandler::swapContainerItems(uint8_t srcBag, uint8_t srcSlot,
                                           uint8_t dstBag, uint8_t dstSlot,
-                                          bool applyLocally) {
+                                          bool applyLocally, bool confirmed) {
     if (!owner_.getSocket() || !owner_.getSocket()->isConnected()) return;
+
+    // Dropping something onto the character asks the same question as equipping
+    // it, and under the same name. SwapItems looks at
+    // whichever side of the exchange is *not* on the character - the item being
+    // carried - and asks two things of its record: that the bond type be 2,
+    // bind when equipped, and that CanUseItem say it is not
+    // already bound. When both hold it parks the pair of positions in the
+    // pending-equip queue and fires EQUIP_BIND_CONFIRM (0x10f) with the queue's
+    // index, and puts nothing on the wire.
+    //
+    // "On the character" is a slot of the player's own below 0x17 - the 19
+    // equipment slots and the 4 bag-bar slots - or a bank bag slot, 0x43..0x49,
+    // and the client tests both sides: an equipped piece dragged onto a bag slot
+    // holding a bind-on-equip item equips that item just as surely as the other
+    // way round, and asks about it. Both on the character, or neither, asks
+    // nothing.
+    const bool srcWorn = slots::isCharacterPosition(srcBag, srcSlot);
+    const bool dstWorn = slots::isCharacterPosition(dstBag, dstSlot);
+    if (!confirmed && srcWorn != dstWorn) {
+        ItemDef carried;
+        const bool read = dstWorn ? readWireSlot(srcBag, srcSlot, carried) : readWireSlot(dstBag, dstSlot, carried);
+        if (read && carried.wouldBindOnEquip() && usableForBindPrompt(owner_, carried.itemId)) {
+            // The client parks either verb's move in the one queue.
+            parkPendingMove({.swap = PendingSwap{.active = true, .fromBag = srcBag, .fromSlot = srcSlot,
+                                                 .toBag = dstBag, .toSlot = dstSlot,
+                                                 .applyLocally = applyLocally}},
+                            "EQUIP_BIND_CONFIRM");
+            return;
+        }
+    }
+
     LOG_INFO("swapContainerItems: src(bag=", (int)srcBag, " slot=", (int)srcSlot,
              ") -> dst(bag=", (int)dstBag, " slot=", (int)dstSlot, ")");
-    auto packet = SwapItemPacket::build(dstBag, dstSlot, srcBag, srcSlot);
+    auto packet = SwapItemPacket::buildFor(dstBag, dstSlot, srcBag, srcSlot);
     owner_.getSocket()->send(packet);
 
     // Moved here as well as sent, which swapBagSlots directly below has always
@@ -2535,21 +4094,11 @@ void InventoryHandler::swapBagSlots(int srcBagIndex, int dstBagIndex) {
     owner_.inventoryRef().setEquipSlot(dstEquip, srcItem);
     owner_.inventoryRef().swapBagContents(srcBagIndex, dstBagIndex);
 
-    // A bag that moved takes its window with it, which is what the real client
-    // does and what ContainerFrame_OnEvent is written for: BAG_CLOSED carrying
-    // the bag's number hides that frame. Nothing was said here at all, so a bag
-    // rearranged on the bar while its window was open left the window standing
-    // over contents that had moved to the other bag - and clicking a slot in it
-    // acted on the container the frame still named. Closing both and reopening
-    // was the only way to move anything again.
+    // A bag that moved takes its window with it: BAG_CLOSED for each slot whose
+    // bag left comes from the slots' fields as the realm moves them
+    // (applyInventoryFields), not from here.
     //
-    // The interface numbers a worn bag from one; these indices count from zero.
-    auto& fire = owner_.addonEventCallbackRef();
-    if (fire) {
-        fire("BAG_CLOSED", {std::to_string(srcBagIndex + 1)});
-        fire("BAG_CLOSED", {std::to_string(dstBagIndex + 1)});
-    }
-    // And the bar itself, plus every frame that draws from a bag: the two have
+    // The bar itself, plus every frame that draws from a bag: the two have
     // exchanged contents whether or not either was open.
     fireBagUpdates();
 
@@ -2558,7 +4107,16 @@ void InventoryHandler::swapBagSlots(int srcBagIndex, int dstBagIndex) {
         uint8_t dstSlot = static_cast<uint8_t>(Inventory::FIRST_BAG_EQUIP_SLOT + dstBagIndex);
         LOG_INFO("swapBagSlots: bag ", srcBagIndex, " (slot ", (int)srcSlot,
                  ") <-> bag ", dstBagIndex, " (slot ", (int)dstSlot, ")");
-        auto packet = SwapItemPacket::build(255, dstSlot, 255, srcSlot);
+        // The client chooses its verb by which sides are on the character. Its
+        // tail tests both sides' bag numbers and both sides' guids against the
+        // player's own and only on the character-both-sides path writes
+        // CMSG_SWAP_INV_ITEM (0x10d) - the opcode dword plus exactly two slot
+        // bytes; the second of them is written by a write shared with the
+        // other branch. A bag on either side takes the other leg
+        // instead: four bytes, bag slot bag slot, each bag number read back,
+        // which answers 0xff for a container that is not a bag. Two bag-bar
+        // slots are both the player's: CMSG_SWAP_INV_ITEM (buildFor).
+        auto packet = SwapItemPacket::buildFor(255, dstSlot, 255, srcSlot);
         owner_.getSocket()->send(packet);
     }
 }
@@ -2580,7 +4138,7 @@ void InventoryHandler::unequipToBackpack(EquipSlot equipSlot) {
     LOG_INFO("UnequipToBackpack: equipSlot=", (int)srcSlot,
              " -> backpackIndex=", freeSlot, " (dstSlot=", (int)dstSlot, ")");
 
-    auto packet = SwapItemPacket::build(dstBag, dstSlot, srcBag, srcSlot);
+    auto packet = SwapItemPacket::buildFor(dstBag, dstSlot, srcBag, srcSlot);
     owner_.getSocket()->send(packet);
 }
 
@@ -2638,7 +4196,18 @@ void InventoryHandler::useItemById(uint32_t itemId, uint64_t unitTarget) {
 }
 
 void InventoryHandler::handleListInventory(network::Packet& packet) {
-    if (!ListInventoryParser::parse(packet, currentVendorItems_)) return;
+    ListInventoryData data;
+    data.canRepair = currentVendorItems_.canRepair;
+    if (!ListInventoryParser::parse(packet, data)) return;
+    // Tutorial 0x13 as the merchant's list opens.
+    owner_.triggerTutorial(0x13);
+    // MERCHANT_SHOW opens with the vendor, which first sets it as the
+    // interaction object: the window open with the one before closes - the
+    // merchant's own, MERCHANT_CLOSED, when it is open with that vendor already
+    // - and only then is the list taken.
+    owner_.setInteractionObject(data.vendorGuid);
+    currentVendorItems_ = std::move(data);
+    merchantWaits_.clear();
 
     // Detect repair capability from NPC flags (covers direct vendors without gossip).
     // UNIT_NPC_FLAG_REPAIR = 0x1000.
@@ -2650,7 +4219,7 @@ void InventoryHandler::handleListInventory(network::Packet& packet) {
         }
     }
     vendorWindowOpen_ = true;
-    owner_.closeGossip();
+    if (owner_.isGossipWindowOpen()) owner_.closeGossip();   // if the client has not already
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MERCHANT_SHOW", {});
 
     // Auto-sell grey items
@@ -2707,14 +4276,11 @@ void InventoryHandler::handleListInventory(network::Packet& packet) {
                 }
             }
         }
-        if (itemsSold > 0) {
-            char buf[128];
-            std::snprintf(buf, sizeof(buf),
-                "|cffaaaaaaAuto-sold %d grey item%s for %s.|r",
-                itemsSold, itemsSold == 1 ? "" : "s",
-                game::formatCopperPrice(totalSellPrice).c_str());
-            owner_.addSystemChatMessage(buf);
-        }
+        // Logged rather than said: auto-selling is this client's own, and the
+        // real client has no line for it - "Auto-sold N grey items for X."
+        // was English on any client.
+        if (itemsSold > 0)
+            LOG_INFO("Auto-sold ", itemsSold, " grey item(s) for ", totalSellPrice, " copper");
     }
 
     // Auto-repair
@@ -2729,22 +4295,11 @@ void InventoryHandler::handleListInventory(network::Packet& packet) {
             }
         }
         if (anyDamaged) {
+            // Without a line, as auto-selling: "Auto-repair triggered." was
+            // this client's own English, and the real client has no such
+            // feature to announce.
             repairAll(currentVendorItems_.vendorGuid, false);
-            owner_.addSystemChatMessage("|cffaaaaaaAuto-repair triggered.|r");
         }
-    }
-
-    // Play vendor sound
-    if (owner_.npcVendorCallbackRef() && currentVendorItems_.vendorGuid != 0) {
-        auto entity = owner_.getEntityManager().getEntity(currentVendorItems_.vendorGuid);
-        if (entity && entity->getType() == ObjectType::UNIT) {
-            glm::vec3 pos(entity->getX(), entity->getY(), entity->getZ());
-            owner_.npcVendorCallbackRef()(currentVendorItems_.vendorGuid, pos);
-        }
-    }
-
-    for (const auto& item : currentVendorItems_.items) {
-        owner_.queryItemInfo(item.itemId, 0);
     }
 }
 
@@ -2754,9 +4309,38 @@ void InventoryHandler::handleListInventory(network::Packet& packet) {
 
 void InventoryHandler::handleTrainerList(network::Packet& packet) {
     const bool isClassic = isClassicLikeExpansion();
-    if (!TrainerListParser::parse(packet, currentTrainerList_, isClassic)) return;
+    const uint64_t trainerBefore = trainerWindowOpen_ ? currentTrainerList_.trainerGuid : 0;
+    TrainerListData list;
+    if (!TrainerListParser::parse(packet, list, isClassic)) return;
+    // The client reads the whole list, then shows it only for the trainer
+    // CMSG_TRAINER_LIST asked or the unit whose gossip is held - a gossip
+    // option's answer; any other list is dropped.
+    const auto* quests = owner_.getQuestHandler();
+    if (list.trainerGuid != trainerAsked_ && (!quests || list.trainerGuid != quests->gossipUnit())) {
+        LOG_INFO("Trainer list for 0x", std::hex, list.trainerGuid, std::dec,
+                 " neither asked nor in gossip - dropped");
+        return;
+    }
+    currentTrainerList_ = std::move(list);
+    currentTrainerList_.serial = ++trainerListSerial_;
+    // The client keeps the greeting through the quest text parser for the
+    // active player, so "$gHexenmeister:Hexenmeisterin;" reaches
+    // GetTrainerGreetingText as the word for this character.
+    currentTrainerList_.greeting = resolveTextTokens(currentTrainerList_.greeting, owner_);
     trainerWindowOpen_ = true;
-    owner_.closeGossip();
+    // A trainer other than the one open sets the interaction object, unless it
+    // is the player itself.
+    if (go_interaction::windowSetsInteraction(currentTrainerList_.trainerGuid, trainerBefore,
+                                              owner_.getPlayerGuid())) {
+        owner_.setInteractionObject(currentTrainerList_.trainerGuid, go_interaction::Window::Trainer);
+    }
+    if (owner_.isGossipWindowOpen()) owner_.closeGossip();   // if the client has not already
+    // What the list is built from, before TRAINER_SHOW: the client builds it
+    // and raises the event at the end.
+    owner_.loadSpellNameCache();
+    owner_.loadSkillLineDbc();
+    owner_.loadSkillLineAbilityDbc();
+    categorizeTrainerSpells();
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("TRAINER_SHOW", {});
 
     // At WARNING, and broken down by the three states the panel filters on,
@@ -2774,11 +4358,6 @@ void InventoryHandler::handleTrainerList(network::Packet& packet) {
     LOG_WARNING("Trainer list: ", currentTrainerList_.spells.size(), " spells - ",
                 available, " available, ", unavailable, " unavailable, ",
                 known, " already known");
-
-    owner_.loadSpellNameCache();
-    owner_.loadSkillLineDbc();
-    owner_.loadSkillLineAbilityDbc();
-    categorizeTrainerSpells();
 }
 
 void InventoryHandler::trainSpell(uint32_t spellId) {
@@ -2808,11 +4387,34 @@ void InventoryHandler::trainSpell(uint32_t spellId) {
     LOG_INFO("CMSG_TRAINER_BUY_SPELL sent");
 }
 
+void InventoryHandler::askTrainer(uint64_t guid) {
+    trainerAsked_ = guid;
+    if (trainerWindowOpen_) closeTrainer();
+}
+
 void InventoryHandler::closeTrainer() {
+    // The client does nothing while no trainer is held (its guid already 0):
+    // CloseTrainer from the frame's OnHide after TRAINER_CLOSED hid it raised a
+    // second TRAINER_CLOSED here.
+    if (!trainerWindowOpen_) return;
     trainerWindowOpen_ = false;
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("TRAINER_CLOSED", {});
+    // The guid and the list sizes go; the trainer's type (written only on
+    // open), its greeting and the shown count stay until the world is left
+    // (T471).
+    TrainerListData kept;
+    kept.trainerType = currentTrainerList_.trainerType;
+    kept.greeting = std::move(currentTrainerList_.greeting);
+    currentTrainerList_ = std::move(kept);
+    trainerTabs_.clear();
+}
+
+void InventoryHandler::forgetTrainer() {
+    // Guid, type, sizes and the greeting buffer.
+    trainerWindowOpen_ = false;
     currentTrainerList_ = TrainerListData{};
     trainerTabs_.clear();
+    trainerShownKept_ = 0;
 }
 
 void InventoryHandler::categorizeTrainerSpells() {
@@ -2869,24 +4471,27 @@ void InventoryHandler::categorizeTrainerSpells() {
 void InventoryHandler::openSocketing(uint64_t itemGuid) {
     if (itemGuid == 0) return;
     socketSession_ = SocketSession{};
-    socketSession_.open = true;
-    socketSession_.itemGuid = itemGuid;
 
-    // The template is what carries the socket colours and the bonus. Ask for it
-    // if it has not been seen - the panel redraws on the next SOCKET_INFO_UPDATE
-    // and an item nobody has queried yet would otherwise show no sockets at all.
+    // The window takes the item's record from the cache. An item the client
+    // does not hold, or whose record it has not got, opens nothing:
+    // SOCKET_INFO_CLOSE (0x1e0) instead of SOCKET_INFO_UPDATE (0x1df).
     const auto& online = owner_.onlineItemsRef();
     auto it = online.find(itemGuid);
-    if (it != online.end()) {
-        socketSession_.itemId = it->second.entry;
-        owner_.ensureItemInfo(socketSession_.itemId);
+    const ItemQueryResponseData* record = it != online.end() ? owner_.getItemInfo(it->second.entry) : nullptr;
+    if (!record || !record->valid) {
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("SOCKET_INFO_CLOSE", {});
+        return;
     }
+    socketSession_.open = true;
+    socketSession_.itemGuid = itemGuid;
+    socketSession_.itemId = it->second.entry;
 
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("SOCKET_INFO_UPDATE", {});
 }
 
 void InventoryHandler::closeSocketing() {
-    if (!socketSession_.open) return;
+    // From CloseSocketInfo and the world's end: the item and its gems let go
+    // and SOCKET_INFO_CLOSE (0x1e0), with a window open or not.
     socketSession_ = SocketSession{};
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("SOCKET_INFO_CLOSE", {});
 }
@@ -2911,6 +4516,11 @@ bool InventoryHandler::setSocketGem(int index, uint64_t gemGuid, uint32_t gemIte
     return true;
 }
 
+// AcceptSockets: CMSG_SOCKET_GEMS with the item and the three placed gems when
+// one is placed, and nothing else. The placed gems stay until their objects go
+// (socketObjectGone) - the realm destroys the gems it took; the item's new
+// enchantment fields redraw the window. Clearing them here at once showed a
+// refused socketing as an empty socket.
 void InventoryHandler::acceptSockets() {
     if (!socketSession_.open || socketSession_.itemGuid == 0) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
@@ -2921,14 +4531,48 @@ void InventoryHandler::acceptSockets() {
 
     auto packet = SocketGemsPacket::build(socketSession_.itemGuid, socketSession_.newGemGuid);
     owner_.getSocket()->send(packet);
+}
 
-    // The gems are gone from this client's hands the moment the request leaves.
-    // What comes back is the item's new enchantment fields, which is where the
-    // panel reads a socketed gem from - so clear the pending set and let the
-    // update redraw it as an existing gem rather than a waiting one.
-    socketSession_.newGemGuid = {};
-    socketSession_.newGemItemId = {};
-    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("SOCKET_INFO_UPDATE", {});
+void InventoryHandler::socketObjectGone(uint64_t guid) {
+    if (!socketSession_.open || guid == 0) return;
+    if (guid == socketSession_.itemGuid) {
+        closeSocketing();   // SOCKET_INFO_CLOSE
+        return;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        if (socketSession_.newGemGuid[i] != guid) continue;
+        socketSession_.newGemGuid[i] = 0;
+        socketSession_.newGemItemId[i] = 0;
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("SOCKET_INFO_UPDATE", {});
+        break;
+    }
+}
+
+// The handler of opcode 0x50b reads the guid and four u32 and writes them into
+// the item: each id that is not zero is written into the item's enchantment
+// slots 2-5 (the three sockets and the bonus), then what shows the item is
+// redrawn -
+// the bags, the character sheet, the socketing window. The realm's field update
+// with the same ids comes later and then changes nothing.
+void InventoryHandler::socketGemsResult(uint64_t itemGuid, const std::array<uint32_t, 4>& enchantIds) {
+    auto& items = owner_.onlineItemsRef();
+    const auto it = items.find(itemGuid);
+    if (it == items.end()) return;
+    const uint16_t stackField = fieldIndex(UF::ITEM_FIELD_STACK_COUNT);
+    const auto entity = owner_.getEntityManager().getEntity(itemGuid);
+    for (size_t i = 0; i < enchantIds.size(); ++i) {
+        const uint32_t id = enchantIds[i];
+        if (id == 0) continue;
+        const size_t slot = 2 + i;
+        it->second.enchantIds[slot] = id;
+        if (i < it->second.socketEnchantIds.size()) it->second.socketEnchantIds[i] = id;
+        if (entity && stackField != 0xFFFF)
+            entity->setField(static_cast<uint16_t>(stackField + 8u + 3u * slot), id);
+    }
+    owner_.rebuildOnlineInventory();
+    announceItemChanged(itemGuid);
+    if (socketSession_.open && socketSession_.itemGuid == itemGuid && owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("SOCKET_INFO_UPDATE", {});
 }
 
 // ============================================================
@@ -2936,20 +4580,23 @@ void InventoryHandler::acceptSockets() {
 // ============================================================
 
 void InventoryHandler::openMailbox(uint64_t guid) {
+    // MAIL_SHOW opens with the mailbox, set as the interaction object before
+    // the window takes it: one open with that mailbox already closes first
+    // (MAIL_CLOSED).
+    owner_.setInteractionObject(guid);
     mailboxGuid_ = guid;
     mailboxOpen_ = true;
-    // Through the setter, which is the only thing that says so. Assigning the
-    // member cleared the flag and told nobody: this client's own minimap asks
-    // hasNewMail() again on every frame it draws, so it went out by itself,
-    // and an interface that is told once kept the envelope up for the rest of
-    // the session.
-    setHasNewMail(false);
+    // The time to the next letter is left alone: the envelope goes when the
+    // last unread letter is read.
     selectedMailIndex_ = -1;
     showMailCompose_ = false;
-    clearMailAttachments();
+    // Before MAIL_SHOW: the letter emptied - items, money, COD - and
+    // SEND_MAIL_MONEY_CHANGED, SEND_MAIL_COD_CHANGED, MAIL_SEND_SUCCESS.
+    clearSendMail(true);
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_SHOW", {});
     selectDefaultStationery();
-    refreshMailList();
+    // No list asked for here (T493): the client sends nothing, and the
+    // interface's MAIL_SHOW handler asks through CheckInbox.
 }
 
 void InventoryHandler::selectDefaultStationery() {
@@ -2963,17 +4610,217 @@ void InventoryHandler::selectDefaultStationery() {
     // successfully. So the first letter of a session could never be sent - the
     // button was disabled before it was ever pressed, which is exactly what the
     // input log shows and what "mail not being sent" turned out to be.
+    //
+    // The click is the interface's own - SendMailFrame_Reset ends with it - and
+    // it goes through SelectStationery, so the id it lands on is recorded by the
+    // binding and this side does not have to know which paper that was.
     owner_.runInterfaceCommand(
         "if StationeryPopupFrame and not StationeryPopupFrame.selectedIndex then "
         "StationeryPopupButton_OnClick(nil, 1) end");
 }
 
+bool InventoryHandler::loadStationeryRows() const {
+    if (stationeryRowsLoaded_) return true;
+    auto* am = owner_.services().assetManager;
+    if (!am || !am->isInitialized()) return false;
+    auto dbc = am->loadDBCOptional("Stationery.dbc");
+    // ID, ItemID, art name (a string column), flags. The flags are an int: read
+    // as a string offset they hand back whatever the previous column's name
+    // happens to start with at that number.
+    if (!dbc || !dbc->isLoaded() || dbc->getFieldCount() < 4) return false;
+    stationeryRows_.clear();
+    for (uint32_t r = 0; r < dbc->getRecordCount(); ++r) {
+        StationeryRow row;
+        row.id = dbc->getUInt32(r, 0);
+        row.itemId = dbc->getUInt32(r, 1);
+        row.texture = dbc->getString(r, 2);
+        row.freebie = (dbc->getUInt32(r, 3) & 1u) != 0u;
+        stationeryRows_.push_back(std::move(row));
+    }
+    stationeryRowsLoaded_ = true;
+    return true;
+}
+
+const std::vector<StationeryOption>& InventoryHandler::stationeryOptions() {
+    stationeryOptions_.clear();
+    if (!loadStationeryRows()) return stationeryOptions_;
+
+    for (const StationeryRow& row : stationeryRows_) {
+        StationeryOption o;
+        o.id = row.id;
+        o.itemId = row.itemId;
+        o.texture = row.texture;
+        o.owned = o.itemId != 0 && owner_.getInventory().countItem(o.itemId) > 0;
+        if (!row.freebie && !o.owned) continue;
+
+        // The row is labelled with the item's own name and priced with what a
+        // vendor asks for it. The client asks for that template the way a
+        // tooltip miss does - a paper the player has never seen is named for
+        // the first time in this popup, so the query usually has to be sent.
+        const auto* info = o.itemId ? owner_.getItemInfo(o.itemId) : nullptr;
+        if (!info) {
+            // Once: the bindings read this list several times a frame while the
+            // popup is drawn, and the answer is already on its way.
+            if (o.itemId && stationeryItemsQueried_.insert(o.itemId).second)
+                owner_.queryItemInfo(o.itemId, 0);
+        } else {
+            o.name = info->name;
+            // A paper already in the bags is drawn with no price at all: the
+            // client reads the price off the item record only when both its
+            // counts of that item are zero.
+            o.hasCost = !o.owned;
+            o.cost = info->buyPrice;
+        }
+        stationeryOptions_.push_back(std::move(o));
+    }
+
+    // The client's order: papers already in the bags ahead of those merely
+    // offered, then by the item's name. Ahead of both it puts the rows that
+    // have art, which here is all seven - so that half of the comparison has
+    // nothing to order and is not restated.
+    std::stable_sort(stationeryOptions_.begin(), stationeryOptions_.end(),
+                     [](const StationeryOption& a, const StationeryOption& b) {
+        if (a.owned != b.owned) return a.owned;
+        return a.name < b.name;
+    });
+    return stationeryOptions_;
+}
+
+void InventoryHandler::selectStationery(uint32_t index) {
+    const auto& options = stationeryOptions();
+    selectedStationery_ = (index >= 1 && index <= options.size()) ? options[index - 1].id : 0;
+}
+
+std::optional<std::string> InventoryHandler::stationeryArt(uint32_t id) const {
+    if (id == 0) return std::nullopt;
+    if (!loadStationeryRows()) return std::nullopt;
+    for (const StationeryRow& row : stationeryRows_) {
+        if (row.id == id) return row.texture;
+    }
+    return std::nullopt;
+}
+
 void InventoryHandler::closeMailbox() {
+    // And CloseMail inline: the letter is emptied quietly every time, but
+    // MAIL_CLOSED and the held-over look for mail only with a mailbox held -
+    // the frame's OnHide CloseMail after the event says nothing more.
+    const bool held = mailboxGuid_ != 0;
     mailboxOpen_ = false;
     mailboxGuid_ = 0;
+    mailAutoLootId_ = 0;
     showMailCompose_ = false;
+    // The client's MailInfo reset clears the chosen paper with the rest of the
+    // mail store, so the next letter starts with no paper picked.
+    selectedStationery_ = 0;
+    selectedPackage_ = 0;
+    // A paper's item that never answered is asked for again at the next mailbox.
+    stationeryItemsQueried_.clear();
     clearMailAttachments();
+    sendMailMoney_ = 0;
+    sendMailCOD_ = 0;
+    mailSendPending_ = false;
+    inboxCheckPending_ = false;
+    if (!held) return;
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_CLOSED", {});
+    // A look for mail held over while it was open goes out now, with nothing
+    // known until the answer.
+    if (mailCheckOnClose_) {
+        mailCheckOnClose_ = false;
+        queryNextMailTime();
+    }
+}
+
+void InventoryHandler::forgetMailbox() {
+    // The letters read from the mailbox are freed with the world.
+    mailInbox_.clear();
+    selectedMailIndex_ = -1;
+    mailTotalCount_ = 0;
+    inboxCheckPending_ = false;
+}
+
+void InventoryHandler::checkForMail(float delay) {
+    if (mailboxOpen_) {
+        mailCheckOnClose_ = true;
+        return;
+    }
+    // Ask, then a zero delay is mail there now; any other delay replaces the
+    // countdown unless one already runs out sooner.
+    mailCheckOnClose_ = false;
+    queryNextMailTime();
+    if (std::fabs(delay) >= kMailTimeEpsilon) {
+        if (!(nextMailTime_ >= 0.0f && nextMailTime_ <= delay)) nextMailTime_ = delay;
+        return;
+    }
+    nextMailTime_ = 0.0f;
+    nextMailTimeChanged();
+}
+
+void InventoryHandler::queryNextMailTime() {
+    if (owner_.isInWorld() && owner_.getSocket()) {
+        network::Packet query(wireOpcode(Opcode::MSG_QUERY_NEXT_MAIL_TIME));
+        owner_.getSocket()->send(query);
+    }
+    nextMailTime_ = -1.0f;
+}
+
+void InventoryHandler::queryNextMailTimeAtEntry() {
+    pendingMail_.fill(PendingMail{});
+    queryNextMailTime();
+}
+
+void InventoryHandler::nextMailTimeChanged() {
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("UPDATE_PENDING_MAIL", {});
+}
+
+void InventoryHandler::tickPendingMail(float deltaTime) {
+    // Every listed letter and the next-letter time run down to zero, and each
+    // one reaching it says so.
+    bool changed = false;
+    for (auto& p : pendingMail_) {
+        if (p.empty() || !(p.delay > 0.0f)) continue;
+        p.delay = std::max(0.0f, p.delay - deltaTime);
+        if (std::fabs(p.delay) < kMailTimeEpsilon) changed = true;
+    }
+    if (changed) nextMailTimeChanged();
+    if (nextMailTime_ > 0.0f) {
+        nextMailTime_ = std::max(0.0f, nextMailTime_ - deltaTime);
+        if (std::fabs(nextMailTime_) < kMailTimeEpsilon) nextMailTimeChanged();
+    }
+}
+
+void InventoryHandler::dropReadPendingSenders() {
+    // A listed sender stays while an unread letter of theirs is in the inbox -
+    // matched by the player's guid, or by the creature or object entry.
+    bool dropped = false;
+    for (auto& p : pendingMail_) {
+        if (p.senderGuid == 0 && p.senderEntry == 0) continue;
+        bool unread = false;
+        for (const auto& mail : mailInbox_) {
+            if (mail.read) continue;
+            if ((p.senderGuid != 0 && p.senderGuid == mail.senderGuid) ||
+                (p.senderEntry != 0 && p.senderEntry == mail.senderEntry)) {
+                unread = true;
+                break;
+            }
+        }
+        if (!unread) { p = PendingMail{}; dropped = true; }
+    }
+    if (dropped && owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("UPDATE_PENDING_MAIL", {});
+}
+
+void InventoryHandler::checkInbox() {
+    // Only at a mailbox and with no list already asked for.
+    if (inboxCheckPending_ || mailboxGuid_ == 0 || !mailboxOpen_) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (inboxCheckAllowedAt_ != std::chrono::steady_clock::time_point{} && now < inboxCheckAllowedAt_) {
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
+        return;
+    }
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    inboxCheckAllowedAt_ = now + std::chrono::seconds(60);
+    inboxCheckPending_ = true;
+    owner_.getSocket()->send(GetMailListPacket::build(mailboxGuid_));
 }
 
 void InventoryHandler::refreshMailList() {
@@ -2983,39 +4830,18 @@ void InventoryHandler::refreshMailList() {
     owner_.getSocket()->send(packet);
 }
 
-const char* InventoryHandler::mailResultText(uint32_t error) {
-    // MailResponseResult, as the server sends it.
-    switch (error) {
-        case 1:  return "Those items cannot go in your bags.";
-        case 2:  return "You cannot send mail to yourself.";
-        case 3:  return "You do not have enough money.";
-        case 4:  return "No player by that name.";
-        case 5:  return "You cannot send mail to the other faction.";
-        case 6:  return "The server refused the letter.";
-        case 14: return "Trial accounts cannot send mail.";
-        case 15: return "That player's mailbox is full.";
-        case 16: return "A wrapped item cannot be sent cash on delivery.";
-        case 17: return "Your mail and chat are suspended.";
-        case 18: return "Too many items attached.";
-        case 19: return "One of the attached items cannot be mailed.";
-        case 21: return "One of the attached items has expired.";
-        default: return nullptr;
-    }
-}
-
 void InventoryHandler::refuseSend(const std::string& reason, const char* logLine) {
     // The compose frame disables its Send button the moment it is pressed and
     // re-enables it only when it hears how the send went. A refusal on this
     // side used to return without a word, so the button stayed disabled - one
     // silent refusal and no letter could be sent for the rest of the session,
     // whatever was wrong the first time.
-    LOG_WARNING("sendMail: ", logLine);
-    owner_.addSystemChatMessage(reason);
-    if (owner_.addonEventCallbackRef()) {
-        // Zero is "internal error" in the server's own table, which is the
-        // honest answer for a refusal that never reached it.
-        owner_.addonEventCallbackRef()("MAIL_FAILED", {"0"});
-    }
+    //
+    // The reason goes to the log and nowhere else: SendMail refuses these
+    // without a word, and they were English in chat. No event either: the
+    // client raises nothing for a letter it does not send (MAIL_FAILED is the
+    // realm's answer only).
+    LOG_WARNING("sendMail: ", logLine, " (", reason, ")");
 }
 
 void InventoryHandler::sendMail(const std::string& recipient, const std::string& subject,
@@ -3032,17 +4858,37 @@ void InventoryHandler::sendMail(const std::string& recipient, const std::string&
         refuseSend("You are not at a mailbox.", "mailboxGuid_ is 0 (mailbox closed?)");
         return;
     }
-    if (recipient.empty()) {
-        refuseSend("Enter a recipient.", "no recipient");
+    // Nothing while a mail request is out or a letter is waiting for its
+    // answer, and nothing without a recipient, a subject and a paper - all
+    // without a word.
+    if (mailBusy() || mailSendPending_) {
+        LOG_WARNING("sendMail: a mail request is still unanswered");
         return;
     }
-    // Collect attached item GUIDs
-    std::vector<uint64_t> itemGuids;
-    for (const auto& att : mailAttachments_) {
-        if (att.occupied()) {
-            itemGuids.push_back(att.itemGuid);
-        }
+    if (recipient.empty() || subject.empty() || selectedStationery_ == 0) {
+        LOG_WARNING("sendMail: no recipient, subject or paper");
+        return;
     }
+    // Collect attached item GUIDs. An attachment the player no longer owns is
+    // said as the inventory's 'item not found', its row dropped and the compose
+    // frame told.
+    std::vector<uint64_t> itemGuids;
+    for (auto& att : mailAttachments_) {
+        if (!att.occupied()) continue;
+        if (owner_.onlineItemsRef().find(att.itemGuid) == owner_.onlineItemsRef().end()) {
+            if (const GameErrorText err = inventoryChangeError(23); err.key) {
+                owner_.addUIError(uiText(err.key, err.enUS));
+                owner_.playGameErrorSound(err.key);
+            }
+            att = MailAttachSlot{};
+            notifyMailComposeChanged();
+            return;
+        }
+        itemGuids.push_back(att.itemGuid);
+    }
+    // Money and COD together, or COD without an item, are not sent.
+    if (money != 0 && cod != 0) return;
+    if (money == 0 && cod != 0 && itemGuids.empty()) return;
     const int sendable = maxSendableMailAttachments();
     if (static_cast<int>(itemGuids.size()) > sendable) {
         // Should be unreachable now that attaching is capped, but dropping
@@ -3052,11 +4898,17 @@ void InventoryHandler::sendMail(const std::string& recipient, const std::string&
         refuseSend("This realm's mail carries one item per letter.", "too many attachments");
         return;
     }
-    auto packet = owner_.getPacketParsers()->buildSendMail(mailboxGuid_, recipient, subject, body, money, cod, itemGuids);
+    auto packet = owner_.getPacketParsers()->buildSendMail(mailboxGuid_, recipient, subject, body,
+                                                           money, cod, selectedStationery_, itemGuids,
+                                                           selectedPackage_);
     LOG_INFO("sendMail: to='", recipient, "' subject='", subject, "' money=", money,
-             " attachments=", itemGuids.size(), " mailboxGuid=", mailboxGuid_);
+             " attachments=", itemGuids.size(), " stationery=", selectedStationery_,
+             " mailboxGuid=", mailboxGuid_);
     owner_.getSocket()->send(packet);
-    clearMailAttachments();
+    // The letter stays as it is until the realm answers; a refused letter keeps
+    // its money and items.
+    mailSendPending_ = true;
+    mailTakePending_ = true;
 }
 
 int InventoryHandler::maxSendableMailAttachments() {
@@ -3067,55 +4919,116 @@ int InventoryHandler::maxSendableMailAttachments() {
 
 /// Warn when an attached item still has a refund window, which posting it ends.
 ///
-/// Only tellable since the refund info is asked for and kept: this used to be
-/// recorded as correctly-unfired on the grounds that the window was a timer
-/// this client did not have. It has one now.
+/// The item's refund record (+0x3d4) as SMSG_ITEM_REFUND_INFO_RESPONSE left it
+/// - asked for when a refundable item's object was made, never here - inside
+/// its two hours of played time, and no enchant on the item.
 ///
 /// The interface answers with RespondMailLockSendItem(slot, keep).
 void InventoryHandler::noteMailAttachRefundable(int attachIndex) {
     if (attachIndex < 0 || attachIndex >= maxSendableMailAttachments()) return;
     const auto& att = mailAttachments_[static_cast<size_t>(attachIndex)];
     if (!att.occupied()) return;
-    const auto* refund = owner_.getItemRefundInfo(att.itemGuid);
-    if (!refund) {
-        // Not asked yet. Ask, so the next attachment of the same item knows -
-        // and say nothing now rather than guess, which is what an item with no
-        // window looks like too.
-        owner_.requestItemRefundInfo(att.itemGuid);
-        return;
-    }
-    constexpr uint32_t kRefundWindow = 2 * 60 * 60;
-    if (refund->playedSincePurchase >= kRefundWindow) return;   // window is over
+    if (!owner_.getItemRefundInfo(att.itemGuid)) return;      // no record: nothing asked
+    if (owner_.itemRefundLeft(att.itemGuid) == 0) return;     // window is over
+    if (owner_.itemCarriesEnchant(att.itemGuid)) return;
     if (!owner_.addonEventCallbackRef()) return;
     const auto* info = owner_.getItemInfo(att.item.itemId);
+    // The attachment is an item this client has fields for, so its link is the
+    // instance link - and the property in the numbers is the same one the words
+    // carry, which is how the client feeds its position-seven value to the
+    // client rather than letting the two disagree.
+    const game::ItemLinkInstance inst = owner_.itemLinkInstance(att.itemGuid);
+    std::string linkName = owner_.itemNameWithProperty(
+        info ? info->name : att.item.name, inst.randomPropertyId);
+    mailLockAsked_ = true;   // set with the event
     owner_.addonEventCallbackRef()(
         "MAIL_LOCK_SEND_ITEMS",
         {std::to_string(attachIndex + 1),
-         info ? game::buildItemLink(att.item.itemId, info->quality, info->name)
+         info ? game::itemChatLink(att.item.itemId, info->quality, linkName, inst,
+                                   owner_.getPlayerLevel())
               : att.item.name});
 }
 
-bool InventoryHandler::attachItemFromBackpack(int backpackIndex) {
+/// Which row of the letter an item lands in, then the write itself.
+///
+/// The rows are counted from zero here exactly as the client counts its own:
+/// the verb that drops an item onto a particular square hands the row number
+/// straight over, and the one that drops it anywhere hands -1.
+bool InventoryHandler::attachAt(int attachIndex, uint64_t itemGuid, const game::ItemDef& item,
+                                uint8_t srcBag, uint8_t srcSlot) {
+    // The client's refusals, in its order: an item not known
+    // (ERR_ITEM_NOT_FOUND); a bound one - ERR_MAIL_QUEST_ITEM for Bonding 4,
+    // ERR_MAIL_BOUND_ITEM unless bound to the account (ItemFlags 0x8000000); a
+    // conjured one (ItemFlags 0x2, ERR_MAIL_CONJURED_ITEM); one of limited
+    // duration; one held to an area or map; a bag with something in it.
+    {
+        const auto* info = owner_.getItemInfo(owner_.getItemEntryByGuid(itemGuid));
+        if (!info) info = owner_.getItemInfo(item.itemId);
+        auto refuse = [&](const char* key, const char* enUS) {
+            owner_.addUIError(interfaceString(key, enUS));
+            return false;
+        };
+        // First of all, nothing goes on while the lock question waits:
+        // ERR_CLIENT_LOCKED_OUT, with its sound.
+        if (mailLockAsked_) {
+            owner_.playGameErrorSound("ERR_CLIENT_LOCKED_OUT");
+            return refuse("ERR_CLIENT_LOCKED_OUT", "You can't do that right now.");
+        }
+        if (!info || !info->valid) return refuse("ERR_ITEM_NOT_FOUND", "Item not found.");
+        // Bound: ITEM_FIELD_FLAGS 0x1 or a binding enchant.
+        if (owner_.isItemSoulbound(itemGuid)) {
+            if (info->bindType == 4) return refuse("ERR_MAIL_QUEST_ITEM", "You can't mail quest items.");
+            if ((info->itemFlags & 0x8000000u) == 0)
+                return refuse("ERR_MAIL_BOUND_ITEM", "You can't mail soulbound items.");
+        }
+        // The template's ItemFlags (the item's +0xd0 call): conjured 0x2; of
+        // limited duration 0x10000, or with ITEM_FIELD_DURATION, or a HolidayId
+        // (+0x1f0); held to an Area or a Map is the conjured line too.
+        if ((info->itemFlags & 0x2u) != 0) return refuse("ERR_MAIL_CONJURED_ITEM", "You can't mail conjured items.");
+        if ((info->itemFlags & 0x10000u) != 0 || owner_.getItemDurationByGuid(itemGuid) != 0 || info->holidayId != 0)
+            return refuse("ERR_MAIL_LIMITED_DURATION_ITEM", "You cannot mail an item with a limited duration.");
+        if (info->limitArea != 0 || info->limitMap != 0)
+            return refuse("ERR_MAIL_CONJURED_ITEM", "You can't mail conjured items.");
+        if (const auto bag = owner_.containerContentsRef().find(itemGuid); bag != owner_.containerContentsRef().end()) {
+            for (uint32_t i = 0; i < bag->second.numSlots && i < bag->second.slotGuids.size(); ++i)
+                if (bag->second.slotGuids[i] != 0) return refuse("ERR_MAIL_BAG", "You can only mail empty bags.");
+        }
+    }
+    const int limit = maxSendableMailAttachments();
+    int row = attachIndex;
+    if (row < 0) {
+        row = 0;
+        while (row < limit && mailAttachments_[static_cast<size_t>(row)].occupied()) ++row;
+    }
+    if (row >= limit) return false;   // that row is not one the letter has
+    // One item cannot ride on a letter twice: writing a row clears any other
+    // row holding the same item.
+    for (int other = 0; other < limit; ++other) {
+        if (other != row && mailAttachments_[static_cast<size_t>(other)].itemGuid == itemGuid)
+            mailAttachments_[static_cast<size_t>(other)] = MailAttachSlot{};
+    }
+    auto& att = mailAttachments_[static_cast<size_t>(row)];
+    att = MailAttachSlot{};
+    att.itemGuid = itemGuid;
+    att.item = item;
+    att.srcBag = srcBag;
+    att.srcSlot = srcSlot;
+    noteMailAttachRefundable(row);
+    notifyMailComposeChanged();
+    return true;
+}
+
+bool InventoryHandler::attachItemFromBackpack(int backpackIndex, int attachIndex) {
     if (backpackIndex < 0 || backpackIndex >= owner_.inventoryRef().getBackpackSize()) return false;
     const auto& slot = owner_.inventoryRef().getBackpackSlot(backpackIndex);
     if (slot.empty()) return false;
     uint64_t itemGuid = owner_.backpackSlotGuidsRef()[backpackIndex];
     if (itemGuid == 0) return false;
-    for (int i = 0; i < maxSendableMailAttachments(); ++i) {
-        if (!mailAttachments_[i].occupied()) {
-            mailAttachments_[i].itemGuid = itemGuid;
-            mailAttachments_[i].item = slot.item;
-            mailAttachments_[i].srcBag = 0xFF;
-            mailAttachments_[i].srcSlot = static_cast<uint8_t>(Inventory::NUM_EQUIP_SLOTS + backpackIndex);
-            noteMailAttachRefundable(i);
-            notifyMailComposeChanged();
-            return true;
-        }
-    }
-    return false;
+    return attachAt(attachIndex, itemGuid, slot.item, 0xFF,
+                    static_cast<uint8_t>(Inventory::NUM_EQUIP_SLOTS + backpackIndex));
 }
 
-bool InventoryHandler::attachItemFromBag(int bagIndex, int slotIndex) {
+bool InventoryHandler::attachItemFromBag(int bagIndex, int slotIndex, int attachIndex) {
     if (bagIndex < 0 || bagIndex >= owner_.inventoryRef().NUM_BAG_SLOTS) return false;
     if (slotIndex < 0 || slotIndex >= owner_.inventoryRef().getBagSize(bagIndex)) return false;
     const auto& slot = owner_.inventoryRef().getBagSlot(bagIndex, slotIndex);
@@ -3127,22 +5040,19 @@ bool InventoryHandler::attachItemFromBag(int bagIndex, int slotIndex) {
     if (slotIndex >= static_cast<int>(it->second.numSlots)) return false;
     uint64_t itemGuid = it->second.slotGuids[slotIndex];
     if (itemGuid == 0) return false;
-    for (int i = 0; i < maxSendableMailAttachments(); ++i) {
-        if (!mailAttachments_[i].occupied()) {
-            mailAttachments_[i].itemGuid = itemGuid;
-            mailAttachments_[i].item = slot.item;
-            mailAttachments_[i].srcBag = static_cast<uint8_t>(Inventory::FIRST_BAG_EQUIP_SLOT + bagIndex);
-            mailAttachments_[i].srcSlot = static_cast<uint8_t>(slotIndex);
-            noteMailAttachRefundable(i);
-            notifyMailComposeChanged();
-            return true;
-        }
-    }
-    return false;
+    return attachAt(attachIndex, itemGuid, slot.item,
+                    static_cast<uint8_t>(Inventory::FIRST_BAG_EQUIP_SLOT + bagIndex),
+                    static_cast<uint8_t>(slotIndex));
 }
 
+/// Emptying one row of the letter.
+///
+/// An empty row answers false, because the client's click only clears a row it
+/// found something in: it reads the row's item guid first and comes back having
+/// done nothing when that is zero.
 bool InventoryHandler::detachMailAttachment(int attachIndex) {
     if (attachIndex < 0 || attachIndex >= MAIL_MAX_ATTACHMENTS) return false;
+    if (!mailAttachments_[static_cast<size_t>(attachIndex)].occupied()) return false;
     mailAttachments_[attachIndex] = MailAttachSlot{};
     notifyMailComposeChanged();
     return true;
@@ -3150,7 +5060,23 @@ bool InventoryHandler::detachMailAttachment(int attachIndex) {
 
 void InventoryHandler::clearMailAttachments() {
     for (auto& a : mailAttachments_) a = MailAttachSlot{};
+    mailLockAsked_ = false;
     notifyMailComposeChanged();
+}
+
+void InventoryHandler::clearSendMail(bool announce) {
+    for (auto& a : mailAttachments_) a = MailAttachSlot{};
+    mailLockAsked_ = false;
+    sendMailMoney_ = 0;
+    sendMailCOD_ = 0;
+    mailSendPending_ = false;
+    selectedStationery_ = 0;
+    selectedPackage_ = 0;
+    if (announce && owner_.addonEventCallbackRef()) {
+        owner_.addonEventCallbackRef()("SEND_MAIL_MONEY_CHANGED", {});
+        owner_.addonEventCallbackRef()("SEND_MAIL_COD_CHANGED", {});
+        owner_.addonEventCallbackRef()("MAIL_SEND_SUCCESS", {});
+    }
 }
 
 void InventoryHandler::notifyMailComposeChanged() {
@@ -3172,88 +5098,189 @@ void InventoryHandler::mailTakeMoney(uint32_t mailId) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || mailboxGuid_ == 0) return;
     auto packet = MailTakeMoneyPacket::build(mailboxGuid_, mailId);
     owner_.getSocket()->send(packet);
+    mailTakePending_ = true;
 }
 
 void InventoryHandler::mailTakeItem(uint32_t mailId, uint32_t itemGuidLow) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || mailboxGuid_ == 0) return;
     auto packet = MailTakeItemPacket::build(mailboxGuid_, mailId, itemGuidLow);
     owner_.getSocket()->send(packet);
+    mailTakePending_ = true;
+}
+
+void InventoryHandler::autoLootMail(uint32_t mailId) {
+    // Nothing while an earlier take is unanswered, or with no mailbox open. The
+    // money first, then the attachments.
+    if (mailTakePending_ || mailboxGuid_ == 0) return;
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    const auto it = std::find_if(mailInbox_.begin(), mailInbox_.end(),
+        [mailId](const MailMessage& m) { return m.messageId == mailId; });
+    if (it == mailInbox_.end()) return;
+    if (it->money > 0) mailTakeMoney(mailId);
+    autoLootNextAttachment(mailId);
+}
+
+void InventoryHandler::autoLootNextAttachment(uint32_t mailId) {
+    // With less money than the letter's COD, ERR_NOT_ENOUGH_MONEY and nothing
+    // taken. Otherwise the first attachment there is, the take marked as
+    // waiting for its answer, and the letter kept to go on with when another
+    // attachment follows it.
+    const auto it = std::find_if(mailInbox_.begin(), mailInbox_.end(),
+        [mailId](const MailMessage& m) { return m.messageId == mailId; });
+    if (it == mailInbox_.end()) return;
+    if (owner_.getMoneyCopper() < it->cod) {
+        owner_.addUIError(uiText("ERR_NOT_ENOUGH_MONEY", "You don't have enough money."));
+        owner_.playGameErrorSound("ERR_NOT_ENOUGH_MONEY");
+        return;
+    }
+    if (it->attachments.empty()) return;
+    mailTakeItem(mailId, it->attachments.front().itemGuidLow);
+    mailTakePending_ = true;
+    if (it->attachments.size() > 1) mailAutoLootId_ = mailId;
 }
 
 void InventoryHandler::mailReturnToSender(uint32_t mailId) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || mailboxGuid_ == 0) return;
-    auto packet = MailReturnToSenderPacket::build(mailboxGuid_, mailId);
+    // Not while a request is out, not twice, only a player's letter (type 0)
+    // holding money or an item, and never one already sent back or COD-paid
+    // (flags 0x20a). Nothing is raised: OpenMail_ReturnMail hides the letter
+    // itself.
+    if (mailBusy() || mailDeleting_.count(mailId)) return;
+    const auto it = std::find_if(mailInbox_.begin(), mailInbox_.end(),
+        [mailId](const MailMessage& m) { return m.messageId == mailId; });
+    if (it == mailInbox_.end()) return;
+    if (it->messageType != 0 || (it->attachments.empty() && it->money == 0) || (it->flags & 0x20au) != 0) return;
+    // With the letter's sender on WotLK, as ReturnInboxItem writes it.
+    auto packet = MailReturnToSenderPacket::build(mailboxGuid_, mailId, it->senderGuid, !isPreWotlk());
     owner_.getSocket()->send(packet);
-    // Same as deleting: the letter being read is this one, and the view over it
-    // hides when told which mail closed.
-    if (owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("CLOSE_INBOX_ITEM", {std::to_string(mailId)});
-    }
+    mailDeleting_.insert(mailId);
+    mailTakePending_ = true;
 }
 
 void InventoryHandler::mailDelete(uint32_t mailId) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || mailboxGuid_ == 0) return;
+    // Not while a request is out, not twice, and only a letter sent back or
+    // COD-paid (flags 0x20a), not a player's, or one holding neither money nor
+    // an item. Nothing is raised: OpenMail_Delete hides the letter itself.
+    if (mailBusy() || mailDeleting_.count(mailId)) return;
+    const auto it = std::find_if(mailInbox_.begin(), mailInbox_.end(),
+        [mailId](const MailMessage& m) { return m.messageId == mailId; });
+    if (it == mailInbox_.end()) return;
+    if ((it->flags & 0x20au) == 0 && it->messageType == 0 && (!it->attachments.empty() || it->money != 0)) return;
     auto packet = MailDeletePacket::build(mailboxGuid_, mailId, 0);
     owner_.getSocket()->send(packet);
-    // The letter being read is this one, so the view over it has to go: the
-    // interface hides it when told which mail closed, and was never told.
-    if (owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("CLOSE_INBOX_ITEM", {std::to_string(mailId)});
-    }
+    mailDeleting_.insert(mailId);
+    mailTakePending_ = true;
+}
+
+void InventoryHandler::closeInboxItem(uint32_t mailId) {
+    const auto it = std::find_if(mailInbox_.begin(), mailInbox_.end(),
+                                 [mailId](const MailMessage& m) { return m.messageId == mailId; });
+    if (it == mailInbox_.end() || !owner_.addonEventCallbackRef()) return;
+    owner_.addonEventCallbackRef()("CLOSE_INBOX_ITEM", {std::to_string(std::distance(mailInbox_.begin(), it) + 1)});
+}
+
+void InventoryHandler::deleteMailIfEmptied(const MailMessage& mail, uint32_t reason) {
+    const bool goes = mail.messageType == 2 || (mail.flags & 0x8u) != 0 || (mail.body.empty() && mail.mailTemplateId == 0);
+    if (!goes || mail.money != 0 || !mail.attachments.empty() || mailDeleting_.count(mail.messageId)) return;
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || mailboxGuid_ == 0) return;
+    owner_.getSocket()->send(MailDeletePacket::build(mailboxGuid_, mail.messageId, reason));
+    mailDeleting_.insert(mail.messageId);
+    closeInboxItem(mail.messageId);
 }
 
 void InventoryHandler::mailMarkAsRead(uint32_t mailId) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || mailboxGuid_ == 0) return;
-    auto packet = MailMarkAsReadPacket::build(mailboxGuid_, mailId);
-    owner_.getSocket()->send(packet);
-
-    // And locally, because the server does not send the list again for this.
-    // Without it the letter stays bold and HasNewMail keeps answering true
-    // until something else refreshes the inbox - which, for a player who reads
-    // their mail and walks away, is never.
+    // Only a listed letter not read yet - CMSG_MAIL_MARK_AS_READ goes out and
+    // the letter is read here too (the server sends no list for it). A read
+    // letter asks nothing.
     //
     // The flag is set *before* the event, and that order is load-bearing:
     // MailFrame answers MAIL_INBOX_UPDATE with OpenMail_Update, which asks
     // GetInboxText, which is what marks a letter read. Setting the flag first
-    // makes the second pass find it already read and stop. Firing first would
-    // recur until the stack ran out.
-    bool marked = false;
-    for (auto& mail : mailInbox_) {
-        if (mail.messageId != mailId || mail.read) continue;
-        mail.read = true;
-        marked = true;
-        if (owner_.addonEventCallbackRef())
-            owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
-        break;
-    }
+    // makes the second pass find it already read and stop.
+    const auto it = std::find_if(mailInbox_.begin(), mailInbox_.end(),
+        [mailId](const MailMessage& m) { return m.messageId == mailId; });
+    if (it == mailInbox_.end() || it->read) return;
+    owner_.getSocket()->send(MailMarkAsReadPacket::build(mailboxGuid_, mailId));
+    it->read = true;
 
-    // And the envelope on the minimap, which is a different event and was
-    // never fired. MAIL_INBOX_UPDATE redraws the list of letters;
-    // MiniMapMailFrame does not listen to it and answers UPDATE_PENDING_MAIL
-    // alone. So the last unread letter could be read with the list in front of
-    // the player and the notification stayed up - nothing had said the thing
-    // it was reporting had stopped being true.
-    if (marked) {
-        bool anyUnread = false;
-        for (const auto& mail : mailInbox_) {
-            if (!mail.read) { anyUnread = true; break; }
-        }
-        if (anyUnread != hasNewMail_) setHasNewMail(anyUnread);
+    // Then, in the client's order: the read letter's sender may leave the
+    // latest-senders list (UPDATE_PENDING_MAIL), with nothing unread left the
+    // waiting mail is gone too (UPDATE_PENDING_MAIL), and MAIL_INBOX_UPDATE
+    // comes last.
+    dropReadPendingSenders();
+    bool anyUnread = false;
+    for (const auto& mail : mailInbox_) {
+        if (!mail.read) { anyUnread = true; break; }
     }
+    if (hasNewMail() && !anyUnread) {
+        nextMailTime_ = -1.0f;
+        nextMailTimeChanged();
+    }
+    if (owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
 }
 
 void InventoryHandler::handleShowMailbox(network::Packet& packet) {
     if (!packet.hasRemaining(8)) return;
-    mailboxGuid_ = packet.readUInt64();
+    const uint64_t guid = packet.readUInt64();
+    owner_.setInteractionObject(guid);   // As openMailbox
+    mailboxGuid_ = guid;
     mailboxOpen_ = true;
     selectedMailIndex_ = -1;
+    // the letter emptied and said before MAIL_SHOW.
+    clearSendMail(true);
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_SHOW", {});
     selectDefaultStationery();
-    refreshMailList();
+    // No list asked for here (T493): the client sends nothing, and the
+    // interface's MAIL_SHOW handler asks through CheckInbox.
 }
 
 void InventoryHandler::handleMailListResult(network::Packet& packet) {
+    inboxCheckPending_ = false;
+    // The list resets the mail store and the waiting take with it. The
+    // auto-loot's letter is kept, so a list that comes while it runs does not
+    // end it.
+    mailTakePending_ = false;
+    // Every record is rebuilt from zero, the delete / return mark (+0x2940)
+    // with it.
+    mailDeleting_.clear();
     if (!owner_.getPacketParsers()->parseMailList(packet, mailInbox_)) return;
+    mailTotalCount_ = owner_.getPacketParsers()->mailListTotal();
+    // A player's letter from someone on the ignore list is not listed - deleted
+    // when it carries nothing, else sent back - and the total counts one fewer
+    // for each.
+    if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket() && mailboxGuid_ != 0) {
+        const auto ignored = [this](uint64_t guid) {
+            if (guid == 0) return false;
+            for (const auto& c : owner_.getContacts()) {
+                if (c.guid == guid && c.isIgnored()) return true;
+            }
+            return false;
+        };
+        for (auto it = mailInbox_.begin(); it != mailInbox_.end();) {
+            int items = 0;
+            for (const auto& att : it->attachments) {
+                if (att.itemId != 0) ++items;
+            }
+            const auto action = ignoredMailAction(it->messageType, it->flags,
+                                                  ignored(it->senderGuid), items, it->money);
+            if (action == IgnoredMailAction::Keep) { ++it; continue; }
+            if (action == IgnoredMailAction::Delete) {
+                owner_.getSocket()->send(MailDeletePacket::build(mailboxGuid_, it->messageId, 1));
+            } else {
+                owner_.getSocket()->send(MailReturnToSenderPacket::build(
+                    mailboxGuid_, it->messageId, it->senderGuid, !isPreWotlk()));
+            }
+            if (mailTotalCount_ > 0) --mailTotalCount_;
+            it = mailInbox_.erase(it);
+        }
+    }
+    // No letter listed while mail is said to be there now (next mail time
+    // 0) asks the time again, so the waiting mail sign goes once the realm says
+    // there is none.
+    if (mailInbox_.empty() && std::fabs(nextMailTime_) < kMailTimeEpsilon) queryNextMailTime();
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
     for (const auto& mail : mailInbox_) {
         // Player mail carries a GUID, not a name. Ask for it once here; the UI
@@ -3291,10 +5318,33 @@ void InventoryHandler::handleSendMailResult(network::Packet& packet) {
     auto mailIt = std::find_if(mailInbox_.begin(), mailInbox_.end(),
         [mailId](const MailMessage& mail) { return mail.messageId == mailId; });
 
+    // What the client says, for every action alike: ERR_MAIL_SENT on the yellow
+    // line for a letter gone out, a game error for a refusal - the inventory's
+    // own for code 1, which carries one - and nothing for anything else. This
+    // wrote its own English to chat for each action, "Item taken from mail.",
+    // "Mail deleted.", "Failed to take money (error N).", none of which the
+    // real client says.
+    if (error == 1) {
+        const uint8_t equipError = packet.hasRemaining(4)
+            ? static_cast<uint8_t>(packet.readUInt32()) : 0;
+        const GameErrorText err = inventoryChangeError(equipError);
+        if (err.key) owner_.addUIError(uiText(err.key, err.enUS));
+        if (err.key) owner_.playGameErrorSound(err.key);
+    } else if (error != 0 && error != 20) {
+        const GameErrorText err = mailError(error);
+        // ERR_USER_SQUELCHED is the one the table sends to chat.
+        if (error == 17) owner_.addSystemChatMessage(uiText(err.key, err.enUS));
+        else owner_.addUIError(uiText(err.key, err.enUS));
+        owner_.playGameErrorSound(err.key);
+    }
+
     if (action == MAIL_SEND) {
+        // Answered: the next letter may go.
+        mailSendPending_ = false;
         if (error == 0) {
-            owner_.addSystemChatMessage("Mail sent.");
-            clearMailAttachments();
+            owner_.addUIInfoMessage(uiText("ERR_MAIL_SENT", "Mail sent."));
+            // Emptied only now, and said with its three events.
+            clearSendMail(true);
             // The frame stays where it is - WoW resets its fields and leaves it
             // open. This used to close this client's own compose window here,
             // and that flag now means "the interface's send tab is showing",
@@ -3304,80 +5354,115 @@ void InventoryHandler::handleSendMailResult(network::Packet& packet) {
             // The send frame waits on these before it will clear its fields and
             // re-enable the Send button. Without them a mail went out and the
             // frame sat there as though it had not.
-            if (owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()("MAIL_SEND_SUCCESS", {});
-                owner_.addonEventCallbackRef()("MAIL_SUCCESS", {});
-            }
-        } else {
-            const char* why = mailResultText(error);
-            owner_.addSystemChatMessage(
-                why ? std::string("Mail not sent: ") + why
-                    : "Failed to send mail (error " + std::to_string(error) + ").");
-            // Carries the error so the frame can say which refusal it was.
-            if (owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()("MAIL_FAILED", {std::to_string(error)});
-            }
+        }
+    } else if (action == MAIL_MADE_PERMANENT && error == 0) {
+        // Flag 4 and MAIL_INBOX_UPDATE.
+        if (mailIt != mailInbox_.end()) {
+            mailIt->flags |= 4u;
+            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
         }
     } else if (action == MAIL_ITEM_TAKEN) {
         if (error == 0) {
-            owner_.addSystemChatMessage("Item taken from mail.");
             if (owner_.addonEventCallbackRef()) fireBagUpdates();
-        } else {
-            owner_.addSystemChatMessage("Failed to take item (error " + std::to_string(error) + ").");
         }
-    } else if (action == MAIL_MONEY_TAKEN) {
-        if (error == 0) {
-            if (mailIt != mailInbox_.end()) mailIt->money = 0;
-            owner_.addSystemChatMessage("Money taken from mail.");
-            if (owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
-                owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
-            }
-        } else {
-            owner_.addSystemChatMessage("Failed to take money (error " + std::to_string(error) + ").");
+    }
+ else if (action == MAIL_MONEY_TAKEN) {
+        // The letter's money zeroed, an emptied letter deleted,
+        // MAIL_INBOX_UPDATE - for a letter in the list only. No PLAYER_MONEY
+        // (T549): that comes from the coinage field's change.
+        if (error == 0 && mailIt != mailInbox_.end()) {
+            mailIt->money = 0;
+            deleteMailIfEmptied(*mailIt, 2);
+            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
         }
     } else if (action == MAIL_DELETED || action == MAIL_RETURNED_TO_SENDER) {
+        // The client leaves the letter's mark (+0x2940) alone: a refused delete
+        // / return stays refused until the next list; a letter gone takes its
+        // mark with it.
         if (error == 0) {
-            owner_.addSystemChatMessage(action == MAIL_DELETED ? "Mail deleted." : "Mail returned.");
+            mailDeleting_.erase(mailId);
             if (mailIt != mailInbox_.end()) {
                 const int erasedIndex = static_cast<int>(std::distance(mailInbox_.begin(), mailIt));
                 mailInbox_.erase(mailIt);
+                mailIt = mailInbox_.end();
+                // The mailbox's total one fewer.
+                if (mailTotalCount_ > 0) --mailTotalCount_;
                 if (selectedMailIndex_ == erasedIndex) selectedMailIndex_ = -1;
                 else if (selectedMailIndex_ > erasedIndex) --selectedMailIndex_;
+                // MAIL_INBOX_UPDATE only for a letter that was listed.
+                if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
             }
-            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
         }
-    } else if (action == MAIL_MADE_PERMANENT && error == 0) {
-        owner_.addSystemChatMessage("Mail text copied.");
     }
-    refreshMailList();
+    // A taken item's answer carries the item and its count (also for code
+    // 0x15); the letter loses that attachment here. A failed take ends the
+    // auto-loot; a good one goes on to the letter's next attachment, and
+    // anything else lets the next take through.
+    if (action == MAIL_ITEM_TAKEN && (error == 0 || error == 0x15) && packet.hasRemaining(8)) {
+        const uint32_t takenGuid = packet.readUInt32();
+        packet.readUInt32();  // count
+        // Only an attachment the letter still lists is taken off (with the
+        // letter's COD, a possible auto-delete and MAIL_INBOX_UPDATE); an
+        // unknown item changes and says nothing.
+        if (mailIt != mailInbox_.end()) {
+            auto& atts = mailIt->attachments;
+            const auto taken = std::find_if(atts.begin(), atts.end(),
+                [takenGuid](const MailAttachment& a) { return a.itemId != 0 && a.itemGuidLow == takenGuid; });
+            if (taken != atts.end()) {
+                atts.erase(taken);
+                mailIt->cod = 0;
+                deleteMailIfEmptied(*mailIt, 3);
+                if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
+            }
+        }
+    }
+    if (action == MAIL_ITEM_TAKEN && error != 0) mailAutoLootId_ = 0;
+    if (error == 0 && action == MAIL_ITEM_TAKEN && mailAutoLootId_ != 0) {
+        const uint32_t next = mailAutoLootId_;
+        mailAutoLootId_ = 0;
+        mailTakePending_ = false;
+        autoLootNextAttachment(next);
+    } else {
+        mailTakePending_ = false;
+    }
+    // Every answer ends with MAIL_SUCCESS or MAIL_FAILED, for every action and
+    // without arguments.
+    if (owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()(error == 0 ? "MAIL_SUCCESS" : "MAIL_FAILED", {});
+    // No CMSG_GET_MAIL_LIST after an answer: the client asks for nothing, the
+    // inbox is brought up to date above as its helpers do.
 }
 
 void InventoryHandler::handleReceivedMail(network::Packet& packet) {
-    (void)packet;
-    setHasNewMail(true);
+    // A float, the delay until the letter is there, handed to the same look for
+    // mail a removed calendar invite makes. This marked mail as there without
+    // asking, whatever the delay.
+    const float delay = packet.hasRemaining(4) ? packet.readFloat() : 0.0f;
+    packet.skipAll();
+    checkForMail(delay);
 }
 
 void InventoryHandler::handleQueryNextMailTime(network::Packet& packet) {
+    // The next-letter time, then up to three letters on their way (sender guid,
+    // entry, message type, paper, seconds to go); slots the packet leaves out
+    // are emptied.
     if (!packet.hasRemaining(8)) return;
-    // readFloat() uses memcpy internally, avoiding the strict aliasing violation
-    // that the previous reinterpret_cast<float*> on raw packet bytes had.
-    float nextTime = packet.readFloat();
-    uint32_t count = packet.readUInt32();
-    setHasNewMail(nextTime >= 0.0f && count > 0);
-    packet.skipAll();
-}
-
-void InventoryHandler::setHasNewMail(bool value) {
-    // Announce a chat line + sound only on the rising edge (no unread -> unread), so the
-    // periodic next-mail-time poll doesn't repeat the notification while mail sits unread.
-    if (value && !hasNewMail_) {
-        owner_.addSystemChatMessage("You have new mail.");
-        if (auto* ac = owner_.services().audioCoordinator)
-            if (auto* sfx = ac->getUiSoundManager()) sfx->playMailReceived();
+    nextMailTime_ = packet.readFloat();
+    const uint32_t count = packet.readUInt32();
+    size_t i = 0;
+    // 24 bytes each (8 + 4 + 4 + 4 + 4): asking for 28 dropped the last one -
+    // a single letter on its way was never seen.
+    for (; i < pendingMail_.size() && i < count && packet.hasRemaining(24); ++i) {
+        auto& p = pendingMail_[i];
+        p.senderGuid = packet.readUInt64();
+        p.senderEntry = packet.readUInt32();
+        p.messageType = packet.readUInt32();
+        p.stationery = packet.readUInt32();
+        p.delay = packet.readFloat();
     }
-    hasNewMail_ = value;
-    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("UPDATE_PENDING_MAIL", {});
+    for (; i < pendingMail_.size(); ++i) pendingMail_[i] = PendingMail{};
+    packet.skipAll();
+    nextMailTimeChanged();
 }
 
 // ============================================================
@@ -3385,6 +5470,10 @@ void InventoryHandler::setHasNewMail(bool value) {
 // ============================================================
 
 void InventoryHandler::openBank(uint64_t guid) {
+    // BANKFRAME_OPENED opens with the banker, set as the interaction object
+    // before the bank takes it: a bank open with that banker already closes
+    // first (BANKFRAME_CLOSED).
+    owner_.setInteractionObject(guid);
     bankerGuid_ = guid;
     bankOpen_ = true;
     if (isClassicLikeExpansion()) {
@@ -3425,8 +5514,37 @@ uint32_t InventoryHandler::getBankBagSlotPrice(int slotIndex) {
     return kPrices[slotIndex];
 }
 
+void InventoryHandler::slotItemChanged(uint64_t before, uint64_t after) {
+    // The item now in the slot is let go.
+    if (before != after && after != 0) std::erase(awaitingRealm_, after);
+    if (before == after || pendingMoveEntry_ == 0) return;
+    if (pendingMoveGuid_ == 0 || pendingMoveGuid_ == before || pendingMoveGuid_ == after) {
+        const auto* info = owner_.getItemInfo(pendingMoveEntry_);
+        if (info && info->valid) playItemSound(info->displayInfoId, 1);
+    }
+    pendingMoveGuid_ = 0;
+    pendingMoveEntry_ = 0;
+}
+
+/// The item at a wire bag and slot with its entry, for notePendingItemMove. A
+/// withdraw's item sits in the bank - a main slot (kNoContainer, 39..) or a
+/// bank bag (67..) - which itemGuidAtWire does not know; the client notes it
+/// for the autostore as for the autobank.
+static void notePendingMoveAt(InventoryHandler& inv, GameHandler& owner, uint8_t bag, uint8_t slot) {
+    uint64_t guid = inv.itemGuidAtWire(bag, slot);
+    const int bankFirst = slots::kBankGeneralFirst;
+    const int bagFirst = slots::bankBagFirst();
+    if (bag == slots::kNoContainer && slot >= bankFirst && slot < bankFirst + slots::bankGeneralCount())
+        guid = inv.getBankSlotGuid(slot - bankFirst);
+    else if (bag >= bagFirst && bag < bagFirst + slots::bankBagCount())
+        guid = inv.getBankBagItemGuid(bag - bagFirst, slot);
+    const auto found = owner.onlineItemsRef().find(guid);
+    if (guid != 0 && found != owner.onlineItemsRef().end()) inv.notePendingItemMove(guid, found->second.entry);
+}
+
 void InventoryHandler::depositItem(uint8_t srcBag, uint8_t srcSlot) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    notePendingMoveAt(*this, owner_, srcBag, srcSlot);
     // CMSG_AUTOBANK_ITEM lets the server place the item into the first free slot
     // across the whole bank - the main slots AND the purchased bank bags. The
     // old code scanned only the main bank slots and reported "Bank is full" the
@@ -3438,6 +5556,7 @@ void InventoryHandler::depositItem(uint8_t srcBag, uint8_t srcSlot) {
 
 void InventoryHandler::withdrawItem(uint8_t srcBag, uint8_t srcSlot) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    notePendingMoveAt(*this, owner_, srcBag, srcSlot);
     // CMSG_AUTOSTORE_BANK_ITEM lets the server place the item into the first
     // free slot across ALL bags (retail right-click-to-withdraw), not just the
     // backpack. The server replies with an inventory-full error if there's no
@@ -3449,17 +5568,31 @@ void InventoryHandler::withdrawItem(uint8_t srcBag, uint8_t srcSlot) {
 void InventoryHandler::handleShowBank(network::Packet& packet) {
     if (!packet.hasRemaining(8)) return;
     uint64_t guid = packet.readUInt64();
+    // No banker named closes it - BANKFRAME_CLOSED, open or not.
+    if (guid == 0) {
+        closeBank();
+        return;
+    }
     openBank(guid);
 }
 
 void InventoryHandler::handleBuyBankSlotResult(network::Packet& packet) {
     if (!packet.hasRemaining(4)) return;
     uint32_t result = packet.readUInt32();
-    if (result == 0) {
-        owner_.addSystemChatMessage("Bank slot purchased.");
-        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PLAYERBANKBAGSLOTS_CHANGED", {});
-    } else {
-        owner_.addSystemChatMessage("Failed to purchase bank slot.");
+    // The client reads 0, 1 and 2 as the three refusals, through the table, and
+    // says nothing for 3, the purchase going through. This took 0 for success
+    // and printed "Bank slot purchased." for a refusal and "Failed to purchase
+    // bank slot." for a purchase, both in English.
+    static constexpr GameErrorText kBankSlotErrors[] = {
+        {"ERR_BANKSLOT_FAILED_TOO_MANY", "You've reached the maximum number of bag slots!"},
+        {"ERR_BANKSLOT_INSUFFICIENT_FUNDS", "You can't afford that."},
+        {"ERR_BANKSLOT_NOTBANKER", "That unit is not a banker!"},
+    };
+    // PLAYERBANKBAGSLOTS_CHANGED comes from PLAYER_BYTES_2's watcher as the
+    // realm's count arrives, not from this.
+    if (result < 3) {
+        owner_.addUIError(uiText(kBankSlotErrors[result].key, kBankSlotErrors[result].enUS));
+        owner_.playGameErrorSound(kBankSlotErrors[result].key);
     }
 }
 
@@ -3468,15 +5601,11 @@ void InventoryHandler::handleBuyBankSlotResult(network::Packet& packet) {
 // ============================================================
 
 void InventoryHandler::openGuildBank(uint64_t guid) {
-    // A vault belongs to a guild, and a player in none has nothing to open. The
-    // server answers CMSG_GUILD_BANKER_ACTIVATE from a guildless player with an
-    // error and sends no bank list, so the window this raised at the moment the
-    // object was clicked had nothing behind it and never would: tabs to click,
-    // no contents, and no way to tell that from a vault that had not loaded yet.
-    if (!owner_.isInGuild()) {
-        owner_.raiseUiError("You are not in a guild.");
-        return;
-    }
+    // Nothing while the vault is already open at this banker (set as its list
+    // opens the frame); no refusal of its own otherwise - a player in no guild
+    // is answered by the realm (ERR_GUILD_PLAYER_NOT_IN_GUILD, a guild command
+    // result).
+    if (guid != 0 && guildBankOpen_ && guildBankerGuid_ == guid) return;
     guildBankerGuid_ = guid;
     guildBankActiveTab_ = 0;
     // The window opens when the vault answers, not when it is asked.
@@ -3491,10 +5620,12 @@ void InventoryHandler::openGuildBank(uint64_t guid) {
     // the follow-up query-tab is rejected and no bank list ever arrives, so the
     // window opened empty (or not at all).
     if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket() && guid != 0) {
-        auto activate = GuildBankerActivatePacket::build(guid);
+        auto activate = GuildBankerActivatePacket::build(guid, guildBankTabWantsFull_[0]);
         owner_.getSocket()->send(activate);
     }
-    queryGuildBankTab(0);
+    // And nothing more: the client opens with CMSG_GUILD_BANKER_ACTIVATE alone,
+    // which the realm answers with the first tab's list (SendBankTabsInfo);
+    // the CMSG_GUILD_BANK_QUERY_TAB for tab 1 sent beside it asked twice.
 }
 
 void InventoryHandler::closeGuildBank() {
@@ -3509,20 +5640,40 @@ void InventoryHandler::queryGuildBankTab(uint8_t tabId) {
     // SendBankList as "with content" on the cores that read it, so a false here
     // asked the server for a tab and told it not to send what is in it. This
     // client keeps no cached tab to refresh, so there is nothing a partial
-    // update could be for.
-    auto packet = GuildBankQueryTabPacket::build(guildBankerGuid_, tabId, true);
+    // update could be for. The tab's own flag - a full list until one of it
+    // came.
+    if (tabId >= guildBankTabWantsFull_.size()) return;
+    auto packet = GuildBankQueryTabPacket::build(guildBankerGuid_, tabId, guildBankTabWantsFull_[tabId]);
     owner_.getSocket()->send(packet);
 }
 
 void InventoryHandler::buyGuildBankTab() {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || guildBankerGuid_ == 0) return;
-    uint8_t nextTab = static_cast<uint8_t>(guildBankData_.tabs.size());
-    auto packet = GuildBankBuyTabPacket::build(guildBankerGuid_, nextTab);
+    // Only with the player in control of itself.
+    if (!owner_.playerInControl()) return;
+    // For less than it costs the bank and the buyer together hold it is not
+    // asked for.
+    if (guildBankTabCount_ < kGuildBankTabCost.size() &&
+        owner_.getGuildBankData().money + owner_.getMoneyCopper() < kGuildBankTabCost[guildBankTabCount_]) {
+        owner_.addUIError(uiText("ERR_BANKSLOT_INSUFFICIENT_FUNDS", "You can't afford that."));
+        owner_.playGameErrorSound("ERR_BANKSLOT_INSUFFICIENT_FUNDS");
+        return;
+    }
+    // The next tab is the count bought.
+    auto packet = GuildBankBuyTabPacket::build(guildBankerGuid_, guildBankTabCount_);
     owner_.getSocket()->send(packet);
 }
 
 void InventoryHandler::depositGuildBankMoney(uint32_t amount) {
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || guildBankerGuid_ == 0) return;
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    // The money first, whatever is open (T485: 0x28, ERR_NOT_ENOUGH_MONEY);
+    // only the sender the client asks for the banker.
+    if (amount > owner_.getMoneyCopper()) {
+        owner_.addUIError(uiText("ERR_NOT_ENOUGH_MONEY", "You don't have enough money."));
+        owner_.playGameErrorSound("ERR_NOT_ENOUGH_MONEY");
+        return;
+    }
+    if (guildBankerGuid_ == 0) return;
     auto packet = GuildBankDepositMoneyPacket::build(guildBankerGuid_, amount);
     owner_.getSocket()->send(packet);
 }
@@ -3533,19 +5684,33 @@ void InventoryHandler::withdrawGuildBankMoney(uint32_t amount) {
     owner_.getSocket()->send(packet);
 }
 
-void InventoryHandler::guildBankWithdrawItem(uint8_t tabId, uint8_t bankSlot, uint8_t destBag,
-                                             uint8_t destSlot, uint32_t splitCount) {
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || guildBankerGuid_ == 0) return;
-    auto packet = GuildBankSwapItemsPacket::buildBankToInventory(guildBankerGuid_, tabId, bankSlot,
-                                                                 destBag, destSlot, splitCount);
-    owner_.getSocket()->send(packet);
-}
-
 void InventoryHandler::queryGuildBankText(uint8_t tabId) {
+    // Asked only at a banker and while the text is stale (then no longer); else
+    // GUILDBANK_UPDATE_TEXT with the tab at once - the text kept is the answer.
+    if (guildBankerGuid_ == 0 || tabId >= guildBankTextStale_.size() || !guildBankTextStale_[tabId]) {
+        owner_.fireAddonEvent("GUILDBANK_UPDATE_TEXT", {std::to_string(tabId + 1)});
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     network::Packet p(wireOpcode(Opcode::MSG_QUERY_GUILD_BANK_TEXT));
     p.writeUInt8(tabId);
     owner_.getSocket()->send(p);
+    guildBankTextStale_[tabId] = false;
+}
+
+void InventoryHandler::requestGuildBankLog(uint8_t tabId) {
+    if (guildBankerGuid_ == 0) return;
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    network::Packet pkt(wireOpcode(Opcode::MSG_GUILD_BANK_LOG_QUERY));
+    pkt.writeUInt8(tabId);
+    owner_.getSocket()->send(pkt);
+}
+
+void InventoryHandler::setGuildBankTabText(uint8_t tabId, const std::string& text) {
+    if (guildBankerGuid_ == 0 || tabId >= guildBankTabCount_) return;
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    auto packet = GuildBankSetTabTextPacket::build(tabId, text);
+    owner_.getSocket()->send(packet);
 }
 
 const std::string& InventoryHandler::getGuildBankTabText(uint8_t tabId) const {
@@ -3556,10 +5721,10 @@ const std::string& InventoryHandler::getGuildBankTabText(uint8_t tabId) const {
 void InventoryHandler::setGuildBankTabInfo(uint8_t tabId, const std::string& name,
                                            const std::string& icon) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    if (guildBankerGuid_ == 0) return;
-    // Both or neither: the server tests them before it does anything, so a
-    // half-filled request is a packet that changes nothing and says nothing.
-    if (name.empty() || icon.empty()) return;
+    // At a banker, for a tab the guild has bought. The name may be empty (the
+    // check before passes it); the icon is always there.
+    if (guildBankerGuid_ == 0 || tabId >= guildBankTabCount_) return;
+    if (icon.empty()) return;
     network::Packet p(wireOpcode(Opcode::CMSG_GUILD_BANK_UPDATE_TAB));
     p.writeUInt64(guildBankerGuid_);
     p.writeUInt8(tabId);
@@ -3568,15 +5733,270 @@ void InventoryHandler::setGuildBankTabInfo(uint8_t tabId, const std::string& nam
     owner_.getSocket()->send(p);
 }
 
-void InventoryHandler::guildBankDepositItem(uint8_t tabId, uint8_t bankSlot, uint8_t srcBag, uint8_t srcSlot) {
+uint64_t InventoryHandler::itemGuidAtWire(uint8_t bag, uint8_t slot) const {
+    // The wire's bag and slot: 0xFF with the equipment and bag slots below 23
+    // and the backpack from 23, or a worn bag's container (19-22).
+    if (bag == 0xFF && slot >= 23 && slot < 39) return owner_.getBackpackItemGuid(slot - 23);
+    if (bag >= 19 && bag <= 22) return owner_.getBagItemGuid(bag - 19, slot);
+    if (bag == 0xFF && slot < 23) return owner_.getEquipSlotGuid(slot);
+    return 0;
+}
+
+bool InventoryHandler::itemUseAllowed(uint8_t wowBag, uint8_t wowSlot, uint64_t itemGuid,
+                                      const ItemQueryResponseData& info, uint32_t spellId) {
+    auto refuse = [this](const char* key, const char* enUS) {
+        owner_.playGameErrorSound(key);
+        owner_.addUIError(interfaceString(key, enUS));
+        return false;
+    };
+    auto me = owner_.getEntityManager().getEntity(owner_.getPlayerGuid());
+    const auto* player = dynamic_cast<const Unit*>(me.get());
+    // Something worn (Item.dbc InventoryType): used where it is worn - the
+    // equipment and bag slots below 23 - and not broken; a weapon in either
+    // hand not while disarmed of that hand.
+    if (info.inventoryType != 0) {
+        if (wowBag != 0xFF || wowSlot > 22)
+            return refuse("ERR_MUST_EQUIP_ITEM", "You must equip that item to use it.");
+        const auto& online = owner_.onlineItemsRef();
+        if (const auto it = online.find(itemGuid);
+            it != online.end() && it->second.maxDurability != 0 && it->second.curDurability == 0)
+            return refuse("ERR_MUST_REPAIR_DURABILITY", "You must repair that item's durability to use it.");
+        const uint32_t unitFlags = player ? player->getUnitFlags() : 0u;
+        const uint16_t flags2Field = fieldIndex(UF::UNIT_FIELD_FLAGS_2);
+        const uint32_t flags2 = player && flags2Field != 0xFFFF ? player->getField(flags2Field) : 0u;
+        auto weaponIn = [&](EquipSlot slot) {
+            const auto& s = owner_.inventoryRef().getEquipSlot(slot);
+            if (s.empty()) return false;
+            const auto* w = owner_.getItemInfo(s.item.itemId);
+            return w && w->itemClass == 2;
+        };
+        const bool disarmed = (unitFlags & 0x200000u) != 0;
+        const bool mainDisarmed = disarmed && weaponIn(EquipSlot::MAIN_HAND);
+        const bool offDisarmed = (disarmed && !mainDisarmed && weaponIn(EquipSlot::OFF_HAND)) ||
+                                 (flags2 & 0x80u) != 0;
+        if ((wowSlot == 15 && mainDisarmed) || (wowSlot == 16 && offDisarmed))
+            return refuse("ERR_CANT_USE_DISARMED", "You can't use that item while disarmed.");
+    }
+    // An item whose spell applies aura 78 (Mounted) where the player may not
+    // mount as it is shown leaves the form first, where autoUnshift lets it.
+    owner_.unshiftForMountSpell(spellId);
+    // A form that takes no items: unless its row is flagged 0x80, or 0x40 for
+    // something worn, or the item is usable shapeshifted (ItemFlags 0x800000),
+    // the player leaves the form where autoUnshift lets it and is told
+    // ERR_NO_ITEMS_WHILE_SHAPESHIFTED where it does not.
+    const uint8_t form = owner_.getShapeshiftFormId();
+    const auto* row = form != 0 ? owner_.shapeshiftFormRow(form) : nullptr;
+    if (row && (row->flags & 0x1u) == 0 && (row->flags & 0x80u) == 0 &&
+        ((row->flags & 0x40u) == 0 || info.inventoryType == 0) && (info.itemFlags & 0x800000u) == 0) {
+        if (!owner_.wouldAutoUnshift())
+            return refuse("ERR_NO_ITEMS_WHILE_SHAPESHIFTED", "You can't use items while shapeshifted.");
+        owner_.leaveShapeshiftForm();
+    }
+    return true;
+}
+
+bool InventoryHandler::guildBankRefusesDeposit(uint8_t srcBag, uint8_t srcSlot) {
+    // Before the swap goes out, in its order: a bound item is refused - a quest
+    // item (Bonding 4) with ERR_GUILD_BANK_QUEST_ITEM, any other with
+    // ERR_GUILD_BANK_BOUND_ITEM - then a conjured one (ItemFlags 0x2), a
+    // wrapped one (ITEM_FIELD_FLAGS 0x8), and one taken from the player's own
+    // equipment and bag slots (below 23).
+    const uint64_t guid = itemGuidAtWire(srcBag, srcSlot);
+    if (guid == 0) {
+        if (srcBag == 0xFF && srcSlot < 23) {
+            owner_.addUIError(interfaceString("ERR_GUILD_BANK_EQUIPPED_ITEM", "You must unequip that item first"));
+            return true;
+        }
+        return false;
+    }
+    const uint32_t fieldFlags = owner_.getItemFieldFlags(guid);
+    const auto* info = owner_.getItemInfo(owner_.getItemEntryByGuid(guid));
+    auto refuse = [&](const char* key, const char* enUS) {
+        owner_.addUIError(interfaceString(key, enUS));
+        return true;
+    };
+    // Nothing at all for an item whose record is not known.
+    if (!info || !info->valid) return true;
+    if (owner_.isItemSoulbound(guid)) {   // A binding enchant too
+        if (info->bindType == 4) return refuse("ERR_GUILD_BANK_QUEST_ITEM", "You can't store quest items in the guild bank");
+        return refuse("ERR_GUILD_BANK_BOUND_ITEM", "You can't store soulbound items in the guild bank");
+    }
+    // ERR_GUILD_BANK_CONJURED_ITEM for more than a conjured item (ItemFlags
+    // 0x2): ItemFlags 0x10000 with a Duration (+0x1e8), an item with a time of
+    // its own (ITEM_FIELD_DURATION), one held to an Area or a Map.
+    if ((info->itemFlags & 0x2u) != 0 || ((info->itemFlags & 0x10000u) != 0 && info->itemDuration > 0) ||
+        owner_.getItemDurationByGuid(guid) != 0 || info->limitArea != 0 || info->limitMap != 0)
+        return refuse("ERR_GUILD_BANK_CONJURED_ITEM", "You can't store conjured items in the guild bank");
+    if ((fieldFlags & 0x8u) != 0)
+        return refuse("ERR_GUILD_BANK_WRAPPED_ITEM", "You can't store wrapped items in the guild bank");
+    if (srcBag == 0xFF && srcSlot < 23)
+        return refuse("ERR_GUILD_BANK_EQUIPPED_ITEM", "You must unequip that item first");
+    return false;
+}
+
+namespace {
+/// The player's rank's row for a bank tab: its rights and its items a day, both
+/// 0 past the sixth tab or without a row.
+std::pair<uint32_t, uint32_t> guildBankTabAllowance(GameHandler& gh, uint8_t tab) {
+    if (tab >= 6) return {0u, 0u};
+    const auto* row = gh.getGuildRankRow(gh.getPlayerGuildRankField());
+    if (!row) return {0u, 0u};
+    return {row->bankTabRights[tab], row->bankTabSlotsPerDay[tab]};
+}
+
+/// Game error 0x5f, a system line (row type 0).
+void guildBankPermissionError(GameHandler& gh) {
+    gh.playGameErrorSound("ERR_GUILD_PERMISSIONS");
+    gh.addSystemChatMessage(interfaceString("ERR_GUILD_PERMISSIONS", "You don't have permission to do that."));
+}
+} // namespace
+
+bool InventoryHandler::guildBankDepositItem(uint8_t tabId, uint8_t bankSlot, uint8_t srcBag, uint8_t srcSlot,
+                                            uint32_t split) {
+    // A refusal says so and returns before anything is sent or let go - the
+    // item stays on the cursor as it was picked up (T429). The tab's deposit
+    // right is asked last, game error 0x5f.
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || guildBankerGuid_ == 0) return false;
+    if (guildBankRefusesDeposit(srcBag, srcSlot)) return false;
+    if ((guildBankTabAllowance(owner_, tabId).first & 0x02u) == 0) {
+        guildBankPermissionError(owner_);
+        return false;
+    }
+    // The amount (after the bag and slot): with the item's stack size known,
+    // onto an empty slot the cursor's split (0 = all); onto the same item the
+    // split or the whole stack, at most what the bank stack has room for;
+    // anything else 0 (a swap). The bank slot's item is sent too.
+    const auto* dest = guildBankData_.slotAt(tabId, bankSlot);
+    const uint32_t destEntry = dest ? dest->itemEntry : 0u;
+    uint32_t amount = 0;
+    const uint64_t guid = itemGuidAtWire(srcBag, srcSlot);
+    const auto online = owner_.onlineItemsRef().find(guid);
+    const uint32_t srcEntry = online != owner_.onlineItemsRef().end() ? online->second.entry : 0u;
+    const auto* info = srcEntry != 0 ? owner_.getItemInfo(srcEntry) : nullptr;
+    const uint32_t maxStack = info && info->valid && info->maxStack > 0 ? static_cast<uint32_t>(info->maxStack) : 0u;
+    if (maxStack != 0) {
+        if (destEntry == 0) {
+            amount = split;
+        } else if (destEntry == srcEntry) {
+            const uint32_t room = maxStack > dest->stackCount ? maxStack - dest->stackCount : 0u;
+            const uint32_t want = split != 0 ? split : online->second.stackCount;
+            amount = want < room ? want : room;
+        }
+    }
+    auto packet = GuildBankSwapItemsPacket::buildInventoryToBank(guildBankerGuid_, tabId, bankSlot, srcBag, srcSlot,
+                                                                 amount, destEntry);
+    owner_.getSocket()->send(packet);
+    return true;
+}
+
+InventoryHandler::GuildBankMove InventoryHandler::guildBankMoveItem(uint8_t destTab, uint8_t destSlot,
+                                                                    uint32_t srcEntry, uint8_t srcTab,
+                                                                    uint8_t srcSlot, uint32_t split) {
+    // Nothing without a banker, an item or the player.
+    if (guildBankerGuid_ == 0 || srcEntry == 0) return GuildBankMove::Ignored;
+    if (owner_.getPlayerGuildRankField() == 0xFFFFFFFFu) return GuildBankMove::Ignored;
+    if ((guildBankTabAllowance(owner_, destTab).first & 0x02u) == 0) {
+        guildBankPermissionError(owner_);
+        return GuildBankMove::Refused;
+    }
+    const auto* dest = guildBankData_.slotAt(destTab, destSlot);
+    const uint32_t destEntry = dest ? dest->itemEntry : 0u;
+    const auto* info = owner_.getItemInfo(srcEntry);
+    const uint32_t maxStack = info && info->valid && info->maxStack > 0 ? static_cast<uint32_t>(info->maxStack) : 0u;
+    uint32_t amount = 0;
+    if (maxStack == 0) {
+        // The item's stack size unknown: onto the same item nothing goes
+        // and the cursor is let go; anywhere else the whole stack, the
+        // split not asked.
+        if (srcEntry == destEntry) return GuildBankMove::Dropped;
+        amount = 0;
+    } else if (destEntry == 0) {
+        amount = split;
+    } else if (srcEntry == destEntry) {
+        // What the destination's stack has room for, or less if asked.
+        const int64_t room = static_cast<int64_t>(maxStack) - static_cast<int64_t>(dest->stackCount);
+        if (split == 0) {
+            const auto* src = guildBankData_.slotAt(srcTab, srcSlot);
+            const int64_t have = src ? static_cast<int64_t>(src->stackCount) : 0;
+            amount = static_cast<uint32_t>(room <= have ? room : have);
+        } else {
+            amount = static_cast<int64_t>(split) < room ? split : static_cast<uint32_t>(room);
+        }
+    }
+    if (srcTab != destTab &&
+        ((destEntry != 0 && guildBankTabAllowance(owner_, destTab).second == 0) ||
+         guildBankTabAllowance(owner_, srcTab).second == 0)) {
+        guildBankPermissionError(owner_);
+        return GuildBankMove::Refused;
+    }
+    if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
+        auto packet = GuildBankSwapItemsPacket::buildBankToBank(guildBankerGuid_, destTab, destSlot, destEntry,
+                                                                srcTab, srcSlot, srcEntry, amount);
+        owner_.getSocket()->send(packet);
+    }
+    return GuildBankMove::Sent;
+}
+
+void InventoryHandler::guildBankAutoStore(uint8_t tab, uint8_t slot) {
+    // After its range test and the cursor let go.
+    if (guildBankerGuid_ == 0) return;
+    const auto* item = guildBankData_.slotAt(tab, slot);
+    if (!item) return;
+    if (guildBankTabAllowance(owner_, tab).second == 0) {
+        guildBankPermissionError(owner_);
+        return;
+    }
+    // Its put-down sound waits for the slot it lands in.
+    notePendingItemMove(0, item->itemEntry);
+    if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
+        auto packet = GuildBankSwapItemsPacket::buildAutoStore(guildBankerGuid_, tab, slot, item->itemEntry,
+                                                               item->stackCount);
+        owner_.getSocket()->send(packet);
+    }
+    owner_.fireAddonEvent("GUILDBANKBAGSLOTS_CHANGED", {});
+}
+
+void InventoryHandler::guildBankWithdrawItem(uint8_t tabId, uint8_t bankSlot, uint8_t destBag,
+                                             uint8_t destSlot, uint32_t splitCount) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || guildBankerGuid_ == 0) return;
-    auto packet = GuildBankSwapItemsPacket::buildInventoryToBank(guildBankerGuid_, tabId, bankSlot, srcBag, srcSlot);
+    const auto* bank = guildBankData_.slotAt(tabId, bankSlot);
+    if (!bank || bank->itemEntry == 0) return;
+    // The amount as the client works it out for the bag slot it lands on: with
+    // the item's stack size known, onto an empty slot the cursor's split (0 =
+    // all), onto the same item the split or the bank stack, at most what the
+    // bag stack has room for, onto another item 0 (a swap); unknown, 0 - and
+    // onto the same item nothing is sent.
+    const uint64_t destGuid = itemGuidAtWire(destBag, destSlot);
+    const auto dest = destGuid != 0 ? owner_.onlineItemsRef().find(destGuid) : owner_.onlineItemsRef().end();
+    const uint32_t destEntry = dest != owner_.onlineItemsRef().end() ? dest->second.entry : 0u;
+    const auto* info = owner_.getItemInfo(bank->itemEntry);
+    const uint32_t maxStack = info && info->valid && info->maxStack > 0 ? static_cast<uint32_t>(info->maxStack) : 0u;
+    uint32_t amount = 0;
+    if (maxStack == 0) {
+        if (destEntry == bank->itemEntry) return;
+    } else if (destEntry == 0) {
+        amount = splitCount;
+    } else if (destEntry == bank->itemEntry) {
+        const int64_t room = static_cast<int64_t>(maxStack) - static_cast<int64_t>(dest->second.stackCount);
+        const int64_t want = splitCount != 0 ? splitCount : bank->stackCount;
+        amount = static_cast<uint32_t>(std::max<int64_t>(0, want < room ? want : room));
+    }
+    // A tab past the sixth or one the rank takes no items from a day is
+    // ERR_GUILD_PERMISSIONS, nothing sent.
+    if (tabId >= 6 || guildBankTabAllowance(owner_, tabId).second == 0) {
+        guildBankPermissionError(owner_);
+        return;
+    }
+    auto packet = GuildBankSwapItemsPacket::buildBankToInventory(guildBankerGuid_, tabId, bankSlot, bank->itemEntry,
+                                                                 destBag, destSlot, amount);
     owner_.getSocket()->send(packet);
 }
 
 void InventoryHandler::guildBankDepositFromInventory(uint8_t srcBag, uint8_t srcSlot) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() ||
         guildBankerGuid_ == 0 || !guildBankOpen_) return;
+    if (guildBankRefusesDeposit(srcBag, srcSlot)) return;
+    notePendingMoveAt(*this, owner_, srcBag, srcSlot);
     // CMSG_GUILD_BANK_SWAP_ITEMS has no server-side auto-store for the deposit
     // direction (that path forces bank→character), so the client picks the
     // target slot - the first empty one in the tab the player is viewing, which
@@ -3592,90 +6012,245 @@ void InventoryHandler::guildBankDepositFromInventory(uint8_t srcBag, uint8_t src
         if (!occupied[s]) { freeSlot = s; break; }
     }
     if (freeSlot < 0) {
-        owner_.addSystemChatMessage("This guild bank tab is full.");
+        // What the server answers for a full tab - ERR_GUILD_BANK_FULL, a guild
+        // command result the client shows on screen. This said "This guild bank
+        // tab is full." in English, in chat.
+        owner_.addUIError(uiText("ERR_GUILD_BANK_FULL", "This guild bank tab is full"));
         return;
     }
     guildBankDepositItem(guildBankActiveTab_, static_cast<uint8_t>(freeSlot), srcBag, srcSlot);
 }
 
 void InventoryHandler::setGuildBankMoney(uint64_t money) {
-    if (guildBankData_.money == money) return;
+    // Guild event 17 sets it and says so whether or not it moved.
     guildBankData_.money = money;
     if (owner_.addonEventCallbackRef())
         owner_.addonEventCallbackRef()("GUILDBANK_UPDATE_MONEY", {});
 }
 
+void InventoryHandler::requestGuildBankWithdrawMoney() {
+    if (!owner_.isInWorld() || !owner_.getSocket()) return;
+    network::Packet pkt(wireOpcode(Opcode::MSG_GUILD_BANK_MONEY_WITHDRAWN));
+    owner_.getSocket()->send(pkt);
+}
+
 void InventoryHandler::handleGuildBankList(network::Packet& packet) {
     if (!GuildBankListParser::parse(packet, guildBankData_)) return;
-    // Receiving the bank list means the banker accepted us - make sure the
-    // window is shown even if the open path didn't (e.g. a server-initiated
-    // refresh, or the banker guid arrived only with the list).
-    if (guildBankerGuid_ != 0 && !guildBankOpen_) {
-        guildBankOpen_ = true;
-        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GUILDBANKFRAME_OPENED", {});
+    // In its order. The item templates the last list still waited on are not
+    // waited on any more.
+    guildBankItemWaitCount_ = 0;
+    guildBankItemWaits_.clear();
+    // The tab names come with the count of tabs bought, and
+    // GUILDBANK_UPDATE_TABS once for each name read.
+    if (guildBankData_.tabsIncluded) {
+        guildBankTabCount_ = static_cast<uint8_t>(guildBankData_.tabs.size());
+        for (size_t i = 0; i < guildBankData_.tabs.size(); ++i)
+            owner_.fireAddonEvent("GUILDBANK_UPDATE_TABS");
     }
     // Each list is tagged with the tab it describes. Track it so the UI
     // highlights the right tab and item withdraw/deposit target the tab the
     // player is actually viewing (clicking a tab only sends a query - it never
     // updated the active tab, so operations defaulted to tab 0).
     guildBankActiveTab_ = guildBankData_.tabId;
-    if (owner_.addonEventCallbackRef()) {
-        // The three the panel listens for and this fired none of.
-        //
-        // GUILDBANK_UPDATE_TABS is the one that runs
-        // GuildBankFrame_SelectAvailableTab, which is what picks a tab the
-        // player may look in and draws it - without it the frame kept whatever
-        // tab it had and never chose one. Only when a tab list actually
-        // arrived: the event means the set of tabs changed, and a slot refresh
-        // does not change it.
-        if (guildBankData_.tabsIncluded && !guildBankData_.tabs.empty()) {
-            owner_.addonEventCallbackRef()("GUILDBANK_UPDATE_TABS", {});
-        }
-        owner_.addonEventCallbackRef()("GUILDBANKBAGSLOTS_CHANGED", {});
-        // The money line and the withdraw allowance, which are read from
-        // GetGuildBankMoney and GetGuildBankWithdrawMoney and were never asked
-        // for again after the frame first drew.
-        owner_.addonEventCallbackRef()("GUILDBANK_UPDATE_MONEY", {});
-        owner_.addonEventCallbackRef()("GUILDBANK_UPDATE_WITHDRAWMONEY", {});
-    }
-    for (const auto& tab : guildBankData_.tabs) {
-        for (const auto& item : tab.items) {
-            if (item.itemEntry != 0) owner_.ensureItemInfo(item.itemEntry);
+    // Per slot named: a guild bank item held from that slot is put down, and an
+    // item whose template is not cached is asked for and waited on.
+    const auto& held = addons::guildBankCursorSlot();
+    for (const auto& slot : guildBankData_.listed) {
+        if (held.tab == guildBankData_.tabId + 1 && held.slot == slot.slotId + 1) owner_.dropCursor();
+        if (slot.itemEntry == 0) continue;
+        if (!owner_.itemInfoCacheRef().count(slot.itemEntry)) {
+            owner_.ensureItemInfo(slot.itemEntry);
+            ++guildBankItemWaits_[slot.itemEntry];
+            ++guildBankItemWaitCount_;
         }
     }
+    // The tab's full-list flag cleared.
+    if (guildBankData_.tabId < guildBankTabWantsFull_.size()) guildBankTabWantsFull_[guildBankData_.tabId] = false;
+    if (!guildBankOpen_) {
+        if (guildBankerGuid_ == 0) {
+            // A list with no vault asked for: GUILDBANKFRAME_CLOSED.
+            owner_.fireAddonEvent("GUILDBANKFRAME_CLOSED");
+            return;
+        }
+        // The banker accepted: GUILDBANKFRAME_OPENED, with the vault - and
+        // nothing else, the frame draws itself on show.
+        guildBankOpen_ = true;
+        owner_.setInteractionObject(guildBankerGuid_, go_interaction::Window::GuildBank);
+        owner_.fireAddonEvent("GUILDBANKFRAME_OPENED");
+    } else if (guildBankItemWaitCount_ == 0) {
+        // Open: GUILDBANKBAGSLOTS_CHANGED now, or once the last item template
+        // waited on has come. No GUILDBANK_UPDATE_MONEY here - the money event
+        // comes from the guild event and the cursor.
+        owner_.fireAddonEvent("GUILDBANKBAGSLOTS_CHANGED");
+    }
+}
+
+void InventoryHandler::guildBankItemAnswered(uint32_t itemId) {
+    // Once per slot that waited on this entry.
+    const auto it = guildBankItemWaits_.find(itemId);
+    if (it == guildBankItemWaits_.end()) return;
+    const uint32_t slots = it->second;
+    guildBankItemWaits_.erase(it);
+    for (uint32_t i = 0; i < slots; ++i) {
+        if (guildBankItemWaitCount_ != 0 && --guildBankItemWaitCount_ != 0) continue;
+        owner_.fireAddonEvent("GUILDBANKBAGSLOTS_CHANGED");
+    }
+}
+
+void InventoryHandler::resetGuildBankForNewPlayer() {
+    // Each tab's slots freed and its full-list and text flags set; no tabs
+    // bought.
+    for (auto& tab : guildBankData_.tabs) tab.items.clear();
+    guildBankData_.tabItems.clear();
+    guildBankData_.listed.clear();
+    guildBankTabCount_ = 0;
+    guildBankTabWantsFull_.fill(true);
+    guildBankTextStale_.fill(true);
+    guildBankItemWaitCount_ = 0;
+    guildBankItemWaits_.clear();
+}
+
+void InventoryHandler::lockItemUntilRealmAnswers(uint64_t guid) {
+    if (guid == 0 || itemAwaitsRealm(guid)) return;
+    awaitingRealm_.push_back(guid);
+}
+
+bool InventoryHandler::itemAwaitsRealm(uint64_t guid) const {
+    return guid != 0 && std::find(awaitingRealm_.begin(), awaitingRealm_.end(), guid) != awaitingRealm_.end();
+}
+
+void InventoryHandler::itemStackChanged(uint64_t guid, uint32_t entry, bool stackable) {
+    std::erase_if(awaitingRealm_, [&](uint64_t g) {
+        if (g == guid) return true;
+        if (!stackable) return false;
+        const auto found = owner_.onlineItemsRef().find(g);
+        return found != owner_.onlineItemsRef().end() && found->second.entry == entry;
+    });
 }
 
 // ============================================================
 // Auction House
 // ============================================================
 
-void InventoryHandler::openAuctionHouse(uint64_t guid) {
+void InventoryHandler::openAuctionHouse(uint64_t guid, uint32_t houseId) {
+    // AUCTION_HOUSE_SHOW opens with the auctioneer, set as the interaction
+    // object before the window takes it: one open with that auctioneer already
+    // closes first (AUCTION_HOUSE_CLOSED).
+    owner_.setInteractionObject(guid);
     auctioneerGuid_ = guid;
+    auctionHouseId_ = houseId;   // Before the show
     auctionOpen_ = true;
+    ownerListAnswersDue_ = bidderListAnswersDue_ = 0;
+    ownerListWanted_ = bidderListWanted_ = true;
+    auctionAskedMs_ = {};
+    auctionListDelayMs_ = 5000;
     auctionActiveTab_ = 0;
+    // The client frees the three lists - a hello while the house is open starts
+    // it empty too - and lets the sell box go, all before AUCTION_HOUSE_SHOW.
+    auctionBrowseResults_ = AuctionListResult{};
+    auctionOwnerResults_ = AuctionListResult{};
+    auctionBidderResults_ = AuctionListResult{};
+    releaseAuctionSellSlot();
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("AUCTION_HOUSE_SHOW", {});
 }
 
+namespace {
+uint64_t steadyMs() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch()).count()) + 1;
+}
+}  // namespace
+
+int64_t InventoryHandler::auctionMsLeft(const AuctionEntry& e) const {
+    const uint64_t given = e.timeLeftGivenMs ? e.timeLeftGivenMs : steadyMs();
+    return static_cast<int64_t>(e.timeLeftMs) - static_cast<int64_t>(steadyMs() - given);
+}
+
+namespace {
+/// A row's time given now (its expiry +0x8c set from the clock).
+void stampAuction(AuctionEntry& e, uint32_t msLeft) {
+    e.timeLeftMs = msLeft;
+    e.timeLeftGivenMs = steadyMs();
+}
+}  // namespace
+
+bool InventoryHandler::auctionGetAllAllowed() const {
+    const auto now = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()) + 1;
+    return game::auctionGetAllAllowed(auctionGetAllSentMs_, now);
+}
+
+namespace {
+std::vector<uint32_t> auctionIdsOf(const AuctionListResult& list) {
+    std::vector<uint32_t> ids;
+    ids.reserve(list.auctions.size());
+    for (const auto& a : list.auctions) ids.push_back(a.auctionId);
+    return ids;
+}
+}  // namespace
+
+int InventoryHandler::auctionSelectedRow(int list) const {
+    if (list < 0 || list > 2) return -1;
+    const AuctionListResult& rows = list == 1 ? auctionOwnerResults_
+                                  : list == 2 ? auctionBidderResults_ : auctionBrowseResults_;
+    return game::auctionSelectionRow(auctionIdsOf(rows), auctionSelectedIds_[static_cast<size_t>(list)]);
+}
+
+void InventoryHandler::setAuctionSelectedRow(int list, int row) {
+    if (list < 0 || list > 2) return;
+    const AuctionListResult& rows = list == 1 ? auctionOwnerResults_
+                                  : list == 2 ? auctionBidderResults_ : auctionBrowseResults_;
+    auctionSelectedIds_[static_cast<size_t>(list)] = game::auctionSelectionFor(auctionIdsOf(rows), row);
+}
+
 void InventoryHandler::closeAuctionHouse() {
+    // Nothing without an auctioneer - no AUCTION_HOUSE_CLOSED.
+    if (auctioneerGuid_ == 0 && !auctionOpen_) return;
     auctionOpen_ = false;
+    // The three selections go with the window.
+    auctionSelectedIds_.fill(kNoAuctionSelected);
     auctioneerGuid_ = 0;
+    auctionHouseId_ = 0;
+    // The three lists go with the window: a house opened again, or the next
+    // character's, starts with none until the server answers a query.
+    auctionBrowseResults_ = AuctionListResult{};
+    auctionOwnerResults_ = AuctionListResult{};
+    auctionBidderResults_ = AuctionListResult{};
+    // Their waits with them.
+    auctionBrowseItemsDue_.clear();
+    auctionBidderItemsDue_.clear();
+    auctionOwnerItemsDue_.clear();    // The client too
+    auctionPendingItemsDue_.clear();
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("AUCTION_HOUSE_CLOSED", {});
+    // A multisell under way is given up with the house.
+    if (multisell_.active) auctionMultisellGiveUp();
+    // And it ends, however the house was closed: the sell box let go,
+    // NEW_AUCTION_UPDATE when it held an item.
+    releaseAuctionSellSlot();
 }
 
 void InventoryHandler::auctionSearch(const std::string& name, uint8_t levelMin, uint8_t levelMax,
                                       uint32_t quality, uint32_t itemClass, uint32_t itemSubClass,
                                       uint32_t invTypeMask, uint8_t usableOnly, uint32_t offset,
-                                      const std::vector<AuctionSortKey>& sort) {
+                                      const std::vector<AuctionSortKey>& sort, bool getAll) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || auctioneerGuid_ == 0) return;
-    lastAuctionSearch_ = {.name = name, .levelMin = levelMin, .levelMax = levelMax, .quality = quality, .itemClass = itemClass, .itemSubClass = itemSubClass,
-                          .invTypeMask = invTypeMask, .usableOnly = usableOnly, .offset = offset, .sort = sort};
-    hasAuctionSearch_ = true;
-    pendingAuctionTarget_ = AuctionResultTarget::BROWSE;
+    LOG_INFO("CMSG_AUCTION_LIST_ITEMS: offset=", offset, " class=", static_cast<int32_t>(itemClass),
+             " subclass=", static_cast<int32_t>(itemSubClass), " invType=",
+             static_cast<int32_t>(invTypeMask), " quality=", static_cast<int32_t>(quality),
+             " levels=", static_cast<int>(levelMin), "-", static_cast<int>(levelMax),
+             " usable=", static_cast<int>(usableOnly));
     auto packet = AuctionListItemsPacket::build(auctioneerGuid_, offset, name,
                                                   levelMin, levelMax, invTypeMask,
-                                                  itemClass, itemSubClass, quality, usableOnly, 0,
-                                                  sort);
+                                                  itemClass, itemSubClass, quality, usableOnly,
+                                                  getAll ? 1 : 0, sort);
     owner_.getSocket()->send(packet);
+    // A getAll query starts the fifteen minutes before the next.
+    if (getAll) {
+        auctionGetAllSentMs_ = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count()) + 1;
+    }
     // Blocks the Search button until the answer comes back. The result carries
     // the server's own wait and replaces this with it, so five seconds is only
     // what applies while a reply is outstanding - and on Classic and TBC, whose
@@ -3705,6 +6280,73 @@ void InventoryHandler::auctionSellItem(int backpackIndex, uint32_t bid,
     owner_.getSocket()->send(packet);
 }
 
+void InventoryHandler::auctionSellItems(const std::vector<std::pair<uint64_t, uint32_t>>& sources,
+                                        uint32_t bid, uint32_t buyout, uint32_t duration) {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || auctioneerGuid_ == 0) return;
+    if (sources.empty()) return;
+    // Before WotLK the request names one item and no count.
+    if (isPreWotlk()) {
+        auctionSellItemByGuid(sources.front().first, sources.front().second, bid, buyout, duration);
+        return;
+    }
+    owner_.getSocket()->send(AuctionSellItemPacket::build(auctioneerGuid_, sources, bid, buyout, duration));
+}
+
+void InventoryHandler::auctionMultisellStart(std::vector<std::pair<uint64_t, uint32_t>> sources,
+                                             uint32_t stackSize, uint32_t stacks, uint32_t bid,
+                                             uint32_t buyout, uint32_t duration) {
+    // The client's several-stack branch: the walk's sources and the request
+    // kept, AUCTION_MULTISELL_START with the count, the first post.
+    multisell_ = Multisell{true, std::move(sources), stackSize, stacks, stacks, bid, buyout, duration};
+    owner_.fireAddonEvent("AUCTION_MULTISELL_START", {std::to_string(stacks)});
+    auctionMultisellStep();
+}
+
+void InventoryHandler::releaseAuctionSellSlot() {
+    // Only a box holding an item is let go and told (NEW_AUCTION_UPDATE 0x1a1);
+    // an empty one says nothing.
+    if (!sellBox_.held) return;
+    sellBox_ = AuctionSellBox{};
+    owner_.fireAddonEvent("NEW_AUCTION_UPDATE", {});
+}
+
+void InventoryHandler::auctionMultisellGiveUp() {
+    // Over, the box let go, AUCTION_MULTISELL_FAILURE.
+    multisell_ = Multisell{};
+    releaseAuctionSellSlot();
+    owner_.fireAddonEvent("AUCTION_MULTISELL_FAILURE", {});
+}
+
+void InventoryHandler::auctionMultisellStep() {
+    // None left - over, the box let go; else one more auction of stackSize,
+    // whole sources from the end first, then part of the next (which keeps the
+    // rest); sources short of a stack give up.
+    if (multisell_.remaining == 0) {
+        multisell_ = Multisell{};
+        releaseAuctionSellSlot();
+        return;
+    }
+    --multisell_.remaining;
+    auto& sources = multisell_.sources;
+    uint64_t have = 0;
+    for (const auto& src : sources) have += src.second;
+    if (have < multisell_.stackSize) {
+        auctionMultisellGiveUp();
+        return;
+    }
+    std::vector<std::pair<uint64_t, uint32_t>> parts;
+    uint32_t left = multisell_.stackSize;
+    while (left > 0 && !sources.empty()) {
+        auto& src = sources.back();
+        const uint32_t used = std::min(left, src.second);
+        parts.emplace_back(src.first, used);
+        src.second -= used;
+        left -= used;
+        if (src.second == 0) sources.pop_back();
+    }
+    auctionSellItems(parts, multisell_.bid, multisell_.buyout, multisell_.duration);
+}
+
 void InventoryHandler::auctionSellItemByGuid(uint64_t itemGuid, uint32_t stackCount, uint32_t bid,
                                              uint32_t buyout, uint32_t duration) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || auctioneerGuid_ == 0) return;
@@ -3718,15 +6360,77 @@ void InventoryHandler::auctionSellItemByGuid(uint64_t itemGuid, uint32_t stackCo
     owner_.getSocket()->send(packet);
 }
 
-void InventoryHandler::auctionPlaceBid(uint32_t auctionId, uint32_t amount) {
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || auctioneerGuid_ == 0) return;
-    auto packet = AuctionPlaceBidPacket::build(auctioneerGuid_, auctionId, amount);
-    owner_.getSocket()->send(packet);
+bool InventoryHandler::canOwnMore(const ItemQueryResponseData& item, uint32_t count, bool speak) {
+    const auto& inv = owner_.getInventory();
+    if (item.maxCount > 0) {
+        uint32_t owned = 0;
+        inv.forEachOwned([&](const ItemDef& d) {
+            if (d.itemId == item.entry) owned += d.stackCount > 0 ? d.stackCount : 1;
+        });
+        if (owned + count > static_cast<uint32_t>(item.maxCount)) {
+            if (speak) {
+                owner_.addUIError(uiText("ERR_ITEM_MAX_COUNT", "You can't carry any more of those items."));
+                owner_.playGameErrorSound("ERR_ITEM_MAX_COUNT");
+            }
+            return false;
+        }
+    }
+    if (item.itemLimitCategory == 0) return true;
+    const auto [name, quantity] = itemLimitCategory(owner_, item.itemLimitCategory);
+    uint32_t owned = 0;
+    inv.forEachOwned([&](const ItemDef& d) {
+        if (const auto* info = owner_.getItemInfo(d.itemId);
+            info && info->valid && info->itemLimitCategory == item.itemLimitCategory)
+            owned += d.stackCount > 0 ? d.stackCount : 1;
+    });
+    if (owned + count <= quantity) return true;
+    if (speak) {
+        owner_.addUIError(interfaceFormat("ERR_ITEM_MAX_LIMIT_CATEGORY_COUNT_EXCEEDED_IS", "You can only carry %d %s",
+                                          {std::to_string(quantity), name}));
+        owner_.playGameErrorSound("ERR_ITEM_MAX_LIMIT_CATEGORY_COUNT_EXCEEDED_IS");
+    }
+    return false;
 }
 
-void InventoryHandler::auctionBuyout(uint32_t auctionId, uint32_t buyoutPrice) {
+void InventoryHandler::auctionBid(const AuctionEntry& a, uint32_t bid) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || auctioneerGuid_ == 0) return;
-    auto packet = AuctionPlaceBidPacket::build(auctioneerGuid_, auctionId, buyoutPrice);
+    auto refuse = [&](const char* key, const char* enUS) {
+        owner_.addUIError(uiText(key, enUS));
+        owner_.playGameErrorSound(key);
+    };
+    // A bid past the buyout is the buyout - there is no other way to buy one
+    // out, the same request carries both.
+    if (a.buyoutPrice != 0 && a.buyoutPrice < bid) bid = a.buyoutPrice;
+    if (bid < a.startBid) {
+        refuse("ERR_AUCTION_MIN_BID", "Your bid is below the minimum bid.");
+        return;
+    }
+    if (bid <= a.currentBid) {
+        refuse("ERR_AUCTION_HIGHER_BID", "There is already a higher bid on that item.");
+        return;
+    }
+    const uint64_t nextBid = static_cast<uint64_t>(a.currentBid) + a.minBidIncrement;
+    if (a.currentBid != 0 && bid < nextBid && (a.buyoutPrice == 0 || bid < a.buyoutPrice)) {
+        refuse("ERR_AUCTION_BID_INCREMENT", "Your bid increment is too small.");
+        return;
+    }
+    // Two thousand million copper is as far as a bid goes, short of the next
+    // step up from the current one; past it nothing is said or sent.
+    constexpr uint32_t kMaxBid = 2000000000u;
+    if (bid > kMaxBid && bid > nextBid) return;
+    // Raising your own bid costs only the difference.
+    const uint64_t cost = a.bidderGuid == owner_.getPlayerGuid() ? bid - a.currentBid : bid;
+    if (cost > owner_.getMoneyCopper()) {
+        refuse("ERR_NOT_ENOUGH_MONEY", "You don't have enough money.");
+        return;
+    }
+    // The auction's stack must be ownable; a template not yet known asks
+    // nothing.
+    if (const auto* info = owner_.getItemInfo(a.itemEntry);
+        info && info->valid && !canOwnMore(*info, a.stackCount, true))
+        return;
+    auctionBidSent_ = bid;
+    auto packet = AuctionPlaceBidPacket::build(auctioneerGuid_, a.auctionId, bid);
     owner_.getSocket()->send(packet);
 }
 
@@ -3738,16 +6442,153 @@ void InventoryHandler::auctionCancelItem(uint32_t auctionId) {
 
 void InventoryHandler::auctionListOwnerItems(uint32_t offset) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || auctioneerGuid_ == 0) return;
-    pendingAuctionTarget_ = AuctionResultTarget::OWNER;
     auto packet = AuctionListOwnerItemsPacket::build(auctioneerGuid_, offset);
     owner_.getSocket()->send(packet);
+    ownerListWanted_ = false;
+    auctionAskedMs_[2] = steadyMs();
+    // The sales still to pay out asked for with them, each answer counted.
+    if (wireOpcode(Opcode::CMSG_AUCTION_LIST_PENDING_SALES) != 0xFFFF) ++ownerListAnswersDue_;
+    requestPendingSales();
+}
+
+void InventoryHandler::requestPendingSales() {
+    if (auctioneerGuid_ == 0 || wireOpcode(Opcode::CMSG_AUCTION_LIST_PENDING_SALES) == 0xFFFF) return;
+    network::Packet pending(wireOpcode(Opcode::CMSG_AUCTION_LIST_PENDING_SALES));
+    pending.writeUInt64(auctioneerGuid_);
+    owner_.getSocket()->send(pending);
+    ++ownerListAnswersDue_;
+}
+
+bool InventoryHandler::auctionListMayBeAsked(int list) const {
+    return auctionOpen_ && auctionListThrottleAllows(list);
+}
+
+bool InventoryHandler::auctionListThrottleAllows(int list) const {
+    if (list < 0 || list > 2) return false;
+    if (list == 0) return auctionSearchDelayTimer_ <= 0.0f;
+    if ((list == 1 ? bidderListAnswersDue_ : ownerListAnswersDue_) > 0) return false;
+    const uint64_t asked = auctionAskedMs_[static_cast<size_t>(list)];
+    return asked == 0 || steadyMs() - asked >= auctionListDelayMs_;
+}
+
+void InventoryHandler::requestOwnerAuctions() {
+    if (ownerListWanted_ && auctionListMayBeAsked(2)) auctionListOwnerItems(0);
+}
+
+void InventoryHandler::requestBidderAuctions(uint32_t page) {
+    if (bidderListWanted_ && auctionListMayBeAsked(1)) auctionListBidderItems(page * 50);
+}
+
+void InventoryHandler::auctionBidIs(uint32_t auctionId, uint32_t bid, uint32_t increment, uint64_t bidder,
+                                    bool inSearch, bool ownAuction, bool keepTime) {
+    const auto tell = [&](AuctionListResult& list, bool itemsDue, const char* event) {
+        for (AuctionEntry& e : list.auctions) {
+            if (e.auctionId != auctionId) continue;
+            e.currentBid = bid;
+            e.minBidIncrement = increment;
+            e.bidderGuid = bidder;
+            if (!keepTime)
+                stampAuction(e, static_cast<uint32_t>(std::max<int64_t>(auctionMsLeft(e), 90000)));
+            // Not while the list still waits on an item.
+            if (!itemsDue && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(event, {});
+            return;
+        }
+    };
+    // A bid on one of the player's own auctions changes its own row (told with
+    // neither half waiting); else the bid on's.
+    if (ownAuction)
+        tell(auctionOwnerResults_, !auctionOwnerItemsDue_.empty() || !auctionPendingItemsDue_.empty(),
+             "AUCTION_OWNED_LIST_UPDATE");
+    else
+        tell(auctionBidderResults_, !auctionBidderItemsDue_.empty(), "AUCTION_BIDDER_LIST_UPDATE");
+    if (inSearch) tell(auctionBrowseResults_, !auctionBrowseItemsDue_.empty(), "AUCTION_ITEM_LIST_UPDATE");
+}
+
+// The item cache's callbacks a list's rows wait with: each answer (found or
+// not) takes its rows off, and the last one taken tells the list (the client also
+// sorts it there - kept in the server's order, T339).
+void InventoryHandler::auctionItemAnswered(uint32_t itemId) {
+    const auto settle = [&](std::vector<uint32_t>& due, const char* event) {
+        if (std::erase(due, itemId) == 0 || !due.empty()) return;
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(event, {});
+    };
+    settle(auctionBrowseItemsDue_, "AUCTION_ITEM_LIST_UPDATE");
+    settle(auctionBidderItemsDue_, "AUCTION_BIDDER_LIST_UPDATE");
+    // The own list's two halves wait each on their own count, and the last of
+    // both tells it - unless an answer is still due.
+    const bool owned = std::erase(auctionOwnerItemsDue_, itemId) != 0;
+    const bool pending = std::erase(auctionPendingItemsDue_, itemId) != 0;
+    if ((owned || pending) && ownerListMayBeTold() && owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("AUCTION_OWNED_LIST_UPDATE", {});
+}
+
+// An auction that is gone is in no list any more; of the own ones, the sales
+// still to pay out are asked for again.
+void InventoryHandler::forgetAuction(uint32_t auctionId) {
+    const auto gone = [auctionId](const AuctionEntry& e) { return e.auctionId == auctionId; };
+    const auto fire = [this](const char* event) {
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(event, {});
+    };
+    const auto drop = [&](AuctionListResult& list) {
+        if (std::erase_if(list.auctions, gone) == 0) return false;
+        if (list.totalCount > 0) --list.totalCount;
+        return true;
+    };
+    // Told only when the list waits on no item.
+    if (drop(auctionBrowseResults_) && auctionBrowseItemsDue_.empty()) fire("AUCTION_ITEM_LIST_UPDATE");
+    if (drop(auctionOwnerResults_)) requestPendingSales();
+    if (drop(auctionBidderResults_) && auctionBidderItemsDue_.empty()) fire("AUCTION_BIDDER_LIST_UPDATE");
+}
+
+void InventoryHandler::replaceOwnerRows(std::vector<AuctionEntry> rows, bool pending) {
+    ownerListAnswersDue_ = std::max(ownerListAnswersDue_ - 1, 0);
+    auto& list = auctionOwnerResults_.auctions;
+    std::erase_if(list, [pending](const AuctionEntry& e) { return e.pendingSale == pending; });
+    // This half's old waits are given up, and each new row whose item is not
+    // known waits on it.
+    std::vector<uint32_t>& due = pending ? auctionPendingItemsDue_ : auctionOwnerItemsDue_;
+    due.clear();
+    for (auto& row : rows) {
+        if (!owner_.itemInfoCacheRef().contains(row.itemEntry)) due.push_back(row.itemEntry);
+        owner_.ensureItemInfo(row.itemEntry);
+        if (row.timeLeftGivenMs == 0) stampAuction(row, row.timeLeftMs);
+        list.push_back(std::move(row));
+    }
+    if (ownerListMayBeTold() && owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("AUCTION_OWNED_LIST_UPDATE", {});
+}
+
+void InventoryHandler::handleAuctionPendingSales(network::Packet& packet) {
+    // A count, then each a subject, a body, two words and the days the money is
+    // from coming.
+    if (!packet.hasRemaining(4)) return;
+    const uint32_t count = packet.readUInt32();
+    std::vector<AuctionEntry> rows;
+    for (uint32_t i = 0; i < count && packet.hasData(); ++i) {
+        auction_pending::Mail mail;
+        mail.subject = packet.readString();
+        mail.body = packet.readString();
+        if (!packet.hasRemaining(12)) break;
+        (void)packet.readUInt32();
+        (void)packet.readUInt32();
+        mail.daysLeft = packet.readFloat();
+        if (auto row = auction_pending::row(mail, owner_.getPlayerGuid())) rows.push_back(std::move(*row));
+    }
+    replaceOwnerRows(std::move(rows), /*pending=*/true);
 }
 
 void InventoryHandler::auctionListBidderItems(uint32_t offset) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || auctioneerGuid_ == 0) return;
-    pendingAuctionTarget_ = AuctionResultTarget::BIDDER;
-    auto packet = AuctionListBidderItemsPacket::build(auctioneerGuid_, offset);
+    // With those outbid on.
+    std::vector<uint32_t> outbid;
+    for (const auto& [house, id] : auctionsOutbid_)
+        if (auctionHouseId_ == 0 || house == auctionHouseId_) outbid.push_back(id);
+    auto packet = AuctionListBidderItemsPacket::build(auctioneerGuid_, offset, outbid);
     owner_.getSocket()->send(packet);
+    ++bidderListAnswersDue_;
+    bidderListWanted_ = false;
+    bidderListOffset_ = offset;
+    auctionAskedMs_[1] = steadyMs();
 }
 
 void InventoryHandler::handleAuctionHello(network::Packet& packet) {
@@ -3760,16 +6601,36 @@ void InventoryHandler::handleAuctionHello(network::Packet& packet) {
     // needed the same expansion difference written a second time to.
     AuctionHelloData data;
     if (!AuctionHelloParser::parse(packet, data)) return;
-    openAuctionHouse(data.auctioneerGuid);
-    owner_.closeGossip();
+    if (data.enabled == 0) {
+        // That byte is the house's answer and not a formality: the client opens
+        // the window only when it is non-zero. A zero never reaches the client's
+        // code, so the client takes no interaction object, keeps no house id,
+        // and raises no AUCTION_HOUSE_SHOW (415). What it raises instead is
+        // AUCTION_HOUSE_DISABLED (670) with no argument at all, and
+        // uiparent.lua:955 answers that with StaticPopup_Show
+        // ("AUCTION_HOUSE_DISABLED"): the house is closed at the moment, try
+        // again later. A realm that would not open the house showed it open here
+        // with nothing in it, over a gossip window the real client never closed.
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("AUCTION_HOUSE_DISABLED", {});
+        return;
+    }
+    openAuctionHouse(data.auctioneerGuid, data.auctionHouseId);
+    if (owner_.isGossipWindowOpen()) owner_.closeGossip();   // if the client has not already
 }
 
 void InventoryHandler::handleAuctionListResult(network::Packet& packet) {
+    takeAuctionList(packet, AuctionResultTarget::BROWSE);
+}
+
+// Which list it is, its opcode says, not what was asked for last: a bid's own
+// asking took a search's answer that came after it.
+void InventoryHandler::takeAuctionList(network::Packet& packet, AuctionResultTarget target) {
     AuctionListResult result;
     // Vanilla sends a single enchantId; TBC inspects 6 enchant slots per item,
     // WotLK 7 (PRISMATIC_ENCHANTMENT_SLOT joined the inspected range in 3.x).
     const int enchantSlots = isClassicLikeExpansion() ? 1 : (isPreWotlk() ? 6 : 7);
     if (!AuctionListResultParser::parse(packet, result, enchantSlots)) return;
+    for (auto& e : result.auctions) stampAuction(e, e.timeLeftMs);
 
     // How long before another search may be sent - the server's own figure,
     // which every list result carries and which was parsed and then dropped.
@@ -3784,17 +6645,32 @@ void InventoryHandler::handleAuctionListResult(network::Packet& packet) {
     // have to defend itself against.
     if (result.searchDelay > 0) {
         auctionSearchDelayTimer_ = static_cast<float>(result.searchDelay) / 1000.0f;
+        auctionListDelayMs_ = result.searchDelay;
     }
 
-    if (pendingAuctionTarget_ == AuctionResultTarget::OWNER) {
-        auctionOwnerResults_ = std::move(result);
-        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("AUCTION_OWNED_LIST_UPDATE", {});
-    } else if (pendingAuctionTarget_ == AuctionResultTarget::BIDDER) {
-        auctionBidderResults_ = std::move(result);
-        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("AUCTION_BIDDER_LIST_UPDATE", {});
+    if (target == AuctionResultTarget::OWNER) {
+        auctionOwnerResults_.totalCount = result.totalCount;
+        auctionOwnerResults_.searchDelay = result.searchDelay;
+        replaceOwnerRows(std::move(result.auctions), /*pending=*/false);
     } else {
-        auctionBrowseResults_ = std::move(result);
-        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("AUCTION_ITEM_LIST_UPDATE", {});
+        // The last list's waits are given up; each row whose item is not known
+        // waits on it, and the list's event comes now only when none waits -
+        // else with the last answer (auctionItemAnswered).
+        const bool bidder = target == AuctionResultTarget::BIDDER;
+        std::vector<uint32_t>& due = bidder ? auctionBidderItemsDue_ : auctionBrowseItemsDue_;
+        due.clear();
+        for (const auto& e : result.auctions)
+            if (!owner_.itemInfoCacheRef().contains(e.itemEntry)) due.push_back(e.itemEntry);
+        if (bidder) {
+            bidderListAnswersDue_ = std::max(bidderListAnswersDue_ - 1, 0);
+            // More of them than sent: another page may be asked for.
+            if (result.auctions.size() != result.totalCount) bidderListWanted_ = true;
+            auctionBidderResults_ = std::move(result);
+        } else {
+            auctionBrowseResults_ = std::move(result);
+        }
+        if (due.empty() && owner_.addonEventCallbackRef())
+            owner_.addonEventCallbackRef()(bidder ? "AUCTION_BIDDER_LIST_UPDATE" : "AUCTION_ITEM_LIST_UPDATE", {});
     }
 
     // Ensure item info for all entries
@@ -3804,19 +6680,17 @@ void InventoryHandler::handleAuctionListResult(network::Packet& packet) {
             if (e.ownerGuid != 0) owner_.queryPlayerName(e.ownerGuid);
         }
     };
-    if (pendingAuctionTarget_ == AuctionResultTarget::OWNER) ensureEntries(auctionOwnerResults_);
-    else if (pendingAuctionTarget_ == AuctionResultTarget::BIDDER) ensureEntries(auctionBidderResults_);
+    if (target == AuctionResultTarget::OWNER) ensureEntries(auctionOwnerResults_);
+    else if (target == AuctionResultTarget::BIDDER) ensureEntries(auctionBidderResults_);
     else ensureEntries(auctionBrowseResults_);
 }
 
 void InventoryHandler::handleAuctionOwnerListResult(network::Packet& packet) {
-    pendingAuctionTarget_ = AuctionResultTarget::OWNER;
-    handleAuctionListResult(packet);
+    takeAuctionList(packet, AuctionResultTarget::OWNER);
 }
 
 void InventoryHandler::handleAuctionBidderListResult(network::Packet& packet) {
-    pendingAuctionTarget_ = AuctionResultTarget::BIDDER;
-    handleAuctionListResult(packet);
+    takeAuctionList(packet, AuctionResultTarget::BIDDER);
 }
 
 void InventoryHandler::handleAuctionCommandResult(network::Packet& packet) {
@@ -3824,39 +6698,106 @@ void InventoryHandler::handleAuctionCommandResult(network::Packet& packet) {
     uint32_t auctionId = packet.readUInt32();
     uint32_t action = packet.readUInt32();
     uint32_t error  = packet.readUInt32();
-    (void)auctionId;
 
-    const char* actionNames[] = {"sell", "cancel", "bid/buyout"};
-    const char* actionStr = (action < 3) ? actionNames[action] : "unknown";
-
+    // The client's lines, all of them the game error table's: ERR_AUCTION_
+    // STARTED, _REMOVED and _BID_PLACED in system chat for the three actions
+    // going through, and a red line for each refusal. This printed "Auction
+    // sell successful." and "Auction bid/buyout failed: Bid too low." in
+    // English - with the refusals numbered as the server does not number them -
+    // red and in chat both. A refused post gives a multisell up; a taken one
+    // counts and posts the next.
+    if (multisell_.active && action == 0 && error != 0) auctionMultisellGiveUp();
     if (error == 0) {
-        std::string msg = std::string("Auction ") + actionStr + " successful.";
-        owner_.addSystemChatMessage(msg);
-        if (owner_.addonEventCallbackRef()) {
-            owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
-            fireBagUpdates();
+        if (action == 0) {
+            if (multisell_.active) {
+                owner_.fireAddonEvent("AUCTION_MULTISELL_UPDATE",
+                                      {std::to_string(multisell_.total - multisell_.remaining),
+                                       std::to_string(multisell_.total)});
+                auctionMultisellStep();
+            }
+            owner_.addSystemChatMessage(uiText("ERR_AUCTION_STARTED", "Auction created."));
+            ownerListWanted_ = true;
+            if (ownerListAnswersDue_ < 1) auctionListOwnerItems(0);
+        } else if (action == 1) {
+            owner_.addSystemChatMessage(uiText("ERR_AUCTION_REMOVED", "Auction cancelled."));
+            // The item comes back by mail, so the mail is looked at again
+            // before the auction leaves the lists.
+            checkForMail(0.0f);
+            forgetAuction(auctionId);
+        } else if (action == 2) {
+            owner_.addSystemChatMessage(uiText("ERR_AUCTION_BID_PLACED", "Bid accepted."));
+            // What is bid on asked for again, and the row of the search as it
+            // is now: the bid, the next step, the player's, a minute and a
+            // half left at the least.
+            const uint32_t increment = packet.hasRemaining(4) ? packet.readUInt32() : 0;
+            std::erase_if(auctionsOutbid_, [auctionId](const auto& o) { return o.second == auctionId; });
+            bidderListWanted_ = true;
+            auctionListBidderItems(bidderListOffset_);
+            for (AuctionEntry& e : auctionBrowseResults_.auctions) {
+                if (e.auctionId != auctionId) continue;
+                e.currentBid = auctionBidSent_;
+                e.minBidIncrement = increment;
+                e.bidderGuid = owner_.getPlayerGuid();
+                stampAuction(e, static_cast<uint32_t>(std::max<int64_t>(auctionMsLeft(e), 90000)));
+                if (auctionBrowseItemsDue_.empty() && owner_.addonEventCallbackRef())
+                    owner_.addonEventCallbackRef()("AUCTION_ITEM_LIST_UPDATE", {});
+                break;
+            }
+            // A bid taken, the player waves: CMSG_EMOTE with ONESHOT_WAVE (3)
+            // at the end of the client's bid branch.
+            if (owner_.getSocket() && wireOpcode(Opcode::CMSG_EMOTE) != 0xFFFF) {
+                constexpr uint32_t kEmoteOneshotWave = 3;
+                network::Packet wave(wireOpcode(Opcode::CMSG_EMOTE));
+                wave.writeUInt32(kEmoteOneshotWave);
+                owner_.getSocket()->send(wave);
+            }
         }
-        // Re-query after successful buy/bid so the list reflects the change.
-        // Previously gated on name.length()>0 which skipped browse-all (empty name).
-        if (action == 2 && hasAuctionSearch_) {
-            auctionSearch(lastAuctionSearch_.name, lastAuctionSearch_.levelMin, lastAuctionSearch_.levelMax,
-                         lastAuctionSearch_.quality, lastAuctionSearch_.itemClass, lastAuctionSearch_.itemSubClass,
-                         lastAuctionSearch_.invTypeMask, lastAuctionSearch_.usableOnly,
-                         lastAuctionSearch_.offset, lastAuctionSearch_.sort);
-        }
+        // T417: no PLAYER_MONEY here - the client raises none; the money event
+        // comes with the coinage field alone, and this one made two per post,
+        // bid or cancel. The bags' diff stays (it raises only what changed).
+        fireBagUpdates();
     } else {
-        const char* errMsg = "Unknown error.";
+        GameErrorText err;
         switch (error) {
-            case 1: errMsg = "Not enough money."; break;
-            case 2: errMsg = "Item not found."; break;
-            case 5: errMsg = "Bid too low."; break;
-            case 6: errMsg = "Bid increment too low."; break;
-            case 7: errMsg = "You cannot bid on your own auction."; break;
-            case 8: errMsg = "Database error."; break;
-            default: break;
+            case 1: {
+                // An inventory refusal, which carries its own code.
+                const uint8_t equipError = packet.hasRemaining(4)
+                    ? static_cast<uint8_t>(packet.readUInt32()) : 0;
+                err = inventoryChangeError(equipError);
+                break;
+            }
+            case 3:  err = {"ERR_NOT_ENOUGH_MONEY", "You don't have enough money."}; break;
+            case 4:  err = {"ERR_ITEM_NOT_FOUND", "The item was not found."}; break;
+            case 5:
+                // With who bid, how much, and the next step.
+                if (packet.hasRemaining(16)) {
+                    const uint64_t bidder = packet.readUInt64();
+                    const uint32_t bid = packet.readUInt32();
+                    const uint32_t increment = packet.readUInt32();
+                    // The auction result's case 5 leaves the rows' time as it is,
+                    // and tells the search's row (AUCTION_ITEM_LIST_UPDATE)
+                    // before the bid on's (AUCTION_BIDDER_LIST_UPDATE).
+                    for (AuctionEntry& e : auctionBrowseResults_.auctions) {
+                        if (e.auctionId != auctionId) continue;
+                        e.currentBid = bid;
+                        e.minBidIncrement = increment;
+                        e.bidderGuid = bidder;
+                        if (auctionBrowseItemsDue_.empty() && owner_.addonEventCallbackRef())
+                            owner_.addonEventCallbackRef()("AUCTION_ITEM_LIST_UPDATE", {});
+                        break;
+                    }
+                    auctionBidIs(auctionId, bid, increment, bidder, /*inSearch=*/false,
+                                 /*ownAuction=*/false, /*keepTime=*/true);
+                }
+                err = {"ERR_AUCTION_HIGHER_BID", "There is already a higher bid on that item."};
+                break;
+            case 7:  err = {"ERR_AUCTION_BID_INCREMENT", "Your bid increment is too small."}; break;
+            case 10: err = {"ERR_AUCTION_BID_OWN", "You cannot bid on your own auction."}; break;
+            case 13: err = {"ERR_RESTRICTED_ACCOUNT", "Starter Edition accounts can't perform that action"}; break;
+            default: err = {"ERR_AUCTION_DATABASE_ERROR", "Internal auction error."}; break;
         }
-        owner_.addUIError(std::string("Auction ") + actionStr + " failed: " + errMsg);
-        owner_.addSystemChatMessage(std::string("Auction ") + actionStr + " failed: " + errMsg);
+        if (err.key) owner_.addUIError(uiText(err.key, err.enUS));
+        if (err.key) owner_.playGameErrorSound(err.key);
     }
 }
 
@@ -3876,16 +6817,24 @@ void InventoryHandler::queryItemText(uint64_t itemGuid) {
     owner_.fireAddonEvent("ITEM_TEXT_BEGIN", {});
 }
 
-void InventoryHandler::closeItemText() {
-    if (!itemTextOpen_) return;
+void InventoryHandler::dropItemText() {
+    // ITEM_TEXT_CLOSED is GameHandler::closeItemText's: it is one event for the
+    // letter's text and the book together.
     itemTextOpen_ = false;
-    // Announced so the interface's window closes with this client's own. Only
-    // when it was open: the frame calls this from OnHide as well as from its
-    // close button, and firing on an already-closed book would bounce.
-    owner_.fireAddonEvent("ITEM_TEXT_CLOSED", {});
 }
 
 void InventoryHandler::handleItemTextQueryResponse(network::Packet& packet) {
+    // A byte first, the rest only when it is 0 - the item's guid and then its
+    // text (8000 bytes at most), kept by the item. Read as a bare string, the
+    // WotLK answer was its leading 0: empty. Before WotLK the answer is the
+    // text's id and the text.
+    if (isActiveExpansion("wotlk")) {
+        if (!packet.hasRemaining(1) || packet.readUInt8() != 0) return;
+        if (!packet.hasRemaining(8)) return;
+        packet.readUInt64();
+    } else if (packet.hasRemaining(4)) {
+        packet.readUInt32();
+    }
     if (!packet.hasRemaining(1)) return;
     std::string text = packet.readString();
     if (!text.empty()) {
@@ -3937,7 +6886,7 @@ void InventoryHandler::acceptTrade() {
     // way to add the other.
     if (!isTradeOpen()) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    auto packet = AcceptTradePacket::build();
+    auto packet = AcceptTradePacket::build(tradeStateIndex_[1]);
     owner_.getSocket()->send(packet);
     tradeSelfAccepted_ = true;
     fireTradeAcceptUpdate();
@@ -3956,6 +6905,23 @@ void InventoryHandler::unacceptTrade() {
     fireTradeAcceptUpdate();
 }
 
+void InventoryHandler::takeBackTradeAccepts() {
+    // The player's own accept cleared - TRADE_ACCEPT_UPDATE (0, partner's) and
+    // CMSG_UNACCEPT_TRADE - then the partner's - TRADE_ACCEPT_UPDATE (mine, 0);
+    // each only where it was set.
+    if (tradeSelfAccepted_) {
+        tradeSelfAccepted_ = false;
+        fireTradeAcceptUpdate();
+        if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket())
+            owner_.getSocket()->send(UnacceptTradePacket::build());
+    }
+    if (tradePartnerAccepted_) {
+        tradePartnerAccepted_ = false;
+        fireTradeAcceptUpdate();
+    }
+    if (tradeStatus_ == TradeStatus::Accepted) tradeStatus_ = TradeStatus::Open;
+}
+
 void InventoryHandler::cancelTrade() {
     if (tradeStatus_ == TradeStatus::None) return;
     if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
@@ -3965,11 +6931,122 @@ void InventoryHandler::cancelTrade() {
     resetTradeState();
 }
 
-void InventoryHandler::setTradeItem(uint8_t tradeSlot, uint8_t srcBag, uint8_t srcSlot) {
+void InventoryHandler::sendCancelTrade() {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    auto packet = CancelTradePacket::build();
+    owner_.getSocket()->send(packet);
+}
+
+void InventoryHandler::sendBeginTrade() {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    auto packet = BeginTradePacket::build();
+    owner_.getSocket()->send(packet);
+}
+
+// PLAYER_TRADE_MONEY unless the last window closed on a completed trade; with a
+// window open it is ended here - the partner let go as the interaction object,
+// the flag cleared, TRADE_CLOSED (0x132) - and CMSG_CANCEL_TRADE goes in every
+// case, also with no trade at all.
+void InventoryHandler::closeTrade() {
+    if (!tradeClosedComplete_ && owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("PLAYER_TRADE_MONEY", {});
+    if (isTradeOpen()) {
+        const uint64_t peer = tradePeerGuid_;
+        resetTradeState();
+        tradeClosedComplete_ = false;
+        if (peer != 0 && owner_.getInteractionObject() == peer) owner_.setInteractionObject(0);
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("TRADE_CLOSED", {});
+    }
+    sendCancelTrade();
+}
+
+void InventoryHandler::setTradeItem(uint8_t tradeSlot, uint8_t srcBag, uint8_t srcSlot, bool sayItemChanged) {
     if (tradeStatus_ != TradeStatus::Open) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    // A bag with anything in it, or one worn in a bag slot, is not traded:
+    // ERR_TRADE_BAG / ERR_TRADE_EQUIPPED_BAG.
+    if (const char* key = tradeBagRefusal(srcBag, srcSlot)) {
+        const bool full = std::string_view(key) == "ERR_TRADE_BAG";
+        owner_.addUIError(interfaceString(key, full ? "You can't trade non-empty bags."
+                                                    : "You can't trade equipped bags."));
+        owner_.playGameErrorSound(key);
+        return;
+    }
     auto packet = SetTradeItemPacket::build(tradeSlot, srcBag, srcSlot);
     owner_.getSocket()->send(packet);
+    if (tradeSlot < TRADE_SLOT_COUNT) myTradeItemGuids_[tradeSlot] = itemGuidAtWire(srcBag, srcSlot);
+    // The slot that is not traded: TRADE_POTENTIAL_BIND_ENCHANT says whether
+    // enchanting what is put there would bind it for good.
+    if (tradeSlot == TRADE_SLOT_NONTRADED)
+        owner_.fireAddonEvent("TRADE_POTENTIAL_BIND_ENCHANT",
+                              {eventBool(enchantWouldBind(myTradeItemGuids_[tradeSlot]))});
+    // The client keeps the item's guid for the slot - the own half of the window
+    // is drawn from that item, the realm never sends this side's offer back (T553)
+    // - and says so: TRADE_PLAYER_ITEM_CHANGED (0x136) with slot + 1.
+    if (sayItemChanged && tradeSlot < TRADE_SLOT_COUNT)
+        owner_.fireAddonEvent("TRADE_PLAYER_ITEM_CHANGED", {std::to_string(tradeSlot + 1)});
+}
+
+const char* InventoryHandler::tradeBagRefusal(uint8_t bag, uint8_t slot) const {
+    const uint64_t guid = itemGuidAtWire(bag, slot);
+    if (guid == 0) return nullptr;
+    const auto it = owner_.containerContentsRef().find(guid);
+    if (it == owner_.containerContentsRef().end()) return nullptr;   // not a container
+    for (uint32_t i = 0; i < it->second.numSlots && i < it->second.slotGuids.size(); ++i)
+        if (it->second.slotGuids[i] != 0) return "ERR_TRADE_BAG";
+    if (bag == 0xFF && slot >= Inventory::FIRST_BAG_EQUIP_SLOT && slot < Inventory::FIRST_BAG_EQUIP_SLOT + 4)
+        return "ERR_TRADE_EQUIPPED_BAG";
+    return nullptr;
+}
+
+bool InventoryHandler::itemBoundByEnchant(uint64_t itemGuid) const {
+    const auto& online = owner_.onlineItemsRef();
+    const auto it = online.find(itemGuid);
+    if (itemGuid == 0 || it == online.end()) return false;
+    const auto info = owner_.itemInfoCacheRef().find(it->second.entry);
+    if (info != owner_.itemInfoCacheRef().end() && (info->second.itemFlags & 0x2000u) != 0) return false;
+    for (uint32_t enchant : it->second.enchantIds)
+        if (enchant != 0 && owner_.enchantSoulbinds(enchant)) return true;
+    return false;
+}
+
+bool InventoryHandler::itemBound(uint64_t itemGuid) const {
+    const auto& online = owner_.onlineItemsRef();
+    const auto it = online.find(itemGuid);
+    if (itemGuid == 0 || it == online.end()) return false;
+    return (it->second.flags & 0x1u) != 0 || itemBoundByEnchant(itemGuid);
+}
+
+bool InventoryHandler::itemBoundForTrade(uint64_t itemGuid) const {
+    if (!itemBound(itemGuid)) return false;
+    const auto& item = owner_.onlineItemsRef().find(itemGuid)->second;
+    if ((item.flags & 0x100u) == 0) return true;
+    // Still tradeable while fewer than two hours of the player's played time
+    // have passed since it was made (0 before any came).
+    const int64_t played = std::max<int64_t>(owner_.playedTimeNow(), 0);
+    return static_cast<int64_t>(item.createPlayedTime) - played <= -7200;
+}
+
+bool InventoryHandler::enchantWouldBind(uint64_t itemGuid) const {
+    // Bound but tradeable: soulbound (ITEM_FIELD_FLAGS 0x1) but still
+    // tradeable - flagged 0x100, and fewer than two hours of the player's
+    // played time since it was made (which reads as 0 before any played time
+    // has come) - and carrying no enchant that binds of its own
+    // (SpellItemEnchantment Flags 1).
+    const auto& online = owner_.onlineItemsRef();
+    const auto it = online.find(itemGuid);
+    if (itemGuid == 0 || it == online.end()) return false;
+    const auto& item = it->second;
+    if ((item.flags & 0x1u) == 0 || (item.flags & 0x100u) == 0) return false;
+    for (uint32_t enchant : item.enchantIds)
+        if (owner_.enchantSoulbinds(enchant)) return false;
+    const int64_t played = std::max<int64_t>(owner_.playedTimeNow(), 0);
+    return static_cast<int64_t>(item.createPlayedTime) - played > -7200;
+}
+
+bool InventoryHandler::itemInTrade(uint64_t itemGuid) const {
+    if (itemGuid == 0 || tradePeerGuid_ == 0) return false;
+    return std::find(myTradeItemGuids_.begin(), myTradeItemGuids_.end(), itemGuid) != myTradeItemGuids_.end();
 }
 
 void InventoryHandler::clearTradeItem(uint8_t tradeSlot) {
@@ -3977,23 +7054,49 @@ void InventoryHandler::clearTradeItem(uint8_t tradeSlot) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     auto packet = ClearTradeItemPacket::build(tradeSlot);
     owner_.getSocket()->send(packet);
+    if (tradeSlot < TRADE_SLOT_COUNT) myTradeItemGuids_[tradeSlot] = 0;
+    // Emptied, the slot that is not traded says no.
+    if (tradeSlot == TRADE_SLOT_NONTRADED)
+        owner_.fireAddonEvent("TRADE_POTENTIAL_BIND_ENCHANT", {eventBool(false)});
+    // The slot's guid zeroed, TRADE_PLAYER_ITEM_CHANGED.
+    if (tradeSlot < TRADE_SLOT_COUNT)
+        owner_.fireAddonEvent("TRADE_PLAYER_ITEM_CHANGED", {std::to_string(tradeSlot + 1)});
 }
 
 void InventoryHandler::setTradeGold(uint64_t amount) {
-    if (tradeStatus_ != TradeStatus::Open) return;
+    // No trade-state test - the realm judges. With the player object in hand,
+    // the amount goes out only when it is at most the player's coinage, and
+    // becomes the own trade gold at once.
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    if (amount > owner_.getMoneyCopper()) return;
     auto packet = SetTradeGoldPacket::build(static_cast<uint32_t>(amount));
     owner_.getSocket()->send(packet);
+    myTradeGold_ = amount;
 }
 
 void InventoryHandler::resetTradeState() {
     tradeStatus_ = TradeStatus::None;
     tradePeerGuid_ = 0;
+    tradeInitiated_ = false;
     tradePeerName_.clear();
     myTradeSlots_ = {};
+    myTradeItemGuids_ = {};
     peerTradeSlots_ = {};
     myTradeGold_ = 0;
     peerTradeGold_ = 0;
+    // The item used on the partner's slot 7 is let go with the window.
+    tradeEnchantItemGuid_ = 0;
+    // The client zeroes both enchant spells where it opens the window (alongside
+    // the memset of the seven slots); either way the next offer brings its own.
+    tradeEnchantSpell_[0] = 0;
+    tradeEnchantSpell_[1] = 0;
+    // And what was announced of them. The client zeroes the display it compares
+    // against beside the slots themselves, so the next trade starts with
+    // nothing announced rather than with the last one's rows still matching.
+    shownTradeSlots_[0] = {};
+    shownTradeSlots_[1] = {};
+    shownTradeEnchantSpell_[0] = 0;
+    shownTradeEnchantSpell_[1] = 0;
     tradeSelfAccepted_ = false;
     tradePartnerAccepted_ = false;
 }
@@ -4002,6 +7105,17 @@ void InventoryHandler::handleTradeStatus(network::Packet& packet) {
     if (!packet.hasRemaining(4)) return;
     uint32_t status = packet.readUInt32();
     LOG_WARNING("SMSG_TRADE_STATUS: status=", status, " size=", packet.getSize());
+    // What each status says is the client's choice, from the game error table:
+    // a red line for most, the yellow one for a trade cancelled or complete,
+    // and system chat for the ones that name the other player. The rest - the
+    // request, the window opening, an acceptance - say nothing; FrameXML shows
+    // the request popup itself on TRADE_REQUEST. This printed its own English
+    // for nearly every status: "Trade opened.", "Trade partner accepted.",
+    // "Trade failed: player is busy.", "X wants to trade with you."
+    auto error = [this](const char* key, const char* enUS) {
+        owner_.addUIError(uiText(key, enUS));
+        owner_.playGameErrorSound(key);
+    };
     switch (status) {
         // The codes are AzerothCore's TradeStatus enum, checked against
         // SharedDefines.h rather than against the names that used to be here.
@@ -4013,117 +7127,330 @@ void InventoryHandler::handleTradeStatus(network::Packet& packet) {
         // window announcing "Trade complete".
         case 0:   // BUSY
         case 5:   // BUSY_2
+            // ERR_PLAYER_BUSY_S, naming whom the trade was with - only when
+            // there is someone to name.
+            if (const std::string& who = tradePeerName_.empty() ? tradeRequestName() : tradePeerName_;
+                !who.empty())
+                owner_.addSystemChatMessage(interfaceFormat("ERR_PLAYER_BUSY_S",
+                    "%s is busy right now.", {who}));
             resetTradeState();
-            owner_.addSystemChatMessage("Trade failed: player is busy.");
             break;
         case 1: { // BEGIN_TRADE - someone is asking
+            // To the one who asked, it is answered busy (CMSG_BUSY_TRADE) and
+            // the partner kept.
+            if (tradeInitiated_) {
+                if (owner_.getSocket()) {
+                    network::Packet busy(wireOpcode(Opcode::CMSG_BUSY_TRADE));
+                    owner_.getSocket()->send(busy);
+                }
+                break;
+            }
             if (packet.hasRemaining(8))
                 tradePeerGuid_ = packet.readUInt64();
+            // Someone on the ignore list is answered before anything else:
+            // CMSG_IGNORE_TRADE, no window, no line.
+            if (tradePeerGuid_ != 0 && owner_.ignoreListGuidsRef().count(tradePeerGuid_) != 0) {
+                if (owner_.getSocket() && wireOpcode(Opcode::CMSG_IGNORE_TRADE) != 0xFFFF) {
+                    network::Packet ignore(wireOpcode(Opcode::CMSG_IGNORE_TRADE));
+                    owner_.getSocket()->send(ignore);
+                }
+                resetTradeState();
+                break;
+            }
+            // The trade status's case 1 then needs the one asking as a player it
+            // knows (type 0x10) - without one it says nothing at all - and
+            // answers busy (CMSG_BUSY_TRADE) when that player is dead or a
+            // ghost, a cinematic is playing, this player has
+            // lost control (the flag behind PLAYER_CONTROL_LOST) or an auction
+            // house is open (the auctioneer).
+            {
+                const auto asker = owner_.getEntityManager().getEntity(tradePeerGuid_);
+                if (!asker || asker->getType() != ObjectType::PLAYER) {
+                    resetTradeState();
+                    break;
+                }
+                const uint16_t pf = fieldIndex(UF::PLAYER_FLAGS);
+                const bool askerDead = static_cast<const Unit&>(*asker).getHealth() == 0 ||
+                                       (pf != 0xFFFF && (asker->getField(pf) & 0x10u) != 0);
+                if (askerDead || owner_.inCinematic() || !owner_.isServerMovementAllowed() || auctionOpen_) {
+                    if (owner_.getSocket()) {
+                        network::Packet busy(wireOpcode(Opcode::CMSG_BUSY_TRADE));
+                        owner_.getSocket()->send(busy);
+                    }
+                    resetTradeState();
+                    break;
+                }
+            }
             tradeStatus_ = TradeStatus::PendingIncoming;
             // Resolve name
             auto nit = owner_.getPlayerNameCache().find(tradePeerGuid_);
             if (nit != owner_.getPlayerNameCache().end()) tradePeerName_ = nit->second;
-            else tradePeerName_ = "Unknown";
+            else tradePeerName_ = uiText("UNKNOWNOBJECT", "Unknown");
             // Block Trades, which the panel offers and nothing read: every
             // request opened a window whatever it said. Refused before the
-            // window rather than after, and said in chat, because a request
-            // silently swallowed reads as the other player being ignored.
+            // window, and said in chat as the real client says it -
+            // ERR_TRADE_BLOCKED_S. Refused as busy (CMSG_BUSY_TRADE), not
+            // cancelled: the one asking hears that this player is busy.
             if (addons::storedCVarValue("blockTrades", "0") != "0") {
-                owner_.addSystemChatMessage(
-                    "Declined a trade from " + tradePeerName_ + " (trades are blocked).");
-                declineTradeRequest();
+                owner_.addSystemChatMessage(interfaceFormat("ERR_TRADE_BLOCKED_S",
+                    "%s has requested to trade. You have refused.", {tradePeerName_}));
+                if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
+                    network::Packet busy(wireOpcode(Opcode::CMSG_BUSY_TRADE));
+                    owner_.getSocket()->send(busy);
+                }
+                resetTradeState();
                 break;
             }
-            owner_.addSystemChatMessage(tradePeerName_ + " wants to trade with you.");
-            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("TRADE_REQUEST", {tradePeerName_});
+            // Otherwise the client takes the trade at once: the status's case 1
+            // sends CMSG_BEGIN_TRADE itself and raises nothing - no
+            // TRADE_REQUEST, so FrameXML's "wants to trade" popup never asks;
+            // the window opens on the realm's OPEN_WINDOW (status 2).
+            acceptTradeRequest();
             break;
         }
         case 2:   // OPEN_WINDOW
             tradeStatus_ = TradeStatus::Open;
+            tradeClosedComplete_ = false;
+            tradeStateIndex_[0] = tradeStateIndex_[1] = 1;  // case 2
+            // ...and the trade's id with them.
+            tradeId_ = packet.hasRemaining(4) ? packet.readUInt32() : 0;
             tradeSelfAccepted_ = false;
             tradePartnerAccepted_ = false;
-            owner_.addSystemChatMessage("Trade opened.");
+            // The table starts empty. Status 2 zeroes the row store of both
+            // halves - _memset, all fourteen rows - along with the gold each
+            // side has down and both enchant spells, and the client clears
+            // beside them the mirrored display the window answers from and this
+            // half's item guids and counts. Status 8 zeroes the rows and the
+            // gold the same way when a trade completes, which is what keeps a
+            // finished trade from leaving anything behind.
+            //
+            // It does leave something behind here.  The reset that closes a
+            // window is not reached by a completed trade - the final
+            // SMSG_TRADE_STATUS_EXTENDED may arrive after the completion and
+            // reads the state - and here the rows are exactly what the window
+            // answers from.  So the next window opened showing the last trade's
+            // items in both halves, with their names, quantities and links, and
+            // this player still holding the gold they had put down, for as long
+            // as the realm stayed quiet about those slots.
+            myTradeSlots_ = {};
+            myTradeItemGuids_ = {};
+            peerTradeSlots_ = {};
+            myTradeGold_ = 0;
+            peerTradeGold_ = 0;
+            tradeEnchantSpell_[0] = 0;
+            tradeEnchantSpell_[1] = 0;
+            shownTradeSlots_[0] = {};
+            shownTradeSlots_[1] = {};
+            shownTradeEnchantSpell_[0] = 0;
+            shownTradeEnchantSpell_[1] = 0;
+            // TRADE_SHOW opens with the other player: the one who asked, or the
+            // one asked.
+            if (tradePeerGuid_ != 0) owner_.setInteractionObject(tradePeerGuid_, go_interaction::Window::Trade);
             if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("TRADE_SHOW", {});
             break;
-        case 3:   // TRADE_CANCELED
+        case 3: { // TRADE_CANCELED
+            // TRADE_CLOSED only for a window still open: one this client closed
+            // itself has said so already. TRADE_REQUEST_CANCEL first, which
+            // takes down a request popup still asking, then ERR_TRADE_CANCELLED
+            // on the yellow line. Before all that the packet handler empties
+            // both halves of the table and says PLAYER_MONEY.
+            const bool wasOpen = isTradeOpen();
             resetTradeState();
-            owner_.addSystemChatMessage("Trade cancelled.");
-            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("TRADE_CLOSED", {});
+            if (owner_.addonEventCallbackRef()) {
+                owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
+                owner_.addonEventCallbackRef()("TRADE_REQUEST_CANCEL", {});
+                if (wasOpen) owner_.addonEventCallbackRef()("TRADE_CLOSED", {});
+            }
+            // The client ends with CMSG_CANCEL_TRADE whether a window was open
+            // or not - also on the realm's own cancel, completion (8) and
+            // failure (12).
+            sendCancelTrade();
+            owner_.addUIInfoMessage(uiText("ERR_TRADE_CANCELLED", "Trade cancelled."));
             break;
+        }
         case 4:   // TRADE_ACCEPT - the other side pressed accept
             tradeStatus_ = TradeStatus::Accepted;
-            tradePartnerAccepted_ = true;
-            owner_.addSystemChatMessage("Trade partner accepted.");
-            fireTradeAcceptUpdate();
+            // TRADE_ACCEPT_UPDATE only when the flag changes.
+            if (!tradePartnerAccepted_) {
+                tradePartnerAccepted_ = true;
+                fireTradeAcceptUpdate();
+            }
             break;
         case 6:   // NO_TARGET
             resetTradeState();
-            owner_.raiseUiError("You have no target.");
+            error("ERR_GENERIC_NO_TARGET", "You have no target.");
             break;
         case 7:   // BACK_TO_TRADE - an acceptance was taken back
-            tradeStatus_ = TradeStatus::Open;
-            tradeSelfAccepted_ = false;
-            tradePartnerAccepted_ = false;
-            fireTradeAcceptUpdate();
+            // Each accept that was set is cleared and said on its own; the
+            // player's own is taken back with CMSG_UNACCEPT_TRADE. This cleared
+            // both and said (0, 0) once, also with nothing accepted.
+            takeBackTradeAccepts();
             break;
         case 8:   // TRADE_COMPLETE
             // Not reset immediately - SMSG_TRADE_STATUS_EXTENDED may arrive in
             // the same batch and needs the trade state to read the final items
-            // and gold from.
-            tradeStatus_ = TradeStatus::None;
-            tradeSelfAccepted_ = false;
-            tradePartnerAccepted_ = false;
-            owner_.addSystemChatMessage("Trade complete.");
-            if (owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()("TRADE_CLOSED", {});
-                fireBagUpdates();
-                owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
+            // and gold from. The window closed on a completed trade, so the
+            // CloseTrade of its OnHide gives no PLAYER_TRADE_MONEY. No
+            // PLAYER_MONEY here: the coins that changed hands are told by the
+            // coinage watcher when the field comes. TRADE_CLOSED only with a
+            // window open; this raised it for any complete.
+            {
+                const bool wasOpen = isTradeOpen();
+                if (wasOpen) tradeClosedComplete_ = true;
+                tradeStatus_ = TradeStatus::None;
+                tradeSelfAccepted_ = false;
+                tradePartnerAccepted_ = false;
+                if (owner_.addonEventCallbackRef()) {
+                    if (wasOpen) owner_.addonEventCallbackRef()("TRADE_CLOSED", {});
+                    fireBagUpdates();
+                }
             }
+            sendCancelTrade();
+            owner_.addUIInfoMessage(uiText("ERR_TRADE_COMPLETE", "Trade complete."));
             break;
-        case 9:   // TRADE_REJECTED
-            resetTradeState();
-            owner_.addSystemChatMessage("Trade declined.");
-            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("TRADE_CLOSED", {});
+        case 9:   // the partner's acceptance taken back
+            // The partner's accept flag cleared, TRADE_ACCEPT_UPDATE only if it
+            // changed; the window stays open. This closed the trade.
+            if (tradePartnerAccepted_) {
+                tradePartnerAccepted_ = false;
+                if (tradeStatus_ == TradeStatus::Accepted) tradeStatus_ = TradeStatus::Open;
+                fireTradeAcceptUpdate();
+            }
             break;
         case 10:  // TARGET_TO_FAR
             resetTradeState();
-            owner_.addSystemChatMessage("Trade failed: target is too far away.");
+            error("ERR_TRADE_TOO_FAR", "Trade target is too far away.");
             break;
         case 11:  // WRONG_FACTION
             resetTradeState();
-            owner_.raiseUiError("You cannot trade with the enemy.");
+            error("ERR_PLAYER_WRONG_FACTION", "Target is unfriendly.");
             break;
-        case 12:  // CLOSE_WINDOW
+        case 12: { // CLOSE_WINDOW - the trade failed
+            // The client reads the inventory result, whether it is the
+            // target's, and an item limit category; the handler of opcode 0xc
+            // shows the error the client picks for them and closes the window.
+            // This closed a trade that failed on full bags without a word.
+            const uint32_t result = packet.hasRemaining(4) ? packet.readUInt32() : 0;
+            const bool targets = packet.hasRemaining(1) && packet.readUInt8() != 0;
+            // The third word, which the client looks up in the item cache (no
+            // query) for its limit category (+0x1ec).
+            const uint32_t itemEntry = packet.hasRemaining(4) ? packet.readUInt32() : 0;
+            const bool wasOpen = isTradeOpen();
             resetTradeState();
-            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("TRADE_CLOSED", {});
+            if (result == 0x1c) {
+                // Own side ERR_SPELL_FAILED_REAGENTS_GENERIC (0xe2); the
+                // partner's is 0xe2 + 0x1f8 = 0x2da, past the table's end, which
+                // the client shows nothing for.
+                if (!targets) error("ERR_SPELL_FAILED_REAGENTS_GENERIC", "Missing reagent");
+            } else if (result == 0x54) {
+                // 0x272 / 0x273 with the category's quantity and name - only
+                // for an item in the cache whose category has a row; else no
+                // line at all. Without an item the bare text (no arguments).
+                const char* key = targets ? "ERR_TRADE_TARGET_MAX_LIMIT_CATEGORY_COUNT_EXCEEDED_IS"
+                                          : "ERR_ITEM_MAX_LIMIT_CATEGORY_COUNT_EXCEEDED_IS";
+                const char* enUS = targets ? "Your trade partner can only carry %d %s"
+                                           : "You can only carry %d %s";
+                if (itemEntry == 0) {
+                    error(key, enUS);
+                } else if (const auto* info = owner_.getItemInfo(itemEntry);
+                           info && info->valid && info->itemLimitCategory != 0) {
+                    if (const auto [name, quantity] = itemLimitCategory(owner_, info->itemLimitCategory);
+                        !name.empty()) {
+                        owner_.addUIError(interfaceFormat(key, enUS, {std::to_string(quantity), name}));
+                        owner_.playGameErrorSound(key);
+                    }
+                }
+            } else if (result == 4) {
+                if (targets) error("ERR_TRADE_BAG_FULL", "Trade failed, you don't have enough space.");
+                else error("ERR_TRADE_TARGET_BAG_FULL", "Trade failed, target doesn't have enough space.");
+            } else if (result == 0x11) {
+                if (targets) error("ERR_TRADE_TARGET_MAX_COUNT_EXCEEDED", "Your trade partner has too many of a unique item.");
+                else error("ERR_TRADE_MAX_COUNT_EXCEEDED", "You have too many of a unique item.");
+            } else if (result != 0) {
+                // The rest as any inventory failure says it.
+                if (const GameErrorText err = inventoryChangeError(static_cast<uint8_t>(result)); err.key)
+                    error(err.key, err.enUS);
+            }
+            if (wasOpen && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("TRADE_CLOSED", {});
+            sendCancelTrade();
+            break;
+        }
+        case 13:
+            // The client handles it as 3 - both halves of the table and their
+            // gold emptied, PLAYER_MONEY - but the window's status handler has
+            // no case for it: no event and no close beyond.
+            myTradeSlots_ = {};
+            peerTradeSlots_ = {};
+            myTradeGold_ = 0;
+            peerTradeGold_ = 0;
+            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
             break;
         case 14:  // IGNORE_YOU
+            // ERR_IGNORING_YOU_S in system chat, naming whom - when known.
+            if (const std::string& who = tradePeerName_.empty() ? tradeRequestName() : tradePeerName_;
+                !who.empty())
+                owner_.addSystemChatMessage(interfaceFormat("ERR_IGNORING_YOU_S",
+                    "%s is ignoring you.", {who}));
             resetTradeState();
-            owner_.raiseUiError("That player is ignoring you.");
             break;
         case 15:  // YOU_STUNNED
-            owner_.raiseUiError("You are stunned.");
+            error("ERR_GENERIC_STUNNED", "You are stunned");
             break;
         case 16:  // TARGET_STUNNED
-            owner_.raiseUiError("That player is stunned.");
+            error("ERR_TARGET_STUNNED", "Target is stunned");
             break;
         case 17:  // YOU_DEAD
-            owner_.raiseUiError("You are dead.");
+            error("ERR_PLAYER_DEAD", "You can't do that when you're dead.");
             break;
         case 18:  // TARGET_DEAD
-            owner_.raiseUiError("That player is dead.");
+            error("ERR_TRADE_TARGET_DEAD", "You cannot trade with dead players.");
             break;
         case 19:  // YOU_LOGOUT
+            resetTradeState();
+            error("ERR_LOGGING_OUT", "You are logging out");
+            break;
         case 20:  // TARGET_LOGOUT
             resetTradeState();
-            owner_.addSystemChatMessage("Trade failed: logging out.");
+            error("ERR_TARGET_LOGGING_OUT", "Target is logging out");
             break;
-        case 23:  // NOT_ON_TAPLIST
-            owner_.raiseUiError("You do not have permission to loot that item.");
+        case 21:  // TRIAL_ACCOUNT
+            error("ERR_RESTRICTED_ACCOUNT", "Starter Edition accounts can't perform that action");
             break;
+        case 22:  // WRONG_REALM
+        case 23: { // NOT_ON_TAPLIST
+            // The client reads the slot byte that was refused; the client shows
+            // the error and empties that slot of this player's half: 0xff is
+            // the gold, a slot its item and TRADE_PLAYER_ITEM_CHANGED with
+            // slot+1.
+            const uint8_t slot = packet.hasRemaining(1) ? packet.readUInt8() : 0;
+            if (status == 22)
+                error("ERR_TRADE_WRONG_REALM", "You can only trade conjured items to players from other realms.");
+            else
+                error("ERR_TRADE_NOT_ON_TAPLIST", "You may only trade bound items to players that were originally eligible to loot them.");
+            if (slot == 0xff) {
+                myTradeGold_ = 0;
+                if (owner_.addonEventCallbackRef()) {
+                    owner_.addonEventCallbackRef()("PLAYER_TRADE_MONEY", {});
+                    owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
+                }
+            } else if (slot < TRADE_SLOT_COUNT) {
+                myTradeSlots_[slot] = {};
+                myTradeItemGuids_[slot] = 0;
+                shownTradeSlots_[0][slot] = {};
+                if (owner_.addonEventCallbackRef())
+                    owner_.addonEventCallbackRef()("TRADE_PLAYER_ITEM_CHANGED", {std::to_string(slot + 1)});
+            }
+            break;
+        }
         default:
             LOG_DEBUG("Unhandled SMSG_TRADE_STATUS: ", status);
             break;
+    }
+    // The partner and who asked are forgotten - on 8 (complete) too, whose
+    // other state waits for SMSG_TRADE_STATUS_EXTENDED.
+    if (go_interaction::tradeStatusEndsTrade(status)) {
+        tradeInitiated_ = false;
+        tradePeerGuid_ = 0;
     }
 }
 
@@ -4135,7 +7462,9 @@ void InventoryHandler::handleTradeStatusExtended(network::Packet& packet) {
     //   uint32 slotCount      seven, twice
     //   uint32 slotCount
     //   uint32 gold           the *header* carries it, not the tail
-    //   uint32 spell          cast on the lowest slot's item
+    //   uint32 spell          the enchant slot's spell: the client keeps it per
+    //                         side, and reads it back to name the enchant slot.
+    //                         Nothing casts it.
     //   per slot (seven of them):
     //     uint8  slotIndex
     //     uint32 entry, displayId, stackCount, wrapped
@@ -4164,54 +7493,158 @@ void InventoryHandler::handleTradeStatusExtended(network::Packet& packet) {
     if (!packet.hasRemaining(kHeaderBytes)) { packet.skipAll(); return; }
 
     const uint8_t traderData = packet.readUInt8();
-    /*uint32_t tradeId    =*/ packet.readUInt32();
+    const uint32_t tradeId = packet.readUInt32();
+    // An offer of another trade than the one OPEN_WINDOW named is not read; the
+    // client cancels the trade (CMSG_CANCEL_TRADE alone - the window waits for
+    // the realm's answer).
+    if (tradeId != tradeId_) {
+        sendCancelTrade();
+        packet.skipAll();
+        return;
+    }
     const uint32_t slotCount = packet.readUInt32();
-    /*uint32_t slotCount2 =*/ packet.readUInt32();
+    // The side's state index.
+    const uint32_t stateIndex = packet.readUInt32();
     const uint32_t gold = packet.readUInt32();
-    /*uint32_t spell     =*/ packet.readUInt32();
+    const uint32_t spell = packet.readUInt32();
 
     // Zero is this player's own offer, which is the side myTradeSlots_ holds.
     const bool ownSide = (traderData == 0);
     auto& slots = ownSide ? myTradeSlots_ : peerTradeSlots_;
+
+    // Kept by side, exactly as the packet says it, and read back the other way
+    // round - which is the client's own mix-up, not a translation of it.
+    tradeEnchantSpell_[ownSide ? 0 : 1] = spell;
+    tradeStateIndex_[traderData != 0 ? 1 : 0] = stateIndex;
 
     uint32_t count = slotCount;
     if (count > TRADE_SLOT_COUNT) count = TRADE_SLOT_COUNT;
     LOG_DEBUG("SMSG_TRADE_STATUS_EXTENDED: ", ownSide ? "own" : "trader",
               " slots=", count, " gold=", gold);
 
+    // The client reads slots until the packet ends and empties every slot it
+    // was not told about - a core that writes only the filled slots takes an
+    // item off the table by leaving it out, and kept here it stayed on show.
+    std::array<bool, TRADE_SLOT_COUNT> mentioned{};
+    const auto rowsBefore = slots;
     for (uint32_t i = 0; i < count; ++i) {
         if (!packet.hasRemaining(kSlotBytes)) { packet.skipAll(); break; }
         const uint8_t slotNum = packet.readUInt8();
-        const uint32_t itemId    = packet.readUInt32();
-        const uint32_t displayId = packet.readUInt32();
-        const uint32_t stackCnt  = packet.readUInt32();
-        /*uint32_t wrapped     =*/ packet.readUInt32();
-        /*uint64_t giftCreator =*/ packet.readUInt64();
-        /*uint32_t permEnchant =*/ packet.readUInt32();
-        for (int g = 0; g < 3; ++g) packet.readUInt32();   // socket enchants
-        /*uint64_t creator     =*/ packet.readUInt64();
-        /*uint32_t charges     =*/ packet.readUInt32();
-        /*uint32_t suffixFactor=*/ packet.readUInt32();
-        /*int32_t randomProp   =*/ packet.readUInt32();
-        /*uint32_t lockId      =*/ packet.readUInt32();
-        /*uint32_t maxDur      =*/ packet.readUInt32();
-        /*uint32_t durability  =*/ packet.readUInt32();
+        if (slotNum < TRADE_SLOT_COUNT) mentioned[slotNum] = true;
+        const uint32_t itemId      = packet.readUInt32();
+        const uint32_t displayId   = packet.readUInt32();
+        const uint32_t stackCnt    = packet.readUInt32();
+        const uint32_t wrapped     = packet.readUInt32();
+        const uint64_t giftCreator = packet.readUInt64();
+        const uint32_t permEnchant = packet.readUInt32();
+        std::array<uint32_t, 3> gems{};
+        for (int g = 0; g < 3; ++g) gems[g] = packet.readUInt32();   // socket enchants
+        const uint64_t creator     = packet.readUInt64();
+        const uint32_t charges     = packet.readUInt32();
+        const uint32_t suffixFactor = packet.readUInt32();
+        const int32_t randomProp  = static_cast<int32_t>(packet.readUInt32());
+        const uint32_t lockId     = packet.readUInt32();
+        const uint32_t maxDur     = packet.readUInt32();
+        const uint32_t durability = packet.readUInt32();
 
         if (slotNum < TRADE_SLOT_COUNT) {
-            slots[slotNum].itemId = itemId;
-            slots[slotNum].displayId = displayId;
-            slots[slotNum].stackCount = stackCnt;
+            TradeSlot offer;
+            offer.itemId = itemId;
+            offer.displayId = displayId;
+            offer.stackCount = stackCnt;
+            offer.wrapped = wrapped;
+            offer.giftCreatorGuid = giftCreator;
+            offer.creatorGuid = creator;
+            offer.charges = charges;
+            offer.lockId = lockId;
+            offer.maxDurability = maxDur;
+            offer.durability = durability;
+            // The client puts these four - and nothing else of the row's - into
+            // the link it answers for a traded item. The
+            // seed is the suffix factor, exactly as itemLinkInstance reads it
+            // off an item object, and the property is the same one that
+            // decorates the name.
+            offer.inst = ItemLinkInstance{permEnchant, gems, randomProp, suffixFactor};
+            slots[slotNum] = offer;
         }
         if (itemId != 0) owner_.ensureItemInfo(itemId);
     }
     packet.skipAll();
+    for (int slot = 0; slot < TRADE_SLOT_COUNT; ++slot) {
+        if (mentioned[static_cast<size_t>(slot)]) continue;
+        // The whole row, not just what the window shows: an empty slot is an
+        // empty row for the comparison below, and a row left half-cleared would
+        // read as unchanged the next time the slot is filled with what survived.
+        slots[slot] = {};
+    }
 
     uint64_t& side = ownSide ? myTradeGold_ : peerTradeGold_;
     const bool goldChanged = (side != gold);
     side = gold;
 
+    // A row of this player's half that held an item and that the realm now
+    // empties lets its item go.
+    if (ownSide) {
+        for (size_t slot = 0; slot < TRADE_SLOT_COUNT; ++slot)
+            if (rowsBefore[slot].itemId != 0 && slots[slot].itemId == 0) myTradeItemGuids_[slot] = 0;
+    }
+
+    // The client begins: an offer (either half) takes back both accepts before
+    // its rows are said.
+    takeBackTradeAccepts();
+
     if (owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("TRADE_UPDATE", {});
+        // No TRADE_UPDATE here: the client raises it only from the item cache's
+        // answer, never for an offer. A slot whose offer moved is named to the
+        // window on its own.
+        //
+        // The partner's half is decided by comparison: the client holds a copy
+        // of every word of the row it last announced and fires
+        // TRADE_TARGET_ITEM_CHANGED for a row that differs from the one the new
+        // packet brought - seventeen words, everything the row holds but the
+        // display id and two spare dwords. This half is announced by the
+        // routines that put an item on the table and take one off it - one
+        // when a slot is filled and one when it is emptied, both with slot+1 -
+        // which the client reaches through the item
+        // on its cursor, guid and all, and this client reaches through the
+        // packet, because a packet is the only thing that has ever filled this
+        // half. Either way: one event per slot whose offer changed, same
+        // argument, and a slot emptied by being left out of the packet says the
+        // same thing as one emptied by an empty row.
+        //
+        // The copy is only brought up to date where something moved, as the
+        // client updates its own display only inside the branch that fired.
+        auto& shown = shownTradeSlots_[ownSide ? 0 : 1];
+        for (int slot = 0; slot < TRADE_SLOT_COUNT; ++slot) {
+            auto& last = shown[static_cast<size_t>(slot)];
+            const auto& live = slots[static_cast<size_t>(slot)];
+            if (live.sameOffer(last)) continue;
+            last = live;
+            // The partner's slot 7 moved: the item used on it is let go (row
+            // 6).
+            if (!ownSide && slot == TRADE_SLOT_NONTRADED) tradeEnchantItemGuid_ = 0;
+            owner_.addonEventCallbackRef()(
+                ownSide ? "TRADE_PLAYER_ITEM_CHANGED" : "TRADE_TARGET_ITEM_CHANGED",
+                {std::to_string(slot + 1)});
+        }
+
+        // The enchant slot's spell is a header dword, not a row, so there is no
+        // row to compare it with: the client keeps the value it last announced
+        // for each side and names the enchant slot itself when one of them
+        // moved. Both sides are checked on every offer, whichever one the packet
+        // described, and the index a spell sits at is the index its own offer
+        // wrote - which is the same crossing the window's item bindings already
+        // answer through (see getTradeEnchantSpell): the side that this packet
+        // says is this player's fires the *partner's* event.
+        for (int spellIndex = 0; spellIndex < 2; ++spellIndex) {
+            const size_t i = static_cast<size_t>(spellIndex);
+            if (shownTradeEnchantSpell_[i] == tradeEnchantSpell_[i]) continue;
+            shownTradeEnchantSpell_[i] = tradeEnchantSpell_[i];
+            owner_.addonEventCallbackRef()(
+                spellIndex == 0 ? "TRADE_TARGET_ITEM_CHANGED" : "TRADE_PLAYER_ITEM_CHANGED",
+                {std::to_string(TRADE_SLOT_COUNT)});
+        }
+
         // The trade window's own refresh redraws the item slots and nothing
         // else; the two money frames listen for this and only this. Without it
         // the gold on the table stays at whatever it read when the window
@@ -4226,6 +7659,11 @@ void InventoryHandler::handleTradeStatusExtended(network::Packet& packet) {
         if (goldChanged) {
             owner_.addonEventCallbackRef()(
                 ownSide ? "PLAYER_TRADE_MONEY" : "TRADE_MONEY_CHANGED", {});
+            // PLAYER_MONEY rides along with this player's own leg and with
+            // nothing else. What changed is the gold on the table rather than
+            // the purse, and the client refreshes the purse frames anyway - the
+            // same event the money field's own watcher raises.
+            if (ownSide) owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
         }
     }
 }
@@ -4238,112 +7676,194 @@ bool InventoryHandler::supportsEquipmentSets() const {
     return isActiveExpansion("wotlk");
 }
 
-void InventoryHandler::useEquipmentSet(uint32_t setId) {
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    uint16_t wire = wireOpcode(Opcode::CMSG_EQUIPMENT_SET_USE);
-    if (wire == 0xFFFF) { owner_.addUIError("Equipment sets not supported."); return; }
-    const EquipmentSet* es = nullptr;
-    for (const auto& s : equipmentSets_) {
-        if (s.setId == setId) { es = &s; break; }
+equipment_sets::Worn InventoryHandler::wornGuids() const {
+    equipment_sets::Worn worn{};
+    for (size_t i = 0; i < worn.size(); ++i) worn[i] = owner_.getEquipSlotGuid(static_cast<int>(i));
+    return worn;
+}
+
+void InventoryHandler::rebuildEquipmentSetInfo() {
+    equipmentSetInfo_.clear();
+    equipmentSetInfo_.reserve(equipmentSets_.size());
+    for (const auto& set : equipmentSets_) {
+        EquipmentSetInfo info;
+        info.setGuid = set.setGuid;
+        info.setId = set.setId;
+        info.name = set.name;
+        info.iconName = set.iconName;
+        equipmentSetInfo_.push_back(std::move(info));
     }
-    if (!es) {
-        owner_.addSystemChatMessage("Equipment set not found.");
-        return;
+}
+
+void InventoryHandler::equipmentSetsChanged() {
+    rebuildEquipmentSetInfo();
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("EQUIPMENT_SETS_CHANGED", {});
+}
+
+bool InventoryHandler::useEquipmentSet(const std::string& name, bool itemOnCursor) {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return false;
+    // No opcode for it in this expansion, and nothing to say about that: the
+    // real client has the manager or does not.
+    const uint16_t wire = wireOpcode(Opcode::CMSG_EQUIPMENT_SET_USE);
+    const auto* set = equipment_sets::byName(equipmentSets_, name);
+    if (wire == 0xFFFF || !set) return false;
+    // One at a time, and an item held is put down first.
+    if (equipmentSwapPending_) return false;
+    if (itemOnCursor) {
+        owner_.addUIError(uiText("SPELL_FAILED_CANT_DO_THAT_RIGHT_NOW", "You can't do that right now"));
+        return false;
+    }
+    bool inCombat = false;
+    if (const auto player = owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) {
+        const uint16_t flags = fieldIndex(UF::UNIT_FIELD_FLAGS);
+        inCombat = flags != 0xFFFF && (player->getField(flags) & UNIT_FLAG_IN_COMBAT) != 0;
+    }
+    const auto find = [this](uint64_t guid) -> std::optional<equipment_sets::Place> {
+        for (int eq = 0; eq < 19; ++eq)
+            if (owner_.getEquipSlotGuid(eq) == guid) return equipment_sets::Place{0xFF, static_cast<uint8_t>(eq)};
+        for (int i = 0; i < Inventory::BACKPACK_SLOTS; ++i)
+            if (owner_.getBackpackItemGuid(i) == guid)
+                return equipment_sets::Place{0xFF, static_cast<uint8_t>(Inventory::NUM_EQUIP_SLOTS + i)};
+        for (int bag = 0; bag < Inventory::NUM_BAG_SLOTS; ++bag) {
+            const int size = owner_.inventoryRef().getBagSize(bag);
+            for (int i = 0; i < size; ++i)
+                if (owner_.getBagItemGuid(bag, i) == guid)
+                    return equipment_sets::Place{static_cast<uint8_t>(Inventory::FIRST_BAG_EQUIP_SLOT + bag),
+                                                 static_cast<uint8_t>(i)};
+        }
+        // The bank while it is open, and its bags.
+        if (!owner_.isBankOpen()) return std::nullopt;
+        for (int i = 0; i < Inventory::BANK_SLOTS; ++i)
+            if (getBankSlotGuid(i) == guid)
+                return equipment_sets::Place{0xFF, static_cast<uint8_t>(Inventory::BANK_SLOT_START + i)};
+        for (int bag = 0; bag < 7; ++bag)
+            for (int i = 0; i < 36; ++i)
+                if (getBankBagItemGuid(bag, i) == guid)
+                    return equipment_sets::Place{static_cast<uint8_t>(Inventory::BANK_BAG_CONTAINER_START + bag),
+                                                 static_cast<uint8_t>(i)};
+        return std::nullopt;
+    };
+    const auto swap = equipment_sets::swap(set->items, wornGuids(), inCombat, find);
+    // In slot order, as the loop of the client meets each (row bb).
+    const auto sayCombat = [&] {
+        if (swap.combat)
+            owner_.addUIError(interfaceFormat("EQUIPMENT_MANAGER_COMBAT_SWAP",
+                                              "You cannot swap your %s set's armor in combat.", {set->name}));
+    };
+    const auto sayMissing = [&] {
+        if (swap.missing)
+            owner_.addUIError(interfaceFormat("EQUIPMENT_MANAGER_MISSING_ITEM",
+                                              "Some items are missing from your %s set.", {set->name}));
+    };
+    if (swap.combatFirst) {
+        sayCombat();
+        sayMissing();
+    } else {
+        sayMissing();
+        sayCombat();
     }
     network::Packet pkt(wire);
-    for (int slot = 0; slot < 19; ++slot) {
-        uint64_t itemGuid = es->itemGuids[slot];
-        pkt.writePackedGuid(itemGuid);
-        uint8_t srcBag = 0xFF;
-        uint8_t srcSlot = 0;
-        if (itemGuid != 0) {
-            bool found = false;
-            for (int eq = 0; eq < 19 && !found; ++eq) {
-                if (owner_.getEquipSlotGuid(eq) == itemGuid) {
-                    srcBag = 0xFF;
-                    srcSlot = static_cast<uint8_t>(eq);
-                    found = true;
-                }
-            }
-            for (int bp = 0; bp < 16 && !found; ++bp) {
-                if (owner_.getBackpackItemGuid(bp) == itemGuid) {
-                    srcBag = 0xFF;
-                    srcSlot = static_cast<uint8_t>(Inventory::NUM_EQUIP_SLOTS + bp);
-                    found = true;
-                }
-            }
-            for (int bag = 0; bag < 4 && !found; ++bag) {
-                int bagSize = owner_.inventoryRef().getBagSize(bag);
-                for (int s = 0; s < bagSize && !found; ++s) {
-                    if (owner_.getBagItemGuid(bag, s) == itemGuid) {
-                        srcBag = static_cast<uint8_t>(Inventory::FIRST_BAG_EQUIP_SLOT + bag);
-                        srcSlot = static_cast<uint8_t>(s);
-                        found = true;
-                    }
-                }
-            }
-        }
-        pkt.writeUInt8(srcBag);
-        pkt.writeUInt8(srcSlot);
+    for (const auto& slot : swap.slots) {
+        pkt.writePackedGuid(slot.guid);
+        pkt.writeUInt8(slot.from.bag);
+        pkt.writeUInt8(slot.from.slot);
     }
     owner_.getSocket()->send(pkt);
+    // The swap is pending until the server answers.
+    pendingUseSetId_ = set->setId;
+    equipmentSwapPending_ = true;
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("EQUIPMENT_SWAP_PENDING", {});
+    return true;
+}
+
+void InventoryHandler::sendEquipmentSet(const equipment_sets::Set& set) {
+    // The buttons that hold it are drawn again, once the server knows the set.
+    if (set.setGuid != 0 && owner_.addonEventCallbackRef()) {
+        const auto& bar = owner_.getActionBar();
+        for (size_t i = 0; i < bar.size(); ++i) {
+            if (bar[i].type == ActionBarSlot::EQUIPMENT_SET && bar[i].id == set.setId)
+                owner_.addonEventCallbackRef()("ACTIONBAR_SLOT_CHANGED", {std::to_string(i + 1)});
+        }
+    }
+    const uint16_t wire = wireOpcode(Opcode::CMSG_EQUIPMENT_SET_SAVE);
+    if (wire != 0xFFFF && owner_.getSocket()) {
+        network::Packet pkt(wire);
+        // Packed, like everything guid-shaped in this family:
+        // HandleEquipmentSetSave opens with readPackGUID.
+        pkt.writePackedGuid(set.setGuid);
+        pkt.writeUInt32(set.setId);
+        pkt.writeString(set.name);
+        pkt.writeString(set.iconName);
+        for (const uint64_t guid : set.items) pkt.writePackedGuid(guid);
+        owner_.getSocket()->send(pkt);
+    }
+    equipmentSetsChanged();
 }
 
 void InventoryHandler::saveEquipmentSet(const std::string& name, const std::string& iconName,
-                                         uint64_t existingGuid, uint32_t setIndex) {
+                                        uint32_t ignoredSlotMask) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    uint16_t wire = wireOpcode(Opcode::CMSG_EQUIPMENT_SET_SAVE);
-    if (wire == 0xFFFF) { owner_.addUIError("Equipment sets not supported."); return; }
-    pendingSaveSetName_ = name;
-    pendingSaveSetIcon_ = iconName;
-    if (setIndex == 0xFFFFFFFF) {
-        setIndex = 0;
-        for (const auto& es : equipmentSets_) {
-            if (es.setId >= setIndex) setIndex = es.setId + 1;
-        }
-    }
-    network::Packet pkt(wire);
-    // Packed, like everything guid-shaped in this family.
-    // HandleEquipmentSetSave opens with readPackGUID, so a fixed eight bytes
-    // here left seven behind: the server read the index out of the padding,
-    // the name out of what was left of it, and the nineteen item guids from
-    // wherever it had got to. Saving a set has never worked.
-    pkt.writePackedGuid(existingGuid);
-    pkt.writeUInt32(setIndex);
-    pkt.writeString(name);
-    pkt.writeString(iconName);
-    for (int i = 0; i < 19; ++i) {
-        pkt.writePackedGuid(owner_.getEquipSlotGuid(i));
-    }
-    owner_.getSocket()->send(pkt);
+    if (wireOpcode(Opcode::CMSG_EQUIPMENT_SET_SAVE) == 0xFFFF) return;   // as useEquipmentSet: nothing to say
+    if (const auto* set = equipment_sets::save(equipmentSets_, name, iconName, wornGuids(), ignoredSlotMask))
+        sendEquipmentSet(*set);
 }
 
-void InventoryHandler::deleteEquipmentSet(uint64_t setGuid) {
+void InventoryHandler::renameEquipmentSet(const std::string& oldName, const std::string& newName,
+                                          uint32_t ignoredSlotMask) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    uint16_t wire = wireOpcode(Opcode::CMSG_DELETEEQUIPMENT_SET);
-    if (wire == 0xFFFF) { owner_.addUIError("Equipment sets not supported."); return; }
+    const auto renamed = equipment_sets::rename(equipmentSets_, oldName, newName, wornGuids(), ignoredSlotMask);
+    if (renamed.send) sendEquipmentSet(*renamed.send);
+    if (renamed.changed) equipmentSetsChanged();
+}
+
+void InventoryHandler::deleteEquipmentSet(const std::string& name) {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    const uint16_t wire = wireOpcode(Opcode::CMSG_DELETEEQUIPMENT_SET);
+    const auto* found = equipment_sets::byName(equipmentSets_, name);
+    if (wire == 0xFFFF || !found) return;
+    const equipment_sets::Set set = *found;
+    // Off the action bars and the list, the server told, and
+    // EQUIPMENT_SETS_CHANGED.
+    const auto& bar = owner_.getActionBar();
+    for (size_t i = 0; i < bar.size(); ++i) {
+        if (bar[i].type == ActionBarSlot::EQUIPMENT_SET && bar[i].id == set.setId)
+            owner_.setActionBarSlot(static_cast<int>(i), ActionBarSlot::EMPTY, 0);
+    }
+    std::erase_if(equipmentSets_, [&set](const equipment_sets::Set& s) { return s.setId == set.setId; });
     network::Packet pkt(wire);
     // HandleEquipmentSetDelete reads this packed too.
-    pkt.writePackedGuid(setGuid);
+    pkt.writePackedGuid(set.setGuid);
     owner_.getSocket()->send(pkt);
-    equipmentSets_.erase(
-        std::remove_if(equipmentSets_.begin(), equipmentSets_.end(),
-                        [setGuid](const EquipmentSet& es) { return es.setGuid == setGuid; }),
-        equipmentSets_.end());
-    equipmentSetInfo_.erase(
-        std::remove_if(equipmentSetInfo_.begin(), equipmentSetInfo_.end(),
-                        [setGuid](const EquipmentSetInfo& info) { return info.setGuid == setGuid; }),
-        equipmentSetInfo_.end());
+    equipmentSetsChanged();
+}
+
+uint64_t InventoryHandler::getBankBagItemGuid(int bag, int slot) const {
+    if (bag < 0 || bag >= effectiveBankBagSlots_ || slot < 0) return 0;
+    const uint64_t bagGuid = bankBagSlotGuids_[static_cast<size_t>(bag)];
+    if (bagGuid == 0) return 0;
+    auto it = owner_.containerContentsRef().find(bagGuid);
+    if (it == owner_.containerContentsRef().end() ||
+        slot >= static_cast<int>(it->second.numSlots)) {
+        return 0;
+    }
+    return it->second.slotGuids[static_cast<size_t>(slot)];
 }
 
 void InventoryHandler::handleEquipmentSetList(network::Packet& packet) {
     if (!packet.hasRemaining(4)) return;
     uint32_t count = packet.readUInt32();
-    if (count > 10) {
-        LOG_WARNING("SMSG_EQUIPMENT_SET_LIST: unexpected count ", count, ", ignoring");
+    // A list already taken with as many sets as this one says is kept, the
+    // packet skipped whole.
+    if (equipmentSetListReceived_ && count == equipmentSets_.size()) {
         packet.skipAll();
         return;
     }
+    // It reads the first ten and stops there, list taken.
+    if (count > 10) {
+        LOG_WARNING("SMSG_EQUIPMENT_SET_LIST: count ", count, ", the first ten read");
+        count = 10;
+    }
+    equipmentSetListReceived_ = true;
     equipmentSets_.clear();
     equipmentSets_.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
@@ -4354,47 +7874,25 @@ void InventoryHandler::handleEquipmentSetList(network::Packet& packet) {
         // lost its place entirely. SendEquipmentSetList writes each of these
         // with appendPackGUID.
         if (!packet.hasRemaining(2)) break;
-        EquipmentSet es;
+        equipment_sets::Set es;
         es.setGuid  = packet.readPackedGuid();
         if (!packet.hasRemaining(4)) break;
         es.setId    = packet.readUInt32();
         es.name     = packet.readString();
         es.iconName = packet.readString();
-        // No ignore mask on the wire. A uint32 was being read for one here and
-        // the server never sends it: an ignored slot is written as an item guid
-        // of literal one, which is the mask. Reading a word that is not there
-        // took the first four bytes of the slot list every time.
-        es.ignoreSlotMask = 0;
+        // No ignore mask on the wire: an ignored slot is written as an item
+        // guid of literal one, and kept as that - it is what every reader of
+        // the set asks for, and what the server is told again.
         for (int slot = 0; slot < 19; ++slot) {
             if (!packet.hasRemaining(1)) break;
-            const uint64_t itemGuid = packet.readPackedGuid();
-            if (itemGuid == 1) {
-                // "Ignore this slot" - the set leaves whatever is worn there.
-                es.ignoreSlotMask |= (1u << slot);
-                es.itemGuids[slot] = 0;
-            } else {
-                es.itemGuids[slot] = itemGuid;
-            }
+            es.items[static_cast<size_t>(slot)] = packet.readPackedGuid();
         }
         equipmentSets_.push_back(std::move(es));
     }
-    equipmentSetInfo_.clear();
-    equipmentSetInfo_.reserve(equipmentSets_.size());
-    for (const auto& es : equipmentSets_) {
-        EquipmentSetInfo info;
-        info.setGuid  = es.setGuid;
-        info.setId    = es.setId;
-        info.name     = es.name;
-        info.iconName = es.iconName;
-        equipmentSetInfo_.push_back(std::move(info));
-    }
     LOG_INFO("SMSG_EQUIPMENT_SET_LIST: ", equipmentSets_.size(), " equipment sets received");
-    // The manager redraws on this, and the list arriving is the only time it
-    // has anything new to draw - including straight after a set is saved or
-    // deleted, which is when the server sends it again.
-    if (owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("EQUIPMENT_SETS_CHANGED", {});
-    }
+    // No EQUIPMENT_SETS_CHANGED here: the client raises it only as a set is saved,
+    // renamed or deleted.
+    rebuildEquipmentSetInfo();
 }
 
 // ============================================================
@@ -4406,6 +7904,15 @@ void InventoryHandler::queryItemInfo(uint32_t entry, uint64_t guid) {
     if (!owner_.isInWorld()) return;
 
     owner_.pendingItemQueriesRef().insert(entry);
+    sendItemQuery(entry, guid);
+}
+
+void InventoryHandler::askItemsAgain() {
+    if (!owner_.isInWorld()) return;
+    for (uint32_t entry : owner_.pendingItemQueriesRef()) sendItemQuery(entry, 0);
+}
+
+void InventoryHandler::sendItemQuery(uint32_t entry, uint64_t guid) {
     // Some cores reject CMSG_ITEM_QUERY_SINGLE when the GUID is 0.
     // If we don't have the item object's GUID (e.g. visible equipment decoding),
     // fall back to the player's GUID to keep the request non-zero.
@@ -4419,6 +7926,23 @@ void InventoryHandler::queryItemInfo(uint32_t entry, uint64_t guid) {
 }
 
 void InventoryHandler::handleItemQueryResponse(network::Packet& packet) {
+    handleItemQueryRecord(packet);
+}
+
+void InventoryHandler::handleItemQueryMultipleResponse(network::Packet& packet) {
+    // A count byte (none: nothing), then that many records, each read as the
+    // single answer reads its one - an id with the high bit (not found) is the
+    // whole record. A record that cannot be read leaves the rest unknown, so
+    // the walk ends there.
+    if (!packet.hasRemaining(1)) return;
+    uint8_t count = packet.readUInt8();
+    for (; count != 0; --count) {
+        if (!handleItemQueryRecord(packet)) break;
+    }
+}
+
+bool InventoryHandler::handleItemQueryRecord(network::Packet& packet) {
+    const size_t recordStart = packet.getReadPos();
     ItemQueryResponseData data;
     bool parsed = owner_.getPacketParsers()
         ? owner_.getPacketParsers()->parseItemQueryResponse(packet, data)
@@ -4426,27 +7950,79 @@ void InventoryHandler::handleItemQueryResponse(network::Packet& packet) {
     if (!parsed) {
         // Extract entry from raw packet so we can clear the pending query even on parse failure.
         // Without this, the entry stays in pendingItemQueries_ forever, blocking retries.
-        if (packet.getSize() >= 4) {
-            packet.setReadPos(0);
+        if (packet.getSize() >= recordStart + 4) {
+            packet.setReadPos(recordStart);
             // High bit indicates a negative (invalid/missing) item entry response;
             // mask it off so we can still clear the pending query by entry ID.
             uint32_t rawEntry = packet.readUInt32() & ~0x80000000u;
             owner_.pendingItemQueriesRef().erase(rawEntry);
+            // A not-found answer drops a record already held.
+            owner_.itemInfoCacheRef().erase(rawEntry);
+            owner_.dropItemRecord(rawEntry);
+            owner_.combatLogFeed().itemAnswered(rawEntry, {}, false);
+            owner_.onItemAnsweredForWaits(rawEntry, false);
+            merchantItemAnswered(rawEntry);
+            auctionItemAnswered(rawEntry);
         }
         LOG_WARNING("handleItemQueryResponse: parse failed, size=", packet.getSize());
-        return;
+        return false;
     }
 
     owner_.pendingItemQueriesRef().erase(data.entry);
+    owner_.combatLogFeed().itemAnswered(data.entry, data.name, data.valid);
+    // The item cache's waits, run once this answer has been taken in -
+    // whichever way the handler leaves.
+    struct AnswerWaits {
+        InventoryHandler& self; uint32_t entry; bool found;
+        ~AnswerWaits() {
+            self.owner_.onItemAnsweredForWaits(entry, found);
+            self.merchantItemAnswered(entry);
+            self.guildBankItemAnswered(entry);
+            self.auctionItemAnswered(entry);
+        }
+    } answerWaits{*this, data.entry, data.valid};
     LOG_DEBUG("handleItemQueryResponse: RECV entry=", data.entry, " name='", data.name,
               "' displayInfoId=", data.displayInfoId,
               " class=", data.itemClass, " subClass=", data.subClass,
               " invType=", data.inventoryType, " valid=", data.valid);
 
+    // An id with the high bit (not found) unlinks and frees the record the
+    // cache holds for it, cached or pending alike.
+    if (!data.valid) {
+        owner_.itemInfoCacheRef().erase(data.entry);
+        owner_.dropItemRecord(data.entry);
+    }
+
     if (data.valid) {
         owner_.itemInfoCacheRef()[data.entry] = data;
+        // The record after its id, kept for the next run as the file holds it.
+        {
+            const auto& bytes = packet.getData();
+            const size_t from = recordStart + 4, to = packet.getReadPos();
+            if (to > from && to <= bytes.size())
+                owner_.keepItemRecord(data.entry, std::vector<uint8_t>(bytes.begin() + from, bytes.begin() + to));
+        }
+        // For the items that were waiting on this template.
+        owner_.itemTemplateArrivedForRefund(data.entry);
+        // A cast from this item whose cooldown waited on it.
+        if (auto* spells = owner_.getSpellHandler()) spells->itemTemplateArrived(data.entry);
         rebuildOnlineInventory();
         maybeDetectVisibleItemLayout();
+        // The bar's buttons holding this item, re-read now that it has an icon
+        // and a name: ACTIONBAR_SLOT_CHANGED for each, as the item's arrival
+        // does in the client.
+        if (owner_.addonEventCallbackRef()) {
+            const auto& bar = owner_.getActionBar();
+            for (size_t i = 0; i < bar.size(); ++i) {
+                if (bar[i].type == ActionBarSlot::ITEM && bar[i].id == data.entry)
+                    owner_.addonEventCallbackRef()("ACTIONBAR_SLOT_CHANGED", {std::to_string(i + 1)});
+            }
+        }
+        // A quest reward line that was waiting on this item.
+        owner_.questRewardItemArrived(data.entry);
+        // A trainer description that was waiting on this item.
+        if (owner_.takeTrainerDescriptionItem(data.entry) && owner_.addonEventCallbackRef())
+            owner_.addonEventCallbackRef()("TRAINER_DESCRIPTION_UPDATE", {});
 
         // The answer to a question a tooltip asked and could not wait for.
         //
@@ -4459,28 +8035,27 @@ void InventoryHandler::handleItemQueryResponse(network::Packet& packet) {
         //
         // Named so a listener can tell whether the item it is showing is the
         // one that just arrived, rather than rebuilding on every reply.
+        //
+        // WoWee's own name, not the client's. This client has no such event:
+        // each of its waiting callers hands the item cache a callback of its
+        // own, so there is no name here to borrow - and borrowing a later
+        // expansion's would hand a 4.x add-on a WotLK-shaped argument list
+        // under a name it already has handlers for.
         if (owner_.addonEventCallbackRef()) {
-            owner_.addonEventCallbackRef()("GET_ITEM_INFO_RECEIVED",
+            owner_.addonEventCallbackRef()("WOWEE_ITEM_INFO_RECEIVED",
                                            {std::to_string(data.entry)});
+            // A currency's item answered: the currency list's item callback
+            // rebuilds it and raises CURRENCY_DISPLAY_UPDATE, so a row drawn
+            // nameless gets its name.
+            if (data.itemClass == 10)
+                owner_.addonEventCallbackRef()("CURRENCY_DISPLAY_UPDATE", {});
         }
 
-        // The loot window's row for this item, which was drawn before the
-        // item was known.
-        //
-        // SMSG_LOOT_RESPONSE carries an item id and a count and nothing a
-        // player can read, so the queries go out as the window opens and land
-        // after it has drawn - "Item #4606" against an empty square, kept for
-        // as long as the corpse is open. LOOT_SLOT_CHANGED is the event the
-        // loot frame redraws one button on.
-        if (lootWindowOpen_ && owner_.addonEventCallbackRef()) {
-            const int coinSlots = currentLoot_.hasCoinSlot() ? 1 : 0;
-            for (size_t i = 0; i < currentLoot_.items.size(); ++i) {
-                if (currentLoot_.items[i].itemId != data.entry) continue;
-                owner_.addonEventCallbackRef()(
-                    "LOOT_SLOT_CHANGED",
-                    {std::to_string(coinSlots + static_cast<int>(i) + 1)});
-            }
-        }
+        // The loot window's rows need nothing from here: an item the loot waits
+        // for is drawn by the LOOT_OPENED 0 its last answer raises, and a row a
+        // SMSG_LOOT_SLOT_CHANGED filled by its own LOOT_SLOT_CHANGED
+        // (askItemThen). This raised LOOT_SLOT_CHANGED for every row with the
+        // item on every answer, asked by the loot or not.
 
         // An objective that had no name for what it asks for now has one.
         //
@@ -4500,37 +8075,26 @@ void InventoryHandler::handleItemQueryResponse(network::Packet& packet) {
             if (wanted) owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
         }
 
-        // A quest's item icons are drawn before their items are known - the
-        // query goes out when the panel opens and lands after it has drawn - so
-        // without this they stayed blank until something else redrew them.
-        // Fired only while a quest window is up: the query runs hundreds of
-        // times over a login, and the handler is only interesting when there is
-        // a panel to refresh.
-        //
-        // All four panels, not two. The progress page is the one that shows
-        // what a quest is asking for, and it was the one missing - worse, it
-        // clears the details and gossip flags as it opens, so neither of the
-        // two that were listed could stand in for it. Its required item was a
-        // blank square for as long as the window stayed up.
-        if (owner_.isQuestDetailsOpen() || owner_.isGossipWindowOpen() ||
-            owner_.isQuestRequestItemsOpen() || owner_.isQuestOfferRewardOpen()) {
-            if (owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()("QUEST_ITEM_UPDATE", {});
-            }
-        }
+        // A quest window's item drawn before its record was there.
+        if (auto* quests = owner_.getQuestHandler()) quests->questItemAnswered(data.entry);
 
-        // Auction mail subjects contain an item entry rather than display text.
-        // Refresh FrameXML mail rows once that item's name becomes available.
-        bool resolvedAuctionSubject = false;
+        // Mail rows that were waiting on this item, told again
+        // (MAIL_INBOX_UPDATE): an auction subject names an item entry rather
+        // than display text, and GetInboxHeaderInfo's two icons come from the
+        // item cache - the one attachment's, and the stationery's item - as the
+        // callback that refreshes the inbox when either lands.
+        bool mailWaited = false;
         for (const auto& mail : mailInbox_) {
             AuctionMailSubject auction;
-            if (mail.messageType == 2 && parseAuctionMailSubject(mail.subject, auction) &&
-                auction.itemEntry == data.entry) {
-                resolvedAuctionSubject = true;
+            if ((mail.messageType == 2 && parseAuctionMailSubject(mail.subject, auction) &&
+                 auction.itemEntry == data.entry) ||
+                (mail.attachments.size() == 1 && mail.attachments[0].itemId == data.entry) ||
+                stationeryItemId(mail.stationeryId) == data.entry) {
+                mailWaited = true;
                 break;
             }
         }
-        if (resolvedAuctionSubject && owner_.addonEventCallbackRef()) {
+        if (mailWaited && owner_.addonEventCallbackRef()) {
             owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
         }
 
@@ -4542,59 +8106,60 @@ void InventoryHandler::handleItemQueryResponse(network::Packet& packet) {
         // item cache on every frame it drew and so filled itself in; an
         // interface told once draws "Item #41394" against a question mark and
         // keeps it. Only while the house is open, and only for a row that is
-        // actually waiting on this entry: the query runs hundreds of times
-        // over a login and the rest of them are nothing to do with auctions.
-        if (auctionOpen_ && owner_.addonEventCallbackRef()) {
-            auto listWants = [&data](const AuctionListResult& r) {
-                for (const auto& e : r.auctions) {
-                    if (e.itemEntry == data.entry) return true;
-                }
-                return false;
-            };
-            if (listWants(auctionBrowseResults_)) {
-                owner_.addonEventCallbackRef()("AUCTION_ITEM_LIST_UPDATE", {});
-            }
-            if (listWants(auctionOwnerResults_)) {
-                owner_.addonEventCallbackRef()("AUCTION_OWNED_LIST_UPDATE", {});
-            }
-            if (listWants(auctionBidderResults_)) {
-                owner_.addonEventCallbackRef()("AUCTION_BIDDER_LIST_UPDATE", {});
-            }
+        // actually waiting on this entry: the query runs hundreds of times over
+        // a login and the rest of them are nothing to do with auctions. All
+        // three lists are told by their waits, once the last item they wait on
+        // is in, found or not.
+
+        // The trade window, which asks the item cache for each slot it draws
+        // and redraws on the answer.
+        if (isTradeOpen() && owner_.addonEventCallbackRef()) {
+            bool shown = false;
+            for (const auto& slot : myTradeSlots_) shown = shown || (slot.itemId != 0 && slot.itemId == data.entry);
+            for (const auto& slot : peerTradeSlots_) shown = shown || (slot.itemId != 0 && slot.itemId == data.entry);
+            if (shown) owner_.addonEventCallbackRef()("TRADE_UPDATE", {});
         }
 
-        // The vendor list, which arrives the same way: SMSG_LIST_INVENTORY
-        // gives an item id and a price per row and nothing a player can read.
-        // Same shape, same cause, same gate - the window has to be open and a
-        // row has to be waiting on this entry.
-        if (vendorWindowOpen_ && owner_.addonEventCallbackRef()) {
-            for (const auto& v : currentVendorItems_.items) {
-                if (v.itemId != data.entry) continue;
-                owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
-                break;
+        // Auction lines that were waiting on this item's name.
+        {
+            auto& waiting = pendingAuctionLines();
+            for (auto it = waiting.begin(); it != waiting.end(); ) {
+                if (it->itemEntry != data.entry) { ++it; continue; }
+                if (!data.name.empty())
+                    owner_.addSystemChatMessage(interfaceFormat(it->key, it->enUS,
+                        {owner_.itemNameWithProperty(data.name, it->randomProp)}));
+                it = waiting.erase(it);
             }
         }
 
         // Flush any deferred loot notifications waiting on this item's name/quality.
         for (auto it = owner_.pendingItemPushNotifsRef().begin(); it != owner_.pendingItemPushNotifsRef().end(); ) {
             if (it->itemId == data.entry) {
-                std::string itemName = data.name.empty() ? ("item #" + std::to_string(data.entry)) : data.name;
-                std::string link = buildItemLink(data.entry, data.quality, itemName);
-                std::string msg = "Received item: " + link;
-                if (it->count > 1) msg += " x" + std::to_string(it->count);
-                owner_.addSystemChatMessage(msg);
-                if (auto* ac = owner_.services().audioCoordinator) {
-                    if (auto* sfx = ac->getUiSoundManager()) sfx->playLootItem();
-                }
-                // ...and the event, which this path had never fired. An item
-                // whose name was not cached when it arrived is exactly the
-                // first one of its kind the player picks up, so the interface
-                // heard nothing on precisely the pickups it most wanted to
-                // hear about - watchframe refreshes its objectives on this.
-                if (owner_.addonEventCallbackRef()) {
+                std::string itemName = owner_.itemNameWithProperty(
+                    data.name.empty() ? ("item #" + std::to_string(data.entry)) : data.name,
+                    it->randomProp);
+                std::string link = buildItemLink(data.entry, data.quality, itemName,
+                                                 owner_.getPlayerLevel());
+                // The event first, which this path had never fired. An item whose name
+                // was not cached when it arrived is exactly the first one of its kind
+                // the player picks up, so the interface heard nothing on precisely the
+                // pickups it most wanted to hear about - watchframe refreshes its
+                // objectives on this.
+                if (it->self && owner_.addonEventCallbackRef()) {
                     owner_.addonEventCallbackRef()("ITEM_PUSH",
                             {std::to_string(it->bagButtonId),
                              owner_.getItemIconPath(data.displayInfoId)});
                 }
+                // The same line the immediate path prints.
+                const interface_text::ItemPush push{.self = it->self, .received = it->received,
+                    .created = it->created, .showInChat = it->showInChat, .count = it->count};
+                owner_.addLocalChatLine(ChatType::LOOT,
+                                        interface_text::itemPushLine(push, link, it->who, uiText));
+                triggerItemPushTutorials(it->receiver, data, it->bagSlot, it->slot);
+                if (!it->self) { it = owner_.pendingItemPushNotifsRef().erase(it); continue; }
+                if (auto* qh = owner_.getQuestHandler())
+                    qh->announceQuestItemPushed(data.entry, it->count, it->totalCount, data.name);
+                if (owner_.itemLootCallbackRef()) owner_.itemLootCallbackRef()(data.entry, it->count, data.quality, itemName);
                 it = owner_.pendingItemPushNotifsRef().erase(it);
             } else {
                 ++it;
@@ -4634,10 +8199,12 @@ void InventoryHandler::handleItemQueryResponse(network::Packet& packet) {
                     displayIds[s] = infoIt->second.displayInfoId;
                     invTypes[s] = static_cast<uint8_t>(infoIt->second.inventoryType);
                 }
+                player_display::applyHidden(hiddenFor(guid), displayIds, invTypes);
                 owner_.playerEquipmentCallbackRef()(guid, displayIds, invTypes);
             }
         }
     }
+    return true;
 }
 
 uint64_t InventoryHandler::resolveOnlineItemGuid(uint32_t itemId) const {
@@ -4738,7 +8305,7 @@ void InventoryHandler::detectInventorySlotBases(const FlatFieldMap& fields) {
     }
 }
 
-bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields) {
+bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields, bool initial) {
     bool slotsChanged = false;
     bool buybackSlotsChanged = false;
     int equipBase = (owner_.invSlotBaseRef() >= 0) ? owner_.invSlotBaseRef() : static_cast<int>(fieldIndex(UF::PLAYER_FIELD_INV_SLOT_HEAD));
@@ -4751,6 +8318,14 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields) {
         effectiveBankSlots_ = std::min((bankBagBase - bankBase) / 2, 28);
         effectiveBankBagSlots_ = (effectiveBankSlots_ <= 24) ? 6 : 7;
     }
+
+    // The realm's own buyback arrays.  These are not next to the ring in the
+    // block - in the client's blob they sit above the coinage, at 0x1074 and
+    // 0x10a4 - so they are read by their own names, and a layout that names
+    // neither leaves the rows priced from the mirror instead (see
+    // buybackFieldPrice and the GetBuybackItemInfo note).
+    const int buybackPriceBase = static_cast<int>(fieldIndex(UF::PLAYER_FIELD_BUYBACK_PRICE_1));
+    const int buybackTimeBase = static_cast<int>(fieldIndex(UF::PLAYER_FIELD_BUYBACK_TIMESTAMP_1));
 
     int keyringBase = static_cast<int>(fieldIndex(UF::PLAYER_FIELD_KEYRING_SLOT_1));
     const int buybackBase = bankBagBase != 0xFFFF
@@ -4773,21 +8348,51 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields) {
     // field gap, so it is taken from there rather than written out again.
     const int kBankGeneralSlotCount = effectiveBankSlots_;
     std::set<int> changedBankSlots;
+    // Which of the nineteen equipment slots moved, by the same reckoning the
+    // interface uses: the wire order is the order the paperdoll's slot buttons
+    // are numbered in, so the Lua slot number is this index plus one.
+    std::set<int> changedEquipSlots;
+    // The eleven bag slots as they were (four worn, seven in the bank): a bag
+    // that leaves its slot closes its window (below).
+    std::array<uint64_t, game::Inventory::NUM_BAG_SLOTS + 7> bagsBefore{};
+    for (int i = 0; i < game::Inventory::NUM_BAG_SLOTS; ++i)
+        bagsBefore[static_cast<size_t>(i)] =
+            owner_.equipSlotGuidsRef()[static_cast<size_t>(game::Inventory::FIRST_BAG_EQUIP_SLOT + i)];
+    for (size_t i = 0; i < bankBagSlotGuids_.size(); ++i)
+        bagsBefore[game::Inventory::NUM_BAG_SLOTS + i] = bankBagSlotGuids_[i];
+    // The client's slot callback runs once per 64-bit slot with its whole old and
+    // new guid. A guid arrives as two fields, so each slot keeps its value from
+    // before its first half and is handed on after the block, in field order -
+    // a half-written guid matched no pending move and threw it away, losing the
+    // put-down of an item landing in a slot (T643).
+    std::vector<std::pair<uint64_t*, uint64_t>> slotChanges;
+    auto noteSlot = [&slotChanges](uint64_t& slot, uint64_t before) {
+        for (const auto& change : slotChanges)
+            if (change.first == &slot) return;
+        slotChanges.emplace_back(&slot, before);
+    };
     for (const auto& [key, val] : fields) {
         if (key >= equipBase && key <= equipBase + (game::Inventory::NUM_EQUIP_SLOTS * 2 - 1)) {
             int slotIndex = (key - equipBase) / 2;
             bool isLow = ((key - equipBase) % 2 == 0);
             if (slotIndex < static_cast<int>(owner_.equipSlotGuidsRef().size())) {
                 uint64_t& guid = owner_.equipSlotGuidsRef()[slotIndex];
+                const uint64_t before = guid;
+                noteSlot(guid, before);
                 if (isLow) guid = (guid & 0xFFFFFFFF00000000ULL) | val;
                 else guid = (guid & 0x00000000FFFFFFFFULL) | (uint64_t(val) << 32);
                 slotsChanged = true;
+                // Only the nineteen worn slots, not the four bag slots that
+                // share this region of the field block.
+                if (guid != before && slotIndex < game::Inventory::FIRST_BAG_EQUIP_SLOT)
+                    changedEquipSlots.insert(slotIndex);
             }
         } else if (key >= packBase && key <= packBase + (game::Inventory::BACKPACK_SLOTS * 2 - 1)) {
             int slotIndex = (key - packBase) / 2;
             bool isLow = ((key - packBase) % 2 == 0);
             if (slotIndex < static_cast<int>(owner_.backpackSlotGuidsRef().size())) {
                 uint64_t& guid = owner_.backpackSlotGuidsRef()[slotIndex];
+                noteSlot(guid, guid);
                 if (isLow) guid = (guid & 0xFFFFFFFF00000000ULL) | val;
                 else guid = (guid & 0x00000000FFFFFFFFULL) | (uint64_t(val) << 32);
                 slotsChanged = true;
@@ -4799,6 +8404,9 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields) {
             bool isLow = ((key - keyringBase) % 2 == 0);
             if (slotIndex < static_cast<int>(owner_.keyringSlotGuidsRef().size())) {
                 uint64_t& guid = owner_.keyringSlotGuidsRef()[slotIndex];
+                // The keyring is part of the same slot array: a key moved there
+                // is let go too (T420).
+                noteSlot(guid, guid);
                 if (isLow) guid = (guid & 0xFFFFFFFF00000000ULL) | val;
                 else guid = (guid & 0x00000000FFFFFFFFULL) | (uint64_t(val) << 32);
                 slotsChanged = true;
@@ -4811,6 +8419,7 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields) {
             if (slotIndex < static_cast<int>(bankSlotGuids_.size())) {
                 uint64_t& guid = bankSlotGuids_[slotIndex];
                 const uint64_t before = guid;
+                noteSlot(guid, before);
                 if (isLow) guid = (guid & 0xFFFFFFFF00000000ULL) | val;
                 else guid = (guid & 0x00000000FFFFFFFFULL) | (uint64_t(val) << 32);
                 slotsChanged = true;
@@ -4837,6 +8446,19 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields) {
             }
         }
 
+        // Twelve prices then twelve timestamps, position k of each belonging to
+        // ring slot 74+k. Both halves of the client's one 0x60 watch: what it
+        // builds rows from is exactly these, and the price it then shows for a
+        // row is price[ring slot - 74], which is why the row's price cannot be
+        // read off the item's own record.
+        if (buybackPriceBase != 0xFFFF && key >= buybackPriceBase &&
+            key <= buybackPriceBase + (static_cast<int>(kBuybackWireSlotCount) - 1)) {
+            buybackPrices_[key - buybackPriceBase] = val;
+        } else if (buybackTimeBase != 0xFFFF && key >= buybackTimeBase &&
+                   key <= buybackTimeBase + (static_cast<int>(kBuybackWireSlotCount) - 1)) {
+            buybackTimestamps_[key - buybackTimeBase] = val;
+        }
+
         // The server owns the buyback ring. Bind local item metadata to these
         // GUID fields rather than assuming displayed row N means wire slot 74+N.
         if (buybackBase != 0xFFFF && key >= static_cast<uint16_t>(buybackBase) &&
@@ -4851,7 +8473,28 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields) {
         }
     }
 
-    if (buybackSlotsChanged) reconcileBuybackSlots();
+    if (!initial) {
+        for (const auto& [slot, before] : slotChanges) slotItemChanged(before, *slot);
+    }
+    // MERCHANT_UPDATE for the ring comes from the client's one watch over its prices
+    // and timestamps (registered 4), raised by entity_controller for this same
+    // block - a sale was told twice when this said it as well (TESTER b9, V909
+    // (d)). A layout without those fields has no such watch: the rows say it
+    // here.
+    if (buybackSlotsChanged) reconcileBuybackSlots(/*notify=*/buybackPriceBase == 0xFFFF);
+    // Run by each bag slot field's callback: a slot whose bag is not the one it
+    // held says BAG_CLOSED with the bag's number (worn bags 1-4, bank bags
+    // 5-11) for the bag that left - taken off, put into the bank, swapped - so
+    // its window closes. The start-up walk begins from nothing and closes none.
+    if (!initial && owner_.addonEventCallbackRef()) {
+        for (size_t i = 0; i < bagsBefore.size(); ++i) {
+            const uint64_t now = i < static_cast<size_t>(game::Inventory::NUM_BAG_SLOTS)
+                ? owner_.equipSlotGuidsRef()[game::Inventory::FIRST_BAG_EQUIP_SLOT + i]
+                : bankBagSlotGuids_[i - game::Inventory::NUM_BAG_SLOTS];
+            if (now != bagsBefore[i] && bagsBefore[i] != 0)
+                owner_.addonEventCallbackRef()("BAG_CLOSED", {std::to_string(i + 1)});
+        }
+    }
     // Held rather than announced. The bank frame redraws a slot by asking what
     // that slot holds, and what it holds is written by rebuildOnlineInventory,
     // which runs after this returns - so announcing here redrew the slot from
@@ -4859,7 +8502,10 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields) {
     // stayed on screen until the bank was closed and opened.
     pendingBankSlotEvents_.insert(pendingBankSlotEvents_.end(),
                                   changedBankSlots.begin(), changedBankSlots.end());
-
+    if (!initial) {
+        pendingEquipSlotEvents_.insert(pendingEquipSlotEvents_.end(),
+                                       changedEquipSlots.begin(), changedEquipSlots.end());
+    }
 
     return slotsChanged;
 }
@@ -4877,7 +8523,10 @@ void InventoryHandler::extractContainerFields(uint64_t containerGuid, const Flat
         info.numSlots = std::min(numIt->second, 36u);
     }
 
-    // Read slot GUIDs (each is 2 uint32 fields: lo + hi)
+    // Read slot GUIDs (each is 2 uint32 fields: lo + hi). The client sees a
+    // slot once with its whole old and new guid, so the change is handed on
+    // after both halves are in (see applyInventoryFields).
+    std::vector<std::pair<int, uint64_t>> slotChanges;
     for (const auto& [key, val] : fields) {
         if (key < slot1Idx) continue;
         int offset = key - slot1Idx;
@@ -4885,9 +8534,13 @@ void InventoryHandler::extractContainerFields(uint64_t containerGuid, const Flat
         if (slotIndex >= 36) continue;
         bool isLow = (offset % 2 == 0);
         uint64_t& guid = info.slotGuids[slotIndex];
+        if (slotChanges.empty() || slotChanges.back().first != slotIndex)
+            slotChanges.emplace_back(slotIndex, guid);
         if (isLow) guid = (guid & 0xFFFFFFFF00000000ULL) | val;
         else guid = (guid & 0x00000000FFFFFFFFULL) | (uint64_t(val) << 32);
     }
+    for (const auto& [slotIndex, before] : slotChanges)
+        slotItemChanged(before, info.slotGuids[static_cast<size_t>(slotIndex)]);
 }
 
 // Builds an ItemDef from an OnlineItemInfo by merging server field data (stack
@@ -4907,6 +8560,7 @@ ItemDef InventoryHandler::buildItemDef(uint32_t entry, uint32_t stackCount,
     def.maxStack = 1;
     // ITEM_FLAG_SOULBOUND (0x1): a BoE item that has already bound must not re-prompt.
     def.soulbound = (flags & 0x1u) != 0;
+    def.wrapped = (flags & 0x8u) != 0;
     def.randomPropertyId = randomPropertyId;
     def.suffixFactor = suffixFactor;
 
@@ -4947,7 +8601,11 @@ ItemDef InventoryHandler::buildItemDef(uint32_t entry, uint32_t stackCount,
     // stats fold into their dedicated fields; everything else (ratings, AP, spell power)
     // joins extraStats so the existing tooltip rendering shows them as green stat lines.
     if (randomPropertyId != 0) {
-        for (const auto& b : owner_.getRandomStatBonuses(randomPropertyId, suffixFactor)) {
+        // A suffix's points from the item's level, quality and slot, where the
+        // tables answer; the server's seed else.
+        const uint32_t points = randomPropertyId < 0
+            ? owner_.randomSuffixPoints(def.itemId).value_or(suffixFactor) : suffixFactor;
+        for (const auto& b : owner_.getRandomStatBonuses(randomPropertyId, points)) {
             if (b.value == 0) continue;
             switch (b.statType) {
                 case 3: def.agility   += b.value; break;
@@ -4973,6 +8631,8 @@ void InventoryHandler::rebuildOnlineInventory() {
         InventoryHandler& self;
         ~Announce() { self.fireBagUpdates(); }
     } announce{*this};
+    // What this rebuild's diff tells, for announceItemChanged right after it.
+    diffTold_ = InventoryChange{};
 
 
     uint8_t savedBankBagSlots = owner_.inventoryRef().getPurchasedBankBagSlots();
@@ -5038,6 +8698,7 @@ void InventoryHandler::rebuildOnlineInventory() {
         owner_.inventoryRef().setBagSpecial(bagIdx, bagTemplate &&
             (bagTemplate->itemClass == 11 ||
              (bagTemplate->itemClass == 1 && bagTemplate->subClass != 0)));
+        owner_.inventoryRef().setBagQuiver(bagIdx, bagTemplate && bagTemplate->itemClass == 11);
 
         // Also set bagSlots on the equipped bag item (for UI display)
         auto& bagEquipSlot = owner_.inventoryRef().getEquipSlot(static_cast<EquipSlot>(Inventory::FIRST_BAG_EQUIP_SLOT + bagIdx));
@@ -5073,44 +8734,15 @@ void InventoryHandler::rebuildOnlineInventory() {
         auto itemIt = owner_.onlineItemsRef().find(guid);
         if (itemIt == owner_.onlineItemsRef().end()) { owner_.inventoryRef().clearBankSlot(i); continue; }
 
-        ItemDef def;
-        def.itemId = itemIt->second.entry;
-        def.stackCount = itemIt->second.stackCount;
-        def.curDurability = itemIt->second.curDurability;
-        def.maxDurability = itemIt->second.maxDurability;
-        def.maxStack = 1;
-
-        auto infoIt = owner_.itemInfoCacheRef().find(itemIt->second.entry);
-        if (infoIt != owner_.itemInfoCacheRef().end()) {
-            def.name = infoIt->second.name;
-            def.quality = static_cast<ItemQuality>(infoIt->second.quality);
-            def.inventoryType = infoIt->second.inventoryType;
-            def.maxStack = std::max(1, infoIt->second.maxStack);
-            def.displayInfoId = infoIt->second.displayInfoId;
-            def.subclassName = infoIt->second.subclassName;
-            def.damageMin = infoIt->second.damageMin;
-            def.damageMax = infoIt->second.damageMax;
-            def.delayMs = infoIt->second.delayMs;
-            def.armor = infoIt->second.armor;
-            def.stamina = infoIt->second.stamina;
-            def.strength = infoIt->second.strength;
-            def.agility = infoIt->second.agility;
-            def.intellect = infoIt->second.intellect;
-            def.spirit = infoIt->second.spirit;
-            def.itemLevel = infoIt->second.itemLevel;
-            def.requiredLevel = infoIt->second.requiredLevel;
-            def.bindType = infoIt->second.bindType;
-            def.description = infoIt->second.description;
-            def.startQuestId = infoIt->second.startQuestId;
-            def.extraStats.clear();
-            for (const auto& es : infoIt->second.extraStats)
-                def.extraStats.push_back({.statType = es.statType, .statValue = es.statValue});
-            def.sellPrice = infoIt->second.sellPrice;
+        // Through buildItemDef as the carried ones are, so the item's own fields
+        // - its soulbound flag above all - reach its tooltip (T359: a bound item
+        // in the bank showed its template's bind line; the client reads the
+        // instance wherever it is held).
+        ItemDef def = buildItemDef(itemIt->second.entry, itemIt->second.stackCount, itemIt->second.curDurability,
+                                   itemIt->second.maxDurability, guid, itemIt->second.flags,
+                                   itemIt->second.randomPropertyId, itemIt->second.suffixFactor);
+        if (const auto infoIt = owner_.itemInfoCacheRef().find(def.itemId); infoIt != owner_.itemInfoCacheRef().end())
             def.bagSlots = infoIt->second.containerSlots;
-        } else {
-            def.name = "Item " + std::to_string(def.itemId);
-            queryItemInfo(def.itemId, guid);
-        }
 
         owner_.inventoryRef().setBankSlot(i, def);
     }
@@ -5139,6 +8771,10 @@ void InventoryHandler::rebuildOnlineInventory() {
             bagDef.itemId = bagItemIt->second.entry;
             bagDef.stackCount = 1;
             bagDef.inventoryType = 18; // bag
+            // The bag's own guid and bound flag, as for the bank's slots (T359).
+            bagDef.guid = bagGuid;
+            bagDef.soulbound = (bagItemIt->second.flags & 0x1u) != 0;
+            bagDef.wrapped = (bagItemIt->second.flags & 0x8u) != 0;
             auto bagInfoIt = owner_.itemInfoCacheRef().find(bagItemIt->second.entry);
             if (bagInfoIt != owner_.itemInfoCacheRef().end()) {
                 bagDef.name = bagInfoIt->second.name;
@@ -5164,44 +8800,15 @@ void InventoryHandler::rebuildOnlineInventory() {
             auto itemIt = owner_.onlineItemsRef().find(itemGuid);
             if (itemIt == owner_.onlineItemsRef().end()) continue;
 
-            ItemDef def;
-            def.itemId = itemIt->second.entry;
-            def.stackCount = itemIt->second.stackCount;
-        def.curDurability = itemIt->second.curDurability;
-        def.maxDurability = itemIt->second.maxDurability;
-            def.maxStack = 1;
-
-            auto infoIt = owner_.itemInfoCacheRef().find(itemIt->second.entry);
-            if (infoIt != owner_.itemInfoCacheRef().end()) {
-                def.name = infoIt->second.name;
-                def.quality = static_cast<ItemQuality>(infoIt->second.quality);
-                def.inventoryType = infoIt->second.inventoryType;
-                def.maxStack = std::max(1, infoIt->second.maxStack);
-                def.displayInfoId = infoIt->second.displayInfoId;
-                def.subclassName = infoIt->second.subclassName;
-                def.damageMin = infoIt->second.damageMin;
-                def.damageMax = infoIt->second.damageMax;
-                def.delayMs = infoIt->second.delayMs;
-                def.armor = infoIt->second.armor;
-                def.stamina = infoIt->second.stamina;
-                def.strength = infoIt->second.strength;
-                def.agility = infoIt->second.agility;
-                def.intellect = infoIt->second.intellect;
-                def.spirit = infoIt->second.spirit;
-                def.itemLevel = infoIt->second.itemLevel;
-                def.requiredLevel = infoIt->second.requiredLevel;
-                def.sellPrice = infoIt->second.sellPrice;
-                def.bindType = infoIt->second.bindType;
-                def.description = infoIt->second.description;
-                def.startQuestId = infoIt->second.startQuestId;
-                def.extraStats.clear();
-                for (const auto& es : infoIt->second.extraStats)
-                    def.extraStats.push_back({.statType = es.statType, .statValue = es.statValue});
+            // Through buildItemDef as the carried ones are, so the item's own fields
+            // - its soulbound flag above all - reach its tooltip (T359: a bound item
+            // in the bank showed its template's bind line; the client reads the
+            // instance wherever it is held).
+            ItemDef def = buildItemDef(itemIt->second.entry, itemIt->second.stackCount, itemIt->second.curDurability,
+                                       itemIt->second.maxDurability, itemGuid, itemIt->second.flags,
+                                       itemIt->second.randomPropertyId, itemIt->second.suffixFactor);
+            if (const auto infoIt = owner_.itemInfoCacheRef().find(def.itemId); infoIt != owner_.itemInfoCacheRef().end())
                 def.bagSlots = infoIt->second.containerSlots;
-            } else {
-                def.name = "Item " + std::to_string(def.itemId);
-                queryItemInfo(def.itemId, itemGuid);
-            }
 
             owner_.inventoryRef().setBankBagSlot(bagIdx, s, def);
         }
@@ -5240,6 +8847,19 @@ void InventoryHandler::rebuildOnlineInventory() {
         fireBagUpdates();
     }
 
+    // The buyback ring, once the items behind it are current.
+    //
+    // The client builds its buyback rows out of the ring fields alone, so a row
+    // is owed for every ring slot the realm filled - including what a previous
+    // session sold, whose sale this client never saw.  What stands behind such a
+    // guid is one of the player's item objects and its item query, and either
+    // can still be on its way when the player's fields land: the instance is
+    // what tells this that the slot holds an item at all, and the query answer
+    // is what gives the row a name.  Both paths end here, so the row is made
+    // when the last of them arrives rather than never; reconcileBuybackSlots
+    // only says so when the list actually changed.
+    reconcileBuybackSlots();
+
     LOG_DEBUG("Rebuilt online inventory: equip=", [&](){
         int c = 0; for (auto g : owner_.equipSlotGuidsRef()) if (g) c++; return c;
     }(), " backpack=", [&](){
@@ -5272,6 +8892,84 @@ void InventoryHandler::rebuildOnlineInventory() {
     owner_.reconcileQuestItemObjectives(carriedCounts);
     // Last, with the slots holding what they now hold.
     fireBankSlotEvents();
+    fireEquipSlotEvents();
+}
+
+void InventoryHandler::fireEquipSlotEvents() {
+    if (pendingEquipSlotEvents_.empty()) return;
+    // Moved out first, as the bank slots are: a frame redrawing from inside
+    // this can move a slot again, and that must queue rather than be dropped.
+    std::vector<int> slots;
+    slots.swap(pendingEquipSlotEvents_);
+    std::sort(slots.begin(), slots.end());
+    slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+    if (!owner_.addonEventCallbackRef()) return;
+    // The item-change routine for the player starts with the bars' usability
+    // rewritten: ACTIONBAR_UPDATE_USABLE where a slot's answer moved with what
+    // is worn.
+    owner_.rewriteActionUsability();
+    bool handsMoved = false;
+    bool rangedMoved = false;
+    for (int slot : slots) {
+        // Which numbers the change moves. The character sheet recomputes its
+        // damage, attack-speed and ranged lines from UNIT_ATTACK and
+        // UNIT_RANGED_ATTACK_POWER (paperdollframe.lua:187) - which the client
+        // raises from its item-change routine (and event 0x78), not from the
+        // equipment watcher - so a weapon change says them here, where this
+        // client learns of it. The client also makes the spell book again for
+        // the main hand (0xf) and the ranged slot (0x11) - SPELLS_CHANGED -
+        // after their unit event; the off hand (0x10) has the
+        // unit event alone.
+        if (slot == static_cast<int>(EquipSlot::MAIN_HAND) ||
+            slot == static_cast<int>(EquipSlot::OFF_HAND)) {
+            owner_.addonEventCallbackRef()("UNIT_ATTACK", {"player"});
+            if (slot == static_cast<int>(EquipSlot::MAIN_HAND))
+                owner_.addonEventCallbackRef()("SPELLS_CHANGED", {});
+            handsMoved = true;
+        } else if (slot == static_cast<int>(EquipSlot::RANGED)) {
+            owner_.addonEventCallbackRef()("UNIT_RANGED_ATTACK_POWER", {"player"});
+            owner_.addonEventCallbackRef()("SPELLS_CHANGED", {});
+            rangedMoved = true;
+        }
+        // Then the slot itself, by its Lua number: the wire order is the button
+        // order, so index + 1 is what GetInventoryItemLink takes, which is what
+        // the client sends.
+        //
+        // Filled or emptied is part of the message - "%d%d" with a 1 for the
+        // item that went on, "%d" alone for the one that came off.
+        if (owner_.equipSlotGuidsRef()[slot] != 0) {
+            owner_.addonEventCallbackRef()("PLAYER_EQUIPMENT_CHANGED",
+                                           {std::to_string(slot + 1), "1"});
+        } else {
+            owner_.addonEventCallbackRef()("PLAYER_EQUIPMENT_CHANGED",
+                                           {std::to_string(slot + 1)});
+        }
+    }
+    // What the equipment watcher does for the weapon slots: it re-reads the
+    // action slots whose button shows the weapon and raises
+    // ACTIONBAR_SLOT_CHANGED for each - for the two hands (15, 16) every slot
+    // holding a spell with the Attack effect, for the ranged slot (17) every
+    // slot holding a ranged auto-repeat spell (Attributes 0x2 and AttributesEx2
+    // 0x20: Shoot, Throw, Auto Shot). Their icons are the weapon's.
+    if (handsMoved || rangedMoved) {
+        const auto& bar = owner_.getActionBar();
+        const auto& spells = owner_.spellNameCacheRef();
+        constexpr uint32_t kEffectAttack = 78;
+        for (size_t i = 0; i < bar.size() && i < 0x90; ++i) {
+            if (bar[i].type != ActionBarSlot::SPELL || bar[i].id == 0) continue;
+            const auto it = spells.find(bar[i].id);
+            if (it == spells.end()) continue;
+            const auto& sp = it->second;
+            const bool attack = handsMoved && std::find(std::begin(sp.effectIds), std::end(sp.effectIds),
+                                                        kEffectAttack) != std::end(sp.effectIds);
+            const bool autoRanged = rangedMoved && (sp.attr & 0x2u) != 0 && (sp.attrEx2 & 0x20u) != 0;
+            if (attack || autoRanged)
+                owner_.addonEventCallbackRef()("ACTIONBAR_SLOT_CHANGED", {std::to_string(i + 1)});
+        }
+    }
+    // The item-change routine ends with the durability alerts' pass: an item
+    // put on or taken off moves them.
+    owner_.updateInventoryAlerts();
 }
 
 void InventoryHandler::fireBankSlotEvents() {
@@ -5502,10 +9200,21 @@ void InventoryHandler::updateOtherPlayerVisibleItems(uint64_t guid, const FlatFi
     if (base < 0 || stride <= 0) return; // Defensive: should never happen with defaults.
 
     std::array<uint32_t, 19> newEntries{};
+    std::array<uint32_t, 19> newEnchants{};
     for (int s = 0; s < 19; s++) {
         uint16_t idx = static_cast<uint16_t>(base + s * stride);
         auto it = fields.find(idx);
-        if (it != fields.end()) newEntries[s] = it->second;
+        if (it != fields.end()) newEntries[s] = visibleItemEntryField(it->second);
+        // The dword beside the entry, the enchantment half of the pair. Only at
+        // stride 2, which is the layout rather than a guess: the client reads the
+        // pair at dword 135 + slot*2, eight bytes a slot, and the descriptor
+        // records name ENTRYID then ENCHANTMENT with nothing between
+        // them. A layout the heuristic settled on with another stride has no pair
+        // to read - `idx + 1` would be the next slot's entry - so it stays blank.
+        if (stride == 2) {
+            const auto eit = fields.find(static_cast<uint16_t>(idx + 1));
+            if (eit != fields.end()) newEnchants[s] = eit->second;
+        }
     }
 
     int nonZero = 0;
@@ -5569,17 +9278,9 @@ void InventoryHandler::updateOtherPlayerVisibleItems(uint64_t guid, const FlatFi
                  " mainhand=", newEntries[15], " offhand=", newEntries[16]);
     }
 
-    if (sparseTbcVisible) {
-        if (!hasInspectedEntries && owner_.getSocket() && owner_.getState() == WorldState::IN_WORLD) {
-            owner_.pendingAutoInspectRef().insert(guid);
-            LOG_DEBUG("updateOtherPlayerVisibleItems: guid=0x", std::hex, guid, std::dec,
-                      " sparse TBC visible fields (nonZero=", nonZero,
-                      ", base=", base, ", stride=", stride,
-                      ") - queuing auto-inspect");
-        } else if (hasInspectedEntries) {
-            LOG_DEBUG("updateOtherPlayerVisibleItems: guid=0x", std::hex, guid, std::dec,
-                      " sparse TBC visible fields ignored; inspect gear already cached");
-        }
+    if (sparseTbcVisible && hasInspectedEntries) {
+        LOG_DEBUG("updateOtherPlayerVisibleItems: guid=0x", std::hex, guid, std::dec,
+                  " sparse TBC visible fields ignored; inspect gear already cached");
     }
 
     bool changed = false;
@@ -5587,6 +9288,23 @@ void InventoryHandler::updateOtherPlayerVisibleItems(uint64_t guid, const FlatFi
     if (old != newEntries) {
         old = newEntries;
         changed = true;
+    }
+    // Kept beside the entries because that is the pair they arrive in.  Not
+    // folded into `changed`: the entry is what redresses a model, and an
+    // enchantment change on the player's own weapon arrives through the item
+    // object rather than this table.  GameHandler::visibleItemRecord answers
+    // these two together, as the client's fallback record does.
+    owner_.otherPlayerVisibleItemEnchantsRef()[guid] = newEnchants;
+    // The helm and cloak switches dress the model too.
+    {
+        auto fit = fields.find(fieldIndex(UF::PLAYER_FLAGS));
+        const uint32_t hide =
+            player_display::hideBits(fit != fields.end() ? fit->second : 0u);
+        auto [hit, inserted] = otherPlayerHideBits_.try_emplace(guid, hide);
+        if (!inserted && hit->second != hide) {
+            hit->second = hide;
+            changed = true;
+        }
     }
 
     if (valuesAreDisplayIds) {
@@ -5608,17 +9326,9 @@ void InventoryHandler::updateOtherPlayerVisibleItems(uint64_t guid, const FlatFi
         }
     }
 
-    // Only fall back to auto-inspect if ALL extracted entries are zero (server didn't
-    // send visible item fields at all). If we got at least one non-zero entry, the
-    // update-field approach is working and inspect is unnecessary.
-    if (nonZero == 0) {
-        LOG_DEBUG("updateOtherPlayerVisibleItems: guid=0x", std::hex, guid, std::dec,
-                  " all entries zero (base=", base, " stride=", stride,
-                  " fieldCount=", fields.size(), ") - queuing auto-inspect");
-        if (owner_.getSocket() && owner_.getState() == WorldState::IN_WORLD) {
-            owner_.pendingAutoInspectRef().insert(guid);
-        }
-    }
+    // All-zero entries are a naked player, not a reason to inspect: the client
+    // dresses others from these fields only and never sends CMSG_INSPECT on its
+    // own.
 
     if (changed) {
         owner_.otherPlayerVisibleDirtyRef().insert(guid);
@@ -5626,10 +9336,17 @@ void InventoryHandler::updateOtherPlayerVisibleItems(uint64_t guid, const FlatFi
     }
 }
 
-void InventoryHandler::cacheInspectedPlayerEquipment(uint64_t guid, const std::array<uint32_t, 19>& itemEntries) {
+void InventoryHandler::cacheInspectedPlayerEquipment(uint64_t guid, const std::array<uint32_t, 19>& itemEntries,
+                                                     const std::array<ItemLinkInstance, 19>& instances) {
     if (guid == 0) return;
 
     owner_.inspectedPlayerItemEntriesRef()[guid] = itemEntries;
+    // One row per slot, entry and instance together: the client reads them out of
+    // the inspect block in one run and writes them into one 72-byte record, so
+    // splitting them across two writes would be the client's row in name only.
+    // Written even when empty, so a re-inspect that answers with less clears what
+    // the last one left behind instead of pairing old numbers with new entries.
+    owner_.inspectedPlayerItemInstancesRef()[guid] = instances;
 
     std::array<uint32_t, 19> displayIds{};
     std::array<uint8_t, 19> invTypes{};
@@ -5659,6 +9376,7 @@ void InventoryHandler::cacheInspectedPlayerEquipment(uint64_t guid, const std::a
               " mainhand=", displayIds[15], " offhand=", displayIds[16]);
 
     if (resolved > 0 && owner_.playerEquipmentCallbackRef()) {
+        player_display::applyHidden(hiddenFor(guid), displayIds, invTypes);
         owner_.playerEquipmentCallbackRef()(guid, displayIds, invTypes);
     }
 }
@@ -5702,6 +9420,9 @@ bool InventoryHandler::resolvePlayerEquipment(
         invTypes[static_cast<size_t>(slot)] = invType;
         ++resolved;
     }
+    // Drawn as the unit in the world is: without a helm or a cloak not shown.
+    player_display::applyHidden(player_display::hideBits(owner_.isHelmVisible(), owner_.isCloakVisible()), displayIds,
+                                invTypes);
     return resolved > 0;
 }
 
@@ -5727,10 +9448,10 @@ bool InventoryHandler::resolveOtherPlayerEquipment(
     if (usesVisibleItemDisplayIds()) {
         displayIds = it->second;
         invTypes = inferredVisibleInventoryTypes();
-        for (uint32_t displayId : displayIds) {
-            if (displayId != 0) return true;
-        }
-        return false;
+        bool any = false;
+        for (uint32_t displayId : displayIds) any = any || displayId != 0;
+        player_display::applyHidden(hiddenFor(guid), displayIds, invTypes);
+        return any;
     }
 
     bool anyEntry = false;
@@ -5745,9 +9466,15 @@ bool InventoryHandler::resolveOtherPlayerEquipment(
         invTypes[s] = static_cast<uint8_t>(infoIt->second.inventoryType);
         resolved++;
     }
+    player_display::applyHidden(hiddenFor(guid), displayIds, invTypes);
     // Entries with nothing resolved is "the item queries have not come back",
     // not "bare". Answering true there would dress the model in nothing.
     return !anyEntry || resolved > 0;
+}
+
+uint32_t InventoryHandler::hiddenFor(uint64_t guid) const {
+    auto it = otherPlayerHideBits_.find(guid);
+    return it != otherPlayerHideBits_.end() ? it->second : 0u;
 }
 
 void InventoryHandler::emitOtherPlayerEquipment(uint64_t guid) {
@@ -5772,6 +9499,7 @@ void InventoryHandler::emitOtherPlayerEquipment(uint64_t guid) {
                  " mainhand=", displayIds[15], " offhand=", displayIds[16]);
 
         if (nonZeroDisplay == 0) return;
+        player_display::applyHidden(hiddenFor(guid), displayIds, invTypes);
         owner_.playerEquipmentCallbackRef()(guid, displayIds, invTypes);
         owner_.otherPlayerVisibleDirtyRef().erase(guid);
         return;
@@ -5805,12 +9533,24 @@ void InventoryHandler::emitOtherPlayerEquipment(uint64_t guid) {
         return;
     }
 
+    player_display::applyHidden(hiddenFor(guid), displayIds, invTypes);
     owner_.playerEquipmentCallbackRef()(guid, displayIds, invTypes);
     owner_.otherPlayerVisibleDirtyRef().erase(guid);
+}
 
-    // If we had entries but couldn't resolve any templates, also try inspect as a fallback.
-    if (anyEntry && !resolved) {
-        owner_.pendingAutoInspectRef().insert(guid);
+void InventoryHandler::otherPlayerDressState(uint64_t guid, bool& wearsAnything, bool& itemsAsked) const {
+    wearsAnything = false;
+    itemsAsked = false;
+    const auto it = owner_.otherPlayerVisibleItemEntriesRef().find(guid);
+    if (it == owner_.otherPlayerVisibleItemEntriesRef().end()) return;
+    for (uint32_t entry : it->second) {
+        if (entry == 0) continue;
+        wearsAnything = true;
+        // Display ids need no answer; an entry does until it is known.
+        if (!usesVisibleItemDisplayIds() && !owner_.itemInfoCacheRef().count(entry) &&
+            owner_.pendingItemQueriesRef().count(entry)) {
+            itemsAsked = true;
+        }
     }
 }
 
@@ -5826,20 +9566,13 @@ void InventoryHandler::emitAllOtherPlayerEquipment() {
 // ============================================================
 
 void InventoryHandler::handleTrainerBuySucceeded(network::Packet& packet) {
+    // Read and dropped: the client has no handler for this opcode at all. The
+    // spell's own SMSG_LEARNED_SPELL puts it in the book, says SPELLS_CHANGED
+    // and the line, and works the trainer's services out again with
+    // TRAINER_UPDATE; the coins' field says it for the price. This added the
+    // spell and raised both events a second time.
     /*uint64_t guid =*/ packet.readUInt64();
-    uint32_t spellId = packet.readUInt32();
-    if (owner_.getSpellHandler() && !owner_.getSpellHandler()->hasKnownSpell(spellId)) {
-        owner_.getSpellHandler()->addKnownSpell(spellId);
-    }
-    const std::string& name = owner_.getSpellName(spellId);
-    if (!name.empty())
-        owner_.addSystemChatMessage("You have learned " + name + ".");
-    else
-        owner_.addSystemChatMessage("Spell learned.");
-    if (auto* ac = owner_.services().audioCoordinator)
-        if (auto* sfx = ac->getUiSoundManager()) sfx->playQuestActivate();
-    owner_.fireAddonEvent("TRAINER_UPDATE", {});
-    owner_.fireAddonEvent("SPELLS_CHANGED", {});
+    /*uint32_t spellId =*/ packet.readUInt32();
 }
 
 void InventoryHandler::handleTrainerBuyFailed(network::Packet& packet) {
@@ -5848,25 +9581,16 @@ void InventoryHandler::handleTrainerBuyFailed(network::Packet& packet) {
     uint32_t errorCode = 0;
     if (packet.hasRemaining(4))
         errorCode = packet.readUInt32();
-    const std::string& spellName = owner_.getSpellName(spellId);
-    std::string msg = "Cannot learn ";
-    if (!spellName.empty()) msg += spellName;
-    else msg += "spell #" + std::to_string(spellId);
     // SMSG_TRAINER_BUY_FAILED reason codes (WoW 3.3.5a):
     //   0 = trainer service unavailable / cannot learn (requirements unmet, e.g. skill too low)
     //   1 = not enough money
     //   2 = does not meet requirements (class/race/level/skill)
-    if (errorCode == 1) msg += " (not enough money)";
-    else if (errorCode == 2) msg += " (requirements not met)";
-    else msg += " (requirements not met)";
-    owner_.addUIError(msg);
-    owner_.addSystemChatMessage(msg);
-    if (auto* ac = owner_.services().audioCoordinator)
-        if (auto* sfx = ac->getUiSoundManager()) sfx->playError();
-    if (errorCode == 1)
-        owner_.playErrorSpeech(audio::PlayerErrorSpeech::NOT_ENOUGH_MONEY);
-    else
-        owner_.playErrorSpeech(audio::PlayerErrorSpeech::CANT_LEARN_SPELL);
+    // No words for any of them: the client writes "Trainer service %d
+    // unavailable" and the like to the developer console only. This printed
+    // "Cannot learn X (not enough money)" in English, red and in chat.
+    // Nor a sound: no game error is raised, so
+    // there is neither the error's chime nor the character's line.
+    LOG_INFO("SMSG_TRAINER_BUY_FAILED: spell=", spellId, " error=", errorCode);
 }
 
 // ============================================================
@@ -5879,45 +9603,66 @@ void InventoryHandler::initiateTrade(uint64_t targetGuid) {
         return;
     }
 
-    if (targetGuid == 0) {
-        owner_.raiseUiError("You must target a player to trade with.");
+    // No words either way: InitiateTrade does nothing for a unit it cannot find
+    // and says nothing when it sends the request. This said "You must target a
+    // player to trade with." and "Requesting trade with target." in English.
+    if (targetGuid == 0) return;
+    // Oneself: ERR_TRADE_SELF.
+    if (targetGuid == owner_.getPlayerGuid()) {
+        owner_.raiseUiError(interfaceString("ERR_TRADE_SELF", "You can't trade with yourself."));
         return;
     }
 
+    // Not with a partner already (ERR_ALREADY_TRADING), and not again within a
+    // second of the last request.
+    const auto nowMs = static_cast<uint32_t>(core::appTimeSeconds() * 1000.0);
+    switch (go_interaction::tradeInitiate(tradePeerGuid_, nowMs, tradeResendAtMs_)) {
+        case go_interaction::TradeInitiate::AlreadyTrading:
+            owner_.raiseUiError(interfaceString("ERR_ALREADY_TRADING", "You are already trading."));
+            return;
+        case go_interaction::TradeInitiate::TooSoon:
+            return;
+        case go_interaction::TradeInitiate::Send:
+            break;
+    }
+    tradeResendAtMs_ = nowMs + 1000;
+
     auto packet = InitiateTradePacket::build(targetGuid);
     owner_.getSocket()->send(packet);
-    owner_.addSystemChatMessage("Requesting trade with target.");
+    // The one asked is the partner from here, which the window opens with
+    // (TRADE_STATUS 2), and this player the one who asked.
+    tradePeerGuid_ = targetGuid;
+    tradeInitiated_ = true;
+    // ERR_INITIATE_TRADE_S with the name: now if it is known, otherwise once it
+    // comes.
+    auto nit = owner_.getPlayerNameCache().find(targetGuid);
+    // Whom the request went to, for the refusals that name them.
+    tradeRequestName() = nit != owner_.getPlayerNameCache().end() ? nit->second : std::string{};
+    if (nit != owner_.getPlayerNameCache().end() && !nit->second.empty()) {
+        tradeRequestNameGuid_ = 0;
+        owner_.addSystemChatMessage(interfaceFormat("ERR_INITIATE_TRADE_S",
+            "You have requested to trade with %s.", {nit->second}));
+    } else {
+        tradeRequestNameGuid_ = targetGuid;
+        owner_.queryPlayerName(targetGuid);
+    }
     LOG_INFO("Initiated trade with target: 0x", std::hex, targetGuid, std::dec);
 }
 
-uint32_t InventoryHandler::getTempEnchantRemainingMs(uint32_t slot) const {
-    uint64_t nowMs = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-    for (const auto& t : owner_.tempEnchantTimersRef()) {
-        if (t.slot == slot) {
-            return (t.expireMs > nowMs)
-                ? static_cast<uint32_t>(t.expireMs - nowMs) : 0u;
-        }
-    }
-    return 0u;
+void InventoryHandler::onPlayerNameKnown(uint64_t guid, const std::string& name) {
+    if (guid == 0 || guid != tradeRequestNameGuid_) return;
+    tradeRequestNameGuid_ = 0;
+    tradeRequestName() = name;
+    owner_.addSystemChatMessage(interfaceFormat("ERR_INITIATE_TRADE_S",
+        "You have requested to trade with %s.", {name}));
 }
 
 void InventoryHandler::addMoneyCopper(uint32_t amount) {
     if (amount == 0) return;
     owner_.playerMoneyCopperRef() += amount;
-    const auto coins = game::splitCopper(amount);
-    const uint32_t gold = coins.gold;
-    const uint32_t silver = coins.silver;
-    const uint32_t copper = coins.copper;
-    std::string msg = "You receive ";
-    msg += std::to_string(gold) + "g ";
-    msg += std::to_string(silver) + "s ";
-    msg += std::to_string(copper) + "c.";
-    // As money, not as a system line. Both were added because the typed one
-    // raised in the interface's handler and never appeared - see
-    // ChatHandler::addLocalChatLine.
-    owner_.addLocalChatLine(ChatType::MONEY, msg);
+    // Nothing said: the client has no "You receive 0g 1s 5c." - money it is
+    // told about is worded by the packet that brought it (YOU_LOOT_MONEY,
+    // ERR_QUEST_REWARD_MONEY_S, ...), not by the purse changing.
 }
 
 // ============================================================
@@ -6005,11 +9750,10 @@ uint32_t InventoryHandler::estimateItemRepairCost(uint64_t itemGuid) const {
 }
 
 uint32_t InventoryHandler::estimateRepairAllCost() const {
-    uint32_t total = 0;
-    for (const auto& [guid, info] : owner_.onlineItemsRef()) {
-        total += estimateItemRepairCost(guid);
-    }
-    return total;
+    // What GetRepairAllCost says: the merchant's discount off, the bank not in
+    // it.
+    const auto all = owner_.repairAllCost();
+    return all ? all->cost : 0;
 }
 
 } // namespace game

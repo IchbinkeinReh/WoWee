@@ -4,6 +4,7 @@
 #include <iostream>
 #include <sstream>
 #include <mutex>
+#include <filesystem>
 #include <fstream>
 #include <chrono>
 #include <atomic>
@@ -39,6 +40,17 @@ public:
     void log(LogLevel level, const std::string& message);
     void setLogLevel(LogLevel level);
     [[nodiscard]] bool shouldLog(LogLevel level) const;
+    /// The folder the session log was opened in - where the client's other
+    /// logs (Logs\\taint.log) belong too. Empty before the log is opened.
+    [[nodiscard]] std::filesystem::path logDirectory() const { return logDirectory_; }
+    /// The session log file itself, empty before it is opened (the Android
+    /// crash handler appends its report there, core/android_crash.hpp).
+    [[nodiscard]] std::filesystem::path logFilePath() const { return logFilePath_; }
+    /// Told each line as it is written, on whatever thread logs it and with
+    /// the logger's lock held, so it may not log itself (the MCP server's log
+    /// tool). Null for nobody.
+    using Tap = void (*)(int level, const std::string& message);
+    void setTap(Tap tap) { tap_.store(tap, std::memory_order_release); }
 
     template<typename... Args>
     void debug(Args&&... args) {
@@ -99,8 +111,11 @@ private:
     }
 
     std::atomic<int> minLevel_{kDefaultMinLevelValue};
+    std::atomic<Tap> tap_{nullptr};
     std::mutex mutex;
     std::ofstream fileStream;
+    std::filesystem::path logDirectory_;
+    std::filesystem::path logFilePath_;
     bool fileReady = false;
     bool echoToStdout_ = true;
     std::chrono::steady_clock::time_point lastFlushTime_{};
@@ -125,6 +140,10 @@ public:
     /// from sitting in the buffer afterwards, so a warning still reaches the
     /// file within a frame or two of being written.
     void flushIfStale();
+    /// Put whatever is buffered on disk now: where the system may end the
+    /// process without a word (a phone short of memory, U10), the lines
+    /// still in the buffer would be lost with it.
+    void flushNow();
 private:
     void flushSuppressedLocked();
     void ensureFile();

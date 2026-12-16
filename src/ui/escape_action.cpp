@@ -19,10 +19,18 @@ EscapeAction resolveEscape(const EscapeState& s) {
     // left open to put it back into. Escape is the way out of a held item in
     // WoW, and it was the one thing this chain could not do.
     if (s.holdingItem)             return EscapeAction::ReturnHeldItem;
+    if (s.settingsWindowShown)     return EscapeAction::CloseSettingsWindow;
+    // The client's own order from here: Escape is bound to TOGGLEGAMEMENU and
+    // the exe does nothing else with it (a focused edit box aside, above), so
+    // what it closes and in which order is ToggleGameMenu's - a popup, the
+    // game menu, option frames and dropdowns before the cast, the targeting
+    // spell, the windows and the target, and the menu last.
+    if (s.interfaceOwnsWindows)    return EscapeAction::AskTheInterface;
     // A cast in progress goes before any window: Escape cancelling a cast is
     // what the key is most often for, and a window that happens to be open
     // should not eat it.
     if (s.casting)                 return EscapeAction::CancelCast;
+    if (s.spellTargeting)          return EscapeAction::StopTargeting;
     // Then everything the server believes is open, each closed through the
     // client so the closing packet is sent.
     if (s.lootOpen)                return EscapeAction::CloseLoot;
@@ -59,7 +67,9 @@ const char* escapeActionName(EscapeAction action) {
     switch (action) {
         case EscapeAction::None:                    return "nothing";
         case EscapeAction::ReturnHeldItem:          return "put the held item back";
+        case EscapeAction::CloseSettingsWindow:     return "close the settings window";
         case EscapeAction::CancelCast:              return "cancel the cast";
+        case EscapeAction::StopTargeting:           return "put the spell down";
         case EscapeAction::CloseLoot:               return "close loot";
         case EscapeAction::CloseGossip:             return "close gossip";
         case EscapeAction::CloseVendor:             return "close the vendor";

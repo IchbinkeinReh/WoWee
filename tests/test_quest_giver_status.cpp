@@ -88,11 +88,7 @@ TEST_CASE("a question mark means something is in progress or ready", "[questgive
     }
 }
 
-TEST_CASE("status 9 is the one that keeps off the minimap", "[questgiver]") {
-    // It is the only thing separating 9 from 10, and drawing it as a dot would
-    // put a marker on the map for a turn-in the server is hiding there.
-    CHECK_FALSE(questGiverMarker(wire(9)).onMinimap);
-    CHECK(questGiverMarker(wire(10)).onMinimap);
+TEST_CASE("status 9 draws the same ? as 10", "[questgiver]") {
     CHECK(std::string(questGiverMarker(wire(9)).symbol) ==
           std::string(questGiverMarker(wire(10)).symbol));
 }
@@ -103,4 +99,75 @@ TEST_CASE("a status the server never sends draws nothing", "[questgiver]") {
     // not know and must not guess at.
     CHECK(questGiverMarker(wire(11)).symbol == nullptr);
     CHECK(questGiverMarker(wire(255)).symbol == nullptr);
+}
+
+namespace {
+std::string modelOf(uint8_t v, bool trivial = false) {
+    const char* m = wowee::game::questGiverMarkerModel(wire(v), trivial);
+    return m ? m : "";
+}
+}  // namespace
+
+TEST_CASE("the mark over the head is the client's TalkToMe model for the status",
+          "[questgiver]") {
+    // The status table through.
+    CHECK(modelOf(0).empty());
+    CHECK(modelOf(1) == "Interface\\Buttons\\TalkToMeGrey.m2");
+    CHECK(modelOf(5) == "Interface\\Buttons\\TalkToMeQuestion_Grey.m2");
+    CHECK(modelOf(6) == "Interface\\Buttons\\TalkToMeQuestion_LTBlue.m2");
+    CHECK(modelOf(7) == "Interface\\Buttons\\TalkToMeBlue.m2");
+    CHECK(modelOf(8) == "Interface\\Buttons\\TalkToMe.m2");
+    CHECK(modelOf(9) == "Interface\\Buttons\\TalkToMeQuestionMark.m2");
+    CHECK(modelOf(10) == "Interface\\Buttons\\TalkToMeQuestionMark.m2");
+    CHECK(modelOf(11).empty());
+}
+
+TEST_CASE("the low-level marks hang only while trivial quests are tracked", "[questgiver]") {
+    // The client gates statuses 2 to 4.
+    CHECK(modelOf(2).empty());
+    CHECK(modelOf(3).empty());
+    CHECK(modelOf(4).empty());
+    CHECK(modelOf(2, true) == "Interface\\Buttons\\TalkToMe.m2");
+    CHECK(modelOf(3, true) == "Interface\\Buttons\\TalkToMeQuestion_LTBlue.m2");
+    CHECK(modelOf(4, true) == "Interface\\Buttons\\TalkToMeBlue.m2");
+    // The others do not depend on it.
+    CHECK(modelOf(8, true) == modelOf(8));
+    CHECK(modelOf(1, true) == modelOf(1));
+}
+
+// When the marks are asked for again (game/quest_status_requery.hpp).
+#include "game/quest_status_requery.hpp"
+
+namespace rq = wowee::game::quest_status_requery;
+
+TEST_CASE("an available quest under GM mode is drawn as the yellow mark", "[questgiver]") {
+    // What the server answered for the matron with .gm on.
+    CHECK(wowee::game::questGiverMarkerModel(wire(8), false) != nullptr);
+    CHECK(symbolOf(8) == "!");
+    // And what it answers an enemy: nothing to draw, which is why the stale
+    // answer was invisible.
+    CHECK(wowee::game::questGiverMarkerModel(wire(0), false) == nullptr);
+}
+
+TEST_CASE("a unit that becomes a questgiver is asked once", "[questgiver]") {
+    CHECK(rq::becameQuestGiver(0x0, 0x2));
+    CHECK(rq::becameQuestGiver(0x80, 0x82));
+    CHECK_FALSE(rq::becameQuestGiver(0x2, 0x3));   // already one
+    CHECK_FALSE(rq::becameQuestGiver(0x2, 0x0));   // stops being one
+    CHECK_FALSE(rq::becameQuestGiver(0x1, 0x81));  // never one
+}
+
+TEST_CASE("a flight master not known has the green mark, under any quest's", "[questgiver]") {
+    const auto mark = [](uint8_t status, bool trivial = false) {
+        const char* m = wowee::game::questGiverMarkerModel(wire(status), trivial, true);
+        return std::string(m ? m : "");
+    };
+    const std::string green = "Interface\\Buttons\\TalkToMeGreen.m2";
+    CHECK(mark(0) == green);
+    CHECK(mark(8) == "Interface\\Buttons\\TalkToMe.m2");
+    CHECK(mark(1) == "Interface\\Buttons\\TalkToMeGrey.m2");
+    for (const uint8_t low : {2, 3, 4}) {
+        CHECK(mark(low) == green);
+        CHECK(mark(low, true) != green);
+    }
 }

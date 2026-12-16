@@ -1,11 +1,18 @@
 #pragma once
 
+#include "rendering/model_claims.hpp"
+#include "rendering/memory_report.hpp"
+#include "rendering/collision_facets.hpp"
+
 #include "core/coordinates.hpp"
+#include "core/work_batch.hpp"
+#include "rendering/terrain_stream_set.hpp"
 #include "pipeline/adt_loader.hpp"
 #include "pipeline/terrain_mesh.hpp"
 #include "pipeline/m2_loader.hpp"
 #include "pipeline/wmo_loader.hpp"
 #include "pipeline/blp_loader.hpp"
+#include "pipeline/detail_doodad_placement.hpp"
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,11 +28,11 @@
 #include <deque>
 #include <glm/glm.hpp>
 #include <array>
+#include <functional>
 
 namespace wowee {
 
 namespace pipeline { class AssetManager; }
-namespace audio { class AmbientSoundManager; }
 namespace rendering { class TerrainRenderer; class Camera; class WaterRenderer; class M2Renderer; class WMORenderer; }
 
 namespace rendering {
@@ -51,10 +58,28 @@ struct TileCoord {
 /**
  * Loaded terrain tile data
  */
+/// One chunk's ground clutter, placed as the client places it and instanced
+/// only while the chunk is within groundEffectDist - the client builds a
+/// chunk's detail doodads when it comes in range.
+struct DetailChunk {
+    float minX = 0.0f, minY = 0.0f, maxX = 0.0f, maxY = 0.0f;  ///< render space
+    float minZ = 0.0f, maxZ = 0.0f;  ///< the chunk's heights, for its box (+0x4c)
+    struct Doodad {
+        uint32_t modelId = 0;
+        glm::vec3 position{0.0f};
+        float rotation = 0.0f;
+        float scale = 1.0f;
+        glm::vec4 color{1.0f};   ///< rgb MCCV doubled, a 0 in MCSH shadow
+        glm::vec3 normal{0.0f, 0.0f, 1.0f};
+    };
+    std::vector<Doodad> doodads;
+    std::vector<uint32_t> instanceIds;
+    bool instanced = false;
+};
+
 struct TerrainTile {
     TileCoord coord;
-    pipeline::ADTTerrain terrain;
-    pipeline::TerrainMesh mesh;
+    pipeline::ADTTerrain terrain;  // the chunks' meshes are made again from it when asked (generateChunk)
     bool loaded = false;
 
     // Tile bounds in world coordinates
@@ -65,6 +90,7 @@ struct TerrainTile {
     std::vector<uint32_t> wmoUniqueIds;  // For WMO dedup cleanup on unload
     std::vector<uint32_t> m2InstanceIds;
     std::vector<uint32_t> doodadUniqueIds;  // For dedup cleanup on unload
+    std::vector<DetailChunk> detailChunks;  // ground clutter, by chunk
 };
 
 /**
@@ -72,6 +98,8 @@ struct TerrainTile {
  */
 struct PendingTile {
     TileCoord coord;
+    /// The models it counts on (model_claims.hpp).
+    ModelClaims::Hold models;
     pipeline::ADTTerrain terrain;
     pipeline::TerrainMesh mesh;
 
@@ -90,8 +118,12 @@ struct PendingTile {
         glm::vec3 position;
         glm::vec3 rotation;
         float scale;
+        uint16_t mddfFlags = 0;  // the MDDF record's flags
     };
     std::vector<M2Placement> m2Placements;
+    /// Ground clutter by chunk, and the models it uses (kept resident).
+    std::vector<DetailChunk> detailChunks;
+    std::vector<uint32_t> detailModelIds;
 
     // Pre-loaded WMO data
     struct WMOReady {
@@ -101,6 +133,7 @@ struct PendingTile {
         glm::vec3 position;
         glm::vec3 rotation;
         float scale = 1.0f;
+        uint16_t nameSet = 0;  ///< MODF's, for WMOAreaTable
     };
     std::vector<WMOReady> wmoModels;
 
@@ -110,15 +143,17 @@ struct PendingTile {
         pipeline::M2Model model;
         glm::vec3 worldPosition;   // For frustum culling
         glm::mat4 modelMatrix;     // Pre-computed world transform
+        // A doodad of an interior group, lit by its MODD colour
+        // (pipeline::wmo_doodad_light).
+        bool interiorLit = false;
+        glm::vec3 interiorAmbient{0.0f};
+        glm::vec3 interiorDirect{0.0f};
+        /// Its building (an index into wmoModels) and its MODD index, so the
+        /// building can show it with its rooms alone (WMORenderer::addRoomDoodad).
+        size_t wmoIndex = 0;
+        uint32_t doodadIndex = 0;
     };
     std::vector<WMODoodadReady> wmoDoodads;
-
-    // Ambient sound emitters (detected from doodads)
-    struct AmbientEmitter {
-        glm::vec3 position;
-        uint32_t type;  // Maps to AmbientSoundManager::AmbientType
-    };
-    std::vector<AmbientEmitter> ambientEmitters;
 
     // Pre-loaded terrain texture BLP data (loaded on background thread to avoid
     // blocking file I/O on the main thread during finalizeTile)
@@ -129,10 +164,9 @@ struct PendingTile {
 
     // Pre-decoded WMO textures (decoded on background thread)
     std::unordered_map<std::string, pipeline::BLPImage> preloadedWMOTextures;
-    // CPU-generated normal/height pixels for those WMO textures. Keeping this
+    // CPU-generated normal map pixels for those WMO textures. Keeping this
     // work on terrain workers avoids multi-second main-thread backfill stalls.
     std::unordered_map<std::string, pipeline::BLPImage> preloadedWMONormalMaps;
-    std::unordered_map<std::string, float> preloadedWMONormalMapVariances;
 };
 
 /**
@@ -146,7 +180,7 @@ enum class FinalizationPhase {
     WMO_INSTANCES,  // Create all WMO instances + load WMO liquids
     WMO_DOODADS,    // Upload ONE WMO doodad M2 per call
     WATER,          // Generate water ambient emitters
-    AMBIENT,        // Register ambient emitters + commit tile
+    AMBIENT,        // Commit tile
     DONE            // Fully finalized
 };
 
@@ -176,6 +210,10 @@ struct FinalizingTile {
     std::vector<uint32_t> tileUniqueIds;
     std::vector<uint32_t> tileWmoUniqueIds;
     std::unordered_set<uint32_t> uploadedM2ModelIds;
+    /// By index into pending->wmoModels: the instance made of it, 0 if none.
+    std::vector<uint32_t> wmoInstanceByModel;
+    /// Building doodads whose building had no instance (logged, V468).
+    uint32_t wmoDoodadsWithoutBuilding = 0;
 };
 
 /**
@@ -234,12 +272,26 @@ public:
 
     /**
      * Set streaming parameters
+     *
+     * What is loaded is the square of tiles within the load reach (yards)
+     * of the stream focus, and a loaded tile is kept while it is within the
+     * unload reach (terrain_stream_set.hpp): by position alone, the same
+     * whichever way the camera looks. The radius setters give the reach in
+     * whole tiles.
      */
-    void setLoadRadius(int radius) { loadRadius = radius; }
-    void setUnloadRadius(int radius) { unloadRadius = radius; }
+    void setLoadReach(float yards) { loadReach_ = yards; }
+    [[nodiscard]] float getLoadReach() const { return loadReach_; }
+    void setUnloadReach(float yards) { unloadReach_ = yards; }
+    void setLoadRadius(int radius) { loadReach_ = static_cast<float>(radius) * terrain_stream::kTileSize; }
+    void setUnloadRadius(int radius) { unloadReach_ = static_cast<float>(radius) * terrain_stream::kTileSize; }
+    /// The point streamed about: the one the camera turns about (the
+    /// character, a possessed unit), so turning the camera moves nothing in
+    /// or out. None, or one further from the eye than the camera can orbit
+    /// (a teleport's loading screen has moved the camera, not yet the
+    /// character): the camera's eye.
+    void setStreamFocus(const std::optional<glm::vec3>& focus) { streamFocus_ = focus; }
     void setStreamingEnabled(bool enabled) { streamingEnabled = enabled; }
     void setUpdateInterval(float seconds) { updateInterval = seconds; }
-    void setTaxiStreamingMode(bool enabled) { taxiStreamingMode_ = enabled; }
     void setGroundClutterDensityScale(float scale) { groundClutterDensityScale_ = glm::clamp(scale, 0.0f, 1.5f); }
     [[nodiscard]] float getGroundClutterDensityScale() const { return groundClutterDensityScale_; }
 
@@ -262,9 +314,8 @@ public:
     void getGroundEffectDoodads(uint32_t effectId, std::vector<std::string>& outModels,
                                 std::vector<uint32_t>& outWeights) const;
     void setWaterRenderer(WaterRenderer* renderer) { waterRenderer = renderer; }
-    void setM2Renderer(M2Renderer* renderer) { m2Renderer = renderer; }
+    void setM2Renderer(M2Renderer* renderer);
     void setWMORenderer(WMORenderer* renderer) { wmoRenderer = renderer; }
-    void setAmbientSoundManager(audio::AmbientSoundManager* manager) { ambientSoundManager = manager; }
 
     /**
      * Get terrain height at GL coordinates
@@ -272,7 +323,30 @@ public:
      * @param glY GL Y position
      * @return Height (GL Z) if terrain loaded at that position, empty otherwise
      */
+    /// The terrain's triangles in a world box, for a blob shadow: each quad of
+    /// a chunk the box reaches, as the four triangles fanned from its centre
+    /// that the mesh draws, holes left out. World-space corners, three to a
+    /// triangle.
+    void gatherBlobShadowGround(const glm::vec3& boxMin, const glm::vec3& boxMax,
+                                std::vector<glm::vec3>& out) const;
+    /// The ground's faces for the movement sweep: the same four triangles a
+    /// quad, holes left out, facing up, each one the box reaches
+    /// (collision_facets.hpp).
+    void gatherCollisionFacets(const glm::vec3& boxMin, const glm::vec3& boxMax,
+                               std::vector<collision::Facet>& out) const;
     [[nodiscard]] std::optional<float> getHeightAt(float glX, float glY) const;
+
+    /// The floor under the world at a wire position: the lower MFBO plane of
+    /// the loaded tile there, interpolated over the triangle of its 3 x 3 grid
+    /// the point is in; none where no tile is loaded or it has no MFBO.
+    [[nodiscard]] std::optional<float> flightFloorAt(float wireX, float wireY) const;
+    /// The ceiling of flight there: the upper MFBO plane, as flightFloorAt
+    /// reads the lower.
+    [[nodiscard]] std::optional<float> flightCeilingAt(float wireX, float wireY) const;
+
+    /// Whether a point lies in the terrain's baked shadow: the chunk's MCSH
+    /// texel under it is set. False where the chunk has none.
+    [[nodiscard]] bool isInBakedShadowAt(float glX, float glY) const;
 
     /**
      * True when the MCNK chunk containing this position is cut by terrain holes.
@@ -305,6 +379,32 @@ public:
      * it.
      */
     [[nodiscard]] bool isTileLoadedAt(float glX, float glY) const;
+
+    /// Whether the tile covering a world position is still to come: not in, and
+    /// one the map has. Nothing comes on a map of one building (streaming off)
+    /// or where the map has no tile (open sea) - the client's gather finds
+    /// nothing there and does not fail, and what is there falls on through.
+    [[nodiscard]] bool isTileComingAt(float glX, float glY) const;
+
+    /// The tile at (x, y) - ADT indices, as worldToTile gives them - is in,
+    /// or nothing of it is coming: no ADT there (open sea), it failed, or it
+    /// was never asked for. What a same-map teleport waits for behind its
+    /// loading screen (WorldLoader::relocateOnLoadedMap).
+    [[nodiscard]] bool isTileSettled(int x, int y);
+    /// isTileSettled for the tile covering a world position.
+    [[nodiscard]] bool isTileSettledAt(float glX, float glY);
+
+    /**
+     * The render-space (minX, minY, maxX, maxY) of each tile that came or went
+     * since the last call, for what caches the ground (the weather's heights):
+     * moved into `out`, which is cleared first. A tile that leaves takes its
+     * terrain, its liquid and its doodads with it; one that arrives brings
+     * them.
+     */
+    void takeGroundChanges(std::vector<glm::vec4>& out) {
+        out.clear();
+        out.swap(groundChanges_);
+    }
 
     /**
      * The chunk under a world position, plus the offsets within it that
@@ -344,18 +444,53 @@ public:
      */
     [[nodiscard]] std::optional<std::string> getDominantTextureAt(float glX, float glY) const;
 
+    /// The GroundEffectTexture id of the ground at a point, as the client reads
+    /// a unit's terrain type: the chunk's quad there, none in a hole, its layer
+    /// by the chunk's 2-bit layer map, that layer's effect id. Empty where
+    /// there is no chunk, a hole, or no such layer.
+    [[nodiscard]] std::optional<uint32_t> getGroundEffectIdAt(float glX, float glY) const;
+
     /**
      * Get statistics
      */
     [[nodiscard]] int getLoadedTileCount() const { return static_cast<int>(loadedTiles.size()); }
+    /// The memory it holds, by owner, for /mem.
+    void memoryReport(std::vector<MemoryEntry>& out) const;
     [[nodiscard]] int getPendingTileCount() const { return static_cast<int>(pendingTiles.size()); }
     [[nodiscard]] int getReadyQueueCount() const { return static_cast<int>(readyQueue.size()); }
     /** Total unfinished tiles (worker threads + ready queue + finalizing) */
     [[nodiscard]] int getRemainingTileCount() const { return static_cast<int>(pendingTiles.size() + readyQueue.size() + finalizingTiles_.size()); }
     [[nodiscard]] TileCoord getCurrentTile() const { return currentTile; }
+    /// For scripted runs (__WoweeTestStreamState): the tile streamed about,
+    /// and the tiles loaded, queued or being finalized, as "x_y" lists in
+    /// index order - so a log line says what the world holds this frame.
+    [[nodiscard]] std::string describeStreamState();
+    /// Whether tile (x, y)'s ground is in: committed to the loaded tiles.
+    [[nodiscard]] bool isTileLoaded(int x, int y) const {
+        return loadedTiles.count(TileCoord{.x = x, .y = y}) != 0;
+    }
 
     /** Process one ready tile (for loading screens with per-tile progress updates) */
-    void processOneReadyTile();
+    /// The loading screen's: finalizes one ready tile whole; 1 if it did.
+    /// `between`, when given, runs every ~100 ms of a long tile, its upload
+    /// batch submitted first (T460: tiles of 1.1-2.4 s with no frame drawn).
+    int processOneReadyTile(const std::function<void()>& between = {});
+    /// What the workers did since the last call, for the loading screen's
+    /// report: seconds spent preparing tiles (all workers together), and how
+    /// often one waited because the ready queue was full - the main thread,
+    /// not the workers, holding the tiles back. Read and reset.
+    struct WorkerReport {
+        double prepareSec = 0.0;
+        long long readyFullWaits = 0;
+        int workers = 0;
+    };
+    WorkerReport takeWorkerReport() {
+        WorkerReport r;
+        r.prepareSec = static_cast<double>(prepareNs_.exchange(0)) * 1e-9;
+        r.readyFullWaits = readyFullWaits_.exchange(0);
+        r.workers = workerCount;
+        return r;
+    }
 
     /** Process a bounded batch of ready tiles with async GPU upload (no sync wait) */
     void processReadyTiles();
@@ -364,6 +499,10 @@ public:
     void processPendingUnloads();
 
 private:
+    /// One MFBO plane at a wire position: the nine heights from `first`
+    /// (0 the upper plane, 9 the lower).
+    [[nodiscard]] std::optional<float> flightPlaneAt(float wireX, float wireY, size_t first) const;
+
     /**
      * Get tile coordinates from GL world position
      */
@@ -391,6 +530,24 @@ private:
     std::shared_ptr<PendingTile> prepareTile(int x, int y);
 
     /**
+     * Reads and parses the M2 models of a tile's WMO doodads, gathered in
+     * order into pending.wmoDoodads with empty models, on this worker and
+     * any idle one (runParallel). Each model is parsed once; the first
+     * doodad to use it carries it, and a doodad whose model is missing or
+     * invalid is dropped, as the serial loop did. `paths` names each model
+     * id. Returns false if the workers are stopping.
+     */
+    bool prepareWmoDoodadModels(PendingTile& pending,
+                                const std::unordered_map<uint32_t, std::string>& paths);
+
+    /**
+     * Runs job(0..count-1) on this thread and on any terrain worker with no
+     * tile to prepare, and returns when all have finished. A job must not
+     * call runParallel itself.
+     */
+    void runParallel(size_t count, std::function<void(size_t)> job);
+
+    /**
      * Advance incremental finalization of a tile (one bounded unit of work).
      * Returns true when the tile is fully finalized (phase == DONE).
      */
@@ -410,28 +567,54 @@ private:
     WaterRenderer* waterRenderer = nullptr;
     M2Renderer* m2Renderer = nullptr;
     WMORenderer* wmoRenderer = nullptr;
-    audio::AmbientSoundManager* ambientSoundManager = nullptr;
 
     std::string mapName = "Azeroth";
+    /// The map's WDT MPHD flag 0x4 (8-bit alpha maps), read once per map:
+    /// 1 or 0, -1 with no WDT. See MapChunk::bigAlpha.
+    int8_t mapBigAlpha();
+    std::mutex mapBigAlphaMutex_;
+    std::string mapBigAlphaFor_;
+    int8_t mapBigAlpha_ = -1;
 
     // Loaded tiles (keyed by coordinate)
     std::unordered_map<TileCoord, std::unique_ptr<TerrainTile>, TileCoord::Hash> loadedTiles;
 
+    // Tiles come or gone since takeGroundChanges, render space; held to a
+    // bound when nobody takes them.
+    std::vector<glm::vec4> groundChanges_;
+    void noteGroundChange(float minX, float minY, float maxX, float maxY) {
+        if (groundChanges_.size() >= 256) {
+            groundChanges_.assign(1, glm::vec4(-1e9f, -1e9f, 1e9f, 1e9f));
+            return;
+        }
+        groundChanges_.emplace_back(minX, minY, maxX, maxY);
+    }
+
     // Tiles that failed to load (don't retry)
     std::unordered_map<TileCoord, bool, TileCoord::Hash> failedTiles;
 
-    // Current tile (where camera is)
+    // Current tile (where the stream focus is)
     TileCoord currentTile = {.x = -1, .y = -1};
-    TileCoord lastStreamTile = {.x = -1, .y = -1};
+    // The load square the last stream pass was made for; a new one (the
+    // focus moved far enough for a tile to enter it) streams again.
+    terrain_stream::TileRect lastLoadRect_{};
+    bool haveLoadRect_ = false;
+    // Where streaming is centred (render x, y) and the square kept loaded.
+    glm::vec2 streamCentre_{0.0f};
+    bool haveStreamCentre_ = false;
+    std::optional<glm::vec3> streamFocus_;
+    /// Whether a loaded or arriving tile is still within the unload reach.
+    [[nodiscard]] bool withinKeepReach(const TileCoord& coord) const;
 
     // Streaming parameters
     bool streamingEnabled = true;
-    int loadRadius = 6;      // Load tiles within this radius (13x13 grid = 169 tiles)
-    int unloadRadius = 9;    // Unload tiles beyond this radius
+    // Yards about the focus loaded, and kept (terrain_stream::loadReach for
+    // the far clip, set by the renderer; six and nine tiles until it is).
+    float loadReach_ = 6.0f * terrain_stream::kTileSize;
+    float unloadReach_ = 9.0f * terrain_stream::kTileSize;
     float updateInterval = 0.033f;  // Check streaming every 33ms (~30 fps)
     float timeSinceLastUpdate = 0.0f;
     float proactiveStreamTimer_ = 0.0f;
-    bool taxiStreamingMode_ = false;
     bool isCustomZone_ = false;
 
     // Collision data for custom zones (loaded from WOC files)
@@ -455,16 +638,35 @@ private:
     int workerCount = 0;
     // THREAD-SAFE: guards loadQueue, readyQueue, and pendingTiles.
     // Workers wait on queueCV; main thread signals when new tiles are enqueued
-    // or when readyQueue drains below maxReadyQueueSize_.
+    // or when readyQueue drains below terrain_stream::kReadyTiles.
     std::mutex queueMutex;
     std::condition_variable queueCV;
     std::deque<TileCoord> loadQueue;              // THREAD-SAFE: protected by queueMutex
+    // Where the workers read from next (terrain_stream::nextToRead): the
+    // stream focus and, while travelling, the way it goes. Protected by
+    // queueMutex; set by the main thread each update.
+    glm::vec2 readCentre_{0.0f};
+    glm::vec2 readHeading_{0.0f};
+    bool haveReadCentre_ = false;
+    // Main thread: where the heading was last measured from.
+    glm::vec2 headingFrom_{0.0f};
+    bool haveHeadingFrom_ = false;
+    glm::vec2 heading_{0.0f};
     std::queue<std::shared_ptr<PendingTile>> readyQueue; // THREAD-SAFE: protected by queueMutex
-    // Maximum number of prepared-but-not-finalized tiles in readyQueue.
-    // Each prepared tile can hold 100–500 MB of decoded textures in RAM.
-    // Workers sleep when this limit is reached, letting the main thread
-    // finalize (GPU-upload + free) before more tiles are prepared.
-    static constexpr size_t maxReadyQueueSize_ = 3;
+    // Jobs a worker preparing a tile has opened to the others (runParallel).
+    // A worker with no tile to take helps with the front one. Protected by
+    // queueMutex.
+    std::deque<std::shared_ptr<core::WorkBatch>> helpBatches_;
+    // Few prepared tiles wait in readyQueue (terrain_stream::mayPrepare): each
+    // can hold 100-500 MB of decoded textures in RAM. Workers wait when it is
+    // full, letting the main thread finalize (GPU-upload + free) before more
+    // tiles are prepared.
+    /// The next tile read into finalizingTiles_, where none is there
+    /// (terrain_stream::takesReady); `keepReach` drops those the player has
+    /// left behind. Wakes the workers where it made room.
+    void takeReadyTile(bool keepReach);
+    std::atomic<long long> prepareNs_{0};      // takeWorkerReport
+    std::atomic<long long> readyFullWaits_{0};
 
     // In-RAM tile cache (LRU) to avoid re-reading from disk
     struct CachedTile {
@@ -494,8 +696,7 @@ private:
 
     // Thread-safe set of M2 model IDs already uploaded to GPU
     // (checked by workers to skip redundant file I/O + parsing)
-    std::unordered_set<uint32_t> uploadedM2Ids_;
-    std::mutex uploadedM2IdsMutex_;
+    std::shared_ptr<ModelClaims> modelClaims_ = std::make_shared<ModelClaims>();
 
     // Cross-tile dedup for WMO doodad preparation on background workers
     // (prevents re-parsing thousands of doodads when same WMO spans multiple tiles)
@@ -530,19 +731,23 @@ private:
 
     // MAIN-THREAD-ONLY: same contract as placedDoodadIds.
     std::unordered_set<uint32_t> placedWmoIds;
+    /// The instance made for each placed unique id (wmo_portal_walk::doodadBuilding).
+    std::unordered_map<uint32_t, uint32_t> placedWmoInstances_;
 
     // Tiles currently being incrementally finalized across frames
     std::deque<FinalizingTile> finalizingTiles_;
 
-    struct GroundEffectEntry {
-        std::array<uint32_t, 4> doodadIds{{0, 0, 0, 0}};
-        std::array<uint32_t, 4> weights{{0, 0, 0, 0}};
-        uint32_t density = 0;
-    };
+    using GroundEffectEntry = pipeline::GroundEffectRecord;
     bool groundEffectsLoaded_ = false;
     std::unordered_map<uint32_t, GroundEffectEntry> groundEffectById_; // effectId -> config
     std::unordered_map<uint32_t, std::string> groundDoodadModelById_;  // doodadId -> model path
+    std::unordered_map<uint32_t, uint32_t> groundDoodadFlagsById_;     // doodadId -> GroundEffectDoodad flags
     float groundClutterDensityScale_ = 1.0f;
+    /// The model sizes the client files a doodad by, by model path.
+    std::mutex detailModelSizesMutex_;
+    std::unordered_map<std::string, pipeline::DetailModelSize> detailModelSizes_;
+    /// Instances the ground clutter of chunks in range, releases the rest.
+    void updateDetailDoodads(const glm::vec3& focus);
     std::unordered_map<std::string, TerrainTextureTones> terrainTextureTones_;
 };
 

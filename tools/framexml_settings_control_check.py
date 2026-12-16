@@ -398,8 +398,7 @@ end
 -- at least as much as the one below.
 local presets = 0
 do
-  local watched = {"viewdistance", "shadowdistance", "antialiasing", "parallaxquality",
-                   "groundclutter"}
+  local watched = {"viewdistance", "shadowdistance", "antialiasing", "groundclutter"}
   local previous
   for index = 1, 4 do
     WoweeSetSetting("graphicspreset", tostring(index))
@@ -432,7 +431,7 @@ end
 -- Every CVar a Blizzard control writes, and the setting it is meant to reach.
 --
 -- Probed at the ends of the setting's own range, in the CVar's units. A row
--- holds its value to that range - a farclip of 1 reads as the 400 yards the
+-- holds its value to that range - a farclip of 1 reads as the 177 yards the
 -- renderer stops at - so 1 and 0 only say anything for the bools, which have
 -- no range and are given them.
 for _, pair in ipairs(CLIENT_CVARS) do
@@ -542,7 +541,7 @@ error("QQ" .. string.format("SETTINGS %d ~ %d ~ %d ~ %d ~ %d ~ %d ~ %d ~ %d ~ %d
 
 def clientCVarPairs():
     """The cvar -> setting rows of kClientCVars, so the probe is not a copy."""
-    source = (ROOT / "src/addons/lua_system_api.cpp").read_text()
+    source = (ROOT / "src/addons/lua_system_api.cpp").read_text(encoding="utf-8")
     at = source.find("kClientCVars[] = {")
     if at == -1:
         return []
@@ -563,8 +562,14 @@ def clientCVarPairs():
 
 def main():
     if not RUNNER.is_file() or not DATA.is_dir() or not INTERFACE.is_dir():
+        # Not zero. Building no control is not the same finding as no control
+        # breaking, and a green exit is what a caller reads: this printed
+        # "no control was built" and exited 0, which is a pass. sweep_guard
+        # skips this script outright when the runner is not built, so the exit
+        # code only reaches a run from the command line - and there, a zero is
+        # believed without looking at the line above it.
         print("framexml_run or an extracted interface is missing - no control was built.")
-        return 0
+        return 1
 
     # The probe is built from the table it checks, which means a row deleted
     # from kClientCVars is one fewer check rather than a failure. The floor is
@@ -632,7 +637,7 @@ def main():
     store = CONFIG_ROOT / "cvars.cfg"
     kept = {}
     if store.is_file():
-        for line in store.read_text().splitlines():
+        for line in store.read_text(encoding="utf-8").splitlines():
             name, _, value = line.partition("=")
             kept[name.strip().lower()] = value.strip()
     storeChecked = 0

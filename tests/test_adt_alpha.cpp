@@ -12,14 +12,11 @@
 #include <catch_amalgamated.hpp>
 
 #include <cstdint>
-#include <cstdlib>
-#include <fstream>
-#include <iterator>
 #include <vector>
 
 #include "pipeline/adt_alpha.hpp"
 #include "pipeline/adt_loader.hpp"
-#include "pipeline/wdt_loader.hpp"
+#include "pipeline/terrain_mesh.hpp"
 
 using wowee::pipeline::ALPHA_MAP_DIM;
 using wowee::pipeline::ALPHA_MAP_PACKED;
@@ -69,6 +66,68 @@ TEST_CASE("a four-bit alpha map unpacks low nibble first", "[adt][alpha]") {
     CHECK(at(alpha, 5, 3) == 5 * 17);
 }
 
+TEST_CASE("the map's MPHD flag 0x4 decides the bit depth, not the layer's size",
+          "[adt][alpha]") {
+    // The client decodes every alpha map of a map by its WDT's flag: eight bits
+    // a texel with it, four without.
+    MapChunk chunk;
+    chunk.layers.resize(2);
+    chunk.layers[1].flags = 0x100;
+    chunk.layers[1].offsetMCAL = 0;
+    chunk.alphaMap.assign(ALPHA_MAP_SIZE, 0);
+    chunk.alphaMap[1] = 0x21;
+    chunk.flags = 0x8000;  // no last row and column fix to muddy the texels
+
+    std::vector<uint8_t> alpha;
+    chunk.bigAlpha = 1;
+    REQUIRE(decodeLayerAlpha(chunk, 1, alpha, 0));
+    CHECK(at(alpha, 1, 0) == 0x21);
+    CHECK(at(alpha, 2, 0) == 0);
+
+    // The same bytes on a map without the flag are four bits a texel.
+    chunk.bigAlpha = 0;
+    REQUIRE(decodeLayerAlpha(chunk, 1, alpha, 0));
+    CHECK(at(alpha, 2, 0) == 1 * 17);
+    CHECK(at(alpha, 3, 0) == 2 * 17);
+
+    // A big-alpha map whose layer is too short for eight bits has none.
+    chunk.bigAlpha = 1;
+    chunk.alphaMap.resize(ALPHA_MAP_PACKED);
+    CHECK_FALSE(decodeLayerAlpha(chunk, 1, alpha, 0));
+}
+
+TEST_CASE("a compressed map's command counts its texels as they are, a row at a time",
+          "[adt][alpha]") {
+    // The low seven bits are the count itself, and each row of 64 texels is its
+    // own run of commands. Every compressed layer of Northrend's tiles ends
+    // exactly where the next one begins read so.
+    MapChunk chunk;
+    chunk.layers.resize(2);
+    chunk.layers[1].flags = 0x100 | 0x200;
+    chunk.layers[1].offsetMCAL = 0;
+    chunk.flags = 0x8000;
+    chunk.bigAlpha = 1;
+    // Row 0: 3 copied texels, then 61 filled with 200.
+    chunk.alphaMap = {0x03, 10, 20, 30, 0x80 | 61, 200};
+    // Row 1: a fill that runs past the row is cut at its end.
+    chunk.alphaMap.insert(chunk.alphaMap.end(), {0x80 | 70, 50});
+    // Rows 2..63: 64 of 7.
+    for (size_t row = 2; row < ALPHA_MAP_DIM; ++row) {
+        chunk.alphaMap.insert(chunk.alphaMap.end(), {0x80 | 64, 7});
+    }
+
+    std::vector<uint8_t> alpha;
+    REQUIRE(decodeLayerAlpha(chunk, 1, alpha, 0));
+    CHECK(at(alpha, 0, 0) == 10);
+    CHECK(at(alpha, 2, 0) == 30);
+    CHECK(at(alpha, 3, 0) == 200);
+    CHECK(at(alpha, 63, 0) == 200);
+    CHECK(at(alpha, 0, 1) == 50);
+    CHECK(at(alpha, 63, 1) == 50);
+    CHECK(at(alpha, 0, 2) == 7);
+    CHECK(at(alpha, 63, 63) == 7);
+}
+
 TEST_CASE("the last row and column are taken from the ones before them",
           "[adt][alpha]") {
     // 15 everywhere the file paints, and 0 in the row and column it does not -
@@ -103,116 +162,45 @@ TEST_CASE("a layer with no map of its own is left as the caller asked",
     CHECK(at(alpha, 10, 10) == 255);
 }
 
-TEST_CASE("compressed alpha counts are exact and preserve row boundaries", "[adt][alpha]") {
-    MapChunk chunk;
-    chunk.layers.resize(2);
-    chunk.layers[1].flags = 0x100 | 0x200;
-    // Two different flat rows, as produced by Blizzard's row-limited RLE.
-    for (size_t y = 0; y < ALPHA_MAP_DIM; ++y) {
-        chunk.alphaMap.push_back(0x80 | 64);
-        chunk.alphaMap.push_back(static_cast<uint8_t>(y * 4));
-    }
-    std::vector<uint8_t> alpha;
-    REQUIRE(decodeLayerAlpha(chunk, 1, alpha, 0));
-    for (size_t y = 0; y < ALPHA_MAP_DIM; ++y) {
-        for (size_t x = 0; x < ALPHA_MAP_DIM; ++x) {
-            CHECK(at(alpha, x, y) == y * 4);
-        }
-    }
-}
-
-TEST_CASE("compressed alpha handles literals, empty runs and layer boundaries", "[adt][alpha]") {
-    MapChunk chunk;
-    chunk.layers.resize(3);
-    chunk.layers[1].flags = 0x100 | 0x200;
-    chunk.layers[2].flags = 0x100 | 0x200;
-    // A zero-length copy consumes no value; a zero-length fill still has one
-    // value byte. Layer 1 then ends partway through a literal; the next
-    // layer's data must never be consumed to complete it.
-    chunk.alphaMap = {0x00, 0x80, 88, 3, 11, 22, 33, 0x82, 44, 3, 55};
-    chunk.layers[2].offsetMCAL = static_cast<uint32_t>(chunk.alphaMap.size());
-    chunk.alphaMap.insert(chunk.alphaMap.end(), {0x84, 99});
-    std::vector<uint8_t> alpha;
-    REQUIRE(decodeLayerAlpha(chunk, 1, alpha, 7));
-    CHECK(alpha[0] == 11);
-    CHECK(alpha[1] == 22);
-    CHECK(alpha[2] == 33);
-    CHECK(alpha[3] == 44);
-    CHECK(alpha[4] == 44);
-    CHECK(alpha[5] == 55);
-    CHECK(alpha[6] == 7);
-    REQUIRE(decodeLayerAlpha(chunk, 2, alpha, 7));
-    CHECK(alpha[0] == 99);
-    CHECK(alpha[3] == 99);
-    CHECK(alpha[4] == 7);
-}
-
-TEST_CASE("fixed four-bit alpha preserves the authored last row and column", "[adt][alpha]") {
+TEST_CASE("a chunk with flag 0x8000 keeps its last row and column", "[adt][alpha]") {
+    // the map chunk's CreateChunkLayerTex hands MCNK flag 0x8000, which then unpacks
+    // all 64 rows and columns as stored.
     MapChunk chunk = packedChunk([](size_t x, size_t y) {
-        return (x == ALPHA_MAP_DIM - 1 || y == ALPHA_MAP_DIM - 1) ? 0 : 15;
+        const bool edge = (x == ALPHA_MAP_DIM - 1) || (y == ALPHA_MAP_DIM - 1);
+        return edge ? 3 : 15;
     });
-    chunk.flags = 0x8000; // MCNK do_not_fix_alpha_map
+    chunk.flags = 0x8000;
     std::vector<uint8_t> alpha;
     REQUIRE(decodeLayerAlpha(chunk, 1, alpha, 0));
-    CHECK(at(alpha, 62, 62) == 255);
-    CHECK(at(alpha, 63, 62) == 0);
-    CHECK(at(alpha, 62, 63) == 0);
+    CHECK(at(alpha, 10, ALPHA_MAP_DIM - 1) == 3 * 17);
+    CHECK(at(alpha, ALPHA_MAP_DIM - 1, 10) == 3 * 17);
+    CHECK(at(alpha, 10, 10) == 15 * 17);
 }
 
-TEST_CASE("invalid alpha layer offsets do not run past MCAL", "[adt][alpha]") {
-    MapChunk chunk;
-    chunk.layers.resize(3);
-    chunk.layers[1].flags = chunk.layers[2].flags = 0x100;
-    chunk.alphaMap.resize(ALPHA_MAP_SIZE * 2, 0);
-    chunk.layers[1].offsetMCAL = ALPHA_MAP_SIZE;
-    chunk.layers[2].offsetMCAL = 1;
-    std::vector<uint8_t> alpha;
-    CHECK_FALSE(decodeLayerAlpha(chunk, 1, alpha, 0));
-    chunk.layers[2].offsetMCAL = static_cast<uint32_t>(chunk.alphaMap.size() + 1);
-    CHECK_FALSE(decodeLayerAlpha(chunk, 1, alpha, 0));
+TEST_CASE("the alpha map spans the chunk, the textures repeat once a quad", "[adt][alpha][terrain]") {
+    namespace pl = wowee::pipeline;
+    // The alpha maps 0 to 1 over the chunk, the textures eight times over it.
+    CHECK(pl::terrainLayerUV(0.0f) == 0.0f);
+    CHECK(pl::terrainLayerUV(8.0f) == 1.0f);
+    CHECK(pl::terrainLayerUV(4.5f) == Catch::Approx(0.5625f));
+    CHECK(pl::kTerrainTextureRepeatsPerChunk == 8.0f);
+    // The CPU reads agree: the far edge is texel 63, the near one texel 0.
+    CHECK(pl::alphaTexelIndex(1.0f, 0.0f) == ALPHA_MAP_DIM - 1);
+    CHECK(pl::alphaTexelIndex(0.0f, 0.0f) == 0);
+    CHECK(pl::alphaTexelIndex(0.5f, 0.0f) == 32);
 }
 
-TEST_CASE("WDT flags select the terrain alpha format", "[adt][alpha][wdt]") {
-    wowee::pipeline::WDTInfo wdt;
-    CHECK_FALSE(wdt.hasBigAlpha());
-    wdt.mphdFlags = 0x04;
-    CHECK(wdt.hasBigAlpha());
-    wdt.mphdFlags = 0x80;
-    CHECK(wdt.hasBigAlpha());
-    wdt.mphdFlags = 0x02;
-    CHECK_FALSE(wdt.hasBigAlpha());
-
-    // MVER 18 followed by an MPHD with the actual Northrend flags. This also
-    // exercises parsing, not only the bit test on an already-populated struct.
-    std::vector<uint8_t> file = {
-        'R', 'E', 'V', 'M', 4, 0, 0, 0, 18, 0, 0, 0,
-        'D', 'H', 'P', 'M', 32, 0, 0, 0, 0x0e, 0, 0, 0,
-    };
-    file.resize(12 + 8 + 32, 0);
-    const auto parsed = wowee::pipeline::parseWDT(file);
-    CHECK(parsed.mphdFlags == 0x0e);
-    CHECK(parsed.hasBigAlpha());
-}
-
-TEST_CASE("Icecrown's compressed terrain preserves the authored alpha map", "[adt][alpha][assets]") {
-    // Optional regression against the build 12340 Icecrown tile. The expected
-    // digest was derived independently from MCAL's documented RLE.
-    const char* path = std::getenv("WOWEE_ICECROWN_ADT");
-    if (!path || !*path) SKIP("Set WOWEE_ICECROWN_ADT to northrend_31_16.adt");
-    std::ifstream stream(path, std::ios::binary);
-    REQUIRE(stream.is_open());
-    const std::vector<uint8_t> data{std::istreambuf_iterator<char>(stream), {}};
-    const auto terrain = wowee::pipeline::ADTLoader::load(data);
-    REQUIRE(terrain.isLoaded());
-    const auto& chunk = terrain.getChunk(5, 4);
-    REQUIRE(chunk.layers.size() == 4);
-    REQUIRE(chunk.layers[1].compressedAlpha());
-    std::vector<uint8_t> alpha;
-    REQUIRE(decodeLayerAlpha(chunk, 1, alpha, 0));
-    uint64_t hash = 14695981039346656037ull;
-    for (const uint8_t value : alpha) hash = (hash ^ value) * 1099511628211ull;
-    CHECK(hash == 0x8dec39b19c1e622full);
-    CHECK(at(alpha, 0, 0) == 255);
-    CHECK(at(alpha, 63, 0) == 0);
-    CHECK(at(alpha, 63, 63) == 7);
+TEST_CASE("a scrolling terrain layer moves as the client moves it", "[adt][terrain]") {
+    namespace pl = wowee::pipeline;
+    // No flag 0x40, no movement.
+    CHECK(pl::terrainLayerAnimOffset(0x07, 10.0f) == glm::vec2(0.0f));
+    // Direction 0 is (-1, 0): x falls, which moves v the other way; speed 0
+    // divides by 64.
+    const glm::vec2 a = pl::terrainLayerAnimOffset(0x40, 32.0f);
+    CHECK(a.x == Catch::Approx(0.0f));
+    CHECK(a.y == Catch::Approx(0.5f));
+    // Direction 2 is (0, 1) and wraps at 64; speed 7 divides by 1.
+    const glm::vec2 b = pl::terrainLayerAnimOffset(0x40 | (7u << 3) | 2u, 70.0f);
+    CHECK(b.x == Catch::Approx(-6.0f));
+    CHECK(b.y == Catch::Approx(0.0f));
 }

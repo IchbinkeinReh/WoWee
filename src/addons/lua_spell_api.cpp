@@ -1,15 +1,34 @@
 // lua_spell_api.cpp - Spell info, casting, auras, and targeting Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
+#include "game/pet_action.hpp"
+#include "game/cast_times.hpp"
+#include <unordered_map>
 #include "game/shapeshift_forms.hpp"
+#include "game/game_utils.hpp"
+#include "game/target_direction.hpp"
+#include "core/coordinates.hpp"
+#include "rendering/camera.hpp"
 #include "addons/lua_api_helpers.hpp"
+#include "addons/tooltip_setter_rules.hpp"
+#include "addons/unit_aura_call.hpp"
+#include "game/totem_bar.hpp"
+#include "game/spell_rank.hpp"
+#include "game/spell_handler.hpp"
+#include "game/interface_text.hpp"
+#include "addons/lua_taint.hpp"
+#include "addons/lua_api_registrations.hpp"
+#include "game/server_notices.hpp"
+#include "pipeline/asset_manager.hpp"
 #include "game/item_text.hpp"
 #include "addons/lua_engine.hpp"
 #include "core/logger.hpp"
+#include <algorithm>
+#include <cmath>
 #include <set>
+#include <unordered_map>
 
 namespace wowee::addons {
 
-namespace {
 
 /// The highest-rank known spell with this name, or 0 when the player knows
 /// none by that name.
@@ -19,55 +38,98 @@ namespace {
 /// picking the wrong one is silent - the spell goes off, it is simply the
 /// rank-one version.
 ///
-/// Rank arrives from the DBC as text, "Rank 4", so the number is parsed out of
-/// it. A spell with no rank string, which is most of them, sorts as rank zero:
-/// right, because it is the only one of its name.
+/// Rank arrives from the DBC as text in the client's language ("Rank 4",
+/// "Rang 4"), so the number is read out of it wherever it stands; only an
+/// English "rank " prefix used to count, and a German client cast whichever
+/// rank the known-spell set yielded first.
 uint32_t highestKnownRankByName(game::GameHandler* gh, const std::string& name) {
-    std::string wanted(name);
-    toLowerInPlace(wanted);
-
-    uint32_t bestId = 0;
-    int bestRank = -1;
-    for (uint32_t sid : gh->getKnownSpells()) {
-        std::string known = gh->getSpellName(sid);
-        toLowerInPlace(known);
-        if (known != wanted) continue;
-
-        int rank = 0;
-        const std::string& rankText = gh->getSpellRank(sid);
-        if (!rankText.empty()) {
-            std::string lowered = rankText;
-            toLowerInPlace(lowered);
-            if (lowered.rfind("rank ", 0) == 0) {
-                try { rank = std::stoi(lowered.substr(5)); } catch (...) {}
-            }
-        }
-        if (rank > bestRank) { bestRank = rank; bestId = sid; }
-    }
-    return bestId;
+    // The name's highest rank by the number in its rank text, or "Name(Rank)"
+    // for one rank - in any client language - among the spells of the client's
+    // name list (no hidden talent spell, no recipe). The player's own here; the
+    // pet's are not cast from this path.
+    bool pet = false;
+    const uint32_t id = gh->spellByName(name, &pet);
+    return pet ? 0 : id;
 }
-
-}  // namespace
 
 
 // ---- Finishing a spell that is waiting for a target ----
 //
 // A spell cast with no target leaves the cursor holding it until something is
 // clicked; these are what the unit and party frames call when that click lands
-// on them. This client resolves a target at cast time instead - there is no
-// pending spell on the cursor to complete - so each answers false: nothing was
-// waiting, so nothing was consumed, and the frame falls through to its ordinary
-// click handling rather than swallowing it.
-static int lua_SpellTargetUnit(lua_State* L) { lua_pushboolean(L, 0); return 1; }
-static int lua_SpellTargetItem(lua_State* L) { lua_pushboolean(L, 0); return 1; }
+// on them.
+//
+// SpellTargetUnit("unit"): the unit, while a spell waits for one, offered to
+// it; no unit by that name is SPELL_FAILED_OUT_OF_RANGE. Nothing is returned.
+static int lua_SpellTargetUnit(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: SpellTargetUnit(\"unit\")");
+    std::string token = luaL_checkstring(L, 1);
+    if (!taint::allowed(L, 2)) return 0;
+    auto* gh = getGameHandler(L);
+    if (!gh || !gh->isUnitTargeting()) return 0;
+    toLowerInPlace(token);
+    gh->spellTargetUnit(resolveUnitGuid(gh, token));
+    return 0;
+}
+// SpellCanTargetUnit("unit"): 1 where the spell waiting for a unit would take
+// it, within its reach, else nil.
+static int lua_SpellCanTargetUnit(lua_State* L) {
+    std::string token = luaL_checkstring(L, 1);
+    auto* gh = getGameHandler(L);
+    toLowerInPlace(token);
+    const uint64_t guid = gh ? resolveUnitGuid(gh, token) : 0;
+    if (guid != 0 && gh->spellCanTargetUnit(guid)) lua_pushnumber(L, 1.0);
+    else lua_pushnil(L);
+    return 1;
+}
+// SpellTargetItem: lua_inventory_api.cpp, beside the item lookups it shares.
 
-// Dropping what the cursor holds onto a unit, which opens a trade. The cursor
-// carries no item here, so there is nothing to drop.
-static int lua_DropItemOnUnit(lua_State* L) { lua_pushboolean(L, 0); return 1; }
 
-// The totem bar's per-slot spell choice, which needs the multi-cast action bar
-// this client does not model.
-static int lua_SetMultiCastSpell(lua_State* L) { (void)L; return 0; }
+// SetMultiCastSpell(slot, spellID): one of the totem bar's action slots,
+// 133..144, under the taint check (kind 0xe). Spell 0 empties it; a spell of
+// the slot's element's totem category is put there; any other is refused with
+// ERR_MULTI_CAST_ACTION_TOTEM_S naming the category the slot wants.
+static int lua_SetMultiCastSpell(lua_State* L) {
+    if (!lua_isnumber(L, 1) && !lua_isnumber(L, 2))
+        return luaL_error(L, "Usage: SetMultiCastSpell(slot, spellID)");
+    if (!taint::allowed(L, 0xe)) return 0;
+    auto* gh = getGameHandler(L);
+    if (!gh) return 0;
+    const int slot = static_cast<int>(lua_tonumber(L, 1)) - 1;
+    if (slot < game::totem_bar::kFirstSlot || slot > game::totem_bar::kLastSlot) return 0;
+    const auto spellId = static_cast<uint32_t>(lua_tonumber(L, 2));
+    gh->loadSpellNameCache();
+    if (spellId == 0) {
+        gh->setActionBarSlot(slot, game::ActionBarSlot::EMPTY, 0);
+        return 0;
+    }
+    const auto& cache = gh->spellNameCacheRef();
+    const auto it = cache.find(spellId);
+    if (it == cache.end()) return 0;
+    const uint32_t cats[2] = {it->second.totemCategories[0], it->second.totemCategories[1]};
+    if (!game::totem_bar::slotTakes(slot, cats)) {
+        const std::string& name = gh->getTotemCategoryName(game::totem_bar::slotCategory(slot));
+        gh->addUIError(game::interfaceFormat("ERR_MULTI_CAST_ACTION_TOTEM_S", "Requires %s", {name}));
+        return 0;
+    }
+    gh->setActionBarSlot(slot, game::ActionBarSlot::SPELL, spellId);
+    return 0;
+}
+
+// GetMultiCastTotemSpells(slot) → the element's totem spells: slot 1 fire, 2
+// earth, 3 water, 4 air, taken modulo four.
+static int lua_GetMultiCastTotemSpells(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetMultiCastTotemSpells(slot)");
+    auto* gh = getGameHandler(L);
+    auto* sh = gh ? gh->getSpellHandler() : nullptr;
+    if (!sh) return 0;
+    gh->loadSpellNameCache();
+    const int element = (static_cast<int>(lua_tonumber(L, 1)) - 1) & 3;
+    const auto ids = sh->multiCastSpells(element);
+    if (!lua_checkstack(L, static_cast<int>(ids.size()) + 1)) return 0;
+    for (uint32_t id : ids) lua_pushnumber(L, id);
+    return static_cast<int>(ids.size());
+}
 
 
 // --- Totems ---
@@ -77,72 +139,65 @@ static int lua_SetMultiCastSpell(lua_State* L) { (void)L; return 0; }
 // GetTime() reports - a bar that is drawn from start and duration cannot use a
 // figure measured from a different zero.
 
+// The slot argument of the three totem calls and the client read it: a number
+// or the usage line, truncated, and one to four or "Totem slot must be in range
+// of 1 to 4". Zero-based on the way out.
+static bool totemSlotArg(lua_State* L, const char* usage, int& slot) {
+    if (!lua_isnumber(L, 1)) { luaL_error(L, "%s", usage); return false; }
+    const int n = static_cast<int>(lua_tonumber(L, 1));
+    if (n < 1 || n > game::GameHandler::NUM_TOTEM_SLOTS) {
+        luaL_error(L, "Totem slot must be in range of 1 to %d", game::GameHandler::NUM_TOTEM_SLOTS);
+        return false;
+    }
+    slot = n - 1;
+    return true;
+}
+
 // GetTotemInfo(slot) → haveTotem, name, startTime, duration, icon
+//
+// With a totem in the slot: true, the totem's own unit name (nil until it is
+// known, filled in when the unit's name arrives),
+// the moment it was placed and its duration, both in whole seconds, and the
+// spell's icon. With none: whether the tool for that element is carried, "", 0,
+// 0, "".
 static int lua_GetTotemInfo(lua_State* L) {
+    int slot = 0;
+    if (!totemSlotArg(L, "Usage: GetTotemInfo(slot)", slot)) return 0;
     auto* gh = getGameHandler(L);
-    const int slot = static_cast<int>(luaL_optnumber(L, 1, 0));
-    if (!gh || slot < 1 || slot > game::GameHandler::NUM_TOTEM_SLOTS) {
-        lua_pushboolean(L, 0);
-        lua_pushstring(L, "");
-        lua_pushnumber(L, 0);
-        lua_pushnumber(L, 0);
-        lua_pushnil(L);
+    const auto* totem = gh ? &gh->getTotemSlot(slot) : nullptr;
+    if (totem && totem->active()) {
+        const int64_t remainingMs = totem->remainingMs();
+        // The clock GetTime() reads, as the client's start is a stamp of the
+        // same counter: placed as long ago as it has already run.
+        const double placedMs = luaGetTimeNow() * 1000.0
+            - (static_cast<double>(totem->durationMs) - static_cast<double>(remainingMs));
+        lua_pushboolean(L, 1);
+        const std::string& name = gh->lookupName(totem->guid);
+        if (!name.empty()) lua_pushstring(L, name.c_str()); else lua_pushnil(L);
+        lua_pushnumber(L, std::floor(std::max(0.0, placedMs) / 1000.0));
+        lua_pushnumber(L, totem->durationMs / 1000);
+        const std::string icon = gh->getSpellIconPath(totem->spellId);
+        if (!icon.empty()) lua_pushstring(L, icon.c_str()); else lua_pushnil(L);
         return 5;
     }
-    const auto& totem = gh->getTotemSlot(slot - 1);
-    const bool active = totem.active();
-    const double durationSec = totem.durationMs / 1000.0;
-    const double remainingSec = totem.remainingMs() / 1000.0;
-
-    lua_pushboolean(L, active ? 1 : 0);
-    lua_pushstring(L, active ? gh->getSpellName(totem.spellId).c_str() : "");
-    // Placed at however long ago it has already run for.
-    lua_pushnumber(L, active ? luaGetTimeNow() - (durationSec - remainingSec) : 0.0);
-    lua_pushnumber(L, active ? durationSec : 0.0);
-    if (active) {
-        const std::string icon = gh->getSpellIconPath(totem.spellId);
-        if (!icon.empty()) lua_pushstring(L, icon.c_str()); else lua_pushnil(L);
-    } else {
-        lua_pushnil(L);
-    }
+    static constexpr uint32_t kToolCategory[game::GameHandler::NUM_TOTEM_SLOTS] = {4, 2, 5, 3};
+    const auto* sh = gh ? gh->getSpellHandler() : nullptr;
+    lua_pushboolean(L, sh && sh->carriesTotemCategory(kToolCategory[slot]) ? 1 : 0);
+    lua_pushstring(L, "");
+    lua_pushnumber(L, 0);
+    lua_pushnumber(L, 0);
+    lua_pushstring(L, "");
     return 5;
 }
 
-// GetTotemTimeLeft(slot) → seconds
+// GetTotemTimeLeft(slot) → whole seconds left, 0 for an empty slot.
 static int lua_GetTotemTimeLeft(lua_State* L) {
+    int slot = 0;
+    if (!totemSlotArg(L, "Usage: GetTotemTimeLeft(slot)", slot)) return 0;
     auto* gh = getGameHandler(L);
-    const int slot = static_cast<int>(luaL_optnumber(L, 1, 0));
-    if (!gh || slot < 1 || slot > game::GameHandler::NUM_TOTEM_SLOTS) {
-        lua_pushnumber(L, 0);
-        return 1;
-    }
-    lua_pushnumber(L, gh->getTotemSlot(slot - 1).remainingMs() / 1000.0);
+    const auto* totem = gh ? &gh->getTotemSlot(slot) : nullptr;
+    lua_pushnumber(L, totem && totem->active() ? totem->remainingMs() / 1000 : 0);
     return 1;
-}
-
-static int lua_IsSpellInRange(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnNil(L); }
-    const char* spellNameOrId = luaL_checkstring(L, 1);
-    const char* uid = luaL_optstring(L, 2, "target");
-
-    // Resolve spell ID
-    uint32_t spellId = 0;
-    if (spellNameOrId[0] >= '0' && spellNameOrId[0] <= '9') {
-        spellId = static_cast<uint32_t>(strtoul(spellNameOrId, nullptr, 10));
-    } else {
-        // The rank that would actually be cast, not the first one found. A
-        // range check exists to say whether pressing the button will work, so
-        // it has to be asked of the same spell /cast would pick; where ranks
-        // differ in range, answering about rank one greys out a button that
-        // would have reached.
-        spellId = highestKnownRankByName(gh, spellNameOrId);
-    }
-    if (spellId == 0) { return luaReturnNil(L); }
-
-    std::string uidStr(uid);
-    toLowerInPlace(uidStr);
-    return pushSpellRangeAnswer(L, gh, spellId, resolveUnitGuid(gh, uidStr));
 }
 
 // UnitIsVisible(unit) → boolean (entity exists in the client's entity manager)
@@ -181,42 +236,335 @@ static bool classCanDispel(uint8_t classId, uint8_t dispelType) {
     }
 }
 
-static int lua_UnitAura(lua_State* L, bool wantBuff) {
-    auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnNil(L); }
-    const char* uid = luaL_optstring(L, 1, "player");
-    int index = static_cast<int>(luaL_optnumber(L, 2, 1));
-    if (index < 1) { return luaReturnNil(L); }
+// ── The order UnitAura counts in ────────────────────────────────────────────
+//
+// UnitAura, UnitBuff, UnitDebuff, CancelUnitBuff and the tooltip's
+// SetUnitAura do not walk a unit's aura slots: they walk one of two ordered
+// lists of them the client keeps on the unit, list 0 for every
+// filter but RAID and list 1 for RAID. The client keeps the lists: it first
+// drops each entry whose slot no longer holds the spell it was taken in with
+// (or holds it with none of the effect bits 1|2|4 up), closing the gap; then
+// it walks the slots from the last to the first and takes in each aura it
+// shows that a list does not hold yet. Taking one in
+//  puts an aura the player cast after the player's
+// own already there and ahead of everything else, one of the player's spells
+// or summons after those and ahead of the rest, and any other at
+// the end. The lists are kept between calls: an aura stays where it went in
+// until it goes, so a new buff of the player's goes in after the player's
+// older ones.
+namespace {
 
-    std::string uidStr(uid);
+using AuraOrderEntry = std::pair<uint32_t, uint32_t>;  // slot, spell
+struct UnitAuraOrder {
+    std::vector<AuraOrderEntry> lists[2];
+};
+
+std::unordered_map<uint64_t, UnitAuraOrder>& unitAuraOrders() {
+    static std::unordered_map<uint64_t, UnitAuraOrder> orders;
+    return orders;
+}
+
+const game::GameHandler::SpellNameEntry* auraSpellRow(game::GameHandler* gh, uint32_t spellId) {
+    gh->loadSpellNameCache();
+    const auto& cache = gh->spellNameCacheRef();
+    const auto it = cache.find(spellId);
+    return it == cache.end() ? nullptr : &it->second;
+}
+
+uint64_t unitGuidField(const game::Entity& e, game::UF field) {
+    const uint16_t i = game::fieldIndex(field);
+    if (i == 0xFFFF) return 0;
+    return (static_cast<uint64_t>(e.getField(static_cast<uint16_t>(i + 1))) << 32) | e.getField(i);
+}
+
+/// The area aura effects; the client adds APPLY_AURA (6).
+bool isAreaAuraEffect(uint32_t effect) {
+    switch (effect) {
+        case 27: case 35: case 65: case 119: case 128: case 129: case 143: return true;
+        default: return false;
+    }
+}
+
+bool playerOrPetKnows(game::GameHandler* gh, uint32_t spellId) {
+    if (gh->getKnownSpells().count(spellId) != 0) return true;
+    const auto& pet = gh->getPetSpells();
+    return std::find(pet.begin(), pet.end(), spellId) != pet.end();
+}
+
+/// The player cast it - the caster is the player, or a unit whose charm (its
+/// summon when it charms nothing) or whose charmer (its creator when nobody
+/// charms it) is the player.
+bool auraCastByPlayer(game::GameHandler* gh, const game::AuraSlot& a) {
+    const uint64_t me = gh->getPlayerGuid();
+    if (me == 0 || a.casterGuid == 0) return false;
+    if (a.casterGuid == me) return true;
+    const auto caster = gh->getEntityManager().getEntity(a.casterGuid);
+    if (!caster || !caster->isUnit()) return false;
+    uint64_t charm = unitGuidField(*caster, game::UF::UNIT_FIELD_CHARM);
+    if (charm == 0) charm = unitGuidField(*caster, game::UF::UNIT_FIELD_SUMMON);
+    if (charm == me) return true;
+    uint64_t owner = unitGuidField(*caster, game::UF::UNIT_FIELD_CHARMEDBY);
+    if (owner == 0) owner = unitGuidField(*caster, game::UF::UNIT_FIELD_CREATEDBY);
+    return owner == me;
+}
+
+/// The creatures the player's spells summon: the misc value of each known spell
+/// whose first effect is SUMMON (28) or SUMMON_PET (56), as learning one lists
+/// it.
+bool playerSummonsEntry(game::GameHandler* gh, uint32_t entry) {
+    if (entry == 0) return false;
+    for (uint32_t id : gh->getKnownSpells()) {
+        const auto* row = auraSpellRow(gh, id);
+        if (row && (row->effectIds[0] == 28 || row->effectIds[0] == 56) && row->effectMiscValues[0] == entry)
+            return true;
+    }
+    return false;
+}
+
+/// One of the player's (or the pet's) spells that puts an aura on, or cast by a
+/// creature of the player's, one its spells summon.
+bool auraOfPlayersSpells(game::GameHandler* gh, const game::AuraSlot& a) {
+    if (playerOrPetKnows(gh, a.spellId)) {
+        if (const auto* row = auraSpellRow(gh, a.spellId)) {
+            for (uint32_t effect : row->effectIds) {
+                if (effect == 6 || isAreaAuraEffect(effect)) return true;
+            }
+        }
+    }
+    if (a.casterGuid == 0) return false;
+    const auto caster = gh->getEntityManager().getEntity(a.casterGuid);
+    if (!caster || caster->getType() != game::ObjectType::UNIT) return false;
+    uint64_t owner = unitGuidField(*caster, game::UF::UNIT_FIELD_CHARMEDBY);
+    if (owner == 0) owner = unitGuidField(*caster, game::UF::UNIT_FIELD_CREATEDBY);
+    return owner != 0 && playerSummonsEntry(gh, static_cast<const game::Unit&>(*caster).getEntry());
+}
+
+/// Whether the aura is shown at all.
+bool auraShown(game::GameHandler* gh, const game::GameHandler::SpellNameEntry& row, const game::AuraSlot& a) {
+    if ((row.attr & 0x80u) != 0 || (row.attrEx & 0x10000000u) != 0) return false;
+    if ((row.attr & 0x40u) != 0 &&
+        std::none_of(std::begin(row.effectIds), std::end(row.effectIds), isAreaAuraEffect))
+        return false;
+    // Aura flag 0x08: the unit cast it on itself.
+    if ((row.attrEx5 & ((a.flags & 0x08u) != 0 ? 0x8000000u : 0x10000000u)) != 0) return false;
+    if ((row.attrEx6 & 0x100000u) != 0) {
+        if (a.casterGuid == 0) return false;
+        if (a.casterGuid != gh->getPlayerGuid() && a.casterGuid != gh->getPetGuid()) return false;
+    }
+    if (row.requiredAuraVision == 0) return true;
+    const uint32_t bit = row.requiredAuraVision <= 8 ? 1u << (row.requiredAuraVision - 1) : 0u;
+    return (gh->playerAuraVision() & bit) != 0;
+}
+
+/// The RAID list's test: a buff one of the player's own spells puts on others,
+/// or a debuff of a type a spell the player knows dispels from a friend.
+bool auraForRaid(game::GameHandler* gh, const game::GameHandler::SpellNameEntry& row, const game::AuraSlot& a) {
+    if ((a.flags & 0x80u) == 0) {
+        if (!playerOrPetKnows(gh, a.spellId)) return false;
+        if ((row.attrEx3 & 0x4000u) != 0 || row.implicitTargetsA[0] == 1) return false;
+        return std::none_of(std::begin(row.effectIds), std::end(row.effectIds), isAreaAuraEffect);
+    }
+    for (uint32_t id : gh->getKnownSpells()) {
+        const auto* known = auraSpellRow(gh, id);
+        if (!known) continue;
+        for (int k = 0; k < 3; ++k) {
+            if (known->effectIds[k] == 38 && known->implicitTargetsA[k] != 6 &&
+                known->effectMiscValues[k] == row.dispelType)
+                return true;
+        }
+    }
+    return false;
+}
+
+/// Where in its list a new aura goes.
+void takeAuraIn(game::GameHandler* gh, std::vector<AuraOrderEntry>& list,
+                const std::vector<game::AuraSlot>& auras, uint32_t slot) {
+    const game::AuraSlot& a = auras[slot];
+    auto at = list.size();
+    const auto entryAura = [&](size_t i) -> const game::AuraSlot* {
+        return list[i].first < auras.size() ? &auras[list[i].first] : nullptr;
+    };
+    if (auraCastByPlayer(gh, a)) {
+        while (at > 0) {
+            const auto* e = entryAura(at - 1);
+            if (e && auraCastByPlayer(gh, *e)) break;
+            --at;
+        }
+    } else if (auraOfPlayersSpells(gh, a)) {
+        while (at > 0) {
+            const auto* e = entryAura(at - 1);
+            if (e && (auraCastByPlayer(gh, *e) || auraOfPlayersSpells(gh, *e))) break;
+            --at;
+        }
+    }
+    list.insert(list.begin() + static_cast<std::ptrdiff_t>(at), AuraOrderEntry{slot, a.spellId});
+}
+
+}  // namespace
+
+/// The unit's auras in the order the client counts them, list 1 for RAID.
+/// Before WotLK the slots, in order.
+static std::vector<const game::AuraSlot*> unitAuraWalk(game::GameHandler* gh, uint64_t guid,
+                                                const std::vector<game::AuraSlot>& auras, bool raid) {
+    std::vector<const game::AuraSlot*> out;
+    if (game::isPreWotlk() || guid == 0) {
+        for (const auto& a : auras)
+            if (!a.isEmpty()) out.push_back(&a);
+        return out;
+    }
+    auto& orders = unitAuraOrders();
+    if (orders.size() > 512 && orders.find(guid) == orders.end()) orders.clear();
+    UnitAuraOrder& order = orders[guid];
+    for (auto& list : order.lists) {
+        std::erase_if(list, [&](const AuraOrderEntry& e) {
+            return e.first >= auras.size() || auras[e.first].spellId != e.second || (auras[e.first].flags & 7u) == 0;
+        });
+    }
+    for (size_t s = auras.size(); s-- > 0;) {
+        const game::AuraSlot& a = auras[s];
+        if (a.spellId == 0 || (a.flags & 7u) == 0) continue;
+        const auto* row = auraSpellRow(gh, a.spellId);
+        if (!row || !auraShown(gh, *row, a)) continue;
+        const auto holds = [&](const std::vector<AuraOrderEntry>& list) {
+            return std::any_of(list.begin(), list.end(),
+                               [&](const AuraOrderEntry& e) { return e.first == s && e.second == a.spellId; });
+        };
+        if (!holds(order.lists[0])) takeAuraIn(gh, order.lists[0], auras, static_cast<uint32_t>(s));
+        if (auraForRaid(gh, *row, a) && !holds(order.lists[1]))
+            takeAuraIn(gh, order.lists[1], auras, static_cast<uint32_t>(s));
+    }
+    for (const auto& e : order.lists[raid ? 1 : 0]) out.push_back(&auras[e.first]);
+    return out;
+}
+
+UnitAuraAnswer& lastUnitAuraAnswer() {
+    static UnitAuraAnswer answer;
+    return answer;
+}
+
+/// The unit token an aura's caster answers to: the caster itself as player,
+/// vehicle, pet, party1-4/partypet1-4, raid1-40/raidpet, arena1-5/arenapet,
+/// target, focus, npc, mouseover - in that order - else, for a caster in view,
+/// the same walk for whoever controls it (CHARMEDBY, else CREATEDBY: a totem or
+/// guardian answers its maker's token) or what it controls (CHARM, else
+/// SUMMON). Empty for none.
+static std::string auraCasterToken(game::GameHandler* gh, uint64_t caster) {
+    if (!gh || caster == 0) return {};
+    const UnitWorld world{gh};
+    const auto field = [gh](uint64_t guid, game::UF which) -> uint64_t {
+        const uint16_t idx = game::fieldIndex(which);
+        if (idx == 0xFFFF) return 0;
+        const auto entity = gh->getEntityManager().getEntity(guid);
+        if (!entity || !entity->isUnit()) return 0;
+        return static_cast<uint64_t>(entity->getField(idx)) |
+               static_cast<uint64_t>(entity->getField(static_cast<uint16_t>(idx + 1))) << 32;
+    };
+    // One walk of the tokens for the guids `a` and `b` (zero matches nothing).
+    const auto walk = [&](uint64_t a, uint64_t b) -> std::string {
+        const auto is = [a, b](uint64_t g) { return g != 0 && (g == a || g == b); };
+        if (is(world.player())) return "player";
+        if (is(world.vehicle())) return "vehicle";
+        if (is(world.pet())) return "pet";
+        for (int n = 1; n <= 4; ++n) {
+            if (world.party(n) == 0) continue;
+            if (is(world.party(n))) return "party" + std::to_string(n);
+            if (is(world.partyPet(n))) return "partypet" + std::to_string(n);
+        }
+        for (int n = 1; n <= 40; ++n) {
+            if (world.raid(n) == 0) continue;
+            if (is(world.raid(n))) return "raid" + std::to_string(n);
+            if (is(world.raidPet(n))) return "raidpet" + std::to_string(n);
+        }
+        for (int n = 1; n <= 5; ++n) {
+            if (is(world.arena(n))) return "arena" + std::to_string(n);
+            if (is(world.arenaPet(n))) return "arenapet" + std::to_string(n);
+        }
+        if (is(world.target())) return "target";
+        if (is(world.focus())) return "focus";
+        if (is(world.npc())) return "npc";
+        if (is(world.mouseover())) return "mouseover";
+        return {};
+    };
+    if (auto token = walk(caster, 0); !token.empty()) return token;
+    uint64_t owner = field(caster, game::UF::UNIT_FIELD_CHARMEDBY);
+    if (owner == 0) owner = field(caster, game::UF::UNIT_FIELD_CREATEDBY);
+    uint64_t driven = field(caster, game::UF::UNIT_FIELD_CHARM);
+    if (driven == 0) driven = field(caster, game::UF::UNIT_FIELD_SUMMON);
+    if (owner == 0 && driven == 0) return {};
+    return walk(owner, driven);
+}
+
+/// What UnitAura, UnitBuff and UnitDebuff are asked: an index,
+/// or a name with an optional rank, and a filter of words split on '|'.
+/// `forced` is 1 for UnitBuff (HELPFUL), 2 for UnitDebuff (HARMFUL), 0 for
+/// UnitAura (HELPFUL unless the filter says HARMFUL).
+struct AskedAura {
+    const game::AuraSlot* aura = nullptr;
+    uint64_t unit = 0;
+    std::string token;
+};
+static AskedAura findAskedAura(lua_State* L, game::GameHandler* gh, int forced) {
+    AskedAura out;
+    std::string uidStr(lua_tostring(L, 1));
     toLowerInPlace(uidStr);
+    int index = 0;
+    std::string wantName, wantRank;
+    int filterArg = 3;
+    if (lua_isnumber(L, 2)) {
+        index = static_cast<int>(lua_tointeger(L, 2));
+    } else {
+        wantName = lua_tostring(L, 2);
+        if (lua_isstring(L, 3)) wantRank = lua_tostring(L, 3);
+        filterArg = 4;
+    }
+    bool helpful = true, onlyPlayer = false, raid = false, cancelable = false, notCancelable = false;
+    if (lua_isstring(L, filterArg)) {
+        std::string f(lua_tostring(L, filterArg));
+        for (char& c : f) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        size_t at = 0;
+        while (at <= f.size()) {
+            const size_t bar = f.find('|', at);
+            const std::string word = f.substr(at, bar == std::string::npos ? std::string::npos : bar - at);
+            if (word == "HELPFUL") helpful = true;
+            else if (word == "HARMFUL") helpful = false;
+            else if (word == "PLAYER") onlyPlayer = true;
+            else if (word == "RAID") raid = true;
+            else if (word == "CANCELABLE") cancelable = true;
+            else if (word == "NOT_CANCELABLE") notCancelable = true;
+            if (bar == std::string::npos) break;
+            at = bar + 1;
+        }
+    }
+    if (forced == 1) helpful = true;
+    if (forced == 2) helpful = false;
+    const bool wantBuff = helpful;
+    if (wantName.empty() && index < 1) return out;
 
     const std::vector<game::AuraSlot>* auras = nullptr;
-    if (uidStr == "player")      auras = &gh->getPlayerAuras();
-    else if (uidStr == "target") auras = &gh->getTargetAuras();
-    else {
+    uint64_t unitGuid = 0;
+    if (uidStr == "player") {
+        auras = &gh->getPlayerAuras();
+        unitGuid = gh->getPlayerGuid();
+    } else if (uidStr == "target") {
+        auras = &gh->getTargetAuras();
+        unitGuid = gh->getTargetGuid();
+    } else {
         // Try party/raid/focus via GUID lookup in unitAurasCache
-        uint64_t guid = resolveUnitGuid(gh, uidStr);
-        if (guid != 0) auras = gh->getUnitAuras(guid);
+        unitGuid = resolveUnitGuid(gh, uidStr);
+        if (unitGuid != 0) auras = gh->getUnitAuras(unitGuid);
     }
-    if (!auras) { return luaReturnNil(L); }
+    if (!auras) return out;
 
-    // "RAID" on a debuff means only what this character can remove. The index
-    // counts into the filtered list, so the test has to come before the count
-    // - filtering after it would answer the wrong aura for every index past
-    // the first one skipped.
-    const char* filterArg = luaL_optstring(L, 3, "");
-    bool dispellableOnly = false;
-    if (!wantBuff && filterArg) {
-        std::string f(filterArg);
-        for (char& c : f) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        dispellableOnly = f.find("RAID") != std::string::npos;
-    }
+    // Before WotLK, "RAID" on a debuff means only what this character can
+    // remove; from WotLK on the RAID list itself says what is in it.
+    const bool dispellableOnly = raid && !wantBuff && game::isPreWotlk();
     const uint8_t playerClass = gh->getPlayerClass();
 
-    // Filter to buffs or debuffs and find the Nth one
+    // Filter to buffs or debuffs and find the Nth one, in the order of the
+    // unit's list.
     int found = 0;
-    for (const auto& aura : *auras) {
+    for (const game::AuraSlot* auraPtr : unitAuraWalk(gh, unitGuid, *auras, raid)) {
+        const auto& aura = *auraPtr;
         if (aura.isEmpty() || aura.spellId == 0) continue;
         bool isDebuff = (aura.flags & 0x80) != 0;
         if (wantBuff ? isDebuff : !isDebuff) continue;
@@ -224,78 +572,112 @@ static int lua_UnitAura(lua_State* L, bool wantBuff) {
             !classCanDispel(playerClass, gh->getSpellDispelType(aura.spellId))) {
             continue;
         }
-        found++;
-        if (found == index) {
-            // Return: name, rank, icon, count, debuffType, duration, expirationTime, ...spellId
-            std::string name = gh->getSpellName(aura.spellId);
-            if (name.empty()) {
-                // An aura this client's Spell.dbc has no row for draws as
-                // "Unknown" with no icon, and nothing said which one it was.
-                // A realm's own spells are the usual cause - a server can put
-                // any id on a unit, and only a patched client knows its name.
-                static std::set<uint32_t> saidNoName;
-                if (saidNoName.insert(aura.spellId).second) {
-                    LOG_WARNING("Aura spell ", aura.spellId, " on ", uidStr,
-                                " has no Spell.dbc row, so it shows as 'Unknown' with no "
-                                "icon (", (aura.flags & 0x80) ? "debuff" : "buff",
-                                ", flags 0x", std::hex, static_cast<int>(aura.flags), std::dec,
-                                ", caster 0x", std::hex, aura.casterGuid, std::dec, ")");
-                }
-            }
-            lua_pushstring(L, name.empty() ? "Unknown" : name.c_str()); // name
-            lua_pushstring(L, "");           // rank
-            std::string iconPath = gh->getSpellIconPath(aura.spellId);
-            if (!iconPath.empty()) lua_pushstring(L, iconPath.c_str());
-            else lua_pushnil(L);             // icon texture path
-            lua_pushnumber(L, aura.charges); // count
-            // debuffType: resolve from Spell.dbc dispel type
-            {
-                uint8_t dt = gh->getSpellDispelType(aura.spellId);
-                switch (dt) {
-                    case 1:  lua_pushstring(L, "Magic");  break;
-                    case 2:  lua_pushstring(L, "Curse");  break;
-                    case 3:  lua_pushstring(L, "Disease"); break;
-                    case 4:  lua_pushstring(L, "Poison"); break;
-                    default: lua_pushnil(L);              break;
-                }
-            }
-            lua_pushnumber(L, aura.maxDurationMs > 0 ? aura.maxDurationMs / 1000.0 : 0); // duration
-            // expirationTime: GetTime() + remaining seconds (so addons can compute countdown)
-            if (aura.durationMs > 0) {
-                uint64_t auraNowMs = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now().time_since_epoch()).count());
-                int32_t remMs = aura.getRemainingMs(auraNowMs);
-                lua_pushnumber(L, luaGetTimeNow() + remMs / 1000.0);
-            } else {
-                lua_pushnumber(L, 0);  // permanent aura
-            }
-            // caster: return unit ID string if caster is known
-            if (aura.casterGuid != 0) {
-                if (aura.casterGuid == gh->getPlayerGuid())
-                    lua_pushstring(L, "player");
-                else if (aura.casterGuid == gh->getTargetGuid())
-                    lua_pushstring(L, "target");
-                else if (aura.casterGuid == gh->getFocusGuid())
-                    lua_pushstring(L, "focus");
-                else if (aura.casterGuid == gh->getPetGuid())
-                    lua_pushstring(L, "pet");
-                else {
-                    char cBuf[32];
-                    snprintf(cBuf, sizeof(cBuf), "0x%016llX", (unsigned long long)aura.casterGuid);
-                    lua_pushstring(L, cBuf);
-                }
-            } else {
-                lua_pushnil(L);
-            }
-            lua_pushboolean(L, 0);           // isStealable
-            lua_pushboolean(L, 0);           // shouldConsolidate
-            lua_pushnumber(L, aura.spellId); // spellId
-            return 11;
+        // PLAYER: cast by the player; CANCELABLE and NOT_CANCELABLE by the
+        // aura's flag 0x10.
+        if (onlyPlayer && aura.casterGuid != gh->getPlayerGuid()) continue;
+        if ((aura.flags & 0x10) ? notCancelable : cancelable) continue;
+        bool hit;
+        if (!wantName.empty()) {
+            std::string have = gh->getSpellName(aura.spellId), rank = gh->getSpellRank(aura.spellId);
+            std::string want = wantName, wantR = wantRank;
+            toLowerInPlace(have); toLowerInPlace(rank); toLowerInPlace(want); toLowerInPlace(wantR);
+            hit = have == want && (wantR.empty() || rank == wantR);
+        } else {
+            hit = ++found == index;
+        }
+        if (hit) {
+            out.aura = &aura;
+            out.unit = unitGuid;
+            out.token = uidStr;
+            return out;
         }
     }
-    lua_pushnil(L);
-    return 1;
+    return out;
+}
+
+/// An aura's expirationTime: its own end on GetTime's clock, whole
+/// milliseconds, the same at every call - the client answers the aura record's end
+/// (+0x14, ms) x 0.001, set when its update came, not now + what remains
+/// (T576). The end is the steady clock's receipt plus the duration; the steady
+/// clock and GetTime's differ by a constant.
+static double auraExpirationTime(const game::AuraSlot& aura) {
+    const double rawNowMs = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+    const double appMinusRawMs = luaGetTimeNow() * 1000.0 - rawNowMs;
+    const double endMs = static_cast<double>(aura.receivedAtMs) + aura.durationMs + appMinusRawMs;
+    return std::floor(endMs) / 1000.0;
+}
+
+static int lua_UnitAura(lua_State* L, int forced) {
+    auto* gh = getGameHandler(L);
+    if (!gh) { return 0; }
+    const AskedAura asked = findAskedAura(L, gh, forced);
+    // None: no value at all.
+    if (!asked.aura) return 0;
+    const auto& aura = *asked.aura;
+    const uint64_t unitGuid = asked.unit;
+    const std::string& uidStr = asked.token;
+    // Return: name, rank, icon, count, debuffType, duration, expirationTime, ...spellId
+    std::string name = gh->getSpellName(aura.spellId);
+    if (name.empty()) {
+        // An aura this client's Spell.dbc has no row for draws as
+        // "Unknown" with no icon, and nothing said which one it was.
+        // A realm's own spells are the usual cause - a server can put
+        // any id on a unit, and only a patched client knows its name.
+        static std::set<uint32_t> saidNoName;
+        if (saidNoName.insert(aura.spellId).second) {
+            LOG_WARNING("Aura spell ", aura.spellId, " on ", uidStr,
+                        " has no Spell.dbc row, so it shows as 'Unknown' with no "
+                        "icon (", (aura.flags & 0x80) ? "debuff" : "buff",
+                        ", flags 0x", std::hex, static_cast<int>(aura.flags), std::dec,
+                        ", caster 0x", std::hex, aura.casterGuid, std::dec, ")");
+        }
+    }
+    // Name, rank, icon, count, debuffType, duration, expirationTime, caster
+    // unit (nil when the caster has no unit token), isStealable and
+    // shouldConsolidate (1 or nil), spellId.
+    lua_pushstring(L, name.empty() ? "Unknown" : name.c_str()); // name
+    lua_pushstring(L, gh->getSpellRank(aura.spellId).c_str()); // rank
+    std::string iconPath = gh->getSpellIconPath(aura.spellId);
+    if (!iconPath.empty()) lua_pushstring(L, iconPath.c_str());
+    else lua_pushnil(L);             // icon texture path
+    lua_pushnumber(L, aura.charges); // count
+    // debuffType: resolve from Spell.dbc dispel type
+    {
+        uint8_t dt = gh->getSpellDispelType(aura.spellId);
+        switch (dt) {
+            case 1:  lua_pushstring(L, "Magic");  break;
+            case 2:  lua_pushstring(L, "Curse");  break;
+            case 3:  lua_pushstring(L, "Disease"); break;
+            case 4:  lua_pushstring(L, "Poison"); break;
+            default: lua_pushnil(L);              break;
+        }
+    }
+    lua_pushnumber(L, aura.maxDurationMs > 0 ? aura.maxDurationMs / 1000.0 : 0); // duration
+    // expirationTime: the aura's fixed end (auraExpirationTime).
+    if (aura.durationMs > 0) {
+        lua_pushnumber(L, auraExpirationTime(aura));
+    } else {
+        lua_pushnumber(L, 0);  // permanent aura
+    }
+    // caster: its unit token, nil for none.
+    if (const std::string token = auraCasterToken(gh, aura.casterGuid); !token.empty())
+        lua_pushstring(L, token.c_str());
+    else
+        lua_pushnil(L);
+    // isStealable: 1 where the player's spellsteal could take it, else nil.
+    if (const auto* sh = gh->getSpellHandler(); sh && sh->auraIsStealable(unitGuid, aura.spellId, aura.flags))
+        lua_pushnumber(L, 1);
+    else lua_pushnil(L);
+    // shouldConsolidate: 1 for a spell whose AttributesEx7 has 0x10000000, nil
+    // otherwise. BuffFrame.lua puts such a buff in the summary box while
+    // "consolidateBuffs" is on; always nil, the option's box moved nothing
+    // (T339).
+    if ((gh->getSpellAttributesEx7(aura.spellId) & 0x10000000u) != 0) lua_pushnumber(L, 1);
+    else lua_pushnil(L);
+    lua_pushnumber(L, aura.spellId); // spellId
+    lastUnitAuraAnswer() = {true, aura.level, aura.charges};
+    return 11;
 }
 
 // ── The 1.12 buff API ───────────────────────────────────────────────────────
@@ -424,29 +806,42 @@ static int lua_CancelPlayerBuff(lua_State* L) {
     return 0;
 }
 
-static int lua_UnitBuff(lua_State* L) { return lua_UnitAura(L, true); }
-static int lua_UnitDebuff(lua_State* L) { return lua_UnitAura(L, false); }
+static int lua_UnitBuff(lua_State* L) {
+    // A unit text, then an index or a name - a number is also a string to that
+    // test.
+    if (!lua_isstring(L, 1) || !lua_isstring(L, 2))
+        return luaL_error(L, "Usage: UnitBuff(\"unit\", [index] or [\"name\", \"rank\"][, \"filter\"])");
+    return lua_UnitAura(L, 1);
+}
+static int lua_UnitDebuff(lua_State* L) {
+    // A unit text, then an index or a name - a number is also a string to that
+    // test.
+    if (!lua_isstring(L, 1) || !lua_isstring(L, 2))
+        return luaL_error(L, "Usage: UnitDebuff(\"unit\", [index] or [\"name\", \"rank\"][, \"filter\"])");
+    return lua_UnitAura(L, 2);
+}
 
 // UnitAura(unit, index, filter) - generic aura query with filter string
 // filter: "HELPFUL" = buffs, "HARMFUL" = debuffs, "PLAYER" = cast by player,
 //         "HELPFUL|PLAYER" = buffs cast by player, etc.
 static int lua_UnitAuraGeneric(lua_State* L) {
-    const char* filter = luaL_optstring(L, 3, "HELPFUL");
-    std::string f(filter ? filter : "HELPFUL");
-    for (char& c : f) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    bool wantBuff = (f.find("HARMFUL") == std::string::npos);
-    return lua_UnitAura(L, wantBuff);
+    // A unit text, then an index or a name - a number is also a string to that
+    // test.
+    if (!lua_isstring(L, 1) || !lua_isstring(L, 2))
+        return luaL_error(L, "Usage: UnitAura(\"unit\", [index] or [\"name\", \"rank\"][, \"filter\"])");
+    return lua_UnitAura(L, 0);
 }
 
 // ---------- UnitCastingInfo / UnitChannelInfo ----------
 // Internal helper: pushes cast/channel info for a unit.
 // Returns number of Lua return values (0 if not casting/channeling the requested type).
 static int lua_UnitCastInfo(lua_State* L, bool wantChannel) {
+    // No cast: nothing. The token without case.
     auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnNil(L); }
+    if (!gh) { return 0; }
 
-    const char* uid = luaL_optstring(L, 1, "player");
-    std::string uidStr(uid ? uid : "player");
+    std::string uidStr(lua_tostring(L, 1));
+    toLowerInPlace(uidStr);
 
     // Use shared GetTime() epoch for consistent timestamps
     double nowSec = luaGetTimeNow();
@@ -457,42 +852,52 @@ static int lua_UnitCastInfo(lua_State* L, bool wantChannel) {
     uint32_t spellId = 0;
     float timeTotal = 0.0f;
     float timeRemaining = 0.0f;
-    bool interruptible = true;
+    uint64_t castGuid = 0;
+    uint64_t castTarget = 0;  // the cast's target object (+0xa70)
 
     if (uidStr == "player") {
-        isCasting = gh->isCasting();
-        isChannel = gh->isChanneling();
+        // Eating and drinking are auras, no channel: neither has a bar.
+        const auto* ownCast = gh->getSpellHandler();
+        isCasting = ownCast && ownCast->hasCastOrChannel();
+        isChannel = ownCast && ownCast->hasChannel();
         spellId = gh->getCurrentCastSpellId();
         timeTotal = gh->getCastTimeTotal();
         timeRemaining = gh->getCastTimeRemaining();
-        // Player interruptibility: always true for own casts (server controls actual interrupt)
-        interruptible = true;
+        castGuid = gh->getPlayerGuid();
     } else {
         uint64_t guid = resolveUnitGuid(gh, uidStr);
-        if (guid == 0) { return luaReturnNil(L); }
+        if (guid == 0) { return 0; }
         const auto* state = gh->getUnitCastState(guid);
-        if (!state) { return luaReturnNil(L); }
+        if (!state) { return 0; }
         isCasting = state->casting;
         isChannel = state->isChannel;
         spellId = state->spellId;
         timeTotal = state->timeTotal;
         timeRemaining = state->timeRemaining;
-        interruptible = state->interruptible;
+        castGuid = guid;
+        castTarget = state->targetGuid;
     }
 
-    if (!isCasting) { return luaReturnNil(L); }
+    // Nothing once its time is over, though the cast is the unit's until a
+    // packet ends it.
+    if (!isCasting || timeRemaining <= 0.0f) { return 0; }
 
     // UnitCastingInfo: only returns for non-channel casts
     // UnitChannelInfo: only returns for channels
-    if (wantChannel != isChannel) { return luaReturnNil(L); }
+    if (wantChannel != isChannel) { return 0; }
 
     // Spell name + icon
     const std::string& name = gh->getSpellName(spellId);
     std::string iconPath = gh->getSpellIconPath(spellId);
 
-    // Time values in milliseconds (WoW API convention)
-    double startTimeMs = (nowSec - (timeTotal - timeRemaining)) * 1000.0;
-    double endTimeMs   = (nowSec + timeRemaining) * 1000.0;
+    // Whole milliseconds, the same for the whole cast (T405): kept per unit
+    // as they were first taken, moved by a delay or a new cast only.
+    static std::unordered_map<uint64_t, game::CastTimes> kept;
+    if (kept.size() > 256) kept.clear();
+    auto& times = kept[castGuid];
+    times = game::castTimesNow(times, spellId, isChannel, timeTotal, timeRemaining, nowSec * 1000.0);
+    const double startTimeMs = times.start;
+    const double endTimeMs = times.end;
 
     // The real signatures, which are one wider than what this used to send:
     //
@@ -516,49 +921,108 @@ static int lua_UnitCastInfo(lua_State* L, bool wantChannel) {
     // The spell's own name, because that is what this is for every spell. It
     // differs only for a trade skill, where the real client puts the item
     // being made here, and this client has no such cast in flight to name.
-    lua_pushstring(L, name.empty() ? "Unknown" : name.c_str()); // text
-    if (!iconPath.empty()) lua_pushstring(L, iconPath.c_str());
-    else lua_pushstring(L, "Interface\\Icons\\INV_Misc_QuestionMark");  // texture
+    // The text: a cast's is "" for AttributesEx3 0x4; the player's channel
+    // reads CHANNELING unless AttributesEx 0x20000000.
+    const auto& cache = gh->spellNameCacheRef();
+    const auto entry = cache.find(spellId);
+    const uint32_t attr = entry != cache.end() ? entry->second.attr : 0u;
+    const uint32_t attrEx = entry != cache.end() ? entry->second.attrEx : 0u;
+    const uint32_t attrEx3 = entry != cache.end() ? entry->second.attrEx3 : 0u;
+    if (wantChannel) {
+        if (uidStr == "player" && !(attrEx & 0x20000000u)) {
+            lua_getglobal(L, "CHANNELING");
+            if (!lua_isstring(L, -1)) { lua_pop(L, 1); lua_pushstring(L, name.c_str()); }
+        } else {
+            lua_pushstring(L, name.c_str());
+        }
+    } else {
+        // A cast opening a game object reads the object's own caption where its
+        // lock names one (found by V in code).
+        const uint64_t target = uidStr == "player"
+            ? (gh->getSpellHandler() ? gh->getSpellHandler()->currentCastTargetGuid() : 0)
+            : castTarget;
+        const std::string caption = gh->openingCastBarText(spellId, target);
+        lua_pushstring(L, !caption.empty() ? caption.c_str() : (attrEx3 & 0x4u) ? "" : name.c_str());
+    }
+    lua_pushstring(L, iconPath.c_str());                        // texture, "" when none
     lua_pushnumber(L, startTimeMs);                              // startTime (ms)
     lua_pushnumber(L, endTimeMs);                                // endTime (ms)
-    lua_pushboolean(L, gh->isProfessionSpell(spellId) ? 1 : 0); // isTradeSkill
+    lua_pushboolean(L, (attr & 0x20u) ? 1 : 0);                 // isTradeSkill (Attributes 0x20)
     if (!wantChannel) {
-        lua_pushnumber(L, spellId);                              // castID (UnitCastingInfo only)
+        // castID, the cast's count byte (+0xa5c).
+        const auto* sh = gh->getSpellHandler();
+        const auto* shown = sh ? sh->shownCasts().of(castGuid) : nullptr;
+        lua_pushnumber(L, shown ? shown->count : 0);
     }
-    lua_pushboolean(L, interruptible ? 0 : 1);                  // notInterruptible
+    // notInterruptible: the unit's own answer, the same for the player's cast.
+    const auto* castSh = gh->getSpellHandler();
+    lua_pushboolean(L, castSh && castSh->castNotInterruptible(castGuid) ? 1 : 0);
     return wantChannel ? 8 : 9;
 }
 
-static int lua_UnitCastingInfo(lua_State* L) { return lua_UnitCastInfo(L, false); }
-static int lua_UnitChannelInfo(lua_State* L) { return lua_UnitCastInfo(L, true); }
+static int lua_UnitCastingInfo(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitCastingInfo(\"unit\")");
+    return lua_UnitCastInfo(L, false);
+}
+static int lua_UnitChannelInfo(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitChannelInfo(\"unit\")");
+    return lua_UnitCastInfo(L, true);
+}
 
 static int lua_CastSpellByName(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: CastSpellByName(name[, target])");
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
     const char* name = luaL_checkstring(L, 1);
     if (!name || !*name) return 0;
+    // "!Name" casts it whether it is on or not.
+    const bool outright = *name == '!';
+    if (outright) ++name;
 
+    // A pet's spell goes to the pet: with "!" as CastSpellByID's pet branch,
+    // else its book entry or its bar's slot, which asks the taint check (kind
+    // 2).
+    bool ofPet = false;
+    if (const uint32_t petSpell = gh->spellByName(name, &ofPet); petSpell != 0 && ofPet) {
+        const auto target = unitAskedOrTarget(L, gh, 2);
+        if (target && (outright || taint::allowed(L, 2))) gh->castPetSpellByName(petSpell, outright, *target);
+        return 0;
+    }
     const uint32_t bestId = highestKnownRankByName(gh, name);
     if (bestId != 0) {
         // The same second argument, and the same branch of SECURE_ACTIONS.spell
         // reaches here: a spell named rather than numbered is cast by name, and
         // the unit clicked still says who it lands on.
-        uint64_t target = 0;
-        if (const char* unit = luaL_optstring(L, 2, nullptr)) {
-            std::string u(unit);
-            toLowerInPlace(u);
-            target = resolveUnitGuid(gh, u);
+        // None is the target; a unit named that is not there is not (it fails,
+        // or the cursor holds the spell for "none"), and what is no unit at
+        // all casts nothing.
+        const auto target = unitAskedOrTarget(L, gh, 2);
+        // Which asks the taint check.
+        if (target && spellCastAllowed(L, gh, bestId)) {
+            if (outright) gh->castSpell(bestId, *target);
+            else gh->useSpell(bestId, *target);
         }
-        if (target == 0 && gh->hasTarget()) target = gh->getTargetGuid();
-        gh->castSpell(bestId, target);
     }
     return 0;
 }
 
+// IsSpellKnown(spellID[, isPet]): a positive number or the usage line; the
+// pet's spells with isPet set.
 static int lua_IsSpellKnown(lua_State* L) {
+    const long id = lua_isnumber(L, 1) ? static_cast<long>(lua_tointeger(L, 1)) : 0;
+    if (id <= 0) return luaL_error(L, "Usage: IsSpellKnown(spellID[, isPet])");
     auto* gh = getGameHandler(L);
-    uint32_t spellId = static_cast<uint32_t>(luaL_checknumber(L, 1));
-    lua_pushboolean(L, gh && gh->getKnownSpells().count(spellId));
+    const auto spellId = static_cast<uint32_t>(id);
+    bool known = false;
+    if (gh && luaClientSwitchArg(L, 2, false)) {
+        for (const uint32_t s : gh->getPetSpells()) known = known || s == spellId;
+        // Not in the pet's book: a slot of its bar holding it (states 1 and
+        // 8-0x11) does as well.
+        for (int i = 0; i < 10 && !known; ++i) known = game::pet::petSlotSpell(gh->getPetActionSlot(i)) == spellId;
+    } else if (gh) {
+        known = gh->getKnownSpells().count(spellId) != 0;
+    }
+    lua_pushboolean(L, known ? 1 : 0);
     return 1;
 }
 
@@ -570,6 +1034,21 @@ static int lua_GetNumSpellTabs(lua_State* L) {
     if (!gh) { return luaReturnZero(L); }
     lua_pushnumber(L, gh->getSpellBookTabs().size());
     return 1;
+}
+
+// The book's second numbering: one slot per spell at its highest rank, which is
+// what it shows with ShowAllSpellRanks off (SpellBook_GetTabInfo takes
+// GetSpellTabInfo's last pair, SpellBook_GetSpellID maps back through
+// GetKnownSlotFromHighestRankSlot). For each tab, the indices into its list
+// that survive, as the client builds them over the tab in book order: an entry
+// goes when the next has the same name and a rank with a number
+// (spell_rank::highestRankSlots).
+static std::vector<size_t> highestRankIndices(const game::GameHandler& gh,
+                                              const std::vector<uint32_t>& spellIds) {
+    std::vector<game::spell_rank::BookEntry> tab;
+    tab.reserve(spellIds.size());
+    for (const uint32_t id : spellIds) tab.push_back({gh.getSpellName(id), gh.getSpellRank(id)});
+    return game::spell_rank::highestRankSlots(tab);
 }
 
 // GetSpellTabInfo(tabIndex) → name, texture, offset, numSpells,
@@ -586,8 +1065,10 @@ static int lua_GetNumSpellTabs(lua_State* L) {
 // have emptied the spellbook, which is exactly what a stubbed four-value
 // version did when it was tried.
 static int lua_GetSpellTabInfo(lua_State* L) {
+    // A number or the usage line, rounded.
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetSpellTabInfo(index)");
     auto* gh = getGameHandler(L);
-    int tabIdx = static_cast<int>(luaL_checknumber(L, 1));
+    int tabIdx = static_cast<int>(std::lround(lua_tonumber(L, 1)));
     // An empty tab rather than one nil, because the caller does arithmetic on
     // what comes back without checking it.
     //
@@ -598,11 +1079,13 @@ static int lua_GetSpellTabInfo(lua_State* L) {
     // nil made that a raise inside OnLoad, which loses the whole file.
     // SpellBookFrame.xml was failing to load outright.
     //
-    // Six zeroes give a book with no pages, which is what a player with no
-    // spells yet has, and the frame loads and fills in when they arrive.
+    // Four zeroes give a book with no pages, which is what a player with no
+    // spells yet has, and the frame loads and fills in when they arrive. The
+    // name and texture are nil, as the client answers a tab out of range (nil,
+    // nil, 0, 0, 0, 0): an addon's `if name then` hides such a tab.
     auto emptyTab = [](lua_State* s) {
-        lua_pushstring(s, "");   // name
-        lua_pushstring(s, "");   // texture
+        lua_pushnil(s);          // name
+        lua_pushnil(s);          // texture
         lua_pushnumber(s, 0);    // offset
         lua_pushnumber(s, 0);    // numSpells
         lua_pushnumber(s, 0);    // highestRankOffset
@@ -618,8 +1101,11 @@ static int lua_GetSpellTabInfo(lua_State* L) {
     }
     // Compute offset: sum of spells in all preceding tabs (1-based)
     int offset = 0;
-    for (int i = 0; i < tabIdx - 1; ++i)
+    int highestOffset = 0;
+    for (int i = 0; i < tabIdx - 1; ++i) {
         offset += static_cast<int>(tabs[i].spellIds.size());
+        highestOffset += static_cast<int>(highestRankIndices(*gh, tabs[i].spellIds).size());
+    }
     const auto& tab = tabs[tabIdx - 1];
     lua_pushstring(L, tab.name.c_str());           // name
     lua_pushstring(L, tab.texture.c_str());        // texture
@@ -628,10 +1114,10 @@ static int lua_GetSpellTabInfo(lua_State* L) {
     // The highest-rank pair, which is what FrameXML actually reads: with
     // ShowAllSpellRanks off - the default - SpellBook_GetTabInfo throws away
     // the first offset and count and keeps these. Returning four values left
-    // numSpells nil and the page count divided by nothing. This client does
-    // not track ranks separately, so the whole tab is the highest rank.
-    lua_pushnumber(L, offset);                     // highestRankOffset
-    lua_pushnumber(L, tab.spellIds.size());        // highestRankNumSpells
+    // numSpells nil and the page count divided by nothing. See
+    // highestRankIndices for the numbering.
+    lua_pushnumber(L, highestOffset);              // highestRankOffset
+    lua_pushnumber(L, highestRankIndices(*gh, tab.spellIds).size());  // highestRankNumSpells
     return 6;
 }
 
@@ -693,27 +1179,43 @@ static int lua_GetSpellBookItemName(lua_State* L) {
 /// GetSpellName(slot, bookType) → name, rank.
 static int lua_GetSpellName(lua_State* L) {
     auto* gh = getGameHandler(L);
-    // Through spellIdForCall, which reads the book as well as the slot. The
-    // spellbook passes SpellBookFrame.bookType to every one of these, and
-    // resolving a pet slot through the player's tabs names one of the player's
-    // own spells - the wrong answer wearing the shape of a right one.
-    const uint32_t id = spellIdForCall(L, gh);
-    if (id == 0) { return luaReturnNil(L); }
+    // Name and rank, or nil, nil for a slot or spell not known.
+    const SpellArgs args = spellArgs(L, gh);
+    if (!args.named) return 0;
+    const uint32_t id = args.spell;
+    if (id == 0) { lua_pushnil(L); lua_pushnil(L); return 2; }
     const std::string& name = gh->getSpellName(id);
-    lua_pushstring(L, name.empty() ? "Unknown" : name.c_str());
-    lua_pushstring(L, "");
+    lua_pushstring(L, name.c_str());
+    // Its Spell.dbc rank ("Rank 5"), which the book prints under the name.
+    lua_pushstring(L, gh->getSpellRank(id).c_str());
     return 2;
 }
 
-/// CastSpell(slot, bookType) - cast what is in that slot at the current
-/// target, which is what clicking a spellbook entry does.
+/// CastSpell(slot, bookType[, selfCast]) - cast what is in that slot at the
+/// current target, which is what clicking a spellbook entry does.
 static int lua_CastSpell(lua_State* L) {
     auto* gh = getGameHandler(L);
     // Same resolver, and here it decides what is cast: clicking a pet spell
     // resolved through the player's tabs cast whichever of the player's spells
     // sat at that index.
-    const uint32_t id = spellIdForCall(L, gh);
-    if (id != 0) gh->castSpell(id, gh->getTargetGuid());
+    const SpellArgs args = spellArgs(L, gh, false, false);
+    const uint32_t id = args.spell;
+    // The pet's book: the entry is sent as state 1 through the pet's cast
+    // at the target (the player with the third argument), which
+    // asks the taint check (kind 2) - not a cast of the player's.
+    if (args.pet && id != 0 && gh && gh->hasPet() && taint::allowed(L, 2))
+        gh->usePetSlot(id | 0x1000000u, luaClientSwitchArg(L, 3, false) ? gh->getPlayerGuid() : gh->getTargetGuid());
+    // The third argument is the ALT-click of spellbookframe.lua's
+    // IsModifiedClick("SELFCAST") branch. The client takes the target off its
+    // own target pair and, when the third argument is true, hands the cast the
+    // player in its place. So an ALT-click in the book is not "the target, if any"
+    // but this player, target or no target; and over there the player is named
+    // outright rather than spelled as a zero target, which is how some of the
+    // self-casts here ask.
+    const bool selfCast = luaClientSwitchArg(L, 3, false);
+    // Which asks the taint check.
+    if (!args.pet && id != 0 && spellCastAllowed(L, gh, id))
+        gh->useSpell(id, selfCast ? gh->getPlayerGuid() : gh->getTargetGuid());
     return 0;
 }
 
@@ -730,20 +1232,43 @@ static int lua_CastSpell(lua_State* L) {
 /// interruptibility.
 static int lua_IsPassiveSpell(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) { lua_pushboolean(L, 0); return 1; }
-    // Both forms: IsPassiveSpell(spellId) and IsPassiveSpell(slot, bookType),
-    // which is the one the spellbook uses - and reading a slot as an id
-    // answered for whichever spell happens to carry the number 1, 2 or 3.
-    // The result decides whether a spell is drawn as castable at all.
-    const uint32_t id = spellIdForCall(L, gh);
-    lua_pushboolean(L, gh->isSpellPassive(id) ? 1 : 0);
+    // A place in a book or a name, and no spell's number.
+    const SpellArgs args = spellArgs(L, gh);
+    if (!args.named) return 0;
+    luaPushOneOrNil(L, args.spell != 0 && gh->isSpellPassive(args.spell) ? 1 : 0);
     return 1;
 }
 
 /// IsSelectedSpell(slot, bookType) → whether the book is highlighting it.
 /// Nothing selects a spell here; the highlight follows the cursor.
+// IsSelectedSpell(slot, bookType): a profession's spell (effect 47) while its
+// trade skill window is open, or a form's spell (aura 36) while the player is
+// in that form.
 static int lua_IsSelectedSpell(lua_State* L) {
-    lua_pushboolean(L, 0);
+    auto* gh = getGameHandler(L);
+    const SpellArgs args = spellArgs(L, gh);
+    if (!args.named) return 0;
+    const uint32_t id = args.pet ? 0 : args.spell;
+    bool selected = false;
+    if (gh && id != 0) {
+        gh->loadSpellNameCache();
+        const auto& cache = gh->spellNameCacheRef();
+        if (const auto it = cache.find(id); it != cache.end()) {
+            const auto& e = it->second;
+            if (e.effectIds[0] == 47 && gh->isCraftingWindowOpen() && gh->getCraftingLinkGuid() == 0 &&
+                gh->getCraftingSkillLine() == gh->spellSkillLine(id)) {
+                selected = true;
+            } else {
+                for (int i = 0; i < 3; ++i) {
+                    if (e.effectAuraIds[i] != 36) continue;
+                    const uint32_t form = e.effectMiscValues[i];
+                    selected = form != 0 && gh->getShapeshiftFormId() == form;
+                    break;
+                }
+            }
+        }
+    }
+    luaPushOneOrNil(L, selected ? 1 : 0);
     return 1;
 }
 
@@ -751,16 +1276,38 @@ static int lua_IsSelectedSpell(lua_State* L) {
 /// Pet spells only, and pet action bars are not modelled: false says the
 /// little rotating border is not drawn, which is right for every spell a
 /// player has.
+// GetSpellAutocast(slot, bookType) → autocastable, autostate: the pet book's
+// spell on the pet's bar, each 1 or nil; nil, nil for the player's book.
 static int lua_GetSpellAutocast(lua_State* L) {
-    lua_pushboolean(L, 0);
-    lua_pushboolean(L, 0);
+    auto* gh = getGameHandler(L);
+    const SpellArgs args = spellArgs(L, gh);
+    if (!args.named) return 0;
+    const bool castable = args.pet && args.spell != 0 && gh->isPetSpellAutocastable(args.spell);
+    luaPushOneOrNil(L, castable ? 1 : 0);
+    luaPushOneOrNil(L, castable && gh->isPetSpellAutocast(args.spell) ? 1 : 0);
     return 2;
 }
-/// GetKnownSlotFromHighestRankSlot(slot) → the slot actually known. The book
-/// shows the highest rank and this maps back; with one entry per spell here
-/// the two are the same slot.
+/// GetKnownSlotFromHighestRankSlot(slot) → the slot actually known: a slot
+/// of the highest-rank numbering (highestRankIndices) back to the book's.
 static int lua_GetKnownSlotFromHighestRankSlot(lua_State* L) {
-    lua_pushnumber(L, luaL_optnumber(L, 1, 0));
+    auto* gh = getGameHandler(L);
+    int slot = static_cast<int>(lua_tointeger(L, 1));
+    if (!gh || slot < 1) {
+        lua_pushnumber(L, 0);
+        return 1;
+    }
+    int bookOffset = 0;
+    for (const auto& tab : gh->getSpellBookTabs()) {
+        const auto kept = highestRankIndices(*gh, tab.spellIds);
+        if (slot <= static_cast<int>(kept.size())) {
+            lua_pushnumber(L, bookOffset + static_cast<int>(kept[slot - 1]) + 1);
+            return 1;
+        }
+        slot -= static_cast<int>(kept.size());
+        bookOffset += static_cast<int>(tab.spellIds.size());
+    }
+    // 0 for a slot that maps to none.
+    lua_pushnumber(L, 0);
     return 1;
 }
 
@@ -789,105 +1336,51 @@ static int lua_UpdateSpells(lua_State* L) {
     return 0;
 }
 
-
-static int lua_GetSpellDescription(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    if (!gh) { lua_pushstring(L, ""); return 1; }
-    uint32_t spellId = static_cast<uint32_t>(luaL_checknumber(L, 1));
-    // The shared formatter, which is what every other description path uses.
-    // The local one this replaced knew $s and $o and wrote a literal "X" for
-    // $d and the rest, so a duration read as "lasts X sec".
-    const std::string desc =
-        gh->formatSpellDescription(spellId, gh->getSpellDescription(spellId));
-    lua_pushstring(L, desc.c_str());
-    return 1;
-}
-
-
-static int lua_GetEnchantInfo(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnNil(L); }
-    uint32_t enchantId = static_cast<uint32_t>(luaL_checknumber(L, 1));
-    std::string name = gh->getEnchantName(enchantId);
-    if (name.empty()) { return luaReturnNil(L); }
-    lua_pushstring(L, name.c_str());
-    return 1;
-}
-
 static int lua_GetSpellCooldown(lua_State* L) {
     auto* gh = getGameHandler(L);
-    // Three values on this path too, like every other. The cooldown frame does
-    // `start > 0 and duration > 0 and enable > 0`, and `and` short-circuits, so
-    // a missing third value is only ever reached when the first two say a
-    // cooldown is running - which this path cannot say, because it answers
-    // zero. Safe by accident rather than by design, and the next person to give
-    // this branch a real start time would have found out the hard way.
     if (!gh) { lua_pushnumber(L, 0); lua_pushnumber(L, 0); lua_pushnumber(L, 1); return 3; }
-    // A name, an id, or a book slot with the book beside it - the spellbook
-    // asks in the last of those three.
-    const uint32_t spellId = spellIdForCall(L, gh);
-    float cd = gh->getSpellCooldown(spellId);
-    // Also check GCD - if spell has no individual cooldown but GCD is active,
-    // return the GCD timing (this is how WoW handles it)
-    float gcdRem = gh->getGCDRemaining();
-    float gcdTotal = gh->getGCDTotal();
-
-    // WoW returns (start, duration, enabled) where remaining = start + duration - GetTime()
-    double nowSec = luaGetTimeNow();
-
-    if (cd > 0.01f) {
-        // Spell-specific cooldown (longer than GCD). The pair asked for is
-        // (start, duration), not (now, remaining) - the cooldown frame draws a
-        // sweep of `duration` beginning at `start`, so saying it began now with
-        // a length of whatever is left restarts the swirl at full every time
-        // the interface asks. It asks on every ACTIONBAR_UPDATE_COOLDOWN, which
-        // fires on every cast, so a five-minute cooldown looked like it kept
-        // starting over. Wound back the same way the GCD branch below already
-        // does it.
-        double total = gh->getSpellCooldownTotal(spellId);
-        if (total < cd) total = cd;   // a total never recorded falls back to what is left
-        double start = nowSec - (total - cd);
-        lua_pushnumber(L, start);
-        lua_pushnumber(L, total);
-    } else if (gcdRem > 0.01f) {
-        // GCD is active - return GCD timing
-        double elapsed = gcdTotal - gcdRem;
-        double start = nowSec - elapsed;
-        lua_pushnumber(L, start);
-        lua_pushnumber(L, gcdTotal);
-    } else {
-        lua_pushnumber(L, 0);       // not on cooldown
-        lua_pushnumber(L, 0);
-    }
-    lua_pushnumber(L, 1);           // enabled
-    return 3;
+    // The player's history, or the pet's for the pet's book - the start and
+    // length of what runs longest of the spell's cooldown, its category's and
+    // its global cooldown, in seconds, and whether it is enabled (not held
+    // until an event).
+    const SpellArgs args = spellArgs(L, gh, true);
+    if (!args.named) return 0;
+    if (!args.pet) return pushHistoryCooldown(L, gh->playerSpellCooldown(args.spell));
+    return pushHistoryCooldown(L, gh->petSpellCooldown(args.spell));
 }
 
-static int lua_HasTarget(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    lua_pushboolean(L, gh && gh->hasTarget());
-    return 1;
-}
-
-// TargetUnit(unitId) - set current target
+// TargetUnit(unit, exactMatch) - set current target. The first argument goes to
+// the name resolver with mask 8 - any unit, creature or player, but never a
+// doodad - so a typed "/tar Felwolf" reaches the wolf standing nearby and not
+// just a unit already named by a token. The second argument is exactMatch: the
+// unit menu and "/targetexact" set it and compare whole names, "/tar Bo"
+// without it compares as many characters as were typed and takes the nearest of
+// what matches.
 static int lua_TargetUnit(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
     const char* uid = luaL_checkstring(L, 1);
     std::string uidStr(uid);
     toLowerInPlace(uidStr);
+    const bool exact = luaClientSwitchArg(L, 2, false);
     uint64_t guid = resolveUnitGuid(gh, uidStr);
-    if (guid != 0) gh->setTarget(guid);
+    if (!guid) guid = resolveNamedUnit(gh, uidStr, exact, false);
+    // Which refuses insecure code a target outright.
+    if (guid != 0 && taint::allowedSecureOnly(L)) gh->targetUnit(guid);
     return 0;
 }
 
-// ClearTarget() - clear current target. Answers whether there was one, which
-// ToggleGameMenu reads to stop there instead of also opening the game menu.
+// ClearTarget - clear current target ClearTarget - 1 when there was a target to
+// let go, nil when there was none. ToggleGameMenu reads it: "elseif ClearTarget
+// and not UnitIsCharmed("player") then" is the step that makes the first Escape
+// with a target only clear it. Returning nothing, that step never held, and the
+// same press went on to open the game menu.
 static int lua_ClearTarget(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const bool hadTarget = gh && gh->hasTarget();
+    const bool had = gh && gh->getTargetGuid() != 0;
     if (gh) gh->clearTarget();
-    lua_pushboolean(L, hadTarget);
+    if (had) lua_pushnumber(L, 1.0);
+    else lua_pushnil(L);
     return 1;
 }
 
@@ -895,40 +1388,77 @@ static int lua_ClearTarget(lua_State* L) {
 static int lua_FocusUnit(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
-    const char* uid = luaL_optstring(L, 1, nullptr);
-    if (!uid || !*uid) return 0;
-    std::string uidStr(uid);
-    toLowerInPlace(uidStr);
-    uint64_t guid = resolveUnitGuid(gh, uidStr);
+    // No unit is the target, and with none, or a unit named that is not there,
+    // the focus goes. a change of focus is refused to insecure code.
+    const auto asked = unitAskedOrTarget(L, gh, 1);
+    if (!asked) return 0;
+    const uint64_t guid = game::unit_target::askedNoUnit(*asked) ? 0 : *asked;
+    if (guid == gh->getFocusGuid() || !taint::allowedSecureOnly(L)) return 0;
     if (guid != 0) gh->setFocus(guid);
+    else gh->clearFocus();
     return 0;
 }
 
 // ClearFocus() - clear focus target
 static int lua_ClearFocus(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (gh) gh->clearFocus();
+    // Letting a focus go is a change of it too.
+    if (gh && (gh->getFocusGuid() == 0 || taint::allowedSecureOnly(L))) gh->clearFocus();
     return 0;
 }
 
 // AssistUnit(unitId) - target whatever the given unit is targeting
 static int lua_AssistUnit(lua_State* L) {
+    // The unit by the name resolver (mask 8, the exact flag from argument 2, none
+    // or "" is the target). Nobody there: ERR_UNIT_NOT_FOUND for a name other than
+    // "target", ERR_GENERIC_NO_TARGET for none, "" or "target". Found with a target
+    // of its own (UNIT_FIELD_TARGET): target that (refused to insecure code), then,
+    // with assistAttack set, start the attack on it (its own taint check). A found
+    // unit with no target: silence.
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
-    const char* uid = luaL_optstring(L, 1, "target");
-    std::string uidStr(uid);
-    toLowerInPlace(uidStr);
-    uint64_t guid = resolveUnitGuid(gh, uidStr);
-    if (guid == 0) return 0;
-    uint64_t theirTarget = getEntityTargetGuid(gh, guid);
-    if (theirTarget != 0) gh->setTarget(theirTarget);
+    const char* raw = lua_tostring(L, 1);
+    std::string who(raw ? raw : "");
+    toLowerInPlace(who);
+    const bool exact = luaClientSwitchArg(L, 2, false);
+    const std::string token = who.empty() ? std::string("target") : who;
+    uint64_t guid = resolveUnitGuid(gh, token);
+    if (!guid && !who.empty()) guid = resolveNamedUnit(gh, who, exact, false);
+    if (guid != 0 && !gh->getEntityManager().getEntity(guid)) guid = 0;
+    if (guid == 0) {
+        const auto& error = (!who.empty() && who != "target") ? game::server_notice::kUnitNotFound
+                                                               : game::server_notice::kNoTarget;
+        gh->sayGameError(error);
+        gh->playGameErrorSound(error.key);
+        return 0;
+    }
+    const uint64_t theirTarget = getEntityTargetGuid(gh, guid);
+    if (theirTarget == 0) return 0;
+    if (taint::allowedSecureOnly(L)) gh->targetUnit(theirTarget);
+    if (storedCVarValue("assistAttack", "0") != "0" && taint::allowed(L, 1))
+        gh->startAutoAttack(theirTarget);
+    return 0;
+}
+
+// TargetTotem(slot): the totem last placed in slot 1-4, by the guid
+// SMSG_TOTEM_CREATED gave; none there, nothing.
+static int lua_TargetTotem(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: TargetTotem(slot)");
+    const int slot = static_cast<int>(lua_tonumber(L, 1));
+    if (slot < 1 || slot > game::GameHandler::NUM_TOTEM_SLOTS)
+        return luaL_error(L, "Totem slot must be in range of 1 to %d", game::GameHandler::NUM_TOTEM_SLOTS);
+    auto* gh = getGameHandler(L);
+    if (!gh) return 0;
+    const uint64_t guid = gh->getTotemSlot(slot - 1).guid;
+    if (guid != 0) gh->targetUnit(guid);
     return 0;
 }
 
 // TargetLastTarget() - re-target previous target
 static int lua_TargetLastTarget(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (gh) gh->targetLastTarget();
+    // Refused to insecure code.
+    if (gh && taint::allowedSecureOnly(L)) gh->targetLastTarget();
     return 0;
 }
 
@@ -942,14 +1472,165 @@ static bool wantsReverse(lua_State* L) {
     return lua_toboolean(L, 1) != 0;
 }
 
+// Every TargetNearest* is refused to insecure code first thing.
 static int lua_TargetNearestEnemy(lua_State* L) {
+    if (!taint::allowedSecureOnly(L)) return 0;
     auto* gh = getGameHandler(L);
     if (gh) gh->targetEnemy(wantsReverse(L));
     return 0;
 }
 
+// TargetNearest([reverse]) - the nearest unit of any kind; reverse read as the
+// client reads a switch.
+static int lua_TargetNearest(lua_State* L) {
+    if (!taint::allowedSecureOnly(L)) return 0;
+    if (auto* gh = getGameHandler(L)) gh->targetNearest(luaClientSwitchArg(L, 1, false));
+    return 0;
+}
+
+// ── TargetDirectionEnemy / TargetDirectionFriend ───────────────────────────
+//
+// The unit in a direction on screen, chosen as the client chooses it (see
+// game/target_direction.hpp). The choice is held until TargetDirectionFinished
+// clears it, and nothing else is chosen until then.
+
+/// The unit the last scan chose.
+static uint64_t& targetDirectionChosen() {
+    static uint64_t chosen = 0;
+    return chosen;
+}
+
+static int targetDirection(lua_State* L, bool enemy) {
+    if (!lua_isnumber(L, 1)) {
+        return luaL_error(L, enemy ? "Usage: TargetDirectionEnemy(facing)"
+                                   : "Usage: TargetDirectionFriend(facing)");
+    }
+    const float facing = static_cast<float>(lua_tonumber(L, 1));
+    const float cone = lua_isnumber(L, 2) ? static_cast<float>(lua_tonumber(L, 2)) : 0.0f;
+    if (!taint::allowedSecureOnly(L)) return 0;
+    if (targetDirectionChosen() != 0) return 0;
+    auto* gh = getGameHandler(L);
+    auto* svc = getLuaServices(L);
+    const rendering::Camera* cam = svc && svc->getCamera ? svc->getCamera() : nullptr;
+    if (!gh || !cam) return 0;
+    auto& em = gh->getEntityManager();
+    const uint64_t playerGuid = gh->getPlayerGuid();
+    const auto player = em.getEntity(playerGuid);
+    if (!player) return 0;
+    // World positions are the render space's: canonical with x and y swapped.
+    const auto worldOf = [](const game::Entity& e) {
+        return core::coords::canonicalToRender(glm::vec3(e.getX(), e.getY(), e.getZ()));
+    };
+    game::target_direction::View view;
+    view.position = cam->getPosition();
+    view.forward = cam->getForward();
+    view.viewProjection = cam->getForwardDepthProjectionMatrix() * cam->getViewMatrix();
+    view.nearPlane = cam->getNearPlane();
+    view.farPlane = cam->getFarPlane();
+    view.aspect = cam->getAspectRatio();
+
+    // From the target where it is on screen, from the player otherwise.
+    const glm::vec3 playerPos = worldOf(*player);
+    uint64_t originGuid = playerGuid;
+    glm::vec3 origin = playerPos;
+    if (const uint64_t target = gh->getTargetGuid(); target != 0) {
+        if (auto t = em.getEntity(target)) {
+            game::target_direction::ScreenPoint sp;
+            if (game::target_direction::project(view, worldOf(*t), sp)) {
+                originGuid = target;
+                origin = worldOf(*t);
+            }
+        }
+    }
+
+    // An enemy one the player may attack and alive; a friend one the player may
+    // assist and with health.
+    std::vector<game::target_direction::Candidate> candidates;
+    for (const auto& [guid, entity] : em.getEntities()) {
+        if (!entity || !entity->isUnit()) continue;
+        const auto unit = std::static_pointer_cast<game::Unit>(entity);
+        if (enemy) {
+            if (!gh->unitMayAttack(playerGuid, guid)) continue;
+            if (unit->getHealth() == 0 || (unit->getDynamicFlags() & 0x20u) != 0) continue;
+        } else {
+            if (!gh->unitMayAssist(playerGuid, guid) || unit->getHealth() < 1) continue;
+        }
+        if (entity->getType() == game::ObjectType::UNIT &&
+            (gh->creatureTypeFlags(gh->getCreatureType(unit->getEntry())) & 1u) != 0) {
+            continue;
+        }
+        candidates.push_back({guid, worldOf(*entity)});
+    }
+    const uint64_t chosen = game::target_direction::choose(view, facing, cone, originGuid, origin,
+                                                           playerGuid, playerPos, candidates);
+    if (chosen != 0) {
+        gh->targetUnit(chosen);
+        targetDirectionChosen() = chosen;
+    }
+    return 0;
+}
+
+// TargetDirectionEnemy(facing[, cone]), TargetDirectionFriend and
+// TargetDirectionFinished.
+static int lua_TargetDirectionEnemy(lua_State* L) { return targetDirection(L, true); }
+static int lua_TargetDirectionFriend(lua_State* L) { return targetDirection(L, false); }
+static int lua_TargetDirectionFinished(lua_State* L) {
+    (void)L;
+    targetDirectionChosen() = 0;
+    return 0;
+}
+
+// InteractUnit(unit[, exactMatch]): the unit targeted and then right-clicked -
+// 1 when it is there, nil when it is not, and 1 with no player at all.
+// "mouseover" is the unit under the pointer.
+static int lua_InteractUnit(lua_State* L) {
+    if (!lua_isstring(L, 1))
+        return luaL_error(L, "Usage: InteractUnit(unitToken[, exactMatch])");
+    auto* gh = getGameHandler(L);
+    if (!gh || !gh->getEntityManager().getEntity(gh->getPlayerGuid())) {
+        lua_pushnumber(L, 1);
+        return 1;
+    }
+    std::string token = lua_tostring(L, 1);
+    toLowerInPlace(token);
+    const uint64_t guid = resolveUnitGuid(gh, token);
+    // Insecure code is refused once the unit is looked up, and answered
+    // nothing.
+    if (!taint::allowedSecureOnly(L)) return 0;
+    if (guid == 0 || !gh->getEntityManager().getEntity(guid)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    gh->targetUnit(guid);
+    auto* svc = getLuaServices(L);
+    if (svc && svc->interactWithTarget) svc->interactWithTarget();
+    lua_pushnumber(L, 1);
+    return 1;
+}
+
+// AttackTarget - the attack binding: stops a running swing, else starts one at
+// the target.
+//
+// Starting one asks the taint check: insecure code may stop a swing and never
+// start one.
+static int lua_AttackTarget(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (!gh) return 0;
+    if (!gh->isAutoAttacking() && gh->hasTarget() && !taint::allowed(L, 1)) return 0;
+    gh->attackTarget();
+    return 0;
+}
+
+// ToggleSheath - the sheath binding, the same toggle the key makes.
+static int lua_ToggleSheath(lua_State* L) {
+    auto* svc = getLuaServices(L);
+    if (svc && svc->toggleSheath) svc->toggleSheath();
+    return 0;
+}
+
 // TargetNearestFriend([reverse]) - target nearest friendly unit
 static int lua_TargetNearestFriend(lua_State* L) {
+    if (!taint::allowedSecureOnly(L)) return 0;
     auto* gh = getGameHandler(L);
     if (gh) gh->targetFriend(wantsReverse(L));
     return 0;
@@ -957,6 +1638,7 @@ static int lua_TargetNearestFriend(lua_State* L) {
 
 // GetRaidTargetIndex(unit) → icon index (1-8) or nil
 static int lua_GetRaidTargetIndex(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetRaidTargetIndex(unit)");
     auto* gh = getGameHandler(L);
     if (!gh) { return luaReturnNil(L); }
     const char* uid = luaL_optstring(L, 1, "target");
@@ -970,120 +1652,140 @@ static int lua_GetRaidTargetIndex(lua_State* L) {
     return 1;
 }
 
-// SetRaidTarget(unit, index) - set raid marker (1-8, or 0 to clear)
+// SetRaidTarget(unit, index) - set a raid marker.
 static int lua_SetRaidTarget(lua_State* L) {
+    // A unit (a string) and an index (a number), or the usage error.
+    if (!lua_isstring(L, 1) || !lua_isnumber(L, 2)) return luaL_error(L, "Usage: SetRaidTarget(unit, index)");
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
-    const char* uid = luaL_optstring(L, 1, "target");
-    int index = static_cast<int>(luaL_checknumber(L, 2));
-    std::string uidStr(uid);
+    std::string uidStr(lua_tostring(L, 1));
     toLowerInPlace(uidStr);
     uint64_t guid = resolveUnitGuid(gh, uidStr);
     if (guid == 0) return 0;
-    if (index >= 1 && index <= 8)
-        gh->setRaidMark(guid, static_cast<uint8_t>(index - 1));
-    else if (index == 0)
-        gh->setRaidMark(guid, 0xFF); // clear
+    // The index rounded and taken as a byte, less one: 0-7 is a mark; anything
+    // else (0, 9, -1, ...) clears the mark the unit wears.
+    const uint32_t slot = (static_cast<uint32_t>(std::lround(lua_tonumber(L, 2))) & 0xffu) - 1u;
+    if (slot >= 8) {
+        gh->setRaidMark(guid, 0xFF);
+        return 0;
+    }
+    // A unit outside the raid and party: it must be in view as a unit
+    // (ERR_GENERIC_NO_TARGET, error 199), and a player of it who is not of the
+    // player's side and peaceable is refused with ERR_INVALID_RAID_TARGET
+    // (0x1f2) - enemy players are not marked.
+    if (guid != gh->getPlayerGuid() && !gh->isPlayerOrGroupUnit(guid)) {
+        auto entity = gh->getEntityManager().getEntity(guid);
+        if (!entity || !entity->isUnit()) {
+            gh->playGameErrorSound("ERR_GENERIC_NO_TARGET");
+            gh->addUIError(game::interfaceString("ERR_GENERIC_NO_TARGET", "You have no target."));
+            return 0;
+        }
+        if (entity->getType() == game::ObjectType::PLAYER && !gh->unitsCooperate(gh->getPlayerGuid(), guid)) {
+            gh->playGameErrorSound("ERR_INVALID_RAID_TARGET");
+            gh->addUIError(game::interfaceString("ERR_INVALID_RAID_TARGET",
+                                                 "You can't mark that target."));
+            return 0;
+        }
+    }
+    gh->setRaidMark(guid, static_cast<uint8_t>(slot));
     return 0;
 }
 
-// GetSpellPowerCost(spellId) → {{ type=powerType, cost=manaCost, name=powerName }}
-
-static int lua_GetSpellPowerCost(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    if (!gh) { lua_newtable(L); return 1; }
-    uint32_t spellId = static_cast<uint32_t>(luaL_checknumber(L, 1));
-    auto data = gh->getSpellData(spellId);
-    lua_newtable(L); // outer table (array of cost entries)
-    if (data.manaCost > 0) {
-        lua_newtable(L); // cost entry
-        lua_pushnumber(L, data.powerType);
-        lua_setfield(L, -2, "type");
-        lua_pushnumber(L, data.manaCost);
-        lua_setfield(L, -2, "cost");
-    
-        lua_pushstring(L, data.powerType < 7 ? kLuaPowerNames[data.powerType] : "MANA");
-        lua_setfield(L, -2, "name");
-        lua_rawseti(L, -2, 1); // outer[1] = entry
-    }
-    return 1;
-}
-
-// --- GetSpellInfo / GetSpellTexture ---
-// GetSpellInfo(spellIdOrName) -> name, rank, icon, castTime, minRange, maxRange, spellId
+// GetSpellInfo(spell): name, rank, icon, cost, isFunnel, powerType, castTime,
+// minRange, maxRange - as its caster (the pet for the pet's book) has it. The
+// cost is over the power's divisor (rage and runic power in tenths), and a spell
+// that costs something each second - Health Funnel - shows that instead, with
+// isFunnel true. The power type is signed: -2 is health.
 static int lua_GetSpellInfo(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) { return luaReturnNil(L); }
-
-    uint32_t spellId = 0;
-    if (lua_isnumber(L, 1)) {
-        spellId = static_cast<uint32_t>(lua_tonumber(L, 1));
-    } else if (lua_isstring(L, 1)) {
-        const char* name = lua_tostring(L, 1);
-        if (!name || !*name) { return luaReturnNil(L); }
-        spellId = highestKnownRankByName(gh, name);
-    }
-
-    if (spellId == 0) { return luaReturnNil(L); }
-    std::string name = gh->getSpellName(spellId);
-    if (name.empty()) { return luaReturnNil(L); }
-
+    const SpellArgs args = spellArgs(L, gh, true);
+    if (!args.named || args.spell == 0) return 0;
+    const std::string name = gh->getSpellName(args.spell);
+    if (name.empty()) return 0;
     lua_pushstring(L, name.c_str());                        // 1: name
-    const std::string& rank = gh->getSpellRank(spellId);
-    lua_pushstring(L, rank.c_str());                        // 2: rank
-    std::string iconPath = gh->getSpellIconPath(spellId);
-    if (!iconPath.empty()) lua_pushstring(L, iconPath.c_str());
-    else lua_pushnil(L);                                     // 3: icon texture path
-    // The client's order, which this did not follow.
-    //
-    //   name, rank, icon, cost, isFunnel, powerType, castTime, minRange, maxRange
-    //
-    // Seven values were returned and only the first three were in the right
-    // places. Everything asking for a cost got a cast time in milliseconds,
-    // everything asking for a cast time got the spell id - so a spell read as
-    // taking several thousand seconds to cast - and the two ranges were nil.
-    // The interface unpacks all nine in one line in multicastactionbarframe,
-    // and any addon reading a spell does the same.
-    //
-    // isFunnel is the one value with nothing behind it here. False is right
-    // for every spell but a handful of warlock drains, and it is what the
-    // callers branch on rather than display.
-    auto spellData = gh->getSpellData(spellId);
-    lua_pushnumber(L, spellData.manaCost);                   // 4: cost
-    lua_pushboolean(L, 0);                                   // 5: isFunnel
-    lua_pushnumber(L, spellData.powerType);                  // 6: powerType
-    lua_pushnumber(L, spellData.castTimeMs);                 // 7: castTime (ms)
-    lua_pushnumber(L, spellData.minRange);                   // 8: minRange (yards)
-    lua_pushnumber(L, spellData.maxRange);                   // 9: maxRange (yards)
+    lua_pushstring(L, gh->getSpellRank(args.spell).c_str());  // 2: rank
+    if (const std::string icon = gh->getShownSpellIcon(args.spell); !icon.empty()) lua_pushstring(L, icon.c_str());
+    else lua_pushstring(L, "");                              // 3: icon
+    auto* sh = gh->getSpellHandler();
+    const uint64_t caster = args.pet ? gh->getPetGuid() : gh->getPlayerGuid();
+    const auto cost = sh ? sh->tooltipCost(args.spell, caster) : game::SpellHandler::TooltipCost{};
+    const int32_t divisor =
+        cost.powerType >= 0 && cost.powerType < 7 ? static_cast<int32_t>(kPowerDivisors[cost.powerType]) : 1;
+    const int32_t perSecond = cost.perSecond / divisor;
+    lua_pushnumber(L, perSecond >= 1 ? perSecond : cost.cost / divisor);  // 4: cost
+    lua_pushboolean(L, perSecond >= 1 ? 1 : 0);              // 5: isFunnel
+    lua_pushnumber(L, cost.powerType);                       // 6: powerType
+    // 7: castTime (ms), 0 for a passive spell (Attributes 0x40).
+    const auto unit = gh->getEntityManager().getEntity(caster);
+    lua_pushnumber(L, sh && unit && !gh->isSpellPassive(args.spell) ? sh->castTimeMs(args.spell, *unit) : 0);
+    const auto range = sh ? sh->statedRange(args.spell, caster) : std::nullopt;
+    if (!range) return 7;
+    lua_pushnumber(L, range->min);                           // 8: minRange (yards)
+    lua_pushnumber(L, range->max);                           // 9: maxRange (yards)
     return 9;
 }
 
-// GetSpellTexture(spellIdOrName) -> icon texture path string
+// GetSpellTexture(spell)
 static int lua_GetSpellTexture(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) { return luaReturnNil(L); }
-
-    const uint32_t spellId = spellIdForCall(L, gh);
-    if (spellId == 0) { return luaReturnNil(L); }
-    std::string iconPath = gh->getSpellIconPath(spellId);
-    if (!iconPath.empty()) lua_pushstring(L, iconPath.c_str());
+    const SpellArgs args = spellArgs(L, gh);
+    if (!args.named) return 0;
+    if (const std::string icon = gh->getShownSpellIcon(args.spell); !icon.empty()) lua_pushstring(L, icon.c_str());
     else lua_pushnil(L);
     return 1;
 }
 
 // GetItemInfo(itemId) -> name, link, quality, iLevel, reqLevel, class, subclass, maxStack, equipSlot, texture, vendorPrice
 
+/// GetSpellLink(spellId [, bookType]) - the spell link, and a second value this
+/// does not answer.
+///
+/// The client always returns two. The first is this one, built
+/// the same way; the second is nil unless the spell belongs to a trade skill,
+/// in which case it is a whole other link that the client writes:
+/// "|cffffd000|Htrade:%d:%d:%d:%I64X:" with the spell, two numbers taken off
+/// the trade-skill record that spell resolves to, the player's own guid as hex,
+/// and then the recipes of that skill base64'd six to a byte - a "which of this
+/// smith's list can you actually make" mask, one bit test per recipe against the
+/// player's known spells. spellbookframe.lua:372 unpacks that pair and prefers
+/// the second: shift-clicking a recipe in the spell book links the *trade
+/// skill*, not the spell.
+///
+/// That second link is out of reach here for the reason the three
+/// GetTradeSkill*Link names are - it is built off a trade-skill record list, and
+/// neither dbc folder on this machine holds a Trade table of any name, as the
+/// GetTradeSkillListLink row a few files over also records. Answering one value
+/// rather than the pair costs nothing in this interface tree: every other caller
+/// takes the first value alone (blizzard_combatlog, petpaperdollframe,
+/// vehiclemenubar).
 static int lua_GetSpellLink(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) { return luaReturnNil(L); }
 
-    const uint32_t spellId = spellIdForCall(L, gh);
-    if (spellId == 0) { return luaReturnNil(L); }
-    std::string name = gh->getSpellName(spellId);
-    if (name.empty()) { return luaReturnNil(L); }
-    const std::string link = game::spellChatLink(spellId, name);
-    lua_pushstring(L, link.c_str());
-    return 1;
+    const SpellArgs args = spellArgs(L, gh, true);
+    if (!args.named) return 0;
+    const uint32_t spellId = args.spell;
+    std::string name = spellId != 0 ? gh->getSpellName(spellId) : std::string();
+    // A spell with Attributes 0x80 and 0x100 both has no link.
+    const auto& cache = gh->spellNameCacheRef();
+    const auto it = cache.find(spellId);
+    constexpr uint32_t kHiddenA = 0x80, kHiddenB = 0x100;
+    if (name.empty() || (it != cache.end() && (it->second.attr & kHiddenA) && (it->second.attr & kHiddenB))) {
+        lua_pushnil(L);
+        lua_pushnil(L);
+        return 2;
+    }
+    lua_pushstring(L, game::spellChatLink(spellId, name).c_str());
+    // The second: a trade skill's (effect 47 first) list of the player's
+    // recipes as a trade link, nil for any other spell.
+    constexpr uint32_t kEffectTradeSkill = 47;
+    const std::string trade = it != cache.end() && it->second.effectIds[0] == kEffectTradeSkill
+        ? tradeSkillLink(gh, spellId) : std::string();
+    if (trade.empty()) lua_pushnil(L);
+    else lua_pushstring(L, trade.c_str());
+    return 2;
 }
 
 /// CancelUnitBuff(unit, indexOrName [, filterOrRank]) - both forms.
@@ -1094,45 +1796,52 @@ static int lua_GetSpellLink(lua_State* L) {
 /// a vehicle by name, and /cancelaura passes what was typed; both were an
 /// error message where an aura should have dropped.
 ///
-/// The third argument is a filter for the index form and a rank for the name
-/// form, which is how WoW spells it. Only HELPFUL is answerable - a debuff
-/// cannot be cancelled - so the filter decides nothing here beyond confirming
-/// buffs are what is being counted.
+/// Both forms come out of one argument parser the client shares with
+/// UnitBuff, UnitDebuff, UnitAura and the tooltip's SetUnitAura /
+/// SetUnitBuff / SetUnitDebuff. A number is stored
+/// as `index - 1`; a name takes the *next* argument as its rank, which is why
+/// the filter sits in the third place after an index and the fourth after a
+/// name. Read as a filter it is not one word but a set, split on '|': HELPFUL
+/// and HARMFUL replace each other (1 and 2), PLAYER sets 4, RAID 8,
+/// CANCELABLE 0x10, NOT_CANCELABLE 0x20.
+///
+/// Of that set only HELPFUL is reachable here. The buff frame's debuff icons
+/// are not clickable at all - DebuffButtonTemplate inherits the AuraButtonTemplate,
+/// which carries only OnEnter and OnLeave, and it is BuffButtonTemplate alone
+/// that adds the OnClick calling this - so no caller hands over HARMFUL, and
+/// counting buffs is what the one caller that passes a filter asks for.
+///
+/// The rank is not compared: no rank data is loaded here (Spell.dbc 3.3.5 names
+/// its ranks through the SpellRank table), and one rank of a spell at a time is
+/// all a unit can carry, so a name match picks the same aura either way.
 static int lua_CancelUnitBuff(lua_State* L) {
+    // The client parses the unit and the aura's ident in one go, and insists
+    // on a unit text and, next to it, a number or a string. Given neither it
+    // raises its Usage line, before the player is looked at; this returned
+    // without touching anything, which hid a typo in a macro as an aura that
+    // would not drop.
+    if (!lua_isstring(L, 1) || (!lua_isnumber(L, 2) && !lua_isstring(L, 2))) {
+        return luaL_error(L, "Usage: CancelUnitBuff(\"unit\", [index] or [\"name\", \"rank\"][, \"filter\"])");
+    }
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
-    std::string uidStr(luaL_optstring(L, 1, "player"));
-    toLowerInPlace(uidStr);
-    if (uidStr != "player") return 0;   // only one's own auras can be cancelled
-
-    const auto& auras = gh->getPlayerAuras();
-    const bool byName = lua_isstring(L, 2) && !lua_isnumber(L, 2);
-
-    if (byName) {
-        std::string want(lua_tostring(L, 2));
-        toLowerInPlace(want);
-        for (const auto& a : auras) {
-            if (a.isEmpty() || (a.flags & 0x80) != 0) continue;
-            std::string have = gh->getSpellName(a.spellId);
-            toLowerInPlace(have);
-            if (have == want) { gh->cancelAura(a.spellId); return 0; }
-        }
-        return 0;
-    }
-
-    const int index = static_cast<int>(luaL_optnumber(L, 2, 0));
-    if (index < 1) return 0;
-    int buffCount = 0;
-    for (const auto& a : auras) {
-        if (a.isEmpty()) continue;
-        if ((a.flags & 0x80) != 0) continue;   // debuffs are not cancellable
-        if (++buffCount == index) { gh->cancelAura(a.spellId); return 0; }
-    }
+    // The aura as UnitAura finds it, on the player only (the vehicle branch - a
+    // player-cast control-vehicle aura on the vehicle the player rides - is not
+    // reproduced), and only one the aura flags call cancelable (0x10) or of a
+    // channelled spell (AttributesEx 0x4) goes. WoWee took buffs alone, any of
+    // them, and ignored rank and filter. The unit first: the player's own auras
+    // only.
+    if (resolveUnitGuid(gh, lua_tostring(L, 1)) != gh->getPlayerGuid()) return 0;
+    const AskedAura asked = findAskedAura(L, gh, 0);
+    if (!asked.aura || asked.unit != gh->getPlayerGuid()) return 0;
+    if ((asked.aura->flags & 0x10) == 0 && (gh->getSpellAttributesEx(asked.aura->spellId) & 0x4u) == 0) return 0;
+    gh->cancelAura(asked.aura->spellId);
     return 0;
 }
 
 // CastSpellByID(spellId) - cast spell by numeric ID
 static int lua_CastSpellByID(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: CastSpellByID(spellID[, target])");
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
     uint32_t spellId = static_cast<uint32_t>(luaL_checknumber(L, 1));
@@ -1141,63 +1850,52 @@ static int lua_CastSpellByID(lua_State* L) {
     // path: SECURE_ACTIONS.spell does CastSpellByID(spellID, unit) with the
     // unit off the button that was clicked. Ignoring it cast on whatever was
     // targeted instead, so healing a party member through their frame hit the
-    // current target.
-    uint64_t target = 0;
-    if (const char* unit = luaL_optstring(L, 2, nullptr)) {
-        std::string u(unit);
-        toLowerInPlace(u);
-        target = resolveUnitGuid(gh, u);
+    // current target. Nothing without the player.
+    if (!gh->getEntityManager().getEntity(gh->getPlayerGuid())) {
+        LOG_WARNING("CastSpellByID: no player object - nothing cast");
+        return 0;
     }
-    if (target == 0 && gh->hasTarget()) target = gh->getTargetGuid();
-    gh->castSpell(spellId, target);
+    const auto target = unitAskedOrTarget(L, gh, 2);   // as CastSpellByName
+    if (!target) return 0;
+    // A spell of the player's own list: cast as the player's, which asks the
+    // taint check. Any other goes to the pet that has it, and a spell neither knows
+    // casts nothing (FIXER W; it was sent as the player's for any id).
+    if (gh->getKnownSpells().count(spellId) != 0) {
+        if (spellCastAllowed(L, gh, spellId)) gh->castSpell(spellId, *target);
+        return 0;
+    }
+    gh->castSpellByIdThroughPet(spellId, *target);
     return 0;
 }
 
-static int lua_IsUsableSpell(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    if (!gh) { lua_pushboolean(L, 0); lua_pushboolean(L, 0); return 2; }
 
-    uint32_t spellId = 0;
-    if (lua_isnumber(L, 1)) {
-        spellId = static_cast<uint32_t>(lua_tonumber(L, 1));
-    } else if (lua_isstring(L, 1)) {
-        const char* name = lua_tostring(L, 1);
-        if (!name || !*name) { lua_pushboolean(L, 0); lua_pushboolean(L, 0); return 2; }
-        std::string nameLow(name);
-        toLowerInPlace(nameLow);
-        for (uint32_t sid : gh->getKnownSpells()) {
-            std::string sn = gh->getSpellName(sid);
-            toLowerInPlace(sn);
-            if (sn == nameLow) { spellId = sid; break; }
-        }
+int spellCastCheckKind(game::GameHandler* gh, uint32_t spellId) {
+    if (!gh || spellId == 0) return 2;
+    gh->loadSpellNameCache();
+    const auto it = gh->spellNameCacheRef().find(spellId);
+    if (it == gh->spellNameCacheRef().end()) return 2;
+    const auto& spell = it->second;
+    const uint32_t effect = spell.effectIds[0];
+    if (effect == 0x53 || effect == 0x98 || effect == 0xa2) return -1;
+    // The first effect a mount's aura (78), or a summon into the companion slot
+    // - SummonProperties Slot (+0x10) 5.
+    if (spell.effectAuraIds[0] == 78) return -1;
+    if (effect == 28) {
+        auto* am = gh->services().assetManager;
+        auto props = am && am->isInitialized() ? am->loadDBCOptional("SummonProperties.dbc")
+                                               : nullptr;
+        const int32_t row = props && props->getFieldCount() > 4
+            ? props->findRecordById(spell.effectMiscValuesB[0]) : -1;
+        if (row >= 0 && props->getUInt32(static_cast<uint32_t>(row), 4) == 5) return -1;
     }
-
-    if (spellId == 0 || !gh->getKnownSpells().count(spellId)) {
-        lua_pushboolean(L, 0);
-        lua_pushboolean(L, 0);
-        return 2;
-    }
-
-    float cd = gh->getSpellCooldown(spellId);
-    bool onCooldown = (cd > 0.1f);
-    bool noMana = false;
-    if (!onCooldown) {
-        auto spellData = gh->getSpellData(spellId);
-        if (spellData.manaCost > 0) {
-            auto playerEntity = gh->getEntityManager().getEntity(gh->getPlayerGuid());
-            if (playerEntity) {
-                auto* unit = dynamic_cast<game::Unit*>(playerEntity.get());
-                if (unit && unit->getPowerByType(spellData.powerType) < spellData.manaCost) {
-                    noMana = true;
-                }
-            }
-        }
-    }
-    lua_pushboolean(L, (onCooldown || noMana) ? 0 : 1);
-    lua_pushboolean(L, noMana ? 1 : 0);
+    if (effect == 47 || (spell.attr & 0x20u) != 0) return 6;
     return 2;
 }
 
+bool spellCastAllowed(lua_State* L, game::GameHandler* gh, uint32_t spellId) {
+    const int kind = spellCastCheckKind(gh, spellId);
+    return kind < 0 || taint::allowed(L, kind);
+}
 
 void registerSpellLuaAPI(lua_State* L) {
     static const struct { const char* name; lua_CFunction func; } api[] = {
@@ -1205,35 +1903,91 @@ void registerSpellLuaAPI(lua_State* L) {
                 // DestroyTotem(slot) - pull one down early. The totem bar's
                 // right-click, and the slot is all the request carries.
                 {"DestroyTotem", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const int slot = static_cast<int>(luaL_optnumber(L, 1, 0));
-            // The bar counts from one and the request from zero.
-            if (gh && slot >= 1) gh->destroyTotem(slot - 1);
+            int slot = 0;
+            if (!totemSlotArg(L, "Usage: DestroyTotem(slot)", slot)) return 0;
+            if (auto* gh = getGameHandler(L)) gh->destroyTotem(slot);
             return 0;
         }},
                 {"GetTotemTimeLeft", lua_GetTotemTimeLeft},
                 {"SpellStopCasting", [](lua_State* L) -> int {
+            if (!taint::allowed(L, 2)) return 0;
             auto* gh = getGameHandler(L);
-            const bool wasCasting = gh && gh->isCasting();
-            if (gh) gh->cancelCast();
-            lua_pushboolean(L, wasCasting);
+            // Charmed (the player's UNIT_FIELD_CHARMEDBY set), nothing is
+            // stopped and the answer is nil.
+            if (gh) {
+                const auto me = gh->getEntityManager().getEntity(gh->getPlayerGuid());
+                if (me && unitGuidField(*me, game::UF::UNIT_FIELD_CHARMEDBY) != 0) return luaReturnNil(L);
+            }
+            // 1 when a cast was stopped, nil when there was none - the next
+            // step of ToggleGameMenu runs only on nil. A channel is none.
+            const bool casting = gh && gh->getSpellHandler() && gh->getSpellHandler()->hasOwnCast();
+            if (casting) gh->cancelCast();
+            // With no cast, a repeating shot is what stops: the client sends
+            // CMSG_CANCEL_AUTO_REPEAT_SPELL and answers 1.
+            const bool repeating = gh && !casting && gh->isAutoRepeating();
+            if (repeating) gh->stopAutoRepeat(true);
+            if (casting || repeating) lua_pushnumber(L, 1.0);
+            else lua_pushnil(L);
             return 1;
         }},
                 {"SpellStopTargeting", [](lua_State* L) -> int {
-            // No AoE reticle, but the item cursor a stone or an oil arms is a
-            // kind of targeting and escape has to put it down.
+            // Puts down whatever the cursor holds for a target: a spell waiting
+            // for a place on the ground or for a unit, or the item cursor a
+            // stone or an oil arms. Asked of the taint check first.
+            if (!taint::allowed(L, 2)) return 0;
             auto* gh = getGameHandler(L);
-            const bool wasTargeting = gh && gh->isAwaitingItemTarget();
-            if (wasTargeting) gh->cancelItemTargeting();
-            lua_pushboolean(L, wasTargeting);
+            // 1 when something was waiting for a target, nil when not, as
+            // ToggleGameMenu reads it. A spell held for a unit counts as much
+            // as one held for the ground: putting either down is this step's
+            // answer. Without the unit's, one Escape put the spell down and
+            // went on through the windows and the target to the game menu.
+            const bool targeting = gh && (gh->isGroundTargeting() || gh->isUnitTargeting() ||
+                                          gh->isAwaitingItemTarget() || gh->isAwaitingGlyphTarget());
+            if (gh) gh->cancelGroundTargeting();
+            if (gh && gh->isAwaitingItemTarget()) gh->cancelItemTargeting();
+            if (gh) gh->cancelGlyphTargeting();
+            if (targeting) lua_pushnumber(L, 1.0);
+            else lua_pushnil(L);
             return 1;
         }},
                 {"SpellIsTargeting", [](lua_State* L) -> int {
+            // A spell is on the cursor waiting for its target.
             auto* gh = getGameHandler(L);
-            lua_pushboolean(L, gh && gh->isAwaitingItemTarget());
+            luaPushOneOrNil(L, gh && (gh->isGroundTargeting() || gh->isUnitTargeting() ||
+                                      gh->isAwaitingItemTarget() || gh->isAwaitingGlyphTarget()));
             return 1;
         }},
-                {"IsSpellInRange",    lua_IsSpellInRange},
+                // The world clicks the left and right buttons are bound to
+                // (CAMERAORSELECTORMOVE, TURNORACTION). The mouse itself is
+                // read by the client; these are what a macro or an addon calls.
+                // Releasing the left one with a spell waiting for a place casts
+                // it at the ground under the cursor; releasing the right one
+                // puts the spell down.
+                //
+                // All four ask the client first: kind 0, refused to insecure
+                // code.
+                {"CameraOrSelectOrMoveStart", [](lua_State* L) -> int {
+            taint::allowed(L, 0);
+            return 0;
+        }},
+                {"CameraOrSelectOrMoveStop", [](lua_State* L) -> int {
+            if (!taint::allowed(L, 0)) return 0;
+            auto* gh = getGameHandler(L);
+            if (gh && gh->isGroundTargeting()) {
+                if (auto at = gh->groundTargetCursor()) gh->placeGroundTarget(*at);
+            }
+            return 0;
+        }},
+                {"TurnOrActionStart", [](lua_State* L) -> int {
+            taint::allowed(L, 0);
+            return 0;
+        }},
+                {"TurnOrActionStop", [](lua_State* L) -> int {
+            if (!taint::allowed(L, 0)) return 0;
+            auto* gh = getGameHandler(L);
+            if (gh) gh->cancelGroundTargeting();
+            return 0;
+        }},
                 {"UnitBuff",          lua_UnitBuff},
                 {"UnitDebuff",        lua_UnitDebuff},
                 {"UnitAura",          lua_UnitAuraGeneric},
@@ -1256,9 +2010,9 @@ void registerSpellLuaAPI(lua_State* L) {
                 {"GetSpellBookItemName", lua_GetSpellBookItemName},
                 {"GetSpellName",      lua_GetSpellName},
                 {"SpellTargetUnit",   lua_SpellTargetUnit},
-                {"SpellTargetItem",   lua_SpellTargetItem},
-                {"DropItemOnUnit",    lua_DropItemOnUnit},
+                {"SpellCanTargetUnit", lua_SpellCanTargetUnit},
                 {"SetMultiCastSpell", lua_SetMultiCastSpell},
+                {"GetMultiCastTotemSpells", lua_GetMultiCastTotemSpells},
                 {"CastSpell",         lua_CastSpell},
                 {"IsPassiveSpell",    lua_IsPassiveSpell},
                 // 1.12's name for the same question - renamed at 2.0, and
@@ -1271,89 +2025,109 @@ void registerSpellLuaAPI(lua_State* L) {
                 {"GetKnownSlotFromHighestRankSlot", lua_GetKnownSlotFromHighestRankSlot},
                 {"UpdateSpells",      lua_UpdateSpells},
                 {"GetSpellCooldown",  lua_GetSpellCooldown},
-                {"GetSpellPowerCost", lua_GetSpellPowerCost},
-                {"GetSpellDescription", lua_GetSpellDescription},
-                {"GetEnchantInfo",     lua_GetEnchantInfo},
                 {"GetSpellInfo",      lua_GetSpellInfo},
                 {"GetSpellTexture",   lua_GetSpellTexture},
                 {"GetSpellLink",         lua_GetSpellLink},
-                {"IsUsableSpell",        lua_IsUsableSpell},
                 {"CancelUnitBuff",      lua_CancelUnitBuff},
-                {"HasTarget",         lua_HasTarget},
                 {"TargetUnit",        lua_TargetUnit},
                 {"ClearTarget",       lua_ClearTarget},
                 {"FocusUnit",         lua_FocusUnit},
                 {"ClearFocus",        lua_ClearFocus},
                 {"AssistUnit",        lua_AssistUnit},
                 {"TargetLastTarget",  lua_TargetLastTarget},
+                {"TargetTotem",       lua_TargetTotem},
                 {"TargetNearestEnemy",  lua_TargetNearestEnemy},
                 {"TargetNearestFriend", lua_TargetNearestFriend},
+                {"TargetNearest",       lua_TargetNearest},
+                {"TargetDirectionEnemy",  lua_TargetDirectionEnemy},
+                {"TargetDirectionFriend", lua_TargetDirectionFriend},
+                {"TargetDirectionFinished", lua_TargetDirectionFinished},
+                {"AttackTarget",        lua_AttackTarget},
+                {"InteractUnit",        lua_InteractUnit},
+                {"ToggleSheath",        lua_ToggleSheath},
                 {"GetRaidTargetIndex",  lua_GetRaidTargetIndex},
                 {"SetRaidTarget",       lua_SetRaidTarget},
-                {"IsPlayerSpell", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            uint32_t spellId = static_cast<uint32_t>(luaL_checknumber(L, 1));
-            lua_pushboolean(L, gh && gh->getKnownSpells().count(spellId) ? 1 : 0);
-            return 1;
-        }},
-                {"IsSpellOverlayed", [](lua_State* L) -> int {
-            (void)L; lua_pushboolean(L, 0); return 1; // No proc overlay tracking
-        }},
+                // IsCurrentSpell(spell).
                 {"IsCurrentSpell", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            uint32_t spellId = static_cast<uint32_t>(luaL_checknumber(L, 1));
-            lua_pushboolean(L, gh && gh->getCurrentCastSpellId() == spellId ? 1 : 0);
+            const SpellArgs args = spellArgs(L, gh, true);
+            if (!args.named) return 0;
+            luaPushOneOrNil(L, args.spell != 0 && gh->isCurrentSpell(args.spell) ? 1 : 0);
             return 1;
         }},
+                // IsAutoRepeatSpell(spell): 1 when the player's spell is the
+                // repeating one running, else nil.
                 {"IsAutoRepeatSpell", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const char* name = luaL_optstring(L, 1, "");
-            const uint32_t active = gh ? gh->getAutoRepeatSpellId() : 0;
-            lua_pushboolean(L, active != 0 && gh->getSpellName(active) == name);
+            const SpellArgs args = spellArgs(L, gh);
+            if (!args.named) return 0;
+            luaPushOneOrNil(L, !args.pet && args.spell != 0 && args.spell == gh->autoRepeatSpellId() ? 1 : 0);
             return 1;
         }},
                 {"CastShapeshiftForm", [](lua_State* L) -> int {
-            // CastShapeshiftForm(index) - cast the spell for the given form slot
+            // CastShapeshiftForm(index): a non-zero number or the usage line,
+            // its fraction dropped; the spell of that place.
+            const double asked = lua_isnumber(L, 1) ? lua_tonumber(L, 1) : 0.0;
+            if (asked == 0.0) return luaL_error(L, "Usage: CastShapeshiftForm(index)");
             auto* gh = getGameHandler(L);
-            int index = static_cast<int>(luaL_checknumber(L, 1));
-            if (!gh || index < 1) return 0;
-            uint8_t classId = gh->getPlayerClass();
-            const auto forms = game::knownShapeshiftForms(classId, gh->getKnownSpells());
-            if (static_cast<size_t>(index) > forms.size()) return 0;
-            gh->castSpell(forms[static_cast<size_t>(index) - 1].spellId, 0);
+            const int index = static_cast<int>(asked);
+            if (gh && index >= 1) gh->castStanceBarSpell(static_cast<size_t>(index) - 1);
             return 0;
         }},
                 {"CancelShapeshiftForm", [](lua_State* L) -> int {
-            // Cancel current form - cast spell 0 or cancel aura
+            // With a form in effect (none while a cancel is pending), cancel
+            // each positive aura (0x10) whose shapeshift effect (aura 36) names
+            // that form.
             auto* gh = getGameHandler(L);
-            if (gh && gh->getShapeshiftFormId() != 0) {
-                // Cancelling a form is done by re-casting the same form spell
-                // For simplicity, just note that the server will handle it
-            }
+            if (gh && !game::isPreWotlk()) gh->leaveShapeshiftForm();
             return 0;
         }},
-                // GetShapeshiftFormCooldown is defined in the bootstrap, over
-                // GetShapeshiftFormInfo and GetSpellCooldown, because those are
-                // in two different files and it needs both. A stub here would
-                // be dead - the bootstrap runs after these are registered - and
-                // framexml_lua_override_check exists to catch exactly that.
+                {"GetShapeshiftFormCooldown", [](lua_State* L) -> int {
+            // A non-zero number or the usage line; the place has
+            // its fraction cut (control word | 0xc00 round the fistp), and a
+            // place on the bar answers its
+            // spell's cooldown by id (the bar's list -> the spell cooldown, as
+            // GetSpellCooldown), any other 0, 0, 1. It went by the form's
+            // name before, which finds another spell of that name.
+            const double asked = lua_isnumber(L, 1) ? lua_tonumber(L, 1) : 0.0;
+            if (asked == 0.0) return luaL_error(L, "Usage: GetShapeshiftFormCooldown(index)");
+            auto* gh = getGameHandler(L);
+            const long long index = static_cast<long long>(std::trunc(asked));
+            const auto spells = gh ? gh->stanceBarSpells() : std::vector<uint32_t>{};
+            if (index < 1 || static_cast<unsigned long long>(index) > spells.size()) {
+                lua_pushnumber(L, 0);
+                lua_pushnumber(L, 0);
+                lua_pushnumber(L, 1);
+                return 3;
+            }
+            return pushHistoryCooldown(L, gh->playerSpellCooldown(spells[static_cast<size_t>(index) - 1]));
+        }},
                 {"GetShapeshiftForm", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushnumber(L, gh ? gh->getShapeshiftFormId() : 0);
+            if (!gh) return luaReturnZero(L);
+            if (game::isPreWotlk()) {
+                lua_pushnumber(L, gh->getShapeshiftFormId());
+                return 1;
+            }
+            // The active form's place on the bar, not its form id. With a true
+            // argument, nothing while the form field is clear.
+            const uint8_t formField = gh->getShapeshiftFormId();
+            if (luaClientSwitchArg(L, 1, false) && formField == 0) return luaReturnZero(L);
+            const auto forms = gh->stanceBarSpells();
+            std::vector<bool> active;
+            active.reserve(forms.size());
+            for (const uint32_t form : forms) active.push_back(gh->formSpellInEffect(form));
+            lua_pushnumber(L, game::activeShapeshiftIndex(active, formField));
             return 1;
         }},
                 {"GetNumShapeshiftForms", [](lua_State* L) -> int {
-            // Return count based on player class
             auto* gh = getGameHandler(L);
             if (!gh) { return luaReturnZero(L); }
-            uint8_t classId = gh->getPlayerClass();
-            // Only the forms this character has actually learned, from the
-            // one table GetShapeshiftFormInfo and CastShapeshiftForm also read.
+            // The list GetShapeshiftFormInfo and CastShapeshiftForm also read.
             // The bar walks 1..this and asks the other two about each index, so
             // a count taken from a different list describes one form and casts
             // another.
-            lua_pushnumber(L, static_cast<double>(
-                game::knownShapeshiftForms(classId, gh->getKnownSpells()).size()));
+            lua_pushnumber(L, static_cast<double>(gh->stanceBarSpells().size()));
             return 1;
         }},
     };

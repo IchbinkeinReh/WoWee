@@ -29,14 +29,24 @@ struct TalentEntry {
     uint32_t prereqTalent[3] = {};
     uint8_t prereqRank[3] = {};
     uint8_t maxRank = 0;
+    /// Talent.dbc Flags: 0x1 is GetTalentInfo's isExceptional.
+    uint32_t flags = 0;
+    /// Talent.dbc RequiredSpellId (+0x50): a spell the talent asks to be known
+    /// first (ITEM_REQ_SKILL). 0 = none.
+    uint32_t requiredSpell = 0;
 };
 
 struct TalentTabEntry {
     uint32_t tabId = 0;
     std::string name;
     uint32_t classMask = 0;
+    /// The pet talent types it is the tree of (bit = CreatureFamily's
+    /// PetTalentType); zero for a class's tab.
+    uint32_t petTalentMask = 0;
     uint8_t orderIndex = 0;
     std::string backgroundFile;
+    /// SpellIcon.dbc row (field 18), the tab's icon.
+    uint32_t spellIconId = 0;
 };
 
 // ---- Spell / cast state ----
@@ -58,8 +68,18 @@ struct UnitCastState {
     uint32_t      spellId         = 0;
     float         timeRemaining   = 0.0f;
     float         timeTotal       = 0.0f;
-    bool          interruptible   = true;
     SpellCastType castType        = SpellCastType::OMNI;
+    /// The cast's target object: a unit or a game object, 0 without.
+    uint64_t      targetGuid      = 0;
+};
+
+// How a unit's cast last ended, where a cast bar has to tell: a failure or an
+// interrupt clears the cast, a channel update to 0 ends the channel where it
+// stands. A cast that finished says nothing - a plate runs its own bar to the
+// end. `serial` counts the endings.
+struct UnitCastEnd {
+    uint32_t serial        = 0;
+    bool     channelZeroed = false;
 };
 
 // ---- Equipment sets (WotLK) ----
@@ -73,15 +93,28 @@ struct EquipmentSetInfo {
 
 // ---- Inspection ----
 
+/// One slot of MSG_INSPECT_ARENA_TEAMS: the team's id and rating and season,
+/// then the inspected player's own games and rating on it. The name, size and
+/// banner are the team's query answer (SocialHandler::arenaTeamQuery).
 struct InspectArenaTeam {
-    uint32_t    teamId         = 0;
-    uint8_t     type           = 0;
-    uint32_t    weekGames      = 0;
-    uint32_t    weekWins       = 0;
-    uint32_t    seasonGames    = 0;
-    uint32_t    seasonWins     = 0;
+    uint32_t    teamId            = 0;
+    uint32_t    rating            = 0;
+    uint32_t    seasonGames       = 0;
+    uint32_t    seasonWins        = 0;
+    uint32_t    playerSeasonGames = 0;
+    uint32_t    personalRating    = 0;
+};
+
+/// SMSG_ARENA_TEAM_QUERY_RESPONSE: what the client caches for a team id
+/// (+0x04 name, +0x64 size, +0x68.. the banner).
+struct ArenaTeamQueryData {
     std::string name;
-    uint32_t    personalRating = 0;
+    uint32_t    size        = 0;
+    uint32_t    background  = 0;   ///< 0xAARRGGBB
+    uint32_t    emblem      = 0;
+    uint32_t    emblemColor = 0;
+    uint32_t    border      = 0;
+    uint32_t    borderColor = 0;
 };
 
 struct InspectResult {
@@ -96,11 +129,20 @@ struct InspectResult {
     uint8_t     activeTalentGroup = 0;
     std::array<uint32_t, 19> itemEntries{};
     std::array<uint16_t, 19> enchantIds{};
-    std::vector<InspectArenaTeam> arenaTeams;
-    /// The inspected player's own talents, as talent id -> rank, for their
-    /// active spec. The inspect talent tab draws from these; without them it
-    /// fell back to the viewer's own tree and attributed it to the target.
-    std::unordered_map<uint32_t, uint8_t> talentRanks;
+    /// By slot, a teamId of 0 for none sent.
+    std::array<InspectArenaTeam, 4> arenaTeams{};
+    /// The inspected player's own talents, as talent id -> rank, one list per
+    /// talent group - the same two lists SpellHandler keeps for the player.
+    /// The inspect talent tab draws from these; without them it fell back to
+    /// the viewer's own tree and attributed it to the target.
+    ///
+    /// Only the target's active group used to be kept, which was the whole of
+    /// the second list going missing: the packet carries a list for every group
+    /// the target has, and GetTalentTabInfo, GetTalentInfo and GetTalentPrereqs
+    /// all take the group they want as an argument, so browsing the target's
+    /// other spec asked for that list by number and got the active one's ranks
+    /// drawn under the other tree's tabs.
+    std::array<std::unordered_map<uint32_t, uint8_t>, 2> talentRanksByGroup{};
     uint8_t classId = 0;
 
     /// The honour tab, which arrives separately: MSG_INSPECT_HONOR_STATS is
@@ -137,6 +179,11 @@ struct ChannelMember {
     bool owner = false;
     bool moderator = false;
     bool muted = false;
+    /// Whether a name was found for that guid at all. The client sorts a
+    /// channel's roster by the names it resolves rather than by the order the
+    /// roster arrived, and a row it could not resolve sorts after every named
+    /// one rather than among them.
+    bool nameKnown = true;
 };
 
 // ---- Who ----
@@ -148,18 +195,26 @@ struct WhoEntry {
     uint32_t classId  = 0;
     uint32_t raceId   = 0;
     uint32_t zoneId   = 0;
+    uint8_t  gender   = 0;  ///< 0 male, 1 female (WotLK sends it; older ones do not)
 };
 
 // ---- Battleground ----
 
 struct BgQueueSlot {
     uint32_t queueSlot = 0;
+    /// The slot's record as the status brought it (BattlefieldStatusData::header).
+    uint64_t header = 0;
     uint32_t bgTypeId = 0;
     uint8_t arenaType = 0;
     uint32_t statusId = 0;
     uint32_t inviteTimeout = 80;
     uint32_t avgWaitTimeSec = 0;
     uint32_t timeInQueueSec = 0;
+    /// The two as the status packet carries them, in milliseconds (record
+    /// +0x2c, and +0x30 = the clock less the time waited); both zero unless the
+    /// slot is queued.
+    uint32_t avgWaitTimeMs = 0;
+    uint32_t timeInQueueMs = 0;
     // The level range comes with the status, so a queued battleground can say
     // what it is without the available-battleground list having arrived - that
     // list only turns up at a battlemaster, and the interface asks for the range
@@ -209,10 +264,14 @@ struct BgPlayerScore {
     std::vector<std::pair<std::string, uint32_t>> bgStats;
 };
 
+/// One arena team's line of MSG_PVP_LOG_DATA: three words, raw, as
+/// GetBattlefieldTeamInfo returns them - the cores write rating lost, rating
+/// gained and the matchmaker rating.
 struct ArenaTeamScore {
     std::string teamName;
-    uint32_t    ratingChange = 0;
-    uint32_t    newRating    = 0;
+    uint32_t    rating           = 0;
+    uint32_t    newRating        = 0;
+    uint32_t    matchmakerRating = 0;
 };
 
 struct BgScoreboardData {
@@ -221,6 +280,9 @@ struct BgScoreboardData {
     uint8_t winner = 0;
     bool isArena   = false;
     ArenaTeamScore arenaTeams[2];
+    /// Rows whose names are still being asked for: while any are, the board is
+    /// neither sorted nor announced.
+    uint32_t namesPending = 0;
 };
 
 struct BgPlayerPosition {
@@ -257,6 +319,10 @@ struct GuildBankLogEntry {
     uint32_t count = 0;       ///< stack size for items, copper for money
     uint8_t  otherTab = 0;    ///< a move's destination
     uint32_t secondsAgo = 0;
+    /// When it arrived (time), so its age is reckoned at the call: the client keeps
+    /// the line's time as now less its age and the log functions take time less
+    /// that.
+    int64_t  receivedAt = 0;
 };
 
 // ---- Guild petition ----
@@ -266,8 +332,16 @@ struct PetitionSignature {
     std::string playerName;
 };
 
+/// A petition as SMSG_PETITION_QUERY_RESPONSE has told of it.
+struct Petition {
+    uint64_t ownerGuid = 0;
+    std::string name;
+    bool isArena = false;
+};
+
 struct PetitionInfo {
-    uint64_t petitionGuid = 0;
+    uint64_t petitionGuid = 0;   ///< the charter
+    uint32_t petitionId = 0;
     uint64_t ownerGuid = 0;
     std::string guildName;
     uint32_t signatureCount = 0;
@@ -279,8 +353,30 @@ struct PetitionInfo {
     /// different heading and a different confirmation for each, and calling
     /// every charter a guild charter mislabels all three arena ones.
     bool isArena = false;
+    /// The record's last word (+0x13bc): 0 guild, 1 arena, anything else
+    /// "other"; CanSignPetition and OfferPetition test it too.
+    uint32_t charterType = 0;
+    /// The record's second word (+0x1114): GetPetitionInfo's maxSignatures, and
+    /// the count CanSignPetition stops at.
+    uint32_t signaturesMax = 9;
+    /// The record's body text (+0x110), GetPetitionInfo's third answer.
+    std::string bodyText;
+    /// The record's level bounds (+0x1130 / +0x1134): OfferPetition refuses a
+    /// target below / above them when they are set.
+    int32_t minLevel = 0;
+    int32_t maxLevel = 0;
     std::vector<PetitionSignature> signatures;
     bool showUI = false;
+    /// SMSG_PETITION_QUERY_RESPONSE has answered for this charter. The client
+    /// raises PETITION_SHOW only once it has, and once every signer's name is
+    /// known.
+    bool queried = false;
+    /// Signers' names asked for and not yet answered, found or not: the client
+    /// counts down on every answer.
+    uint32_t namesPending = 0;
+    /// SignPetition went for this charter; a charter closed unsigned is
+    /// declined.
+    bool signedHere = false;
 };
 
 /// One dungeon of an LFG role check: its id, and the type packed into the top
@@ -288,6 +384,16 @@ struct PetitionInfo {
 struct LfgRoleCheckDungeon {
     uint32_t dungeonId = 0;
     uint8_t typeId = 0;
+};
+
+/// One member of an LFG role check, as SMSG_LFG_ROLE_CHECK_UPDATE lists them:
+/// whether they have chosen yet, the roles chosen (1 leader, 2 tank, 4
+/// healer, 8 damage) and their level.
+struct LfgRoleCheckMember {
+    uint64_t guid = 0;
+    bool chosen = false;
+    uint32_t roles = 0;
+    uint8_t level = 0;
 };
 
 // ---- Ready check ----
@@ -313,10 +419,15 @@ struct GossipPoi {
     float    x     = 0.0f;
     float    y     = 0.0f;
     uint32_t icon  = 0;
-    uint32_t data  = 0;
+    uint32_t data  = 0;   ///< SMSG_GOSSIP_POI's importance
+    uint32_t flags = 0;   ///< SMSG_GOSSIP_POI's flags (0x2: drawn within the reach)
+    /// When it came, steady-clock milliseconds: the minimap keeps a gossip
+    /// point eight minutes.
+    uint64_t receivedMs = 0;
     // SMSG_QUEST_POI objective index. -2 means this is a normal
     // SMSG_GOSSIP_POI; -1 identifies the quest endpoint/turn-in POI.
     int32_t  questObjectiveIndex = -2;
+    uint32_t mapId = 0;   ///< a quest point's map
     std::string name;
     /// The outline the server sent, canonical, in order. x and y above are its
     /// centre; this is the shape the map shades when the quest is selected -
@@ -324,6 +435,10 @@ struct GossipPoi {
     /// rather than an area.
     std::vector<std::pair<float, float>> area;
 };
+/// A place of this quest's; a gossip's point has its importance where that has the quest.
+[[nodiscard]] inline bool isOfQuest(const GossipPoi& p, uint32_t questId) {
+    return p.questObjectiveIndex != -2 && p.data == questId;
+}
 
 // ---- Instance lockouts ----
 
@@ -334,10 +449,13 @@ struct LfgRewardItem {
     uint32_t count = 0;
 };
 struct LfgReward {
-    uint32_t dungeonId = 0;
+    uint32_t dungeonId = 0;     // the entry's low 24 bits
+    uint32_t entry = 0;         // as sent, the type in the high byte
     bool done = false;          // already claimed today
     uint32_t money = 0;
     uint32_t experience = 0;
+    uint32_t moneyVar = 0;      // record +0x1c
+    uint32_t experienceVar = 0; // record +0x20
     std::vector<LfgRewardItem> items;
 };
 
@@ -388,6 +506,11 @@ struct LfgCompletionReward {
     bool done = false;
     uint32_t money = 0;            ///< copper
     uint32_t xp = 0;
+    /// The strangers in the group and the money and experience paid per
+    /// stranger, which GetLFGCompletionReward hands the toast.
+    uint32_t strangers = 0;
+    uint32_t varMoney = 0;
+    uint32_t varXp = 0;
     std::vector<Item> items;
     bool valid = false;
 };
@@ -395,6 +518,13 @@ struct LfgCompletionReward {
 struct LfgDungeon {
     uint32_t id = 0;
     std::string name;
+    /// The flag column between difficulty and type (field 25). Three values in
+    /// this file: nought on the raid and zone rows, three on the dungeon, heroic
+    /// and random rows, and fifteen on the four holiday rows. Bit 2 of it is
+    /// what the client tests to decide a dungeon has one boss rather than a list
+    /// of them, and the rows carrying it are exactly the groupId 11 four - the
+    /// same set as `isHoliday` below.
+    uint32_t flags = 0;
     uint32_t minLevel = 0;
     uint32_t maxLevel = 0;
     uint32_t recLevel = 0;      // target level
@@ -424,7 +554,8 @@ enum class LfgTypeId : uint32_t {
 struct InstanceLockout {
     uint32_t mapId       = 0;
     uint32_t difficulty  = 0;
-    uint64_t resetTime   = 0;
+    uint64_t resetTime   = 0;      ///< when it resets, Unix seconds
+    uint64_t instanceId  = 0;
     bool     locked      = false;
     bool     extended    = false;
 };
@@ -470,6 +601,10 @@ struct ArenaTeamMember {
     uint32_t    seasonGames     = 0;
     uint32_t    seasonWins      = 0;
     uint32_t    personalRating  = 0;
+    /// The two floats the roster carries per member when its header byte is
+    /// set, zero when the server sends none.
+    float       gdfValue1       = 0.0f;
+    float       gdfValue2       = 0.0f;
 };
 
 struct ArenaTeamRoster {
@@ -489,10 +624,26 @@ struct LootRollEntry {
     uint32_t slot          = 0;
     uint32_t itemId        = 0;
     std::string itemName;
+    /// What the item rolled (+0x20, +0x24).
+    int32_t  randomPropertyId = 0;
+    uint32_t randomSuffix  = 0;
     uint8_t  itemQuality   = 0;
     uint32_t rollCountdownMs = 60000;
     uint8_t  voteMask      = 0xFF;
+    /// The stack rolled for (+0x28).
+    uint32_t itemCount     = 1;
+    /// Why need, greed and disenchant are not offered:
+    /// LOOT_ROLL_INELIGIBLE_REASON%d.
+    uint8_t  reasonNeed = 0, reasonGreed = 0, reasonDisenchant = 0;
     std::chrono::steady_clock::time_point rollStartedAt{};
+    /// START_LOOT_ROLL has been raised for it.
+    bool started = false;
+    /// Waiting for a frame: four rolls are up already (+0x41).
+    bool queued = false;
+    /// The player's choice went out: its window is down, but the roll is kept -
+    /// the Lua getters still answer for it - until the realm says who won or
+    /// that all passed.
+    bool answered = false;
 
     struct PlayerRollResult {
         std::string playerName;

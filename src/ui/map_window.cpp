@@ -3,6 +3,7 @@
 #include "addons/lua_api_helpers.hpp"
 #include "core/application.hpp"
 #include "core/config_paths.hpp"
+#include "game/grey_triviality.hpp"
 #include "game/game_handler.hpp"
 #include "game/quest_handler.hpp"
 #include "game/quest_objectives.hpp"
@@ -15,6 +16,7 @@
 #include "ui/interface_fonts.hpp"
 #include "ui/ui_manager.hpp"
 
+#include <new>
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_vulkan.h>
@@ -188,7 +190,11 @@ bool MapWindow::open(SDL_Window* gameWindow, rendering::Renderer* renderer,
         info.PipelineInfoMain.RenderPass = swapchain_->renderPass();
         info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
         info.CheckVkResultFn = [](VkResult err) {
-            if (err != VK_SUCCESS) LOG_ERROR("Map window ImGui Vulkan error: ", static_cast<int>(err));
+            if (err == VK_SUCCESS) return;
+            LOG_ERROR("Map window ImGui Vulkan error: ", static_cast<int>(err));
+            // As the main window's: out of memory stops here rather than
+            // writing into a buffer that was never made.
+            if (err == VK_ERROR_OUT_OF_HOST_MEMORY || err == VK_ERROR_OUT_OF_DEVICE_MEMORY) throw std::bad_alloc();
         };
         ImGui_ImplVulkan_Init(&info);
         ImGui::SetCurrentContext(previous);
@@ -218,7 +224,7 @@ void MapWindow::close() {
 
     // Nothing of this window's may still be in flight: its pipelines, its
     // textures and its swapchain images are about to go.
-    if (ctx_ && ctx_->getDevice() != VK_NULL_HANDLE) vkDeviceWaitIdle(ctx_->getDevice());
+    if (ctx_ && ctx_->getDevice() != VK_NULL_HANDLE) ::wowee::rendering::deviceWaitIdle(ctx_->getDevice());
 
     if (imgui_) {
         ImGuiContext* previous = ImGui::GetCurrentContext();
@@ -356,15 +362,14 @@ namespace {
 
 /// The colour the game gives a quest's title for a player of this level: red
 /// well above them, orange above, yellow near, green below, grey once it
-/// gives nothing. GetQuestDifficultyColor's bands, and the server's own grey
-/// line (questIsTrivial).
+/// gives nothing. GetQuestDifficultyColor's bands.
 ImVec4 questDifficultyColour(int questLevel, int playerLevel) {
     if (questLevel <= 0 || playerLevel <= 0) return ImVec4(1.0f, 0.82f, 0.0f, 1.0f);
     const int diff = questLevel - playerLevel;
     if (diff >= 5) return ImVec4(1.0f, 0.1f, 0.1f, 1.0f);
     if (diff >= 3) return ImVec4(1.0f, 0.5f, 0.25f, 1.0f);
     if (diff >= -2) return ImVec4(1.0f, 0.82f, 0.0f, 1.0f);
-    if (addons::questIsTrivial(playerLevel, questLevel)) return ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+    if (game::triviality::questIsGrey(playerLevel, questLevel)) return ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
     return ImVec4(0.25f, 0.75f, 0.25f, 1.0f);
 }
 
@@ -488,6 +493,7 @@ void MapWindow::record(VkCommandBuffer cmd) {
     map_->compositePass(cmd);
     swapchain_->record(cmd, kBackground, [this](VkCommandBuffer c) {
         ContextScope scope(imgui_);
+        rendering::updateImGuiTextures(ImGui::GetDrawData());
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), c);
     });
 }

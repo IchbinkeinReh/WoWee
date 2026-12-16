@@ -82,22 +82,6 @@ inline bool isWeaponInventoryType(uint8_t inventoryType) {
     }
 }
 
-/// Whether an item of this INVTYPE swings from the off hand.
-///
-/// Two INVTYPEs go in the off-hand slot and only these two are weapons: 13,
-/// which is any one-hander and may be equipped in either hand, and 22, which
-/// is the off-hand-only weapon. 23 is the held-in-off-hand book or orb and 14
-/// is a shield; neither swings.
-///
-/// 22 was read as the book for a while - the name is close and the comment on
-/// it said so - and the cost was dual wielding. Both places that ask this
-/// tested 13 alone, so an off-hand-only weapon left the character with no
-/// off-hand attack animation and, until the main hand was drawn, no reason to
-/// unsheathe.
-inline bool isOffHandWeaponInventoryType(uint8_t inventoryType) {
-    return inventoryType == InvType::ONE_HAND || inventoryType == InvType::OFF_HAND;
-}
-
 /// The equipped slots an item of this INVTYPE should be compared against, in
 /// the order to try them.
 ///
@@ -183,6 +167,9 @@ struct ItemDef {
     // A BoE item is bindType==2 but only prompts on equip while this is false; once the
     // server sets the soulbound bit (on equip), it is already bound and must not prompt.
     bool soulbound = false;
+    /// Gift-wrapped (ITEM_FIELD_FLAGS 0x8): it sounds as a wrapped gift on the
+    /// cursor, not as the item inside.
+    bool wrapped = false;
 
     /// Would equipping this bind it to the player?
     ///
@@ -212,6 +199,16 @@ struct ItemDef {
     // Exact server object identity for this displayed inventory slot. Item IDs
     // are not unique and must never be used to guess destructive operations.
     uint64_t guid = 0;
+};
+
+/// One row of a vendor's buyback tab: the item sold, and the inventory slot
+/// CMSG_BUYBACK_ITEM names it by (74..85) - server identity, not the row the
+/// tab shows it in. Shared by InventoryHandler and GameHandler.
+struct BuybackItem {
+    uint64_t itemGuid = 0;
+    ItemDef item;
+    uint32_t count = 1;
+    uint32_t wireSlot = 0;
 };
 
 struct ItemSlot {
@@ -251,6 +248,63 @@ public:
     /// as one and the client's own counters read it as none. A reagent could
     /// be in the bags and missing from the crafting check at the same time.
     [[nodiscard]] uint32_t countItem(uint32_t itemId) const;
+
+    /// Each item the client's own searches walk: the equipment and the bags
+    /// worn, the backpack, what each worn bag holds and the keyring - not the
+    /// bank.
+    template <typename F>
+    void forEachCarried(F&& fn) const {
+        for (const auto& s : equipment)
+            if (!s.empty()) fn(s.item);
+        for (const auto& s : backpack)
+            if (!s.empty()) fn(s.item);
+        for (int b = 0; b < NUM_BAG_SLOTS; ++b)
+            for (int i = 0; i < getBagSize(b); ++i)
+                if (const auto& s = getBagSlot(b, i); !s.empty()) fn(s.item);
+        for (const auto& s : keyring_)
+            if (!s.empty()) fn(s.item);
+    }
+    /// What the client counts: those and the bank - its slots, the bags in it
+    /// and what they hold - leaving out a broken item, one with durability to
+    /// lose and none left.
+    template <typename F>
+    void forEachOwned(F&& fn) const {
+        auto unbroken = [&](const ItemDef& d) {
+            if (d.maxDurability == 0 || d.curDurability != 0) fn(d);
+        };
+        forEachCarried(unbroken);
+        forEachBanked(unbroken);
+    }
+    /// The bank's slots, the bags in them and what those hold.
+    template <typename F>
+    void forEachBanked(F&& fn) const {
+        auto take = [&](const ItemSlot& s) {
+            if (!s.empty()) fn(s.item);
+        };
+        for (const auto& s : bankSlots_) take(s);
+        for (int b = 0; b < BANK_BAG_SLOTS; ++b) {
+            take(getBankBagItem(b));
+            for (int i = 0; i < getBankBagSize(b); ++i) take(getBankBagSlot(b, i));
+        }
+    }
+    /// The reagent "item" -2 a spell names for "a free bag slot" (Create
+    /// Healthstone, quest combines): the client answers it.
+    static constexpr uint32_t kFreeSlotReagent = 0xFFFFFFFEu;
+    /// The empty slots of the backpack and of the bags worn that are containers
+    /// (Item.dbc class 1, profession bags too - not a quiver).
+    [[nodiscard]] uint32_t freeBagSlots() const;
+    void setBagQuiver(int bagIndex, bool quiver);
+
+    /// How many of the item those hold, an occupied slot being at least one;
+    /// for -2 the free bag slots (T473).
+    [[nodiscard]] uint32_t countCarried(uint32_t itemId) const {
+        if (itemId == kFreeSlotReagent) return freeBagSlots();
+        uint32_t n = 0;
+        forEachCarried([&](const ItemDef& d) {
+            if (d.itemId == itemId) n += d.stackCount > 0 ? d.stackCount : 1;
+        });
+        return n;
+    }
 
     // Equipment
     [[nodiscard]] const ItemSlot& getEquipSlot(EquipSlot slot) const;
@@ -371,6 +425,7 @@ private:
     struct BagData {
         int size = 0;
         bool special = false;  // Quiver/ammo pouch/profession bag - restricted contents
+        bool quiver = false;   // Item.dbc class 11: not a container
         ItemSlot bagItem;  // The bag item itself (for icon/name/tooltip)
         std::array<ItemSlot, MAX_BAG_SIZE> slots{};
     };

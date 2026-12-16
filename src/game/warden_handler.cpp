@@ -141,6 +141,14 @@ void WardenHandler::registerOpcodes(DispatchTable& table) {
 // ---------------------------------------------------------------------------
 
 void WardenHandler::reset() {
+    // A response still being built answers the session that just ended; sent
+    // on the next one it would go out under that session's keys. Waited for
+    // first: it reads the module image and WoW.exe image freed below.
+    if (wardenResponsePending_) {
+        wardenPendingEncrypted_.wait();
+        wardenPendingEncrypted_ = {};
+        wardenResponsePending_ = false;
+    }
     requiresWarden_ = false;
     wardenGateSeen_ = false;
     wardenGateElapsed_ = 0.0f;
@@ -154,13 +162,6 @@ void WardenHandler::reset() {
     wardenModuleSize_ = 0;
     wardenModuleData_.clear();
     wardenLoadedModule_.reset();
-    // A response still being built answers the session that just ended; sent
-    // on the next one it would go out under that session's keys.
-    if (wardenResponsePending_) {
-        wardenPendingEncrypted_.wait();
-        wardenPendingEncrypted_ = {};
-        wardenResponsePending_ = false;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -611,7 +612,10 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
             // encrypts and sends what comes back.
             if (wardenRequestHasCodeScan(decrypted, wardenCheckOpcodes_) && !wardenResponsePending_) {
                 LOG_DEBUG("Warden: PAGE_A/PAGE_B detected - building response async to avoid main-loop stall");
-                wardenPendingEncrypted_ = std::async(std::launch::async, [decrypted, ctx]() {
+                // The module is held by the task too: ctx.moduleImage points
+                // into it, and a reset or a new module must not free it mid-scan.
+                wardenPendingEncrypted_ = std::async(std::launch::async,
+                                                     [decrypted, ctx, module = wardenLoadedModule_]() {
                     return buildWardenCheckResponse(decrypted, ctx, "async");
                 });
                 wardenResponsePending_ = true;

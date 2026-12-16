@@ -1,5 +1,13 @@
 #include "ui/ui_manager.hpp"
+#include "ui/stream_progress.hpp"
+#include "core/platform.hpp"
+#include "ui/safe_area.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <new>
+#include <cstdlib>
 #include <cstring>
+#include <optional>
 #include "pipeline/asset_manager.hpp"
 #include "ui/imgui_theme.hpp"
 #include "ui/interface_fonts.hpp"
@@ -13,10 +21,13 @@
 #include <chrono>
 #include "core/window.hpp"
 #include "core/application.hpp"
+#include "core/input.hpp"
 #include "core/logger.hpp"
 #include "auth/auth_handler.hpp"
 #include "game/game_handler.hpp"
 #include "rendering/vk_context.hpp"
+#include "rendering/imgui_blend.hpp"
+#include "ui/ui_texture_load.hpp"
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_vulkan.h>
@@ -30,11 +41,30 @@ UIManager::UIManager() {
     // Before any asset system exists, which is the state it is there for.
     firstRunScreen = std::make_unique<FirstRunScreen>();
 #endif
+    dataFolderScreen = std::make_unique<DataFolderScreen>();
     authScreen = std::make_unique<AuthScreen>();
     realmScreen = std::make_unique<RealmScreen>();
     characterCreateScreen = std::make_unique<CharacterCreateScreen>();
     characterScreen = std::make_unique<CharacterScreen>();
     gameScreen = std::make_unique<GameScreen>();
+    // The login card's gear and the character list's Settings button open
+    // the game's own settings window - every tab and row the world has, one
+    // implementation (user 2026-12-05) - drawn over them by render() through
+    // GameScreen::renderPreWorldSettings. The values are the in-game pages',
+    // with their ranges and side effects, saved to the one file; what needs
+    // the world takes effect when it is entered (GameScreen re-reads the file
+    // and applies it then).
+    const auto openSettings = [gs = gameScreen.get()] { gs->openSettings(); };
+    const auto settingsShown = [gs = gameScreen.get()] { return gs->settingsWindowShown(); };
+    characterScreen->setSettingsWindow(openSettings, settingsShown);
+    AuthScreen::SettingsAccess access;
+    access.open = openSettings;
+    access.shown = settingsShown;
+    access.set = [gs = gameScreen.get()](const std::string& key, const std::string& value) {
+        return gs->getSettingsPanel().setSettingValue(key, value);
+    };
+    access.save = [gs = gameScreen.get()] { gs->saveSettings(); };
+    authScreen->setSettingsAccess(std::move(access));
 }
 
 UIManager::~UIManager() = default;
@@ -50,7 +80,7 @@ namespace {
 /// too small to read and far too small to hit.
 ///
 /// 1.0 everywhere else, where the layouts are already the right size.
-#ifdef __ANDROID__
+#ifdef WOWEE_MOBILE
 /// The shortest the interface can be, in the units its layouts are written in.
 ///
 /// The client's dialogs are sized in pixels against a desktop monitor, and the
@@ -61,8 +91,41 @@ namespace {
 constexpr float kMinLogicalHeight = 620.0f;
 #endif
 
-float interfaceScale([[maybe_unused]] SDL_Window* window) {
-#ifdef __ANDROID__
+/// What the display covers at each edge - a notch, rounded corners, the home
+/// indicator or gesture bar - in window units. Zero everywhere on a desktop.
+safe_area::Insets measureSafeArea(SDL_Window* window) {
+    safe_area::Insets insets;
+    if (window) {
+        SDL_Rect safe{};
+        int winW = 0, winH = 0;
+        if (SDL_GetWindowSafeArea(window, &safe) && SDL_GetWindowSize(window, &winW, &winH) &&
+            safe.w > 0 && safe.h > 0) {
+            insets.left = static_cast<float>(safe.x);
+            insets.top = static_cast<float>(safe.y);
+            insets.right = static_cast<float>(winW - safe.x - safe.w);
+            insets.bottom = static_cast<float>(winH - safe.y - safe.h);
+        }
+    }
+    // A test hook (with WOWEE_AUTO_LUA only): WOWEE_TEST_SAFE_AREA="l,r,t,b"
+    // stands in for a notch on a desktop, so a scripted run can see what
+    // keeps clear of one.
+    static const std::optional<safe_area::Insets> fake = []() -> std::optional<safe_area::Insets> {
+        const char* lua = std::getenv("WOWEE_AUTO_LUA");
+        const char* v = std::getenv("WOWEE_TEST_SAFE_AREA");
+        if (!lua || !*lua || !v || !*v) return std::nullopt;
+        safe_area::Insets in;
+        if (std::sscanf(v, "%f,%f,%f,%f", &in.left, &in.right, &in.top, &in.bottom) != 4) return std::nullopt;
+        return in;
+    }();
+    if (fake) insets = *fake;
+    return insets;
+}
+
+/// The panels are laid out in the safe area, so the height they have is the
+/// window's less what the display covers at the top and the bottom.
+float interfaceScale([[maybe_unused]] SDL_Window* window,
+                     [[maybe_unused]] const safe_area::Insets& insets) {
+#ifdef WOWEE_MOBILE
     // SDL3 dropped SDL_GetDisplayDPI and answers with a content scale
     // instead, which is the same number this was deriving: dpi over
     // Android's 160 baseline is what the platform already calls 1x.
@@ -79,6 +142,7 @@ float interfaceScale([[maybe_unused]] SDL_Window* window) {
     if (window) {
         SDL_GetWindowSize(window, nullptr, &height);
     }
+    height -= static_cast<int>(insets.top + insets.bottom);
     if (height > 0) {
         density = std::min(density, static_cast<float>(height) / kMinLogicalHeight);
     }
@@ -100,8 +164,18 @@ bool UIManager::initialize(core::Window* win) {
         return false;
     }
 
-    // Initialize ImGui
+    // Initialize ImGui. Its allocations throw std::bad_alloc when there is no
+    // memory, as the rest of the client's do, rather than hand back null: the
+    // font atlas copied its glyphs into the null a full job limit gave it and
+    // the client was gone, where an exception goes back to the login screen.
     IMGUI_CHECKVERSION();
+    ImGui::SetAllocatorFunctions(
+        [](size_t size, void*) -> void* {
+            void* p = std::malloc(size);
+            if (!p && size != 0) throw std::bad_alloc();
+            return p;
+        },
+        [](void* p, void*) { std::free(p); });
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
@@ -110,11 +184,16 @@ bool UIManager::initialize(core::Window* win) {
     // The look, shared with the asset manager so the two agree.
     ImGuiStyle& style = ImGui::GetStyle();
     ui::applyWoweeStyle(style);
+    // Kept unscaled, so a later rescale scales from it once rather than
+    // compounding: ScaleAllSizes truncates every size, and scaling the scaled
+    // style by a ratio lost a pixel each time the display changed and back.
+    baseStyle_ = style;
 
     // Padding, rounding, scrollbars and the rest, before the backend starts.
     // Fonts are scaled where the atlas is built, so they stay crisp rather than
     // being magnified from a desktop-sized atlas.
-    interfaceScale_ = interfaceScale(window->getSDLWindow());
+    lastInsets_ = measureSafeArea(window->getSDLWindow());
+    interfaceScale_ = interfaceScale(window->getSDLWindow(), lastInsets_);
     appliedScale_ = interfaceScale_;
     if (const float scale = interfaceScale_; scale > 1.0f) {
         style.ScaleAllSizes(scale);
@@ -123,7 +202,15 @@ bool UIManager::initialize(core::Window* win) {
 
     // Initialize ImGui for SDL2 + Vulkan
     ImGui_ImplSDL3_InitForVulkan(window->getSDLWindow());
+    initVulkanBackend(vkCtx);
 
+    imguiInitialized = true;
+
+    LOG_INFO("UI manager initialized successfully (Vulkan)");
+    return true;
+}
+
+void UIManager::initVulkanBackend(rendering::VkContext* vkCtx) {
     ImGui_ImplVulkan_InitInfo initInfo{};
     initInfo.ApiVersion = VK_API_VERSION_1_1;
     initInfo.Instance = vkCtx->getInstance();
@@ -139,17 +226,48 @@ bool UIManager::initialize(core::Window* win) {
     // almost nothing there and costs fill rate at the sample count the scene uses.
     initInfo.PipelineInfoMain.RenderPass = vkCtx->getOverlayRenderPass();
     initInfo.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    // Out of memory the backend carried on into a buffer it could not make
+    // and copied the frame's vertices into a null mapping - the client gone
+    // at endFrame. It stops there instead, as an allocation that fails does
+    // (Application::leaveWorldOutOfMemory).
     initInfo.CheckVkResultFn = [](VkResult err) {
-        if (err != VK_SUCCESS)
-            LOG_ERROR("ImGui Vulkan error: ", static_cast<int>(err));
+        if (err == VK_SUCCESS) return;
+        LOG_ERROR("ImGui Vulkan error: ", static_cast<int>(err));
+        if (err == VK_ERROR_OUT_OF_HOST_MEMORY || err == VK_ERROR_OUT_OF_DEVICE_MEMORY) throw std::bad_alloc();
     };
 
     ImGui_ImplVulkan_Init(&initInfo);
+    rendering::initImGuiBlend(vkCtx);
+}
 
-    imguiInitialized = true;
+void UIManager::releaseGpu() {
+    if (!imguiInitialized || gpuReleased_) return;
+    // The screens' own pictures first, while the backend some of them were
+    // registered with is still there to take them back.
+    if (authScreen) authScreen->releaseGpu();
+    if (characterScreen) characterScreen->releasePreview();
+    if (characterCreateScreen) characterCreateScreen->releasePreview();
+    // The context's, freed with its UI textures; uploaded again when next drawn.
+    gloveCursor_ = VK_NULL_HANDLE;
+    gloveCursorFailed_ = false;
 
-    LOG_INFO("UI manager initialized successfully (Vulkan)");
-    return true;
+    // The backend only. The ImGui context, its windows and the font atlas's
+    // pixels stay: the atlas texture is the backend's, and ImGui asks the
+    // next backend to make it again.
+    rendering::shutdownImGuiBlend();
+    ImGui_ImplVulkan_Shutdown();
+    gpuReleased_ = true;
+    LOG_WARNING("UI released its Vulkan resources");
+}
+
+void UIManager::restoreGpu() {
+    if (!imguiInitialized || !gpuReleased_) return;
+    auto* vkCtx = window ? window->getVkContext() : nullptr;
+    if (!vkCtx) return;
+    initVulkanBackend(vkCtx);
+    gpuReleased_ = false;
+    if (characterCreateScreen) characterCreateScreen->restorePreview();
+    LOG_WARNING("UI rebuilt its Vulkan resources");
 }
 
 void UIManager::loadInterfaceFont(const std::string& dataRoot,
@@ -207,7 +325,10 @@ void UIManager::loadInterfaceFont(const std::string& dataRoot,
         }
         if (!at.empty() && fs::is_directory(at, ec)) { fontDir = at; break; }
     }
-    if (fontDir.empty()) {
+    // The client's archives hold the fonts where no folder does: the faces
+    // are read from them (addFromArchive below).
+    const bool fromArchives = fontDir.empty() && assets && assets->isMpqMode();
+    if (fontDir.empty() && !fromArchives) {
         // Said out loud: the client still runs, in a face that is not the
         // game's, and nothing else reports why.
         LOG_WARNING("No interface fonts under ", dataRoot,
@@ -236,6 +357,7 @@ void UIManager::loadInterfaceFont(const std::string& dataRoot,
     // Case is not agreed on here either, so look for the file rather than
     // assuming the spelling the manifest happens to use.
     auto resolve = [&](const char* name) {
+        if (fontDir.empty()) return fs::path();
         fs::path file = fontDir / name;
         if (fs::exists(file, ec)) return file;
         for (const auto& entry : fs::directory_iterator(fontDir, ec)) {
@@ -423,17 +545,51 @@ void UIManager::loadInterfaceFont(const std::string& dataRoot,
                                            dst->LegacySize, &cfg);
         }
     }
+    // Loaded after frames were drawn - the game data came from a streaming
+    // server started on the data screen rather than at startup - ImGui had
+    // put its built-in face in first by then, and the first face is the one
+    // everything without an opinion is drawn in. The client's face is made
+    // the default instead, as being first makes it at startup.
+    if (loaded > 0 && firstNewFont > 0 && firstNewFont < io.Fonts->Fonts.Size &&
+        io.FontDefault == nullptr && ImGui::GetFrameCount() > 0) {
+        io.FontDefault = io.Fonts->Fonts[firstNewFont];
+    }
     if (loaded > 0) interfaceFontsLoaded_ = true;
+
+    // An addon's own face, as it is asked for, with the same others under it.
+    setInterfaceFaceLoader([this, interfaceFontConfig, kAtlasSize](const std::vector<uint8_t>& file) -> ImFont* {
+        ImFontAtlas* atlas = ImGui::GetCurrentContext() ? ImGui::GetIO().Fonts : nullptr;
+        if (!atlas) return nullptr;
+        void* owned = IM_ALLOC(file.size());
+        std::memcpy(owned, file.data(), file.size());
+        ImFontConfig cfg = interfaceFontConfig(fontEmSizeScale(file.data(), file.size()));
+        cfg.FontDataOwnedByAtlas = true;
+        ImFont* font = atlas->AddFontFromMemoryTTF(owned, static_cast<int>(file.size()), kAtlasSize, &cfg);
+        for (std::vector<uint8_t>* under : {&cjkFontData_, &hangulFontData_}) {
+            if (!font || under->empty()) continue;
+            ImFontConfig merged = interfaceFontConfig(fontEmSizeScale(under->data(), under->size()));
+            merged.MergeMode = true;
+            merged.DstFont = font;
+            merged.FontDataOwnedByAtlas = false;
+            atlas->AddFontFromMemoryTTF(under->data(), static_cast<int>(under->size()), font->LegacySize, &merged);
+        }
+        return font;
+    });
 }
 
 void UIManager::shutdown() {
     if (imguiInitialized) {
         auto* vkCtx = window ? window->getVkContext() : nullptr;
-        if (vkCtx) {
-            vkDeviceWaitIdle(vkCtx->getDevice());
+        if (vkCtx && vkCtx->getDevice() != VK_NULL_HANDLE) {
+            ::wowee::rendering::deviceWaitIdle(vkCtx->getDevice());
         }
 
-        ImGui_ImplVulkan_Shutdown();
+        // Already gone when a rebuild after a lost device did not come back.
+        if (!gpuReleased_) {
+            rendering::shutdownImGuiBlend();
+            ImGui_ImplVulkan_Shutdown();
+        }
+        gpuReleased_ = false;
         ImGui_ImplSDL3_Shutdown();
         ImGui::DestroyContext();
         imguiInitialized = false;
@@ -444,13 +600,60 @@ void UIManager::shutdown() {
 void UIManager::update([[maybe_unused]] float deltaTime) {
     if (!imguiInitialized) return;
 
+    // The display's safe area for the panels and for UIParent: the whole
+    // window everywhere but a phone with a notch or a cutout. Measured before
+    // the frame opens, so a change rescales the style before anything is
+    // drawn with it.
+    const safe_area::Insets insets = measureSafeArea(window ? window->getSDLWindow() : nullptr);
+    if (insets.left != lastInsets_.left || insets.right != lastInsets_.right ||
+        insets.top != lastInsets_.top || insets.bottom != lastInsets_.bottom) {
+        refreshInterfaceScale();
+    }
+
     // Start ImGui frame
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplSDL3_NewFrame();
+    // With the window focused the backend puts the device's pointer over what
+    // the events said; one held from elsewhere stays where it was put.
+    if (const auto held = core::Input::getInstance().virtualMousePosition()) {
+        ImGui::GetIO().AddMousePosEvent(held->x, held->y);
+    }
     ImGui::NewFrame();
+
+    safe_area::set(insets);
+}
+
+void UIManager::refreshInterfaceScale() {
+    if (!window || !ImGui::GetCurrentContext()) return;
+    lastInsets_ = measureSafeArea(window->getSDLWindow());
+    const float scale = interfaceScale(window->getSDLWindow(), lastInsets_);
+    if (std::abs(scale - appliedScale_) < 0.01f) return;
+    ImGuiStyle& style = ImGui::GetStyle();
+    // The sizes from the unscaled style, once, at this scale times the Window
+    // scale setting the settings panel has applied over it (it keeps that in
+    // FontGlobalScale). Colours, the opacity and the font sizes stay as they
+    // are; only the sizes ScaleAllSizes touches come from the copy.
+    ImGuiStyle scaled = baseStyle_;
+    const float windowScale = ImGui::GetIO().FontGlobalScale > 0.0f ? ImGui::GetIO().FontGlobalScale : 1.0f;
+    scaled.ScaleAllSizes(scale * windowScale);
+    std::copy(std::begin(style.Colors), std::end(style.Colors), std::begin(scaled.Colors));
+    scaled.Alpha = style.Alpha;
+    scaled.DisabledAlpha = style.DisabledAlpha;
+    scaled.FontSizeBase = style.FontSizeBase;
+    scaled.FontScaleMain = style.FontScaleMain;
+    // The text from the scale the font atlas was built at: the atlas stays,
+    // and is drawn at the new size.
+    scaled.FontScaleDpi = scale / interfaceScale_;
+    style = scaled;
+    LOG_WARNING("Interface rescaled from ", appliedScale_, " to ", scale,
+                " for the display (", window->getWidth(), "x", window->getHeight(),
+                ", safe area insets ", lastInsets_.left, ",", lastInsets_.right, ",",
+                lastInsets_.top, ",", lastInsets_.bottom, ")");
+    appliedScale_ = scale;
 }
 
 void UIManager::render(core::AppState appState, auth::AuthHandler* authHandler, game::GameHandler* gameHandler) {
+    if (gameScreen) gameScreen->saveSettingsDue();
     if (!imguiInitialized) return;
 
     // Two ~150-200ms spikes land here every launch, before login. Decoding the
@@ -480,6 +683,10 @@ void UIManager::render(core::AppState appState, auth::AuthHandler* authHandler, 
             if (authScreen) authScreen->drawBackdrop();
             if (firstRunScreen) firstRunScreen->render();
 #endif
+            break;
+        case core::AppState::DATA_FOLDER:
+            if (authScreen) authScreen->drawBackdrop();
+            if (dataFolderScreen) dataFolderScreen->render();
             break;
         case core::AppState::AUTHENTICATION:
             if (authHandler) {
@@ -536,6 +743,53 @@ void UIManager::render(core::AppState appState, auth::AuthHandler* authHandler, 
             break;
     }
 
+    // The game's settings window over the two screens that open it (the login
+    // card's gear, the character list's Settings button): the world's own
+    // window, every tab and row. After the screen, so it is drawn over it.
+    if (appState == core::AppState::AUTHENTICATION || appState == core::AppState::CHARACTER_SELECTION) {
+        if (gameScreen) gameScreen->renderPreWorldSettings();
+    }
+
+    // The streaming data mode's fetch on the screens before the world: the
+    // character screen's models come from the server too.
+    if (appState != core::AppState::IN_GAME) {
+        const ImVec2 display = ImGui::GetIO().DisplaySize;
+        drawStreamProgress(ImGui::GetForegroundDrawList(), display.x, display.y);
+    } else {
+        // In the world only when the server fails: the holes it leaves
+        // (no ground, no models) need a reason on screen.
+        const ImVec2 display = ImGui::GetIO().DisplaySize;
+        drawStreamFailure(ImGui::GetForegroundDrawList(), display.x, display.y, /*top=*/true);
+    }
+}
+
+void UIManager::drawGloveCursor() {
+    if (!cursorAssets_ || !window || gloveCursorFailed_) return;
+    // Anything that asked for another pointer - a text caret, a link's hand, a
+    // cursor drawn from the world - keeps it.
+    if (ImGui::GetMouseCursor() != ImGuiMouseCursor_Arrow) return;
+    // Not while the mouse turns the camera: the pointer is hidden then.
+    SDL_Window* sdlWindow = window->getSDLWindow();
+    if (sdlWindow && SDL_GetWindowRelativeMouseMode(sdlWindow)) return;
+    const ImVec2 at = ImGui::GetIO().MousePos;
+    if (at.x < -1000.0f || at.y < -1000.0f) return;  // outside the window
+
+    if (!gloveCursor_) {
+        ui::UiTextureLoad why = ui::UiTextureLoad::Ok;
+        gloveCursor_ = ui::uploadUiTextureFromBlp(
+            cursorAssets_, "Interface\\Cursor\\Point.blp", window, &why);
+        if (!gloveCursor_) {
+            // Said once, and the system arrow stays.
+            gloveCursorFailed_ = true;
+            LOG_WARNING("Pointer art Interface\\Cursor\\Point.blp did not load (",
+                        static_cast<int>(why), ") - the system pointer stays");
+            return;
+        }
+    }
+    ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+    constexpr float kSize = 32.0f;
+    ImGui::GetForegroundDrawList()->AddImage(
+        (ImTextureID)(uintptr_t)gloveCursor_, at, ImVec2(at.x + kSize, at.y + kSize));
 }
 
 void UIManager::finishImGuiFrame() {
@@ -574,20 +828,14 @@ void UIManager::finishImGuiFrame() {
         textInputUp_ = wantsText;
     }
 
+    if (screenFade_ > 0.0f) {
+        const ImVec2 size = ImGui::GetIO().DisplaySize;
+        const auto a = static_cast<int>(std::clamp(screenFade_, 0.0f, 1.0f) * 255.0f + 0.5f);
+        ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(0.0f, 0.0f), size, IM_COL32(0, 0, 0, a));
+    }
+    drawGloveCursor();
+    if (foregroundOverlay_) foregroundOverlay_();
     ImGui::Render();
-}
-
-void UIManager::refreshInterfaceScale() {
-    if (!window || !ImGui::GetCurrentContext()) return;
-    const float scale = interfaceScale(window->getSDLWindow());
-    if (std::abs(scale - appliedScale_) < 0.01f) return;
-    ImGuiStyle& style = ImGui::GetStyle();
-    // From what is applied, so the sizes never compound, and the text from the
-    // scale the atlas was built at.
-    style.ScaleAllSizes(scale / appliedScale_);
-    style.FontScaleDpi = scale / interfaceScale_;
-    LOG_WARNING("Interface rescaled from ", appliedScale_, " to ", scale, " for the new display");
-    appliedScale_ = scale;
 }
 
 void UIManager::processEvent(const SDL_Event& event) {

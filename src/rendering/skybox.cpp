@@ -1,4 +1,5 @@
 #include "rendering/skybox.hpp"
+#include "rendering/depth_convention.hpp"
 #include "rendering/sky_system.hpp"
 #include "rendering/vk_context.hpp"
 #include "rendering/vk_shader.hpp"
@@ -11,15 +12,27 @@
 namespace wowee {
 namespace rendering {
 
-// Push constant struct - must match skybox.frag.glsl layout
+// Push constant struct - must match skybox.frag.glsl layout The client's sky
+// dome rows, top to horizon: ch2..ch7.
 struct SkyPushConstants {
-    glm::vec4 zenithColor;    // DBC skyTopColor
-    glm::vec4 midColor;       // DBC skyMiddleColor
-    glm::vec4 horizonColor;   // DBC skyBand1Color
-    glm::vec4 fogColor;       // DBC skyBand2Color / fogColor blend
-    glm::vec4 sunDirAndTime;  // xyz = sun direction, w = timeOfDay
+    glm::vec4 skyTop;      // ch2
+    glm::vec4 skyMiddle;   // ch3
+    glm::vec4 skyBand1;    // ch4
+    glm::vec4 skyBand2;    // ch5
+    glm::vec4 skySmog;     // ch6
+    glm::vec4 skyFog;      // ch7, the fog colour
 };
-static_assert(sizeof(SkyPushConstants) == 80, "SkyPushConstants size mismatch");
+static_assert(sizeof(SkyPushConstants) == 96, "SkyPushConstants size mismatch");
+
+// The dome is added on over what is already there: the stars, the sun and the
+// moons are drawn first into the cleared sky and the dome's colour goes on top
+// of them. The alpha channel is written as before.
+static VkPipelineColorBlendAttachmentState domeBlend() {
+    VkPipelineColorBlendAttachmentState state = PipelineBuilder::blendAdditive();
+    state.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    state.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    return state;
+}
 
 Skybox::Skybox() = default;
 
@@ -44,7 +57,7 @@ bool Skybox::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout) {
     VkPushConstantRange pushRange{};
     pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     pushRange.offset = 0;
-    pushRange.size = sizeof(SkyPushConstants);  // 80 bytes
+    pushRange.size = sizeof(SkyPushConstants);  // 96 bytes
 
     // Create pipeline layout with perFrameLayout (set 0) + push constants
     pipelineLayout = createPipelineLayout(device, {perFrameLayout}, {pushRange});
@@ -62,8 +75,8 @@ bool Skybox::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout) {
         .setVertexInput({}, {})
         .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
         .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
-        .setDepthTest(true, false, VK_COMPARE_OP_LESS_OR_EQUAL)  // depth test on, write off, LEQUAL for far plane
-        .setColorBlendAttachment(PipelineBuilder::blendDisabled())
+        .setDepthTest(true, false, depth::kNearerOrEqual)  // depth test on, write off, LEQUAL for far plane
+        .setColorBlendAttachment(domeBlend())
         .setMultisample(vkCtx->getMsaaSamples())
         .setLayout(pipelineLayout)
         .setRenderPass(vkCtx->getImGuiRenderPass())
@@ -99,8 +112,8 @@ void Skybox::recreatePipelines() {
         .setVertexInput({}, {})
         .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
         .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
-        .setDepthTest(true, false, VK_COMPARE_OP_LESS_OR_EQUAL)
-        .setColorBlendAttachment(PipelineBuilder::blendDisabled())
+        .setDepthTest(true, false, depth::kNearerOrEqual)
+        .setColorBlendAttachment(domeBlend())
         .setMultisample(vkCtx->getMsaaSamples())
         .setLayout(pipelineLayout)
         .setRenderPass(vkCtx->getImGuiRenderPass())
@@ -119,20 +132,21 @@ void Skybox::shutdown() {
     vkCtx = nullptr;
 }
 
-void Skybox::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const SkyParams& params) {
+void Skybox::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const SkyParams& params,
+                    float highlightPhase) {
     if (pipeline == VK_NULL_HANDLE || !renderingEnabled) {
         return;
     }
 
-    // Compute sun direction from directionalDir (light points toward scene, sun is opposite)
-    glm::vec3 sunDir = -glm::normalize(params.directionalDir);
-
     SkyPushConstants push{};
-    push.zenithColor   = glm::vec4(params.skyTopColor, 1.0f);
-    push.midColor      = glm::vec4(params.skyMiddleColor, 1.0f);
-    push.horizonColor  = glm::vec4(params.skyBand1Color, 1.0f);
-    push.fogColor      = glm::vec4(params.skyBand2Color, 1.0f);
-    push.sunDirAndTime = glm::vec4(sunDir, params.timeOfDay);
+    // The HighlightSky glow rides in the spare w of the first two: its strength
+    // and where its azimuth curve starts.
+    push.skyTop    = glm::vec4(params.skyTopColor, params.skyHighlight);
+    push.skyMiddle = glm::vec4(params.skyMiddleColor, highlightPhase);
+    push.skyBand1  = glm::vec4(params.skyBand1Color, 1.0f);
+    push.skyBand2  = glm::vec4(params.skyBand2Color, 1.0f);
+    push.skySmog   = glm::vec4(params.skySmogColor, 1.0f);
+    push.skyFog    = glm::vec4(params.skyFogColor, 1.0f);
 
     // Bind pipeline
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);

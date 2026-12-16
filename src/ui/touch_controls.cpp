@@ -1,13 +1,14 @@
 #include "ui/touch_controls.hpp"
 
-#include "ui/keybinding_manager.hpp"
-#include "ui/framexml_takeover.hpp"
-
 #include "core/input.hpp"
 #include "core/logger.hpp"
 #include "rendering/camera_controller.hpp"
+#include "ui/framexml_takeover.hpp"
+#include "ui/safe_area.hpp"
+#include "ui/touch_zones.hpp"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <cmath>
@@ -45,22 +46,53 @@ void TouchControls::setInWorld(bool inWorld) {
 }
 
 void TouchControls::setMovementKeys(bool forward, bool back, bool left, bool right) const {
-    auto& bindings = KeybindingManager::getInstance();
-    bindings.setVirtualCommand("MOVEFORWARD", "touch", forward);
-    bindings.setVirtualCommand("MOVEBACKWARD", "touch", back);
-    bindings.setVirtualCommand("STRAFELEFT", "touch", left);
-    bindings.setVirtualCommand("STRAFERIGHT", "touch", right);
+    auto& input = core::Input::getInstance();
+    input.setVirtualKey(SDL_SCANCODE_W, forward);
+    input.setVirtualKey(SDL_SCANCODE_S, back);
+    // Q and E rather than A and D. With the right button up - which it always
+    // is on a phone - this client turns the character on A and D and strafes on
+    // Q and E. Turning meant the stick swung the view as well as the feet,
+    // which is not what a stick pushed sideways should do.
+    input.setVirtualKey(SDL_SCANCODE_Q, left);
+    input.setVirtualKey(SDL_SCANCODE_E, right);
 }
 
-void TouchControls::handleEvent(const SDL_Event& event, int windowWidth, int windowHeight) {
-    if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
-        reset();
-        return;
+touch::Circle TouchControls::jumpButtonIn(float windowW, float windowH) const {
+    const safe_area::Insets& inset = safe_area::current();
+    const touch::Area area =
+        touch::usableArea(windowW, windowH, inset.left, inset.right, inset.top, inset.bottom);
+    return touch::jumpButton(area, stickRadius());
+}
+
+void TouchControls::setJumpKey(bool held) const {
+    // Space, as the keyboard's jump: the camera controller jumps as it goes
+    // down and swims up while it is held, from the same virtual keys the
+    // stick's W, S, Q and E are.
+    core::Input::getInstance().setVirtualKey(SDL_SCANCODE_SPACE, held);
+}
+
+bool TouchControls::pointOverInterface(float x, float y) {
+    // This client's own windows, asked the way ImGui itself finds the hovered
+    // one, at the point rather than where the cursor last was: the finger has
+    // only just gone down, and ImGui has not yet seen it there. Between frames
+    // the window list is last frame's, which is what is on the screen.
+    if (ImGui::GetCurrentContext()) {
+        ImGuiWindow* hovered = nullptr;
+        ImGui::FindHoveredWindowEx(ImVec2(x, y), false, &hovered, nullptr);
+        if (hovered) return true;
     }
-    if (!inWorld_) return;
+    // FrameXML draws into ImGui's background list, so ImGui knows nothing of
+    // its frames; the widget tree is asked about the same point.
+    return frameXmlPointOwnsMouse(x, y);
+}
+
+bool TouchControls::handleEvent(const SDL_Event& event, int windowWidth, int windowHeight) {
+    if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+        return handleTouchButton(event);
+    }
     if (event.type != SDL_EVENT_FINGER_DOWN && event.type != SDL_EVENT_FINGER_MOTION &&
-        event.type != SDL_EVENT_FINGER_UP) {
-        return;
+        event.type != SDL_EVENT_FINGER_UP && event.type != SDL_EVENT_FINGER_CANCELED) {
+        return false;
     }
 
     const float w = static_cast<float>(std::max(windowWidth, 1));
@@ -68,214 +100,436 @@ void TouchControls::handleEvent(const SDL_Event& event, int windowWidth, int win
     const float x = event.tfinger.x * w;
     const float y = event.tfinger.y * h;
     const SDL_FingerID id = event.tfinger.fingerID;
+    const bool down = event.type == SDL_EVENT_FINGER_DOWN;
+    const bool up = event.type == SDL_EVENT_FINGER_UP || event.type == SDL_EVENT_FINGER_CANCELED;
 
-    // The zone is a fraction of what the display leaves usable, not of the
-    // whole panel: a fraction of the panel put its top and its edge under the
-    // gesture bar and the cutout on a phone that has them.
-    const bool haveSafe = safe_.w > 0 && safe_.h > 0;
-    const float zoneLeft = haveSafe ? static_cast<float>(safe_.x) : 0.0f;
-    const float zoneW = haveSafe ? static_cast<float>(safe_.w) : w;
+    // Which finger SDL makes the mouse is tracked on every screen, so it is
+    // right when the world appears with a finger already down.
+    if (down && mouseFingerId_ == kNoFinger) mouseFingerId_ = id;
+    if (up && id == mouseFingerId_) mouseFingerId_ = kNoFinger;
 
-    if (event.type == SDL_EVENT_FINGER_DOWN) {
-        if (ImGui::GetIO().WantCaptureMouse || frameXmlOwnsMouse() ||
-            ImGui::GetIO().WantTextInput || interfaceTakingTypedInput()) return;
-        // The interface is asked first, so a bag or an action button drawn over
-        // the corner still gets the press. A stick that ate those would be
-        // maddening, and the corner is only a default. The answer has to wait
-        // for the next update though: the renderer only knows whether the
-        // cursor is over a frame that takes the mouse once it has drawn a frame
-        // with the finger reported as a cursor, so the press is recorded as a
-        // candidate and promoted in update().
-        if (stickFingerId_ == kNoFinger && stickCandidate_ == kNoFinger &&
-            x < zoneLeft + zoneW * kStickZoneWidth &&
-            !ImGui::GetIO().WantCaptureMouse) {
-            LOG_DEBUG("touch: stick candidate at ", x, ",", y);
-            stickCandidate_ = id;
-            stickCandidateX_ = x;
-            stickCandidateY_ = y;
-            stickOriginX_ = x;
-            stickOriginY_ = y;
+    if (!inWorld_) return false;
+
+    if (down) {
+        // However the finger is placed below, the left button SDL pressed for
+        // it is then held for a long press or let through.
+        struct Settle {
+            TouchControls& controls;
+            SDL_FingerID finger;
+            ~Settle() { controls.settleMousePress(finger); }
+        } settle{*this, id};
+
+        // Each stick owns one half of the safe area, the full height of it.
+        const safe_area::Insets& inset = safe_area::current();
+        const touch::Area area =
+            touch::usableArea(w, h, inset.left, inset.right, inset.top, inset.bottom);
+
+        // A press outside the safe area - on the gesture bar, in the cutout's
+        // corner - is the system's or nobody's. It is left to be a mouse, and
+        // never becomes a stick, a tap the controls track or half of a pinch.
+        if (!touch::inside(x, y, area)) {
+            LOG_DEBUG("touch: finger down at ", x, ",", y, " outside the safe area");
+            return false;
+        }
+
+        // The interface is asked first, so a bag, an action button or the
+        // minimap under the thumb still gets the press. A stick that ate those
+        // would be maddening. The press stays a tap or a long press.
+        if (pointOverInterface(x, y)) {
+            LOG_DEBUG("touch: finger down at ", x, ",", y, " over the interface");
+            if (lookFingerId_ == kNoFinger) {
+                lookFingerId_ = id;
+                lookIsStick_ = false;
+                lookX_ = x;
+                lookY_ = y;
+                lookMoved_ = false;
+                lookTravel_ = 0.0f;
+                lookDownMs_ = now_();
+                longPressFired_ = false;
+                dragAsked_ = dragArmed_ = false;
+            }
+            return false;
+        }
+
+        // The jump button, before the halves: its circle is no part of the
+        // camera stick, and its finger never part of a pinch. Held, it is
+        // Space held; its left press (when it is the mouse's finger) is
+        // dropped unseen - no click on the world under it.
+        if (jumpFingerId_ == kNoFinger && touch::inJumpButton(x, y, area, stickRadius())) {
+            LOG_DEBUG("touch: jump at ", x, ",", y);
+            jumpFingerId_ = id;
+            jumpWasMouse_ = id == mouseFingerId_;
+            if (jumpWasMouse_) leftPress_.fingerDownDropped();
+            setJumpKey(true);
+            return false;
+        }
+
+        const bool leftHalf = touch::halfAt(x, area) == touch::Half::Move;
+
+        if (leftHalf && stickFingerId_ == kNoFinger) {
+            LOG_DEBUG("touch: move stick at ", x, ",", y);
+            stickFingerId_ = id;
+            stickOriginX_ = stickAtX_ = x;
+            stickOriginY_ = stickAtY_ = y;
             stickX_ = stickY_ = 0.0f;
-            return;
+            return false;
         }
-        // The look stick claims the right-hand corner the same way, but only as
-        // a candidate: the ability ring and the attack button are there too, and
-        // a press that lands on one belongs to it. The promotion waits for the
-        // next update, when the renderer can say whether the cursor is over a
-        // frame that takes the mouse.
-        // The thumbs split the screen down the middle: the right half turns,
-        // the left half walks. Same width as the movement zone, so the halves
-        // meet at the centre instead of leaving a strip that belongs to nobody.
-        if (lookStickFingerId_ == kNoFinger && lookCandidate_ == kNoFinger &&
-            x > zoneLeft + zoneW * kLookZoneWidth &&
-            !ImGui::GetIO().WantCaptureMouse) {
-            lookCandidate_ = id;
-            lookStickOriginX_ = x;
-            lookStickOriginY_ = y;
-            lookStickX_ = lookStickY_ = 0.0f;
-            return;
-        }
-        LOG_DEBUG("touch: finger down at ", x, ",", y, " of ", w, "x", h,
-                  " uiWants=", ImGui::GetIO().WantCaptureMouse, " - not the stick");
-        // A drag turns the view only from the right half. Anywhere left of the
-        // middle is not the camera's, so the centre stops steering something
-        // that shows nothing.
-        if (lookFingerId_ == kNoFinger && x > zoneLeft + zoneW * kLookZoneWidth) {
+        if (!leftHalf && lookFingerId_ == kNoFinger) {
+            LOG_DEBUG("touch: camera stick at ", x, ",", y);
             lookFingerId_ = id;
+            lookIsStick_ = true;
             lookX_ = x;
             lookY_ = y;
             lookMoved_ = false;
             lookTravel_ = 0.0f;
+            lookDownMs_ = now_();
+            longPressFired_ = false;
+            dragAsked_ = dragArmed_ = false;
+            return false;
         }
+
+        // A second finger in a half whose stick is held: a pinch with that
+        // stick's finger. Two thumbs, one in each half, are walking and
+        // looking, never a pinch.
         if (pinchA_ == kNoFinger) {
-            pinchA_ = id; pinchAX_ = x; pinchAY_ = y;
-        } else if (pinchB_ == kNoFinger) {
-            pinchB_ = id; pinchBX_ = x; pinchBY_ = y;
-            lastPinchSpacing_ = std::hypot(pinchAX_ - pinchBX_, pinchAY_ - pinchBY_);
-            pinching_ = true;
+            const bool withMove = leftHalf && stickFingerId_ != kNoFinger;
+            const bool withLook = !leftHalf && isLookStickHeld();
+            if (withMove || withLook) {
+                pinchA_ = withMove ? stickFingerId_ : lookFingerId_;
+                pinchOfMoveStick_ = withMove;
+                pinchB_ = id;
+                pinchBX_ = x;
+                pinchBY_ = y;
+                const float ax = withMove ? stickAtX_ : lookX_;
+                const float ay = withMove ? stickAtY_ : lookY_;
+                lastPinchSpacing_ = std::hypot(ax - x, ay - y);
+                LOG_DEBUG("touch: pinch with the ", withMove ? "move" : "camera", " stick");
+                // The camera stick's finger is no long press now.
+                if (withLook && lookFingerId_ == mouseFingerId_ &&
+                    leftPress_.moved() == touch::PressStep::Deliver) {
+                    letHeldPressThrough();
+                }
+            }
         }
-        return;
+        return false;
     }
 
-    if (event.type == SDL_EVENT_FINGER_UP) {
-        if (id == stickCandidate_) {
-            stickCandidate_ = kNoFinger;
-            return;
+    if (up) {
+        if (id == jumpFingerId_) {
+            jumpFingerId_ = kNoFinger;
+            setJumpKey(false);
+            // Its press was dropped and masked from core::Input; SDL's
+            // button is up with the finger.
+            if (jumpWasMouse_) unmaskLeft();
+            jumpWasMouse_ = false;
+            return false;
         }
-        if (id == lookCandidate_) lookCandidate_ = kNoFinger;
-        if (id == lookStickFingerId_) {
-            lookStickFingerId_ = kNoFinger;
-            lookStickX_ = lookStickY_ = 0.0f;
-            return;
-        }
+        if (id == pinchA_ || id == pinchB_) endPinch();
         if (id == stickFingerId_) {
             stickFingerId_ = kNoFinger;
             stickX_ = stickY_ = 0.0f;
             setMovementKeys(false, false, false, false);
-        } else {
-            if (id == lookFingerId_) {
-                lookFingerId_ = kNoFinger;
-                lookMoved_ = false;
-            }
-            if (id == pinchA_) { pinchA_ = kNoFinger; pinching_ = false; }
-            if (id == pinchB_) { pinchB_ = kNoFinger; pinching_ = false; }
         }
-        return;
+        if (id == lookFingerId_) {
+            // Lifted still after a hold on a frame that is dragged: the right
+            // click it would have been. SDL sends the button's release first,
+            // which has done this already.
+            liftArmedHold();
+            dragArmed_ = dragAsked_ = false;
+            lookFingerId_ = kNoFinger;
+            lookIsStick_ = false;
+            lookMoved_ = false;
+            // The finger is off, so SDL has let go of its left button and
+            // there is nothing left to read as up.
+            unmaskLeft();
+        }
+        return false;
     }
 
     // SDL_EVENT_FINGER_MOTION
-    if (id == stickCandidate_) {
-        // Still undecided: the thumb may slide a little before the update that
-        // promotes it, and the stick should start from where it went down.
-        return;
-    }
-    if (id == lookStickFingerId_) {
-        const float radius = stickRadius();
-        lookStickX_ = std::clamp((x - lookStickOriginX_) / radius, -1.0f, 1.0f);
-        lookStickY_ = std::clamp((y - lookStickOriginY_) / radius, -1.0f, 1.0f);
-        return;
-    }
-    if (id == lookCandidate_) {
-        // Still undecided: the thumb may slide a little before the update that
-        // promotes it, and the stick should start from where it went down.
-        return;
-    }
+    const float radius = stickRadius();
     if (id == stickFingerId_) {
-        const float radius = stickRadius();
-        stickX_ = std::clamp((x - stickOriginX_) / radius, -1.0f, 1.0f);
-        stickY_ = std::clamp((y - stickOriginY_) / radius, -1.0f, 1.0f);
-        return;
-    }
-    // One finger dragging is a look. Two is a pinch, and the view should not
-    // swing while the fingers close.
-    if (id == lookFingerId_ && pinchB_ == kNoFinger) {
-        const float dx = x - lookX_;
-        const float dy = y - lookY_;
-        lookX_ = x;
-        lookY_ = y;
+        stickAtX_ = x;
+        stickAtY_ = y;
+        if (pinchA_ != id) {
+            stickX_ = std::clamp((x - stickOriginX_) / radius, -1.0f, 1.0f);
+            stickY_ = std::clamp((y - stickOriginY_) / radius, -1.0f, 1.0f);
+        }
+    } else if (id == lookFingerId_) {
         // Distance travelled, not distance from where the finger went down: a
-        // slow drag arrives in many small steps and would never clear a
+        // slow push arrives in many small steps and would never clear a
         // per-event threshold.
         if (!lookMoved_) {
-            lookTravel_ += std::hypot(dx, dy);
+            lookTravel_ += std::hypot(x - lookX_, y - lookY_);
             if (lookTravel_ >= kLookSlopPixels) lookMoved_ = true;
+            // A push, not a tap: the press goes through and the finger drags.
+            // On the interface the press goes where the finger went down, as a
+            // mouse's does; after a hold on a frame that is dragged it is a drag
+            // from its first frame, the mouse's travel already made.
+            if (lookMoved_ && id == mouseFingerId_ &&
+                leftPress_.moved() == touch::PressStep::Deliver) {
+                if (lookIsStick_) {
+                    letHeldPressThrough();
+                } else {
+                    if (dragArmed_) {
+                        LOG_DEBUG("touch: held and moved at ", x, ",", y, " - drag");
+                        frameXmlArmDrag();
+                    }
+                    dragArmed_ = false;
+                    letHeldPressThroughWhereItWent(x, y);
+                }
+            }
         }
-        if (lookMoved_ && camera_) camera_->applyLookDelta(dx, dy);
+        // The view follows the finger one to one, the way a held mouse button
+        // drags it: no rate, no centre to come back to. Only once it is a
+        // push, so a tap on a target does not swing the view, and not while
+        // the finger is half of a pinch, which zooms.
+        if (lookIsStick_ && lookMoved_ && pinchA_ != id && inWorld_ && camera_) {
+            const float dx = x - lookX_;
+            const float dy = y - lookY_;
+            if (dx != 0.0f || dy != 0.0f) camera_->applyLookDelta(dx, dy);
+        }
+        lookX_ = x;
+        lookY_ = y;
+    } else if (id == pinchB_) {
+        pinchBX_ = x;
+        pinchBY_ = y;
+    } else {
+        return false;
     }
 
-    if (id == pinchA_) { pinchAX_ = x; pinchAY_ = y; }
-    else if (id == pinchB_) { pinchBX_ = x; pinchBY_ = y; }
-    else return;
-
-    if (!pinching_ || pinchA_ == kNoFinger || pinchB_ == kNoFinger) return;
-    const float spacing = std::hypot(pinchAX_ - pinchBX_, pinchAY_ - pinchBY_);
+    if (pinchA_ == kNoFinger || pinchB_ == kNoFinger || (id != pinchA_ && id != pinchB_)) return false;
+    const float ax = pinchOfMoveStick_ ? stickAtX_ : lookX_;
+    const float ay = pinchOfMoveStick_ ? stickAtY_ : lookY_;
+    const float spacing = std::hypot(ax - pinchBX_, ay - pinchBY_);
     const float moved = spacing - lastPinchSpacing_;
-    if (std::abs(moved) < kPinchPixelsPerNotch) return;
+    if (std::abs(moved) < kPinchPixelsPerNotch) return false;
     lastPinchSpacing_ = spacing;
 
-    // An analog camera feed, like pad triggers: rebinding the mouse wheel must
-    // not rebind a pinch. Keep the camera's existing calibration and clamping.
-    if (camera_) camera_->processMouseWheel(moved / kPinchPixelsPerNotch);
+    // Fingers spreading pulls the camera in, the way a wheel forward does. Sent
+    // as a wheel event so it goes through the same clamping and the same
+    // setting as a wheel, rather than reaching into the camera here.
+    SDL_Event wheel{};
+    wheel.type = SDL_EVENT_MOUSE_WHEEL;
+    wheel.wheel.timestamp = SDL_GetTicks();
+    // One float axis in SDL3: the integer y and the precise one were the
+    // same measurement at two precisions, and only the finer one survived.
+    wheel.wheel.y = moved / kPinchPixelsPerNotch;
+    SDL_PushEvent(&wheel);
+    return false;
+}
+
+bool TouchControls::handleTouchButton(const SDL_Event& event) {
+    // The first finger's left button, and nothing else: a mouse, a pen and a
+    // touch's other buttons go through untouched.
+    if (event.button.which != SDL_TOUCH_MOUSEID || event.button.button != SDL_BUTTON_LEFT) return false;
+    // One of ours, let through late.
+    if (replaying_) {
+        replaying_ = false;
+        return false;
+    }
+    auto& input = core::Input::getInstance();
+    if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+        if (leftPress_.buttonDown(inWorld_) != touch::PressStep::Swallow) return false;
+        heldDown_ = event;
+        // core::Input reads SDL's buttons rather than its events, so the press
+        // is kept from it the same way.
+        input.setMouseButtonMasked(SDL_BUTTON_LEFT, true);
+        leftMasked_ = true;
+        return true;
+    }
+    // A hold on a frame that is dragged, lifted without moving: the right
+    // click, and the left press nobody saw stays unseen.
+    liftArmedHold();
+    switch (leftPress_.buttonUp()) {
+    case touch::PressStep::DeliverClick:
+        // A tap: the press and this release, one after the other - a click.
+        LOG_DEBUG("touch: tap at ", lookX_, ",", lookY_, " - left click");
+        replayHeldPress(&event);
+        // SDL's button is already up, so core::Input is given the press for
+        // the one frame (update() lets it go).
+        unmaskLeft();
+        input.setVirtualMouseButton(SDL_BUTTON_LEFT, true);
+        tapPressed_ = true;
+        return true;
+    case touch::PressStep::Swallow:
+        // The release of a press nobody saw: a long press's.
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool TouchControls::takeReplay(SDL_Event& event) {
+    if (replayNext_ >= replayCount_) return false;
+    event = replay_[replayNext_++];
+    if (replayNext_ >= replayCount_) replayCount_ = replayNext_ = 0;
+    // Only a button is looked for again in handleTouchButton; the pointer's
+    // moves around a press go through as they are.
+    if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) replaying_ = true;
+    return true;
+}
+
+void TouchControls::replayHeldPress(const SDL_Event* release) {
+    replay_[0] = heldDown_;
+    replayCount_ = 1;
+    if (release) replay_[replayCount_++] = *release;
+    replayNext_ = 0;
+}
+
+void TouchControls::letHeldPressThrough() {
+    replayHeldPress(nullptr);
+    unmaskLeft();
+}
+
+void TouchControls::letHeldPressThroughWhereItWent(float nowX, float nowY) {
+    // The pointer as SDL moves it for the finger: the touch mouse's.
+    const auto motion = [this](float x, float y, SDL_MouseButtonFlags state) {
+        SDL_Event m{};
+        m.type = SDL_EVENT_MOUSE_MOTION;
+        m.motion.timestamp = heldDown_.button.timestamp;
+        m.motion.windowID = heldDown_.button.windowID;
+        m.motion.which = SDL_TOUCH_MOUSEID;
+        m.motion.state = state;
+        m.motion.x = x;
+        m.motion.y = y;
+        return m;
+    };
+    replay_[0] = motion(heldDown_.button.x, heldDown_.button.y, 0);
+    replay_[1] = heldDown_;
+    replay_[2] = motion(nowX, nowY, SDL_BUTTON_LMASK);
+    replayCount_ = 3;
+    replayNext_ = 0;
+    unmaskLeft();
+}
+
+void TouchControls::liftArmedHold() {
+    if (!dragArmed_ || !leftPress_.held()) return;
+    // Dropped: the release that follows is swallowed with it.
+    leftPress_.longPress();
+    dragArmed_ = false;
+    rightClickOnLift_ = true;
+    LOG_DEBUG("touch: hold lifted at ", lookX_, ",", lookY_, " - right click");
+}
+
+void TouchControls::pressRight() {
+    // Both channels, as the gamepad presses its buttons: the world polls
+    // core::Input, and every panel asks ImGui. core::Input still reads the
+    // left button as up (it is masked until the finger lifts), so the world
+    // does not take both buttons for walking forward, and its right click,
+    // which only counts with the left one up, does count.
+    core::Input::getInstance().setVirtualMouseButton(SDL_BUTTON_RIGHT, true);
+    ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+    rightHeld_ = true;
+}
+
+void TouchControls::unmaskLeft() {
+    if (!leftMasked_) return;
+    core::Input::getInstance().setMouseButtonMasked(SDL_BUTTON_LEFT, false);
+    leftMasked_ = false;
+}
+
+void TouchControls::settleMousePress(SDL_FingerID id) {
+    // The jump button's press is dropped already (fingerDownDropped).
+    if (id != mouseFingerId_ || id == jumpFingerId_) return;
+    // Long-pressable when it took the camera stick or a frame: the finger
+    // updateLongPress() watches.
+    if (leftPress_.fingerDown(lookFingerId_ == id) == touch::PressStep::Deliver) letHeldPressThrough();
+}
+
+void TouchControls::endPinch() {
+    if (pinchA_ == stickFingerId_ && stickFingerId_ != kNoFinger) {
+        stickOriginX_ = stickAtX_;
+        stickOriginY_ = stickAtY_;
+        stickX_ = stickY_ = 0.0f;
+    }
+    pinchA_ = pinchB_ = kNoFinger;
+}
+
+void TouchControls::updateLongPress() {
+    auto& input = core::Input::getInstance();
+    // Pressed last frame, let go this one: a click, which is what both the
+    // world's targeting and the interface's OnClick wait for the release of.
+    if (rightHeld_) {
+        input.setVirtualMouseButton(SDL_BUTTON_RIGHT, false);
+        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+        rightHeld_ = false;
+    }
+    // A hold on a frame that is dragged, lifted still: its right click now,
+    // let go of at the next update as a long press's is.
+    if (rightClickOnLift_) {
+        rightClickOnLift_ = false;
+        if (inWorld_) pressRight();
+        return;
+    }
+    // Only the finger SDL is reporting as the mouse: the click lands where the
+    // mouse is, and with the other thumb on the movement stick that is under
+    // the other thumb.
+    if (!inWorld_ || longPressFired_ || lookFingerId_ == kNoFinger || lookMoved_ ||
+        lookFingerId_ != mouseFingerId_ || pinchA_ != kNoFinger) {
+        return;
+    }
+    const uint64_t heldMs = now_() - lookDownMs_;
+    // On a frame that is dragged - asked once, where the finger is - the hold
+    // is a drag waiting to move, or a right click when it lifts still.
+    if (heldMs >= kDragHoldMs && !dragAsked_ && !lookIsStick_ && leftPress_.held()) {
+        dragAsked_ = true;
+        if (frameXmlPointTakesDrag(lookX_, lookY_)) {
+            LOG_DEBUG("touch: hold at ", lookX_, ",", lookY_, " on a frame that drags - move to drag it");
+            dragArmed_ = true;
+            longPressFired_ = true;
+            return;
+        }
+    }
+    if (heldMs < kLongPressMs) return;
+    longPressFired_ = true;
+    // The left button SDL pressed for the finger has been held back from
+    // everything since it went down (touch::HeldPress), and now never goes
+    // through: the long press is a right click and nothing else, as a
+    // desktop's is. Letting the left button go here instead was a left click
+    // to every frame and to the world - a unit frame targeted its unit before
+    // its menu opened. A press already let through (the finger was not held)
+    // makes no long press.
+    if (!leftPress_.longPress()) return;
+    LOG_DEBUG("touch: long press at ", lookX_, ",", lookY_, " - right click");
+    pressRight();
+}
+
+void TouchControls::endLongPress() {
+    auto& input = core::Input::getInstance();
+    if (rightHeld_) {
+        input.setVirtualMouseButton(SDL_BUTTON_RIGHT, false);
+        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+        rightHeld_ = false;
+    }
+    unmaskLeft();
+    // A press held with the finger down is forgotten, and a tap's press for
+    // core::Input let go.
+    leftPress_.reset();
+    replayCount_ = replayNext_ = 0;
+    replaying_ = false;
+    if (tapPressed_) {
+        input.setVirtualMouseButton(SDL_BUTTON_LEFT, false);
+        tapPressed_ = false;
+    }
+    longPressFired_ = false;
+    dragAsked_ = dragArmed_ = rightClickOnLift_ = false;
 }
 
 void TouchControls::update() {
-    if (ImGui::GetIO().WantTextInput || interfaceTakingTypedInput()) {
-        reset();
-        return;
+    // A tap's press was core::Input's for the frame just read; this one reads
+    // its release.
+    if (tapPressed_) {
+        core::Input::getInstance().setVirtualMouseButton(SDL_BUTTON_LEFT, false);
+        tapPressed_ = false;
     }
-    if (!inWorld_) return;
+    // A press whose finger never came: let through (taken ahead of next
+    // frame's events).
+    if (leftPress_.update() == touch::PressStep::Deliver) letHeldPressThrough();
+    updateLongPress();
 
-    // A candidate becomes the stick only if the interface has nothing at the
-    // point it went down on. Asked of the widget tree directly, not of the flag
-    // the renderer publishes: that one answers for where the cursor was last
-    // dispatched, and a finger that has just landed is a frame ahead of it -
-    // which is exactly the press that must not turn into a stick.
-    if (stickFingerId_ == kNoFinger && stickCandidate_ != kNoFinger) {
-        if (ImGui::GetIO().WantCaptureMouse ||
-            frameXmlPointOwnsMouse(stickCandidateX_, stickCandidateY_)) {
-            LOG_DEBUG("touch: move stick refused over the interface at ",
-                        stickCandidateX_, ",", stickCandidateY_);
-            stickCandidate_ = kNoFinger;
-        } else {
-            LOG_DEBUG("touch: move stick claimed at ",
-                        stickCandidateX_, ",", stickCandidateY_);
-            stickFingerId_ = stickCandidate_;
-            stickCandidate_ = kNoFinger;
-        }
-    }
-
-    // The look stick asks the same question of the same tree: a thumb on the
-    // ability ring is casting, not turning.
-    if (lookStickFingerId_ == kNoFinger && lookCandidate_ != kNoFinger) {
-        if (ImGui::GetIO().WantCaptureMouse ||
-            frameXmlPointOwnsMouse(lookStickOriginX_, lookStickOriginY_)) {
-            LOG_DEBUG("touch: look stick refused over the interface at ",
-                        lookStickOriginX_, ",", lookStickOriginY_);
-            lookCandidate_ = kNoFinger;
-        } else {
-            LOG_DEBUG("touch: look stick claimed at ",
-                        lookStickOriginX_, ",", lookStickOriginY_);
-            lookStickFingerId_ = lookCandidate_;
-            lookCandidate_ = kNoFinger;
-        }
-    }
-    // Held at a deflection, the look stick turns the view at a rate rather than
-    // one-to-one: it is a stick, and a stick that had to keep moving to keep
-    // turning would be a drag with a ring drawn on it.
-    if (lookStickFingerId_ != kNoFinger && camera_) {
-        // The inner ring is a threshold on this stick too, the way it is on
-        // the movement one: a thumb inside it does not turn the camera. Past
-        // the ring the turn starts from nothing, so the edge is not a jump.
-        const float mag = std::hypot(lookStickX_, lookStickY_);
-        if (mag > kStrafeDeadzone) {
-            const float step = kLookStickPixelsPerSecond * ImGui::GetIO().DeltaTime;
-            const float gain = (mag - kStrafeDeadzone) / (1.0f - kStrafeDeadzone);
-            camera_->applyLookDelta(lookStickX_ / mag * gain * step,
-                                    lookStickY_ / mag * gain * step);
-        }
-    }
-
-    if (stickFingerId_ == kNoFinger) {
+    if (!inWorld_ || stickFingerId_ == kNoFinger ||
+        (pinchA_ != kNoFinger && pinchOfMoveStick_)) {
         wasForward_ = wasBack_ = wasLeft_ = wasRight_ = false;
         setMovementKeys(false, false, false, false);
         return;
@@ -295,42 +549,83 @@ void TouchControls::update() {
 
 void TouchControls::draw() const {
     if (!inWorld_) return;
+
+    // A ring closing round a finger held still, so a long press can be seen
+    // coming and the finger lifted in time if a right click was not meant. In
+    // front of everything, because the finger is usually on a frame.
+    if (lookFingerId_ != kNoFinger && lookFingerId_ == mouseFingerId_ && !lookMoved_ &&
+        !longPressFired_ && pinchA_ == kNoFinger && leftPress_.held()) {
+        const uint64_t heldMs = now_() - lookDownMs_;
+        if (heldMs >= kLongPressHintMs) {
+            if (ImDrawList* fg = ImGui::GetForegroundDrawList()) {
+                const float t = std::min(1.0f, static_cast<float>(heldMs - kLongPressHintMs) /
+                                                   static_cast<float>(kLongPressMs - kLongPressHintMs));
+                const float r = stickRadius() * 0.35f;
+                const ImVec2 c(lookX_, lookY_);
+                constexpr float kTop = -1.5707963f;
+                fg->PathArcTo(c, r, kTop, kTop + t * 6.2831853f, 40);
+                fg->PathStroke(IM_COL32(255, 255, 255, 170), 0, 4.0f);
+            }
+        }
+    }
+    // The hold on a frame that is dragged has taken: a whole ring in gold, so
+    // it shows that moving now carries what is held (and lifting is the right
+    // click it otherwise is).
+    if (dragArmed_ && lookFingerId_ != kNoFinger && !lookMoved_) {
+        if (ImDrawList* fg = ImGui::GetForegroundDrawList()) {
+            fg->AddCircle(ImVec2(lookX_, lookY_), stickRadius() * 0.35f, IM_COL32(255, 209, 0, 220), 40, 5.0f);
+        }
+    }
+
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     if (!dl) return;
     const float radius = stickRadius();
-    // Both thumbs get the same two rings and knob, so the pair reads as one
-    // control: the inner circle used to be the movement stick's alone.
+    // Both sticks get the same two rings and knob, so the pair reads as one
+    // control. The inner ring is where sideways starts on the movement stick
+    // and where turning starts on the camera stick.
     auto ring = [&](float ox, float oy, float sx, float sy) {
         const ImVec2 origin(ox, oy);
         const ImVec2 knob(ox + sx * radius, oy + sy * radius);
         dl->AddCircle(origin, radius, IM_COL32(255, 255, 255, 60), 48, 3.0f);
-        dl->AddCircle(origin, radius * kStrafeDeadzone,
-                      IM_COL32(255, 255, 255, 35), 40, 2.0f);
+        dl->AddCircle(origin, radius * kStrafeDeadzone, IM_COL32(255, 255, 255, 35), 40, 2.0f);
         dl->AddCircleFilled(knob, radius * 0.28f, IM_COL32(255, 255, 255, 95), 32);
     };
-    if (stickFingerId_ != kNoFinger) {
-        ring(stickOriginX_, stickOriginY_, stickX_, stickY_);
-    }
-    if (lookStickFingerId_ != kNoFinger) {
-        ring(lookStickOriginX_, lookStickOriginY_, lookStickX_, lookStickY_);
+    // Only the movement stick: the right thumb drags the view directly and
+    // has no stick to show.
+    if (stickFingerId_ != kNoFinger) ring(stickOriginX_, stickOriginY_, stickX_, stickY_);
+
+    // The jump button, always there in the world: a ring with an up chevron,
+    // filled and brighter while a finger holds it.
+    {
+        const ImVec2 display = ImGui::GetIO().DisplaySize;
+        const touch::Circle c = jumpButtonIn(display.x, display.y);
+        const bool pressed = jumpFingerId_ != kNoFinger;
+        const ImVec2 centre(c.x, c.y);
+        dl->AddCircleFilled(centre, c.r, pressed ? IM_COL32(255, 255, 255, 110) : IM_COL32(0, 0, 0, 60), 40);
+        dl->AddCircle(centre, c.r, pressed ? IM_COL32(255, 255, 255, 200) : IM_COL32(255, 255, 255, 90), 40,
+                      pressed ? 4.0f : 3.0f);
+        const float a = c.r * 0.38f;
+        const ImU32 mark = pressed ? IM_COL32(255, 255, 255, 240) : IM_COL32(255, 255, 255, 150);
+        const ImVec2 chevron[3] = {ImVec2(c.x - a, c.y + a * 0.5f), ImVec2(c.x, c.y - a * 0.6f),
+                                   ImVec2(c.x + a, c.y + a * 0.5f)};
+        dl->AddPolyline(chevron, 3, mark, ImDrawFlags_None, pressed ? 5.0f : 4.0f);
     }
 }
 
 void TouchControls::reset() {
     stickFingerId_ = kNoFinger;
-    stickCandidate_ = kNoFinger;
-    lookStickFingerId_ = kNoFinger;
-    lookCandidate_ = kNoFinger;
-    lookStickX_ = lookStickY_ = 0.0f;
     lookFingerId_ = kNoFinger;
+    lookIsStick_ = false;
     lookMoved_ = false;
     lookTravel_ = 0.0f;
     pinchA_ = pinchB_ = kNoFinger;
-    pinching_ = false;
     stickX_ = stickY_ = 0.0f;
     wasForward_ = wasBack_ = wasLeft_ = wasRight_ = false;
-    // Release only this adapter's contribution; pad/keyboard may still hold it.
-    setMovementKeys(false, false, false, false);
+    jumpFingerId_ = kNoFinger;
+    jumpWasMouse_ = false;
+    endLongPress();
+    // Everything the stick could be holding, not just the four it uses now.
+    core::Input::getInstance().clearVirtualKeys();
 }
 
 }  // namespace ui

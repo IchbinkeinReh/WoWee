@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 namespace wowee {
 namespace ui {
@@ -71,7 +72,7 @@ struct SettingDesc {
     /// When this control is worth offering, as a test against another setting.
     ///
     /// "" is always. "key" is whenever that setting is on. "key=2" and "key!=2"
-    /// compare its value. A control whose test fails is drawn greyed rather
+    /// compare its value. Clauses joined by '&' must all hold. A control whose test fails is drawn greyed rather
     /// than hidden, so the panel does not change shape as things are switched
     /// on and off - and so that a player can see the setting exists and what it
     /// depends on.
@@ -104,6 +105,42 @@ struct SettingDesc {
     /// interface reads, and the refresh that made the change show.
     const char* after = "";
 };
+
+/// Whether `enabledWhen` is satisfied, given a way to read the other setting.
+///
+/// Shared so that the settings window and the options panels cannot disagree
+/// about when a control is live - the point of the field is that there is one
+/// answer, and two readers of it.
+/// One clause of `enabledWhen`: "key", "key=v" or "key!=v".
+template <typename ReadSetting>
+bool settingClauseHolds(const std::string& test, ReadSetting read) {
+    if (test.empty()) return true;
+    const std::size_t bang = test.find("!=");
+    if (bang != std::string::npos) {
+        return read(test.substr(0, bang)) != test.substr(bang + 2);
+    }
+    const std::size_t eq = test.find('=');
+    if (eq != std::string::npos) {
+        return read(test.substr(0, eq)) == test.substr(eq + 1);
+    }
+    const std::string value = read(test);
+    return !value.empty() && value != "0";
+}
+
+/// Whether a row's `enabledWhen` holds: its clauses joined by '&', each of
+/// which must.
+template <typename ReadSetting>
+bool settingEnabled(const SettingDesc& desc, ReadSetting read) {
+    const std::string all = desc.enabledWhen;
+    std::size_t start = 0;
+    while (true) {
+        const std::size_t amp = all.find('&', start);
+        if (!settingClauseHolds(all.substr(start, amp == std::string::npos ? amp : amp - start), read))
+            return false;
+        if (amp == std::string::npos) return true;
+        start = amp + 1;
+    }
+}
 
 /// A setting's value as a string, the way a CVar carries one.
 ///
@@ -167,6 +204,47 @@ const SettingDesc* clientSettingsSchema(std::size_t& count);
 /// start. Ask the row instead. Returns false for a key with no row, leaving the
 /// arguments untouched.
 bool settingRange(const std::string& key, float& lo, float& hi);
+
+/// Whether a setting does anything only with the ray traced lighting: the
+/// mode itself, and the Debug rows that tune what it traces. Greyed, with the
+/// reason, where the device cannot run it (rendering/rt_capability.hpp) - in
+/// the settings window and the options panels alike.
+bool settingNeedsRayTracing(const std::string& key);
+
+/// Why a setting does nothing while the ray traced lighting is on, or
+/// nullptr where it still acts then. The two windows grey such a row, with
+/// this in its tooltip, while ray tracing is on (and the device runs it),
+/// and give it back when it is off. Each entry was checked against what the
+/// traced path reads - see the table.
+const char* rayTracingIgnoredReason(const std::string& key);
+
+/// Every key rayTracingIgnoredReason answers for, in table order.
+std::vector<std::string> rayTracingIgnoredKeys();
+
+/// The categories that are graphics: the ones the settings window's Video
+/// tab draws, the Debug Graphics pages with them. One list, so that the login
+/// screen's "Reset to default" and the tab cannot disagree about what a
+/// graphics setting is (test_settings_schema_consistency reads the tab).
+bool isGraphicsCategory(const std::string& category);
+
+/// Every graphics setting this client keeps itself - a graphics category's
+/// rows with no store of the game's own - in schema order, the preset first:
+/// what "Reset to default" puts back to each row's defaultValue. The preset
+/// goes first because choosing one assigns the columns it covers, which the
+/// rows after it then put back to their own defaults.
+std::vector<const SettingDesc*> graphicsDefaultRows();
+
+/// A row a quality preset sets beyond its columns, and the value it gets.
+struct PresetRowValue {
+    const SettingDesc* row;
+    float value;
+};
+
+/// What choosing a preset does to every row on the preset pages
+/// (kGraphicsPresetPages) that is neither the preset row itself nor one of
+/// the table's columns (kGraphicsPresetKeys): its default, or for Super-Ultra
+/// its kSuperUltraExtras value where it has one. In schema order.
+std::vector<PresetRowValue> presetRowValues(bool superUltra);
 
 }  // namespace ui
 }  // namespace wowee

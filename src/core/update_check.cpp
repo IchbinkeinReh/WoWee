@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <cctype>
 #include <cstdlib>
 #include <fstream>
 #include <string>
@@ -16,7 +17,7 @@ namespace wowee::core {
 namespace {
 
 constexpr const char* kHost = "api.github.com";
-constexpr const char* kPath = "/repos/Kelsidavis/WoWee/releases/latest";
+constexpr const char* kPath = "/repos/IchbinkeinReh/WoWee/releases/latest";
 
 /// Read the toggle straight out of settings.cfg.
 ///
@@ -57,10 +58,65 @@ std::array<long, 3> versionParts(const std::string& tag) {
     return parts;
 }
 
+/// The N of a `build-N-<hash>` tag - the form the fork's releases and its
+/// dev builds carry - or -1 for any other form. Anything git describe adds
+/// after the hash ("-72-g1262e42c", commits on top) is ignored, as for vX.Y.Z.
+long buildNumber(const std::string& tag) {
+    static const std::string prefix = "build-";
+    if (tag.compare(0, prefix.size(), prefix) != 0) return -1;
+    std::size_t at = prefix.size();
+    if (at >= tag.size() || std::isdigit(static_cast<unsigned char>(tag[at])) == 0) return -1;
+    char* end = nullptr;
+    const long n = std::strtol(tag.c_str() + at, &end, 10);
+    at = static_cast<std::size_t>(end - tag.c_str());
+    // A hash must follow: build-482-1a31eac4.
+    if (at >= tag.size() || tag[at] != '-' || at + 1 >= tag.size() ||
+        std::isxdigit(static_cast<unsigned char>(tag[at + 1])) == 0) {
+        return -1;
+    }
+    return n;
+}
+
+/// Whether a tag carries git describe's "-K-g<hash>" after it.
+bool hasCommitsOnTop(const std::string& tag) {
+    const std::size_t g = tag.rfind("-g");
+    if (g == std::string::npos || g == 0 || g + 2 >= tag.size()) return false;
+    for (std::size_t i = g + 2; i < tag.size(); ++i)
+        if (std::isxdigit(static_cast<unsigned char>(tag[i])) == 0) return false;
+    std::size_t k = g;
+    while (k > 0 && std::isdigit(static_cast<unsigned char>(tag[k - 1])) != 0) --k;
+    return k < g && k > 0 && tag[k - 1] == '-';
+}
+
 }  // namespace
+
+std::string buildTagCommit(const std::string& tag) {
+    if (buildNumber(tag) < 0) return {};
+    const std::size_t at = tag.find('-', 6);
+    std::size_t end = at + 1;
+    while (end < tag.size() && std::isxdigit(static_cast<unsigned char>(tag[end])) != 0) ++end;
+    return tag.substr(at + 1, end - at - 1);
+}
+
+bool needsCommitCompare(const std::string& candidate, const std::string& current) {
+    return buildNumber(candidate) >= 0 && buildNumber(current) >= 0 && hasCommitsOnTop(current);
+}
+
+bool compareSaysNewer(const std::string& status) { return status == "ahead"; }
 
 bool isNewerVersion(const std::string& candidate, const std::string& current) {
     if (candidate.empty() || current.empty()) return false;
+
+    // Both build-N-<hash>: the build numbers decide. A build with commits on
+    // top of build-N is not behind release build-N, as for vX.Y.Z below; nor
+    // is it shown to be behind a later build-M, which may be of a commit it
+    // holds - that takes the commits themselves (needsCommitCompare).
+    const long theirBuild = buildNumber(candidate);
+    const long ourBuild = buildNumber(current);
+    if (theirBuild >= 0 && ourBuild >= 0) {
+        if (hasCommitsOnTop(current)) return false;
+        return theirBuild > ourBuild;
+    }
 
     const std::array<long, 3> them = versionParts(candidate);
     const std::array<long, 3> us = versionParts(current);
@@ -95,9 +151,10 @@ void UpdateCheck::start() {
     thread_ = std::thread(&UpdateCheck::run, this);
 }
 
-void UpdateCheck::run() {
-    const std::string agent = std::string("WoWee/") + kVersion;
-    const HttpsResponse reply = httpsGet(kHost, kPath, agent);
+UpdateVerdict decideUpdate(const std::string& ourVersion, const std::string& ourCommit,
+                           const GitHubGet& get) {
+    UpdateVerdict verdict;
+    const HttpsResponse reply = get(kPath);
 
     if (!reply.ok) {
         // Not an error the player needs to see. No connection yet, a proxy,
@@ -107,35 +164,74 @@ void UpdateCheck::run() {
         // that quietly never runs is indistinguishable from one that ran
         // and found nothing. One line a session either way.
         LOG_WARNING("Update check: ", reply.error);
-        finished_.store(true);
-        return;
+        return verdict;
     }
     if (reply.status != 200) {
         LOG_WARNING("Update check: GitHub answered ", reply.status);
-        finished_.store(true);
-        return;
+        return verdict;
     }
 
     std::string tag;
     std::string url;
     try {
         const nlohmann::json doc = nlohmann::json::parse(reply.body);
+        // A tag_name that is not a string throws as well: nothing offered.
         tag = doc.value("tag_name", std::string{});
         url = doc.value("html_url", std::string{});
     } catch (const std::exception& exc) {
         LOG_WARNING("Update check: could not read the reply - ", exc.what());
-        finished_.store(true);
-        return;
+        return verdict;
     }
+    if (tag.empty()) {
+        LOG_WARNING("Update check: the reply names no release");
+        return verdict;
+    }
+    verdict.tag = tag;
+    verdict.url = url;
 
-    if (isNewerVersion(tag, kVersion)) {
-        LOG_WARNING("Update available: ", tag, " (this is ", kVersion, ")");
+    bool newer = isNewerVersion(tag, ourVersion);
+    const std::string theirCommit = buildTagCommit(tag);
+    const bool knowOurs = !ourCommit.empty() && ourCommit != "unknown";
+    if (!theirCommit.empty() && knowOurs &&
+        (ourCommit.compare(0, theirCommit.size(), theirCommit) == 0 ||
+         theirCommit.compare(0, ourCommit.size(), ourCommit) == 0)) {
+        newer = false;   // the release of this very commit
+    } else if (needsCommitCompare(tag, ourVersion)) {
+        newer = false;   // shown newer by the compare only
+        if (!theirCommit.empty() && knowOurs) {
+            // How the release's commit stands to this build's.
+            verdict.compared = std::string("/repos/IchbinkeinReh/WoWee/compare/") + ourCommit +
+                               "..." + theirCommit;
+            const HttpsResponse cmp = get(verdict.compared);
+            if (cmp.ok && cmp.status == 200) {
+                try {
+                    const nlohmann::json doc = nlohmann::json::parse(cmp.body);
+                    if (doc.is_object() && doc.contains("status") && doc["status"].is_string())
+                        verdict.status = doc["status"].get<std::string>();
+                } catch (const std::exception&) {
+                }
+            }
+            newer = compareSaysNewer(verdict.status);
+        }
+        if (verdict.status.empty()) LOG_WARNING("Update check: could not compare ", tag, " with this build");
+    }
+    verdict.newer = newer;
+    return verdict;
+}
+
+void UpdateCheck::run() {
+    const std::string agent = std::string("WoWee/") + kVersion;
+    const UpdateVerdict verdict = decideUpdate(kVersion, kCommit, [&agent](const std::string& path) {
+        return httpsGet(kHost, path, agent);
+    });
+
+    if (verdict.newer) {
+        LOG_WARNING("Update available: ", verdict.tag, " (this is ", kVersion, ")");
         std::lock_guard<std::mutex> lock(mutex_);
-        newerVersion_ = tag;
-        releaseUrl_ = url;
-    } else {
-        LOG_WARNING("Update check: ", kVersion, " is current (newest is ",
-                    tag.empty() ? "unknown" : tag, ")");
+        newerVersion_ = verdict.tag;
+        releaseUrl_ = verdict.url;
+    } else if (!verdict.tag.empty()) {
+        LOG_WARNING("Update check: ", kVersion, " is current (newest is ", verdict.tag, ")");
     }
     finished_.store(true);
 }

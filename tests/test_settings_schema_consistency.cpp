@@ -23,6 +23,7 @@
 
 #include "test_support.hpp"
 #include "ui/settings_schema.hpp"
+#include "rendering/water_tessellation.hpp"
 
 using namespace wowee::ui;
 
@@ -47,6 +48,20 @@ std::vector<std::string> choicesOf(const SettingDesc& d) {
         out.push_back(all.substr(start, bar == std::string::npos ? bar : bar - start));
         if (bar == std::string::npos) break;
         start = bar + 1;
+    }
+    return out;
+}
+
+/// A row's enabledWhen, its '&'-joined clauses one by one.
+std::vector<std::string> clausesOf(const SettingDesc& d) {
+    std::vector<std::string> out;
+    const std::string all = d.enabledWhen ? d.enabledWhen : "";
+    std::size_t start = 0;
+    while (!all.empty()) {
+        const std::size_t amp = all.find('&', start);
+        out.push_back(all.substr(start, amp == std::string::npos ? amp : amp - start));
+        if (amp == std::string::npos) break;
+        start = amp + 1;
     }
     return out;
 }
@@ -154,9 +169,7 @@ TEST_CASE("a control that depends on another names one that exists", "[settings]
     for (const auto& d : schema()) keys.insert(d.key);
 
     for (const auto& d : schema()) {
-        const std::string test = d.enabledWhen ? d.enabledWhen : "";
-        if (test.empty()) continue;
-
+      for (const std::string& test : clausesOf(d)) {
         std::string other = test;
         const std::size_t bang = test.find("!=");
         const std::size_t eq = test.find('=');
@@ -167,6 +180,7 @@ TEST_CASE("a control that depends on another names one that exists", "[settings]
                    << " is not a setting");
         CHECK(keys.count(other) == 1);
         CHECK(other != d.key);  // a control gating itself never turns on
+      }
     }
 }
 
@@ -178,7 +192,7 @@ TEST_CASE("a control gated on a dropdown names an index it has", "[settings][sch
     for (const auto& d : rows) byKey[d.key] = &d;
 
     for (const auto& d : rows) {
-        const std::string test = d.enabledWhen ? d.enabledWhen : "";
+      for (const std::string& test : clausesOf(d)) {
         const std::size_t bang = test.find("!=");
         const std::size_t eq = test.find('=');
         if (bang == std::string::npos && eq == std::string::npos) continue;
@@ -196,6 +210,7 @@ TEST_CASE("a control gated on a dropdown names an index it has", "[settings][sch
         const int index = std::stoi(want);
         CHECK(index >= 0);
         CHECK(index <= static_cast<int>(it->second->maxValue));
+      }
     }
 }
 
@@ -338,7 +353,8 @@ TEST_CASE("every panel the client offers still has settings on it", "[settings][
     std::set<std::string> present;
     for (const auto& d : schema()) present.insert(d.category);
 
-    for (const char* category : {"Graphics", "Detail", "Grass", "Ray Tracing", "Upscaling", "Display",
+    for (const char* category : {"Graphics", "Shadows", "Detail", "Grass", "Water", "Ray Tracing", "Debug Graphics",
+                                 "Debug Lights", "Debug Glow", "Debug Time", "Debug Shadows", "Upscaling", "Display",
                                  "Camera", "Interface", "Minimap", "Action Bars", "HUD",
                                  "Combat", "Names", "Nameplates", "Combat Text", "Unit Frames",
                                  "Sound", "Sound Effects", "Chat", "Gameplay"}) {
@@ -360,7 +376,202 @@ TEST_CASE("every panel the client offers still has settings on it", "[settings][
     // is more than the 413 by 428 container holds in two columns, and the
     // last four were being laid out past the bottom of the second one.
     // Twenty with Ray Tracing, for the same reason as Grass: Graphics and
-    // Detail both fill their columns.
-    INFO("the schema names " << present.size() << " categories where twenty are expected");
-    CHECK(present.size() == 20);
+    // Detail both fill their columns. Twenty-one with Water, for the same
+    // reason again. Twenty-two with Shadows, which took the two shadow rows
+    // off Graphics when the shadow resolution would not fit beside them.
+    // Twenty-four with Debug Graphics and Debug Shadows: the lighting's
+    // parts and strengths, fourteen controls, more than one page holds.
+    // Twenty-five with Debug Lights: each kind of point light's intensity
+    // and reach, ten more controls.
+    // Twenty-six with Debug Time: the time of day to light the world at.
+    // Twenty-seven with Debug Glow: the glowing surfaces' and the particle
+    // emitters' light, four more controls than Debug Lights' two columns hold.
+    INFO("the schema names " << present.size() << " categories where twenty-seven are expected");
+    CHECK(present.size() == 27);
+}
+
+// The rows greyed out where the device cannot run the ray traced lighting
+// (settingNeedsRayTracing, rendering/rt_capability.hpp): the mode, and the
+// Debug rows that act only on what it traces - not the ones that tune the
+// light with it off as well.
+TEST_CASE("The ray tracing rows are the ones that need it", "[settings_schema]") {
+    for (const char* key : {"raytracedlighting", "dbgview", "dbgpointlights", "dbgbounce",
+                            "dbginteriorbase", "dbginteriorfullat", "dbgshadowdarkness",
+                            "dbgtracedsunshadow", "dbgpointshadow", "dbgbakedlampshadow",
+                            "dbgocclusion", "dbgmodellightintensity", "dbgparticlelightreach"}) {
+        INFO(key);
+        float lo = 0, hi = 0;
+        CHECK(settingRange(key, lo, hi));  // still a row
+        CHECK(settingNeedsRayTracing(key));
+    }
+    for (const char* key : {"dbgambient", "dbgsun", "dbgbakedlight", "dbgtimeoverride", "dbgmapsunshadow",
+                            "dbgterrainshadow", "dbgblobshadow", "antialiasing", "upscaling", "nosuchkey"}) {
+        INFO(key);
+        CHECK_FALSE(settingNeedsRayTracing(key));
+    }
+    // Every row on the Ray Tracing, Debug Lights and Debug Glow pages.
+    std::size_t count = 0;
+    const SettingDesc* schema = clientSettingsSchema(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::string category = schema[i].category;
+        if (category == "Ray Tracing" || category == "Debug Lights" || category == "Debug Glow") {
+            INFO(schema[i].key);
+            CHECK(settingNeedsRayTracing(schema[i].key));
+        }
+    }
+}
+
+// The login screen's "Reset to default" puts back every graphics setting and
+// nothing else: every row of a graphics category the client keeps itself,
+// the preset first, and no row of any other category.
+TEST_CASE("the graphics reset covers every graphics row and nothing else", "[settings][schema]") {
+    const auto rows = graphicsDefaultRows();
+    REQUIRE_FALSE(rows.empty());
+    CHECK(std::string(rows.front()->key) == "graphicspreset");
+    std::set<std::string> reset;
+    for (const SettingDesc* d : rows) {
+        INFO(d->key);
+        CHECK(isGraphicsCategory(d->category));
+        CHECK(d->store[0] == '\0');
+        CHECK(reset.insert(d->key).second);
+    }
+    for (const auto& d : schema()) {
+        INFO(d.key << " in " << d.category);
+        const bool graphics = isGraphicsCategory(d.category) && d.store[0] == '\0';
+        CHECK(reset.count(d.key) == (graphics ? 1u : 0u));
+    }
+    // A few by name, from both ends: the tracing and its debug pages are
+    // in; sound, chat and the interface are out.
+    for (const char* k : {"raytracedlighting", "rteyebrighten", "rtsunrays", "dbgview", "dbgtime",
+                          "upscaling", "shadows", "grassdensity", "fullscreen"}) {
+        INFO(k);
+        CHECK(reset.count(k) == 1u);
+    }
+    for (const char* k : {"mastervolume", "chatbubbles", "uiopacity", "autoloot", "mousespeed"}) {
+        INFO(k);
+        CHECK(reset.count(k) == 0u);
+    }
+}
+
+// What a graphics category is, read off the settings window's Video tab: every
+// category it draws is one, and every one is drawn there.
+TEST_CASE("the graphics categories are the Video tab's", "[settings][schema]") {
+    const std::string src = wowee::test::slurp("src/ui/settings_panel.cpp");
+    const std::size_t from = src.find("BeginTabItem(tabLabel(\"Video\")");
+    const std::size_t to = src.find("BeginTabItem(tabLabel(\"Interface\")", from);
+    REQUIRE(from != std::string::npos);
+    REQUIRE(to != std::string::npos);
+    const std::string tab = src.substr(from, to - from);
+    const std::regex drawn(R"(drawSchemaCategory\("([^"]+)\")");
+    std::set<std::string> onTab;
+    for (std::sregex_iterator it(tab.begin(), tab.end(), drawn), end; it != end; ++it) {
+        onTab.insert((*it)[1].str());
+    }
+    REQUIRE_FALSE(onTab.empty());
+    std::set<std::string> categories;
+    for (const auto& d : schema()) categories.insert(d.category);
+    for (const auto& c : categories) {
+        INFO(c);
+        CHECK(isGraphicsCategory(c) == (onTab.count(c) == 1u));
+    }
+}
+
+// What the ray traced lighting makes moot: rows that exist, are graphics
+// settings, and are not themselves the tracing's (those grey the other way,
+// where it cannot run). The list as checked against the traced path - a
+// change to it is a change to what the windows grey, made on purpose.
+TEST_CASE("the settings ray tracing makes moot are known graphics rows", "[settings][schema]") {
+    const auto keys = rayTracingIgnoredKeys();
+    CHECK(keys == std::vector<std::string>{"dbgterrainshadow", "dbgblobshadow"});
+    std::map<std::string, std::string> categoryOf;
+    for (const auto& d : schema()) categoryOf[d.key] = d.category;
+    for (const auto& k : keys) {
+        INFO(k);
+        REQUIRE(categoryOf.count(k) == 1u);
+        CHECK(isGraphicsCategory(categoryOf[k]));
+        CHECK_FALSE(settingNeedsRayTracing(k));
+        const char* why = rayTracingIgnoredReason(k);
+        REQUIRE(why != nullptr);
+        CHECK(std::string(why).find("ray tracing on") != std::string::npos);
+    }
+    // And the ones the traced path still reads are not on it.
+    for (const char* k : {"shadows", "shadowdistance", "shadowresolution", "shadowcascades", "dbgmapsunshadow",
+                          "dbgambient", "dbgsun", "dbgbakedlight", "specular", "normalmapping"}) {
+        INFO(k);
+        CHECK(rayTracingIgnoredReason(k) == nullptr);
+    }
+}
+
+// Clauses joined by '&' must all hold (settingEnabled), as the ray traced
+// water's wave sliders' "raytracedlighting&rtwater" asks.
+TEST_CASE("an enabledWhen of several clauses needs every one", "[settings][schema]") {
+    SettingDesc d{};
+    d.enabledWhen = "a&b=2";
+    std::map<std::string, std::string> v{{"a", "1"}, {"b", "2"}};
+    auto read = [&](const std::string& k) { return v[k]; };
+    CHECK(settingEnabled(d, read));
+    v["a"] = "0";
+    CHECK_FALSE(settingEnabled(d, read));
+    v["a"] = "1";
+    v["b"] = "3";
+    CHECK_FALSE(settingEnabled(d, read));
+}
+
+TEST_CASE("the ray traced water and its waves' sliders", "[settings][schema]") {
+    size_t count = 0;
+    const SettingDesc* rows = clientSettingsSchema(count);
+    auto row = [&](const char* key) -> const SettingDesc* {
+        for (size_t i = 0; i < count; ++i) {
+            if (std::string(rows[i].key) == key) return &rows[i];
+        }
+        return nullptr;
+    };
+    const SettingDesc* water = row("rtwater");
+    REQUIRE(water != nullptr);
+    // Only the ray tracing: the enhanced water it needed is gone.
+    CHECK(std::string(water->enabledWhen) == "raytracedlighting");
+    CHECK(row("enhancedwater") == nullptr);
+    const SettingDesc* amp = row("rtwaveamp");
+    const SettingDesc* freq = row("rtwavefreq");
+    REQUIRE(amp != nullptr);
+    REQUIRE(freq != nullptr);
+    for (const SettingDesc* d : {amp, freq}) {
+        INFO(d->key);
+        CHECK(d->kind == SettingKind::Int);
+        CHECK(std::string(d->category) == "Water");
+        CHECK(std::string(d->enabledWhen) == "raytracedlighting&rtwater");
+        CHECK(d->defaultValue == 100);
+        CHECK(isGraphicsCategory(d->category));
+    }
+    CHECK(amp->minValue == 0);
+    CHECK(amp->maxValue == 200);
+    CHECK(freq->minValue == 25);
+    CHECK(freq->maxValue == 300);
+    // Greyed with the water: off, or without ray tracing.
+    std::map<std::string, std::string> v{{"raytracedlighting", "1"}, {"rtwater", "1"}};
+    auto read = [&](const std::string& k) { return v[k]; };
+    CHECK(settingEnabled(*amp, read));
+    v["rtwater"] = "0";
+    CHECK_FALSE(settingEnabled(*amp, read));
+    v["rtwater"] = "1";
+    v["raytracedlighting"] = "0";
+    CHECK_FALSE(settingEnabled(*freq, read));
+}
+
+TEST_CASE("the water tessellation slider's row is the renderer's range", "[settings][schema]") {
+    // The slider writes percent; water_tess::densityFromPercent clamps to the
+    // same ends and takes the same default as the cut before the slider.
+    namespace wt = wowee::rendering::water_tess;
+    const std::vector<SettingDesc> rows = schema();
+    const SettingDesc* row = nullptr;
+    for (const auto& d : rows) {
+        if (std::string(d.key) == "watertessdensity") row = &d;
+    }
+    REQUIRE(row != nullptr);
+    CHECK(row->kind == SettingKind::Int);
+    CHECK(row->minValue == static_cast<float>(wt::kDensityMinPercent));
+    CHECK(row->maxValue == static_cast<float>(wt::kDensityMaxPercent));
+    CHECK(row->defaultValue == static_cast<float>(wt::kDensityDefaultPercent));
+    CHECK(std::string(row->category) == "Water");
+    CHECK(std::string(row->enabledWhen).find("watertess") != std::string::npos);
 }

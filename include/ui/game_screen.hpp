@@ -1,5 +1,10 @@
 #pragma once
 
+#include "core/screen_recorder.hpp"
+#include "game/guild_emblem.hpp"
+#include <utility>
+#include <optional>
+
 #include "game/game_handler.hpp"
 #include "game/inventory.hpp"
 // WorldMap is now owned by Renderer, accessed via getWorldMap()
@@ -9,6 +14,7 @@
 #include "ui/keybinding_manager.hpp"
 #include "ui/chat_panel.hpp"
 #include "ui/toast_manager.hpp"
+#include "ui/dialog_manager.hpp"
 #include "ui/settings_panel.hpp"
 #include "ui/minimap_projection.hpp"
 #include "ui/combat_ui.hpp"
@@ -37,6 +43,30 @@ namespace ui {
  */
 class GameScreen {
 public:
+    /// Open this client's own settings window.
+    ///
+    /// Reached from the original interface's game-menu button, which has
+    /// nothing of its own to show while GameMenuFrame is suppressed.
+    /// Open the settings window, optionally on a named tab.
+    ///
+    /// FrameXML's game menu routes its Video, Sound and Interface buttons here.
+    /// Its own options frames are shells - this client's panel is where the
+    /// sixty-odd settings actually live, so handing the menu over must not hand
+    /// the settings over with it.
+    void openSettings(const char* tab = nullptr) {
+        settingsPanel_.showSettingsWindow = true;
+        if (tab) settingsPanel_.requestedTab_ = tab;
+    }
+    [[nodiscard]] bool settingsWindowShown() const { return settingsPanel_.showSettingsWindow; }
+    /// The same settings window over the screens before the world - the
+    /// login card and the character list (user 2026-12-05: every option the
+    /// world's window has, one implementation). UIManager calls it on those
+    /// screens each frame; it draws nothing unless the window is open. What
+    /// needs the world (its renderer parts, the interface) takes effect when
+    /// the world is entered: each change is saved, and the world reads the
+    /// file once on its way in.
+    void renderPreWorldSettings();
+
     /// Put the inspect window up, whichever interface draws it.
     ///
     /// Seven places used to set a flag behind this client's own window and its
@@ -93,6 +123,22 @@ public:
     /// The saved windowed/fullscreen choice and vsync, applied before the
     /// first frame. Neither reaches the WindowConfig the window is built from.
     void applySavedDisplayMode(core::Window* window);
+    /// The saved surface bumps and depth of buildings, handed to the renderer
+    /// before the first world load builds a single building.
+    void applySavedSurfaceDetail(rendering::Renderer* renderer);
+    /// This frame's minimap blips and arrow, put into the interface's list
+    /// right after the map at the Minimap frame's place. Nothing when the
+    /// marker pass did not record them this frame.
+    void drawMinimapBlips(ImDrawList* list);
+    /// The saved ground clutter density and distance, at startup (Renderer holds them for the first world).
+    void applySavedGroundClutter(rendering::Renderer* renderer);
+    /// Every saved graphics setting, handed again to a renderer rebuilt after
+    /// a lost device. The renderer keeps what it holds itself; what lives in
+    /// the parts it rebuilt - the post-process chain, the minimap, the WMO
+    /// renderer, the fog - starts from its defaults and is given the saved
+    /// values the way it was at startup: at once where the part exists, and
+    /// by the per-part latches in update() for the ones the world load makes.
+    void reapplySettingsAfterGpuRebuild(rendering::Renderer* renderer);
 
     GameScreen();
 
@@ -108,7 +154,19 @@ public:
     ChatPanel& getChatPanel() { return chatPanel_; }
 
     void saveSettings();
-
+    /// At the next frame, once for however many ask: the stored CVars put back
+    /// at an entry are dozens (T324).
+    void saveSettingsSoon() { saveSoon_ = true; }
+    void saveSettingsDue() {
+        if (std::exchange(saveSoon_, false)) saveSettings();
+    }
+    bool saveSoon_ = false;
+    /// The ray tracing's memory guard's answers, shown as the client's own
+    /// dialog; and the marker that says a session is tracing
+    /// (core/rt_session_marker.hpp), kept up to date. Each frame.
+    void pollRtMemory(game::GameHandler& gameHandler);
+    double rtMarkerWrittenAt_ = -1e9;
+    bool rtMarkerPresent_ = false;
     /// The settings the client owns. Exposed so the Lua bridge can drive the
     /// same values FrameXML's own options panels are bound to.
     SettingsPanel& getSettingsPanel() { return settingsPanel_; }
@@ -126,19 +184,26 @@ public:
     /// second path would name and place the file differently. Took a
     /// GameHandler it never read.
     void takeScreenshot();
+    /// What right-clicking the target does - spoken to, looted, attacked or
+    /// used - which InteractUnit does to the unit it names.
+    void interactWithTarget(game::GameHandler& gameHandler);
 
     /// Screen recording, to ~/.wowee/recordings. Each says in the chat what
     /// it did, and where the file is.
     void startRecording();
     void stopRecording();
     void toggleRecording();
+    /// Where the recording in progress, or the last one, is written; and how
+    /// the last one ended.
+    [[nodiscard]] const std::string& recordingPath() const { return recordingPath_; }
+    [[nodiscard]] const core::ScreenRecorder::Stats& recordingStats() const { return recordingStats_; }
 
 private:
     void applyCameraControlSettings();
     /// Say in the chat why a recording stopped by itself, if one did.
     void reportRecordingFailure();
-    /// Where the recording in progress, or the last one, is being written.
     std::string recordingPath_;
+    core::ScreenRecorder::Stats recordingStats_;
 
     // Injected UI services (Section 3.5 Phase B - replaces getInstance() calls)
     UIServices services_;
@@ -151,6 +216,7 @@ private:
     ToastManager toastManager_;
 
     // Dialog manager (extracted from GameScreen - owns all popup/dialog rendering)
+    DialogManager dialogManager_;
 
     // Settings panel (extracted from GameScreen - owns all settings UI and config state)
     SettingsPanel settingsPanel_;
@@ -165,17 +231,40 @@ private:
     WindowManager windowManager_;
 
     // UI state
+    bool showEntityWindow = false;
     bool showMinimap_ = true;  // M key toggles minimap
-    uint64_t nameplateCtxGuid_ = 0; // GUID of nameplate right-clicked (0 = none)
-    ImVec2 nameplateCtxPos_{};      // Screen position of nameplate right-click
-    uint32_t lastPlayerHp_ = 0;   // Previous frame HP for damage flash detection
+    uint32_t lastPlayerDamageHits_ = 0;  // GameHandler::numPlayerDamageHits at the last frame (damage flash)
     float damageFlashAlpha_ = 0.0f; // Screen edge flash intensity (fades to 0)
 
 
-    // UIErrorsFrame: WoW-style center-bottom error messages (spell fails, out of range, etc.)
-    bool uiErrorCallbackSet_ = false;
-
+    bool showPlayerInfo = false;
     bool showWorldMap_ = false;  // W key toggles world map
+    /// The screen width the tracker was last placed against.
+    ///
+    /// Its position is recomputed from the right edge whenever the window
+    /// resizes, and that recompute is why the tracker could not be dragged:
+    /// forcing the position every frame put it straight back. Forced only when
+    /// the width actually changed now, so the rest of the time the window owns
+    /// where it is and a drag survives.
+
+
+
+    /**
+     * Render player info window
+     */
+    void renderPlayerInfo(game::GameHandler& gameHandler);
+
+    /**
+     * Render entity list window
+     */
+    void renderEntityList(game::GameHandler& gameHandler);
+
+    // Halves of the saved DPS meter position, applied once both have been read
+    // (settings arrive as separate key/value lines).
+
+    /**
+     * Render pet frame (below player frame when player has an active pet)
+     */
 
     /**
      * Process targeting input (Tab, Escape, click)
@@ -191,9 +280,32 @@ private:
      * Re-composite character skin texture from current equipment
      */
     void updateCharacterTextures(game::Inventory& inventory);
+    /// The guild whose tabard design the player's body was last painted with,
+    /// and the design then; a change of the guild or of its design once known
+    /// paints it again.
+    uint32_t playerTabardGuildId_ = 0;
+    std::optional<game::GuildEmblem> playerTabardEmblem_;
+    /// Whether the body was last dressed with the tabard designer open.
+    bool playerTabardDesigner_ = false;
+
 
     void renderMinimapMarkers(game::GameHandler& gameHandler);
+    /// Where the blips are recorded while FrameXML's Minimap frame draws the
+    /// map (drawMinimapBlips puts them after it), and the ImGui frame they
+    /// were recorded in.
+    /// Deleted only while the ImGui context it was made in still exists - its
+    /// destructor unregisters from that context's shared data, and the
+    /// interface's context is destroyed before this screen.
+    struct MinimapBlipListDrop {
+        void operator()(ImDrawList* list) const;
+    };
+    std::unique_ptr<ImDrawList, MinimapBlipListDrop> minimapBlipList_;
+    int minimapBlipFrame_ = -1;
 
+    /// The furniture around the minimap - mute, friends and zoom buttons, the
+    /// clock, and the stack of indicators below it. Separate from the marker
+    /// pass because it answers the ownership question the other way: FrameXML's
+    /// cluster brings its own, and the blips it does not bring at all.
     /// Where the minimap is this frame, and how to put a thing on it.
     ///
     /// Every marker category needs the same eight values and the same three
@@ -211,6 +323,14 @@ private:
         /// A render position onto the disc, or false when it falls outside.
         /// The rim minus three units, which keeps a blip off the border.
         bool project(const glm::vec3& worldRenderPos, float& sx, float& sy) const;
+
+        /// The same for a blip, which the client draws only within 0.8 of the
+        /// map's reach (minimap_blips::kBlipReach) and not out to the rim.
+        bool projectBlip(const glm::vec3& worldRenderPos, float& sx, float& sy) const;
+
+        /// Pixels to one unit of the 140-unit Minimap frame the client's sizes
+        /// are in (minimap_blips::kFrameSize).
+        [[nodiscard]] float unitPixels() const { return mapRadius * 2.0f / 140.0f; }
 
         /// An entity's own position, converted on the way. The conversion is one
         /// fact - these two coordinate systems are not the same one - and it was
@@ -234,32 +354,35 @@ private:
     /// Quest-giver status per NPC guid, as the server reports it.
     using QuestStatusMap = std::unordered_map<uint64_t, game::QuestGiverStatus>;
 
+    /// What the pointer rests on over the minimap this frame, each name with
+    /// the place its kind takes in the client's one tooltip: the group, the
+    /// battleground markers, the area points, then the objects' blips by kind.
+    /// The text last set, so it is set on change only.
+    std::vector<std::pair<int, std::string>> minimapHover_;
+    std::string minimapHoverShown_;
+    void showMinimapHover();
     void renderMinimapNpcDots(const MinimapFrame& frame, const EntityList& units,
                               const EntrySet& questEntries);
-    void renderMinimapFlightMasters(const MinimapFrame& frame, const EntityList& units);
-    void renderMinimapRares(const MinimapFrame& frame, const EntityList& units,
-                            game::GameHandler& gameHandler);
     void renderMinimapPlayerDots(const MinimapFrame& frame, const EntityList& players,
                                  game::GameHandler& gameHandler);
-    void renderMinimapLootCorpses(const MinimapFrame& frame, const EntityList& units);
     void renderMinimapObjectDots(const MinimapFrame& frame, const EntityList& objects,
                                  const EntrySet& questGoEntries,
                                  game::GameHandler& gameHandler);
-    void renderMinimapChests(const MinimapFrame& frame, const EntityList& objects,
-                             game::GameHandler& gameHandler);
 
-    void renderMinimapQuestGivers(const MinimapFrame& frame, const QuestStatusMap& statuses,
+    void renderMinimapObjectBlips(const MinimapFrame& frame, const EntityList& units,
+                                  const EntityList& players, const EntityList& gameObjects,
+                                  const QuestStatusMap& statuses,
                                   game::GameHandler& gameHandler);
-    void renderMinimapQuestKills(const MinimapFrame& frame, const EntityList& units,
-                                 const QuestStatusMap& statuses,
-                                 game::GameHandler& gameHandler);
-    void renderMinimapGossipPois(const MinimapFrame& frame, game::GameHandler& gameHandler);
     void renderMinimapPings(const MinimapFrame& frame, game::GameHandler& gameHandler);
     void renderMinimapPartyDots(const MinimapFrame& frame, game::GameHandler& gameHandler);
+    /// The listed vehicles' icons; returns whether one of them is the one the
+    /// player drives, which leaves the player's arrow whole.
+    bool renderMinimapVehicles(const MinimapFrame& frame, const EntityList& units,
+                               const EntityList& players, game::GameHandler& gameHandler);
     void renderMinimapBattlegroundPositions(const MinimapFrame& frame,
                                             game::GameHandler& gameHandler);
-    void renderMinimapCorpseMarker(const MinimapFrame& frame, game::GameHandler& gameHandler);
-    void renderMinimapPlayerArrow(const MinimapFrame& frame);
+    void renderMinimapPois(const MinimapFrame& frame, game::GameHandler& gameHandler);
+    void renderMinimapPlayerArrow(const MinimapFrame& frame, uint8_t alpha);
 
     /// The wheel and the ctrl+click, when this client owns the ring.
     void handleMinimapInput(const MinimapFrame& frame, game::GameHandler& gameHandler,
@@ -286,11 +409,17 @@ private:
                              float centerY, float mapRadius);
     void refreshQuestObjectiveCache(game::GameHandler& gameHandler);
     void renderNameplates(game::GameHandler& gameHandler);
+    /// The Debug Graphics view of the lights' kinds: a dot at each traced
+    /// light and the legend of their colours (rt_light_kinds.hpp).
+    void renderLightKindOverlay();
 
     /**
      * Inventory screen
      */
     void renderWorldMap(game::GameHandler& gameHandler);
+    /// Android only: the button that opens the chat box, and with it the
+    /// on-screen keyboard. Nothing elsewhere.
+    void renderTouchChatButton(game::GameHandler& gameHandler);
     /// Everything a map shows besides the land, for either map: the in-game
     /// one and the one on the second window. See game_screen_hud.cpp.
     /// `questAreaShown` says which quests have their objective areas shaded:
@@ -307,6 +436,7 @@ private:
 
     // Spell icon cache: spellId -> GL texture ID
     std::unordered_map<uint32_t, VkDescriptorSet> spellIconCache_;
+    uint32_t spellIconGenerationSeen_ = 0;  ///< see uiTexturesReplaced
     // SpellIconID -> icon path (from SpellIcon.dbc)
     std::unordered_map<uint32_t, std::string> spellIconPaths_;
     // SpellID -> SpellIconID (from the active expansion's Spell.dbc layout)
@@ -336,6 +466,17 @@ private:
     // Left-click targeting: distinguish click from camera drag
     glm::vec2 leftClickPressPos_ = glm::vec2(0.0f);
     bool leftClickWasPress_ = false;
+    /// This frame's mouseover candidates: what the pointer rests on in the
+    /// world, and the nameplate it is over, which wins. Committed once a
+    /// frame (commitMouseover), so a change is announced once.
+    uint64_t worldMouseover_ = 0;
+    /// worldMouseover_ came from a protected unit frame under the pointer
+    /// rather than the world: the mouseover, but no tooltip.
+    bool mouseoverFromFrame_ = false;
+    /// The extra bars the realm keeps for the character, as last applied.
+    std::optional<uint8_t> appliedBarToggles_;
+    uint64_t plateMouseover_ = 0;
+    void commitMouseover(game::GameHandler& gameHandler);
     // Right-click interact/attack fires on release only if the press was a tap, not a
     // camera-rotation drag - so turning the view near a mob doesn't auto-attack it.
     glm::vec2 rightClickPressPos_ = glm::vec2(0.0f);
@@ -362,7 +503,6 @@ private:
     uint32_t ghostOpacityLastInstanceId_ = 0;
 
 
-    void renderWeatherOverlay(game::GameHandler& gameHandler);
 
 public:
     /// The server asking for the window (SMSG_OPEN_LFG_DUNGEON_FINDER).

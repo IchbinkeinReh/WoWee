@@ -21,8 +21,12 @@
 
 #include "ui/text_wrap.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
+#include <cmath>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace wowee {
@@ -46,6 +50,7 @@ inline std::vector<WrapRun> parseMarkup(const std::string& in) {
         return (hi < 0 || lo < 0) ? -1 : hi * 16 + lo;
     };
 
+    size_t colorAt = std::string::npos;   // the colour that holds
     for (size_t i = 0; i < in.size();) {
         if (in[i] != '|') { cur.text += in[i++]; continue; }
         if (i + 1 >= in.size()) { cur.text += in[i++]; continue; }
@@ -60,6 +65,7 @@ inline std::vector<WrapRun> parseMarkup(const std::string& in) {
                       b = hexPair(in, i + 8);
             if (r >= 0 && g >= 0 && b >= 0) {
                 flush();
+                colorAt = i;
                 cur.hasColor = true;
                 cur.rgba[0] = r / 255.0f; cur.rgba[1] = g / 255.0f;
                 cur.rgba[2] = b / 255.0f; cur.rgba[3] = 1.0f;
@@ -67,7 +73,13 @@ inline std::vector<WrapRun> parseMarkup(const std::string& in) {
                 continue;
             }
         }
-        if (tag == 'r' || tag == 'R') { flush(); cur.hasColor = false; i += 2; continue; }
+        if (tag == 'r' || tag == 'R') {
+            flush();
+            colorAt = std::string::npos;
+            cur.hasColor = false;
+            i += 2;
+            continue;
+        }
         // |n is WoW's line break, and it was not handled at all - so every one
         // of them drew as a literal bar and an n. globalstrings.lua alone has a
         // hundred and thirty-eight.
@@ -105,19 +117,31 @@ inline std::vector<WrapRun> parseMarkup(const std::string& in) {
             if (close == std::string::npos) { i = in.size(); continue; }
             flush();
             cur.link = in.substr(i + 2, close - (i + 2));
+            cur.linkText.clear();
+            if (const size_t end = in.find("|h", close + 2); end != std::string::npos) {
+                size_t from = i, stop = end + 2;
+                if (colorAt != std::string::npos && in.compare(stop, 2, "|r") == 0) {
+                    from = std::exchange(colorAt, std::string::npos);
+                    stop += 2;
+                }
+                cur.linkText = in.substr(from, stop - from);
+            }
             i = close + 2;
             continue;
         }
         if (tag == 'h') {          // the closing marker; the link ends here
             flush();
             cur.link.clear();
+            cur.linkText.clear();
             i += 2;
             continue;
         }
         if (tag == 'T') {
-            // |Tpath:height:width:offsetX:offsetY|t. Everything after the path
-            // is optional and a zero means "the height of the line", which is
-            // what all three coin escapes ask for.
+            // |Tpath:height:width:offsetX:offsetY:texWidth:texHeight:left:
+            // right:top:bottom|t. Everything after the path is optional and a
+            // zero size means "the height of the line", which is what all
+            // three coin escapes ask for; the last six cut a part of the file
+            // out, in its pixels.
             const size_t end = in.find("|t", i + 2);
             const size_t stop = (end == std::string::npos) ? in.size() : end;
             const std::string payload = in.substr(i + 2, stop - (i + 2));
@@ -134,7 +158,10 @@ inline std::vector<WrapRun> parseMarkup(const std::string& in) {
                     // Height then width. Anything unparsable stays zero, which
                     // is the same as the escape asking for the line height.
                     size_t at = firstColon + 1;
-                    float* fields[2] = {&tex.texHeight, &tex.texWidth};
+                    float fileW = 0.0f, fileH = 0.0f;
+                    float cut[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+                    float* fields[10] = {&tex.texHeight, &tex.texWidth, &tex.texX, &tex.texY, &fileW, &fileH,
+                                         &cut[0], &cut[1], &cut[2], &cut[3]};
                     for (float* field : fields) {
                         if (at > payload.size()) break;
                         const size_t next = payload.find(':', at);
@@ -143,6 +170,13 @@ inline std::vector<WrapRun> parseMarkup(const std::string& in) {
                         *field = static_cast<float>(std::atof(part.c_str()));
                         if (next == std::string::npos) break;
                         at = next + 1;
+                    }
+                    tex.texWidthGiven = payload.find(':', firstColon + 1) != std::string::npos;
+                    if (fileW > 0.0f && fileH > 0.0f && cut[3] >= 0.0f) {
+                        tex.uv[0] = cut[0] / fileW;
+                        tex.uv[1] = cut[1] / fileW;
+                        tex.uv[2] = cut[2] / fileH;
+                        tex.uv[3] = cut[3] / fileH;
                     }
                 }
                 runs.push_back(std::move(tex));
@@ -156,63 +190,210 @@ inline std::vector<WrapRun> parseMarkup(const std::string& in) {
     return runs;
 }
 
+/// The screen texts are drawn on, which the pictures in them go by.
+struct TextScreen {
+    float aspect = 4.0f / 3.0f;
+    float uiScale = 1.0f;   ///< UIParent's, which the tree holds apart from a frame's
+};
+inline TextScreen& textScreen() {
+    static TextScreen screen;
+    return screen;
+}
+
+/// What the numbers of a picture come to in a text whose letters are `size` high, in the
+/// same units, on a frame of that scale: they are for letters 14 high, get the scale of
+/// the frame once more than the letters do, and the client's own aspect factor on top. A
+/// number of none is the height of a line.
+struct PictureUnits {
+    float number = 1.0f, line = 0.0f, scale = 1.0f;
+};
+[[nodiscard]] inline PictureUnits pictureUnits(float size, float frameScale) {
+    const TextScreen& screen = textScreen();
+    const float scale = (frameScale > 0.0f ? frameScale : 1.0f) * screen.uiScale;
+    return {size / 14.0f * scale * std::sqrt(screen.aspect * screen.aspect + 1.0f) / screen.aspect, size * scale, scale};
+}
+/// A picture's numbers turned into sizes: with one it is as wide as high, and without a
+/// height the width is so many times that of the line.
+inline void sizePicture(WrapRun& run, const PictureUnits& units) {
+    const bool high = run.texHeight > 0.0f;
+    const float height = high ? run.texHeight * units.number : units.line;
+    if (!run.texWidthGiven) run.texWidth = height;
+    else if (run.texWidth <= 0.0f) run.texWidth = units.line;
+    else run.texWidth *= high ? units.number : units.scale * height;
+    run.texHeight = height;
+    run.texX *= units.scale;
+    run.texY *= units.scale;
+}
+[[nodiscard]] inline std::vector<WrapRun> parseMarkup(const std::string& in, const PictureUnits& units) {
+    auto runs = parseMarkup(in);
+    for (WrapRun& run : runs)
+        if (!run.texture.empty()) sizePicture(run, units);
+    return runs;
+}
+
+/// How wide a text is drawn: the widest of its lines, as it breaks them itself, the
+/// pictures among them; nothing for what draws nothing.
+template <class Measure>
+[[nodiscard]] float markupWidth(const std::string& text, const PictureUnits& units, Measure&& measure) {
+    float widest = 0.0f;
+    for (const auto& line : wrapText(parseMarkup(text, units), 0.0f, false, measure)) {
+        float wide = 0.0f;
+        for (const WrapRun& run : line) wide += run.texture.empty() ? measure(run.text) : run.texWidth;
+        widest = std::max(widest, wide);
+    }
+    return widest;
+}
+
+/// What an edit box's text is of, one after the other.
+struct EditToken {
+    enum Type { Plain = 0, Color = 1, ColorEnd = 2, Break = 3, Bar = 4, Link = 5, LinkEnd = 6, Picture = 7, PictureEnd = 8 };
+    size_t at = 0, size = 0;
+    Type type = Plain;
+    bool linked = false;  ///< of a link, its begin and end too
+};
+
+/// A character's bytes at `at`.
+inline size_t utf8Size(const std::string& s, size_t at) {
+    const auto lead = static_cast<unsigned char>(s[at]);
+    const size_t more = (lead & 0xE0) == 0xC0   ? 1
+                        : (lead & 0xF0) == 0xE0 ? 2
+                        : (lead & 0xF8) == 0xF0 ? 3
+                        : (lead & 0xFC) == 0xF8 ? 4
+                        : (lead & 0xFE) == 0xFC ? 5
+                                                : 0;
+    size_t n = 1;
+    while (n <= more && at + n < s.size() && (static_cast<unsigned char>(s[at + n]) & 0xC0) == 0x80) ++n;
+    return n;
+}
+
+inline EditToken editTokenAt(const std::string& s, size_t at) {
+    const auto token = [at](EditToken::Type type, size_t size) { return EditToken{at, size, type, false}; };
+    const auto is = [&s](size_t i, char c) { return i < s.size() && s[i] == c; };
+    if (s[at] == '\r') return token(EditToken::Break, is(at + 1, '\n') ? 2 : 1);
+    if (s[at] == '\n') return token(EditToken::Break, 1);
+    if (s[at] != '|' || at + 1 >= s.size()) return token(EditToken::Plain, utf8Size(s, at));
+    switch (s[at + 1]) {
+        case 'c':
+        case 'C':
+            if (at + 10 > s.size()) break;
+            for (size_t i = at + 2; i < at + 10; ++i)
+                if (!std::isxdigit(static_cast<unsigned char>(s[i]))) return token(EditToken::Plain, 1);
+            return token(EditToken::Color, 10);
+        case 'H': {
+            // A target, and words that are not empty.
+            const size_t bar = s.find('|', at + 2);
+            if (bar == std::string::npos || bar == at + 2 || !is(bar + 1, 'h') || bar + 2 >= s.size() ||
+                (is(bar + 2, '|') && is(bar + 3, 'h')))
+                break;
+            return token(EditToken::Link, bar + 2 - at);
+        }
+        case 'n':
+        case 'N': return token(EditToken::Break, 2);
+        case 'r':
+        case 'R': return token(EditToken::ColorEnd, 2);
+        case 'T': {
+            const size_t bar = s.find('|', at + 2);
+            if (bar == std::string::npos || bar == at + 2 || !is(bar + 1, 't')) break;
+            return token(EditToken::Picture, bar + 2 - at);
+        }
+        case 'h': return token(EditToken::LinkEnd, 2);
+        case 't': return token(EditToken::PictureEnd, 2);
+        case '|': return token(EditToken::Bar, 2);
+        default: break;
+    }
+    return token(EditToken::Plain, 1);
+}
+
+inline std::vector<EditToken> editTokens(const std::string& s) {
+    std::vector<EditToken> out;
+    bool linked = false;
+    for (size_t at = 0; at < s.size(); at += out.back().size) {
+        out.push_back(editTokenAt(s, at));
+        if (out.back().type == EditToken::Link) linked = true;
+        out.back().linked = linked;
+        if (out.back().type == EditToken::LinkEnd) linked = false;
+    }
+    return out;
+}
+
+/// The caret's steps through a text: what it is of is read once, however often they are asked
+/// for. Read forward from the start - the escapes are only unambiguous in the direction they
+/// were written.
+class EditSteps {
+public:
+    explicit EditSteps(const std::string& s) : tokens_(editTokens(s)), size_(s.size()) {}
+
+    /// caretStepRight's.
+    [[nodiscard]] size_t right(size_t at) const {
+        size_t i = first(at);
+        for (; i < tokens_.size(); ++i) {
+            const EditToken& t = tokens_[i];
+            if (t.type == EditToken::Color || t.type == EditToken::Link || t.type == EditToken::Picture) continue;
+            if (!t.linked || t.type == EditToken::LinkEnd) break;
+        }
+        if (i < tokens_.size()) ++i;
+        while (i < tokens_.size() && (tokens_[i].type == EditToken::ColorEnd || tokens_[i].type == EditToken::LinkEnd ||
+                                      tokens_[i].type == EditToken::PictureEnd))
+            ++i;
+        return i < tokens_.size() ? tokens_[i].at : size_;
+    }
+    /// caretStepLeft's; of the text up to a place the caret can be at, the same.
+    [[nodiscard]] size_t left(size_t at) const {
+        size_t i = first(at);
+        const auto trailing = [](const EditToken& t) {
+            return t.type == EditToken::ColorEnd || t.type == EditToken::LinkEnd || t.type == EditToken::PictureEnd ||
+                   (t.linked && t.type != EditToken::Link);
+        };
+        const auto leading = [](const EditToken& t) {
+            return t.type == EditToken::Color || t.type == EditToken::Link || t.type == EditToken::Picture;
+        };
+        while (i > 0 && trailing(tokens_[i - 1])) --i;
+        if (i > 0) --i;
+        while (i > 0 && leading(tokens_[i - 1])) --i;
+        return i < tokens_.size() ? tokens_[i].at : 0;
+    }
+    /// Where what is before `at` begins; none is `size()`.
+    [[nodiscard]] size_t before(size_t at) const {
+        const size_t i = first(at);
+        return i > 0 ? tokens_[i - 1].at : size_;
+    }
+    /// The letters that are to be seen from one place to another.
+    [[nodiscard]] size_t visible(size_t from, size_t to) const {
+        size_t n = 0;
+        for (size_t i = first(from); i < tokens_.size() && tokens_[i].at < to; ++i)
+            if (tokens_[i].type == EditToken::Plain || tokens_[i].type == EditToken::Break ||
+                tokens_[i].type == EditToken::Bar)
+                ++n;
+        return n;
+    }
+
+private:
+    [[nodiscard]] size_t first(size_t at) const {
+        const auto it = std::lower_bound(tokens_.begin(), tokens_.end(), at,
+                                         [](const EditToken& t, size_t place) { return t.at < place; });
+        return static_cast<size_t>(it - tokens_.begin());
+    }
+
+    std::vector<EditToken> tokens_;
+    size_t size_ = 0;
+};
+
 /// The next caret position after `at`, treating an escape as one step.
 ///
 /// A caret walks what is drawn, not what is held. "|Hitem:3299|h[Fractured
 /// Canine]|h" is fifty-odd bytes and eighteen characters on screen, so
 /// stepping one byte at a time leaves the caret apparently frozen for forty
 /// keypresses while it crawls through the payload - and then jumping a whole
-/// word when it reaches the display text. Only reachable since links became
-/// clickable and shift-click began putting them in the box.
+/// word when it reaches the display text.
 ///
-/// A colour escape and an inline texture draw nothing at all, so the caret
-/// passes over them without stopping. A link is one step whole - the caret
-/// cannot rest inside it, the same way it cannot in the real client, and a
-/// backspace therefore removes the link rather than a byte of its payload.
-inline size_t caretStepRight(const std::string& s, size_t at) {
-    if (at >= s.size()) return s.size();
-    while (at + 1 < s.size() && s[at] == '|') {
-        const char tag = s[at + 1];
-        if (tag == '|') return at + 2;                     // a literal bar
-        if (tag == 'c' || tag == 'C') { at += 10; continue; }
-        if (tag == 'r' || tag == 'R') { at += 2;  continue; }
-        if (tag == 'H') {
-            // A whole link is one step: payload, display text and closing
-            // marker together. The caret cannot rest inside one and a
-            // backspace takes all of it, which is the only arrangement where
-            // half an escape can never exist - erasing "]" out of
-            // "|Hitem:1|h[AB]|h" leaves "[AB|h", and the parser then reads the
-            // wreckage as whatever it resembles.
-            const size_t payload = s.find("|h", at + 2);
-            const size_t close = (payload == std::string::npos)
-                ? std::string::npos : s.find("|h", payload + 2);
-            return (close == std::string::npos) ? s.size() : close + 2;
-        }
-        if (tag == 'h') { at += 2; continue; }   // a stray closing marker
-        if (tag == 'T' || tag == 't') {
-            const size_t close = s.find("|t", at + 2);
-            at = (close == std::string::npos) ? s.size() : close + 2;
-            continue;
-        }
-        break;                                             // a bar meaning nothing
-    }
-    return (at >= s.size()) ? s.size() : at + 1;
-}
+/// A colour and a picture are passed with the character after them, the ends of
+/// colours, links and pictures with the one before. A link is one step whole - the
+/// caret cannot rest inside it - and a backspace therefore removes the link, its
+/// colour with it, rather than a byte of its payload.
+inline size_t caretStepRight(const std::string& s, size_t at) { return EditSteps(s).right(at); }
 
-/// The previous caret position, by the same rule. Walked forward from the
-/// start rather than backward: the escapes are only unambiguous read in the
-/// direction they were written, and a box holds a line of chat, not a book.
-inline size_t caretStepLeft(const std::string& s, size_t at) {
-    size_t prev = 0;
-    for (size_t p = 0; p < at;) {
-        const size_t next = caretStepRight(s, p);
-        if (next <= p) break;
-        if (next >= at) return p;
-        prev = next;
-        p = next;
-    }
-    return prev;
-}
+/// The previous caret position, by the same rule.
+inline size_t caretStepLeft(const std::string& s, size_t at) { return EditSteps(s).left(at); }
 
 /// The nearest position at or before `at` that the caret can actually occupy.
 ///
@@ -225,9 +406,10 @@ inline size_t caretStepLeft(const std::string& s, size_t at) {
 /// break it is not one.
 inline size_t caretSnap(const std::string& s, size_t at) {
     if (at >= s.size()) return s.size();
+    const EditSteps steps(s);
     size_t p = 0;
     while (p < at) {
-        const size_t next = caretStepRight(s, p);
+        const size_t next = steps.right(p);
         if (next <= p) break;          // no progress: stop rather than spin
         if (next > at) return p;       // `at` fell inside this step
         p = next;
@@ -235,19 +417,47 @@ inline size_t caretSnap(const std::string& s, size_t at) {
     return p;
 }
 
-/// How many characters a string shows, ignoring the markup that draws none.
+/// How many characters a string shows, ignoring the markup that draws none: those
+/// of a link and breaks of the line among them, of UTF-8 each once.
 ///
-/// An edit box's letter limit counts these rather than bytes, unless the box
-/// asked for countInvisibleLetters. The chat box does not ask: it declares
-/// letters="255" and nothing else, so the colour codes and hyperlink escapes
-/// that a shift-clicked item link brings with it must not be charged against
-/// the limit. One such link is around sixty bytes and shows eighteen, so
-/// counting bytes let three of them fill a message that WoW would have let
-/// carry a dozen.
-inline size_t visibleLength(const std::string& s) {
+/// An edit box's letter limit counts these, unless the box asked for
+/// countInvisibleLetters. The chat box does not ask: it declares letters="255" and
+/// nothing else, so the colour codes and hyperlink escapes that a shift-clicked item
+/// link brings with it must not be charged against the limit.
+inline size_t codepoints(const std::string& s) {
     size_t n = 0;
-    for (const WrapRun& r : parseMarkup(s)) n += r.text.size();
+    for (const char c : s)
+        if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) ++n;
     return n;
+}
+inline size_t visibleLength(const std::string& s) { return EditSteps(s).visible(0, s.size()); }
+
+/// An edit box's text after `add` at `cursor`, within its limits: what is over them
+/// - the bytes, then the letters; none for a limit under 0 and 1 - goes off the end
+/// of the text, whatever was put in and where. Returns the cursor.
+inline size_t insertIntoEditBox(std::string& text, size_t cursor, const std::string& add, int maxBytes, int maxLetters,
+                                bool countInvisible) {
+    cursor = std::min(cursor, text.size());
+    text.insert(cursor, add);
+    cursor += add.size();
+    if (maxBytes < 0 && maxLetters <= 0) return cursor;
+    const EditSteps steps(text);
+    size_t end = text.size();
+    if (maxBytes >= 0)
+        while (end > static_cast<size_t>(maxBytes)) end = steps.left(end);
+    if (maxLetters > 0) {
+        const auto letters = [&](size_t from, size_t to) {
+            return countInvisible ? codepoints(text.substr(from, to - from)) : steps.visible(from, to);
+        };
+        size_t held = letters(0, end);
+        while (end > 0 && held > static_cast<size_t>(maxLetters)) {
+            const size_t to = steps.left(end);
+            held -= letters(to, end);
+            end = to;
+        }
+    }
+    text.resize(end);
+    return std::min(cursor, text.size());
 }
 
 /// What an edit box holds after a selected run is replaced.
@@ -273,6 +483,138 @@ inline size_t replaceSelection(std::string& text, size_t cursor,
     if (sel.stop > text.size()) return cursor;
     text.erase(sel.start, sel.stop - sel.start);
     return sel.start;
+}
+
+/// The caret a word to the left, as Ctrl+Left moves it: back over the spaces,
+/// then over the word to its first character. A link is one step, as
+/// everywhere the caret goes.
+inline size_t caretWordLeft(const std::string& s, size_t at) {
+    const EditSteps steps(s);
+    size_t p = (at < s.size()) ? at : s.size();
+    while (p > 0) {
+        const size_t q = steps.left(p);
+        if (s[q] != ' ') break;
+        p = q;
+    }
+    while (p > 0) {
+        const size_t q = steps.left(p);
+        if (s[q] == ' ') break;
+        p = q;
+    }
+    return p;
+}
+
+/// The caret a word to the right, as Ctrl+Right moves it: over the rest of
+/// the word and the spaces after it, to the start of the next.
+inline size_t caretWordRight(const std::string& s, size_t at) {
+    const EditSteps steps(s);
+    size_t p = (at < s.size()) ? at : s.size();
+    while (p < s.size() && s[p] != ' ') p = steps.right(p);
+    while (p < s.size() && s[p] == ' ') p = steps.right(p);
+    return p;
+}
+
+/// Where the caret and the selection stand after the caret goes to `target`.
+/// With `extend` (Shift held) the selection runs from its anchor - the end
+/// the caret is not at, or the caret itself when nothing is selected - to the
+/// target; without it the selection is let go. Kept in order, start before
+/// stop, as replaceSelection takes it.
+struct EditCaret {
+    size_t caret = 0;
+    EditSelection sel;
+};
+inline EditCaret moveCaret(size_t caret, const EditSelection& sel, size_t target, bool extend) {
+    EditCaret out;
+    out.caret = target;
+    if (!extend) return out;
+    const bool selected = sel.active && sel.stop > sel.start;
+    const size_t anchor = selected ? (caret == sel.start ? sel.stop : sel.start) : caret;
+    if (anchor != target) {
+        out.sel.active = true;
+        out.sel.start = (anchor < target) ? anchor : target;
+        out.sel.stop = (anchor < target) ? target : anchor;
+    }
+    return out;
+}
+
+/// The selection as the pointer drags the caret from `caret` to `target`:
+/// toward the text's start it moves the selection's start where that lies past
+/// it, and its end otherwise; toward the end likewise. So step by step it runs
+/// from where the press was, and a bound past that leaves the end it was at
+/// behind.
+inline EditSelection dragSelection(size_t caret, EditSelection sel, size_t target) {
+    if (target < caret) (target < sel.start ? sel.start : sel.stop) = target;
+    else if (target > caret) (target <= sel.stop ? sel.start : sel.stop) = target;
+    sel.active = sel.stop > sel.start;
+    return sel;
+}
+
+/// The start of the line the caret is on: back until the character before it is
+/// a line break (plain Home).
+inline size_t caretLineStart(const std::string& s, size_t at) {
+    const EditSteps steps(s);
+    size_t p = (at < s.size()) ? at : s.size();
+    while (p > 0 && s[p - 1] != '\n') {
+        const size_t q = steps.left(p);
+        if (q >= p) break;
+        p = q;
+    }
+    return p;
+}
+
+/// The end of the caret's line: forward until the character at it is a line
+/// break or the text ends (plain End).
+inline size_t caretLineEnd(const std::string& s, size_t at) {
+    const EditSteps steps(s);
+    size_t p = (at < s.size()) ? at : s.size();
+    while (p < s.size() && s[p] != '\n') {
+        const size_t q = steps.right(p);
+        if (q <= p) break;
+        p = q;
+    }
+    return p;
+}
+
+/// The four arrow keys (0x204 to 0x207), as SDL numbers them.
+inline bool isArrowKey(int sdlKeycode) {
+    return sdlKeycode >= 0x4000004F && sdlKeycode <= 0x40000052;
+}
+
+/// Whether an edit box leaves the arrows to the game: one with ignoreArrows
+/// does while Alt is not held.
+inline bool leavesArrows(bool ignoreArrows, bool altHeld) {
+    return ignoreArrows && !altHeld;
+}
+
+/// Whitespace as the word deletes see it (iswspace): the ASCII kind; a byte
+/// of a multi-byte character never is.
+inline bool editIsSpace(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r';
+}
+
+/// Where Ctrl+Backspace / Ctrl+W deletes back to: over the whitespace before
+/// the caret, then over the word before that.
+inline size_t wordDeleteBackFrom(const std::string& s, size_t at) {
+    size_t p = (at < s.size()) ? at : s.size();
+    const EditSteps steps(s);
+    // The last of what is before the caret, whatever the step over it takes along.
+    const auto spaceBefore = [&] {
+        const size_t last = steps.before(p);
+        return last < s.size() && editIsSpace(s[last]);
+    };
+    while (p > 0 && spaceBefore()) p = steps.left(p);
+    while (p > 0 && !spaceBefore()) p = steps.left(p);
+    return p;
+}
+
+/// Where Ctrl+Delete deletes forward to: over the whitespace after the caret,
+/// then over the word after that.
+inline size_t wordDeleteForwardTo(const std::string& s, size_t at) {
+    const EditSteps steps(s);
+    size_t p = (at < s.size()) ? at : s.size();
+    while (p < s.size() && editIsSpace(s[p])) p = steps.right(p);
+    while (p < s.size() && !editIsSpace(s[p])) p = steps.right(p);
+    return p;
 }
 
 }  // namespace ui

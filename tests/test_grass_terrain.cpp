@@ -18,7 +18,6 @@
 
 #include "pipeline/adt_alpha.hpp"
 #include "pipeline/grass_terrain.hpp"
-#include "pipeline/terrain_mesh.hpp"
 
 using wowee::pipeline::evaluateGrass;
 using wowee::pipeline::GrassSuitability;
@@ -456,56 +455,11 @@ TEST_CASE("a road over dirt grows nothing, though the dirt would",
     REQUIRE(evaluateGrass(context, chunk, 4.0f, 4.0f).suitability == Catch::Approx(0.0f));
 }
 
-TEST_CASE("big-alpha layers use independent coverage rather than painting over each other",
-          "[grass][terrain][alpha]") {
-    MapChunk chunk = makeFlatChunk();
-    chunk.layers.push_back(makeLayer(kGrassEffect));
-    std::vector<uint8_t> alpha(wowee::pipeline::ALPHA_MAP_SIZE, 64);
-    auto offset = appendAlpha(chunk, alpha);
-    chunk.layers.push_back(makeLayer(kRoadEffect, 0x100, offset));
-    offset = appendAlpha(chunk, alpha);
-    chunk.layers.push_back(makeLayer(kRoadEffect, 0x100, offset));
-
-    // The base is the quad's selected layer. With independent weights two
-    // quarter-coverage overlays leave approximately half; sequential-over
-    // leaves approximately 9/16. Legacy maps keep the older result.
-    chunk.bigAlpha = true;
-    CHECK(evaluateGrass(chunk, 4.0f, 4.0f, densityFor).suitability ==
-          Catch::Approx(1.0 - 2.0 * 64.0 / 255.0));
-    chunk.bigAlpha = false;
-    CHECK(evaluateGrass(chunk, 4.0f, 4.0f, densityFor).suitability ==
-          Catch::Approx((1.0 - 64.0 / 255.0) * (1.0 - 64.0 / 255.0)));
-}
-
-TEST_CASE("terrain meshes retain the alpha blending mode of their chunks", "[adt][terrain][alpha]") {
-    wowee::pipeline::ADTTerrain terrain{};
-    terrain.loaded = true;
-    terrain.coord = {30, 16};
-    auto& chunk = terrain.getChunk(0, 0);
-    chunk = makeFlatChunk();
-    chunk.bigAlpha = true;
-    chunk.layers.push_back(makeLayer(kGrassEffect));
-    chunk.layers.push_back(makeLayer(kRoadEffect, 0x100 | 0x200));
-    for (size_t y = 0; y < wowee::pipeline::ALPHA_MAP_DIM; ++y) {
-        chunk.alphaMap.push_back(0x80 | 64);
-        chunk.alphaMap.push_back(static_cast<uint8_t>(y));
-    }
-    const auto mesh = wowee::pipeline::TerrainMeshGenerator::generate(terrain);
-    REQUIRE(mesh.validChunkCount == 1);
-    const auto& drawn = mesh.getChunk(0, 0);
-    CHECK(drawn.bigAlpha);
-    REQUIRE(drawn.layers.size() == 2);
-    REQUIRE(drawn.layers[1].alphaData.size() == wowee::pipeline::ALPHA_MAP_SIZE);
-    CHECK(drawn.layers[1].alphaData[0] == 0);
-    CHECK(drawn.layers[1].alphaData[64] == 1);
-    CHECK(drawn.layers[1].alphaData[4095] == 63);
-}
-
 TEST_CASE("a quad the map marks no-effect grows nothing", "[grass][terrain]") {
     // The MCNK noEffectDoodad mask, one bit per quad of the 8x8 grid. Tilled
     // farm rows, building footprints and WMO interior floors sit on textures
     // whose effects grow, and this mask is the only thing in the data that
-    // says nothing should - it is how the original client kept grass off the
+    // says nothing should - it is how the client kept grass off the
     // fields and out of the abbey.
     MapChunk chunk = makeFlatChunk();
     chunk.layers.push_back(makeLayer(kGrassEffect));

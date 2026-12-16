@@ -1,22 +1,35 @@
+#include "game/gossip_quest_status.hpp"
+#include <chrono>
 #include "ui/framexml_takeover.hpp"
 #include "game/item_text.hpp"
 #include "game/quest_handler.hpp"
+#include "game/chat_handler.hpp"
+#include "game/text_tokens.hpp"
 #include "game/quest_query_layout.hpp"
 #include "game/game_handler.hpp"
 #include "game/game_utils.hpp"
 #include "game/entity.hpp"
 #include "game/update_field_table.hpp"
 #include "game/quest_progress.hpp"
-#include "game/quest_text.hpp"
+#include "game/quest_rewards.hpp"
+#include "game/npc_text.hpp"
+#include <random>
 #include "game/packet_parsers.hpp"
 #include "network/world_socket.hpp"
+#include "network/wire_format.hpp"
 #include "rendering/renderer.hpp"
 #include "audio/audio_coordinator.hpp"
 #include "audio/ui_sound_manager.hpp"
 #include "pipeline/asset_manager.hpp"
+#include "pipeline/dbc_layout.hpp"
+#include "pipeline/dbc_loader.hpp"
 #include "core/application.hpp"
 #include "core/logger.hpp"
+#include "game/interface_text.hpp"
+#include "core/memory_estimate.hpp"
 #include <algorithm>
+#include <bit>
+#include <cstring>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -24,29 +37,121 @@
 #include <limits>
 #include <set>
 #include <sstream>
+#include <unordered_map>
+#include <utility>
 
 namespace wowee {
 namespace game {
+
+namespace {
+
+/// A quest's EndText - the fourth string of SMSG_QUEST_QUERY_RESPONSE, which
+/// the client keeps in its quest cache at +0x1a24 - by quest id. It is what
+/// the client names an objective by when SMSG_QUESTUPDATE_COMPLETE finishes it.
+/// Kept here because QuestLogEntry has no field for it: completionText is a
+/// choice between it and the fifth.
+std::unordered_map<uint32_t, std::string>& questEndTexts() {
+    static std::unordered_map<uint32_t, std::string> texts;
+    return texts;
+}
+
+/// NextQuestInChain of each quest the realm described (the quest cache's
+/// +0x2c): a turn-in of one with a next quest leaves the quest frame up for
+/// that quest's details.
+std::unordered_map<uint32_t, uint32_t>& questNextInChain() {
+    static std::unordered_map<uint32_t, uint32_t> next;
+    return next;
+}
+
+/// The on-screen line for one kill or use credit (questCreditLine): the slot's
+/// text is that of the objective the entry is, a game object's with its high bit.
+std::string questKillCreditText(const GameHandler& owner, const QuestHandler::QuestLogEntry& quest, uint32_t rawEntry,
+                                uint32_t count, uint32_t required) {
+    const bool isObject = (rawEntry & 0x80000000u) != 0;
+    const uint32_t entry = rawEntry & 0x7FFFFFFFu;
+    const int32_t wanted = isObject ? -static_cast<int32_t>(entry) : static_cast<int32_t>(entry);
+    std::string objectiveText;
+    for (size_t i = 0; i < quest.killObjectives.size() && objectiveText.empty(); ++i)
+        if (quest.killObjectives[i].npcOrGoId == wanted) objectiveText = quest.objectiveTexts[i];
+    std::string name;
+    if (isObject) {
+        if (const auto* info = owner.getCachedGameObjectInfo(entry)) name = info->name;
+    } else {
+        name = owner.getCachedCreatureName(entry);
+    }
+    return questCreditLine(objectiveText, name, isObject, count, required, &interfaceString);
+}
+
+/// The on-screen line SMSG_QUESTUPDATE_COMPLETE gives: the quest's EndText in
+/// ERR_QUEST_OBJECTIVE_COMPLETE_S, or ERR_QUEST_UNKNOWN_COMPLETE where it has
+/// none.
+std::string questObjectiveCompleteText(uint32_t questId) {
+    const auto& texts = questEndTexts();
+    auto it = texts.find(questId);
+    if (it != texts.end() && !it->second.empty()) {
+        return interfaceFormat("ERR_QUEST_OBJECTIVE_COMPLETE_S", "%s (Complete)", {it->second});
+    }
+    return interfaceString("ERR_QUEST_UNKNOWN_COMPLETE", "Objective Complete.");
+}
+
+/// A quest's title in one of the ERR_QUEST_* chat lines that name it.
+std::string questTitleText(const char* key, const char* enUS, const std::string& title) {
+    return interfaceFormat(key, enUS, {title});
+}
+
+}  // namespace
 
 QuestGiverStatus QuestHandler::getQuestGiverStatus(uint64_t guid) const {
     auto it = npcQuestStatus_.find(guid);
     return (it != npcQuestStatus_.end()) ? it->second : QuestGiverStatus::NONE;
 }
 
+void QuestHandler::questItemAnswered(uint32_t itemId) {
+    const bool window = questItemsAwaited_.erase(itemId) > 0;
+    const bool log = logRewardItemsAwaited_.erase(itemId) > 0;
+    if (!owner_.addonEventCallbackRef()) return;
+    if (window) owner_.addonEventCallbackRef()("QUEST_ITEM_UPDATE", {});
+    if (log) owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
+}
+
+QuestLogRows<QuestHandler::QuestLogEntry> QuestHandler::questLogRows() const {
+    const auto titleOf = [this](int32_t group) {
+        if (group > 0) return owner_.getWhoAreaName(static_cast<uint32_t>(group));
+        if (group < 0) return std::string(owner_.getQuestSortName(static_cast<uint32_t>(-group)));
+        return std::string(kQuestLogNoHeader);
+    };
+    // A slot whose quest record has not come stays out, so it is never listed
+    // at the end under the no-header row.
+    const auto listed = [this](const QuestLogEntry& q) { return questCacheRecord(q.questId) != nullptr; };
+    return wowee::game::questLogRows(questLog_, collapsedQuestGroups_, titleOf,
+                                     static_cast<int32_t>(owner_.getPlayerLevel()), listed);
+}
+
+void QuestHandler::selectQuestLogRow(int index) {
+    const auto rows = questLogRows();
+    if (index < 1 || static_cast<size_t>(index) > rows.rows.size()) {
+        selectedQuestId_ = 0;
+    } else if (const QuestLogEntry* q = rows.rows[static_cast<size_t>(index) - 1].quest) {
+        selectedQuestId_ = q->questId;
+    }
+}
+
+const QuestHandler::QuestLogEntry* QuestHandler::selectedQuest() const {
+    if (selectedQuestId_ == 0) return nullptr;
+    for (const QuestLogEntry& q : questLog_) {
+        if (q.questId == selectedQuestId_) return &q;
+    }
+    return questCacheRecord(selectedQuestId_);
+}
+
 void QuestHandler::reconcileItemObjectivesFromInventory(
     const std::unordered_map<uint32_t, uint32_t>& carriedCounts) {
     bool changedAny = false;
-    bool maybeCompletedObjective = false;
-    // Which quests moved, so QUEST_WATCH_UPDATE can name each of them. The
-    // event carries one log index and the interface auto-watches that quest;
-    // firing it once with nothing named watched nothing at all.
-    std::vector<uint32_t> movedQuests;
     for (auto& quest : questLog_) {
         if (quest.complete) continue;
         for (const auto& obj : quest.itemObjectives) {
             if (obj.itemId == 0 || obj.required == 0) continue;
-            // Keep the derived required-count map in sync so the
-            // SMSG_QUESTUPDATE_ADD_ITEM path and this one agree.
+            // Keep the derived required-count map in sync.
             quest.requiredItemCounts[obj.itemId] = obj.required;
 
             auto cit = carriedCounts.find(obj.itemId);
@@ -55,15 +160,8 @@ void QuestHandler::reconcileItemObjectivesFromInventory(
             uint32_t& tracked = quest.itemCounts[obj.itemId];
             if (tracked == newCount) continue;
 
-            const bool wasComplete = tracked >= obj.required;
             tracked = newCount;
             changedAny = true;
-            if (std::find(movedQuests.begin(), movedQuests.end(), quest.questId)
-                    == movedQuests.end()) {
-                movedQuests.push_back(quest.questId);
-            }
-            if (!wasComplete && newCount >= obj.required)
-                maybeCompletedObjective = true;
 
             // Push the per-objective progress to the on-screen tracker.
             std::string itemLabel = "item #" + std::to_string(obj.itemId);
@@ -74,23 +172,50 @@ void QuestHandler::reconcileItemObjectivesFromInventory(
                 // the objective properly.
                 owner_.queryItemInfo(obj.itemId, 0);
             }
+            if (owner_.questProgressCallbackRef())
+                owner_.questProgressCallbackRef()(quest.title, itemLabel, newCount, obj.required);
         }
     }
 
+    // No QUEST_WATCH_UPDATE here: the client raises it for an item objective only
+    // from the item push (see announceQuestItemPushed), not when the bags'
+    // count changes otherwise - a login, a sale, a destroyed stack auto-watched
+    // every such quest.
     if (changedAny && owner_.addonEventCallbackRef()) {
-        for (uint32_t moved : movedQuests) {
-            const int index = questLogIndexOf(moved);
-            if (index > 0) {
-                owner_.addonEventCallbackRef()("QUEST_WATCH_UPDATE",
-                                               {std::to_string(index)});
-            }
-        }
         owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
-        owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
+        if (!isActiveExpansion("wotlk"))  // 3.3.5: the quest log fields' watcher alone
+            owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
     }
-    // Collecting the last item may have made a quest turn-in-able (! → ?),
-    // so refresh nearby giver markers immediately.
-    if (maybeCompletedObjective) requeryNearbyQuestGiverStatus();
+}
+
+/// SMSG_ITEM_PUSH_RESULT's quest line: the first quest in the log asking for
+/// this item, while the count before the push was short of the requirement,
+/// shows ERR_QUEST_ADD_ITEM_SII with the new count held to it. The client
+/// registers no SMSG_QUESTUPDATE_ADD_ITEM handler; this is where the line comes
+/// from.
+void QuestHandler::announceQuestItemPushed(uint32_t itemId, uint32_t count,
+                                           uint32_t totalCount, const std::string& itemName) {
+    for (const auto& quest : questLog_) {
+        // The client passes over a failed quest.
+        if (quest.failed) continue;
+        for (const auto& obj : quest.itemObjectives) {
+            if (obj.itemId != itemId || obj.required == 0) continue;
+            const int64_t before = int64_t(totalCount) - int64_t(count);
+            if (before < int64_t(obj.required)) {
+                if (!itemName.empty()) {
+                    owner_.addUIInfoMessage(interfaceFormat("ERR_QUEST_ADD_ITEM_SII", "%1$s: %2$d/%3$d",
+                        {itemName, std::to_string(std::min(totalCount, obj.required)),
+                         std::to_string(obj.required)}));
+                }
+                // Then the quest's log index as QUEST_WATCH_UPDATE (event
+                // 0x1e5), which the interface auto-watches from.
+                const int index = questLogIndexOf(quest.questId);
+                if (index > 0 && owner_.addonEventCallbackRef())
+                    owner_.addonEventCallbackRef()("QUEST_WATCH_UPDATE", {std::to_string(index)});
+            }
+            return;
+        }
+    }
 }
 
 /// Say that a quest moved, to everything that draws one.
@@ -102,131 +227,66 @@ void QuestHandler::reconcileItemObjectivesFromInventory(
 /// only after a relog: the state was right the whole time, and nothing had
 /// asked the tracker to look at it again.
 ///
-/// The same three every other quest-progress path fires, by the same rules:
-/// the watch update carries the quest's position in the log, because that is
-/// what the interface auto-watches from.
-void QuestHandler::announceQuestLogChanged(uint32_t questId) {
+/// The same three every other quest-progress path fires, by the same rules: the
+/// watch update carries the quest's position in the log, because that is what
+/// the interface auto-watches from. `watchUpdate` false leaves
+/// QUEST_WATCH_UPDATE out: the client raises it (event 0x1e5) only for a credit and
+/// for an objective completed with the quest's EndText - not for a failed or
+/// timed-out quest (0x196, 0x197), a completion without EndText, nor a quest
+/// joining the log.
+void QuestHandler::announceQuestLogChanged(uint32_t questId, bool watchUpdate) {
     if (!owner_.addonEventCallbackRef()) return;
-    const int index = questLogIndexOf(questId);
+    const int index = watchUpdate ? questLogIndexOf(questId) : 0;
     if (index > 0) {
         owner_.addonEventCallbackRef()("QUEST_WATCH_UPDATE", {std::to_string(index)});
     }
     owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
-    owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
+    if (!isActiveExpansion("wotlk"))  // 3.3.5: the quest log fields' watcher alone
+            owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
 }
 
-void QuestHandler::requeryNearbyQuestGiverStatus() {
-    if (questGiverRequeryCooldown_ > 0.0f) {
-        questGiverRequeryPending_ = true;
+int QuestHandler::dailyQuestsDone() const {
+    const uint16_t first = fieldIndex(UF::PLAYER_FIELD_DAILY_QUESTS_1);
+    const auto player = owner_.getEntityManager().getEntity(owner_.getPlayerGuid());
+    if (first == 0xFFFF || !player) return 0;
+    int done = 0;
+    for (int i = 0; i < kDailyQuests; ++i)
+        if (player->getField(static_cast<uint16_t>(first + i)) != 0) ++done;
+    return done;
+}
+
+void QuestHandler::dailyQuestsChanged() {
+    const auto left = dailyQuestLine_.changed(dailyQuestsDone());
+    if (!left) return;
+    owner_.addSystemChatMessage(
+        *left == 0 ? interfaceString("NO_DAILY_QUESTS_REMAINING", "You cannot complete any more daily quests today.")
+                   : interfaceFormat("DAILY_QUESTS_REMAINING", "You may complete %d more daily |4quest:quests; today.",
+                                     {std::to_string(*left)}));
+}
+
+void QuestHandler::queryAllQuestGiverStatuses() {
+    if (!owner_.getSocket() || wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY) == 0xFFFF) return;
+    network::Packet packet(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY));
+    owner_.getSocket()->send(packet);
+}
+
+void QuestHandler::questItemMoved(uint32_t itemEntry) {
+    if (itemEntry == 0) return;
+    for (const auto& q : questLog_) {
+        if (q.questId == 0) continue;
+        const bool wants = std::any_of(q.itemObjectives.begin(), q.itemObjectives.end(),
+                                       [&](const QuestLogEntry::ItemObjective& o) { return o.itemId == itemEntry; });
+        if (!wants) continue;
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
+        // The status ask only with the player's object.
+        if (owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) queryAllQuestGiverStatuses();
         return;
     }
-    sendQuestGiverStatusQueries();
-    questGiverRequeryCooldown_ = kQuestGiverRequeryIntervalSec;
-}
-
-void QuestHandler::tickQuestGiverStatusRequery(float deltaTime) {
-    if (questGiverRequeryCooldown_ <= 0.0f) return;
-    questGiverRequeryCooldown_ -= deltaTime;
-    if (questGiverRequeryCooldown_ > 0.0f) return;
-
-    questGiverRequeryCooldown_ = 0.0f;
-    if (questGiverRequeryPending_) {
-        questGiverRequeryPending_ = false;
-        sendQuestGiverStatusQueries();
-        questGiverRequeryCooldown_ = kQuestGiverRequeryIntervalSec;
-    }
-}
-
-void QuestHandler::sendQuestGiverStatusQueries() {
-    if (!owner_.getSocket()) return;
-    for (const auto& [guid, entity] : owner_.getEntityManager().getEntities()) {
-        if (entity->getType() != ObjectType::UNIT) continue;
-        auto unit = std::static_pointer_cast<Unit>(entity);
-        if (unit->getNpcFlags() & NPC_FLAG_QUESTGIVER) {
-            network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-            qsPkt.writeUInt64(guid);
-            owner_.getSocket()->send(qsPkt);
-        }
-    }
-}
-
-
-// The readability test and the completed-line choice live in game/quest_text.hpp
-// so they can be tested without a packet; this is the name the file has always
-// called the first of them by.
-static bool isReadableQuestText(const std::string& s, size_t minLen, size_t maxLen) {
-    return questTextIsReadable(s, minLen, maxLen);
 }
 
 static bool isPlaceholderQuestTitle(const std::string& s) {
     return s.rfind("Quest #", 0) == 0;
 }
-
-static bool looksLikeQuestDescriptionText(const std::string& s) {
-    int spaces = 0;
-    int commas = 0;
-    for (unsigned char c : s) {
-        if (c == ' ') spaces++;
-        if (c == ',') commas++;
-    }
-    const int words = spaces + 1;
-    if (words > 8) return true;
-    if (commas > 0 && words > 5) return true;
-    if (s.find(". ") != std::string::npos) return true;
-    if (s.find(':') != std::string::npos && words > 5) return true;
-    return false;
-}
-
-static bool isStrongQuestTitle(const std::string& s) {
-    if (!isReadableQuestText(s, 6, 72)) return false;
-    if (looksLikeQuestDescriptionText(s)) return false;
-    unsigned char first = static_cast<unsigned char>(s.front());
-    return std::isupper(first) != 0;
-}
-
-static int scoreQuestTitle(const std::string& s) {
-    if (!isReadableQuestText(s, 4, 72)) return -1000;
-    if (looksLikeQuestDescriptionText(s)) return -1000;
-    int score = 0;
-    score += static_cast<int>(std::min<size_t>(s.size(), 32));
-    unsigned char first = static_cast<unsigned char>(s.front());
-    if (std::isupper(first)) score += 20;
-    if (std::islower(first)) score -= 20;
-    if (s.find(' ') != std::string::npos) score += 8;
-    if (s.find('.') != std::string::npos) score -= 18;
-    if (s.find('!') != std::string::npos || s.find('?') != std::string::npos) score -= 6;
-    return score;
-}
-
-static bool readCStringAt(const std::vector<uint8_t>& data, size_t start, std::string& out, size_t& nextPos) {
-    out.clear();
-    if (start >= data.size()) return false;
-    size_t i = start;
-    while (i < data.size()) {
-        uint8_t b = data[i++];
-        if (b == 0) {
-            nextPos = i;
-            return true;
-        }
-        out.push_back(static_cast<char>(b));
-    }
-    return false;
-}
-
-struct QuestQueryTextCandidate {
-    std::string title;
-    std::string objectives;
-    /// The third string: what the quest giver says, shown above the objectives
-    /// in the quest log. It was being read and thrown away - the walk to the
-    /// fifth string passes straight over it.
-    std::string description;
-    std::string completionText;
-    /// The raw third string as read from the wire, before the readability
-    /// check - a temporary probe into why the description comes back empty on
-    /// some realms even where the title and objectives read cleanly.
-    std::string debugThirdRaw;
-    int score = -1000;
-};
 
 // Expand WoW text tokens ($b line breaks etc.) in quest strings; titles are
 // single-line so their line breaks collapse to spaces instead
@@ -251,197 +311,75 @@ static std::string normalizeQuestText(std::string s, bool singleLine) {
     return s;
 }
 
-/// Whether the objective records really do begin where this string run ends.
-///
-/// The five strings are followed by the kill and item objectives, which are
-/// numbers with a shape - an entry id and a count, both inside plausible
-/// bounds. So a candidate offset can be checked rather than guessed at: read
-/// past its strings and ask whether what follows parses as the block that must
-/// follow them. Defined below, beside the parse it borrows.
-static bool questStringRunFitsObjectives(const std::vector<uint8_t>& data,
-                                         size_t stringsStart, int nStrings,
-                                         bool wotlkLayout);
-
-/// The completed line, chosen in game/quest_text.hpp and then expanded: the
-/// $b and $n tokens in it are the server's, and every other quest string on
-/// its way to the interface goes through the same normalisation.
-static std::string pickQuestCompletedLine(const std::string& endText,
-                                          const std::string& completedText) {
-    std::string chosen = questCompletedText(endText, completedText);
-    if (chosen.empty()) return {};
-    return normalizeQuestText(std::move(chosen), false);
-}
-
-static QuestQueryTextCandidate pickBestQuestQueryTexts(const std::vector<uint8_t>& data, bool classicHint) {
-    QuestQueryTextCandidate best;
-    if (data.size() <= 9) return best;
-
-    // Where the first string sits: straight after the numeric block. The
-    // WotLK count is itemized in quest_query_layout.hpp and pinned by a test
-    // that builds the block the way the server writes it.
-    //
-    // This said fifty-seven fields, which lands thirty-two bytes inside the
-    // reward block. The read there is not a string, the readability check drops
-    // it, and the scan below rescues most quests by finding the first printable
-    // run - but the scan knows a title only by looking like one, so a quest
-    // whose objectives read more like a title than its title does came out with
-    // the objectives in the title and everything after it shifted by one.
-    // Quests 1712 and 5250 in the log are both that.
-    //
-    // Classic's count is not verified the same way and is left alone; a seed
-    // that reads as nothing still falls through to the scan, which is where
-    // both of them were already being answered from.
-    std::vector<size_t> seedOffsets;
-    const size_t base = 8;
-    const size_t classicOffset = base + 40u * 4u;
-    const size_t wotlkOffset = kWotlkQuestQueryStringsOffset;
-    if (classicHint) {
-        seedOffsets.push_back(classicOffset);
-        seedOffsets.push_back(wotlkOffset);
-    } else {
-        seedOffsets.push_back(wotlkOffset);
-        seedOffsets.push_back(classicOffset);
-    }
-    for (size_t off : seedOffsets) {
-        if (off < data.size()) {
-            std::string title;
-            size_t next = off;
-            if (readCStringAt(data, off, title, next)) {
-                QuestQueryTextCandidate c;
-                c.title = normalizeQuestText(title, true);
-                c.score = scoreQuestTitle(c.title) + 20; // Prefer expected struct offsets
-                // And prefer, far above anything a scan can claim, an offset
-                // whose strings are followed by a block that reads as the
-                // objectives. That is not a preference between two guesses:
-                // the numbers after the strings have a shape, and an offset
-                // whose run ends exactly at one is the offset the server
-                // wrote. Without this a suffix of some other string could
-                // outscore a short title - "Sven's Revenge" is fourteen
-                // characters - and win the whole candidate, completed line
-                // included, which is one way that line came back empty on a
-                // quest that had one.
-                const bool wotlkSeed = (off == wotlkOffset);
-                if (questStringRunFitsObjectives(data, off, wotlkSeed ? 5 : 4,
-                                                 wotlkSeed)) {
-                    c.score += 100;
-                }
-
-                std::string s2;
-                size_t n2 = next;
-                if (readCStringAt(data, next, s2, n2) && isReadableQuestText(s2, 8, 600)) {
-                    c.objectives = normalizeQuestText(s2, false);
-                }
-
-                // The strings run Title, Objectives, Details, AreaDescription,
-                // CompletedText - read off AzerothCore's Quest::BuildQuestData,
-                // where they are written in that order after the numeric block.
-                // The fifth is what the quest log and the world map's quest
-                // list show once every objective is done, and answering it with
-                // "" left a completed quest with a blank line where "Return to
-                // Marshal Dughan" belongs.
-                //
-                // The strings after the title read Title, Objectives, Details,
-                // (AreaDescription,) CompletedText in every expansion - the
-                // order is the same for vmangos classic and AzerothCore WotLK,
-                // which the quest-reward tests pin byte for byte. Only the
-                // numeric block before them changes size, and the seed offsets
-                // above already try both, with the score picking whichever read
-                // cleanly. So the third string is the description whatever the
-                // client is, and gating it to WotLK left classic and TBC quests
-                // with a blank description panel - the one thing a universal
-                // client cannot do.
-                //
-                // Still only from the seeded offsets, never the scored scan
-                // below: that finds a title by printability alone and says
-                // nothing about what follows it. And still guarded by
-                // readability, so a wrong offset - a title matched at the other
-                // expansion's seed - yields an unreadable third string and is
-                // dropped rather than pasted onto the quest.
-                {
-                    std::string s3, s4, s5;
-                    size_t n3 = n2, n4 = n2, n5 = n2;
-                    if (readCStringAt(data, n2, s3, n3)) {
-                        c.debugThirdRaw = s3;   // probe: what the third string held
-                        // The details, above the objectives in the log.
-                        if (isReadableQuestText(s3, 8, 4096)) {
-                            c.description = normalizeQuestText(s3, false);
-                        }
-                        // The completed line sits one string later on WotLK
-                        // (past EndText) than on the earlier clients, where
-                        // EndText is the last string there is. Read both and
-                        // let questCompletedText say which one this quest
-                        // actually carries.
-                        if (readCStringAt(data, n3, s4, n4)) {
-                            readCStringAt(data, n4, s5, n5);
-                            c.completionText = pickQuestCompletedLine(s4, s5);
-                        }
-                    }
-                }
-                if (c.score > best.score) best = c;
-            }
-        }
-    }
-
-    // Fallback: scan packet for best printable C-string title candidate.
-    for (size_t start = 8; start < data.size(); ++start) {
-        std::string title;
-        size_t next = start;
-        if (!readCStringAt(data, start, title, next)) continue;
-
-        QuestQueryTextCandidate c;
-        c.title = normalizeQuestText(title, true);
-        c.score = scoreQuestTitle(c.title);
-        if (c.score < 0) continue;
-
-        std::string s2, s3;
-        size_t n2 = next, n3 = next;
-        size_t afterObj = next;
-        if (readCStringAt(data, next, s2, n2)) {
-            if (isReadableQuestText(s2, 8, 600)) { c.objectives = normalizeQuestText(s2, false); afterObj = n2; }
-            else if (readCStringAt(data, n2, s3, n3) && isReadableQuestText(s3, 8, 600)) { c.objectives = normalizeQuestText(s3, false); afterObj = n3; }
-        }
-        // The fallback found the title by its printable content, so whatever
-        // follows is the same run the seeded path reads - Objectives, Details,
-        // AreaDescription, CompletedText - only reached without knowing the size
-        // of the numeric block ahead of it. AzerothCore's block is larger than
-        // either seed above (its reward/reputation arrays push the strings past
-        // the WotLK seed), so on a live 3.3.5 realm this scan is what wins, and
-        // it used to stop at the objectives and leave every quest's description
-        // panel blank while title and objectives came through fine - the exact
-        // shape the logs showed. Read the description and completed line here
-        // too, anchored to the end of the objectives string and guarded the
-        // same way, so the winner carries a description whichever path wins.
-        if (!c.objectives.empty()) {
-            std::string d3, d4, d5;
-            size_t m3 = afterObj, m4 = afterObj, m5 = afterObj;
-            if (readCStringAt(data, afterObj, d3, m3)) {
-                if (c.debugThirdRaw.empty()) c.debugThirdRaw = d3;
-                if (isReadableQuestText(d3, 8, 4096)) c.description = normalizeQuestText(d3, false);
-                if (readCStringAt(data, m3, d4, m4)) {
-                    readCStringAt(data, m4, d5, m5);
-                    c.completionText = pickQuestCompletedLine(d4, d5);
-                }
-            }
-        }
-        if (c.score > best.score) best = c;
-    }
-
-    return best;
+/// The quest's strings out of its query answer, with the log's line breaks in.
+/// Where they are is the layout's; none is looked at to decide what it is.
+static QuestQueryTexts questQueryTexts(const std::vector<uint8_t>& data, uint8_t questLogStride) {
+    QuestQueryTexts texts = readQuestQueryTexts(data, questLogStride);
+    texts.title = normalizeQuestText(std::move(texts.title), true);
+    texts.objectives = normalizeQuestText(std::move(texts.objectives), false);
+    texts.description = normalizeQuestText(std::move(texts.description), false);
+    texts.endText = normalizeQuestText(std::move(texts.endText), true);
+    texts.completedText = normalizeQuestText(std::move(texts.completedText), false);
+    return texts;
 }
 
 struct QuestQueryObjectives {
-    struct Kill { int32_t npcOrGoId; uint32_t required; };
+    struct Kill {
+        int32_t npcOrGoId;
+        uint32_t required;
+        /// The item that record hands over, and how many of it are wanted. The
+        /// reference keeps the two as parallel four-dword arrays in its quest
+        /// record (+0x1c74 and +0x1c84) and reads them as inventory: the
+        /// special-item finder, the leaderboard's intermediate-item line, and
+        /// the item-drop pair.
+        uint32_t sourceItem = 0;
+        uint32_t sourceCount = 0;
+    };
     struct Item { uint32_t itemId; uint32_t required; };
     std::array<Kill, 4> kills{};
     std::array<Item, 6> items{};
+    /// ObjectiveText1-4, after the records: what the log names each kill or
+    /// object slot by, where the quest gives one (the cache's +0x1c94).
+    std::array<std::string, 4> texts{};
     bool valid = false;
 };
 
-static uint32_t readU32At(const std::vector<uint8_t>& d, size_t pos) {
-    return static_cast<uint32_t>(d[pos])
-         | (static_cast<uint32_t>(d[pos + 1]) << 8)
-         | (static_cast<uint32_t>(d[pos + 2]) << 16)
-         | (static_cast<uint32_t>(d[pos + 3]) << 24);
+// The objective records as SMSG_QUEST_QUERY_RESPONSE lays them out, every
+// field a little-endian 32-bit word - so no padding, and a memcpy reads them
+// on the little-endian hosts this builds for.
+static_assert(std::endian::native == std::endian::little);
+
+/// Wrath: one of the four creature/object records.
+struct WotlkKillObjectiveRecord {
+    uint32_t npcOrGoId;      ///< high bit set: a game object
+    uint32_t required;
+    uint32_t itemDrop;       ///< ItemDrop + its count: not inventory objectives
+    uint32_t itemDropCount;
+};
+static_assert(sizeof(WotlkKillObjectiveRecord) == 16);
+
+/// Wrath: one of the six required-item records, after the four above.
+struct WotlkItemObjectiveRecord {
+    uint32_t itemId;
+    uint32_t required;
+};
+static_assert(sizeof(WotlkItemObjectiveRecord) == 8);
+
+/// Classic/TBC: a creature/object and a required item, interleaved.
+struct ClassicObjectiveRecord {
+    uint32_t npcOrGoId;
+    uint32_t killsRequired;
+    uint32_t itemId;
+    uint32_t itemsRequired;
+};
+static_assert(sizeof(ClassicObjectiveRecord) == 16);
+
+/// The record at `pos`; the caller has checked that it fits.
+template <class Record>
+static Record objectiveRecordAt(const std::vector<uint8_t>& data, size_t pos) {
+    Record record;
+    std::memcpy(&record, &data[pos], sizeof(record));
+    return record;
 }
 
 static int32_t decodeQuestNpcOrGo(uint32_t raw) {
@@ -472,17 +410,22 @@ static QuestQueryObjectives tryParseQuestObjectivesAt(const std::vector<uint8_t>
         // Wrath: four {npc/go, count, sourceItem, sourceCount} records,
         // followed by six {requiredItem, count} records.
         for (int i = 0; i < 4; ++i) {
-            if (pos + 16 > data.size()) return out;
-            out.kills[i].npcOrGoId = decodeQuestNpcOrGo(readU32At(data, pos)); pos += 4;
-            out.kills[i].required  = readU32At(data, pos);                     pos += 4;
-            pos += 8; // ItemDrop + source count (not inventory objectives)
+            if (pos + sizeof(WotlkKillObjectiveRecord) > data.size()) return out;
+            const auto kill = objectiveRecordAt<WotlkKillObjectiveRecord>(data, pos);
+            pos += sizeof(kill);
+            out.kills[i].npcOrGoId = decodeQuestNpcOrGo(kill.npcOrGoId);
+            out.kills[i].required  = kill.required;
+            out.kills[i].sourceItem = kill.itemDrop;
+            out.kills[i].sourceCount = kill.itemDropCount;
             if (!plausibleQuestObjective(out.kills[i].npcOrGoId, out.kills[i].required))
                 return {};
         }
         for (int i = 0; i < 6; ++i) {
-            if (pos + 8 > data.size()) return out;
-            out.items[i].itemId   = readU32At(data, pos); pos += 4;
-            out.items[i].required = readU32At(data, pos); pos += 4;
+            if (pos + sizeof(WotlkItemObjectiveRecord) > data.size()) return out;
+            const auto item = objectiveRecordAt<WotlkItemObjectiveRecord>(data, pos);
+            pos += sizeof(item);
+            out.items[i].itemId   = item.itemId;
+            out.items[i].required = item.required;
             if (!plausibleQuestObjective(static_cast<int32_t>(out.items[i].itemId),
                                          out.items[i].required))
                 return {};
@@ -490,11 +433,13 @@ static QuestQueryObjectives tryParseQuestObjectivesAt(const std::vector<uint8_t>
     } else {
         // Classic/TBC: four interleaved {npc/go, count, requiredItem, count} records.
         for (int i = 0; i < 4; ++i) {
-            if (pos + 16 > data.size()) return out;
-            out.kills[i].npcOrGoId = decodeQuestNpcOrGo(readU32At(data, pos)); pos += 4;
-            out.kills[i].required  = readU32At(data, pos);                     pos += 4;
-            out.items[i].itemId    = readU32At(data, pos);                     pos += 4;
-            out.items[i].required  = readU32At(data, pos);                     pos += 4;
+            if (pos + sizeof(ClassicObjectiveRecord) > data.size()) return out;
+            const auto record = objectiveRecordAt<ClassicObjectiveRecord>(data, pos);
+            pos += sizeof(record);
+            out.kills[i].npcOrGoId = decodeQuestNpcOrGo(record.npcOrGoId);
+            out.kills[i].required  = record.killsRequired;
+            out.items[i].itemId    = record.itemId;
+            out.items[i].required  = record.itemsRequired;
             if (!plausibleQuestObjective(out.kills[i].npcOrGoId, out.kills[i].required) ||
                 !plausibleQuestObjective(static_cast<int32_t>(out.items[i].itemId),
                                          out.items[i].required))
@@ -502,28 +447,24 @@ static QuestQueryObjectives tryParseQuestObjectivesAt(const std::vector<uint8_t>
         }
     }
 
+    // ObjectiveText1-4, four strings after the records in every expansion's
+    // layout. Missing ones are left empty rather than failing the parse.
+    for (int i = 0; i < 4; ++i) {
+        const size_t start = pos;
+        while (pos < data.size() && data[pos] != 0) ++pos;
+        if (pos >= data.size()) break;
+        out.texts[i].assign(reinterpret_cast<const char*>(&data[start]), pos - start);
+        ++pos;
+    }
+
     out.valid = true;
     return out;
 }
 
-static bool questStringRunFitsObjectives(const std::vector<uint8_t>& data,
-                                         size_t stringsStart, int nStrings,
-                                         bool wotlkLayout) {
-    return tryParseQuestObjectivesAt(data, stringsStart, nStrings, wotlkLayout).valid;
-}
-
 static QuestQueryObjectives extractQuestQueryObjectives(const std::vector<uint8_t>& data,
                                                          uint8_t questLogStride) {
-    if (data.size() < 16) return {};
-
-    const size_t base = 8;
-    // Fixed-width fields between questMethod and the first localized string.
-    // These counts come directly from each expansion's query response serializer.
-    if (questLogStride >= 5)
-        return tryParseQuestObjectivesAt(data, base + 63u * 4u, 5, true);  // WotLK
-    if (questLogStride == 4)
-        return tryParseQuestObjectivesAt(data, base + 41u * 4u, 4, false); // TBC
-    return tryParseQuestObjectivesAt(data, base + 37u * 4u, 4, false);     // Classic/Turtle
+    return tryParseQuestObjectivesAt(data, questQueryStringsOffset(questLogStride),
+                                     questQueryStringCount(questLogStride), questLogStride >= 5);
 }
 
 // Quest log reward extraction lives in QuestQueryRewardsParser
@@ -556,17 +497,26 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- SMSG_GOSSIP_POI ----
     table[Opcode::SMSG_GOSSIP_POI] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(20)) return;
-        /*uint32_t flags =*/ packet.readUInt32();
-        float poiX = packet.readFloat();
-        float poiY = packet.readFloat();
-        uint32_t icon = packet.readUInt32();
-        uint32_t data = packet.readUInt32();
-        std::string name = packet.readString();
-        GossipPoi poi; poi.x = poiX; poi.y = poiY; poi.icon = icon; poi.data = data; poi.name = std::move(name);
+        // The place comes as the wire has it; every reader of gossipPois_
+        // takes it canonical, as the quest points beside it are.
+        GossipPoiData read;
+        if (!GossipPoiParser::parse(packet, read)) return;
+        const float poiX = read.canonicalX;
+        const float poiY = read.canonicalY;
+        const uint32_t icon = read.icon;
+        GossipPoi poi; poi.x = poiX; poi.y = poiY; poi.icon = icon; poi.data = read.importance;
+        poi.name = std::move(read.name);
+        poi.flags = read.flags;
+        poi.receivedMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        // One gossip point: a new one takes the place of the last, for 480 s.
+        std::erase_if(gossipPois_, [](const GossipPoi& p) { return p.questObjectiveIndex == -2; });
         if (gossipPois_.size() >= 200) gossipPois_.erase(gossipPois_.begin());
         gossipPois_.push_back(std::move(poi));
         LOG_DEBUG("SMSG_GOSSIP_POI: x=", poiX, " y=", poiY, " icon=", icon);
+        // The client then draws the map's areas again for its view, which says
+        // WORLD_MAP_UPDATE.
+        owner_.fireAddonEvent("WORLD_MAP_UPDATE", {});
     };
 
     // ---- SMSG_QUESTGIVER_QUEST_DETAILS ----
@@ -574,25 +524,15 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- SMSG_QUESTLOG_FULL ----
     table[Opcode::SMSG_QUESTLOG_FULL] = [this](network::Packet& /*packet*/) {
-        const std::string msg = "Your quest log is full (" +
-            std::to_string(maxQuestLogSlots()) + " quests). Abandon a quest to make room.";
-        owner_.addUIError(msg);
-        owner_.addSystemChatMessage(msg);
-        // Roll back the optimistic local entries the server refused; without
-        // this the local log drifts past the server cap with phantom quests.
-        bool removed = false;
-        for (const auto& [pendingQuestId, npcGuid] : pendingQuestAcceptNpcGuids_) {
-            (void)npcGuid;
-            if (findQuestLogSlotIndexFromServer(pendingQuestId) < 0) {
-                removed |= std::erase_if(questLog_, [&](const QuestLogEntry& q) {
-                    return q.questId == pendingQuestId;
-                }) > 0;
-            }
-        }
+        // ERR_QUEST_LOG_FULL on screen and nowhere else. This was an English
+        // line of its own, in chat as well.
+        owner_.addUIError(interfaceString("ERR_QUEST_LOG_FULL", "Your quest log is full."));
+        owner_.playGameErrorSound("ERR_QUEST_LOG_FULL");
+        // The refused accepts wait no more. Nothing to take out of the log:
+        // an accept puts nothing there before its slot comes (T582).
         pendingQuestAcceptTimeouts_.clear();
         pendingQuestAcceptNpcGuids_.clear();
-        if (removed && owner_.addonEventCallbackRef())
-            owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
+        pendingQuestAcceptTexts_.clear();
     };
 
     // ---- SMSG_QUESTGIVER_REQUEST_ITEMS ----
@@ -614,7 +554,11 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             uint8_t status = owner_.getPacketParsers()->readQuestGiverStatus(packet);
             LOG_INFO("SMSG_QUESTGIVER_STATUS: npcGuid=0x", std::hex, npcGuid, std::dec,
                      " status=", static_cast<int>(status));
-            npcQuestStatus_[npcGuid] = static_cast<QuestGiverStatus>(status);
+            // Kept on the object, so only for one in sight; one that comes into
+            // sight asks again, and its status goes with it
+            // (entity_controller).
+            if (owner_.getEntityManager().getEntity(npcGuid))
+                npcQuestStatus_[npcGuid] = static_cast<QuestGiverStatus>(status);
         }
     };
 
@@ -626,7 +570,9 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             if (!packet.hasRemaining(9)) break;
             uint64_t npcGuid = packet.readUInt64();
             uint8_t status = owner_.getPacketParsers()->readQuestGiverStatus(packet);
-            npcQuestStatus_[npcGuid] = static_cast<QuestGiverStatus>(status);
+            // Each on its object in sight, as the single one.
+            if (owner_.getEntityManager().getEntity(npcGuid))
+                npcQuestStatus_[npcGuid] = static_cast<QuestGiverStatus>(status);
         }
     };
 
@@ -635,13 +581,20 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
         if (packet.hasRemaining(4)) {
             uint32_t questId = packet.readUInt32();
             std::string questTitle;
+            bool already = false;
             for (const auto& q : questLog_)
-                if (q.questId == questId && !q.title.empty()) { questTitle = q.title; break; }
-            owner_.addSystemChatMessage(questTitle.empty() ? std::string("Quest failed!")
-                                                           : ('"' + questTitle + "\" failed!"));
+                if (q.questId == questId) { questTitle = q.title; already = q.failedInLog(); break; }
+            // ERR_QUEST_FAILED_S with the title, in chat; nothing for a quest
+            // whose title is not known, nor for one already failed - by its
+            // row's mark or its slot's failed bit. This was English: '"X"
+            // failed!'.
+            if (!questTitle.empty() && !already) {
+                owner_.addSystemChatMessage(questTitleText("ERR_QUEST_FAILED_S", "%s failed.", questTitle));
+                owner_.playGameErrorSound("ERR_QUEST_FAILED_S");
+            }
             // Same omission as the complete handler had: a line of chat is not
             // a redraw, and a failed quest goes on looking fine in the log.
-            announceQuestLogChanged(questId);
+            announceQuestLogChanged(questId, false);
         }
     };
 
@@ -650,11 +603,28 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
         if (packet.hasRemaining(4)) {
             uint32_t questId = packet.readUInt32();
             std::string questTitle;
-            for (const auto& q : questLog_)
-                if (q.questId == questId && !q.title.empty()) { questTitle = q.title; break; }
-            owner_.addSystemChatMessage(questTitle.empty() ? std::string("Quest timed out!")
-                                                           : ('"' + questTitle + "\" has timed out."));
-            announceQuestLogChanged(questId);
+            bool already = false;
+            for (auto& q : questLog_) {
+                if (q.questId != questId) continue;
+                questTitle = q.title;
+                already = q.failedInLog();
+                // The row is marked failed unless it is complete, and then
+                // every quest giver's status asked again.
+                if (!q.complete) {
+                    q.timerFailed = true;
+                    queryAllQuestGiverStatuses();
+                }
+                break;
+            }
+            // The same ERR_QUEST_FAILED_S as a failed quest: case 0x197 of the
+            // client marks the row and falls into 0x196, which says nothing of
+            // a quest that was failed before. This was English: '"X" has timed
+            // out.'.
+            if (!questTitle.empty() && !already) {
+                owner_.addSystemChatMessage(questTitleText("ERR_QUEST_FAILED_S", "%s failed.", questTitle));
+                owner_.playGameErrorSound("ERR_QUEST_FAILED_S");
+            }
+            announceQuestLogChanged(questId, false);
         }
     };
 
@@ -667,21 +637,35 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             std::string questTitle;
             for (const auto& q : questLog_)
                 if (q.questId == questId && !q.title.empty()) { questTitle = q.title; break; }
-            const char* reasonStr = nullptr;
-            switch (reason) {
-                case 1: reasonStr = "failed conditions"; break;
-                case 2: reasonStr = "inventory full"; break;
-                case 3: reasonStr = "too far away"; break;
-                case 4: reasonStr = "another quest is blocking"; break;
-                case 5: reasonStr = "wrong time of day"; break;
-                case 6: reasonStr = "wrong race"; break;
-                case 7: reasonStr = "wrong class"; break;
+            // As the client words it, by the inventory result the server gives
+            // as the reason: a full bag (4, 0x10, 0x32) is
+            // ERR_QUEST_FAILED_BAG_FULL_S in chat and ERR_INV_FULL on screen, a
+            // duplicate (0x11) ERR_QUEST_FAILED_MAX_COUNT_S, the daily cap
+            // (0x4a) ERR_QUEST_FAILED_TOO_MANY_DAILY_QUESTS_I with 25, and
+            // anything else ERR_QUEST_FAILED_S. Nothing for a quest whose title
+            // is not known. This printed its own English reasons.
+            if (!questTitle.empty()) {
+                if (reason == 0x4a) {
+                    owner_.addSystemChatMessage(interfaceFormat("ERR_QUEST_FAILED_TOO_MANY_DAILY_QUESTS_I",
+                        "You have already completed %d daily quests today", {"25"}));
+                    owner_.playGameErrorSound("ERR_QUEST_FAILED_TOO_MANY_DAILY_QUESTS_I");
+                } else if (reason == 4 || reason == 0x10 || reason == 0x32) {
+                    owner_.addSystemChatMessage(questTitleText("ERR_QUEST_FAILED_BAG_FULL_S",
+                                                               "%s failed: Inventory is full.", questTitle));
+                    owner_.playGameErrorSound("ERR_QUEST_FAILED_BAG_FULL_S");
+                    owner_.addUIError(interfaceString("ERR_INV_FULL", "Inventory is full."));
+                    owner_.playGameErrorSound("ERR_INV_FULL");
+                } else if (reason == 0x11) {
+                    owner_.addSystemChatMessage(questTitleText("ERR_QUEST_FAILED_MAX_COUNT_S",
+                                                               "%s failed: Duplicate item found.", questTitle));
+                    owner_.playGameErrorSound("ERR_QUEST_FAILED_MAX_COUNT_S");
+                } else {
+                    owner_.addSystemChatMessage(questTitleText("ERR_QUEST_FAILED_S", "%s failed.", questTitle));
+                    owner_.playGameErrorSound("ERR_QUEST_FAILED_S");
+                }
             }
-            std::string msg = questTitle.empty() ? "Quest" : ('"' + questTitle + '"');
-            msg += " failed";
-            if (reasonStr) msg += std::string(": ") + reasonStr;
-            msg += '.';
-            owner_.addSystemChatMessage(msg);
+            // The client ends: the quest frame is let go (QUEST_FINISHED).
+            endQuestFrameByRealm();
         }
     };
 
@@ -689,7 +673,6 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_QUESTGIVER_QUEST_INVALID] = [this](network::Packet& packet) {
         if (packet.hasRemaining(4)) {
             uint32_t failReason = packet.readUInt32();
-            pendingTurnInRewardRequest_ = false;
             const char* reasonStr = "Unknown";
             switch (failReason) {
                 case 0: reasonStr = "Don't have quest"; break;
@@ -708,8 +691,6 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
                     pendingQuestIds.push_back(pending.first);
                 }
                 for (uint32_t questId : pendingQuestIds) {
-                    const uint64_t npcGuid = pendingQuestAcceptNpcGuids_.count(questId) != 0
-                        ? pendingQuestAcceptNpcGuids_[questId] : 0;
                     if (failReason == 13) {
                         std::string fallbackTitle = "Quest #" + std::to_string(questId);
                         std::string fallbackObjectives;
@@ -718,17 +699,41 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
                             fallbackObjectives = currentQuestDetails_.objectives;
                         }
                         addQuestToLocalLogIfMissing(questId, fallbackTitle, fallbackObjectives);
-                        triggerQuestAcceptResync(questId, npcGuid, "already-on-quest");
+                        triggerQuestAcceptResync(questId, "already-on-quest");
                     } else if (failReason == 18) {
-                        triggerQuestAcceptResync(questId, npcGuid, "already-completed");
+                        triggerQuestAcceptResync(questId, "already-completed");
                     }
                     clearPendingQuestAccept(questId);
                 }
             }
-            // Only show error to user for real errors (not informational messages)
-            if (failReason != 13 && failReason != 18) {  // Don't spam "already on/completed"
-                owner_.addSystemChatMessage(std::string("Quest unavailable: ") + reasonStr);
+            // The reason in chat as the client picks it - every reason,
+            // "already on" and "already done" included. This was English
+            // ("Quest unavailable:...") and left those two out.
+            const char* key = "ERR_QUEST_NEED_PREREQS";
+            const char* enUS = "You don't meet the requirements for that quest.";
+            switch (failReason) {
+                case 1:    key = "ERR_QUEST_FAILED_LOW_LEVEL"; enUS = "You are not high enough level for that quest."; break;
+                case 6:    key = "ERR_QUEST_FAILED_WRONG_RACE"; enUS = "That quest is not available to your race."; break;
+                case 7:    key = "ERR_QUEST_ALREADY_DONE"; enUS = "You have completed that quest."; break;
+                case 0x0c: key = "ERR_QUEST_ONLY_ONE_TIMED"; enUS = "You can only be on one timed quest at a time."; break;
+                case 0x0d:
+                case 0x12: key = "ERR_QUEST_ALREADY_ON"; enUS = "You are already on that quest."; break;
+                case 0x10: key = "ERR_QUEST_FAILED_EXPANSION"; enUS = "This quest requires an expansion enabled account."; break;
+                case 0x15: key = "ERR_QUEST_FAILED_MISSING_ITEMS"; enUS = "You don't have the required items with you. Check storage."; break;
+                case 0x17: key = "ERR_QUEST_FAILED_NOT_ENOUGH_MONEY"; enUS = "You don't have enough money for that quest."; break;
+                case 0x1a: key = nullptr; break;
+                case 0x1b: key = "ERR_QUEST_FAILED_CAIS"; enUS = "You cannot complete quests once you have reached tired time."; break;
+                case 0x1d: key = "ERR_QUEST_ALREADY_DONE_DAILY"; enUS = "You have completed that daily quest today."; break;
+                default: break;
             }
+            owner_.addSystemChatMessage(key
+                ? interfaceString(key, enUS)
+                : interfaceFormat("ERR_QUEST_FAILED_TOO_MANY_DAILY_QUESTS_I",
+                                  "You have already completed %d daily quests today", {"25"}));
+            owner_.playGameErrorSound(key ? key : "ERR_QUEST_FAILED_TOO_MANY_DAILY_QUESTS_I");
+            // The client ends: the quest frame is let go. This left it up with
+            // an empty page and dead buttons.
+            endQuestFrameByRealm();
         }
     };
 
@@ -739,36 +744,57 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             LOG_INFO("Quest completed: questId=", questId);
             if (pendingTurnInQuestId_ == questId) {
                 pendingTurnInQuestId_ = 0;
-                pendingTurnInNpcGuid_ = 0;
-                pendingTurnInRewardRequest_ = false;
+            }
+            // The client reads the id, then the experience, money, honour,
+            // talent and arena points the WotLK packet carries, and asks the
+            // quest cache with a callback: at once for a
+            // quest it holds, else once the query answers - and nothing at all
+            // when it answers without a record.
+            TurnIn turnIn;
+            if (!isClassicLikeExpansion() && !isActiveExpansion("tbc") && packet.hasRemaining(8)) {
+                turnIn.rewards = true;
+                turnIn.xp = packet.readUInt32();
+                turnIn.money = packet.readUInt32();
+                if (packet.hasRemaining(12)) {
+                    turnIn.extra = true;
+                    turnIn.honor = static_cast<int32_t>(packet.readUInt32());
+                    turnIn.talents = static_cast<int32_t>(packet.readUInt32());
+                    turnIn.arena = static_cast<int32_t>(packet.readUInt32());
+                }
+            }
+            turnIn.chosenItemId = chosenRewardItemId_;
+            chosenRewardItemId_ = 0;
+            if (questCacheRecord(questId)) {
+                announceTurnIn(questId, turnIn);
+            } else {
+                pendingTurnIns_[questId] = turnIn;
+                requestQuestQuery(questId, false);
             }
             for (auto it = questLog_.begin(); it != questLog_.end(); ++it) {
                 if (it->questId == questId) {
-                    // The turn-in's line in chat, which every one of the
-                    // supported clients writes there and nowhere else.
-                    if (!it->title.empty()) {
-                        owner_.addSystemChatMessage(it->title + " completed.");
-                    }
-                    // Play quest-complete sound
-                    if (auto* ac = owner_.services().audioCoordinator) {
-                        if (auto* sfx = ac->getUiSoundManager())
-                            sfx->playQuestComplete();
+                    // Fire toast callback before erasing
+                    if (owner_.questCompleteCallbackRef()) {
+                        owner_.questCompleteCallbackRef()(questId, it->title);
                     }
                     questLog_.erase(it);
                     owner_.setQuestTracked(questId, false);
                     LOG_INFO("  Removed quest ", questId, " from quest log");
-                    if (owner_.addonEventCallbackRef())
-                        owner_.addonEventCallbackRef()("QUEST_TURNED_IN", {std::to_string(questId)});
+                    // QUEST_FINISHED (289), no arguments - "QUEST_TURNED_IN" is
+                    // not a name this client has, and the questId it carried
+                    // went to nobody. QuestFrame_OnEvent answers the real name
+                    // by hiding the quest frame (questframe.lua:13,:18), which
+                    // is the whole of what this announces; the client raises it
+                    // and:9816, as the turn-in state is cleared once the quest
+                    // is out of the log.
                     break;
                 }
             }
         }
         if (owner_.addonEventCallbackRef()) {
             owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
+            if (!isActiveExpansion("wotlk"))  // 3.3.5: the quest log fields' watcher alone
             owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
         }
-        // Re-query all nearby quest giver NPCs so markers refresh
-        requeryNearbyQuestGiverStatus();
     };
 
     // ---- SMSG_QUESTUPDATE_ADD_KILL ----
@@ -777,9 +803,8 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
         if (rem >= 12) {
             uint32_t questId = packet.readUInt32();
             clearPendingQuestAccept(questId);
-            const uint32_t wireEntry = packet.readUInt32();
-            const bool isObject = (wireEntry & 0x80000000u) != 0;
-            uint32_t entry = normalizeQuestObjectiveEntry(wireEntry);
+            const uint32_t rawEntry = packet.readUInt32();
+            uint32_t entry = normalizeQuestObjectiveEntry(rawEntry);
             uint32_t count = packet.readUInt32();
             uint32_t reqCount = 0;
             if (packet.hasRemaining(4)) {
@@ -814,35 +839,30 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
                     count = std::min(count, reqCount);
                     quest.killCounts[entry] = {count, reqCount};
 
-                    std::string creatureName;
-                    if (!isObject) {
-                        creatureName = owner_.getCachedCreatureName(entry);
-                    } else if (const auto* go = owner_.getCachedGameObjectInfo(entry)) {
-                        creatureName = go->name;
-                    }
-                    // ERR_QUEST_ADD_KILL_SII and ERR_QUEST_ADD_FOUND_SII, in the
-                    // middle of the screen where the game shows them.
-                    owner_.addUIInfoMessage(
-                        questObjectiveLine(creatureName, isObject, count, reqCount));
+                    std::string creatureName = owner_.getCachedCreatureName(entry);
+                    // On screen in yellow, as UI_INFO_MESSAGE. This was an
+                    // English chat line, "Title: Name 3/10". Nothing for one
+                    // that has failed.
+                    if (quest.failed) break;
+                    const std::string progressMsg = questKillCreditText(owner_, quest, rawEntry, count, reqCount);
+                    if (!progressMsg.empty()) owner_.addUIInfoMessage(progressMsg);
 
+                    if (owner_.questProgressCallbackRef()) {
+                        owner_.questProgressCallbackRef()(quest.title, creatureName, count, reqCount);
+                    }
                     if (owner_.addonEventCallbackRef()) {
-                        // The log INDEX, not the quest id. QuestLog_OnEvent
-                        // hands arg1 straight to GetNumQuestLeaderBoards and
-                        // AddQuestWatch, both of which count positions in the
-                        // log - so a quest id addressed whichever quest
-                        // happened to sit at that position, or none.
+                        // The log index, headers counted, not the quest id:
+                        // QuestLog_OnEvent hands arg1 straight to
+                        // GetNumQuestLeaderBoards and AddQuestWatch.
                         owner_.addonEventCallbackRef()("QUEST_WATCH_UPDATE",
                             {std::to_string(questLogIndexOf(questId))});
                         owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
-                        owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
+                        if (!isActiveExpansion("wotlk"))  // 3.3.5: the quest log fields' watcher alone
+            owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
                     }
 
                     LOG_INFO("Updated kill count for quest ", questId, ": ",
                              count, "/", reqCount);
-                    // When this objective just finished, a quest may have become
-                    // turn-in-able - refresh nearby giver markers (! → ?) now
-                    // instead of only after leaving and re-entering the area.
-                    if (reqCount > 0 && count >= reqCount) requeryNearbyQuestGiverStatus();
                     break;
                 }
             }
@@ -854,88 +874,11 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             for (auto& quest : questLog_) {
                 if (quest.questId == questId) {
                     quest.complete = true;
-                    owner_.addSystemChatMessage("Quest Complete: " + quest.title);
+                    // As SMSG_QUESTUPDATE_COMPLETE words it, below.
+                    owner_.addUIInfoMessage(questObjectiveCompleteText(questId));
                     break;
                 }
             }
-            requeryNearbyQuestGiverStatus();
-        }
-    };
-
-    // ---- SMSG_QUESTUPDATE_ADD_ITEM ----
-    table[Opcode::SMSG_QUESTUPDATE_ADD_ITEM] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(8)) {
-            uint32_t itemId = packet.readUInt32();
-            uint32_t count = packet.readUInt32();
-            owner_.queryItemInfo(itemId, 0);
-
-            std::string itemLabel = "item #" + std::to_string(itemId);
-            uint32_t questItemQuality = 1;
-            if (const ItemQueryResponseData* info = owner_.getItemInfo(itemId)) {
-                if (!info->name.empty()) itemLabel = info->name;
-                questItemQuality = info->quality;
-            }
-
-            bool updatedAny = false;
-            bool maybeCompletedObjective = false;
-            for (auto& quest : questLog_) {
-                if (quest.complete) continue;
-                bool tracksItem =
-                    quest.requiredItemCounts.count(itemId) > 0 ||
-                    quest.itemCounts.count(itemId) > 0;
-                // Also check itemObjectives parsed from SMSG_QUEST_QUERY_RESPONSE in case
-                // requiredItemCounts hasn't been populated yet (race during quest accept).
-                if (!tracksItem) {
-                    for (const auto& obj : quest.itemObjectives) {
-                        if (obj.itemId == itemId && obj.required > 0) {
-                            quest.requiredItemCounts.emplace(itemId, obj.required);
-                            tracksItem = true;
-                            break;
-                        }
-                    }
-                }
-                if (!tracksItem) continue;
-                // SMSG_QUESTUPDATE_ADD_ITEM carries the amount added by this
-                // loot operation, not the new absolute objective count.
-                const uint32_t required = quest.requiredItemCounts.count(itemId) != 0
-                    ? quest.requiredItemCounts[itemId] : std::numeric_limits<uint32_t>::max();
-                const uint32_t current = quest.itemCounts[itemId];
-                quest.itemCounts[itemId] = current >= required - std::min(required, count)
-                    ? required
-                    : current + count;
-                updatedAny = true;
-                // An unknown requirement (no SMSG_QUEST_QUERY_RESPONSE yet) can't
-                // be compared against, so assume it may have just filled rather
-                // than leaving those quests without a marker refresh. The requery
-                // is rate-limited, so guessing wide costs nothing.
-                const bool requiredKnown = required != std::numeric_limits<uint32_t>::max();
-                if (!requiredKnown || quest.itemCounts[itemId] >= required) {
-                    maybeCompletedObjective = true;
-                }
-            }
-            owner_.addSystemChatMessage("Quest item: " + buildItemLink(itemId, questItemQuality, itemLabel) + " (" + std::to_string(count) + ")");
-
-            if (owner_.addonEventCallbackRef() && updatedAny) {
-                // Once per quest this item counts towards, each named by its
-                // position in the log - which is what the interface auto-watches
-                // from, and what it could not do with no argument at all.
-                for (const auto& quest : questLog_) {
-                    if (quest.complete) continue;
-                    if (quest.itemCounts.count(itemId) == 0) continue;
-                    const int index = questLogIndexOf(quest.questId);
-                    if (index > 0) {
-                        owner_.addonEventCallbackRef()("QUEST_WATCH_UPDATE",
-                                                       {std::to_string(index)});
-                    }
-                }
-                owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
-                owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
-            }
-            // Refresh nearby giver markers now if collecting this item may have
-            // made a quest turn-in-able (! → ?), rather than on leave/return.
-            if (maybeCompletedObjective) requeryNearbyQuestGiverStatus();
-            LOG_INFO("Quest item update: itemId=", itemId, " count=", count,
-                     " trackedQuestsUpdated=", updatedAny);
         }
     };
 
@@ -945,7 +888,8 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
         if (rem >= 12) {
             uint32_t questId = packet.readUInt32();
             clearPendingQuestAccept(questId);
-            uint32_t entry = normalizeQuestObjectiveEntry(packet.readUInt32());
+            const uint32_t rawEntry = packet.readUInt32();
+            uint32_t entry = normalizeQuestObjectiveEntry(rawEntry);
             uint32_t count = packet.readUInt32();
             uint32_t reqCount = 0;
             if (packet.hasRemaining(4)) reqCount = packet.readUInt32();
@@ -956,8 +900,11 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             for (auto& quest : questLog_) {
                 if (quest.questId == questId) {
                     quest.killCounts[entry] = {count, reqCount};
-                    owner_.addSystemChatMessage(quest.title + ": " + std::to_string(count) +
-                                                 "/" + std::to_string(reqCount));
+                    // A kill credit by its layout, so worded as one (see
+                    // SMSG_QUESTUPDATE_ADD_KILL). This was "Title: 3/10" in
+                    // chat.
+                    const std::string progressMsg = questKillCreditText(owner_, quest, rawEntry, count, reqCount);
+                    if (!progressMsg.empty()) owner_.addUIInfoMessage(progressMsg);
                     announceQuestLogChanged(questId);
                     break;
                 }
@@ -975,24 +922,20 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             for (auto& quest : questLog_) {
                 if (quest.questId == questId) {
                     quest.complete = true;
-                    owner_.addSystemChatMessage("Quest Complete: " + quest.title);
+                    // ERR_QUEST_OBJECTIVE_COMPLETE_S with the quest's EndText,
+                    // or ERR_QUEST_UNKNOWN_COMPLETE, on screen in yellow. This
+                    // was "Quest Complete: Title" in chat. Nothing on screen
+                    // for a failed one (case 0x198 asks the log slot's failed
+                    // bit first).
+                    if (!quest.failed) owner_.addUIInfoMessage(questObjectiveCompleteText(questId));
                     LOG_INFO("Marked quest ", questId, " as complete");
-                    announceQuestLogChanged(questId);
+                    // The watch update only with the EndText line.
+                    const auto end = questEndTexts().find(questId);
+                    announceQuestLogChanged(questId, !quest.failed && end != questEndTexts().end() &&
+                                                         !end->second.empty());
                     break;
                 }
             }
-            // The mark over the giver's head is now wrong, and this is the one
-            // completion path that never said so. Every other one re-asks -
-            // the kill counter when its objective fills, both item paths, and
-            // the compatibility branch above - so a quest finished by this
-            // opcode kept the grey "in progress" question mark on an NPC that
-            // was ready to take the turn-in.
-            //
-            // Only stale for an NPC already spawned when the quest finished: a
-            // giver is asked about as it spawns, so walking up to a fresh one
-            // showed the right mark and walking back to a familiar one did
-            // not. That is what made it look intermittent.
-            requeryNearbyQuestGiverStatus();
         }
     };
 
@@ -1011,44 +954,17 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             return;
         }
 
-        bool removed = false;
-        std::string removedTitle;
-        for (auto it = questLog_.begin(); it != questLog_.end(); ++it) {
-            if (it->questId == questId) {
-                removedTitle = it->title;
-                questLog_.erase(it);
-                removed = true;
-                break;
-            }
-        }
-        if (currentQuestDetails_.questId == questId) {
-            questDetailsOpen_ = false;
-            questDetailsOpenTime_ = std::chrono::steady_clock::time_point{};
-            currentQuestDetails_ = QuestDetailsData{};
-            removed = true;
-        }
-        if (currentQuestRequestItems_.questId == questId) {
-            questRequestItemsOpen_ = false;
-            currentQuestRequestItems_ = QuestRequestItemsData{};
-            removed = true;
-        }
-        if (currentQuestOfferReward_.questId == questId) {
-            questOfferRewardOpen_ = false;
-            currentQuestOfferReward_ = QuestOfferRewardData{};
-            removed = true;
-        }
-        if (removed) {
-            owner_.setQuestTracked(questId, false);
-            if (!removedTitle.empty()) {
-                owner_.addSystemChatMessage("Quest removed: " + removedTitle);
-            } else {
-                owner_.addSystemChatMessage("Quest removed (ID " + std::to_string(questId) + ").");
-            }
-            if (owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
-                owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
-                owner_.addonEventCallbackRef()("QUEST_REMOVED", {std::to_string(questId)});
-            }
+        // The client says ERR_QUEST_FORCE_REMOVED_S (0x2d1) with the title the
+        // quest cache holds (no callback: nothing for a quest never queried) and
+        // does nothing else. The log row goes with the realm's PLAYER_QUEST_LOG
+        // slot update (syncQuestLogMembershipFromSlots, which also unwatches it
+        // and raises QUEST_LOG_UPDATE); the open quest windows stay as they are.
+        // This dropped the row, closed the windows and raised the log events
+        // itself.
+        if (const QuestLogEntry* cached = questCacheRecord(questId); cached && !cached->title.empty()) {
+            owner_.addSystemChatMessage(questTitleText("ERR_QUEST_FORCE_REMOVED_S",
+                "The quest %s has been removed from your quest log", cached->title));
+            owner_.playGameErrorSound("ERR_QUEST_FORCE_REMOVED_S");
         }
     };
 
@@ -1064,15 +980,20 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
 
         const uint8_t questLogStride = owner_.getPacketParsers()
                                            ? owner_.getPacketParsers()->questLogStride() : 5;
-        const bool isClassicLayout = questLogStride <= 4;
 
         // questLevel is the third field (after questId + questMethod) in every
         // expansion's SMSG_QUEST_QUERY_RESPONSE; -1 = player-scaling (WotLK)
+        constexpr size_t kQuestLevelOffset = 8;
         int32_t questLevel = 0;
-        if (packet.getData().size() >= 12) {
-            questLevel = static_cast<int32_t>(readU32At(packet.getData(), 8));
+        if (packet.getData().size() >= kQuestLevelOffset + 4) {
+            questLevel = static_cast<int32_t>(network::wire::loadLE32(packet.getData(), kQuestLevelOffset));
             if (questLevel < -1 || questLevel > 255) questLevel = 0; // sanity: wrong layout
         }
+
+        // MinLevel, WotLK only: the dword after questLevel.
+        int32_t questMinLevel = 0;
+        if (questLogStride >= 5 && packet.getData().size() >= 16)
+            questMinLevel = static_cast<int32_t>(network::wire::loadLE32(packet.getData(), 12));
 
         // ZoneOrSort follows questLevel: offset 12 in Classic/TBC, 16 in WotLK
         // (which inserted MinLevel before it). >0 = AreaTable zone id, <0 =
@@ -1081,150 +1002,102 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
         {
             const size_t zosOffset = (questLogStride >= 5) ? 16 : 12;
             if (packet.getData().size() >= zosOffset + 4) {
-                zoneOrSort = static_cast<int32_t>(readU32At(packet.getData(), zosOffset));
+                zoneOrSort = static_cast<int32_t>(network::wire::loadLE32(packet.getData(), zosOffset));
                 if (zoneOrSort < -100000 || zoneOrSort > 100000) zoneOrSort = 0; // sanity
             }
         }
 
-        const QuestQueryTextCandidate parsed = pickBestQuestQueryTexts(packet.getData(), isClassicLayout);
+        // NextQuestInChain, the twelfth dword on WotLK (Quest::BuildQuestData,
+        // quest_query_layout.hpp; the cache record's +0x2c).
+        uint32_t nextQuestInChain = 0;
+        if (questLogStride >= 5 && packet.getData().size() >= 12 * 4)
+            nextQuestInChain = network::wire::loadLE32(packet.getData(), 11 * 4);
+        const QuestQueryTexts texts = questQueryTexts(packet.getData(), questLogStride);
         const QuestQueryObjectives objs = extractQuestQueryObjectives(packet.getData(), questLogStride);
-        // What the text and objective parses actually found, at warning so it
-        // survives the default log. Two reports meet here: a blank description
-        // panel, and no objectives shown on screen or in the log. The text
-        // parse feeds the description; the objective parse feeds the leader
-        // boards the watch frame and log draw. Naming both - the description's
-        // raw third string, and how many kill and item objectives came out
-        // valid - says which parse missed on this realm. One line per query.
-        int objKills = 0, objItems = 0;
-        if (objs.valid) {
-            for (const auto& k : objs.kills)
-                if (k.npcOrGoId != 0 || k.required > 0) ++objKills;
-            for (const auto& it : objs.items)
-                if (it.itemId != 0 || it.required > 0) ++objItems;
-        }
-        // At debug now. This was raised to warning for two reports - a blank
-        // description panel and no objectives on screen - and both are answered:
-        // the string block starts sixty-five fields in, not fifty-seven, and a
-        // session's worth of quests now parse with a real title, real
-        // objectives and a real description every time. Kept, because it is the
-        // thing that showed the fault, and one WOWEE_LOG_LEVEL=debug away.
-        LOG_DEBUG("Quest text parse: id=", questId,
-                    " classicLayout=", isClassicLayout ? "yes" : "no",
-                    " title=\"", parsed.title.substr(0, 40),
-                    "\" (", parsed.title.size(), " ch) objectives=",
-                    parsed.objectives.size(), "ch description=",
-                    parsed.description.size(), "ch completion=",
-                    parsed.completionText.size(), "ch score=", parsed.score,
-                    " thirdRaw(", parsed.debugThirdRaw.size(), ")=\"",
-                    parsed.debugThirdRaw.substr(0, 50), "\"",
-                    " objParse: valid=", objs.valid ? 1 : 0,
-                    " kills=", objKills, " items=", objItems);
+        // Named here because a blank log panel is either a short answer or an
+        // empty string, and only this says which.
+        LOG_DEBUG("Quest text parse: id=", questId, " stride=", static_cast<int>(questLogStride),
+                  " valid=", texts.valid, " title=\"", texts.title, "\" objectives=",
+                  texts.objectives.size(), "ch description=", texts.description.size(),
+                  "ch objParse valid=", objs.valid);
         const QuestQueryRewardsData rwds = QuestQueryRewardsParser::parse(packet.getData(), questLogStride);
-
-        for (auto& q : questLog_) {
-            if (q.questId != questId) continue;
-
+        // questcache.wdb: the whole answer, its id first, as the client's
+        // file holds it.
+        if (texts.valid) owner_.keepWdbAnswer(WdbKind::Quest, packet, 0, packet.getSize(), questId, true);
+        if (!texts.endText.empty()) questEndTexts()[questId] = texts.endText;
+        questNextInChain()[questId] = nextQuestInChain;
+        const auto put = [&](QuestLogEntry& q) {
             if (questLevel != 0) q.level = questLevel;
+            q.minLevel = questMinLevel;
             if (zoneOrSort != 0) q.zoneOrSort = zoneOrSort;
-
-            const int existingScore = scoreQuestTitle(q.title);
-            const bool parsedStrong = isStrongQuestTitle(parsed.title);
-            const bool parsedLongEnough = parsed.title.size() >= 6;
-            const bool notShorterThanExisting =
-                isPlaceholderQuestTitle(q.title) || q.title.empty() || parsed.title.size() + 2 >= q.title.size();
-            const bool shouldReplaceTitle =
-                parsed.score > -1000 &&
-                parsedStrong &&
-                parsedLongEnough &&
-                notShorterThanExisting &&
-                (isPlaceholderQuestTitle(q.title) || q.title.empty() || parsed.score >= existingScore + 12);
-
-            if (shouldReplaceTitle && !parsed.title.empty()) {
-                q.title = parsed.title;
-            }
-            if (!parsed.objectives.empty() &&
-                (q.objectives.empty() || q.objectives.size() < 16)) {
-                q.objectives = parsed.objectives;
-            }
-            if (!parsed.completionText.empty()) q.completionText = parsed.completionText;
-            if (!parsed.description.empty()) q.description = parsed.description;
-
-            // Store structured kill/item objectives for later kill-count restoration.
+            applyQuestQueryTexts(q, texts);
             if (objs.valid) {
-                std::unordered_set<uint32_t> validKillKeys;
-                std::unordered_set<uint32_t> validItemKeys;
                 for (int i = 0; i < 4; ++i) {
                     q.killObjectives[i].npcOrGoId = objs.kills[i].npcOrGoId;
                     q.killObjectives[i].required  = objs.kills[i].required;
-                    if (objs.kills[i].npcOrGoId != 0 && objs.kills[i].required != 0) {
-                        validKillKeys.insert(static_cast<uint32_t>(
-                            objs.kills[i].npcOrGoId > 0 ? objs.kills[i].npcOrGoId
-                                                       : -objs.kills[i].npcOrGoId));
-                    }
+                    q.objectiveSourceItems[i] = objs.kills[i].sourceItem;
+                    q.objectiveSourceCounts[i] = objs.kills[i].sourceCount;
+                    q.objectiveTexts[i] = objs.texts[i];
                 }
                 for (int i = 0; i < 6; ++i) {
                     q.itemObjectives[i].itemId   = objs.items[i].itemId;
                     q.itemObjectives[i].required = objs.items[i].required;
-                    if (objs.items[i].itemId != 0 && objs.items[i].required != 0)
-                        validItemKeys.insert(objs.items[i].itemId);
                 }
-                // Remove entries produced by an earlier malformed/heuristic decode while
-                // retaining live progress for objectives that are still part of the quest.
-                std::erase_if(q.killCounts, [&](const auto& value) {
-                    return validKillKeys.count(value.first) == 0;
-                });
-                std::erase_if(q.itemCounts, [&](const auto& value) {
-                    return validItemKeys.count(value.first) == 0;
-                });
-                std::erase_if(q.requiredItemCounts, [&](const auto& value) {
-                    return validItemKeys.count(value.first) == 0;
-                });
-                applyPackedKillCountsFromFields(q);
-                for (int i = 0; i < 4; ++i) {
-                    int32_t id = objs.kills[i].npcOrGoId;
-                    if (id == 0 || objs.kills[i].required == 0) continue;
-                    if (id > 0) owner_.queryCreatureInfo(static_cast<uint32_t>(id), 0);
-                    else        owner_.queryGameObjectInfo(static_cast<uint32_t>(-id), 0);
-                }
-                for (int i = 0; i < 6; ++i) {
-                    if (objs.items[i].itemId != 0 && objs.items[i].required != 0)
-                        owner_.queryItemInfo(objs.items[i].itemId, 0);
-                }
-                LOG_DEBUG("Quest ", questId, " objectives parsed: kills=[",
-                          objs.kills[0].npcOrGoId, "/", objs.kills[0].required, ", ",
-                          objs.kills[1].npcOrGoId, "/", objs.kills[1].required, ", ",
-                          objs.kills[2].npcOrGoId, "/", objs.kills[2].required, ", ",
-                          objs.kills[3].npcOrGoId, "/", objs.kills[3].required, "]");
             }
+            if (!rwds.valid) return;
+            q.rewardMoney = rwds.rewardMoney;
+            q.rewardMoneyMaxLevel = rwds.rewardMoneyMaxLevel;
+            if (rwds.rewardSpellId != 0) q.rewardSpellId = rwds.rewardSpellId;
+            if (rwds.rewardSpellCastId != 0) q.rewardSpellCastId = rwds.rewardSpellCastId;
+            if (rwds.xpId != 0) q.rewardXPId = rwds.xpId;
+            q.rewardHonor = rwds.rewardHonor;
+            q.rewardHonorMultiplier = rwds.rewardHonorMultiplier;
+            q.rewardTalents = rwds.bonusTalents;
+            q.rewardArenaPoints = rwds.arenaPoints;
+            if (rwds.rewardTitleId != 0) q.rewardTitleId = rwds.rewardTitleId;
+            for (size_t i = 0; i < 5; ++i) {
+                q.factionRewards[i].factionId = rwds.factionId[i];
+                q.factionRewards[i].valueId   = rwds.factionValueId[i];
+                q.factionRewards[i].override  = rwds.factionValueOverride[i];
+            }
+            q.reputationMask = rwds.reputationMask;
+            q.sourceItemId = rwds.sourceItemId;
+            q.questFlags = rwds.questFlags;
+            q.playersSlain = rwds.playersSlain;
+            q.repObjectiveFaction = rwds.repObjectiveFaction;
+            q.repObjectiveFaction2 = rwds.repObjectiveFaction2;
+            q.repObjectiveValue = rwds.repObjectiveValue;
+            for (int i = 0; i < 4; ++i) {
+                q.rewardItems[i].itemId = rwds.itemId[i];
+                q.rewardItems[i].count  = (rwds.itemId[i] != 0) ? rwds.itemCount[i] : 0;
+            }
+            for (int i = 0; i < 6; ++i) {
+                q.rewardChoiceItems[i].itemId = rwds.choiceItemId[i];
+                q.rewardChoiceItems[i].count  = (rwds.choiceItemId[i] != 0) ? rwds.choiceItemCount[i] : 0;
+            }
+        };
+        {
+            // QuestInfo (+0x14, the sixth word in WotLK's layout).
+            QueriedQuest& known = queriedQuests_[questId];
+            if (questLogStride >= 5 && packet.getData().size() >= 24)
+                known.type = network::wire::loadLE32(packet.getData(), 20);
+            if (questLogStride >= 5 && packet.getData().size() >= 28)
+                known.suggestedPlayers = network::wire::loadLE32(packet.getData(), 24);
+            if (!texts.title.empty()) known.title = texts.title;
+            // The cache record: what a quest link's tooltip reads whether or
+            // not the quest is in the log, and what the log's own is when the
+            // quest is taken again.
+            known.record.questId = questId;
+            put(known.record);
+        }
 
-            // Store reward data and pre-fetch item info for icons.
-            if (rwds.valid) {
-                q.rewardMoney = rwds.rewardMoney;
-                if (rwds.rewardSpellId != 0) q.rewardSpellId = rwds.rewardSpellId;
-                if (rwds.xpId != 0) q.rewardXPId = rwds.xpId;
-                q.rewardHonor = rwds.rewardHonor;
-                q.rewardTalents = rwds.bonusTalents;
-                q.rewardArenaPoints = rwds.arenaPoints;
-                if (rwds.rewardTitleId != 0) q.rewardTitleId = rwds.rewardTitleId;
-                for (size_t i = 0; i < 5; ++i) {
-                    q.factionRewards[i].factionId = rwds.factionId[i];
-                    q.factionRewards[i].valueId   = rwds.factionValueId[i];
-                    q.factionRewards[i].override  = rwds.factionValueOverride[i];
-                }
-                q.sourceItemId = rwds.sourceItemId;
-                // The watch frame needs its name and icon to draw a button.
-                if (q.sourceItemId != 0) owner_.queryItemInfo(q.sourceItemId, 0);
-                for (int i = 0; i < 4; ++i) {
-                    q.rewardItems[i].itemId = rwds.itemId[i];
-                    q.rewardItems[i].count  = (rwds.itemId[i] != 0) ? rwds.itemCount[i] : 0;
-                    if (rwds.itemId[i] != 0) owner_.queryItemInfo(rwds.itemId[i], 0);
-                }
-                for (int i = 0; i < 6; ++i) {
-                    q.rewardChoiceItems[i].itemId = rwds.choiceItemId[i];
-                    q.rewardChoiceItems[i].count  = (rwds.choiceItemId[i] != 0) ? rwds.choiceItemCount[i] : 0;
-                    if (rwds.choiceItemId[i] != 0) owner_.queryItemInfo(rwds.choiceItemId[i], 0);
-                }
-            }
+        for (auto& q : questLog_) {
+            if (q.questId != questId) continue;
+
+            put(q);
+            if (objs.valid) keepQuestProgressWithin(q);
+            applyPackedKillCountsFromFields(q);
+            queryQuestNames(q);
 
             // The response arrives a beat after the log panel already drew,
             // so the title, objectives and description it just filled in reach
@@ -1234,11 +1107,27 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             // that just landed - without it a queried quest keeps its empty
             // description until the log is closed and reopened, which is the
             // "only after a relog" shape reported for the description panel.
-            owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
+            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
             break;
         }
+        // One the rebuild waited for; the last of them runs it again.
+        if (poiAwaitedQuests_.erase(questId) != 0 && poiAwaitedQuests_.empty() && questCacheRecord(questId))
+            poiLogRebuildWanted_ = true;
 
         pendingQuestQueryIds_.erase(questId);
+        // The quest cache's callbacks: an open quest link's tooltip is drawn
+        // again.
+        if (owner_.addonEventCallbackRef() && questCacheRecord(questId))
+            owner_.addonEventCallbackRef()("WOWEE_QUEST_QUERY_RECEIVED", {std::to_string(questId)});
+        // The quest added before it was known, now that it is.
+        if (pendingQuestAddedNotices_.erase(questId) != 0) announceQuestAdded(questId);
+        // A turn-in that waited for the quest, told now - or, the query
+        // answered without a record, dropped unsaid.
+        if (const auto waiting = pendingTurnIns_.find(questId); waiting != pendingTurnIns_.end()) {
+            const TurnIn turnIn = waiting->second;
+            pendingTurnIns_.erase(waiting);
+            if (questCacheRecord(questId)) announceTurnIn(questId, turnIn);
+        }
     };
 
     // ---- SMSG_QUESTUPDATE_ADD_PVP_KILL ----
@@ -1268,24 +1157,31 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
                 count = std::min(count, reqCount);
                 quest.killCounts[PVP_KILL_ENTRY] = {count, reqCount};
 
-                owner_.addUIInfoMessage("Players slain: " + std::to_string(count) + "/" +
-                                        std::to_string(reqCount));
+                // ERR_QUEST_ADD_PLAYER_KILL_SII on screen in yellow, of the
+                // number the quest asks for, and the watch frame's event;
+                // nothing for one that has failed.
+                if (quest.failed) break;
+                if (quest.playersSlain != 0) reqCount = quest.playersSlain;
+                owner_.addUIInfoMessage(interfaceFormat("ERR_QUEST_ADD_PLAYER_KILL_SII",
+                    "Players slain: %d/%d", {std::to_string(count), std::to_string(reqCount)}));
+                announceQuestLogChanged(questId);
                 break;
             }
         }
     };
 
     // ---- Completed quests response (moved from GameHandler) ----
+    // The list replaced by the one sent - a count and that many quest ids -
+    // then QUEST_QUERY_COMPLETE (0x296).
     table[Opcode::SMSG_QUERY_QUESTS_COMPLETED_RESPONSE] = [this](network::Packet& packet) {
         if (packet.hasRemaining(4)) {
             uint32_t count = packet.readUInt32();
-            if (count <= 4096) {
-                for (uint32_t i = 0; i < count; ++i) {
-                    if (!packet.hasRemaining(4)) break;
-                    uint32_t questId = packet.readUInt32();
-                    owner_.completedQuestsRef().insert(questId);
-                }
+            if (count <= packet.getRemainingSize() / 4) {
+                auto& completed = owner_.completedQuestsRef();
+                completed.clear();
+                for (uint32_t i = 0; i < count; ++i) completed.insert(packet.readUInt32());
                 LOG_DEBUG("SMSG_QUERY_QUESTS_COMPLETED_RESPONSE: ", count, " completed quests");
+                owner_.fireAddonEvent("QUEST_QUERY_COMPLETE", {});
             }
         }
         packet.skipAll();
@@ -1309,84 +1205,14 @@ void QuestHandler::selectGossipOption(uint32_t optionId, const std::string& code
                                                   currentGossip_.menuId, optionId, code);
     owner_.getSocket()->send(packet);
 
-    for (const auto& opt : currentGossip_.options) {
-        if (opt.id != optionId) continue;
-        LOG_INFO("  matched option: id=", opt.id, " icon=", (int)opt.icon, " text='", opt.text, "'");
-
-        std::string text = opt.text;
-        std::string textLower = text;
-        std::transform(textLower.begin(), textLower.end(), textLower.begin(),
-                       [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
-
-        // Icon- and text-based NPC interaction fallbacks.
-        // Use flags to avoid sending the same activation packet twice when
-        // both the icon and text match (e.g., banker icon 6 + "deposit box").
-        bool sentBanker = false;
-        bool sentAuction = false;
-
-        if (opt.icon == 6) {
-            auto pkt = BankerActivatePacket::build(currentGossip_.npcGuid);
-            owner_.getSocket()->send(pkt);
-            sentBanker = true;
-            LOG_INFO("Sent CMSG_BANKER_ACTIVATE (icon) for npc=0x", std::hex, currentGossip_.npcGuid, std::dec);
-        }
-
-        if (!sentAuction && (text == "GOSSIP_OPTION_AUCTIONEER" || textLower.find("auction") != std::string::npos)) {
-            auto pkt = AuctionHelloPacket::build(currentGossip_.npcGuid);
-            owner_.getSocket()->send(pkt);
-            sentAuction = true;
-            LOG_INFO("Sent MSG_AUCTION_HELLO for npc=0x", std::hex, currentGossip_.npcGuid, std::dec);
-        }
-
-        if (!sentBanker && (text == "GOSSIP_OPTION_BANKER" || textLower.find("deposit box") != std::string::npos)) {
-            auto pkt = BankerActivatePacket::build(currentGossip_.npcGuid);
-            owner_.getSocket()->send(pkt);
-            sentBanker = true;
-            LOG_INFO("Sent CMSG_BANKER_ACTIVATE (text) for npc=0x", std::hex, currentGossip_.npcGuid, std::dec);
-        }
-
-        const bool isVendor = (text == "GOSSIP_OPTION_VENDOR" ||
-                               (textLower.find("browse") != std::string::npos &&
-                                (textLower.find("goods") != std::string::npos || textLower.find("wares") != std::string::npos)));
-        const bool isArmorer = (text == "GOSSIP_OPTION_ARMORER" || textLower.find("repair") != std::string::npos);
-        if (isVendor || isArmorer) {
-            if (isArmorer) {
-                owner_.setVendorCanRepair(true);
-            }
-            auto pkt = ListInventoryPacket::build(currentGossip_.npcGuid);
-            owner_.getSocket()->send(pkt);
-            LOG_DEBUG("Sent CMSG_LIST_INVENTORY (gossip) to npc=0x", std::hex, currentGossip_.npcGuid, std::dec);
-        }
-
-        // Only while this client draws the gossip window. It has no confirm
-        // step, so matching the option's text and sending the activate is the
-        // whole of how a hearthstone gets set there.
-        //
-        // FrameXML follows the server's own flow instead - the select goes out,
-        // the server asks with SMSG_BINDER_CONFIRM, the popup answers - so
-        // sending here as well would bind before the question was asked and
-        // then ask it anyway.
-        if (!ui::frameXmlOwns(ui::UiElement::Gossip) &&
-            (textLower.find("make this inn your home") != std::string::npos ||
-             textLower.find("set your home") != std::string::npos)) {
-            auto bindPkt = BinderActivatePacket::build(currentGossip_.npcGuid);
-            owner_.getSocket()->send(bindPkt);
-            LOG_INFO("Sent CMSG_BINDER_ACTIVATE for npc=0x", std::hex, currentGossip_.npcGuid, std::dec);
-        }
-
-        // Stable master detection
-        if (text == "GOSSIP_OPTION_STABLE" ||
-            textLower.find("stable") != std::string::npos ||
-            textLower.find("my pet") != std::string::npos) {
-            owner_.stableMasterGuidRef() = currentGossip_.npcGuid;
-            owner_.stableWindowOpenRef() = false;
-            auto listPkt = ListStabledPetsPacket::build(currentGossip_.npcGuid);
-            owner_.getSocket()->send(listPkt);
-            LOG_INFO("Sent MSG_LIST_STABLED_PETS (gossip) to npc=0x",
-                     std::hex, currentGossip_.npcGuid, std::dec);
-        }
-        break;
-    }
+    // The client sends only this: the window the option leads to - a vendor, a
+    // bank, a flight map, a battlemaster's list, a tabard designer, the
+    // innkeeper's bind confirmation (SMSG_BINDER_CONFIRM) - is the server's
+    // answer to it. Then the options and quests go.
+    currentGossip_.options.clear();
+    currentGossip_.quests.clear();
+    gossipTables_.options.clear();
+    gossipTables_.quests.clear();
 }
 
 void QuestHandler::selectGossipQuest(uint32_t questId) {
@@ -1428,14 +1254,10 @@ void QuestHandler::selectGossipQuest(uint32_t questId) {
     const bool shouldStartProgressFlow = activeQuestConfirmedByServer;
     if (shouldStartProgressFlow) {
         pendingTurnInQuestId_ = questId;
-        pendingTurnInNpcGuid_ = currentGossip_.npcGuid;
-        pendingTurnInRewardRequest_ = activeQuest ? activeQuest->complete : false;
         auto packet = QuestgiverCompleteQuestPacket::build(currentGossip_.npcGuid, questId);
         owner_.getSocket()->send(packet);
     } else {
         pendingTurnInQuestId_ = 0;
-        pendingTurnInNpcGuid_ = 0;
-        pendingTurnInRewardRequest_ = false;
         auto packet = owner_.getPacketParsers()
             ? owner_.getPacketParsers()->buildQueryQuestPacket(currentGossip_.npcGuid, questId)
             : QuestgiverQueryQuestPacket::build(currentGossip_.npcGuid, questId);
@@ -1449,22 +1271,90 @@ bool QuestHandler::requestQuestQuery(uint32_t questId, bool force) {
     if (questId == 0 || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return false;
     if (!force && pendingQuestQueryIds_.count(questId)) return false;
 
+    // questcache.wdb: a quest kept from an earlier run answers it.
+    if (owner_.answerFromWdb(WdbKind::Quest, questId)) {
+        pendingQuestQueryIds_.insert(questId);
+        return true;
+    }
     network::Packet pkt(wireOpcode(Opcode::CMSG_QUEST_QUERY));
     pkt.writeUInt32(questId);
     owner_.getSocket()->send(pkt);
     pendingQuestQueryIds_.insert(questId);
-
-    // WotLK supports CMSG_QUEST_POI_QUERY to get objective map locations.
-    if (owner_.getPacketParsers() && owner_.getPacketParsers()->questLogStride() == 5) {
-        const uint32_t wirePoiQuery = wireOpcode(Opcode::CMSG_QUEST_POI_QUERY);
-        if (wirePoiQuery != 0xFFFF) {
-            network::Packet poiPkt(static_cast<uint16_t>(wirePoiQuery));
-            poiPkt.writeUInt32(1);          // count = 1
-            poiPkt.writeUInt32(questId);
-            owner_.getSocket()->send(poiPkt);
-        }
-    }
     return true;
+}
+
+void QuestHandler::flushQuestPoiQueries() {
+    if (!poiLogRebuildWanted_) return;
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    if (!owner_.getPacketParsers() || owner_.getPacketParsers()->questLogStride() != 5) {
+        poiLogRebuildWanted_ = false;
+        return;
+    }
+    std::vector<uint32_t> inLog;
+    for (const uint32_t id : slotQuestIds_)
+        if (id != 0) inLog.push_back(id);
+    if (inLog.empty())
+        for (const auto& q : questLog_)
+            if (q.questId != 0) inLog.push_back(q.questId);
+    poiLogRebuildWanted_ = false;
+    if (!poiAwaitedQuests_.empty()) return;
+    std::vector<uint32_t> ask;
+    // The walk marks a cached quest whose timer has run out (slot word 4),
+    // where the server has not failed it (state 0x2) and the log does not call
+    // it complete - silently, every giver asked again.
+    const auto& fields = owner_.lastPlayerFieldsRef();
+    const uint16_t ufQuestStart = fieldIndex(UF::PLAYER_QUEST_LOG_START);
+    const auto now = static_cast<int64_t>(std::time(nullptr));
+    const auto slotWord = [&](size_t slot, uint16_t word) -> uint32_t {
+        if (ufQuestStart == 0xFFFF) return 0;
+        const auto it = fields.find(static_cast<uint16_t>(ufQuestStart + slot * 5 + word));
+        return it != fields.end() ? it->second : 0u;
+    };
+    for (const uint32_t id : inLog) {
+        if (!questCacheRecord(id)) {
+            // A quest without a record gets one waiting and is asked for, one
+            // already asked only gains the callback (T570: it was never asked,
+            // and the set held every later rebuild back).
+            poiAwaitedQuests_.insert(id);
+            requestQuestQuery(id);
+            continue;
+        }
+        for (size_t slot = 0; slot < slotQuestIds_.size(); ++slot) {
+            if (slotQuestIds_[slot] != id) continue;
+            const int64_t timer = slotWord(slot, 4);
+            if (timer == 0 || timer > now || (slotWord(slot, 1) & 0x2u) != 0) break;
+            for (auto& q : questLog_) {
+                // The rebuild's rows are new, so a row marked before is
+                // marked - and the givers asked - again.
+                if (q.questId != id || q.complete) continue;
+                q.timerFailed = true;
+                queryAllQuestGiverStatuses();
+            }
+            break;
+        }
+        if (!questPoiIcons_.contains(static_cast<int32_t>(id)) &&
+            std::find(ask.begin(), ask.end(), id) == ask.end())
+            ask.push_back(id);
+    }
+    const uint16_t wire = wireOpcode(Opcode::CMSG_QUEST_POI_QUERY);
+    if (wire != 0xFFFF && !ask.empty()) {
+        if (ask.size() > 25) ask.resize(25);
+        network::Packet pkt(wire);
+        pkt.writeUInt32(static_cast<uint32_t>(ask.size()));
+        for (const uint32_t id : ask) pkt.writeUInt32(id);
+        owner_.getSocket()->send(pkt);
+    }
+    // The rebuild's end: the clock asked again once due.
+    owner_.reAskServerTimeIfDue();
+}
+
+void QuestHandler::runQuestLogRebuild() {
+    if (owner_.getPacketParsers() && owner_.getPacketParsers()->questLogStride() == 5) {
+        poiLogRebuildWanted_ = true;
+        flushQuestPoiQueries();
+        return;
+    }
+    owner_.reAskServerTimeIfDue();
 }
 
 void QuestHandler::acceptQuest() {
@@ -1474,7 +1364,7 @@ void QuestHandler::acceptQuest() {
     uint64_t npcGuid = currentQuestDetails_.npcGuid;
     if (pendingQuestAcceptTimeouts_.count(questId) != 0) {
         LOG_DEBUG("Ignoring duplicate quest accept while pending: questId=", questId);
-        triggerQuestAcceptResync(questId, npcGuid, "duplicate-accept");
+        triggerQuestAcceptResync(questId, "duplicate-accept");
         dismissQuestDetails();
         return;
     }
@@ -1486,12 +1376,6 @@ void QuestHandler::acceptQuest() {
         // Ensure it's in our local log even if server already has it
         addQuestToLocalLogIfMissing(questId, currentQuestDetails_.title, currentQuestDetails_.objectives);
         requestQuestQuery(questId, false);
-        // Re-query NPC status from server
-        if (npcGuid && owner_.getSocket()) {
-            network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-            qsPkt.writeUInt64(npcGuid);
-            owner_.getSocket()->send(qsPkt);
-        }
         dismissQuestDetails();
         return;
     }
@@ -1500,55 +1384,37 @@ void QuestHandler::acceptQuest() {
         std::erase_if(questLog_, [&](const QuestLogEntry& q) { return q.questId == questId; });
     }
 
-    // The server caps the quest log (20 slots in Vanilla, 25 in TBC/WotLK).
-    // Accepting past the cap only earns SMSG_QUESTLOG_FULL, so stop it here
-    // with a clearer message and no optimistic local entry to roll back.
-    const int maxSlots = maxQuestLogSlots();
-    if (static_cast<int>(questLog_.size()) >= maxSlots) {
-        const std::string msg = "Your quest log is full (" + std::to_string(maxSlots) +
-                                " quests). Abandon a quest to make room.";
-        owner_.addUIError(msg);
-        owner_.addSystemChatMessage(msg);
-        if (auto* ac = owner_.services().audioCoordinator)
-            if (auto* sfx = ac->getUiSoundManager()) sfx->playError();
-        return;
-    }
-
+    // No check of the log's room here: AcceptQuest always sends the accept and
+    // lets the frame go (QUEST_FINISHED); a full log is the realm's
+    // SMSG_QUESTLOG_FULL to say (ERR_QUEST_LOG_FULL, rolled back there).
+    // Refused here, the detail frame stayed open with nothing sent. Addressed
+    // to the details' second guid where there is one, else to the giver.
+    const uint64_t acceptTo = currentQuestDetails_.informUnit != 0 ? currentQuestDetails_.informUnit : npcGuid;
     network::Packet packet = owner_.getPacketParsers()
-        ? owner_.getPacketParsers()->buildAcceptQuestPacket(npcGuid, questId)
-        : QuestgiverAcceptQuestPacket::build(npcGuid, questId);
+        ? owner_.getPacketParsers()->buildAcceptQuestPacket(acceptTo, questId)
+        : QuestgiverAcceptQuestPacket::build(acceptTo, questId);
     owner_.getSocket()->send(packet);
     pendingQuestAcceptTimeouts_[questId] = 5.0f;
     pendingQuestAcceptNpcGuids_[questId] = npcGuid;
 
-    // Immediately add to local quest log using available details
-    addQuestToLocalLogIfMissing(questId, currentQuestDetails_.title, currentQuestDetails_.objectives);
+    // Not into the log yet: the client's log is the PLAYER_QUEST_LOG fields, so the
+    // quest shows when its slot comes, in its place, and an accept the realm
+    // refuses (a full log) never shows at all. An entry put in here showed a
+    // 26th quest for a frame and sat at the end of the list until the slot
+    // came (T582). The details' texts are kept for that moment.
+    pendingQuestAcceptTexts_[questId] = {currentQuestDetails_.title, currentQuestDetails_.objectives};
 
-    // Auto-track newly accepted quests so their objectives appear in the
-    // on-screen tracker right away (matches retail behavior). Only the
-    // player-driven accept path lands here - quests loaded on login/resync go
-    // through addQuestToLocalLogIfMissing without tracking, so the tracker's
-    // "show all when nothing tracked" fallback still applies to those.
-    owner_.setQuestTracked(questId, true);
-
-    // Play quest-accept sound
-    if (auto* ac = owner_.services().audioCoordinator) {
-        if (auto* sfx = ac->getUiSoundManager())
-            sfx->playQuestActivate();
-    }
+    // No watch of its own: AcceptQuest only sends. The watch is FrameXML's -
+    // QuestLogFrame's QUEST_ACCEPTED handler calls AddQuestWatch when
+    // AUTO_QUEST_WATCH is "1" (announceQuestAdded raises the event once the
+    // quest is in the log).
 
     dismissQuestDetails();
-
-    // Re-query quest giver status so marker updates (! → ?)
-    if (npcGuid) {
-        network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-        qsPkt.writeUInt64(npcGuid);
-        owner_.getSocket()->send(qsPkt);
-    }
 }
 
 void QuestHandler::dismissQuestDetails(bool announce) {
     questDetailsOpen_ = false;
+    questPageLeft_ = false;
     questDetailsOpenTime_ = std::chrono::steady_clock::time_point{};
     currentQuestDetails_ = QuestDetailsData{};
     // The interface's quest frame opens on QUEST_DETAIL and closes on this and
@@ -1561,9 +1427,14 @@ void QuestHandler::dismissQuestDetails(bool announce) {
     // an echo: the panel is told to close by its own closing. It is absorbed
     // today only because OnHide is deferred a frame, and it is the reason
     // OnHide cannot simply be made synchronous.
-    if (announce && owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("QUEST_FINISHED", {});
-    }
+    if (announce) releaseQuestGiver();
+}
+
+void QuestHandler::releaseQuestGiver() {
+    // The page close and AcceptQuest: the giver let go, and QUEST_FINISHED
+    // only when one was held - never for a page with none.
+    if (std::exchange(questGiverHeld_, 0) == 0) return;
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("QUEST_FINISHED", {});
 }
 
 void QuestHandler::declineQuest(bool announce) {
@@ -1572,17 +1443,116 @@ void QuestHandler::declineQuest(bool announce) {
     dismissQuestDetails(announce);
 }
 
+void QuestHandler::leaveQuestPage() {
+    const bool details = questDetailsOpen_;
+    if (!details && !questRequestItemsOpen_ && !questOfferRewardOpen_) return;
+    if (questPageLeft_ || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    const uint64_t giver = details                 ? currentQuestDetails_.npcGuid
+                           : questRequestItemsOpen_ ? currentQuestRequestItems_.npcGuid
+                                                    : currentQuestOfferReward_.npcGuid;
+    const auto close = [&] {
+        if (questDetailsOpen_) dismissQuestDetails(true);
+        else if (questRequestItemsOpen_) closeQuestRequestItems(true);
+        else closeQuestOfferReward(true);
+    };
+    const auto object = owner_.getEntityManager().getEntity(giver);
+    const bool unit = object && object->getType() == ObjectType::UNIT;
+    const bool gossips = unit && (static_cast<const Unit&>(*object).getNpcFlags() & 0x1u) != 0;
+    // The page's own byte - details' activateAccept, progress' closeOnCancel,
+    // reward's autoFinish. With it set the page is only closed (a non-gossip
+    // giver or a game object is not asked again); the cores set it on nearly
+    // every page, so declining at a giver without gossip closes.
+    const bool pageCloses = details                 ? currentQuestDetails_.autoLaunched != 0
+                            : questRequestItemsOpen_ ? currentQuestRequestItems_.closeOnCancel != 0
+                                                     : currentQuestOfferReward_.autoFinish != 0;
+    // An item or a player, a page that closes, or nothing that could be asked.
+    if (!gossips && (!object || pageCloses || object->getType() == ObjectType::PLAYER ||
+                     object->getType() == ObjectType::ITEM || object->getType() == ObjectType::CONTAINER ||
+                     (details && currentQuestDetails_.informUnit != 0))) {
+        // A player's quest is answered.
+        tellQuestSharerDeclined();
+        close();
+        return;
+    }
+    if (unit) {
+        owner_.getSocket()->send(gossips ? GossipHelloPacket::build(giver) : QuestgiverHelloPacket::build(giver));
+    } else if (object->getType() == ObjectType::GAMEOBJECT) {
+        owner_.interactWithGameObject(giver);
+    } else {
+        close();
+        return;
+    }
+    questPageLeft_ = true;
+}
+
+void QuestHandler::closeLeftQuestPage() {
+    if (!std::exchange(questPageLeft_, false)) return;
+    if (questDetailsOpen_) dismissQuestDetails(true);
+    if (questRequestItemsOpen_) closeQuestRequestItems(true);
+    if (questOfferRewardOpen_) closeQuestOfferReward(true);
+}
+
+const GossipPoi* QuestHandler::gossipPoint() const {
+    const uint64_t nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    for (auto it = gossipPois_.rbegin(); it != gossipPois_.rend(); ++it) {
+        if (it->questObjectiveIndex != -2) continue;
+        if (nowMs - it->receivedMs >= 480000u || it->receivedMs == gossipPointDropped_) return nullptr;
+        return &*it;
+    }
+    return nullptr;
+}
+
+void QuestHandler::dropGossipPoint() {
+    // Reached (within 10 yards): let go, and the map's areas drawn again
+    // (WORLD_MAP_UPDATE).
+    const GossipPoi* p = gossipPoint();
+    if (!p) return;
+    gossipPointDropped_ = p->receivedMs;
+    owner_.fireAddonEvent("WORLD_MAP_UPDATE", {});
+}
+
+void QuestHandler::lapseGossipPoint() {
+    const uint64_t nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    for (auto it = gossipPois_.rbegin(); it != gossipPois_.rend(); ++it) {
+        if (it->questObjectiveIndex != -2) continue;
+        if (it->receivedMs == gossipPointDropped_ || nowMs - it->receivedMs < 480000u) return;
+        gossipPointDropped_ = it->receivedMs;
+        owner_.fireAddonEvent("WORLD_MAP_UPDATE", {});
+        return;
+    }
+}
+
 void QuestHandler::closeGossip() {
     gossipWindowOpen_ = false;
-    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GOSSIP_CLOSED", {});
+    endGossip();
     currentGossip_ = GossipMessageData{};
     questGreeting_.clear();
+}
+
+void QuestHandler::closeQuestGreeting() {
+    if (isQuestGreetingOpen()) {
+        closeGossip();
+        gossipIsQuestGreeting_ = false;
+    }
+    // Also a giver held with no page up - after GetQuestReward, until the
+    // turn-in: CloseQuest lets it go then too.
+    releaseQuestGiver();
+}
+
+// GOSSIP_CLOSED (0x11c) where a gossip is let go, and not where none is held -
+// the window closing on the event calls CloseGossip itself
+// (GossipFrame_OnHide).
+void QuestHandler::endGossip() {
+    if (std::exchange(gossipHeld_, 0) == 0) return;
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GOSSIP_CLOSED", {});
 }
 
 void QuestHandler::offerQuestFromItem(uint64_t itemGuid, uint32_t questId) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     if (itemGuid == 0 || questId == 0) {
-        owner_.raiseUiError("Cannot start quest right now.");
+        // Nothing said: there is no such line in the interface.
         return;
     }
     // Send CMSG_QUESTGIVER_QUERY_QUEST with the item GUID as the "questgiver."
@@ -1597,32 +1567,35 @@ void QuestHandler::offerQuestFromItem(uint64_t itemGuid, uint32_t questId) {
 }
 
 void QuestHandler::completeQuest() {
-    if (!questRequestItemsOpen_ || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    // Only from the progress page, and once.
+    if (!questRequestItemsOpen_ || questRewardRequested_ || owner_.getState() != WorldState::IN_WORLD ||
+        !owner_.getSocket())
+        return;
     pendingTurnInQuestId_ = currentQuestRequestItems_.questId;
-    pendingTurnInNpcGuid_ = currentQuestRequestItems_.npcGuid;
-    pendingTurnInRewardRequest_ = currentQuestRequestItems_.isCompletable();
 
     LOG_DEBUG("completeQuest: questId=", currentQuestRequestItems_.questId,
               " completable=", currentQuestRequestItems_.isCompletable());
 
-    auto packet = QuestgiverCompleteQuestPacket::build(
+    // CompleteQuest on the progress page: tutorial 0x21, then
+    // CMSG_QUESTGIVER_REQUEST_REWARD. The reward page is the server's answer to
+    // it.
+    owner_.triggerTutorial(0x21);
+    auto packet = QuestgiverRequestRewardPacket::build(
         currentQuestRequestItems_.npcGuid, currentQuestRequestItems_.questId);
     owner_.getSocket()->send(packet);
-    questRequestItemsOpen_ = false;
-    currentQuestRequestItems_ = QuestRequestItemsData{};
+    // The page stays up with its data (title, items, links) until the
+    // realm's answer replaces it or the frame closes (T384).
+    questRewardRequested_ = true;
 }
 
 void QuestHandler::closeQuestRequestItems(bool announce) {
-    pendingTurnInRewardRequest_ = false;
     questRequestItemsOpen_ = false;
     currentQuestRequestItems_ = QuestRequestItemsData{};
     // What closes the quest frame. It opens on QUEST_DETAIL, QUEST_PROGRESS or
     // QUEST_COMPLETE and hides on this, so without it the window would open and
     // stay open over whatever came next - unless the interface is the one
     // closing it, in which case see dismissQuestDetails.
-    if (announce && owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("QUEST_FINISHED", {});
-    }
+    if (announce) releaseQuestGiver();
 }
 
 void QuestHandler::chooseQuestReward(uint32_t rewardIndex) {
@@ -1630,33 +1603,67 @@ void QuestHandler::chooseQuestReward(uint32_t rewardIndex) {
     uint64_t npcGuid = currentQuestOfferReward_.npcGuid;
     LOG_INFO("Completing quest: questId=", currentQuestOfferReward_.questId,
              " npcGuid=", npcGuid, " rewardIndex=", rewardIndex);
+    // GetQuestReward: tutorial 0x21, then the choice.
+    owner_.triggerTutorial(0x21);
+    // The item chosen, kept for the turn-in's line.
+    chosenRewardItemId_ = 0;
+    for (const auto& r : currentQuestOfferReward_.choiceRewards)
+        if (r.choiceSlot == rewardIndex) { chosenRewardItemId_ = r.itemId; break; }
     auto packet = QuestgiverChooseRewardPacket::build(
         npcGuid, currentQuestOfferReward_.questId, rewardIndex);
     owner_.getSocket()->send(packet);
     pendingTurnInQuestId_ = 0;
-    pendingTurnInNpcGuid_ = 0;
-    // Announced, which is what closes the dialog. Taking the reward put the
-    // three fields back and told nothing: this client's own window reads the
-    // flag and closed, and the interface's quest frame hides on QUEST_FINISHED
-    // and nothing else, so it stayed on screen over the world after the quest
-    // had been handed in.
-    closeQuestOfferReward(true);
+    // Not announced: GetQuestReward sends the choice, marks it made and raises
+    // nothing. The realm's QUEST_COMPLETE closes the frame (QUEST_FINISHED) -
+    // or, with a next quest in the chain, leaves it up for that quest's
+    // details. Announced here as well, QUEST_FINISHED came twice per turn-in
+    // and a chain's frame closed and opened again between its quests.
+    closeQuestOfferReward(false);
+}
 
-    // Re-query quest giver status so markers update
-    if (npcGuid) {
-        network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-        qsPkt.writeUInt64(npcGuid);
-        owner_.getSocket()->send(qsPkt);
+void QuestHandler::tellQuestSharerDeclined() {
+    // Where the quest page is a player's (type mask 0x10),
+    // MSG_QUEST_PUSH_RESULT to the one who shared it - else the player - with
+    // the quest and 3 (declined). Declining or closing a shared quest told the
+    // sharer nothing.
+    const bool details = questDetailsOpen_;
+    if (!details && !questRequestItemsOpen_ && !questOfferRewardOpen_) return;
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    const uint64_t giver = details                 ? currentQuestDetails_.npcGuid
+                           : questRequestItemsOpen_ ? currentQuestRequestItems_.npcGuid
+                                                    : currentQuestOfferReward_.npcGuid;
+    const uint32_t questId = details                 ? currentQuestDetails_.questId
+                             : questRequestItemsOpen_ ? currentQuestRequestItems_.questId
+                                                      : currentQuestOfferReward_.questId;
+    const auto object = giver ? owner_.getEntityManager().getEntity(giver) : nullptr;
+    if (!object || object->getType() != ObjectType::PLAYER) return;
+    const uint64_t sharer = details ? currentQuestDetails_.informUnit : 0;
+    network::Packet packet(wireOpcode(Opcode::MSG_QUEST_PUSH_RESULT));
+    packet.writeUInt64(sharer ? sharer : giver);
+    packet.writeUInt32(questId);
+    packet.writeUInt8(3);
+    owner_.getSocket()->send(packet);
+}
+
+void QuestHandler::endQuestFrameByRealm() {
+    // Only where the giver is held (a page shown, the list, or a reward chosen
+    // and not yet turned in).
+    if (questGiverHeld_ == 0) return;
+    if (isQuestGreetingOpen()) {
+        closeGossip();
+        gossipIsQuestGreeting_ = false;
     }
+    questDetailsOpen_ = false;
+    questRequestItemsOpen_ = false;
+    questOfferRewardOpen_ = false;
+    pendingTurnInQuestId_ = 0;
+    releaseQuestGiver();
 }
 
 void QuestHandler::closeQuestOfferReward(bool announce) {
-    pendingTurnInRewardRequest_ = false;
     questOfferRewardOpen_ = false;
     currentQuestOfferReward_ = QuestOfferRewardData{};
-    if (announce && owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("QUEST_FINISHED", {});
-    }
+    if (announce) releaseQuestGiver();
 }
 
 void QuestHandler::abandonQuest(uint32_t questId) {
@@ -1687,64 +1694,49 @@ void QuestHandler::abandonQuest(uint32_t questId) {
 
     if (localIndex >= 0) {
         questLog_.erase(questLog_.begin() + static_cast<ptrdiff_t>(localIndex));
+        // The same two as the force-removal packet above; no third name for a
+        // quest that is gone.
         if (owner_.addonEventCallbackRef()) {
             owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
+            if (!isActiveExpansion("wotlk"))  // 3.3.5: the quest log fields' watcher alone
             owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
-            owner_.addonEventCallbackRef()("QUEST_REMOVED", {std::to_string(questId)});
         }
     }
 
-    // Re-query nearby quest giver NPCs so markers refresh (e.g. "?" → "!")
-    if (owner_.getSocket()) {
-        for (const auto& [guid, entity] : owner_.getEntityManager().getEntities()) {
-            if (entity->getType() != ObjectType::UNIT) continue;
-            auto unit = std::static_pointer_cast<Unit>(entity);
-            if (unit->getNpcFlags() & NPC_FLAG_QUESTGIVER) {
-                network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-                qsPkt.writeUInt64(guid);
-                owner_.getSocket()->send(qsPkt);
-            }
-        }
-    }
+    // Every giver's mark asked again at once.
+    queryAllQuestGiverStatuses();
 
     // Remove any quest POI minimap markers for this quest.
     gossipPois_.erase(
         std::remove_if(gossipPois_.begin(), gossipPois_.end(),
-            [questId](const GossipPoi& p) { return p.data == questId; }),
+            [questId](const GossipPoi& p) { return isOfQuest(p, questId); }),
         gossipPois_.end());
 }
 
 void QuestHandler::shareQuestWithParty(uint32_t questId) {
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) {
-        owner_.raiseUiError("Cannot share quest: not in world.");
-        return;
-    }
-    if (!owner_.isInGroup()) {
-        owner_.raiseUiError("You must be in a group to share a quest.");
-        return;
-    }
+    // Silent, as QuestLogPushQuest is: it sends or does nothing, and what the
+    // player hears back is MSG_QUEST_PUSH_RESULT's ERR_QUEST_PUSH_*_S. This
+    // printed English lines of its own - "Sharing quest: X", "Quest shared.",
+    // and two refusals.
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    if (!owner_.isInGroup()) return;
     network::Packet pkt(wireOpcode(Opcode::CMSG_PUSHQUESTTOPARTY));
     pkt.writeUInt32(questId);
     owner_.getSocket()->send(pkt);
-    // Local feedback: find quest title
-    for (const auto& q : questLog_) {
-        if (q.questId == questId && !q.title.empty()) {
-            owner_.addSystemChatMessage("Sharing quest: " + q.title);
-            return;
-        }
-    }
-    owner_.addSystemChatMessage("Quest shared.");
 }
 
+// ConfirmAcceptQuest: CMSG_QUEST_CONFIRM_ACCEPT with the quest id the last
+// SMSG_QUEST_CONFIRM_ACCEPT stored (0 before any) - no test of a pending share
+// (T511).
 void QuestHandler::acceptSharedQuest() {
-    if (!pendingSharedQuest_ || !owner_.getSocket()) return;
+    if (!owner_.getSocket()) return;
     pendingSharedQuest_ = false;
     network::Packet pkt(wireOpcode(Opcode::CMSG_QUEST_CONFIRM_ACCEPT));
     pkt.writeUInt32(sharedQuestId_);
     owner_.getSocket()->send(pkt);
-    // Auto-track the accepted shared quest, same as a normal accept.
-    owner_.setQuestTracked(sharedQuestId_, true);
-    owner_.addSystemChatMessage("Accepted: " + sharedQuestTitle_);
+    // No watch of its own either; FrameXML's QUEST_ACCEPTED handler watches it
+    // when it reaches the log. No line: ConfirmAcceptQuest only sends. The
+    // quest's own ERR_QUEST_ACCEPTED_S comes when it reaches the log.
 }
 
 void QuestHandler::declineSharedQuest() {
@@ -1781,6 +1773,26 @@ const std::string& QuestHandler::getQuestSortName(uint32_t sortId) {
     }
     auto it = questSortNames_.find(sortId);
     return it != questSortNames_.end() ? it->second : kEmpty;
+}
+
+const std::string& QuestHandler::questTagName(uint32_t questId) {
+    static const std::string kEmpty;
+    const auto known = queriedQuests_.find(questId);
+    if (known == queriedQuests_.end() || known->second.type == 0) return kEmpty;
+    if (!questInfoDbcLoaded_) {
+        questInfoDbcLoaded_ = true;
+        auto* am = owner_.services().assetManager;
+        if (am && am->isInitialized()) {
+            // QuestInfo.dbc: ID, then the name's locstring.
+            auto dbc = am->loadDBC("QuestInfo.dbc");
+            if (dbc && dbc->isLoaded() && dbc->getFieldCount() >= 2) {
+                for (uint32_t i = 0; i < dbc->getRecordCount(); ++i)
+                    questInfoNames_[dbc->getUInt32(i, 0)] = dbc->getString(i, 1);
+            }
+        }
+    }
+    const auto it = questInfoNames_.find(known->second.type);
+    return it != questInfoNames_.end() ? it->second : kEmpty;
 }
 
 uint32_t QuestHandler::getQuestRewardXP(int32_t level, uint32_t xpDifficulty) {
@@ -1845,6 +1857,116 @@ int32_t QuestHandler::getQuestRewardReputation(int32_t valueId, int32_t override
     return it->second[field] * 100;
 }
 
+// The reputation lines of the reward panel, as the client works them out.
+//
+// Each of the five slots names a faction and a QuestFactionReward value index;
+// the slot counts only when that index's entry is not zero, and its amount is
+// then the override when one is set, else the entry in hundredths. The client
+// adds the line, clamped to a rank where a cap is given, and - unless the mask
+// has the slot's bit - spills it over: to the faction's parent at its second
+// rate and under its second cap, and to each of its children at the child's
+// first rate and under the child's first cap, each of those spilling on in
+// turn, never back to the faction it came from. A line that would leave the
+// standing where it is, and any past the tenth, is not added. The standing the
+// caps are weighed against is the player's whole one in reputation points,
+// against bounds counted in hundredths - the client's own mix of units.
+namespace {
+struct FactionSpill { uint32_t parent = 0; float rate[2] = {0, 0}; int32_t cap[2] = {-1, -1}; };
+
+const std::unordered_map<uint32_t, FactionSpill>& factionSpills(GameHandler& gh, std::vector<uint32_t>& order) {
+    static std::unordered_map<uint32_t, FactionSpill> spills;
+    static std::vector<uint32_t> rows;
+    static bool loaded = false;
+    if (!loaded) {
+        auto* am = gh.services().assetManager;
+        if (am && am->isInitialized()) {
+            loaded = true;
+            auto dbc = am->loadDBC("Faction.dbc");
+            const auto* layouts = pipeline::getActiveDBCLayout();
+            const auto* l = layouts ? layouts->getLayout("Faction") : nullptr;
+            const uint32_t parentF = l ? l->tryField("ParentFactionID") : 0xFFFFFFFFu;
+            if (dbc && dbc->isLoaded() && parentF != 0xFFFFFFFFu) {
+                const uint32_t idF = (*l)["ID"];
+                const uint32_t rate0 = l->tryField("ParentFactionMod0"), rate1 = l->tryField("ParentFactionMod1");
+                const uint32_t cap0 = l->tryField("ParentFactionCap0"), cap1 = l->tryField("ParentFactionCap1");
+                for (uint32_t i = 0; i < dbc->getRecordCount(); ++i) {
+                    FactionSpill f;
+                    f.parent = dbc->getUInt32(i, parentF);
+                    f.rate[0] = dbc->getFloat(i, rate0);
+                    f.rate[1] = dbc->getFloat(i, rate1);
+                    f.cap[0] = static_cast<int32_t>(dbc->getUInt32(i, cap0));
+                    f.cap[1] = static_cast<int32_t>(dbc->getUInt32(i, cap1));
+                    const uint32_t id = dbc->getUInt32(i, idF);
+                    spills[id] = f;
+                    rows.push_back(id);
+                }
+            }
+        }
+    }
+    order = rows;
+    return spills;
+}
+
+/// The lowest standing of each rank and the one past Exalted.
+constexpr int32_t kRankFloor[9] = {-42000, -6000, -3000, 0, 3000, 9000, 21000, 42000, 43000};
+
+void addRewardLine(const GameHandler& gh, const std::unordered_map<uint32_t, FactionSpill>& spills,
+                   const std::vector<uint32_t>& order, uint32_t factionId, int32_t amount,
+                   int32_t gainCap, int32_t lossCap, uint32_t from, bool noSpill,
+                   std::vector<std::pair<uint32_t, int32_t>>& lines) {
+    const auto it = spills.find(factionId);
+    if (it == spills.end()) return;
+    const int32_t standing = gh.getFactionStanding(factionId);
+    int32_t after = standing + amount;
+    if (amount < 1) {
+        if (lossCap >= 0 && lossCap < 9) {
+            const int32_t floor = kRankFloor[lossCap] * 100;
+            if (after <= std::min(standing, floor)) {
+                after = floor;
+                if (standing < floor) return;
+            }
+        }
+    } else if (gainCap >= 0 && gainCap < 8) {
+        const int32_t ceiling = kRankFloor[gainCap + 1] * 100 - 100;
+        if (std::max(standing, ceiling) <= after) {
+            after = ceiling;
+            if (ceiling < standing) return;
+        }
+    }
+    if (after == standing || lines.size() >= 10) return;
+    lines.emplace_back(factionId, amount);
+    if (noSpill) return;
+    const FactionSpill& f = it->second;
+    if (f.parent != 0 && f.parent != from) {
+        const auto up = static_cast<int32_t>(std::lrint(static_cast<float>(amount) * f.rate[1]));
+        if (up != 0) addRewardLine(gh, spills, order, f.parent, up, f.cap[1], -1, factionId, false, lines);
+    }
+    // The children, last first, as the client's list is walked.
+    for (auto c = order.rbegin(); c != order.rend(); ++c) {
+        const auto ci = spills.find(*c);
+        if (ci == spills.end() || ci->second.parent != factionId || *c == from) continue;
+        const auto down = static_cast<int32_t>(std::lrint(static_cast<float>(amount) * ci->second.rate[0]));
+        if (down != 0) addRewardLine(gh, spills, order, *c, down, ci->second.cap[0], -1, factionId, false, lines);
+    }
+}
+}  // namespace
+
+void QuestHandler::processRewardFactions(const std::array<RewardFactionSlot, 5>& slots, uint32_t mask) {
+    // The client empties the count and both arrays first.
+    rewardFactionLines_.clear();
+    std::vector<uint32_t> order;
+    const auto& spills = factionSpills(owner_, order);
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const auto& slot = slots[i];
+        if (slot.factionId == 0 || std::abs(slot.valueId) >= 10) continue;
+        const int32_t entry = getQuestRewardReputation(slot.valueId, 0);
+        if (entry == 0) continue;
+        const int32_t amount = slot.override != 0 ? slot.override : entry;
+        addRewardLine(owner_, spills, order, slot.factionId, amount, -1, -1, 0,
+                      (mask & (1u << i)) != 0, rewardFactionLines_);
+    }
+}
+
 bool QuestHandler::hasQuestInLog(uint32_t questId) const {
     for (const auto& q : questLog_) {
         if (q.questId == questId) return true;
@@ -1878,15 +2000,73 @@ std::vector<std::pair<uint32_t, uint32_t>> QuestHandler::getQuestTimers() const 
             const uint16_t timeField = static_cast<uint16_t>(idField + qStride - 1);
             auto tIt = owner_.lastPlayerFieldsRef().find(timeField);
             if (tIt == owner_.lastPlayerFieldsRef().end() || tIt->second == 0) break;
+            // None of one that has failed, by the slot's state bit or the row's
+            // own mark.
+            if (q.failedInLog()) break;
             const auto expiry = static_cast<uint64_t>(tIt->second);
-            // An expired timer is reported as zero rather than dropped, so the
-            // row stays put until the server removes the quest.
-            timers.emplace_back(q.questId,
-                                expiry > now ? static_cast<uint32_t>(expiry - now) : 0u);
+            // The expiry less the time now less one, and a timer that has run
+            // out (under zero) is not listed - it was listed as zero, so the
+            // frame kept a row at 0:00.
+            if (expiry <= now) break;
+            timers.emplace_back(q.questId, static_cast<uint32_t>(expiry - now - 1));
             break;
         }
     }
     return timers;
+}
+
+void QuestHandler::expireQuestTimers() {
+    const auto& fields = owner_.lastPlayerFieldsRef();
+    if (fields.empty()) return;
+    const uint16_t ufQuestStart = fieldIndex(UF::PLAYER_QUEST_LOG_START);
+    const uint8_t qStride = owner_.getPacketParsers() ? owner_.getPacketParsers()->questLogStride() : 5;
+    if (qStride == 0 || ufQuestStart == 0xFFFF) return;
+    const auto now = static_cast<uint64_t>(std::time(nullptr));
+    const uint16_t maxSlots = static_cast<uint16_t>(maxQuestLogSlots());
+    bool marked = false;
+    for (auto& q : questLog_) {
+        if (q.questId == 0 || q.failedInLog()) continue;
+        for (uint16_t slot = 0; slot < maxSlots; ++slot) {
+            const uint16_t idField = ufQuestStart + slot * qStride;
+            auto idIt = fields.find(idField);
+            if (idIt == fields.end() || idIt->second != q.questId) continue;
+            auto tIt = fields.find(static_cast<uint16_t>(idField + qStride - 1));
+            // (expiry - now - 1) < 0, and the client marks only a quest the
+            // client does not call complete.
+            if (tIt != fields.end() && tIt->second != 0 && static_cast<uint64_t>(tIt->second) <= now &&
+                !q.complete) {
+                q.timerFailed = true;
+                marked = true;
+                // The client asks every quest giver's status again as it marks.
+                queryAllQuestGiverStatuses();
+                // ERR_QUEST_FAILED_S (0x94) with the quest's name from the
+                // quest cache; nothing while it is not known.
+                if (!q.title.empty()) {
+                    owner_.addSystemChatMessage(questTitleText("ERR_QUEST_FAILED_S", "%s failed.", q.title));
+                    owner_.playGameErrorSound("ERR_QUEST_FAILED_S");
+                }
+            }
+            break;
+        }
+    }
+    // The client once after the walk.
+    if (marked && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
+}
+
+std::optional<uint32_t> QuestHandler::questSlotTimeLeft(int slot) const {
+    const auto& fields = owner_.lastPlayerFieldsRef();
+    const uint8_t qStride = owner_.getPacketParsers() ? owner_.getPacketParsers()->questLogStride() : 5;
+    if (slot < 0 || slot >= maxQuestLogSlots() || qStride < 3 || fields.empty()) return std::nullopt;
+    const uint16_t idField = static_cast<uint16_t>(fieldIndex(UF::PLAYER_QUEST_LOG_START) + slot * qStride);
+    const auto field = [&](uint16_t f) {
+        const auto it = fields.find(f);
+        return it != fields.end() ? it->second : 0u;
+    };
+    const uint32_t expiry = field(static_cast<uint16_t>(idField + qStride - 1));
+    if (expiry == 0 || (field(static_cast<uint16_t>(idField + 1)) & 2u) != 0) return std::nullopt;
+    const auto now = static_cast<int64_t>(std::time(nullptr));
+    const int64_t left = static_cast<int64_t>(expiry) - now - 1;
+    return static_cast<uint32_t>(left > 0 ? left : 0);
 }
 
 int QuestHandler::findQuestLogSlotIndexFromServer(uint32_t questId) const {
@@ -1904,18 +2084,73 @@ int QuestHandler::findQuestLogSlotIndexFromServer(uint32_t questId) const {
     return -1;
 }
 
+void QuestHandler::keepQuestProgressWithin(QuestLogEntry& q) {
+    // Progress of what is not an objective of the quest goes; that of what is
+    // stays.
+    std::unordered_set<uint32_t> kills;
+    std::unordered_set<uint32_t> items;
+    for (const auto& kill : q.killObjectives) {
+        if (kill.npcOrGoId != 0 && kill.required != 0)
+            kills.insert(static_cast<uint32_t>(std::abs(kill.npcOrGoId)));
+    }
+    for (const auto& item : q.itemObjectives) {
+        if (item.itemId != 0 && item.required != 0) items.insert(item.itemId);
+    }
+    std::erase_if(q.killCounts, [&](const auto& value) { return kills.count(value.first) == 0; });
+    std::erase_if(q.itemCounts, [&](const auto& value) { return items.count(value.first) == 0; });
+    std::erase_if(q.requiredItemCounts, [&](const auto& value) { return items.count(value.first) == 0; });
+}
+
+void QuestHandler::queryQuestNames(const QuestLogEntry& q) {
+    for (const auto& kill : q.killObjectives) {
+        if (kill.npcOrGoId == 0 || kill.required == 0) continue;
+        if (kill.npcOrGoId > 0) owner_.queryCreatureInfo(static_cast<uint32_t>(kill.npcOrGoId), 0);
+        else owner_.queryGameObjectInfo(static_cast<uint32_t>(-kill.npcOrGoId), 0);
+    }
+    for (const auto& item : q.itemObjectives) {
+        if (item.itemId != 0 && item.required != 0) owner_.queryItemInfo(item.itemId, 0);
+    }
+    // The watch frame needs its name and icon to draw a button.
+    if (q.sourceItemId != 0) owner_.queryItemInfo(q.sourceItemId, 0);
+    for (const auto& item : q.rewardItems) {
+        if (item.itemId != 0) owner_.queryItemInfo(item.itemId, 0);
+    }
+    for (const auto& item : q.rewardChoiceItems) {
+        if (item.itemId != 0) owner_.queryItemInfo(item.itemId, 0);
+    }
+}
+
 void QuestHandler::addQuestToLocalLogIfMissing(uint32_t questId, const std::string& title, const std::string& objectives) {
     if (questId == 0 || hasQuestInLog(questId)) return;
     QuestLogEntry entry;
+    // One known already is what its record says at once: the log reads the
+    // cache, and nothing is asked of the server again.
+    const auto known = queriedQuests_.find(questId);
+    const bool fromRecord = known != queriedQuests_.end() && known->second.record.questId == questId;
+    if (fromRecord) entry = known->second.record;
     entry.questId = questId;
-    entry.title = title.empty() ? ("Quest #" + std::to_string(questId))
-                                : normalizeQuestText(title, true);
-    entry.objectives = normalizeQuestText(objectives, false);
+    if (!fromRecord || entry.title.empty()) {
+        // An accepted quest whose slot has come: the details' texts it was
+        // offered with, rather than a stand-in.
+        const auto offered = pendingQuestAcceptTexts_.find(questId);
+        const bool standIn = title.empty() || title == "Quest #" + std::to_string(questId);
+        const bool useOffered = standIn && offered != pendingQuestAcceptTexts_.end() && !offered->second.first.empty();
+        const std::string& useTitle = useOffered ? offered->second.first : title;
+        const std::string& useObjectives = useOffered ? offered->second.second : objectives;
+        entry.title = useTitle.empty() ? ("Quest #" + std::to_string(questId))
+                                       : normalizeQuestText(useTitle, true);
+        entry.objectives = normalizeQuestText(useObjectives, false);
+    }
+    if (fromRecord) {
+        applyPackedKillCountsFromFields(entry);
+        queryQuestNames(entry);
+    }
     questLog_.push_back(std::move(entry));
     if (owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("QUEST_ACCEPTED", {std::to_string(questId)});
+        // QUEST_ACCEPTED is announceQuestAdded's, with the log index.
         owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
-        owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
+        if (!isActiveExpansion("wotlk"))  // 3.3.5: the quest log fields' watcher alone
+            owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
     }
 }
 
@@ -1998,10 +2233,16 @@ bool QuestHandler::resyncQuestLogFromServerSlots(bool forceQueryMetadata) {
     for (auto& quest : questLog_) {
         auto it = serverQuestComplete.find(quest.questId);
         if (it == serverQuestComplete.end()) continue;
-        if (it->second && !quest.complete) {
-            quest.complete = true;
-            ++marked;
-            LOG_DEBUG("Quest ", quest.questId, " marked complete from update fields");
+        // Assigned, as the failed bit below: the slot is the server's answer,
+        // and a quest stops being complete when it says so - a quest item
+        // lost, or the quest dropped and taken again. Latched, the gossip and
+        // greeting lists showed such a quest as ready to hand in.
+        // (A layout with no state field says nothing either way. Absent from
+        // the fields, the state is zero: the server sends no zero fields.)
+        if (qStride >= 2 && it->second != quest.complete) {
+            quest.complete = it->second;
+            if (it->second) ++marked;
+            LOG_DEBUG("Quest ", quest.questId, " complete=", it->second, " from update fields");
         }
         // Assigned rather than latched: a quest that stops being failed -
         // the server clears the bit when a timer is restarted - has to stop
@@ -2032,7 +2273,11 @@ void QuestHandler::applyQuestStateFromFields(const FlatFieldMap& fields) {
     if (ufQuestStart == 0xFFFF) return;
 
     const uint8_t qStride = owner_.getPacketParsers() ? owner_.getPacketParsers()->questLogStride() : 5;
-    if (qStride < 2) return;
+
+    if (qStride < 2) {
+        syncQuestLogMembershipFromSlots(fields, ufQuestStart, qStride);
+        return;
+    }
 
     for (uint16_t slot = 0; slot < 25; ++slot) {
         const uint16_t idField    = ufQuestStart + slot * qStride;
@@ -2042,16 +2287,18 @@ void QuestHandler::applyQuestStateFromFields(const FlatFieldMap& fields) {
         uint32_t questId = idIt->second;
         if (questId == 0) continue;
 
-        // Add quest to local log only if we have a pending accept for it
-        if (!hasQuestInLog(questId) && pendingQuestAcceptTimeouts_.count(questId) != 0) {
-            addQuestToLocalLogIfMissing(questId, "Quest #" + std::to_string(questId), "");
-            requestQuestQuery(questId, false);
-            // Re-query quest giver status for the NPC that gave us this quest
-            auto pendingIt = pendingQuestAcceptNpcGuids_.find(questId);
-            if (pendingIt != pendingQuestAcceptNpcGuids_.end() && pendingIt->second != 0 && owner_.getSocket()) {
-                network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-                qsPkt.writeUInt64(pendingIt->second);
-                owner_.getSocket()->send(qsPkt);
+        // In the log now, the accept is answered. Add quest to local log only
+        // if we have a pending accept for it.
+        //
+        // Answered whether or not it is in the local log already, which it is:
+        // accepting puts it there. Only where it was not did the slot's
+        // arrival call the time-out off, so five seconds after every accept
+        // the giver was asked for the quest again, and the server answered
+        // that it had been begun.
+        if (pendingQuestAcceptTimeouts_.count(questId) != 0) {
+            if (!hasQuestInLog(questId)) {
+                addQuestToLocalLogIfMissing(questId, "Quest #" + std::to_string(questId), "");
+                requestQuestQuery(questId, false);
             }
             clearPendingQuestAccept(questId);
         }
@@ -2068,16 +2315,189 @@ void QuestHandler::applyQuestStateFromFields(const FlatFieldMap& fields) {
 
         auto stateIt = fields.find(stateField);
         if (stateIt == fields.end()) continue;
-        bool serverComplete = isQuestSlotComplete(qStride, stateIt->second);
-        if (!serverComplete) continue;
-
+        // The slot's state says complete or not, whichever it is: not only
+        // on the way to complete (see resyncQuestLogFromServerSlots).
+        const bool serverComplete = isQuestSlotComplete(qStride, stateIt->second);
         for (auto& quest : questLog_) {
-            if (quest.questId == questId && !quest.complete) {
-                quest.complete = true;
-                LOG_INFO("Quest ", questId, " marked complete from VALUES update field state");
-                break;
+            if (quest.questId != questId) continue;
+            quest.failed = isQuestSlotFailed(qStride, stateIt->second);
+            // The log rebuild marks a row afresh from its timer: a timer the
+            // server set again in the future is not run out.
+            if (quest.timerFailed) {
+                const auto tIt = fields.find(static_cast<uint16_t>(idField + qStride - 1));
+                if (tIt != fields.end() && static_cast<int64_t>(tIt->second) > static_cast<int64_t>(std::time(nullptr)))
+                    quest.timerFailed = false;
+            }
+            if (quest.complete != serverComplete) {
+                quest.complete = serverComplete;
+                LOG_INFO("Quest ", questId, " complete=", serverComplete,
+                         " from VALUES update field state");
+            }
+            break;
+        }
+    }
+    // After the slots' own pass, which takes a quest it was waiting to
+    // accept into the log itself, and asks its giver again.
+    syncQuestLogMembershipFromSlots(fields, ufQuestStart, qStride);
+    // Last: what the interface asks for on it is the log as it is now.
+    if (questSlotWatch_.update(fields, ufQuestStart, qStride) && owner_.addonEventCallbackRef()) {
+        owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
+        if (!isActiveExpansion("wotlk"))  // 3.3.5: the quest log fields' watcher alone
+            owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
+    }
+}
+
+void QuestHandler::syncQuestLogMembershipFromSlots(const FlatFieldMap& fields, uint16_t ufQuestStart,
+                                                   uint8_t qStride) {
+    // Which quests the slots hold. The client's quest log is these fields -
+    // it reads the slots whenever it draws the log - so a quest the server
+    // puts in a slot or takes out of one is in the log or out of it at once,
+    // whatever did it: a quest-giver, a GM's .quest add or .quest remove, a
+    // quest the server drops on its own. Here the log was built from the
+    // slots once, at login, and otherwise only from the packets of an
+    // accept, an abandon and a turn-in, so a quest added or removed any
+    // other way showed only after a relog. A slot that changes resyncs the
+    // log from all of them (resyncQuestLogFromServerSlots).
+    std::array<uint32_t, 25> ids{};
+    std::array<uint32_t, 25> states{};
+    for (uint16_t slot = 0; slot < 25; ++slot) {
+        const auto it = fields.find(static_cast<uint16_t>(ufQuestStart + slot * qStride));
+        if (it != fields.end()) ids[slot] = it->second;
+        if (qStride >= 2) {
+            const auto st = fields.find(static_cast<uint16_t>(ufQuestStart + slot * qStride + 1));
+            if (st != fields.end()) states[slot] = st->second;
+        }
+    }
+    // Per slot: a quest that is new there, or one that was failed and is not
+    // any more.
+    std::vector<uint32_t> added;
+    if (slotsSeen_) {
+        for (size_t slot = 0; slot < ids.size(); ++slot) {
+            if (ids[slot] == 0) continue;
+            if (ids[slot] != slotQuestIds_[slot] ||
+                (!isQuestSlotFailed(qStride, states[slot]) && isQuestSlotFailed(qStride, slotQuestStates_[slot])))
+                added.push_back(ids[slot]);
+        }
+    }
+    slotsSeen_ = true;
+    slotQuestStates_ = states;
+    if (ids != slotQuestIds_) {
+        slotQuestIds_ = ids;
+        poiLogRebuildWanted_ = true;
+        std::unordered_set<uint32_t> before;
+        for (const auto& q : questLog_) before.insert(q.questId);
+        if (resyncQuestLogFromServerSlots(false)) {
+            std::unordered_set<uint32_t> after;
+            for (const auto& q : questLog_) {
+                after.insert(q.questId);
+                // Its title and objectives, for one the log has not had.
+                if (before.count(q.questId) == 0) requestQuestQuery(q.questId, false);
+            }
+            // One that has left the log is watched no more.
+            for (uint32_t id : before) {
+                if (after.count(id) == 0) owner_.setQuestTracked(id, false);
+            }
+            for (uint32_t id : after) {
+                if (before.count(id) == 0) announceQuestLogChanged(id, false);
             }
         }
+    }
+    for (uint32_t questId : added) noteQuestAdded(questId);
+}
+
+void QuestHandler::announceTurnIn(uint32_t questId, const TurnIn& turnIn) {
+    const QuestLogEntry* record = questCacheRecord(questId);
+    if (!record) return;
+    // ERR_QUEST_COMPLETE_S with the record's title (+0xb4) and the sound.
+    std::string title;
+    if (const auto known = queriedQuests_.find(questId); known != queriedQuests_.end()) title = known->second.title;
+    if (title.empty()) title = record->title;
+    owner_.addSystemChatMessage(questTitleText("ERR_QUEST_COMPLETE_S", "%s completed.", title));
+    if (auto* ac = owner_.services().audioCoordinator) {
+        if (auto* sfx = ac->getUiSoundManager()) sfx->playByName("igQuestListComplete");
+    }
+    // ERR_QUEST_REWARD_EXP_I and ERR_QUEST_REWARD_MONEY_S, then the honour
+    // (sent ten times over), talent point and arena point lines in their own
+    // chat types.
+    if (turnIn.rewards) {
+        if (turnIn.xp != 0) {
+            owner_.addSystemChatMessage(interfaceFormat("ERR_QUEST_REWARD_EXP_I",
+                "Experience gained: %d.", {std::to_string(turnIn.xp)}));
+        }
+        if (static_cast<int32_t>(turnIn.money) > 0) {
+            const std::string coins = interface_text::moneyText(turnIn.money,
+                [](const char* k, const char* e) { return interfaceString(k, e); });
+            owner_.addSystemChatMessage(interfaceFormat("ERR_QUEST_REWARD_MONEY_S",
+                "Received %s.", {coins}));
+        }
+    }
+    if (turnIn.extra) {
+        if (turnIn.honor > 0) {
+            owner_.addLocalChatLine(ChatType::COMBAT_HONOR_GAIN,
+                interfaceFormat("COMBATLOG_HONORAWARD", "You have been awarded %d honor points.",
+                                {std::to_string(turnIn.honor / 10)}));
+            owner_.fireAddonEventValues("COMBAT_TEXT_UPDATE",
+                                        {combat_log::Arg::str("HONOR_GAINED"), combat_log::Arg::num(turnIn.honor / 10)});
+        }
+        if (turnIn.talents > 0) {
+            owner_.addLocalChatLine(ChatType::MONEY,
+                interfaceFormat("LEVEL_UP_CHAR_POINTS", "You have gained %d talent points.",
+                                {std::to_string(turnIn.talents)}));
+        }
+        if (turnIn.arena > 0) {
+            owner_.addLocalChatLine(ChatType::ARENA_POINTS,
+                interfaceFormat("COMBATLOG_ARENAPOINTSAWARD", "You have been awarded %d arena points.",
+                                {std::to_string(turnIn.arena)}));
+            owner_.fireAddonEventValues("COMBAT_TEXT_UPDATE",
+                                        {combat_log::Arg::str("ARENA_POINTS_GAINED"), combat_log::Arg::num(turnIn.arena)});
+        }
+    }
+    // Then the items: each fixed reward of the record (+0x54, counts +0x64),
+    // and the one chosen, in that order.
+    for (const auto& r : record->rewardItems)
+        if (r.itemId != 0) owner_.announceQuestRewardItem(r.itemId, r.count);
+    if (turnIn.chosenItemId != 0) owner_.announceQuestRewardItem(turnIn.chosenItemId, 0);
+    // QUEST_FINISHED, only for a quest with no next one in its chain: the
+    // client keeps the frame up for the next quest's details - and, as every,
+    // only with the giver still held (a frame closed after GetQuestReward, or a
+    // turn-in with no giver, says nothing here).
+    const auto next = questNextInChain().find(questId);
+    if (next == questNextInChain().end() || next->second == 0) releaseQuestGiver();
+}
+
+void QuestHandler::noteQuestAdded(uint32_t questId) {
+    // At once for a quest already known, else once its query answers.
+    if (queriedQuests_.count(questId) != 0) {
+        announceQuestAdded(questId);
+        return;
+    }
+    pendingQuestAddedNotices_.insert(questId);
+    requestQuestQuery(questId, false);
+}
+
+void QuestHandler::announceQuestAdded(uint32_t questId) {
+    const auto it = queriedQuests_.find(questId);
+    if (it == queriedQuests_.end()) return;
+    // ERR_QUEST_ACCEPTED_S, a system line, with QUESTADDED.
+    std::string title = it->second.title;
+    if (title.empty()) {
+        for (const auto& q : questLog_) {
+            if (q.questId == questId) title = q.title;
+        }
+    }
+    owner_.addSystemChatMessage(interfaceFormat("ERR_QUEST_ACCEPTED_S", "Quest accepted: %s", {title}));
+    owner_.playGameErrorSound("ERR_QUEST_ACCEPTED_S");
+    // A group quest (QuestInfo 1): 0x28 and 0x26. The fourth quest while
+    // 0x14 is not flagged: 0x14.
+    if (it->second.type == 1) {
+        owner_.triggerTutorial(0x28);
+        owner_.triggerTutorial(0x26);
+    }
+    if (!owner_.tutorials().flagged(0x14) && ++questsAddedCount_ > 3) owner_.triggerTutorial(0x14);
+    // QUEST_ACCEPTED (0x270) with the quest's log index.
+    if (owner_.addonEventCallbackRef()) {
+        const int index = questLogIndexOf(questId);
+        owner_.addonEventCallbackRef()("QUEST_ACCEPTED", {std::to_string(index > 0 ? index : 0)});
     }
 }
 
@@ -2099,9 +2519,13 @@ void QuestHandler::applyPackedKillCountsFromFields(QuestLogEntry& quest) {
                                      ? static_cast<uint16_t>(countField1 + 1)
                                      : static_cast<uint16_t>(0xFFFF);
 
+    // A field the realm never sent is a zero one: an update block leaves out
+    // zero fields, so a quest with its first two counters at 0 has no first
+    // count field at all - stopping there lost a third counter of 3 (T578,
+    // quest 871 read 0/3 after login). The client reads the slot's words as they
+    // stand (zero where never set).
     auto f1It = owner_.lastPlayerFieldsRef().find(countField1);
-    if (f1It == owner_.lastPlayerFieldsRef().end()) return;
-    const uint32_t packed1 = f1It->second;
+    const uint32_t packed1 = f1It != owner_.lastPlayerFieldsRef().end() ? f1It->second : 0u;
 
     uint32_t packed2 = 0;
     if (countField2 != 0xFFFF) {
@@ -2136,24 +2560,17 @@ void QuestHandler::applyPackedKillCountsFromFields(QuestLogEntry& quest) {
 void QuestHandler::clearPendingQuestAccept(uint32_t questId) {
     pendingQuestAcceptTimeouts_.erase(questId);
     pendingQuestAcceptNpcGuids_.erase(questId);
+    pendingQuestAcceptTexts_.erase(questId);
 }
 
-void QuestHandler::triggerQuestAcceptResync(uint32_t questId, uint64_t npcGuid, const char* reason) {
+void QuestHandler::triggerQuestAcceptResync(uint32_t questId, const char* reason) {
     if (questId == 0 || !owner_.getSocket() || owner_.getState() != WorldState::IN_WORLD) return;
 
+    // The quest's text only. The giver is not asked again: the client sends an
+    // accept once and waits for the log's slot, and asking a giver opens its
+    // window, or is answered that the quest is begun (ERR_QUEST_ALREADY_ON).
     LOG_INFO("Quest accept resync: questId=", questId, " reason=", reason ? reason : "unknown");
     requestQuestQuery(questId, true);
-
-    if (npcGuid != 0) {
-        network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-        qsPkt.writeUInt64(npcGuid);
-        owner_.getSocket()->send(qsPkt);
-
-        auto queryPkt = owner_.getPacketParsers()
-            ? owner_.getPacketParsers()->buildQueryQuestPacket(npcGuid, questId)
-            : QuestgiverQueryQuestPacket::build(npcGuid, questId);
-        owner_.getSocket()->send(queryPkt);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2161,11 +2578,18 @@ void QuestHandler::triggerQuestAcceptResync(uint32_t questId, uint64_t npcGuid, 
 // ---------------------------------------------------------------------------
 
 void QuestHandler::handleGossipMessage(network::Packet& packet) {
+    const uint64_t gossipBefore = gossipWindowOpen_ ? currentGossip_.npcGuid : 0;
     bool ok = owner_.getPacketParsers() ? owner_.getPacketParsers()->parseGossipMessage(packet, currentGossip_)
                                     : GossipMessageParser::parse(packet, currentGossip_);
     if (!ok) return;
+    gossipTables_ = currentGossip_;  // Whatever the window does next
+    closeLeftQuestPage();   // What it was left for
     if (questDetailsOpen_) return; // Don't reopen gossip while viewing quest
     gossipWindowOpen_ = true;
+    gossipHeld_ = currentGossip_.npcGuid;
+    gossipIsQuestGreeting_ = false;
+    // A gossip window with another object sets it.
+    if (currentGossip_.npcGuid != gossipBefore) owner_.setInteractionObject(currentGossip_.npcGuid, go_interaction::Window::Gossip);
     // Gossip carries its text as an npc-text id, not inline, so any greeting
     // left over from a quest list belongs to a different window.
     questGreeting_.clear();
@@ -2182,30 +2606,33 @@ void QuestHandler::handleGossipMessage(network::Packet& packet) {
     // Moving it earlier is enough on any NPC talked to twice, where the text
     // is already cached and the query is not sent at all. The first visit
     // still needs the arrival to say so, which handleNpcTextUpdate now does.
+    //
+    // And the window is announced once, when the text is there. It was
+    // announced here and again when the text came: the interface answers
+    // GOSSIP_SHOW for a lone service option (an auctioneer's, a banker's) by
+    // choosing it, so a first visit chose it twice, the house opened twice,
+    // and the second opening closed the first's window behind it.
+    gossipShowAwaitingText_ = false;
     if (currentGossip_.titleTextId > 0 && !npcTextCache_.count(currentGossip_.titleTextId)) {
         uint32_t wireOp = wireOpcode(Opcode::CMSG_NPC_TEXT_QUERY);
-        if (wireOp != 0xFFFF && owner_.getSocket()) {
+        // npccache.wdb: a text kept from an earlier run answers it.
+        if (owner_.getSocket() && owner_.answerFromWdb(WdbKind::NpcText, currentGossip_.titleTextId)) {
+            gossipShowAwaitingText_ = true;
+        } else if (wireOp != 0xFFFF && owner_.getSocket()) {
             network::Packet qPkt(static_cast<uint16_t>(wireOp));
             qPkt.writeUInt32(currentGossip_.titleTextId);
             qPkt.writeUInt64(currentGossip_.npcGuid);
             owner_.getSocket()->send(qPkt);
+            gossipShowAwaitingText_ = true;
         }
     }
 
-    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GOSSIP_SHOW", {});
+    if (!gossipShowAwaitingText_) showGossipWithText();
     owner_.closeVendor(); // Close vendor if gossip opens
 
     // Classify gossip quests and update quest log + overhead NPC markers.
     classifyGossipQuests(true);
 
-    // Play NPC greeting voice
-    if (owner_.npcGreetingCallbackRef() && currentGossip_.npcGuid != 0) {
-        auto entity = owner_.getEntityManager().getEntity(currentGossip_.npcGuid);
-        if (entity) {
-            glm::vec3 npcPos(entity->getX(), entity->getY(), entity->getZ());
-            owner_.npcGreetingCallbackRef()(currentGossip_.npcGuid, npcPos);
-        }
-    }
 }
 
 void QuestHandler::handleQuestgiverQuestList(network::Packet& packet) {
@@ -2220,9 +2647,20 @@ void QuestHandler::handleQuestgiverQuestList(network::Packet& packet) {
     // GetGreetingText had nothing to answer with and the greeting panel was
     // blank over a list that was otherwise correct.
     questGreeting_ = normalizeWowTextTokens(packet.readString());
+    questFrameTexts_ = QuestFrameTexts{};  // kind 0
+    // ...which then writes the list's text, kept after the window closes - run
+    // through the text expander first, as every quest text: $N, $C, $R, $G... are the
+    // player's (T465).
+    questFrameTexts_.greeting = questGreeting_.empty() ? " " : resolveTextTokens(questGreeting_, owner_);
+    questFrameTexts_.giver = data.npcGuid;
+    questGiverHeld_ = data.npcGuid;
+    // The giver's (delay, emote) pair.
+    std::vector<DialogEmote> listEmotes;
     if (packet.hasRemaining(8)) {
-        (void)packet.readUInt32(); // emoteDelay / unk
-        (void)packet.readUInt32(); // emote / unk
+        DialogEmote e;
+        e.delayMs = packet.readUInt32();
+        e.emote = packet.readUInt32();
+        listEmotes.push_back(e);
     }
 
     // questCount is uint8 in all WoW versions for SMSG_QUESTGIVER_QUEST_LIST.
@@ -2254,8 +2692,15 @@ void QuestHandler::handleQuestgiverQuestList(network::Packet& packet) {
         }
     }
 
+    // The greeting's own two tables, which outlive the window and any gossip
+    // after it.
+    questFrameTexts_.greetingQuests = data.quests;
+    closeLeftQuestPage();
     currentGossip_ = std::move(data);
     gossipWindowOpen_ = true;
+    gossipIsQuestGreeting_ = true;
+    // The quest frame's greeting, which wowee keeps as its gossip window.
+    owner_.setQuestInteractionObject(currentGossip_.npcGuid, go_interaction::Window::Gossip);
     // QUEST_GREETING, not GOSSIP_SHOW. This is SMSG_QUESTGIVER_QUEST_LIST - a
     // quest giver listing what it has, which the greeting frame answers.
     // GOSSIP_SHOW belongs to SMSG_GOSSIP_MESSAGE and opens the gossip frame
@@ -2266,6 +2711,8 @@ void QuestHandler::handleQuestgiverQuestList(network::Packet& packet) {
     owner_.closeVendor();
 
     classifyGossipQuests(false);
+    // The giver's emote.
+    queueGiverEmotes(currentGossip_.npcGuid, listEmotes, true);
 
     LOG_INFO("Questgiver quest list: npc=0x", std::hex, currentGossip_.npcGuid, std::dec,
              " quests=", currentGossip_.quests.size());
@@ -2277,11 +2724,11 @@ void QuestHandler::handleQuestgiverQuestList(network::Packet& packet) {
 // does this because it has the freshest data; quest-list handler skips it because
 // completion updates arrive via separate packets).
 void QuestHandler::classifyGossipQuests(bool updateQuestLog) {
-    // Icon values come from the server's QUEST_STATUS enum, not a client constant,
-    // so these magic numbers are protocol-defined and stable across expansions.
-    auto isCompletable = [](uint32_t icon) { return icon == 5 || icon == 6 || icon == 10; };
-    auto isIncomplete  = [](uint32_t icon) { return icon == 3 || icon == 4; };
-    auto isAvailable   = [](uint32_t icon) { return icon == 2 || icon == 7 || icon == 8; };
+    // What each icon says, and what it cannot (gossip_quest_status.hpp).
+    using namespace gossip_quest;
+    auto isCompletable = [](uint32_t icon) { return iconIsCompletable(icon); };
+    auto isIncomplete  = [](uint32_t icon) { return iconIsIncomplete(icon); };
+    auto isAvailable   = [](uint32_t icon) { return iconIsAvailable(icon); };
 
     bool hasAvailable = false, hasReward = false, hasIncomplete = false;
     for (const auto& q : currentGossip_.quests) {
@@ -2295,7 +2742,11 @@ void QuestHandler::classifyGossipQuests(bool updateQuestLog) {
         if (updateQuestLog) {
             for (auto& entry : questLog_) {
                 if (entry.questId == q.questId) {
-                    entry.complete = completable;
+                    // Only an icon that says "done" is news: 4 comes for a
+                    // finished quest and an unfinished one alike, and taking
+                    // it as "not complete" cleared the slot's complete bit,
+                    // so the list then showed every turn-in as unfinished.
+                    entry.complete = logCompleteAfterList(q.questIcon, entry.complete);
                     entry.title = normalizeQuestText(q.title, true);
                     if (q.questLevel > 0 && entry.level <= 0) entry.level = q.questLevel;
                     break;
@@ -2361,61 +2812,141 @@ void QuestHandler::classifyGossipQuests(bool updateQuestLog) {
 void QuestHandler::handleGossipComplete(network::Packet& packet) {
     (void)packet;
 
-    // Play farewell sound before closing
-    if (owner_.npcFarewellCallbackRef() && currentGossip_.npcGuid != 0) {
-        auto entity = owner_.getEntityManager().getEntity(currentGossip_.npcGuid);
-        if (entity && entity->getType() == ObjectType::UNIT) {
-            glm::vec3 pos(entity->getX(), entity->getY(), entity->getZ());
-            owner_.npcFarewellCallbackRef()(currentGossip_.npcGuid, pos);
-        }
-    }
-
+    // The creature's farewell is the interaction object's, said as it is let go
+    // with the window.
     gossipWindowOpen_ = false;
-    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GOSSIP_CLOSED", {});
+    endGossip();
     currentGossip_ = GossipMessageData{};
     questGreeting_.clear();
 }
 
 void QuestHandler::handleNpcTextUpdate(network::Packet& packet) {
     if (!packet.hasRemaining(4)) return;
+    const size_t recordStart = packet.getReadPos();
     uint32_t textId = packet.readUInt32();
-    // 8 text entries: each has probability(4) + text0 + text1 + lang(4) + 6 emote fields(24)
-    for (int i = 0; i < 8; ++i) {
+    // 8 options, each probability(4) + male text + female text + lang(4) + 3 x
+    // (emote delay, emote)(24) - all eight kept, both genders and their
+    // weights, to choose from each time the window opens.
+    npc_text::NpcText text;
+    int whole = 0;
+    for (int i = 0; i < 8; ++i, ++whole) {
         if (!packet.hasRemaining(4)) break;
-        /*float prob =*/ packet.readFloat();
+        auto& option = text.options[i];
+        option.probability = packet.readFloat();
         if (!packet.hasData()) break;
-        std::string text0 = packet.readString();
+        option.text[0] = packet.readString();
         if (!packet.hasData()) break;
-        std::string text1 = packet.readString();
+        option.text[1] = packet.readString();
         if (!packet.hasRemaining(28)) break; // lang(4) + 6×emote(4) = 28
-        packet.setReadPos(packet.getReadPos() + 28);
-        if (!text0.empty() && !npcTextCache_.count(textId)) {
-            npcTextCache_[textId] = std::move(text0);
-        } else if (!text1.empty() && !npcTextCache_.count(textId)) {
-            npcTextCache_[textId] = std::move(text1);
+        option.language = packet.readUInt32();
+        for (auto& e : option.emotes) {
+            e.delayMs = packet.readUInt32();
+            e.emote = packet.readUInt32();
         }
     }
-    LOG_DEBUG("NPC text update: id=", textId,
-             " cached=", npcTextCache_.count(textId) ? "yes" : "no");
+    // npccache.wdb: the text kept as it came, all eight options.
+    if (whole == 8) owner_.keepWdbAnswer(WdbKind::NpcText, packet, recordStart, packet.getReadPos(), textId, true);
+    npcTextCache_[textId] = std::move(text);
+    LOG_DEBUG("NPC text update: id=", textId);
 
-    // The window is already open and waiting on exactly this text, so say so.
-    //
-    // A cache filled without an event is this client's oldest shape of bug and
-    // it reads as "it only works the second time": the greeting is there for
-    // every later visit to the same NPC and blank on the first, because the
-    // first is the only one where the text arrives after the window did.
-    // GOSSIP_SHOW is the event the interface redraws the greeting on, and
-    // firing it again is what a second look at an open window means.
-    if (gossipWindowOpen_ && currentGossip_.titleTextId == textId &&
-        npcTextCache_.count(textId) && owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("GOSSIP_SHOW", {});
+    // The window is open and was waiting on exactly this text: now it is
+    // announced (handleGossipMessage held GOSSIP_SHOW back for it), once, so
+    // the greeting is drawn on a first visit as on every later one.
+    if (gossipWindowOpen_ && gossipShowAwaitingText_ && currentGossip_.titleTextId == textId) {
+        gossipShowAwaitingText_ = false;
+        showGossipWithText();
     }
 }
 
-const std::string& QuestHandler::getNpcText(uint32_t textId) const {
-    static const std::string empty;
-    auto it = npcTextCache_.find(textId);
-    return (it != npcTextCache_.end()) ? it->second : empty;
+void QuestHandler::showGossipWithText() {
+    // Once the text is cached: with no player object or no object for the
+    // gossip's guid it returns there - no text chosen, no GOSSIP_SHOW, the
+    // gossip left as the message set it.
+    if (!owner_.getEntityManager().getEntity(owner_.getPlayerGuid()) ||
+        !owner_.getEntityManager().getEntity(currentGossip_.npcGuid)) {
+        return;
+    }
+    if (chooseGossipText()) {
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GOSSIP_SHOW", {});
+        return;
+    }
+    // "Missing gossip text!": the gossip let go,
+    // GOSSIP_CLOSED, and no GOSSIP_SHOW; the tables stay as the message wrote
+    // them.
+    closeGossip();
+}
+
+// Each time the gossip window is shown: one of the greeting's eight options at
+// random by their probabilities, in the female text for a female unit
+// (UNIT_FIELD_BYTES_0 byte 2 == 1) and the male one for any other unit;
+// anything that is not a unit takes the male text unless the first option has
+// none. No option with text is "Missing gossip text!" and no window (false).
+// The chosen text is written to the client once, here: its tokens first, then
+// the option's language - and nothing empties that buffer, so GetGossipText
+// still answers it after the window has closed.
+bool QuestHandler::chooseGossipText() {
+    const auto it = npcTextCache_.find(currentGossip_.titleTextId);
+    // Not cached: WoWee shows the window without a text (the client waits on the
+    // npc cache's answer, which the server always gives).
+    if (it == npcTextCache_.end()) return true;
+    const auto entity = owner_.getEntityManager().getEntity(currentGossip_.npcGuid);
+    const bool isUnit = entity && entity->isUnit();
+    uint8_t gender = 0;
+    if (isUnit) {
+        const uint16_t bytes0 = fieldIndex(UF::UNIT_FIELD_BYTES_0);
+        if (bytes0 != 0xFFFF) gender = static_cast<uint8_t>((entity->getField(bytes0) >> 16) & 0xFFu);
+    }
+    const int col = npc_text::column(it->second, isUnit, gender);
+    static std::mt19937 rng(std::random_device{}());
+    std::uniform_real_distribution<float> roll(0.0f, 1.0f);
+    const int chosen = npc_text::choose(it->second, col, roll(rng));
+    if (chosen < 0) {
+        LOG_WARNING("Missing gossip text! (", currentGossip_.titleTextId, ")");
+        return false;
+    }
+    const auto& option = it->second.options[static_cast<size_t>(chosen)];
+    // The option's emotes, played by the unit spoken to.
+    if (isUnit) owner_.queueDialogEmotes(currentGossip_.npcGuid, npc_text::optionEmotes(option));
+    std::string text = resolveTextTokens(option.text[static_cast<size_t>(col)], owner_);
+    if (auto* chat = owner_.getChatHandler()) text = chat->gossipInLanguage(option.language, text);
+    gossipText_ = std::move(text);
+    return true;
+}
+
+void QuestHandler::queueGiverEmotes(uint64_t guid, const std::vector<DialogEmote>& emotes, bool playersToo) {
+    // On the giver, where it is a unit (type 8) - and,
+    // for a quest's details, not a player sharing it.
+    const auto giver = owner_.getEntityManager().getEntity(guid);
+    if (!giver || !giver->isUnit()) return;
+    if (!playersToo && giver->getType() == ObjectType::PLAYER) return;
+    owner_.queueDialogEmotes(guid, emotes);
+}
+
+void QuestHandler::refreshQuestPois() {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    std::vector<uint32_t> quests;
+    for (const auto& q : questLog_) {
+        if (q.questId == 0) continue;
+        gossipPois_.erase(std::remove_if(gossipPois_.begin(), gossipPois_.end(),
+                                         [&](const GossipPoi& p) { return isOfQuest(p, q.questId); }),
+                          gossipPois_.end());
+        if (quests.size() < 25) quests.push_back(q.questId);
+    }
+    questPoiIcons_.clear();
+    // The console's UpdatePOI: the 25 icons emptied, then the log rebuild -
+    // which asks only for the cached quests, in slot order, and nothing while a
+    // quest record is still awaited.
+    if (owner_.getPacketParsers() && owner_.getPacketParsers()->questLogStride() == 5) {
+        poiLogRebuildWanted_ = true;
+        flushQuestPoiQueries();
+        return;
+    }
+    const uint16_t wire = wireOpcode(Opcode::CMSG_QUEST_POI_QUERY);
+    if (wire == 0xFFFF || quests.empty()) return;
+    network::Packet pkt(wire);
+    pkt.writeUInt32(static_cast<uint32_t>(quests.size()));
+    for (const uint32_t id : quests) pkt.writeUInt32(id);
+    owner_.getSocket()->send(pkt);
 }
 
 void QuestHandler::handleQuestPoiQueryResponse(network::Packet& packet) {
@@ -2444,10 +2975,12 @@ void QuestHandler::handleQuestPoiQueryResponse(network::Packet& packet) {
         // Remove any previously added POI markers for this quest
         gossipPois_.erase(
             std::remove_if(gossipPois_.begin(), gossipPois_.end(),
-                [questId](const GossipPoi& p) {
-                    return p.data == questId;
-                }),
+                [questId](const GossipPoi& p) { return isOfQuest(p, questId); }),
             gossipPois_.end());
+
+        // Every area, whatever its map, for the client's icon list.
+        std::vector<QuestPoiArea> iconAreas;
+        bool complete = true;
 
         // Find the quest title for the marker label.
         std::string questTitle;
@@ -2456,31 +2989,40 @@ void QuestHandler::handleQuestPoiQueryResponse(network::Packet& packet) {
         }
 
         for (uint32_t pi = 0; pi < poiCount; ++pi) {
-            if (!packet.hasRemaining(32)) return;
-            packet.readUInt32();  // poiId
+            if (!packet.hasRemaining(32)) { complete = false; break; }
+            QuestPoiArea area;
+            area.poiId = packet.readUInt32();
             const int32_t objIndex = static_cast<int32_t>(packet.readUInt32());
             const uint32_t mapId    = packet.readUInt32();
-            packet.readUInt32();  // areaId
-            packet.readUInt32();  // floorId
-            packet.readUInt32();  // unk1
-            packet.readUInt32();  // unk2
+            area.objectiveIndex = objIndex;
+            area.mapId = mapId;
+            area.worldMapAreaId = packet.readUInt32();
+            area.floor = packet.readUInt32();
+            area.priority = static_cast<int32_t>(packet.readUInt32());
+            area.flags = packet.readUInt32();
             const uint32_t pointCount = packet.readUInt32();
-            if (pointCount == 0) continue;
-            if (packet.getRemainingSize() < pointCount * 8) return;
+            if (packet.getRemainingSize() < static_cast<size_t>(pointCount) * 8) {
+                complete = false;
+                break;
+            }
             float sumX = 0.0f, sumY = 0.0f;
             std::vector<std::pair<float, float>> outline;
             outline.reserve(pointCount);
+            area.points.reserve(pointCount);
             for (uint32_t pt = 0; pt < pointCount; ++pt) {
                 const int32_t px = static_cast<int32_t>(packet.readUInt32());
                 const int32_t py = static_cast<int32_t>(packet.readUInt32());
+                area.points.emplace_back(px, py);
                 sumX += static_cast<float>(px);
                 sumY += static_cast<float>(py);
                 // Canonical, the same swap the centroid below makes.
                 outline.emplace_back(static_cast<float>(py), static_cast<float>(px));
             }
-            // Skip POIs for maps other than the player's current map.
-            if (mapId != owner_.currentMapIdRef()) continue;
+            iconAreas.push_back(std::move(area));
+            if (pointCount == 0) continue;
+            // Every one is kept with its map; what shows them asks for its own.
             GossipPoi poi;
+            poi.mapId = mapId;
             // QuestPOIPoint uses the opposite axis order from the canonical
             // world coordinates used by movement and the map renderer. Store
             // it canonically here so canonicalToRender() does not place every
@@ -2496,9 +3038,15 @@ void QuestHandler::handleQuestPoiQueryResponse(network::Packet& packet) {
             if (outline.size() >= 3) poi.area = std::move(outline);
             LOG_DEBUG("Quest POI: questId=", questId, " mapId=", mapId,
                       " centroid=(", poi.x, ",", poi.y, ") title=", poi.name);
-            if (gossipPois_.size() >= 200) gossipPois_.erase(gossipPois_.begin());
+            // Twenty-five quests' of every map.
+            if (gossipPois_.size() >= 1000) gossipPois_.erase(gossipPois_.begin());
             gossipPois_.push_back(std::move(poi));
         }
+        if (!complete) break;
+        questPoiIcons_.receive(static_cast<int32_t>(questId), std::move(iconAreas),
+                               [this](int32_t id) {
+                                   return id > 0 && hasQuestInLog(static_cast<uint32_t>(id));
+                               });
     }
     // The tracker draws its POI marks from this and had no way to know the
     // points had arrived - the query is answered well after the row is drawn.
@@ -2519,7 +3067,44 @@ void QuestHandler::handleQuestDetails(network::Packet& packet) {
         LOG_WARNING("Failed to parse SMSG_QUESTGIVER_QUEST_DETAILS");
         return;
     }
+    // A quest a player shares while a quest window is already open - the
+    // greeting list, details, progress or reward - is not shown: the sharer (or
+    // the giver) is told the player is busy, MSG_QUEST_PUSH_RESULT with the
+    // quest and 4, and the open window stays.
+    const bool questFrameOpen = questDetailsOpen_ || questRequestItemsOpen_ || questOfferRewardOpen_ ||
+                                (gossipWindowOpen_ && gossipIsQuestGreeting_);
+    if (questFrameOpen && data.npcGuid != 0) {
+        const auto giver = owner_.getEntityManager().getEntity(data.npcGuid);
+        if (giver && giver->getType() == ObjectType::PLAYER) {
+            const uint16_t wireOp = wireOpcode(Opcode::MSG_QUEST_PUSH_RESULT);
+            if (wireOp != 0xFFFF && owner_.getSocket()) {
+                network::Packet reply(wireOp);
+                reply.writeUInt64(data.informUnit != 0 ? data.informUnit : data.npcGuid);
+                reply.writeUInt32(data.questId);
+                reply.writeUInt8(4);
+                owner_.getSocket()->send(reply);
+            }
+            return;
+        }
+    }
     currentQuestDetails_ = data;
+    questFrameFlags_ = data.questFlags;
+    questFrameTexts_.giver = data.npcGuid;
+    questGiverHeld_ = data.npcGuid;
+    questFrameTexts_.title = data.title.empty() ? " " : data.title;
+    questFrameTexts_.quest =data.details.empty() ? " " : data.details;
+    questFrameTexts_.objective = data.objectives;
+    writeQuestFrameRewards(data.rewardItems, data.rewardChoiceItems, data.rewardMoney, data.rewardXp,
+                           data.rewardHonor, data.rewardTalents, data.rewardArenaPoints, data.rewardSpellId,
+                           data.rewardSpellCastId, data.rewardTitleId);
+    {
+        // The page's own slots and mask, then the page's show.
+        std::array<RewardFactionSlot, 5> slots{};
+        for (size_t i = 0; i < slots.size(); ++i)
+            slots[i] = {data.factionRewards[i].factionId, data.factionRewards[i].valueId,
+                        data.factionRewards[i].override};
+        processRewardFactions(slots, data.reputationMask);
+    }
     for (auto& q : questLog_) {
         if (q.questId != data.questId) continue;
         if (!data.title.empty() && (isPlaceholderQuestTitle(q.title) || data.title.size() >= q.title.size())) {
@@ -2539,9 +3124,40 @@ void QuestHandler::handleQuestDetails(network::Packet& packet) {
     // milliseconds so the queries above could answer, and "open" was what the
     // interface's bindings read as well. See isQuestDetailsOpen.
     questDetailsOpen_ = true;
+    questPageLeft_ = false;
     questDetailsOpenTime_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
     gossipWindowOpen_ = false;
+    owner_.setQuestInteractionObject(currentQuestDetails_.npcGuid);
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("QUEST_DETAIL", {});
+    // The giver's emotes, unless a player shares the quest.
+    queueGiverEmotes(data.npcGuid, data.emotes, false);
+}
+
+void QuestHandler::writeQuestFrameRewards(const std::vector<QuestRewardItem>& rewards,
+                                          const std::vector<QuestRewardItem>& choices,
+                                          int32_t money, uint32_t xp, uint32_t honor,
+                                          uint32_t talents, uint32_t arenaPoints,
+                                          uint32_t spell, uint32_t spellCast, uint32_t title) {
+    auto& f = questFrameRewards_;
+    // Every slot, required ones included, cleared.
+    f.rewards.clear();
+    f.choices.clear();
+    f.required.clear();
+    for (const auto& item : rewards)
+        if (item.itemId != 0 && f.rewards.size() < 6) f.rewards.push_back(item);
+    for (const auto& item : choices)
+        if (item.itemId != 0 && f.choices.size() < 6) f.choices.push_back(item);
+    // The money word: negative is money to get and no reward.
+    f.rewardMoney = static_cast<uint32_t>(questDialogMoney(money));
+    f.moneyToGet = money < 0 ? static_cast<uint32_t>(-static_cast<int64_t>(money)) : 0u;
+    // Experience only below PLAYER_FIELD_MAX_LEVEL, else 0.
+    f.xp = questDialogXp(xp, owner_.getPlayerLevel(), owner_.getPlayerMaxLevel());
+    f.honor = honor;  // the parser already took the wire's tenths off
+    f.talents = talents;
+    f.arenaPoints = arenaPoints;
+    f.spell = spell;
+    f.spellCast = spellCast;
+    f.title = title;
 }
 
 void QuestHandler::handleQuestRequestItems(network::Packet& packet) {
@@ -2552,27 +3168,34 @@ void QuestHandler::handleQuestRequestItems(network::Packet& packet) {
     }
     clearPendingQuestAccept(data.questId);
 
-    if (pendingTurnInRewardRequest_ &&
-        data.questId == pendingTurnInQuestId_ &&
-        data.npcGuid == pendingTurnInNpcGuid_ &&
-        data.isCompletable() &&
-        owner_.getSocket()) {
-        auto rewardReq = QuestgiverRequestRewardPacket::build(data.npcGuid, data.questId);
-        owner_.getSocket()->send(rewardReq);
-        pendingTurnInRewardRequest_ = false;
-    }
-
     currentQuestRequestItems_ = data;
+    questFrameFlags_ = data.questFlags;
+    questFrameTexts_.giver = data.npcGuid;
+    questGiverHeld_ = data.npcGuid;
+    questFrameTexts_.title = data.title.empty() ? " " : data.title;
+    questFrameTexts_.progress =data.completionText.empty() ? " " : data.completionText;
+    // The required items and the money to get; the reward slots of the last
+    // details or reward packet stay.
+    questFrameRewards_.required.clear();
+    for (const auto& item : data.requiredItems)
+        if (item.itemId != 0 && questFrameRewards_.required.size() < 6)
+            questFrameRewards_.required.push_back(item);
+    questFrameRewards_.moneyToGet = data.requiredMoney;
     questRequestItemsOpen_ = true;
+    questRewardRequested_ = false;
+    questPageLeft_ = false;
     gossipWindowOpen_ = false;
     questDetailsOpen_ = false;
     questDetailsOpenTime_ = std::chrono::steady_clock::time_point{};
+    owner_.setQuestInteractionObject(data.npcGuid);
 
     // The panel shown when a quest is handed back before it is finished, or
     // when it asks for something in return. Its siblings QUEST_DETAIL and
-    // QUEST_COMPLETE were both fired and this one was not, so the original
+    // QUEST_COMPLETE were both fired and this one was not, so the client
     // interface had the text for this step and no event to draw it on.
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("QUEST_PROGRESS", {});
+    // The giver's emote.
+    queueGiverEmotes(data.npcGuid, data.emotes, true);
 
     // Query item names for required items
     for (const auto& item : data.requiredItems) {
@@ -2620,16 +3243,34 @@ void QuestHandler::handleQuestOfferReward(network::Packet& packet) {
     LOG_INFO("Quest offer reward: questId=", data.questId, " title=\"", data.title, "\"");
     if (pendingTurnInQuestId_ == data.questId) {
         pendingTurnInQuestId_ = 0;
-        pendingTurnInNpcGuid_ = 0;
-        pendingTurnInRewardRequest_ = false;
     }
     currentQuestOfferReward_ = data;
+    questFrameFlags_ = data.questFlags;
+    questFrameTexts_.giver = data.npcGuid;
+    questGiverHeld_ = data.npcGuid;
+    questFrameTexts_.title = data.title.empty() ? " " : data.title;
+    questFrameTexts_.reward =data.rewardText.empty() ? " " : data.rewardText;
+    writeQuestFrameRewards(data.fixedRewards, data.choiceRewards, data.rewardMoney, data.rewardXp,
+                           data.rewardHonor, data.rewardTalents, data.rewardArenaPoints, data.rewardSpellId,
+                           data.rewardSpellCastId, data.rewardTitleId);
+    {
+        // The page's own slots and mask, then the page's show.
+        std::array<RewardFactionSlot, 5> slots{};
+        for (size_t i = 0; i < slots.size(); ++i)
+            slots[i] = {data.factionRewards[i].factionId, data.factionRewards[i].valueId,
+                        data.factionRewards[i].override};
+        processRewardFactions(slots, data.reputationMask);
+    }
     questOfferRewardOpen_ = true;
+    questPageLeft_ = false;
     questRequestItemsOpen_ = false;
     gossipWindowOpen_ = false;
     questDetailsOpen_ = false;
     questDetailsOpenTime_ = std::chrono::steady_clock::time_point{};
+    owner_.setQuestInteractionObject(data.npcGuid);
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("QUEST_COMPLETE", {});
+    // The giver's emotes.
+    queueGiverEmotes(data.npcGuid, data.emotes, true);
 
     // Query item names for reward items
     for (const auto& item : data.choiceRewards)
@@ -2658,24 +3299,38 @@ void QuestHandler::handleQuestConfirmAccept(network::Packet& packet) {
         if (nit != owner_.getPlayerNameCache().end())
             sharedQuestSharerName_ = nit->second;
     }
-    if (sharedQuestSharerName_.empty()) {
-        char tmp[32];
-        std::snprintf(tmp, sizeof(tmp), "0x%llX",
-                      static_cast<unsigned long long>(sharedQuestSharerGuid_));
-        sharedQuestSharerName_ = tmp;
-    }
-
     pendingSharedQuest_ = true;
-    owner_.addSystemChatMessage(sharedQuestSharerName_ + " has shared the quest \"" +
-                                sharedQuestTitle_ + "\" with you.");
-    // Who and what, in that order: uiparent.lua hands both straight to
-    // StaticPopup_Show, whose text is "%s is starting %s". It picks between
-    // two popups on whether the log is full, and answers the yes with
-    // ConfirmAcceptQuest.
+    // The client keeps the quest for ConfirmAcceptQuest, then asks the name
+    // cache with no callback: a sharer whose name is not known yet raises
+    // nothing, and nothing later does either. This answered with the guid in
+    // hex as the name.
+    if (sharedQuestSharerName_.empty()) {
+        LOG_INFO("SMSG_QUEST_CONFIRM_ACCEPT: questId=", sharedQuestId_,
+                 " sharer's name unknown - no QUEST_ACCEPT_CONFIRM");
+        return;
+    }
+    // No chat line: the client only raises QUEST_ACCEPT_CONFIRM, whose popup
+    // says who and what. This printed an English line as well. Who and what, in
+    // that order: uiparent.lua hands both straight to StaticPopup_Show, whose
+    // text is "%s is starting %s". It picks between two popups on whether the
+    // log is full, and answers the yes with ConfirmAcceptQuest.
     owner_.fireAddonEvent("QUEST_ACCEPT_CONFIRM",
                           {sharedQuestSharerName_, sharedQuestTitle_});
     LOG_INFO("SMSG_QUEST_CONFIRM_ACCEPT: questId=", sharedQuestId_,
              " title=", sharedQuestTitle_, " sharer=", sharedQuestSharerName_);
+}
+
+uint64_t QuestHandler::queriedQuestBytes() const {
+    namespace me = core::memory_estimate;
+    uint64_t bytes = me::hashHeap(queriedQuests_);
+    for (const auto& [id, q] : queriedQuests_) {
+        const QuestLogEntry& r = q.record;
+        bytes += me::stringHeap(q.title) + me::stringHeap(r.title) + me::stringHeap(r.objectives) +
+                 me::stringHeap(r.description) + me::stringHeap(r.completionText) + me::stringHeap(r.endText);
+        for (const std::string& s : r.objectiveTexts) bytes += me::stringHeap(s);
+        bytes += me::hashHeap(r.killCounts) + me::hashHeap(r.itemCounts) + me::hashHeap(r.requiredItemCounts);
+    }
+    return bytes;
 }
 
 } // namespace game

@@ -1,13 +1,134 @@
 // lua_social_api.cpp - Chat, guild, friends, ignore, gossip, party management, and emotes Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
+#include "addons/row_selection.hpp"
+#include "addons/unit_or_name.hpp"
+#include "game/mail_text.hpp"
+#include "game/packed_time.hpp"
+#include "game/gossip_icon.hpp"
+#include "game/gossip_quest_status.hpp"
+#include "game/quest_objectives.hpp"
+#include "game/name_rules.hpp"
+#include "game/spell_mods.hpp"
+#include "pipeline/dbc_layout.hpp"
+#include "pipeline/asset_manager.hpp"
+#include "game/grey_triviality.hpp"
+#include "game/interface_text.hpp"
+#include "game/client_text_copy.hpp"
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
 #include <iterator>
 #include <vector>
+#include "game/opcode_table.hpp"
+#include "network/packet.hpp"
 #include "addons/lua_api_helpers.hpp"
+#include "addons/chat_color_table.hpp"
+#include "addons/lua_taint.hpp"
+#include "addons/lua_api_registrations.hpp"
+#include "game/chat_handler.hpp"
+#include "game/chat_outgoing.hpp"
+#include "game/group_defines.hpp"
+#include "game/inventory_handler.hpp"
+#include "game/difficulty_change.hpp"
 #include "game/reputation_standing.hpp"
-#include "game/stationery.hpp"
+#include "game/server_notices.hpp"
 #include "rendering/animation_controller.hpp"
 
 namespace wowee::addons {
+
+/// The channel commands - ChannelInvite, Kick, Ban, Unban, Mute, Unmute,
+/// Moderator, Unmoderator and SetChannelOwner - share one body in the client:
+/// two strings or "Usage: %s(\"channel\", \"name\")", a player name of at most
+/// 48 characters or "Name too long", and then the packet, sent whatever the
+/// name.
+static int channelCommand(lua_State* L, game::Opcode opcode, const char* label) {
+    if (!lua_isstring(L, 1) || !lua_isstring(L, 2))
+        return luaL_error(L, "Usage: %s(\"channel\", \"name\")", label);
+    const char* ch = lua_tostring(L, 1);
+    const char* who = lua_tostring(L, 2);
+    // The channel first: a number is the joined channel with that number, and
+    // one that names none does nothing - not even the name's length is looked
+    // at then.
+    auto* gh = getGameHandler(L);
+    auto* chat = gh ? gh->getChatHandler() : nullptr;
+    const std::string channel = chat ? chat->resolveChannelArg(ch) : std::string();
+    if (channel.empty()) return 0;
+    if (std::strlen(who) > 48) return luaL_error(L, "Name too long");
+    gh->channelModeration(opcode, channel, who, /*allowEmptyTarget=*/true);
+    return 0;
+}
+
+namespace { uint64_t resolveGroupMember(game::GameHandler* gh, const std::string& text, bool exact); }
+
+/// Whom the silence verbs mean: '' is the current target, as the client answers
+/// an empty text with its third argument set; a unit (token or '') counts only
+/// when it is in the party (the player included) or the raid roster - modes 5
+/// and 6. Names go through the group's list by prefix as before.
+static uint64_t resolveSilenceMember(game::GameHandler* gh, const std::string& who) {
+    if (!gh) return 0;
+    const uint64_t guid = who.empty() ? gh->getTargetGuid() : resolveGroupMember(gh, who, false);
+    if (guid == 0 || guid == gh->getPlayerGuid()) return guid;
+    for (const auto& m : gh->getPartyData().members)
+        if (m.guid == guid) return guid;
+    return 0;
+}
+
+/// ChannelSilenceVoice / ChannelUnSilenceVoice: the channel first; one called
+/// "Party", "Raid", "Battleground" or the interface's PARTY, RAID or
+/// BATTLEFIELDS text (any case) is the group's voice channel, and its member is
+/// silenced - SilenceMember's body without its string test; any other channel
+/// goes.
+static int channelSilenceVoice(lua_State* L, game::Opcode opcode, bool silence, const char* label) {
+    auto* gh = getGameHandler(L);
+    auto* chat = gh ? gh->getChatHandler() : nullptr;
+    const char* ch = lua_tostring(L, 1);
+    if (!chat || !ch) return 0;
+    const std::string channel = chat->resolveChannelArg(ch);
+    if (channel.empty()) return 0;
+    const auto same = [&channel](const std::string& name) {
+        return channel.size() == name.size() &&
+               std::equal(channel.begin(), channel.end(), name.begin(), [](char a, char b) {
+                   return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+               });
+    };
+    const auto globalText = [L](const char* key) {
+        lua_getglobal(L, key);
+        std::string text = lua_isstring(L, -1) ? lua_tostring(L, -1) : key;
+        lua_pop(L, 1);
+        return text;
+    };
+    if (same("Party") || same("Raid") || same("Battleground") || same(globalText("PARTY")) ||
+        same(globalText("RAID")) || same(globalText("BATTLEFIELDS"))) {
+        const std::string who = lua_tostring(L, 2) ? lua_tostring(L, 2) : "";
+        gh->silenceGroupMember(who, resolveSilenceMember(gh, who), silence);
+        return 0;
+    }
+    return channelCommand(L, opcode, label);
+}
+
+/// The one-string channel commands: a string or "Usage: %s(\"channel\")", then
+/// the opcode and the channel's name.
+static int channelNameCommand(lua_State* L, game::Opcode opcode, const char* label) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: %s(\"channel\")", label);
+    if (auto* gh = getGameHandler(L); gh && gh->getChatHandler())
+        gh->getChatHandler()->sendChannelNameCommand(opcode, lua_tostring(L, 1));
+    return 0;
+}
+
+
+// The game-error rows below are named bare, as they are inside game/.
+namespace server_notice = game::server_notice;
+
+/// A unit token as the client reads it: any case.
+static std::string lowered(const char* unit) {
+    std::string s(unit ? unit : "");
+    toLowerInPlace(s);
+    return s;
+}
 
 // The languages a character can speak: their racial one, plus the faction
 // tongue every member of that faction is taught. Human and Orc are the two
@@ -57,6 +178,19 @@ static constexpr uint32_t kGuildRankFlagBits[] = {
 };
 static constexpr size_t kGuildRankFlagCount = std::size(kGuildRankFlagBits);
 
+/// How many ranks the guild has (GuildControlGetNumRanks): the roster's, else
+/// the query's names up to the last one that has one - the query pads to ten
+/// with empty strings.
+static int guildRankCount(game::GameHandler* gh) {
+    if (!gh) return 0;
+    if (const auto& ranks = gh->getGuildRoster().ranks; !ranks.empty()) return static_cast<int>(ranks.size());
+    const auto& names = gh->getGuildRankNames();
+    size_t named = 0;
+    for (size_t i = 0; i < names.size(); ++i)
+        if (!names[i].empty()) named = i + 1;
+    return static_cast<int>(named);
+}
+
 static void collectKnownLanguages(uint8_t raceId, std::vector<LanguageEntry>& out) {
     const bool horde = (raceId == 2 || raceId == 5 || raceId == 6 ||
                         raceId == 8 || raceId == 10);
@@ -80,11 +214,86 @@ static void collectKnownLanguages(uint8_t raceId, std::vector<LanguageEntry>& ou
     if (out.empty() || out[0].id != faction.id) out.push_back(faction);
 }
 
+/// The first carried item of these entries - the backpack, then the worn bags
+/// in order and the client walk them - by its guid, or zero.
+static uint64_t carriedCharterGuid(game::GameHandler* gh, std::initializer_list<uint32_t> ids) {
+    const auto& inv = gh->getInventory();
+    auto wanted = [&](uint32_t id) { return std::find(ids.begin(), ids.end(), id) != ids.end(); };
+    for (int i = 0; i < inv.getBackpackSize(); ++i) {
+        if (wanted(inv.getBackpackSlot(i).item.itemId)) return gh->getBackpackItemGuid(i);
+    }
+    for (int b = 0; b < game::Inventory::NUM_BAG_SLOTS; ++b) {
+        for (int sl = 0; sl < inv.getBagSize(b); ++sl) {
+            if (wanted(inv.getBagSlot(b, sl).item.itemId)) return gh->getBagItemGuid(b, sl);
+        }
+    }
+    return 0;
+}
+
+/// BuyGuildCharter's own refusals: not for a player already in a guild, nor one
+/// who cannot pay for the charter. True when it may be bought.
+static bool guildCharterPurchaseAllowed(game::GameHandler* gh) {
+    if (gh->isInGuild()) {
+        gh->playGameErrorSound("ERR_ALREADY_IN_GUILD");
+        gh->addSystemChatMessage(game::interfaceString("ERR_ALREADY_IN_GUILD", "You are already in a guild."));
+        return false;
+    }
+    if (gh->getMoneyCopper() < gh->getPetitionCost()) {
+        gh->playGameErrorSound("ERR_NOT_ENOUGH_MONEY");
+        gh->addUIError(game::interfaceString("ERR_NOT_ENOUGH_MONEY", "You don't have enough money."));
+        return false;
+    }
+    return true;
+}
+
+/// BuyPetition's, in its order, for the charter a registrar offers at `row`: a
+/// guild charter is not for a player in a guild; an arena one not for a player
+/// already in a team of that size; below level 60, 70 or 80 exactly the next of
+/// 70 and 80 is named - said, and the charter bought all the same; and none for
+/// a player who cannot pay. A row the registrar did not offer is refused by the
+/// lookup itself, as the client's index bound refuses it.
+static bool petitionPurchaseAllowed(game::GameHandler* gh, int row) {
+    uint32_t itemId = 0, displayId = 0, cost = 0;
+    const bool offered = gh->getPetitionCharter(row, itemId, displayId, cost);
+    const int teamSize = itemId == 23560 ? 2 : itemId == 23561 ? 3 : itemId == 23562 ? 5 : 0;
+    if (offered && teamSize == 0 && gh->isInGuild()) {
+        gh->playGameErrorSound("ERR_ALREADY_IN_GUILD");
+        gh->addSystemChatMessage(game::interfaceString("ERR_ALREADY_IN_GUILD", "You are already in a guild."));
+        return false;
+    }
+    if (offered && teamSize != 0) {
+        for (const auto& team : gh->getArenaTeamStats()) {
+            if (team.teamType == static_cast<uint32_t>(teamSize)) {
+                gh->playGameErrorSound("ERR_ALREADY_IN_ARENA_TEAM");
+                gh->addSystemChatMessage(game::interfaceString(
+                    "ERR_ALREADY_IN_ARENA_TEAM", "You are already in an arena team of that size."));
+                return false;
+            }
+        }
+        const uint32_t level = gh->getPlayerLevel();
+        if (level != 60 && level != 70 && level != 80) {
+            const int needed = (level > 70 && level < 80) ? 80 : 70;
+            gh->playGameErrorSound("ERR_ARENA_TEAM_LEVEL_TOO_LOW_I");
+            gh->addSystemChatMessage(game::interfaceFormat(
+                "ERR_ARENA_TEAM_LEVEL_TOO_LOW_I", "You must be level %d to form an arena team.",
+                {std::to_string(needed)}));
+        }
+    }
+    if (offered && gh->getMoneyCopper() < cost) {
+        gh->playGameErrorSound("ERR_NOT_ENOUGH_MONEY");
+        gh->addUIError(game::interfaceString("ERR_NOT_ENOUGH_MONEY", "You don't have enough money."));
+        return false;
+    }
+    return offered;
+}
+
 /// Whether the player's guild rank holds one right. Shared by the nine Can*
 /// queries, which differ only in which bit they ask about.
+// The Can* guild right queries: 1 when the player's rank has the bit, else nil.
 static int luaGuildRight(lua_State* L, uint32_t bit) {
     auto* gh = getGameHandler(L);
-    lua_pushboolean(L, (gh && (gh->getPlayerGuildRankRights() & bit)) ? 1 : 0);
+    if (gh && (gh->getPlayerGuildRankRights() & bit)) lua_pushnumber(L, 1.0);
+    else lua_pushnil(L);
     return 1;
 }
 
@@ -105,18 +314,27 @@ static int lua_GetLanguageByIndex(lua_State* L) {
 
     const int idx = static_cast<int>(luaL_optnumber(L, 1, 1));
     if (idx < 1 || idx > static_cast<int>(langs.size())) return 0;
-    lua_pushstring(L, langs[static_cast<size_t>(idx) - 1].name);
-    lua_pushnumber(L, langs[static_cast<size_t>(idx) - 1].id);
-    return 2;
+    // Languages.dbc's name where the file is there - the interface hands it
+    // back to SendChatMessage, which looks it up there.
+    const std::string& dbcName =
+        gh ? gh->getLanguageName(static_cast<uint32_t>(langs[static_cast<size_t>(idx) - 1].id))
+           : std::string();
+    lua_pushstring(L, !dbcName.empty() ? dbcName.c_str() : langs[static_cast<size_t>(idx) - 1].name);
+    return 1;   // the name alone
 }
 
 static int lua_SendChatMessage(lua_State* L) {
+    // The client asks the taint check with kind 0xa, which no rule names: chat
+    // is never refused for taint, and the hardware event is left alone.
+    taint::allowed(L, 0xa);
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
-    const char* msg = luaL_checkstring(L, 1);
-    const char* chatType = luaL_optstring(L, 2, "SAY");
-    // language arg (3) ignored - server determines language
-    const char* target = luaL_optstring(L, 4, "");
+    // The text a string, else its usage line; a type only when it is one (SAY
+    // otherwise), the target only when it is one.
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: SendChatMessage(text [,type] [,language] [,targetPlayer])");
+    const char* msg = lua_tostring(L, 1);
+    const char* chatType = lua_isstring(L, 2) ? lua_tostring(L, 2) : "SAY";
+    const char* target = lua_isstring(L, 4) ? lua_tostring(L, 4) : "";
 
     std::string typeStr(chatType);
     for (char& c : typeStr) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
@@ -149,89 +367,221 @@ static int lua_SendChatMessage(lua_State* L) {
     else if (typeStr == "AFK")       ct = game::ChatType::AFK;
     else if (typeStr == "DND")       ct = game::ChatType::DND;
     else known = false;
-    if (!known) {
-        LOG_WARNING("SendChatMessage: unknown chat type '", typeStr,
-                    "', not sending - SAY would say it out loud");
-        return 0;
-    }
+    if (!known) return luaL_error(L, "SendChatMessage(): Unknown chat type");
+    // An empty text sends nothing - the away and busy replies aside, where
+    // it means the default or clearing them.
+    if (!*msg && ct != game::ChatType::AFK && ct != game::ChatType::DND) return 0;
 
-    std::string targetStr(target && *target ? target : "");
-    // A channel is named on the wire and numbered in the interface.
-    // ChatEdit_ParseText stores what GetChannelName answered - an index into
-    // the joined list - as the edit box's channelTarget and hands that back
-    // here, so a bare number has to be turned into the name before it is sent.
-    if (ct == game::ChatType::CHANNEL && lua_isnumber(L, 4)) {
-        const int index = static_cast<int>(lua_tonumber(L, 4));
-        const auto& joined = gh->getJoinedChannels();
-        if (index >= 1 && index <= static_cast<int>(joined.size())) {
-            targetStr = joined[static_cast<size_t>(index) - 1];
-        } else {
-            LOG_WARNING("SendChatMessage: channel index ", index,
-                        " is outside the ", joined.size(), " joined, not sending");
+    // The text must decode as UTF-8, before anything else is read.
+    if (!game::chat_outgoing::wellFormedUtf8(msg))
+        return luaL_error(L, "SendChatMessage(): Chat message must be UTF-8 text");
+
+    // The third argument names the language (before the target is read): a name
+    // Languages.dbc does not carry is a Lua error, and one the player does not
+    // speak is refused with ERR_CANT_SPEAK_LANGAGE (error 0x224, a system line
+    // without a sound).
+    uint32_t languageId = 0;
+    if (lua_type(L, 3) == LUA_TSTRING || lua_type(L, 3) == LUA_TNUMBER) {
+        const std::string name = lua_tostring(L, 3);
+        std::vector<LanguageEntry> langs;
+        collectKnownLanguages(gh->getPlayerRace(), langs);
+        languageId = gh->languageIdByName(name);
+        // Without the file, the names GetLanguageByIndex gave.
+        auto sameName = [](const char* a, const std::string& b) {
+            const size_t n = std::strlen(a);
+            if (n != b.size()) return false;
+            for (size_t i = 0; i < n; ++i) {
+                if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                    std::tolower(static_cast<unsigned char>(b[i]))) return false;
+            }
+            return true;
+        };
+        for (const auto& e : langs) {
+            if (languageId == 0 && sameName(e.name, name)) languageId = static_cast<uint32_t>(e.id);
+        }
+        if (languageId == 0) return luaL_error(L, "SendChatMessage(): Unknown language");
+        const bool speaks = std::any_of(langs.begin(), langs.end(), [&](const LanguageEntry& e) {
+            return static_cast<uint32_t>(e.id) == languageId;
+        });
+        if (!speaks) {
+            gh->addSystemChatMessage(game::interfaceString("ERR_CANT_SPEAK_LANGAGE",
+                                                           "You can't speak that language."));
             return 0;
         }
     }
-    gh->sendChatMessage(ct, msg, targetStr);
+
+    std::string targetStr(target && *target ? target : "");
+    // The group's types are asked of the group first: the party needs someone
+    // in party slot 1 or, in a raid, a battleground or arena map (Map.dbc
+    // InstanceType 3 or 4); a raid warning the raid's leader or an assistant -
+    // outside a raid it goes to the party, which needs its slot 1; the raid and
+    // the battleground a raid. Each refusal is a system line. The leader's
+    // party, raid and battleground lines go out as the leader's types (0x33,
+    // 0x27, 0x2d).
+    const auto& group = gh->getPartyData();
+    const uint64_t me = gh->getPlayerGuid();
+    const bool inRaid = gh->raidRosterSize() != 0;
+    const bool partySlot = game::partySlotGuid(group, me, 1) != 0;
+    const bool leader = group.leaderGuid != 0 && group.leaderGuid == me;
+    auto refuse = [&](const char* key, const char* enUS) {
+        gh->addSystemChatMessage(game::interfaceString(key, enUS));
+        return 0;
+    };
+    if (ct == game::ChatType::WHISPER) {
+        if (targetStr.empty())
+            return luaL_error(L, "SendChatMessage(): Whisper message missing target player!");
+    } else if (ct == game::ChatType::PARTY) {
+        const int instanceType = gh->currentMapInstanceType();
+        if (!partySlot && (!inRaid || (instanceType != 3 && instanceType != 4)))
+            return refuse("ERR_NOT_IN_GROUP", "You aren't in a party.");
+        if (leader) ct = game::ChatType::PARTY_LEADER;
+    } else if (ct == game::ChatType::RAID_WARNING) {
+        if (!inRaid) {
+            if (!partySlot) return refuse("ERR_NOT_IN_GROUP", "You aren't in a party.");
+        } else if (!game::leadsOrAssists(group, me)) {
+            return refuse("ERR_NOT_LEADER", "You are not the party leader.");
+        }
+    } else if (ct == game::ChatType::RAID || ct == game::ChatType::BATTLEGROUND) {
+        if (!inRaid) {
+            return ct == game::ChatType::RAID
+                       ? refuse("ERR_NOT_IN_RAID", "You are not in a raid group.")
+                       : refuse("ERR_NOT_IN_BATTLEGROUND", "You aren't in a battleground.");
+        }
+        if (leader) ct = ct == game::ChatType::RAID ? game::ChatType::RAID_LEADER
+                                                    : game::ChatType::BATTLEGROUND_LEADER;
+    } else if (ct == game::ChatType::CHANNEL) {
+        // A channel is named on the wire and numbered in the interface.
+        // ChatEdit_ParseText stores what GetChannelName answered - an index
+        // into the joined list - as the edit box's channelTarget and hands that
+        // back here, so the number is turned into the name before it is sent.
+        // The number is the channel's slot, not a place in a list: channel 3
+        // stays 3 when channel 2 is left.
+        //
+        // The target is a number by atoi - a name is 0 and sends nothing, "3x"
+        // is channel 3 - and none is an error.
+        if (targetStr.empty()) return luaL_error(L, "SendChatMessage(): Channel send missing channel number");
+        const int index = std::atoi(targetStr.c_str());
+        targetStr = index >= 1 ? gh->getChannelByIndex(index) : std::string();
+        if (targetStr.empty()) {
+            LOG_WARNING("SendChatMessage: no joined channel has number ", index, ", not sending");
+            return 0;
+        }
+    } else if (ct == game::ChatType::AFK) {
+        // The away reply is set or cleared and nothing more: it returns before
+        // the dead test and the line's checks.
+        gh->sendChatMessage(ct, msg, targetStr, languageId);
+        return 0;
+    }
+    // Away, any other line takes the player out of it first where autoClearAFK
+    // says so - before the dead test, so a refused line clears it too.
+    if (gh->isAfk() && addons::storedCVarValue("autoClearAFK", "1") != "0") gh->toggleAfk("");
+    // The dead may still whisper and talk to their party, raid, guild,
+    // officers, channels and battleground, and set a DND reply; anything said
+    // aloud (say, yell, emote) is refused with ERR_CHAT_WHILE_DEAD (error 0xfe,
+    // the red line).
+    if (gh->isPlayerDead() || gh->isPlayerGhost()) {
+        const bool allowed = ct != game::ChatType::SAY && ct != game::ChatType::YELL &&
+                             ct != game::ChatType::EMOTE;
+        if (!allowed) {
+            gh->addUIError(game::interfaceString("ERR_CHAT_WHILE_DEAD", "You can't chat when you're dead!"));
+            return 0;
+        }
+    }
+    // Tutorial 0x16 marked seen (its CMSG_TUTORIAL_FLAG the first time) right
+    // after the dead test.
+    gh->flagTutorial(0x16);
+    // Then the line as it goes out: tokens named and slurred, cut at its first
+    // line break, and its escapes
+    // walked - "||" and "|c...|r" pass, a "|c" without "|r" cuts the line,
+    // anything else is a Lua error.
+    std::string line = msg;
+    if (auto* ch = gh->getChatHandler()) line = ch->preparedLine(line);
+    game::chat_outgoing::cutAtLineBreak(line);
+    if (!game::chat_outgoing::escapesAllowed(line))
+        return luaL_error(L, "SendChatMessage(): Invalid escape code in chat message");
+    gh->sendChatMessage(ct, line, targetStr, languageId, true);
     return 0;
 }
 
-// SendAddonMessage(prefix, text, chatType, target) - send addon message
-static int lua_SendAddonMessage(lua_State* L) {
+// JoinChannelByName(name, password, frameId, private) → zoneChannel, shortcut.
+// The fourth value the panel passes is read after all, as a boolean with a
+// zero default, and what it answers goes out as the
+// second of the two bytes over the channel name. A shortcut joins its zone
+// channel by id with the place in the name; anything else is a channel of the
+// player's own. The answer is the row's id - zero for one of the player's own -
+// and the shortcut for a zone channel; nothing when nothing was joined, which
+// /join reports as an invalid name.
+//
+// The third argument is a chat frame id, and it is the one argument of the three this client has no use for.
+// The join gates on it - a frame id under 10 is one of the ten chat frames, and a nil third argument
+// reaches that test as 0xffffffff and fails it, which is what channelframe.lua:107 is asking for when it
+// joins a global channel with no frame named - and then appends the channel's name and number to *that
+// frame's own* list, which declines a name the frame already carries, and marks the frame dirty.
+// There is no frame-side list here to append to: the routing is the interface's own. A window shows a
+// channel line only when that window's `channelList` names it (chatframe.lua:2707), and FrameXML writes that
+// list itself - straight after a join (channelframe.lua:136, chatframe.lua:1548) and from the chat config
+// and the floating-frame menu through ChatFrame_AddChannel (chatframe.lua:2361, which this interface defines
+// in Lua rather than leaving to the bootstrap stand-in). So the attach would happen twice, in C and in
+// Lua, and this client does it once; a second copy here would have no reader.
+static int lua_JoinChannelByName(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) return 0;
-    const char* prefix = luaL_checkstring(L, 1);
-    const char* text = luaL_checkstring(L, 2);
-    const char* chatType = luaL_optstring(L, 3, "PARTY");
-    const char* target = luaL_optstring(L, 4, "");
+    auto* ch = gh ? gh->getChatHandler() : nullptr;
+    const char* name = luaL_optstring(L, 1, "");
+    const char* pass = luaL_optstring(L, 2, "");
+    if (!ch) return 0;
+    // The name and password checks are the handler's: one word, neither half
+    // 128 bytes long - a long password is refused as a long name is, rather
+    // than going out - and no profanity in the name.
+    //
+    // The fourth argument goes on the wire rather than being dropped: the byte
+    // over the name that says whether this was a join somebody asked for, which
+    // every call site in the installed tree spells as 1 and a nil as 0.
+    const bool byPlayer = lua_toboolean(L, 4) != 0;
+    const auto join = ch->joinChannelByName(name ? name : "", pass ? pass : "", byPlayer);
+    if (!join) return 0;
+    lua_pushnumber(L, join->zoneChannelId);
+    if (join->shortcut.empty()) lua_pushnil(L);
+    else lua_pushstring(L, join->shortcut.c_str());
+    return 2;
+}
 
-    // Build addon message: prefix + TAB + text, send via the appropriate channel
-    std::string typeStr(chatType);
-    for (char& c : typeStr) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+/// SendAddonMessage("prefix", "message" [, "type"] [, "target"]).
+///
+/// "prefix<TAB>message", at most 2999 characters, on CMSG_MESSAGECHAT in the
+/// addon language. The type is PARTY unless one is given, and one of PARTY,
+/// RAID, GUILD, BATTLEGROUND or WHISPER - any other, OFFICER included, is
+/// "Unknown addon chat type". RAID outside a raid goes to the party, and the
+/// party outside one goes nowhere: nothing is sent. A whisper needs its
+/// target. Only a prefix and a message both empty is the usage error.
+static int lua_SendAddonMessage(lua_State* L) {
+    const char* prefix = lua_isstring(L, 1) ? lua_tostring(L, 1) : "";
+    const char* text = lua_isstring(L, 2) ? lua_tostring(L, 2) : "";
+    if (!*prefix && !*text)
+        return luaL_error(L, "Usage: SendAddonMessage(\"prefix\", \"message\" [,\"type\"] [,\"target\"])");
+    std::string encoded = std::string(prefix) + "\t" + text;
+    if (encoded.size() > 2999) encoded.resize(2999);
 
     game::ChatType ct = game::ChatType::PARTY;
-    if (typeStr == "PARTY")           ct = game::ChatType::PARTY;
-    else if (typeStr == "RAID")       ct = game::ChatType::RAID;
-    else if (typeStr == "GUILD")      ct = game::ChatType::GUILD;
-    else if (typeStr == "OFFICER")    ct = game::ChatType::OFFICER;
-    else if (typeStr == "BATTLEGROUND") ct = game::ChatType::BATTLEGROUND;
-    else if (typeStr == "WHISPER")    ct = game::ChatType::WHISPER;
-
-    // Encode as prefix\ttext (WoW addon message format)
-    std::string encoded = std::string(prefix) + "\t" + text;
-    std::string targetStr(target && *target ? target : "");
-    gh->sendAddonMessage(ct, encoded, targetStr);
+    if (lua_isstring(L, 3)) {
+        std::string typeStr = lua_tostring(L, 3);
+        for (char& c : typeStr) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (typeStr == "PARTY")             ct = game::ChatType::PARTY;
+        else if (typeStr == "RAID")         ct = game::ChatType::RAID;
+        else if (typeStr == "GUILD")        ct = game::ChatType::GUILD;
+        else if (typeStr == "BATTLEGROUND") ct = game::ChatType::BATTLEGROUND;
+        else if (typeStr == "WHISPER")      ct = game::ChatType::WHISPER;
+        else return luaL_error(L, "Unknown addon chat type");
+    }
+    auto* gh = getGameHandler(L);
+    const bool inGroup = gh && gh->isInGroup();
+    if (ct == game::ChatType::RAID && !(inGroup && game::groupIsRaid(gh->getPartyData().groupType)))
+        ct = game::ChatType::PARTY;
+    if (ct == game::ChatType::PARTY && !inGroup) return 0;
+    const char* target = lua_isstring(L, 4) ? lua_tostring(L, 4) : "";
+    if (ct == game::ChatType::WHISPER && !*target)
+        return luaL_error(L, "SendAddonMessage(): Whisper message missing target player!");
+    if (gh) gh->sendAddonMessage(ct, encoded, ct == game::ChatType::WHISPER ? target : "");
     return 0;
-}
-
-// RegisterAddonMessagePrefix(prefix) - register prefix for receiving addon messages
-static int lua_RegisterAddonMessagePrefix(lua_State* L) {
-    const char* prefix = luaL_checkstring(L, 1);
-    // Store in a global Lua table for filtering
-    lua_getglobal(L, "__WoweeAddonPrefixes");
-    if (lua_isnil(L, -1)) {
-        lua_pop(L, 1);
-        lua_newtable(L);
-        lua_pushvalue(L, -1);
-        lua_setglobal(L, "__WoweeAddonPrefixes");
-    }
-    lua_pushboolean(L, 1);
-    lua_setfield(L, -2, prefix);
-    lua_pop(L, 1);
-    lua_pushboolean(L, 1); // success
-    return 1;
-}
-
-// IsAddonMessagePrefixRegistered(prefix) → boolean
-static int lua_IsAddonMessagePrefixRegistered(lua_State* L) {
-    const char* prefix = luaL_checkstring(L, 1);
-    lua_getglobal(L, "__WoweeAddonPrefixes");
-    if (lua_istable(L, -1)) {
-        lua_getfield(L, -1, prefix);
-        lua_pushboolean(L, lua_toboolean(L, -1));
-        return 1;
-    }
-    lua_pushboolean(L, 0);
-    return 1;
 }
 
 static int lua_GetNumFriends(lua_State* L) {
@@ -251,7 +601,7 @@ static int lua_GetNumFriends(lua_State* L) {
     return 2;
 }
 
-// GetFriendInfo(index or name) → name, level, class, area, connected, status, note
+// GetFriendInfo(index or name) → name, level, class, area, connected, status, note, RAF
 //
 // A name as well as a row, because both are passed. The friends list asks by
 // row; the right-click menu's Set Note stores the name in FriendsFrame.NotesID
@@ -261,23 +611,30 @@ static int lua_GetNumFriends(lua_State* L) {
 static int lua_GetFriendInfo(lua_State* L) {
     auto* gh = getGameHandler(L);
     const bool byName = lua_isstring(L, 1) && !lua_isnumber(L, 1);
-    const std::string wanted = byName ? lua_tostring(L, 1) : std::string();
-    const int index = byName ? 0 : static_cast<int>(luaL_optnumber(L, 1, 0));
+    std::string wanted = byName ? lua_tostring(L, 1) : std::string();
+    toLowerInPlace(wanted);
+    // The index rounded as the FPU rounds (fistp, to nearest), a name compared
+    // without case.
+    const int index = byName ? 0 : static_cast<int>(std::lrint(luaL_optnumber(L, 1, 0)));
     if (!gh || (!byName && index < 1)) {
         return luaReturnNil(L);
     }
+    const auto sameName = [&wanted](std::string name) {
+        toLowerInPlace(name);
+        return name == wanted;
+    };
     int found = 0;
     for (const auto& c : gh->getContacts()) {
         if (!c.isFriend()) continue;
-        if (byName ? (c.name == wanted) : (++found == index)) {
+        if (byName ? sameName(c.name) : (++found == index)) {
             lua_pushstring(L, c.name.c_str());      // 1: name
             lua_pushnumber(L, c.level);              // 2: level
 
-            lua_pushstring(L, c.classId < 12 ? kLuaClasses[c.classId] : "Unknown"); // 3: class
+            lua_pushstring(L, c.classId < 12 ? localizedClassName(gh, c.classId, 2).c_str() : "Unknown"); // 3: class
             std::string area;
             if (c.areaId != 0) area = gh->getWhoAreaName(c.areaId);
             lua_pushstring(L, area.c_str());         // 4: area
-            lua_pushboolean(L, c.isOnline());        // 5: connected
+            luaPushOneOrNil(L, c.isOnline());        // 5: connected, 1 or nil
             // The bits, not the number: an away friend is online|away, which
             // is 3, and comparing that for equality named them busy instead.
             // friendsframe tests these against CHAT_FLAG_AFK and CHAT_FLAG_DND,
@@ -285,8 +642,13 @@ static int lua_GetFriendInfo(lua_State* L) {
             constexpr uint8_t kAway = 0x02, kBusy = 0x04;
             lua_pushstring(L, (c.status & kAway) ? "<AFK>"
                             : ((c.status & kBusy) ? "<DND>" : ""));  // 6: status
-            lua_pushstring(L, c.note.c_str());       // 7: note
-            return 7;
+            // 7: note, nil when there is none; 8: recruited through
+            // Recruit-a-Friend, the status bit 0x08 - both.
+            if (c.note.empty()) lua_pushnil(L);
+            else lua_pushstring(L, c.note.c_str());
+            constexpr uint8_t kReferAFriend = 0x08;
+            luaPushOneOrNil(L, (c.status & kReferAFriend) != 0);
+            return 8;
         }
     }
     lua_pushnil(L);
@@ -311,6 +673,20 @@ static int lua_GetFriendInfo(lua_State* L) {
 /// replaced wholesale whenever SMSG_GUILD_ROSTER arrives and a cache would go
 /// stale exactly when the panel redraws.
 namespace {
+/// The name the guild commands take: none is ERR_COMMAND_NEEDS_TARGET rather
+/// than a raise - row 0x145, line type 0, a system chat line (T505) - and past
+/// 48 characters is the "Name too long" raise. Null when nothing is to be sent.
+const char* guildCommandName(lua_State* L, game::GameHandler* gh) {
+    const char* name = lua_isstring(L, 1) ? lua_tostring(L, 1) : nullptr;
+    if (!name) {
+        if (gh) gh->addSystemChatMessage(game::interfaceString("ERR_COMMAND_NEEDS_TARGET",
+                                                               "That command requires a target."));
+        return nullptr;
+    }
+    if (std::strlen(name) > 0x30) luaL_error(L, "Name too long");
+    return name;
+}
+
 /// The direction argument these targeting commands take: Bindings.xml gives
 /// each of them two keys, one plain and one with a 1 for backwards.
 inline bool wantsReverseArg(lua_State* L) {
@@ -329,7 +705,7 @@ int setAllAddOnsEnabled(lua_State* L, bool enabled) {
     if (!svc || !svc->setAddOnEnabled) return 0;
     lua_getfield(L, LUA_REGISTRYINDEX, "wowee_addon_info");
     if (!lua_istable(L, -1)) { lua_pop(L, 1); return 0; }
-    const int count = static_cast<int>(lua_objlen(L, -1));
+    const int count = listedAddonCount(L);
     for (int i = 1; i <= count; ++i) {
         lua_rawgeti(L, -1, i);
         if (lua_istable(L, -1)) {
@@ -345,10 +721,107 @@ int setAllAddOnsEnabled(lua_State* L, bool enabled) {
 }
 
 
-/// Whether the npc a dialog is waiting on is still in interact range.
-/// An npc with no entity counts as in range, so the dialog does not close on open.
+/// Whether an npc a dialog is waiting on is still close enough to talk to.
+///
+/// Five yards is AzerothCore's INTERACTION_DISTANCE, which is the figure the
+/// server itself refuses a request beyond - so a dialog that stays open past
+/// it is offering a button that cannot work.
+///
+/// An npc with no entity here answers *yes*, and the distinction matters: not
+/// knowing where someone is is not the same as knowing they are far away. Both
+/// callers close a dialog on a no, and the note this replaces warned about exactly
+/// that - a client that cannot measure the distance and answers no shuts the
+/// dialog the instant it opens. Closing on ignorance would bring that back for any
+/// npc briefly missing from the entity list. Whether the player is close enough to
+/// the npc a dialog names: within the npc's combat reach (UNIT_FIELD_COMBATREACH)
+/// plus four yards, measured in three dimensions. An npc that is not known here -
+/// none named, or out of sight - is not in range: the client's lookup finds
+/// nothing and answers no.
 bool npcWithinInteractRange(game::GameHandler* gh, uint64_t npcGuid) {
-    return !gh || gh->isWithinInteractRange(npcGuid);
+    if (!gh || npcGuid == 0) return false;
+    auto npc = gh->getEntityManager().getEntity(npcGuid);
+    auto player = gh->getEntityManager().getEntity(gh->getPlayerGuid());
+    if (!npc || !player) return false;
+    const float dx = player->getX() - npc->getX();
+    const float dy = player->getY() - npc->getY();
+    const float dz = player->getZ() - npc->getZ();
+    float reach = 0.0f;
+    if (auto unit = std::dynamic_pointer_cast<game::Unit>(npc)) reach = unit->getCombatReach();
+    const float range = reach + 4.0f;
+    return dx * dx + dy * dy + dz * dz <= range * range;
+}
+
+/// Whose group roster entry the text names, which is how the name resolver
+/// answers the group verbs: the unit tokens first, and then the text matched
+/// case-blind against the group's own list - the party's members besides the
+/// player when it is a party, the whole raid roster when it is a raid. `exact`
+/// is the verb's exactMatch argument: with it the whole name has to match,
+/// without it the client compares `strlen(text)` characters and so "/maintank
+/// Bo" is Bob.
+///
+/// The group's list and not the units nearby is what it searches, and that cuts
+/// both ways: a member logged out, or a town away, is still nameable, and a
+/// stranger standing right here is not nameable at all - which is the complaint
+/// the verb makes rather than a request sent for the wrong person.
+///
+/// What is not modelled is the tie-break: the client keeps the *nearest* of
+/// the members a prefix could mean, where this takes the first member in roster
+/// order - which differs only for a prefix two members share.
+uint64_t resolveGroupMember(game::GameHandler* gh, const std::string& text, bool exact) {
+    if (!gh || text.empty()) return 0;
+    std::string lower = text;
+    toLowerInPlace(lower);
+    if (const uint64_t byToken = resolveUnitGuid(gh, lower)) return byToken;
+    const auto& pd = gh->getPartyData();
+    const bool raid = game::groupIsRaid(pd.groupType);
+    // A text with a '-' in it names the realm as well, and the client
+    // switches what it compares: the client picks the "%s-%s" spelling of each
+    // candidate over the bare name, so "/mt Bob-Icecrown" reaches the Bob from
+    // another server. The realm appended here is the one the name query
+    // answered, so a member whose query has not come back - usually an offline
+    // one - cannot be named that way, and the bare-name comparison below still
+    // runs for everyone.
+    const bool namesARealm = lower.find('-') != std::string::npos;
+    for (const auto& m : pd.members) {
+        if (m.guid == 0 || m.name.empty()) continue;
+        if (!raid && m.guid == gh->getPlayerGuid()) continue;  // see above: the party list
+        std::string name = m.name;
+        toLowerInPlace(name);
+        if (namesARealm) {
+            std::string realm = gh->getCachedPlayerRealm(m.guid);
+            if (!realm.empty()) {
+                toLowerInPlace(realm);
+                name += "-" + realm;
+            }
+        }
+        if (exact ? name == lower : name.compare(0, lower.size(), lower) == 0) return m.guid;
+    }
+    return 0;
+}
+
+/// Whether the player is the one who may change the group's loot rules: the
+/// leader, and nothing else. The assignment pair is looser - see
+/// maySetPartyAssignment.
+bool isGroupLeader(game::GameHandler* gh) {
+    return gh && gh->getPartyData().leaderGuid != 0 &&
+           gh->getPartyData().leaderGuid == gh->getPlayerGuid();
+}
+
+/// Whether the player may set the group's assignments: the leader, or a raid
+/// officer. WoWee keeps that rank as the roster flag's assistant bit, which is
+/// what UnitIsRaidOfficer reads too. A party has no raid roster to be an officer
+/// of, so there it is the leader alone.
+bool maySetPartyAssignment(game::GameHandler* gh) {
+    return gh && game::leadsOrAssists(gh->getPartyData(), gh->getPlayerGuid());
+}
+
+/// Whether the group has any members at all, which is what the three verbs
+/// check before anything else. WoWee has one member list for both, and a group
+/// the realm says is empty reports no members in it.
+bool inAGroup(game::GameHandler* gh) {
+    if (!gh) return false;
+    const auto& pd = gh->getPartyData();
+    return !pd.members.empty() || !pd.isEmpty();
 }
 
 /// Which arena team a one-based index names, or zero for none.
@@ -357,8 +830,22 @@ bool npcWithinInteractRange(game::GameHandler* gh, uint64_t npcGuid) {
 /// that position; the wire wants the team's own id, which is what every arena
 /// command is addressed by. The same mapping the roster request uses.
 bool& guildShowOffline() { static bool show = true; return show; }
-std::string& guildSortField() { static std::string field = "name"; return field; }
-bool& guildSortReverse() { static bool rev = false; return rev; }
+
+/// The guild roster's sort keys: eight pairs of key and direction, set up by
+/// the roster's init as rank, level, name, zone, class, group, online, note - all
+/// forward. SortGuildRoster turns the first round when it is asked again, or
+/// moves the asked one to the front with the direction it had.
+enum class GuildKey { Rank, Level, Name, Zone, Class, Group, Online, Note };
+struct GuildSortKey { GuildKey key; bool reverse; };
+std::array<GuildSortKey, 8>& guildSortKeys() {
+    static std::array<GuildSortKey, 8> keys = {{{GuildKey::Rank, false},   {GuildKey::Level, false},
+                                                {GuildKey::Name, false},   {GuildKey::Zone, false},
+                                                {GuildKey::Class, false},  {GuildKey::Group, false},
+                                                {GuildKey::Online, false}, {GuildKey::Note, false}}};
+    return keys;
+}
+
+int whoTextOrder(const std::string& a, const std::string& b);
 
 std::vector<const game::GuildRosterMember*> guildRosterView(game::GameHandler* gh) {
     std::vector<const game::GuildRosterMember*> view;
@@ -369,29 +856,52 @@ std::vector<const game::GuildRosterMember*> guildRosterView(game::GameHandler* g
         if (!guildShowOffline() && !m.online) continue;
         view.push_back(&m);
     }
-    const std::string& by = guildSortField();
-    // Ties break on name so a redraw cannot reorder equal rows under the
-    // player's cursor - a level sort over a guild of forty otherwise shuffles
-    // every row of the same level each time the roster arrives.
-    auto less = [&](const game::GuildRosterMember* a, const game::GuildRosterMember* b) {
-        if (by == "level")  { if (a->level != b->level) return a->level < b->level; }
-        else if (by == "class")  { if (a->classId != b->classId) return a->classId < b->classId; }
-        else if (by == "rank")   { if (a->rankIndex != b->rankIndex) return a->rankIndex < b->rankIndex; }
-        else if (by == "note")   { if (a->publicNote != b->publicNote) return a->publicNote < b->publicNote; }
-        else if (by == "zone")   {
-            const std::string za = a->online ? gh->getWhoAreaName(a->zoneId) : std::string();
-            const std::string zb = b->online ? gh->getWhoAreaName(b->zoneId) : std::string();
-            if (za != zb) return za < zb;
-        } else if (by == "online") {
-            // Longest offline last, which is what the "last online" column
-            // means; anyone online sorts above everyone who is not.
-            if (a->online != b->online) return a->online > b->online;
-            if (a->lastOnline != b->lastOnline) return a->lastOnline < b->lastOnline;
+    // Key by key until one tells the two apart: rank by its number, the higher
+    // first; level, the lower first; the name by code point; zone and class by
+    // their names, passed over where either has none; group never tells; online
+    // before offline, two offline by time away - the shorter first; the note.
+    using Member = game::GuildRosterMember;
+    const auto order = [&](GuildKey key, const Member* a, const Member* b) -> int {
+        switch (key) {
+        case GuildKey::Rank:
+            return a->rankIndex == b->rankIndex ? 0 : b->rankIndex < a->rankIndex ? -1 : 1;
+        case GuildKey::Level:
+            return a->level == b->level ? 0 : a->level >= b->level ? 1 : -1;
+        case GuildKey::Name:
+            return a->name.compare(b->name) < 0 ? -1 : a->name.compare(b->name) > 0 ? 1 : 0;
+        case GuildKey::Zone: {
+            const std::string za = gh->getWhoAreaName(a->zoneId);
+            const std::string zb = gh->getWhoAreaName(b->zoneId);
+            return za.empty() || zb.empty() ? 0 : whoTextOrder(za, zb);
         }
-        return a->name < b->name;
+        case GuildKey::Class: {
+            if (a->classId >= 12 || b->classId >= 12) return 0;
+            const std::string ca = localizedClassName(gh, a->classId, 2);
+            const std::string cb = localizedClassName(gh, b->classId, 2);
+            return ca.empty() || cb.empty() ? 0 : whoTextOrder(ca, cb);
+        }
+        case GuildKey::Group:
+            return 0;
+        case GuildKey::Online:
+            if (a->online && b->online) return 0;
+            if (a->online != b->online) return a->online ? -1 : 1;
+            // A tie is left to the next key here: the client's "after" both ways
+            // would break the strict order a sort needs.
+            if (a->lastOnline == b->lastOnline) return 0;
+            return b->lastOnline < a->lastOnline ? 1 : -1;
+        case GuildKey::Note:
+            return whoTextOrder(a->publicNote, b->publicNote);
+        }
+        return 0;
     };
-    std::stable_sort(view.begin(), view.end(), less);
-    if (guildSortReverse()) std::reverse(view.begin(), view.end());
+    const auto keys = guildSortKeys();
+    std::stable_sort(view.begin(), view.end(), [&](const Member* a, const Member* b) {
+        for (const GuildSortKey& k : keys) {
+            const int o = order(k.key, a, b);
+            if (o != 0) return k.reverse ? o > 0 : o < 0;
+        }
+        return false;
+    });
     return view;
 }
 
@@ -400,99 +910,206 @@ std::vector<const game::GuildRosterMember*> guildRosterView(game::GameHandler* g
 /// calls SortWho with its field and nothing else, and FrameXML keeps no order
 /// of its own - so the headers and the sort dropdown were both inert.
 ///
-/// "group" is one of the fields the headers send and there is nothing here to
-/// answer it with: SMSG_WHO carries no party for the players it lists. It
-/// falls through to the name, which is the same order the column had before.
-std::string& whoSortField() { static std::string field = "name"; return field; }
-bool& whoSortReverse() { static bool rev = false; return rev; }
+/// The client keeps all seven keys in a stack, each with its own direction, and
+/// sorts by the first key that tells two rows apart. SortWho turns the first
+/// key round when it is asked again, or moves the asked key to the front with
+/// the direction it had. So the list starts in zone order, not the server's.
+enum class WhoKey { Zone, Level, Class, Group, Name, Race, Guild };
+struct WhoSortKey { WhoKey key; bool reverse; };
+std::array<WhoSortKey, 7>& whoSortKeys() {
+    static std::array<WhoSortKey, 7> keys = {{{WhoKey::Zone, false},  {WhoKey::Level, false},
+                                              {WhoKey::Class, false}, {WhoKey::Group, false},
+                                              {WhoKey::Name, false},  {WhoKey::Race, false},
+                                              {WhoKey::Guild, false}}};
+    return keys;
+}
+
+/// The client order for the names of zones, classes, races and guilds: without
+/// case first, then by case.
+int whoTextOrder(const std::string& a, const std::string& b) {
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+        const int ca = std::tolower(static_cast<unsigned char>(a[i]));
+        const int cb = std::tolower(static_cast<unsigned char>(b[i]));
+        if (ca != cb) return ca < cb ? -1 : 1;
+    }
+    if (a.size() != b.size()) return a.size() < b.size() ? -1 : 1;
+    return a.compare(b) < 0 ? -1 : a.compare(b) > 0 ? 1 : 0;
+}
 
 std::vector<const game::WhoEntry*> whoResultsView(game::GameHandler* gh) {
     std::vector<const game::WhoEntry*> view;
     if (!gh) return view;
     for (const auto& w : gh->getWhoResults()) view.push_back(&w);
-    const std::string& by = whoSortField();
-    auto less = [&](const game::WhoEntry* a, const game::WhoEntry* b) {
-        if (by == "level")      { if (a->level != b->level) return a->level < b->level; }
-        else if (by == "class") { if (a->classId != b->classId) return a->classId < b->classId; }
-        else if (by == "race")  { if (a->raceId != b->raceId) return a->raceId < b->raceId; }
-        else if (by == "guild") { if (a->guildName != b->guildName) return a->guildName < b->guildName; }
-        else if (by == "zone")  {
+    // One key's answer: below 0 for a first, 0 when it cannot tell them
+    // apart (a zone, class or race either row lacks is passed over; SMSG_WHO
+    // carries no group, so that key never tells).
+    const auto order = [&](WhoKey key, const game::WhoEntry* a, const game::WhoEntry* b) -> int {
+        switch (key) {
+        case WhoKey::Zone: {
             const std::string za = gh->getWhoAreaName(a->zoneId);
             const std::string zb = gh->getWhoAreaName(b->zoneId);
-            if (za != zb) return za < zb;
+            return za.empty() || zb.empty() ? 0 : whoTextOrder(za, zb);
         }
-        return a->name < b->name;
+        case WhoKey::Level:
+            return a->level == b->level ? 0 : a->level < b->level ? -1 : 1;
+        case WhoKey::Class: {
+            if (a->classId >= 12 || b->classId >= 12) return 0;
+            return whoTextOrder(localizedClassName(gh, a->classId, 2), localizedClassName(gh, b->classId, 2));
+        }
+        case WhoKey::Race: {
+            const std::string ra = localizedRaceName(gh, a->raceId, 2);
+            const std::string rb = localizedRaceName(gh, b->raceId, 2);
+            return ra.empty() || rb.empty() ? 0 : whoTextOrder(ra, rb);
+        }
+        case WhoKey::Name:   // By code point, with case
+            return a->name.compare(b->name) < 0 ? -1 : a->name.compare(b->name) > 0 ? 1 : 0;
+        case WhoKey::Guild:
+            return whoTextOrder(a->guildName, b->guildName);
+        case WhoKey::Group:
+            return 0;
+        }
+        return 0;
     };
-    std::stable_sort(view.begin(), view.end(), less);
-    if (whoSortReverse()) std::reverse(view.begin(), view.end());
+    const auto keys = whoSortKeys();
+    std::stable_sort(view.begin(), view.end(), [&](const game::WhoEntry* a, const game::WhoEntry* b) {
+        for (const WhoSortKey& k : keys) {
+            const int o = order(k.key, a, b);
+            if (o != 0) return k.reverse ? o > 0 : o < 0;
+        }
+        return false;
+    });
     return view;
 }
 
 }  // namespace
 
+void guildShowOfflineCVarSet(lua_State* L, bool show) {
+    // A change only - the roster sorted again and GUILD_ROSTER_UPDATE, when it
+    // holds anyone; the panel redraws from that.
+    if (show == guildShowOffline()) return;
+    guildShowOffline() = show;
+    if (auto* gh = getGameHandler(L); gh && !gh->getGuildRoster().members.empty())
+        gh->fireAddonEvent("GUILD_ROSTER_UPDATE", {});
+}
+
 // Declared in lua_api_helpers.hpp: the system API asks the same question and
 // had its own copy under another name.
+//
+// The index is the player's arena team slot (PLAYER_FIELD_ARENA_TEAM_INFO,
+// seven fields each, the team id first), as every client function that takes a
+// team index reads it.
 uint32_t arenaTeamIdAtIndex(game::GameHandler* gh, int index) {
-    if (!gh || index < 1) return 0;
-    const auto& teams = gh->getArenaTeamStats();
-    if (index > static_cast<int>(teams.size())) return 0;
-    return teams[static_cast<size_t>(index) - 1].teamId;
+    if (!gh || index < 1 || index > 3) return 0;
+    const uint16_t base = game::fieldIndex(game::UF::PLAYER_FIELD_ARENA_TEAM_INFO_1_1);
+    const auto me = gh->getEntityManager().getEntity(gh->getPlayerGuid());
+    if (!me || base == 0xFFFF) return 0;
+    return me->getField(static_cast<uint16_t>(base + (index - 1) * 7));
+}
+
+/// The arena team commands that take a team row and a name: a number and a
+/// string or the usage error, the name at most 48 characters, nothing sent for
+/// an empty one.
+template <typename Send>
+static int arenaTeamNameCommand(lua_State* L, const char* usage, Send send) {
+    if (!lua_isnumber(L, 1) || !lua_isstring(L, 2)) return luaL_error(L, "%s", usage);
+    const char* name = lua_tostring(L, 2);
+    if (!*name) return 0;
+    if (std::strlen(name) > 48) return luaL_error(L, "Name too long");
+    if (auto* gh = getGameHandler(L))
+        send(gh, arenaTeamIdAtIndex(gh, static_cast<int>(std::lround(lua_tonumber(L, 1)))), name);
+    return 0;
+}
+
+/// The raid member the roster has selected, by guid.
+static uint64_t& raidRosterSelection() {
+    static uint64_t guid = 0;
+    return guid;
+}
+
+/// ChannelSilenceAll and its pair: a channel that names nothing is left alone
+/// without a word; one that does is sent with the member, both strings or the
+/// usage error.
+static int channelSilenceAll(lua_State* L, bool silence, const char* fn) {
+    auto* gh = getGameHandler(L);
+    auto* chat = gh ? gh->getChatHandler() : nullptr;
+    if (!chat || !lua_isstring(L, 1) || chat->resolveChannelArg(lua_tostring(L, 1)).empty()) {
+        return 0;
+    }
+    if (!lua_isstring(L, 2)) return luaL_error(L, "Usage: %s(\"channel\", \"name\")", fn);
+    chat->channelSilenceAll(lua_tostring(L, 1), lua_tostring(L, 2), silence);
+    return 0;
 }
 
 // IsInGuild() → boolean
 static int lua_IsInGuild(lua_State* L) {
+    // The player's PLAYER_GUILDID, nothing else - what PLAYER_GUILD_UPDATE is
+    // raised on.
     auto* gh = getGameHandler(L);
-    lua_pushboolean(L, gh && gh->isInGuild());
+    luaPushOneOrNil(L, gh && gh->getEntityGuildId(gh->getPlayerGuid()) != 0);
     return 1;
 }
 
 // GetGuildInfo("player") → guildName, guildRankName, guildRankIndex
 static int lua_GetGuildInfoFunc(lua_State* L) {
+    // For any unit that is a player in a guild whose record is known - its
+    // name, the unit's rank name and rank index; else nil, nil, 0.
+    if (!lua_isstring(L, 1))
+        return luaL_error(L, "Usage: GetGuildInfo(\"unit\")");
     auto* gh = getGameHandler(L);
-    if (!gh || !gh->isInGuild()) { return luaReturnNil(L); }
-    lua_pushstring(L, gh->getGuildName().c_str());
-    // Get rank name for the player
-    const auto& roster = gh->getGuildRoster();
-    std::string rankName;
-    uint32_t rankIndex = 0;
-    for (const auto& m : roster.members) {
-        if (m.guid == gh->getPlayerGuid()) {
-            rankIndex = m.rankIndex;
-            const auto& rankNames = gh->getGuildRankNames();
-            if (rankIndex < rankNames.size()) rankName = rankNames[rankIndex];
-            break;
-        }
+    std::string unit(lua_tostring(L, 1));
+    toLowerInPlace(unit);
+    const uint64_t guid = gh ? resolveUnitGuid(gh, unit) : 0;
+    const auto entity = guid ? gh->getEntityManager().getEntity(guid) : nullptr;
+    // PLAYER_GUILDRANK, the word after PLAYER_GUILDID (UNIT_END + 3).
+    const uint16_t unitEnd = game::fieldIndex(game::UF::UNIT_END);
+    const uint16_t rankField = unitEnd != 0xFFFF ? static_cast<uint16_t>(unitEnd + 4) : 0xFFFF;
+    const uint32_t guildId = (entity && entity->getType() == game::ObjectType::PLAYER) ? gh->getEntityGuildId(guid) : 0;
+    const std::string name = guildId ? gh->lookupGuildName(guildId) : std::string();
+    if (name.empty()) {
+        // An unknown guild is asked for with the callback, one per call:
+        // PLAYER_GUILD_UPDATE for the unit's tokens when it comes.
+        if (guildId != 0) gh->askGuildInfoFor(guildId, guid);
+        lua_pushnil(L); lua_pushnil(L); lua_pushnumber(L, 0);
+        return 3;
     }
-    lua_pushstring(L, rankName.c_str());
-    lua_pushnumber(L, rankIndex);
+    const uint32_t rank = rankField != 0xFFFF ? entity->getField(rankField) : 0;
+    lua_pushstring(L, name.c_str());
+    lua_pushstring(L, gh->guildRankNameById(guildId, rank).c_str());
+    lua_pushnumber(L, rank);
     return 3;
 }
 
-// GetNumGuildMembers() → totalMembers, onlineMembers
+// GetNumGuildMembers(includeOffline) → the number of rows: every member when
+// asked for them or when the roster shows those offline, else those online -
+// one count, the one the panel loops 1..n over.
 static int lua_GetNumGuildMembers(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) { lua_pushnumber(L, 0); lua_pushnumber(L, 0); return 2; }
-    // The first count is how many rows there are to draw, so it has to be the
-    // filtered one: the panel loops 1..this and reads each index, and counting
-    // the whole roster while indexing a filtered view walked off the end of it.
-    // The second is how many of the guild are online, filtered or not, which is
-    // what the "N of M online" line means.
-    const auto view = guildRosterView(gh);
-    int online = 0;
-    for (const auto& m : gh->getGuildRoster().members)
-        if (m.online) online++;
-    lua_pushnumber(L, view.size());
-    lua_pushnumber(L, online);
-    return 2;
+    if (!gh) { return luaReturnZero(L); }
+    if (luaClientSwitchArg(L, 1, false)) lua_pushnumber(L, gh->getGuildRoster().members.size());
+    else lua_pushnumber(L, guildRosterView(gh).size());
+    return 1;
 }
 
-// GetGuildRosterInfo(index) → name, rank, rankIndex, level, class, zone, note, officerNote, online, status, classId
+// GetGuildRosterInfo(index) → name, rank, rankIndex, level, class, zone, note,
+// officerNote, online, status, classFileName: the usage line for a non-number;
+// the index rounded; past the roster (or before it) eleven values all the same
+// - nil, nil, 0, 0, five nils, "", nil.
 static int lua_GetGuildRosterInfo(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetGuildRosterInfo(index)");
     auto* gh = getGameHandler(L);
-    int index = static_cast<int>(luaL_checknumber(L, 1));
-    if (!gh || index < 1) { return luaReturnNil(L); }
+    const long index = std::lrint(lua_tonumber(L, 1));
     const auto view = guildRosterView(gh);
-    if (index > static_cast<int>(view.size())) { return luaReturnNil(L); }
+    if (!gh || index < 1 || index > static_cast<long>(view.size())) {
+        lua_pushnil(L);
+        lua_pushnil(L);
+        lua_pushnumber(L, 0);
+        lua_pushnumber(L, 0);
+        for (int i = 0; i < 5; ++i) lua_pushnil(L);
+        lua_pushstring(L, "");
+        lua_pushnil(L);
+        return 11;
+    }
     const auto& m = *view[static_cast<size_t>(index) - 1];
 
     lua_pushstring(L, m.name.c_str());                      // 1: name
@@ -501,14 +1118,28 @@ static int lua_GetGuildRosterInfo(lua_State* L) {
         ? rankNames[m.rankIndex].c_str() : "");              // 2: rank name
     lua_pushnumber(L, m.rankIndex);                          // 3: rankIndex
     lua_pushnumber(L, m.level);                              // 4: level
-    lua_pushstring(L, m.classId < 12 ? kLuaClasses[m.classId] : "Unknown"); // 5: class
-    std::string zone;
-    if (m.zoneId != 0 && m.online) zone = gh->getWhoAreaName(m.zoneId);
-    lua_pushstring(L, zone.c_str());                         // 6: zone
+    // 5: the class's name for the member's gender, nil for a class without a
+    // row.
+    const std::string className = m.classId < 12 ? localizedClassName(gh, m.classId, m.gender) : std::string();
+    if (className.empty()) lua_pushnil(L);
+    else lua_pushstring(L, className.c_str());
+    // 6: the zone the roster gives (+0x44, AreaTable), for a member offline
+    // as well - where they were last - nil when it has no name.
+    const std::string zone = m.zoneId != 0 ? gh->getWhoAreaName(m.zoneId) : std::string();
+    if (zone.empty()) lua_pushnil(L);
+    else lua_pushstring(L, zone.c_str());
     lua_pushstring(L, m.publicNote.c_str());                 // 7: note
     lua_pushstring(L, m.officerNote.c_str());                // 8: officerNote
-    lua_pushboolean(L, m.online);                            // 9: online
-    lua_pushnumber(L, 0);                                    // 10: status (0=online, 1=AFK, 2=DND)
+    luaPushOneOrNil(L, m.online);                            // 9: online, 1 or nil
+    // 10: status - CHAT_FLAG_DND for busy (0x04), CHAT_FLAG_AFK for away
+    // (0x02), else the empty string.
+    constexpr uint8_t kAway = 0x02, kBusy = 0x04;
+    if (m.statusFlags & kBusy)
+        lua_pushstring(L, game::interfaceString("CHAT_FLAG_DND", "<DND>").c_str());
+    else if (m.statusFlags & kAway)
+        lua_pushstring(L, game::interfaceString("CHAT_FLAG_AFK", "<AFK>").c_str());
+    else
+        lua_pushstring(L, "");
     // The uppercase token, not the id. This position is classFileName and it
     // is a key, not a number:
     //
@@ -542,33 +1173,78 @@ static int lua_GetGuildRosterMOTD(lua_State* L) {
     return 1;
 }
 
+/// The rows of one contact list, in the order the client's own array holds them.
+///
+/// The client keeps a separate fifty-row array per list in its contact store -
+/// ignore at +0xd490, mute at +0xd7c0 - and every change to either ends in the
+/// same qsort with the same comparator, for the ignore array and for the mute
+/// array alike. That comparator
+/// resolves each row's name record and compares the "%s-%s" display names,
+/// putting a row whose record cannot be found after the rows that have one and
+/// the empty slots after those. It is a byte compare; folding the case here
+/// cannot disagree with it for the capitalised names a realm hands out.
+///
+/// The order is not decorative. GetIgnoreName and GetMuteName index it,
+/// GetSelectedIgnore and GetSelectedMute answer a position in it, and
+/// IgnoreList_Update draws a row from one and unmutes the player named by the
+/// other - so the index and the name have to come out of one order, or the
+/// button takes a different player off the list than the row it was clicked on.
+static std::vector<const game::ContactEntry*> contactRows(game::GameHandler* gh, uint32_t listMask) {
+    std::vector<const game::ContactEntry*> rows;
+    if (!gh) return rows;
+    for (const auto& c : gh->getContacts())
+        if (c.flags & listMask) rows.push_back(&c);
+    std::stable_sort(rows.begin(), rows.end(),
+                     [](const game::ContactEntry* a, const game::ContactEntry* b) {
+        // A row with no name yet sorts last, and two of them keep the order the
+        // realm sent them in - which is what stable_sort is for here.
+        if (a->name.empty() != b->name.empty()) return !a->name.empty();
+        std::string la = a->name, lb = b->name;
+        toLowerInPlace(la); toLowerInPlace(lb);
+        return la < lb;
+    });
+    return rows;
+}
+
+static std::vector<const game::ContactEntry*> ignoredRows(game::GameHandler* gh) {
+    return contactRows(gh, 0x2);
+}
+static std::vector<const game::ContactEntry*> mutedRows(game::GameHandler* gh) {
+    return contactRows(gh, 0x4);
+}
+
 // GetNumIgnores() → count
 static int lua_GetNumIgnores(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnZero(L); }
-    int count = 0;
-    for (const auto& c : gh->getContacts())
-        if (c.isIgnored()) count++;
-    lua_pushnumber(L, count);
+    lua_pushnumber(L, static_cast<lua_Number>(ignoredRows(getGameHandler(L)).size()));
     return 1;
 }
 
-// GetIgnoreName(index) → name
-static int lua_GetIgnoreName(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    int index = static_cast<int>(luaL_checknumber(L, 1));
-    if (!gh || index < 1) { return luaReturnNil(L); }
-    int found = 0;
-    for (const auto& c : gh->getContacts()) {
-        if (!c.isIgnored()) continue;
-        if (++found == index) {
-            lua_pushstring(L, c.name.c_str());
-            return 1;
-        }
+// GetIgnoreName(index) → name, one-based into that sorted array.
+//
+// "UNKNOWN" rather than nil for what cannot be answered: the client checks the
+// index against the array, and an index outside it, a row with nothing in it,
+// and a row whose name record the client never got an answer for all reach the
+// same tail - "UNKNOWN" pushed. GetMuteName's function ends the
+// same way. A missing argument is the one thing that answers nothing: the
+// client prints "Usage: GetIgnoreName(index)" and returns no values.
+/// The name at a one-based index into one half of the contact store, which is
+/// what GetIgnoreName and GetMuteName both do - the two client functions are
+/// the same walk over the same sorted array with a different mask, right down
+/// to their tails, so this is one function and the two bindings name the mask.
+static int pushContactNameAt(lua_State* L, uint32_t listMask) {
+    // Rounded to nearest as the client reads it (fistp).
+    const int index = static_cast<int>(std::lrint(luaL_optnumber(L, 1, 0)));
+    const auto rows = contactRows(getGameHandler(L), listMask);
+    if (index >= 1 && index <= static_cast<int>(rows.size()) && !rows[index - 1]->name.empty()) {
+        const auto& name = rows[index - 1]->name;
+        lua_pushlstring(L, name.data(), name.size());
+    } else {
+        lua_pushstring(L, game::interfaceString("UNKNOWN", "Unknown").c_str());
     }
-    lua_pushnil(L);
     return 1;
 }
+
+static int lua_GetIgnoreName(lua_State* L) { return pushContactNameAt(L, 0x2); }
 
 // --- Talent API ---
 
@@ -592,34 +1268,6 @@ static int lua_BNZero(lua_State* L)  { lua_pushnumber(L, 0.0); return 1; }
 static int lua_BNFalse(lua_State* L) { lua_pushboolean(L, 0); return 1; }
 static int lua_BNNothing(lua_State* L) { (void)L; return 0; }
 
-/// n nils, for the row readers. Each is asked for a row of a list that is
-/// empty, so the count of values matters and none of them does.
-template <int N>
-static int lua_BNNilRow(lua_State* L) {
-    for (int i = 0; i < N; ++i) lua_pushnil(L);
-    return N;
-}
-
-/// BNGetNumFOF() → total, online. Two, because both are read.
-static int lua_BNTwoZeros(lua_State* L) {
-    lua_pushnumber(L, 0.0);
-    lua_pushnumber(L, 0.0);
-    return 2;
-}
-
-/// BNGetCustomMessageTable(t) → t, online broadcasts, offline broadcasts.
-///
-/// The two counts go straight into the scroll height arithmetic, so they have
-/// to be numbers rather than nil. The table is handed back as it came: the
-/// caller keeps it between calls and replaces it with a fresh one on nil.
-static int lua_BNCustomMessageTable(lua_State* L) {
-    if (lua_istable(L, 1)) lua_pushvalue(L, 1);
-    else                   lua_newtable(L);
-    lua_pushnumber(L, 0.0);
-    lua_pushnumber(L, 0.0);
-    return 3;
-}
-
 static int lua_BNGetNumFriends(lua_State* L) {
     lua_pushnumber(L, 0.0);
     lua_pushnumber(L, 0.0);
@@ -627,7 +1275,40 @@ static int lua_BNGetNumFriends(lua_State* L) {
 }
 
 
-// GetAutoCompleteResults(text, include, exclude, max, cursorPos) → names
+// Three string walks over *characters* rather than bytes, because a cursor
+// position and the offsets around it are counted in characters in the client:
+// one counts the lead bytes, one steps n characters, and both
+// stop at the end of the string instead of running past it. Names here are
+// player names, which are ASCII apart from accented letters - a two-byte
+// sequence counted as one is what such a name costs in the client too.
+static size_t utf8Characters(const std::string& s) {
+    size_t chars = 0;
+    for (char c : s)
+        if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) ++chars;
+    return chars;
+}
+
+/// The byte at character number `chars`.
+static size_t utf8ByteAt(const std::string& s, size_t chars) {
+    size_t seen = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (seen == chars) return i;
+        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) ++seen;
+    }
+    return s.size();
+}
+
+/// Where the character after the one at `i` begins - the client takes the same
+/// step.
+static size_t utf8After(const std::string& s, size_t i) {
+    do {
+        ++i;
+    } while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80);
+    return i;
+}
+
+// GetAutoCompleteResults(text, include, exclude, max [, cursorPos [, allowFullMatch]])
+//   → names
 //
 // What the box under a whisper or a mail address offers as you type. Returns
 // the names themselves, one value each, because AutoComplete_UpdateResults
@@ -636,33 +1317,115 @@ static int lua_BNGetNumFriends(lua_State* L) {
 // The sources are the ones this client actually knows: the group, the guild
 // roster and the friends list. Battle.net has none here, so its flag matches
 // nothing rather than pretending.
+//
+// The client tests all four leading arguments before it reads any of them - a
+// text it can take a string from and three numbers - and answers the literal
+// below otherwise. The two optional ones are optional in the same call: absent
+// is a value, not an error.
+//
+// cursorPos is a **character** offset, not a byte one, and the binding clamps
+// it: absent, negative, or past the end of the text all read as the end. What
+// it does with it is behind the CVar autoCompleteWhenEditingFromCenter, and
+// picks between a plain prefix match of the whole text and the one below. That
+// CVar is one of the names this client registers and never acts on, so the on
+// branch is the only one reachable here - as is the other one of those three,
+// whose setter lets a player turn the include and exclude masks off entirely
+// (the completion tests them only while it is on). Off would answer every name the text
+// completes regardless of where it is known from; that is not implemented, and
+// the mask question is asked here whatever the CVar says.
+//
+// allowFullMatch is read for truth - nil off, anything else as Lua sees it -
+// and decides whether a name that equals the text is a result. Without it such
+// a name is dropped, since there is nothing left to complete, which is why
+// chatframe.lua:4125 passes 1 to ask whether a typed name exists at all.
 static int lua_GetAutoCompleteResults(lua_State* L) {
+    if (!lua_isstring(L, 1) || !lua_isnumber(L, 2) || !lua_isnumber(L, 3) ||
+        !lua_isnumber(L, 4))
+        return luaL_error(L,
+            "Usage: GetAutoCompleteResults(text, includeBitField, excludeBitField, "
+            "numReturns[, cursorPosition[, allowFullMatch]])");
     auto* gh = getGameHandler(L);
-    std::string prefix = luaL_optstring(L, 1, "");
-    const uint32_t include = static_cast<uint32_t>(luaL_optnumber(L, 2, 0xFFFFFFFFu));
-    const uint32_t exclude = static_cast<uint32_t>(luaL_optnumber(L, 3, 0));
-    const int wanted = static_cast<int>(luaL_optnumber(L, 4, 5));
+    const std::string text = luaL_checkstring(L, 1);
+    const uint32_t include = static_cast<uint32_t>(luaToClientInt(L, 2));
+    const uint32_t exclude = static_cast<uint32_t>(luaToClientInt(L, 3));
+    const int wanted = luaToClientInt(L, 4);
     if (!gh || wanted <= 0) return 0;
+    const bool allowFullMatch = lua_toboolean(L, 6) != 0;
+    const size_t textChars = utf8Characters(text);
+    size_t cursor = textChars;
+    if (lua_isnumber(L, 5)) {
+        const int typed = luaToClientInt(L, 5);
+        if (typed >= 0 && static_cast<size_t>(typed) <= textChars)
+            cursor = static_cast<size_t>(typed);
+    }
 
     constexpr uint32_t kInGroup = 0x01, kInGuild = 0x02, kFriend = 0x04, kOnline = 0x20;
 
-    auto lower = [](std::string v) {
-        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return v;
+    // Every comparison below is case-blind: the client folds as it walks - whose
+    // table turns a à into an A among the rest, so this ASCII half is narrower
+    // than the client's. It is the same fold the rest of this file uses, and it
+    // changes no byte's length, which is what lets the character offsets be taken
+    // on the folded copies rather than the originals.
+    auto fold = [](const std::string& v) {
+        std::string out = v;
+        for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return out;
     };
-    const std::string want = lower(prefix);
+    const std::string foldedText = fold(text);
+    const size_t textCut = utf8ByteAt(foldedText, cursor);
+
+    // The client match test on one name. Its other two tests - the flag mask
+    // and "is this me" - are settled over the names themselves below.
+    auto completes = [&](const std::string& name) {
+        const std::string folded = fold(name);
+        // A name equal to the whole text is not a result unless the caller asked
+        // for those: the client compares the two whole strings first and
+        // returns no for them when the flag is clear.
+        if (!allowFullMatch && folded == foldedText) return false;
+        if (cursor == textChars) {
+            // Nothing after the cursor to place anywhere, so the whole text has
+            // to be the name's beginning - and that is true of an exactly equal
+            // name too, which the client answers yes for rather than
+            // running the search below with nothing to search for.
+            return folded.compare(0, foldedText.size(), foldedText) == 0;
+        }
+        // Editing from the middle of the text: the name has to carry the text up
+        // to the cursor as its own beginning, and the rest of the text - the part
+        // the player has already typed past the cursor - has to turn up again at
+        // or after the cursor inside the name. A name shorter than the text is
+        // out before any of that, and the search runs from the cursor for
+        // as many starts as the name has left over, one character at a time.
+        const size_t nameChars = utf8Characters(folded);
+        if (textChars > nameChars) return false;
+        const size_t nameCut = utf8ByteAt(folded, cursor);
+        if (folded.compare(0, nameCut, foldedText, 0, textCut) != 0) return false;
+        const size_t tail = foldedText.size() - textCut;
+        for (size_t at = nameCut, steps = nameChars - (textChars - cursor) - cursor;
+             steps; --steps, at = utf8After(folded, at)) {
+            if (folded.compare(at, tail, foldedText, textCut) == 0) return true;
+        }
+        return false;
+    };
 
     // One name may be a guildmate and a friend both, so what it is comes first
     // and the flags are merged before anything is decided about it.
     std::map<std::string, uint32_t> byName;
+    const uint64_t self = gh->getPlayerGuid();
     auto note = [&](const std::string& name, uint32_t flag, bool online) {
         if (name.empty()) return;
-        if (!want.empty() && lower(name).compare(0, want.size(), want) != 0) return;
+        if (!completes(name)) return;
         byName[name] |= flag | (online ? kOnline : 0u);
     };
 
-    for (const auto& mbr : gh->getPartyData().members) note(mbr.name, kInGroup, mbr.isOnline != 0);
-    for (const auto& mbr : gh->getGuildRoster().members) note(mbr.name, kInGuild, mbr.online);
+    // The local player is never a completion. The client compares the name
+    // node's presence identity against the player's own; the guid is the same
+    // identity here, and it is what both of the lists below carry.
+    for (const auto& mbr : gh->getPartyData().members)
+        if (mbr.guid != self) note(mbr.name, kInGroup, mbr.isOnline != 0);
+    // The guild's names are the completion's own, not the last roster alone.
+    gh->forEachGuildCompletionName([&](const std::string& name, uint64_t guid, bool online) {
+        if (guid != self) note(name, kInGuild, online);
+    });
     for (const auto& c : gh->getContacts()) {
         if (c.isFriend()) note(c.name, kFriend, c.isOnline());
     }
@@ -671,6 +1434,12 @@ static int lua_GetAutoCompleteResults(lua_State* L) {
     // from a guild roster, which can be a thousand. Room first - pushing past
     // the stack top corrupts the heap rather than raising.
     if (!lua_checkstack(L, wanted + 1)) return 0;
+    // The client asks the flag question first and the match question
+    // after, in one walk that stops once numReturns names are pushed; here the
+    // match went first and the flags come last, over the merged list. Same names
+    // either way, and the order is this map's - the client's list is by name
+    // as well, and its third CVar (autoCompleteResortNamesOnRecency) can put the
+    // ones the player picked lately in front, which is state nothing here keeps.
     int pushed = 0;
     for (const auto& [name, flags] : byName) {
         if (pushed >= wanted) break;
@@ -685,15 +1454,37 @@ static int lua_GetAutoCompleteResults(lua_State* L) {
 
 
 /// Which row the friends and ignore lists have selected. The client has no
-/// opinion about either; they are what the player last clicked.
-static int& selectedFriend() { static int v = 0; return v; }
-static int& selectedIgnore() { static int v = 0; return v; }
+/// opinion about either; they are what the player last clicked. The selected
+/// friend and ignore, by guid so the selection follows the entry when the list
+/// reorders.
+static uint64_t& selectedFriendGuid() { static uint64_t v = 0; return v; }
+static uint64_t& selectedIgnoreGuid() { static uint64_t v = 0; return v; }
+/// The n-th contact (from 1) with that flag, or null.
+static const game::ContactEntry* contactAt(game::GameHandler* gh, uint32_t flag, int index) {
+    if (!gh || index < 1) return nullptr;
+    int n = 0;
+    for (const auto& c : gh->getContacts())
+        if ((c.flags & flag) && ++n == index) return &c;
+    return nullptr;
+}
+/// Where a guid sits in that list, from 1; 0 for nowhere.
+static int contactIndexOf(game::GameHandler* gh, uint32_t flag, uint64_t guid) {
+    if (!gh || guid == 0) return 0;
+    int n = 0;
+    for (const auto& c : gh->getContacts()) {
+        if (!(c.flags & flag)) continue;
+        ++n;
+        if (c.guid == guid) return n;
+    }
+    return 0;
+}
 
 // SendSystemMessage(text) - put a line in the chat as the client itself would
+/// SendSystemMessage("message"): a string or the usage error, then a system
+/// line - an empty one too.
 static int lua_SendSystemMessage(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    const char* msg = luaL_optstring(L, 1, "");
-    if (gh && msg && *msg) gh->addSystemChatMessage(msg);
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: SendSystemMessage(\"message\")");
+    if (auto* gh = getGameHandler(L)) gh->addSystemChatMessage(lua_tostring(L, 1));
     return 0;
 }
 
@@ -704,11 +1495,20 @@ static int lua_SendSystemMessage(lua_State* L) {
 // getting it backwards would remove the friend the player was trying to add.
 static int lua_AddOrRemoveFriend(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const std::string name = luaL_optstring(L, 1, "");
+    // T508: only a missing name is nothing; '' walks the list like any other
+    // and, matching no named row, is added.
+    const char* arg = lua_tostring(L, 1);
+    if (!gh || !arg) return 0;
+    const std::string name = arg;
     const std::string note = luaL_optstring(L, 2, "");
-    if (!gh || name.empty()) return 0;
+    // A friend whose name matches without case is removed, else the name is
+    // added.
+    std::string wanted = name;
+    toLowerInPlace(wanted);
     for (const auto& c : gh->getContacts()) {
-        if (c.isFriend() && c.name == name) { gh->removeFriend(name); return 0; }
+        std::string have = c.name;
+        toLowerInPlace(have);
+        if (c.isFriend() && !have.empty() && have == wanted) { gh->removeFriend(c.name); return 0; }
     }
     gh->addFriend(name, note);
     return 0;
@@ -716,10 +1516,16 @@ static int lua_AddOrRemoveFriend(lua_State* L) {
 
 static int lua_AddOrDelIgnore(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const std::string name = luaL_optstring(L, 1, "");
-    if (!gh || name.empty()) return 0;
+    const char* arg = lua_tostring(L, 1);   // T508: nil only is nothing
+    if (!gh || !arg) return 0;
+    const std::string name = arg;
+    // The same match without case.
+    std::string wanted = name;
+    toLowerInPlace(wanted);
     for (const auto& c : gh->getContacts()) {
-        if (c.isIgnored() && c.name == name) { gh->removeIgnore(name); return 0; }
+        std::string have = c.name;
+        toLowerInPlace(have);
+        if (c.isIgnored() && !have.empty() && have == wanted) { gh->removeIgnore(c.name); return 0; }
     }
     gh->addIgnore(name);
     return 0;
@@ -732,8 +1538,19 @@ static int lua_AddOrDelIgnore(lua_State* L) {
 // DUEL_REQUESTED, and StaticPopup draws them. None of the buttons did anything,
 // because the functions behind them were never bound - so an invitation could
 // be seen and not taken.
+/// The role mask InviteUnit and AcceptGroup read from three flags at `first`:
+/// tank 2, healer 4, damage 8.
+static uint32_t groupRolesArg(lua_State* L, int first) {
+    uint32_t roles = 0;
+    if (luaClientSwitchArg(L, first, false)) roles |= 2;
+    if (luaClientSwitchArg(L, first + 1, false)) roles |= 4;
+    if (luaClientSwitchArg(L, first + 2, false)) roles |= 8;
+    return roles;
+}
+
+/// AcceptGroup([tank, healer, damage]): the role mask in the acceptance.
 static int lua_AcceptGroup(lua_State* L) {
-    if (auto* gh = getGameHandler(L)) gh->acceptGroupInvite();
+    if (auto* gh = getGameHandler(L)) gh->acceptGroupInvite(groupRolesArg(L, 1));
     return 0;
 }
 static int lua_DeclineGroup(lua_State* L) {
@@ -781,50 +1598,59 @@ namespace {
 
 /// Give or take raid assistant for the group member with this name.
 ///
+/// These two are the same shape as PromoteToLeader: a string for the
+/// first argument or the Usage line of whichever verb it is, then the name
+/// resolver with the verb's exactMatch flag - which the only caller,
+/// unitpopup.lua, sets because it hands over a whole name.
+///
 /// Names are how the unit popup identifies people here, and the group roster is
 /// the only name-to-guid map this client keeps - which is enough, because only
-/// a group member can be an assistant.
+/// a group member can be an assistant. It used to be searched case-fully, so a
+/// menu name whose capitalisation differed from the roster's chose nobody.
 static void setGroupAssistantByName(lua_State* L, bool apply) {
     auto* gh = getGameHandler(L);
-    const char* who = luaL_optstring(L, 1, "");
-    if (!gh || !who || !*who) return;
-    for (const auto& m : gh->getPartyData().members) {
-        if (m.name != who) continue;
-        gh->setGroupAssistant(m.guid, apply);
-        return;
-    }
+    if (!gh) return;
+    if (!lua_isstring(L, 1))
+        luaL_error(L, apply ? "Usage: PromoteToAssistant(name)"
+                            : "Usage: DemoteAssistant(name)");
+    const std::string who(lua_tostring(L, 1));
+    if (who.empty()) return;   // a zero-length text scores every candidate
+    if (const uint64_t guid =
+            resolveGroupMember(gh, who, lua_toboolean(L, 2) != 0))
+        gh->setGroupAssistant(guid, apply);
 }
 
 
-/// Which guild roster row is selected. Panel state with no counterpart in the
-/// game, so it lives here - the same shape as selectedFriend and selectedSkill.
-///
-/// The getter answered a flat zero and the setter forgot, which is what killed
-/// note editing: every dialog that edits a note reads the selection to know
-/// whose note it is, and index zero is nobody.
-int& selectedGuildRosterRow() { static int row = 0; return row; }
-
-/// The name in a guild roster row, or empty. The note calls take an index and
-/// the client's own verbs take a name, so this is where the two meet.
-std::string guildRosterNameAt(game::GameHandler* gh, int index) {
-    if (!gh || index < 1) return {};
-    const auto view = guildRosterView(gh);
-    if (index > static_cast<int>(view.size())) return {};
-    return view[static_cast<size_t>(index) - 1]->name;
+/// The selected guild member, as its guid. Every dialog that edits a note reads
+/// the selection to know whose note it is.
+RowSelection<uint64_t>& selectedGuildMember() {
+    static RowSelection<uint64_t> selected;
+    return selected;
 }
+uint64_t guildMemberKey(const game::GuildRosterMember* m) { return m ? m->guid : 0; }
 
 /// Whether the player has opted out of loot rolls. The server is told and
 /// keeps the real state; nothing sends it back, so it is remembered here for
 /// the menu that shows a tick beside it.
 bool& optOutOfLoot() { static bool out = false; return out; }
 
-/// Which row the panel has selected. The client has no opinion - it is what
-/// the player last clicked - so it lives here rather than being invented.
-int& selectedFaction() {
-    static int selected = 1;
+/// The selected faction, as its id.
+RowSelection<uint32_t>& selectedFaction() {
+    static RowSelection<uint32_t> selected;
     return selected;
 }
+uint32_t factionRowKey(const game::GameHandler::ReputationRow& row) { return row.factionId; }
 
+}  // namespace
+
+namespace {
+/// A unit token's unit's name, else the argument as given.
+std::string unitOrNameArg(lua_State* /*L*/, game::GameHandler* gh, const char* arg) {
+    return unitOrName(arg ? arg : "", [gh](const std::string& token) -> std::string {
+        const uint64_t guid = resolveUnitGuid(gh, token);
+        return guid != 0 ? gh->lookupName(guid) : std::string();
+    });
+}
 }  // namespace
 
 // --- Gossip quest lists ---
@@ -839,22 +1665,53 @@ namespace {
 /// Daily quests take a different icon in the list. Protocol-defined, WotLK.
 constexpr uint32_t kQuestFlagsDaily = 0x1000;
 
-bool gossipQuestIsAvailable(uint32_t icon)   { return icon == 2 || icon == 7 || icon == 8; }
-bool gossipQuestIsCompletable(uint32_t icon) { return icon == 5 || icon == 6 || icon == 10; }
-bool gossipQuestIsIncomplete(uint32_t icon)  { return icon == 3 || icon == 4; }
+/// "Show me this NPC's window even when there is one thing to click." Bit 27 of
+/// the creature type flags - `>> 0x1b & 1` of the flag dword at +0xc of the
+/// record the client hangs off the unit at +0x964 (one of a family of such
+/// getters). Named here rather than spelled out at the one use because the
+/// number is the whole answer and the reason is the comment.
+constexpr uint32_t kTypeFlagForceGossip = 0x08000000;
+
+bool gossipQuestIsAvailable(uint32_t icon) { return game::gossip_quest::listIsAvailable(icon); }
 /// Taken already, finished or not - which is one list in the gossip window.
-bool gossipQuestIsActive(uint32_t icon) {
-    return gossipQuestIsIncomplete(icon) || gossipQuestIsCompletable(icon);
+bool gossipQuestIsActive(uint32_t icon) { return game::gossip_quest::listIsActive(icon); }
+
+/// Whether a taken quest of the list is ready to hand in: the yellow "?"
+/// rather than the grey one. A 3.3.5 server sends the same icon for both, so
+/// the quest log's complete flag decides (gossip_quest_status.hpp).
+bool gossipQuestIsComplete(game::GameHandler* gh, const game::GossipQuestItem& q) {
+    // The quest's place in the log, none for one not there, and then the
+    // log's two share tests, either of which will do -
+    // the icon is not asked. A quest with nothing to do but hand it in is
+    // ready whatever its slot's complete bit says.
+    if (!gh) return false;
+    for (const auto& entry : gh->getQuestLog()) {
+        if (entry.questId == q.questId) return game::questReadyToHandIn(entry);
+    }
+    return false;
+}
+
+/// Which list a quest index means: the gossip window's (GetGossip*,
+/// SelectGossip*) or the quest frame's greeting list (GetNumAvailableQuests,
+/// GetAvailableTitle, SelectAvailableQuest...). The client keeps the latter in its
+/// own tables, which SMSG_QUESTGIVER_QUEST_LIST alone writes and which outlive
+/// the window and any gossip after it (QuestFrameTexts::greetingQuests).
+enum class QuestList { Gossip, Greeting };
+
+const std::vector<game::GossipQuestItem>& questListOf(game::GameHandler* gh, QuestList list) {
+    return list == QuestList::Greeting ? gh->questFrameTexts().greetingQuests
+                                       : gh->gossipTables().quests;
 }
 
 /// The i-th quest of one kind, or null past the end. One walk shared by
 /// everything that indexes these lists, so they cannot disagree about which
 /// quest is second.
-const game::GossipQuestItem* gossipQuestAt(lua_State* L, bool available, int index) {
+const game::GossipQuestItem* gossipQuestAt(lua_State* L, bool available, int index,
+                                           QuestList list = QuestList::Greeting) {
     auto* gh = getGameHandler(L);
     if (!gh || index < 1) return nullptr;
     int seen = 0;
-    for (const auto& q : gh->getCurrentGossip().quests) {
+    for (const auto& q : questListOf(gh, list)) {
         const bool matches = available ? gossipQuestIsAvailable(q.questIcon)
                                        : gossipQuestIsActive(q.questIcon);
         if (matches && ++seen == index) return &q;
@@ -862,33 +1719,74 @@ const game::GossipQuestItem* gossipQuestAt(lua_State* L, bool available, int ind
     return nullptr;
 }
 
-int countGossipQuests(lua_State* L, bool available) {
+/// Which IsActiveQuestTrivial and IsAvailableQuestTrivial ask: a quest level
+/// (not -1) more than the table the client allows for the player's level / 5
+/// below it - 8 from level 100 - is grey. A row that is not there counts as
+/// level 0.
+static bool greetingQuestIsTrivial(game::GameHandler* gh, int questLevel) {
+    return gh && game::triviality::questIsGrey(static_cast<int>(gh->getPlayerLevel()), questLevel);
+}
+
+/// IsActiveQuestTrivial / IsAvailableQuestTrivial: the greeting's quest at the
+/// index, 1 or nil.
+template <bool Available>
+static int lua_GreetingQuestTrivial(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, Available ? "Usage: IsAvailableQuestTrivial(index)"
+                                       : "Usage: IsActiveQuestTrivial(index)");
+    const auto* q = gossipQuestAt(L, Available, static_cast<int>(lua_tonumber(L, 1)));
+    if (greetingQuestIsTrivial(getGameHandler(L), q ? q->questLevel : 0)) lua_pushnumber(L, 1);
+    else lua_pushnil(L);
+    return 1;
+}
+
+/// GetAvailableLevel / GetActiveLevel: the greeting's quest's level at the
+/// index, 0 past the list.
+template <bool Available>
+static int lua_GreetingQuestLevel(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, Available ? "Usage: GetGetAvailableLevel(index)"
+                                       : "Usage: GetGetActiveLevel(index)");
+    const auto* q = gossipQuestAt(L, Available, static_cast<int>(lua_tonumber(L, 1)));
+    lua_pushnumber(L, q ? q->questLevel : 0);
+    return 1;
+}
+
+int countGossipQuests(lua_State* L, bool available, QuestList list) {
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
     int n = 0;
-    for (const auto& q : gh->getCurrentGossip().quests) {
+    for (const auto& q : questListOf(gh, list)) {
         if (available ? gossipQuestIsAvailable(q.questIcon)
                       : gossipQuestIsActive(q.questIcon)) ++n;
     }
     return n;
 }
 
+/// GetAvailableTitle(index) -> title; GetActiveTitle(index) -> title,
+/// isComplete. QuestFrameGreetingPanel_OnShow reads the second value of the
+/// active one to choose the yellow "?" over the grey: returned alone, the
+/// title left every quest there drawn as unfinished.
 int pushGossipQuestTitle(lua_State* L, bool available) {
     const int index = static_cast<int>(luaL_checknumber(L, 1));
     const auto* q = gossipQuestAt(L, available, index);
-    lua_pushstring(L, q ? q->title.c_str() : "");
-    return 1;
+    // Past the end the title is nil, not "".
+    if (q) lua_pushstring(L, q->title.c_str());
+    else lua_pushnil(L);
+    if (available) return 1;
+    lua_pushboolean(L, q && gossipQuestIsComplete(getGameHandler(L), *q) ? 1 : 0);
+    return 2;
 }
 
 /// Index into whichever of the two lists the caller means, then ask for that
 /// quest by id - the position in the filtered list is not the position in the
 /// packet, so the id is the only thing safe to send.
-int selectGossipQuestAt(lua_State* L, bool available) {
+int selectGossipQuestAt(lua_State* L, bool available, QuestList list) {
     auto* gh = getGameHandler(L);
     const int index = static_cast<int>(luaL_checknumber(L, 1));
     if (!gh || index < 1) return 0;
     int seen = 0;
-    for (const auto& q : gh->getCurrentGossip().quests) {
+    for (const auto& q : questListOf(gh, list)) {
         const bool matches = available ? gossipQuestIsAvailable(q.questIcon)
                                        : gossipQuestIsActive(q.questIcon);
         if (!matches) continue;
@@ -914,13 +1812,54 @@ static int lua_GetGMTicket(lua_State* L) {
 }
 
 // NewGMTicket(text, needResponse) → opens one
+// NewGMTicket(ticketDescription, needResponse)
+//
+// needResponse is the whole second half of the request: the client forwards it
+// to the sender, which writes `1 + (needResponse ? 0x10: 0)` after the text
+// (see GmTicketCreatePacket), so the three buttons that set it - "have me
+// contacted", "don't contact me", and the default - are three different tickets
+// on the wire. It used to be read and thrown away, with the packet saying 1,
+// which is what "no reply wanted" looks like: the checkbox decided nothing.
+//
+// The client checks the arguments *before* the taint gate, and it wants that
+// argument to be a boolean: the client answers argument 2's type tag, and
+// anything other than boolean raises the Usage line and sends nothing. The help
+// frame always passes a boolean (helpframe.lua:43 starts it at true and its
+// three buttons set true or false), so insisting costs nothing and matches what
+// the client does to anything else.
+/// A ticket's text as the client takes it, for NewGMTicket and UpdateGMTicket
+/// alike: no more than 500 characters (UTF-8 lead bytes counted) -
+/// ERR_TICKET_TEXT_TOO_LONG - and something besides spaces, tabs and line
+/// breaks - ERR_TICKET_NO_TEXT.
+static bool gmTicketTextAllowed(game::GameHandler* gh, const char* text) {
+    size_t chars = 0;
+    bool blank = true;
+    for (const char* c = text; *c; ++c) {
+        if ((static_cast<unsigned char>(*c) & 0xC0u) != 0x80u) ++chars;
+        if (*c != ' ' && *c != '\t' && *c != '\r' && *c != '\n') blank = false;
+    }
+    if (chars > 500) {
+        gh->playGameErrorSound("ERR_TICKET_TEXT_TOO_LONG");
+        gh->addUIError(game::interfaceString("ERR_TICKET_TEXT_TOO_LONG", "Your ticket text is too long."));
+        return false;
+    }
+    if (blank) {
+        gh->playGameErrorSound("ERR_TICKET_NO_TEXT");
+        gh->addUIError(game::interfaceString("ERR_TICKET_NO_TEXT", "You must enter text for your ticket."));
+        return false;
+    }
+    return true;
+}
+
 static int lua_NewGMTicket(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
     const char* text = luaL_checkstring(L, 1);
-    // needResponse is not carried by the packet this client sends, so it is
-    // read and dropped rather than quietly changing what is submitted.
-    gh->submitGmTicket(text);
+    if (!lua_isboolean(L, 2))
+        return luaL_error(L, "Usage: NewGMTicket(ticketDescription, needResponse)");
+    // The ticket verbs ask the taint check (refused to insecure code).
+    if (!taint::allowed(L, 0x11)) return 0;
+    if (gmTicketTextAllowed(gh, text)) gh->submitGmTicket(text, lua_toboolean(L, 2) != 0, false);
     return 0;
 }
 
@@ -932,32 +1871,45 @@ static int lua_DeleteGMTicket(lua_State* L) {
 
 // --- Icon pickers ---
 //
-// The macro frame and the guild bank tab dialog are both grids over the same
-// list of icons: how many, then one at a time by index. WoW numbers them from
-// one, and the first is the question mark every unset macro shows.
+// The client keeps two lists (addons/macro_icon_lists.hpp): the macro icons -
+// Ability_ and Spell_ - and the item icons - INV_ - each with the question mark
+// first. Numbered from one.
 
-static const std::vector<std::string>* iconList(lua_State* L) {
-    auto* services = getLuaServices(L);
-    if (!services || !services->listIconTextures) return nullptr;
-    return &services->listIconTextures();
-}
-
+// GetNumMacroIcons / GetNumMacroItemIcons: the list's size, built on this first
+// ask.
 static int lua_GetNumMacroIcons(lua_State* L) {
-    const auto* icons = iconList(L);
-    lua_pushnumber(L, icons ? static_cast<double>(icons->size()) : 0.0);
+    const auto* lists = macroIconLists(L);
+    lua_pushnumber(L, lists ? static_cast<double>(lists->macro.size()) : 0.0);
+    return 1;
+}
+static int lua_GetNumMacroItemIcons(lua_State* L) {
+    const auto* lists = macroIconLists(L);
+    lua_pushnumber(L, lists ? static_cast<double>(lists->item.size()) : 0.0);
     return 1;
 }
 
-// GetMacroIconInfo(index) → a texture path, or nil past the end
-static int lua_GetMacroIconInfo(lua_State* L) {
-    const auto* icons = iconList(L);
-    const int index = static_cast<int>(luaL_checknumber(L, 1));
-    if (!icons || index < 1 || index > static_cast<int>(icons->size())) {
-        lua_pushnil(L);
+// GetMacroIconInfo(index) / GetMacroItemIconInfo(index): the index rounded to
+// nearest, "Interface\Icons\" and the name - the empty string past the end, not
+// nil.
+static int macroIconAt(lua_State* L, const std::vector<std::string>* list) {
+    const long long index = std::llrint(lua_tonumber(L, 1));
+    if (!list || index < 1 || index > static_cast<long long>(list->size()) ||
+        (*list)[static_cast<size_t>(index - 1)].empty()) {
+        lua_pushstring(L, "");
         return 1;
     }
-    lua_pushstring(L, (*icons)[static_cast<size_t>(index - 1)].c_str());
+    lua_pushstring(L, ("Interface\\Icons\\" + (*list)[static_cast<size_t>(index - 1)]).c_str());
     return 1;
+}
+static int lua_GetMacroIconInfo(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetMacroIconInfo(index)");
+    const auto* lists = macroIconLists(L);
+    return macroIconAt(L, lists ? &lists->macro : nullptr);
+}
+static int lua_GetMacroItemIconInfo(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetMacroItemIconInfo(index)");
+    const auto* lists = macroIconLists(L);
+    return macroIconAt(L, lists ? &lists->item : nullptr);
 }
 
 // ── Guild and arena charters ──────────────────────────────────────────
@@ -989,34 +1941,40 @@ static int lua_GetPetitionInfo(lua_State* L) {
     if (!gh || !info) return 0;
     const bool isOwner = info->ownerGuid == gh->getPlayerGuid();
     const std::string& owner = gh->lookupName(info->ownerGuid);
-    // The heading and both confirmations branch on this, so a charter called
-    // a guild charter when it is an arena one is wrong twice over. The query
-    // reply says which; until it lands, guild is the commoner answer.
-    lua_pushstring(L, info->isArena ? "arena" : "guild");
+    // The record's type word (+0x13bc): 0 guild, 1 arena, any other "other";
+    // then name, body, maxSignatures (+0x1114), owner, whether it is ours and
+    // minSignatures (+0x1110).
+    lua_pushstring(L, info->charterType == 0 ? "guild" : info->charterType == 1 ? "arena" : "other");
     lua_pushstring(L, info->guildName.c_str());
-    lua_pushstring(L, "");                                   // body text: not sent
-    lua_pushnumber(L, info->signaturesRequired);
-    lua_pushstring(L, owner.empty() ? "Unknown" : owner.c_str());
-    lua_pushboolean(L, isOwner ? 1 : 0);
+    lua_pushstring(L, info->bodyText.c_str());
+    lua_pushnumber(L, info->signaturesMax);
+    // The owner's name, nil while not known.
+    if (owner.empty()) lua_pushnil(L);
+    else lua_pushstring(L, owner.c_str());
+    luaPushOneOrNil(L, isOwner ? 1 : 0);
     lua_pushnumber(L, info->signaturesRequired);
     return 7;
 }
 
-// CanSignPetition() → whether the Sign button should be live.
-//
-// The originator cannot sign their own charter, and neither can someone who
-// already has. Both are answered from the signature list rather than assumed,
-// so the button greys out the moment the server confirms the signature.
+// CanSignPetition → whether the Sign button should be live: not for the
+// charter's owner, for whoever is among its signatures, for a full one, nor for
+// one in a guild where it is a guild's.
 static int lua_CanSignPetition(lua_State* L) {
     auto* gh = getGameHandler(L);
     const auto* info = shownPetition(L);
-    if (!gh || !info) { lua_pushboolean(L, 0); return 1; }
+    // No charter record: no check stops it and no signer is listed - 1.
+    if (!gh || !info) { luaPushOneOrNil(L, 1); return 1; }
     const uint64_t me = gh->getPlayerGuid();
-    if (info->ownerGuid == me) { lua_pushboolean(L, 0); return 1; }
+    // Only a guild (0) or arena (1) charter is refused for a guild charter
+    // while in a guild, or once it holds maxSignatures (+0x1114).
+    const bool full = (info->charterType == 0 || info->charterType == 1) &&
+                      ((info->charterType == 0 && gh->isInGuild()) ||
+                       static_cast<int32_t>(info->signaturesMax) <= static_cast<int32_t>(info->signatureCount));
+    if (info->ownerGuid == me || full) { luaPushOneOrNil(L, 0); return 1; }
     for (const auto& sig : info->signatures) {
-        if (sig.playerGuid == me) { lua_pushboolean(L, 0); return 1; }
+        if (sig.playerGuid == me) { luaPushOneOrNil(L, 0); return 1; }
     }
-    lua_pushboolean(L, info->signatureCount < info->signaturesRequired ? 1 : 0);
+    luaPushOneOrNil(L, 1);
     return 1;
 }
 
@@ -1040,35 +1998,90 @@ static int lua_GetPetitionNameInfo(lua_State* L) {
         return 1;
     }
     const std::string& name = gh->lookupName(info->signatures[static_cast<size_t>(index - 1)].playerGuid);
-    lua_pushstring(L, name.empty() ? "Unknown" : name.c_str());
+    // Nothing until the name cache has it, not an English placeholder: the
+    // frame is not shown before every signer is named.
+    if (name.empty()) lua_pushnil(L);
+    else lua_pushstring(L, name.c_str());
     return 1;
 }
 
 static int lua_SignPetition(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (const auto* info = shownPetition(L); gh && info) gh->signPetition(info->petitionGuid);
+    // The slot rounded, 1 without a number.
+    const uint8_t slot = lua_isnumber(L, 1) ? static_cast<uint8_t>(std::lrint(lua_tonumber(L, 1))) : 1;
+    if (const auto* info = shownPetition(L); gh && info) gh->signPetition(info->petitionGuid, slot);
     return 0;
 }
 
 // OfferPetition() → hand the charter to the current target to sign.
 //
-// The interface offers this only to the originator, which matches the server:
-// nobody else can present someone else's charter.
+// A target not in sight is ERR_OUT_OF_RANGE; a player target is refused when it
+// is the player (ERR_PETITION_CREATOR), not of the player's side and peaceable
+// (ERR_GUILD_NOT_ALLIED) or, for a guild charter, already in a guild
+// (ERR_ALREADY_IN_GUILD_S naming them); otherwise the offer goes and
+// ERR_PETITION_OFFERED_S names who it went to. Anything else targeted is passed
+// over in silence, as is no target at all.
+static bool petitionOfferAllowed(game::GameHandler* gh, const game::PetitionInfo& info, uint64_t target) {
+    auto entity = gh->getEntityManager().getEntity(target);
+    if (!entity) {
+        gh->playGameErrorSound("ERR_OUT_OF_RANGE");
+        gh->addUIError(game::interfaceString("ERR_OUT_OF_RANGE", "Out of range."));
+        return false;
+    }
+    if (entity->getType() != game::ObjectType::PLAYER) return false;
+    if (target == gh->getPlayerGuid()) {
+        gh->playGameErrorSound("ERR_PETITION_CREATOR");
+        gh->addUIError(game::interfaceString("ERR_PETITION_CREATOR", "You can't sign your own charter."));
+        return false;
+    }
+    if (!gh->unitsCooperate(gh->getPlayerGuid(), target)) {
+        gh->playGameErrorSound("ERR_GUILD_NOT_ALLIED");
+        gh->addSystemChatMessage(game::interfaceString("ERR_GUILD_NOT_ALLIED",
+                                                       "You cannot invite players from the opposing alliance."));
+        return false;
+    }
+    const std::string name = gh->lookupName(target);
+    if (info.charterType == 0 && gh->getEntityGuildId(target) != 0) {
+        gh->playGameErrorSound("ERR_ALREADY_IN_GUILD_S");
+        gh->addSystemChatMessage(game::interfaceFormat("ERR_ALREADY_IN_GUILD_S", "%s is already in a guild.", {name}));
+        return false;
+    }
+    // The record's level bounds (+0x1130 / +0x1134), each only when above 0.
+    const auto unit = std::dynamic_pointer_cast<game::Unit>(entity);
+    const int32_t level = unit ? static_cast<int32_t>(unit->getLevel()) : 0;
+    if (info.minLevel > 0 && level < info.minLevel) {
+        gh->playGameErrorSound("ERR_ARENA_TEAM_TARGET_TOO_LOW_S");
+        gh->addSystemChatMessage(game::interfaceFormat("ERR_ARENA_TEAM_TARGET_TOO_LOW_S",
+                                                       "%s is not high enough level to join your team", {name}));
+        return false;
+    }
+    if (info.maxLevel > 0 && info.maxLevel < level) {
+        gh->playGameErrorSound("ERR_ARENA_TEAM_TARGET_TOO_HIGH_S");
+        gh->addSystemChatMessage(game::interfaceFormat("ERR_ARENA_TEAM_TARGET_TOO_HIGH_S",
+                                                       "%s is too high level to join your team", {name}));
+        return false;
+    }
+    return true;
+}
+
 static int lua_OfferPetition(lua_State* L) {
     auto* gh = getGameHandler(L);
     const auto* info = shownPetition(L);
-    if (!gh || !info) return 0;
-    const uint64_t target = gh->getTargetGuid();
-    if (target == 0) {
-        gh->addUIError("You have no target.");
-        return 0;
+    const uint64_t target = gh ? gh->getTargetGuid() : 0;
+    if (info && target != 0 && petitionOfferAllowed(gh, *info, target)) {
+        gh->offerPetition(info->petitionGuid, target,
+                          info->charterType == 1 ? info->signaturesRequired + 1 : 0);
+        gh->playGameErrorSound("ERR_PETITION_OFFERED_S");
+        gh->addSystemChatMessage(game::interfaceFormat("ERR_PETITION_OFFERED_S", "You have requested %s's signature.",
+                                                       {gh->lookupName(target)}));
     }
-    gh->offerPetition(info->petitionGuid, target);
     return 0;
 }
 
+// ClosePetition: this cleared a copy nothing read, so the charter stayed shown,
+// an unsigned one was never declined and PETITION_CLOSED never came.
 static int lua_ClosePetition(lua_State* L) {
-    if (auto* gh = getGameHandler(L)) gh->clearPetitionSignaturesUI();
+    if (auto* gh = getGameHandler(L)) gh->closePetition();
     return 0;
 }
 
@@ -1085,43 +2098,42 @@ static int lua_ClosePetition(lua_State* L) {
 // log entry reads "3 days ago" rather than a calendar date.
 static int lua_GetNumGuildEvents(lua_State* L) {
     auto* gh = getGameHandler(L);
-    // Asked for the first time it is wanted, because nothing else asks.
-    //
-    // The whole chain is here - MSG_GUILD_EVENT_LOG_QUERY goes out,
-    // handleGuildEventLog reads the reply and fires GUILD_EVENT_LOG_UPDATE,
-    // and friendsframe registers for it - with one link missing at each end.
-    // FrameXML would have made the request from ToggleGuildEventLog, and
-    // Blizzard commented that line out, so opening the tab asked nobody for
-    // anything and drew an empty log.
-    //
-    // GuildEventLog_Update calls this first, so the tab opening is what sends
-    // it: empty log, request, reply, event, and the update runs again with
-    // entries. Once per session, so a guild with genuinely no events does not
-    // ask again every time the tab is drawn.
-    static bool asked = false;
-    if (gh && !asked && gh->getGuildEventLog().empty() && gh->isInGuild()) {
-        asked = true;
-        gh->requestGuildEventLog();
-    }
+    // The client only counts; the request is the tab's own
+    // OnShow="QueryGuildEventLog" (friendsframe.xml:4726).
     lua_pushnumber(L, gh ? static_cast<double>(gh->getGuildEventLog().size()) : 0.0);
     return 1;
 }
 
 static int lua_GetGuildEventInfo(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetGuildEventInfo(index)");
     auto* gh = getGameHandler(L);
     const int index = static_cast<int>(luaL_checknumber(L, 1));
-    if (!gh) return luaReturnNil(L);
+    // Out of range: four nils and four zeros. An unknown type is "none", a
+    // player not known nil, and the fourth value the rank's name.
+    const auto none = [L]() {
+        for (int i = 0; i < 4; ++i) lua_pushnil(L);
+        for (int i = 0; i < 4; ++i) lua_pushnumber(L, 0);
+        return 8;
+    };
+    if (!gh) return none();
     const auto& log = gh->getGuildEventLog();
-    if (index < 1 || index > static_cast<int>(log.size())) return luaReturnNil(L);
+    if (index < 1 || index > static_cast<int>(log.size())) return none();
     const auto& e = log[static_cast<size_t>(index - 1)];
 
     static const char* kTypes[] = {
-        "", "invite", "join", "promote", "demote", "remove", "quit"
+        "none", "invite", "join", "promote", "demote", "remove", "quit"
     };
-    lua_pushstring(L, (e.type < 7) ? kTypes[e.type] : "");
-    lua_pushstring(L, gh->lookupName(e.playerGuid).c_str());
-    lua_pushstring(L, e.otherGuid ? gh->lookupName(e.otherGuid).c_str() : "");
-    lua_pushnumber(L, e.newRank);
+    lua_pushstring(L, (e.type < 7) ? kTypes[e.type] : "none");
+    const auto pushName = [L, gh](uint64_t guid) {
+        const std::string& n = guid ? gh->lookupName(guid) : std::string();
+        if (n.empty()) lua_pushnil(L); else lua_pushstring(L, n.c_str());
+    };
+    pushName(e.playerGuid);
+    pushName(e.otherGuid);
+    const auto& ranks = gh->getGuildRankNames();
+    if (e.newRank < ranks.size()) lua_pushstring(L, ranks[e.newRank].c_str());
+    else lua_pushnil(L);
 
     // Whole units of age, largest first, each within its parent.
     const uint32_t secs = e.secondsAgo;
@@ -1134,51 +2146,162 @@ static int lua_GetGuildEventInfo(lua_State* L) {
 
 namespace {
 
-/// The pet spell a name refers to, or zero. Named rather than numbered because
-/// the autocast slash commands pass what the player typed.
-uint32_t petSpellByName(game::GameHandler* gh, const char* name) {
-    if (!gh || !name || !*name) return 0;
-    std::string want(name);
-    toLowerInPlace(want);
-    for (uint32_t id : gh->getPetSpells()) {
-        std::string have = gh->getSpellName(id);
-        toLowerInPlace(have);
-        if (have == want) return id;
-    }
-    return 0;
-}
-
-/// Put a pet spell's autocast into a definite state.
-int setPetAutocastByName(lua_State* L, bool on) {
+/// A spell of the pet's book put into a state, or toggled: -1, 1 or 0, and the
+/// state is sent even when it already is.
+int setPetAutocast(lua_State* L, int state) {
     auto* gh = getGameHandler(L);
-    const uint32_t id = petSpellByName(gh, luaL_optstring(L, 1, ""));
-    if (gh && id != 0 && gh->isPetSpellAutocast(id) != on) {
-        gh->togglePetSpellAutocast(id);
-    }
+    const SpellArgs args = spellArgs(L, gh);
+    if (args.pet && args.spell != 0)
+        gh->togglePetSpellAutocast(args.spell, state);
     return 0;
 }
 
 }  // namespace
 
+/// The player a name or unit token names, as the client finds one: the name
+/// cache first (names compared without case), then a unit.
+static uint64_t playerGuidForNameOrUnit(game::GameHandler* gh, const char* text) {
+    if (!gh || !text || !*text) return 0;
+    std::string want = text;
+    toLowerInPlace(want);
+    for (const auto& [guid, name] : gh->getPlayerNameCache()) {
+        std::string lower = name;
+        toLowerInPlace(lower);
+        if (lower == want) return guid;
+    }
+    return resolveUnitGuid(gh, want);
+}
+
+/// IsIgnored(name) / IsIgnoredOrMuted(name): that player is on the ignore list,
+/// or for the second the mute list too. 1 or nil. The client also counts the
+/// spam-report list (+0xdaf0) under a mode this client has neither of.
+template <uint32_t ContactFlags>
+static int lua_IsIgnoredContact(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const uint64_t guid = playerGuidForNameOrUnit(gh, lua_tostring(L, 1));
+    bool listed = false;
+    if (guid != 0) {
+        for (const auto& c : gh->getContacts()) {
+            if (c.guid == guid && (c.flags & ContactFlags) != 0) { listed = true; break; }
+        }
+    }
+    if (listed) lua_pushnumber(L, 1); else lua_pushnil(L);
+    return 1;
+}
+
+/// GetMuteName(index), one-based into the mute half of the same sorted array
+/// the ignore list is drawn from - which is why it is the same function as
+/// GetIgnoreName with a different mask.
+static int lua_GetMuteName(lua_State* L) { return pushContactNameAt(L, 0x4); }
+
+/// The row the mute list has selected. The client stores that row's GUID (its
+/// contact store +0xdae8/+0xdaec) rather than its position, and GetSelectedMute
+/// answers the position the GUID has in the sorted array - 0 when nothing is
+/// selected or the row is gone. GetSelectedFriend and GetSelectedIgnore keep a
+/// position here instead, which those two panels never notice; the mute list is
+/// the one drawn from a sorted array, so holding the GUID is what keeps a
+/// selection across the list being reordered underneath it.
+static uint64_t& selectedMuteGuid() { static uint64_t v = 0; return v; }
+
+/// Whether a name is on the mute list, read the way the client's own walks read
+/// it: case-blind against the row's name, and a row with no name never matches.
+static bool muteRowNamed(const game::ContactEntry& c, const std::string& name) {
+    if (!c.isMuted() || c.name.empty() || name.empty()) return false;
+    std::string a = c.name, b = name;
+    toLowerInPlace(a); toLowerInPlace(b);
+    return a == b;
+}
+
+/// Whether a letter can be reported as spam at all - the client's, which
+/// CanComplainInboxItem answers with and which its own verb asks again before it
+/// sends anything. That first asks the index against the client's own count of
+/// its letters, which is the row lookup both bindings below do; of the letter
+/// itself it asks four things:
+///
+///   Its mail type is 0 - a player's letter. The other types name an auction
+///   house, a creature or an object, and none of those can be reported.
+///
+///   Its flag dword has no 0x2 in it. This client's own parse reads `read` out
+///   of 0x1 of that same dword; 0x2 is the bit the header info answers back as
+///   `wasReturned` - that answer takes 0x2 or 0x200 - and the complaint gate
+///   tests 0x2 alone.
+///
+///   It is not an invoice: mail template 61, the same value the header info
+///   builds its isInvoice answer from.
+///
+///   It did not come from this player, and its sender is nobody on the friends
+///   list - the client walks its own hundred friend rows for that guid
+bool mailIsComplainable(game::GameHandler* gh, const game::MailMessage& mail) {
+    if (mail.messageType != 0) return false;
+    if ((mail.flags & 0x2) != 0) return false;
+    if (mail.stationeryId == 0x3d) return false;  // the GM's stationery
+    if (mail.senderGuid == gh->getPlayerGuid()) return false;
+    for (const auto& contact : gh->getContacts())
+        if (contact.isFriend() && contact.guid == mail.senderGuid) return false;
+    return true;
+}
+
+/// The names in the client's console command table that this client can run,
+/// and which `/console` therefore reaches.
+///
+/// The client registers thirty-four names one at a time, and the console window
+/// registers fourteen more in a loop. Cmd_Exec answers a line out of that one
+/// table, and FrameXML's SlashCmdList["CONSOLE"] passes it whatever was typed
+/// after `/console` - `/konsole` in deDE, where SLASH_CONSOLE1 spells it that
+/// way - which is how a player without a console window reaches these names at
+/// all. Listed below are the ones this client reproduced as its own commands,
+/// each documented where it is implemented; the client's own spelling is kept in
+/// the comment where it differs.
+///
+/// What is deliberately not here: the graphics and debug knobs and the two
+/// allocator reports, because nothing in this client corresponds to them, and
+/// `quit`/`logout`, whose console handlers are the client's exit and logout
+/// flows while this client answers those names through FrameXML's own /quit and
+/// /logout. `reloadui` and `changePlayerDifficulty` are answered by the binding
+/// itself, in front of this check, because each needs its argument read a
+/// particular way.
+///
+/// A name in none of those sets is a miss, and the client's answer to a miss is
+/// the one console line `Unknown command` - printed into a window this client
+/// has not, so nothing is printed here either.
+static bool consoleCommandHere(const std::string& name) {
+    static constexpr const char* const kNames[] = {
+        "cvarlist", "cvar_reset", "cvar_default",
+        "set", "ver",
+        "pitchlimit",                              // "pitchLimit"
+        "togglehelm", "togglecloak",
+        "memusage", "heapusage2", "setmap",        // all three one stub
+        "worldport", "charmport", "setrawpos",
+        "showdetaildoodads",                       // "showDetailDoodads"
+        "updatepoi",                               // "UpdatePOI" (V769 (b))
+    };
+    for (const char* candidate : kNames)
+        if (name == candidate) return true;
+    return false;
+}
+
 void registerSocialLuaAPI(lua_State* L) {
     static const struct { const char* name; lua_CFunction func; } api[] = {
                 {"BNGetNumFriends",     lua_BNGetNumFriends},
                 {"BNConnected",              lua_BNFalse},
-                {"BNIsSelf",                 lua_BNFalse},
-                {"BNGetMatureLanguageFilter", lua_BNFalse},
+                {"BNIsSelf", lua_BNNothing},
+                {"BNGetMatureLanguageFilter", lua_BNNothing},
                 {"BNGetNumBlocked",          lua_BNZero},
                 {"BNGetNumBlockedToons",     lua_BNZero},
                 {"BNGetNumFriendToons",      lua_BNZero},
                 {"BNGetSelectedFriend",      lua_BNZero},
                 {"BNGetSelectedBlock",       lua_BNZero},
                 {"BNGetSelectedToonBlock",   lua_BNZero},
-                {"BNGetNumFOF",              lua_BNTwoZeros},
-                {"BNGetBlockedInfo",         lua_BNNilRow<2>},
-                {"BNGetBlockedToonInfo",     lua_BNNilRow<2>},
-                {"BNGetFOFInfo",             lua_BNNilRow<4>},
-                {"BNGetInfo",                lua_BNNilRow<5>},
-                {"BNGetFriendToonInfo",      lua_BNNilRow<12>},
-                {"BNGetCustomMessageTable",  lua_BNCustomMessageTable},
+                {"BNGetNumFOF", lua_BNNothing},
+                // Nothing off Battle.net.
+                {"BNGetBlockedInfo",         lua_BNNothing},
+                {"BNGetBlockedToonInfo",     lua_BNNothing},
+                {"BNGetFOFInfo",             lua_BNNothing},
+                {"BNGetInfo", lua_BNNothing},
+                // Off Battle.net nothing at all - FrameXML asks only once
+                // BNConnected and takes a nil table for an empty one.
+                {"BNGetFriendToonInfo",      lua_BNNothing},
+                {"BNGetCustomMessageTable",  lua_BNNothing},
                 // The verbs. Nothing to send them to, and a name that is not
                 // there raises where a verb that does nothing simply does
                 // nothing - which is the truth for a client with no
@@ -1194,6 +2317,9 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"BNSendFriendInvite",       lua_BNNothing},
                 {"BNSendFriendInviteByID",   lua_BNNothing},
                 {"BNDeclineFriendInvite",    lua_BNNothing},
+                // Only with the Battle.net connection up (its state 1) - never
+                // here - and then not even a usage error.
+                {"BNAcceptFriendInvite",     lua_BNNothing},
                 {"BNRemoveFriend",           lua_BNNothing},
                 {"BNReportPlayer",           lua_BNNothing},
                 {"BNCreateConversation",     lua_BNNothing},
@@ -1205,7 +2331,8 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"UpdateGMTicket", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const char* text = luaL_optstring(L, 1, "");
-            if (gh && text && *text) gh->updateGmTicket(text);
+            if (!taint::allowed(L, 0x11)) return 0;   // see NewGMTicket
+            if (gh && text && gmTicketTextAllowed(gh, text)) gh->updateGmTicket(text);
             return 0;
         }},
                 {"GetNumMacroIcons",    lua_GetNumMacroIcons},
@@ -1235,30 +2362,59 @@ void registerSocialLuaAPI(lua_State* L) {
                 // tab and waits for a callback when the answer is nothing,
                 // which is what happens before the item query comes back.
                 {"GetPetitionItemInfo", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetPetitionItemInfo(index)");
             auto* gh = getGameHandler(L);
             const int index = static_cast<int>(luaL_optnumber(L, 1, 1)) - 1;
             uint32_t itemId = 0, displayId = 0, cost = 0;
-            if (!gh || !gh->getPetitionCharter(index, itemId, displayId, cost)) return 0;
+            // An unknown row or an item not yet known: nil, nil, 0.
+            const auto none = [L]() { lua_pushnil(L); lua_pushnil(L); lua_pushnumber(L, 0); return 3; };
+            if (!gh || !gh->getPetitionCharter(index, itemId, displayId, cost)) return none();
             const auto* info = gh->getItemInfo(itemId);
-            if (!info || !info->valid) { gh->ensureItemInfo(itemId); return 0; }
+            // Asked for; the answer raises PETITION_VENDOR_UPDATE.
+            if (!info || !info->valid) { askItemForEvent(gh, itemId, "PETITION_VENDOR_UPDATE"); return none(); }
             lua_pushstring(L, info->name.c_str());
             lua_pushstring(L, gh->getItemIconPath(
                 displayId ? displayId : info->displayInfoId).c_str());
             lua_pushnumber(L, cost);
             return 3;
         }},
-                // TurnInArenaPetition(teamSize, r,g,b, icon, ...) - the banner
-                // designer's Accept.
-                //
-                // Every argument after the first is the tabard being drawn on
-                // screen, and the server reads none of them:
-                // HandleTurnInPetitionOpcode takes the petition's guid and
-                // nothing else. So the charter whose window is open is the
-                // whole of the request, and the colours are a client-side
-                // preview of a banner the server assigns itself.
+                // TurnInArenaPetition(teamSize, bgR,bgG,bgB, icon,
+                // iconR,iconG,iconB, border, borderR,borderG,borderB), at an
+                // arena registrar: the carried charter for that team size -
+                // backpack, then bags - goes out with the banner after its
+                // guid, each colour packed 0xAARRGGBB with full alpha and the
+                // icon and border as numbers; with any of the eleven missing,
+                // all five words are -1. No such charter: ERR_NO_ARENA_CHARTER.
                 {"TurnInArenaPetition", [](lua_State* L) -> int {
-            if (auto* gh = getGameHandler(L))
-                gh->turnInPetition(gh->getPetitionInfo().petitionGuid);
+            auto* gh = getGameHandler(L);
+            // The team size is rounded (ROUND); not a number, the usage error.
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: TurnInArenaPetition(teamSize)");
+            const int teamSize = static_cast<int>(std::nearbyint(lua_tonumber(L, 1)));
+            if (!gh || gh->getPetitionNpcGuid() == 0) return 0;
+            std::array<uint32_t, 5> design{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+            bool complete = true;
+            for (int i = 2; i <= 12; ++i) complete = complete && lua_isnumber(L, i);
+            if (complete) {
+                auto channel = [&](int idx) {
+                    const double v = std::clamp(lua_tonumber(L, idx), 0.0, 1.0);
+                    return static_cast<uint32_t>(std::nearbyint(v * 255.0 + 0.5)) & 0xFFu;
+                };
+                auto colour = [&](int first) {
+                    return 0xFF000000u | (channel(first) << 16) | (channel(first + 1) << 8) | channel(first + 2);
+                };
+                design = {colour(2), static_cast<uint32_t>(static_cast<int32_t>(lua_tonumber(L, 5))), colour(6),
+                          static_cast<uint32_t>(static_cast<int32_t>(lua_tonumber(L, 9))), colour(10)};
+            }
+            // The 2v2, 3v3 and 5v5 charters.
+            const uint32_t charter = teamSize == 2 ? 23560u : teamSize == 3 ? 23561u : teamSize == 5 ? 23562u : 0u;
+            const uint64_t guid = charter ? carriedCharterGuid(gh, {charter}) : 0;
+            if (guid == 0) {
+                gh->playGameErrorSound("ERR_NO_ARENA_CHARTER");
+                gh->addUIError(game::interfaceString("ERR_NO_ARENA_CHARTER", "You don't have an arena charter."));
+                return 0;
+            }
+            gh->turnInArenaPetition(guid, design);
             return 0;
         }},
                 // --- The guild registrar ---
@@ -1270,9 +2426,11 @@ void registerSocialLuaAPI(lua_State* L) {
                 // BuyGuildCharter takes the name typed into the frame; the
                 // vendor is whichever one this client is standing at.
                 {"BuyGuildCharter", [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: BuyGuildCharter(guildName)");
             auto* gh = getGameHandler(L);
             const char* name = luaL_optstring(L, 1, "");
-            if (gh && name && *name) gh->buyPetition(gh->getPetitionNpcGuid(), name);
+            if (gh && name && *name && gh->getPetitionNpcGuid() != 0 && guildCharterPurchaseAllowed(gh))
+                gh->buyPetition(gh->getPetitionNpcGuid(), name);
             return 0;
         }},
                 // BuyPetition(index, name) - the arena registrar's Purchase.
@@ -1280,16 +2438,25 @@ void registerSocialLuaAPI(lua_State* L) {
                 // plus one, and it is the only thing telling the server a
                 // five-person charter from a two-person one.
                 {"BuyPetition", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1) || !lua_isstring(L, 2))
+                return luaL_error(L, "Usage: BuyPetition(index, name)");
             auto* gh = getGameHandler(L);
-            const int index = static_cast<int>(luaL_optnumber(L, 1, 1));
-            const char* name = luaL_optstring(L, 2, "");
-            if (gh && name && *name && index >= 1)
-                gh->buyPetition(gh->getPetitionNpcGuid(), name,
-                                static_cast<uint32_t>(index));
-            return 0;
+            const int index = static_cast<int>(std::lround(lua_tonumber(L, 1)));
+            const char* name = lua_tostring(L, 2);
+            // The team name passes the client's name rules first; a refused one
+            // is worded on the error line and answers nil.
+            if (const uint32_t reason = game::name_rules::checkCharterName(name)) {
+                if (gh) gh->showNameError(reason);
+                lua_pushnil(L);
+                return 1;
+            }
+            if (gh && index >= 1 && gh->getPetitionNpcGuid() != 0 && petitionPurchaseAllowed(gh, index - 1))
+                gh->buyPetition(gh->getPetitionNpcGuid(), name, static_cast<uint32_t>(index));
+            lua_pushnumber(L, 1);
+            return 1;
         }},
                 {"CloseGuildRegistrar", [](lua_State* L) -> int {
-            if (auto* gh = getGameHandler(L)) gh->closePetitionVendor();
+            if (auto* gh = getGameHandler(L)) gh->closeRegistrarWindow(true);
             return 0;
         }},
                 // What the charter costs, in copper, as the offer said. This
@@ -1306,11 +2473,19 @@ void registerSocialLuaAPI(lua_State* L) {
                 // be turned in under. The petition being renamed is the one
                 // whose window is open.
                 {"RenamePetition", [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1))
+                return luaL_error(L, "Usage(RenamePetition(\"name\")");
             auto* gh = getGameHandler(L);
             const char* newName = luaL_optstring(L, 1, "");
-            if (gh && newName && *newName) {
-                gh->renamePetition(gh->getPetitionInfo().petitionGuid, newName);
+            // With a petition open the name passes the charter name rules
+            // first; a refused one - an empty one too - is worded on the error
+            // line and nothing is sent.
+            if (!gh || gh->getPetitionInfo().petitionGuid == 0) return 0;
+            if (const uint32_t reason = game::name_rules::checkCharterName(newName ? newName : "")) {
+                gh->showNameError(reason);
+                return 0;
             }
+            gh->renamePetition(gh->getPetitionInfo().petitionGuid, newName);
             return 0;
         }},
                 // --- Arena team invitations, and disbanding one ---
@@ -1328,27 +2503,37 @@ void registerSocialLuaAPI(lua_State* L) {
             if (auto* gh = getGameHandler(L)) gh->declineArenaTeamInvite();
             return 0;
         }},
+                // ArenaTeamDisband(team): the team's row, rounded, gives its id,
+                // as for the other team commands. This passed the row itself as
+                // the id, so the disband asked for team 1, 2 or 3.
                 {"ArenaTeamDisband", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: ArenaTeamDisband(team)");
             if (auto* gh = getGameHandler(L))
-                gh->disbandArenaTeam(static_cast<uint32_t>(luaL_optnumber(L, 1, 0)));
+                gh->disbandArenaTeam(arenaTeamIdAtIndex(gh, static_cast<int>(std::lround(lua_tonumber(L, 1)))));
             return 0;
         }},
-                // DeclineInvite(name) - the group invite popup's Decline.
-                // The same refusal DeclineGroup sends; the name is which
-                // invite the dialog was showing, and this client only ever
-                // holds one.
-                {"DeclineInvite",       lua_DeclineGroup},
-                // ComplainInboxItem(index) - reporting a mail as spam.
-                //
-                // Type 0 is mail, and the three values after the sender are
-                // the ones the server logs and ignores: a zero, the mail's own
-                // id, and another zero.
+                // DeclineInvite("channel") turns down an invitation to a chat
+                // channel: CMSG_DECLINE_CHANNEL_INVITE with the channel's name. It
+                // was bound to DeclineGroup, so declining a channel invitation
+                // refused whatever party invitation was pending instead. (The party
+                // popup's own Decline is DeclineGroup.)
+                {"DeclineInvite", [](lua_State* L) -> int {
+            return channelNameCommand(L, game::Opcode::CMSG_DECLINE_CHANNEL_INVITE, "DeclineInvite");
+        }},
+                // ComplainInboxItem(index) - reporting a letter as spam. The
+                // reference asks the same question here that CanComplainInboxItem
+                // answers, before it reports anything: a row the button would
+                // never have offered is not reported here either. What happens
+                // next - which reports it refuses, whose report it remembers,
+                // and the inbox it asks for again - is at reportMailSpam.
                 {"ComplainInboxItem", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: ComplainInboxItem(index)");
             auto* gh = getGameHandler(L);
             const int index = static_cast<int>(luaL_optnumber(L, 1, 0)) - 1;
             if (!gh) return 0;
             const auto& inbox = gh->getMailInbox();
             if (index < 0 || index >= static_cast<int>(inbox.size())) return 0;
+            if (!mailIsComplainable(gh, inbox[index])) return 0;
             gh->reportMailSpam(inbox[index].senderGuid, inbox[index].messageId);
             return 0;
         }},
@@ -1370,71 +2555,61 @@ void registerSocialLuaAPI(lua_State* L) {
                 // this server has a real handler for - and reachable only from
                 // this client's own window, because every chat line carried the
                 // id zero and CanComplainChat is asked about that id before the
-                // entry is shown at all.
+                // entry is shown at all. ComplainChat(lineID), (name) or (name,
+                // text): the same line lookup CanComplainChat makes.
                 {"ComplainChat", [](lua_State* L) -> int {
+            std::string name, text;
+            uint32_t lineId = 0;
+            if (lua_isnumber(L, 1)) {
+                lineId = static_cast<uint32_t>(std::llround(lua_tonumber(L, 1)));
+            } else if (lua_isstring(L, 1)) {
+                name = lua_tostring(L, 1);
+                if (lua_isstring(L, 2)) text = lua_tostring(L, 2);
+            } else {
+                return luaL_error(L, "Usage: ComplainChat(lineID) or ComplainChat(name) or ComplainChat(name, text)");
+            }
             auto* gh = getGameHandler(L);
-            const uint32_t lineId = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            if (!gh || lineId == 0) return 0;
-            const uint64_t guid = gh->chatLineSender(lineId);
-            if (guid != 0) gh->reportPlayer(guid, "");
+            if (!gh || (lineId == 0 && name.empty())) return 0;
+            gh->complainChat(name, text, lineId);
             return 0;
         }},
-                // The petition *vendor* - the guild master or arena
-                // registrar offering a charter - as opposed to the charter
-                // itself, which ClosePetition above shuts. Both windows read
-                // different state, so closing one has to close the other.
+                // The petition *vendor* - the guild master or arena registrar
+                // offering a charter - as opposed to the charter itself, which
+                // ClosePetition above shuts. The client lets go of the arena
+                // registrar only and says PETITION_VENDOR_CLOSED; the guild
+                // registrar's window is CloseGuildRegistrar's.
                 {"ClosePetitionVendor", [](lua_State* L) -> int {
-            if (auto* gh = getGameHandler(L)) gh->closePetitionVendor();
+            if (auto* gh = getGameHandler(L)) gh->closeRegistrarWindow(false);
             return 0;
         }},
-                // HasFilledPetition() gates the arena registrar's turn-in
-                // buttons. Whether a charter has *enough* signatures is not
-                // something this client is told - SMSG_PETITION_SHOW_SIGNATURES
-                // carries a count, but only for the charter whose window is
-                // open, and the required number lives in the server's own
-                // config. What can be answered is whether the player is
-                // carrying a charter at all, which is the question that
-                // decides whether those buttons could ever do anything: an
-                // unfilled one is refused by the server with its own error,
-                // where hiding the button leaves no way to find out.
+                // HasFilledPetition: whether the player carries an arena charter, the backpack walked first
+                // and then the worn bags, said nothing either way. A guild charter does not count. The client
+                // tells charters apart by the petition query's type; here they are told apart by their fixed
+                // item ids, the 2v2, 3v3 and 5v5 charters.
                 {"HasFilledPetition", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            // Guild Charter, then the 2v2, 3v3 and 5v5 arena charters. Fixed
-            // ids in every expansion that has them.
-            static const uint32_t kCharters[] = {5863, 23560, 23561, 23562};
-            bool carrying = false;
-            if (gh) {
-                const auto& inv = gh->getInventory();
-                for (uint32_t id : kCharters) {
-                    for (int i = 0; i < inv.getBackpackSize() && !carrying; ++i)
-                        carrying = inv.getBackpackSlot(i).item.itemId == id;
-                    for (int b = 0; b < game::Inventory::NUM_BAG_SLOTS && !carrying; ++b)
-                        for (int sl = 0; sl < inv.getBagSize(b) && !carrying; ++sl)
-                            carrying = inv.getBagSlot(b, sl).item.itemId == id;
-                    if (carrying) break;
-                }
-            }
-            lua_pushboolean(L, carrying ? 1 : 0);
+            const bool carrying = gh && carriedCharterGuid(gh, {23560, 23561, 23562}) != 0;
+            luaPushOneOrNil(L, carrying ? 1 : 0);
             return 1;
         }},
-                // CloseTabardCreation() - the tabard designer shutting itself
-                // when ShowUIPanel could not put it on screen.
-                //
-                // Nothing to close. This client has no tabard window and no
-                // tabard session: MSG_TABARDVENDOR_ACTIVATE is not handled and
-                // OPEN_TABARD_FRAME is never fired, so TabardFrame is only
-                // reachable through its own close path - which is this, and
-                // which raised. A no-op is the honest shape of that until the
-                // vendor side exists; answering it wrongly would be inventing
-                // a session to end.
-                {"CloseTabardCreation", [](lua_State* L) -> int {
-            (void)L;
+                // TurnInGuildCharter: the first guild charter carried -
+                // backpack, then bags - is turned in (CMSG_TURN_IN_PETITION
+                // with its guid); with none, ERR_NO_GUILD_CHARTER.
+                {"TurnInGuildCharter", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (!gh) return 0;
+            if (const uint64_t guid = carriedCharterGuid(gh, {5863}); guid != 0) {
+                gh->turnInPetition(guid);
+            } else {
+                gh->playGameErrorSound("ERR_NO_GUILD_CHARTER");
+                gh->addUIError(game::interfaceString("ERR_NO_GUILD_CHARTER", "You don't have a guild charter."));
+            }
             return 0;
         }},
                 // The guild bank tab dialog picks from the same icons under a
                 // name of its own.
-                {"GetNumMacroItemIcons", lua_GetNumMacroIcons},
-                {"GetMacroItemIconInfo", lua_GetMacroIconInfo},
+                {"GetNumMacroItemIcons", lua_GetNumMacroItemIcons},
+                {"GetMacroItemIconInfo", lua_GetMacroItemIconInfo},
                 {"NewGMTicket",         lua_NewGMTicket},
                 {"DeleteGMTicket",      lua_DeleteGMTicket},
                 // The long-form guild information, which is a different field
@@ -1447,9 +2622,14 @@ void registerSocialLuaAPI(lua_State* L) {
             return 1;
         }},
                 {"SetGuildInfoText", [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1))
+                return luaL_error(L, "Usage: SetGuildInfoText(text)");
             auto* gh = getGameHandler(L);
             const char* text = luaL_optstring(L, 1, "");
-            if (gh && text) gh->setGuildInfoText(text);
+            // Taken as the client takes it, copied with a limit of (0x1f5,
+            // 0x7d4, 0): every '|' left out, cut where its 501st character
+            // starts, line breaks kept.
+            if (gh && text) gh->setGuildInfoText(game::clientTextCopy(text, 0x1f5, 0x7d4, false));
             return 0;
         }},
                 // Whether the roster lists members who are offline. A display
@@ -1457,20 +2637,39 @@ void registerSocialLuaAPI(lua_State* L) {
                 // holds everyone either way - so the list shows them, which is
                 // what answering true says.
                 {"GetGuildRosterShowOffline", [](lua_State* L) -> int {
-            lua_pushboolean(L, guildShowOffline() ? 1 : 0);
+            luaPushOneOrNil(L, guildShowOffline() ? 1 : 0);
             return 1;
         }},
                 {"SetGuildRosterShowOffline", [](lua_State* L) -> int {
-            guildShowOffline() = lua_toboolean(L, 1) != 0;
+            // No argument shows them; 0 and "0" hide. It writes the
+            // guildShowOffline CVar; the CVar's setter (see
+            // guildShowOfflineCVarSet) does the rest.
+            const bool show = luaClientSwitchArg(L, 1, true);
+            setCVarFromConsole(L, "guildShowOffline", show ? "1" : "0");
             return 0;
         }},
                 // SortWho(field) - name, zone, guild, race, level, class or
                 // group, from a column header or the sort dropdown. Same
                 // contract as SortGuildRoster: the same field twice reverses.
                 {"SortWho", [](lua_State* L) -> int {
-            const std::string field = luaL_optstring(L, 1, "name");
-            if (field == whoSortField()) whoSortReverse() = !whoSortReverse();
-            else { whoSortField() = field; whoSortReverse() = false; }
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: SortWho(\"type\")");
+            // The key without case, an unknown one as "name". The first key
+            // asked again turns round; another moves to the front with the
+            // direction it had. The list redraws at once (WHO_LIST_UPDATE).
+            std::string field = lua_tostring(L, 1);
+            toLowerInPlace(field);
+            WhoKey key = WhoKey::Name;
+            if (field == "level") key = WhoKey::Level;
+            else if (field == "class") key = WhoKey::Class;
+            else if (field == "group") key = WhoKey::Group;
+            else if (field == "race") key = WhoKey::Race;
+            else if (field == "zone") key = WhoKey::Zone;
+            else if (field == "guild") key = WhoKey::Guild;
+            auto& keys = whoSortKeys();
+            const auto at = std::find_if(keys.begin(), keys.end(), [key](const WhoSortKey& k) { return k.key == key; });
+            if (at == keys.begin()) keys.front().reverse = !keys.front().reverse;
+            else if (at != keys.end()) std::rotate(keys.begin(), at, at + 1);
+            if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("WHO_LIST_UPDATE", {});
             return 0;
         }},
                 // Voice again: nothing can be muted, so nothing is added to the
@@ -1478,9 +2677,42 @@ void registerSocialLuaAPI(lua_State* L) {
                 // The last two the social frame reaches for, both belonging to
                 // systems this server has no counterpart to: Battle.net
                 // presence, and picking which voice channel is live.
-                {"GetAutoCompletePresenceID", [](lua_State* L) -> int { return luaReturnNil(L); }},
-                {"SetActiveVoiceChannelBySessionID", [](lua_State* L) -> int { (void)L; return 0; }},
-                {"AddMute",         [](lua_State* L) -> int { (void)L; return 0; }},
+                {"GetAutoCompletePresenceID", [](lua_State* L) -> int {
+                    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetAutoCompletePresenceID(\"name\")");
+                    return luaReturnNil(L);
+                }},
+                // SetActiveVoiceChannelBySessionID(id): an id under 1 leaves
+                // the active voice channel and answers 1; with no voice
+                // sessions any other is nil.
+                {"SetActiveVoiceChannelBySessionID", [](lua_State* L) -> int {
+            if (lua_isnumber(L, 1) && luaToClientInt(L, 1) < 1) { lua_pushnumber(L, 1); return 1; }
+            lua_pushnil(L);
+            return 1;
+        }},
+                // AddMute(name) walks the client's mute array and asks the realm by NAME
+                // (CMSG_ADD_VOICE_IGNORE, 0x3db) only for a name the walk ran
+                // past; a name already on the list gets
+                // ERR_VOICE_IGNORE_ALREADY_S and no request at all. The list
+                // itself changes on the next contact list, so nothing here
+                // answers and nothing here changes.
+                {"AddMute", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            const char* name = lua_tostring(L, 1);   // nil: nothing
+            if (gh && name) gh->addVoiceIgnore(name);
+            return 0;
+        }},
+                // MutedList_Update() is not a client binding at all: the name
+                // is in the client nowhere (not in its strings, and no
+                // entry in any method table), because in the interface the
+                // client was shipped with it is a Lua function - the one that
+                // fills the squelch frame's rows of muted names. This tree has
+                // no SquelchFrame anywhere and draws the ignore list itself
+                // (friendsframe.lua:451 reads the count, :541 the names), yet
+                // friendsframe.lua:1341 still calls the old name from
+                // FriendsFrameMuteButton_OnClick. Nothing here has a list to
+                // fill, and without a binding the press would raise - visibly
+                // so now, since an error a script raises goes to the handler
+                // the interface installs.
                 {"MutedList_Update", [](lua_State* L) -> int { (void)L; return 0; }},
 
                 // ---- Guild rank permissions ----
@@ -1507,11 +2739,16 @@ void registerSocialLuaAPI(lua_State* L) {
                 // GetGuildRosterLastOnline(index) → how long since that member
                 // was last seen, as years, months, days, hours.
                 {"GetGuildRosterLastOnline", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetGuildRosterLastOnline(index)");
             auto* gh = getGameHandler(L);
             const int idx = static_cast<int>(luaL_optnumber(L, 1, 0));
-            if (!gh || idx < 1) return luaReturnNil(L);
+            // Out of range, or a member online now: four nils.
+            const auto none = [L]() { for (int i = 0; i < 4; ++i) lua_pushnil(L); return 4; };
+            if (!gh || idx < 1) return none();
             const auto view = guildRosterView(gh);
-            if (idx > static_cast<int>(view.size())) return luaReturnNil(L);
+            if (idx > static_cast<int>(view.size())) return none();
+            if (view[static_cast<size_t>(idx) - 1]->online) return none();
             // The roster reports it in days, fractionally.
             const float days = view[static_cast<size_t>(idx) - 1]->lastOnline;
             const int totalDays = static_cast<int>(days);
@@ -1522,61 +2759,215 @@ void registerSocialLuaAPI(lua_State* L) {
             return 4;
         }},
                 // GetGuildEventInfo is registered once, further up, with the
-                // implementation that reads the log. A second entry here
-                // answered nil and, being later, won - so the reader above it
-                // could never run and the tab was empty whatever arrived. The
-                // note that stood here said the request is never made, which
-                // was true of the request and not of the reader.
-                // One realm, so everyone is on it.
-                {"UnitIsSameServer", [](lua_State* L) -> int { lua_pushboolean(L, 1); return 1; }},
-                // Recruit-a-Friend summoning, which needs a linked account.
-                {"CanSummonFriend", luaReturnFalse},
-                {"SummonFriend",    [](lua_State* L) -> int { (void)L; return 0; }},
-                // The voice mute list, which cannot have entries without voice.
-                {"GetSelectedMute", [](lua_State* L) -> int { return luaReturnNil(L); }},
-                {"SetSelectedMute", [](lua_State* L) -> int { (void)L; return 0; }},
-                {"GetMuteName",     [](lua_State* L) -> int { return luaReturnNil(L); }},
-                {"DelMute",         [](lua_State* L) -> int { (void)L; return 0; }},
-                // GetGuildBankTabPermissions(tab) → canView, canDeposit,
-                //   canUpdateText, withdrawPerDay
+                // implementation that reads the log. A second entry here answered
+                // nil and, being later, won - so the reader above it could never
+                // run and the tab was empty whatever arrived. The note that stood
+                // here said the request is never made, which was true of the
+                // request and not of the reader.
+                // UnitIsSameServer("unit","otherUnit") answers **nil or true and
+                // never false** - the interface reads the nil as "another server"
+                // and writes the name as "Name-Realm". The two arguments are unit
+                // tokens compared case-blindly; equal tokens are true. Otherwise
+                // each token resolves to a guid and equal guids are true.
+                // Different guids go to the guid-keyed name cache, and the pair is
+                // same-server only when both records exist and their strings at
+                // +0x34 compare equal case-sensitively. That string is the server
+                // name, and not by inference: UnitName returns `record + 0x34` as
+                // its **second** value, which is the "Name-Realm" half the two
+                // call sites below then compare against this answer. A record
+                // whose string there is empty counts as no record, which is why
+                // one realm answers true for everyone this client can name - the
+                // player's own second return is nil outright - and a known server
+                // that does not match answers nil. Which of the two answers is
+                // asked for is decided by that same field, and here it is never
+                // set: UnitName above pushes the nil second value for every unit
+                // it can name, and the only other way the menu's `server` gets a
+                // value is a name split as "Name-Server" off a typed string
+                // (unitpopup.lua:196-202) - and that path has no `unit` at all, so
+                // the `not unit` test in front of this one answers first.
+                {"UnitIsSameServer", [](lua_State* L) -> int { luaPushOneOrNil(L, 1); return 1; }},
+                // Recruit-a-Friend summoning: the summon half of the feature
+                // CanGrantLevel was adjudicated against above, and each row here
+                // is what the client already does on a realm that never
+                // taught it the summon spell.
                 //
-                // The roster carries these per rank per tab; they were read
-                // past to stay aligned with the packet and discarded. The bits
-                // are view 0x01, deposit 0x02, update text 0x04.
-                {"GetGuildBankTabPermissions", [](lua_State* L) -> int {
+                // CanSummonFriend turns its one unit token into a guid and asks
+                // the summon gate, pushing 1.0 when that answers 0 and nothing
+                // at all otherwise - never false. The gate answers in this
+                // order: no guid (8); the linked test behind IsReferAFriendLinked
+                // failing (1); a guid in neither the party nor the raid roster
+                // (9); then off whatever record the guid has - a party slot's
+                // stats record or a raid one, or the unit's own fields when it is
+                // a player in sight - offline (record +0x8 bit 0 clear; 13,
+                // records only), level 61 or over (row +0x18 as a word,
+                // UNIT_FIELD_LEVEL at blob +0xc0 for a player; 10), and a summon
+                // cooldown still running (11). The leg that answers here is the
+                // second, and it is one bit: UNIT_DYNAMIC_FLAGS 0x40, the same
+                // read IsReferAFriendLinked now makes in lua_unit_api.cpp, which
+                // no realm of this client's asks for. So nil rather than the flat
+                // false that stood here: same truthiness, and the shape the
+                // client pushes.
+                //
+                // SummonFriend re-asks that gate. A refusal other than 9 or 13 is
+                // said on the spot, which picks the line out of the same
+                // ERR_REFER_A_FRIEND_* table this repository already carries for
+                // the server's SMSG_REFER_A_FRIEND_FAILURE; 9 and 13 ask the
+                // guid-keyed name cache first and say it once the name arrives.
+                // Neither is reachable through the UI here in any case -
+                // unitpopup.lua:787 hides both menu entries unless
+                // IsReferAFriendLinked answers.
+                //
+                // A clean answer casts a spell: the summonee is made the target if
+                // they are not already, the summon spell is cast at them, and the
+                // target is put back. That spell is no constant, and
+                // nothing in the client names it: it is the id of whichever spell
+                // the client was *taught*, recorded in the SMSG_LEARNED_SPELL path
+                // for a row carrying 0x98 in one particular column of the spell
+                // record, read at offset 0x11c there and again by the cooldown
+                // query, which refuses a spell carrying 0x4e or 0x2f in it, while
+                // the learn path compares the same column against 0x28, 0x3c, 0x65 and
+                // 0x9b - a column of effect ids, whose name the client never
+                // states. Nothing else writes the global, so where no such spell
+                // is taught the id stays 0, the cast fails to fetch the row of
+                // spell 0 and returns without writing a packet: the no-op this row
+                // is, packet for packet. GetSummonFriendCooldown reads its numbers
+                // for that same id out of the same store the gate's cooldown leg
+                // asks (store 0), so all three names hang off one spell the realm
+                // would have to supply - see lua_system_api.cpp.
+                //
+                // T514: both ask GameHandler::referAFriendSummonCheck, whose
+                // link test is the whole of the link check (object flag,
+                // party/raid stats record status 0x100, friend row status 0x08)
+                // and whose records are the party slots' and the raid's:
+                // offline 13, record level 10.
+                {"CanSummonFriend", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const int tab = static_cast<int>(luaL_optnumber(L, 1, 0));
-            if (!gh || tab < 1 || tab > 6) return luaReturnNil(L);
-            const auto& roster = gh->getGuildRoster();
-            const int sel = gh->getSelectedGuildRank();
-            if (sel < 1 || sel > static_cast<int>(roster.ranks.size())) return luaReturnNil(L);
-            const auto& rank = roster.ranks[static_cast<size_t>(sel) - 1];
-            const uint32_t flags = rank.bankTabRights[static_cast<size_t>(tab) - 1];
-            lua_pushboolean(L, (flags & 0x01u) ? 1 : 0);   // 1: canView
-            lua_pushboolean(L, (flags & 0x02u) ? 1 : 0);   // 2: canDeposit
-            lua_pushboolean(L, (flags & 0x04u) ? 1 : 0);   // 3: canUpdateText
-            lua_pushnumber(L, rank.bankTabSlotsPerDay[static_cast<size_t>(tab) - 1]);
+            const char* unit = luaL_optstring(L, 1, "");
+            const uint64_t guid = gh ? resolveUnitGuid(gh, lowered(unit)) : 0;
+            if (gh && gh->getEntityManager().getEntity(gh->getPlayerGuid()) &&
+                gh->referAFriendSummonCheck(guid) == 0)
+                lua_pushnumber(L, 1.0);
+            else
+                lua_pushnil(L);
+            return 1;
+        }},
+                // SummonFriend - GameHandler::summonFriend: a refusal said (9
+                // and 13 with the name, once known); a clean one sends
+                // CMSG_SET_SELECTION for the friend when it is not the target,
+                // casts the summon spell and sends the selection back.
+                {"SummonFriend", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (!gh) return 0;
+            const char* unit = luaL_optstring(L, 1, "");
+            gh->summonFriend(resolveUnitGuid(gh, lowered(unit)));
+            return 0;
+        }},
+                // The voice mute list, which is the third list SMSG_CONTACT_LIST
+                // fills (mask bit 0x4) and which the friends panel's mute tab
+                // reads exactly like the ignore tab.
+                //
+                // GetSelectedMute answers the selected row's position in the
+                // sorted list, or 0 - the client's lookup answers -1 for "no GUID
+                // stored, or that GUID is no longer a row" and the binding adds
+                // one to whatever it gets.
+                {"GetSelectedMute", [](lua_State* L) -> int {
+            const uint64_t want = selectedMuteGuid();
+            int answer = 0;
+            if (want != 0) {
+                const auto rows = mutedRows(getGameHandler(L));
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    if (rows[i]->guid != want) continue;
+                    answer = static_cast<int>(i) + 1;
+                    break;
+                }
+            }
+            lua_pushnumber(L, answer);
+            return 1;
+        }},
+                // SetSelectedMute(index) stores that row's GUID, and an index off
+                // either end of the array stores nothing at all - which is why
+                // the next GetSelectedMute reads 0 rather than keeping the row
+                // that was selected before.
+                {"SetSelectedMute", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetSelectedMute(index)");
+            const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
+            selectedMuteGuid() = 0;
+            if (index >= 1 && index <= 50) {
+                const auto rows = mutedRows(getGameHandler(L));
+                if (index - 1 < static_cast<int>(rows.size()))
+                    selectedMuteGuid() = rows[index - 1]->guid;
+            }
+            return 0;
+        }},
+                // GetNumMutes - however many rows the client's mute array holds,
+                // and always a number: the row count is what an empty store
+                // answers too. The mute tab's own update opens with it, next to
+                // GetNumIgnores and the Battle.net blocked count.
+                {"GetNumMutes", [](lua_State* L) -> int {
+            lua_pushnumber(L, static_cast<lua_Number>(mutedRows(getGameHandler(L)).size()));
+            return 1;
+        }},
+                {"GetMuteName",     lua_GetMuteName},
+                // DelMute(name) - the same walk in the other direction. It can
+                // only ask by GUID (0x3dc), because the row
+                // it found is the only place this client ever had one.
+                {"DelMute", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            const char* name = lua_tostring(L, 1);   // nil: nothing
+            if (gh && name) gh->removeVoiceIgnore(name);
+            return 0;
+        }},
+                // GetGuildBankTabPermissions(tab) → canView, canDeposit,
+                //   canUpdateText, withdrawPerDay, for the rank being edited
+                // 1 or nil for the bits view 0x01, deposit 0x02,
+                // update text 0x04, then the items a day - off that rank's
+                // row, which the roster and MSG_GUILD_PERMISSIONS fill. A tab
+                // past six, or a rank with no row, has neither: nil, nil, nil, 0.
+                {"GetGuildBankTabPermissions", [](lua_State* L) -> int {
+            // T490: the client's usage line, not luaL's.
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetGuildBankTabPermissions(tab)");
+            auto* gh = getGameHandler(L);
+            const int tab = static_cast<int>(std::lround(luaL_checknumber(L, 1))) - 1;
+            uint32_t flags = 0;
+            int32_t perDay = 0;
+            if (gh && tab >= 0 && tab < 6) {
+                const int sel = gh->getSelectedGuildRank();
+                if (const auto* rank = sel >= 1 ? gh->getGuildRankRow(static_cast<uint32_t>(sel) - 1) : nullptr) {
+                    flags = rank->bankTabRights[static_cast<size_t>(tab)];
+                    perDay = static_cast<int32_t>(rank->bankTabSlotsPerDay[static_cast<size_t>(tab)]);
+                }
+            }
+            for (const uint32_t bit : {0x01u, 0x02u, 0x04u}) {
+                if (flags & bit) lua_pushnumber(L, 1); else lua_pushnil(L);
+            }
+            lua_pushnumber(L, perDay);
             return 4;
         }},
-                // GetGuildBankWithdrawLimit() → gold per day for the selected
-                // rank. The roster calls it goldLimit and it was already parsed.
+                // GetGuildBankWithdrawLimit → the edited rank's gold a day, in
+                // gold: the row holds copper and is divided by 10000, -1 (no
+                // limit) left as it is.
                 {"GetGuildBankWithdrawLimit",  [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (!gh) { lua_pushnumber(L, 0); return 1; }
-            const auto& roster = gh->getGuildRoster();
-            const int sel = gh->getSelectedGuildRank();
-            if (sel < 1 || sel > static_cast<int>(roster.ranks.size())) { lua_pushnumber(L, 0); return 1; }
-            lua_pushnumber(L, roster.ranks[static_cast<size_t>(sel) - 1].goldLimit);
+            int32_t limit = 0;
+            if (gh) {
+                const int sel = gh->getSelectedGuildRank();
+                if (const auto* rank = sel >= 1 ? gh->getGuildRankRow(static_cast<uint32_t>(sel) - 1) : nullptr)
+                    limit = static_cast<int32_t>(rank->goldLimit);
+            }
+            if (limit >= 0) limit /= 10000;
+            lua_pushnumber(L, limit);
             return 1;
         }},
                 // The three that stage the bank half of a rank edit. Bits are
                 // view 0x01, deposit 0x02, update text 0x04 - the same the
                 // roster reports.
                 {"SetGuildBankTabPermissions", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+                return luaL_error(L, "Usage: SetGuildTabPermissions(tab, index, enabled)");
             auto* gh = getGameHandler(L);
             const int tab  = static_cast<int>(luaL_optnumber(L, 1, 0));
             const int perm = static_cast<int>(luaL_optnumber(L, 2, 0));
-            const bool on  = lua_toboolean(L, 3) != 0;
+            const bool on  = luaClientSwitchArg(L, 3, false);   // 0 is off
             if (!gh || tab < 1 || tab > 6 || perm < 1 || perm > 3) return 0;
             const uint32_t bit = 1u << (perm - 1);
             auto& p = gh->pendingGuildRankRef();
@@ -1585,164 +2976,179 @@ void registerSocialLuaAPI(lua_State* L) {
             return 0;
         }},
                 {"SetGuildBankTabWithdraw", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+                return luaL_error(L, "Usage: SetGuildBankTabWithdraw(tab, amount)");
             auto* gh = getGameHandler(L);
             const int tab = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const auto n  = static_cast<uint32_t>(luaL_optnumber(L, 2, 0));
+            // At most 100000.
+            const auto n  = std::min<uint32_t>(static_cast<uint32_t>(luaL_optnumber(L, 2, 0)), 100000u);
             if (!gh || tab < 1 || tab > 6) return 0;
             gh->pendingGuildRankRef().tabSlots[static_cast<size_t>(tab) - 1] = n;
             return 0;
         }},
+                // SetGuildBankWithdrawLimit(gold) - the edited rank's gold a
+                // day, in gold and at most 1000000000; GuildControlSaveRank
+                // sends it times 10000.
                 {"SetGuildBankWithdrawLimit", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (gh) gh->pendingGuildRankRef().goldLimit =
-                static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
+            const auto gold = static_cast<uint32_t>(static_cast<int64_t>(luaL_checknumber(L, 1)));
+            if (gh) gh->pendingGuildRankRef().goldLimit = std::min<uint32_t>(gold, 1000000000u);
             return 0;
         }},
 
                 // ---- Mail: invoices, stationery, and the spam report ----
                 //
-                // GetInboxInvoiceInfo(id) → invoiceType, itemName, playerName,
-                //   bid, buyout, deposit, consignment, moneyDelay, etaHour, etaMin
-                //
-                // This answered ten nils beside a comment saying nothing here
-                // parsed an invoice body. Something did: parseAuctionMailBody
-                // has been decoding them all along, and this client's own mail
-                // window has been printing the breakdown from it. Handing mail
-                // over left that behind, so a sale arrived as a letter with the
-                // raw colon-separated body and no figures.
-                //
-                // Found by asking which parsed fields nothing reads.
-                // AuctionMailInvoice::ownerGuidLow was one, and a field nobody
-                // reads usually means a branch nobody runs.
+                // GetInboxInvoiceInfo(index) → invoiceType,
+                //   itemName, playerName, bid, buyout, deposit, consignment,
+                //   moneyDelay, etaHour, etaMin; for a letter that is none nil
+                //   three times and four zeros.
                 {"GetInboxInvoiceInfo", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetInboxInvoiceInfo(index)");
             auto* gh = getGameHandler(L);
-            const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
-            if (!gh) {
-                for (int i = 0; i < 10; ++i) lua_pushnil(L);
-                return 10;
-            }
-            // Bound after the null check rather than through a conditional
-            // with an empty vector on the other side: that ternary yields a
-            // prvalue, so it copies the whole inbox on every call in the case
-            // that matters and only looks like it binds a reference.
-            const auto& inbox = gh->getMailInbox();
-            if (index < 1 || index > static_cast<int>(inbox.size())) {
-                for (int i = 0; i < 10; ++i) lua_pushnil(L);
-                return 10;
-            }
-            const auto& mail = inbox[static_cast<size_t>(index) - 1];
-            game::AuctionMailInvoice invoice;
-            if (mail.messageType != 2 ||
-                !game::parseAuctionMailBody(mail.body, invoice)) {
-                for (int i = 0; i < 10; ++i) lua_pushnil(L);
-                return 10;
-            }
-
-            // Which side of the sale this letter is. The auction house sends
-            // the buyer a "won" mail and the seller a "sold" one, and the two
-            // halves of OpenMail_Update draw entirely different panels from it
-            // - the buyer's shows what was paid, the seller's the deposit and
-            // the house's cut.
-            //
-            // The subject carries the response code that says which.
+            const int index = luaToClientInt(L, 1);
+            const auto none = [L] {
+                for (int i = 0; i < 3; ++i) lua_pushnil(L);
+                for (int i = 0; i < 4; ++i) lua_pushnumber(L, 0);
+                return 7;
+            };
+            if (!gh || index < 1 || index > static_cast<int>(gh->getMailInbox().size())) return none();
+            const auto& mail = gh->getMailInbox()[static_cast<size_t>(index) - 1];
             game::AuctionMailSubject subject;
-            const bool haveSubject =
-                game::parseAuctionMailSubject(mail.subject, subject);
-            // A sold-auction invoice names a deposit and a cut; a purchase
-            // does not, which is the difference the panel is drawn from.
-            const bool seller = invoice.deposit > 0 || invoice.consignment > 0;
-            lua_pushstring(L, seller ? "seller" : "buyer");
-
-            const uint32_t entry = haveSubject ? subject.itemEntry : 0;
-            const auto* info = entry ? gh->getItemInfo(entry) : nullptr;
-            lua_pushstring(L, info ? info->name.c_str() : "");
-
-            // The other party. Their guid low is what the invoice carries, and
-            // the name cache is asked rather than the server: an invoice is
-            // read long after the sale and the seller may be anywhere.
-            std::string other;
-            if (invoice.ownerGuidLow != 0) {
-                for (const auto& [guid, name] : gh->getPlayerNameCache()) {
-                    if (static_cast<uint32_t>(guid & 0xFFFFFFFFu) != invoice.ownerGuidLow) {
-                        continue;
-                    }
-                    other = name;
-                    break;
-                }
-            }
-            // A name, even an unknown one: FrameXML draws the whole panel
-            // behind `if ( playerName )`, so answering nothing here would keep
-            // it shut for the sake of a label.
-            lua_pushstring(L, other.empty() ? "Unknown" : other.c_str());
-
+            game::AuctionMailInvoice invoice;
+            const bool parsed = game::parseAuctionMailSubject(mail.subject, subject);
+            const auto* info = parsed ? gh->getItemInfo(subject.itemEntry) : nullptr;
+            if (mail.body.empty() || !game::mail_text::isInvoice(mail, info != nullptr) ||
+                !game::parseAuctionMailBody(mail.body, invoice))
+                return none();
+            // Which side of the sale the letter is decides the panel drawn.
+            lua_pushstring(L, game::mail_text::invoiceType(subject.response));
+            lua_pushstring(L, info->name.c_str());
+            // The other party's name, "" until it is known - not nil, which
+            // would keep FrameXML's panel shut.
+            std::string other = gh->lookupName(invoice.ownerGuid);
+            if (other.empty() && invoice.ownerGuid != 0)
+                gh->askNameThen(invoice.ownerGuid, "mail invoice", [gh](bool found, const std::string&) {
+                    if (found) gh->fireAddonEvent("MAIL_INBOX_UPDATE", {});
+                });
+            lua_pushstring(L, other.c_str());
             lua_pushnumber(L, invoice.bid);
             lua_pushnumber(L, invoice.buyout);
             lua_pushnumber(L, invoice.deposit);
             lua_pushnumber(L, invoice.consignment);
-            // The hour the money becomes available, which the server does not
-            // send. Nil rather than a guess: the panel guards each of these and
-            // shows "not yet sent" without them, which is true.
-            lua_pushnil(L);
-            lua_pushnil(L);
-            lua_pushnil(L);
+            lua_pushnumber(L, invoice.moneyDelay);
+            const game::WowDate eta = game::unpackWowPackedTime(invoice.eta);
+            lua_pushnumber(L, eta.hour);
+            lua_pushnumber(L, eta.minute);
             return 10;
         }},
-                // Stationery is the letterhead a mail is written on. The list
-                // is empty - GetNumStationeries answers zero from the counting
-                // table in lua_engine.cpp - so the picker has no rows and these
-                // are the calls around it.
+                // Stationery is the paper a letter is written on, and the list
+                // of them is Stationery.dbc itself: the row whose flag bit 0
+                // says a letter needs no bought paper, plus every row whose item
+                // the player is carrying. That is the client's rule, not one
+                // invented here. Which rows a player sees is therefore what they
+                // have bought, and the popup is the only place most of those
+                // items are ever named, so reading the list also asks the server
+                // for the templates. See InventoryHandler:: stationeryOptions
+                // for the whole thing in one place.
                 //
-                // Deliberately NOT bound here. That table records every name it
-                // answers for under a "count:" prefix so it stays in the
-                // missing-API report, and binding it explicitly would take it
-                // out - which is the one thing that report exists to prevent.
-                // The stationery list is a real feature this client does not
-                // have, and it should keep saying so.
-                // Stationery is the paper a letter is written on. There is one
-                // - the plain parchment every letter uses unless the player
-                // bought something else - and answering that there are none
-                // left the popup empty with nothing to pick.
-                //
-                // That is not cosmetic. SendMailFrame_CanSend counts three
-                // things before it will enable the Send button, and one of them
-                // is that a stationery has been chosen. With an empty list
-                // there was no way to choose one, so the button could never be
-                // enabled and no letter could be sent at all.
-                //
-                // GetStationeryInfo(index) → name, texture, cost. A nil cost
-                // means free, which is what the frame draws as no price.
+                // GetStationeryInfo(index) → name, texture, cost, as
+                // mailframe.lua unpacks them: the row's label, the icon its
+                // popup button draws, and a price or nil. The client's own
+                // version of the triple is two strings and a number, the second
+                // built as "%s%s%s" from a StringLookups value, a backslash or
+                // nothing, and an item-name getter - an icon path - so the
+                // label is the item's name and the texture the item's icon; the
+                // table's art column is only the letter background
+                // (GetSelectedStationeryTexture). The price is nil for a paper
+                // already in the bags, which the frame draws with no price at
+                // all, and the vendor's buy price otherwise - a number this
+                // client used to read off the item query and drop on the floor.
                 {"GetStationeryInfo", [](lua_State* L) -> int {
-                    if (static_cast<int>(luaL_optnumber(L, 1, 0)) != 1) return luaReturnNil(L);
-                    lua_pushstring(L, "Default");
-                    // The plain parchment, by the name its art carries:
-                    // STATIONERY_PATH..texture.."1" has to reach a file, and
-                    // "Default" reached none - so the letter being written had
-                    // the same black background the one being read did.
-                    lua_pushstring(L, game::stationeryTexture(1, 0));
-                    lua_pushnil(L);                 // free
+                    auto* gh = getGameHandler(L);
+                    auto* inv = gh ? gh->getInventoryHandler() : nullptr;
+                    const uint32_t index = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
+                    if (!inv || index < 1) return luaReturnNil(L);
+                    const auto& options = inv->stationeryOptions();
+                    if (index > options.size()) return luaReturnNil(L);
+                    const auto& row = options[index - 1];
+                    lua_pushstring(L, row.name.c_str());
+                    // The popup draws this as the row's icon (mailframe.lua:1037,
+                    // StationeryPopupButtonNIcon:SetTexture), so it is the paper's
+                    // item icon - not the art name, which only the letter
+                    // background pastes into STATIONERY_PATH.
+                    const auto* item = row.itemId ? gh->getItemInfo(row.itemId) : nullptr;
+                    const std::string icon = item && item->displayInfoId
+                        ? gh->getItemIconPath(item->displayInfoId) : std::string();
+                    if (!icon.empty()) lua_pushstring(L, icon.c_str());
+                    else               lua_pushnil(L);
+                    if (row.hasCost) lua_pushnumber(L, row.cost);
+                    else             lua_pushnil(L);                 // free
                     return 3;
                 }},
+                // Guarded with `if ( texture)` before being pasted into a path,
+                // so nil leaves the paper that is already up rather than
+                // building a texture name out of nothing. The chosen id is
+                // looked up in the table and not in the offered list, as the
+                // client does: a paper stays chosen after the last one of it
+                // leaves the bags.
                 {"GetSelectedStationeryTexture", [](lua_State* L) -> int {
-                    lua_pushstring(L, game::stationeryTexture(1, 0));
+                    auto* gh = getGameHandler(L);
+                    auto* inv = gh ? gh->getInventoryHandler() : nullptr;
+                    if (!inv) return luaReturnNil(L);
+                    const auto art = inv->stationeryArt(inv->selectedStationery());
+                    if (!art || art->empty()) return luaReturnNil(L);
+                    lua_pushstring(L, art->c_str());
                     return 1;
                 }},
-                // Which one is chosen is the frame's business - it keeps the
-                // index itself and hands it here. Nothing on this side varies
-                // with it while there is only one.
-                {"SelectStationery", [](lua_State* L) -> int { (void)L; return 0; }},
-                // Guarded with `if ( texture )` before being pasted into a
-                // path, so nil leaves the default parchment rather than
-                // building a texture name out of nothing.
-                // Reporting a mail as spam needs a GM channel this client does
-                // not have, so no mail can be complained about.
-                {"CanComplainInboxItem", luaReturnFalse},
+                // The frame keeps its own highlighted index and hands the choice
+                // here; what lands on this side is the Stationery.dbc id the
+                // send packet carries, which is the part the realm remembers.
+                // Out of range clears it, which is what the client's
+                // SelectStationery does and what puts the Send button back under
+                // the three-check gate.
+                {"SelectStationery", [](lua_State* L) -> int {
+                    // A number or the usage line.
+                    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SelectStationery(index)");
+                    auto* gh = getGameHandler(L);
+                    if (auto* inv = gh ? gh->getInventoryHandler() : nullptr)
+                        inv->selectStationery(static_cast<uint32_t>(luaL_optnumber(L, 1, 0)));
+                    return 0;
+                }},
+                // CanComplainInboxItem(index) - whether this letter can be
+                // reported as spam, which is the whole of what puts the Report
+                // Spam button under an open letter: mailframe.lua's
+                // OpenMail_Update enables and shows OpenMailReportSpamButton on
+                // this call alone, and hides it on a false answer.
+                //
+                // Answered as the client answers it: the number 1, or false -
+                // and false for an index the inbox does not have, and for no
+                // player at all, where the client's own cast to the player
+                // comes back null and its predicate stops right there.
+                {"CanComplainInboxItem", [](lua_State* L) -> int {
+                    auto* gh = getGameHandler(L);
+                    const int index = static_cast<int>(luaL_optnumber(L, 1, 0)) - 1;
+                    bool can = false;
+                    if (gh) {
+                        const auto& inbox = gh->getMailInbox();
+                        if (index >= 0 && index < static_cast<int>(inbox.size()))
+                            can = mailIsComplainable(gh, inbox[index]);
+                    }
+                    if (can) lua_pushnumber(L, 1); else luaPushOneOrNil(L, 0);
+                    return 1;
+                }},
                 // Turning a letter into a keepable item. Called from the mail
                 // frame's XML rather than its Lua, which is why a scan of the
                 // Lua alone never reported it.
                 {"TakeInboxTextItem", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: TakeInboxTextItem(index)");
+            // By the letter's own id, of a letter that has a text not taken yet.
             auto* gh = getGameHandler(L);
-            const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            if (gh && id) gh->takeInboxTextItem(id);
+            const int index = luaToClientInt(L, 1);
+            if (!gh || index < 1 || index > static_cast<int>(gh->getMailInbox().size())) return 0;
+            const auto& mail = gh->getMailInbox()[static_cast<size_t>(index) - 1];
+            if ((!mail.body.empty() || mail.mailTemplateId != 0) &&
+                (mail.flags & game::mail_text::kFlagTextTaken) == 0)
+                gh->takeInboxTextItem(mail.messageId);
             return 0;
         }},
                 // SetSendMailShowing(showing) - the send-mail tab is open, or
@@ -1755,6 +3161,7 @@ void registerSocialLuaAPI(lua_State* L) {
                 // click on a bag item went to the branch below it and used the
                 // item instead - the food got eaten rather than posted.
                 {"SetSendMailShowing", [](lua_State* L) -> int {
+                    if (lua_type(L, 1) != LUA_TBOOLEAN) return luaL_error(L, "Usage: SetSendMailShowing(bool)");
                     auto* gh = getGameHandler(L);
                     if (gh) gh->setMailComposeShowing(lua_toboolean(L, 1) != 0);
                     return 0;
@@ -1775,11 +3182,45 @@ void registerSocialLuaAPI(lua_State* L) {
                 // after and a no-op would look like the request was made.
                 {"Stuck", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
+            // The cast asks the taint check.
+            if (gh && !spellCastAllowed(L, gh, 7355)) return 0;
             if (gh) gh->castSpell(7355);
             return 0;
         }},
-                {"GMReportLag", [](lua_State* L) -> int { (void)L; return 0; }},
-                {"GMResponseNeedMoreHelp", [](lua_State* L) -> int { (void)L; return 0; }},
+                // GMReportLag(type) - the help frame's /lagro (helpframe.lua:455).
+                // The client sends CMSG_GM_REPORT_LAG (0x502): the type one below
+                // what Lua passes, the map, then the player object's position.
+                {"GMReportLag", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GMReportLag(number)");
+            if (auto* gh = getGameHandler(L)) gh->reportLag(static_cast<uint32_t>(luaToClientInt(L, 1) - 1));
+            return 0;
+        }},
+                // GMResponseNeedMoreHelp(ticketDescription) - the button under
+                // a GM's answer that says the answer did not settle it.
+                //
+                // Not a different request: the client calls the same sender as
+                // NewGMTicket with its two choices fixed - asking for a reply,
+                // and the "more help" byte set - and that byte is the only thing
+                // on the wire between the two (opcode 0x205 either way).
+                // Unbound, the button the help frame puts up did nothing at all:
+                // the answer stayed answered and the ticket stayed closed.
+                //
+                // The client refuses when no GM answer is in hand, which it
+                // knows from a flag only SMSG_GMRESPONSE_RECEIVED sets; this
+                // client fires that event and keeps no state from it, so the
+                // request goes out whenever the button is pressed and the realm
+                // decides. That is the same shape as NewGMTicket's own
+                // already-open refusal - see ChatHandler::submitGmTicket.
+                {"GMResponseNeedMoreHelp", [](lua_State* L) -> int {
+            // A text or the usage line.
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GMResponseNeedMoreHelp(newTicketDescription)");
+            auto* gh = getGameHandler(L);
+            const char* text = luaL_optstring(L, 1, "");
+            if (!taint::allowed(L, 0x11)) return 0;   // see NewGMTicket
+            if (gh && text && *text) gh->submitGmTicket(text, true, true);
+            return 0;
+        }},
                 // GetGMStatus() - ask whether the ticket queue is open.
                 //
                 // A request, not a getter: the answer comes back as
@@ -1812,24 +3253,20 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"GuildControlGetNumRanks", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return luaReturnZero(L);
-            const auto& ranks = gh->getGuildRoster().ranks;
-            if (!ranks.empty()) {
-                lua_pushnumber(L, static_cast<double>(ranks.size()));
-                return 1;
-            }
-            const auto& names = gh->getGuildRankNames();
-            size_t named = 0;
-            for (size_t i = 0; i < names.size(); ++i)
-                if (!names[i].empty()) named = i + 1;
-            lua_pushnumber(L, static_cast<double>(named));
+            lua_pushnumber(L, static_cast<double>(guildRankCount(gh)));
             return 1;
         }},
                 {"GuildControlGetRankName", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GuildControlGetRankName(index)");
             auto* gh = getGameHandler(L);
-            const int idx = static_cast<int>(luaL_optnumber(L, 1, 0));
-            if (!gh || idx < 1) return luaReturnNil(L);
+            // Rounded, and "" past the rank count (what GuildControlGetNumRanks
+            // answers): a deleted rank's name stays in the cache entry and is
+            // not answered (T437).
+            const int idx = static_cast<int>(std::lround(lua_tonumber(L, 1)));
+            if (!gh || idx < 1 || idx > guildRankCount(gh)) { lua_pushstring(L, ""); return 1; }
             const auto& ranks = gh->getGuildRankNames();
-            if (idx > static_cast<int>(ranks.size())) return luaReturnNil(L);
+            if (idx > static_cast<int>(ranks.size())) { lua_pushstring(L, ""); return 1; }
             lua_pushstring(L, ranks[static_cast<size_t>(idx) - 1].c_str());
             return 1;
         }},
@@ -1838,6 +3275,8 @@ void registerSocialLuaAPI(lua_State* L) {
                 // takes no argument, so this is the only thing that says which
                 // rank it is being asked about.
                 {"GuildControlSetRank", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GuildControlSetRank(rank)");
             auto* gh = getGameHandler(L);
             const int idx = static_cast<int>(luaL_optnumber(L, 1, 0));
             if (gh && idx >= 1) gh->setSelectedGuildRank(idx);
@@ -1854,13 +3293,12 @@ void registerSocialLuaAPI(lua_State* L) {
                 // itself off their checked state. Stopping short does not leave
                 // those two clear, it leaves them showing the previous rank's.
                 {"GuildControlGetRankFlags", [](lua_State* L) -> int {
+            // Always the full set, all nil without a rank.
             auto* gh = getGameHandler(L);
-            if (!gh) return 0;
-            const auto& roster = gh->getGuildRoster();
-            const int sel = gh->getSelectedGuildRank();
-            if (sel < 1 || sel > static_cast<int>(roster.ranks.size())) return 0;
-            const uint32_t rights = roster.ranks[static_cast<size_t>(sel) - 1].rights;
-            for (uint32_t bit : kGuildRankFlagBits) lua_pushboolean(L, (rights & bit) ? 1 : 0);
+            const int sel = gh ? gh->getSelectedGuildRank() : 0;
+            const auto* rank = (gh && sel >= 1) ? gh->getGuildRankRow(static_cast<uint32_t>(sel) - 1) : nullptr;
+            const uint32_t rights = rank ? rank->rights : 0u;
+            for (uint32_t bit : kGuildRankFlagBits) luaPushOneOrNil(L, (rights & bit) ? 1 : 0);
             return static_cast<int>(kGuildRankFlagCount);
         }},
                 // CONFIRM_BUY_GUILDBANK_TAB's accept, from the guild bank's
@@ -1876,15 +3314,24 @@ void registerSocialLuaAPI(lua_State* L) {
             if (auto* gh = getGameHandler(L)) gh->disbandGuild();
             return 0;
         }},
+                // GuildControlAddRank(name): a non-empty name is
+                // taken as the client takes it (no '|',
+                // one line, cut at the 16th character) and CMSG_GUILD_ADD_RANK
+                // goes only while the guild has fewer than ten ranks
                 {"GuildControlAddRank", [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1))
+                return luaL_error(L, "Usage: GuildControlAddRank(name)");
             auto* gh = getGameHandler(L);
             const char* name = luaL_optstring(L, 1, "");
-            if (gh && name && *name) gh->addGuildRank(name);
+            if (gh && name && *name && guildRankCount(gh) < 10)
+                gh->addGuildRank(game::clientTextCopy(name, 0x10, 0x40, true));
             return 0;
         }},
+                // GuildControlDelRank: CMSG_GUILD_DEL_RANK only while the guild
+                // has more than five ranks.
                 {"GuildControlDelRank", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (gh) gh->delGuildRank();
+            if (gh && guildRankCount(gh) > 5) gh->delGuildRank();
             return 0;
         }},
                 // GuildControlSetRankFlag(checkboxIndex, checked) - stage one
@@ -1895,9 +3342,11 @@ void registerSocialLuaAPI(lua_State* L) {
                 // same table, and for the same reason: the panel's order is not
                 // the bit order.
                 {"GuildControlSetRankFlag", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GuildControlSetRankFlag(index, enabled)");
             auto* gh = getGameHandler(L);
             const int idx = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const bool on = lua_toboolean(L, 2) != 0;
+            const bool on = luaClientSwitchArg(L, 2, false);   // 0 is off
             if (!gh || idx < 1 || idx > static_cast<int>(kGuildRankFlagCount)) return 0;
             const uint32_t bit = kGuildRankFlagBits[static_cast<size_t>(idx) - 1];
             // Slot 14 has no bit to set. Nothing calls it - the checkbox that
@@ -1916,32 +3365,33 @@ void registerSocialLuaAPI(lua_State* L) {
                 // "unchanged", it is revoked - which is why the staging copy is
                 // seeded from the rank as it stands when the panel selects it,
                 // and only what the panel edits moves.
+                //
+                // The name taken as GuildControlAddRank takes it, and the
+                // packet only for a rank the guild has.
                 {"GuildControlSaveRank", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const char* name = luaL_optstring(L, 1, "");
-            if (gh && name && *name) gh->saveGuildRank(name);
+            if (gh && name && *name && gh->getSelectedGuildRank() <= guildRankCount(gh))
+                gh->saveGuildRank(game::clientTextCopy(name, 0x10, 0x40, true));
             return 0;
         }},
                 // JoinPermanentChannel(name, password, frameId, permanent)
                 //   → zoneChannel, channelName
                 //
                 // The same join as JoinChannelByName, plus the chat frame the
-                // channel should show in. The frame binding is handled entirely
-                // in FrameXML, so only the join happens here.
+                // channel should show in - which is the one argument here that
+                // is read by nobody, for the reason written out above the
+                // binding: this client has no per-frame channel list on the C
+                // side, and the interface routes channel lines off its own
+                // `channelList` tables.
                 //
-                // The first value says whether this is one of the automatic
-                // zone channels; nothing joined by name is, so it is nil rather
-                // than a zero that would read as true.
-                {"JoinPermanentChannel", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const char* name = luaL_optstring(L, 1, "");
-            const char* pass = luaL_optstring(L, 2, "");
-            if (!gh || !name || !*name) return luaReturnNil(L);
-            gh->joinChannel(name, pass ? pass : "");
-            lua_pushnil(L);
-            lua_pushstring(L, name);
-            return 2;
-        }},
+                // What the client answers: the ChatChannels.dbc id of the
+                // channel joined - zero for one of the player's own, which is
+                // still true in Lua - and the row's shortcut where it is a zone
+                // channel. Nothing at all when nothing was joined, and /join
+                // then says the name is invalid. A nil first value was answered
+                // for every join, so every /join said so.
+                {"JoinPermanentChannel", lua_JoinChannelByName},
                 // GetChannelList() → id, name per channel, and a disabled
                 // flag with them from 4.0 on.
                 //
@@ -1957,67 +3407,90 @@ void registerSocialLuaAPI(lua_State* L) {
                 // The flag is 4.x's, so 4.x keeps it. Nothing here has been
                 // read against a 4.3.4 interface and the answer it already had
                 // is the one it should keep until something has.
+                //
+                // Each joined slot's number and, for a zone channel, its row's
+                // shortcut - "Allgemein", not "Allgemein - Dalaran" - and the
+                // slot's name for any other.
                 {"GetChannelList", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (!gh) return 0;
-            const auto& joined = gh->getJoinedChannels();
+            auto* ch = gh ? gh->getChatHandler() : nullptr;
+            if (!ch) return 0;
             const int per = interfaceVersion(L) >= 40000 ? 3 : 2;
+            const auto& slots = ch->channelSlots().all();
             // Lua guarantees a C function twenty free slots and no more, so
             // seven channels ran past the end of three-value answers and ten
             // runs past it for two - and the default set plus a couple of
             // custom ones is more than either.
-            if (!joined.empty() &&
-                !lua_checkstack(L, static_cast<int>(joined.size()) * per)) {
+            if (!slots.empty() &&
+                !lua_checkstack(L, static_cast<int>(slots.size()) * per)) {
                 return 0;
             }
-            for (size_t i = 0; i < joined.size(); ++i) {
-                lua_pushnumber(L, static_cast<lua_Number>(i + 1));
-                lua_pushstring(L, joined[i].c_str());
+            int pushed = 0;
+            for (const auto& s : slots) {
+                if (s.number == 0 || s.pending) continue;
+                std::string shown = s.name;
+                for (const auto& r : ch->channelRows())
+                    if (s.zoneChannelId != 0 && r.id == s.zoneChannelId) shown = r.shortcut;
+                lua_pushnumber(L, static_cast<lua_Number>(s.number));
+                lua_pushstring(L, shown.c_str());
                 if (per == 3) lua_pushboolean(L, 0);   // disabled
+                pushed += per;
             }
-            return static_cast<int>(joined.size()) * per;
+            return pushed;
         }},
                 // Channel moderation is not modelled, so the player owns none.
-                // IsDisplayChannelOwner lives in lua_system_api.cpp, beside
-                // the selected-channel state it has to read. Two registrations
-                // of one name would be settled by load order.
-                // ChangeChatColor(type, r, g, b) - recolour one kind of chat
-                // message.
-                //
-                // The colour lives in FrameXML's ChatTypeInfo table, which its
-                // UPDATE_CHAT_COLOR handler fills from the event's own
-                // arguments, so firing the event is the whole of the change.
+                // IsDisplayChannelOwner lives in lua_system_api.cpp, beside the
+                // selected-channel state it has to read. Two registrations of
+                // one name would be settled by load order. ChangeChatColor(type,
+                // r, g, b): the type's colour in the chat colour table, each
+                // part kept as a byte, and UPDATE_CHAT_COLOR with what was kept
+                // when a type of that name exists. FrameXML's handler fills
+                // ChatTypeInfo from the event.
                 //
                 // Three decimal places, because an event argument is only read
-                // back as a number when it is under twelve characters - a full
-                // float would arrive as a string and be assigned straight into
-                // a colour field.
+                // back as a number when it is under twelve characters.
                 {"ChangeChatColor", [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1) || !lua_isnumber(L, 2) || !lua_isnumber(L, 3) ||
+                !lua_isnumber(L, 4)) {
+                return luaL_error(L, "Usage: ChangeChatColor(chatType, r, g, b)");
+            }
+            const std::string type = lua_tostring(L, 1);
+            const auto toByte = [](double v) {
+                return static_cast<uint8_t>(static_cast<int>(std::lrint(v * 255.0)) & 0xff);
+            };
+            const uint8_t r = toByte(lua_tonumber(L, 2));
+            const uint8_t g = toByte(lua_tonumber(L, 3));
+            const uint8_t b = toByte(lua_tonumber(L, 4));
+            if (!chatColorTable().setColor(type, r, g, b)) return 0;
             auto* gh = getGameHandler(L);
-            const char* type = luaL_optstring(L, 1, "");
-            if (!gh || !type || !*type) return 0;
-            char r[16], g[16], b[16];
-            std::snprintf(r, sizeof(r), "%.3f", luaL_optnumber(L, 2, 1.0));
-            std::snprintf(g, sizeof(g), "%.3f", luaL_optnumber(L, 3, 1.0));
-            std::snprintf(b, sizeof(b), "%.3f", luaL_optnumber(L, 4, 1.0));
-            gh->fireAddonEvent("UPDATE_CHAT_COLOR", {type, r, g, b});
+            if (!gh) return 0;
+            char rs[16], gs[16], bs[16];
+            std::snprintf(rs, sizeof(rs), "%.3f", r / 255.0);
+            std::snprintf(gs, sizeof(gs), "%.3f", g / 255.0);
+            std::snprintf(bs, sizeof(bs), "%.3f", b / 255.0);
+            gh->fireAddonEvent("UPDATE_CHAT_COLOR", {type, rs, gs, bs});
             return 0;
         }},
                 // UnitIsRaidOfficer(unit) → whether that unit is an assistant.
                 // The bit rides along with the group list, same as the main
                 // tank and main assist flags read above.
                 {"UnitIsRaidOfficer", [](lua_State* L) -> int {
+            // The unit's raid roster row with a rank above 0 - an assistant (1)
+            // or the leader (2), as GetRaidRosterInfo ranks them. Only the
+            // other members' rows were searched, by their assistant flag: the
+            // leader and the player were never officers.
             auto* gh = getGameHandler(L);
             const char* unit = luaL_optstring(L, 1, "");
-            if (!gh || !unit || !*unit) return luaReturnFalse(L);
+            if (!gh || !unit || !*unit) return luaReturnNil(L);
             std::string uid(unit);
             toLowerInPlace(uid);
             const uint64_t guid = resolveUnitGuid(gh, uid);
-            if (guid == 0) return luaReturnFalse(L);
-            for (const auto& mem : gh->getPartyData().members) {
-                if (mem.guid == guid) { lua_pushboolean(L, (mem.flags & 0x01) ? 1 : 0); return 1; }
-            }
-            return luaReturnFalse(L);
+            const int row = guid != 0 ? gh->raidRosterIndex(guid) : 0;
+            const auto member = row != 0 ? gh->raidRosterMember(row) : std::nullopt;
+            if (!member) return luaReturnNil(L);
+            const bool officer = member->guid == gh->getPartyData().leaderGuid || (member->flags & 0x01) != 0;
+            luaPushOneOrNil(L, officer ? 1 : 0);
+            return 1;
         }},
                 // ---- Loot rules and party assignments ----
                 //
@@ -2025,83 +3498,250 @@ void registerSocialLuaAPI(lua_State* L) {
                 // both write CMSG_LOOT_METHOD, which carries all three settings
                 // at once - so each resends the other two as they stand rather
                 // than clearing them.
+                //
+                // The client leads with the group gates - no group, then not the
+                // leader - before it reads the argument at all, and an unknown
+                // method is a Lua error rather than a method: the five names are
+                // compared case-blind and anything else raises "Invalid loot
+                // method". Falling through to free-for-all answered a typo as
+                // though the player had asked for it.
+                //
+                // "master" with nobody named is its own complaint (0xfc), and a
+                // name the group does not have is 0x51 with the name put into it.
+                // That is what the roster search is for: the loot master has to
+                // be somebody in the group, and saying so beats choosing a person
+                // the argument never named - which is what the old fallback to
+                // the player did.
                 {"SetLootMethod", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
-            std::string method(luaL_optstring(L, 1, ""));
+            if (!inAGroup(gh)) { gh->sayGameError(server_notice::kNotInGroup); return 0; }
+            if (!isGroupLeader(gh)) { gh->sayGameError(server_notice::kNotLeader); return 0; }
+            if (!lua_isstring(L, 1) && !lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: SetLootMethod(\"method\" [,master])");
+            std::string method(lua_tostring(L, 1));
             toLowerInPlace(method);
-            const uint8_t m = lootMethodFromToken(method);
+            const int m = lootMethodFromToken(method);
+            if (m < 0) return luaL_error(L, "Invalid loot method");
 
             const auto& pd = gh->getPartyData();
             uint64_t masterGuid = 0;
             if (m == 2) {
                 // The second argument is a unit id or a name, depending on who
-                // is calling - the loot dropdown passes a name.
-                const char* who = luaL_optstring(L, 2, nullptr);
-                if (who && *who) {
-                    for (const auto& mem : pd.members) {
-                        if (mem.name == who) { masterGuid = mem.guid; break; }
-                    }
-                    if (masterGuid == 0) masterGuid = gh->getPlayerGuid();
+                // is calling - the loot dropdown passes a name - and both are
+                // what the client takes, so it is tried as a token first.
+                if (!lua_isstring(L, 2) && !lua_isnumber(L, 2)) {
+                    gh->sayGameError(server_notice::kSpecifyMasterLooter);
+                    return 0;
+                }
+                const char* who = lua_tostring(L, 2);
+                if (!who || !*who) {
+                    gh->sayGameError(server_notice::kSpecifyMasterLooter);
+                    return 0;
+                }
+                // Arg 3 is the exactMatch flag here too, which the loot dropdown
+                // never passes and /loot does not either.
+                masterGuid = resolveGroupMember(gh, who, luaClientSwitchArg(L, 3, false));
+                // The resolver searched the group's list, but its token step can
+                // still name somebody outside it - "target" at a stranger - and
+                // the client confirms membership afterwards and answers the
+                // same 0x51.
+                const bool inGroup = masterGuid != 0 &&
+                    (masterGuid == gh->getPlayerGuid() ||
+                     std::any_of(pd.members.begin(), pd.members.end(),
+                                 [&](const auto& mem) { return mem.guid == masterGuid; }));
+                if (!inGroup) {
+                    gh->sayGameError(server_notice::kTargetNotInGroupS, {who});
+                    return 0;
                 }
             }
-            gh->setLootMethod(m, masterGuid, pd.lootThreshold);
+            gh->setLootMethod(static_cast<uint8_t>(m), masterGuid, pd.lootThreshold);
             return 0;
         }},
+                // The same two group gates first, and this pair has no
+                // raid-officer escape - an assistant may set the assignments and
+                // may not move the loot threshold. Then the number: 2..6, and a
+                // number outside that is the Lua error rather than a clipped
+                // quality.
                 {"SetLootThreshold", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
-            const auto quality = static_cast<uint8_t>(luaL_optnumber(L, 1, 2));
+            if (!inAGroup(gh)) { gh->sayGameError(server_notice::kNotInGroup); return 0; }
+            if (!isGroupLeader(gh)) { gh->sayGameError(server_notice::kNotLeader); return 0; }
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: SetLooThreshold(threshold)");  // sic, as the client spells it
+            const int quality = static_cast<int>(lua_tonumber(L, 1));  // The client integer of the same read
+            if (quality < 2 || quality > 6)
+                return luaL_error(L, "SetLootThreshold(): threshold must be between %d and %d", 2, 6);
             const auto& pd = gh->getPartyData();
-            gh->setLootMethod(pd.lootMethod, pd.looterGuid, quality);
+            gh->setLootMethod(pd.lootMethod, pd.looterGuid, static_cast<uint8_t>(quality));
             return 0;
         }},
                 // GetPartyAssignment(assignment, unit) → whether that unit
                 // holds it. The flags come with the group list.
+                //
+                // Three things the reading of it missed, all of them in the
+                // party's reader and its raid twin:
+                //
+                //   * The second argument is a name as much as a unit token, and
+                //     the third is exactMatch - see resolveGroupMember. Answering
+                //     false for "whoever the interface named" is how the raid
+                //     frames and the right-click menu lost the tick they were
+                //     drawing: unitpopup.lua passes the member's name.
+                //   * With no second argument it does not answer a yes-or-no at
+                //     all: it returns the *numbers* of the members who hold the
+                //     assignment, numbered as the client numbers them - a raid by
+                //     its roster from one, a party by its four slots, which are
+                //     the members besides the player and are what the flag array
+                //     it walks (indices 1 to 4) is indexed by.
+                //   * A name the group does not have is not a false: it is row
+                //     0x51 with the name in it and **no return values**, which is
+                //     why the caller's `if GetPartyAssignment(...) then` sees nil
+                //     rather than a no.
+                //
+                // An assignment of neither name raises, as it does there
+                // ("GetPartyAssignment(): Invalid party assignment"), rather than
+                // answering no for a spelling the client does not have.
                 {"GetPartyAssignment", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            std::string what(luaL_optstring(L, 1, ""));
-            const char* unit = luaL_optstring(L, 2, "");
+            if (!gh) return 0;
+            if (!lua_isstring(L, 1) && !lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetPartyAssignment(\"assignment\" [,\"raidmember\"] [,exactMatch])");
+            std::string what(lua_tostring(L, 1));
             toLowerInPlace(what);
-            if (!gh || !unit || !*unit) return luaReturnFalse(L);
             const uint8_t bit = (what == "maintank") ? 0x02
                               : (what == "mainassist") ? 0x04 : 0x00;
-            if (bit == 0) return luaReturnFalse(L);
-            std::string uid(unit);
-            toLowerInPlace(uid);
-            const uint64_t guid = resolveUnitGuid(gh, uid);
-            if (guid == 0) return luaReturnFalse(L);
-            for (const auto& mem : gh->getPartyData().members) {
-                if (mem.guid == guid) { lua_pushboolean(L, (mem.flags & bit) ? 1 : 0); return 1; }
+            if (bit == 0) return luaL_error(L, "GetPartyAssignment(): Invalid party assignment");
+
+            const auto& pd = gh->getPartyData();
+            const bool raid = game::groupIsRaid(pd.groupType);
+            if (!lua_isstring(L, 2) && !lua_isnumber(L, 2)) {
+                // Every member holding it is a return value, and the roster is
+                // longer than Lua's default stack: the client asks for room
+                // before each push, which is what lets a 25-man roster answer
+                // all of its holders at all.
+                if (!lua_checkstack(L, static_cast<int>(pd.members.size()) + 1)) return 0;
+                int held = 0;
+                if (raid) {
+                    for (int i = 1, size = gh->raidRosterSize(); i <= size; ++i)
+                        if (const auto member = gh->raidRosterMember(i); member && (member->flags & bit))
+                            { lua_pushnumber(L, i); ++held; }
+                } else {
+                    int slot = 0;
+                    for (const auto& mem : pd.members) {
+                        if (mem.guid == 0 || mem.guid == gh->getPlayerGuid()) continue;
+                        if (++slot > 4) break;   // the client only has four slots to walk
+                        if (mem.flags & bit) { lua_pushnumber(L, slot); ++held; }
+                    }
+                }
+                return held;
             }
-            return luaReturnFalse(L);
+            const char* who = lua_tostring(L, 2);
+            const uint64_t guid = resolveGroupMember(gh, who ? who : "", lua_toboolean(L, 3) != 0);
+            if (guid == 0) {
+                gh->sayGameError(server_notice::kTargetNotInGroupS, {who ? who : ""});
+                return 0;
+            }
+            // 1 or nil, not a boolean (T442): the number 1.0 where the flag is
+            // set, nil where not - the client alike.
+            const auto answer = [L](bool held) {
+                if (held) lua_pushnumber(L, 1);
+                else lua_pushnil(L);
+                return 1;
+            };
+            for (const auto& mem : pd.members) {
+                if (mem.guid == guid) return answer((mem.flags & bit) != 0);
+            }
+            if (raid && guid == gh->getPlayerGuid()) return answer((pd.flags & bit) != 0);
+            // A token that named somebody outside the roster: the client reads
+            // the flags of the unit it resolved, finds none, and answers no.
+            return answer(false);
         }},
+                // The pair, and the two are not the same shape. Set is
+                // Set asks the taint check (kind 4); Clear does not - the
+                // shared body
+                // tests its own argument first (Clear, or the taint check)
+                // and only runs the check for the applying half. Both then want a
+                // group (0x50) and the leader, or a raid officer (0x54 with
+                // Which accepts a raid roster rank of 1 or above).
+                //
+                // The member argument is optional, and "nobody named" is not the
+                // same as "anybody": the client resolves nothing and sends a
+                // guid of nought, which the realm reads as the sender - so
+                // SetPartyAssignment("MAINTANK") is the player marking themselves,
+                // and it used to do nothing at all here. Named, it is a token or a
+                // name in the group. Not found, the complaint is "unknown unit"
+                // (0x13a) or "no target" (199) for the word "target" - not 0x51:
+                // the group gates have already passed, so the only thing wrong is
+                // that the text names nobody this client knows.
+                //
+                // Two things it does here are not modelled. The unresolved path
+                // first tries the text against players outside the group and
+                // answers row 0x1d2, ERR_MEETING_STONE_TARGET_NOT_IN_PARTY, if it
+                // finds one - which this client has no way to tell a name from. And
+                // the client refuses a second change inside 0x2ee ticks of the last
+                // (the tick it stamped), quietly and with no line; the realm
+                // throttles these itself.
                 {"SetPartyAssignment", [](lua_State* L) -> int {
+            if (!taint::allowed(L, 4)) return 0;
             auto* gh = getGameHandler(L);
-            std::string what(luaL_optstring(L, 1, ""));
-            const char* unit = luaL_optstring(L, 2, "");
+            if (!gh) return 0;
+            if (!inAGroup(gh)) { gh->sayGameError(server_notice::kNotInGroup); return 0; }
+            if (!maySetPartyAssignment(gh)) { gh->sayGameError(server_notice::kNotLeader); return 0; }
+            if (!lua_isstring(L, 1) && !lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: %s(\"assignment\" [,\"raidmember\"] [,exactMatch])",
+                                  "SetPartyAssignment");
+            std::string what(lua_tostring(L, 1));
             toLowerInPlace(what);
-            if (!gh || !unit || !*unit) return 0;
             const int assignment = (what == "maintank") ? 0 : (what == "mainassist") ? 1 : -1;
-            if (assignment < 0) return 0;
-            std::string uid(unit);
-            toLowerInPlace(uid);
-            const uint64_t guid = resolveUnitGuid(gh, uid);
-            if (guid) gh->setPartyAssignment(static_cast<uint8_t>(assignment), guid, true);
+            if (assignment < 0) return luaL_error(L, "Invalid Party assignment");
+            uint64_t guid = 0;
+            if (lua_isstring(L, 2) || lua_isnumber(L, 2)) {
+                std::string who(lua_tostring(L, 2) ? lua_tostring(L, 2) : "");
+                guid = resolveGroupMember(gh, who, luaClientSwitchArg(L, 3, false));
+                if (guid == 0) {
+                    // "target", or nothing at all, is the other complaint - and
+                    // compared case-blind, as it is.
+                    std::string lower = who;
+                    toLowerInPlace(lower);
+                    gh->sayGameError(lower.empty() || lower == "target"
+                                         ? server_notice::kNoTarget
+                                         : server_notice::kUnitNotFound);
+                    return 0;
+                }
+            }
+            gh->setPartyAssignment(static_cast<uint8_t>(assignment), guid, true);
             return 0;
         }},
                 {"ClearPartyAssignment", [](lua_State* L) -> int {
+            // No taint check: see SetPartyAssignment for why the pair differs.
             auto* gh = getGameHandler(L);
-            std::string what(luaL_optstring(L, 1, ""));
-            const char* unit = luaL_optstring(L, 2, "");
+            if (!gh) return 0;
+            if (!inAGroup(gh)) { gh->sayGameError(server_notice::kNotInGroup); return 0; }
+            if (!maySetPartyAssignment(gh)) { gh->sayGameError(server_notice::kNotLeader); return 0; }
+            if (!lua_isstring(L, 1) && !lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: %s(\"assignment\" [,\"raidmember\"] [,exactMatch])",
+                                  "ClearPartyAssignment");
+            std::string what(lua_tostring(L, 1));
             toLowerInPlace(what);
-            if (!gh || !unit || !*unit) return 0;
             const int assignment = (what == "maintank") ? 0 : (what == "mainassist") ? 1 : -1;
-            if (assignment < 0) return 0;
-            std::string uid(unit);
-            toLowerInPlace(uid);
-            const uint64_t guid = resolveUnitGuid(gh, uid);
-            if (guid) gh->setPartyAssignment(static_cast<uint8_t>(assignment), guid, false);
+            if (assignment < 0) return luaL_error(L, "Invalid Party assignment");
+            uint64_t guid = 0;
+            if (lua_isstring(L, 2) || lua_isnumber(L, 2)) {
+                std::string who(lua_tostring(L, 2) ? lua_tostring(L, 2) : "");
+                guid = resolveGroupMember(gh, who, lua_toboolean(L, 3) != 0);
+                if (guid == 0) {
+                    // "target", or nothing at all, is the other complaint - and
+                    // compared case-blind, as it is.
+                    std::string lower = who;
+                    toLowerInPlace(lower);
+                    gh->sayGameError(lower.empty() || lower == "target"
+                                         ? server_notice::kNoTarget
+                                         : server_notice::kUnitNotFound);
+                    return 0;
+                }
+            }
+            gh->setPartyAssignment(static_cast<uint8_t>(assignment), guid, false);
             return 0;
         }},
                 // ---- Raid group management ----
@@ -2115,41 +3755,178 @@ void registerSocialLuaAPI(lua_State* L) {
                 // short. The wire is zero-based; the conversion is just already
                 // done a layer down.
                 {"SetRaidSubgroup", [](lua_State* L) -> int {
+            // Two numbers or the usage line; then the taint check (kind 0xb:
+            // not insecure code in combat lockdown); a group outside 1-8 is the
+            // usage line again. A member already in that group is not sent.
+            constexpr const char* kUsage = "Usage: SetRaidSubgroup(index, subgroup)";
+            if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2)) return luaL_error(L, kUsage);
+            if (!taint::allowed(L, 0xb)) return 0;
             auto* gh = getGameHandler(L);
-            const int idx   = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const int group = static_cast<int>(luaL_optnumber(L, 2, 0));
+            const int idx   = static_cast<int>(lua_tonumber(L, 1));
+            const int group = static_cast<int>(lua_tonumber(L, 2));
+            if (group < 1 || group > 8) return luaL_error(L, kUsage);
             if (!gh || idx < 1) return 0;
-            const auto& members = gh->getPartyData().members;
-            if (idx > static_cast<int>(members.size())) return 0;
-            gh->setRaidSubgroup(members[static_cast<size_t>(idx) - 1].name,
-                                static_cast<uint8_t>(group));
+            if (const auto member = gh->raidRosterMember(idx); member && member->subGroup + 1 != group)
+                gh->setRaidSubgroup(member->name, static_cast<uint8_t>(group));
             return 0;
         }},
                 {"SwapRaidSubgroup", [](lua_State* L) -> int {
+            // Two numbers or the usage line, the taint check, and nothing sent
+            // for two members of one group.
+            if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+                return luaL_error(L, "Usage: SwapRaidSubgroup(index1, index2)");
+            if (!taint::allowed(L, 0xb)) return 0;
             auto* gh = getGameHandler(L);
-            const int a = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const int b = static_cast<int>(luaL_optnumber(L, 2, 0));
+            // Both indices rounded (ROUND), not cut.
+            const int a = static_cast<int>(std::nearbyint(lua_tonumber(L, 1)));
+            const int b = static_cast<int>(std::nearbyint(lua_tonumber(L, 2)));
             if (!gh || a < 1 || b < 1) return 0;
-            const auto& members = gh->getPartyData().members;
-            const int n = static_cast<int>(members.size());
-            if (a > n || b > n) return 0;
-            gh->swapRaidSubgroup(members[static_cast<size_t>(a) - 1].name,
-                                 members[static_cast<size_t>(b) - 1].name);
+            const auto first = gh->raidRosterMember(a), second = gh->raidRosterMember(b);
+            if (first && second && first->subGroup != second->subGroup)
+                gh->swapRaidSubgroup(first->name, second->name);
             return 0;
         }},
-                // Which row the raid roster has highlighted. Purely local -
-                // the raid UI reads it back through its own frames, and
-                // nothing is sent for it.
-                {"SetRaidRosterSelection", [](lua_State* L) -> int { (void)L; return 0; }},
-                // Voice chat again: there is none, so nobody is muted or
-                // silenced and asking to mute them does nothing.
-                {"IsMuted",             luaReturnFalse},
-                {"UnitIsSilenced",      luaReturnFalse},
-                {"AddOrDelMute",        [](lua_State* L) -> int { (void)L; return 0; }},
-                {"ChannelSilenceVoice", [](lua_State* L) -> int { (void)L; return 0; }},
-                {"ChannelUnSilenceVoice", [](lua_State* L) -> int { (void)L; return 0; }},
+                // Which raid member the roster has highlighted, kept by guid so
+                // it follows the member as the roster moves.
+                // SetRaidRosterSelection(index) takes the index-th raid member,
+                // or nobody past the end; GetRaidRosterSelection answers where
+                // that member is now, from one, or 0. Nothing is sent for
+                // either.
+                {"SetRaidRosterSelection", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetRaidRosterSelection(index)");
+            auto* gh = getGameHandler(L);
+            const int64_t index = std::llround(lua_tonumber(L, 1)) - 1;
+            // Which group is a raid is what game::groupIsRaid exists to answer;
+            // `== 1` is the old convention and reads a WotLK raid (type 2) as no
+            // raid at all, which is why the roster had nothing to select.
+            raidRosterSelection() = gh && index >= 0 && index < 40
+                                        ? gh->raidRosterGuid(static_cast<int>(index) + 1) : 0;
+            return 0;
+        }},
+                {"GetRaidRosterSelection", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            lua_pushnumber(L, gh ? gh->raidRosterIndex(raidRosterSelection()) : 0);
+            return 1;
+        }},
+                // IsMuted(name): the name is turned into a player record (name
+                // cache first and a unit token second), and that player is
+                // looked for in the mute array. One or nil, never false - the
+                // same shape as IsIgnored, which is the same function over the
+                // other array.
+                {"IsMuted",             lua_IsIgnoredContact<0x4>},
+                // UnitIsSilenced and ChannelSilenceVoice stay where they were:
+                // those are voice-chat silencing, a different thing from the mute
+                // list, which is what the wire calls a "voice ignore".
+                //
+                // Answering no is unreachable, which is why it stays a no. The
+                // client resolves the *name* it is handed to a voice roster
+                // record and reads bit 8 of that record's flags - state with no
+                // packet behind it here - and every consumer asks from behind
+                // the voice switch: unitpopup.lua hides each of the six SILENCE
+                // and UNSILENCE entries it builds for party, raid and
+                // battleground when `not IsVoiceChatEnabled or not
+                // GetVoiceStatus(name)`, and blizzard_raidui.lua's pullout
+                // entry sits inside its own IsVoiceChatEnabled block (1331,
+                // asking at 1377). This client answers IsVoiceChatEnabled
+                // false, so the menus that would ask this one do not offer them
+                // at all.
+                {"UnitIsSilenced",      luaReturnNil},
+                // AddOrDelMute(name) - the toggle the raid
+                // panels' speaker icon uses. One walk over the mute rows decides
+                // which request to send: found, and that row's GUID goes out as
+                // the unmute; run past the end of the array and the name goes
+                // out as the mute. Neither answer is an error the way AddMute's
+                // and DelMute's are, which is the point of a toggle.
+                //
+                // The argument is read as a name, not as a unit token, because
+                // that is what the client does with it: the client compares the
+                // string it was handed against each row. blizzard_raidui.lua
+                // hands it `unit` (1366) while showing the state from
+                // IsMuted(UnitName(unit)) (1359), and the real client's mute
+                // button sends the literal token out; that stays as it is.
+                {"AddOrDelMute", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            const char* arg = lua_tostring(L, 1);   // T508: nil only is nothing
+            if (!gh || !arg) return 0;
+            const std::string name = arg;
+            for (const auto& c : gh->getContacts()) {
+                if (!muteRowNamed(c, name)) continue;
+                gh->removeVoiceIgnore(name);
+                return 0;
+            }
+            gh->addVoiceIgnore(name);
+            return 0;
+        }},
+                // ChannelSilenceVoice / ChannelUnSilenceVoice("channel",
+                // "name"): a chat channel's member through the shared channel
+                // command; the group's own voice channels - Party, Raid,
+                // Battleground - through SilenceMember's body, see
+                // channelSilenceVoice.
+                {"ChannelSilenceVoice", [](lua_State* L) -> int {
+            return channelSilenceVoice(L, game::Opcode::CMSG_CHANNEL_SILENCE_VOICE, true, "ChannelSilenceVoice");
+        }},
+                // ChannelSilenceAll / ChannelUnSilenceAll("channel", "name") -
+                // see ChatHandler::channelSilenceAll.
+                {"ChannelSilenceAll", [](lua_State* L) -> int {
+            return channelSilenceAll(L, true, "ChannelSilenceAll");
+        }},
+                {"ChannelUnSilenceAll", [](lua_State* L) -> int {
+            return channelSilenceAll(L, false, "ChannelUnSilenceAll");
+        }},
+                // SetChannelWatch("channel") / ClearChannelWatch.
+                {"SetChannelWatch", [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: SetChannelWatch(\"channel\")");
+            auto* gh = getGameHandler(L);
+            if (auto* chat = gh ? gh->getChatHandler() : nullptr) chat->setChannelWatch(lua_tostring(L, 1));
+            return 0;
+        }},
+                {"ClearChannelWatch", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (auto* chat = gh ? gh->getChatHandler() : nullptr) chat->clearChannelWatch();
+            return 0;
+        }},
+                // EnumerateServerChannels → the zone's server channels by name.
+                {"EnumerateServerChannels", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            auto* chat = gh ? gh->getChatHandler() : nullptr;
+            if (!chat) return 0;
+            const auto names = chat->serverChannelNames();
+            if (!lua_checkstack(L, static_cast<int>(names.size()) + 1)) return 0;
+            for (const auto& n : names) lua_pushstring(L, n.c_str());
+            return static_cast<int>(names.size());
+        }},
+                // SilenceMember / UnSilenceMember("name") - see
+                // SocialHandler::silenceGroupMember.
+                {"SilenceMember", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L); gh && lua_isstring(L, 1)) {
+                const std::string who = lua_tostring(L, 1);
+                gh->silenceGroupMember(who, resolveSilenceMember(gh, who), true);
+            }
+            return 0;
+        }},
+                {"UnSilenceMember", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L); gh && lua_isstring(L, 1)) {
+                const std::string who = lua_tostring(L, 1);
+                gh->silenceGroupMember(who, resolveSilenceMember(gh, who), false);
+            }
+            return 0;
+        }},
+                {"ChannelUnSilenceVoice", [](lua_State* L) -> int {
+            return channelSilenceVoice(L, game::Opcode::CMSG_CHANNEL_UNSILENCE_VOICE, false, "ChannelUnSilenceVoice");
+        }},
                 // Vehicles are not modelled in the raid frames.
-                {"UnitTargetsVehicleInRaidUI", luaReturnFalse},
+                // UnitTargetsVehicleInRaidUI(unit): the unit's seat has
+                // VehicleSeat flagsB 0x8; false without one.
+                {"UnitTargetsVehicleInRaidUI", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            const char* uid = lua_tostring(L, 1);
+            std::string u(uid ? uid : "");
+            toLowerInPlace(u);
+            const uint64_t guid = gh ? resolveUnitGuid(gh, u) : 0;
+            const auto* seat = guid ? gh->vehicleRoster().seatOf(guid) : nullptr;
+            lua_pushboolean(L, seat && (seat->flagsB & 0x8u) ? 1 : 0);
+            return 1;
+        }},
                 {"GetNumLanguages",   lua_GetNumLanguages},
                 // The 1.12 client's own spelling, and not a typo on this side:
                 // stock ChatFrame.lua opens LanguageMenu_LoadLanguages with
@@ -2162,14 +3939,12 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"GetLanguageByIndex", lua_GetLanguageByIndex},
                 {"SendChatMessage",   lua_SendChatMessage},
                 {"SendAddonMessage",  lua_SendAddonMessage},
-                {"RegisterAddonMessagePrefix", lua_RegisterAddonMessagePrefix},
-                {"IsAddonMessagePrefixRegistered", lua_IsAddonMessagePrefixRegistered},
                 {"IsInGuild",               lua_IsInGuild},
                 {"GetGuildInfo",            lua_GetGuildInfoFunc},
                 {"GetNumGuildMembers",      lua_GetNumGuildMembers},
                 {"GuildRoster", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (gh) gh->requestGuildRoster();
+            if (gh) gh->requestGuildRosterThrottled();
             return 0;
         }},
                 // SortGuildRoster(field) - one of name, zone, level, class,
@@ -2178,9 +3953,28 @@ void registerSocialLuaAPI(lua_State* L) {
                 // the header's only way of saying so: it sends the field and
                 // nothing else, and expects the API to remember.
                 {"SortGuildRoster", [](lua_State* L) -> int {
-            const std::string field = luaL_optstring(L, 1, "name");
-            if (field == guildSortField()) guildSortReverse() = !guildSortReverse();
-            else { guildSortField() = field; guildSortReverse() = false; }
+            if (!lua_isstring(L, 1))
+                return luaL_error(L, "Usage: SortGuildRoster(\"type\")");
+            // The key without case; "name" and any unknown one is the name. the
+            // first key asked again turns round, another moves to the front
+            // with its own direction; the roster sorted and GUILD_ROSTER_UPDATE
+            // raised every time - the column headers call nothing else, the
+            // panel redraws from the event.
+            std::string field = lua_tostring(L, 1);
+            toLowerInPlace(field);
+            GuildKey key = GuildKey::Name;
+            if (field == "level") key = GuildKey::Level;
+            else if (field == "class") key = GuildKey::Class;
+            else if (field == "group") key = GuildKey::Group;
+            else if (field == "rank") key = GuildKey::Rank;
+            else if (field == "zone") key = GuildKey::Zone;
+            else if (field == "online") key = GuildKey::Online;
+            else if (field == "note") key = GuildKey::Note;
+            auto& keys = guildSortKeys();
+            const auto at = std::find_if(keys.begin(), keys.end(), [key](const GuildSortKey& k) { return k.key == key; });
+            if (at == keys.begin()) keys.front().reverse = !keys.front().reverse;
+            else if (at != keys.end()) std::rotate(keys.begin(), at, at + 1);
+            if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("GUILD_ROSTER_UPDATE", {});
             return 0;
         }},
                 // The three answers to a battlefield manager prompt. All were
@@ -2189,67 +3983,109 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"BattlefieldMgrEntryInviteResponse", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
-            if (lua_toboolean(L, 2)) gh->acceptBfMgrInvite();
-            else                     gh->declineBfMgrInvite();
+            // The battle named, truncated, and the answer.
+            gh->respondBfMgrEntryInvite(static_cast<uint32_t>(luaToClientInt(L, 1)),
+                                        luaClientSwitchArg(L, 2, false));
             return 0;
         }},
                 {"BattlefieldMgrQueueInviteResponse", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
-            const auto battleId = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            gh->respondBfMgrQueueInvite(battleId ? battleId : gh->getBfMgrBattleId(),
-                                        lua_toboolean(L, 2) != 0);
+            // As the entry answer - the battle truncated, the answer, so 0
+            // declines.
+            gh->respondBfMgrQueueInvite(static_cast<uint32_t>(luaToClientInt(L, 1)),
+                                        luaClientSwitchArg(L, 2, false));
             return 0;
         }},
+                // BattlefieldMgrQueueRequest(battleId):
+                // CMSG_BATTLEFIELD_MGR_QUEUE_REQUEST with it.
+                {"BattlefieldMgrQueueRequest", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (gh) gh->requestBfMgrQueue(static_cast<uint32_t>(luaToClientInt(L, 1)));
+            return 0;
+        }},
+                // BattlefieldMgrExitRequest(battleId): the number as lua_tonumber
+                // and a truncation make it
+                // - nothing or a word is 0 - sent as it is, with the player
+                // there. No battle of the client's own put in for a 0.
                 {"BattlefieldMgrExitRequest", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
-            const auto battleId = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            gh->requestBfMgrExit(battleId ? battleId : gh->getBfMgrBattleId());
+            gh->requestBfMgrExit(static_cast<uint32_t>(luaToClientInt(L, 1)));
             return 0;
         }},
                 // The area spirit healer, which is how anyone gets up again
                 // in a battleground. None of the three existed, and
                 // UIParent_OnEvent calls the first of them the moment the
                 // healer is in range.
+                //
+                // The client's whole side of this is two sends and they are the
+                // two here: the query (0x2e2) goes when the healer's guid is
+                // first remembered - not on a timer - and the queue (0x2e3) on
+                // the accept.
                 {"AcceptAreaSpiritHeal", [](lua_State* L) -> int {
             if (auto* gh = getGameHandler(L)) gh->queueAreaSpiritHeal();
             return 0;
         }},
-                // There is no opcode for leaving the queue - AzerothCore drops
-                // a player from it when they leave the battleground and at no
-                // other time - so this accepts the click and does nothing,
-                // which is the honest answer rather than a raise.
+                // There is no opcode for leaving the queue - AzerothCore drops a
+                // player from it when they leave the battleground and at no
+                // other time - so this accepts the click and does nothing, which
+                // is the honest answer rather than a raise. The client agrees:
+                // its cancel sends no packet either, and what it does instead is
+                // tear the "SPIRIT_HEALER_RELEASE_RED" effect off the player -
+                // the visual the 0x378 packet starts and which this client draws
+                // no part of. The countdown therefore keeps running off the
+                // server's stamp: the client answers (stamp - now) / 1000 off
+                // one absolute ms stamp, and only a change of healer guid clears
+                // that stamp.
                 {"CancelAreaSpiritHeal", [](lua_State* L) -> int { (void)L; return 0; }},
                 {"GetAreaSpiritHealerTime", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushnumber(L, gh ? gh->getAreaSpiritHealerTime() : 0.0f);
+            lua_pushnumber(L, gh ? gh->getAreaSpiritHealerTime() : 0);
             return 1;
         }},
                 {"GetGuildRosterInfo",      lua_GetGuildRosterInfo},
                 {"SetGuildRosterSelection", [](lua_State* L) -> int {
-            selectedGuildRosterRow() = static_cast<int>(luaL_optnumber(L, 1, 0));
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: SetGuildRosterSelection(index)");
+            selectedGuildMember().select(guildRosterView(getGameHandler(L)), luaToClientInt(L, 1), guildMemberKey);
             return 0;
         }},
                 {"GetGuildRosterSelection", [](lua_State* L) -> int {
-            lua_pushnumber(L, selectedGuildRosterRow());
+            lua_pushnumber(L, selectedGuildMember().index(guildRosterView(getGameHandler(L)), guildMemberKey));
             return 1;
         }},
-                // The two note editors. Both dialogs read the selection to
-                // know whose note they are editing and then send by index;
-                // this client's own verbs take a name, so the row is resolved
-                // here. Neither was bound at all, so both dialogs accepted
-                // text and threw it away.
+                // The two note editors. Both dialogs read the selection to know
+                // whose note they are editing and then send by index; this
+                // client's own verbs take a name, so the row is resolved here.
+                // Neither was bound at all, so both dialogs accepted text and
+                // threw it away. the index rounded, the note cut as the client
+                // cuts it (32 characters, 128 bytes, one line), and sent only
+                // where the text given differs from the row's note.
                 {"GuildRosterSetPublicNote", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1) || !lua_isstring(L, 2))
+                return luaL_error(L, "Usage: GuildRosterSetPublicNote(index, note)");
             auto* gh = getGameHandler(L);
-            const std::string name = guildRosterNameAt(gh, static_cast<int>(luaL_optnumber(L, 1, 0)));
-            if (!name.empty()) gh->setGuildPublicNote(name, luaL_optstring(L, 2, ""));
+            const auto view = guildRosterView(gh);
+            const long index = std::lrint(lua_tonumber(L, 1));
+            if (index < 1 || index > static_cast<long>(view.size())) return 0;
+            const auto* member = view[static_cast<size_t>(index - 1)];
+            const std::string note = lua_tostring(L, 2);
+            if (note == member->publicNote) return 0;
+            gh->setGuildPublicNote(member->name, game::clientTextCopy(note, 32, 128, true));
             return 0;
         }},
                 {"GuildRosterSetOfficerNote", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1) || !lua_isstring(L, 2))
+                return luaL_error(L, "Usage: GuildRosterSetOfficerNote(index, note)");
             auto* gh = getGameHandler(L);
-            const std::string name = guildRosterNameAt(gh, static_cast<int>(luaL_optnumber(L, 1, 0)));
-            if (!name.empty()) gh->setGuildOfficerNote(name, luaL_optstring(L, 2, ""));
+            const auto view = guildRosterView(gh);
+            const long index = std::lrint(lua_tonumber(L, 1));
+            if (index < 1 || index > static_cast<long>(view.size())) return 0;
+            const auto* member = view[static_cast<size_t>(index - 1)];
+            const std::string note = lua_tostring(L, 2);
+            if (note == member->officerNote) return 0;
+            gh->setGuildOfficerNote(member->name, game::clientTextCopy(note, 32, 128, true));
             return 0;
         }},
                 {"GetGuildRosterMOTD",      lua_GetGuildRosterMOTD},
@@ -2260,6 +4096,10 @@ void registerSocialLuaAPI(lua_State* L) {
                 // nothing and the old note came back on the next roster
                 // update.
                 {"SetFriendNotes", [](lua_State* L) -> int {
+            // The notes must be a string, and the friend an index or a name (a number
+            // is also a string to that test).
+            if (!lua_isstring(L, 2) || !lua_isstring(L, 1))
+                return luaL_error(L, "Usage: SetFriendNotes([\"name\"] or [index], [\"notes\"])");
             auto* gh = getGameHandler(L);
             const char* note = lua_tostring(L, 2);
             if (!gh || !note) return 0;
@@ -2267,7 +4107,9 @@ void registerSocialLuaAPI(lua_State* L) {
             if (lua_isstring(L, 1) && !lua_isnumber(L, 1)) {
                 name = lua_tostring(L, 1);
             } else {
-                const int idx = static_cast<int>(luaL_optnumber(L, 1, 0));
+                // Rounded as the FPU rounds, the row GetFriendInfo gives for
+                // that index.
+                const int idx = static_cast<int>(std::lrint(luaL_optnumber(L, 1, 0)));
                 int found = 0;
                 for (const auto& c : gh->getContacts()) {
                     if (!c.isFriend()) continue;
@@ -2281,32 +4123,27 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"GetIgnoreName",           lua_GetIgnoreName},
                 {"GuildInvite", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (gh) gh->inviteToGuild(luaL_checkstring(L, 1));
+            if (const char* name = guildCommandName(L, gh); name && gh) gh->inviteToGuild(name);
             return 0;
         }},
                 {"GuildUninvite", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (gh) gh->kickGuildMember(luaL_checkstring(L, 1));
+            if (const char* name = guildCommandName(L, gh); name && gh) gh->kickGuildMember(name);
             return 0;
         }},
                 {"GuildPromote", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (gh) gh->promoteGuildMember(luaL_checkstring(L, 1));
+            if (const char* name = guildCommandName(L, gh); name && gh) gh->promoteGuildMember(name);
             return 0;
         }},
                 {"GuildDemote", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (gh) gh->demoteGuildMember(luaL_checkstring(L, 1));
+            if (const char* name = guildCommandName(L, gh); name && gh) gh->demoteGuildMember(name);
             return 0;
         }},
                 {"GuildLeave", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (gh) gh->leaveGuild();
-            return 0;
-        }},
-                {"GuildSetPublicNote", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            if (gh) gh->setGuildPublicNote(luaL_checkstring(L, 1), luaL_checkstring(L, 2));
             return 0;
         }},
                 // DoEmote(token) - every emote FrameXML offers, and there
@@ -2332,8 +4169,10 @@ void registerSocialLuaAPI(lua_State* L) {
                 // carries the wording. Sending is the whole of the client's
                 // part.
                 {"DoEmote", [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1))
+                return luaL_error(L, "Usage: DoEmote(\"emote\"[, \"target\"])");
             auto* gh = getGameHandler(L);
-            const char* token = luaL_checkstring(L, 1);
+            const char* token = lua_tostring(L, 1);
             if (!gh || !token) return 0;
             std::string name(token);
             toLowerInPlace(name);
@@ -2345,45 +4184,55 @@ void registerSocialLuaAPI(lua_State* L) {
             // the text after the command, which may be a unit token or a name.
             //
             // The current target when none is named, which is what the emote
-            // buttons and a bare "/dance" mean.
-            const char* aimedAt = luaL_optstring(L, 2, "");
-            uint64_t target = (aimedAt && *aimedAt) ? resolveUnitOrName(gh, aimedAt) : 0;
-            if (target == 0 && (!aimedAt || !*aimedAt)) {
+            // buttons and a bare "/dance" mean. none, "" or one starting with %
+            // (an unexpanded %t) is the current target; anything else names the
+            // unit.
+            const char* aimedAt = lua_isstring(L, 2) ? lua_tostring(L, 2) : "";
+            const bool current = !*aimedAt || *aimedAt == '%';
+            uint64_t target = current ? 0 : resolveUnitOrName(gh, aimedAt);
+            if (current) {
                 target = gh->hasTarget() ? gh->getTargetGuid() : 0;
             }
+            // Sending it plays it on the player where the client lets it (on
+            // the move), else the server's SMSG_EMOTE does - both behind
+            // GameHandler::sendTextEmote.
             gh->sendTextEmote(emoteId, target);
-            // And the animation, which this did not do. Telling the server is
-            // the half that is seen by everyone else; playing it is the half
-            // seen by the player, and standing still while the room is told you
-            // danced is what an emote that "does nothing" looks like.
-            if (auto* svc = getLuaServices(L); svc && svc->playEmoteAnimation) {
-                svc->playEmoteAnimation(name);
-            }
             return 0;
         }},
+                // AddFriend / AddIgnore / DelIgnore do nothing for an argument
+                // that is not a string.
                 {"AddFriend", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const char* name = luaL_checkstring(L, 1);
-            const char* note = luaL_optstring(L, 2, "");
-            if (gh) gh->addFriend(name, note);
+            const char* name = lua_tostring(L, 1);
+            const char* note = lua_isstring(L, 2) ? lua_tostring(L, 2) : "";
+            if (gh && name) gh->addFriend(name, note);
             return 0;
         }},
                 {"RemoveFriend", [](lua_State* L) -> int {
+            // An index or a name - a number is also a string to that test.
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: RemoveFriend([\"name\"] or [index])");
             auto* gh = getGameHandler(L);
-            const char* name = luaL_checkstring(L, 1);
-            if (gh) gh->removeFriend(name);
+            if (!gh) return 0;
+            // A number is a friend's index (rounded, 1..100), removed by its
+            // entry; anything else a name.
+            if (lua_isnumber(L, 1)) {
+                if (const auto* c = contactAt(gh, 0x1, static_cast<int>(std::lround(lua_tonumber(L, 1)))))
+                    gh->removeFriend(c->name);
+                return 0;
+            }
+            gh->removeFriend(lua_tostring(L, 1));
             return 0;
         }},
                 {"AddIgnore", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const char* name = luaL_checkstring(L, 1);
-            if (gh) gh->addIgnore(name);
+            const char* name = lua_tostring(L, 1);
+            if (gh && name) gh->addIgnore(name);
             return 0;
         }},
                 {"DelIgnore", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const char* name = luaL_checkstring(L, 1);
-            if (gh) gh->removeIgnore(name);
+            const char* name = lua_tostring(L, 1);
+            if (gh && name) gh->removeIgnore(name);
             return 0;
         }},
                 // ShowFriends() - not a panel verb despite the name: it asks
@@ -2409,23 +4258,41 @@ void registerSocialLuaAPI(lua_State* L) {
             return 2;
         }},
                 {"GetWhoInfo", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetWhoInfo(index)");
             // GetWhoInfo(index) → name, guild, level, race, class, zone, classFileName
             auto* gh = getGameHandler(L);
-            int index = static_cast<int>(luaL_checknumber(L, 1));
-            if (!gh || index < 1) { return luaReturnNil(L); }
+            // Rounded; out of range: nil, nil, 0 and four nils.
+            const auto none = [L]() {
+                lua_pushnil(L); lua_pushnil(L); lua_pushnumber(L, 0);
+                for (int i = 0; i < 4; ++i) lua_pushnil(L);
+                return 7;
+            };
+            int index = static_cast<int>(std::lround(lua_tonumber(L, 1)));
+            if (!gh || index < 1) { return none(); }
             const auto view = whoResultsView(gh);
-            if (index > static_cast<int>(view.size())) { return luaReturnNil(L); }
+            if (index > static_cast<int>(view.size())) { return none(); }
             const auto& w = *view[static_cast<size_t>(index) - 1];
 
 
-            const char* raceName = (w.raceId < 12) ? kLuaRaces[w.raceId] : "Unknown";
-            const char* className = (w.classId < 12) ? kLuaClasses[w.classId] : "Unknown";
+            // The race and class by their localized names and the zone by its
+            // own, as the panel shows them (the zone was always empty, and the
+            // race and class English). In the row's gender; a race, class or
+            // zone the tables lack is the localized UNKNOWN.
+            const std::string unknown = game::interfaceString("UNKNOWN", "Unknown");
+            std::string raceName = localizedRaceName(gh, w.raceId, w.gender);
+            if (raceName.empty()) raceName = gh->getWhoRaceName(w.raceId);
+            std::string className = localizedClassName(gh, w.classId, w.gender);
+            if (className.empty()) className = gh->getWhoClassName(w.classId);
+            std::string zoneName = gh->getWhoAreaName(w.zoneId);
+            if (raceName.empty()) raceName = unknown;
+            if (className.empty()) className = unknown;
+            if (zoneName.empty()) zoneName = unknown;
             lua_pushstring(L, w.name.c_str());
             lua_pushstring(L, w.guildName.c_str());
             lua_pushnumber(L, w.level);
-            lua_pushstring(L, raceName);
-            lua_pushstring(L, className);
-            lua_pushstring(L, ""); // zone name (would need area lookup)
+            lua_pushstring(L, raceName.c_str());
+            lua_pushstring(L, className.c_str());
+            lua_pushstring(L, zoneName.c_str());
             // The who list reads this exactly as the guild roster does, so it
             // gets the same answer from the same place. It used to keep a
             // private copy of the token table with a fallback of "WARRIOR",
@@ -2434,16 +4301,12 @@ void registerSocialLuaAPI(lua_State* L) {
             return 7;
         }},
                 {"SendWho", [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: SendWho(\"filter\")");
             auto* gh = getGameHandler(L);
             const char* query = luaL_optstring(L, 1, "");
             if (gh) gh->queryWho(query);
             return 0;
         }},
-                // SetWhoToUI(toUI) - whether a /who answer should fill the
-                // panel or be printed as chat lines. Nothing to switch: this
-                // client's who handler only ever stores the rows and fires
-                // WHO_LIST_UPDATE, so the panel is already the one place they
-                // go and there is no chat print to turn off.
                 // SetWhoToUI(toUI) - where a /who answer should go.
                 //
                 // FriendsFrame turns this on while its Who tab is up and off
@@ -2456,13 +4319,13 @@ void registerSocialLuaAPI(lua_State* L) {
             // true in Lua, so lua_toboolean would read "off" as "on" and this
             // would be a no-op with extra steps.
             if (auto* gh = getGameHandler(L)) {
-                gh->setWhoToUI(luaOptNumberText(L, 1, 0.0) != 0.0);
+                gh->setWhoToUI(luaClientSwitchArg(L, 1, false));
             }
             return 0;
         }},
                 {"GetNumGossipOptions", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushnumber(L, gh ? gh->getCurrentGossip().options.size() : 0);
+            lua_pushnumber(L, gh ? gh->gossipTables().options.size() : 0);
             return 1;
         }},
                 // The gossip window's two quest lists. Both are flat runs of
@@ -2475,19 +4338,19 @@ void registerSocialLuaAPI(lua_State* L) {
             // first: pushing past the stack top corrupts the heap rather than
             // raising.
             if (!lua_checkstack(
-                    L, static_cast<int>(gh->getCurrentGossip().quests.size()) * 5 + 1)) {
+                    L, static_cast<int>(gh->gossipTables().quests.size()) * 5 + 1)) {
                 return 0;
             }
             int n = 0;
-            for (const auto& q : gh->getCurrentGossip().quests) {
+            for (const auto& q : gh->gossipTables().quests) {
                 if (!gossipQuestIsAvailable(q.questIcon)) continue;
                 lua_pushstring(L, q.title.c_str());
                 lua_pushnumber(L, q.questLevel);
-                // Trivial greys the title out. Nothing here knows a quest's
-                // green range, and guessing it would grey quests that are not.
-                lua_pushboolean(L, 0);
-                lua_pushboolean(L, (q.questFlags & kQuestFlagsDaily) ? 1 : 0);
-                lua_pushboolean(L, q.isRepeatable ? 1 : 0);
+                // Trivial greys the title out, by the client's grey table as
+                // IsAvailableQuestTrivial answers it.
+                luaPushOneOrNil(L, greetingQuestIsTrivial(gh, q.questLevel) ? 1 : 0);
+                luaPushOneOrNil(L, (q.questFlags & kQuestFlagsDaily) ? 1 : 0);
+                luaPushOneOrNil(L, q.isRepeatable ? 1 : 0);
                 n += 5;
             }
             return n;
@@ -2499,105 +4362,121 @@ void registerSocialLuaAPI(lua_State* L) {
             // first: pushing past the stack top corrupts the heap rather than
             // raising.
             if (!lua_checkstack(
-                    L, static_cast<int>(gh->getCurrentGossip().quests.size()) * 5 + 1)) {
+                    L, static_cast<int>(gh->gossipTables().quests.size()) * 5 + 1)) {
                 return 0;
             }
             int n = 0;
-            for (const auto& q : gh->getCurrentGossip().quests) {
+            for (const auto& q : gh->gossipTables().quests) {
                 if (!gossipQuestIsActive(q.questIcon)) continue;
                 lua_pushstring(L, q.title.c_str());
                 lua_pushnumber(L, q.questLevel);
-                lua_pushboolean(L, 0);
-                lua_pushboolean(L, gossipQuestIsCompletable(q.questIcon) ? 1 : 0);
+                luaPushOneOrNil(L, greetingQuestIsTrivial(gh, q.questLevel) ? 1 : 0);
+                luaPushOneOrNil(L, gossipQuestIsComplete(gh, q) ? 1 : 0);
                 n += 4;
             }
             return n;
         }},
                 {"SelectGossipAvailableQuest", [](lua_State* L) -> int {
-            return selectGossipQuestAt(L, /*available=*/true);
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SelectGossipAvailableQuest(index)");
+            return selectGossipQuestAt(L, /*available=*/true, QuestList::Gossip);
         }},
                 {"SelectGossipActiveQuest", [](lua_State* L) -> int {
-            return selectGossipQuestAt(L, /*available=*/false);
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SelectGossipActiveQuest(index)");
+            return selectGossipQuestAt(L, /*available=*/false, QuestList::Gossip);
         }},
                 // The greeting panel, shown when a quest giver has several
                 // quests and nothing else to say. It reads the same list as the
                 // gossip window - this client routes both through one - but
                 // asks for it a quest at a time rather than all at once.
+                // GetGreetingText: the static buffer the list wrote (an empty
+                // text as " "), kept after the window closes; the next list or
+                // leaving the world replaces it (QuestFrameTexts::greeting).
                 {"GetGreetingText", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushstring(L, gh ? gh->getQuestGreeting().c_str() : "");
+            lua_pushstring(L, gh ? gh->questFrameTexts().greeting.c_str() : "");
             return 1;
         }},
+                // GetNumAvailableQuests / GetNumActiveQuests: the counts of the
+                // greeting's two tables, kept after the
+                // window closes.
                 {"GetNumAvailableQuests", [](lua_State* L) -> int {
-            lua_pushnumber(L, countGossipQuests(L, /*available=*/true));
+            lua_pushnumber(L, countGossipQuests(L, /*available=*/true, QuestList::Greeting));
             return 1;
         }},
                 {"GetNumActiveQuests", [](lua_State* L) -> int {
-            lua_pushnumber(L, countGossipQuests(L, /*available=*/false));
+            lua_pushnumber(L, countGossipQuests(L, /*available=*/false, QuestList::Greeting));
             return 1;
         }},
                 {"GetAvailableTitle", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetAvailableTitle(index)");
             return pushGossipQuestTitle(L, /*available=*/true);
         }},
                 {"GetActiveTitle", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetActiveTitle(index)");
             return pushGossipQuestTitle(L, /*available=*/false);
         }},
                 {"SelectAvailableQuest", [](lua_State* L) -> int {
-            return selectGossipQuestAt(L, /*available=*/true);
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SelectAvailableQuest(index)");
+            return selectGossipQuestAt(L, /*available=*/true, QuestList::Greeting);
         }},
                 {"SelectActiveQuest", [](lua_State* L) -> int {
-            return selectGossipQuestAt(L, /*available=*/false);
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SelectActiveQuest(index)");
+            // The greeting's one, unlike the gossip's, triggers tutorial 0x21
+            // as it hands the quest in.
+            if (auto* gh = getGameHandler(L); gh && lua_isnumber(L, 1) && lua_tonumber(L, 1) >= 1)
+                gh->triggerTutorial(0x21);
+            return selectGossipQuestAt(L, /*available=*/false, QuestList::Greeting);
         }},
-                // Greys the title of a quest the player has outlevelled. The
-                // gossip list carries each quest's level and the threshold is
-                // the server's own formula, so this is a comparison rather than
-                // the guess the old comment here declined to make.
-                {"IsActiveQuestTrivial", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const int index = static_cast<int>(luaL_checknumber(L, 1));
-            const auto* q = gossipQuestAt(L, /*available=*/false, index);
-            lua_pushboolean(L, (gh && q &&
-                questIsTrivial(static_cast<int>(gh->getPlayerLevel()), q->questLevel)) ? 1 : 0);
-            return 1;
-        }},
-                // isTrivial, isDaily, isRepeatable - which icon the greeting
-                // panel puts beside an offered quest.
+                // Greys the title of a quest the player has outlevelled, by
+                // the client's own table rather than the server's formula.
+                {"IsActiveQuestTrivial",    lua_GreetingQuestTrivial<false>},
+                {"IsAvailableQuestTrivial", lua_GreetingQuestTrivial<true>},
+                {"GetAvailableLevel",       lua_GreetingQuestLevel<true>},
+                {"GetActiveLevel",          lua_GreetingQuestLevel<false>},
+                // GetAvailableQuestInfo(index): isTrivial, isDaily,
+                // isRepeatable, each 1 or nil - which icon the greeting panel
+                // puts beside an offered quest. Grey by the client's own table,
+                // as IsAvailableQuestTrivial.
                 {"GetAvailableQuestInfo", [](lua_State* L) -> int {
-            const int index = static_cast<int>(luaL_checknumber(L, 1));
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetAvailableQuestInfo(index)");
+            const int index = static_cast<int>(lua_tonumber(L, 1));
             const auto* q = gossipQuestAt(L, /*available=*/true, index);
-            auto* gh = getGameHandler(L);
-            lua_pushboolean(L, (gh && q &&
-                questIsTrivial(static_cast<int>(gh->getPlayerLevel()), q->questLevel)) ? 1 : 0);
-            lua_pushboolean(L, q && (q->questFlags & kQuestFlagsDaily) ? 1 : 0);
-            lua_pushboolean(L, q && q->isRepeatable ? 1 : 0);
+            const auto pushFlag = [L](bool on) { if (on) lua_pushnumber(L, 1); else lua_pushnil(L); };
+            pushFlag(greetingQuestIsTrivial(getGameHandler(L), q ? q->questLevel : 0));
+            pushFlag(q && (q->questFlags & kQuestFlagsDaily));
+            pushFlag(q && q->isRepeatable);
             return 3;
         }},
-                // Whether the gossip window must be shown even when there is
-                // one thing to click. The server sends no such flag here, and
-                // the frame reads it as "not ForceGossip()" to decide whether
-                // to go straight to a lone vendor or flight master - which is
-                // what the real client does, so a definite no keeps that.
                 // GuildSetMOTD(text) - what /gmotd does
                 //
                 // The rest of the guild commands were already bound; this one
                 // was not, and the server refuses it from a rank without the
                 // right, which is where that decision belongs while nothing
-                // here reads rank rights.
+                // here reads rank rights. GuildSetMOTD("message"): a string or
+                // the usage error, kept to the client's 128 characters.
                 {"GuildSetMOTD", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const char* motd = luaL_optstring(L, 1, "");
-            if (gh && motd) gh->setGuildMotd(motd);
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GuildSetMOTD(\"message\")");
+            std::string motd = lua_tostring(L, 1);
+            if (motd.size() > 128) motd.resize(128);
+            if (auto* gh = getGameHandler(L)) gh->setGuildMotd(motd);
             return 0;
         }},
                 {"SendSystemMessage",   lua_SendSystemMessage},
                 {"GetSelectedFriend", [](lua_State* L) -> int {
-            lua_pushnumber(L, selectedFriend()); return 1; }},
+            lua_pushnumber(L, contactIndexOf(getGameHandler(L), 0x1, selectedFriendGuid())); return 1; }},
                 {"SetSelectedFriend", [](lua_State* L) -> int {
-            selectedFriend() = static_cast<int>(luaL_optnumber(L, 1, 0)); return 0; }},
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetSelectedFriend(index)");
+            // Rounded; outside 1..101 clears the selection.
+            const auto* c = contactAt(getGameHandler(L), 0x1, static_cast<int>(std::lround(lua_tonumber(L, 1))));
+            selectedFriendGuid() = c ? c->guid : 0;
+            return 0; }},
                 {"GetSelectedIgnore", [](lua_State* L) -> int {
-            lua_pushnumber(L, selectedIgnore()); return 1; }},
+            lua_pushnumber(L, contactIndexOf(getGameHandler(L), 0x2, selectedIgnoreGuid())); return 1; }},
                 {"SetSelectedIgnore", [](lua_State* L) -> int {
-            selectedIgnore() = static_cast<int>(luaL_optnumber(L, 1, 0)); return 0; }},
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetSelectedIgnore(index)");
+            const auto* c = contactAt(getGameHandler(L), 0x2, static_cast<int>(std::lround(lua_tonumber(L, 1))));
+            selectedIgnoreGuid() = c ? c->guid : 0;
+            return 0; }},
                 {"AddOrRemoveFriend",   lua_AddOrRemoveFriend},
                 {"AddOrDelIgnore",      lua_AddOrDelIgnore},
                 // DoReadyCheck() - what /readycheck does
@@ -2611,7 +4490,7 @@ void registerSocialLuaAPI(lua_State* L) {
                 // as false rather than as a missing parameter.
                 {"ConfirmReadyCheck", [](lua_State* L) -> int {
             if (auto* gh = getGameHandler(L)) {
-                gh->respondToReadyCheck(lua_toboolean(L, 1) != 0);
+                gh->respondToReadyCheck(luaClientSwitchArg(L, 1, false));
                 gh->dismissReadyCheck();
             }
             return 0;
@@ -2639,17 +4518,6 @@ void registerSocialLuaAPI(lua_State* L) {
             if (auto* gh = getGameHandler(L)) gh->confirmTalentWipe();
             return 0;
         }},
-                // The pet's talent reset has no popup of FrameXML's own; the
-                // one in lua_engine.cpp is raised from CONFIRM_PET_UNLEARN and
-                // answers through these two.
-                {"ConfirmPetUnlearn", [](lua_State* L) -> int {
-            if (auto* gh = getGameHandler(L)) gh->confirmPetUnlearn();
-            return 0;
-        }},
-                {"CancelPetUnlearn", [](lua_State* L) -> int {
-            if (auto* gh = getGameHandler(L)) gh->cancelPetUnlearn();
-            return 0;
-        }},
                 {"AcceptGroup",         lua_AcceptGroup},
                 {"DeclineGroup",        lua_DeclineGroup},
                 {"AcceptGuild",         lua_AcceptGuild},
@@ -2658,26 +4526,26 @@ void registerSocialLuaAPI(lua_State* L) {
                 // --- The spirit healer ---
                 //
                 // Its prompt is the XP_LOSS popup, raised from CONFIRM_XP_LOSS.
-                // activateSpiritHealer had exactly one caller, this client's
-                // own gossip window, so with gossip handed over nothing could
-                // reach it and standing at a spirit healer did nothing.
+                // activateSpiritHealer had exactly one caller, this client's own gossip
+                // window, so with gossip handed over nothing could reach it and standing
+                // at a spirit healer did nothing. only a ghost, and only within the
+                // remembered healer's UNIT_FIELD_COMBATREACH (+0xf0 of its fields, wire
+                // 66) + 4 yards, measured in 3D; else nothing is sent
+                // (CMSG_SPIRIT_HEALER_ACTIVATE 0x21c).
                 {"AcceptXPLoss", [](lua_State* L) -> int {
-            if (auto* gh = getGameHandler(L)) {
-                const uint64_t healer = gh->resurrectCasterGuidRef();
-                if (healer) gh->activateSpiritHealer(healer);
-                gh->resurrectRequestPendingRef() = false;
-            }
+            // The spirit healer CONFIRM_XP_LOSS named, never a resurrect offer
+            // (T540: it activated the healer for a bot's res).
+            if (auto* gh = getGameHandler(L)) gh->confirmSpiritHealer(0);
             return 0;
         }},
-                // The popup hides itself and closes the gossip when this turns
-                // false, so it answers true for as long as the offer stands.
-                // The server withdraws the offer by other means; there is no
-                // distance to measure against a healer this client is not
-                // tracking the position of.
+                // CheckSpiritHealerDist: the distance to the spirit healer the
+                // offer came from, as the other npc dialogs measure it. The
+                // popup hides itself and closes the gossip when this turns
+                // false. It answered true for as long as the offer stood,
+                // however far the player walked.
                 {"CheckSpiritHealerDist", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushboolean(L, gh && gh->resurrectRequestPendingRef() &&
-                                gh->resurrectIsSpiritHealerRef() ? 1 : 0);
+            luaPushOneOrNil(L, gh && gh->spiritHealerInReach() ? 1 : 0);
             return 1;
         }},
                 // GetResSicknessDuration() → how long the sickness lasts, as
@@ -2689,13 +4557,43 @@ void registerSocialLuaAPI(lua_State* L) {
                 // nil is what "none" looks like here, and it picks the
                 // no-sickness wording rather than printing "0 min".
                 {"GetResSicknessDuration", [](lua_State* L) -> int {
+            // The player's race's sickness spell (ChrRaces field 9, else
+            // 15007), its SpellDuration at the player's level (base + per
+            // level, at most the maximum) through the player's duration
+            // modifiers; a second or more as INT_GENERAL_DURATION, else nil.
             auto* gh = getGameHandler(L);
-            const uint32_t level = gh ? gh->getPlayerLevel() : 0;
-            constexpr uint32_t kSicknessLevel = 11;
-            if (level < kSicknessLevel) { lua_pushnil(L); return 1; }
-            const uint32_t minutes = level >= kSicknessLevel + 9
-                ? 10u : (level - kSicknessLevel + 1u);
-            lua_pushstring(L, (std::to_string(minutes) + " min").c_str());
+            if (!gh) { lua_pushnil(L); return 1; }
+            uint32_t spell = 15007;
+            const auto me = gh->getEntityManager().getEntity(gh->getPlayerGuid());
+            if (me) {
+                const uint32_t race = me->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0)) & 0xFFu;
+                auto* am = gh->services().assetManager;
+                const auto* layouts = pipeline::getActiveDBCLayout();
+                const auto* layout = layouts ? layouts->getLayout("ChrRaces") : nullptr;
+                const uint32_t f = layout ? layout->tryField("ResSicknessSpellID") : 0xFFFFFFFFu;
+                auto dbc = am && am->isInitialized() ? am->loadDBCOptional("ChrRaces.dbc") : nullptr;
+                if (dbc && dbc->isLoaded() && f < dbc->getFieldCount())
+                    for (uint32_t r = 0; r < dbc->getRecordCount(); ++r)
+                        if (dbc->getUInt32(r, 0) == race) { if (const uint32_t s = dbc->getUInt32(r, f)) spell = s; break; }
+            }
+            gh->getSpellName(spell);
+            const auto& cache = gh->spellNameCacheRef();
+            const auto it = cache.find(spell);
+            if (it == cache.end() || (it->second.durationBaseMs == 0 && it->second.durationMaxMs == 0)) { lua_pushnil(L); return 1; }
+            const auto& e = it->second;
+            int32_t ms = e.durationBaseMs + e.durationPerLevelMs * static_cast<int32_t>(gh->getPlayerLevel());
+            if (e.durationMaxMs <= ms) ms = e.durationMaxMs;
+            ms = static_cast<int32_t>(game::spell_mods::apply(static_cast<float>(ms),
+                gh->getSpellModifiers(spell, game::GameHandler::SpellModOp::Duration)));
+            if (ms <= 999) { lua_pushnil(L); return 1; }
+            const game::difficulty_change::Duration d = game::difficulty_change::intDuration(static_cast<uint32_t>(ms));
+            const std::string key = std::string("INT_GENERAL_DURATION") + d.suffix;
+            lua_getglobal(L, key.c_str());
+            const std::string fmt = lua_isstring(L, -1) ? lua_tostring(L, -1) : "%d";
+            lua_pop(L, 1);
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), fmt.c_str(), static_cast<int>(d.value));
+            lua_pushstring(L, buf);
             return 1;
         }},
                 {"DeclineResurrect",    lua_DeclineResurrect},
@@ -2716,12 +4614,15 @@ void registerSocialLuaAPI(lua_State* L) {
                 // atWarWith, canToggleAtWar, isHeader, isCollapsed, hasRep,
                 // isWatched, isChild
                 {"GetFactionInfo", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetFactionInfo(index)");
             auto* gh = getGameHandler(L);
-            const int index = static_cast<int>(luaL_checknumber(L, 1));
-            if (!gh || index < 1) { return luaReturnNil(L); }
+            const long long index = luaTruncated(lua_tonumber(L, 1));
+            if (!gh) return pushNoFaction(L, gh, 0);
             const auto& rows = gh->getReputationRows();
-            if (index > static_cast<int>(rows.size())) { return luaReturnNil(L); }
-            return pushFactionRow(L, gh, rows[index - 1]);
+            // Past the rows (either way) faction 0 is asked for.
+            if (index < 1 || index > static_cast<long long>(rows.size())) return pushNoFaction(L, gh, 0);
+            return pushFactionRow(L, gh, rows[static_cast<size_t>(index) - 1]);
         }},
                 // The reputation tab's controls. Every one of these has a verb
                 // on GameHandler and none had a binding, so the tab could show
@@ -2735,6 +4636,8 @@ void registerSocialLuaAPI(lua_State* L) {
                 // before sending anything: declaring war on "Classic" is not a
                 // request the server has an answer for.
                 {"SetWatchedFactionIndex", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: SetWatchedFactionIndex(index)");
             auto* gh = getGameHandler(L);
             const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
             if (!gh) return 0;
@@ -2748,6 +4651,8 @@ void registerSocialLuaAPI(lua_State* L) {
             return 0;
         }},
                 {"FactionToggleAtWar", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: FactionToggleAtWar(index)");
             auto* gh = getGameHandler(L);
             const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
             if (!gh || index < 1) return 0;
@@ -2755,82 +4660,141 @@ void registerSocialLuaAPI(lua_State* L) {
             if (index > static_cast<int>(rows.size())) return 0;
             const auto& f = rows[static_cast<size_t>(index) - 1];
             if (!f.hasRep) return 0;
+            // The client returns for a faction found in the list of headings at
+            // any place but the first: a heading with a standing of its own
+            // (Horde Expedition and the like) is not put at war.
+            if (f.isHeader) {
+                const auto first = std::find_if(rows.begin(), rows.end(), [](const auto& r) { return r.isHeader; });
+                if (first != rows.end() && &*first != &f) return 0;
+            }
             const bool atWar = (f.flags & game::GameHandler::FACTION_FLAG_AT_WAR) != 0;
             gh->setFactionAtWar(f.reputationIndex, !atWar);
             return 0;
         }},
                 {"SetFactionActive", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: SetFactionActive(index)");
             auto* gh = getGameHandler(L);
             const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
             if (!gh || index < 1) return 0;
             const auto& rows = gh->getReputationRows();
             if (index <= static_cast<int>(rows.size())) {
                 const auto& row = rows[static_cast<size_t>(index) - 1];
-                if (row.hasRep) gh->setFactionInactive(row.reputationIndex, false);
+                // Not a group: it goes nowhere.
+                if (row.hasRep && !row.isHeader) gh->setFactionInactive(row.reputationIndex, false);
             }
             return 0;
         }},
                 {"SetFactionInactive", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: SetFactionInactive(index)");
             auto* gh = getGameHandler(L);
             const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
             if (!gh || index < 1) return 0;
             const auto& rows = gh->getReputationRows();
             if (index <= static_cast<int>(rows.size())) {
                 const auto& row = rows[static_cast<size_t>(index) - 1];
-                if (row.hasRep) gh->setFactionInactive(row.reputationIndex, true);
+                if (row.hasRep && !row.isHeader) gh->setFactionInactive(row.reputationIndex, true);
             }
             return 0;
         }},
-                // GetFactionInfo reports every row as isHeader false, because
-                // the list it walks is flat - the client does not read each
-                // faction's parent to build categories. With no headers there
-                // is nothing to open or close, and the tab calls these from a
-                // row's click handler regardless of what the row is.
-                // Opening and closing a group. FrameXML calls these from a
-                // row's click handler regardless of what the row is, so a
-                // non-header index is ignored rather than refused.
+                // Opening and closing a group (header_fold.hpp).
                 {"ExpandFactionHeader", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: ExpandFactionHeader(index)");
             return factionHeaderSetCollapsed(L, false);
         }},
                 {"CollapseFactionHeader", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: CollapseFactionHeader(index)");
             return factionHeaderSetCollapsed(L, true);
         }},
+                // CollapseAllFactionHeaders / ExpandAllFactionHeaders: the mask
+                // of open top-level groups emptied or filled - every top-level
+                // heading closed or opened, the groups inside them left as they
+                // were.
+                {"CollapseAllFactionHeaders", [](lua_State* L) -> int {
+            return allTopFactionHeadersSetCollapsed(L, true);
+        }},
+                {"ExpandAllFactionHeaders", [](lua_State* L) -> int {
+            return allTopFactionHeadersSetCollapsed(L, false);
+        }},
                 {"IsFactionInactive", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: IsFactionInactive(index)");
             auto* gh = getGameHandler(L);
             const int index = static_cast<int>(luaL_checknumber(L, 1));
             const auto* rows = gh ? &gh->getReputationRows() : nullptr;
             const bool inactive = rows && index >= 1 &&
                 index <= static_cast<int>(rows->size()) &&
                 ((*rows)[index - 1].flags & game::GameHandler::FACTION_FLAG_INACTIVE) != 0;
-            lua_pushboolean(L, inactive ? 1 : 0);
+            luaPushOneOrNil(L, inactive ? 1 : 0);
             return 1;
         }},
                 {"GetSelectedFaction", [](lua_State* L) -> int {
-            lua_pushnumber(L, selectedFaction());
+            auto* gh = getGameHandler(L);
+            lua_pushnumber(L, gh ? selectedFaction().index(gh->getReputationRows(), factionRowKey) : 0);
             return 1;
         }},
                 {"SetSelectedFaction", [](lua_State* L) -> int {
-            selectedFaction() = static_cast<int>(luaL_checknumber(L, 1));
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: SetSelectedFaction(index)");
+            if (auto* gh = getGameHandler(L))
+                selectedFaction().select(gh->getReputationRows(), luaToClientInt(L, 1), factionRowKey);
             return 0;
         }},
+                // ForceGossip is a question and not an instruction, whatever
+                // the name says. The client casts the current gossip target's
+                // guid pair to a unit - the same checked-cast type 8 the hover
+                // height watcher uses - and answers bit 27 of the flag dword at
+                // +0xc of the record hung off that unit at +0x964. That record
+                // is the per-entry creature info a query response fills, which
+                // is what getCreatureInfoCache holds, and the two sides are
+                // reading one field: this repository already names bit 5
+                // (kCreatureTypeFlagMoreAudible, 0x20) and bit 25
+                // (kTypeFlagNoShadowBlob, 0x02000000, which the client reads as
+                // `>> 0x19 & 1` of that same dword), and the client tests the
+                // field across its whole width - `& 0x1f` at one end, bit 27 at
+                // the other. It is not a column of CreatureDisplayInfo.dbc
+                // either: no column of that table carries that bit family, so
+                // the record arrives rather than being looked up locally.
+                //
+                // gossipframe.lua:12 asks `not ForceGossip()` inside the test
+                // that clicks a lone gossip option for you when the window has
+                // one option and no quests, so an NPC whose template sets the
+                // flag keeps its window instead of an instant pick. An entry
+                // with no query record answers no, which is what the client
+                // answers when its +0x964 pointer is null - and that, not a
+                // hardcoded no, is why an ordinary vendor still opens straight
+                // up.
                 {"ForceGossip", [](lua_State* L) -> int {
-            lua_pushboolean(L, 0);
+            auto* gh = getGameHandler(L);
+            bool forced = false;
+            const uint64_t npc = gh ? gh->getCurrentGossip().npcGuid : 0;
+            const std::shared_ptr<game::Entity> entity =
+                npc ? gh->getEntityManager().getEntity(npc) : nullptr;
+            if (entity && entity->getType() == game::ObjectType::UNIT) {
+                const auto& creatures = gh->getCreatureInfoCache();
+                const auto it = creatures.find(static_cast<game::Unit*>(entity.get())->getEntry());
+                if (it != creatures.end())
+                    forced = (it->second.typeFlags & kTypeFlagForceGossip) != 0;
+            }
+            lua_pushboolean(L, forced ? 1 : 0);
             return 1;
         }},
                 {"GetGossipOptions", [](lua_State* L) -> int {
             // Returns pairs of (text, type) for each option
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
-            const auto& opts = gh->getCurrentGossip().options;
+            const auto& opts = gh->gossipTables().options;
             // Two values per option, and the option count is the server's.
             // Room first: pushing past the stack top corrupts the heap rather
             // than raising.
             if (!lua_checkstack(L, static_cast<int>(opts.size()) * 2 + 1)) return 0;
             int n = 0;
-            static constexpr const char* kIcons[] = {"gossip","vendor","taxi","trainer","spiritguide","innkeeper","banker","petition","tabard","battlemaster","auctioneer"};
             for (const auto& o : opts) {
                 lua_pushstring(L, o.text.c_str());
-                lua_pushstring(L, o.icon < 11 ? kIcons[o.icon] : "gossip");
+                lua_pushstring(L, game::gossipIconName(o.icon));
                 n += 2;
             }
             return n;
@@ -2847,21 +4811,21 @@ void registerSocialLuaAPI(lua_State* L) {
                 // The third argument is FrameXML saying the player has now
                 // answered: GOSSIP_CONFIRM's Accept calls back with it true.
                 {"SelectGossipOption", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SelectGossipOption(index)");
             auto* gh = getGameHandler(L);
             int index = static_cast<int>(luaL_checknumber(L, 1));
             if (!gh || index < 1) return 0;
             const auto& opts = gh->getCurrentGossip().options;
             if (index > static_cast<int>(opts.size())) return 0;
             const auto& opt = opts[static_cast<size_t>(index - 1)];
-            const bool confirmed = lua_toboolean(L, 3) != 0;
+            const bool confirmed = luaClientSwitchArg(L, 3, false);
 
-            // A coded option wants a string typed rather than a price agreed,
-            // and the interface asks for it with a different dialog.
-            if (!confirmed && opt.isCoded) {
-                gh->fireAddonEvent("GOSSIP_ENTER_CODE", {std::to_string(index)});
-                return 0;
-            }
-            if (!confirmed && (opt.boxMoney > 0 || !opt.boxText.empty())) {
+            // An option with a box asks first; then a coded one with no code
+            // typed asks for it, answered or not; then one costing more than
+            // the player has is refused. "With a box" is its text: the client
+            // keeps no pointer for an empty one, and a price alone asks
+            // nothing.
+            if (!confirmed && !opt.boxText.empty()) {
                 // arg1 is handed straight back to this function as the index,
                 // so it is the position rather than the option's id.
                 gh->fireAddonEvent("GOSSIP_CONFIRM",
@@ -2869,25 +4833,42 @@ void registerSocialLuaAPI(lua_State* L) {
                                     std::to_string(opt.boxMoney)});
                 return 0;
             }
-            gh->selectGossipOption(opt.id, luaL_optstring(L, 2, ""));
+            const char* code = luaL_optstring(L, 2, "");
+            if (opt.isCoded && (!code || *code == '\0')) {
+                gh->fireAddonEvent("GOSSIP_ENTER_CODE", {std::to_string(index)});
+                return 0;
+            }
+            if (gh->getMoneyCopper() < opt.boxMoney) {
+                // ERR_NOT_ENOUGH_MONEY.
+                gh->addUIError(game::interfaceString("ERR_NOT_ENOUGH_MONEY", "You don't have enough money."));
+                gh->playGameErrorSound("ERR_NOT_ENOUGH_MONEY");
+                return 0;
+            }
+            gh->selectGossipOption(opt.id, code);
+            // GOSSIP_CONFIRM_CANCEL (282) after the send, which is where the
+            // client raises it - just past the write of
+            // CMSG_GOSSIP_SELECT_OPTION (0x17c) - and with no argument at all.
+            // uiparent.lua:935 answers it exactly as it answers GOSSIP_CLOSED:
+            // hide the price dialog and the code dialog both. Without it an
+            // unanswered popup of the other kind stays on screen through the
+            // option that was actually taken, and its button then answers a
+            // conversation that has already moved on.
+            gh->fireAddonEvent("GOSSIP_CONFIRM_CANCEL");
             return 0;
         }},
                 {"GetNumGossipAvailableQuests", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) { return luaReturnZero(L); }
-            int count = 0;
-            for (const auto& q : gh->getCurrentGossip().quests)
-                if (q.questIcon != 4) ++count; // 4 = active/in-progress
-            lua_pushnumber(L, count);
+            // Every icon but 3 and 4, the same split as the list itself (the
+            // count left icon 3 in both lists).
+            lua_pushnumber(L, countGossipQuests(L, /*available=*/true, QuestList::Gossip));
             return 1;
         }},
                 {"GetNumGossipActiveQuests", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) { return luaReturnZero(L); }
-            int count = 0;
-            for (const auto& q : gh->getCurrentGossip().quests)
-                if (q.questIcon == 4) ++count;
-            lua_pushnumber(L, count);
+            // Icon 3 or 4.
+            lua_pushnumber(L, countGossipQuests(L, /*available=*/false, QuestList::Gossip));
             return 1;
         }},
                 {"CloseGossip", [](lua_State* L) -> int {
@@ -2895,14 +4876,44 @@ void registerSocialLuaAPI(lua_State* L) {
             if (gh) gh->closeGossip();
             return 0;
         }},
+                // InviteUnit(unit or name), UninviteUnit(unit or name): a unit
+                // token invites that unit by its name (unit_or_name.hpp).
+                // InviteUnit(unit or name [, tank, healer, damage]): a name past
+                // 48 characters is "Name too long", and the three flags, read as
+                // the client reads one, ride in the invite as its role mask - 2,
+                // 4 and 8.
                 {"InviteUnit", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (gh) gh->inviteToGroup(luaL_checkstring(L, 1));
+            if (!gh || !lua_isstring(L, 1)) return 0;
+            const std::string name = unitOrNameArg(L, gh, lua_tostring(L, 1));
+            if (name.size() > 48) return luaL_error(L, "Name too long");
+            gh->inviteToGroup(name, groupRolesArg(L, 2));
             return 0;
         }},
+                // UninviteUnit(name [, reason]) - the reason is argument two, and
+                // it is not decoration. The client reads it into a buffer of its
+                // own before it resolves the name, and the packet it then builds
+                // puts that buffer behind the guid: the reason of a kick rides to
+                // the realm in the same send as the kick itself. The one caller
+                // that types one is the boot-vote popup
+                // (staticpopup.lua:2777,2791, `maxLetters = 64`), which is also
+                // the client's own length limit on the field.
                 {"UninviteUnit", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (gh) gh->uninvitePlayer(luaL_checkstring(L, 1));
+            // Insecure code only inside a hardware event.
+            if (gh && !taint::allowedInHardwareEvent(L)) return 0;
+            if (!gh) return 0;
+            // A number reads as its own text, as the client tostring-style read
+            // of argument two does; nothing there rejects a type.
+            const std::string reason = lua_isstring(L, 2) ? lua_tostring(L, 2) : std::string();
+            // No unit is the target.
+            const char* who = lua_tostring(L, 1);
+            std::string token = who && *who ? who : "target";
+            toLowerInPlace(token);
+            // A unit token is its unit (T499 b: 'player' is the player's own
+            // guid); anything else a name, resolved or not sent at all.
+            if (const uint64_t guid = resolveUnitGuid(gh, token)) gh->uninviteGuid(guid, reason);
+            else gh->uninvitePlayer(unitOrNameArg(L, gh, who && *who ? who : "target"), reason);
             return 0;
         }},
                 {"LeaveParty", [](lua_State* L) -> int {
@@ -2910,7 +4921,8 @@ void registerSocialLuaAPI(lua_State* L) {
             if (gh) gh->leaveGroup();
             return 0;
         }},
-                // FollowUnit(unit) - and this one matters more than it looks.
+                // FollowUnit(unit, exactMatch) - and this one matters more than
+                // it looks.
                 //
                 // FrameXML owns every follow command: SLASH_FOLLOW1 through 7
                 // are /f, /follow and /fol, and the client's chat tries
@@ -2919,25 +4931,36 @@ void registerSocialLuaAPI(lua_State* L) {
                 // client's working /follow never ran. Following was simply
                 // broken from chat.
                 //
-                // followTarget aims at whatever is targeted, so the cases that
-                // mean that are answered and the rest still are not: a named
-                // party member who is not the target needs a guid the movement
-                // handler has no way to take yet.
+                // The client hands the argument to the name resolver twice: as
+                // a player first (mask 0x10, mode 3) and only then as any unit
+                // (mask 8, mode 0), which is what "/follow Bob" reaching the
+                // player rather than somebody's pet comes from. The two lines a
+                // follow can end on are kNoTarget and kUnitNotFound - the first
+                // for an empty argument or the word "target", the second for a
+                // name nobody near answers - and which one it is comes out of
+                // that same pair.
                 {"FollowUnit", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
             std::string who(luaL_optstring(L, 1, ""));
             toLowerInPlace(who);
-            const bool meansTarget =
-                who.empty() || who == "target" ||
-                // A typed name that happens to be the target, which is what
-                // "/follow Bob" is when Bob is already selected.
-                [&] {
-                    std::string n = gh->lookupName(gh->getTargetGuid());
-                    toLowerInPlace(n);
-                    return !n.empty() && n == who;
-                }();
-            if (meansTarget && gh->getTargetGuid() != 0) gh->followTarget();
+            const bool exact = luaClientSwitchArg(L, 2, false);
+            // An empty text and the word "target" are both answered by the token
+            // half of the resolver - asked with its third argument
+            // set hands back the unit the client is looking at - and
+            // followTarget is the routine that says ERR_GENERIC_NO_TARGET when
+            // there is none, so the complaint stays with it. Every other token
+            // goes through resolveUnitGuid before the walk does.
+            if (who.empty() || who == "target") { gh->followTarget(); return 0; }
+            uint64_t guid = resolveUnitGuid(gh, who);
+            if (!guid) guid = resolveNamedUnit(gh, who, exact, true);
+            if (!guid) guid = resolveNamedUnit(gh, who, exact, false);
+            if (guid) {
+                gh->followGuid(guid);
+                return 0;
+            }
+            gh->sayGameError(server_notice::kUnitNotFound);
+            gh->playGameErrorSound(server_notice::kUnitNotFound.key);
             return 0;
         }},
                 // Inspect and duel, both of which unitpopup.lua calls straight
@@ -2975,53 +4998,80 @@ void registerSocialLuaAPI(lua_State* L) {
             auto* gh = getGameHandler(L);
             bool on = false;
             if (gh) {
-                if (auto e = gh->getEntityManager().getEntity(gh->getPlayerGuid())) {
-                    // UNIT_FIELD_FLAGS index 59, bit 0x1000 = UNIT_FLAG_PVP,
-                    // read the same way CombatHandler::togglePvp reads it.
-                    on = (e->getField(59) & 0x00001000u) != 0;
-                }
+                // PLAYER_FLAGS 0x200, the player's own wish for PvP
+                // (PLAYER_FLAGS_IN_PVP), not whether the unit is flagged now.
+                const uint16_t idx = game::fieldIndex(game::UF::PLAYER_FLAGS);
+                if (auto e = gh->getEntityManager().getEntity(gh->getPlayerGuid()); e && idx != 0xFFFF)
+                    on = (e->getField(idx) & 0x200u) != 0;
             }
             lua_pushnumber(L, on ? 1 : 0);   // the menu compares it against 1 and 0
             return 1;
         }},
+                // SetPVP(state): CMSG_TOGGLE_PVP always carrying the state -
+                // the number rounded, as a byte, and 0 for anything else,
+                // SetPVP(true) included - which the server sets rather than
+                // toggles. (WoWee toggled when the state differed.)
                 {"SetPVP", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
-            const bool want = lua_isnumber(L, 1) ? (lua_tonumber(L, 1) != 0)
-                                                 : (lua_toboolean(L, 1) != 0);
-            bool on = false;
-            if (auto e = gh->getEntityManager().getEntity(gh->getPlayerGuid())) {
-                on = (e->getField(59) & 0x00001000u) != 0;
-            }
-            // The client can only toggle, so only toggle when it would land on
-            // what was asked for - otherwise SetPVP(1) while already flagged
-            // would turn it off.
-            if (want != on) gh->togglePvp();
+            const uint8_t state = lua_isnumber(L, 1)
+                ? static_cast<uint8_t>(std::lround(lua_tonumber(L, 1)) & 0xff) : 0;
+            gh->setPvpState(state);
             return 0;
         }},
                 {"UnitIsInMyGuild", [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitIsInMyGuild(\"name\")");
             auto* gh = getGameHandler(L);
-            const char* name = luaL_optstring(L, 1, "");
-            if (!gh || !name || !*name) { lua_pushboolean(L, 0); return 1; }
+            if (!gh) return luaReturnNil(L);
+            // A player in sight by its guild; else the name of the unit - the
+            // target for "" - or the text itself, in the roster.
+            std::string name = lua_tostring(L, 1);
+            const auto unit = unitAskedOrTarget(L, gh, 1);
+            if (unit && !game::unit_target::askedNoUnit(*unit)) {
+                const uint32_t mine = gh->getEntityGuildId(gh->getPlayerGuid());
+                if (mine != 0 && gh->getEntityGuildId(*unit) == mine) { luaPushOneOrNil(L, 1); return 1; }
+                if (const std::string n = gh->lookupName(*unit); !n.empty()) name = n;
+            }
+            const std::string wanted = [&name] { std::string n = name; toLowerInPlace(n); return n; }();
             bool found = false;
             for (const auto& m : gh->getGuildRoster().members) {
-                if (m.name == name) { found = true; break; }
+                std::string n = m.name;
+                toLowerInPlace(n);
+                if (n == wanted) { found = true; break; }
             }
-            lua_pushboolean(L, found);
+            luaPushOneOrNil(L, found);
             return 1;
         }},
                 // Answered no rather than left missing. Each hides one menu
                 // entry, which is what should happen for something this client
                 // cannot do - party promotion and demotion, channel moderation,
                 // granting levels, reporting chat, and the recruit-a-friend and
-                // Battle.net pieces have no client support behind them.
-                // A pet can be named once, after the first tame, and the
-                // client has tracked that all along - PET_RENAMEABLE is fired
-                // and this answered no regardless, so the unit menu never
-                // offered it.
+                // Battle.net pieces have no client support behind them. A pet
+                // can be named once, after the first tame, and the client has
+                // tracked that all along - PET_RENAMEABLE is fired and this
+                // answered no regardless, so the unit menu never offered it.
+                // PetCanBeRenamed: the pet (the first of the player's
+                // controlled units) summoned by the player (its
+                // UNIT_FIELD_SUMMONEDBY, +0x20 of its unit fields) with
+                // UNIT_CAN_BE_RENAMED - bit 0x01 of UNIT_FIELD_BYTES_2's third
+                // byte (+0x1d2) - set by the server. Not the one-shot
+                // SMSG_PET_RENAMEABLE note (T350): it was nil for a renameable
+                // pet after a relog and 1 for any pet once one was offered.
                 {"PetCanBeRenamed", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushboolean(L, gh && gh->isPetRenameable() ? 1 : 0);
+            bool can = false;
+            if (gh && gh->getPetGuid() != 0) {
+                const auto pet = gh->getEntityManager().getEntity(gh->getPetGuid());
+                const uint16_t lo = game::fieldIndex(game::UF::UNIT_FIELD_SUMMONEDBY_LO);
+                const uint16_t hi = game::fieldIndex(game::UF::UNIT_FIELD_SUMMONEDBY_HI);
+                const uint16_t bytes2 = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_2);
+                if (pet && pet->isUnit() && lo != 0xFFFF && hi != 0xFFFF && bytes2 != 0xFFFF) {
+                    const uint64_t summoner = static_cast<uint64_t>(pet->getField(lo)) |
+                                              (static_cast<uint64_t>(pet->getField(hi)) << 32);
+                    can = summoner == gh->getPlayerGuid() && ((pet->getField(bytes2) >> 16) & 0x01u) != 0;
+                }
+            }
+            luaPushOneOrNil(L, can ? 1 : 0);
             return 1;
         }},
                 // The other end: PETRENAMECONFIRM's accept calls this, so the
@@ -3030,38 +5080,114 @@ void registerSocialLuaAPI(lua_State* L) {
                 // the whole time.
                 {"PetRename", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
+            // T506: the client pet checks come first, then a missing or empty
+            // name says ERR_NAME_NO_NAME (renamePet).
             const char* name = luaL_optstring(L, 1, "");
-            if (gh && name && *name) gh->renamePet(name);
+            if (gh) gh->renamePet(name ? name : "");
             return 0;
         }},
-                {"CanGrantLevel",             [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
-                // Whether that line can be reported: it has to be one this
-                // client still remembers the sender of, and not one of the
-                // player's own.
-                {"CanComplainChat", [](lua_State* L) -> int {
+                // Recruit-a-friend: whether this player may hand a level to that
+                // one (one unit token, answering 1.0 or nothing - never false): the
+                // player there and the client answering 0
+                // (GameHandler::referAFriendGrantCheck - reasons 8, 4, 1, 5, 7, 2,
+                // 6 and 3, the last the levels left to grant, PLAYER_FIELD_BYTES
+                // byte 1: the descriptor block at +0x1008 starts at UNIT_END, so
+                // +0x1065 is that byte, which the realm fills) (T514).
+                {"CanGrantLevel", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const uint32_t lineId = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            const uint64_t guid = (gh && lineId) ? gh->chatLineSender(lineId) : 0;
-            lua_pushboolean(L, (guid != 0 && guid != gh->getPlayerGuid()) ? 1 : 0);
+            const char* unit = luaL_optstring(L, 1, "");
+            const uint64_t guid = gh ? resolveUnitGuid(gh, lowered(unit)) : 0;
+            if (gh && gh->getEntityManager().getEntity(gh->getPlayerGuid()) &&
+                gh->referAFriendGrantCheck(guid) == 0)
+                lua_pushnumber(L, 1.0);
+            else
+                lua_pushnil(L);
             return 1;
         }},
-                {"CanChangePlayerDifficulty", [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
-                {"IsSilenced",                [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
-                {"IsDisplayChannelModerator", [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
-                // PromoteToLeader(name) - /promote, /pr, and the unit menu's
-                // "Promote to Leader". The client had no outgoing side for this
-                // at all: SMSG_GROUP_SET_LEADER was handled and CMSG was never
-                // sent, so leadership could be received and never given.
+                // Whether that line can be reported: it has to be one this
+                // client still remembers the sender of, and not one of the
+                // player's own. CanComplainChat(lineID), (name) or (name,
+                // text): the line by its id - rounded - or the newest one that
+                // name said, that text when given.
+                {"CanComplainChat", [](lua_State* L) -> int {
+            std::string name, text;
+            uint32_t lineId = 0;
+            if (lua_isnumber(L, 1)) {
+                lineId = static_cast<uint32_t>(std::llround(lua_tonumber(L, 1)));
+            } else if (lua_isstring(L, 1)) {
+                name = lua_tostring(L, 1);
+                if (lua_isstring(L, 2)) text = lua_tostring(L, 2);
+            } else {
+                return luaL_error(L, "Usage: CanComplainChat(lineID) or CanComplainChat(name) or CanComplainChat(name, text)");
+            }
+            auto* gh = getGameHandler(L);
+            auto* chat = gh ? gh->getChatHandler() : nullptr;
+            const uint64_t guid = (chat && (lineId || !name.empty()))
+                ? chat->findChatLineSender(name, text, lineId) : 0;
+            luaPushOneOrNil(L, (guid != 0 && guid != gh->getPlayerGuid()) ? 1 : 0);
+            return 1;
+        }},
+                // Whether the player may change the difficulty, and whether the
+                // last change's cooldown is over.
+                {"CanChangePlayerDifficulty", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            lua_pushboolean(L, gh && gh->canChangePlayerDifficulty() ? 1 : 0);
+            lua_pushboolean(L, gh && gh->isPlayerDifficultyCoolingDown() ? 0 : 1);
+            return 2;
+        }},
+                // A number is required; one who may change it sends 0 normal or
+                // 1 heroic.
+                {"ChangePlayerDifficulty", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetPlayerDifficulty(\"difficulty\")");
+            auto* gh = getGameHandler(L);
+            if (!gh || !gh->canChangePlayerDifficulty()) return 0;
+            const uint32_t difficulty = static_cast<uint32_t>(lua_tonumber(L, 1));
+            if (difficulty < 2) gh->changePlayerDifficulty(difficulty);
+            return 0;
+        }},
+                // IsSilenced(name): whether the named player may not speak in
+                // the channel the panel has selected. The name becomes a guid
+                // pair - off a unit object when one answers it, else from the
+                // name alone - and that pair is looked for in the roster rows
+                // the selected channel was filled with (stride 0x18, guid pair
+                // at +8/+0xc, flags byte at +0x10): a row with bit 0x10 clear
+                // answers 1, a row with the bit set and no row at all both
+                // answer nil.
+                //
+                // It is a voice mute, and nothing here has voice chat to mute:
+                // its two consumers are the unit menu's CHAT_SILENCE and
+                // CHAT_UNSILENCE (unitpopup.lua:854,866), and both are hidden
+                // before the question is asked, by IsVoiceChatEnabled() and
+                // GetVoiceStatus(name). IsDisplayChannelModerator is asked by
+                // those same two branches and has a menu of its own elsewhere,
+                // so it is answered for real - in lua_system_api.cpp, beside the
+                // selected-channel state it reads. One name is registered once;
+                // two registrations of it would be settled by load order.
+                {"IsSilenced", [](lua_State* L) -> int { luaPushOneOrNil(L, 0); return 1; }},
+                // PromoteToLeader(name, exactMatch) - /promote, /pr, and the
+                // unit menu's "Promote to Leader". The client had no outgoing
+                // side for this at all: SMSG_GROUP_SET_LEADER was handled and
+                // CMSG was never sent, so leadership could be received and never
+                // given.
+                //
+                // The client wants a string for the first argument and raises
+                // its Usage line when it does not get one; the second argument
+                // is the exactMatch flag, which the menu sets and a typed "/pr
+                // Bo" does not.
                 {"PromoteToLeader", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            std::string name(luaL_optstring(L, 1, ""));
-            if (!gh || name.empty()) return 0;
-            toLowerInPlace(name);
-            for (const auto& m : gh->getPartyData().members) {
-                std::string n = m.name;
-                toLowerInPlace(n);
-                if (n == name) { gh->promoteToLeader(m.guid); return 0; }
-            }
+            if (!gh) return 0;
+            if (!lua_isstring(L, 1))
+                return luaL_error(L, "Usage: PromoteToLeader(name)");
+            const std::string name(lua_tostring(L, 1));
+            // The client's walk scores *every* candidate at a zero-length text,
+            // which is a choice between strangers rather than between members;
+            // the roster-scoped version below would have to guess which member
+            // that meant, so an empty argument asks for nothing.
+            if (name.empty()) return 0;
+            if (const uint64_t guid =
+                    resolveGroupMember(gh, name, luaClientSwitchArg(L, 2, false)))
+                gh->promoteToLeader(guid);
             return 0;
         }},
                 // Raid assistant, given and taken. The unit menu passes a
@@ -3080,114 +5206,146 @@ void registerSocialLuaAPI(lua_State* L) {
             setGroupAssistantByName(L, false);
             return 0;
         }},
-                {"GrantLevel",                [](lua_State* L) -> int { (void)L; return 0; }},
+                // GrantLevel: one unit token, the client asked again; a clean
+                // answer with the player there sends CMSG_GRANT_LEVEL with the
+                // packed guid, any other is said on the spot (no name) and
+                // nothing goes (T514).
+                {"GrantLevel", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (!gh) return 0;
+            const char* unit = luaL_optstring(L, 1, "");
+            const uint64_t guid = resolveUnitGuid(gh, lowered(unit));
+            const int reason = gh->referAFriendGrantCheck(guid);
+            if (reason == 0 && gh->getEntityManager().getEntity(gh->getPlayerGuid())) {
+                gh->grantLevel(guid);
+                return 0;
+            }
+            gh->sayReferAFriendError(reason, "");
+            return 0;
+        }},
                 // Whether the player passes on every loot roll. The setter
                 // accepted and forgot, and the getter beside it answered a
                 // flat false - so the unit menu's "Opt out of loot" entry
                 // never showed a tick and never turned itself off again.
                 {"SetOptOutOfLoot", [](lua_State* L) -> int {
+            // Kept, sent, and said in the chat frame.
             const bool out = lua_toboolean(L, 1) != 0;
             optOutOfLoot() = out;
-            if (auto* gh = getGameHandler(L)) gh->sendOptOutOfLoot(out);
+            if (auto* gh = getGameHandler(L)) {
+                gh->sendOptOutOfLoot(out);
+                gh->addSystemChatMessage(out
+                    ? game::interfaceString("OPT_OUT_LOOT_TOGGLE_ON", "You are now passing on all loot.")
+                    : game::interfaceString("OPT_OUT_LOOT_TOGGLE_OFF", "You are no longer passing on all loot."));
+            }
             return 0;
         }},
                 {"GetOptOutOfLoot", [](lua_State* L) -> int {
-            lua_pushboolean(L, optOutOfLoot() ? 1 : 0);
+            luaPushOneOrNil(L, optOutOfLoot() ? 1 : 0);
             return 1;
         }},
                 // Both send a real opcode now; sendSetDifficulty used to write
                 // CMSG_CHANGEPLAYER_DIFFICULTY, which the server reads off the
-                // wire and throws away.
-                // The menu row, which counts from one, less one for the wire,
-                // which counts from zero. Sent as it came, picking Normal set
-                // Heroic, and picking Heroic sent 2 - which the server tests
-                // against MAX_DUNGEON_DIFFICULTY and drops, so it did nothing.
+                // wire and throws away. The menu row, which counts from one,
+                // less one for the wire, which counts from zero. Sent as it
+                // came, picking Normal set Heroic, and picking Heroic sent 2 -
+                // which the server tests against MAX_DUNGEON_DIFFICULTY and
+                // drops, so it did nothing. SetDungeonDifficulty: the row less
+                // one, 0 or 1, kept before the server is asked.
                 {"SetDungeonDifficulty", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetDungeonDifficulty(difficulty)");
             auto* gh = getGameHandler(L);
-            const int row = static_cast<int>(luaL_optnumber(L, 1, 1));
-            if (gh && row >= 1) gh->sendSetDifficulty(static_cast<uint32_t>(row - 1), /*raid=*/false);
+            const auto difficulty = static_cast<uint32_t>(std::llround(lua_tonumber(L, 1) - 1.0));
+            if (gh) gh->setDungeonDifficulty(difficulty);
             return 0;
         }},
+                // SetRaidDifficulty: the row less one, 0 to 3, kept before the
+                // server is asked; the leader's only.
                 {"SetRaidDifficulty", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetRaidDifficulty(difficulty)");
             auto* gh = getGameHandler(L);
-            const int row = static_cast<int>(luaL_optnumber(L, 1, 1));
-            if (gh && row >= 1) gh->sendSetDifficulty(static_cast<uint32_t>(row - 1), /*raid=*/true);
+            const auto difficulty = static_cast<uint32_t>(std::llround(lua_tonumber(L, 1) - 1.0));
+            if (gh) gh->setRaidDifficulty(difficulty);
             return 0;
         }},
-                                {"ChannelBan", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const char* ch = luaL_optstring(L, 1, "");
-            const char* who = luaL_optstring(L, 2, "");
-            if (gh && ch && who && *ch && *who)
-                gh->channelModeration(game::Opcode::CMSG_CHANNEL_BAN, ch, who);
-            return 0;
-        }},
-                                {"ChannelKick", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const char* ch = luaL_optstring(L, 1, "");
-            const char* who = luaL_optstring(L, 2, "");
-            if (gh && ch && who && *ch && *who)
-                gh->channelModeration(game::Opcode::CMSG_CHANNEL_KICK, ch, who);
-            return 0;
-        }},
-                                {"ChannelModerator", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const char* ch = luaL_optstring(L, 1, "");
-            const char* who = luaL_optstring(L, 2, "");
-            if (gh && ch && who && *ch && *who)
-                gh->channelModeration(game::Opcode::CMSG_CHANNEL_MODERATOR, ch, who);
-            return 0;
-        }},
-                                {"ChannelUnmoderator", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const char* ch = luaL_optstring(L, 1, "");
-            const char* who = luaL_optstring(L, 2, "");
-            if (gh && ch && who && *ch && *who)
-                gh->channelModeration(game::Opcode::CMSG_CHANNEL_UNMODERATOR, ch, who);
-            return 0;
-        }},
+                                {"ChannelBan", [](lua_State* L) -> int { return channelCommand(L, game::Opcode::CMSG_CHANNEL_BAN, "ChannelBan"); }},
+                                {"ChannelKick", [](lua_State* L) -> int { return channelCommand(L, game::Opcode::CMSG_CHANNEL_KICK, "ChannelKick"); }},
+                                {"ChannelModerator", [](lua_State* L) -> int { return channelCommand(L, game::Opcode::CMSG_CHANNEL_MODERATOR, "ChannelModerator"); }},
+                                {"ChannelUnmoderator", [](lua_State* L) -> int { return channelCommand(L, game::Opcode::CMSG_CHANNEL_UNMODERATOR, "ChannelUnmoderator"); }},
                 // SetChannelOwner(channel, name) - the same two strings the
                 // eight moderation commands send, on an opcode that was mapped
                 // and never built.
-                {"SetChannelOwner", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const char* ch = luaL_optstring(L, 1, "");
-            const char* who = luaL_optstring(L, 2, "");
-            if (gh && ch && who && *ch && *who)
-                gh->channelModeration(game::Opcode::CMSG_CHANNEL_SET_OWNER, ch, who);
-            return 0;
-        }},
+                {"SetChannelOwner", [](lua_State* L) -> int { return channelCommand(L, game::Opcode::CMSG_CHANNEL_SET_OWNER, "SetChannelOwner"); }},
                 {"BNSetToonBlocked",          [](lua_State* L) -> int { (void)L; return 0; }},
 
                 // ---- What the summon and resurrect popups read ----
                 //
                 // These two prompts were handed to FrameXML so they would stop
-                // being asked twice, and that put their text and timer
-                // functions on a live path for the first time. Both were
-                // missing, so the summon popup threw in its OnShow and
-                // ShowResurrectRequest threw before it could show anything -
-                // the handover fixed a duplicate and replaced it with a raise.
+                // being asked twice, and that put their text and timer functions
+                // on a live path for the first time. Both were missing, so the
+                // summon popup threw in its OnShow and ShowResurrectRequest threw
+                // before it could show anything - the handover fixed a duplicate
+                // and replaced it with a raise. The client reads this one out of
+                // its guid store on every call, so a name learned between the
+                // request and the popup still lands in the sentence; an unknown
+                // caster answers the empty string there, which is what this does
+                // rather than naming the guid.
                 {"GetSummonConfirmSummoner", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushstring(L, gh ? gh->getSummonerName().c_str() : "");
+            std::string who = gh ? gh->getSummonerName() : std::string();
+            if (who.empty() && gh) who = gh->lookupName(gh->getSummonerGuid());
+            lua_pushstring(L, who.c_str());
             return 1;
         }},
+                // Whole seconds, because that is what the client answers: it keeps
+                // the request's end as one absolute stamp (`now + the ms length`)
+                // and hands back `(stamp - clock) / 1000` with integer division.
+                // The popup reads this once in OnShow and counts down on its own
+                // afterwards, then ceils what it prints - so the fraction WoWee's
+                // own timer carries would round the first sentence a second up
+                // from what the client shows.
                 {"GetSummonConfirmTimeLeft", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushnumber(L, gh ? gh->getSummonTimeoutSec() : 0.0f);
+            const float sec = gh ? gh->getSummonTimeoutSec() : 0.0f;
+            lua_pushnumber(L, sec > 0.0f ? static_cast<double>(static_cast<int>(sec)) : 0.0);
             return 1;
         }},
-                // The destination is not carried in what this client parses,
-                // and the popup prints it into a sentence - so an empty string
-                // rather than nil, which would concatenate into a raise.
+                // The destination's name, read from the area the request carried
+                // (kept now, not thrown away with the log line). The popup
+                // formats it into "X is summoning you to Y", so this answers the
+                // empty string rather than nil - nil would concatenate into a
+                // raise - which is also exactly the client's own answer for an id
+                // its AreaTable cache has no row for.
                 {"GetSummonConfirmAreaName", [](lua_State* L) -> int {
-            lua_pushstring(L, ""); return 1;
+            auto* gh = getGameHandler(L);
+            const std::string area = gh ? gh->getAreaName(gh->getSummonAreaId()) : std::string();
+            lua_pushstring(L, area.c_str());
+            return 1;
         }},
-                // Asked every frame by the popup's OnUpdate to grey the accept
-                // button. The server refuses a summon it will not honour, so
-                // the client does not second-guess it.
+                // Asked every frame by the summon popup's OnUpdate, which greys
+                // the accept button on `UnitAffectingCombat("player") or (not
+                // PlayerCanTeleport)`. The client does second-guess the realm
+                // here, off one dword: the client casts the local player
+                // object, reads UNIT_FIELD_FLAGS (blob +0xd4, wire 0x3b - the
+                // same dword GetPVPDesired two rows above reads 0x1000 out of),
+                // and answers true only while none of 0x40000, 0x400000 and
+                // 0x800000 stands - the three states a character is not in
+                // control of their own movement in, which this repository
+                // already names stunned / confused / fleeing (pet_action.hpp,
+                // appearance_composer.cpp). A summon landing on a character in
+                // one of them would drop them wherever the spell put them, so
+                // the popup waits out the crowd control instead of offering the
+                // button; a flat true here offered it anyway.
                 {"PlayerCanTeleport", [](lua_State* L) -> int {
-            lua_pushboolean(L, 1); return 1;
+            auto* gh = getGameHandler(L);
+            const uint16_t flags = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS);
+            const auto e = gh && flags != 0xFFFF
+                               ? gh->getEntityManager().getEntity(gh->getPlayerGuid())
+                               : nullptr;
+            if (!e) { lua_pushboolean(L, 0); return 1; }
+            constexpr uint32_t kOutOfControl = 0x40000u | 0x400000u | 0x800000u;
+            const bool can = (e->getField(flags) & kOutOfControl) == 0;
+            lua_pushboolean(L, can ? 1 : 0);
+            return 1;
         }},
                 // Which of three resurrect popups to raise. Both false picks
                 // RESURRECT_NO_TIMER, the plain "accept?" prompt, which is the
@@ -3200,14 +5358,35 @@ void registerSocialLuaAPI(lua_State* L) {
                 // not warn about sickness and does not run out. The flag that
                 // decides has been on the wire the whole time, four bytes past
                 // where this client was reading.
+                {"IsIgnored",        lua_IsIgnoredContact<0x2>},
+                {"IsIgnoredOrMuted", lua_IsIgnoredContact<0x2 | 0x4>},
                 {"ResurrectHasSickness", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushboolean(L, (gh && gh->resurrectHasSickness()) ? 1 : 0);
+            luaPushOneOrNil(L, (gh && gh->resurrectHasSickness()) ? 1 : 0);
             return 1;
         }},
                 {"ResurrectHasTimer", [](lua_State* L) -> int {
+            // Never on an arena's map, else the offer's timer flag.
             auto* gh = getGameHandler(L);
-            lua_pushboolean(L, (gh && gh->resurrectHasTimer()) ? 1 : 0);
+            luaPushOneOrNil(L, (gh && gh->currentMapInstanceType() != 4 && gh->resurrectHasTimer()) ? 1 : 0);
+            return 1;
+        }},
+                // ResurrectGetOfferer: the name cache's name for the caster
+                // SMSG_RESURRECT_REQUEST named; nil without one or a name for
+                // it. A spirit healer's offer is not one.
+                {"ResurrectGetOfferer", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            const uint64_t caster = gh ? gh->resurrectCasterGuidRef() : 0;
+            if (caster != 0 && gh->resurrectRequestPendingRef()) {
+                const std::string& name = gh->lookupName(caster);
+                if (!name.empty()) { lua_pushstring(L, name.c_str()); return 1; }
+                // Asked for, and the answer raises RESURRECT_REQUEST with the
+                // name it found.
+                gh->askNameThen(caster, "ResurrectGetOfferer", [gh](bool, const std::string& found) {
+                    if (!found.empty()) gh->fireAddonEvent("RESURRECT_REQUEST", {found});
+                });
+            }
+            lua_pushnil(L);
             return 1;
         }},
                 // StaticPopup_Show calls this on *every* popup, before it does
@@ -3219,8 +5398,7 @@ void registerSocialLuaAPI(lua_State* L) {
                 // group invite, the summon, the talent wipe and the delete-item
                 // confirmation were all going the same way.
                 //
-                // False because this client plays no cinematics, and there is
-                // no state to read.
+                // 1 while a cinematic runs, else nil.
                 // ---- The death and release popup ----
                 //
                 // StaticPopupDialogs["DEATH"] is raised every time the player
@@ -3233,13 +5411,36 @@ void registerSocialLuaAPI(lua_State* L) {
             if (auto* gh = getGameHandler(L)) gh->releaseSpirit();
             return 0;
         }},
-                // The text for the second button, or nil for no button at all.
-                // This client knows the same thing as canSelfRes: the server
-                // sent SMSG_PRE_RESURRECT because a Reincarnation or Twisting
-                // Nether is up.
+                // The text for the second button, or nil for no button at all
+                // (staticpopup.lua:1131 sets the label, :1183 decides whether the
+                // button is there, :1174 whether it is enabled).
+                //
+                // The client answers only while the local player is dead - the test
+                // is health below one, the field blob's +0x48 being
+                // UNIT_FIELD_HEALTH (blob dword 18, wire 24; a ghost has 1, and the
+                // client answers nil for it) - and what it answers is a spell name,
+                // not a phrase: the id sitting in PLAYER_SELF_RES_SPELL, queried
+                // through the spell store, or "UNKNOWN" when that query fails. A
+                // soulstone is therefore its own button, with no packet involved at
+                // all. With the field empty the client scans the spellbook for a
+                // self-resurrect spell and names that; here the SMSG_PRE_RESURRECT
+                // WoWee already listens for stands in for the scan, and the word is
+                // the popup's own USE_SOULSTONE rather than an English literal, so
+                // a client in another language keeps the label it gave the button
+                // at staticpopup.lua:1128 before OnShow reaches it.
                 {"HasSoulstone", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (gh && gh->canSelfRes()) { lua_pushstring(L, "Use Soulstone"); return 1; }
+            if (!gh || !gh->isPlayerDead()) { lua_pushnil(L); return 1; }
+            if (const uint32_t spellId = gh->getSelfResSpellId(); spellId != 0) {
+                const std::string& name = gh->getSpellName(spellId);
+                lua_pushstring(L, name.empty() ? game::interfaceString("UNKNOWN", "Unknown").c_str() : name.c_str());
+                return 1;
+            }
+            if (gh->canSelfRes()) {
+                const std::string label = game::interfaceString("USE_SOULSTONE", "Use Soulstone");
+                lua_pushstring(L, label.c_str());
+                return 1;
+            }
             lua_pushnil(L);
             return 1;
         }},
@@ -3248,35 +5449,115 @@ void registerSocialLuaAPI(lua_State* L) {
             return 0;
         }},
                 // False: the corpse is always recoverable here. Answering true
-                // would make the death popup close itself.
+                // would make the death popup close itself. CannotBeResurrected:
+                // 1 while the player has an aura of type 314
+                // (PREVENT_RESURRECTION), else nil.
                 {"CannotBeResurrected", [](lua_State* L) -> int {
-            lua_pushboolean(L, 0); return 1;
+            auto* gh = getGameHandler(L);
+            const auto* sh = gh ? gh->getSpellHandler() : nullptr;
+            luaPushOneOrNil(L, sh && sh->unitHasAuraType(gh->getPlayerGuid(), 314));
+            return 1;
         }},
                 // IsActiveBattlefieldArena is not here. lua_system_api has the
-                // one that answers it - whether the current map is an arena,
-                // in the two values the caller unpacks - and registers after
-                // this file, so it was already the one in use. This copy was a
-                // flat false in a single value, dead and one value short of
-                // the contract if it had ever won.
-                // Seconds before the corpse is released automatically. -1 is
-                // WoW's "no timer", which is the branch that prints the release
-                // prompt without a countdown - right for a client that does not
-                // run one.
+                // one that answers it - whether the current map is an arena, in
+                // the two values the caller unpacks - and registers after this
+                // file, so it was already the one in use. This copy was a flat
+                // false in a single value, dead and one value short of the
+                // contract if it had ever won. GetReleaseTimeRemaining answers
+                // one of three things, and none of them is sent as a countdown:
+                // seconds left, -1 for "nothing will force a release", or
+                // nought. UIParent's PLAYER_DEAD branch shows the death popup on
+                // `> 0 or == -1` (uiparent.lua:488), so nought is the one answer
+                // that shows no popup at all, and the popup's own OnShow takes
+                // the value as its countdown (staticpopup.lua:1130) and swaps in
+                // DEATH_RELEASE_NOTIMER when it hears -1. -1 is the answer here:
+                // the popup shows, prompt and no countdown.
+                //
+                // Which of the three the client picks is decided at the
+                // player's death rather than at a release. run from the
+                // local-player branch of the player-state change, and from the
+                // 0x37a = SMSG_FORCED_DEATH_UPDATE case - branches on two bits of
+                // one byte and one of PLAYER_FLAGS: the byte's 0x10 answers
+                // nought, its 0x08 with PLAYER_FLAGS 0x4000 clear stamps a 360000
+                // ms countdown, anything else says there is no timer. The
+                // countdown is a tick stamp - the client writes clock + duration
+                // and forces a stamp of nought to 1 so that the "no timer" state
+                // stays tellable apart from an expired one - and the client's
+                // code is what clears it, zeroing the stamp and setting a byte
+                // that the binding then reads as -1000 ms, i.e. -1 seconds.
+                //
+                // Two things this note used to have wrong. The byte is named: it
+                // is PLAYER_FIELD_BYTES' first byte, the field blob's dword at
+                // +0x1064 - index 1197 of update_fields.json, the same blob whose
+                // +8 dword is PLAYER_FLAGS - and WoWee already reads that byte
+                // (cast_checks.hpp:175, spell_handler.cpp:2584). Its other
+                // readers take bit 1 and bit 2, and a third hands the whole
+                // byte out. And "no instruction raises
+                // PLAYER_FLAGS 0x4000" was no evidence that half of the branch is
+                // dead: the realm writes PLAYER_FLAGS, as the IsOutOfBounds row
+                // below records, so a player the realm puts out of bounds is
+                // exactly the case in which the client answers -1 where it
+                // would otherwise have started six minutes.
+                //
+                // All three answers are answered from here, off the pair
+                // GameHandler::decideReleaseTimer writes at a death - see that
+                // function for what it reads and for the stamp-forced-to-1 trick
+                // that keeps -1 and 0 apart. On the realm WoWee plays against
+                // neither of the two bits is set, so the answer in practice is
+                // still the -1 it always gave; what changed is that the
+                // countdown and the nought are reachable at all, and that a
+                // character which has not died answers nought the way the
+                // original's zeroed pair does. The decision is stamped before
+                // PLAYER_DEAD is fired, which is when the interface asks.
                 {"GetReleaseTimeRemaining", [](lua_State* L) -> int {
-            lua_pushnumber(L, -1); return 1;
+            auto* gh = getGameHandler(L);
+            // With no game handler there has been no death to decide at, and a
+            // pair nobody has written is the client's start-up state: nought.
+            lua_pushnumber(L, gh ? gh->releaseTimeRemainingSec() : 0);
+            return 1;
         }},
                 // Asked from an OnUpdate, so this runs on every frame the
                 // popup is up rather than once.
                 //
-                // IsOutOfBounds decides whether the death popup shows the
-                // falling-to-your-death variant, and nothing here says which
-                // it is.
+                // The client answers 1 or nil off one bit of the local
+                // player's own status dword, and that bit is this very API:
+                // the dword's bits are 1 AFK, 4 ghost, 5 resting, 9
+                // PvP-desired, 12 partial play time, 13 no play time, 14 out of
+                // bounds, 17 taxi benchmark, 18 the PvP timer, 25 XP disabled.
+                //
+                // That dword is the PLAYER_FLAGS update field, reached the way
+                // WoWee's own headers write it - the player object's field blob at
+                // +0x1008, this dword at +8 (cast_checks.hpp:359,
+                // spell_unit_target.hpp:52) - and the bits that list names are the
+                // ones the entity watcher already takes off the wire: resting 0x20,
+                // PvP 0x200, the play-time pair 0x3000, low-level raid 0x10000,
+                // taxi benchmark 0x20000, XP off 0x2000000 (entity_controller.cpp
+                // :1768-1835), with 0x40000 the PvP timer lua_IsPVPTimerRunning
+                // answers. An earlier reading of this row had it the other way
+                // round, as state the client keeps for itself, and took "no
+                // instruction carries 0x4000 into that dword" as proof the bit is
+                // never raised; the writer is the realm, which is just as well
+                // hidden from a scan of the client. So this reads the field the way
+                // its siblings do - pushPlayerFlagBit answers 1 with the bit set
+                // and nil without it, which is the 0x3ff0000000000000 / pushnil
+                // pair the two branches push.
+                //
+                // WoWee's realm never sets 0x4000, so in play the answer is still
+                // nil: nothing here implements out of bounds at all - no test
+                // anywhere compares a position to a map's bounds, and no message
+                // names the state. The binding was the missing half on this side;
+                // the state itself is a realm feature of its own.
+                //
+                // The one live caller negates it - staticpopup.lua's death popup
+                // asks `IsFalling() and not IsOutOfBounds()` and disables
+                // both buttons while the player falls unless it is already out of
+                // bounds - where nil and false read the same.
                 {"IsOutOfBounds", [](lua_State* L) -> int {
-            lua_pushboolean(L, 0); return 1;
+            return pushPlayerFlagBit(L, 0x4000);
         }},
                 {"CheckTalentMasterDist", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushboolean(L,
+            luaPushOneOrNil(L,
                 gh && npcWithinInteractRange(gh, gh->getTalentWipeNpcGuid()) ? 1 : 0);
             return 1;
         }},
@@ -3301,17 +5582,42 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"BNGetNumConversationMembers", [](lua_State* L) -> int { lua_pushnumber(L, 0); return 1; }},
                 {"BNGetConversationMemberInfo", [](lua_State* L) -> int { (void)L; return 0; }},
                 {"BNRequestFOFInfo",            [](lua_State* L) -> int { (void)L; return 0; }},
-                // The battleground queue timer, read in a loop from the
-                // minimap's battlefield icon while it is shown.
+                // The battleground invitation's countdown, read in a loop from the
+                // minimap's battlefield icon while a queue is invited
+                // (battlefieldframe.lua:129-150), and the only thing that frame
+                // puts on screen: the lowest expiration among the queues, and the
+                // bare number under it once ten seconds are left.
+                //
+                // The client's body: the slot, that record's absolute
+                // millisecond stamp, and the answer `(stamp - now) / 1000`
+                // in whole seconds, zero for an empty or already-past stamp. That
+                // stamp is written only by the status handler for a queue in the
+                // invited state — `now + the length the packet carries`, re-armed
+                // on every status tick and zeroed in every other state — and that
+                // is a quantity WoWee already parses as
+                // BattlefieldStatusData::inviteTimeoutMs and threw away here, so a
+                // player invited into a battleground never saw it tick down. A
+                // missing or out-of-range index answers 0; the client prints its
+                // usage line for no argument and reads nothing, which the interface
+                // never reaches (every call site is the loop over the queues).
                 {"GetBattlefieldPortExpiration", [](lua_State* L) -> int {
-            lua_pushnumber(L, 0); return 1; }},
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetBattlefieldPortExpiration(index)");
+            auto* gh = getGameHandler(L);
+            const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
+            const int32_t seconds = (gh && index >= 1) ? gh->battlefieldPortExpirationSec(
+                static_cast<size_t>(index - 1)) : 0;
+            lua_pushnumber(L, seconds);
+            return 1;
+        }},
                 // The innkeeper's prompt: CONFIRM_BINDER's accept sends the
                 // reply, and its OnUpdate hides the popup when the player walks
                 // away. Distance to the innkeeper is not tracked, and staying
                 // up is the lesser wrong - the server refuses a bind from too
-                // far off anyway.
+                // far off anyway. the binder held, sent only while within its
+                // reach + 4 yards.
                 {"ConfirmBinder", [](lua_State* L) -> int {
-            if (auto* gh = getGameHandler(L)) gh->confirmBinder();
+            auto* gh = getGameHandler(L);
+            if (gh && npcWithinInteractRange(gh, gh->getBinderGuid())) gh->confirmBinder();
             return 0;
         }},
                 // Both are asked from the confirmation's own OnUpdate and both
@@ -3327,19 +5633,27 @@ void registerSocialLuaAPI(lua_State* L) {
                 // same reason: it is no longer there to talk to.
                 {"CheckBinderDist", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushboolean(L, gh && npcWithinInteractRange(gh, gh->getBinderGuid()) ? 1 : 0);
+            luaPushOneOrNil(L, gh && npcWithinInteractRange(gh, gh->getBinderGuid()) ? 1 : 0);
             return 1;
         }},
                 {"InCinematic", [](lua_State* L) -> int {
-            lua_pushboolean(L, 0); return 1;
+            auto* gh = getGameHandler(L);
+            if (gh && gh->inCinematic()) lua_pushnumber(L, 1);
+            else lua_pushnil(L);
+            return 1;
         }},
-                // The other half of RESURRECT_NO_TIMER's OnCancel:
-                // `UnitIsDead("player") and not UnitIsControlling("player")`.
-                // Controlling means driving a vehicle or a possessed creature,
-                // neither of which this client has.
-                {"UnitIsControlling", [](lua_State* L) -> int {
-            lua_pushboolean(L, 0); return 1;
+                // StopCinematic: whether or not one runs, the end a cinematic
+                // has.
+                {"StopCinematic", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->stopCinematic();
+            return 0;
         }},
+                // UnitIsControlling used to sit here answering false, which the
+                // resurrect popups' OnCancel read as "not driving anything" and
+                // so re-opened the death dialog. It is answered where the
+                // charm-or-summon guid pair is read - lua_unit_api.cpp, beside
+                // UnitIsPossessed - and a name registered in two places is
+                // settled by load order, so it is registered once.
 
                 // ---- What chatframe.lua's slash commands call ----
                 //
@@ -3354,68 +5668,60 @@ void registerSocialLuaAPI(lua_State* L) {
                 // nothing, which is the honest outcome for a feature that is
                 // not there; a missing name takes the chat frame down with it.
 
-                // The conditional parser every secure slash command runs its
-                // argument through: "/cast [mod:shift] A; B". With no
-                // conditional support the whole argument is the action and
-                // there is no target clause, which is what an unconditional
-                // command means anyway.
-                {"SecureCmdOptionParse", [](lua_State* L) -> int {
-            const char* msg = luaL_optstring(L, 1, "");
-            lua_pushstring(L, msg ? msg : "");
-            lua_pushnil(L);
-            return 2;
-        }},
                 {"GuildInfo", [](lua_State* L) -> int {
             if (auto* gh = getGameHandler(L)) gh->requestGuildInfo();
             return 0;
         }},
                 {"GuildSetLeader", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const char* name = luaL_optstring(L, 1, "");
-            if (gh && name && *name) gh->setGuildLeader(name);
+            if (const char* name = guildCommandName(L, gh); name && gh) gh->setGuildLeader(name);
             return 0;
         }},
-                // Not logging, and there is nothing to turn on - false is the
-                // true answer rather than a placeholder.
-                {"LoggingChat",   [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
-                {"LoggingCombat", [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
-                {"BNIsFriend",      [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
-                {"BNIsToonBlocked", [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
+                // LoggingChat([on]): with an argument, the chat lines written
+                // to Logs\WoWChatLog.txt or not; 1 while they are, nil
+                // otherwise.
+                {"LoggingChat", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            std::optional<bool> enable;
+            if (lua_gettop(L) > 0) enable = luaClientSwitchArg(L, 1, false);
+            auto* chat = gh ? gh->getChatHandler() : nullptr;
+            if (chat && chat->loggingChat(enable)) lua_pushnumber(L, 1);
+            else lua_pushnil(L);
+            return 1;
+        }},
+                // LoggingCombat([on]): with an argument, the combat log's lines
+                // written to Logs\WoWCombatLog.txt or not; 1 while they are,
+                // nil otherwise.
+                {"LoggingCombat", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            std::optional<bool> enable;
+            if (lua_gettop(L) > 0) enable = luaClientSwitchArg(L, 1, false);
+            if (gh && gh->combatLogFeed().loggingCombat(enable)) lua_pushnumber(L, 1);
+            else lua_pushnil(L);
+            return 1;
+        }},
+                {"BNIsFriend", lua_BNNothing},
+                {"BNIsToonBlocked", lua_BNNothing},
                 {"BNGetNumFriendInvites", [](lua_State* L) -> int { lua_pushnumber(L, 0); return 1; }},
-                {"GetClickFrame",         [](lua_State* L) -> int { lua_pushnil(L); return 1; }},
-                // Pet autocast is left alone deliberately rather than wired to
-                // togglePetSpellAutocast: these two say enable and disable, the
-                // client can only toggle, and nothing reads back which state a
-                // pet spell is in - so "enable" on an already-autocasting spell
-                // would turn it off. Doing nothing beats doing the opposite.
                 // The three pet-autocast slash commands. They pass the spell by
                 // *name*, since that is what the player typed and what
                 // SecureCmdOptionParse hands back - the pet bar's own toggle
                 // takes a slot and is bound separately.
                 //
-                // Only sent when the state would actually change: the wire has
-                // a toggle and nothing else, so asking to enable something
-                // already on would turn it off, which is the opposite of what
-                // was typed.
+                // All three through the one state setter (-1 turns over, 1 / 0
+                // set), which asks the taint check (kind 2) first; the packet
+                // carries the state, so enabling one already on sends 1 again.
                 {"EnableSpellAutocast",  [](lua_State* L) -> int {
-            return setPetAutocastByName(L, true);
+            if (!taint::allowed(L, 2)) return 0;
+            return setPetAutocast(L, 1);
         }},
                 {"DisableSpellAutocast", [](lua_State* L) -> int {
-            return setPetAutocastByName(L, false);
+            if (!taint::allowed(L, 2)) return 0;
+            return setPetAutocast(L, 0);
         }},
-                // ToggleSpellAutocast(spell, bookType) - asked in two shapes.
-                //
-                // The spellbook passes a book *slot* and the book it belongs
-                // to; /petautocasttoggle passes a name. Only the name was
-                // handled, so right-clicking a pet spell in the spellbook
-                // looked up a pet spell called "12" and toggled nothing at all.
                 {"ToggleSpellAutocast",  [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const uint32_t id = (!lua_isnoneornil(L, 2) && lua_isnumber(L, 1))
-                ? spellIdForCall(L, gh)
-                : petSpellByName(gh, luaL_optstring(L, 1, ""));
-            if (gh && id != 0) gh->togglePetSpellAutocast(id);
-            return 0;
+            if (!taint::allowed(L, 2)) return 0;
+            return setPetAutocast(L, -1);
         }},
                 // The four chat-window list editors moved to
                 // lua_system_api.cpp, beside the chat window store they write
@@ -3426,40 +5732,17 @@ void registerSocialLuaAPI(lua_State* L) {
                 // them was ever sent: the opcodes existed and nothing built
                 // them, so /cinvite and the channel entries on the unit menu
                 // reached bindings with nothing behind them.
-                {"ChannelInvite", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const char* ch = luaL_optstring(L, 1, "");
-            const char* who = luaL_optstring(L, 2, "");
-            if (gh && ch && who && *ch && *who)
-                gh->channelModeration(game::Opcode::CMSG_CHANNEL_INVITE, ch, who);
-            return 0;
+                {"ChannelInvite", [](lua_State* L) -> int { return channelCommand(L, game::Opcode::CMSG_CHANNEL_INVITE, "ChannelInvite"); }},
+                                {"ChannelMute", [](lua_State* L) -> int { return channelCommand(L, game::Opcode::CMSG_CHANNEL_MUTE, "ChannelMute"); }},
+                                {"ChannelUnmute", [](lua_State* L) -> int { return channelCommand(L, game::Opcode::CMSG_CHANNEL_UNMUTE, "ChannelUnmute"); }},
+                                {"ChannelUnban", [](lua_State* L) -> int { return channelCommand(L, game::Opcode::CMSG_CHANNEL_UNBAN, "ChannelUnban"); }},
+                // The channel's name on its opcode.
+                {"ChannelToggleAnnouncements", [](lua_State* L) -> int {
+            return channelNameCommand(L, game::Opcode::CMSG_CHANNEL_ANNOUNCEMENTS, "ChannelToggleAnnouncements");
         }},
-                                {"ChannelMute", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const char* ch = luaL_optstring(L, 1, "");
-            const char* who = luaL_optstring(L, 2, "");
-            if (gh && ch && who && *ch && *who)
-                gh->channelModeration(game::Opcode::CMSG_CHANNEL_MUTE, ch, who);
-            return 0;
+                {"DisplayChannelOwner", [](lua_State* L) -> int {
+            return channelNameCommand(L, game::Opcode::CMSG_CHANNEL_OWNER, "DisplayChannelOwner");
         }},
-                                {"ChannelUnmute", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const char* ch = luaL_optstring(L, 1, "");
-            const char* who = luaL_optstring(L, 2, "");
-            if (gh && ch && who && *ch && *who)
-                gh->channelModeration(game::Opcode::CMSG_CHANNEL_UNMUTE, ch, who);
-            return 0;
-        }},
-                                {"ChannelUnban", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const char* ch = luaL_optstring(L, 1, "");
-            const char* who = luaL_optstring(L, 2, "");
-            if (gh && ch && who && *ch && *who)
-                gh->channelModeration(game::Opcode::CMSG_CHANNEL_UNBAN, ch, who);
-            return 0;
-        }},
-                {"ChannelToggleAnnouncements", [](lua_State* L) -> int { (void)L; return 0; }},
-                {"DisplayChannelOwner",      [](lua_State* L) -> int { (void)L; return 0; }},
                 {"ListChannels", [](lua_State* L) -> int {
                     // /chatlist. The client knows exactly this - which channels
                     // it is in and what number each one has - and answered
@@ -3469,29 +5752,45 @@ void registerSocialLuaAPI(lua_State* L) {
                     // Members are a separate question this client cannot answer,
                     // which is why ListChannelByName is still inert: it lists who
                     // is in one, and the server is never asked.
+                    //
+                    // As the client words it: every joined channel as "[%d. %s]
+                    // ", run together into one CHAT_MSG_CHANNEL_LIST line. This
+                    // printed "N. Name" lines and "You are not in any channels."
+                    // as system lines, in English. With no channel the client's
+                    // line is empty, and nothing is shown here.
                     auto* gh = getGameHandler(L);
                     if (!gh) return 0;
-                    const auto& joined = gh->getJoinedChannels();
-                    if (joined.empty()) {
-                        gh->addSystemChatMessage("You are not in any channels.");
-                        return 0;
+                    auto* ch = gh->getChatHandler();
+                    if (!ch) return 0;
+                    std::string line;
+                    for (const auto& s : ch->channelSlots().all()) {
+                        if (s.number == 0 || s.pending) continue;
+                        line += "[" + std::to_string(s.number) + ". " + s.name + "] ";
                     }
-                    for (size_t i = 0; i < joined.size(); ++i) {
-                        gh->addSystemChatMessage(
-                            std::to_string(i + 1) + ". " + joined[i]);
-                    }
+                    gh->addLocalChatLine(game::ChatType::CHANNEL_LIST, line);
                     return 0;
                 }},
-                {"ListChannelByName",        [](lua_State* L) -> int { (void)L; return 0; }},
+                // ListChannelByName: CMSG_CHANNEL_LIST, the roster arriving as
+                // SMSG_CHANNEL_LIST.
+                {"ListChannelByName", [](lua_State* L) -> int {
+            return channelNameCommand(L, game::Opcode::CMSG_CHANNEL_LIST, "ListChannelByName");
+        }},
                 // SetChannelPassword(channel, password) - the same shape again,
                 // and the one place an empty second string is meant: sending
                 // no password is how a channel's password is taken off.
                 {"SetChannelPassword", [](lua_State* L) -> int {
+            // Two strings, or the usage error.
+            if (!lua_isstring(L, 1) || !lua_isstring(L, 2))
+                return luaL_error(L, "Usage: SetChannelPassword(\"name\", \"password\")");
+            // The channel as the client makes it: a number is the joined
+            // channel with that number, one naming none sends nothing.
             auto* gh = getGameHandler(L);
-            const char* ch = luaL_optstring(L, 1, "");
-            const char* pass = luaL_optstring(L, 2, "");
-            if (gh && ch && *ch)
-                gh->channelModeration(game::Opcode::CMSG_CHANNEL_PASSWORD, ch,
+            auto* chat = gh ? gh->getChatHandler() : nullptr;
+            const char* ch = lua_tostring(L, 1);
+            const char* pass = lua_tostring(L, 2);
+            const std::string channel = chat && ch ? chat->resolveChannelArg(ch) : std::string();
+            if (!channel.empty())
+                gh->channelModeration(game::Opcode::CMSG_CHANNEL_PASSWORD, channel,
                                       pass ? pass : "", /*allowEmptyTarget=*/true);
             return 0;
         }},
@@ -3502,35 +5801,31 @@ void registerSocialLuaAPI(lua_State* L) {
                 // packet was sent. The opcodes have been in the maps the whole
                 // time with nothing building them.
                 //
-                // The first argument is the team's position in the list, which
-                // is how the interface counts the three bracket sizes; the wire
-                // is addressed by the team's own id.
+                // The first argument is the team's position in the list, which is
+                // how the interface counts the three bracket sizes; the wire is
+                // addressed by the team's own id. ArenaTeamInviteByName /
+                // UninviteByName / SetLeaderByName(team, name) and
+                // ArenaTeamLeave(team): the team's row, rounded, gives its id - 0
+                // for a row with none, which is still sent - a name, past 48
+                // characters "Name too long", none at all nothing sent; each with
+                // its usage error.
                 {"ArenaTeamInviteByName", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const uint32_t id = arenaTeamIdAtIndex(gh, static_cast<int>(luaL_optnumber(L, 1, 0)));
-            const char* name = luaL_optstring(L, 2, "");
-            if (gh && id) gh->arenaTeamInvite(id, name ? name : "");
-            return 0;
+            return arenaTeamNameCommand(L, "Usage: ArenaTeamInviteByName(team, name)",
+                [](game::GameHandler* gh, uint32_t id, const char* n) { gh->arenaTeamInvite(id, n); });
         }},
                 {"ArenaTeamLeave", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: ArenaTeamLeave(team)");
             auto* gh = getGameHandler(L);
-            const uint32_t id = arenaTeamIdAtIndex(gh, static_cast<int>(luaL_optnumber(L, 1, 0)));
-            if (gh && id) gh->arenaTeamLeave(id);
+            if (gh) gh->arenaTeamLeave(arenaTeamIdAtIndex(gh, static_cast<int>(std::lround(lua_tonumber(L, 1)))));
             return 0;
         }},
                 {"ArenaTeamSetLeaderByName", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const uint32_t id = arenaTeamIdAtIndex(gh, static_cast<int>(luaL_optnumber(L, 1, 0)));
-            const char* name = luaL_optstring(L, 2, "");
-            if (gh && id) gh->arenaTeamSetLeader(id, name ? name : "");
-            return 0;
+            return arenaTeamNameCommand(L, "Usage: ArenaTeamSetLeaderByName(team, name)",
+                [](game::GameHandler* gh, uint32_t id, const char* n) { gh->arenaTeamSetLeader(id, n); });
         }},
                 {"ArenaTeamUninviteByName", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const uint32_t id = arenaTeamIdAtIndex(gh, static_cast<int>(luaL_optnumber(L, 1, 0)));
-            const char* name = luaL_optstring(L, 2, "");
-            if (gh && id) gh->arenaTeamRemove(id, name ? name : "");
-            return 0;
+            return arenaTeamNameCommand(L, "Usage: ArenaTeamUninviteByName(team, name)",
+                [](game::GameHandler* gh, uint32_t id, const char* n) { gh->arenaTeamRemove(id, n); });
         }},
                 {"BNGetConversationInfo",    [](lua_State* L) -> int { (void)L; return 0; }},
                 {"BNInviteToConversation",   [](lua_State* L) -> int { (void)L; return 0; }},
@@ -3538,39 +5833,79 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"BNListConversation",       [](lua_State* L) -> int { (void)L; return 0; }},
                 {"BNSendConversationMessage",[](lua_State* L) -> int { (void)L; return 0; }},
                 {"BNSendWhisper",            [](lua_State* L) -> int { (void)L; return 0; }},
-                // ConsoleExec(command) - the console, of which one command is
-                // reachable and worth honouring.
+                // ConsoleExec(command) - the client's console entry point, and
+                // the only one this client has, having no console window. FrameXML
+                // calls it from two of its own slash commands: SlashCmdList
+                // ["RELOAD"] with the single word "reloadui", and SlashCmdList
+                // ["CONSOLE"] with whatever was typed after /console (/konsole),
+                // which is the whole line, command and argument together.
                 //
-                // SlashCmdList["RELOAD"] is ConsoleExec("reloadui") and nothing
-                // else, and this client's chat tries SlashCmdList before its
-                // own registry - so /reload, /reloadui and /rl all landed here
-                // and did nothing while the client's own reload sat behind
-                // them. Routed to the same request ReloadUI makes.
-                //
-                // And `name value`, which is /console's everyday use: setting a
-                // CVar from a macro. Handed to SetCVar so it is applied exactly
-                // as the options panel would apply it.
+                // The RELOAD leg: this client's chat tries SlashCmdList before
+                // its own registry, so /reload, /reloadui and /rl all landed here
+                // and did nothing while the client's own reload sat behind them.
+                // Routed to the same request ReloadUI makes.
                 {"ConsoleExec", [](lua_State* L) -> int {
-            const std::string line(luaL_optstring(L, 1, ""));
-            const size_t start = line.find_first_not_of(' ');
-            if (start == std::string::npos) return 0;
-            const size_t space = line.find(' ', start);
-            std::string name = line.substr(start, space == std::string::npos ? std::string::npos : space - start);
-            std::string lower = name;
-            toLowerInPlace(lower);
-            if (lower == "reloadui") {
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: ConsoleExec(\"console_command\")");
+            const std::string typed(luaL_optstring(L, 1, ""));
+            std::string cmd = typed;
+            toLowerInPlace(cmd);
+            if (cmd == "reloadui") {
                 if (auto* svc = getLuaServices(L); svc && svc->requestReloadUI) {
                     svc->requestReloadUI();
                 }
-                return 0;
             }
-            if (space == std::string::npos) return 0;
-            const size_t valueStart = line.find_first_not_of(' ', space);
-            if (valueStart == std::string::npos) return 0;
-            const size_t valueEnd = line.find_last_not_of(' ');
-            lua_pushstring(L, name.c_str());
-            lua_pushstring(L, line.substr(valueStart, valueEnd - valueStart + 1).c_str());
-            callGlobal(L, "SetCVar", 2);
+            // changePlayerDifficulty <0|1>: sent as it is, with
+            // none of ChangePlayerDifficulty's checks; anything else is
+            // "Invalid difficulty" on the console, which this client has not.
+            namespace dc = wowee::game::difficulty_change;
+            const dc::ConsoleLine line = dc::splitConsoleLine(cmd);
+            if (line.command == "changeplayerdifficulty") {
+                if (const auto difficulty = dc::consoleDifficulty(line.args)) {
+                    if (auto* gh = getGameHandler(L)) gh->sendChangePlayerDifficulty(*difficulty);
+                } else {
+                    LOG_WARNING("Console: Invalid difficulty");
+                }
+            }
+            // The console's own command table, which the line `/console <name>
+            // [args]` carries here whole. Cut the way Cmd_Exec cuts it: the
+            // command off the front, everything after it as one argument with the
+            // spaces taken off both ends. What the command is named by is listed
+            // above; those names are this client's commands as well, so they go
+            // to the registry rather than being reimplemented here.
+            //
+            // The argument keeps the case it was typed with while the command is
+            // folded: the client compares a name case-insensitively but stores it
+            // as spelled, so `/console set MyCVar 1` registers `MyCVar` and
+            // answers GetCVar for that spelling from then on. Lowering the whole
+            // line - which is what this binding used to do, and what the two legs
+            // above still do, harmlessly, since neither reads anything but digits
+            // and lowercase letters out of the rest - would have registered
+            // `mycvar` instead.
+            const dc::ConsoleLine command = dc::splitConsoleLine(typed);
+            if (!command.command.empty()) {
+                std::string name(command.command);
+                toLowerInPlace(name);
+                if (consoleCommandHere(name)) {
+                    if (auto* svc = getLuaServices(L); svc && svc->runClientChatCommand)
+                        svc->runClientChatCommand(name, std::string(command.args));
+                } else if (!command.args.empty() && name != "reloadui" &&
+                           name != "changeplayerdifficulty") {
+                    // Every CVar is a console command of its own name as well
+                    // (`/console scriptErrors 1`): with a value it sets the
+                    // CVar. Handed to SetCVar, as the options panels set them,
+                    // under the name as it was typed (upstream c2ca1927).
+                    lua_getglobal(L, "SetCVar");
+                    if (lua_isfunction(L, -1)) {
+                        const std::string cvarName(command.command);
+                        const std::string cvarValue(command.args);
+                        lua_pushstring(L, cvarName.c_str());
+                        lua_pushstring(L, cvarValue.c_str());
+                        if (lua_pcall(L, 2, 0, 0) != 0) lua_pop(L, 1);
+                    } else {
+                        lua_pop(L, 1);
+                    }
+                }
+            }
             return 0;
         }},
                 // The two buttons under the AddOns list. EnableAddOn and
@@ -3588,63 +5923,101 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"EnableAllAddOns",          [](lua_State* L) -> int {
                     return setAllAddOnsEnabled(L, true);
                 }},
-                {"SetTaxiBenchmarkMode",     [](lua_State* L) -> int { (void)L; return 0; }},
-                {"StopMacro",                [](lua_State* L) -> int { (void)L; return 0; }},
+                // SetTaxiBenchmarkMode([on]): CMSG_SET_TAXI_BENCHMARK_MODE and
+                // the switch, one byte; the server answers in PLAYER_FLAGS
+                // 0x20000.
+                {"SetTaxiBenchmarkMode",     [](lua_State* L) -> int {
+                    auto* gh = getGameHandler(L);
+                    if (!gh || game::wireOpcode(game::Opcode::CMSG_SET_TAXI_BENCHMARK_MODE) == 0xFFFF) return 0;
+                    network::Packet packet(game::wireOpcode(game::Opcode::CMSG_SET_TAXI_BENCHMARK_MODE));
+                    packet.writeUInt8(luaClientSwitchArg(L, 1, true) ? 1 : 0);
+                    gh->sendInterfaceRequest(packet);
+                    return 0;
+                }},
+                // The client asks the taint check (kind 3) before stopping.
+                {"StopMacro",                [](lua_State* L) -> int {
+                    if (!taint::allowed(L, 3)) return 0;
+                    runningMacro().running = false;
+                    runningMacro().index = 0;
+                    return 0;
+                }},
                 // The targeting variants this client has no equivalent for.
                 // targetEnemy and targetFriend do not filter to players, and
                 // one last-target is tracked rather than one per side - so
                 // wiring these to the nearest thing would target the wrong
                 // unit, which is worse than not answering the command.
                 {"TargetLastEnemy", [](lua_State* L) -> int {
+                    // Through the target setter: refused to insecure code.
+                    if (!taint::allowedSecureOnly(L)) return 0;
                     if (auto* gh = getGameHandler(L)) gh->targetLastEnemy();
                     return 0;
                 }},
                 {"TargetLastFriend", [](lua_State* L) -> int {
+                    // Through the target setter: refused to insecure code.
+                    if (!taint::allowedSecureOnly(L)) return 0;
                     if (auto* gh = getGameHandler(L)) gh->targetLastFriend();
                     return 0;
                 }},
                 {"TargetNearestEnemyPlayer", [](lua_State* L) -> int {
+                    if (!taint::allowedSecureOnly(L)) return 0;
                     if (auto* gh = getGameHandler(L)) gh->targetNearestEnemyPlayer(wantsReverseArg(L));
                     return 0;
                 }},
                 {"TargetNearestFriendPlayer", [](lua_State* L) -> int {
+                    if (!taint::allowedSecureOnly(L)) return 0;
                     if (auto* gh = getGameHandler(L)) gh->targetNearestFriendPlayer(wantsReverseArg(L));
                     return 0;
                 }},
                 {"TargetNearestPartyMember", [](lua_State* L) -> int {
+                    if (!taint::allowedSecureOnly(L)) return 0;
                     if (auto* gh = getGameHandler(L)) gh->targetNearestPartyMember(wantsReverseArg(L));
                     return 0;
                 }},
                 {"TargetNearestRaidMember", [](lua_State* L) -> int {
+                    if (!taint::allowedSecureOnly(L)) return 0;
                     if (auto* gh = getGameHandler(L)) gh->targetNearestRaidMember(wantsReverseArg(L));
                     return 0;
                 }},
+                // The duel challenge, from the unit menu and from "/duel Bob"
+                // alike: the client puts the argument through the name resolver
+                // with mask 0x10 (players only - a duel is not something one
+                // starts with a bobcat) and the verb's second argument as the
+                // exactMatch flag, which unitpopup sets because it passes a
+                // whole name.
                 {"StartDuel", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const char* unit = luaL_optstring(L, 1, "target");
             if (!gh || !unit) return 0;
             std::string uid(unit);
             toLowerInPlace(uid);
-            if (const uint64_t guid = resolveUnitGuid(gh, uid)) gh->proposeDuel(guid);
+            const bool exact = luaClientSwitchArg(L, 2, false);
+            uint64_t guid = resolveUnitGuid(gh, uid);
+            if (!guid) guid = resolveNamedUnit(gh, uid, exact, true);
+            if (guid) gh->proposeDuel(guid);
             return 0;
         }},
+                // RandomRoll("min", "max"): both strings - numbers count - or
+                // the usage error, each read as atoi reads one; 0 and 0, a
+                // negative minimum, a minimum past the maximum or a maximum
+                // past 1000000 send nothing. No defaults: the slash command
+                // supplies them.
                 {"RandomRoll", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            int mn = static_cast<int>(luaL_optnumber(L, 1, 1));
-            int mx = static_cast<int>(luaL_optnumber(L, 2, 100));
-            if (gh) gh->randomRoll(mn, mx);
+            if (!lua_isstring(L, 1) || !lua_isstring(L, 2))
+                return luaL_error(L, "Usage: RandomRoll(\"max\") or RandomRoll(\"min\", \"max\")");
+            const int mn = std::atoi(lua_tostring(L, 1));
+            const int mx = std::atoi(lua_tostring(L, 2));
+            if ((mn == 0 && mx == 0) || mn < 0 || mn > mx || mx > 1000000) return 0;
+            if (auto* gh = getGameHandler(L))
+                gh->randomRoll(static_cast<uint32_t>(mn), static_cast<uint32_t>(mx));
             return 0;
         }},
-                {"JoinChannelByName", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const char* name = luaL_checkstring(L, 1);
-            const char* pw = luaL_optstring(L, 2, "");
-            if (gh) gh->joinChannel(name, pw);
-            return 0;
-        }},
+                {"JoinChannelByName", lua_JoinChannelByName},
+                {"JoinTemporaryChannel", lua_JoinChannelByName},
+                // A string or the usage error.
                 {"LeaveChannelByName", [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: LeaveChannelByName(\"name\")");
             auto* gh = getGameHandler(L);
-            const char* name = luaL_checkstring(L, 1);
+            const char* name = lua_tostring(L, 1);
             if (gh) gh->leaveChannel(name);
             return 0;
         }},
@@ -3663,27 +6036,25 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"GetChannelName", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) { lua_pushnumber(L, 0); lua_pushnil(L); lua_pushnumber(L, 0); return 3; }
-            const auto& joined = gh->getJoinedChannels();
-
-            int index = 0;
-            if (lua_isnumber(L, 1)) {
-                index = static_cast<int>(lua_tonumber(L, 1));
-            } else if (const char* wanted = lua_tostring(L, 1)) {
-                // Accepts a name as well as an index; chat's slash handlers
-                // pass whichever the player typed.
-                for (size_t i = 0; i < joined.size(); ++i) {
-                    if (joined[i] == wanted) { index = static_cast<int>(i) + 1; break; }
-                }
+            auto* ch = gh->getChatHandler();
+            // A number is the joined slot with that number, a name any slot of
+            // that name; the answer is the slot's number, its name - the
+            // server's, "Allgemein - Dalaran" - and its instance.
+            const game::chat_channels::Slot* slot = nullptr;
+            if (ch && lua_isnumber(L, 1)) {
+                slot = ch->channelSlots().joinedByNumber(static_cast<int>(lua_tonumber(L, 1)));
+            } else if (const char* wanted = ch ? lua_tostring(L, 1) : nullptr) {
+                slot = ch->channelSlots().byName(wanted);
             }
-            if (index < 1 || index > static_cast<int>(joined.size())) {
+            if (!slot) {
                 lua_pushnumber(L, 0);
                 lua_pushnil(L);
                 lua_pushnumber(L, 0);
                 return 3;
             }
-            lua_pushnumber(L, index);
-            lua_pushstring(L, joined[static_cast<size_t>(index) - 1].c_str());
-            lua_pushnumber(L, 0);   // instanceID - one instance of each here
+            lua_pushnumber(L, slot->number);
+            lua_pushstring(L, slot->name.c_str());
+            lua_pushnumber(L, slot->instanceId);
             return 3;
         }},
     };

@@ -13,43 +13,71 @@ layout(set = 0, binding = 0) uniform PerFrame {
     vec4 shadowParams;
     vec4 playerPos;   // xyz = player world position, w = horizontal speed
     vec4 playerWake;  // xyz = trailing player position (springback reference)
-    vec4 localLightPosRadius[64];
-    vec4 localLightColorIntensity[64];
-    ivec4 localLightMeta;
     vec4 volumetricParams;  // x = on, y = near, z = 1 / ln(far / near), w = slices
-    mat4 rtViewProj;
-    vec4 rtCameraPos;
     vec4 rtParams;
+    vec4 cameraFogColor;  // the camera's fog, its interior's blended in
+    vec4 averagedDirectColor;   // light mode 2's direct light
+    vec4 averagedAmbientColor;  // and its ambient
+    vec4 windowLight;           // x: the light's window level (wmo_sidn.hpp);
+                                // yz: the normal blend's cosines (rt_normal_blend.hpp)
+    // Unread here; declared so the cascades below land where the renderer writes them.
+    vec4 specularColor;
+    // The shadow cascades (shadow_csm.glsli); GPUPerFrameData ends with them.
+    mat4 cascadeMatrix[4];
+    vec4 cascadeRect[4];
+    vec4 cascadeTexel[4];
+    vec4 cascadeInfo;
+    // The probe volume (rt_lighting.glsli); GPUPerFrameData ends with it.
+    vec4 giVolume[2];
+    vec4 giVolumeMod[2];
+    vec4 giSky;
+    vec4 giGround;
+    vec4 giParams;
+    vec4 rtTune;
+    vec4 lightTune;
+    vec4 rtTune2;
 };
 
 #include "rt_lighting.glsli"
+#include "texture_filter.glsli"
+#include "shadow_csm.glsli"
 
 layout(set = 1, binding = 0) uniform sampler2D uTexture;
 
 layout(set = 1, binding = 1) uniform WMOMaterial {
     int hasTexture;
     int alphaTest;
-    int unlit;
-    int isInterior;
+    int outsideLight;  // a transition batch's first pass: the client's mode, 0 unlit 1 outside 2 averaged 3 interior
+    int insideLight;   // its second pass, or the only one
     float specularIntensity;
-    int isWindow;
+    int transition;    // a transition batch: its two passes blended by the output alpha (blends 9 and 7)
     int enableNormalMap;
-    int enablePOM;
-    float pomScale;
-    int pomMaxSamples;
-    float heightMapVariance;
     float normalMapStrength;
-    int isLava;
+    int fogs;          // per pass, bits 0-1 and 2-3: 0 none, 1 the zone's, 2 the group's inside fog
     float wmoAmbientR;
     float wmoAmbientG;
     float wmoAmbientB;
-    int emissive;
-    int hasVertexColors;
-    int padding1;
-    int padding2;
+    int unifiedPath;   // MOHD flag 0x2: the MapObjU* programs
+    int hasVertexColors;  // 0 none, 1 MOCV as it is (MOHD 0x8), 2 as the client left it
+    int shadowed;      // bit 0 the first pass samples the sun's shadow map, bit 1 the second
+    int program;       // the pixel program: 0 Diffuse 1 Specular 2 Metal 3 Env 4 Opaque 5 EnvMetal 6 Composite
+    float alphaRef;    // the alpha test's reference by blend mode, 0 for none
+    float sidnR;       // MOMT sidnColor where the material has flag 0x10, else 0
+    float sidnG;
+    float sidnB;
 };
 
-layout(set = 1, binding = 2) uniform sampler2D uNormalHeightMap;
+layout(set = 1, binding = 2) uniform sampler2D uNormalMap;
+// MOMT texture_2: what MapObjEnv and MapObjEnvMetal reflect.
+layout(set = 1, binding = 3) uniform sampler2D uEnvTexture;
+
+// The group's draw, after the vertex stage's model matrix: 1 when the group is
+// drawn in the camera's interior pass.
+layout(push_constant) uniform GroupPush {
+    layout(offset = 64) int interiorPass;
+    int highlight;   // the game object highlight: the light's ambient into c29
+    int interiorGroup;  // 1 for a group of the inside, wherever the camera is
+} gp;
 
 layout(set = 0, binding = 1) uniform sampler2DShadow uShadowMap;
 layout(set = 0, binding = 2) uniform sampler3D uFogVolume;
@@ -60,48 +88,11 @@ layout(location = 2) in vec2 TexCoord;
 layout(location = 3) in vec4 VertColor;
 layout(location = 4) in vec3 Tangent;
 layout(location = 5) in vec3 Bitangent;
+layout(location = 6) in vec2 EnvCoord;
+layout(location = 7) in vec2 TexCoord2;   // the second MOTV
+layout(location = 8) in vec4 VertColor2;  // the second MOCV
 
 layout(location = 0) out vec4 outColor;
-
-// One texel of the shadow map, handed in by the renderer. The map is 512,
-// 1024, 2048 or 4096 a side by the quality setting; this used to be a
-// constant for 4096, so at 512 the filter taps all landed inside one texel
-// and the bias shrank eightfold. The fallback covers a per-frame block that
-// never filled the slot in, such as the character preview's.
-float shadowTexel() {
-    return shadowParams.z > 0.0 ? shadowParams.z : 1.0 / 4096.0;
-}
-
-float sampleShadowPCF(sampler2DShadow smap, vec3 coords) {
-    float shadow = 0.0;
-    for (int x = -1; x <= 1; ++x) {
-        for (int y = -1; y <= 1; ++y) {
-            shadow += texture(smap, vec3(coords.xy + vec2(x, y) * shadowTexel(), coords.z));
-        }
-    }
-    return shadow / 9.0;
-}
-
-vec3 localLightContribution(vec3 pos, vec3 normal, vec3 albedo) {
-    vec3 sum = vec3(0.0);
-    for (int i = 0; i < min(localLightMeta.x, 64); ++i) {
-        vec3 toLight = localLightPosRadius[i].xyz - pos;
-        float radius = localLightPosRadius[i].w;
-        // Rejected on the squared distance, before the square root and the
-        // divide: most of the sixty-four are out of range of any one pixel,
-        // and this is what each of them costs.
-        float distSq = dot(toLight, toLight);
-        if (radius <= 0.0 || distSq >= radius * radius) continue;
-        float dist = sqrt(distSq);
-        vec3 lightVector = toLight / max(dist, 0.001);
-        float attenuation = 1.0 - dist / radius;
-        attenuation *= attenuation;
-        float wrappedDiffuse = 0.22 + 0.78 * max(dot(normal, lightVector), 0.0);
-        sum += albedo * localLightColorIntensity[i].rgb *
-               (localLightColorIntensity[i].w * attenuation * wrappedDiffuse);
-    }
-    return sum;
-}
 
 // LOD factor from screen-space UV derivatives
 float computeLodFactor() {
@@ -111,59 +102,6 @@ float computeLodFactor() {
     // Low density = close/head-on = full detail (0)
     // High density = far/steep = vertex normals only (1)
     return smoothstep(0.0001, 0.005, texelDensity);
-}
-
-// Parallax Occlusion Mapping with angle-adaptive sampling
-vec2 parallaxOcclusionMap(vec2 uv, vec3 viewDirTS, float lodFactor) {
-    float VdotN = abs(viewDirTS.z);  // 1=head-on, 0=grazing
-
-    // Fade out POM at grazing angles to avoid distortion
-    if (VdotN < 0.15) return uv;
-
-    float angleFactor = clamp(VdotN, 0.15, 1.0);
-    int maxS = pomMaxSamples;
-    int minS = max(maxS / 4, 4);
-    int numSamples = int(mix(float(minS), float(maxS), angleFactor));
-    numSamples = int(mix(float(minS), float(numSamples), 1.0 - lodFactor));
-
-    float layerDepth = 1.0 / float(numSamples);
-    float currentLayerDepth = 0.0;
-
-    // Direction to shift UV per layer - clamp denominator to prevent explosion at grazing angles
-    vec2 P = viewDirTS.xy / max(VdotN, 0.15) * pomScale;
-    // Hard-clamp total UV offset to prevent texture swimming
-    float maxOffset = pomScale * 3.0;
-    P = clamp(P, vec2(-maxOffset), vec2(maxOffset));
-    vec2 deltaUV = P / float(numSamples);
-
-    // The mip level is chosen once, from the undisplaced UV, and used for
-    // every sample in the march. Inside the loop the UV differs from one
-    // pixel to the next by how many steps each has taken, so the implicit
-    // derivatives were noise and the level chosen from them was too - which
-    // showed as sparkle on relief at distance and cost a gradient fetch
-    // per sample on top.
-    float lod = textureQueryLod(uNormalHeightMap, uv).x;
-    vec2 currentUV = uv;
-    float currentDepthMapValue = 1.0 - textureLod(uNormalHeightMap, currentUV, lod).a;
-
-    // Ray march through layers
-    for (int i = 0; i < 64; i++) {
-        if (i >= numSamples || currentLayerDepth >= currentDepthMapValue) break;
-        currentUV -= deltaUV;
-        currentDepthMapValue = 1.0 - textureLod(uNormalHeightMap, currentUV, lod).a;
-        currentLayerDepth += layerDepth;
-    }
-
-    // Interpolate between last two layers for smooth result
-    vec2 prevUV = currentUV + deltaUV;
-    float afterDepth = currentDepthMapValue - currentLayerDepth;
-    float beforeDepth = (1.0 - textureLod(uNormalHeightMap, prevUV, lod).a) - currentLayerDepth + layerDepth;
-    float weight = afterDepth / (afterDepth - beforeDepth + 0.0001);
-    vec2 result = mix(currentUV, prevUV, weight);
-
-    // Fade toward original UV at grazing angles for smooth transition
-    float fadeFactor = smoothstep(0.15, 0.35, VdotN);
-    return mix(uv, result, fadeFactor);
 }
 
 // The air between the camera and this point, out of the fog volume: rgb is
@@ -179,13 +117,15 @@ vec4 fogVolumeAt(vec3 worldPos) {
     return textureLod(uFogVolume, vec3(uv, slice - 0.5 / volumetricParams.w), 0.0);
 }
 
-// The zone's distance fog, then the air in front of it. The distance fog is
-// the far haze the sky is painted to meet, so it goes on first; the volume is
-// everything between the camera and that, sunlit shafts and torch glow
-// included.
-vec3 applyFog(vec3 color, vec3 worldPos, float dist) {
-    float fogFactor = clamp((fogParams.y - dist) / (fogParams.y - fogParams.x), 0.0, 1.0);
-    color = mix(fogColor.rgb, color, fogFactor);
+// The zone's distance fog, then the air in front of it. The distance fog is the
+// far haze the sky is painted to meet, so it goes on first; the volume is
+// everything between the camera and that, sunlit shafts included.
+// `distanceFog`: the zone's fog colour, or the camera's for an interior group
+// and what stands in one.
+vec3 applyFog(vec3 color, vec3 worldPos, float dist, vec3 distanceFog) {
+    // Raised to fogColor.w: 1 before map 530, the later fog's exponent after.
+    float fogFactor = pow(clamp((fogParams.y - dist) / (fogParams.y - fogParams.x), 0.0, 1.0), max(fogColor.w, 1.0));
+    color = mix(distanceFog, color, fogFactor);
     if (volumetricParams.x > 0.5) {
         vec4 air = fogVolumeAt(worldPos);
         color = color * air.a + air.rgb;
@@ -193,27 +133,175 @@ vec3 applyFog(vec3 color, vec3 worldPos, float dist) {
     return color;
 }
 
+// How much of a colour applyFog lets through: it takes c to c * fogShare + the
+// fog's own light. The ray traced lighting's G-buffer scales what it writes
+// by it (rtSurfaceScale).
+float fogShare(vec3 worldPos, float dist) {
+    float share = pow(clamp((fogParams.y - dist) / (fogParams.y - fogParams.x), 0.0, 1.0), max(fogColor.w, 1.0));
+    if (volumetricParams.x > 0.5) share *= fogVolumeAt(worldPos).a;
+    return share;
+}
+
+// One pass's vertex colour, as the MapObj vertex programs work it out from the
+// vertex colour `v` (attrib 4). The unlit variant passes it through. The lit
+// ones take the light L = clamp(ambient + clamp(N.L) x direct) of the client's
+// mode and either multiply the vertex colour by it (MapObjDiffuse_T1 and the
+// rest) or add half of it, clamped. Mode 3 is the MOHD ambient with no direct
+// light.
+//
+// The lit programs add c29 as well: half the material's frameSidnColor - its
+// sidnColor times the light's window level, a byte at a time - which the client
+// hand them. It lights a window at night. For the WMO of the highlighted game
+// object the light's ambient is added to it first, byte by byte and saturating.
+vec3 windowEmissive() {
+    vec3 sidn = round(vec3(sidnR, sidnG, sidnB) * 255.0);
+    float level = max(roundEven(windowLight.x * 255.0 - 0.5), 0.0);
+    vec3 frameSidn = floor(sidn * level / 256.0);
+    if (gp.highlight != 0)
+        frameSidn = min(frameSidn + round(clamp(ambientColor.rgb, 0.0, 1.0) * 255.0), vec3(255.0));
+    return floor(frameSidn * 0.5) / 255.0;
+}
+
+//
+// knee: the same as the traced occlusion sees it (rt_gbuffer.glsli), the
+// colour as min(cap, y * ao + z) with ao over the ambient of modes 1 and 2.
+// The two clamps fold into one: min(1, s min(1, x) + t) = min(1, s + t, s x + t).
+struct PassKnee {
+    vec3 y;
+    vec3 z;
+    vec3 cap;
+};
+
+vec3 passColour(int mode, vec3 v, vec3 norm, RtLight rt, out PassKnee knee) {
+    knee = PassKnee(vec3(0.0), v, vec3(1.0));
+    if (mode == 0) return v;
+    vec3 ambient = vec3(wmoAmbientR, wmoAmbientG, wmoAmbientB);
+    vec3 direct = vec3(0.0);
+    // Inside, the probes' ratio is left out: a batch the camera's interior
+    // pass draws with the outdoor light is one the artists lit as the open
+    // air - a window, its shutters and the daylight in its panes - and the
+    // probes in a lamplit room would take that light back out of it, down to
+    // black (an interior's own colours are its baked light, as a unit's floor
+    // colour is in character.frag). The traced occlusion stays.
+    if (mode == 1) {
+        ambient = gp.interiorPass != 0 ? rtAmbient(rt, ambientColor.rgb)
+                                       : rtAmbient(rt, ambientColor.rgb, FragPos, norm);
+        direct = lightColor.rgb;
+    } else if (mode == 2) {
+        ambient = gp.interiorPass != 0 ? rtAmbient(rt, averagedAmbientColor.rgb)
+                                       : rtAmbient(rt, averagedAmbientColor.rgb, FragPos, norm);
+        direct = averagedDirectColor.rgb;
+    }
+    float ndl = clamp(dot(norm, normalize(-lightDir.xyz)), 0.0, 1.0);
+    vec3 light = clamp(ambient + ndl * direct, 0.0, 1.0);
+    vec3 c29 = windowEmissive();
+    // What the occlusion scales: the zone's ambient of modes 1 and 2, not the
+    // MOHD ambient of mode 3.
+    vec3 occluded = mode == 3 ? vec3(0.0) : ambient;
+    vec3 rest = ndl * direct + ambient - occluded;
+    knee = unifiedPath != 0 ? PassKnee(0.5 * occluded, 0.5 * rest + v + c29, min(vec3(1.0), 0.5 + v + c29))
+                            : PassKnee(v * occluded, v * rest + c29, min(vec3(1.0), v + c29));
+    return unifiedPath != 0 ? clamp(light * 0.5 + v + c29, 0.0, 1.0) : clamp(v * light + c29, 0.0, 1.0);
+}
+
+// The torches' and lamps' light, where the ray tracing has it, over a pass's
+// colour `c` - halved, as surface() doubles that colour. A pass whose colour
+// is the group's MOCV - unlit, the interior's ambient, or the unified
+// programs that add it - holds the building's own lights already, baked by
+// the artists' tools from the very MOLT lights traced here: it takes only
+// the other lights, and the building's lights' shadows over its colour.
+bool passBaked(int mode) {
+    return hasVertexColors != 0 && (mode == 0 || mode == 3 || unifiedPath != 0);
+}
+
+// A baked pass of a group of a building's inside, not under the sun: a
+// room's own painted light, which its lamps' traced light shades too
+// (rtInteriorShade, RT_GB_INTERIOR). By the group, not by the camera's
+// interior pass: gated by that, the shade came on as the camera crossed the
+// door and a room seen through it from outside looked lit as painted.
+bool passInterior(int mode, bool shadowedPass) {
+    return passBaked(mode) && !shadowedPass && gp.interiorGroup != 0;
+}
+
+vec3 withPointLights(vec3 c, int mode, bool shadowedPass, RtLight rt) {
+    if (passBaked(mode)) {
+        float shade = passInterior(mode, shadowedPass) ? rtInteriorBakedShade(rt) : rtBakedShade(rt);
+        return c * (rtBakedLight() * shade) + 0.5 * rtPointLightOwn(rt);
+    }
+    return c + 0.5 * rtPointLight(rt);
+}
+
+// The pixel program over a pass's colour `c` (the vertex colour doubled, as
+// every MapObj program has it): MapObjEnv adds the reflection by the
+// texture's alpha, MapObjEnvMetal by the texture times its alpha. Specular
+// and Metal draw as Opaque: their programs read no specular.
+//
+// MapObjComposite lays MOMT texture_2 at the second MOTV under texture_1 by the second MOCV's alpha: mix(tex2,
+// tex1, secondary.a), its alpha the same way, and doubles it over the colour as the others do.
+vec4 surfaceTexel(vec4 tex) {
+    return (program == 6 && unifiedPath != 0) ? mix(texture(uEnvTexture, TexCoord2), tex, VertColor2.a) : tex;
+}
+
+vec3 surface(vec3 c, vec4 tex, vec3 env) {
+    tex = surfaceTexel(tex);
+    vec3 rgb = 2.0 * c * tex.rgb;
+    if (program == 3) rgb += tex.a * env;
+    else if (program == 5) rgb += tex.rgb * tex.a * env;
+    return rgb;
+}
+
+// A pass's fog: `which` 0 none, 1 the zone's, 2 the group's inside fog - the
+// camera's in the camera's interior pass, the zone's otherwise.
+vec3 fogPass(vec3 color, int which, float dist) {
+    if (which == 0) return color;
+    vec3 colour = (which == 2 && gp.interiorPass != 0) ? cameraFogColor.rgb : fogColor.rgb;
+    return applyFog(color, FragPos, dist, colour);
+}
+
+// One pass as the traced terms will change it (rt_gbuffer.glsli): its colour
+// c (passColour's, before the sun's shadow) scaled by that shadow where the
+// pass is shadowed and by the lamps' shade where it is baked light, the
+// occlusion inside its clamps, the point lights halved and doubled again by
+// surface(), all of it through the doubling texel and the pass's fog.
+RtSurface passSurface(int mode, vec3 c, PassKnee knee, bool shadowedPass, float shadowScale,
+                      vec3 texel, int fogWhich, float dist) {
+    RtSurface s = rtSurfaceNone();
+    // A pass lit by the zone's sun or moon (modes 1 and 2) takes the traced
+    // shade whether or not the client's shadow variant draws it: with the
+    // tracing nothing the sun's light cannot reach keeps it, and a batch the
+    // client draws unshadowed - the Tirisfal tower's covered passage - was
+    // lit blue by the moon through its walls (user163b).
+    bool sunLit = shadowedPass || mode == 1 || mode == 2;
+    s.flags = RT_GB_VALID | (sunLit ? RT_GB_SUN : 0u) | (passBaked(mode) ? RT_GB_BAKED : 0u) |
+              (passInterior(mode, shadowedPass) ? RT_GB_INTERIOR : 0u);
+    // A room's baked colour: the building's lights of other storeys leave it
+    // as painted (rt_trace).
+    s.storeyBound = passInterior(mode, shadowedPass) ? 1u : 0u;
+    float scale = (shadowedPass ? shadowScale : 1.0) * (passBaked(mode) ? rtBakedLight() : 1.0);
+    s.g = c * scale;
+    rtSurfaceOcclusion(s, knee.y, knee.z, knee.cap);
+    s.occY *= scale;
+    s.occE *= scale;
+    s.kp = vec3(0.5);
+    rtSurfaceScale(s, 2.0 * texel * (fogWhich == 0 ? 1.0 : fogShare(FragPos, dist)));
+    return s;
+}
+
 void main() {
     float lodFactor = computeLodFactor();
-    // Gradients of the authored UV, taken here where every pixel of the quad
-    // still agrees on them. Parallax moves the UV by a different amount per
-    // pixel, and a mip level chosen from the moved UV flickers.
+    // Gradients of the UV, taken here in uniform control flow: the diffuse
+    // below is sampled only for a textured batch.
     vec2 uvDx = dFdx(TexCoord);
     vec2 uvDy = dFdy(TexCoord);
 
+    // The vertex normal as it is, on either face: the vertex programs light
+    // by it and never know which side of a two-sided batch is showing.
     vec3 vertexNormal = normalize(Normal);
-    if (!gl_FrontFacing) vertexNormal = -vertexNormal;
-
-    // Compute final UV (with POM if enabled)
-    vec2 finalUV = TexCoord;
-
-    // Lava/magma: scroll UVs for flowing effect
-    if (isLava != 0) {
-        float time = fogParams.z;
-        // Scroll both axes - pools get horizontal flow, waterfalls get vertical flow
-        // (UV orientation depends on mesh, so animate both)
-        finalUV += vec2(time * 0.04, time * 0.06);
-    }
+    // The face's own normal, on the vertex normal's side: a room's baked
+    // colour takes the traced lamps by it (rtInteriorLampNormal).
+    vec3 faceNormal = cross(dFdx(FragPos), dFdy(FragPos));
+    faceNormal = dot(faceNormal, faceNormal) > 1e-20 ? normalize(faceNormal) : vertexNormal;
+    if (dot(faceNormal, vertexNormal) < 0.0) faceNormal = -faceNormal;
 
     // Build TBN matrix
     vec3 T = normalize(Tangent);
@@ -221,196 +309,108 @@ void main() {
     vec3 N = vertexNormal;
     mat3 TBN = mat3(T, B, N);
 
-    if (enablePOM != 0 && heightMapVariance > 0.001 && lodFactor < 0.99) {
-        mat3 TBN_inv = transpose(TBN);
-        vec3 viewDirWorld = normalize(viewPos.xyz - FragPos);
-        vec3 viewDirTS = TBN_inv * viewDirWorld;
-        finalUV = parallaxOcclusionMap(TexCoord, viewDirTS, lodFactor);
-    }
-
-    vec4 texColor = hasTexture != 0 ? textureGrad(uTexture, finalUV, uvDx, uvDy) : vec4(1.0);
-    if (alphaTest != 0 && texColor.a < 0.5) discard;
+    vec4 texColor = hasTexture != 0
+        ? textureFilteredGrad(uTexture, TexCoord, uvDx, uvDy, textureFilterMode(viewPos.w)) : vec4(1.0);
 
     // Compute normal (with normal mapping if enabled)
     vec3 norm = vertexNormal;
     if (enableNormalMap != 0 && lodFactor < 0.99 && normalMapStrength > 0.001) {
-        vec3 mapNormal = textureGrad(uNormalHeightMap, finalUV, uvDx, uvDy).rgb * 2.0 - 1.0;
+        vec3 mapNormal = textureGrad(uNormalMap, TexCoord, uvDx, uvDy).rgb * 2.0 - 1.0;
         mapNormal = normalize(mapNormal);
         vec3 worldNormal = normalize(TBN * mapNormal);
-        if (!gl_FrontFacing) worldNormal = -worldNormal;
         // Linear blend: strength controls how much normal map detail shows,
         // LOD fades out at distance. Both multiply for smooth falloff.
         float blend = clamp(normalMapStrength, 0.0, 1.0) * (1.0 - lodFactor);
         norm = normalize(mix(vertexNormal, worldNormal, blend));
     }
 
-    vec3 result;
+    // The vertex colour the programs read: the MOCV as loaded, or for a group
+    // without one 0x7f7f7f, black in a unified WMO, alpha 255.
+    vec4 v = hasVertexColors != 0 ? VertColor
+           : vec4(vec3(unifiedPath != 0 ? 0.0 : 127.0 / 255.0), 1.0);
 
-    // Sample shadow map for all groups.  Interior groups receive attenuated
-    // shadow (30%) so they get subtle light/shadow variation without the full
-    // outdoor darkening that makes them look wrong.
+    // The output alpha: the vertex alpha, times the texture's for
+    // MapObjDiffuse alone. It is what the alpha test reads and what blends a
+    // transition batch's two passes.
+    float alpha = v.a * (program == 0 ? texColor.a
+                       : (program == 6 && unifiedPath != 0) ? mix(texture(uEnvTexture, TexCoord2).a, texColor.a, VertColor2.a)
+                       : 1.0);
+    if (transition == 0 && alphaRef > 0.0 && alpha < alphaRef) discard;
+
+    // The sun's shadow map, where the pass samples it: the shadow variants of
+    // the pixel programs scale the colour by 0.7 + 0.3 x the light let through.
+    // A pass that does not binds a blank map.
     float shadow = 1.0;
-    if (shadowParams.x > 0.5) {
+    if (shadowParams.x > 0.5 && shadowed != 0) {
         vec3 ldir = normalize(-lightDir.xyz);
-        float normalOffset = shadowTexel() * 2.0 * (1.0 - abs(dot(norm, ldir)));
-        vec3 biasedPos = FragPos + norm * normalOffset;
-        vec4 lsPos = lightSpaceMatrix * vec4(biasedPos, 1.0);
-        vec3 proj = lsPos.xyz / lsPos.w;
-        proj.xy = proj.xy * 0.5 + 0.5;
-        if (proj.x >= 0.0 && proj.x <= 1.0 &&
-            proj.y >= 0.0 && proj.y <= 1.0 &&
-            proj.z >= 0.0 && proj.z <= 1.0) {
-            float bias = max(0.0005 * (1.0 - abs(dot(norm, ldir))), 0.00005);
-            shadow = sampleShadowPCF(uShadowMap, vec3(proj.xy, proj.z - bias));
-        }
+        float nl = dot(norm, ldir);
+        float bias = max(0.0005 * (1.0 - abs(nl)), 0.00005);
+        shadow = csmShadow(uShadowMap, FragPos, norm, nl, bias);
         shadow = mix(1.0, shadow, shadowParams.y);
     }
-    RtLight rt = rtLightAt(FragPos);
-    shadow = rtShadow(rt, shadow);
+    // Drawn into the G-buffer, with the traced terms neutral (rt_lighting.glsli).
+    RtLight rt = kGbuffer ? rtNeutral() : rtLightAt(FragPos);
+    // The shadow variants let a face turned edge-on to the sun out of the
+    // map's shadow (rtEdgeOnLift); the traced one keeps its own.
+    const float mapLit = rtMapEdgeOn(shadow, norm, normalize(-lightDir.xyz));
+    shadow = rtShadowEdgeOn(rt, shadow, norm, normalize(-lightDir.xyz));
+    // Not here: their sat(dot(P, c3.xyz) + c3.w) lift. The client sets c3 to
+    // the client's plane (normal from the world matrix, through the player two
+    // yards up) for groups without flags 0x48, and to zero for the rest at
+    // shadow levels above 2; the M2 and terrain variants always get zero. The
+    // plane's space is not pinned down, so it is left out.
+    const float shadowScale = rtShadowScale(rt, shadow);
 
-    if (emissive == 1) {
-        // Authored luminous glass must remain bright in direct sun and shadow.
-        // A small warm bias keeps low-valued texels from reading as dark glass.
-        vec3 glass = texColor.rgb * 2.0 + vec3(0.16, 0.07, 0.015);
+    const vec3 env = (program == 3 || program == 5) ? texture(uEnvTexture, EnvCoord).rgb : vec3(0.0);
+    // The fog's distance is the view depth: every vertex program takes it from the
+    // model-view matrix's z row (c33) into ((end - z) / (end - start))^exp (c30),
+    // not the distance to the eye.
+    float dist = -(view * vec4(FragPos, 1.0)).z;
 
-        // Gentle guttering, weaker than the clock's open fire - these are steady
-        // lamps, not flames in the wind.
-        //
-        // Every lamp in a building shares one batch, so a uniform phase would
-        // pulse a whole street in lockstep. The phase is hashed from the lamp's
-        // world position instead, quantised into cells a few units across: large
-        // enough that one lamp's glass falls in a single cell, small enough that
-        // neighbouring lamps land in different ones.
-        vec3 cell = floor(FragPos * 0.2);
-        float h = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
-        float phase = h * 6.2831853;
-        float t = fogParams.z;
-        float flicker = 0.93
-                      + 0.05 * sin(t * 1.3 + phase)
-                      + 0.02 * sin(t * 2.9 + phase * 1.7);
-        result = glass * flicker;
-    } else if (emissive == 2) {
-        // Firelit from behind (Darkshire's clock face): the surface is still lit
-        // by the sun so it belongs to the building by day, with a warm glow
-        // seeping through it as if a fire burned in the tower.
-        vec3 ldir = normalize(-lightDir.xyz);
-        float diff = max(dot(norm, ldir), 0.0);
-        vec3 lit = texColor.rgb * (ambientColor.rgb + lightColor.rgb * diff * shadow);
-
-        // Three detuned sines: a slow breathing sway, a quicker wobble, and a
-        // faint fast jitter. Their periods share no common multiple over any
-        // watchable span, so the flame never visibly loops.
-        float t = fogParams.z;
-        float flicker = 0.84
-                      + 0.10 * sin(t * 1.3)
-                      + 0.05 * sin(t * 2.9 + 1.7)
-                      + 0.03 * sin(t * 6.7 + 0.6);
-
-        // Firelight only competes with daylight once the sun is down, so fade the
-        // glow up as the scene darkens. A small floor keeps it faintly visible in
-        // daytime shade rather than switching on at dusk.
-        float daylight = clamp(dot(ambientColor.rgb + lightColor.rgb,
-                                   vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
-        float night = mix(1.0, 0.22, daylight);
-
-        const vec3 kFireColor = vec3(1.0, 0.58, 0.22);
-        result = lit + kFireColor * (0.30 * flicker * night);
-
-        // Glass covering the dial: a tight sun highlight plus a Fresnel sheen
-        // that picks up sky colour at grazing angles, which is what sells a pane
-        // in front of the face rather than paint on stone. Both are additive and
-        // unaffected by the fire, since they live on the outer surface.
-        vec3 viewDir = normalize(viewPos.xyz - FragPos);
-        vec3 halfDir = normalize(ldir + viewDir);
-        float gloss  = pow(max(dot(norm, halfDir), 0.0), 96.0);
-        float fresnel = pow(1.0 - clamp(dot(norm, viewDir), 0.0, 1.0), 4.0);
-        result += lightColor.rgb * (gloss * 0.55 * shadow)
-                + ambientColor.rgb * (fresnel * 0.35);
-    } else if (isLava != 0) {
-        // Lava is self-luminous - bright emissive, no shadows
-        result = texColor.rgb * 1.5;
-    } else if (isInterior != 0) {
-        // WMO interior: vertex colors (MOCV) are pre-baked lighting from the artist.
-        // The MOHD ambient color floors the vertex colors so dark spots don't go
-        // completely black.  Full shadow strength is applied but clamped so
-        // interiors never go darker than a minimum brightness.
-        // The floor is the map's own MOHD ambient, which is what the artists
-        // set as the darkest an interior gets. It used to be raised to 0.35
-        // regardless, which lifted every dark corner in every building to
-        // the same grey. A small safety floor stays for the few roots that
-        // carry no ambient at all.
-        vec3 wmoAmbient = vec3(wmoAmbientR, wmoAmbientG, wmoAmbientB);
-        wmoAmbient = max(wmoAmbient, vec3(0.15));
-        vec3 mocv = max(VertColor.rgb, wmoAmbient);
-        float clampedShadow = max(shadow, 0.45);
-        result = texColor.rgb * mocv * clampedShadow;
-    } else if (unlit != 0) {
-        // Outdoor unlit surface - still receives directional shadows
-        result = texColor.rgb * shadow;
-    } else {
-        vec3 ldir = normalize(-lightDir.xyz);
-        float diff = max(dot(norm, ldir), 0.0);
-
-        vec3 viewDir = normalize(viewPos.xyz - FragPos);
-        vec3 halfDir = normalize(ldir + viewDir);
-        float spec = pow(max(dot(norm, halfDir), 0.0), 32.0) * specularIntensity;
-
-        result = rtAmbient(rt, ambientColor.rgb) * texColor.rgb
-               + shadow * (diff * lightColor.rgb * texColor.rgb + spec * lightColor.rgb);
-
-        // An exterior group's vertex colour is light baked into it - a lamp's
-        // pool on a wall - and it adds to the sun, as it does in the client.
-        // It was multiplied in as if it were baked shadow, floored at a
-        // quarter: Stormwind has two exterior groups with vertex colours at
-        // all, both near black, and they drew at a quarter of the light the
-        // rest of the city had, shadows on or off - and so did 278 of the 362
-        // exterior groups in the game that carry any. A group without them has
-        // white filled in by the loader, which must add nothing.
-        //
-        // At half: a handful of Icecrown exteriors ship them pure white, and
-        // added at full those would double in brightness.
-        if (hasVertexColors != 0) result += texColor.rgb * VertColor.rgb * 0.5;
+    PassKnee insideKnee;
+    const vec3 insideLit = passColour(insideLight, v.rgb, norm, rt, insideKnee);
+    vec3 inside = insideLit;
+    if ((shadowed & 2) != 0) inside *= shadowScale;
+    inside = withPointLights(inside, insideLight, (shadowed & 2) != 0, rt);
+    inside = fogPass(surface(inside, texColor, env), (fogs >> 2) & 3, dist);
+    RtSurface rtSurface = rtSurfaceNone();
+    if (kGbuffer) {
+        rtSurface = passSurface(insideLight, insideLit, insideKnee, (shadowed & 2) != 0, shadowScale,
+                                surfaceTexel(texColor).rgb, (fogs >> 2) & 3, dist);
     }
 
-    if (isWindow == 0 && isLava == 0)
-        result += localLightContribution(FragPos, norm, texColor.rgb);
-
-    float dist = length(viewPos.xyz - FragPos);
-    result = applyFog(result, FragPos, dist);
-
-    float alpha = texColor.a;
-
-    // Window glass: opaque but simulates dark tinted glass with reflections.
-    if (isWindow != 0) {
-        vec3 viewDir = normalize(viewPos.xyz - FragPos);
-        float NdotV = abs(dot(norm, viewDir));
-        float fresnel = 0.08 + 0.92 * pow(1.0 - NdotV, 4.0);
-
-        vec3 ldir = normalize(-lightDir.xyz);
-        vec3 reflectDir = reflect(-viewDir, norm);
-        float sunGlint = pow(max(dot(reflectDir, ldir), 0.0), 32.0);
-
-        float baseBrightness = mix(0.3, 0.9, sunGlint);
-        vec3 glass = result * baseBrightness;
-
-        vec3 reflectTint = mix(ambientColor.rgb * 1.2, vec3(0.6, 0.75, 1.0), 0.6);
-        glass = mix(glass, reflectTint, fresnel * 0.8);
-
-        vec3 halfDir = normalize(ldir + viewDir);
-        float spec = pow(max(dot(norm, halfDir), 0.0), 256.0);
-        glass += spec * lightColor.rgb * 0.8;
-
-        float specBroad = pow(max(dot(norm, halfDir), 0.0), 12.0);
-        glass += specBroad * lightColor.rgb * 0.12;
-
-        result = glass;
-        if (isWindow == 2) {
-            // Instance/dungeon glass: mostly transparent to see through
-            alpha = mix(0.12, 0.35, fresnel);
-        } else {
-            alpha = mix(0.4, 0.95, NdotV);
+    vec3 result = inside;
+    if (transition != 0) {
+        // A transition batch, drawn twice: the first pass times the output
+        // alpha (blend 9), then the second times one minus it, added (blend 7).
+        PassKnee outsideKnee;
+        const vec3 outsideLit = passColour(outsideLight, v.rgb, norm, rt, outsideKnee);
+        vec3 outside = outsideLit;
+        if ((shadowed & 1) != 0) outside *= shadowScale;
+        outside = withPointLights(outside, outsideLight, (shadowed & 1) != 0, rt);
+        outside = fogPass(surface(outside, texColor, env), fogs & 3, dist);
+        result = outside * alpha + inside * (1.0 - alpha);
+        if (kGbuffer) {
+            rtSurface = rtSurfaceMix(passSurface(outsideLight, outsideLit, outsideKnee, (shadowed & 1) != 0,
+                                                 shadowScale, surfaceTexel(texColor).rgb, fogs & 3, dist),
+                                     rtSurface, alpha);
         }
     }
 
-    outColor = vec4(result, alpha);
+    outColor = vec4(rtGiDebug(result), alpha);
+    // A room's baked colour: lit by its own normal where it agrees with
+    // its face, by the face's past that (rtInteriorLampNormal).
+    // A floor outside the rooms the same way (RT_GB_SHARE_LAMP_NORMAL): its
+    // faces bend a few degrees from each other where it is the ground of a
+    // city, and a low lamp measured by them faded whole triangles out.
+    const bool outsideFloor = (rtSurface.flags & (RT_GB_INTERIOR | RT_GB_TRANSITION)) == 0u &&
+                              faceNormal.z >= RT_NORMAL_FLOOR_Z;
+    rtSurface.normal = (rtSurface.flags & RT_GB_INTERIOR) != 0u || outsideFloor
+                           ? rtInteriorLampNormal(faceNormal, vertexNormal, norm,
+                                                  rtTune.w > 0.5 ? windowLight.yz
+                                                                 : vec2(RT_NORMAL_AGREE_NEAR, RT_NORMAL_AGREE_FAR))
+                           : norm;
+    if (outsideFloor) rtSurface.storeyBound |= RT_GB_SHARE_LAMP_NORMAL;
+    rtSurface.map = mapLit;
+    rtWriteGbuffer(rtSurface, outColor.rgb);
 }

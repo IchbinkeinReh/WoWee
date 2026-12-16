@@ -1,8 +1,28 @@
 #include "rendering/vk_pipeline.hpp"
 #include "core/logger.hpp"
+#include <atomic>
+#include <utility>
 
 namespace wowee {
 namespace rendering {
+
+namespace {
+thread_local std::function<void()> pipelineBuiltHook;
+thread_local bool inPipelineBuiltHook = false;
+std::atomic<uint64_t> pipelinesBuiltCount{0};
+
+void runPipelineBuiltHook() {
+    if (pipelineBuiltHook && !inPipelineBuiltHook) {
+        inPipelineBuiltHook = true;
+        pipelineBuiltHook();
+        inPipelineBuiltHook = false;
+    }
+}
+}  // namespace
+
+void setPipelineBuiltHook(std::function<void()> hook) { pipelineBuiltHook = std::move(hook); }
+uint64_t pipelinesBuilt() { return pipelinesBuiltCount.load(std::memory_order_relaxed); }
+void pulsePipelineBuiltHook() { runPipelineBuiltHook(); }
 
 PipelineBuilder::PipelineBuilder() {
     // Default: one blend attachment with blending disabled
@@ -15,7 +35,9 @@ PipelineBuilder::PipelineBuilder() {
 PipelineBuilder& PipelineBuilder::setShaders(
     VkPipelineShaderStageCreateInfo vert, VkPipelineShaderStageCreateInfo frag)
 {
-    shaderStages_ = {vert, frag};
+    // A null fragment module is a depth-only pipeline: no fragment stage.
+    if (frag.module == VK_NULL_HANDLE) shaderStages_ = {vert};
+    else shaderStages_ = {vert, frag};
     return *this;
 }
 
@@ -27,6 +49,16 @@ PipelineBuilder& PipelineBuilder::setVertexInput(
     vertexAttributes_ = attributes;
     return *this;
 }
+PipelineBuilder& PipelineBuilder::setTessellation(
+    VkPipelineShaderStageCreateInfo control, VkPipelineShaderStageCreateInfo evaluation,
+    uint32_t controlPoints)
+{
+    tessellationStages_ = {control, evaluation};
+    patchControlPoints_ = controlPoints;
+    topology_ = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+    return *this;
+}
+
 PipelineBuilder& PipelineBuilder::setTopology(VkPrimitiveTopology topology,
     VkBool32 primitiveRestart)
 {
@@ -73,6 +105,16 @@ PipelineBuilder& PipelineBuilder::setColorBlendAttachment(
     // temporary array through the vector's memmove and reports a false
     // -Warray-bounds against it, which -Werror turns into a build failure.
     colorBlendAttachments_.assign(1, blendState);
+    return *this;
+}
+
+PipelineBuilder& PipelineBuilder::setSampleShading(bool enable) {
+    sampleShading_ = enable;
+    return *this;
+}
+
+PipelineBuilder& PipelineBuilder::setGbufferOutputs() {
+    gbufferOutputs_ = true;
     return *this;
 }
 
@@ -172,7 +214,8 @@ VkPipeline PipelineBuilder::build(VkDevice device, VkPipelineCache cache) const 
     // Multisampling
     VkPipelineMultisampleStateCreateInfo multisampling{};
     multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    multisampling.sampleShadingEnable = VK_FALSE;
+    multisampling.sampleShadingEnable = sampleShading_ ? VK_TRUE : VK_FALSE;
+    multisampling.minSampleShading = sampleShading_ ? 1.0f : 0.0f;
     multisampling.rasterizationSamples = msaaSamples_;
     multisampling.alphaToCoverageEnable = alphaToCoverage_ ? VK_TRUE : VK_FALSE;
 
@@ -189,8 +232,31 @@ VkPipeline PipelineBuilder::build(VkDevice device, VkPipelineCache cache) const 
     VkPipelineColorBlendStateCreateInfo colorBlending{};
     colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
     colorBlending.logicOpEnable = VK_FALSE;
-    colorBlending.attachmentCount = static_cast<uint32_t>(colorBlendAttachments_.size());
-    colorBlending.pAttachments = colorBlendAttachments_.data();
+    // The G-buffer targets follow the colour, never blended: what they hold
+    // is packed words, not a colour.
+    std::vector<VkPipelineColorBlendAttachmentState> blends = colorBlendAttachments_;
+    if (gbufferOutputs_ && !blends.empty()) {
+        blends.push_back(blendDisabled());
+        blends.push_back(blendDisabled());
+    }
+    colorBlending.attachmentCount = static_cast<uint32_t>(blends.size());
+    colorBlending.pAttachments = blends.data();
+
+    // kGbuffer (constant_id 0) for the fragment stage of a G-buffer pipeline.
+    const VkBool32 gbufferConstant = VK_TRUE;
+    const VkSpecializationMapEntry gbufferEntry{0, 0, sizeof(VkBool32)};
+    VkSpecializationInfo gbufferSpec{1, &gbufferEntry, sizeof(VkBool32), &gbufferConstant};
+    std::vector<VkPipelineShaderStageCreateInfo> stages = shaderStages_;
+    stages.insert(stages.end(), tessellationStages_.begin(), tessellationStages_.end());
+    // How many vertices make a patch, for a pipeline with tessellation stages.
+    VkPipelineTessellationStateCreateInfo tessellation{};
+    tessellation.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
+    tessellation.patchControlPoints = patchControlPoints_;
+    if (gbufferOutputs_) {
+        for (auto& stage : stages) {
+            if (stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT) stage.pSpecializationInfo = &gbufferSpec;
+        }
+    }
 
     // Dynamic state
     VkPipelineDynamicStateCreateInfo dynamicState{};
@@ -201,15 +267,16 @@ VkPipeline PipelineBuilder::build(VkDevice device, VkPipelineCache cache) const 
     // Create pipeline
     VkGraphicsPipelineCreateInfo pipelineInfo{};
     pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pipelineInfo.stageCount = static_cast<uint32_t>(shaderStages_.size());
-    pipelineInfo.pStages = shaderStages_.data();
+    pipelineInfo.stageCount = static_cast<uint32_t>(stages.size());
+    pipelineInfo.pStages = stages.data();
     pipelineInfo.pVertexInputState = &vertexInput;
     pipelineInfo.pInputAssemblyState = &inputAssembly;
+    pipelineInfo.pTessellationState = patchControlPoints_ > 0 ? &tessellation : nullptr;
     pipelineInfo.pViewportState = &viewportState;
     pipelineInfo.pRasterizationState = &rasterizer;
     pipelineInfo.pMultisampleState = &multisampling;
     pipelineInfo.pDepthStencilState = &depthStencil;
-    pipelineInfo.pColorBlendState = colorBlendAttachments_.empty() ? nullptr : &colorBlending;
+    pipelineInfo.pColorBlendState = blends.empty() ? nullptr : &colorBlending;
     pipelineInfo.pDynamicState = dynamicStates_.empty() ? nullptr : &dynamicState;
     pipelineInfo.layout = pipelineLayout_;
     pipelineInfo.flags = flags_;
@@ -240,6 +307,9 @@ VkPipeline PipelineBuilder::build(VkDevice device, VkPipelineCache cache) const 
         LOG_ERROR("Failed to create graphics pipeline");
         return VK_NULL_HANDLE;
     }
+    pipelinesBuiltCount.fetch_add(1, std::memory_order_relaxed);
+    // Not for the pipelines of what it draws itself.
+    runPipelineBuiltHook();
 
     return pipeline;
 }
@@ -279,6 +349,29 @@ VkPipelineColorBlendAttachmentState PipelineBuilder::blendAdditive() {
     state.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     state.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     state.alphaBlendOp = VK_BLEND_OP_ADD;
+    return state;
+}
+
+VkPipelineColorBlendAttachmentState PipelineBuilder::blendPremultiplied() {
+    VkPipelineColorBlendAttachmentState state = blendAlpha();
+    state.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    return state;
+}
+
+VkPipelineColorBlendAttachmentState PipelineBuilder::overNothing(VkPipelineColorBlendAttachmentState state) {
+    if (state.blendEnable == VK_FALSE) {
+        // As much of it as its alpha says, in front of all that is there.
+        state.blendEnable = VK_TRUE;
+        state.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        state.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+        state.colorBlendOp = VK_BLEND_OP_ADD;
+        state.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        state.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        state.alphaBlendOp = VK_BLEND_OP_ADD;
+    } else if (state.dstColorBlendFactor != VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) {
+        state.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        state.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    }
     return state;
 }
 

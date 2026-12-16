@@ -69,7 +69,7 @@ std::vector<uint8_t> buildResponse(uint32_t entry, uint32_t type,
     const char* extras[] = {"Attack", "Collecting", ""};
     for (int i = 0; i < extraStrings; ++i) w.cstr(extras[i]);
     for (uint32_t i = 0; i < 24; ++i) w.u32(0xA000 + i);
-    w.f32(1.5f);                   // size, which this client does not read
+    w.f32(1.5f);                   // size
     return w.bytes;
 }
 
@@ -90,11 +90,19 @@ TEST_CASE("the WotLK gameobject query reads three strings before the data",
     CHECK(data.type == 3);
     CHECK(data.displayId == 0xD15);
     CHECK(data.name == "Copper Vein");
+    // The first of the three is IconName, the cursor the object wears.
+    CHECK(data.iconName == "Attack");
+    // The other two are the cast bar captions UnitCastingInfo reads while the
+    // object is being opened (+0x10 of the record).
+    CHECK(data.castBarCaption == "Collecting");
+    CHECK(data.castBarCaption2.empty());
     REQUIRE(data.hasData);
     // The whole point of the count: data[0] is the first field after the
     // strings, and one string too few or too many puts something else there.
     CHECK(data.data[0] == 0xA000);
     CHECK(data.data[23] == 0xA017);
+    // The size after them scales the ground-targeting model.
+    CHECK(data.size == 1.5f);
 }
 
 TEST_CASE("TBC reads two, Classic reads none", "[gameobject][wire]") {

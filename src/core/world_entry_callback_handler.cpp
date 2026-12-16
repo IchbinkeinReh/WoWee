@@ -1,5 +1,6 @@
 #include "core/world_entry_callback_handler.hpp"
 #include "core/coordinates.hpp"
+#include "core/far_teleport.hpp"
 #include "core/entity_spawner.hpp"
 #include "core/world_loader.hpp"
 #include "core/logger.hpp"
@@ -10,8 +11,11 @@
 #include "rendering/wmo_renderer.hpp"
 #include "rendering/m2_renderer.hpp"
 #include "game/game_handler.hpp"
+#include "game/spell_handler.hpp"
+#include "audio/audio_coordinator.hpp"
 #include "pipeline/asset_manager.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <sstream>
@@ -127,16 +131,21 @@ void WorldEntryCallbackHandler::forceServerTeleportCommand(const glm::vec3& rend
 }
 
 // Precache tiles in a radius around a position (eliminates repeated tile-loop code)
+//
+// No further than the terrain manager streams, and the same square of tiles
+// (terrain_stream_set.hpp): a teleport asked for a 17x17 square, three times
+// the tiles the load reach keeps, and the workers then read, and the main
+// thread finalized at 8 ms a frame, a few hundred tiles nobody would see -
+// minutes of it after every teleport. Nearest last, as precacheTiles puts
+// each at the front of the queue.
 static void precacheNearbyTiles(rendering::TerrainManager* terrainMgr,
                                 const glm::vec3& renderPos, int radius) {
     if (!terrainMgr) return;
-    auto [tileX, tileY] = core::coords::worldToTile(renderPos.x, renderPos.y);
-    int side = 2 * radius + 1;
-    std::vector<std::pair<int,int>> tiles;
-    tiles.reserve(static_cast<size_t>(side) * static_cast<size_t>(side));
-    for (int dy = -radius; dy <= radius; dy++)
-        for (int dx = -radius; dx <= radius; dx++)
-            tiles.emplace_back(tileX + dx, tileY + dy);
+    const float reach = std::min(static_cast<float>(radius) * core::coords::TILE_SIZE,
+                                 terrainMgr->getLoadReach());
+    std::vector<std::pair<int, int>> tiles =
+        rendering::terrain_stream::loadOrder(renderPos.x, renderPos.y, reach);
+    std::reverse(tiles.begin(), tiles.end());
     terrainMgr->precacheTiles(tiles);
 }
 
@@ -144,10 +153,24 @@ static void precacheNearbyTiles(rendering::TerrainManager* terrainMgr,
 
 void WorldEntryCallbackHandler::setupCallbacks() {
     // World entry callback (online mode) - load terrain when entering world
+    gameHandler_.setWorldEntryPendingQuery([this]() { return worldLoader_ && worldLoader_->hasPendingEntry(); });
     gameHandler_.setWorldEntryCallback([this](uint32_t mapId, float x, float y, float z, bool isInitialEntry) {
         LOG_INFO("Online world entry: mapId=", mapId, " pos=(", x, ", ", y, ", ", z, ")"
                  " initial=", isInitialEntry);
         renderer_.resetCombatVisualState();
+        // The units still in view keep their auras; their kits come back.
+        if (auto* spells = gameHandler_.getSpellHandler()) spells->replayAuraStateKits();
+        // Where the server turned the player: the teleport's orientation,
+        // already in the movement info (handleTeleportAck). The character
+        // and the camera behind it face it; left as they were, a .go xyz or
+        // a summon with a facing kept the old one.
+        const auto faceServerOrientation = [this]() {
+            const float yawDeg =
+                core::coords::canonicalToCharacterYawDeg(gameHandler_.getMovementInfo().orientation);
+            renderer_.setCharacterYaw(yawDeg);
+            if (auto* cc = renderer_.getCameraController()) cc->faceAfterTeleport(yawDeg);
+            renderer_.snapCharacterBodyYaw();
+        };
 
         // Reconnect to the same map: terrain stays loaded but all online entities are stale.
         // Despawn them properly so the server's fresh CREATE_OBJECTs will re-populate the world.
@@ -163,22 +186,20 @@ void WorldEntryCallbackHandler::setupCallbacks() {
             entitySpawner_->despawnAllCreatures();
             entitySpawner_->despawnAllPlayers();
             entitySpawner_->despawnAllGameObjects();
+            // The client reloads behind a loading screen whose end stops the
+            // world's music and ambience.
+            if (auto* ac = renderer_.getAudioCoordinator()) ac->leaveWorld();
 
             // Update player position and re-queue nearby tiles (same logic as teleport)
             glm::vec3 canonical = core::coords::serverToCanonical(glm::vec3(x, y, z));
             glm::vec3 renderPos = core::coords::canonicalToRender(canonical);
             renderer_.getCharacterPosition() = renderPos;
             if (renderer_.getCameraController()) {
-                auto* ft = renderer_.getCameraController()->getFollowTargetMutable();
-                if (ft) *ft = renderPos;
+                // The old ground goes with the old position (teleportTo).
+                renderer_.getCameraController()->teleportTo(renderPos);
                 renderer_.getCameraController()->clearMovementInputs();
                 renderer_.getCameraController()->suppressMovementFor(1.0f);
                 renderer_.getCameraController()->suspendGravityFor(10.0f);
-                // The heightfield loads before the buildings do, and over
-                // anything underground it sits well above where the player
-                // actually is. Hold the floor to what the server said until
-                // the WMOs have had time to arrive.
-                renderer_.getCameraController()->setEntryFloorAnchor(renderPos.z, 10.0f);
             }
             worldEntryMovementGraceTimer_ = 2.0f;
             taxiLandingClampTimer_ = 0.0f;
@@ -190,46 +211,42 @@ void WorldEntryCallbackHandler::setupCallbacks() {
 
         // Same-map teleport (taxi landing, GM teleport, hearthstone on same continent):
         if (mapId == currentLoadedMap && renderer_.getTerrainManager()) {
-            // Check if teleport is far enough to need terrain loading (>500 render units)
             glm::vec3 oldPos = renderer_.getCharacterPosition();
             glm::vec3 canonical = core::coords::serverToCanonical(glm::vec3(x, y, z));
             glm::vec3 renderPos = core::coords::canonicalToRender(canonical);
-            float teleportDistSq = glm::dot(renderPos - oldPos, renderPos - oldPos);
-            bool farTeleport = (teleportDistSq > 500.0f * 500.0f);
-
-            if (farTeleport) {
-                // Far same-map teleport (hearthstone, etc.): defer full world reload
-                // to next frame to avoid blocking the packet handler for 20+ seconds.
-                LOG_WARNING("Far same-map teleport (dist=", std::sqrt(teleportDistSq),
-                            "), deferring world reload to next frame");
-                // Update position immediately so the player doesn't keep moving at old location
-                renderer_.getCharacterPosition() = renderPos;
-                if (renderer_.getCameraController()) {
-                    auto* ft = renderer_.getCameraController()->getFollowTargetMutable();
-                    if (ft) *ft = renderPos;
-                    renderer_.getCameraController()->clearMovementInputs();
-                    renderer_.getCameraController()->suppressMovementFor(1.0f);
-                    renderer_.getCameraController()->suspendGravityFor(10.0f);
-                    renderer_.getCameraController()->setEntryFloorAnchor(renderPos.z, 10.0f);
-                }
-                if (worldLoader_) worldLoader_->setPendingEntry(mapId, x, y, z);
-                return;
-            }
-            LOG_INFO("Same-map teleport (map ", mapId, "), skipping full world reload");
+            // Past 150 yards the client takes the new place behind the map's
+            // loading screen, reading in the area about it before the player is
+            // next updated (WorldLoader::relocateOnLoadedMap). Never the whole
+            // world again: its units and interface stay, and it raises no
+            // PLAYER_ENTERING_WORLD. Under that a teleport is a move.
+            const bool behindLoadingScreen = teleportShowsLoadingScreen(oldPos, renderPos);
+            // A transport's crossing armed for this move (a passenger moved
+            // along a one-map route) is for that loading screen; a move too
+            // short for one has none.
+            if (!behindLoadingScreen) (void)gameHandler_.takeLoadingScreenCrossing();
+            LOG_WARNING("Same-map teleport (map ", mapId, ", ", glm::length(renderPos - oldPos), " yards)",
+                        behindLoadingScreen ? ": the area about it is read in behind the loading screen" : "");
+            faceServerOrientation();
             // canonical and renderPos already computed above for distance check
             renderer_.getCharacterPosition() = renderPos;
+            // The whole movement state, not just the feet: the client sets the
+            // position, the fall start and fall time from the teleport and
+            // keeps nothing of the old ground. Moving only the follow target
+            // left lastGroundZ on the floor the player came from, and the floor
+            // probe, which reaches up from it, found that floor again: .go into
+            // the Goldshire inn's cellar (50.16) from its hall put the player
+            // back on the hall (55.99).
             if (renderer_.getCameraController()) {
-                auto* ft = renderer_.getCameraController()->getFollowTargetMutable();
-                if (ft) *ft = renderPos;
+                renderer_.getCameraController()->teleportTo(renderPos);
+                // What the mover did is over with its flags; a key still held
+                // and autorun start it again at once. They were held back for
+                // half a second and autorun was dropped: a Blink on the run
+                // stood still.
+                renderer_.getCameraController()->restartHeldMoves();
             }
-            worldEntryMovementGraceTimer_ = 2.0f;
+            worldEntryMovementGraceTimer_ = 0.0f;
             taxiLandingClampTimer_ = 0.0f;
             lastTaxiFlight_ = false;
-            // Stop any movement that was active before the teleport
-            if (renderer_.getCameraController()) {
-                renderer_.getCameraController()->clearMovementInputs();
-                renderer_.getCameraController()->suppressMovementFor(0.5f);
-            }
             // Kick off async upload for any tiles that finished background
             // parsing. Bounded on purpose: finalizing every ready tile here
             // stalls the main thread for seconds when many are ready, and the
@@ -242,6 +259,12 @@ void WorldEntryCallbackHandler::setupCallbacks() {
             // This ensures background workers immediately start loading everything
             // visible from the new position (hearthstone may land far from old location).
             precacheNearbyTiles(renderer_.getTerrainManager(), renderPos, 8);
+            // Taken after this packet, before the next frame moves anyone. The
+            // teleport's acknowledgement goes when that area is in.
+            if (behindLoadingScreen && worldLoader_) {
+                worldLoader_->setPendingRelocation(mapId, x, y, z);
+                if (auto* mh = gameHandler_.getMovementHandler()) mh->holdTeleportAck();
+            }
             return;
         }
 
@@ -251,6 +274,7 @@ void WorldEntryCallbackHandler::setupCallbacks() {
         if (worldLoader_ && worldLoader_->isLoadingWorld()) {
             LOG_WARNING("World entry deferred: map ", mapId, " while loading (will process after current load)");
             worldLoader_->setPendingEntry(mapId, x, y, z);
+            if (auto* mh = gameHandler_.getMovementHandler()) mh->holdWorldportAck();
             return;
         }
 
@@ -259,7 +283,15 @@ void WorldEntryCallbackHandler::setupCallbacks() {
         // it runs after the current packet handler returns instead of recursing
         // from `SMSG_LOGIN_VERIFY_WORLD` / `SMSG_NEW_WORLD`.
         LOG_DEBUG("Queued world entry: map ", mapId, " pos=(", x, ", ", y, ", ", z, ")");
-        if (worldLoader_) worldLoader_->setPendingEntry(mapId, x, y, z);
+        // Turned now, not when the load runs: until then every frame writes
+        // the character's yaw back into the movement info, and the load read
+        // the old facing from it - a teleport to another map kept the way the
+        // player faced before it, whatever the server said.
+        faceServerOrientation();
+        if (worldLoader_) {
+            worldLoader_->setPendingEntry(mapId, x, y, z);
+            if (auto* mh = gameHandler_.getMovementHandler()) mh->holdWorldportAck();
+        }
     });
 
     // /unstuck - nudge player forward and snap to floor at destination.
@@ -393,27 +425,6 @@ void WorldEntryCallbackHandler::setupCallbacks() {
         LOG_INFO("Unstuck hearth: teleporting to bind point, waiting for terrain...");
     });
 
-    // Auto-unstuck: falling for > 5 seconds = void fall, teleport to map entry
-    if (renderer_.getCameraController()) {
-        renderer_.getCameraController()->setAutoUnstuckCallback([this]() {
-            const char* allowAutoUnstuck = std::getenv("WOWEE_ALLOW_AUTO_UNSTUCK");
-            if (!allowAutoUnstuck || std::string(allowAutoUnstuck) != "1") {
-                LOG_WARNING("Auto-unstuck suppressed. Set WOWEE_ALLOW_AUTO_UNSTUCK=1 to teleport to the map entry point after long falls.");
-                return;
-            }
-            if (!renderer_.getCameraController()) return;
-            clearMountForUnstuck();
-            auto* cc = renderer_.getCameraController();
-
-            // Last resort: teleport to map entry point (terrain guaranteed loaded here)
-            glm::vec3 spawnPos = cc->getDefaultPosition();
-            spawnPos.z += 5.0f;
-            cc->teleportTo(spawnPos);
-            forceServerTeleportCommand(spawnPos);
-            LOG_INFO("Auto-unstuck: teleported to map entry point (server synced)");
-        });
-    }
-
     // Bind point update (innkeeper) - position stored in gameHandler->getHomeBind()
     gameHandler_.setBindPointCallback([](uint32_t mapId, float x, float y, float z) {
         LOG_INFO("Bindpoint set: mapId=", mapId, " pos=(", x, ", ", y, ", ", z, ")");
@@ -446,7 +457,7 @@ void WorldEntryCallbackHandler::setupCallbacks() {
             glm::vec3 renderPos = core::coords::canonicalToRender(glm::vec3(x, y, z));
             precacheNearbyTiles(terrainMgr, renderPos, 4);
             auto [tileX, tileY] = core::coords::worldToTile(renderPos.x, renderPos.y);
-            LOG_INFO("Hearthstone preload: enqueued 81"
+            LOG_INFO("Hearthstone preload: enqueued the load radius"
                      " tiles around bind point (same map) tile=[", tileX, ",", tileY, "]");
         } else {
             // Different map: warm the file cache so ADT parsing is fast when

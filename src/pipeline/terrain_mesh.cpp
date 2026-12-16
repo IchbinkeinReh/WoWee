@@ -47,10 +47,16 @@ TerrainMesh TerrainMeshGenerator::generate(const ADTTerrain& terrain) {
     return mesh;
 }
 
+ChunkMesh TerrainMeshGenerator::generateChunk(const ADTTerrain& terrain, int chunkX, int chunkY) {
+    if (!terrain.isLoaded() || chunkX < 0 || chunkX >= 16 || chunkY < 0 || chunkY >= 16) return {};
+    const MapChunk& chunk = terrain.getChunk(chunkX, chunkY);
+    if (!chunk.hasHeightMap()) return {};
+    return generateChunkMesh(chunk, chunkX, chunkY, terrain.coord.x, terrain.coord.y);
+}
+
 ChunkMesh TerrainMeshGenerator::generateChunkMesh(const MapChunk& chunk, int chunkX, int chunkY, int tileX, int tileY) {
     ChunkMesh mesh;
 
-    mesh.bigAlpha = chunk.bigAlpha;
     mesh.chunkX = chunkX;
     mesh.chunkY = chunkY;
 
@@ -147,6 +153,18 @@ ChunkMesh TerrainMeshGenerator::generateChunkMesh(const MapChunk& chunk, int chu
         mesh.layers.push_back(layerInfo);
     }
 
+    mesh.weightedLayers = chunk.bigAlpha == 1;
+
+    // The baked shadow, as a texture's bytes: how lit each texel is.
+    if (chunk.hasShadowMap()) {
+        mesh.shadowMap.resize(64 * 64);
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                mesh.shadowMap[static_cast<size_t>(y * 64 + x)] = chunk.shadowedAt(x, y) ? 0 : 255;
+            }
+        }
+    }
+
     return mesh;
 }
 
@@ -211,22 +229,28 @@ std::vector<TerrainVertex> TerrainMeshGenerator::generateVertices(const MapChunk
             vertex.normal[2] = 1.0f;
         }
 
-        // Texture coordinates: world-aligned so patterns don't reset per chunk.
-        // Tile each texture 4× per chunk (one repeat every ~8 yards) so the
-        // texture's own pattern noise breaks up the chunk grid rather than
-        // syncing with it. At 1 repeat/chunk the per-chunk alpha differences
-        // read as obvious 33-yard squares; at 4× the pattern is small enough
-        // that the eye no longer locks onto the chunk boundary.
-        constexpr float texScale = 4.0f / CHUNK_SIZE;
+        // Texture coordinates, world-aligned: the client repeats a layer's
+        // texture eight times across a chunk, once a quad. This was four,
+        // chosen to look better than once a chunk.
+        constexpr float texScale = kTerrainTextureRepeatsPerChunk / CHUNK_SIZE;
         vertex.texCoord[0] = -vertex.position[1] * texScale;
         vertex.texCoord[1] = -vertex.position[0] * texScale;
 
-        // Layer UV for alpha map sampling (0-1 range per chunk).
-        // Sample at texel centers of the 64x64 alpha map to avoid edge seams.
-        constexpr float alphaTexels = 64.0f;
-        constexpr float alphaStep = (alphaTexels - 1.0f) / 8.0f; // 63 texels across 8 quads
-        vertex.layerUV[0] = (offsetX * alphaStep + 0.5f) / alphaTexels;
-        vertex.layerUV[1] = (offsetY * alphaStep + 0.5f) / alphaTexels;
+        // The alpha maps, 0 to 1 across the chunk, all 64 texels of them. This
+        // sampled 63 of them, centre to centre.
+        vertex.layerUV[0] = terrainLayerUV(offsetX);
+        vertex.layerUV[1] = terrainLayerUV(offsetY);
+
+        // MCCV, BGRA, 0x7F neutral: the 3.3.5 terrain shaders multiply the
+        // textures by twice the colour, which is byte / 127.5 - the scale is
+        // the known behaviour of those shaders (they are in the MPQs, not in
+        // the executable).
+        if (chunk.hasVertexShading) {
+            const uint8_t* c = &chunk.vertexShading[static_cast<size_t>(index) * 4];
+            vertex.shading[0] = static_cast<float>(c[2]) / 127.5f;
+            vertex.shading[1] = static_cast<float>(c[1]) / 127.5f;
+            vertex.shading[2] = static_cast<float>(c[0]) / 127.5f;
+        }
 
         vertices.push_back(vertex);
     }

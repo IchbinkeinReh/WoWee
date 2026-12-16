@@ -1,27 +1,82 @@
 // lua_unit_api.cpp - Unit query, stats, party/raid, and player state Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
+#include "ui/portrait_claims.hpp"
+#include "game/battleground_rules.hpp"
+#include "game/movement_handler.hpp"
 #include "game/shapeshift_forms.hpp"
+#include "game/battleground_flag.hpp"
+#include "game/item_slot_rules.hpp"
+#include "game/chr_names.hpp"
+#include "game/game_utils.hpp"
+#include "game/grey_triviality.hpp"
 #include "game/bg_score_defs.hpp"
+#include "game/pvp_flags.hpp"
+#include "rendering/selection_circle.hpp"
 #include "addons/lua_api_helpers.hpp"
+#include "addons/object_type.hpp"
+#include "addons/lua_taint.hpp"
+#include "addons/lua_api_registrations.hpp"
+#include "game/power_prediction.hpp"
+#include "game/unit_level_display.hpp"
+#include "game/known_titles.hpp"
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#include <bit>
+#include <array>
+#include <algorithm>
+#include <cctype>
+#include "game/interface_text.hpp"
+#include "pipeline/asset_manager.hpp"
+#include "pipeline/dbc_layout.hpp"
 
 namespace wowee::addons {
 
+/// The name of an object that is not a unit, as the client finds it: an item or
+/// a bag by its item record, a game object by its own; empty where it has none
+/// yet or the object is not known.
+static std::string objectName(game::GameHandler* gh, uint64_t guid) {
+    const auto object = gh->getEntityManager().getEntity(guid);
+    if (!object) return {};
+    if (object->getType() == game::ObjectType::ITEM || object->getType() == game::ObjectType::CONTAINER) {
+        const uint16_t entryField = game::fieldIndex(game::UF::OBJECT_FIELD_ENTRY);
+        const uint32_t entry = entryField != 0xFFFF ? object->getField(entryField) : 0;
+        const auto* info = entry ? gh->getItemInfo(entry) : nullptr;
+        return info && info->valid ? info->name : std::string{};
+    }
+    if (object->getType() == game::ObjectType::GAMEOBJECT)
+        return std::static_pointer_cast<game::GameObject>(object)->getName();
+    return {};
+}
+
+// UnitName(unit): the name and the realm. A token that names nothing - "target"
+// with no target - is nil and nil; a unit whose name the client does not know
+// yet is UNKNOWNOBJECT. It said "Unknown" to both, so an addon testing `if
+// UnitName("target")` found a target where there was none.
 static int lua_UnitName(lua_State* L) {
     const char* uid = luaL_optstring(L, 1, "player");
     auto* unit = resolveUnit(L, uid);
     // No game object branch here either, for the reason in UnitExists: a name
     // is the one answer about an object that would have been right, and giving
-    // it while UnitExists says no is a unit that half exists.
-    if (unit && !unit->getName().empty()) {
-        lua_pushstring(L, unit->getName().c_str());
+    // it while UnitExists says no is a unit that half exists. A Mirror Image
+    // (aura 279) answers its caster's name.
+    auto* gh = getGameHandler(L);
+    std::string uidStr(uid);
+    toLowerInPlace(uidStr);
+    const uint64_t guid = gh ? resolveUnitGuid(gh, uidStr) : 0;
+    const std::string shown = unit && gh ? gh->shownUnitName(*unit) : unit ? unit->getName() : std::string{};
+    if (unit && !shown.empty()) {
+        lua_pushstring(L, shown.c_str());
     } else {
-        // Fallback: party member name for out-of-range members
-        auto* gh = getGameHandler(L);
-        std::string uidStr(uid);
-        toLowerInPlace(uidStr);
-        uint64_t guid = gh ? resolveUnitGuid(gh, uidStr) : 0;
-        const auto* pm = findPartyMember(gh, guid);
-        if (pm && !pm->name.empty()) {
+        // Fallback: party member name for out-of-range members. A member's pet
+        // out of sight first: the name its owner's stats carried (pet record
+        // +8).
+        const auto* pm = findRosterMember(gh, guid);
+        const auto* petOwner = unit ? nullptr : findPartyMemberPet(gh, guid);
+        if (petOwner && !petOwner->petName.empty()) {
+            lua_pushstring(L, petOwner->petName.c_str());
+        } else if (pm && !pm->name.empty()) {
             lua_pushstring(L, pm->name.c_str());
         } else if (gh && guid != 0) {
             // Try player name cache
@@ -50,21 +105,60 @@ static int lua_UnitName(lua_State* L) {
                         if (c.guid == guid) { own = c.name; break; }
                     }
                 }
-                lua_pushstring(L, own.empty() ? "Unknown" : own.c_str());
+                // An object that is not a unit is named by its kind (by the
+                // type mask at +8 of its fields): an item by its item record, a
+                // game object by its own. "questnpc" of a quest an item or a
+                // poster starts is that object, and QuestFrame's title said
+                // "Unbekannt" (T354).
+                if (own.empty()) own = objectName(gh, guid);
+                if (own.empty()) {
+                    lua_pushstring(L, game::interfaceString("UNKNOWNOBJECT", "Unknown").c_str());
+                } else {
+                    lua_pushstring(L, own.c_str());
+                }
             }
         } else {
-            lua_pushstring(L, "Unknown");
+            lua_pushnil(L);
         }
     }
-    return 1;
+    // The other half of the pair: the server the player came from. It was
+    // hardcoded nil, so a cross-realm member was named without the realm that
+    // made the name theirs - and this is the only place that realm reaches Lua
+    // at all, since the name query answer that carried it had no other reader
+    // among the bindings. The client answers two values and takes the realm
+    // from that record, so a player on one's own server - whose query answer
+    // names no realm - gets nil here, as they do there.
+    //
+    // The token "player" answers nil too, by a test that runs before any unit
+    // is resolved: that function compares the argument's own text against
+    // "player" and returns the local player's name with a nil second value.
+    std::string realm;
+    if (gh && uidStr != "player") realm = gh->getCachedPlayerRealm(guid);
+    if (realm.empty()) lua_pushnil(L);
+    else lua_pushstring(L, realm.c_str());
+    return 2;
 }
 
+
+static bool isGroupMemberOrPet(game::GameHandler* gh, uint64_t guid);
+
+/// A dead unit (UNIT_DYNAMIC_FLAGS 0x20) outside the player's group shows no
+/// health and no power.
+static bool hidesItsBars(lua_State* L, const game::Unit& unit) {
+    return (unit.getDynamicFlags() & game::UNIT_DYNFLAG_DEAD) &&
+           !isGroupMemberOrPet(getGameHandler(L), unit.getGuid());
+}
 
 static int lua_UnitHealth(lua_State* L) {
     const char* uid = luaL_optstring(L, 1, "player");
     auto* unit = resolveUnit(L, uid);
     if (unit) {
-        lua_pushnumber(L, unit->getHealth());
+        // The predicted health while the CVar predictedHealth (registered "1")
+        // is on, else the field.
+        const bool predicted = addons::storedCVarValue("predictedHealth", "1") != "0";
+        const double health = predicted ? static_cast<double>(unit->getPredictedHealth())
+                                        : static_cast<double>(unit->getHealth());
+        lua_pushnumber(L, hidesItsBars(L, *unit) ? 0 : health);
     } else {
         // Fallback: party member stats for out-of-range members
         auto* gh = getGameHandler(L);
@@ -72,12 +166,15 @@ static int lua_UnitHealth(lua_State* L) {
         toLowerInPlace(uidStr);
         uint64_t guid = gh ? resolveUnitGuid(gh, uidStr) : 0;
         const auto* pm = findPartyMember(gh, guid);
-        lua_pushnumber(L, pm ? pm->curHealth : 0);
+        // Not a member: a member's pet, from that member's stats (+0x5c).
+        const auto* owner = pm ? nullptr : findPartyMemberPet(gh, guid);
+        lua_pushnumber(L, pm ? pm->curHealth : owner ? owner->petCurHealth : 0);
     }
     return 1;
 }
 
 static int lua_UnitHealthMax(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitHealthMax(\"unit\")");
     const char* uid = luaL_optstring(L, 1, "player");
     auto* unit = resolveUnit(L, uid);
     if (unit) {
@@ -88,70 +185,125 @@ static int lua_UnitHealthMax(lua_State* L) {
         toLowerInPlace(uidStr);
         uint64_t guid = gh ? resolveUnitGuid(gh, uidStr) : 0;
         const auto* pm = findPartyMember(gh, guid);
-        lua_pushnumber(L, pm ? pm->maxHealth : 0);
+        const auto* owner = pm ? nullptr : findPartyMemberPet(gh, guid);  // +0x60
+        lua_pushnumber(L, pm ? pm->maxHealth : owner ? owner->petMaxHealth : 0);
     }
     return 1;
 }
 
+/// What a power is shown over - rage and runic power in tenths, happiness in
+/// thousandths.
+static uint32_t powerDivisor(int type) {
+    return type >= 0 && type < 7 ? kPowerDivisors[type] : 1;
+}
+
 /// UnitPower(unit, powerType) - the second argument names *which* bar.
 ///
-/// Absent, it means the one the unit is using, which is what the main power
-/// bar wants. Given, it names one of the seven, and alternatepowerbar.lua is
-/// the caller that needs it: a druid in a form has energy or rage as its
+/// Absent (or 7), it means the one the unit is using, which is what the main
+/// power bar wants. Given, it names one of the seven, and alternatepowerbar.lua
+/// is the caller that needs it: a druid in a form has energy or rage as its
 /// current power and mana as an alternate, and that frame asks for the
-/// alternate by index. Ignoring the argument answered with the current power,
-/// so the mana bar shown beside a cat's energy bar was that same energy.
+/// alternate by index. Out of range, 0.
 ///
-/// The seven are all tracked - Entity keeps powers[7] and maxPowers[7] - so
-/// this is a matter of reading the one asked for.
+/// A unit answers its own power, the player any, and nothing else; as it is
+/// predicted and over the power's divisor. A party member out of sight answers
+/// from its stats.
 static int lua_UnitPower(lua_State* L) {
     const char* uid = luaL_optstring(L, 1, "player");
-    const bool byType = lua_isnumber(L, 2);
-    const uint8_t want = byType ? static_cast<uint8_t>(lua_tonumber(L, 2)) : 0;
+    int want = 7;
+    if (lua_isnumber(L, 2)) {
+        want = static_cast<int>(lua_tonumber(L, 2));
+        if (want < 0 || want > 7) { lua_pushnumber(L, 0); return 1; }
+    }
     auto* unit = resolveUnit(L, uid);
+    auto* gh = getGameHandler(L);
     if (unit) {
-        lua_pushnumber(L, byType ? unit->getPowerByType(want) : unit->getPower());
+        const int type = want == 7 ? unit->getPowerType() : want;
+        const bool answers = gh && type < 7 && !hidesItsBars(L, *unit) &&
+                             (type == unit->getPowerType() || unit->getGuid() == gh->getPlayerGuid());
+        lua_pushnumber(L, answers ? static_cast<uint32_t>(gh->unitPower(*unit, type)) / powerDivisor(type) : 0);
     } else {
-        auto* gh = getGameHandler(L);
         std::string uidStr(uid);
         toLowerInPlace(uidStr);
         uint64_t guid = gh ? resolveUnitGuid(gh, uidStr) : 0;
         const auto* pm = findPartyMember(gh, guid);
         // Party stats carry one power and say which it is, so a request for a
         // different one is answered with nothing rather than with that.
-        const bool same = pm && (!byType || pm->powerType == want);
-        lua_pushnumber(L, same ? pm->curPower : 0);
+        if (const auto* owner = pm ? nullptr : findPartyMemberPet(gh, guid)) {
+            // A member's pet: its type +0x58, power +0x64.
+            const bool petSame = want == 7 || owner->petPowerType == want;
+            lua_pushnumber(L, petSame ? owner->petCurPower / powerDivisor(owner->petPowerType) : 0);
+            return 1;
+        }
+        const bool same = pm && (want == 7 || pm->powerType == want);
+        lua_pushnumber(L, same ? pm->curPower / powerDivisor(pm->powerType) : 0);
     }
     return 1;
 }
 
-/// UnitPowerMax(unit, powerType) - the same, and the one that decides whether
-/// the alternate bar is drawn at all: alternatepowerbar tests this against zero
-/// before showing itself.
+/// UnitPowerMax(unit, powerType) - the same, from the maximum field, of any
+/// power; and the one that decides whether the alternate bar is drawn at all:
+/// alternatepowerbar tests this against zero before showing itself.
 static int lua_UnitPowerMax(lua_State* L) {
     const char* uid = luaL_optstring(L, 1, "player");
-    const bool byType = lua_isnumber(L, 2);
-    const uint8_t want = byType ? static_cast<uint8_t>(lua_tonumber(L, 2)) : 0;
+    int want = 7;
+    if (lua_isnumber(L, 2)) {
+        want = static_cast<int>(lua_tonumber(L, 2));
+        if (want < 0 || want > 7) { lua_pushnumber(L, 0); return 1; }
+    }
     auto* unit = resolveUnit(L, uid);
     if (unit) {
-        lua_pushnumber(L, byType ? unit->getMaxPowerByType(want) : unit->getMaxPower());
+        const int type = want == 7 ? unit->getPowerType() : want;
+        lua_pushnumber(L, unit->getMaxPowerByType(static_cast<uint8_t>(type)) / powerDivisor(type));
     } else {
         auto* gh = getGameHandler(L);
         std::string uidStr(uid);
         toLowerInPlace(uidStr);
         uint64_t guid = gh ? resolveUnitGuid(gh, uidStr) : 0;
         const auto* pm = findPartyMember(gh, guid);
-        const bool same = pm && (!byType || pm->powerType == want);
-        lua_pushnumber(L, same ? pm->maxPower : 0);
+        if (const auto* owner = pm ? nullptr : findPartyMemberPet(gh, guid)) {
+            // A member's pet: its type +0x58, maximum +0x66.
+            const bool petSame = want == 7 || owner->petPowerType == want;
+            lua_pushnumber(L, petSame ? owner->petMaxPower / powerDivisor(owner->petPowerType) : 0);
+            return 1;
+        }
+        const bool same = pm && (want == 7 || pm->powerType == want);
+        lua_pushnumber(L, same ? pm->maxPower / powerDivisor(pm->powerType) : 0);
     }
     return 1;
 }
 
+// UnitLevel(unit): the level, or -1 for the skull - a unit hostile to the
+// player ten or more levels above them, or a boss (game::displayedUnitLevel).
 static int lua_UnitLevel(lua_State* L) {
     const char* uid = luaL_optstring(L, 1, "player");
     auto* unit = resolveUnit(L, uid);
     if (unit) {
-        lua_pushnumber(L, unit->getLevel());
+        auto* gh = getGameHandler(L);
+        auto* player = gh ? resolveUnit(L, "player") : nullptr;
+        unsigned typeFlags = 0;
+        if (gh && unit->getType() == game::ObjectType::UNIT) {
+            const auto& cache = gh->getCreatureInfoCache();
+            const auto it = cache.find(unit->getEntry());
+            if (it != cache.end()) typeFlags = it->second.typeFlags;
+        }
+        const int reaction = player ? gh->unitReaction(*unit, *player) : 0;
+        // How drunk the player is - PLAYER_BYTES_3's byte 1 and the fake
+        // inebriation - and whether the player may attack the unit (the player
+        // attacking): a drunk player sees an enemy lower than it is.
+        int drunk = 0, fakeInebriation = 0;
+        bool mayAttack = false;
+        if (player) {
+            const uint16_t b3 = game::fieldIndex(game::UF::PLAYER_BYTES_3);
+            const uint16_t fake = game::fieldIndex(game::UF::PLAYER_FAKE_INEBRIATION);
+            if (b3 != 0xFFFF) drunk = static_cast<int>((player->getField(b3) >> 8) & 0xFFu);
+            if (fake != 0xFFFF) fakeInebriation = static_cast<int>(player->getField(fake));
+            if (drunk != 0 || fakeInebriation != 0)
+                mayAttack = gh->unitMayAttack(player->getGuid(), unit->getGuid());
+        }
+        lua_pushnumber(L, game::displayedUnitLevel(static_cast<int>(unit->getLevel()), player != nullptr,
+                                                   player ? static_cast<int>(player->getLevel()) : 0,
+                                                   reaction, typeFlags, drunk, fakeInebriation, mayAttack));
     } else {
         auto* gh = getGameHandler(L);
         std::string uidStr(uid);
@@ -164,7 +316,7 @@ static int lua_UnitLevel(lua_State* L) {
 }
 
 static int lua_UnitExists(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "player");
+    const char* uid = luaL_optstring(L, 1, "");
     auto* unit = resolveUnit(L, uid);
     // A game object is not a unit, and saying otherwise here does not stop at
     // the name. This client targets objects because its right-click path reads
@@ -176,133 +328,141 @@ static int lua_UnitExists(lua_State* L) {
     // all; the selection stays for the interaction path, and the interface is
     // told what it asked, which is that there is no unit here.
     if (unit) {
-        lua_pushboolean(L, 1);
+        luaPushOneOrNil(L, 1);
     } else {
         // Party members in other zones don't have entities but still "exist"
         auto* gh = getGameHandler(L);
         std::string uidStr(uid);
         toLowerInPlace(uidStr);
         uint64_t guid = gh ? resolveUnitGuid(gh, uidStr) : 0;
-        lua_pushboolean(L, guid != 0 && findPartyMember(gh, guid) != nullptr);
+        luaPushOneOrNil(L, guid != 0 && findRosterMember(gh, guid) != nullptr);
     }
     return 1;
 }
 
-static int lua_UnitIsDead(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "player");
-    auto* unit = resolveUnit(L, uid);
-    if (unit) {
-        lua_pushboolean(L, unit->getHealth() == 0);
-    } else {
-        // Fallback: party member stats for out-of-range members
-        auto* gh = getGameHandler(L);
-        std::string uidStr(uid);
-        toLowerInPlace(uidStr);
-        uint64_t guid = gh ? resolveUnitGuid(gh, uidStr) : 0;
-        const auto* pm = findPartyMember(gh, guid);
-        lua_pushboolean(L, pm ? (pm->curHealth == 0 && pm->maxHealth > 0) : 0);
-    }
-    return 1;
-}
-
-static int lua_UnitClass(lua_State* L) {
+/// UnitIsDead, UnitIsGhost and UnitIsDeadOrGhost. A visible unit: dead at no
+/// health, a ghost by PLAYER_FLAGS 0x10 - and for the two that ask after death,
+/// also dead when its UNIT_DYNAMIC_FLAGS carry 0x20 and it is not of the
+/// player's group (a hunter feigning death looks dead to everyone else). A
+/// party member out of sight: its roster status, 0x04 dead and 0x08 ghost. 1 or
+/// nil.
+static int pushDeathState(lua_State* L, bool askDead, bool askGhost) {
     const char* uid = luaL_optstring(L, 1, "player");
     auto* gh = getGameHandler(L);
-    auto* unit = resolveUnit(L, uid);
-    if (unit && gh) {
-
-        uint8_t classId = 0;
-        std::string uidStr(uid);
-        toLowerInPlace(uidStr);
-        if (uidStr == "player") {
-            classId = gh->getPlayerClass();
-        } else {
-            // Read class from UNIT_FIELD_BYTES_0 (class is byte 1)
-            uint64_t guid = resolveUnitGuid(gh, uidStr);
-            if (guid != 0) {
-                auto entity = gh->getEntityManager().getEntity(guid);
-                if (entity) {
-                    uint32_t bytes0 = entity->getField(
-                        game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0));
-                    classId = static_cast<uint8_t>((bytes0 >> 8) & 0xFF);
-                }
-            }
-            // Fallback: check name query class/race cache
-            if (classId == 0 && guid != 0) {
-                classId = gh->lookupPlayerClass(guid);
-            }
-        }
-        // Nothing at all when the class is not known, because that is what WoW
-        // answers for a unit it cannot see and what every caller is written
-        // against: `local _, class = UnitClass(self.unit); if ( class ) then`.
-        //
-        // "UNKNOWN" passes that guard and then indexes nothing -
-        // CLASS_ICON_TCOORDS has no such key - so the line after it unpacked a
-        // nil. ArenaEnemyFrame_OnLoad does exactly this, which took the whole
-        // of Blizzard_ArenaUI down at load. A binding that answers a constant
-        // where the real one answers nothing defeats every guard written for
-        // it, and the guard is the caller saying it already knows how to cope.
-        //
-        // The token decides: it is the one thing that knows which class ids
-        // WoW actually uses, and the two callers in the social API ask it the
-        // same question for the same reason.
-        const char* token = luaClassToken(classId);
-        if (!token) return 0;
-        // Second is the uppercase token, not the display name again. Every
-        // class-indexed table in FrameXML is keyed by it, so answering "Mage"
-        // where "MAGE" was meant looked up nothing: SetPortraitTexture found no
-        // CLASS_ICON_TCOORDS entry and fell back to the placeholder portrait,
-        // which is the blue question mark on the character sheet.
-        lua_pushstring(L, kLuaClasses[classId]);
-        lua_pushstring(L, token);
-        lua_pushnumber(L, classId);
-        return 3;
-    }
-    // The unit does not exist, which is the case WoW answers nothing for. See
-    // above: a constant here reads as a class the caller then looks up.
-    return 0;
-}
-
-// UnitIsGhost(unit) - true if unit is in ghost form
-static int lua_UnitIsGhost(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "player");
-    auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
     std::string uidStr(uid);
     toLowerInPlace(uidStr);
-    if (uidStr == "player") {
-        lua_pushboolean(L, gh->isPlayerGhost());
-    } else {
-        // Check UNIT_FIELD_FLAGS for UNIT_FLAG_GHOST (0x00000100) - best approximation
-        uint64_t guid = resolveUnitGuid(gh, uidStr);
+    auto* unit = resolveUnit(L, uid);
+    bool yes = false;
+    if (unit) {
         bool ghost = false;
-        if (guid != 0) {
-            auto entity = gh->getEntityManager().getEntity(guid);
-            if (entity) {
-                // Ghost is PLAYER_FLAGS bit 0x10, NOT UNIT_FIELD_FLAGS bit 0x100
-                // (which is UNIT_FLAG_IMMUNE_TO_PC - would flag immune NPCs as ghosts).
-                uint32_t pf = entity->getField(game::fieldIndex(game::UF::PLAYER_FLAGS));
-                ghost = (pf & 0x00000010) != 0;
-            }
+        if (uidStr == "player" && gh) {
+            ghost = gh->isPlayerGhost();
+        } else if (unit->getType() == game::ObjectType::PLAYER) {
+            constexpr uint32_t kPlayerFlagGhost = 0x10;
+            ghost = (unit->getField(game::fieldIndex(game::UF::PLAYER_FLAGS)) & kPlayerFlagGhost) != 0;
         }
-        lua_pushboolean(L, ghost);
+        const bool dead = unit->getHealth() == 0;
+        yes = (askDead && dead) || (askGhost && ghost);
+        if (!yes && askDead && (unit->getDynamicFlags() & game::UNIT_DYNFLAG_DEAD) &&
+            !isGroupMemberOrPet(gh, unit->getGuid()))
+            yes = true;
+    } else if (gh) {
+        constexpr uint16_t kMemberDead = 0x04, kMemberGhost = 0x08;
+        if (const auto* pm = findPartyMember(gh, resolveUnitGuid(gh, uidStr)))
+            yes = (askDead && (pm->onlineStatus & kMemberDead)) || (askGhost && (pm->onlineStatus & kMemberGhost));
     }
+    luaPushOneOrNil(L, yes);
     return 1;
 }
+static int lua_UnitIsDead(lua_State* L) { return pushDeathState(L, true, false); }
+
+std::string localizedRaceName(game::GameHandler* gh, uint32_t raceId, int gender) {
+    std::string name = game::chrRaceName(gh ? gh->services().assetManager : nullptr, raceId, gender).name;
+    if (name.empty() && raceId > 0 && raceId < 12) name = kLuaRaces[raceId];
+    return name;
+}
+
+std::string localizedClassName(game::GameHandler* gh, uint32_t classId, int gender) {
+    std::string name = game::chrClassName(gh ? gh->services().assetManager : nullptr, classId, gender).name;
+    if (name.empty() && classId < 12) name = kLuaClasses[classId];
+    return name;
+}
+
+/// UNIT_FIELD_BYTES_0's gender byte for a unit token: true for female.
+static bool unitIsFemale(game::GameHandler* gh, const std::string& lowerUid) {
+    const uint64_t guid = gh ? resolveUnitGuid(gh, lowerUid) : 0;
+    auto entity = guid != 0 ? gh->getEntityManager().getEntity(guid) : nullptr;
+    if (!entity) return false;
+    return ((entity->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0)) >> 16) & 0xFFu) == 1;
+}
+
+/// The class of a unit the client can name: the player's own, a visible unit's
+/// UNIT_FIELD_BYTES_0, else the name cache. 0 when none is known.
+static uint8_t unitClassId(lua_State* L, game::GameHandler* gh, const std::string& uidStr) {
+    if (!resolveUnit(L, uidStr.c_str())) return 0;
+    if (uidStr == "player") return gh->getPlayerClass();
+    const uint64_t guid = resolveUnitGuid(gh, uidStr);
+    if (guid == 0) return 0;
+    uint8_t classId = 0;
+    if (auto entity = gh->getEntityManager().getEntity(guid)) {
+        const uint32_t bytes0 = entity->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0));
+        classId = static_cast<uint8_t>((bytes0 >> 8) & 0xFF);
+    }
+    if (classId == 0) classId = gh->lookupPlayerClass(guid);
+    return classId;
+}
+
+/// The class wears relics in the ranged place (ChrClasses flag 0x8).
+static bool classWearsRelics(game::GameHandler* gh, uint8_t c) {
+    auto* am = gh->services().assetManager;
+    const auto* layouts = pipeline::getActiveDBCLayout();
+    const auto* layout = layouts ? layouts->getLayout("ChrClasses") : nullptr;
+    const uint32_t flagsF = layout ? layout->tryField("Flags") : 0xFFFFFFFFu;
+    auto dbc = am && am->isInitialized() ? am->loadDBCOptional("ChrClasses.dbc") : nullptr;
+    bool relic = false;
+    if (dbc && dbc->isLoaded() && flagsF < dbc->getFieldCount()) {
+        for (uint32_t r = 0; r < dbc->getRecordCount(); ++r)
+            if (dbc->getUInt32(r, 0) == c) { relic = (dbc->getUInt32(r, flagsF) & 0x8u) != 0; break; }
+    }
+    return relic;
+}
+
+/// UnitClass(unit) → the class name in the unit's gender, and its token;
+/// UnitClassBase(unit) → the name without gender, and the token. Both nil
+/// and nil for a unit whose class is not known - "UNKNOWN" would pass every
+/// `if ( class ) then` guard written for it and then index nothing:
+/// CLASS_ICON_TCOORDS has no such key, which took Blizzard_ArenaUI down at
+/// load. The token is the second value, not the display name again - every
+/// class-indexed table in FrameXML is keyed by it.
+static int pushUnitClass(lua_State* L, bool base) {
+    const char* uid = luaL_optstring(L, 1, "player");
+    auto* gh = getGameHandler(L);
+    std::string uidStr(uid);
+    toLowerInPlace(uidStr);
+    const uint8_t classId = gh ? unitClassId(L, gh, uidStr) : 0;
+    const char* token = luaClassToken(classId);
+    if (!token) {
+        lua_pushnil(L);
+        lua_pushnil(L);
+        return 2;
+    }
+    // Gendered or the row's own name (+0x10).
+    const std::string localized =
+        game::chrClassName(gh->services().assetManager, classId, base ? 2 : (unitIsFemale(gh, uidStr) ? 1 : 0)).name;
+    lua_pushstring(L, !localized.empty() ? localized.c_str() : kLuaClasses[classId]);
+    lua_pushstring(L, token);
+    return 2;
+}
+static int lua_UnitClass(lua_State* L) { return pushUnitClass(L, false); }
+static int lua_UnitClassBase(lua_State* L) { return pushUnitClass(L, true); }
+
+// UnitIsGhost(unit) - true if unit is in ghost form
+static int lua_UnitIsGhost(lua_State* L) { return pushDeathState(L, false, true); }
 
 // UnitIsDeadOrGhost(unit)
 static int lua_UnitIsDeadOrGhost(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "player");
-    auto* unit = resolveUnit(L, uid);
-    auto* gh = getGameHandler(L);
-    bool dead = (unit && unit->getHealth() == 0);
-    if (!dead && gh) {
-        std::string uidStr(uid);
-        toLowerInPlace(uidStr);
-        if (uidStr == "player") dead = gh->isPlayerGhost() || gh->isPlayerDead();
-    }
-    lua_pushboolean(L, dead);
-    return 1;
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitIsDeadOrGhost(\"unit\")");
+    return pushDeathState(L, true, true);
 }
 
 // UnitIsAFK(unit), UnitIsDND(unit)
@@ -315,281 +475,206 @@ static int lua_UnitIsDeadOrGhost(lua_State* L) {
 ///
 /// PLAYER_FLAGS, not UNIT_FIELD_FLAGS: 0x01 there is UNIT_FLAG_SERVER_CONTROLLED
 /// and has nothing to do with being away.
-static int pushPlayerFlagPredicate(lua_State* L, uint32_t bit) {
+///
+/// The away and the busy test look the unit up as a
+/// player object only. Without one, a group member's status byte answers (+8:
+/// 0x40 away, 0x80 busy). With one, the away test first answers nil for a
+/// player the active player may attack, then 1 for the active player while it
+/// has marked itself away (set by /afk before the realm's flag comes back), and
+/// else PLAYER_FLAGS.
+static int pushPlayerFlagPredicate(lua_State* L, uint32_t bit, uint16_t memberBit, bool away) {
     const char* uid = luaL_optstring(L, 1, "player");
     auto* gh = getGameHandler(L);
     if (!gh) { return luaReturnFalse(L); }
     std::string uidStr(uid);
     toLowerInPlace(uidStr);
-    uint64_t guid = resolveUnitGuid(gh, uidStr);
-    if (guid != 0) {
-        auto entity = gh->getEntityManager().getEntity(guid);
-        if (entity) {
-            uint32_t playerFlags = entity->getField(game::fieldIndex(game::UF::PLAYER_FLAGS));
-            if (playerFlags & bit) lua_pushnumber(L, 1); else lua_pushnil(L);
-            return 1;
+    const uint64_t guid = resolveUnitGuid(gh, uidStr);
+    if (guid == 0) { lua_pushnil(L); return 1; }
+    auto entity = gh->getEntityManager().getEntity(guid);
+    if (!entity || entity->getType() != game::ObjectType::PLAYER) {
+        for (const auto& m : gh->getPartyData().members) {
+            if (m.guid == guid) { luaPushOneOrNil(L, (m.onlineStatus & memberBit) != 0); return 1; }
         }
+        lua_pushnil(L);
+        return 1;
     }
-    lua_pushnil(L);
+    if (away) {
+        const uint64_t self = gh->getPlayerGuid();
+        if (!gh->getEntityManager().getEntity(self)) { lua_pushnil(L); return 1; }
+        if (gh->unitMayAttack(self, guid)) { lua_pushnil(L); return 1; }
+        if (guid == self && gh->isAfk()) { lua_pushnumber(L, 1); return 1; }
+    }
+    const uint32_t playerFlags = entity->getField(game::fieldIndex(game::UF::PLAYER_FLAGS));
+    luaPushOneOrNil(L, (playerFlags & bit) != 0);
     return 1;
 }
 
-// PLAYER_FLAGS: 0x1 is the group leader, 0x2 AFK, 0x4 DND.
+static int pushPvpPredicate(lua_State* L, bool freeForAll) {
+    auto* gh = getGameHandler(L);
+    if (!gh) { return luaReturnNil(L); }
+    std::string uid(lua_tostring(L, 1));
+    toLowerInPlace(uid);
+    const uint64_t guid = resolveUnitGuid(gh, uid);
+    if (guid == 0) { return luaReturnNil(L); }
+    const auto entity = gh->getEntityManager().getEntity(guid);
+    if (entity && entity->isUnit()) {
+        const uint32_t bytes2 = entity->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_2));
+        luaPushOneOrNil(L, ((bytes2 >> 8) & (freeForAll ? 0x04u : 0x01u)) != 0);
+        return 1;
+    }
+    if (entity && !freeForAll && entity->getType() == game::ObjectType::CORPSE) {
+        luaPushOneOrNil(L, (entity->getField(game::fieldIndex(game::UF::CORPSE_FIELD_FLAGS)) & 0x04u) != 0);
+        return 1;
+    }
+    for (const auto& m : gh->getPartyData().members) {
+        if (m.guid == guid) { luaPushOneOrNil(L, (m.onlineStatus & (freeForAll ? 0x10u : 0x02u)) != 0); return 1; }
+    }
+    return luaReturnNil(L);
+}
+
+// PLAYER_FLAGS 0x1 is the group leader, 0x2 away and 0x4 busy. These read 0x1
+// and 0x2, one bit low, so a group leader answered as away and an away player
+// as busy. The client's own away test reads 0x2, and its chat path for the busy
+// notices reads 0x4.
 static int lua_UnitIsAFK(lua_State* L) {
-    return pushPlayerFlagPredicate(L, 0x02);
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitIsAFK(\"unit\")");
+    return pushPlayerFlagPredicate(L, 0x02, 0x40, true);
 }
 
 static int lua_UnitIsDND(lua_State* L) {
-    return pushPlayerFlagPredicate(L, 0x04);
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitIsDND(\"unit\")");
+    return pushPlayerFlagPredicate(L, 0x04, 0x80, false);
 }
 
 // UnitPlayerControlled(unit) - true for players and player-controlled pets
 static int lua_UnitPlayerControlled(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "player");
-    auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
-    std::string uidStr(uid);
-    toLowerInPlace(uidStr);
-    uint64_t guid = resolveUnitGuid(gh, uidStr);
-    if (guid == 0) { return luaReturnFalse(L); }
-    auto entity = gh->getEntityManager().getEntity(guid);
-    if (!entity) { return luaReturnFalse(L); }
-    // Players are always player-controlled; pets check UNIT_FLAG_PLAYER_CONTROLLED
-    if (entity->getType() == game::ObjectType::PLAYER) {
-        lua_pushboolean(L, 1);
-    } else {
-        uint32_t flags = entity->getField(game::fieldIndex(game::UF::UNIT_FIELD_FLAGS));
-        lua_pushboolean(L, (flags & game::UNIT_FLAG_PLAYER_CONTROLLED) != 0);
-    }
+    // UNIT_FLAG_PLAYER_CONTROLLED (0x8) on any unit.
+    auto* unit = lua_isstring(L, 1) ? resolveUnit(L, lua_tostring(L, 1)) : nullptr;
+    if (!unit) { return luaReturnNil(L); }
+    luaPushOneOrNil(L, (unit->getField(game::fieldIndex(game::UF::UNIT_FIELD_FLAGS)) & 0x8u) != 0);
     return 1;
 }
 
 // UnitIsTapped(unit) - true if mob is tapped (tagged by any player)
 static int lua_UnitIsTapped(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitIsTapped(\"unit\")");
     const char* uid = luaL_optstring(L, 1, "target");
     auto* unit = resolveUnit(L, uid);
-    if (!unit) { return luaReturnFalse(L); }
-    lua_pushboolean(L, (unit->getDynamicFlags() & 0x0004) != 0); // UNIT_DYNFLAG_TAPPED_BY_PLAYER
+    if (!unit) { return luaReturnNil(L); }
+    luaPushOneOrNil(L, (unit->getDynamicFlags() & 0x0004) != 0); // UNIT_DYNFLAG_TAPPED_BY_PLAYER
     return 1;
 }
 
 // UnitIsTappedByPlayer(unit) - true if tapped by the local player (can loot)
 static int lua_UnitIsTappedByPlayer(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "target");
-    auto* unit = resolveUnit(L, uid);
-    if (!unit) { return luaReturnFalse(L); }
-    uint32_t df = unit->getDynamicFlags();
-    // Tapped by player: has TAPPED flag but also LOOTABLE or TAPPED_BY_ALL
-    bool tapped = (df & 0x0004) != 0;
-    bool lootable = (df & 0x0001) != 0;
-    bool sharedTag = (df & 0x0008) != 0;
-    lua_pushboolean(L, tapped && (lootable || sharedTag));
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitIsTappedByPlayer(\"unit\")");
+    auto* unit = resolveUnit(L, lua_tostring(L, 1));
+    if (!unit) { return luaReturnNil(L); }
+    // UNIT_DYNFLAG_TAPPED_BY_PLAYER (0x8).
+    luaPushOneOrNil(L, (unit->getDynamicFlags() & 0x0008) != 0);
     return 1;
 }
 
 // UnitIsTappedByAllThreatList(unit) - true if shared-tag mob
 static int lua_UnitIsTappedByAllThreatList(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "target");
-    auto* unit = resolveUnit(L, uid);
-    if (!unit) { return luaReturnFalse(L); }
-    lua_pushboolean(L, (unit->getDynamicFlags() & 0x0008) != 0);
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitIsTappedByAllThreatList(\"unit\")");
+    auto* unit = resolveUnit(L, lua_tostring(L, 1));
+    if (!unit) { return luaReturnNil(L); }
+    // UNIT_DYNFLAG_TAPPED_BY_ALL_THREAT_LIST (0x80).
+    luaPushOneOrNil(L, (unit->getDynamicFlags() & 0x0080) != 0);
     return 1;
 }
 
-namespace {
-
-/// A unit's standing on a mob's threat list: the status WoW reports, its raw
-/// threat, and the leader's.
-///
-/// One place, because UnitThreatSituation and UnitDetailedThreatSituation must
-/// agree - the indicator's colour comes from the first and its number from the
-/// second, and two copies of the rule would eventually disagree about which
-/// unit is tanking while the number beside it said otherwise.
-///
-/// Answers false when no list has arrived for this mob, which is not the same
-/// as being absent from one: the caller falls back to guessing from whom the
-/// mob is attacking, and only a list that exists can say "not on it".
-struct ThreatStanding {
-    int status = 0;          ///< 0 none, 1 threat, 2 insecurely, 3 securely tanking
-    uint32_t threat = 0;
-    uint32_t topThreat = 0;
-    bool onList = false;
-};
-
-bool threatStandingFor(game::GameHandler* gh, uint64_t unitGuid, uint64_t mobGuid,
-                       ThreatStanding& out) {
-    if (!gh || unitGuid == 0 || mobGuid == 0) return false;
-    const auto* list = gh->getThreatList(mobGuid);
-    if (!list || list->empty()) return false;
-    out.topThreat = (*list)[0].threat;
-    for (size_t i = 0; i < list->size(); ++i) {
-        if ((*list)[i].victimGuid != unitGuid) continue;
-        out.onList = true;
-        out.threat = (*list)[i].threat;
-        if (i != 0) { out.status = 1; return true; }
-        // Securely tanking only when the lead is clear. WoW's own rule is a
-        // percentage margin over the runner-up; at the head with someone close
-        // behind it is "insecurely", which is what turns the indicator amber
-        // before it turns red.
-        const uint32_t next = (list->size() > 1) ? (*list)[1].threat : 0;
-        out.status = (list->size() > 1 && next * 11 >= out.topThreat * 10) ? 2 : 3;
-        return true;
-    }
-    return true;  // the list exists and this unit is not on it
+// IsReferAFriendLinked(unit) - the recruit-a-friend link. The answer is 1.0 or
+// nothing, never false, and the interface hides the "summon my friend" and
+// "grant that one a level" menu entries on it (unitpopup.lua:787,791) before
+// CanSummonFriend and CanGrantLevel grey them out. Only with the player's own
+// object there; the token's guid then goes to the link test
+// (GameHandler::referAFriendLinked): the guid's player object's
+// UNIT_DYNAMIC_FLAGS 0x40; with no object, the party slot's or raid's stats
+// record status 0x100; then the friend row's status 0x08.
+static int lua_IsReferAFriendLinked(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    std::string token = luaL_optstring(L, 1, "");
+    toLowerInPlace(token);
+    if (gh && gh->getEntityManager().getEntity(gh->getPlayerGuid()) &&
+        gh->referAFriendLinked(resolveUnitGuid(gh, token)))
+        lua_pushnumber(L, 1.0);
+    else
+        lua_pushnil(L);
+    return 1;
 }
 
-}  // namespace
-
-// UnitThreatSituation(unit, mobUnit) → 0=not tanking, 1=not tanking but threat, 2=insecurely tanking, 3=securely tanking
+// UnitThreatSituation("unit" [, "mob"]): the unit's status on the mob's threat
+// list, over every list it is on without a mob, less one; nothing off the
+// lists. A unit the token reader cannot read is the usage line.
 static int lua_UnitThreatSituation(lua_State* L) {
+    if (!lua_isstring(L, 1) || !*lua_tostring(L, 1) || (lua_isstring(L, 2) && !*lua_tostring(L, 2)))
+        return luaL_error(L, "Usage: UnitThreatSituation(\"unit\" [, \"mob\"])");
     auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnZero(L); }
-    const char* uid = luaL_optstring(L, 1, "player");
-    const char* mobUid = luaL_optstring(L, 2, nullptr);
-    std::string uidStr(uid);
-    toLowerInPlace(uidStr);
-    uint64_t playerUnitGuid = resolveUnitGuid(gh, uidStr);
-    if (playerUnitGuid == 0) { return luaReturnZero(L); }
-    // If no mob specified, check general combat threat against current target
-    uint64_t mobGuid = 0;
-    if (mobUid && *mobUid) {
-        std::string mStr(mobUid);
-        toLowerInPlace(mStr);
-        mobGuid = resolveUnitGuid(gh, mStr);
-    }
-    // The mob's own threat list first, which is what the server actually sent.
-    // This used to go straight to the guess below because the list was built
-    // from a misread packet and was never worth consulting - SMSG_THREAT_UPDATE
-    // was read as though it carried the second guid that only
-    // SMSG_HIGHEST_THREAT_UPDATE has.
-    ThreatStanding standing;
-    if (threatStandingFor(gh, playerUnitGuid, mobGuid, standing)) {
-        lua_pushnumber(L, standing.status);
-        return 1;
-    }
-    // Approximate threat: check if the mob is targeting this unit
-    if (mobGuid != 0) {
-        auto mobEntity = gh->getEntityManager().getEntity(mobGuid);
-        if (mobEntity) {
-            if (game::unitTargetGuid(*mobEntity) == playerUnitGuid) {
-                lua_pushnumber(L, 3); // securely tanking
-                return 1;
-            }
-        }
-    }
-    // Check if player is in combat (basic threat indicator)
-    if (playerUnitGuid == gh->getPlayerGuid() && gh->isInCombat()) {
-        lua_pushnumber(L, 1); // in combat but not tanking
-        return 1;
-    }
-    lua_pushnumber(L, 0);
+    if (!gh) return 0;
+    const auto guidOf = [&](int arg) {
+        std::string unit = lua_tostring(L, arg);
+        toLowerInPlace(unit);
+        return resolveUnitGuid(gh, unit);
+    };
+    const uint64_t unit = guidOf(1);
+    if (unit == 0) return 0;
+    const uint8_t status = lua_isstring(L, 2) ? gh->threatSituation(unit, guidOf(2)).standing.status
+                                              : gh->threatStatus(unit);
+    if (status == 0) return 0;
+    lua_pushnumber(L, status - 1);
     return 1;
 }
 
-// UnitDetailedThreatSituation(unit, mobUnit) → isTanking, status, threatPct, rawThreatPct, threatValue
+// UnitDetailedThreatSituation("unit", "mob"): whether the mob's victim is the
+// unit, its status, the percentage towards being it, that of the victim's
+// threat, and the threat itself; nothing off the list.
 static int lua_UnitDetailedThreatSituation(lua_State* L) {
-    // Use UnitThreatSituation logic for the basics
+    if (!lua_isstring(L, 1) || !*lua_tostring(L, 1) || !lua_isstring(L, 2) || !*lua_tostring(L, 2))
+        return luaL_error(L, "Usage: UnitDetailedThreatSituation(\"unit\" [, \"mob\"])");
     auto* gh = getGameHandler(L);
-    if (!gh) {
-        lua_pushboolean(L, 0); lua_pushnumber(L, 0); lua_pushnumber(L, 0); lua_pushnumber(L, 0); lua_pushnumber(L, 0);
-        return 5;
-    }
-    const char* uid = luaL_optstring(L, 1, "player");
-    const char* mobUid = luaL_optstring(L, 2, nullptr);
-    std::string uidStr(uid);
-    toLowerInPlace(uidStr);
-    uint64_t unitGuid = resolveUnitGuid(gh, uidStr);
-    uint64_t mobGuid = 0;
-    if (mobUid && *mobUid) {
-        std::string mStr(mobUid);
-        toLowerInPlace(mStr);
-        mobGuid = resolveUnitGuid(gh, mStr);
-    }
-
-    ThreatStanding standing;
-    if (threatStandingFor(gh, unitGuid, mobGuid, standing)) {
-        const bool isTanking = (standing.status >= 2);
-        double rawPct = 0.0;
-        if (standing.topThreat > 0)
-            rawPct = 100.0 * standing.threat / standing.topThreat;
-        // Against the point where aggro changes hands rather than against the
-        // leader: WoW pulls at a tenth clear of the current tank, so a hundred
-        // here means "about to take it" and is what the numeric indicator
-        // colours on. Whoever holds it is already at a hundred by definition.
-        const double pullPct = isTanking ? 100.0 : std::min(100.0, rawPct / 1.1);
-        lua_pushboolean(L, isTanking);
-        lua_pushnumber(L, standing.status);
-        lua_pushnumber(L, pullPct);
-        lua_pushnumber(L, rawPct);
-        lua_pushnumber(L, standing.threat);
-        return 5;
-    }
-
-    // No list for this mob yet. The same guess UnitThreatSituation falls back
-    // to, and the same lack of a number behind it.
-    bool isTanking = false;
-    int status = 0;
-    if (unitGuid != 0 && mobGuid != 0) {
-        auto mobEnt = gh->getEntityManager().getEntity(mobGuid);
-        if (mobEnt && game::unitTargetGuid(*mobEnt) == unitGuid) {
-            isTanking = true;
-            status = 3;
-        }
-    }
-    lua_pushboolean(L, isTanking);
-    lua_pushnumber(L, status);
-    lua_pushnumber(L, isTanking ? 100.0 : 0.0); // threatPct
-    lua_pushnumber(L, isTanking ? 100.0 : 0.0); // rawThreatPct
-    lua_pushnumber(L, 0); // threatValue - unknown without the list
+    if (!gh) return 0;
+    const auto guidOf = [&](int arg) {
+        std::string unit = lua_tostring(L, arg);
+        toLowerInPlace(unit);
+        return resolveUnitGuid(gh, unit);
+    };
+    const auto s = gh->threatSituation(guidOf(1), guidOf(2));
+    if (s.standing.status == 0) return 0;
+    luaPushOneOrNil(L, s.standing.victim);
+    lua_pushnumber(L, s.standing.status - 1);
+    lua_pushnumber(L, s.scaledPercent);
+    lua_pushnumber(L, s.standing.percent);
+    lua_pushnumber(L, s.standing.threat);
     return 5;
-}
-
-// UnitDistanceSquared(unit) → distSq, canCalculate
-static int lua_UnitDistanceSquared(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    if (!gh) { lua_pushnumber(L, 0); lua_pushboolean(L, 0); return 2; }
-    const char* uid = luaL_checkstring(L, 1);
-    std::string uidStr(uid);
-    toLowerInPlace(uidStr);
-    uint64_t guid = resolveUnitGuid(gh, uidStr);
-    if (guid == 0 || guid == gh->getPlayerGuid()) { lua_pushnumber(L, 0); lua_pushboolean(L, 0); return 2; }
-    auto targetEnt = gh->getEntityManager().getEntity(guid);
-    auto playerEnt = gh->getEntityManager().getEntity(gh->getPlayerGuid());
-    if (!targetEnt || !playerEnt) { lua_pushnumber(L, 0); lua_pushboolean(L, 0); return 2; }
-    float dx = playerEnt->getX() - targetEnt->getX();
-    float dy = playerEnt->getY() - targetEnt->getY();
-    float dz = playerEnt->getZ() - targetEnt->getZ();
-    lua_pushnumber(L, dx*dx + dy*dy + dz*dz);
-    lua_pushboolean(L, 1);
-    return 2;
 }
 
 // CheckInteractDistance(unit, distIndex) → boolean
 // distIndex: 1=inspect(28yd), 2=trade(11yd), 3=duel(10yd), 4=follow(28yd)
+/// CheckInteractDistance("unit", distIndex): a string and a number or the usage
+/// error; the index, rounded, picks the client's squared distance, and the unit
+/// is within it when the three-dimensional distance is strictly less. Any other
+/// index, or a unit not known, is nil. WoWee used 28, 11.11, 9.9 and 28 yards.
 static int lua_CheckInteractDistance(lua_State* L) {
+    if (!lua_isstring(L, 1) || !lua_isnumber(L, 2))
+        return luaL_error(L, "Usage: CheckInteractDistance(\"unit\", distIndex)");
     auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
-    const char* uid = luaL_checkstring(L, 1);
-    int distIdx = static_cast<int>(luaL_optnumber(L, 2, 4));
-    std::string uidStr(uid);
+    if (!gh) { return luaReturnNil(L); }
+    static constexpr float kSquaredDistance[4] = {900.0f, 123.45678f, 100.0f, 900.0f};
+    const long index = std::lround(lua_tonumber(L, 2));
+    if (index < 1 || index > 4) { return luaReturnNil(L); }
+    std::string uidStr(lua_tostring(L, 1));
     toLowerInPlace(uidStr);
     uint64_t guid = resolveUnitGuid(gh, uidStr);
-    if (guid == 0) { return luaReturnFalse(L); }
+    if (guid == 0) { return luaReturnNil(L); }
     auto targetEnt = gh->getEntityManager().getEntity(guid);
     auto playerEnt = gh->getEntityManager().getEntity(gh->getPlayerGuid());
-    if (!targetEnt || !playerEnt) { return luaReturnFalse(L); }
-    float dx = playerEnt->getX() - targetEnt->getX();
-    float dy = playerEnt->getY() - targetEnt->getY();
-    float dz = playerEnt->getZ() - targetEnt->getZ();
-    float dist = std::sqrt(dx*dx + dy*dy + dz*dz);
-    float maxDist = 28.0f; // default: follow/inspect range
-    switch (distIdx) {
-        case 1: maxDist = 28.0f; break; // inspect
-        case 2: maxDist = 11.11f; break; // trade
-        case 3: maxDist = 9.9f; break; // duel
-        case 4: maxDist = 28.0f; break; // follow
-    }
-    lua_pushboolean(L, dist <= maxDist);
+    if (!targetEnt || !playerEnt) { return luaReturnNil(L); }
+    const float dx = playerEnt->getX() - targetEnt->getX();
+    const float dy = playerEnt->getY() - targetEnt->getY();
+    const float dz = playerEnt->getZ() - targetEnt->getZ();
+    luaPushOneOrNil(L, dx * dx + dy * dy + dz * dz < kSquaredDistance[index - 1]);
     return 1;
 }
 
@@ -597,45 +682,46 @@ static int lua_CheckInteractDistance(lua_State* L) {
 //
 // The raid frames dim a member who has gone too far to help. Forty yards is
 // what WoW means by it - the range most party-useful spells share - and the
-// second return says whether the question could be answered at all: a member
-// on another part of the map has no entity here, and dimming them for being
-// out of range would be a guess dressed as a measurement.
+// second return says whether the question could be answered at all: a member on
+// another part of the map has no entity here, and dimming them for being out of
+// range would be a guess dressed as a measurement. UnitInRange(unit) → 1 or
+// nil: a unit this client has that is the player, a member of the player's
+// group or the pet of one, at most forty yards from the unit the client moves
+// (the active mover: the player, or what it controls), measured in three
+// dimensions.
 static int lua_UnitInRange(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitInRange(\"unit\")");
     auto* gh = getGameHandler(L);
-    if (!gh) { lua_pushboolean(L, 0); lua_pushboolean(L, 0); return 2; }
-    std::string uidStr(luaL_optstring(L, 1, "player"));
+    if (!gh) return luaReturnNil(L);
+    std::string uidStr(lua_tostring(L, 1));
     toLowerInPlace(uidStr);
     const uint64_t guid = resolveUnitGuid(gh, uidStr);
-    auto other  = guid ? gh->getEntityManager().getEntity(guid) : nullptr;
-    auto player = gh->getEntityManager().getEntity(gh->getPlayerGuid());
-    if (!other || !player) {
-        lua_pushboolean(L, 0);
-        lua_pushboolean(L, 0);   // could not be checked
-        return 2;
-    }
-    const float dx = player->getX() - other->getX();
-    const float dy = player->getY() - other->getY();
-    const float dz = player->getZ() - other->getZ();
-    lua_pushboolean(L, (dx*dx + dy*dy + dz*dz) <= (40.0f * 40.0f));
-    lua_pushboolean(L, 1);
-    return 2;
+    auto other = guid != 0 && isGroupMemberOrPet(gh, guid) ? gh->getEntityManager().getEntity(guid) : nullptr;
+    const uint64_t moverGuid = gh->activeMover() ? gh->activeMover() : gh->getPlayerGuid();
+    auto mover = gh->getEntityManager().getEntity(moverGuid);
+    if (!other || !other->isUnit() || !mover || !mover->isUnit()) return luaReturnNil(L);
+    const float dx = mover->getX() - other->getX();
+    const float dy = mover->getY() - other->getY();
+    const float dz = mover->getZ() - other->getZ();
+    luaPushOneOrNil(L, std::sqrt(dx * dx + dy * dy + dz * dz) <= 40.0f);
+    return 1;
 }
 
 // IsRaidLeader() / IsPartyLeader-style check against the group's leader guid.
 static int lua_IsRaidLeader(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
+    if (!gh) { return luaReturnNil(L); }
     const auto& group = gh->getPartyData();
-    lua_pushboolean(L, group.leaderGuid != 0 &&
+    luaPushOneOrNil(L, group.leaderGuid != 0 &&
                        group.leaderGuid == gh->getPlayerGuid() ? 1 : 0);
     return 1;
 }
 
 // UnitIsVisible(unit) → boolean (entity exists in the client's entity manager)
 static int lua_UnitIsVisible(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "target");
+    const char* uid = luaL_optstring(L, 1, "");
     auto* unit = resolveUnit(L, uid);
-    lua_pushboolean(L, unit != nullptr);
+    luaPushOneOrNil(L, unit != nullptr);
     return 1;
 }
 
@@ -663,7 +749,7 @@ static int lua_UnitGroupRolesAssigned(lua_State* L) {
     };
     auto* gh = getGameHandler(L);
     if (!gh) return pushRoles(false, false, false);
-    const char* uid = luaL_optstring(L, 1, "player");
+    const char* uid = luaL_optstring(L, 1, "");
     std::string uidStr(uid);
     toLowerInPlace(uidStr);
     uint64_t guid = resolveUnitGuid(gh, uidStr);
@@ -680,30 +766,21 @@ static int lua_UnitGroupRolesAssigned(lua_State* L) {
                          (m.roles & kRoleHealer) != 0,
                          (m.roles & kRoleDamager) != 0);
     }
+    // The player is not among the members: its own role is the group list's own
+    // byte, which the player frame's role icon reads.
+    if (guid == gh->getPlayerGuid())
+        return pushRoles((pd.roles & 0x02) != 0, (pd.roles & 0x04) != 0, (pd.roles & 0x08) != 0);
     // Not in the party, or in no party at all: no role, and the icon is hidden
     // rather than guessed at.
     return pushRoles(false, false, false);
 }
 
-/// Friendly is an answer of its own rather than "not hostile": neutral
-/// wildlife is neither, and can be attacked but not helped. A faction with a
-/// standing is friendly only from Friendly up, as the reaction says.
-static bool isFriendlyUnit(game::GameHandler* gh, const game::Unit& unit) {
-    return !unit.isHostile() && gh->unitReactionToPlayer(unit) >= 5;
-}
-
-/// Attackable unless its faction is friendly: neutral wildlife can be fought,
-/// a faction with a standing only while at war with it.
-static bool canAttackUnit(game::GameHandler* gh, const game::Unit& unit) {
-    return unit.isHostile() || !gh->isFriendlyFaction(unit.getFactionTemplate());
-}
-
-static game::Unit* unitAskedAbout(lua_State* L);
-
 // UnitCanAttack(unit, otherUnit) → boolean
 static int lua_UnitCanAttack(lua_State* L) {
+    if (!lua_isstring(L, 1) || !lua_isstring(L, 2))
+        return luaL_error(L, "Usage: UnitCanAttack(\"unit\", \"otherUnit\")");
     auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
+    if (!gh) { return luaReturnNil(L); }
     const char* uid1 = luaL_checkstring(L, 1);
     const char* uid2 = luaL_checkstring(L, 2);
     std::string u1(uid1), u2(uid2);
@@ -711,39 +788,51 @@ static int lua_UnitCanAttack(lua_State* L) {
     toLowerInPlace(u2);
     uint64_t g1 = resolveUnitGuid(gh, u1);
     uint64_t g2 = resolveUnitGuid(gh, u2);
-    if (g1 == 0 || g2 == 0 || g1 == g2) { return luaReturnFalse(L); }
-    auto* unit = unitAskedAbout(L);
-    lua_pushboolean(L, unit && canAttackUnit(gh, *unit));
+    if (g1 == 0 || g2 == 0 || g1 == g2) { return luaReturnNil(L); }
+    // The attack test with unit1 attacking.
+    luaPushOneOrNil(L, gh->unitMayAttack(g1, g2));
     return 1;
 }
 
-// UnitCanCooperate(unit, otherUnit) → boolean
+// UnitCanCooperate(unit, otherUnit) → 1 or nil: the two of one side (the first
+// asking); else one is "player" and the other the player's, a member or a
+// member's pet.
 static int lua_UnitCanCooperate(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
-    (void)luaL_checkstring(L, 1); // unit1 (unused - cooperation is based on unit2's hostility)
-    const char* uid2 = luaL_checkstring(L, 2);
-    auto* unit2 = resolveUnit(L, uid2);
-    if (!unit2) { return luaReturnFalse(L); }
-    lua_pushboolean(L, isFriendlyUnit(gh, *unit2));
+    if (!gh) { return luaReturnNil(L); }
+    std::string u1(luaL_checkstring(L, 1)), u2(luaL_checkstring(L, 2));
+    toLowerInPlace(u1);
+    toLowerInPlace(u2);
+    const uint64_t g1 = resolveUnitGuid(gh, u1);
+    const uint64_t g2 = resolveUnitGuid(gh, u2);
+    const bool yes = (g1 != 0 && g2 != 0 && gh->unitsCooperate(g1, g2)) ||
+                     (u1 == "player" && gh->isPlayerOrGroupUnit(g2)) ||
+                     (u2 == "player" && gh->isPlayerOrGroupUnit(g1));
+    if (!yes) { return luaReturnNil(L); }
+    lua_pushnumber(L, 1);
     return 1;
 }
 
-// UnitCreatureFamily(unit) → familyName or nil
+// UnitCreatureFamily(unit) → familyName or nil UnitCreatureFamily(unit) →
+// CreatureFamily.dbc's localized Name for a creature's template family, nil
+// without one - a player has no template, and a creature of no family has none
+// to name.
 static int lua_UnitCreatureFamily(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnNil(L); }
-    const char* uid = luaL_optstring(L, 1, "target");
-    std::string uidStr(uid);
+    std::string uidStr(luaL_checkstring(L, 1));
     toLowerInPlace(uidStr);
-    uint64_t guid = resolveUnitGuid(gh, uidStr);
-    if (guid == 0) { return luaReturnNil(L); }
-    auto entity = gh->getEntityManager().getEntity(guid);
-    if (!entity || entity->getType() == game::ObjectType::PLAYER) { return luaReturnNil(L); }
+    const uint64_t guid = gh ? resolveUnitGuid(gh, uidStr) : 0;
+    auto entity = guid != 0 ? gh->getEntityManager().getEntity(guid) : nullptr;
+    if (!entity || entity->getType() == game::ObjectType::PLAYER) return luaReturnNil(L);
     auto unit = std::dynamic_pointer_cast<game::Unit>(entity);
-    if (!unit) { return luaReturnNil(L); }
-    uint32_t family = gh->getCreatureFamily(unit->getEntry());
-    if (family == 0) { return luaReturnNil(L); }
+    if (!unit) return luaReturnNil(L);
+    const uint32_t family = gh->getCreatureFamily(unit->getEntry());
+    if (family == 0) return luaReturnNil(L);
+    if (const std::string name = game::creatureFamilyName(gh->services().assetManager, family); !name.empty()) {
+        lua_pushstring(L, name.c_str());
+        return 1;
+    }
+    // Without the file, the English names.
     static constexpr const char* kFamilies[] = {
         "", "Wolf", "Cat", "Spider", "Bear", "Boar", "Crocolisk", "Carrion Bird",
         "Crab", "Gorilla", "Raptor", "", "Tallstrider", "", "", "Felhunter",
@@ -753,23 +842,18 @@ static int lua_UnitCreatureFamily(lua_State* L) {
         "Chimaera", "Devilsaur", "Ghoul", "Silithid", "Worm", "Rhino", "Wasp",
         "Core Hound", "Spirit Beast"
     };
-    lua_pushstring(L, (family < sizeof(kFamilies)/sizeof(kFamilies[0]) && kFamilies[family][0])
-        ? kFamilies[family] : "Beast");
+    if (family >= std::size(kFamilies) || !kFamilies[family][0]) return luaReturnNil(L);
+    lua_pushstring(L, kFamilies[family]);
     return 1;
 }
 
 // UnitOnTaxi(unit) → boolean (true if on a flight path)
 static int lua_UnitOnTaxi(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "player");
-    auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
-    std::string uidStr(uid);
-    toLowerInPlace(uidStr);
-    if (uidStr == "player") {
-        lua_pushboolean(L, gh->isOnTaxiFlight());
-    } else {
-        lua_pushboolean(L, 0); // Can't determine for other units
-    }
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitOnTaxi(\"unit\")");
+    // UNIT_FLAG_TAXI_FLIGHT (0x100000) on any unit.
+    auto* unit = resolveUnit(L, lua_tostring(L, 1));
+    if (!unit) { return luaReturnNil(L); }
+    luaPushOneOrNil(L, (unit->getField(game::fieldIndex(game::UF::UNIT_FIELD_FLAGS)) & 0x00100000u) != 0);
     return 1;
 }
 
@@ -790,6 +874,11 @@ static int lua_UnitSex(lua_State* L) {
             lua_pushnumber(L, gender == 0 ? 2 : (gender == 1 ? 3 : 1)); // WoW: 2=male, 3=female
             return 1;
         }
+        // Out of sight, the name cache's gender.
+        if (const uint8_t gender = gh->lookupPlayerGender(guid); gender <= 1) {
+            lua_pushnumber(L, gender == 0 ? 2 : 3);
+            return 1;
+        }
     }
     lua_pushnumber(L, 1); // unknown
     return 1;
@@ -797,6 +886,52 @@ static int lua_UnitSex(lua_State* L) {
 
 // --- Player/Game API ---
 
+/// One of the stat fields, as the realm wrote it. A field this expansion's
+/// table does not name reads as nothing, which sends the caller to its cache.
+static int32_t statField(game::Unit* unit, game::UF field) {
+    const uint16_t idx = game::fieldIndex(field);
+    if (!unit || idx == 0xFFFF) return 0;
+    return static_cast<int32_t>(unit->getField(idx));
+}
+
+/// The three runs UnitStat reads, in the order the API's index counts them.
+///
+/// Spelled out rather than derived from UNIT_FIELD_STAT0 plus an offset,
+/// because the runs are consecutive only in the WotLK layout: the other three
+/// put the stats at 150 and 159, where 89 through 98 are some other field
+/// entirely and an offset would read it with no complaint.
+static constexpr game::UF kStatFields[5] = {game::UF::UNIT_FIELD_STAT0,
+                                            game::UF::UNIT_FIELD_STAT1,
+                                            game::UF::UNIT_FIELD_STAT2,
+                                            game::UF::UNIT_FIELD_STAT3,
+                                            game::UF::UNIT_FIELD_STAT4};
+static constexpr game::UF kPosStatFields[5] = {game::UF::UNIT_FIELD_POSSTAT0,
+                                               game::UF::UNIT_FIELD_POSSTAT1,
+                                               game::UF::UNIT_FIELD_POSSTAT2,
+                                               game::UF::UNIT_FIELD_POSSTAT3,
+                                               game::UF::UNIT_FIELD_POSSTAT4};
+static constexpr game::UF kNegStatFields[5] = {game::UF::UNIT_FIELD_NEGSTAT0,
+                                               game::UF::UNIT_FIELD_NEGSTAT1,
+                                               game::UF::UNIT_FIELD_NEGSTAT2,
+                                               game::UF::UNIT_FIELD_NEGSTAT3,
+                                               game::UF::UNIT_FIELD_NEGSTAT4};
+
+/// UnitStat(unit, statIndex) → stat, effectiveStat, posBuff, negBuff.
+///
+/// The client answers the last three from the unit's own fields: STAT0..4 as the
+/// realm wrote them, POSSTAT0..4 (89-93) and NEGSTAT0..4 (94-98). The second
+/// answer is the same stat dword with a negative clamped away - the client's
+/// code is the `x & ((int)x < 0) - 1` mask, and it is the figure the sheet
+/// prints while the first stays raw. WoWee had neither buff run, so it pushed
+/// its total four times and the tooltip was the loser: paperdollframe.lua builds
+/// "total (base +x -y)" by subtracting both halves out of the first answer,
+/// colours the number red when a debuff is in play, and here always found no
+/// halves to find. So STAT is the total, not the base.
+///
+/// The same gate as the attack-power bindings: the client answers for any unit - a creature's fields simply
+/// arrive as zero, a vehicle's or a charmed creature's do not. WoWee keeps its cached total for the two
+/// tokens it has one for when the unit itself cannot be reached, which is what answers a pet whose entity
+/// is out of hand; the cache holds only the total, so no buff shows.
 static int lua_UnitStat(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) { lua_pushnumber(L, 0); lua_pushnumber(L, 0); lua_pushnumber(L, 0); lua_pushnumber(L, 0); return 4; }
@@ -805,18 +940,146 @@ static int lua_UnitStat(lua_State* L) {
     // paperdoll's pet tab listed the hunter's own Strength as the pet's.
     std::string who(luaL_optstring(L, 1, "player"));
     toLowerInPlace(who);
-    int32_t val = 0;
-    if (who == "pet") {
-        if (statIdx >= 0 && statIdx < 5) val = gh->getPetStats()[static_cast<size_t>(statIdx)];
-    } else if (who == "player") {
-        val = gh->getPlayerStat(statIdx);
+
+    int32_t stat = 0, positive = 0, negative = 0;
+    bool fromUnit = false;
+    if (statIdx >= 0 && statIdx < 5) {
+        auto* unit = resolveUnit(L, who.c_str());
+        if (unit) {
+            stat = statField(unit, kStatFields[static_cast<size_t>(statIdx)]);
+            positive = statField(unit, kPosStatFields[static_cast<size_t>(statIdx)]);
+            negative = statField(unit, kNegStatFields[static_cast<size_t>(statIdx)]);
+            fromUnit = true;
+        }
     }
-    if (val < 0) val = 0;
-    // We only have the effective value from the server; report base=effective, no buffs
-    lua_pushnumber(L, val); // base (approximate - server only sends effective)
-    lua_pushnumber(L, val); // effective
-    lua_pushnumber(L, 0);   // positive buff
-    lua_pushnumber(L, 0);   // negative buff
+    if (!fromUnit) {
+        if (who == "pet") {
+            if (statIdx >= 0 && statIdx < 5) stat = gh->getPetStats()[static_cast<size_t>(statIdx)];
+        } else if (who == "player") {
+            stat = gh->getPlayerStat(statIdx);
+        }
+        // The cache is -1 until the realm says otherwise, and a stat the client
+        // has no value for shows as nothing rather than as minus one.
+        if (stat < 0) stat = 0;
+    }
+    lua_pushnumber(L, stat);      // raw, debuff and all
+    lua_pushnumber(L, stat < 0 ? 0 : stat); // what the sheet prints
+    lua_pushnumber(L, positive);  // the buff's positive half
+    lua_pushnumber(L, negative);  // and its negative one
+    return 4;
+}
+
+/// Armour and the six schools are one array of seven, and each school has two
+/// more arrays beside it: the positive part at RESISTANCEBUFFMODSPOSITIVE, the
+/// negative at …NEGATIVE. One routine is the whole of the arithmetic both
+/// bindings use - effective = RESISTANCES as the realm wrote it, base = that
+/// minus both parts, and only the two effective copies are clamped when the
+/// total goes negative.
+///
+/// `withMods` is false for the one path that reads no parts at all:
+/// UnitResistance asks that routine only about the local player, and for
+/// any other player-controlled unit - a hunter's pet - it takes the resistance
+/// dword, clamps it, and pushes it twice with two zeros beside it. UnitArmor
+/// has no such branch and takes the breakdown for whoever asks. The two
+/// bindings disagree about the pet; that is the client's own behaviour, so it
+/// is mirrored rather than tidied up.
+struct ResistAnswer {
+    int32_t base = 0, effective = 0, positive = 0, negative = 0;
+};
+
+static ResistAnswer resistanceAnswer(game::Unit* unit, int school, bool withMods) {
+    const uint16_t resIdx = game::fieldIndex(game::UF::UNIT_FIELD_RESISTANCES);
+    if (!unit || resIdx == 0xFFFF || school < 0 || school > 6) return {};
+    const int32_t raw =
+        static_cast<int32_t>(unit->getField(resIdx + static_cast<uint16_t>(school)));
+    ResistAnswer a;
+    if (!withMods) {
+        a.base = a.effective = (raw < 0) ? 0 : raw;
+        return a;
+    }
+    // A run read by offset rather than by fifteen names, because the client
+    // names each run once; the table test pins both ends of it.
+    const uint16_t posIdx = game::fieldIndex(game::UF::UNIT_FIELD_RESISTANCEBUFFMODSPOSITIVE);
+    const uint16_t negIdx = game::fieldIndex(game::UF::UNIT_FIELD_RESISTANCEBUFFMODSNEGATIVE);
+    if (posIdx != 0xFFFF) a.positive = static_cast<int32_t>(unit->getField(posIdx + static_cast<uint16_t>(school)));
+    if (negIdx != 0xFFFF) a.negative = static_cast<int32_t>(unit->getField(negIdx + static_cast<uint16_t>(school)));
+    a.base = raw - a.positive - a.negative;
+    a.effective = (raw < 0) ? 0 : raw;
+    return a;
+}
+
+/// UnitArmor(unit) → baseArmor, effectiveArmor, armor, posBuff, negBuff.
+///
+/// School zero of the block above, taken in full: the client answers for any
+/// unit (OBJECT_FIELD_TYPE & TYPEMASK_UNIT) and lets the client work out the
+/// three arrays at index zero. paperdollframe.lua:430 hands all five answers to
+/// PaperDollFormatStat, which colours the number by the parts and builds the
+/// "base +pos -neg" tooltip beside it - WoWee pushed the effective figure three
+/// times with no parts, so a geared character's armour line sat there white
+/// with no breakdown, and the same went for the pet sheet's armour.
+static int lua_UnitArmor(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    // PaperDollFrame_SetArmor is shared between the sheets and the pet tab
+    // calls it with "Pet" - capitalised, which is why this compares lowered.
+    std::string who(luaL_optstring(L, 1, "player"));
+    toLowerInPlace(who);
+    ResistAnswer a;
+    auto* unit = resolveUnit(L, who.c_str());
+    if (unit) {
+        a = resistanceAnswer(unit, 0, true);
+    } else if (gh) {
+        const int32_t armor = (who == "pet") ? gh->getPetResistances()[0] : gh->getArmorRating();
+        a.base = a.effective = (armor < 0) ? 0 : armor;
+    }
+    lua_pushnumber(L, a.base);
+    lua_pushnumber(L, a.effective);
+    lua_pushnumber(L, a.effective);   // the compat slot, same figure again
+    lua_pushnumber(L, a.positive);
+    lua_pushnumber(L, a.negative);
+    return 5;
+}
+
+/// UnitResistance(unit, school) → base, resistance, positive, negative.
+///
+/// The school is 0-based here, unlike UnitStat: the client checks
+/// `if (6 < index)` with no subtraction, and armour is school zero of the same
+/// array. Only the local player gets the parts (see resistanceAnswer); every
+/// other unit gets the clamped dword twice with two zeros after it - the
+/// client answers any unit (TYPEMASK_UNIT), and a creature's resistances
+/// simply arrive as zero.
+static int lua_UnitResistance(lua_State* L) {
+    // A unit string and a number, else the usage line; the index truncated to
+    // unsigned, above 6 (a negative one too) an error of its own.
+    if (!lua_isstring(L, 1) || !lua_isnumber(L, 2))
+        return luaL_error(L, "Usage: UnitResistance(\"unit\", resistanceIndex)");
+    const auto index = static_cast<uint32_t>(static_cast<int64_t>(lua_tonumber(L, 2)));
+    if (index > 6) return luaL_error(L, "Invalid resistance index in UnitResistance");
+    auto* gh = getGameHandler(L);
+    const int school = static_cast<int>(index);
+    std::string who(luaL_optstring(L, 1, "player"));
+    toLowerInPlace(who);
+
+    ResistAnswer a;
+    bool answered = false;
+    if (auto* unit = resolveUnit(L, who.c_str())) {
+        const bool self = gh && unit->getGuid() == gh->getPlayerGuid();
+        a = resistanceAnswer(unit, school, self);
+        answered = true;
+    }
+    if (!answered && gh && school >= 0 && school <= 6) {
+        // The cached figures, for a unit this cannot reach: the pet's own
+        // block, or the player's - where the realm's armour dword is school
+        // zero and the six schools follow it. Either way the cache holds only
+        // the total, so no parts show.
+        int32_t val = 0;
+        if (who == "pet") val = gh->getPetResistances()[static_cast<size_t>(school)];
+        else if (who == "player") val = (school == 0) ? gh->getArmorRating() : gh->getResistance(school);
+        a.base = a.effective = (val < 0) ? 0 : val;
+    }
+    lua_pushnumber(L, a.base);
+    lua_pushnumber(L, a.effective);
+    lua_pushnumber(L, a.positive);
+    lua_pushnumber(L, a.negative);
     return 4;
 }
 
@@ -844,6 +1107,97 @@ static int lua_GetBlockChance(lua_State* L) {
     return 1;
 }
 
+// GetShieldBlock → the damage a block takes off. Straight out of
+// PLAYER_SHIELD_BLOCK, +0xdec into the field blob the player object keeps at
+// +0x1008; the sheet prints it as the last number of the block tooltip
+// (paperdollframe.lua:479, next to GetBlockChance). The client asks for the
+// *player* object by the local player's guid and answers 0 when there is none,
+// and it reads the dword unsigned - it adds 2^32 back when the int comes out
+// negative - so a block value the server sent above 2^31 reads as the size of
+// it, not as a negative. Was a hardcoded zero here. The local player's object -
+// what a client binding means by "the player": the client guid, asked for as a
+// player, which answers nothing when there is none and the binding then pushes
+// zero. The second half of the guard is ours, not the client's: an expansion
+// whose layout does not name the field cannot be asked for it.
+static std::shared_ptr<game::Entity> localPlayerObject(lua_State* L, uint16_t first,
+                                                       uint16_t second = 0xFFFF) {
+    if (first == 0xFFFF && second == 0xFFFF) return nullptr;
+    auto* gh = getGameHandler(L);
+    return gh ? gh->getEntityManager().getEntity(gh->getPlayerGuid()) : nullptr;
+}
+
+static int lua_GetShieldBlock(lua_State* L) {
+    const uint16_t index = game::fieldIndex(game::UF::PLAYER_SHIELD_BLOCK);
+    const auto player = localPlayerObject(L, index);
+    lua_pushnumber(L, player ? player->getField(index) : 0);
+    return 1;
+}
+
+// GetSpellPenetration → what the player's gear takes off the target's
+// resistances. Also a field, also summed by the server: the same player
+// object's blob at +0x105c - dword 1047, PLAYER_FIELD_MOD_TARGET_ RESISTANCE -
+// pushed as its negation, because the field holds the resistance *change* and
+// penetration is a decrease. The sheet prints it as its own stat
+// (paperdollframe.lua:988) and twice inside the spell-hit rating's tooltip
+// (paperdollframe.lua:342). Negated in double, so the field's most negative
+// value cannot wrap the way the client's own int negation would.
+static int lua_GetSpellPenetration(lua_State* L) {
+    const uint16_t index = game::fieldIndex(game::UF::PLAYER_FIELD_MOD_TARGET_RESISTANCE);
+    const auto player = localPlayerObject(L, index);
+    // Negated as the integer it is, so that none is 0 and not -0.
+    lua_pushnumber(L, player ? static_cast<double>(-static_cast<int64_t>(static_cast<int32_t>(player->getField(index)))) : 0.0);
+    return 1;
+}
+
+// The honour counters the PvP panel and the honour frame read (pvpframe.lua:508
+// and honourframe.lua:21-41), each a player field the server sends already
+// summed: GetPVPSessionStats, GetPVPYesterdayStats and GetPVPLifetimeStats all
+// take the local player's player object and read it, and push zeros when there
+// is no player at all.
+//
+// PLAYER_FIELD_KILLS is one dword carrying two 16-bit counters - this session's
+// kills in the low half, yesterday's in the high - which is why the client
+// reads it as a ushort twice, at +0x10d4 and at +0x10d6.  The contributions are
+// whole dwords, unsigned: the client adds 2^32 back when the int it loaded came
+// out negative, so the counters go past two billion rather than wrapping.
+static int lua_GetPVPSessionStats(lua_State* L) {
+    const uint16_t killsIndex = game::fieldIndex(game::UF::PLAYER_FIELD_KILLS);
+    const auto player = localPlayerObject(L, killsIndex);
+    const uint32_t kills = player ? player->getField(killsIndex) : 0;
+    const uint16_t contributionIndex = game::fieldIndex(game::UF::PLAYER_FIELD_TODAY_CONTRIBUTION);
+    const auto withContribution = localPlayerObject(L, contributionIndex);
+    lua_pushnumber(L, kills & 0xFFFFu);
+    lua_pushnumber(L, withContribution ? withContribution->getField(contributionIndex) : 0);
+    return 2;
+}
+
+static int lua_GetPVPYesterdayStats(lua_State* L) {
+    const uint16_t killsIndex = game::fieldIndex(game::UF::PLAYER_FIELD_KILLS);
+    const auto player = localPlayerObject(L, killsIndex);
+    const uint32_t kills = player ? player->getField(killsIndex) : 0;
+    const uint16_t contributionIndex = game::fieldIndex(game::UF::PLAYER_FIELD_YESTERDAY_CONTRIBUTION);
+    const auto withContribution = localPlayerObject(L, contributionIndex);
+    lua_pushnumber(L, kills >> 16);
+    lua_pushnumber(L, withContribution ? withContribution->getField(contributionIndex) : 0);
+    return 2;
+}
+
+// GetPVPLifetimeStats answers two values, not three - the lifetime honorable
+// kills, then the highest PvP rank (honorframe.lua:41 `hk, highestRank`) - and
+// the second is a byte, not a dword: byte 3 of PLAYER_FIELD_BYTES (+0x1067),
+// read as zero below 5. That floor is the client's, and it is what the honour
+// frame's "Rank" line depends on.
+static int lua_GetPVPLifetimeStats(lua_State* L) {
+    const uint16_t killsIndex = game::fieldIndex(game::UF::PLAYER_FIELD_LIFETIME_HONORBALE_KILLS);
+    const auto player = localPlayerObject(L, killsIndex);
+    lua_pushnumber(L, player ? player->getField(killsIndex) : 0);
+    const uint16_t bytesIndex = game::fieldIndex(game::UF::PLAYER_FIELD_BYTES);
+    const auto withBytes = localPlayerObject(L, bytesIndex);
+    const uint32_t dishonorable = withBytes ? (withBytes->getField(bytesIndex) >> 24) & 0xFFu : 0;
+    lua_pushnumber(L, dishonorable < 5 ? 0 : dishonorable);
+    return 2;
+}
+
 // GetCritChance() → percent (melee crit)
 static int lua_GetCritChance(lua_State* L) {
     auto* gh = getGameHandler(L);
@@ -860,11 +1214,19 @@ static int lua_GetRangedCritChance(lua_State* L) {
     return 1;
 }
 
-// GetSpellCritChance(school) → percent  (1=Holy,2=Fire,3=Nature,4=Frost,5=Shadow,6=Arcane)
+// GetSpellCritChance(school) → percent (1=Physical,2=Holy,3=Fire,4=Nature,5=Frost,6=Shadow,7=Arcane)
+// The client reads PLAYER_SPELL_CRIT_PERCENTAGE1 + (school - 1): the argument is one-based, the field
+// run zero-based. Passing the school straight through read the next school's field and answered 0 for
+// Arcane (7), which is past the run - and the character sheet shows the minimum over schools 2..7, so
+// its spell crit read 0.00% for every caster.
 static int lua_GetSpellCritChance(lua_State* L) {
     auto* gh = getGameHandler(L);
-    int school = static_cast<int>(luaL_checknumber(L, 1));
-    float v = gh ? gh->getSpellCritPct(school) : 0.0f;
+    // The school is truncated from whatever the argument reads as, and anything
+    // outside 1..7 - no argument among it - is the usage line.
+    const int school = static_cast<int>(lua_tonumber(L, 1));
+    if (school < 1 || school > 7) return luaL_error(L, "Usage: GetSpellCritChance(school)");
+    // School 1 is physical, the first of the seven crit fields.
+    float v = gh ? gh->getSpellCritPct(school - 1) : 0.0f;
     lua_pushnumber(L, v >= 0 ? v : 0.0);
     return 1;
 }
@@ -875,90 +1237,189 @@ static int lua_GetSpellCritChance(lua_State* L) {
 // CombatRating enum, weapon skill at 0). Convert at the boundary or every rating reads
 // its neighbour's slot.
 static int lua_GetCombatRating(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetCombatRating(ratingIndex)");
+    if (const long r = std::lround(lua_tonumber(L, 1)); r < 1 || r > 25)
+        return luaL_error(L, "ratingIndex is in the range 1 .. %d", 25);
     auto* gh = getGameHandler(L);
-    int cr = static_cast<int>(luaL_checknumber(L, 1)) - 1;
+    int cr = static_cast<int>(std::lround(lua_tonumber(L, 1))) - 1;   // rounded
     int32_t v = gh ? gh->getCombatRating(cr) : 0;
     lua_pushnumber(L, v >= 0 ? v : 0);
     return 1;
 }
 
-// GetSpellBonusDamage(school) → value  (1-6 magic schools)
+// GetSpellBonusDamage(school) → that school's spell damage bonus. It is not one
+// number, and the school is the index: the client checks the argument lands in
+// 1..7 - the field run is seven wide, one per school in the order Physical,
+// Holy, Fire, Nature, Frost, Shadow and Arcane, the argument less one indexing
+// it (FrameXML's holySchool is 2) - and raises otherwise, returning nothing.
+// Then it adds **two** arrays read off the local player's player object:
+// PLAYER_FIELD_MOD_DAMAGE_DONE_POS at +0xffc into the field blob the object
+// keeps at +0x1008, and PLAYER_FIELD_MOD_DAMAGE_DONE_NEG at +0x1018. The second
+// is a damage *reduction* and comes from the server already negative, so the sum
+// goes below zero for a cursed or debuffed caster, and the client does not clamp
+// that away. wowee answered its cached maximum across the six magic schools,
+// clamped at zero, whatever school was asked for - which is the same number for
+// every row of the sheet's spell damage list.
 static int lua_GetSpellBonusDamage(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnZero(L); }
-    int32_t sp = gh->getSpellPower();
-    lua_pushnumber(L, sp >= 0 ? sp : 0);
+    // The school truncated, 1..7, else its usage line.
+    const int school = static_cast<int>(lua_tonumber(L, 1));
+    if (school < 1 || school > 7) return luaL_error(L, "Usage: GetSpellBonusDamage(school)");
+    const uint16_t posIndex = game::fieldIndex(game::UF::PLAYER_FIELD_MOD_DAMAGE_DONE_POS);
+    const uint16_t negIndex = game::fieldIndex(game::UF::PLAYER_FIELD_MOD_DAMAGE_DONE_NEG);
+    const auto player = localPlayerObject(L, posIndex, negIndex);
+    int32_t total = 0;
+    if (player) {
+        if (posIndex != 0xFFFF)
+            total += static_cast<int32_t>(player->getField(static_cast<uint16_t>(posIndex + school - 1)));
+        if (negIndex != 0xFFFF)
+            total += static_cast<int32_t>(player->getField(static_cast<uint16_t>(negIndex + school - 1)));
+    }
+    lua_pushnumber(L, total);
     return 1;
 }
 
-// GetSpellBonusHealing() → value
+// GetSpellBonusHealing → value. One dword, no school: the client reads
+// PLAYER_FIELD_MOD_HEALING_DONE_POS straight out of the player object at +0x1050
+// - blob dword 1044 - with no second run to add the way the damage side has, and
+// pushes it as a signed int, so a healing reduction shows as a negative row on
+// the sheet (paperdollframe.lua:978). The server has already summed the item
+// mods into it; the only thing missing here was the clamp that turned a negative
+// into a zero.
 static int lua_GetSpellBonusHealing(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnZero(L); }
-    int32_t v = gh->getHealingPower();
-    lua_pushnumber(L, v >= 0 ? v : 0);
+    const uint16_t index = game::fieldIndex(game::UF::PLAYER_FIELD_MOD_HEALING_DONE_POS);
+    const auto player = localPlayerObject(L, index);
+    lua_pushnumber(L, player ? static_cast<int32_t>(player->getField(index)) : 0);
     return 1;
 }
 
-// GetMeleeHaste / GetAttackPowerForStat stubs for addon compat
-static int lua_GetAttackPower(lua_State* L) {
+// GetAttackPowerForStat(stat, value) → the attack power that much of a stat
+// gives the player. Strength (1) gives two for each point past ten, or one for
+// a class whose ChrClasses field 1 is 1 (hunter, rogue, shaman); agility (2)
+// gives one for each point past ten to those classes only, and all of it in a
+// form with SpellShapeshiftForm flag 0x20 (cat, bear). Any other stat gives
+// none.
+static int lua_GetAttackPowerForStat(lua_State* L) {
     auto* gh = getGameHandler(L);
-    int32_t ap = gh ? gh->getMeleeAttackPower() : 0;
-    if (ap < 0) ap = 0;
-    lua_pushnumber(L, ap);  // base
-    lua_pushnumber(L, 0);   // posBuff
-    lua_pushnumber(L, 0);   // negBuff
-    return 3;
-}
-
-static int lua_GetRangedAttackPower(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    int32_t ap = gh ? gh->getRangedAttackPower() : 0;
-    if (ap < 0) ap = 0;
+    const int stat = static_cast<int>(luaL_checknumber(L, 1)) - 1;
+    const int value = static_cast<int>(luaL_checknumber(L, 2));
+    if (!gh) return luaReturnZero(L);
+    // ChrClasses field 1, by class id: 1 where agility is the class's
+    // attack power.
+    static std::unordered_map<uint32_t, uint32_t> agilityClass;
+    static bool loaded = false;
+    if (!loaded) {
+        auto* am = gh->services().assetManager;
+        if (am && am->isInitialized()) {
+            loaded = true;
+            if (auto dbc = am->loadDBCOptional("ChrClasses.dbc"); dbc && dbc->isLoaded() && dbc->getFieldCount() > 1)
+                for (uint32_t r = 0; r < dbc->getRecordCount(); ++r)
+                    agilityClass[dbc->getUInt32(r, 0)] = dbc->getUInt32(r, 1);
+        }
+    }
+    const auto it = agilityClass.find(gh->getPlayerClass());
+    if (it == agilityClass.end()) return luaReturnZero(L);
+    const bool agile = it->second == 1;
+    const int past = value - 10 > 0 ? value - 10 : 0;
+    int ap = 0;
+    if (stat == 0) {
+        ap = agile ? past : past * 2;
+    } else if (stat == 1) {
+        if (agile) ap = past;
+        constexpr uint32_t kFormAgilityAttackPower = 0x20;
+        if (const auto* row = gh->shapeshiftFormRow(gh->getShapeshiftFormId());
+            row && (row->flags & kFormAgilityAttackPower))
+            ap += value;
+    }
     lua_pushnumber(L, ap);
-    lua_pushnumber(L, 0);
-    lua_pushnumber(L, 0);
-    return 3;
-}
-
-
-static int lua_IsInGroup(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    lua_pushboolean(L, gh && gh->isInGroup());
     return 1;
 }
 
-static int lua_IsInRaid(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    lua_pushboolean(L, gh && gh->isInGroup() &&
-                       game::groupIsRaid(gh->getPartyData().groupType));
-    return 1;
-}
-
-// PlaySound(soundId) - play a WoW UI sound by ID or name
-
+// UnitRace(unit) → the race's name in the unit's gender and its file name
+// (ChrRaces ClientFileString), from the unit or, out of sight, the name cache;
+// nil and nil when neither knows it.
 static int lua_UnitRace(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) { lua_pushstring(L, "Unknown"); lua_pushstring(L, "Unknown"); lua_pushnumber(L, 0); return 3; }
     std::string uid(luaL_optstring(L, 1, "player"));
     toLowerInPlace(uid);
-
-    const uint8_t raceId = unitRaceOf(gh, uid);
-    const bool known = (raceId > 0 && raceId < 12);
-    const char* name = known ? kLuaRaces[raceId] : "Unknown";
-    const char* file = known ? kLuaRaceFileNames[raceId] : "Unknown";
-    lua_pushstring(L, name);      // 1: localized race
-    lua_pushstring(L, file);      // 2: race file name, spliced into asset paths
-    lua_pushnumber(L, raceId);    // 3: raceId (WoW returns 3 values)
-    return 3;
+    const uint8_t raceId = gh ? unitRaceOf(gh, uid) : 0;
+    if (raceId == 0 || raceId >= 12) {
+        lua_pushnil(L);
+        lua_pushnil(L);
+        return 2;
+    }
+    const std::string localized = game::chrRaceName(gh->services().assetManager, raceId, unitIsFemale(gh, uid) ? 1 : 0).name;
+    lua_pushstring(L, !localized.empty() ? localized.c_str() : kLuaRaces[raceId]);
+    lua_pushstring(L, kLuaRaceFileNames[raceId]);   // spliced into asset paths
+    return 2;
 }
 
+namespace {
+/// Vehicle.dbc's Flags and PowerDisplayID[3] (fields 1 and 37-39), by id.
+struct VehiclePowerRow { uint32_t flags = 0; std::array<uint32_t, 3> powerDisplay{}; };
+const VehiclePowerRow* vehiclePowerRow(game::GameHandler* gh, uint32_t vehicleId) {
+    static std::unordered_map<uint32_t, VehiclePowerRow> rows;
+    static bool loaded = false;
+    if (!loaded) {
+        auto* am = gh ? gh->services().assetManager : nullptr;
+        if (!am || !am->isInitialized()) return nullptr;
+        loaded = true;
+        if (auto dbc = am->loadDBCOptional("Vehicle.dbc"); dbc && dbc->isLoaded() && dbc->getFieldCount() >= 40)
+            for (uint32_t r = 0; r < dbc->getRecordCount(); ++r)
+                rows[dbc->getUInt32(r, 0)] = {dbc->getUInt32(r, 1),
+                                              {dbc->getUInt32(r, 37), dbc->getUInt32(r, 38), dbc->getUInt32(r, 39)}};
+    }
+    const auto it = rows.find(vehicleId);
+    return it != rows.end() ? &it->second : nullptr;
+}
+}  // namespace
+std::optional<PowerDisplayRow> powerDisplayRow(game::GameHandler* gh, uint32_t id) {
+    auto* am = gh ? gh->services().assetManager : nullptr;
+    auto dbc = am && am->isInitialized() ? am->loadDBCOptional("PowerDisplay.dbc") : nullptr;
+    if (!dbc || !dbc->isLoaded() || dbc->getRecordSize() < 15) return std::nullopt;
+    const int32_t row = dbc->findRecordById(id);
+    if (row < 0) return std::nullopt;
+    PowerDisplayRow out;
+    out.actualType = dbc->getUInt32(static_cast<uint32_t>(row), 1);
+    out.token = dbc->getString(static_cast<uint32_t>(row), 2);
+    const uint8_t* rec = dbc->getRecord(static_cast<uint32_t>(row));
+    for (int i = 0; i < 3; ++i) out.rgb[i] = rec[12 + i];
+    return out;
+}
+
+// UnitPowerType(unit[, index]): the power type and its token. A visible unit in
+// a vehicle whose row has flag 0x100000 shows its power the vehicle's way - the
+// index-th of the row's PowerDisplay ids, when that display is of the unit's
+// own type - and then answers five: type, the display's token and its colour. A
+// unit known nowhere is 0 and "".
 static int lua_UnitPowerType(lua_State* L) {
     const char* uid = luaL_optstring(L, 1, "player");
     auto* unit = resolveUnit(L, uid);
+    const int index = lua_isnumber(L, 2) ? static_cast<int>(lua_tonumber(L, 2)) - 1 : 0;
 
     if (unit) {
         uint8_t pt = unit->getPowerType();
+        auto* gh = getGameHandler(L);
+        std::string uidStr(uid);
+        toLowerInPlace(uidStr);
+        const uint64_t guid = gh ? resolveUnitGuid(gh, uidStr) : 0;
+        constexpr uint32_t kVehiclePowerDisplay = 0x100000;
+        if (const auto* veh = guid ? vehiclePowerRow(gh, gh->vehicleRoster().vehicleId(guid)) : nullptr;
+            veh && (veh->flags & kVehiclePowerDisplay) && index >= 0 && index < 3) {
+            if (const auto shown = powerDisplayRow(gh, veh->powerDisplay[static_cast<size_t>(index)]);
+                shown && shown->actualType == pt) {
+                lua_pushnumber(L, shown->actualType);
+                lua_pushstring(L, shown->token.c_str());
+                for (uint8_t c : shown->rgb) lua_pushnumber(L, c / 255.0);
+                return 5;
+            }
+        }
+        // Any index but the first that the vehicle's display does not answer is
+        // 0 and "".
+        if (index != 0) {
+            lua_pushnumber(L, 0);
+            lua_pushstring(L, "");
+            return 2;
+        }
         lua_pushnumber(L, pt);
         lua_pushstring(L, (pt < 7) ? kLuaPowerNames[pt] : "MANA");
         return 2;
@@ -969,24 +1430,21 @@ static int lua_UnitPowerType(lua_State* L) {
     toLowerInPlace(uidStr);
     uint64_t guid = gh ? resolveUnitGuid(gh, uidStr) : 0;
     const auto* pm = findPartyMember(gh, guid);
-    if (pm) {
-        uint8_t pt = pm->powerType;
+    // Not a member: a member's pet, its type at +0x58 of the record.
+    const auto* owner = pm ? nullptr : findPartyMemberPet(gh, guid);
+    if ((pm || owner) && index == 0) {
+        uint8_t pt = pm ? pm->powerType : owner->petPowerType;
         lua_pushnumber(L, pt);
         lua_pushstring(L, (pt < 7) ? kLuaPowerNames[pt] : "MANA");
         return 2;
     }
     lua_pushnumber(L, 0);
-    lua_pushstring(L, "MANA");
+    lua_pushstring(L, "");
     return 2;
 }
 
-static int lua_GetNumGroupMembers(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    lua_pushnumber(L, gh ? gh->getPartyData().memberCount : 0);
-    return 1;
-}
-
 static int lua_UnitGUID(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitGUID(\"unit\")");
     const char* uid = luaL_optstring(L, 1, "player");
     auto* gh = getGameHandler(L);
     if (!gh) { return luaReturnNil(L); }
@@ -994,6 +1452,16 @@ static int lua_UnitGUID(lua_State* L) {
     toLowerInPlace(uidStr);
     uint64_t guid = resolveUnitGuid(gh, uidStr);
     if (guid == 0) { return luaReturnNil(L); }
+    // A creature or vehicle whose template has type flag 0x4000 shows only the
+    // top byte of its low word, as the combat log hides it.
+    const uint32_t high = static_cast<uint32_t>(guid >> 32);
+    if ((high & 0xF0F00000u) == 0xF0300000u || (high & 0xF0F00000u) == 0xF0500000u) {
+        const uint32_t entry = (static_cast<uint32_t>(guid) >> 24) | ((high & 0xFFFFFu) << 8);
+        const auto& cache = gh->getCreatureInfoCache();
+        const auto it = cache.find(entry);
+        if (it != cache.end() && (it->second.typeFlags & 0x4000u))
+            guid &= 0xFFFFFFFFFF000000ull;
+    }
     char buf[32];
     snprintf(buf, sizeof(buf), "0x%016llX", (unsigned long long)guid);
     lua_pushstring(L, buf);
@@ -1011,6 +1479,7 @@ static int lua_UnitGUID(lua_State* L) {
 /// this client reads that for itself alone, so anyone else answers their name,
 /// which is what WoW answers for a character wearing none.
 static int lua_UnitPVPName(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitPVPName(\"unit\")");
     auto* gh = getGameHandler(L);
     const char* uid = luaL_optstring(L, 1, "player");
     if (gh && uid) {
@@ -1022,45 +1491,251 @@ static int lua_UnitPVPName(lua_State* L) {
             if (!titled.empty()) { lua_pushstring(L, titled.c_str()); return 1; }
         }
     }
-    return lua_UnitName(L);
-}
-
-static int lua_UnitIsPlayer(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "player");
-    auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
-    std::string uidStr(uid);
-    toLowerInPlace(uidStr);
-    uint64_t guid = resolveUnitGuid(gh, uidStr);
-    auto entity = guid ? gh->getEntityManager().getEntity(guid) : nullptr;
-    lua_pushboolean(L, entity && entity->getType() == game::ObjectType::PLAYER);
+    // One value, the name, where UnitName gives the realm beside it.
+    lua_UnitName(L);
+    lua_pop(L, 1);
     return 1;
 }
 
-// Vehicles are not modelled at all, and the honest answer to every question
-// about one is no. It matters that these are real rather than left to the
-// fallback: PlayerFrame_UpdateStatus asks first thing, and a wrong yes swaps
-// the whole frame to vehicle art and hides the rest of it.
-static int lua_UnitHasVehicleUI(lua_State* L) {
-    (void)L;
-    return luaReturnFalse(L);
+/// The unit named by the first argument, 0 for none.
+static uint64_t namedUnitGuid(lua_State* L, game::GameHandler* gh) {
+    const char* uid = lua_tostring(L, 1);
+    if (!gh || !uid) return 0;
+    std::string unit(uid);
+    toLowerInPlace(unit);
+    return resolveUnitGuid(gh, unit);
 }
-/// Whether that unit is riding a vehicle. Only the player's own state is
-/// known - no per-unit vehicle field is parsed - so everyone else answers
-/// false, which is what this answered for the player too.
-///
-/// UnitHasVehicleUI beside it stays false deliberately. Turning it on hands
-/// the action bar to VehicleMenuBar, whose own readers - GetVehicleUIIndicator,
-/// UnitVehicleSeatInfo, CanEjectPassengerFromSeat - are not bound, so the bar
-/// would raise where it now simply does not appear.
+
+static bool inPlayersParty(const game::GameHandler* gh, uint64_t guid) {
+    if (guid == 0) return false;
+    if (guid == gh->getPlayerGuid()) return true;
+    for (int slot = 1; slot <= 4; ++slot) {
+        if (game::partySlotGuid(gh->getPartyData(), gh->getPlayerGuid(), slot) == guid) return true;
+    }
+    return false;
+}
+
+static bool inPlayersRaid(const game::GameHandler* gh, uint64_t guid) { return gh->raidRosterIndex(guid) != 0; }
+
+// UnitIsPlayer(unit): a player in view, or one of the party or the raid
+// wherever it is.
+static int lua_UnitIsPlayer(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const uint64_t guid = namedUnitGuid(L, gh);
+    if (guid == 0) { return luaReturnNil(L); }
+    const auto entity = gh->getEntityManager().getEntity(guid);
+    luaPushOneOrNil(L, (entity && entity->getType() == game::ObjectType::PLAYER) || inPlayersParty(gh, guid) ||
+                           inPlayersRaid(gh, guid));
+    return 1;
+}
+
+// Vehicles, as the client answers for a unit: its passenger state and the
+// VehicleSeat row of the seat it is in.
+static uint64_t resolveUnitArgGuid(lua_State* L, game::GameHandler* gh) {
+    std::string uid(luaL_optstring(L, 1, "player"));
+    toLowerInPlace(uid);
+    return gh ? resolveUnitGuid(gh, uid) : 0;
+}
+
+/// A unit out of view: its record's status (the party's stats) says 0x200 while
+/// it sits in a vehicle - so the client answer 1 for a member far away (found
+/// by W in code; it answered nil for any unit out of view).
+static bool outOfViewInVehicle(game::GameHandler* gh, uint64_t guid) {
+    if (!gh || guid == 0 || gh->getEntityManager().getEntity(guid)) return false;
+    for (const auto& m : gh->getPartyData().members)
+        if (m.guid == guid) return (m.onlineStatus & 0x0200u) != 0;
+    return false;
+}
+
+/// UnitHasVehicleUI(unit): the seat's Flags 0x20000000.
+static int lua_UnitHasVehicleUI(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const uint64_t guid = resolveUnitArgGuid(L, gh);
+    const game::vehicle::SeatRecord* seat = gh && guid ? gh->vehicleRoster().seatOf(guid) : nullptr;
+    lua_pushboolean(L, seat && (seat->flags & game::vehicle::kSeatFlagHasVehicleUI) != 0 ? 1 : 0);
+    return 1;
+}
+/// The vehicle a unit's seats are counted from: up its transports, or itself
+/// where it is a vehicle.
+static uint64_t vehicleRootOf(game::GameHandler* gh, uint64_t guid, uint64_t stopAt = 0) {
+    return gh && guid ? gh->vehicleRoster().rootVehicle(guid, stopAt, vehicleKnown(gh)) : 0;
+}
+/// UnitVehicleSeatCount(unit): the seats of the vehicle its seats count from, 0
+/// for none.
+static int lua_UnitVehicleSeatCount(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const uint64_t root = vehicleRootOf(gh, resolveUnitArgGuid(L, gh));
+    lua_pushnumber(L, root ? static_cast<double>(gh->vehicleRoster().uiSeatCount(root, vehicleIsPlayer(gh))) : 0.0);
+    return 1;
+}
+/// UnitVehicleSeatInfo(unit, seat) -> controlType, occupantName, serverName,
+/// ejectable, canSwitchSeats: the seat-th of the vehicle its seats count from.
+/// controlType is "Root" or "Child" for a control seat (Flags 0x800) of that
+/// vehicle or of one riding it, else "None"; the occupant's name or nil; no
+/// server name; FlagsB 0x20 and Flags 0x4000000. Nothing for no such seat.
+static int lua_UnitVehicleSeatInfo(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const uint64_t guid = resolveUnitArgGuid(L, gh);
+    const int index = static_cast<int>(luaL_optnumber(L, 2, 0));
+    const uint64_t root = vehicleRootOf(gh, guid);
+    if (!root || index < 1) return 0;
+    const auto info = game::vehicle::uiSeatInfo(gh->vehicleRoster(), root, static_cast<uint32_t>(index - 1),
+                                                vehicleIsPlayer(gh));
+    if (!info) return 0;
+    lua_pushstring(L, info->controlType);
+    std::string name;
+    if (info->occupant) {
+        auto entity = gh->getEntityManager().getEntity(info->occupant);
+        if (auto* unit = dynamic_cast<game::Unit*>(entity.get())) name = gh->shownUnitName(*unit);
+        if (name.empty()) name = gh->lookupName(info->occupant);
+        if (name.empty()) name = "Unknown Being";
+    }
+    if (info->occupant) lua_pushstring(L, name.c_str());
+    else lua_pushnil(L);
+    lua_pushnil(L);
+    lua_pushboolean(L, info->ejectable ? 1 : 0);
+    lua_pushboolean(L, info->canSwitchSeats ? 1 : 0);
+    return 5;
+}
+/// UnitSwitchToVehicleSeat(unit, seat): for the player only, in a passenger
+/// state; the seat-th of the vehicle its seats count from, where it is empty
+/// and both it and the player's own seat have Flags 0x4000000 -
+/// CMSG_REQUEST_VEHICLE_SWITCH_SEAT with that vehicle and seat.
+static int lua_UnitSwitchToVehicleSeat(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const uint64_t guid = resolveUnitArgGuid(L, gh);
+    const int index = static_cast<int>(luaL_optnumber(L, 2, 0));
+    if (!gh || !guid || guid != gh->getPlayerGuid() || gh->vehicleRoster().seatState(guid) == 0) return 0;
+    const auto p = gh->vehicleRoster().passenger(guid);
+    const uint64_t root = p ? vehicleRootOf(gh, p->vehicleGuid) : 0;
+    if (!root || index < 1) return 0;
+    const auto& roster = gh->vehicleRoster();
+    const auto at = roster.uiSeat(root, static_cast<uint32_t>(index - 1), vehicleIsPlayer(gh));
+    if (!at || !roster.tables()) return 0;
+    const game::vehicle::SeatRecord* seat = roster.tables()->seat(roster.vehicleId(at->vehicleGuid), at->seat);
+    if (!seat || roster.occupant(at->vehicleGuid, at->seat) != 0 ||
+        (seat->flags & game::vehicle::kSeatFlagCanSwitch) == 0 ||
+        !playerVehicleSeatHasFlag(gh, game::vehicle::kSeatFlagCanSwitch))
+        return 0;
+    gh->sendRequestVehicleSwitchSeat(at->vehicleGuid, at->seat);
+    return 0;
+}
+/// CanSwitchVehicleSeat: whether the player's seat has Flags 0x4000000,
+/// whatever is asked of it.
+static int lua_CanSwitchVehicleSeat(lua_State* L) {
+    lua_pushboolean(L, playerVehicleSeatHasFlag(getGameHandler(L), game::vehicle::kSeatFlagCanSwitch) ? 1 : 0);
+    return 1;
+}
+/// GetVehicleUIIndicator(id) -> backgroundTexture, numSeats; nothing for no
+/// such indicator.
+static const game::vehicle::UIIndicator* uiIndicator(lua_State* L, game::GameHandler* gh, int arg) {
+    const auto* tables = gh ? gh->vehicleRoster().tables() : nullptr;
+    return tables ? tables->indicator(static_cast<uint32_t>(lua_tonumber(L, arg))) : nullptr;
+}
+static int lua_GetVehicleUIIndicator(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetVehicleUIIndicator(indicatorID)");
+    const auto* ind = uiIndicator(L, getGameHandler(L), 1);
+    if (!ind) return 0;
+    lua_pushstring(L, ind->backgroundTexture.c_str());
+    lua_pushnumber(L, static_cast<double>(ind->seats.size()));
+    return 2;
+}
+/// GetVehicleUIIndicatorSeat(id, i) -> virtualSeatIndex, xPos, yPos: the
+/// indicator's i-th seat in id order.
+static int lua_GetVehicleUIIndicatorSeat(lua_State* L) {
+    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+        return luaL_error(L, "Usage: GetVehicleUIIndicatorSeat(indicatorID, indicatorSeatIndex)");
+    const auto* ind = uiIndicator(L, getGameHandler(L), 1);
+    const auto i = static_cast<uint32_t>(static_cast<int>(lua_tonumber(L, 2)) - 1);
+    if (!ind || i >= ind->seats.size()) return 0;
+    lua_pushnumber(L, static_cast<double>(ind->seats[i].virtualSeatIndex));
+    lua_pushnumber(L, ind->seats[i].x);
+    lua_pushnumber(L, ind->seats[i].y);
+    return 3;
+}
+/// The passenger in the player's seat-th of the vehicle its seats count from,
+/// where the player carries it - is that vehicle, or one it rides on. The
+/// seat's row too.
+struct EjectTarget {
+    uint64_t occupant = 0;
+    const game::vehicle::SeatRecord* seat = nullptr;
+};
+static std::optional<EjectTarget> ejectTarget(game::GameHandler* gh, int index) {
+    if (!gh || index < 1) return std::nullopt;
+    const uint64_t player = gh->getPlayerGuid();
+    const uint64_t root = vehicleRootOf(gh, player);
+    if (!root) return std::nullopt;
+    const auto& roster = gh->vehicleRoster();
+    const auto at = roster.uiSeat(root, static_cast<uint32_t>(index - 1), vehicleIsPlayer(gh));
+    if (!at) return std::nullopt;
+    EjectTarget out;
+    out.occupant = roster.occupant(at->vehicleGuid, at->seat);
+    if (!out.occupant) return std::nullopt;
+    out.seat = roster.tables() ? roster.tables()->seat(roster.vehicleId(at->vehicleGuid), at->seat) : nullptr;
+    return out;
+}
+/// CanEjectPassengerFromSeat(seat): the player carries its passenger and the
+/// seat has FlagsB 0x20.
+static int lua_CanEjectPassengerFromSeat(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: CanEjectPassengerFromSeat(seatIndex)");
+    auto* gh = getGameHandler(L);
+    const auto t = ejectTarget(gh, static_cast<int>(lua_tonumber(L, 1)));
+    const bool can = t && vehicleRootOf(gh, t->occupant, gh->getPlayerGuid()) == gh->getPlayerGuid() && t->seat &&
+                     (t->seat->flagsB & game::vehicle::kSeatFlagBEjectable) != 0;
+    lua_pushboolean(L, can ? 1 : 0);
+    return 1;
+}
+/// EjectPassengerFromSeat(seat): CMSG_EJECT_PASSENGER for whoever sits there;
+/// the server judges.
+static int lua_EjectPassengerFromSeat(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: EjectPassengerFromSeat(seatIndex)");
+    auto* gh = getGameHandler(L);
+    if (const auto t = ejectTarget(gh, static_cast<int>(lua_tonumber(L, 1)))) gh->sendEjectPassenger(t->occupant);
+    return 0;
+}
+/// UnitInVehicle(unit): 1 while seated (state 3), else nil.
 static int lua_UnitInVehicle(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const char* unit = lua_tostring(L, 1);
-    const bool isPlayer = unit && (std::strcmp(unit, "player") == 0);
-    lua_pushboolean(L, (isPlayer && gh && gh->isInVehicle()) ? 1 : 0);
+    const uint64_t guid = resolveUnitArgGuid(L, gh);
+    if (gh && guid && (gh->vehicleRoster().seatState(guid) == 3 || outOfViewInVehicle(gh, guid)))
+        lua_pushnumber(L, 1.0);
+    else lua_pushnil(L);
     return 1;
 }
-static int lua_UnitControllingVehicle(lua_State* L) { return luaReturnFalse(L); }
+/// UnitControllingVehicle(unit): seated, and charming the vehicle it is seated
+/// in - its UNIT_FIELD_CHARM its transport.
+static uint64_t guidField(game::GameHandler* gh, uint64_t unitGuid, game::UF field);
+static int lua_UnitControllingVehicle(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const uint64_t guid = resolveUnitArgGuid(L, gh);
+    bool controlling = false;
+    if (gh && guid && gh->vehicleRoster().seatState(guid) == 3) {
+        if (const auto p = gh->vehicleRoster().passenger(guid)) {
+            controlling = guidField(gh, guid, game::UF::UNIT_FIELD_CHARM) == p->vehicleGuid;
+        }
+    }
+    lua_pushboolean(L, controlling ? 1 : 0);
+    return 1;
+}
+/// UnitInVehicleControlSeat(unit): its seat's Flags 0x800.
+static int lua_UnitInVehicleControlSeat(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const uint64_t guid = resolveUnitArgGuid(L, gh);
+    const game::vehicle::SeatRecord* seat = gh && guid ? gh->vehicleRoster().seatOf(guid) : nullptr;
+    lua_pushboolean(L, seat && (seat->flags & 0x800) != 0 ? 1 : 0);
+    return 1;
+}
+/// UnitVehicleSkin(unit): its seat's UiSkin, "Natural" or "Mechanical", "" past
+/// them, nothing without a seat.
+static int lua_UnitVehicleSkin(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const uint64_t guid = resolveUnitArgGuid(L, gh);
+    const game::vehicle::SeatRecord* seat = gh && guid ? gh->vehicleRoster().seatOf(guid) : nullptr;
+    if (!seat) return 0;
+    static constexpr const char* kSkins[2] = {"Natural", "Mechanical"};
+    lua_pushstring(L, seat->uiSkin < 2 ? kSkins[seat->uiSkin] : "");
+    return 1;
+}
 /// The guid held in a two-word unit field, or zero.
 ///
 /// Absent on an expansion whose table does not name the field, which is every
@@ -1081,182 +1756,337 @@ static uint64_t guidField(game::GameHandler* gh, uint64_t unitGuid, game::UF fie
 /// UNIT_FIELD_CHARM names what it controls, and it was not read because the
 /// field was not in the table. Both these answered a flat false and said so.
 static int lua_UnitIsPossessed(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    const char* uid = luaL_optstring(L, 1, "player");
-    const uint64_t guid = gh ? resolveUnitGuid(gh, uid) : 0;
-    lua_pushboolean(L, guidField(gh, guid, game::UF::UNIT_FIELD_CHARM) != 0);
+    // UNIT_FLAG_POSSESSED (0x01000000) on the unit.
+    auto* unit = lua_isstring(L, 1) ? resolveUnit(L, lua_tostring(L, 1)) : nullptr;
+    luaPushOneOrNil(L, unit && (unit->getField(game::fieldIndex(game::UF::UNIT_FIELD_FLAGS)) & 0x01000000u));
     return 1;
 }
 
 /// Whether something else is driving this unit - the other end of the same
 /// relationship, in UNIT_FIELD_CHARMEDBY.
 ///
-/// ToggleGameMenu reads it on every Escape that clears a target:
-/// `ClearTarget() and (not UnitIsCharmed("player"))`.
+/// Bound rather than left out because ToggleGameMenu reads it, and it used to
+/// survive there only by a short circuit: `ClearTarget() and (not
+/// UnitIsCharmed(...))` never reaches the second half because ClearTarget
+/// returns nothing. That is a fact about a neighbouring binding's return
+/// count, not about this one, and pressing Escape is not where anyone wants to
+/// find that out.
 static int lua_UnitIsCharmed(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const char* uid = luaL_optstring(L, 1, "player");
+    const char* uid = luaL_optstring(L, 1, "");
     const uint64_t guid = gh ? resolveUnitGuid(gh, uid) : 0;
-    lua_pushboolean(L, guidField(gh, guid, game::UF::UNIT_FIELD_CHARMEDBY) != 0);
+    luaPushOneOrNil(L, guidField(gh, guid, game::UF::UNIT_FIELD_CHARMEDBY) != 0);
     return 1;
 }
-static int lua_UnitIsTalking(lua_State* L) { return luaReturnFalse(L); }
-static int lua_UnitInBattleground(lua_State* L) { return luaReturnNil(L); }
-
-/// True for a unit in the player's own group, and for its pet. The party
-/// frames use this to decide whether a unit is one of ours at all.
-static int lua_UnitPlayerOrPetInParty(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "player");
+/// Whether this unit is driving something.
+///
+/// The pair it reads is UNIT_FIELD_CHARM, and when that pair is empty
+/// UNIT_FIELD_SUMMON - the same charm-or-summon pair the reaction code and
+/// lua_UnitPlayerOrPetInParty walk. A unit with either naming something answers
+/// **1.0**; anything else answers nil, and false is not an answer this binding
+/// gives. The argument has no default either: the client reads it as a string
+/// that is nil when absent, which resolves to no unit and lands on that nil.
+///
+/// The three places it is reached from are the OnCancel of each resurrect
+/// popup (staticpopup.lua:1205,1231,1255): declining a raise re-opens the death
+/// dialog unless the player is controlling something - and a hunter whose pet is
+/// still fighting is, as is a passenger, whose CHARM names the transport (see
+/// the vehicle note above). Answering false here, as this row did, re-opened the
+/// death dialog for exactly those players.
+static int lua_UnitIsControlling(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
-    std::string uidStr(uid);
-    toLowerInPlace(uidStr);
-    // "partypet2" asks about party member 2's pet, and the answer is whatever
-    // holds for the member.
-    const size_t petPos = uidStr.find("pet");
-    if (petPos != std::string::npos) uidStr.erase(petPos, 3);
-    if (uidStr.empty() || uidStr == "player") {
-        lua_pushboolean(L, gh->isInGroup());
+    const char* uid = luaL_optstring(L, 1, "");
+    const uint64_t guid = gh ? resolveUnitGuid(gh, uid) : 0;
+    uint64_t driven = guidField(gh, guid, game::UF::UNIT_FIELD_CHARM);
+    if (!driven) driven = guidField(gh, guid, game::UF::UNIT_FIELD_SUMMON);
+    if (driven) lua_pushnumber(L, 1.0);
+    else lua_pushnil(L);
+    return 1;
+}
+// UnitIsTalking(unit): nothing without a unit name (lua_isstring), else nil -
+// nobody talks without voice chat.
+static int lua_UnitIsTalking(lua_State* L) {
+    if (!lua_isstring(L, 1)) return 0;
+    return luaReturnNil(L);
+}
+// UnitInBattleground(unit) → the unit's place in the battle's scoreboard, from
+// 0, while the player is in a battleground or an arena (instance type 3 or 4);
+// nil otherwise.
+static int lua_UnitInBattleground(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const char* uid = lua_tostring(L, 1);
+    if (!gh || !uid) return luaReturnNil(L);
+    std::string unit(uid);
+    toLowerInPlace(unit);
+    const uint64_t guid = resolveUnitGuid(gh, unit);
+    const int type = gh->currentMapInstanceType();
+    const auto* board = gh->getBgScoreboard();
+    if (guid == 0 || !board || (type != 3 && type != 4)) return luaReturnNil(L);
+    for (size_t i = 0; i < board->players.size(); ++i) {
+        if (board->players[i].guid != guid) continue;
+        lua_pushnumber(L, static_cast<double>(i));
         return 1;
     }
-    uint64_t guid = resolveUnitGuid(gh, uidStr);
-    if (guid == 0) { return luaReturnFalse(L); }
-    const auto& pd = gh->getPartyData();
-    bool found = false;
-    for (const auto& m : pd.members) {
-        if (m.guid == guid) { found = true; break; }
-    }
-    lua_pushboolean(L, found);
-    return 1;
+    return luaReturnNil(L);
 }
 
+// UnitPlayerOrPetInParty(unit): one of the four in the party slots - not the
+// player - or what one of them charms, else its summon; of one out of view the
+// pet the group's stats name.
+static int lua_UnitPlayerOrPetInParty(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const uint64_t guid = namedUnitGuid(L, gh);
+    if (guid == 0) { return luaReturnNil(L); }
+    for (int slot = 1; slot <= 4; ++slot) {
+        const uint64_t member = game::partySlotGuid(gh->getPartyData(), gh->getPlayerGuid(), slot);
+        if (member != 0 && (member == guid || resolveUnitGuid(gh, "partypet" + std::to_string(slot)) == guid)) {
+            lua_pushnumber(L, 1.0);
+            return 1;
+        }
+    }
+    return luaReturnNil(L);
+}
+
+// UnitPlayerOrPetInRaid(unit): the same of the raid's roster, the player among
+// it.
 static int lua_UnitPlayerOrPetInRaid(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh || !game::groupIsRaid(gh->getPartyData().groupType)) { return luaReturnFalse(L); }
-    return lua_UnitPlayerOrPetInParty(L);
+    const uint64_t guid = namedUnitGuid(L, gh);
+    if (guid == 0 || !game::groupIsRaid(gh->getPartyData().groupType)) { return luaReturnNil(L); }
+    for (int n = 1; n <= 40; ++n) {
+        const std::string number = std::to_string(n);
+        const uint64_t member = resolveUnitGuid(gh, "raid" + number);
+        if (member != 0 && (member == guid || resolveUnitGuid(gh, "raidpet" + number) == guid)) {
+            lua_pushnumber(L, 1.0);
+            return 1;
+        }
+    }
+    return luaReturnNil(L);
 }
 
-/// Talent points, and the two the interface actually reads: unspent points and
-/// the total spent. The micro button flashes on the first.
-// UnitCharacterPoints(unit) → talent points, primary professions still learnable
+// UnitCharacterPoints(unit) → the two points fields, talent points then skill points
 //
-// Two values. The trainer's confirmation reads the second bare -
-// `if ( cp2 < MAX_LEARNABLE_PROFESSIONS )` - to decide whether it is offering a
-// first profession or a second, so returning one value made confirming a
-// profession an error rather than a question.
-//
-// Two is the limit, and a primary profession is category 11 in SkillLine.dbc,
-// which is the same test isProfessionSpell uses rather than a second opinion
-// about what counts.
+/// The client answers nothing but two dwords of the player's own field blob:
+/// 0xda0 and 0xda4, the pair the client's descriptor table names
+/// PLAYER_CHARACTER_POINTS1 and PLAYER_CHARACTER_POINTS2 and the client puts one
+/// eight-byte watch over (see the watcher in entity_controller, which is the
+/// only thing in the client that raises CHARACTER_POINTS_CHANGED). Both are read
+/// through the extended-field pointer at object+0x1008 as **signed** ints -
+/// `*(int *)` - and pushed as numbers, and the loop runs `0xda0 → < 0xda8`, so
+/// there are always exactly two values once the argument test is passed.
+///
+/// Two tests decide whether either is anything but 0: the unit has to be
+/// player-typed - OBJECT_FIELD_TYPE's 0x10 bit - and its guid,
+/// the qword at the head of that same object blob, has to be the local player's.
+/// A player who is not the local player fails the second test and reads 0 for
+/// each value on its own; anything else fails the first and skips the loop, and
+/// both answers are the same two zeroes.
+///
+/// With no argument at all the client prints "Usage: UnitCharacterPoints(
+/// \"unit\")" and leaves **no** values on the stack, as with the other unit
+/// calls that have no default.
+///
+/// WoWee answered this from two of its own tallies: the talent store the talent
+/// packet fills, and a count of primary professions still learnable
+/// (SkillLine.category 11 against a limit of two). The second is not a field at
+/// all, and the first is the wrong one of two stores the client keeps apart -
+/// the packet feeds its talent frame, the fields feed this call. Both readers
+/// of the second value inside WoWee already disagreed with each other:
+/// GameHandler::getSkillPoints (game_handler_skill_ups.cpp:22) answers that
+/// same 0xda4 dword, and GetAdjustedSkillPoints - which
+/// reads the field here and subtracts the pending trainer cost - subtracts the
+/// pending cost from *that*, so the skill window's bar and the number beside it
+/// came from the field while the call above them came from a tally. What the
+/// profession limit was wanted for is blizzard_trainerui.lua:29, `if ( cp2 <
+/// MAX_LEARNABLE_PROFESSIONS)` picking between PROFESSION_CONFIRMATION1 and 2;
+/// MAX_LEARNABLE_PROFESSIONS is 2, and the tally sat in the same range as a
+/// field the realm sends, which is why the confirmation never looked wrong.
+/// chatframe.lua:2607 is the other reader of the second value, printing
+/// LEVEL_UP_SKILL_POINTS with it after the event says points were gained - the
+/// field again, and the same one the watcher named in its second argument.
 static int lua_UnitCharacterPoints(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "player");
+    const char* name = lua_tostring(L, 1);
+    if (!name) return 0;  // the client's usage line: no values at all
     auto* gh = getGameHandler(L);
-    std::string uidStr(uid);
-    toLowerInPlace(uidStr);
-    if (!gh || uidStr != "player") { lua_pushinteger(L, 0); lua_pushinteger(L, 0); return 2; }
 
-    constexpr int kMaxPrimaryProfessions = 2;
-    int known = 0;
-    for (const auto& [skillId, skill] : gh->getPlayerSkills()) {
-        (void)skill;
-        if (gh->getSkillCategory(skillId) == 11) ++known;
+    uint32_t talentPoints = 0;
+    uint32_t skillPoints = 0;
+    if (gh) {
+        std::string uid(name);
+        toLowerInPlace(uid);
+        const uint64_t who = resolveUnitGuid(gh, uid);
+        // The local player, and player-typed: both tests, one answer.  A name
+        // that resolves to another player gets past the first and fails the
+        // second, which is the same pair of zeroes either way.
+        if (who != 0 && who == gh->getPlayerGuid()) {
+            if (auto* unit = resolveUnit(L, name)) {
+                if (const uint16_t idx = game::fieldIndex(game::UF::PLAYER_CHARACTER_POINTS1);
+                    idx != 0xFFFF)
+                    talentPoints = unit->getField(idx);
+                if (const uint16_t idx = game::fieldIndex(game::UF::PLAYER_CHARACTER_POINTS2);
+                    idx != 0xFFFF)
+                    skillPoints = unit->getField(idx);
+            }
+        }
     }
-    lua_pushinteger(L, static_cast<lua_Integer>(gh->getUnspentTalentPoints()));
-    lua_pushinteger(L, std::max(0, kMaxPrimaryProfessions - known));
+    // Signed, as the client reads them: a negative points value is a real
+    // number there, not a wrapped one.
+    lua_pushinteger(L, static_cast<lua_Integer>(static_cast<int32_t>(talentPoints)));
+    lua_pushinteger(L, static_cast<lua_Integer>(static_cast<int32_t>(skillPoints)));
     return 2;
 }
 
 static int lua_PetHasActionBar(lua_State* L) {
     auto* gh = getGameHandler(L);
-    lua_pushboolean(L, gh && gh->hasPet());
+    luaPushOneOrNil(L, gh && gh->petHasActionBar());
     return 1;
 }
 static int lua_PetCanBeDismissed(lua_State* L) {
+    // 1, except for the player's own summon whose creature template has type
+    // flag 0x20.
     auto* gh = getGameHandler(L);
-    lua_pushboolean(L, gh && gh->hasPet());
+    const auto pet = gh && gh->hasPet() ? gh->getEntityManager().getEntity(gh->getPetGuid()) : nullptr;
+    bool can = true;
+    if (pet && pet->getType() == game::ObjectType::UNIT) {
+        const auto* unit = static_cast<const game::Unit*>(pet.get());
+        const uint16_t lo = game::fieldIndex(game::UF::UNIT_FIELD_SUMMONEDBY_LO);
+        const uint16_t hi = game::fieldIndex(game::UF::UNIT_FIELD_SUMMONEDBY_HI);
+        const uint64_t summoner = (lo != 0xFFFF && hi != 0xFFFF)
+            ? (static_cast<uint64_t>(pet->getField(hi)) << 32) | pet->getField(lo) : 0;
+        if (summoner == gh->getPlayerGuid()) {
+            const auto& cache = gh->getCreatureInfoCache();
+            const auto it = cache.find(unit->getEntry());
+            if (it != cache.end() && (it->second.typeFlags & 0x20u)) can = false;
+        }
+    }
+    luaPushOneOrNil(L, can);
     return 1;
 }
-// Abandoning is for a hunter's pet, and the server says which pets those are:
-// UNIT_FIELD_BYTES_2 byte 2 carries UNIT_CAN_BE_ABANDONED (0x02) on them and on
-// no other. The pet menu offers Rename, Abandon and the pet paperdoll on it.
+// Abandoning is a hunter's pet, and nothing here knows which kind it has yet.
+// PetCanBeAbandoned: 1 for a pet the player summoned (UNIT_FIELD_SUMMONEDBY)
+// whose UNIT_FIELD_BYTES_2 third byte carries UNIT_CAN_BE_ABANDONED (0x2); nil
+// otherwise.
 static int lua_PetCanBeAbandoned(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const uint64_t pet = gh ? gh->getPetGuid() : 0;
-    auto entity = pet ? gh->getEntityManager().getEntity(pet) : nullptr;
-    constexpr uint32_t kCanBeAbandoned = 0x02;
-    const uint32_t bytes2 = entity ? entity->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_2)) : 0;
-    lua_pushboolean(L, ((bytes2 >> 16) & kCanBeAbandoned) != 0);
-    return 1;
+    auto pet = gh && gh->getPetGuid() ? gh->getEntityManager().getEntity(gh->getPetGuid()) : nullptr;
+    if (pet) {
+        const uint16_t lo = game::fieldIndex(game::UF::UNIT_FIELD_SUMMONEDBY_LO);
+        const uint16_t hi = game::fieldIndex(game::UF::UNIT_FIELD_SUMMONEDBY_HI);
+        const uint16_t b2 = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_2);
+        const uint64_t summoner = lo == 0xFFFF || hi == 0xFFFF ? 0
+            : pet->getField(lo) | (static_cast<uint64_t>(pet->getField(hi)) << 32);
+        const uint32_t bytes2 = b2 == 0xFFFF ? 0 : pet->getField(b2);
+        if (summoner == gh->getPlayerGuid() && ((bytes2 >> 16) & 0x2u) != 0) {
+            lua_pushnumber(L, 1);
+            return 1;
+        }
+    }
+    return luaReturnNil(L);
 }
 
+// InCombatLockdown: 1 while the combat-lockdown flag is clear, nil otherwise. Not the
+// same question as being in combat: the lockdown starts only once
+// PLAYER_REGEN_DISABLED has been heard and ends before PLAYER_REGEN_ENABLED
+// goes out (see LuaEngine::fireEvent).
 static int lua_InCombatLockdown(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    lua_pushboolean(L, gh && gh->isInCombat());
+    if (taint::combatLockdown()) lua_pushnumber(L, 1);
+    else lua_pushnil(L);
     return 1;
 }
 
 static int lua_IsMounted(lua_State* L) {
     auto* gh = getGameHandler(L);
-    lua_pushboolean(L, gh && gh->isMounted());
+    luaPushOneOrNil(L, gh && gh->isMounted());
     return 1;
 }
 
+// IsFlying: the FLYING movement flag (0x2000000) alone - not CAN_FLY with it -
+// of the player, or, while the player sits in a vehicle (its vehicle record's
+// state 3, as UnitInVehicle), of that vehicle; a vehicle not in sight answers
+// nil. Read off the player while seated, a passenger on a flying drake was
+// never flying.
 static int lua_IsFlying(lua_State* L) {
     auto* gh = getGameHandler(L);
-    lua_pushboolean(L, gh && gh->isPlayerFlying());
+    bool flying = false;
+    if (gh) {
+        constexpr uint32_t kFlying = static_cast<uint32_t>(game::MovementFlags::FLYING);
+        const uint64_t player = gh->getPlayerGuid();
+        if (gh->vehicleRoster().seatState(player) == 3) {
+            const auto p = gh->vehicleRoster().passenger(player);
+            const uint64_t vehicle = p ? p->vehicleGuid : 0;
+            if (vehicle != 0 && vehicle == gh->activeMover()) {
+                flying = (gh->getMovementInfo().flags & kFlying) != 0;
+            } else if (const auto e = vehicle ? gh->getEntityManager().getEntity(vehicle) : nullptr) {
+                flying = (e->getReportedMoveFlags() & kFlying) != 0;
+            }
+        } else {
+            flying = (gh->playerMovementInfo().flags & kFlying) != 0;
+        }
+    }
+    luaPushOneOrNil(L, flying);
     return 1;
 }
 
 static int lua_IsSwimming(lua_State* L) {
     auto* gh = getGameHandler(L);
-    lua_pushboolean(L, gh && gh->isSwimming());
+    luaPushOneOrNil(L, gh && gh->isSwimming());
     return 1;
 }
 
 static int lua_IsResting(lua_State* L) {
     auto* gh = getGameHandler(L);
-    lua_pushboolean(L, gh && gh->isPlayerResting());
+    luaPushOneOrNil(L, gh && gh->isPlayerResting());
     return 1;
 }
 
+// IsFalling -> 1 while the player falls, else nil: the FALLING flag (0x1000)
+// without ROOT (0x800). It tested 0x2000, FALLINGFAR, which a jump never sets,
+// so it answered false through every jump and fall this client made.
 static int lua_IsFalling(lua_State* L) {
     auto* gh = getGameHandler(L);
-    // Check FALLING movement flag
-    if (!gh) { return luaReturnFalse(L); }
-    const auto& mi = gh->getMovementInfo();
-    lua_pushboolean(L, (mi.flags & 0x2000) != 0); // MOVEFLAG_FALLING = 0x2000
+    if (gh && game::isFallingForInterface(gh->getMovementInfo().flags)) lua_pushnumber(L, 1.0);
+    else lua_pushnil(L);
     return 1;
 }
 
+/// IsStealthed: the player's own UNIT_FIELD_BYTES_1 third byte, 0x2. The client
+/// names no spell and takes no unit argument - it asks the local player's
+/// field, because stealth is the server's to
+/// say: the client watches that same bit. Reading it here rather than matching
+/// Stealth (1784), Prowl (5215) and their ranks against the player's auras also
+/// keeps the answer the server's: a stealth the server took away by the field
+/// is gone here the moment it is gone, and a spell this list did not know - any
+/// disguise the list never carried - did not have to be added to it. 1 or nil,
+/// as the client's binding returns.
 static int lua_IsStealthed(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
-    // Check for stealth auras (aura flags bit 0x40 = is harmful, stealth is a buff)
-    // WoW detects stealth via unit flags: UNIT_FLAG_IMMUNE (0x02) or specific aura IDs
-    // Simplified: check player auras for known stealth spell IDs
-    bool stealthed = false;
-    for (const auto& a : gh->getPlayerAuras()) {
-        if (a.isEmpty() || a.spellId == 0) continue;
-        // Common stealth IDs: 1784 (Stealth), 5215 (Prowl), 66 (Invisibility)
-        if (a.spellId == 1784 || a.spellId == 5215 || a.spellId == 66 ||
-            a.spellId == 1785 || a.spellId == 1786 || a.spellId == 1787 ||
-            a.spellId == 11305 || a.spellId == 11306) {
-            stealthed = true;
-            break;
-        }
-    }
-    lua_pushboolean(L, stealthed);
+    const game::Unit* player = gh ? gh->getUnitByGuid(gh->getPlayerGuid()) : nullptr;
+    const uint8_t visibility = player ? player->getVisibilityFlags() : 0;
+    if ((visibility & 0x2) != 0) lua_pushnumber(L, 1); else lua_pushnil(L);
     return 1;
 }
 
 static int lua_GetUnitSpeed(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetUnitSpeed(\"unit\")");
+    // The unit's current speed from its movement state, 0 standing - any
+    // unit (the unit's current speed, +0x8c).
     auto* gh = getGameHandler(L);
-    const char* uid = luaL_optstring(L, 1, "player");
-    if (!gh || std::string(uid) != "player") {
-        lua_pushnumber(L, 0);
-        return 1;
+    std::string uid(lua_tostring(L, 1));
+    toLowerInPlace(uid);
+    const uint64_t guid = gh ? resolveUnitGuid(gh, uid) : 0;
+    const auto e = guid ? gh->getEntityManager().getEntity(guid) : nullptr;
+    if (!e) { lua_pushnumber(L, 0); return 1; }
+    uint32_t flags = e->getReportedMoveFlags();
+    game::MovementSpeeds speeds = e->getMovementSpeeds();
+    if (guid == gh->getPlayerGuid()) {
+        flags = gh->getMovementInfo().flags;
+        speeds.run = gh->getServerRunSpeed();
+        speeds.walk = gh->getServerWalkSpeed();
+        speeds.runBack = gh->getServerRunBackSpeed();
+        speeds.swim = gh->getServerSwimSpeed();
+        speeds.flight = gh->getServerFlightSpeed();
     }
-    lua_pushnumber(L, gh->getServerRunSpeed());
+    lua_pushnumber(L, game::Entity::speedForFlags(speeds, flags));
     return 1;
 }
 
@@ -1265,6 +2095,7 @@ static int lua_GetUnitSpeed(lua_State* L) {
 
 
 static int lua_UnitXP(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitXP(\"unit\")");
     const char* uid = luaL_optstring(L, 1, "player");
     auto* gh = getGameHandler(L);
     if (!gh) { return luaReturnZero(L); }
@@ -1276,48 +2107,89 @@ static int lua_UnitXP(lua_State* L) {
 }
 
 static int lua_UnitXPMax(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "player");
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitXPMax(\"unit\")");
+    // The active player's PLAYER_NEXT_LEVEL_XP as it is (0 at the cap), 0 for
+    // any other unit - T389.
     auto* gh = getGameHandler(L);
-    if (!gh) { lua_pushnumber(L, 1); return 1; }
-    std::string u(uid);
+    std::string u(lua_tostring(L, 1));
     toLowerInPlace(u);
-    if (u == "player") {
-        uint32_t nlxp = gh->getPlayerNextLevelXp();
-        lua_pushnumber(L, nlxp > 0 ? nlxp : 1);
-    } else {
-        lua_pushnumber(L, 1);
-    }
+    const bool me = gh && gh->getPlayerGuid() != 0 && resolveUnitGuid(gh, u) == gh->getPlayerGuid();
+    lua_pushnumber(L, me ? gh->getPlayerNextLevelXp() : 0);
     return 1;
 }
 
-// GetXPExhaustion() → rested XP pool remaining (nil if none)
+/// An Exhaustion.dbc row: its name, localized, and its experience factor.
+struct ExhaustionRow { bool found = false; std::string name; float factor = 1.0f; };
+static ExhaustionRow exhaustionRow(game::GameHandler* gh, int id) {
+    static std::unordered_map<int, ExhaustionRow> rows;
+    static bool loaded = false;
+    if (!loaded) {
+        auto* am = gh ? gh->services().assetManager : nullptr;
+        if (am && am->isInitialized()) {
+            loaded = true;
+            if (auto dbc = am->loadDBC("Exhaustion.dbc"); dbc && dbc->isLoaded()) {
+                // ID, XP, Factor, OutdoorHours, InnHours, Name_lang.
+                for (uint32_t i = 0; i < dbc->getRecordCount(); ++i) {
+                    ExhaustionRow r;
+                    r.found = true;
+                    r.factor = dbc->getFloat(i, 2);
+                    r.name = dbc->getString(i, 5);
+                    rows[static_cast<int>(dbc->getUInt32(i, 0))] = std::move(r);
+                }
+            }
+        }
+    }
+    auto it = rows.find(id);
+    return it == rows.end() ? ExhaustionRow{} : it->second;
+}
+
+/// GetXPExhaustion: only while the rest state is rested (1), the
+/// rested-experience field times the rested row's factor; nil otherwise.
 static int lua_GetXPExhaustion(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnNil(L); }
-    uint32_t rested = gh->getPlayerRestedXp();
-    if (rested > 0) lua_pushnumber(L, rested);
-    else lua_pushnil(L);
+    if (!gh || gh->getPlayerRestState() != 1) { return luaReturnNil(L); }
+    const ExhaustionRow rested = exhaustionRow(gh, 1);
+    lua_pushnumber(L, static_cast<double>(gh->getPlayerRestedXp()) *
+                          static_cast<double>(rested.found ? rested.factor : 1.0f));
     return 1;
 }
 
 /// GetWatchedFactionInfo() → name, standingID, barMin, barMax, barValue.
 ///
 /// The reputation bar under the experience bar, which draws nothing at all
-/// without this. Returns nothing when no faction is being watched, which is
-/// what MainMenuBar_UpdateExperienceBars checks for before showing the bar.
+/// without this.
 ///
-/// The bounds are the rank's own, not the whole scale: WoW's bar fills from
-/// the bottom of the current rank to the top of it, so a character halfway
-/// through Honored shows a half-full bar rather than one two-thirds along.
+/// Five answers, and nil plus four zeros when nothing is watched: that is what
+/// the client pushes on both paths, and reputationframe.lua:324 names five.
+///
+/// Which faction that is comes from the realm - PLAYER_FIELD_WATCHED_FACTION
+/// INDEX holds a reputation list index, which the client bounds to 0..0x7f and
+/// turns into a faction, so the choice survives a relog and travels with the
+/// character.  It is not a local selection, and nothing here picks one.
+///
+/// The bounds are the rank's own, not the whole scale: WoW's bar fills from the
+/// bottom of the current rank to the top of it, so a character halfway through
+/// Honored shows a half-full bar rather than one two-thirds along. Those bounds
+/// are the client's own nine - -42000, -6000, -3000, 0, 3000, 9000, 21000,
+/// 42000, 43000 - read as min[i] and max[i] of one array, which is why the two
+/// look four bytes apart.
 static int lua_GetWatchedFactionInfo(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) return 0;
-    const uint32_t factionId = gh->getWatchedFactionId();
-    if (factionId == 0) return 0;
-    const auto& standings = gh->getFactionStandings();
-    auto it = standings.find(factionId);
-    if (it == standings.end()) return 0;
-    const int32_t standing = it->second;
+    const uint32_t factionId = gh ? gh->getWatchedFactionId() : 0u;
+    int32_t standing = 0;
+    bool watched = false;
+    if (gh && factionId != 0) {
+        const auto& standings = gh->getFactionStandings();
+        if (auto it = standings.find(factionId); it != standings.end()) {
+            standing = it->second;
+            watched = true;
+        }
+    }
+    if (!watched) {
+        lua_pushnil(L);
+        for (int i = 0; i < 4; ++i) lua_pushnumber(L, 0);
+        return 5;
+    }
 
     // Blizzard's own thresholds, and the standing id that goes with each. Hated
     // is 1 and Exalted is 8, which is what the interface indexes FACTION_BAR_
@@ -1336,8 +2208,9 @@ static int lua_GetWatchedFactionInfo(lua_State* L) {
     lua_pushnumber(L, kRanks[rank].min);
     lua_pushnumber(L, kRanks[rank].max);
     lua_pushnumber(L, standing);
-    lua_pushnumber(L, factionId);
-    return 6;
+    // Five, as the client's are: the faction id is not one of its answers, and
+    // the interface gets the id it asked for back from GetSelectedFaction.
+    return 5;
 }
 
 /// GetNumBagSlots() → the four bags beside the backpack. A constant in every
@@ -1348,10 +2221,7 @@ static int lua_GetNumBagSlots(lua_State* L) {
     return 1;
 }
 
-/// GetMirrorTimerProgress(timer) → milliseconds left on breath, fatigue or
-/// feign death. None of the three is tracked yet, and the honest answer is
-/// zero rather than a stub that reads as a timer running.
-/// GetMirrorTimerProgress(timer) → milliseconds left on that timer.
+/// GetMirrorTimerProgress(timer) → the timer's value now, in milliseconds.
 ///
 /// It answered a constant zero, and MirrorTimerFrame_OnUpdate divides it by a
 /// thousand and calls SetValue with the result on every frame - so the breath
@@ -1361,15 +2231,18 @@ static int lua_GetNumBagSlots(lua_State* L) {
 /// Named, not numbered: WoW passes the timer's name through the event and
 /// FrameXML hands the same string back here.
 static int lua_GetMirrorTimerProgress(lua_State* L) {
+    // Whose usage line names GetMirrorTimerInfo. The name is matched whole and
+    // in any case.
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetMirrorTimerInfo(\"timer\")");
+    const char* name = lua_tostring(L, 1);
+    int type = 0;
+    while (type < 3 && !sameTypeName(name, game::GameHandler::kMirrorTimerNames[type])) ++type;
+    if (type >= 3) return luaL_error(L, "ERROR: Invalid timer (Ex: \"BREATH\"");
     auto* gh = getGameHandler(L);
-    std::string name(luaL_optstring(L, 1, ""));
-    toLowerInPlace(name);
-    int type = -1;
-    if (name == "exhaustion") type = 0;
-    else if (name == "breath") type = 1;
-    else if (name == "death") type = 2;
-    if (!gh || type < 0) { lua_pushnumber(L, 0); return 1; }
-    lua_pushnumber(L, gh->getMirrorTimer(type).value);
+    if (!gh) { lua_pushnumber(L, 0); return 1; }
+    // (now - start) * scale + value, unclamped and with no regard for a pause.
+    const auto& t = gh->getMirrorTimer(type);
+    lua_pushnumber(L, static_cast<double>(t.progress(std::llround(luaGetTimeNow() * 1000.0))));
     return 1;
 }
 
@@ -1392,37 +2265,93 @@ static int lua_GetTimeToWellRested(lua_State* L) {
 // The server sends most of what these want; where it does not, the honest
 // answer is a zero of the right shape rather than nothing.
 
-/// UnitAttackPower(unit) → base, positive buff, negative buff.
-///
-/// The server sends one effective number, not the three parts, so it is
-/// reported as all base and no buffs. The sheet adds them together, which
-/// gives the right total either way.
-static int lua_UnitAttackPower(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    // Whose. PaperDollFrame_SetAttackPower is shared and the pet tab calls it
-    // with "Pet", so the pet's line showed the hunter's attack power.
-    std::string who(luaL_optstring(L, 1, "player"));
-    toLowerInPlace(who);
-    if (who == "pet") {
-        const int32_t petAp = gh ? gh->getPetAttackPower() : 0;
-        lua_pushnumber(L, petAp > 0 ? petAp : 0);
-        lua_pushnumber(L, 0);
-        lua_pushnumber(L, 0);
-        return 3;
-    }
-    const int32_t ap = gh ? gh->getMeleeAttackPower() : -1;
-    lua_pushnumber(L, ap > 0 ? ap : 0);
-    lua_pushnumber(L, 0);
-    lua_pushnumber(L, 0);
+/// The three attack-power answers the client works out for itself: each one is
+/// (multiplier + 1) times a field, with the mods dword split into its two
+/// signed halves for the positive and the negative buff. Rounded to a whole
+/// number, because that is what the client casts to before pushing. A mod or
+/// multiplier field the expansion does not name reads as no mod, which leaves
+/// the base alone.
+struct AttackPowerAnswer {
+    long long base = 0, positive = 0, negative = 0;
+};
+static AttackPowerAnswer attackPowerAnswer(game::Unit* unit, game::UF baseField,
+                                           game::UF modsField, game::UF multField) {
+    const uint16_t baseIdx = game::fieldIndex(baseField);
+    const uint16_t modsIdx = game::fieldIndex(modsField);
+    const uint16_t multIdx = game::fieldIndex(multField);
+    if (!unit || baseIdx == 0xFFFF) return {};
+    const uint32_t mods = (modsIdx == 0xFFFF) ? 0u : unit->getField(modsIdx);
+    const double scale = (multIdx == 0xFFFF)
+                             ? 1.0
+                             : static_cast<double>(std::bit_cast<float>(unit->getField(multIdx))) + 1.0;
+    return {
+        std::llround(scale * static_cast<int32_t>(unit->getField(baseIdx))),
+        std::llround(scale * static_cast<int16_t>(mods & 0xFFFF)),
+        std::llround(scale * static_cast<int16_t>(mods >> 16)),
+    };
+}
+static int pushAttackPower(lua_State* L, const AttackPowerAnswer& a) {
+    lua_pushnumber(L, static_cast<double>(a.base));
+    lua_pushnumber(L, static_cast<double>(a.positive));
+    lua_pushnumber(L, static_cast<double>(a.negative));
     return 3;
 }
-static int lua_UnitRangedAttackPower(lua_State* L) {
+
+/// UnitAttackPower(unit) → base, positive buff, negative buff.
+///
+/// Three fields answer this and the client does the arithmetic itself: the
+/// client takes the attack power at 123, the mods dword at 124 - one field
+/// holding two signed halves, positive low and negative high - and a float
+/// multiplier at 125, then multiplies all three answers by (1 + multiplier).
+/// WoWee had the base alone, so it claimed there were no buffs when the realm
+/// had just named them, and an aura that writes the multiplier field - the
+/// fraction-of-attack-power kind rather than the flat kind - left the sheet
+/// quoting the unscaled figure.
+///
+/// The client answers for any unit: the client tests OBJECT_FIELD_TYPE &
+/// TYPEMASK_UNIT (bit 3 of the object's type field), not a unit flag, and a
+/// creature's attack power simply arrives as zero. PaperDollFrame_SetAttackPower is
+/// shared and the pet tab calls it with "pet", which is how the pet's line came to
+/// print its owner's attack power - the binding knew only the player's number and
+/// the handler's cached pet figure, and the cache is left here as the answer for a
+/// pet whose entity this cannot reach.
+static int lua_UnitAttackPower(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitAttackPower(\"unit\")");
     auto* gh = getGameHandler(L);
-    const int32_t ap = gh ? gh->getRangedAttackPower() : -1;
-    lua_pushnumber(L, ap > 0 ? ap : 0);
-    lua_pushnumber(L, 0);
-    lua_pushnumber(L, 0);
-    return 3;
+    std::string who(luaL_optstring(L, 1, "player"));
+    toLowerInPlace(who);
+    auto* unit = resolveUnit(L, who.c_str());
+    if (unit) {
+        return pushAttackPower(L, attackPowerAnswer(unit, game::UF::UNIT_FIELD_ATTACK_POWER,
+                                                    game::UF::UNIT_FIELD_ATTACK_POWER_MODS,
+                                                    game::UF::UNIT_FIELD_ATTACK_POWER_MULTIPLIER));
+    }
+    const int32_t ap = who == "pet" ? (gh ? gh->getPetAttackPower() : 0)
+                                    : (gh ? gh->getMeleeAttackPower() : 0);
+    return pushAttackPower(L, {ap > 0 ? ap : 0, 0, 0});
+}
+
+/// UnitRangedAttackPower(unit) → base, positive buff, negative buff. The ranged
+/// twin, reading 126, 127 and 128 the same way. It used to ignore its argument
+/// altogether and answer the player's ranged attack power for whoever asked,
+/// including the pet - the pet sheet registers UNIT_RANGED_ATTACK_POWER and
+/// asks for "pet".
+static int lua_UnitRangedAttackPower(lua_State* L) {
+    // A string, else the usage line - UnitAttackPower's, the one string both
+    // share.
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitAttackPower(\"unit\")");
+    auto* gh = getGameHandler(L);
+    std::string who(luaL_optstring(L, 1, "player"));
+    toLowerInPlace(who);
+    auto* unit = resolveUnit(L, who.c_str());
+    if (unit) {
+        return pushAttackPower(L, attackPowerAnswer(
+                                      unit, game::UF::UNIT_FIELD_RANGED_ATTACK_POWER,
+                                      game::UF::UNIT_FIELD_RANGED_ATTACK_POWER_MODS,
+                                      game::UF::UNIT_FIELD_RANGED_ATTACK_POWER_MULTIPLIER));
+    }
+    const int32_t ap = gh ? gh->getRangedAttackPower() : 0;
+    return pushAttackPower(L, {ap > 0 ? ap : 0, 0, 0});
 }
 
 /// UnitDefense(unit) → base, modifier. Base defense skill is five per level -
@@ -1431,46 +2360,107 @@ static int lua_UnitRangedAttackPower(lua_State* L) {
 /// skill granted by defense rating: AzerothCore takes int32(GetRatingBonusValue(
 /// CR_DEFENSE_SKILL)) and each point is worth 0.04% avoidance. It was a flat
 /// zero, so a geared tank's defense showed only the level cap with no sign of
-/// the defence rating that pushes it to the crit-immunity threshold.
+/// the defence rating that pushes it to the crit-immunity threshold. The skill
+/// line a weapon of this subclass trains (unarmed with none), and a skill's
+/// value and modifier with a negative total clamped to zero.
+static uint32_t weaponSkillLine(const game::ItemQueryResponseData* weapon) {
+    if (!weapon || weapon->itemClass != 2) return 162;   // unarmed
+    switch (weapon->subClass) {
+        case 0: return 44;   case 1: return 172;  case 2: return 45;   case 3: return 46;
+        case 4: return 54;   case 5: return 160;  case 6: return 229;  case 7: return 43;
+        case 8: return 55;   case 10: return 136; case 13: return 473; case 15: return 173;
+        case 16: return 176; case 18: return 226; case 19: return 228;
+        default: return 162;
+    }
+}
+static void pushSkillPair(lua_State* L, game::GameHandler* gh, uint32_t line) {
+    const auto& skills = gh->getPlayerSkills();
+    const auto it = skills.find(line);
+    int base = it != skills.end() ? it->second.value : 0;
+    int mod = it != skills.end() ? it->second.bonusTemp + it->second.bonusPerm : 0;
+    if (base + mod < 0) mod = -base;
+    lua_pushnumber(L, base);
+    lua_pushnumber(L, mod);
+}
+/// The skill readers answer for the player only; anyone else is zeros.
+static bool skillUnitIsPlayer(lua_State* L, game::GameHandler* gh) {
+    std::string uid(lua_tostring(L, 1));
+    toLowerInPlace(uid);
+    return gh && resolveUnitGuid(gh, uid) == gh->getPlayerGuid() && gh->getPlayerGuid() != 0;
+}
+static const game::ItemQueryResponseData* wornWeapon(game::GameHandler* gh, game::EquipSlot slot) {
+    const auto& s = gh->getInventory().getEquipSlot(slot);
+    return s.empty() ? nullptr : gh->getItemInfo(s.item.itemId);
+}
+
 static int lua_UnitDefense(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitDefense(\"unit\")");
     auto* gh = getGameHandler(L);
-    const int level = gh ? static_cast<int>(gh->getPlayerLevel()) : 1;
-    constexpr int kCrDefenseSkill = 1;  // 0-based CombatRating enum
-    const int modifier = gh ? static_cast<int>(gh->getCombatRatingBonus(kCrDefenseSkill)) : 0;
-    lua_pushnumber(L, level * 5);
-    lua_pushnumber(L, modifier);
+    if (!skillUnitIsPlayer(L, gh)) { lua_pushnumber(L, 0); lua_pushnumber(L, 0); return 2; }
+    pushSkillPair(L, gh, 95);   // Defense
     return 2;
 }
 
-/// UnitAttackSpeed(unit) → main hand, off hand, in seconds. Nothing here
-/// tracks weapon speed yet; two seconds is a one-handed weapon and keeps the
-/// damage-per-second division that follows from dividing by zero.
-/// UnitAttackSpeed(unit) → mainHandSpeed, offHandSpeed.
+/// UnitAttackSpeed(unit) → mainHandSpeed, offHandSpeed, both in seconds.
 ///
-/// The off-hand speed is nil when nothing is in that hand, and that is what
-/// the character sheet branches on: PaperDollFrame_SetAttackSpeed does
-/// `if ( offhandSpeed )` and then prints a two-handed line. Answering a speed
-/// unconditionally claimed an off-hand weapon for everyone, and the line it
-/// then built concatenated a value nothing had filled in.
+/// The client answers this from the unit's own attack-time fields, not from a
+/// weapon it may not be carrying: the client reads the blob's speed trio -
+/// main hand +0xe0, off hand +0xe4, ranged +0xe8 - each a millisecond count it
+/// divides by 1000, and the ranged one is UNIT_FIELD_RANGEDATTACKTIME, which
+/// WoWee already reads at 64 for a ranged spell's category cooldown. Across
+/// the unit fields the blob runs six dwords behind the wire index (UnitLevel
+/// is the client reading +0xc0 for LEVEL's 54; MINDAMAGE's 70 and MAXDAMAGE's
+/// 71 sit at +0x100 and +0x104), so the pair asked for here is fields 62 and
+/// 63. Every unit carries them, which is what a cat form's 1.0 s and a pet's
+/// own swing time look like; a weapon's delay is only the number the realm
+/// wrote the field from, and answering from the weapon left every unit but the
+/// player - the pet row of the pet sheet above all - on a bare-handed 2.0 s.
+///
+/// The off-hand speed is answered only for a player
+/// whose inventory has an item in the off-hand slot (its 17th)
+/// of item class 2, a weapon - and for the active player only once it knows the
+/// Dual Wield spell. Another player's inventory is not this client's to read,
+/// so it answers nil for them, and for every creature and pet. The field alone
+/// is no answer: the realms write OFFHANDATTACKTIME for every unit (2000 for a
+/// player with nothing in that hand), and answering from it gave every
+/// character a "x.xx / 2.00" speed and an off-hand damage line. PaperDollFrame
+/// branches on `if ( offhandSpeed)`. A main hand whose field never arrived
+/// falls back to the weapon's delay rather than the client's 0.0: the three
+/// earlier layouts do not place this pair in their tables, and a 0.0 there
+/// would divide every damage-per-second figure on the sheet by nothing.
 static int lua_UnitAttackSpeed(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitAttackSpeed(\"unit\")");
     auto* gh = getGameHandler(L);
     const char* uid = luaL_optstring(L, 1, "player");
-    std::string u(uid);
-    toLowerInPlace(u);
-    // The comment above used to say nothing tracked weapon speed. The equipped
-    // item carries delayMs and always has, so both hands answer from the
-    // weapon rather than from a flat two seconds - which every damage-per-
-    // second figure on the sheet is divided by.
-    double mainSpeed = 2.0;      // unarmed, which is what WoW uses bare-handed
-    double offSpeed = 0.0;
+    auto* unit = resolveUnit(L, uid);
+    const uint16_t mainIdx = game::fieldIndex(game::UF::UNIT_FIELD_BASEATTACKTIME);
+    const uint16_t offIdx = game::fieldIndex(game::UF::UNIT_FIELD_OFFHANDATTACKTIME);
+    double mainSpeed = 0.0;
+    if (unit && mainIdx != 0xFFFF) mainSpeed = unit->getField(mainIdx) / 1000.0;
+
+    // The off hand: the active player's, with a weapon there and Dual Wield.
+    const bool activePlayer = gh && unit && unit->getGuid() == gh->getPlayerGuid();
     bool hasOffHand = false;
-    if (gh && u == "player") {
-        const auto& inv = gh->getInventory();
-        const auto& mh = inv.getEquipSlot(game::EquipSlot::MAIN_HAND);
-        if (!mh.empty() && mh.item.delayMs > 0) mainSpeed = mh.item.delayMs / 1000.0;
-        const auto& oh = inv.getEquipSlot(game::EquipSlot::OFF_HAND);
-        hasOffHand = !oh.empty();
-        if (hasOffHand) offSpeed = oh.item.delayMs > 0 ? oh.item.delayMs / 1000.0 : 2.0;
+    double offSpeed = 0.0;
+    if (activePlayer && gh->playerCanDualWield()) {
+        const auto& oh = gh->getInventory().getEquipSlot(game::EquipSlot::OFF_HAND);
+        constexpr uint32_t kItemClassWeapon = 2;
+        const auto* info = oh.empty() ? nullptr : gh->getItemInfo(oh.item.itemId);
+        if (info && info->itemClass == kItemClassWeapon) {
+            hasOffHand = true;
+            if (offIdx != 0xFFFF) offSpeed = unit->getField(offIdx) / 1000.0;
+            if (offSpeed == 0.0) offSpeed = oh.item.delayMs > 0 ? oh.item.delayMs / 1000.0 : 2.0;
+        }
+    }
+    if (mainSpeed == 0.0) {
+        // Nothing wrote the field: the equipped item's delay, and bare hands
+        // when there is no item. Always the player's own - no other unit has
+        // an inventory here.
+        mainSpeed = 2.0;
+        if (activePlayer) {
+            const auto& mh = gh->getInventory().getEquipSlot(game::EquipSlot::MAIN_HAND);
+            if (!mh.empty() && mh.item.delayMs > 0) mainSpeed = mh.item.delayMs / 1000.0;
+        }
     }
     lua_pushnumber(L, mainSpeed);
     if (hasOffHand) lua_pushnumber(L, offSpeed);
@@ -1478,93 +2468,217 @@ static int lua_UnitAttackSpeed(lua_State* L) {
     return 2;
 }
 
+/// A damage field is float bits, and the client pushes them with no conversion
+/// at all, so decode them here rather than giving the number a second home. A
+/// field this expansion's table does not name reads as no damage, which is what
+/// sends the callers below to their fallbacks.
+static double fieldAsFloat(game::Unit* unit, game::UF field) {
+    const uint16_t idx = game::fieldIndex(field);
+    if (!unit || idx == 0xFFFF) return 0.0;
+    return static_cast<double>(std::bit_cast<float>(unit->getField(idx)));
+}
+
 /// UnitDamage(unit) → min, max, off-hand min, off-hand max, positive bonus,
 /// negative bonus, percent.
 ///
-/// The comment here used to say weapon damage was not tracked, so it reported
-/// the attack-power contribution alone against a two-second swing. The
-/// equipped weapon carries its damage range and its speed, so the figure is
-/// the weapon's own damage plus what attack power adds over one swing -
-/// attack power divided by fourteen is damage per second, times the speed.
+/// The client pushes the unit's own four damage fields and adds nothing to
+/// them: the client reads the blob's +0x100 through +0x10c - MINDAMAGE's 70 and
+/// MAXDAMAGE's 71, then the off-hand pair at 72 and 73 - and passes them to Lua
+/// as float bits. The realm has already folded the weapon's damage and the
+/// unit's attack power into that pair, which is why a hunter's pet, a cat form
+/// and a geared warrior all answer from the same four reads. Working the figure
+/// out of the equipment instead, as this did, could only ever be right for the
+/// player: it modelled attack power as damage per second divided by fourteen
+/// times the swing, took half of it for the off hand, and left every other unit
+/// on the sheet - the pet tab above all, which asks for nothing but the pet -
+/// showing bare hands.
+///
+/// The last three are the physical-school bonuses. The client answers them only
+/// for a unit whose guid's high dword has bit 4 set - the one that lets it
+/// reach into the unit's player extension, since the branch dereferences `unit
+/// + 0x1008` and then checks the unit really is the local player before using
+/// what it finds there - and, accessors of a figure the client keeps for its
+/// own character sheet rather than of an update field, and one WoWee does not
+/// build. Everyone else gets 0, 0 and 1, which is also what the client gives
+/// them; the cost of not answering them for the player is a tooltip breakdown
+/// line, not the range itself, since the range already carries whatever the
+/// realm folded in.
 static int lua_UnitDamage(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitDamage(\"unit\")");
     auto* gh = getGameHandler(L);
-    // The pet's damage comes off its own fields rather than from a weapon it
-    // does not carry, so it is answered before any of the equipment below.
     std::string who(luaL_optstring(L, 1, "player"));
     toLowerInPlace(who);
-    if (who == "pet") {
-        const double lo = gh ? gh->getPetMinDamage() : 0.0;
-        const double hi = gh ? gh->getPetMaxDamage() : 0.0;
-        lua_pushnumber(L, lo);   // minDamage
-        lua_pushnumber(L, hi);   // maxDamage
-        lua_pushnumber(L, 0.0);  // minOffHand
-        lua_pushnumber(L, 0.0);  // maxOffHand
-        lua_pushnumber(L, 0.0);  // physical bonus, positive
-        lua_pushnumber(L, 0.0);  // ...and negative
-        lua_pushnumber(L, 1.0);  // damage percent
-        return 7;
-    }
-    const int32_t ap = gh ? gh->getMeleeAttackPower() : -1;
-    double baseMin = 1.0, baseMax = 2.0;   // bare hands
-    double speed = 2.0;
-    double offMin = 0.0, offMax = 0.0;
-    if (gh) {
-        const auto& inv = gh->getInventory();
-        const auto& mh = inv.getEquipSlot(game::EquipSlot::MAIN_HAND);
-        if (!mh.empty() && mh.item.damageMax > 0.0f) {
-            baseMin = mh.item.damageMin;
-            baseMax = mh.item.damageMax;
-            if (mh.item.delayMs > 0) speed = mh.item.delayMs / 1000.0;
+    auto* unit = resolveUnit(L, who.c_str());
+    double lo = fieldAsFloat(unit, game::UF::UNIT_FIELD_MINDAMAGE);
+    double hi = fieldAsFloat(unit, game::UF::UNIT_FIELD_MAXDAMAGE);
+    double offLo = fieldAsFloat(unit, game::UF::UNIT_FIELD_MINOFFHANDDAMAGE);
+    double offHi = fieldAsFloat(unit, game::UF::UNIT_FIELD_MAXOFFHANDDAMAGE);
+    if (lo == 0.0 && hi == 0.0) {
+        // Nothing wrote the pair. What this answered with before the fields
+        // were named: the pet's own pair, which entity_controller keeps from
+        // the realm's block even when the pet's entity is not one this can
+        // reach, and otherwise the player's weapon plus the attack power the
+        // realm would have folded in.
+        if (who == "pet" && gh) {
+            lo = gh->getPetMinDamage();
+            hi = gh->getPetMaxDamage();
+        } else {
+            const int32_t ap = gh ? gh->getMeleeAttackPower() : -1;
+            lo = 1.0;
+            hi = 2.0;              // bare hands
+            double speed = 2.0;
+            if (gh && who == "player") {
+                const auto& inv = gh->getInventory();
+                const auto& mh = inv.getEquipSlot(game::EquipSlot::MAIN_HAND);
+                if (!mh.empty() && mh.item.damageMax > 0.0f) {
+                    lo = mh.item.damageMin;
+                    hi = mh.item.damageMax;
+                    if (mh.item.delayMs > 0) speed = mh.item.delayMs / 1000.0;
+                }
+                const auto& oh = inv.getEquipSlot(game::EquipSlot::OFF_HAND);
+                if (!oh.empty() && oh.item.damageMax > 0.0f) {
+                    offLo = oh.item.damageMin;
+                    offHi = oh.item.damageMax;
+                }
+            }
+            const double apSwing = (ap > 0) ? (ap / 14.0) * speed : 0.0;
+            lo += apSwing;
+            hi += apSwing;
+            offLo = offLo > 0.0 ? offLo + apSwing / 2.0 : 0.0;
+            offHi = offHi > 0.0 ? offHi + apSwing / 2.0 : 0.0;
         }
-        const auto& oh = inv.getEquipSlot(game::EquipSlot::OFF_HAND);
-        if (!oh.empty() && oh.item.damageMax > 0.0f) {
-            offMin = oh.item.damageMin;
-            offMax = oh.item.damageMax;
-        }
     }
-    const double apSwing = (ap > 0) ? (ap / 14.0) * speed : 0.0;
-    lua_pushnumber(L, baseMin + apSwing);
-    lua_pushnumber(L, baseMax + apSwing);
-    lua_pushnumber(L, offMin > 0.0 ? offMin + apSwing / 2.0 : 0.0);
-    lua_pushnumber(L, offMax > 0.0 ? offMax + apSwing / 2.0 : 0.0);
-    lua_pushnumber(L, 0);
-    lua_pushnumber(L, 0);
-    lua_pushnumber(L, 1.0);
+    // The last three answers are fields as well, for the one unit the server
+    // sends them for. The client branches on the guid's player-extension bit and
+    // then reads PLAYER_FIELD_MOD_DAMAGE_DONE_POS, _NEG and _PCT at index 0 - the
+    // school is a literal 0 -, each of which answers zero
+    // unless the unit it runs on is the local player. So the player gets its own
+    // three fields and every other unit the no-bonus answers, which is what wowee
+    // answered for the player too. The one place the two differ is a pet: its
+    // damage-modifier fields are the player's and never sent for it, so the
+    // client hands back a percent of 0.0 and the sheet then divides the damage
+    // bounds by it (paperdollframe.lua:544). wowee keeps 1.0 there rather than
+    // reproducing a divide by zero for a pet the realm has never sent a damage
+    // modifier for.
+    double pos = 0.0, neg = 0.0, percent = 1.0;
+    if (gh && unit && unit->getGuid() == gh->getPlayerGuid()) {
+        const uint16_t posIndex = game::fieldIndex(game::UF::PLAYER_FIELD_MOD_DAMAGE_DONE_POS);
+        const uint16_t negIndex = game::fieldIndex(game::UF::PLAYER_FIELD_MOD_DAMAGE_DONE_NEG);
+        if (posIndex != 0xFFFF) pos = static_cast<int32_t>(unit->getField(posIndex));
+        if (negIndex != 0xFFFF) neg = static_cast<int32_t>(unit->getField(negIndex));
+        // A layout that does not name the multiplier keeps the sheet's 1.0, and
+        // so does a field not yet sent: the client would hand back 0.0 there,
+        // and PaperDollFrame_SetDamage divides the bounds by it
+        // (paperdollframe.lua:544-545) - an inf on the sheet for nothing the
+        // realm said. Every realm sends 1.0 for it.
+        const uint16_t pctIndex = game::fieldIndex(game::UF::PLAYER_FIELD_MOD_DAMAGE_DONE_PCT);
+        if (pctIndex != 0xFFFF && unit->hasField(pctIndex))
+            percent = fieldAsFloat(unit, game::UF::PLAYER_FIELD_MOD_DAMAGE_DONE_PCT);
+        if (!(percent > 0.0)) percent = 1.0;
+    }
+    lua_pushnumber(L, lo);      // minDamage
+    lua_pushnumber(L, hi);      // maxDamage
+    lua_pushnumber(L, offLo);   // off-hand min
+    lua_pushnumber(L, offHi);   // off-hand max
+    lua_pushnumber(L, pos);     // physical bonus, positive
+    lua_pushnumber(L, neg);     // ...and negative
+    lua_pushnumber(L, percent); // ...and the multiplier the sheet divides by
     return 7;
 }
 
 /// UnitRangedDamage(unit) → speed, min, max, positive, negative, percent.
+///
+/// The same shape as UnitDamage one field group along: the client pushes the
+/// blob's ranged attack time at +0xe8 - UNIT_FIELD_RANGEDATTACKTIME, which
+/// WoWee already reads at 64 for a ranged spell's category cooldown - divided
+/// by 1000, then the ranged damage pair at +0x1ec and +0x1f0, fields 129 and
+/// 130, as float bits. So the bow's own damage and the shot's speed both come
+/// from the realm, and this answered neither: it named a bow's nominal 2.8 s
+/// for every unit that asked and built the range out of attack power alone, so
+/// a hunter's ranged row showed no weapon damage at all and a pet that asked
+/// was handed a swing speed it never had.
+///
+/// The three bonuses are the per-school PLAYER_FIELD_MOD_DAMAGE_DONE_* run
+/// again, indexed by the school of the ranged weapon's damage (see below).
 static int lua_UnitRangedDamage(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitRangedDamage(\"unit\")");
     auto* gh = getGameHandler(L);
-    const int32_t ap = gh ? gh->getRangedAttackPower() : -1;
-    const double swing = (ap > 0) ? (ap / 14.0) * 2.8 : 0.0;
-    lua_pushnumber(L, 2.8);
-    lua_pushnumber(L, swing);
-    lua_pushnumber(L, swing);
-    lua_pushnumber(L, 0);
-    lua_pushnumber(L, 0);
-    lua_pushnumber(L, 1.0);
+    std::string who(luaL_optstring(L, 1, "player"));
+    toLowerInPlace(who);
+    auto* unit = resolveUnit(L, who.c_str());
+    const uint16_t speedIdx = game::fieldIndex(game::UF::UNIT_FIELD_RANGEDATTACKTIME);
+    const double speed = (unit && speedIdx != 0xFFFF)
+                             ? unit->getField(speedIdx) / 1000.0
+                             : 0.0;
+    double lo = fieldAsFloat(unit, game::UF::UNIT_FIELD_MINRANGEDDAMAGE);
+    double hi = fieldAsFloat(unit, game::UF::UNIT_FIELD_MAXRANGEDDAMAGE);
+    if (lo == 0.0 && hi == 0.0) {
+        // Nothing wrote the pair, so fall back to what this did before the
+        // fields were named - attack power over a bow's nominal speed. The
+        // speed goes with the range rather than the realm's field because the
+        // two are read together everywhere the sheet uses them, and a range
+        // invented from a 2.8 s swing against a field speed would print a
+        // damage-per-second figure matching neither.
+        const double swingSpeed = speed > 0.0 ? speed : 2.8;
+        const int32_t ap = gh ? gh->getRangedAttackPower() : -1;
+        const double swing = (ap > 0) ? (ap / 14.0) * swingSpeed : 0.0;
+        lo = hi = swing;
+    }
+    // The bonuses: for the active player its PLAYER_FIELD_MOD_DAMAGE_DONE_POS,
+    // _NEG and _PCT at the school of the ranged weapon's first damage entry
+    // with a minimum above 0 - a wand's shadow or fire school, so a caster's
+    // spell damage shows beside the wand's. Other units keep the no-bonus
+    // answers (the client's 0.0 percent for another player is left at 1.0, as
+    // UnitDamage does, for the sheet's divide).
+    double pos = 0.0, neg = 0.0, percent = 1.0;
+    if (gh && unit && unit->getGuid() == gh->getPlayerGuid()) {
+        uint16_t school = 0;
+        if (const auto* ranged = wornWeapon(gh, game::EquipSlot::RANGED)) {
+            for (const auto& d : ranged->damages) {
+                if (d.min > 0.0f) { school = static_cast<uint16_t>(d.type < 7 ? d.type : 0); break; }
+            }
+        }
+        const uint16_t posIndex = game::fieldIndex(game::UF::PLAYER_FIELD_MOD_DAMAGE_DONE_POS);
+        const uint16_t negIndex = game::fieldIndex(game::UF::PLAYER_FIELD_MOD_DAMAGE_DONE_NEG);
+        const uint16_t pctIndex = game::fieldIndex(game::UF::PLAYER_FIELD_MOD_DAMAGE_DONE_PCT);
+        if (posIndex != 0xFFFF) pos = static_cast<int32_t>(unit->getField(static_cast<uint16_t>(posIndex + school)));
+        if (negIndex != 0xFFFF) neg = static_cast<int32_t>(unit->getField(static_cast<uint16_t>(negIndex + school)));
+        if (pctIndex != 0xFFFF && unit->hasField(static_cast<uint16_t>(pctIndex + school))) {
+            const uint32_t bits = unit->getField(static_cast<uint16_t>(pctIndex + school));
+            float f = 0.0f;
+            std::memcpy(&f, &bits, sizeof(f));
+            percent = f;
+        }
+        if (!(percent > 0.0)) percent = 1.0;
+    }
+    lua_pushnumber(L, speed);
+    lua_pushnumber(L, lo);
+    lua_pushnumber(L, hi);
+    lua_pushnumber(L, pos);
+    lua_pushnumber(L, neg);
+    lua_pushnumber(L, percent);
     return 6;
 }
 
 /// UnitRangedAttack(unit) → skill, modifier. As with defense, five per level.
 static int lua_UnitRangedAttack(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitRangedAttack(\"unit\")");
     auto* gh = getGameHandler(L);
-    const int level = gh ? static_cast<int>(gh->getPlayerLevel()) : 1;
-    lua_pushnumber(L, level * 5);
-    lua_pushnumber(L, 0);
+    if (!skillUnitIsPlayer(L, gh)) { lua_pushnumber(L, 0); lua_pushnumber(L, 0); return 2; }
+    const auto* ranged = wornWeapon(gh, game::EquipSlot::RANGED);
+    if (!ranged || ranged->itemClass != 2) { lua_pushnumber(L, 0); lua_pushnumber(L, 0); return 2; }
+    pushSkillPair(L, gh, weaponSkillLine(ranged));
     return 2;
 }
 
 /// UnitAttackBothHands(unit) → main skill, main modifier, off skill, off
 /// modifier.
 static int lua_UnitAttackBothHands(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitAttackBothHands(\"unit\")");
     auto* gh = getGameHandler(L);
-    const int level = gh ? static_cast<int>(gh->getPlayerLevel()) : 1;
-    lua_pushnumber(L, level * 5);
-    lua_pushnumber(L, 0);
-    lua_pushnumber(L, level * 5);
-    lua_pushnumber(L, 0);
+    if (!skillUnitIsPlayer(L, gh)) { for (int i = 0; i < 4; ++i) lua_pushnumber(L, 0); return 4; }
+    pushSkillPair(L, gh, weaponSkillLine(wornWeapon(gh, game::EquipSlot::MAIN_HAND)));
+    pushSkillPair(L, gh, weaponSkillLine(wornWeapon(gh, game::EquipSlot::OFF_HAND)));
     return 4;
 }
 
@@ -1574,37 +2688,68 @@ static int lua_UnitAttackBothHands(lua_State* L) {
 /// interrupted twin), so this reads them rather than modelling the spirit and
 /// intellect formula - it was a flat zero, so every caster's mana regen read 0.
 static int lua_GetManaRegen(lua_State* L) {
+    // 0, 0 unless the player's power is mana; each plus 0.001.
     auto* gh = getGameHandler(L);
-    lua_pushnumber(L, gh ? gh->getManaRegen() : 0.0);
-    lua_pushnumber(L, gh ? gh->getManaRegenCasting() : 0.0);
+    const auto me = gh ? gh->getEntityManager().getEntity(gh->getPlayerGuid()) : nullptr;
+    const bool mana = me && ((me->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0)) >> 24) & 0xFFu) == 0;
+    lua_pushnumber(L, mana ? gh->getManaRegen() + 0.001 : 0.0);
+    lua_pushnumber(L, mana ? gh->getManaRegenCasting() + 0.001 : 0.0);
     return 2;
 }
 
-/// The several figures the sheet works out from a rating or a stat. None of
-/// the conversion formulae are modelled - they are level-dependent tables the
-/// server does not send - and the percentages that matter are reported
-/// directly by GetCritChance, GetDodgeChance and their kind, which do come
-/// from the server. Zero here loses a tooltip breakdown, not a number anyone
-/// plays by.
-static int lua_ZeroPercent(lua_State* L) {
-    lua_pushnumber(L, 0);
-    return 1;
+/// Whether this expansion's field table can answer the pet question at all.
+///
+/// Every table here names UNIT_FIELD_PETNUMBER but cataclysm's, and a layout
+/// that does not cannot say whether a unit is anybody's pet. The two gates below
+/// ask this first and keep the answer these bindings gave before, rather than a
+/// "no" nothing in that layout supports - which matters most for the hunter leg,
+/// since hunterPetOf reads that same field and answers false when it has nowhere
+/// to read it from.
+static bool petFieldsNamed() {
+    return game::fieldIndex(game::UF::UNIT_FIELD_PETNUMBER) != 0xFFFF;
 }
 
-// GetCritChanceFromAgility([unit]) → the melee crit percent the player's Agility
-// gives, from the combat game tables. Was a flat zero, so the crit stat's
-// flyout read "0.00% from Agility" for every character.
+/// The gate the three modifier bindings share: the unit is the local player, or
+/// it carries UNIT_FIELD_PETNUMBER. Anything else answers **zero**, not the
+/// neutral one.
+///
+/// The client tests this identically in all three - each reads "a player
+/// object, or blob+0x114 != 0" before they
+/// consult anything. The first half is a guid compare: the eight bytes at the
+/// head of the object record against the current-player slot in thread-local
+/// storage. The second is petnumber, which is also why a warlock's voidwalker
+/// and a death knight's ghoul - neither numbered as a pet - get zero, and the
+/// pet paperdoll's stat tooltip for them says the stat changes nothing.
+static bool modifierTarget(game::GameHandler* gh, const game::Unit* unit) {
+    if (!unit) return false;
+    if (gh && unit->getGuid() == gh->getPlayerGuid()) return true;
+    if (!petFieldsNamed()) return true;
+    return unit->getField(game::fieldIndex(game::UF::UNIT_FIELD_PETNUMBER)) != 0;
+}
+
+/// What the stats of the unit asked about give, where it is the player or a pet
+/// with a number (the gate above), else 0: the character sheet's stat tooltips,
+/// and the pet's.
+template <typename Of>
+static float ofUnitStats(lua_State* L, Of&& of) {
+    auto* gh = getGameHandler(L);
+    const auto* unit = gh ? resolveUnit(L, lua_tostring(L, 1)) : nullptr;
+    if (!modifierTarget(gh, unit)) return 0.0f;
+    return of(*gh, unit->getGuid() == gh->getPlayerGuid() ? gh->playerStats() : game::GameHandler::statsOf(*unit));
+}
+
+// GetCritChanceFromAgility(unit) → the melee crit percent its agility gives.
 static int lua_GetCritChanceFromAgility(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    lua_pushnumber(L, gh ? gh->getMeleeCritFromAgility() : 0.0);
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetCritChanceFromAgility(\"unit\")");
+    lua_pushnumber(L, ofUnitStats(L, [](const auto& gh, const auto& s) { return gh.getMeleeCritFromAgility(s); }));
     return 1;
 }
 
-// GetSpellCritChanceFromIntellect([unit]) → the spell crit percent Intellect
-// gives, from the spell-crit game tables. Was a flat zero.
+// GetSpellCritChanceFromIntellect(unit) → the spell crit percent its intellect
+// gives.
 static int lua_GetSpellCritChanceFromIntellect(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    lua_pushnumber(L, gh ? gh->getSpellCritFromIntellect() : 0.0);
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetSpellCritChanceFromIntellect(\"unit\")");
+    lua_pushnumber(L, ofUnitStats(L, [](const auto& gh, const auto& s) { return gh.getSpellCritFromIntellect(s); }));
     return 1;
 }
 
@@ -1612,9 +2757,13 @@ static int lua_GetSpellCritChanceFromIntellect(lua_State* L) {
 // The paperdoll reads it for dodge, parry, haste, defense, weapon skill and the
 // other rating-based stats; it was a flat zero for all of them.
 static int lua_GetCombatRatingBonus(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetCombatRatingBonus(ratingIndex)");
+    if (const long r = std::lround(lua_tonumber(L, 1)); r < 1 || r > 25)
+        return luaL_error(L, "ratingIndex is in the range 1 .. %d", 25);
     auto* gh = getGameHandler(L);
-    // Same 1-based CR_* → 0-based table convention as GetCombatRating above.
-    const int cr = static_cast<int>(luaL_optnumber(L, 1, 0)) - 1;
+    // Same 1-based CR_* → 0-based table convention as GetCombatRating above,
+    // the index rounded.
+    const int cr = static_cast<int>(std::lround(lua_tonumber(L, 1))) - 1;
     lua_pushnumber(L, gh ? gh->getCombatRatingBonus(cr) : 0.0);
     return 1;
 }
@@ -1628,90 +2777,245 @@ static int lua_GetCombatRatingBonus(lua_State* L) {
 static int lua_GetArmorPenetration(lua_State* L) {
     auto* gh = getGameHandler(L);
     constexpr int kCrArmorPenetration = 24;  // 0-based CombatRating enum
-    lua_pushnumber(L, gh ? gh->getCombatRatingBonus(kCrArmorPenetration) : 0.0);
+    // No more than all of it.
+    lua_pushnumber(L, gh ? std::min<double>(gh->getCombatRatingBonus(kCrArmorPenetration), 100.0) : 0.0);
     return 1;
 }
 
 // Health / mana regenerated per second from Spirit - the pair the Spirit stat
-// flyout shows. Were flat zeros. Only the player's Spirit and class are tracked,
-// so any other unit answers zero rather than the player's value under its name.
+// flyout shows, the mana with 0.001 to it where there is any unit to ask.
 static int lua_GetUnitHealthRegenRateFromSpirit(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    std::string unit(luaL_optstring(L, 1, "player"));
-    toLowerInPlace(unit);
-    lua_pushnumber(L, (gh && unit == "player") ? gh->getHealthRegenFromSpirit() : 0.0);
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetUnitHealthRegenRateFromSpirit(\"unit\")");
+    lua_pushnumber(L, ofUnitStats(L, [](const auto& gh, const auto& s) { return gh.getHealthRegenFromSpirit(s); }));
     return 1;
 }
 static int lua_GetUnitManaRegenRateFromSpirit(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    std::string unit(luaL_optstring(L, 1, "player"));
-    toLowerInPlace(unit);
-    lua_pushnumber(L, (gh && unit == "player") ? gh->getManaRegenFromSpirit() : 0.0);
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetUnitManaRegenRateFromSpirit(\"unit\")");
+    lua_pushnumber(L, ofUnitStats(L, [](const auto& gh, const auto& s) { return gh.getManaRegenFromSpirit(s) + 0.001f; }));
     return 1;
 }
 
-/// GetUnitMaxHealthModifier(unit) → the multiplier on maximum health. One,
-/// because nothing here modifies it - and one rather than zero because the
-/// sheet multiplies by it.
-static int lua_GetUnitMaxHealthModifier(lua_State* L) {
-    lua_pushnumber(L, 1.0);
-    return 1;
+/// GetUnitHealthModifier and GetUnitPowerModifier: one for a hunter's pet, else
+/// what the template of its creature makes of it, zero for every unit the gate
+/// does not admit. The local player has no creature: zero.
+static double petStatModifier(game::GameHandler* gh, const game::Unit* unit, bool power) {
+    if (!petFieldsNamed()) return 1.0;
+    if (!gh || !modifierTarget(gh, unit)) return 0.0;
+    const auto& creatures = gh->getCreatureInfoCache();
+    const auto it = creatures.find(unit->getEntry());
+    const bool known = it != creatures.end();
+    return game::templateModifier(hunterPetOf(gh, unit), known,
+                                  !known ? 0.0f : power ? it->second.powerModifier : it->second.healthModifier);
 }
 
-/// GetInventoryItemCooldown(unit, slot) → start, duration, enabled. All zero
-/// is "nothing on cooldown", which is what the sheet checks for before doing
-/// arithmetic with the first two.
-/// GetInventoryItemCooldown(unit, slot) → start, duration, enable.
+/// GetUnitMaxHealthModifier(unit) → the multiplier on maximum health.
 ///
-/// The same as the container one and for the same reason: an equipped trinket
-/// on cooldown drew nothing on the paperdoll, which is handed over.
+/// The unit's own UNIT_FIELD_MAXHEALTHMODIFIER as float bits, plus one: the
+/// field at blob offset 0x22c (dword 139) read as a float, plus 1.0. Whether a
+/// 3.3.5 realm writes the field at all
+/// is not settled here, and a field that never arrives reads zero, which is the
+/// one this binding used to answer outright - so what changes is a realm that
+/// does send one, and the character sheet's stamina line
+/// (paperdollframe.lua:280) multiplies by whatever comes back.
+///
+/// Zero for a unit the gate excludes, which is what the client pushes there.
+static int lua_GetUnitMaxHealthModifier(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetUnitMaxHealthModifier(\"unit\")");
+    auto* gh = getGameHandler(L);
+    auto* unit = resolveUnit(L, luaL_optstring(L, 1, "player"));
+    if (!modifierTarget(gh, unit)) {
+        lua_pushnumber(L, 0.0);
+        return 1;
+    }
+    lua_pushnumber(L, fieldAsFloat(unit, game::UF::UNIT_FIELD_MAXHEALTHMODIFIER) + 1.0);
+    return 1;
+}
+
+/// GetInventoryItemCooldown(unit, slot) → start, duration, enable: the player's
+/// item there, its use spell or its used enchantment's as cast from it, 0, 0, 0
+/// with neither or an empty slot. Any slot the client takes - the bags, the
+/// bank and the key ring as well as the equipment; WoWee read the worn 1-19
+/// only.
 static int lua_GetInventoryItemCooldown(lua_State* L) {
     auto* gh = getGameHandler(L);
     const int slot = static_cast<int>(luaL_optnumber(L, 2, 0));
-    double start = 0.0, duration = 0.0;
-    if (gh && slot >= 1 && slot <= 19) {
-        const auto& sl = gh->getInventory().getEquipSlot(
-            static_cast<game::EquipSlot>(slot - 1));
-        if (!sl.empty()) itemUseCooldown(gh, sl.item.itemId, start, duration);
-    }
-    lua_pushnumber(L, start);
-    lua_pushnumber(L, duration);
-    lua_pushnumber(L, 1);
+    const game::ItemSlot* sp = (gh && slot >= 1) ? inventorySlotItem(gh->getInventory(), slot) : nullptr;
+    if (sp && !sp->empty()) return pushItemCopyCooldown(L, gh, sp->item.itemId, sp->item.guid, /*noneIsOff=*/true);
+    lua_pushnumber(L, 0);
+    lua_pushnumber(L, 0);
+    lua_pushnumber(L, 0);
     return 3;
 }
 
-// SetPortraitTexture(texture, unit) - put a unit's face in a texture.
-//
-// The player's and the target's, each rendered to an offscreen image of its
-// own. Any other unit leaves the texture as it was and clears every claim on
-// it, so a portrait frame reused for a party member does not keep showing
-// whichever of the two it last held.
-//
-// The texture is remembered rather than filled here: the handle is rebuilt
-// whenever the portrait's render target is, so it has to be assigned every
-// frame, which the render loop does for everything on this list.
+/// A portrait texture with a file in it, "" to leave it empty, and no unit's
+/// face.
+static void portraitFile(wowee::ui::WidgetTree* tree, uint32_t id, const std::string& file, bool disc = false) {
+    tree->setPortraitUnit(id, std::string());
+    auto* w = tree->get(id);
+    if (!w) return;
+    w->solidColor = false;
+    w->texturePath = file;
+    w->portraitDisc = disc;
+    w->texCoord[0] = w->texCoord[2] = 0.0f;
+    w->texCoord[1] = w->texCoord[3] = 1.0f;
+    w->texCoordRotated = false;
+}
+
+/// The unit's face on the texture. The image is remembered rather than filled
+/// here: its handle is rebuilt whenever the portrait's render target is, so it
+/// is assigned every frame, which the render loop does for every claim.
+static void portraitFace(wowee::ui::WidgetTree* tree, game::GameHandler* gh, uint32_t id, uint64_t guid) {
+    namespace claims = wowee::ui::portrait_claims;
+    if (auto* w = tree->get(id)) {
+        w->solidColor = false;
+        w->texturePath.clear();
+        w->portraitDisc = false;
+    }
+    tree->setPortraitUnit(id, guid == gh->getPlayerGuid() ? std::string(claims::kPlayer) : claims::unitKey(guid));
+}
+
+/// CreatureDisplayInfo's PortraitTextureName: the icon a display is shown as
+/// instead of a face - a totem, a spore, a wisp. "" for most.
+static std::string displayPortraitIcon(game::GameHandler* gh, uint32_t displayId) {
+    static std::unordered_map<uint32_t, std::string> icons;
+    static bool loaded = false;
+    if (!loaded) {
+        auto* am = gh->services().assetManager;
+        if (!am || !am->isInitialized()) return {};
+        loaded = true;
+        const auto* layouts = pipeline::getActiveDBCLayout();
+        const auto* l = layouts ? layouts->getLayout("CreatureDisplayInfo") : nullptr;
+        const uint32_t col = l ? l->tryField("PortraitTextureName") : 0xFFFFFFFFu;
+        auto dbc = am->loadDBC("CreatureDisplayInfo.dbc");
+        if (dbc && dbc->isLoaded() && col < dbc->getFieldCount()) {
+            for (uint32_t i = 0; i < dbc->getRecordCount(); ++i) {
+                std::string icon = dbc->getString(i, col);
+                if (!icon.empty()) icons[dbc->getUInt32(i, 0)] = std::move(icon);
+            }
+        }
+    }
+    const auto it = icons.find(displayId);
+    return it != icons.end() ? it->second : std::string();
+}
+
+/// CreatureDisplayInfo.CreatureModelAlpha (+0x14), of 255.
+static uint32_t displayModelAlpha(game::GameHandler* gh, uint32_t displayId) {
+    static std::unordered_map<uint32_t, uint32_t> alphas;
+    static bool loaded = false;
+    if (!loaded) {
+        auto* am = gh->services().assetManager;
+        if (!am || !am->isInitialized()) return 255;
+        loaded = true;
+        constexpr uint32_t kAlpha = 5;
+        auto dbc = am->loadDBC("CreatureDisplayInfo.dbc");
+        if (dbc && dbc->isLoaded() && kAlpha < dbc->getFieldCount()) {
+            for (uint32_t i = 0; i < dbc->getRecordCount(); ++i)
+                if (const uint32_t alpha = dbc->getUInt32(i, kAlpha); alpha < 255) alphas[dbc->getUInt32(i, 0)] = alpha;
+        }
+    }
+    const auto it = alphas.find(displayId);
+    return it != alphas.end() ? it->second : 255;
+}
+
+void takeUnitAlpha(game::GameHandler* gh, ui::Widget& frame) {
+    if (!gh || !frame.visible) return;
+    const auto entity = gh->getEntityManager().getEntity(frame.modelUnit);
+    if (!entity || !entity->isUnit()) return;
+    const uint32_t display = std::static_pointer_cast<game::Unit>(entity)->getDisplayId();
+    frame.alpha = static_cast<float>(displayModelAlpha(gh, display)) / 255.0f;
+}
+
+/// SetLootPortrait(texture): the face of whoever the open loot is from on the
+/// texture, and 1; with no such unit the texture is emptied and nil.
+static int lua_SetLootPortrait(lua_State* L) {
+    auto* tree = getWidgetTree(L);
+    auto* gh = getGameHandler(L);
+    const uint32_t id = calledWidget(L);
+    if (!tree || id == 0) { lua_pushnil(L); return 1; }
+    const uint64_t guid = gh && gh->isLootWindowOpen() ? gh->getCurrentLoot().lootGuid : 0;
+    if (guid != 0 && gh->getEntityManager().getEntity(guid)) {
+        portraitFace(tree, gh, id, guid);
+        lua_pushnumber(L, 1);
+        return 1;
+    }
+    portraitFile(tree, id, std::string());
+    lua_pushnil(L);
+    return 1;
+}
+
+/// SetPortraitTexture(texture, "unit") -> whether there was one.
+///
+/// The face of the unit the token names now, and it stays that unit's until
+/// the texture is given another. A display with an icon for a portrait shows
+/// that. A player the client has no object for - a party or raid member out
+/// of sight - gets the race's stand-in face:
+/// Interface\\CharacterFrame\\TemporaryPortrait-<Male|Female>-<race>, the race
+/// named by ChrRaces' ClientFileString and both read off the name cache's
+/// record; without one the texture is emptied and the record asked for, whose
+/// answer raises UNIT_PORTRAIT_UPDATE for the unit. A group member's pet out of
+/// sight gets TemporaryPortrait-Pet. Anything else leaves the texture empty.
 static int lua_SetPortraitTexture(lua_State* L) {
     auto* tree = getWidgetTree(L);
-    if (!tree || !lua_istable(L, 1)) return 0;
-    // The widget id the frame table carries. widgetIdOf lives in lua_engine.cpp
-    // and is not declared anywhere this file can see it.
-    lua_getfield(L, 1, "__wid");
-    const uint32_t id = static_cast<uint32_t>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    if (id == 0) return 0;
-
-    std::string unit(luaL_optstring(L, 2, ""));
+    auto* gh = getGameHandler(L);
+    const uint32_t id = calledWidget(L);
+    if (!lua_isstring(L, 2)) return luaL_error(L, "Usage: SetPortraitTexture(texture, \"unit\")");
+    if (!tree || id == 0) return 0;
+    std::string unit(lua_tostring(L, 2));
     toLowerInPlace(unit);
-    // Only the units this client can build a face for. Anything else releases
-    // the texture rather than claiming it, so a portrait frame reused for a
-    // unit with no picture does not keep the last one it had.
-    const bool answerable =
-        (unit == "player" || unit == "target" || unit == "pet" ||
-         unit == "focus" || unit == "npc" || unit == "questnpc" ||
-         (unit.rfind("party", 0) == 0 && unit.size() == 6 &&
-          unit[5] >= '1' && unit[5] <= '4'));
-    tree->setPortraitUnit(id, answerable ? unit : std::string());
-    return 0;
+    const uint64_t guid = gh ? resolveUnitGuid(gh, unit) : 0;
+    const auto answer = [L](bool there) {
+        lua_pushboolean(L, there ? 1 : 0);
+        return 1;
+    };
+    const auto entity = guid != 0 ? gh->getEntityManager().getEntity(guid) : nullptr;
+    if (entity || (guid != 0 && guid == gh->getPlayerGuid())) {
+        if (guid != gh->getPlayerGuid() && !entity->isUnit()) {
+            portraitFile(tree, id, std::string());
+            return answer(false);
+        }
+        if (entity) {
+            const auto shown = std::static_pointer_cast<game::Unit>(entity);
+            if (const std::string icon = displayPortraitIcon(gh, shown->getDisplayId()); !icon.empty()) {
+                portraitFile(tree, id, "Interface\\Icons\\" + icon, /*disc=*/true);
+                return answer(true);
+            }
+        }
+        portraitFace(tree, gh, id, guid);
+        return answer(true);
+    }
+    const bool playerGuid = guid != 0 && ((guid >> 32) & 0xF0000000u) == 0;
+    if (!playerGuid) {
+        bool pet = false;
+        if (guid != 0) {
+            for (const auto& token : gh->unitTokensForGuid(guid)) pet = pet || token.find("pet") != std::string::npos;
+        }
+        portraitFile(tree, id, pet ? "Interface\\CharacterFrame\\TemporaryPortrait-Pet" : "");
+        return answer(pet);
+    }
+    portraitFile(tree, id, std::string());
+    const uint8_t race = gh->lookupPlayerRace(guid);
+    const uint8_t gender = gh->lookupPlayerGender(guid);
+    if (race == 0 || gender > 1) {
+        gh->askNameThen(guid, "portrait", [gh, guid](bool found, const std::string&) {
+            if (!found) return;
+            // A waiting portrait is told directly, past the queue.
+            for (const auto& token : gh->unitTokensForGuid(guid))
+                gh->fireAddonEventNow("UNIT_PORTRAIT_UPDATE", {token});
+        });
+        return answer(false);
+    }
+    auto* am = gh->services().assetManager;
+    auto races = am && am->isInitialized() ? am->loadDBC("ChrRaces.dbc") : nullptr;
+    const auto* layouts = pipeline::getActiveDBCLayout();
+    const auto* l = layouts ? layouts->getLayout("ChrRaces") : nullptr;
+    const uint32_t fileCol = l ? l->tryField("ClientFileString") : 0xFFFFFFFFu;
+    const int32_t row = races && races->isLoaded() ? races->findRecordById(race) : -1;
+    if (row >= 0 && fileCol != 0xFFFFFFFFu) {
+        portraitFile(tree, id,
+                     std::string("Interface\\CharacterFrame\\TemporaryPortrait-") + (gender == 1 ? "Female" : "Male") +
+                         "-" + races->getString(static_cast<uint32_t>(row), fileCol));
+    }
+    return answer(true);
 }
 
 // --- What the barber shop calls the two things it can change ---
@@ -1731,32 +3035,39 @@ static int lua_SetPortraitTexture(lua_State* L) {
 // and HAIR_HORNS_STYLE and HAIR_HORNS_COLOR are both there in globalstrings
 // beside the NORMAL pair. It is the only race that differs, which is why the
 // facial-hair function below has a switch and this has an if.
-static int lua_GetHairCustomization(lua_State* L) {
+/// A ChrRaces customization word for the player's race - the hair one, or the
+/// facial one for the player's gender - or "NORMAL".
+static std::string raceCustomization(lua_State* L, bool facial) {
     auto* gh = getGameHandler(L);
-    const bool tauren = gh &&
-        static_cast<game::Race>(gh->getPlayerRace()) == game::Race::TAUREN;
-    lua_pushstring(L, tauren ? "HORNS" : "NORMAL");
+    auto* am = gh ? gh->services().assetManager : nullptr;
+    if (!gh || !am || !am->isInitialized()) return "NORMAL";
+    const auto* layouts = pipeline::getActiveDBCLayout();
+    const auto* rl = layouts ? layouts->getLayout("ChrRaces") : nullptr;
+    if (!rl) return "NORMAL";
+    // Both read off the player object, NORMAL without one: the race from
+    // UNIT_FIELD_BYTES_0 byte 0 (+0xd0 +0x44), the gender from PLAYER_BYTES_3
+    // byte 0 (+0x1008 +0x1c) - 1 is female, anything else the male column.
+    const auto player = gh->getEntityManager().getEntity(gh->getPlayerGuid());
+    if (!player) return "NORMAL";
+    const uint32_t race = player->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0)) & 0xFFu;
+    const bool female = (player->getField(game::fieldIndex(game::UF::PLAYER_BYTES_3)) & 0xFFu) == 1;
+    const uint32_t field = facial
+        ? rl->tryField(female ? "FacialHairCustomization1" : "FacialHairCustomization0")
+        : rl->tryField("HairCustomization");
+    auto races = am->loadDBCOptional("ChrRaces.dbc");
+    if (!races || !races->isLoaded() || field >= races->getFieldCount()) return "NORMAL";
+    const int32_t row = races->findRecordById(race);
+    if (row < 0) return "NORMAL";
+    return races->getString(static_cast<uint32_t>(row), field);
+}
+
+static int lua_GetHairCustomization(lua_State* L) {
+    lua_pushstring(L, raceCustomization(L, false).c_str());
     return 1;
 }
 
-/// The facial category, which genuinely differs by race - a troll's is tusks
-/// and a night elf's is markings, and calling either "hair" reads as a mistake
-/// rather than as a shortcut. These are the game's own categories; anything
-/// unlisted falls back to NORMAL, which is what a beard is.
 static int lua_GetFacialHairCustomization(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    const char* category = "NORMAL";
-    if (gh) {
-        switch (static_cast<game::Race>(gh->getPlayerRace())) {
-            case game::Race::NIGHT_ELF: category = "MARKINGS"; break;
-            case game::Race::UNDEAD:    category = "FEATURES"; break;
-            case game::Race::TAUREN:    category = "HORNS";    break;
-            case game::Race::TROLL:     category = "TUSKS";    break;
-            case game::Race::BLOOD_ELF: category = "EARRINGS"; break;
-            default: break;
-        }
-    }
-    lua_pushstring(L, category);
+    lua_pushstring(L, raceCustomization(L, true).c_str());
     return 1;
 }
 
@@ -1765,8 +3076,11 @@ static int lua_GetFacialHairCustomization(lua_State* L) {
 /// False, and not merely for want of data: answering yes would put a selector
 /// on screen that this client cannot fill, and the barber tests every selector
 /// it has drawn before it will let the player buy anything.
+// CanAlterSkin: whether the shop has a skin style for the player's race and
+// gender.
 static int lua_CanAlterSkin(lua_State* L) {
-    lua_pushboolean(L, 0);
+    auto* svc = getLuaServices(L);
+    lua_pushboolean(L, svc && svc->barberCanAlterSkin && svc->barberCanAlterSkin() ? 1 : 0);
     return 1;
 }
 
@@ -1777,24 +3091,42 @@ static int lua_CanAlterSkin(lua_State* L) {
 // come from WindowManager through LuaServices now, from a version that runs
 // whether or not this client is drawing the chair.
 
-/// GetBarberShopStyleInfo(selector) → name, category, cost, isCurrent
+/// GetBarberShopStyleInfo(selector) → name, description, cost, isCurrent
 ///
 /// blizzard_barbershopui.lua reads the first and the fourth, and reads the
 /// fourth through select(4, ...) - so all four have to be there for the index
 /// to land on the right one.
 static int lua_GetBarberShopStyleInfo(lua_State* L) {
-    const int selector = static_cast<int>(luaL_optinteger(L, 1, 0));
+    // Nothing out of the chair, asked before the argument; in it a number or
+    // the usage line (its own text names GetBarberShopInfo), rounded, 1 to 4.
+    auto* gh = getGameHandler(L);
+    if (!gh || !gh->isBarberShopOpen()) return 0;
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetBarberShopInfo(type)");
+    const int selector = static_cast<int>(std::lround(lua_tonumber(L, 1)));
+    if (selector < 1 || selector > 4) return 0;
     auto* svc = getLuaServices(L);
-    std::string name;
+    // The skin's 4 only where the race has skin styles to go through (as
+    // SetNextBarberShopStyle asks) - nothing otherwise (T404: a 'Current' row
+    // was answered for a blood elf).
+    if (selector == 4 && (!svc || !svc->barberCanAlterSkin || !svc->barberCanAlterSkin())) return 0;
+    std::string name, description;
+    uint32_t cost = 0;
     bool isCurrent = false;
     if (!svc || !svc->getBarberStyleInfo ||
-        !svc->getBarberStyleInfo(selector, name, isCurrent)) {
+        !svc->getBarberStyleInfo(selector, name, description, cost, isCurrent)) {
         return 0;
     }
-    lua_pushstring(L, name.c_str());
-    lua_pushstring(L, "");     // category, which this client does not name
-    lua_pushinteger(L, 0);     // per-selector cost; the total is the one asked for
-    lua_pushboolean(L, isCurrent ? 1 : 0);
+    // name and description, nil and nil for a hair colour; the style's price;
+    // whether it is the one the player came in with.
+    if (selector == 2) {
+        lua_pushnil(L);
+        lua_pushnil(L);
+    } else {
+        lua_pushstring(L, name.c_str());
+        lua_pushstring(L, description.c_str());
+    }
+    lua_pushinteger(L, static_cast<lua_Integer>(cost));
+    luaPushOneOrNil(L, isCurrent);
     return 4;
 }
 
@@ -1804,8 +3136,18 @@ static int lua_GetBarberShopStyleInfo(lua_State* L) {
 /// (blizzard_barbershopui.xml:31 and :56), so an absent argument means back
 /// rather than a missing parameter.
 static int lua_SetNextBarberShopStyle(lua_State* L) {
-    const int selector = static_cast<int>(luaL_optinteger(L, 1, 0));
-    const int direction = lua_isnoneornil(L, 2) ? -1 : 1;
+    // A number or the usage line, rounded; 1 to 4, the skin's 4 only where
+    // there is a skin style to move through.
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetNextBarberShopStyle(type[, backward])");
+    const int selector = static_cast<int>(std::lround(lua_tonumber(L, 1)));
+    if (selector < 1 || selector > 4) return 0;
+    if (selector == 4) {
+        auto* svc = getLuaServices(L);
+        if (!svc || !svc->barberCanAlterSkin || !svc->barberCanAlterSkin()) return 0;
+    }
+    // The second argument is 'backward'. BarberShopUI's Prev arrow passes 1,
+    // its Next arrow nothing (T461: they were swapped).
+    const int direction = luaClientSwitchArg(L, 2, false) ? -1 : 1;
     if (auto* svc = getLuaServices(L); svc && svc->setNextBarberStyle) {
         svc->setNextBarberStyle(selector, direction);
     }
@@ -1840,60 +3182,49 @@ static int lua_CancelBarberShop(lua_State* L) {
 /// would read as "capped at nothing", so this answers with a hundred percent,
 /// which is no cap in any practical sense.
 static int lua_GetMaxCombatRatingBonus(lua_State* L) {
-    lua_pushnumber(L, 100);
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetMaxCombatRatingBonus(ratingIndex)");
+    if (const long r = std::lround(lua_tonumber(L, 1)); r < 1 || r > 25)
+        return luaL_error(L, "ratingIndex is in the range 1 .. %d", 25);
+    // -1 for every rating but the three crit-taken ones (15-17), whose cap is
+    // the double 0x404080000B000000.
+    const long r = std::lround(lua_tonumber(L, 1));
+    if (r >= 15 && r <= 17) {
+        const uint64_t bits = 0x404080000B000000ull;
+        double d;
+        std::memcpy(&d, &bits, sizeof d);
+        lua_pushnumber(L, d);
+    } else {
+        lua_pushnumber(L, -1);
+    }
     return 1;
 }
 
-/// GetRestState() → stateID, stateName, xpMultiplier.
-///
-/// One is rested and two is normal, which is the way round WoW numbers them -
-/// this answered the opposite. MainMenuBar multiplies by the third return the
-/// line after reading it, so returning only the id was arithmetic on nil every
-/// time the cursor crossed the experience bar.
-///
-/// Rested means there is rested experience left to spend, not that the player
-/// is standing in an inn. Those are different questions and this asked the
-/// second: it read IsResting, which ends the moment you walk outside, while
-/// the pool you earned in there is spent over the next several levels. So the
-/// bar went back to the normal purple with the exhaustion tick still several
-/// bubbles ahead of the fill - the two disagreeing on screen about the same
-/// thing.
-///
-/// IsResting reads PLAYER_FLAGS 0x20, which is the right source for the
-/// "Resting" indicator it feeds.
+/// GetRestState → the rest state's id, name and experience factor:
+/// PLAYER_BYTES_2's byte 3 (1 rested, 2 normal, 6 Refer-a-Friend - whether
+/// there is rested experience to spend, not whether the player is in an inn)
+/// looked up in Exhaustion.dbc; three nils with no row for it. It answered 1 or
+/// 2 by the rested pool alone, with English names and a factor of 1.5 where the
+/// table says 2.
 static int lua_GetRestState(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const bool rested = gh && gh->getPlayerRestedXp() > 0;
-    lua_pushnumber(L, rested ? 1 : 2);
-    lua_pushstring(L, rested ? "Rested" : "Normal");
-    lua_pushnumber(L, rested ? 1.5 : 1.0);
+    const int state = gh ? gh->getPlayerRestState() : -1;
+    const ExhaustionRow row = exhaustionRow(gh, state);
+    if (!row.found) { lua_pushnil(L); lua_pushnil(L); lua_pushnil(L); return 3; }
+    lua_pushnumber(L, state);
+    lua_pushstring(L, row.name.c_str());
+    lua_pushnumber(L, row.factor);
     return 3;
 }
 
 // --- Quest Log API ---
 
 static int lua_UnitAffectingCombat(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "player");
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitAffectingCombat(\"unit\")");
     auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
-    std::string uidStr(uid);
-    toLowerInPlace(uidStr);
-    if (uidStr == "player") {
-        lua_pushboolean(L, gh->isInCombat());
-    } else {
-        // Check UNIT_FLAG_IN_COMBAT (0x00080000) in UNIT_FIELD_FLAGS
-        uint64_t guid = resolveUnitGuid(gh, uidStr);
-        bool inCombat = false;
-        if (guid != 0) {
-            auto entity = gh->getEntityManager().getEntity(guid);
-            if (entity) {
-                uint32_t flags = entity->getField(
-                    game::fieldIndex(game::UF::UNIT_FIELD_FLAGS));
-                inCombat = (flags & 0x00080000) != 0; // UNIT_FLAG_IN_COMBAT
-            }
-        }
-        lua_pushboolean(L, inCombat);
-    }
+    const uint64_t guid = resolveUnitArgGuid(L, gh);
+    const auto entity = gh && guid ? gh->getEntityManager().getEntity(guid) : nullptr;
+    const uint16_t flags = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS);
+    luaPushOneOrNil(L, entity && flags != 0xFFFF && (entity->getField(flags) & 0x80000u) != 0);
     return 1;
 }
 
@@ -1908,16 +3239,28 @@ static int lua_UnitAffectingCombat(lua_State* L) {
 // GetPetSpellBonusDamage() → the spell power a pet inherits
 //
 // The pet tab formats this with %d before testing it, and %d against nil raises
-// on the spot - on a tab of the character frame, which is drawn by default.
-// Nothing here works out what a pet inherits, and zero is the honest figure
-// rather than a guess at a scaling rule.
+// on the spot - on a tab of the character frame, which is drawn by default. It
+// is not worked out here any more than it is in the client: the accessor the
+// client returns the player's PLAYER_FIELD_PET_SPELL_POWER dword as a signed
+// number, so a pet that loses spell damage reads negative and
+// petpaperdollframe.lua:619 puts it in red. Zero stays the answer for a realm
+// that has no such field to write.
 static int lua_GetPetSpellBonusDamage(lua_State* L) {
-    lua_pushnumber(L, 0);
+    auto* gh = getGameHandler(L);
+    lua_pushnumber(L, gh ? gh->getPetSpellBonusDamage() : 0);
     return 1;
 }
 
 static int lua_HasFullControl(lua_State* L) {
-    lua_pushboolean(L, 1);
+    // A player that is alive and whose control the server has not taken away.
+    auto* gh = getGameHandler(L);
+    const auto me = gh ? gh->getEntityManager().getEntity(gh->getPlayerGuid()) : nullptr;
+    const auto* unit = me && me->isUnit() ? static_cast<const game::Unit*>(me.get()) : nullptr;
+    // Nor while it looks through another's eyes (set as it sends CMSG_FAR_SIGHT
+    // 1).
+    const auto* moves = gh ? gh->getMovementHandler() : nullptr;
+    const bool farSight = moves && moves->farSightAnnounced();
+    luaPushOneOrNil(L, unit && !farSight && unit->getHealth() > 0 && gh->isServerMovementAllowed());
     return 1;
 }
 
@@ -1934,9 +3277,18 @@ static int lua_RetrieveCorpse(lua_State* L) {
     return 0;
 }
 
-// Dismount() - what /dismount does
+// Dismount - what /dismount does: nothing for a dead player,
+// and the client sends CMSG_CANCEL_MOUNT_AURA only without
+// UNIT_FLAG_TAXI_FLIGHT (UNIT_FIELD_FLAGS bit 20) - on a flight path it does
+// nothing, where this took the flight's mount off on screen.
 static int lua_Dismount(lua_State* L) {
-    if (auto* gh = getGameHandler(L)) gh->dismount();
+    auto* gh = getGameHandler(L);
+    if (!gh || gh->isPlayerDead() || gh->isPlayerGhost()) return 0;
+    if (const auto self = std::dynamic_pointer_cast<game::Unit>(
+            gh->getEntityManager().getEntity(gh->getPlayerGuid()));
+        self && (self->getUnitFlags() & game::UNIT_FLAG_TAXI_FLIGHT) != 0)
+        return 0;
+    gh->dismount();
     return 0;
 }
 
@@ -1944,11 +3296,19 @@ static int lua_Dismount(lua_State* L) {
 //
 // The interface passes a unit only to attack something other than the current
 // target, which this client cannot do without changing target first, so the
-// argument is read and the current target used.
+// argument is read and the current target used. StartAttack([unit or "name" [,
+// exactMatch]]): the unit named - a token first, then the name resolver with
+// mask 8 as TargetUnit uses it - or with no argument the current target.
 static int lua_StartAttack(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
-    const uint64_t target = gh->getTargetGuid();
+    uint64_t target = gh->getTargetGuid();
+    if (const char* given = lua_isstring(L, 1) ? lua_tostring(L, 1) : nullptr; given && *given) {
+        std::string who(given);
+        toLowerInPlace(who);
+        target = resolveUnitGuid(gh, who);
+        if (target == 0) target = resolveNamedUnit(gh, who, luaClientSwitchArg(L, 2, false), false);
+    }
     if (target != 0) gh->startAutoAttack(target);
     return 0;
 }
@@ -1957,14 +3317,6 @@ static int lua_StopAttack(lua_State* L) {
     if (auto* gh = getGameHandler(L)) gh->stopAutoAttack();
     return 0;
 }
-
-// GetReleaseTimeRemaining() → milliseconds before the corpse releases itself,
-// or -1 when nothing will force it
-//
-// UIParent asks this the moment the player dies, as `> 0 or == -1`, so an
-// absent answer is an error on every death rather than a popup that does not
-// appear. Nothing here counts down to a forced release, and -1 is the game's
-// own way of saying so.
 
 /// GetNumRaidMembers() → everyone in the raid, this player included, or nought
 /// when the group is not a raid.
@@ -1975,10 +3327,7 @@ static int lua_StopAttack(lua_State* L) {
 /// drawn as a party for ever.
 static int lua_GetNumRaidMembers(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh || !gh->isInGroup()) { return luaReturnZero(L); }
-    const auto& pd = gh->getPartyData();
-    if (!game::groupIsRaid(pd.groupType)) { return luaReturnZero(L); }
-    lua_pushnumber(L, static_cast<int>(pd.members.size()) + 1);
+    lua_pushnumber(L, gh ? gh->raidRosterSize() : 0);
     return 1;
 }
 
@@ -2008,106 +3357,127 @@ static int lua_GetNumPartyMembers(lua_State* L) {
     return 1;
 }
 
-// GetPartyMember(index) → 1 when that party slot is filled. The party frames
-// show and hide on it.
-static int lua_GetPartyMember(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    const int index = static_cast<int>(luaL_checkinteger(L, 1));
-    if (!gh || index < 1 || index > 4) { return luaReturnNil(L); }
-    if (resolveUnitGuid(gh, "party" + std::to_string(index)) == 0) { return luaReturnNil(L); }
-    lua_pushnumber(L, 1);
-    return 1;
-}
-
+// UnitInParty(unit): the player, group or none, or one of the four in the party
+// slots - in a raid its own subgroup's.
 static int lua_UnitInParty(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "player");
     auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
-    std::string uidStr(uid);
-    toLowerInPlace(uidStr);
-    if (uidStr == "player") {
-        lua_pushboolean(L, gh->isInGroup());
-    } else {
-        uint64_t guid = resolveUnitGuid(gh, uidStr);
-        if (guid == 0) { return luaReturnFalse(L); }
-        const auto& pd = gh->getPartyData();
-        bool found = false;
-        for (const auto& m : pd.members) {
-            if (m.guid == guid) { found = true; break; }
-        }
-        lua_pushboolean(L, found);
-    }
+    luaPushOneOrNil(L, gh && inPlayersParty(gh, namedUnitGuid(L, gh)));
     return 1;
 }
 
 static int lua_UnitInRaid(lua_State* L) {
-    const char* uid = luaL_optstring(L, 1, "player");
+    // The unit's place in the raid roster, from 0, or nil - the roster raidN
+    // counts from 1.
     auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
+    const char* uid = lua_tostring(L, 1);
+    if (!gh || !uid) { return luaReturnNil(L); }
     std::string uidStr(uid);
     toLowerInPlace(uidStr);
-    const auto& pd = gh->getPartyData();
-    if (!game::groupIsRaid(pd.groupType)) { return luaReturnFalse(L); }
-    if (uidStr == "player") {
-        lua_pushboolean(L, 1);
+    if (const int n = gh->raidRosterIndex(resolveUnitGuid(gh, uidStr))) {
+        lua_pushnumber(L, n - 1);
         return 1;
     }
-    uint64_t guid = resolveUnitGuid(gh, uidStr);
-    bool found = false;
-    for (const auto& m : pd.members) {
-        if (m.guid == guid) { found = true; break; }
-    }
-    lua_pushboolean(L, found);
-    return 1;
+    return luaReturnNil(L);
 }
 
-// GetRaidRosterInfo(index) → name, rank, subgroup, level, class, fileName, zone, online, isDead, role, isML
+// GetRaidRosterInfo(index) → name, rank, subgroup, level, class, fileName,
+//   zone, online, isDead, role, isML, and the three LFG roles.
 static int lua_GetRaidRosterInfo(lua_State* L) {
     auto* gh = getGameHandler(L);
     int index = static_cast<int>(luaL_checknumber(L, 1));
     if (!gh || index < 1) { return luaReturnNil(L); }
     const auto& pd = gh->getPartyData();
-    if (index > static_cast<int>(pd.members.size())) { return luaReturnNil(L); }
-    const auto& m = pd.members[index - 1];
+    const auto member = gh->raidRosterMember(index);
+    if (!member) { return luaReturnNil(L); }
+    const game::GroupMember& m = *member;
     lua_pushstring(L, m.name.c_str());       // name
     lua_pushnumber(L, m.guid == pd.leaderGuid ? 2 : (m.flags & 0x01 ? 1 : 0)); // rank (0=member, 1=assist, 2=leader)
     lua_pushnumber(L, m.subGroup + 1);       // subgroup (1-indexed)
-    lua_pushnumber(L, m.level);              // level
-    // Class: resolve from entity if available
-    std::string className = "Unknown";
+    // A member whose unit is known answers from it - its UNIT_FIELD_LEVEL, the
+    // player's own zone, online, dead by its health - and only one out of sight
+    // from the roster's stats (T386).
     auto entity = gh->getEntityManager().getEntity(m.guid);
+    const bool seen = entity && (entity->getType() == game::ObjectType::UNIT ||
+                                 entity->getType() == game::ObjectType::PLAYER);
+    if (seen) lua_pushnumber(L, entity->getField(game::fieldIndex(game::UF::UNIT_FIELD_LEVEL)));
+    else lua_pushnumber(L, m.isOnline ? m.level : 0);  // level: 0 for one offline and unseen
+    // Class, localized and as its token; nil and nil while not known.
+    uint8_t classId = 0;
+    uint32_t bytes0 = 0;
     if (entity) {
-        uint32_t bytes0 = entity->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0));
-        uint8_t classId = static_cast<uint8_t>((bytes0 >> 8) & 0xFF);
-        if (classId > 0 && classId < 12) className = kLuaClasses[classId];
+        bytes0 = entity->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0));
+        classId = static_cast<uint8_t>((bytes0 >> 8) & 0xFF);
     }
-    lua_pushstring(L, className.c_str());    // class (localized)
-    lua_pushstring(L, className.c_str());    // fileName
-    lua_pushstring(L, "");                   // zone
-    lua_pushboolean(L, m.isOnline);          // online
-    lua_pushboolean(L, m.curHealth == 0);    // isDead
-    lua_pushstring(L, "NONE");               // role
-    lua_pushboolean(L, pd.looterGuid == m.guid ? 1 : 0); // isML
-    return 11;
+    if (const char* token = luaClassToken(classId)) {
+        lua_pushstring(L, localizedClassName(gh, classId, ((bytes0 >> 16) & 0xFFu) == 1 ? 1 : 0).c_str());
+        lua_pushstring(L, token);
+    } else {
+        lua_pushnil(L);
+        lua_pushnil(L);
+    }
+    // zone and online: the area the member is in, or PLAYER_OFFLINE and nil.
+    if (seen || m.isOnline) {
+        uint32_t zoneId = m.zoneId;
+        if (seen) {
+            auto* svc = getLuaServices(L);
+            zoneId = svc && svc->getLiveZoneId ? svc->getLiveZoneId() : 0;
+        }
+        const std::string zone = zoneId ? gh->getWhoAreaName(zoneId) : std::string();
+        if (zone.empty()) lua_pushnil(L);
+        else lua_pushstring(L, zone.c_str());
+        luaPushOneOrNil(L, true);
+    } else {
+        lua_pushstring(L, game::interfaceString("PLAYER_OFFLINE", "Offline").c_str());
+        lua_pushnil(L);
+    }
+    // isDead: the roster's dead bit (0x04) on one online, or no health left.
+    constexpr uint16_t kMemberDead = 0x04;
+    const bool dead = seen ? entity->getField(game::fieldIndex(game::UF::UNIT_FIELD_HEALTH)) == 0
+                           : m.isOnline && (m.onlineStatus & kMemberDead) != 0;
+    luaPushOneOrNil(L, dead);
+    // role: the member flags' main tank (0x02) or main assist (0x04).
+    constexpr uint8_t kMainTank = 0x02, kMainAssist = 0x04;
+    if (m.flags & kMainTank) lua_pushstring(L, "MAINTANK");
+    else if (m.flags & kMainAssist) lua_pushstring(L, "MAINASSIST");
+    else lua_pushnil(L);
+    // isML: the master looter, under master loot only.
+    constexpr uint8_t kMasterLoot = 2;
+    luaPushOneOrNil(L, pd.lootMethod == kMasterLoot && pd.looterGuid == m.guid);
+    // The LFG roles: tank 0x02, healer 0x04, damage 0x08.
+    luaPushOneOrNil(L, (m.roles & 0x02) != 0);
+    luaPushOneOrNil(L, (m.roles & 0x04) != 0);
+    luaPushOneOrNil(L, (m.roles & 0x08) != 0);
+    return 14;
 }
 
-// GetThreatStatusColor(statusIndex) → r, g, b
+// GetThreatStatusColor(status).
 static int lua_GetThreatStatusColor(lua_State* L) {
-    int status = static_cast<int>(luaL_optnumber(L, 1, 0));
-    switch (status) {
-        case 0: lua_pushnumber(L, 0.69f); lua_pushnumber(L, 0.69f); lua_pushnumber(L, 0.69f); break; // gray (no threat)
-        case 1: lua_pushnumber(L, 1.0f);  lua_pushnumber(L, 1.0f);  lua_pushnumber(L, 0.47f); break; // yellow (threat)
-        case 2: lua_pushnumber(L, 1.0f);  lua_pushnumber(L, 0.6f);  lua_pushnumber(L, 0.0f);  break; // orange (high threat)
-        case 3: lua_pushnumber(L, 1.0f);  lua_pushnumber(L, 0.0f);  lua_pushnumber(L, 0.0f);  break; // red (tanking)
-        default: lua_pushnumber(L, 1.0f); lua_pushnumber(L, 1.0f);  lua_pushnumber(L, 1.0f);  break;
-    }
+    const auto status = static_cast<int64_t>(std::nearbyint(lua_tonumber(L, 1) + 1.0));
+    const uint32_t c = game::threatStatusColor(static_cast<uint32_t>(status));
+    for (const int shift : {16, 8, 0}) lua_pushnumber(L, static_cast<float>(c >> shift & 0xff) * 0.00392156f);
     return 3;
 }
 
-// GetReadyCheckStatus(unit) → status string
+// GetReadyCheckStatus(unit): "ready", "notready" or "waiting" while a check
+// runs, to a party's leader or a raid's leader and assistants; nil otherwise.
 static int lua_GetReadyCheckStatus(lua_State* L) {
-    (void)L;
-    lua_pushnil(L); // No ready check in progress
+    auto* gh = getGameHandler(L);
+    const char* status = nullptr;
+    if (gh) {
+        std::string uid = luaL_optstring(L, 1, "");
+        toLowerInPlace(uid);
+        status = gh->getReadyCheckStatus(resolveUnitGuid(gh, uid));
+    }
+    if (status) lua_pushstring(L, status);
+    else lua_pushnil(L);
+    return 1;
+}
+
+// GetReadyCheckTimeLeft: whole seconds to the ready check's deadline, 0 out of
+// a group or with none running.
+static int lua_GetReadyCheckTimeLeft(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    lua_pushnumber(L, gh ? gh->getReadyCheckSecondsLeft() : 0);
     return 1;
 }
 
@@ -2116,53 +3486,44 @@ static int lua_RegisterUnitWatch(lua_State* L) { (void)L; return 0; }
 static int lua_UnregisterUnitWatch(lua_State* L) { (void)L; return 0; }
 
 static int lua_UnitIsUnit(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
+    if (!lua_isstring(L, 1) || !lua_isstring(L, 2))
+        return luaL_error(L, "Usage: UnitIsUnit(\"unit\", \"otherUnit\")");
     const char* uid1 = luaL_checkstring(L, 1);
     const char* uid2 = luaL_checkstring(L, 2);
     std::string u1(uid1), u2(uid2);
     toLowerInPlace(u1);
     toLowerInPlace(u2);
+    // The same token is the same unit, whoever is behind it.
+    if (u1 == u2) { lua_pushnumber(L, 1); return 1; }
+    auto* gh = getGameHandler(L);
+    if (!gh) { return luaReturnNil(L); }
     uint64_t g1 = resolveUnitGuid(gh, u1);
     uint64_t g2 = resolveUnitGuid(gh, u2);
-    lua_pushboolean(L, g1 != 0 && g1 == g2);
+    luaPushOneOrNil(L, g1 != 0 && g1 == g2);
     return 1;
 }
 
-/// UnitIsFriend(unit1, unit2) - is unit2 friendly to unit1.
-///
-/// Two units, and the answer is about the *second*. This read only the first,
-/// which every caller in the interface passes as "player" - and the player is
-/// never hostile, so it answered true for whatever was being asked about.
-/// targetframe.lua colours the name from it, picks the debuff layout from it
-/// and filters with it, so every target read as a friend.
-///
-/// Hostility is modelled relative to the player, so the unit that carries the
-/// answer is whichever of the pair is *not* the player - and the interface
-/// passes both orders: UnitIsFriend("player", self.unit) beside
-/// UnitIsEnemy(self.unit, "player"). Keying on position would be right for one
-/// of them and wrong for the other.
-static game::Unit* unitAskedAbout(lua_State* L) {
+/// How the first unit regards the second, numbered as UnitReaction numbers it -
+/// the client asked by the first, which is what UnitReaction, UnitIsEnemy and
+/// UnitIsFriend all ask. Not symmetric: Dalaran's Kirin Tor regard a player at
+/// a neutral standing as neutral, and the player, not at war with them, regards
+/// them as friendly. The interface passes both orders - UnitIsFriend("player",
+/// self.unit) beside UnitIsEnemy(self.unit, "player") - so which side is asking
+/// matters. 0 when either unit is unknown.
+static int reactionBetween(lua_State* L, const char* first, const char* second) {
     auto* gh = getGameHandler(L);
-    const char* a = luaL_optstring(L, 1, "player");
-    const char* b = luaL_optstring(L, 2, nullptr);
-    if (!b) return resolveUnit(L, a);
-    if (!gh) return resolveUnit(L, b);
-    std::string ua(a), ub(b);
-    toLowerInPlace(ua);
-    toLowerInPlace(ub);
-    const uint64_t player = gh->getPlayerGuid();
-    if (resolveUnitGuid(gh, ua) == player) return resolveUnit(L, b);
-    if (resolveUnitGuid(gh, ub) == player) return resolveUnit(L, a);
-    // Neither is the player: answered about the second, which is the one the
-    // question is grammatically about.
-    return resolveUnit(L, b);
+    auto* a = resolveUnit(L, first);
+    auto* b = resolveUnit(L, second);
+    if (!gh || !a || !b) return 0;
+    return gh->unitReaction(*a, *b) + 1;
 }
 
+/// UnitIsFriend(unit1, unit2): unit1 regards unit2 as friendly.
 static int lua_UnitIsFriend(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    auto* unit = unitAskedAbout(L);
-    lua_pushboolean(L, gh && unit && isFriendlyUnit(gh, *unit));
+    const char* a = luaL_optstring(L, 1, "player");
+    const char* b = luaL_optstring(L, 2, nullptr);
+    if (!b) { b = a; a = "player"; }
+    luaPushOneOrNil(L, reactionBetween(L, a, b) >= 5);
     return 1;
 }
 
@@ -2170,80 +3531,105 @@ static int lua_UnitIsFriend(lua_State* L) {
 /// UnitIsFriend above, and it was wrong the same way: asked about the player it
 /// answered false for every enemy.
 static int lua_UnitIsEnemy(lua_State* L) {
-    auto* unit = unitAskedAbout(L);
-    lua_pushboolean(L, unit && unit->isHostile());
+    // Unit1's reaction to unit2 below 2, which is hostile or worse; both units
+    // are required.
+    if (!lua_isstring(L, 1) || !lua_isstring(L, 2))
+        return luaL_error(L, "Usage: UnitIsEnemy(\"unit\", \"otherUnit\")");
+    const char* a = lua_tostring(L, 1);
+    const char* b = lua_tostring(L, 2);
+    const int reaction = reactionBetween(L, a, b);
+    luaPushOneOrNil(L, reaction != 0 && reaction <= 2);
     return 1;
 }
 
+// UnitCreatureType(unit) → CreatureType.dbc's localized name for the unit's
+// type, nil without one. The type: the shapeshift form's CreatureType when it
+// sets one, else a creature's template type, else the race's (ChrRaces
+// CreatureType) for a player.
 static int lua_UnitCreatureType(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) { lua_pushstring(L, "Unknown"); return 1; }
-    const char* uid = luaL_optstring(L, 1, "target");
+    const char* uid = luaL_checkstring(L, 1);
     std::string uidStr(uid);
     toLowerInPlace(uidStr);
-    uint64_t guid = resolveUnitGuid(gh, uidStr);
-    if (guid == 0) { lua_pushstring(L, "Unknown"); return 1; }
-    auto entity = gh->getEntityManager().getEntity(guid);
-    if (!entity) { lua_pushstring(L, "Unknown"); return 1; }
-    // Player units are always "Humanoid"
-    if (entity->getType() == game::ObjectType::PLAYER) {
-        lua_pushstring(L, "Humanoid");
-        return 1;
-    }
+    const uint64_t guid = gh ? resolveUnitGuid(gh, uidStr) : 0;
+    auto entity = guid != 0 ? gh->getEntityManager().getEntity(guid) : nullptr;
     auto unit = std::dynamic_pointer_cast<game::Unit>(entity);
-    if (!unit) { lua_pushstring(L, "Unknown"); return 1; }
-    uint32_t ct = gh->getCreatureType(unit->getEntry());
+    if (!unit) return luaReturnNil(L);
+    uint32_t type = 0;
+    const uint32_t bytes2 = unit->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_2));
+    if (const auto* row = gh->shapeshiftFormRow(static_cast<uint8_t>(bytes2 >> 24)); row && row->creatureType > 0)
+        type = row->creatureType;
+    auto* am = gh->services().assetManager;
+    const auto* layouts = pipeline::getActiveDBCLayout();
+    if (type == 0 && entity->getType() != game::ObjectType::PLAYER) {
+        type = gh->getCreatureType(unit->getEntry());
+    } else if (type == 0) {
+        const uint32_t race = unit->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0)) & 0xFFu;
+        const auto* layout = layouts ? layouts->getLayout("ChrRaces") : nullptr;
+        const uint32_t typeF = layout ? layout->tryField("CreatureType") : 0xFFFFFFFFu;
+        auto races = am && am->isInitialized() ? am->loadDBCOptional("ChrRaces.dbc") : nullptr;
+        if (races && races->isLoaded() && typeF < races->getFieldCount())
+            if (const int32_t r = races->findRecordById(race); r >= 0)
+                type = races->getUInt32(static_cast<uint32_t>(r), typeF);
+    }
+    if (type == 0) return luaReturnNil(L);
+    auto types = am && am->isInitialized() ? am->loadDBCOptional("CreatureType.dbc") : nullptr;
+    if (types && types->isLoaded() && types->getFieldCount() > 1) {
+        if (const int32_t r = types->findRecordById(type); r >= 0) {
+            const std::string name = types->getString(static_cast<uint32_t>(r), 1);
+            lua_pushstring(L, name.c_str());
+            return 1;
+        }
+        return luaReturnNil(L);
+    }
+    // Without the file, the English names.
     static constexpr const char* kTypes[] = {
-        "Unknown", "Beast", "Dragonkin", "Demon", "Elemental",
-        "Giant", "Undead", "Humanoid", "Critter", "Mechanical",
-        "Not specified", "Totem", "Non-combat Pet", "Gas Cloud"
+        "", "Beast", "Dragonkin", "Demon", "Elemental", "Giant", "Undead", "Humanoid",
+        "Critter", "Mechanical", "Not specified", "Totem", "Non-combat Pet", "Gas Cloud"
     };
-    lua_pushstring(L, (ct < 14) ? kTypes[ct] : "Unknown");
+    if (type >= std::size(kTypes)) return luaReturnNil(L);
+    lua_pushstring(L, kTypes[type]);
     return 1;
 }
 
-// GetPlayerInfoByGUID(guid) → localizedClass, englishClass, localizedRace, englishRace, sex, name, realm
+// GetPlayerInfoByGUID(guid) → localizedClass, englishClass, localizedRace,
+// englishRace, sex, name, realm. Only a player's guid, and only once the name
+// cache has it: nothing at all before. The class and race names are the cached
+// player's, in its gender; the English ones are the class token and the race's
+// file string; sex is 2 for male, 3 for female.
 static int lua_GetPlayerInfoByGUID(lua_State* L) {
     auto* gh = getGameHandler(L);
     const char* guidStr = luaL_checkstring(L, 1);
-    if (!gh || !guidStr) {
-        for (int i = 0; i < 7; i++) lua_pushnil(L);
-        return 7;
-    }
-    // Parse hex GUID string "0x0000000000000001"
+    if (!gh || !guidStr) return 0;
     uint64_t guid = 0;
     if (guidStr[0] == '0' && (guidStr[1] == 'x' || guidStr[1] == 'X'))
         guid = strtoull(guidStr + 2, nullptr, 16);
     else
         guid = strtoull(guidStr, nullptr, 16);
+    if (guid == 0) return luaL_error(L, "Usage: GetPlayerInfoByGUID(\"playerGUID\")");
+    if ((guid >> 60) != 0) return 0;   // not a player
 
-    if (guid == 0) { for (int i = 0; i < 7; i++) lua_pushnil(L); return 7; }
-
-    // Look up entity name
     std::string name = gh->lookupName(guid);
-    if (name.empty() && guid == gh->getPlayerGuid()) {
-        const auto& chars = gh->getCharacters();
-        for (const auto& c : chars)
-            if (c.guid == guid) { name = c.name; break; }
-    }
-
-    // For player GUID, return class/race if it's the local player
-    const char* className = "Unknown";
-    const char* raceName = "Unknown";
+    uint8_t classId = gh->lookupPlayerClass(guid);
+    uint8_t raceId = gh->lookupPlayerRace(guid);
+    uint8_t gender = gh->lookupPlayerGender(guid);
     if (guid == gh->getPlayerGuid()) {
-        uint8_t cid = gh->getPlayerClass();
-        uint8_t rid = gh->getPlayerRace();
-        if (cid < 12) className = kLuaClasses[cid];
-        if (rid < 12) raceName = kLuaRaces[rid];
+        for (const auto& c : gh->getCharacters())
+            if (c.guid == guid && name.empty()) name = c.name;
+        classId = gh->getPlayerClass();
+        raceId = gh->getPlayerRace();
     }
-
-    lua_pushstring(L, className);  // 1: localizedClass
-    lua_pushstring(L, className);  // 2: englishClass
-    lua_pushstring(L, raceName);   // 3: localizedRace
-    lua_pushstring(L, raceName);   // 4: englishRace
-    lua_pushnumber(L, 0);          // 5: sex (0=unknown)
-    lua_pushstring(L, name.c_str()); // 6: name
-    lua_pushstring(L, "");         // 7: realm
+    if (name.empty()) return 0;
+    const int g = gender == 1 ? 1 : 0;
+    lua_pushstring(L, localizedClassName(gh, classId, g).c_str());              // 1
+    if (const char* token = luaClassToken(classId)) lua_pushstring(L, token);  // 2
+    else lua_pushnil(L);
+    lua_pushstring(L, localizedRaceName(gh, raceId, g).c_str());                // 3
+    if (raceId > 0 && raceId < 12) lua_pushstring(L, kLuaRaceFileNames[raceId]); // 4
+    else lua_pushnil(L);
+    lua_pushnumber(L, gender == 1 ? 3 : 2);                                    // 5
+    lua_pushstring(L, name.c_str());                                           // 6
+    lua_pushstring(L, "");                                                     // 7: same realm
     return 7;
 }
 
@@ -2251,7 +3637,7 @@ static int lua_GetPlayerInfoByGUID(lua_State* L) {
 static int lua_UnitClassification(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) { lua_pushstring(L, "normal"); return 1; }
-    const char* uid = luaL_optstring(L, 1, "target");
+    const char* uid = luaL_optstring(L, 1, "");
     std::string uidStr(uid);
     toLowerInPlace(uidStr);
     uint64_t guid = resolveUnitGuid(gh, uidStr);
@@ -2263,153 +3649,438 @@ static int lua_UnitClassification(lua_State* L) {
     }
     auto unit = std::dynamic_pointer_cast<game::Unit>(entity);
     if (!unit) { lua_pushstring(L, "normal"); return 1; }
-    int rank = gh->getCreatureRank(unit->getEntry());
+    // A pet's is none.
+    const int rank = unit->getField(game::fieldIndex(game::UF::UNIT_FIELD_PETNUMBER)) != 0
+                         ? 0 : gh->getCreatureRank(unit->getEntry());
     switch (rank) {
         case 1:  lua_pushstring(L, "elite"); break;
         case 2:  lua_pushstring(L, "rareelite"); break;
         case 3:  lua_pushstring(L, "worldboss"); break;
         case 4:  lua_pushstring(L, "rare"); break;
+        // The client table: normal, elite, rareelite, worldboss, rare, trivial.
+        case 5:  lua_pushstring(L, "trivial"); break;
         default: lua_pushstring(L, "normal"); break;
     }
     return 1;
 }
 
-// GetComboPoints("player"|"vehicle", "target") → number
+// GetComboPoints(unit [, target]) → number
+/// GetComboPoints(unit [, target]) - the combo points that unit has on that
+/// target, and on that target only.
+///
+/// The client resolves both names to guids and answers for the two units that
+/// can hold combo points: the player - gated on the class byte being 4 (rogue)
+/// or 11 (druid), the same byte class masks are shifted by, which is where the
+/// client says no for everyone else - and the player's pet. The count comes
+/// back only when the unit named is the one the points are on: the client
+/// compares against the stored combo target, having first put the player's
+/// current target in place of a zero pair, so the argument really is a question
+/// about a unit rather than about whoever is selected now. Every other unit,
+/// and any other target, answers 0.
+///
+/// WoWee answered the player's count for every call: an addon asking
+/// GetComboPoints("player", "focus") got the current target's number, and the
+/// pet's own points - which the server sends separately, and which
+/// UNIT_COMBO_POINTS("pet") already carries - were never readable here at all.
+/// A call with no unit at all answers nothing, as the client's
+/// "Usage: GetComboPoints(\"unit\"[, \"target\"]" does, rather than 0.
 static int lua_GetComboPoints(lua_State* L) {
+    const char* unit = lua_tostring(L, 1);
+    if (!unit) return 0;
     auto* gh = getGameHandler(L);
-    lua_pushnumber(L, gh ? gh->getComboPoints() : 0);
+    if (!gh) { lua_pushnumber(L, 0); return 1; }
+
+    std::string uid(unit);
+    toLowerInPlace(uid);
+    const uint64_t who = resolveUnitGuid(gh, uid);
+
+    // A target the call does not name, or names without being able to resolve,
+    // is the player's current target - the client both put the current target
+    // in place of a zero pair before comparing.
+    const char* named = lua_tostring(L, 2);
+    uint64_t on = 0;
+    if (named && *named) {
+        std::string targetName(named);
+        toLowerInPlace(targetName);
+        on = resolveUnitGuid(gh, targetName);
+    }
+    if (on == 0) on = gh->getTargetGuid();
+
+    uint8_t points = 0;
+    if (who == gh->getPlayerGuid()) {
+        const uint8_t cls = gh->getPlayerClass();
+        if ((cls == 4 || cls == 11) && gh->getComboTarget() == on)
+            points = gh->getComboPoints();
+    } else if (who != 0 && who == gh->getPetGuid()) {
+        points = gh->petComboPointsOn(on);
+    }
+    lua_pushnumber(L, points);
     return 1;
 }
 
 // UnitReaction(unit, otherUnit) → 1-8 (hostile to exalted)
+// Simplified: hostile=2, neutral=4, friendly=5
 static int lua_UnitReaction(lua_State* L) {
+    if (!lua_isstring(L, 1) || !lua_isstring(L, 2))
+        return luaL_error(L, "Usage: UnitReaction(\"unit\", \"otherUnit\")");
     auto* gh = getGameHandler(L);
     if (!gh) { return luaReturnNil(L); }
-    std::string u1(luaL_checkstring(L, 1));
+    const char* uid1 = luaL_checkstring(L, 1);
+    const char* uid2 = luaL_checkstring(L, 2);
+    auto* unit2 = resolveUnit(L, uid2);
+    if (!unit2) { return luaReturnNil(L); }
+    // If unit2 is the player, always friendly to self
+    std::string u1(uid1);
     toLowerInPlace(u1);
-    std::string u2(luaL_checkstring(L, 2));
+    std::string u2(uid2);
     toLowerInPlace(u2);
-    if (!resolveUnit(L, u2.c_str())) { return luaReturnNil(L); }
-    if (resolveUnitGuid(gh, u1) == resolveUnitGuid(gh, u2)) {
-        lua_pushnumber(L, 5); // same unit = friendly
-        return 1;
-    }
-    // How the unit regards the player, which is the question the tooltip and
-    // the name colours ask - UnitReaction(unit, "player"), in either order and
-    // for players as well as creatures. For a faction with a standing that is
-    // the standing: answered hostile-or-friendly, the Kurenai read as friendly
-    // to an Alliance player at Unfriendly, who could not then find out why
-    // Telaar would not speak to them.
-    auto* unit = unitAskedAbout(L);
-    if (!unit) { return luaReturnNil(L); }
-    lua_pushnumber(L, gh->unitReactionToPlayer(*unit));
+    uint64_t g1 = resolveUnitGuid(gh, u1);
+    uint64_t g2 = resolveUnitGuid(gh, u2);
+    if (g1 == g2) { lua_pushnumber(L, 5); return 1; } // same unit = friendly
+    // How unit1 regards unit2, plus one. How a creature regards
+    // the player, which is the question the tooltip and the name colours ask
+    // - UnitReaction(unit, "player") - is its standing for a faction with
+    // one: the Kurenai read as friendly to an Alliance player at Unfriendly
+    // when answered hostile-or-friendly, who could not then find out why
+    // Telaar would not speak to them. The other way round the standing does
+    // not count, only whether the player is at war (reactionBetween).
+    const int reaction = reactionBetween(L, uid1, uid2);
+    if (reaction == 0) { return luaReturnNil(L); }
+    lua_pushnumber(L, reaction);
     return 1;
 }
 
 /// Which side the battlefield scoreboard is showing: 1 Alliance, 0 Horde,
 /// -1 both. Set by the frame's tabs through SetBattlefieldScoreFaction.
-static int& battlefieldScoreFaction() {
-    static int faction = -1;
-    return faction;
+static int& battlefieldScoreFaction(game::GameHandler* gh) {
+    static int none = -1;
+    return gh ? gh->battlefieldScoreFactionRef() : none;
 }
 
-/// Which column the scoreboard is sorted by, and which way.
-///
-/// The direction lives here because the interface does not keep it: clicking a
-/// column hands the same name over again and expects the order to reverse,
-/// which only works if something remembers what it was.
-static std::string& battlefieldSortColumn() {
-    static std::string column;
-    return column;
+/// The scoreboard's sort keys: seventeen pairs of a key and a direction, every
+/// key 0..16 once, all direction 0 at start and
+/// never reset. Keys: 0 killing blows, 1 deaths, 2 honor, 3 name, 4 class, 5
+/// honorable kills, 6 damage, 7 healing, 8 team, 9..16 the battleground's
+/// stat1..stat8.
+struct BgSortKey { int key; int turned; };
+static std::array<BgSortKey, 17>& battlefieldSortKeys() {
+    static std::array<BgSortKey, 17> keys = [] {
+        std::array<BgSortKey, 17> k{};
+        for (int i = 0; i < 17; ++i) k[static_cast<size_t>(i)] = {i, 0};
+        return k;
+    }();
+    return keys;
 }
-static bool& battlefieldSortDescending() {
-    static bool descending = true;
-    return descending;
+
+/// The key to the front of the list - at the front already, its direction
+/// turned; else with the direction it last had. The client writes that direction
+/// into the front slot BEFORE it shifts the entries down, so the old front key
+/// moves to the second place carrying the moved key's direction, not its own -
+/// its own turn is lost (V536 b).
+static void battlefieldSortBy(int key) {
+    auto& keys = battlefieldSortKeys();
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (keys[i].key != key) continue;
+        keys[0].turned = keys[i].turned;
+        if (i == 0) {
+            keys[0].turned = keys[0].turned == 0 ? 1 : 0;
+        } else {
+            for (size_t j = i; j > 0; --j) keys[j] = keys[j - 1];
+        }
+        keys[0].key = key;
+        return;
+    }
+}
+
+/// One step of the scoreboard comparator for two rows with names: -1 when `a` goes
+/// first, 1 when `b` does, 0 to ask the next key. Class and stat keys decide
+/// even when equal in the client (they answer 1 for equal rows, `decided`); here
+/// equal rows keep the packet's order instead of the sort's accident.
+static int bgScoreKeyCompare(game::GameHandler* gh, int key, bool& decided,
+                             const game::BgPlayerScore& a, const game::BgPlayerScore& b) {
+    decided = false;
+    const auto desc = [](uint32_t x, uint32_t y) { return x == y ? 0 : (y < x ? -1 : 1); };
+    switch (key) {
+        case 0: return desc(a.killingBlows, b.killingBlows);
+        case 1: return desc(a.deaths, b.deaths);
+        case 2: return desc(a.bonusHonor, b.bonusHonor);
+        case 3: {
+            const int c = std::strcmp(a.name.c_str(), b.name.c_str());
+            return c < 0 ? -1 : (c > 0 ? 1 : 0);
+        }
+        case 4: {
+            decided = true;
+            const uint8_t ca = gh ? gh->lookupPlayerClass(a.guid) : 0;
+            const uint8_t cb = gh ? gh->lookupPlayerClass(b.guid) : 0;
+            return ca == cb ? 0 : (cb < ca ? -1 : 1);
+        }
+        case 5: return desc(a.honorableKills, b.honorableKills);
+        case 6: return desc(a.damageDone, b.damageDone);
+        case 7: return desc(a.healingDone, b.healingDone);
+        case 8: return a.team == b.team ? 0 : (b.team <= a.team ? 1 : -1);
+        default: {
+            if (key < 9) return 0;
+            const size_t stat = static_cast<size_t>(key - 9);
+            if (stat >= a.bgStats.size() || stat >= b.bgStats.size()) return 0;
+            decided = true;
+            const auto x = static_cast<int32_t>(a.bgStats[stat].second);
+            const auto y = static_cast<int32_t>(b.bgStats[stat].second);
+            return x == y ? 0 : (x <= y ? 1 : -1);
+        }
+    }
 }
 
 /// The scoreboard rows that pass the current filter, in the current order.
 ///
 /// Pointers into the scoreboard rather than copies: this is rebuilt on every
 /// GetBattlefieldScore call, once per row per redraw, and a battleground holds
-/// forty players.
+/// forty players. A scoreboard row's side as the client keeps it (+0x20): an arena's
+/// from the packet; a battleground's, which the packet does not carry, from the
+/// race the name cache holds - 0 Horde, 1 Alliance, -1 neither, and 0 for a
+/// player the cache does not know.
+static int bgScoreRowSide(game::GameHandler* gh, const game::BgPlayerScore& p) {
+    if (p.hasTeam) return p.team;
+    const uint8_t race = gh ? gh->lookupPlayerRace(p.guid) : 0;
+    uint32_t group = 0;
+    if (race != 0) {
+        auto* am = gh->services().assetManager;
+        if (am && am->isInitialized()) {
+            auto races = am->loadDBCOptional("ChrRaces.dbc");
+            auto templates = am->loadDBCOptional("FactionTemplate.dbc");
+            if (races && races->isLoaded() && templates && templates->isLoaded() &&
+                races->getFieldCount() > 2 && templates->getFieldCount() > 3) {
+                const int32_t r = races->findRecordById(race);
+                const int32_t t = r >= 0 ? templates->findRecordById(races->getUInt32(static_cast<uint32_t>(r), 2)) : -1;
+                if (t >= 0) group = templates->getUInt32(static_cast<uint32_t>(t), 3);
+            }
+        }
+    }
+    return game::battleground_rules::scoreRowSide(race != 0, group);
+}
+
 static std::vector<const game::BgPlayerScore*>
-filteredBgScores(const game::BgScoreboardData& sb) {
+filteredBgScores(game::GameHandler* gh, const game::BgScoreboardData& sb) {
     std::vector<const game::BgPlayerScore*> rows;
     rows.reserve(sb.players.size());
-    const int want = battlefieldScoreFaction();
+    const int want = battlefieldScoreFaction(gh);
     for (const auto& p : sb.players) {
-        // A row with no team on the wire cannot be filtered out of a faction
-        // tab - a battleground sends none, so every row shows on both tabs
-        // rather than all of them landing on Horde because zero is Horde.
-        if (want < 0 || !p.hasTeam || static_cast<int>(p.team) == want)
+        // The client counts the rows of the chosen side.
+        if (want < 0 || bgScoreRowSide(gh, p) == want)
             rows.push_back(&p);
     }
 
-    const std::string& column = battlefieldSortColumn();
-    if (column.empty()) return rows;
-
-    // Only the columns this client has the numbers for. "class" is not one of
-    // them - the scoreboard packet carries no class.
-    //
-    // Damage and healing were excluded here for the same reason, back when the
-    // parser skipped their eight bytes and every row read zero; sorting by
-    // them would have rearranged nothing while looking like it worked. The
-    // parser reads them now and GetBattlefieldScore hands them to the frame,
-    // so the two columns show real numbers - and were the only two whose
-    // header did nothing when clicked.
-    auto key = [&column](const game::BgPlayerScore* p) -> double {
-        if (column == "kills")   return p->killingBlows;
-        if (column == "deaths")  return p->deaths;
-        if (column == "hk")      return p->honorableKills;
-        if (column == "cp")      return p->bonusHonor;
-        if (column == "team")    return p->team;
-        if (column == "damage")  return p->damageDone;
-        if (column == "healing") return p->healingDone;
-        return 0.0;
-    };
-    const bool byName = (column == "name");
-    const bool descending = battlefieldSortDescending();
+    // The client sorts the board with that comparator over the key list, from
+    // the first board on; rows without a name record compare equal.
+    const auto& keys = battlefieldSortKeys();
     std::stable_sort(rows.begin(), rows.end(),
-                     [&](const game::BgPlayerScore* a, const game::BgPlayerScore* b) {
-                         if (byName) {
-                             return descending ? a->name > b->name : a->name < b->name;
+                     [gh, &keys](const game::BgPlayerScore* a, const game::BgPlayerScore* b) {
+                         if (a->name.empty() || b->name.empty()) return false;
+                         for (const auto& k : keys) {
+                             bool decided = false;
+                             int c = bgScoreKeyCompare(gh, k.key, decided, *a, *b);
+                             if (k.turned != 0) c = -c;
+                             if (c != 0) return c < 0;
+                             if (decided) return false;
                          }
-                         return descending ? key(a) > key(b) : key(a) < key(b);
+                         return false;
                      });
     return rows;
 }
 
+/// The client end: UPDATE_BATTLEFIELD_SCORE, unless names are still owed.
+static void announceBattlefieldScore(game::GameHandler* gh) {
+    if (!gh) return;
+    const auto* sb = gh->getBgScoreboard();
+    if (sb && sb->namesPending != 0) return;
+    gh->fireAddonEvent("UPDATE_BATTLEFIELD_SCORE", {});
+}
+
 // UnitIsConnected(unit) → boolean
 static int lua_UnitIsConnected(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitIsConnected(\"unit\")");
     auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnFalse(L); }
+    if (!gh) { return luaReturnNil(L); }
     const char* uid = luaL_optstring(L, 1, "player");
     std::string uidStr(uid);
     toLowerInPlace(uidStr);
     uint64_t guid = resolveUnitGuid(gh, uidStr);
-    if (guid == 0) { return luaReturnFalse(L); }
-    // Player is always connected
-    if (guid == gh->getPlayerGuid()) { lua_pushboolean(L, 1); return 1; }
-    // Check party/raid member online status
+    if (guid == 0) { return luaReturnNil(L); }
+    // A unit this client has is connected (the player too); without one, a
+    // group member's status record says (+8 bit 1).
+    if (guid == gh->getPlayerGuid()) { luaPushOneOrNil(L, 1); return 1; }
+    if (auto entity = gh->getEntityManager().getEntity(guid); entity && entity->isUnit()) {
+        luaPushOneOrNil(L, 1);
+        return 1;
+    }
     const auto& pd = gh->getPartyData();
     for (const auto& m : pd.members) {
         if (m.guid == guid) {
-            lua_pushboolean(L, m.isOnline ? 1 : 0);
+            luaPushOneOrNil(L, m.isOnline ? 1 : 0);
             return 1;
         }
     }
-    // Non-party entities that exist are considered connected
-    auto entity = gh->getEntityManager().getEntity(guid);
-    lua_pushboolean(L, entity ? 1 : 0);
+    // Not a member: the pet a member's stats named, while that member is online
+    // - a member's pet out of sight is connected (found by V in code).
+    for (const auto& m : pd.members) {
+        if (m.guid != 0 && m.isOnline && m.petGuid != 0 && m.petGuid == guid) {
+            luaPushOneOrNil(L, 1);
+            return 1;
+        }
+    }
+    luaPushOneOrNil(L, 0);
     return 1;
 }
 
 // HasAction(slot) → boolean (1-indexed slot)
 
+/// The player, a party or raid member, or the pet or charm (UNIT_FIELD_CHARM,
+/// else UNIT_FIELD_SUMMON) of one of them. For a member out of view the client
+/// asks the pet guid its party stats carried (+0x160 of the record, while the
+/// member is online: +8 bit 1) - found by V in code: this was left out, so a
+/// member's pet out of view did not count.
+static bool isGroupMemberOrPet(game::GameHandler* gh, uint64_t guid) {
+    if (!gh || guid == 0) return false;
+    const auto petOf = [gh](uint64_t owner) {
+        const uint64_t charm = guidField(gh, owner, game::UF::UNIT_FIELD_CHARM);
+        return charm ? charm : guidField(gh, owner, game::UF::UNIT_FIELD_SUMMON);
+    };
+    const uint64_t player = gh->getPlayerGuid();
+    if (guid == player || petOf(player) == guid) return true;
+    for (const auto& m : gh->getPartyData().members) {
+        if (m.guid == 0) continue;
+        if (m.guid == guid) return true;
+        if (gh->getEntityManager().getEntity(m.guid)) {
+            if (petOf(m.guid) == guid) return true;
+        } else if (m.isOnline && m.petGuid != 0 && m.petGuid == guid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// UnitIsFeignDeath(unit): 1 for a unit of the player's own group whose
+/// UNIT_DYNAMIC_FLAGS carry 0x20, which is how a feigning hunter is shown to
+/// them; nil otherwise.
+static int lua_UnitIsFeignDeath(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitIsFeignDeath(\"unit\")");
+    auto* gh = getGameHandler(L);
+    auto* unit = resolveUnit(L, lua_tostring(L, 1));
+    if (gh && unit && isGroupMemberOrPet(gh, unit->getGuid()) &&
+        (unit->getField(game::fieldIndex(game::UF::UNIT_DYNAMIC_FLAGS)) & 0x20) != 0) {
+        lua_pushnumber(L, 1);
+    } else {
+        lua_pushnil(L);
+    }
+    return 1;
+}
+
+/// UnitIsTrivial(unit): a unit that is not a player, far enough below the
+/// player's level to be grey - more than the table the client allows for the
+/// player's level / 5, or more than 8 past level 99. 1 or nil.
+static int lua_UnitIsTrivial(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitIsTrivial(\"unit\")");
+    auto* gh = getGameHandler(L);
+    auto* unit = resolveUnit(L, lua_tostring(L, 1));
+    bool trivial = false;
+    if (gh && unit && unit->getType() != game::ObjectType::PLAYER) {
+        auto me = std::dynamic_pointer_cast<game::Unit>(gh->getEntityManager().getEntity(gh->getPlayerGuid()));
+        if (me) {
+            const int playerLevel = static_cast<int>(me->getLevel());
+            const int gap = playerLevel - static_cast<int>(unit->getLevel());
+            if (gap > 0)
+                trivial = gap > game::triviality::greyGap(static_cast<uint32_t>(playerLevel));
+        }
+    }
+    if (trivial) lua_pushnumber(L, 1); else lua_pushnil(L);
+    return 1;
+}
+
+/// UnitIsPVPSanctuary(unit): UNIT_FIELD_BYTES_2's second byte carries 0x08 in a
+/// sanctuary such as Dalaran. 1 or nil.
+static int lua_UnitIsPVPSanctuary(lua_State* L) {
+    auto* unit = resolveUnit(L, lua_tostring(L, 1));
+    const uint32_t bytes2 = unit ? unit->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_2)) : 0;
+    if ((bytes2 >> 8) & 0x08) lua_pushnumber(L, 1); else lua_pushnil(L);
+    return 1;
+}
+
+/// IsRealPartyLeader / IsRealRaidLeader: the group's leader is the player. 1 or
+/// nil.
+static int lua_IsRealGroupLeader(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const uint64_t leader = gh ? gh->realGroupLeader() : 0;
+    if (leader != 0 && leader == gh->getPlayerGuid()) lua_pushnumber(L, 1); else lua_pushnil(L);
+    return 1;
+}
+
+/// GetUnitPitch(unit): the unit's pitch, 0 for none.
+static int lua_GetUnitPitch(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetUnitPitch(\"unit\")");
+    auto* gh = getGameHandler(L);
+    const uint64_t guid = resolveUnitArgGuid(L, gh);
+    const auto unit = gh && guid ? gh->getEntityManager().getEntity(guid) : nullptr;
+    lua_pushnumber(L, unit && unit->isUnit() ? gh->unitPitch(guid) : 0.0f);
+    return 1;
+}
+
+/// GetPowerRegen: the player's power type's regeneration a second, as it
+/// regenerates and interrupted, each a thousandth more.
+static int lua_GetPowerRegen(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const auto player = gh ? gh->getEntityManager().getEntity(gh->getPlayerGuid()) : nullptr;
+    if (!player || !player->isUnit()) {
+        lua_pushnumber(L, 0);
+        lua_pushnumber(L, 0);
+        return 2;
+    }
+    const uint16_t bytes0 = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0);
+    const int type = bytes0 != 0xFFFF ? static_cast<int>((player->getField(bytes0) >> 24) & 0xFFu) : 0;
+    for (int interrupted = 0; interrupted < 2; ++interrupted) {
+        float modifier = 0.0f;
+        const uint16_t f = game::fieldIndex(interrupted ? game::UF::UNIT_FIELD_POWER_REGEN_INTERRUPTED_FLAT_MODIFIER
+                                                        : game::UF::UNIT_FIELD_POWER_REGEN_FLAT_MODIFIER);
+        if (f != 0xFFFF && type < 7) {
+            const uint32_t raw = player->getField(static_cast<uint16_t>(f + type));
+            std::memcpy(&modifier, &raw, sizeof modifier);
+        }
+        const float base = type < 7 ? game::power_prediction::kBaseRegen[type][interrupted] : 0.0f;
+        lua_pushnumber(L, static_cast<double>(base + modifier) + 0.001);
+    }
+    return 2;
+}
+
+/// The realm's known-titles run, when the character's block has carried one.
+///
+/// Six dwords, read one after the other from the field the layout names: the
+/// client names the run's first dword and reads the other five beside it
+/// (IsTitleKnown, at blob +0x778 through +0x78f, which is the same six its own
+/// watchers are installed on - three pairs of four bytes, each watched eight
+/// wide).
+///
+/// False only when there is no run at all - the layouts before WotLK name no
+/// such field - or no player object yet; then the titles earned this session
+/// are the answer. Otherwise the run is the answer, and a dword the block did
+/// not carry is zero: the realms send a create block's fields only where they
+/// are not zero, so a character with an empty title group never carries that
+/// group's dwords, and asking for all six left most characters on the session
+/// set - every title they arrived with missing.
+static bool knownTitleWords(game::GameHandler* gh, game::KnownTitleWords& words) {
+    words.fill(0);
+    if (!gh) return false;
+    const uint16_t idx = game::fieldIndex(game::UF::PLAYER_FIELD_KNOWN_TITLES);
+    if (idx == 0xFFFF) return false;
+    const auto player = gh->getEntityManager().getEntity(gh->getPlayerGuid());
+    if (!player) return false;
+    for (uint32_t i = 0; i < game::kKnownTitleWords; ++i)
+        words[i] = player->getField(static_cast<uint16_t>(idx + i));
+    return true;
+}
+
 void registerUnitLuaAPI(lua_State* L) {
     static const struct { const char* name; lua_CFunction func; } api[] = {
+                {"GetUnitPitch",  lua_GetUnitPitch},
+                {"GetPowerRegen", lua_GetPowerRegen},
                 {"UnitName",      lua_UnitName},
-                {"UnitFullName",  lua_UnitName},
                 {"GetUnitName",   lua_UnitName},
                 {"UnitHealth",    lua_UnitHealth},
                 {"UnitHealthMax", lua_UnitHealthMax},
@@ -2417,39 +4088,28 @@ void registerUnitLuaAPI(lua_State* L) {
                 {"UnitPowerMax",  lua_UnitPowerMax},
                 {"UnitMana",      lua_UnitPower},
                 {"UnitManaMax",   lua_UnitPowerMax},
-                {"UnitRage",      lua_UnitPower},
-                {"UnitEnergy",    lua_UnitPower},
-                {"UnitFocus",     lua_UnitPower},
-                {"UnitRunicPower", lua_UnitPower},
                 {"UnitLevel",     lua_UnitLevel},
                 {"UnitExists",    lua_UnitExists},
                 {"UnitIsDead",    lua_UnitIsDead},
-                // UnitUsingVehicle(unit) - in a vehicle, or moving between its
-                // seats. This client models the vehicle a player is in and not
-                // its seats, so the second half never happens and the first is
-                // exactly isInVehicle.
-                //
-                // Only the player: a vehicle another unit is riding is not
-                // something this client is told about, and answering false for
-                // one is the truth as far as it knows rather than a guess.
+                // UnitUsingVehicle(unit) - in a seat, or on its way into or
+                // out of one.
                 {"UnitUsingVehicle", [](lua_State* L) -> int {
+            // 1 while in any passenger state, else nil.
             auto* gh = getGameHandler(L);
-            std::string uid(luaL_optstring(L, 1, "player"));
-            toLowerInPlace(uid);
-            lua_pushboolean(L, (gh && uid == "player" && gh->isInVehicle()) ? 1 : 0);
+            const uint64_t guid = resolveUnitArgGuid(L, gh);
+            if (gh && guid && (gh->vehicleRoster().seatState(guid) != 0 || outOfViewInVehicle(gh, guid)))
+                lua_pushnumber(L, 1.0);
+            else lua_pushnil(L);
             return 1;
         }},
-                // UnitVehicleSeatInfo(unit, seat) → controlType, occupantName,
-                // serverName, ejectable, canSwitchSeats.
-                //
-                // Seats are not modelled: SMSG_PLAYER_VEHICLE_DATA carries the
-                // vehicle a player is in and nothing about who else is aboard.
-                // Nothing rather than an invented seat - the caller shows an
-                // occupant's name from it, and a made-up one would be a name.
-                {"UnitVehicleSeatInfo", [](lua_State* L) -> int {
-            for (int i = 0; i < 5; ++i) lua_pushnil(L);
-            return 5;
-        }},
+                {"UnitVehicleSeatInfo", lua_UnitVehicleSeatInfo},
+                {"UnitVehicleSeatCount", lua_UnitVehicleSeatCount},
+                {"UnitSwitchToVehicleSeat", lua_UnitSwitchToVehicleSeat},
+                {"CanSwitchVehicleSeat", lua_CanSwitchVehicleSeat},
+                {"GetVehicleUIIndicator", lua_GetVehicleUIIndicator},
+                {"GetVehicleUIIndicatorSeat", lua_GetVehicleUIIndicatorSeat},
+                {"CanEjectPassengerFromSeat", lua_CanEjectPassengerFromSeat},
+                {"EjectPassengerFromSeat", lua_EjectPassengerFromSeat},
                 {"UnitIsGhost",   lua_UnitIsGhost},
                 {"UnitIsDeadOrGhost", lua_UnitIsDeadOrGhost},
                 {"UnitIsAFK",     lua_UnitIsAFK},
@@ -2458,6 +4118,10 @@ void registerUnitLuaAPI(lua_State* L) {
                 {"UnitIsTapped",        lua_UnitIsTapped},
                 {"UnitIsTappedByPlayer", lua_UnitIsTappedByPlayer},
                 {"UnitIsTappedByAllThreatList", lua_UnitIsTappedByAllThreatList},
+                // Not a Unit* name, but it is a unit-field read, so it sits by
+                // the other readers of that same dword. It came over from
+                // lua_system_api.cpp, where it was a flat false.
+                {"IsReferAFriendLinked",  lua_IsReferAFriendLinked},
                 {"UnitIsVisible",       lua_UnitIsVisible},
                 {"UnitGroupRolesAssigned", lua_UnitGroupRolesAssigned},
                 {"UnitCanAttack",       lua_UnitCanAttack},
@@ -2468,48 +4132,8 @@ void registerUnitLuaAPI(lua_State* L) {
                 {"UnitDetailedThreatSituation", lua_UnitDetailedThreatSituation},
                 {"UnitSex",       lua_UnitSex},
                 {"UnitClass",     lua_UnitClass},
-                {"UnitArmor",     [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            // Whose armour. PaperDollFrame_SetArmor is shared between the two
-            // sheets and the pet tab calls it with "Pet" - capitalised, which
-            // is why this compares lowered.
-            std::string who(luaL_optstring(L, 1, "player"));
-            toLowerInPlace(who);
-            int32_t armor = 0;
-            if (gh) {
-                armor = (who == "pet") ? gh->getPetResistances()[0]
-                      : (who == "player") ? gh->getArmorRating() : 0;
-            }
-            if (armor < 0) armor = 0;
-            lua_pushnumber(L, armor); // base
-            lua_pushnumber(L, armor); // effective
-            lua_pushnumber(L, armor); // armor (again for compat)
-            lua_pushnumber(L, 0);     // posBuff
-            lua_pushnumber(L, 0);     // negBuff
-            return 5;
-        }},
-                {"UnitResistance", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            int school = static_cast<int>(luaL_optnumber(L, 2, 0));
-            int32_t val = 0;
-            // Whose resistance, for the same reason as UnitStat above.
-            std::string who(luaL_optstring(L, 1, "player"));
-            toLowerInPlace(who);
-            if (gh && school >= 0 && school <= 6) {
-                if (who == "pet") {
-                    val = gh->getPetResistances()[static_cast<size_t>(school)];
-                } else if (who == "player") {
-                    // Physical is armor, and it is index zero of the same block.
-                    val = (school == 0) ? gh->getArmorRating() : gh->getResistance(school);
-                }
-            }
-            if (val < 0) val = 0;
-            lua_pushnumber(L, val); // base
-            lua_pushnumber(L, val); // effective
-            lua_pushnumber(L, 0);   // posBuff
-            lua_pushnumber(L, 0);   // negBuff
-            return 4;
-        }},
+                {"UnitArmor",     lua_UnitArmor},
+                {"UnitResistance", lua_UnitResistance},
                 {"UnitStat",      lua_UnitStat},
                 {"GetDodgeChance",    lua_GetDodgeChance},
                 {"GetParryChance",    lua_GetParryChance},
@@ -2520,57 +4144,67 @@ void registerUnitLuaAPI(lua_State* L) {
                 {"GetCombatRating",     lua_GetCombatRating},
                 {"GetSpellBonusDamage", lua_GetSpellBonusDamage},
                 {"GetSpellBonusHealing", lua_GetSpellBonusHealing},
-                {"GetAttackPowerForStat", lua_GetAttackPower},
-                {"GetRangedAttackPower",  lua_GetRangedAttackPower},
-                {"IsInGroup",     lua_IsInGroup},
-                {"IsInRaid",      lua_IsInRaid},
+                {"GetAttackPowerForStat", lua_GetAttackPowerForStat},
                 {"GetShapeshiftFormInfo", [](lua_State* L) -> int {
             // GetShapeshiftFormInfo(index) → icon, name, isActive, isCastable
             auto* gh = getGameHandler(L);
-            int index = static_cast<int>(luaL_checknumber(L, 1));
-            if (!gh || index < 1) { return luaReturnNil(L); }
-            uint8_t classId = gh->getPlayerClass();
-            uint8_t currentForm = gh->getShapeshiftFormId();
+            const double asked = lua_isnumber(L, 1) ? lua_tonumber(L, 1) : 0.0;
+            if (asked == 0.0) return luaL_error(L, "Usage: GetShapeshiftFormInfo(index)");
+            const int index = static_cast<int>(asked);
+            if (!gh || index < 1) return 0;
 
             // The one table CastShapeshiftForm and GetNumShapeshiftForms
             // also read, filtered the same way. The bar walks
             // 1..GetNumShapeshiftForms() and asks about each index, so all
             // three have to be looking at the same list in the same order.
-            const auto forms = game::knownShapeshiftForms(classId, gh->getKnownSpells());
-            if (static_cast<size_t>(index) > forms.size()) { return luaReturnNil(L); }
-            const auto& fi = forms[static_cast<size_t>(index) - 1];
-            lua_pushstring(L, fi.icon);                          // icon
-            lua_pushstring(L, fi.name);                          // name
-            lua_pushboolean(L, currentForm == fi.formId ? 1 : 0); // isActive
-            lua_pushboolean(L, 1);                               // isCastable
+            const auto spells = gh->stanceBarSpells();
+            if (static_cast<size_t>(index) > spells.size()) return 0;
+            const uint32_t spell = spells[static_cast<size_t>(index) - 1];
+            if (game::isPreWotlk()) {
+                const auto forms = game::knownShapeshiftForms(gh->getPlayerClass(), gh->getKnownSpells());
+                const auto& fi = forms[static_cast<size_t>(index) - 1];
+                lua_pushstring(L, fi.icon);
+                lua_pushstring(L, fi.name);
+                luaPushOneOrNil(L, gh->getShapeshiftFormId() == fi.formId ? 1 : 0);
+                luaPushOneOrNil(L, 1);
+                return 4;
+            }
+            // Active is the client answer - not a form id, which a presence or
+            // an aura does not set. Active, the spell shows its ActiveIconID's
+            // icon, else its own; its name is Spell.dbc's. Castable is active,
+            // or usable and paid for.
+            const bool active = gh->formSpellInEffect(spell);
+            const auto& cache = gh->spellNameCacheRef();
+            const auto it = cache.find(spell);
+            const uint32_t activeIcon = active && it != cache.end() ? it->second.activeIconId : 0;
+            const std::string icon = activeIcon != 0 ? gh->getIconPath(activeIcon) : gh->getSpellIconPath(spell);
+            bool castable = active;
+            if (!castable) {
+                auto* sh = gh->getSpellHandler();
+                const auto player = gh->getEntityManager().getEntity(gh->getPlayerGuid());
+                castable = sh && player && player->isUnit() && sh->spellUsable(spell, nullptr) &&
+                           sh->enoughPower(spell, static_cast<const game::Unit&>(*player));
+            }
+            if (icon.empty()) lua_pushnil(L);
+            else lua_pushstring(L, icon.c_str());
+            lua_pushstring(L, gh->getSpellName(spell).c_str());
+            luaPushOneOrNil(L, active ? 1 : 0);
+            luaPushOneOrNil(L, castable ? 1 : 0);
             return 4;
         }},
+                // UnitIsPVP / UnitIsPVPFreeForAll: a unit
+                // answers from UNIT_FIELD_BYTES_2's PvP byte (descriptor +0x1d1:
+                // 0x01 flagged, 0x04 free-for-all), a corpse (PvP only) from
+                // CORPSE_FIELD_FLAGS 0x04, and with no such object a group
+                // member's status byte. These read UNIT_FIELD_FLAGS 0x1000 and
+                // PLAYER_FLAGS 0x80, nothing for a member out of sight.
                 {"UnitIsPVP", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const char* uid = luaL_optstring(L, 1, "player");
-            if (!gh) { return luaReturnFalse(L); }
-            uint64_t guid = resolveUnitGuid(gh, std::string(uid));
-            if (guid == 0) { return luaReturnFalse(L); }
-            auto entity = gh->getEntityManager().getEntity(guid);
-            if (!entity) { return luaReturnFalse(L); }
-            // UNIT_FLAG_PVP = 0x00001000
-            uint32_t flags = entity->getField(game::fieldIndex(game::UF::UNIT_FIELD_FLAGS));
-            lua_pushboolean(L, (flags & 0x00001000) ? 1 : 0);
-            return 1;
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitIsPVP(\"unit\")");
+            return pushPvpPredicate(L, false);
         }},
                 {"UnitIsPVPFreeForAll", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const char* uid = luaL_optstring(L, 1, "player");
-            if (!gh) { return luaReturnFalse(L); }
-            uint64_t guid = resolveUnitGuid(gh, std::string(uid));
-            if (guid == 0) { return luaReturnFalse(L); }
-            auto entity = gh->getEntityManager().getEntity(guid);
-            if (!entity) { return luaReturnFalse(L); }
-            // FFA PvP is PLAYER_FLAGS bit 0x80, NOT UNIT_FIELD_FLAGS bit 0x00080000
-            // (which is UNIT_FLAG_PACIFIED - would flag pacified mobs as FFA-PVP).
-            uint32_t pf = entity->getField(game::fieldIndex(game::UF::PLAYER_FLAGS));
-            lua_pushboolean(L, (pf & 0x00000080) ? 1 : 0);
-            return 1;
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitIsPVPFreeForAll(\"unit\")");
+            return pushPvpPredicate(L, true);
         }},
                 // The honour panel prints "(Rank N)" from the second return
                 // and concatenates it unguarded, so a missing one takes the
@@ -2581,83 +4215,145 @@ void registerUnitLuaAPI(lua_State* L) {
                 // decide which of its two off-hand icons to show.
                 {"OffhandHasWeapon", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (!gh) { lua_pushboolean(L, 0); return 1; }
+            if (!gh) { luaPushOneOrNil(L, 0); return 1; }
             const auto& slot = gh->getInventory().getEquipSlot(game::EquipSlot::OFF_HAND);
-            if (slot.empty()) { lua_pushboolean(L, 0); return 1; }
+            if (slot.empty()) { luaPushOneOrNil(L, 0); return 1; }
             const auto* info = gh->getItemInfo(slot.item.itemId);
-            const uint8_t t = info ? info->inventoryType : 0;
-            // A weapon, not a shield or a held book: OFF_HAND in this table
-            // is the held-in-off-hand class, which is not one.
-            lua_pushboolean(L, (t == game::InvType::ONE_HAND ||
-                                t == game::InvType::TWO_HAND) ? 1 : 0);
+            // Item class 2, a weapon.
+            luaPushOneOrNil(L, info && info->itemClass == 2);
             return 1;
         }},
-                // The colour a unit's name is drawn in: red for hostile, orange
-                // for unfriendly, yellow for neutral, green for friendly. Unit
-                // frames read all four components straight into SetTextColor.
+                // The reaction colour with its last argument 0. A creature by how
+                // it regards the player; a unit a player controls by who may
+                // attack whom, then by its reaction while flagged for PvP, else
+                // blue - and blue for no unit.
                 {"UnitSelectionColor", [](lua_State* L) -> int {
             const char* uid = luaL_optstring(L, 1, "player");
             auto* unit = resolveUnit(L, uid);
-            float r = 0.0f, g = 1.0f, b = 0.0f;
             auto* gh = getGameHandler(L);
-            if (unit && gh && unit->getType() == game::ObjectType::UNIT) {
-                // A creature by how it regards the player, standing and all.
-                const int reaction = gh->unitReactionToPlayer(*unit);
-                if (reaction <= 2)      { r = 1.0f; g = 0.0f; }
-                else if (reaction == 3) { r = 1.0f; g = 0.5f; }
-                else if (reaction == 4) { r = 1.0f; g = 1.0f; }
-            } else if (unit && unit->isHostile()) { r = 1.0f; g = 0.0f; b = 0.0f; }
-            lua_pushnumber(L, r);
-            lua_pushnumber(L, g);
-            lua_pushnumber(L, b);
-            lua_pushnumber(L, 1.0);
+            rendering::selection_circle::ColorInput in;
+            in.circle = false;
+            in.playerControlled = true;
+            if (unit && gh) {
+                const uint64_t me = gh->getPlayerGuid();
+                in.playerControlled = (unit->getUnitFlags() & game::UNIT_FLAG_PLAYER_CONTROLLED) != 0;
+                in.reaction = gh->unitReactionToPlayer(*unit);
+                in.targetMayAttackPlayer = gh->unitMayAttack(unit->getGuid(), me);
+                in.playerMayAttackTarget = gh->unitMayAttack(me, unit->getGuid());
+                const auto pvpOf = [](const game::Entity& e) {
+                    const uint16_t b2 = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_2);
+                    const uint16_t fl = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS);
+                    const bool holds = b2 != 0xFFFF && !game::isPreWotlk();
+                    return game::unitPvpFlags(holds, holds ? e.getField(b2) : 0u,
+                                              fl != 0xFFFF ? e.getField(fl) : 0u);
+                };
+                const auto meEntity = gh->getEntityManager().getEntity(me);
+                const uint32_t theirs = pvpOf(*unit);
+                const uint32_t mine = meEntity ? pvpOf(*meEntity) : 0u;
+                in.pvp = (theirs & game::pvp::kPvp) != 0 && (theirs & game::pvp::kSanctuary) == 0 &&
+                         (mine & game::pvp::kSanctuary) == 0;
+            }
+            const glm::vec4 c = rendering::selection_circle::color(in);
+            lua_pushnumber(L, c.r);
+            lua_pushnumber(L, c.g);
+            lua_pushnumber(L, c.b);
+            lua_pushnumber(L, c.a);
             return 4;
         }},
                 {"UnitIsPartyLeader", [](lua_State* L) -> int {
+            // A player whose PLAYER_FLAGS carry GROUP_LEADER (0x1, descriptor
+            // +0x1008 +8), or the guid the group list names its leader - the
+            // flag answers for a stranger who leads a group of their own, which
+            // the list cannot. The guid compare is plain: a token naming nobody
+            // (guid 0) while there is no leader (0) answers 1 there as well.
             auto* gh = getGameHandler(L);
-            const char* uid = luaL_optstring(L, 1, "player");
+            const char* uid = luaL_optstring(L, 1, "");
             std::string uidStr(uid);
             toLowerInPlace(uidStr);
             const uint64_t guid = gh ? resolveUnitGuid(gh, uidStr) : 0;
-            lua_pushboolean(L, (gh && guid != 0 &&
-                                gh->getPartyData().leaderGuid == guid) ? 1 : 0);
+            bool leader = gh && gh->getPartyData().leaderGuid == guid;
+            if (!leader && gh && guid != 0) {
+                const auto entity = gh->getEntityManager().getEntity(guid);
+                leader = entity && entity->getType() == game::ObjectType::PLAYER &&
+                         (entity->getField(game::fieldIndex(game::UF::PLAYER_FLAGS)) & 0x1u) != 0;
+            }
+            luaPushOneOrNil(L, leader ? 1 : 0);
             return 1;
         }},
+                // Whether the token names a corpse object, not whether a unit
+                // is dead (game::isCorpseObject).
                 {"UnitIsCorpse", [](lua_State* L) -> int {
-            const char* uid = luaL_optstring(L, 1, "player");
-            auto* unit = resolveUnit(L, uid);
-            lua_pushboolean(L, (unit && unit->getHealth() == 0) ? 1 : 0);
-            return 1;
-        }},
-                // Whether the first unit may help the second - only a friendly
-                // one, never neutral wildlife.
-                {"UnitCanAssist", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            auto* other = resolveUnit(L, luaL_optstring(L, 2, "target"));
-            lua_pushboolean(L, (gh && other && isFriendlyUnit(gh, *other)) ? 1 : 0);
+            std::string uid(luaL_optstring(L, 1, "player"));
+            toLowerInPlace(uid);
+            const uint64_t guid = gh ? resolveUnitGuid(gh, uid) : 0;
+            const auto entity = guid != 0 ? gh->getEntityManager().getEntity(guid) : nullptr;
+            luaPushOneOrNil(L, game::isCorpseObject(entity.get()) ? 1 : 0);
             return 1;
         }},
+                // Whether the first unit may help the second: the assist test
+                // of unit1, its last argument 0.
+                {"UnitCanAssist", [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1) || !lua_isstring(L, 2))
+                return luaL_error(L, "Usage: UnitCanAssist(\"unit\", \"otherUnit\")");
+            auto* gh = getGameHandler(L);
+            std::string u1(luaL_optstring(L, 1, "player")), u2(luaL_optstring(L, 2, "target"));
+            toLowerInPlace(u1);
+            toLowerInPlace(u2);
+            const uint64_t g1 = gh ? resolveUnitGuid(gh, u1) : 0;
+            const uint64_t g2 = gh ? resolveUnitGuid(gh, u2) : 0;
+            luaPushOneOrNil(L, (g1 != 0 && g2 != 0 && gh->unitMayAssist(g1, g2)) ? 1 : 0);
+            return 1;
+        }},
+                // GetPVPRankInfo(rank [, unit]). The name is the interface
+                // string "PVP_RANK_<rank>_<side>", for a rank of 1..18. The
+                // side is a number given as the second argument, else the
+                // unit's (the player's when none is named; a named unit that is
+                // not a player gives 0): its race's faction template group, 0
+                // Horde, 1 Alliance, -1 neither (bg_flag::raceTeam). With a
+                // name it pushes the name and rank-5 below rank 5 or rank-4
+                // above; without one nil and 0. Both callers test `if (not
+                // rankName) rankName = NONE` (honorframe.lua:44-46).
                 {"GetPVPRankInfo", [](lua_State* L) -> int {
-            const int rank = static_cast<int>(luaL_optnumber(L, 1, 0));
-            lua_pushstring(L, "");          // rank name
-            lua_pushnumber(L, rank > 0 ? rank : 0);
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetPVPRankInfo(rank [, unit])");
+            const int rank = static_cast<int>(lua_tonumber(L, 1));
+            int side = 0;
+            if (lua_isnumber(L, 2)) {
+                side = static_cast<int>(lua_tonumber(L, 2));
+            } else {
+                auto* gh = getGameHandler(L);
+                const game::Unit* unit = nullptr;
+                if (lua_isstring(L, 2)) {
+                    unit = resolveUnit(L, lua_tostring(L, 2));
+                    if (unit && unit->getType() != game::ObjectType::PLAYER) unit = nullptr;
+                } else if (gh) {
+                    unit = resolveUnit(L, "player");
+                }
+                const uint16_t bytes0 = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0);
+                if (unit && bytes0 != 0xFFFF)
+                    side = game::bg_flag::raceTeam(static_cast<uint8_t>(unit->getField(bytes0) & 0xFF));
+            }
+            if (static_cast<unsigned>(rank - 1) < 18u) {
+                char key[32];
+                std::snprintf(key, sizeof(key), "PVP_RANK_%d_%d", rank, side);
+                lua_getglobal(L, key);
+                if (lua_isstring(L, -1) && lua_objlen(L, -1) > 0) {
+                    lua_pushnumber(L, rank < 5 ? rank - 5 : rank - 4);
+                    return 2;
+                }
+                lua_pop(L, 1);
+            }
+            lua_pushnil(L);
+            lua_pushnumber(L, 0);
             return 2;
         }},
                 // Honour and arena totals, in the shapes their panels expect.
-                // Zeroes rather than nothing: every one of these is read
-                // straight into arithmetic or a format string.
-                {"GetPVPLifetimeStats", [](lua_State* L) -> int {
-            lua_pushnumber(L, 0); lua_pushnumber(L, 0); lua_pushnumber(L, 0);
-            return 3;
-        }},
-                {"GetPVPSessionStats", [](lua_State* L) -> int {
-            lua_pushnumber(L, 0); lua_pushnumber(L, 0);
-            return 2;
-        }},
-                {"GetPVPYesterdayStats", [](lua_State* L) -> int {
-            lua_pushnumber(L, 0); lua_pushnumber(L, 0);
-            return 2;
-        }},
+                // These three are fields the server already sends; the arena
+                // and honour *currencies* below are too, and the ones that stay
+                // zero are the ones no field carries.
+                {"GetPVPLifetimeStats",   lua_GetPVPLifetimeStats},
+                {"GetPVPSessionStats",    lua_GetPVPSessionStats},
+                {"GetPVPYesterdayStats",  lua_GetPVPYesterdayStats},
                 // Seven returns, as the battleground panel reads them:
                 // status, map, instance, level range, team size, registered.
                 // Stopping at three left teamSize nil and the panel formatted
@@ -2673,24 +4369,40 @@ void registerUnitLuaAPI(lua_State* L) {
                 //
                 // The status tokens are the four the interface compares against
                 // and the ids are AzerothCore's BattlegroundStatus: 1 waiting in
-                // the queue, 2 invited and waiting to accept, 3 in progress, 4
-                // ending. Four reads as active because the battleground is
-                // still the one the player is standing in.
+                // the queue, 2 invited and waiting to accept, 3 in progress; any
+                // other id is "error", as the client has it.
                 {"GetBattlefieldStatus", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetBattlefieldStatus(index)");
             auto* gh = getGameHandler(L);
-            const int idx = static_cast<int>(luaL_optnumber(L, 1, 0));
+            // The index rounded; one past the slots answers nil, nil, 0, 0, 0,
+            // 0, nil - no status word at all. 3.3.5a has two slots; WoWee's
+            // third is the older clients' (V675 b).
+            const long long idx = std::llround(lua_tonumber(L, 1));
+            const long long slots = game::isPreWotlk() ? static_cast<long long>(gh ? gh->getBgQueues().size() : 0) : 2;
+            if (!gh || idx < 1 || idx > slots) {
+                lua_pushnil(L);
+                lua_pushnil(L);
+                lua_pushnumber(L, 0);
+                lua_pushnumber(L, 0);
+                lua_pushnumber(L, 0);
+                lua_pushnumber(L, 0);
+                lua_pushnil(L);
+                return 7;
+            }
             const char* status = "none";
             std::string mapName;
             uint32_t minLevel = 0, maxLevel = 0, instanceId = 0;
             uint8_t teamSize = 0;
             bool isRated = false;
-            if (gh && idx >= 1 && idx <= 3) {
+            {
                 const auto& q = gh->getBgQueues()[static_cast<size_t>(idx) - 1];
+                // 0 none, 1 queued, 2 confirm, 3 active, anything else "error".
                 switch (q.statusId) {
+                    case 0: break;
                     case 1: status = "queued";  break;
                     case 2: status = "confirm"; break;
-                    case 3: case 4: status = "active"; break;
-                    default: break;
+                    case 3: status = "active"; break;
+                    default: status = "error"; break;
                 }
                 if (q.statusId != 0) {
                     mapName = q.bgName;
@@ -2728,7 +4440,7 @@ void registerUnitLuaAPI(lua_State* L) {
                 lua_pushnumber(L, 0);
                 lua_pushnumber(L, 0);
                 lua_pushnumber(L, 0);
-                lua_pushboolean(L, 0);
+                luaPushOneOrNil(L, 0);
                 return 7;
             }
             lua_pushstring(L, status);
@@ -2743,50 +4455,83 @@ void registerUnitLuaAPI(lua_State* L) {
             lua_pushnumber(L, minLevel);
             lua_pushnumber(L, maxLevel);
             lua_pushnumber(L, teamSize);
-            // A boolean, not a number. The real binding answers true or false
-            // and the interface asks `if ( registeredMatch )` - and zero is
-            // true in Lua, so answering 0 for "not rated" labelled every arena
-            // queue a rated match.
-            lua_pushboolean(L, isRated ? 1 : 0);
+            // 1 or nil, not a number. The client answers 1 or nil and the
+            // interface asks `if ( registeredMatch)` - and zero is true in Lua,
+            // so answering 0 for "not rated" labelled every arena queue a rated
+            // match.
+            luaPushOneOrNil(L, isRated ? 1 : 0);
             return 7;
         }},
                 // The money a quest asks for, which the tracker compares
                 // against the player's before calling an objective complete.
                 // SetBattlefieldScoreFaction(faction) - show one side only.
                 //
-                // The scoreboard's tabs are a filter, not a sort: 1 is
-                // Alliance, 0 is Horde, and nil is both. It has to reach the
-                // two functions below, because the rows the frame draws are
-                // the rows they hand back - the frame does no filtering of its
-                // own and would otherwise show everyone under either tab.
+                // The scoreboard's tabs are a filter, not a sort: 1 is Alliance,
+                // 0 is Horde, and nil is both. It has to reach the two functions
+                // below, because the rows the frame draws are the rows they hand
+                // back - the frame does no filtering of its own and would
+                // otherwise show everyone under either tab.
+                // SetBattlefieldScoreFaction([faction]): 0 or 1, or anything not
+                // a number for both; any other number is ignored. The rows are
+                // filtered as they are read, so the list follows at once, as the
+                // client's refilter does. T415: and then the refilter - the
+                // board sorted again and UPDATE_BATTLEFIELD_SCORE, which is what
+                // redraws the rows.
                 {"SetBattlefieldScoreFaction", [](lua_State* L) -> int {
-            if (lua_isnoneornil(L, 1)) battlefieldScoreFaction() = -1;
-            else battlefieldScoreFaction() = static_cast<int>(lua_tonumber(L, 1));
+            auto* gh = getGameHandler(L);
+            if (!lua_isnumber(L, 1)) {
+                battlefieldScoreFaction(gh) = -1;
+                announceBattlefieldScore(gh);
+                return 0;
+            }
+            const int faction = static_cast<int>(lua_tonumber(L, 1));
+            if (faction != -1 && (faction < 0 || faction > 1)) return 0;
+            battlefieldScoreFaction(gh) = faction;
+            announceBattlefieldScore(gh);
             return 0;
         }},
-                // SortBattlefieldScoreData(column) - order the rows.
-                //
-                // The same column twice reverses, which is the real client's
-                // behaviour and has to be remembered here: the interface hands
-                // over only the column name and keeps no direction of its own.
-                //
-                // A name is sensible ascending and a score is not, so a fresh
-                // column starts descending for everything but the name.
+                // SortBattlefieldScoreData(type): the column by name, without
+                // case - kills, deaths, cp, name, class, hk, damage, healing,
+                // team, statN (N + 8, nothing at all past stat8), anything else
+                // kills - to the front of the key list, then sorted and
+                // UPDATE_BATTLEFIELD_SCORE; nothing while names are owed.
                 {"SortBattlefieldScoreData", [](lua_State* L) -> int {
-            std::string column(luaL_optstring(L, 1, ""));
-            if (column.empty()) return 0;
-            if (column == battlefieldSortColumn()) {
-                battlefieldSortDescending() = !battlefieldSortDescending();
-            } else {
-                battlefieldSortColumn() = column;
-                battlefieldSortDescending() = (column != "name");
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usgae: SortBattlefieldScoreData(\"type\")");
+            const std::string column(lua_tostring(L, 1));
+            const auto lower = [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
+            const auto is = [&](const char* name) {
+                const size_t n = std::strlen(name);
+                if (column.size() != n) return false;
+                for (size_t i = 0; i < n; ++i)
+                    if (lower(column[i]) != name[i]) return false;
+                return true;
+            };
+            int key = 0;
+            if (is("kills")) key = 0;
+            else if (is("deaths")) key = 1;
+            else if (is("cp")) key = 2;
+            else if (is("name")) key = 3;
+            else if (is("class")) key = 4;
+            else if (is("hk")) key = 5;
+            else if (is("damage")) key = 6;
+            else if (is("healing")) key = 7;
+            else if (is("team")) key = 8;
+            else if (column.size() >= 4 && lower(column[0]) == 's' && lower(column[1]) == 't' &&
+                     lower(column[2]) == 'a' && lower(column[3]) == 't') {
+                key = std::atoi(column.c_str() + 4) + 8;
+                if (key < 0 || key > 16) return 0;
             }
+            auto* gh = getGameHandler(L);
+            const auto* sb = gh ? gh->getBgScoreboard() : nullptr;
+            if (sb && sb->namesPending != 0) return 0;
+            battlefieldSortBy(key);
+            announceBattlefieldScore(gh);
             return 0;
         }},
                 {"GetNumBattlefieldScores", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const auto* sb = gh ? gh->getBgScoreboard() : nullptr;
-            lua_pushnumber(L, sb ? static_cast<double>(filteredBgScores(*sb).size()) : 0.0);
+            lua_pushnumber(L, sb ? static_cast<double>(filteredBgScores(gh, *sb).size()) : 0.0);
             return 1;
         }},
                 {"GetBattlefieldScore", [](lua_State* L) -> int {
@@ -2795,7 +4540,7 @@ void registerUnitLuaAPI(lua_State* L) {
             int index = static_cast<int>(luaL_checknumber(L, 1));
             const auto* sb = gh ? gh->getBgScoreboard() : nullptr;
             if (!sb) return luaReturnNil(L);
-            const auto rows = filteredBgScores(*sb);
+            const auto rows = filteredBgScores(gh, *sb);
             if (index < 1 || index > static_cast<int>(rows.size())) {
                 return luaReturnNil(L);
             }
@@ -2805,18 +4550,25 @@ void registerUnitLuaAPI(lua_State* L) {
             lua_pushnumber(L, p.honorableKills);    // honorableKills
             lua_pushnumber(L, p.deaths);            // deaths
             lua_pushnumber(L, p.bonusHonor);        // honorGained
-            lua_pushnumber(L, p.team);              // faction (0=Horde,1=Alliance)
+            lua_pushnumber(L, bgScoreRowSide(gh, p));   // faction (0 Horde, 1 Alliance, -1)
             lua_pushnumber(L, 0);                   // rank
-            lua_pushstring(L, "");                  // race
-            lua_pushstring(L, "");                  // class
-            // Nil, not a class. The packet carries none - AppendToPacket sends
-            // a guid and six numbers - and the scoreboard asks for exactly
-            // this case: `if (classToken) then ... else buttonClass:Hide()`.
-            // So absence is an answer it handles, and "WARRIOR" was not a
-            // safer default than nil but a wrong one that looks like data: it
-            // drew a warrior's icon beside all forty players in the
-            // battleground, every one of them.
-            lua_pushnil(L);                         // classToken
+            // race, class and classToken from the name cache: the race's name,
+            // then class and token, nil and nil while the class is not known -
+            // the scoreboard hides the class icon for a nil token, and a
+            // guessed one drew a warrior beside everybody.
+            {
+                const int gender = gh->lookupPlayerGender(p.guid) == 1 ? 1 : 0;
+                const uint8_t raceId = gh->lookupPlayerRace(p.guid);
+                lua_pushstring(L, raceId ? localizedRaceName(gh, raceId, gender).c_str() : "");
+                const uint8_t classId = gh->lookupPlayerClass(p.guid);
+                if (const char* token = luaClassToken(classId)) {
+                    lua_pushstring(L, localizedClassName(gh, classId, gender).c_str());
+                    lua_pushstring(L, token);
+                } else {
+                    lua_pushnil(L);
+                    lua_pushnil(L);
+                }
+            }
             lua_pushnumber(L, p.damageDone);        // damageDone
             lua_pushnumber(L, p.healingDone);       // healingDone
             return 12;
@@ -2830,42 +4582,31 @@ void registerUnitLuaAPI(lua_State* L) {
                 // - nothing read them, and GetNumBattlefieldStats answered zero
                 // from the counting stub, so the scoreboard drew the common
                 // columns and stopped.
+                // GetNumBattlefieldStats / GetBattlefieldStatInfo: the
+                // battleground's own columns, which the client
+                // takes from WorldStateUI.dbc when the battle starts running -
+                // text (+0x14), icon (+0x10), tooltip (+0x18) in the client's
+                // language, three nils past the end. This counted the widest
+                // server row and answered an English label table with no icon
+                // (T391).
                 {"GetNumBattlefieldStats", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const auto* sb = gh ? gh->getBgScoreboard() : nullptr;
-            size_t columns = 0;
-            // The widest row rather than the first: a row that arrived short
-            // would otherwise decide the column count for the whole table.
-            if (sb) for (const auto& p : sb->players) columns = std::max(columns, p.bgStats.size());
-            lua_pushnumber(L, static_cast<double>(columns));
+            lua_pushnumber(L, gh ? static_cast<double>(gh->battlefieldStatColumns().size()) : 0.0);
             return 1;
         }},
-                // GetBattlefieldStatInfo(index) → text, icon, tooltip
-                //
-                // The icon is "" rather than nil on purpose: the frame tests it
-                // with ~= "" and then concatenates the faction onto it, so nil
-                // passes the test and dies on the concatenation. This client
-                // has no artwork per column, and "" is how the frame is told so.
                 {"GetBattlefieldStatInfo", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetBattlefieldStatInfo(index)");
             auto* gh = getGameHandler(L);
-            const int index = static_cast<int>(luaL_checknumber(L, 1));
-            const auto* sb = gh ? gh->getBgScoreboard() : nullptr;
-            if (!sb || index < 1) return luaReturnNil(L);
-            // The label is this client's to supply. BuildObjectivesBlock
-            // sends a count and that many bare numbers, so the name this used
-            // to read out of the row was never on the wire - it was bytes of
-            // the value before it, read as a string.
-            //
-            // Which column is which follows from the map: Warsong sends flags
-            // captured and returned, Alterac Valley five graveyard and tower
-            // counts, Eye of the Storm one. The table is beside the world-state
-            // one it belongs with.
-            const char* label = game::bgObjectiveLabel(
-                gh->getCurrentMapId(), static_cast<size_t>(index - 1));
-            if (!label) return luaReturnNil(L);
-            lua_pushstring(L, label);
-            lua_pushstring(L, "");
-            lua_pushstring(L, label);
+            const int64_t index = static_cast<int64_t>(std::llround(lua_tonumber(L, 1)));
+            const auto columns = gh ? gh->battlefieldStatColumns() : std::vector<const game::world_state_ui::Row*>{};
+            if (index < 1 || static_cast<size_t>(index) > columns.size()) {
+                lua_pushnil(L); lua_pushnil(L); lua_pushnil(L);
+                return 3;
+            }
+            const auto* row = columns[static_cast<size_t>(index - 1)];
+            lua_pushstring(L, row->text.c_str());
+            lua_pushstring(L, row->icon.c_str());
+            lua_pushstring(L, row->tooltip.c_str());
             return 3;
         }},
                 // GetBattlefieldStatData(playerIndex, statIndex) → the value.
@@ -2873,6 +4614,7 @@ void registerUnitLuaAPI(lua_State* L) {
                 // Always a number. The frame compares it against zero the line
                 // after it asks, so nil is not "no value" there, it is an error.
                 {"GetBattlefieldStatData", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2)) return luaL_error(L, "Usage: GetBattlefieldStatData(playerIndex, statIndex)");
             auto* gh = getGameHandler(L);
             const int playerIndex = static_cast<int>(luaL_checknumber(L, 1));
             const int statIndex   = static_cast<int>(luaL_checknumber(L, 2));
@@ -2888,25 +4630,20 @@ void registerUnitLuaAPI(lua_State* L) {
         }},
                 // GetBattlefieldTeamInfo(faction) → name, rating, newRating, skill
                 //
-                // Arena only. The frame subtracts the two ratings to show the
-                // change, so the old one is derived from the new one and the
-                // change the server sent - which makes the subtraction come out
-                // as that change whichever way round the server means it.
-                //
-                // The matchmaker rating is not parsed, and nil is the right
-                // answer for it: the frame prints "-------" for a rating it was
-                // not given, where a zero would read as a real one.
+                // The three words MSG_PVP_LOG_DATA carries for the team, as
+                // they came.
                 {"GetBattlefieldTeamInfo", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetBattlefieldTeamInfo(index)");
             auto* gh = getGameHandler(L);
             const int faction = static_cast<int>(luaL_checknumber(L, 1));
             const auto* sb = gh ? gh->getBgScoreboard() : nullptr;
-            if (!sb || !sb->isArena || faction < 0 || faction > 1) return luaReturnNil(L);
-            const auto& team = sb->arenaTeams[faction];
-            lua_pushstring(L, team.teamName.c_str());
-            lua_pushnumber(L, static_cast<double>(team.newRating) -
-                              static_cast<double>(team.ratingChange));
+            const bool ok = sb && faction >= 0 && faction <= 1;
+            const game::ArenaTeamScore none{};
+            const auto& team = ok ? sb->arenaTeams[faction] : none;
+            if (ok) lua_pushstring(L, team.teamName.c_str()); else lua_pushnil(L);
+            lua_pushnumber(L, static_cast<double>(team.rating));
             lua_pushnumber(L, static_cast<double>(team.newRating));
-            lua_pushnil(L);
+            lua_pushnumber(L, static_cast<double>(team.matchmakerRating));
             return 4;
         }},
                 // ReportPlayerIsPVPAFK(name) - flag someone as not taking part.
@@ -2917,6 +4654,7 @@ void registerUnitLuaAPI(lua_State* L) {
                 // on it cannot be reported, which is also true in the real
                 // client - the report is only offered from a row.
                 {"ReportPlayerIsPVPAFK", [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: ReportPlayerIsPVPAFK(\"unit\")");
             auto* gh = getGameHandler(L);
             const char* name = lua_isstring(L, 1) ? lua_tostring(L, 1) : nullptr;
             const auto* sb = gh ? gh->getBgScoreboard() : nullptr;
@@ -2939,6 +4677,7 @@ void registerUnitLuaAPI(lua_State* L) {
             return 0;
         }},
                 {"AcceptBattlefieldPort", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: AcceptBattlefieldPort(index, accept)");
             // AcceptBattlefieldPort(queue, accept): the queue counts from one,
             // and a refusal is also how a queue still waiting is left. The
             // queue used to be dropped, which sent every answer to whichever
@@ -2946,38 +4685,69 @@ void registerUnitLuaAPI(lua_State* L) {
             // popped found none and did nothing.
             auto* gh = getGameHandler(L);
             const int idx = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const uint32_t slot = (idx >= 1 && idx <= 3) ? static_cast<uint32_t>(idx - 1)
-                                                         : 0xFFFFFFFFu;
-            int accept = lua_toboolean(L, 2);
+            // The client asks the taint check (kind 0x14: insecure code only
+            // inside a hardware event) once it has its arguments.
+            if (!taint::allowed(L, 0x14)) return 0;
+            // Only the two slots there are: any other index answers nil and
+            // sends nothing.
+            if (idx < 1 || idx > 2) { lua_pushnil(L); return 1; }
+            const uint32_t slot = static_cast<uint32_t>(idx - 1);
+            // The answer read as the client reads a switch: StaticPopup's
+            // 'Abbrechen' passes 0, which lua_toboolean took for a yes and so
+            // ported the player in (T393).
+            const bool accept = luaClientSwitchArg(L, 2, false);
+            // An acceptance outside a battleground (Map.dbc InstanceType 3) is
+            // refused, said on the error line, nothing sent and nil answered:
+            // UNIT_FLAG 0x800 (0x1c2 ERR_NOT_IN_COMBAT), dead or a ghost
+            // (0x87 ERR_PLAYER_DEAD), falling (movement 0x1000,
+            // 0x296 ERR_NOT_WHILE_FALLING), on a transport (0x88
+            // ERR_CLIENT_LOCKED_OUT), the fatigue timer running down.
+            if (gh && accept && gh->currentMapInstanceType() != 3) {
+                if (const auto me = gh->getEntityManager().getEntity(gh->getPlayerGuid())) {
+                    const auto refuse = [&](const char* key, const char* enUS) {
+                        gh->playGameErrorSound(key);
+                        gh->addUIError(game::interfaceString(key, enUS));
+                        lua_pushnil(L);
+                        return 1;
+                    };
+                    const uint16_t flags = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS);
+                    if (flags != 0xFFFF && (me->getField(flags) & 0x800u) != 0)
+                        return refuse("ERR_NOT_IN_COMBAT", "You can't do that while in combat");
+                    if (gh->isPlayerDead() || gh->isPlayerGhost())
+                        return refuse("ERR_PLAYER_DEAD", "You can't do that when you're dead.");
+                    if ((gh->getMovementInfo().flags & 0x1000u) != 0)
+                        return refuse("ERR_NOT_WHILE_FALLING", "You can't do that while jumping or falling");
+                    if (gh->getPlayerTransportGuid() != 0 || gh->getMovementInfo().transportGuid != 0)
+                        return refuse("ERR_CLIENT_LOCKED_OUT", "You can't do that right now.");
+                    if (gh->getMirrorTimer(0).scale < 0)
+                        return refuse("ERR_NOT_WHILE_FATIGUED", "You can't do that while fatigued");
+                }
+            }
             if (gh) {
                 if (accept) gh->acceptBattlefield(slot);
                 else gh->declineBattlefield(slot);
             }
-            return 0;
+            lua_pushnumber(L, 1.0);  // The client answers 1 once it has sent
+            return 1;
         }},
                 {"UnitRace",          lua_UnitRace},
                 {"UnitPowerType",     lua_UnitPowerType},
-                {"GetNumGroupMembers", lua_GetNumGroupMembers},
                 {"UnitGUID",          lua_UnitGUID},
                 {"UnitIsPlayer",      lua_UnitIsPlayer},
                 {"UnitPVPName",       lua_UnitPVPName},
                 {"InCombatLockdown",  lua_InCombatLockdown},
-                {"UnitDistanceSquared", lua_UnitDistanceSquared},
                 {"CheckInteractDistance", lua_CheckInteractDistance},
                 {"UnitInRange",           lua_UnitInRange},
                 {"IsRaidLeader",          lua_IsRaidLeader},
+                {"IsRealPartyLeader",     lua_IsRealGroupLeader},
+                {"IsRealRaidLeader",      lua_IsRealGroupLeader},
+                {"UnitIsFeignDeath",      lua_UnitIsFeignDeath},
+                {"UnitIsTrivial",         lua_UnitIsTrivial},
+                {"UnitIsPVPSanctuary",    lua_UnitIsPVPSanctuary},
                 // The class token without the localised name beside it, which
                 // is all UnitClassBase is: the same second return UnitClass
                 // already computes.
-                {"UnitClassBase",         [](lua_State* L) -> int {
-            lua_getglobal(L, "UnitClass");
-            lua_pushvalue(L, 1);
-            if (lua_pcall(L, 1, 3, 0) != 0) { lua_pop(L, 1); lua_pushnil(L); return 1; }
-            // UnitClass answers name, token, id; the token is what is wanted.
-            lua_remove(L, -3);
-            lua_pop(L, 1);
-            return 1;
-        }},
+                {"UnitClassBase",         lua_UnitClassBase},
                 {"IsMounted",         lua_IsMounted},
                 {"IsFlying",          lua_IsFlying},
                 {"IsSwimming",        lua_IsSwimming},
@@ -2988,13 +4758,21 @@ void registerUnitLuaAPI(lua_State* L) {
                 {"UnitAffectingCombat", lua_UnitAffectingCombat},
                 {"GetNumRaidMembers",   lua_GetNumRaidMembers},
                 {"GetNumPartyMembers",  lua_GetNumPartyMembers},
-                {"GetPartyMember",      lua_GetPartyMember},
                 // The counts before the dungeon finder inflates them. There is
                 // no dungeon finder here, so they are the same number - and
                 // UIParent does arithmetic on them, where absent is an error
-                // rather than a zero.
-                {"GetRealNumRaidMembers",  lua_GetNumRaidMembers},
-                {"GetRealNumPartyMembers", lua_GetNumPartyMembers},
+                // rather than a zero. The real group's counts: the
+                // player's own group's, beside a battleground's roster.
+                {"GetRealNumRaidMembers",  [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            lua_pushnumber(L, gh ? gh->realGroupRaidCount() : 0);
+            return 1;
+        }},
+                {"GetRealNumPartyMembers", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            lua_pushnumber(L, gh ? gh->realGroupPartyCount() : 0);
+            return 1;
+        }},
                 {"HasFullControl",      lua_HasFullControl},
                 {"GetPetSpellBonusDamage", lua_GetPetSpellBonusDamage},
                 {"RetrieveCorpse",      lua_RetrieveCorpse},
@@ -3004,18 +4782,13 @@ void registerUnitLuaAPI(lua_State* L) {
                 {"UnitInParty",         lua_UnitInParty},
                 {"UnitInRaid",          lua_UnitInRaid},
                 {"UnitHasVehicleUI",    lua_UnitHasVehicleUI},
-                // Which vehicle art a unit's frame should wear. Reached only
-                // behind UnitHasVehicleUI, which answers false here because no
-                // vehicle is modelled - so this is unreachable today and nil
-                // is the honest answer for a unit that is not in one. It is
-                // bound because leaving it out is the difference between the
-                // party frames calling nothing this client lacks and calling
-                // one thing it does.
-                {"UnitVehicleSkin",     [](lua_State* L) -> int { return luaReturnNil(L); }},
+                {"UnitVehicleSkin",     lua_UnitVehicleSkin},
+                {"UnitInVehicleControlSeat", lua_UnitInVehicleControlSeat},
                 {"UnitInVehicle",       lua_UnitInVehicle},
                 {"UnitControllingVehicle", lua_UnitControllingVehicle},
                 {"UnitIsPossessed",     lua_UnitIsPossessed},
                 {"UnitIsCharmed",       lua_UnitIsCharmed},
+                {"UnitIsControlling",   lua_UnitIsControlling},
                 {"UnitIsTalking",       lua_UnitIsTalking},
                 {"UnitInBattleground",  lua_UnitInBattleground},
                 {"UnitPlayerOrPetInParty", lua_UnitPlayerOrPetInParty},
@@ -3027,6 +4800,7 @@ void registerUnitLuaAPI(lua_State* L) {
                 {"GetRaidRosterInfo",   lua_GetRaidRosterInfo},
                 {"GetThreatStatusColor", lua_GetThreatStatusColor},
                 {"GetReadyCheckStatus", lua_GetReadyCheckStatus},
+                {"GetReadyCheckTimeLeft", lua_GetReadyCheckTimeLeft},
                 {"RegisterUnitWatch",   lua_RegisterUnitWatch},
                 {"UnregisterUnitWatch", lua_UnregisterUnitWatch},
                 {"UnitIsUnit",          lua_UnitIsUnit},
@@ -3055,6 +4829,7 @@ void registerUnitLuaAPI(lua_State* L) {
                 {"GetUnitMaxHealthModifier", lua_GetUnitMaxHealthModifier},
                 {"GetInventoryItemCooldown", lua_GetInventoryItemCooldown},
                 {"SetPortraitTexture",         lua_SetPortraitTexture},
+                {"SetLootPortrait",            lua_SetLootPortrait},
                 {"GetHairCustomization",       lua_GetHairCustomization},
                 {"GetFacialHairCustomization", lua_GetFacialHairCustomization},
                 {"CanAlterSkin",               lua_CanAlterSkin},
@@ -3082,7 +4857,7 @@ void registerUnitLuaAPI(lua_State* L) {
                 // own subclass names come from.
                 {"HasWandEquipped",         [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (!gh) { lua_pushboolean(L, 0); return 1; }
+            if (!gh) { luaPushOneOrNil(L, 0); return 1; }
             const auto& sl = gh->getInventory().getEquipSlot(game::EquipSlot::RANGED);
             bool wand = false;
             if (!sl.empty()) {
@@ -3090,7 +4865,7 @@ void registerUnitLuaAPI(lua_State* L) {
                     wand = (info->itemClass == 2 && info->subClass == 19);
                 }
             }
-            lua_pushboolean(L, wand);
+            luaPushOneOrNil(L, wand);
             return 1;
         }},
                 // UnitHasRelicSlot(unit) - the four classes whose ranged slot
@@ -3099,12 +4874,15 @@ void registerUnitLuaAPI(lua_State* L) {
                 // for all of them made the paperdoll label that slot "Ranged"
                 // and read its stats as a ranged weapon's.
                 {"UnitHasRelicSlot",        [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitHasRelicSlot(\"unit\")");
+            // A player unit whose class's ChrClasses flags hold 0x8.
             auto* gh = getGameHandler(L);
-            const char* uid = luaL_optstring(L, 1, "player");
-            // Only the player's class is known well enough to answer this.
-            if (!gh || std::string(uid) != "player") { lua_pushboolean(L, 0); return 1; }
-            const uint8_t c = gh->getPlayerClass();
-            lua_pushboolean(L, c == 2 || c == 6 || c == 7 || c == 11);
+            std::string uid(lua_tostring(L, 1));
+            toLowerInPlace(uid);
+            auto* unit = gh ? resolveUnit(L, uid.c_str()) : nullptr;
+            if (!unit || unit->getType() != game::ObjectType::PLAYER) { luaPushOneOrNil(L, 0); return 1; }
+            const uint8_t c = unitClassId(L, gh, uid);
+            luaPushOneOrNil(L, classWearsRelics(gh, c));
             return 1;
         }},
                 // Whether the repair cursor is up. A flat false meant the
@@ -3114,7 +4892,7 @@ void registerUnitLuaAPI(lua_State* L) {
                 {"InRepairMode", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const bool active = repairCursorUp() && gh && gh->isVendorWindowOpen();
-            lua_pushboolean(L, active ? 1 : 0);
+            luaPushOneOrNil(L, active ? 1 : 0);
             return 1;
         }},
                 // IsInventoryItemLocked(slot) - that slot's item is on the
@@ -3122,13 +4900,28 @@ void registerUnitLuaAPI(lua_State* L) {
                 // Answering no meant a picked-up item stayed drawn in the slot
                 // it had already left.
                 //
-                // It does show, despite SetDesaturated being a no-op here:
-                // SetItemButtonDesaturated reads the return value as
-                // "shaderSupported" and greys with SetVertexColor(0.5) when it
-                // is falsy, which is the branch a no-op takes.
+                // It shows as SetItemButtonDesaturated draws it: the icon
+                // desaturated (Texture:SetDesaturated, Desaturate.bls).
                 {"IsInventoryItemLocked",   [](lua_State* L) -> int {
             const int slot = static_cast<int>(luaL_optnumber(L, 1, 0));
-            lua_pushboolean(L, slot > 0 && cursorEquipSlot() == slot);
+            auto* gh = getGameHandler(L);
+            // The lock of the item in any of the player's inventory slots,
+            // the bank's 28 (40-67) and the backpack's (24-39) too, as
+            // GetContainerItemInfo answers for them (T371).
+            uint64_t guid = 0;
+            if (gh) {
+                if (slot >= 1 && slot <= 23) guid = gh->getEquipSlotGuid(slot - 1);
+                else if (slot >= 24 && slot <= 39) guid = gh->getBackpackItemGuid(slot - 24);
+                else if (slot >= 40 && slot <= 67) guid = gh->getBankSlotGuid(slot - 40);
+            }
+            // On the cursor from the bank or the backpack, as the container
+            // answer sees it (bag -1 or 0, its own slot).
+            const auto& held = cursorItemSlot();
+            const bool heldHere = !held.equipped &&
+                                  ((slot >= 40 && slot <= 67 && held.bag == -1 && held.slot == slot - 39) ||
+                                   (slot >= 24 && slot <= 39 && held.bag == 0 && held.slot == slot - 23));
+            luaPushOneOrNil(L, slot > 0 && (cursorEquipSlot() == slot || heldHere ||
+                                            (guid != 0 && itemLocked(gh, guid))));
             return 1;
         }},
                 // GetInventoryItemBroken(unit, slot) - worn out, so the
@@ -3136,86 +4929,57 @@ void registerUnitLuaAPI(lua_State* L) {
                 // already tracked and already answered by
                 // GetInventoryItemDurability; only this was left saying no.
                 {"GetInventoryItemBroken",  [](lua_State* L) -> int {
+            // The unit as a string, or the usage line with the function's own
+            // name in it.
+            if (!lua_isstring(L, 1))
+                return luaL_error(L, "Usage: %s(unit, slot)", "GetInventoryItemBroken");
             auto* gh = getGameHandler(L);
             const int slotId = static_cast<int>(luaL_optnumber(L, 2, 0));
-            if (!gh || slotId < 1 || slotId > 19) { lua_pushboolean(L, 0); return 1; }
-            const auto& sl = gh->getInventory().getEquipSlot(
-                static_cast<game::EquipSlot>(slotId - 1));
-            lua_pushboolean(L, !sl.empty() && sl.item.maxDurability > 0 &&
-                               sl.item.curDurability == 0);
+            // Any slot the slot reader takes, through the item lookup (the bags,
+            // bank and key ring too), not the worn 1-19 alone.
+            const game::ItemSlot* sp = (gh && slotId >= 1) ? inventorySlotItem(gh->getInventory(), slotId) : nullptr;
+            luaPushOneOrNil(L, sp && !sp->empty() && sp->item.maxDurability > 0 &&
+                               sp->item.curDurability == 0);
             return 1;
         }},
-                // CursorCanGoInSlot(slot) - whether what the cursor is holding
-                // could be worn in that paperdoll slot, which is what makes the
-                // slot light up while an item is being dragged. Answering no
-                // for everything meant nothing ever lit up.
-                //
-                // Which slot of a pair, this does not decide: both rings and
-                // both trinkets light up, as they do in WoW. That is a
-                // different question from the one InventoryScreen answers when
-                // it picks a slot to equip into, so this does not go looking
-                // for that logic.
+                // CursorCanGoInSlot(slot): whether what the cursor holds can be
+                // put there - the paperdoll's, the bags' and the bank's buttons
+                // light up by it. No value for a slot there is none of.
                 {"CursorCanGoInSlot",       [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const int slot = static_cast<int>(luaL_optnumber(L, 1, 0));
+            const int place = static_cast<int>(luaL_optnumber(L, 1, 0)) - 1;
+            if (!gh || !game::item_slots::known(place)) return 0;
             const uint32_t held = cursorItemId();
-            if (!gh || slot < 1 || held == 0) { lua_pushboolean(L, 0); return 1; }
-            const auto* info = gh->getItemInfo(held);
-            if (!info || !info->valid) { lua_pushboolean(L, 0); return 1; }
-            // Paperdoll slot ids are the EquipSlot enum plus one.
-            using namespace game::InvType;
-            bool fits = false;
-            switch (info->inventoryType) {
-                case HEAD:       fits = (slot == 1);  break;
-                case NECK:       fits = (slot == 2);  break;
-                case SHOULDERS:  fits = (slot == 3);  break;
-                case SHIRT:      fits = (slot == 4);  break;
-                case CHEST: case ROBE: fits = (slot == 5); break;
-                case WAIST:      fits = (slot == 6);  break;
-                case LEGS:       fits = (slot == 7);  break;
-                case FEET:       fits = (slot == 8);  break;
-                case WRISTS:     fits = (slot == 9);  break;
-                case HANDS:      fits = (slot == 10); break;
-                case FINGER:     fits = (slot == 11 || slot == 12); break;
-                case TRINKET:    fits = (slot == 13 || slot == 14); break;
-                case BACK:       fits = (slot == 15); break;
-                // A one-hander goes in either hand; a main-hand-only weapon and
-                // a two-hander only in the first.
-                case ONE_HAND:   fits = (slot == 16 || slot == 17); break;
-                case MAIN_HAND: case TWO_HAND: fits = (slot == 16); break;
-                case SHIELD: case OFF_HAND: case HOLDABLE: fits = (slot == 17); break;
-                case RANGED_BOW: case RANGED_GUN: case THROWN: fits = (slot == 18); break;
-                case TABARD:     fits = (slot == 19); break;
-                default:         fits = false; break;
+            if (held == 0) {
+                luaPushOneOrNil(L, place == game::item_slots::kAmmo && cursorHoldsAmmo());
+                return 1;
             }
-            lua_pushboolean(L, fits);
+            // A bag with something in it - one that is worn - stays among them.
+            if (const int bag = cursorEquipSlot() - 20; bag >= 0 && bag < game::Inventory::NUM_BAG_SLOTS &&
+                                                        !game::item_slots::bagPlace(place)) {
+                const auto& inventory = gh->getInventory();
+                for (int i = 0; i < inventory.getBagSize(bag); ++i) {
+                    if (!inventory.getBagSlot(bag, i).empty()) return luaReturnNil(L);
+                }
+            }
+            luaPushOneOrNil(L, gh->itemFitsPlace(held, place, classWearsRelics(gh, unitClassId(L, gh, "player"))));
             return 1;
         }},
-                // Zero rather than false: paperdollframe.lua asks
-                // `IsTitleKnown(i) ~= 0`, and `false ~= 0` compares two
-                // different types and is therefore true - so every title would
-                // have counted as known. This matters live, not just in
-                // theory: GetNumTitles answers 192, so the 1..GetNumTitles
-                // loop does run and reads this on every title.
-                // IsTitleKnown(bit) - the client tracks these already, as a
-                // set of bits off the player's known-titles mask. Answering a
-                // constant zero meant the paperdoll's title dropdown listed
-                // nothing however many the character had earned.
-                //
-                // A number rather than a boolean, because paperdollframe.lua
-                // asks `IsTitleKnown(i) ~= 0` and false compares unequal to
-                // zero - which is the trap that made this a zero rather than a
-                // false in the first place.
                 // The pet tab of the character sheet, which is handed over -
                 // PetPaperDollFrame_SetStats and PetExpBar_Update run whenever
                 // it is shown, so with a pet out these raised on opening it.
                 //
-                // The two modifiers are multipliers, so one is the neutral
-                // answer; zero would have read as a pet with no health at all.
+                // Health and power alike: petStatModifier.
                 {"GetUnitHealthModifier",   [](lua_State* L) -> int {
-            lua_pushnumber(L, 1.0); return 1; }},
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetUnitHealthModifier(\"unit\")");
+            lua_pushnumber(L, petStatModifier(getGameHandler(L),
+                            resolveUnit(L, luaL_optstring(L, 1, "player")), false));
+            return 1; }},
                 {"GetUnitPowerModifier",    [](lua_State* L) -> int {
-            lua_pushnumber(L, 1.0); return 1; }},
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetUnitPowerModifier(\"unit\")");
+            lua_pushnumber(L, petStatModifier(getGameHandler(L),
+                            resolveUnit(L, luaL_optstring(L, 1, "player")), true));
+            return 1; }},
                 {"GetPetExperience", [](lua_State* L) -> int {
             // currXP, nextXP - off the pet unit's own fields, not the player's.
             auto* gh = getGameHandler(L);
@@ -3236,6 +5000,14 @@ void registerUnitLuaAPI(lua_State* L) {
                 // draws a sweep of `duration` beginning at `start`, so the
                 // start is wound back by however much has already run.
                 {"GetCompanionCooldown", [](lua_State* L) -> int {
+            // The type CRITTER or MOUNT (any case) and an index other than 0,
+            // else the usage line.
+            {
+                std::string t = lua_isstring(L, 1) ? lua_tostring(L, 1) : "";
+                for (char& c : t) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                if ((t != "CRITTER" && t != "MOUNT") || lua_tonumber(L, 2) == 0.0)
+                    return luaL_error(L, "Usage: GetCompanionCooldown(type, index)");
+            }
             auto* gh = getGameHandler(L);
             const char* kind = luaL_optstring(L, 1, "");
             const int index = static_cast<int>(luaL_optnumber(L, 2, 0));
@@ -3244,54 +5016,87 @@ void registerUnitLuaAPI(lua_State* L) {
                 return 3;
             }
             const auto& list = gh->getCompanions(std::string(kind) == "MOUNT");
-            float left = 0.0f, total = 0.0f;
-            if (index <= static_cast<int>(list.size())) {
-                const uint32_t spellId = list[static_cast<size_t>(index) - 1].spellId;
-                left = gh->getSpellCooldown(spellId);
-                total = gh->getSpellCooldownTotal(spellId);
-                if (total < left) total = left;
-            }
-            if (left <= 0.01f) {
-                lua_pushnumber(L, 0); lua_pushnumber(L, 0); lua_pushnumber(L, 1);
-                return 3;
-            }
-            lua_pushnumber(L, luaGetTimeNow() - (total - left));
-            lua_pushnumber(L, total);
-            lua_pushnumber(L, 1);
-            return 3;
+            if (index > static_cast<int>(list.size())) return 0;
+            // The companion's spell, from the history.
+            return pushHistoryCooldown(L, gh->playerSpellCooldown(list[static_cast<size_t>(index) - 1].spellId));
         }},
                 // Summoning a mount or a critter is casting its spell - there
                 // is no separate companion message on the wire in 3.3.5.
+                // CallCompanion(type, index): the usage line for a bad type or
+                // a zero index; the index rounded.
                 {"CallCompanion", [](lua_State* L) -> int {
+            const int type = companionTypeArg(L, 1);
+            const long idx = companionIndexArg(L, 2);
+            if (type < 0 || idx == 0) return luaL_error(L, "Usage: CallCompanion(type, index)");
             auto* gh = getGameHandler(L);
-            const char* kind = luaL_optstring(L, 1, "");
-            const int index = static_cast<int>(luaL_optnumber(L, 2, 0));
+            const int index = static_cast<int>(idx);
             if (!gh || index < 1) return 0;
-            const auto& list = gh->getCompanions(std::string(kind) == "MOUNT");
+            const auto& list = gh->getCompanions(type == 1);
             if (index <= static_cast<int>(list.size())) {
                 gh->castSpell(list[static_cast<size_t>(index) - 1].spellId, 0);
             }
             return 0;
         }},
-                // Putting one away is cancelling its aura, which is the same
-                // thing right-clicking the buff does.
-                {"DismissCompanion", [](lua_State* L) -> int {
+                // SummonRandomCritter: one of the player's critters at random
+                // (rand % count), cast.
+                {"SummonRandomCritter", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const char* kind = luaL_optstring(L, 1, "");
             if (!gh) return 0;
-            const auto& list = gh->getCompanions(std::string(kind) == "MOUNT");
-            for (const auto& c : list) {
-                for (const auto& a : gh->getPlayerAuras()) {
-                    if (a.spellId != c.spellId) continue;
-                    gh->cancelAura(c.spellId);
-                    return 0;
-                }
+            const auto& list = gh->getCompanions(false);
+            if (!list.empty())
+                gh->castSpell(list[static_cast<size_t>(std::rand()) % list.size()].spellId, 0);
+            return 0;
+        }},
+                // DismissCompanion(type): the usage line for a type that is
+                // neither CRITTER nor MOUNT. Every companion of the type in
+                // effect is taken off: a critter by CMSG_DISMISS_CRITTER with
+                // the player's critter - a summon has no aura to cancel - a
+                // mount by its aura.
+                {"DismissCompanion", [](lua_State* L) -> int {
+            const int type = companionTypeArg(L, 1);
+            if (type < 0) return luaL_error(L, "Usage: DismissCompanion(type)");
+            auto* gh = getGameHandler(L);
+            if (!gh) return 0;
+            std::vector<uint32_t> out;
+            for (const auto& c : gh->getCompanions(type == 1))
+                if (gh->companionInEffect(c.spellId)) out.push_back(c.spellId);
+            for (uint32_t spell : out) {
+                if (type == 1) gh->cancelAura(spell);
+                // Not while the player is charmed.
+                else if (!gh->playerCharmed()) gh->dismissCritter();
             }
             return 0;
         }},
+                // IsTitleKnown(bit), answered from the mask the realm sends
+                // wherever it sends one: that is the client's own source, and
+                // it is why titles earned before this session - every title a
+                // character arrives with - were missing here. knownTitleWords
+                // above says when there is a mask to read, and known_titles.hpp
+                // which bit of which dword a title id is.
+                //
+                // Where the layout names no run, the titles earned in this
+                // session stay the answer: SMSG_TITLE_EARNED is the only title
+                // news those realms send, and an earned title that is not
+                // listed is a title the character cannot put on.
+                //
+                // A number rather than a boolean, because paperdollframe.lua
+                // asks `IsTitleKnown(i) ~= 0` and false compares unequal to
+                // zero - which is the trap that made this a zero rather than a
+                // false in the first place. The loop asking it runs
+                // 1..GetNumTitles, which is the CharTitles table's row count
+                // plus one and not the whole space the six dwords cover, so an
+                // id past the table is one the sheet never asks about; every id
+                // the table has a row for comes through here.
                 {"IsTitleKnown",            [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const int bit = static_cast<int>(luaL_optnumber(L, 1, -1));
+            game::KnownTitleWords words{};
+            if (knownTitleWords(gh, words)) {
+                // An id of nothing at all - a negative number, or 0, which the
+                // client rejects outright - asks for no bit and is not known.
+                lua_pushnumber(L, game::titleIsKnown(words, static_cast<uint32_t>(bit)) ? 1 : 0);
+                return 1;
+            }
             const bool known = gh && bit >= 0 &&
                                gh->getKnownTitleBits().count(static_cast<uint32_t>(bit)) > 0;
             lua_pushnumber(L, known ? 1 : 0);
@@ -3333,12 +5138,12 @@ void registerUnitLuaAPI(lua_State* L) {
             return 2;
         }},
                 {"GetArmorPenetration",     lua_GetArmorPenetration},
-                // Spell penetration and shield block value are summed from equipped-item
-                // stat mods (ITEM_MOD_SPELL_PENETRATION, the shield's block value), not
-                // any player field the server sends - the inventory does not yet total
-                // item stat mods, so these stay a genuine zero rather than a stale stub.
-                {"GetSpellPenetration",     lua_ZeroPercent},
-                {"GetShieldBlock",          lua_ZeroPercent},
+                // Both of these are player fields the server has already summed
+                // from the item mods, not figures the client works out from the
+                // bags - the note here used to say the latter, and the client
+                // reads a field in both cases (see the two bindings).
+                {"GetSpellPenetration",     lua_GetSpellPenetration},
+                {"GetShieldBlock",          lua_GetShieldBlock},
                 {"GetUnitHealthRegenRateFromSpirit", lua_GetUnitHealthRegenRateFromSpirit},
                 {"GetUnitManaRegenRateFromSpirit",   lua_GetUnitManaRegenRateFromSpirit},
                 {"GetWatchedFactionInfo",   lua_GetWatchedFactionInfo},

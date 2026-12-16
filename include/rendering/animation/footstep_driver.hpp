@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 #include <glm/glm.hpp>
 
@@ -11,12 +12,15 @@ namespace audio { enum class FootstepSurface : uint8_t; }
 namespace rendering {
 
 class Renderer;
+enum class FootprintFallback : uint8_t;
 
 // ============================================================================
 // FootstepDriver - extracted from AnimationController
 //
-// Owns animation-driven footstep event detection, surface resolution,
-// and player/mount footstep tracking state.
+// Owns animation-driven footstep event detection, surface resolution, and
+// player/mount footstep tracking state: the prints and splashes a step leaves.
+// Its sound is the model's $FSD event, as every unit's is
+// (EntitySpawner::playUnitModelEvents).
 // ============================================================================
 class FootstepDriver {
 public:
@@ -26,6 +30,9 @@ public:
     void update(float deltaTime, Renderer* renderer,
                 bool mounted, uint32_t mountInstanceId, bool taxiFlight,
                 bool isFootstepState);
+
+    /// The mount's model, "" or any other for one without prints of its own.
+    void setMountModel(const std::string& modelPath);
 
     /// Detect if a footstep event should trigger based on animation phase crossing.
     /// When the model has authored $FSD footfall keyframes, pass them as
@@ -39,8 +46,8 @@ public:
     audio::FootstepSurface resolveFootstepSurface(Renderer* renderer) const;
 
 private:
-    /// Water-step side effects shared by on-foot and mounted steps
-    /// (splash sound layer + visual foot splash).
+    /// Water-step side effects shared by on-foot and mounted steps: the
+    /// visual foot splash.
     void playWaterStepExtras(Renderer* renderer) const;
 
     // Player footstep event tracking (animation-driven)
@@ -59,6 +66,11 @@ private:
     bool mountFootstepNormInitialized_ = false;
     bool nextPlayerFootLeft_ = true;
     bool nextMountFootLeft_ = true;
+    struct MountPrints {
+        FootprintFallback shape{};
+        bool biped = false;
+    };
+    MountPrints mountPrints_;
 };
 
 } // namespace rendering

@@ -708,6 +708,7 @@ std::string WardenMemory::findWowExe(uint16_t build, const std::string& expansio
         }
         otherDirs.push_back(root + "/misc");
         if (expansionId != "turtle") otherDirs.push_back(root + "/expansions/turtle/overlay/misc");
+        otherDirs.push_back(root + "/..");  // the client beside its Data (drop-in, d60c742b)
     }
 
     const char* candidateExes[] = { "WoW.exe", "TurtleWoW.exe", "Wow.exe", "wow.exe" };

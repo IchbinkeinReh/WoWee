@@ -1,6 +1,9 @@
 // tests/test_transport_components.cpp
 // Unit tests for TransportClockSync and TransportAnimator (Phase 3 extractions).
 #include <catch_amalgamated.hpp>
+
+#include "game/transport_machinery.hpp"
+#include "game/transport_path_time.hpp"
 #include "game/transport_clock_sync.hpp"
 #include "game/transport_animator.hpp"
 #include "game/transport_manager.hpp"
@@ -47,8 +50,6 @@ static ActiveTransport makeTransport(uint64_t guid = 1, uint32_t pathId = 100) {
     t.hasServerYaw = false;
     t.dockYaw = 0.0f;
     t.hasDockYaw = false;
-    t.serverYawFlipped180 = false;
-    t.serverYawAlignmentScore = 0;
     t.lastServerUpdate = 0.0;
     t.serverUpdateCount = 0;
     t.serverLinearVelocity = glm::vec3(0);
@@ -137,6 +138,9 @@ TEST_CASE("ClockSync: processServerUpdate sets yaw and rotation", "[transport_cl
 // So a transport travelling along canonical +X is facing its direction of travel
 // at s = +pi/2, and facing exactly backwards at s = -pi/2.
 static constexpr float kServerYawAlongCanonicalX = glm::half_pi<float>();
+// processServerUpdate is handed the canonical yaw (updateServerTransport passes
+// the entity's orientation), which along canonical +X is 0.
+static constexpr float kCanonicalYawAlongCanonicalX = 0.0f;
 
 // Every transport hull is authored with its bow at model-space -X, so a hull
 // travelling along canonical +X renders at that heading plus PI. Measured from
@@ -144,55 +148,27 @@ static constexpr float kServerYawAlongCanonicalX = glm::half_pi<float>();
 static constexpr float kHullYawAlongCanonicalX =
     kServerYawAlongCanonicalX + glm::pi<float>();
 
-TEST_CASE("ClockSync: yaw flip detection after repeated misaligned updates", "[transport_clock_sync]") {
+TEST_CASE("ClockSync: a server-driven hull is drawn by its facing, whichever way it moves",
+          "[transport_clock_sync]") {
+    // The client draws a game object by its rotation and has no correction for
+    // one that moves against it. A hull flipped on that was drawn half a turn
+    // from the frame its passengers' facings are kept in.
     TransportClockSync sync;
     auto path = makeCirclePath();
     auto t = makeTransport();
     t.useClientAnimation = false;
-
-    // Travelling along canonical +X while reporting the yaw for -X.
-    const float reversedYaw = kServerYawAlongCanonicalX - glm::pi<float>();
+    // Its facing, as updateServerTransport sets it: the wire's, along
+    // canonical -X while it travels +X.
+    t.facing = kServerYawAlongCanonicalX - glm::pi<float>();
+    const float reversedYaw = kCanonicalYawAlongCanonicalX - glm::pi<float>();
     glm::vec3 pos(100.0f, 200.0f, 0.0f);
     sync.processServerUpdate(t, &path, pos, reversedYaw, 1.0);
-
     for (int i = 1; i <= 8; i++) {
         pos.x += 5.0f;
         sync.processServerUpdate(t, &path, pos, reversedYaw, 1.0 + i * 0.5);
     }
-
-    REQUIRE(t.serverYawFlipped180);
-}
-
-TEST_CASE("ClockSync: a transport facing its direction of travel is never flipped",
-          "[transport_clock_sync]") {
-    TransportClockSync sync;
-    auto path = makeCirclePath();
-    auto t = makeTransport();
-    t.useClientAnimation = false;
-
-    // The check used to compare the velocity against (cos s, sin s), the two
-    // components of the heading swapped. That is a reflection, so a transport
-    // facing exactly along its travel scored sin(2s) instead of 1 - negative for
-    // half of all headings, which flipped correct transports through 180 degrees
-    // purely on which way their route ran. Sweep the headings to pin that down.
-    for (int step = 0; step < 16; ++step) {
-        const float canonicalHeading = static_cast<float>(step) * glm::pi<float>() / 8.0f;
-        const glm::vec3 dir(std::cos(canonicalHeading), -std::sin(canonicalHeading), 0.0f);
-        const float serverYaw = canonicalHeading + glm::half_pi<float>();
-
-        auto moving = makeTransport();
-        moving.useClientAnimation = false;
-        glm::vec3 p(100.0f, 200.0f, 0.0f);
-        sync.processServerUpdate(moving, &path, p, serverYaw, 1.0);
-        for (int i = 1; i <= 10; i++) {
-            p += dir * 5.0f;
-            sync.processServerUpdate(moving, &path, p, serverYaw, 1.0 + i * 0.5);
-        }
-
-        INFO("canonical heading step " << step);
-        REQUIRE_FALSE(moving.serverYawFlipped180);
-        REQUIRE(moving.serverYawAlignmentScore > 0);
-    }
+    const glm::quat drawn = glm::angleAxis(t.facing, glm::vec3(0.0f, 0.0f, 1.0f));
+    REQUIRE(std::abs(glm::dot(t.rotation, drawn)) == Catch::Approx(1.0f).margin(1e-5));
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -221,11 +197,11 @@ TEST_CASE("Animator: uses server yaw when the server drives position", "[transpo
     auto t = makeTransport();
     t.useClientAnimation = false;   // server-driven: its yaw is current
     t.hasServerYaw = true;
-    t.serverYaw = 1.0f;
-    t.serverYawFlipped180 = false;
+    t.serverYaw = 1.0f - glm::half_pi<float>();
+    t.facing = 1.0f;                // the wire's, as updateServerTransport keeps it
 
     animator.evaluateAndApply(t, path, 500);
-    // Rotation should be based on serverYaw=1.0, not spline tangent
+    // Rotation should be its facing, 1.0, not the spline tangent
     float expectedYaw = 1.0f;
     glm::quat expected = glm::angleAxis(expectedYaw, glm::vec3(0.0f, 0.0f, 1.0f));
     REQUIRE(t.rotation.w == Catch::Approx(expected.w).margin(0.01f));
@@ -283,6 +259,47 @@ TEST_CASE("Animator: world-coordinate WMO faces along the server-space route", "
         kHullYawAlongCanonicalX, glm::vec3(0.0f, 0.0f, 1.0f));
     REQUIRE(t.rotation.w == Catch::Approx(expected.w).margin(0.01f));
     REQUIRE(t.rotation.z == Catch::Approx(expected.z).margin(0.01f));
+}
+
+TEST_CASE("Animator: a ship on its route faces as the client faces it", "[transport_animator][transport]") {
+    // Atan2 of the route's direction reversed, on the wire's axes. Sailing
+    // canonical +X is sailing the wire's +Y, so the ship faces -pi/2 - the
+    // facing its passengers' are kept to, whatever it was placed at.
+    TransportAnimator animator;
+    CatmullRomSpline spline({
+        {0,    glm::vec3(0.0f, 0.0f, 0.0f)},
+        {1000, glm::vec3(10.0f, 0.0f, 0.0f)},
+        {2000, glm::vec3(20.0f, 0.0f, 0.0f)},
+    });
+    PathEntry path(std::move(spline), 303, false, true, true);
+    auto t = makeTransport();
+    t.basePosition = glm::vec3(0.0f);
+    t.isM2 = false;
+    t.facing = 2.0f;
+
+    animator.evaluateAndApply(t, path, 500);
+
+    const float wireDx = 0.0f, wireDy = 1.0f;
+    const float client = std::atan2(-wireDy, -wireDx);
+    REQUIRE(std::abs(wowee::core::coords::normalizeAngleRad(t.facing - client)) < 0.01f);
+}
+
+TEST_CASE("Animator: a lift keeps the facing it was placed at", "[transport_animator][transport]") {
+    // The client moves a type 11 transport along its path without turning it.
+    TransportAnimator animator;
+    CatmullRomSpline spline({
+        {0,    glm::vec3(0.0f, 0.0f, 0.0f)},
+        {1000, glm::vec3(0.0f, 0.0f, 20.0f)},
+        {2000, glm::vec3(0.0f, 0.0f, 0.0f)},
+    });
+    PathEntry path(std::move(spline), 304, /*zOnly=*/true, true, false);
+    auto t = makeTransport();
+    t.isM2 = true;
+    t.facing = 1.2f;
+
+    animator.evaluateAndApply(t, path, 500);
+
+    REQUIRE(t.facing == Catch::Approx(1.2f));
 }
 
 TEST_CASE("Animator: a docked ship holds its arrival heading, not its spawn yaw",
@@ -576,34 +593,35 @@ TEST_CASE("Animator: Z clamping on non-world-coord client anim", "[transport_ani
 // ══════════════════════════════════════════════════════════════════
 
 TEST_CASE("ClockSync: the server's route phase drives the path time", "[transport_clock_sync]") {
-    // The server publishes phase as a fraction of its own route period, so it maps
-    // onto whatever timeline the client's spline has without the two periods
-    // needing to agree. That is the point: the client's period was invented from
-    // distance over speed, and when it came out short the ferry lapped its shore.
+    // The server publishes its progress through its own route period, so it
+    // maps onto whatever timeline the client's spline has without the two
+    // periods needing to agree. That is the point: the client's period was
+    // invented from distance over speed, and when it came out short the ferry
+    // lapped its shore.
     TransportClockSync sync;
     auto path = makeCirclePath();          // 4000ms client-side
     const uint32_t clientMs = path.spline.durationMs();
-
-    auto t = makeTransport();
-    t.useClientAnimation = true;
-    t.hasServerRouteClock = true;
-    t.routePeriodMs = 200000;              // server route is far longer
-    t.routePhaseAtTime = 100.0;
+    constexpr uint32_t kPeriod = 200000;   // server route is far longer
+    constexpr int64_t kNow = 100000;
 
     uint32_t out = 0;
-
-    t.routePhase = 0.0f;
-    REQUIRE(sync.computePathTime(t, path.spline, 100.0, 0.0f, out));
-    REQUIRE(out == 0u);
-
-    t.routePhase = 0.5f;
-    REQUIRE(sync.computePathTime(t, path.spline, 100.0, 0.0f, out));
-    REQUIRE(out == clientMs / 2u);
-
-    // A quarter of the server's period later, a quarter further along the spline.
-    t.routePhase = 0.0f;
-    REQUIRE(sync.computePathTime(t, path.spline, 100.0 + 50.0, 0.0f, out));
-    REQUIRE(out == Catch::Approx(clientMs / 4u).margin(2));
+    {
+        auto t = makeTransport();
+        t.useClientAnimation = true;
+        t.routeClock.apply(0, kPeriod, kNow, true);
+        REQUIRE(sync.computePathTime(t, path.spline, 0.0, 0.0f, out, kNow));
+        REQUIRE(out == 0u);
+        // A quarter of the server's period later, a quarter further along the spline.
+        REQUIRE(sync.computePathTime(t, path.spline, 0.0, 0.0f, out, kNow + kPeriod / 4));
+        REQUIRE(out == Catch::Approx(clientMs / 4u).margin(2));
+    }
+    {
+        auto t = makeTransport();
+        t.useClientAnimation = true;
+        t.routeClock.apply(kPeriod / 2, kPeriod, kNow, true);
+        REQUIRE(sync.computePathTime(t, path.spline, 0.0, 0.0f, out, kNow));
+        REQUIRE(out == clientMs / 2u);
+    }
 }
 
 TEST_CASE("ClockSync: the server route phase wraps rather than running off the end",
@@ -614,15 +632,12 @@ TEST_CASE("ClockSync: the server route phase wraps rather than running off the e
 
     auto t = makeTransport();
     t.useClientAnimation = true;
-    t.hasServerRouteClock = true;
-    t.routePeriodMs = 10000;
-    t.routePhase = 0.9f;
-    t.routePhaseAtTime = 0.0;
+    t.routeClock.apply(9000, 10000, 0, true);   // 0.9 of the period
 
     uint32_t out = 0;
     // 2.5 server periods on from a 0.9 phase - must land inside the spline, not
     // beyond it, and not at zero by accident.
-    REQUIRE(sync.computePathTime(t, path.spline, 25.0, 0.0f, out));
+    REQUIRE(sync.computePathTime(t, path.spline, 0.0, 0.0f, out, 25000));
     REQUIRE(out < clientMs);
     REQUIRE(out == Catch::Approx(static_cast<uint32_t>(0.4f * clientMs)).margin(2));
 }
@@ -635,8 +650,8 @@ TEST_CASE("ClockSync: without a server route clock the client keeps its own",
     auto path = makeCirclePath();
     auto t = makeTransport();
     t.useClientAnimation = true;
-    t.hasServerRouteClock = false;
     t.localClockMs = 0;
+    REQUIRE_FALSE(t.hasServerRouteClock());
 
     uint32_t out = 0;
     REQUIRE(sync.computePathTime(t, path.spline, 0.0, 1.0f, out));
@@ -649,10 +664,9 @@ TEST_CASE("ClockSync: a zero period is ignored rather than dividing by it",
     auto path = makeCirclePath();
     auto t = makeTransport();
     t.useClientAnimation = true;
-    t.hasServerRouteClock = true;
-    t.routePeriodMs = 0;               // a GameObject with nothing to report
-    t.routePhase = 0.5f;
+    t.routeClock.apply(5000, 0, 0, true);   // a GameObject with nothing to report
     t.localClockMs = 0;
+    REQUIRE_FALSE(t.routeClock.valid());
 
     uint32_t out = 0;
     REQUIRE(sync.computePathTime(t, path.spline, 0.0, 1.0f, out));
@@ -765,4 +779,144 @@ TEST_CASE("A borrowed route seeds no phase on the path it borrowed",
     // No path means no client animation: the hull is the server's to move.
     CHECK_FALSE(t.useClientAnimation);
     CHECK(t.localClockMs == 1234u);
+}
+
+TEST_CASE("ClockSync: the client clock keeps the part of a millisecond a frame leaves",
+          "[transport_clock_sync]") {
+    TransportClockSync sync;
+    auto path = makeCirclePath();
+    auto t = makeTransport();
+    t.useClientAnimation = true;
+    uint32_t pathTimeMs = 0;
+    // Sixty frames of a sixtieth of a second are a second, not 960 ms.
+    for (int i = 0; i < 60; ++i) {
+        REQUIRE(sync.computePathTime(t, path.spline, 1.0, 1.0f / 60.0f, pathTimeMs));
+    }
+    CHECK(t.localClockMs >= 999u);
+    CHECK(t.localClockMs <= 1000u);
+}
+
+TEST_CASE("ClockSync: a lift on the server's path time is the clock plus its offset",
+          "[transport_clock_sync]") {
+    TransportClockSync sync;
+    auto path = makeCirclePath();  // 4000 ms
+    auto t = makeTransport();
+    t.useClientAnimation = true;
+    t.pathClock.apply(1234, path.spline.durationMs(), 50000, true);
+    uint32_t pathTimeMs = 0;
+    // However long the frame was said to be: the time is read off the clock.
+    REQUIRE(sync.computePathTime(t, path.spline, 1.0, 0.1f, pathTimeMs, 50000));
+    CHECK(pathTimeMs == 1234u);
+    REQUIRE(sync.computePathTime(t, path.spline, 1.0, 0.1f, pathTimeMs, 50100));
+    CHECK(pathTimeMs == 1334u);
+    // And it wraps at the path's end.
+    REQUIRE(sync.computePathTime(t, path.spline, 1.0, 0.0f, pathTimeMs, 50000 + 2766 + 10));
+    CHECK(pathTimeMs == 10u);
+}
+
+TEST_CASE("ClockSync: fifty days of elapsed time do not overflow the server-clock path time",
+          "[transport_clock_sync]") {
+    // Past 2^32 ms a 32-bit cast of the elapsed milliseconds is undefined.
+    TransportClockSync sync;
+    auto path = makeCirclePath();  // 4000 ms
+    auto t = makeTransport();
+    t.hasServerClock = true;
+    t.serverClockOffsetMs = -250;
+    const double elapsed = 50.0 * 24.0 * 3600.0 + 1.5;   // 4'320'001'500 ms
+    uint32_t out = 0;
+    REQUIRE(sync.computePathTime(t, path.spline, elapsed, 0.016f, out));
+    CHECK(out == static_cast<uint32_t>((4320001500LL - 250) % 4000));
+}
+
+TEST_CASE("ClockSync: the local clock stays inside the path near the 32-bit wrap",
+          "[transport_clock_sync]") {
+    // A counter left to run to 2^32 and then taken modulo the path jumps by
+    // 2^32 mod the duration at the wrap.
+    TransportClockSync sync;
+    auto path = makeCirclePath();  // 4000 ms
+    auto t = makeTransport();
+    t.useClientAnimation = true;
+    t.localClockMs = 4294967290u;   // 4294967290 % 4000 == 3290
+    uint32_t out = 0;
+    REQUIRE(sync.computePathTime(t, path.spline, 0.0, 1.0f, out));
+    CHECK(out == 290u);
+    CHECK(t.localClockMs == 290u);
+}
+
+TEST_CASE("ClockSync: hours of frames keep the local clock to the millisecond",
+          "[transport_clock_sync]") {
+    // A million frames at 60 fps, about four and a half hours: a float
+    // accumulator of elapsed seconds no longer resolves a millisecond there.
+    TransportClockSync sync;
+    auto path = makeCirclePath();  // 4000 ms
+    auto t = makeTransport();
+    t.useClientAnimation = true;
+    t.localClockMs = 0;
+    uint32_t out = 0;
+    constexpr int kFrames = 1000000;
+    for (int i = 0; i < kFrames; ++i) {
+        REQUIRE(sync.computePathTime(t, path.spline, 0.0, 1.0f / 60.0f, out));
+    }
+    const double expectedMs = std::fmod(static_cast<double>(kFrames) * (1000.0 / 60.0), 4000.0);
+    CHECK(static_cast<double>(out) == Catch::Approx(expectedMs).margin(2.0));
+}
+
+TEST_CASE("ClockSync: a route clock forty days into the steady clock maps onto the spline",
+          "[transport_clock_sync]") {
+    TransportClockSync sync;
+    auto path = makeCirclePath();  // 4000 ms
+    auto t = makeTransport();
+    t.useClientAnimation = true;
+    const int64_t uptime = 40LL * 24 * 3600 * 1000;
+    t.routeClock.apply(4294960000u, 400000, uptime, true);
+    uint32_t out = 0;
+    // 10 s on the server's counter wraps; its path time is the wrapped sum's.
+    const uint32_t progress = 4294960000u + 10000u;   // wraps to 2704
+    REQUIRE(sync.computePathTime(t, path.spline, 0.0, 0.0f, out, uptime + 10000));
+    const uint32_t expected = static_cast<uint32_t>(
+        static_cast<double>(progress % 400000u) / 400000.0 * 4000.0);
+    CHECK(out == expected);
+}
+
+// The tram ran on the wall clock, elsewhere than the server had it.
+TEST_CASE("every TransportAnimation path runs on the server's time", "[transport_clock_sync]") {
+    const auto path = [](bool zOnly, bool fromDbc, bool worldCoords) {
+        PathEntry p = makeCirclePath();
+        p.zOnly = zOnly;
+        p.fromDBC = fromDbc;
+        p.worldCoords = worldCoords;
+        return p;
+    };
+    CHECK(runsOnServerTime(path(true, true, false), false));   // a lift
+    CHECK(runsOnServerTime(path(false, true, false), false));  // the Deeprun Tram
+    CHECK_FALSE(runsOnServerTime(path(false, true, true), false));
+    CHECK_FALSE(runsOnServerTime(path(false, false, false), false));
+    CHECK(runsOnServerTime(path(true, true, false), true));
+    CHECK_FALSE(runsOnServerTime(path(false, true, false), true));
+}
+
+// Told again every frame while there was none to tell (playtest T75).
+TEST_CASE("a transport's machinery is told once", "[transport]") {
+    using wowee::game::transport_machinery::step;
+    constexpr int kMoving = 163, kStop = 164;
+    // First seen, with none and then with some.
+    CHECK(step(-1, 0, kMoving, 0).tell);
+    CHECK(step(-1, 0, kMoving, 0).steady);
+    CHECK_FALSE(step(kMoving, 0, kMoving, 0).tell);
+    auto s = step(kMoving, 0, kMoving, 3);
+    CHECK(s.tell);
+    CHECK(s.steady);
+    CHECK(s.from == 0);
+    CHECK_FALSE(step(kMoving, 3, kMoving, 3).tell);
+    // Those that come later, alone.
+    s = step(kMoving, 3, kMoving, 5);
+    CHECK(s.steady);
+    CHECK(s.from == 3);
+    CHECK(step(kMoving, 5, kMoving, 2).from == 0);
+    // Stopping is played by all, unless there was none to set off.
+    s = step(kMoving, 5, kStop, 5);
+    CHECK(s.tell);
+    CHECK_FALSE(s.steady);
+    CHECK(s.from == 0);
+    CHECK(step(kMoving, 0, kStop, 5).steady);
 }

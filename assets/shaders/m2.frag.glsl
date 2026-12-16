@@ -13,36 +13,62 @@ layout(set = 0, binding = 0) uniform PerFrame {
     vec4 shadowParams;
     vec4 playerPos;   // xyz = player world position, w = horizontal speed
     vec4 playerWake;  // xyz = trailing player position (springback reference)
-    vec4 localLightPosRadius[64];
-    vec4 localLightColorIntensity[64];
-    ivec4 localLightMeta;
     vec4 volumetricParams;  // x = on, y = near, z = 1 / ln(far / near), w = slices
-    mat4 rtViewProj;
-    vec4 rtCameraPos;
     vec4 rtParams;
+    vec4 cameraFogColor;  // the camera's fog, its interior's blended in
+    // Unread here; declared so the cascades below land where the renderer writes them.
+    vec4 averagedDirectColor;
+    vec4 averagedAmbientColor;
+    vec4 windowLight;
+    vec4 specularColor;
+    // The shadow cascades (shadow_csm.glsli); GPUPerFrameData ends with them.
+    mat4 cascadeMatrix[4];
+    vec4 cascadeRect[4];
+    vec4 cascadeTexel[4];
+    vec4 cascadeInfo;
+    // The probe volume (rt_lighting.glsli); GPUPerFrameData ends with it.
+    vec4 giVolume[2];
+    vec4 giVolumeMod[2];
+    vec4 giSky;
+    vec4 giGround;
+    vec4 giParams;
+    vec4 rtTune;
+    vec4 lightTune;
+    vec4 rtTune2;
 };
 
 #include "rt_lighting.glsli"
+#include "texture_filter.glsli"
+#include "shadow_csm.glsli"
+#include "model_light.glsli"
 
 layout(set = 1, binding = 0) uniform sampler2D uTexture;
+layout(set = 1, binding = 3) uniform sampler2D uTexture2;
 
 layout(set = 1, binding = 2) uniform M2Material {
     int hasTexture;
     int alphaTest;
-    int colorKeyBlack;
-    float colorKeyThreshold;
+    int combiners;     // stage modes in bits 0-3 and 4-7, stage count in 8-9
+    float unused1;     // was the colour key's threshold
     int unlit;
     int blendMode;
     float fadeAlpha;
-    float interiorDarken;
+    float unused4;     // was interiorDarken, always 0: the client has no such darkening
     float specularIntensity;
     float emissiveBoost;
     float tintR;
     float tintG;
     float tintB;
-    int volumetricBeam;
-    int fireCard;
+    int unused3;       // was a WoWee-only light-beam softening; kept for the layout
+    int unused2;       // was a WoWee-only fire-card fade; kept for the layout
+    int unfogged;      // material flag 0x2: the client draws it without fog
 };
+
+// The 3.3.5a client's M2 blends: 3 NoAlphaAdd and 4 Add add to the scene,
+// 5 Mod and 6 Mod2x multiply it, 7 is plain alpha. A multiply's factors
+// ignore alpha, and white (Mod) or mid-grey (Mod2x) leaves the scene as it is.
+bool blendAdds() { return blendMode == 3 || blendMode == 4; }
+bool blendMultiplies() { return blendMode == 5 || blendMode == 6; }
 
 layout(set = 0, binding = 1) uniform sampler2DShadow uShadowMap;
 layout(set = 0, binding = 2) uniform sampler3D uFogVolume;
@@ -50,51 +76,72 @@ layout(set = 0, binding = 2) uniform sampler3D uFogVolume;
 layout(location = 0) in vec3 FragPos;
 layout(location = 1) in vec3 Normal;
 layout(location = 2) in vec2 TexCoord;
-layout(location = 3) flat in vec3 InstanceOrigin;
-layout(location = 4) in float ModelHeight;
+layout(location = 3) in vec2 TexCoord2;
 layout(location = 5) in float vFadeAlpha;
 layout(location = 6) flat in int vSkyMode;
 layout(location = 7) flat in float vHighlight;
+layout(location = 8) flat in vec4 vColorMul;
+layout(location = 9) flat in int vInteriorLit;
+layout(location = 10) flat in vec3 vInteriorAmbient;
+layout(location = 11) flat in vec4 vInteriorDirect;
+layout(location = 12) flat in float vDetailLit;
+// The client's point lights summed at this vertex (m2.vert, m2_vertex_lights.hpp).
+layout(location = 13) in vec3 vPointLight;
 
 layout(location = 0) out vec4 outColor;
 
-// One texel of the shadow map, handed in by the renderer. The map is 512,
-// 1024, 2048 or 4096 a side by the quality setting; this used to be a
-// constant for 4096, so at 512 the filter taps all landed inside one texel
-// and the bias shrank eightfold. The fallback covers a per-frame block that
-// never filled the slot in, such as the character preview's.
-float shadowTexel() {
-    return shadowParams.z > 0.0 ? shadowParams.z : 1.0 / 4096.0;
+// The client's texture stages, as its Combiners_*.bls pixel programs apply
+// them: each stage to the running colour, the vertex colour first. A batch's
+// shader id names the program by its pair of modes. By mode, the colour op and
+// the alpha op, which the exe's own fixed-function stand-ins share: 0 multiply,
+// 1 multiply by two, 2 add, 3 keep the current, 4 Decal: the current over the
+// texture by the current alpha, 5 Fade: the texture over the current by the
+// vertex alpha.
+const int kCombinerColorOp[8] = int[8](0, 0, 4, 2, 1, 5, 1, 2);
+const int kCombinerAlphaOp[8] = int[8](3, 0, 3, 2, 1, 3, 3, 3);
+
+vec3 combineRgb(int op, vec3 cur, float curA, vec3 tex, float diffA) {
+    if (op == 0) return tex * cur;
+    if (op == 1) return tex * cur * 2.0;
+    if (op == 2) return tex + cur;
+    if (op == 4) return cur * curA + tex * (1.0 - curA);
+    if (op == 5) return tex * diffA + cur * (1.0 - diffA);
+    return cur;
 }
 
-float sampleShadowPCF(sampler2DShadow smap, vec3 coords) {
-    float shadow = 0.0;
-    for (int x = -1; x <= 1; ++x) {
-        for (int y = -1; y <= 1; ++y) {
-            shadow += texture(smap, vec3(coords.xy + vec2(x, y) * shadowTexel(), coords.z));
+float combineA(int op, float cur, float tex, float diffA) {
+    if (op == 0) return tex * cur;
+    if (op == 1) return tex * cur * 2.0;
+    if (op == 2) return tex + cur;
+    if (op == 5) return tex * diffA + cur * (1.0 - diffA);
+    return cur;
+}
+
+// The batch's textures over a diffuse of `d`, stage by stage.
+vec4 combineStages(vec4 d, vec4 t0, vec4 t1) {
+    int m0 = combiners & 7;
+    vec4 cur = vec4(combineRgb(kCombinerColorOp[m0], d.rgb, d.a, t0.rgb, d.a),
+                    combineA(kCombinerAlphaOp[m0], d.a, t0.a, d.a));
+    if (((combiners >> 8) & 3) > 1) {
+        int m1 = (combiners >> 4) & 15;
+        if (m1 == 8) {
+            // Combiners_Opaque_Mod2xNA_Alpha (0x8001): the second texture
+            // doubled over the first where the first's alpha is clear.
+            cur.rgb = mix(cur.rgb * t1.rgb * 2.0, cur.rgb, t0.a);
+        } else if (m1 == 9) {
+            // Combiners_Opaque_AddAlpha (0x8002): the second added by its alpha.
+            cur.rgb += t1.rgb * t1.a;
+        } else if (m1 == 10) {
+            // Combiners_Opaque_AddAlpha_Alpha (0x8003): the same, lit, and only
+            // where the first texture's alpha is clear.
+            cur.rgb += t1.rgb * t1.a * (1.0 - t0.a) * d.rgb;
+        } else {
+            m1 &= 7;
+            cur = vec4(combineRgb(kCombinerColorOp[m1], cur.rgb, cur.a, t1.rgb, d.a),
+                       combineA(kCombinerAlphaOp[m1], cur.a, t1.a, d.a));
         }
     }
-    return shadow / 9.0;
-}
-
-vec3 localLightContribution(vec3 pos, vec3 normal, vec3 albedo) {
-    vec3 sum = vec3(0.0);
-    for (int i = 0; i < min(localLightMeta.x, 64); ++i) {
-        vec3 toLight = localLightPosRadius[i].xyz - pos;
-        float radius = localLightPosRadius[i].w;
-        // Rejected on the squared distance, before the square root and the
-        // divide: most of the sixty-four are out of range of any one pixel,
-        // and this is what each of them costs.
-        float distSq = dot(toLight, toLight);
-        if (radius <= 0.0 || distSq >= radius * radius) continue;
-        float dist = sqrt(distSq);
-        float attenuation = 1.0 - dist / radius;
-        attenuation *= attenuation;
-        float wrappedDiffuse = 0.22 + 0.78 * max(dot(normal, toLight / max(dist, 0.001)), 0.0);
-        sum += albedo * localLightColorIntensity[i].rgb *
-               (localLightColorIntensity[i].w * attenuation * wrappedDiffuse);
-    }
-    return sum;
+    return cur;
 }
 
 // 4x4 Bayer dither matrix (normalized to 0..1)
@@ -107,27 +154,6 @@ float bayerDither4x4(ivec2 p) {
         15.0/16.0,  7.0/16.0, 13.0/16.0,  5.0/16.0
     );
     return m[idx];
-}
-
-/// Value noise on a world position, for the haze inside a light beam.
-///
-/// Trilinear between eight hashed lattice corners with a smoothstep fade, so
-/// it is continuous and has no visible grid. Sampled in world space by the
-/// caller, which is what keeps the mist still while the beam sweeps over it.
-float beamHash(vec3 p) {
-    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
-    p += dot(p, p.yxz + 33.33);
-    return fract((p.x + p.y) * p.z);
-}
-
-float beamHaze(vec3 p) {
-    vec3 i = floor(p);
-    vec3 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    return mix(mix(mix(beamHash(i + vec3(0, 0, 0)), beamHash(i + vec3(1, 0, 0)), f.x),
-                   mix(beamHash(i + vec3(0, 1, 0)), beamHash(i + vec3(1, 1, 0)), f.x), f.y),
-               mix(mix(beamHash(i + vec3(0, 0, 1)), beamHash(i + vec3(1, 0, 1)), f.x),
-                   mix(beamHash(i + vec3(0, 1, 1)), beamHash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
 }
 
 // The air between the camera and this point, out of the fog volume: rgb is
@@ -143,18 +169,29 @@ vec4 fogVolumeAt(vec3 worldPos) {
     return textureLod(uFogVolume, vec3(uv, slice - 0.5 / volumetricParams.w), 0.0);
 }
 
-// The zone's distance fog, then the air in front of it. The distance fog is
-// the far haze the sky is painted to meet, so it goes on first; the volume is
-// everything between the camera and that, sunlit shafts and torch glow
-// included.
-vec3 applyFog(vec3 color, vec3 worldPos, float dist) {
-    float fogFactor = clamp((fogParams.y - dist) / (fogParams.y - fogParams.x), 0.0, 1.0);
-    color = mix(fogColor.rgb, color, fogFactor);
+// The zone's distance fog, then the air in front of it. The distance fog is the
+// far haze the sky is painted to meet, so it goes on first; the volume is
+// everything between the camera and that, sunlit shafts included.
+// `distanceFog`: the zone's fog colour, or the camera's for an interior group
+// and what stands in one.
+vec3 applyFog(vec3 color, vec3 worldPos, float dist, vec3 distanceFog) {
+    // Raised to fogColor.w: 1 before map 530, the later fog's exponent after.
+    float fogFactor = pow(clamp((fogParams.y - dist) / (fogParams.y - fogParams.x), 0.0, 1.0), max(fogColor.w, 1.0));
+    color = mix(distanceFog, color, fogFactor);
     if (volumetricParams.x > 0.5) {
         vec4 air = fogVolumeAt(worldPos);
         color = color * air.a + air.rgb;
     }
     return color;
+}
+
+// How much of a colour applyFog lets through: it takes c to c * fogShare + the
+// fog's own light. The ray traced lighting's G-buffer scales what it writes
+// by it (rtSurfaceScale).
+float fogShare(vec3 worldPos, float dist) {
+    float share = pow(clamp((fogParams.y - dist) / (fogParams.y - fogParams.x), 0.0, 1.0), max(fogColor.w, 1.0));
+    if (volumetricParams.x > 0.5) share *= fogVolumeAt(worldPos).a;
+    return share;
 }
 
 // The whole depth of the fog volume at this point of the screen, for the sky:
@@ -164,11 +201,32 @@ vec4 fogVolumeSky(vec2 uv) {
 }
 
 void main() {
-    vec4 texColor = hasTexture != 0 ? texture(uTexture, TexCoord) : vec4(1.0);
+    // In a G-buffer pipeline every fragment writes the G-buffer; what is not
+    // lit as a surface of the tracing's writes none (rt_lighting.glsli).
+    rtWriteGbuffer(rtSurfaceNone(), vec3(0.0));
+    const int filterMode = textureFilterMode(viewPos.w);
+    const vec4 tex0 = hasTexture != 0 ? textureFiltered(uTexture, TexCoord, filterMode) : vec4(1.0);
+    const vec4 tex1 = ((combiners >> 8) & 3) > 1 ? textureFiltered(uTexture2, TexCoord2, filterMode) : vec4(1.0);
     // The batch's authored colour. A glow card is painted white and coloured
     // here - Orgrimmar's bonfire carries (1.0, 0.329, 0.0) - so without it
-    // every fire in the world burns white.
-    texColor.rgb *= vec3(tintR, tintG, tintB);
+    // every fire in the world burns white. It is the diffuse the stages
+    // combine over, with the light.
+    //
+    // The client takes the batch's colour and alpha every draw, so a track that
+    // moves is sampled per frame and handed in per instance; otherwise the
+    // material carries its one value.
+    const bool batchAnimated = vColorMul.a >= 0.0;
+    const vec3 tint = batchAnimated ? vColorMul.rgb : vec3(tintR, tintG, tintB);
+    // The distance fade and the batch's own alpha together: what a blended
+    // batch is drawn at, and the diffuse's alpha.
+    const float batchFade = vFadeAlpha * (batchAnimated ? vColorMul.a : fadeAlpha);
+    // The stages' alpha, and the same over the batch's alpha: what the alpha
+    // reference (224/255 of the batch's alpha) is measured against.
+    const float stageAlpha = combineStages(vec4(1.0, 1.0, 1.0, batchFade), tex0, tex1).a;
+    vec4 texColor = vec4(1.0, 1.0, 1.0, stageAlpha / max(batchFade, 1e-6));
+    // A batch whose alpha has run to zero is not drawn, whatever it blends
+    // as: that is how a model hides a part for the length of a sequence.
+    if (batchAnimated && vColorMul.a < 1.0 / 255.0) discard;
 
     // Original client sky M2s carry their authored colour and alpha, and are
     // taken as they are. They are camera-centered and unlit, and must not be
@@ -195,53 +253,88 @@ void main() {
         // Behind all the air there is, as the procedural sky is. An
         // additive layer only loses what the air hides of it; the air's own
         // light is already in the layer it is added to.
-        vec3 skyColor = texColor.rgb;
+        vec3 skyColor = combineStages(vec4(tint, batchFade), tex0, tex1).rgb;
         if (volumetricParams.x > 0.5) {
             vec4 clip = projection * view * vec4(FragPos, 1.0);
             vec4 air = fogVolumeSky(clip.xy / max(clip.w, 1e-4) * 0.5 + 0.5);
-            skyColor = (blendMode >= 3) ? skyColor * air.a : skyColor * air.a + air.rgb;
+            skyColor = (blendAdds()) ? skyColor * air.a : skyColor * air.a + air.rgb;
         }
-        outColor = vec4(skyColor, skyAlpha * vFadeAlpha);
+        if (blendMultiplies()) {
+            skyColor = combineStages(vec4(vec3(blendMode == 5 ? 1.0 : 0.5), batchFade), tex0, tex1).rgb;
+        }
+        outColor = vec4(skyColor, skyAlpha * batchFade);
         return;
     }
 
-    bool isFoliage = (alphaTest == 2);
-
-    // Fix DXT fringe: transparent edge texels have garbage (black) RGB, and
-    // bilinear drags it into the leaf's edge. The blurred high mip is the
-    // colour the edge should have been.
-    //
-    // Only where the fringe actually is. This used to run on everything below
-    // full alpha and trust the texel in proportion to it, so a leaf texel at
-    // half alpha - which is leaf, not fringe, and the canopy is full of them -
-    // came out sixty percent a blurred sixteen-pixel average of the whole
-    // sheet. That is what took the contrast and the colour out of a lit
-    // canopy and left it looking milky. A quarter alpha is where the fringe
-    // stops and the leaf starts.
-    if (alphaTest != 0 && texColor.a > 0.01 && texColor.a < 0.25) {
-        vec3 mipColor = textureLod(uTexture, TexCoord, 4.0).rgb;
-        float trust = smoothstep(0.0, 0.25, texColor.a);
-        texColor.rgb = mix(mipColor, texColor.rgb, trust);
+    if ((vInteriorLit & 8) != 0) {
+        // Ground cover, as DetailDoodad.bls draws it: one texture, lit by the
+        // terrain's face normal under it and the terrain's colour there -
+        // clamp(c11 + sat(N.L) x c12) x colour - and 0.7 + 0.3 x its shadow,
+        // the colour's alpha (MCSH). Its alpha fades from 85% of
+        // groundEffectDist to all of it by view depth (c9) and is tested
+        // against 0x80.
+        float depth = -(view * vec4(FragPos, 1.0)).z;
+        float fadeDist = vInteriorDirect.w;
+        float fade = fadeDist > 0.0 ? clamp((fadeDist - depth) / (0.15 * fadeDist), 0.0, 1.0) : 1.0;
+        float alpha = tex0.a * fade;
+        if (alpha < 128.0 / 255.0) discard;
+        vec3 toSun = normalize(-lightDir.xyz);
+        vec3 terrainN = normalize(vInteriorDirect.xyz);
+        float nl = clamp(dot(terrainN, toSun), 0.0, 1.0);
+        // Drawn into the G-buffer, with the traced terms neutral.
+        RtLight rt = kGbuffer ? rtNeutral() : rtLightAt(FragPos);
+        const vec3 ambientLit = rtAmbient(rt, ambientColor.rgb, FragPos, terrainN);
+        vec3 light = min(ambientLit + nl * lightColor.rgb, vec3(1.0)) * vInteriorAmbient.rgb;
+        // The ground's painted shadow under it, as strong as the terrain's
+        // (ambientColor.w, terrain.frag).
+        float shade = 1.0 - (1.0 - vDetailLit) * max(ambientColor.w, 0.0);
+        if (shadowParams.x > 0.5) {
+            // The shadow variants: the shadow map's light, no more than the
+            // baked shadow lets through, and a face edge-on to the sun let
+            // out of it by sat(|1.2 - |N.L||^4).
+            // Offset along the terrain's normal, as the ground under it is.
+            float mapLit = mix(1.0, csmShadow(uShadowMap, FragPos, terrainN,
+                                              dot(terrainN, toSun), 0.0005), shadowParams.y);
+            // The map alone, as on the ground under it (terrain.frag): the
+            // baked mask beside it is a second, offline sun's shadows.
+            // The edge-on lift for the map's shadow only (rtEdgeOnLift).
+            shade = rtShadowEdgeOn(rt, mapLit, terrainN, toSun);
+        } else {
+            // No map: the traced shadow where there is one, as on the
+            // ground under it, and the baked one where there is not. Not
+            // lifted: the traced shadow has no acne to clear, and on the
+            // grass of a field under a low light the lift took half of every
+            // tree's and house's shadow back out.
+            shade = mix(shade, rt.sun, rt.weight);
+        }
+        const float shadeScale = rtShadowScale(rt, shade);
+        vec3 rgb = tex0.rgb * (light * shadeScale + rtPointLight(rt));
+        rgb = applyFog(rgb, FragPos, depth, (vInteriorLit & 2) != 0 ? cameraFogColor.rgb : fogColor.rgb);
+        outColor = vec4(rtGiDebug(rgb), alpha);
+        if (kGbuffer) {
+            // The traced terms as they will change it: all of it by the sun's
+            // shadow, the occlusion inside the light's clamp, the point lights
+            // on the texture.
+            RtSurface s = rtSurfaceNone();
+            s.normal = terrainN;
+            s.map = shade;
+            s.flags = RT_GB_VALID | RT_GB_SUN;
+            s.g = tex0.rgb * light * shadeScale;
+            rtSurfaceOcclusion(s, ambientLit, nl * lightColor.rgb, vec3(1.0));
+            s.occY *= tex0.rgb * vInteriorAmbient.rgb * shadeScale;
+            s.occE *= tex0.rgb * vInteriorAmbient.rgb * shadeScale;
+            s.kp = tex0.rgb;
+            rtSurfaceScale(s, vec3(fogShare(FragPos, depth)));
+            rtWriteGbuffer(s, outColor.rgb);
+        }
+        return;
     }
 
-    float alphaCutoff = 0.5;
-    if (alphaTest == 2) {
-        alphaCutoff = 0.4;
-    } else if (alphaTest == 3) {
-        alphaCutoff = 0.25;
-    } else if (alphaTest != 0) {
-        alphaCutoff = 0.4;
-    }
-    // Mip-alpha preservation: alpha mips average downward, thinning distant
-    // canopies to skeletons. Boost alpha with mip level so perceived leaf
-    // density stays constant with distance.
-    if (isFoliage && hasTexture != 0) {
-        // Gentler than it was: at 0.18 a mip-4 canopy came back with every
-        // leaf texel above 0.23 alpha opaque, which is a solid green mass
-        // rather than a thinned one. Coverage carries the rest now.
-        float mip = textureQueryLod(uTexture, TexCoord).x;
-        texColor.a *= 1.0 + clamp(mip, 0.0, 4.0) * 0.11;
-    }
+    // The client's alpha reference: 224/255 of the batch's alpha for an alpha
+    // key, which against an output alpha of texture times that same batch alpha
+    // is the texture's alpha against 224/255, for every model alike: the client
+    // draws a batch by its material.
+    const float alphaCutoff = 0.8784314;
     if (alphaTest != 0) {
         // Screen-space sharpened alpha: rescale so the cutoff maps to the
         // texel boundary. With MSAA + alpha-to-coverage on the cutout
@@ -250,122 +343,88 @@ void main() {
         float aGrad = fwidth(texColor.a);
         texColor.a = clamp((texColor.a - alphaCutoff) / max(aGrad, 0.001) * 0.5 + 0.5, 0.0, 1.0);
         if (texColor.a < 1.0 / 255.0) discard;
-    }
-    if (colorKeyBlack != 0) {
-        float lum = dot(texColor.rgb, vec3(0.299, 0.587, 0.114));
-        if (lum < colorKeyThreshold) discard;
+    } else if (blendMode >= 2 && stageAlpha < 1.0 / 255.0) {
+        // Every blended mode is alpha tested at 1/255 in the client: what is
+        // fully transparent is not drawn at all, so it writes no depth.
+        // Nothing is discarded for being dark: the client draws the batch by
+        // its blend mode and never keys by colour.
+        discard;
     }
     if (blendMode == 1 && texColor.a < 0.004) discard;
 
-    // Per-instance color variation (foliage only).
-    //
-    // Half what it was. A thirty-point spread in brightness is a third of the
-    // way to another time of day, and two canopies of the same tree standing
-    // in each other reads as a seam down the middle of the crown rather than
-    // as two trees. Enough to break the copy, not enough to be seen as a
-    // difference in light.
-    if (isFoliage) {
-        float hash = fract(sin(dot(InstanceOrigin.xy, vec2(127.1, 311.7))) * 43758.5453);
-        float hueShiftR = 1.0 + (hash - 0.5) * 0.10;       // ±5% red
-        float hueShiftB = 1.0 + (fract(hash * 7.13) - 0.5) * 0.10; // ±5% blue
-        float brightness = 0.93 + hash * 0.14;               // 93-107%
-        texColor.rgb *= vec3(hueShiftR, 1.0, hueShiftB) * brightness;
-    }
-
+    // The vertex normal as it is, on either face: the client lights M2s per
+    // vertex with the fixed-function light, which never knows which side of a
+    // two-sided batch is showing.
     vec3 norm = normalize(Normal);
-    bool foliageTwoSided = (alphaTest == 2);
-    if (!foliageTwoSided && !gl_FrontFacing) norm = -norm;
-
-    // Detail normal perturbation (foliage only) - UV-based only so wind doesn't cause flicker
-    if (isFoliage) {
-        float nx = sin(TexCoord.x * 12.0 + TexCoord.y * 5.3) * 0.10;
-        float ny = sin(TexCoord.y * 14.0 + TexCoord.x * 4.7) * 0.10;
-        norm = normalize(norm + vec3(nx, ny, 0.0));
-    }
 
     vec3 ldir = normalize(-lightDir.xyz);
-        float nDotL = dot(norm, ldir);
-        float diff = foliageTwoSided ? abs(nDotL) : max(nDotL, 0.0);
 
-    vec3 result;
+    // The game object highlight: the client sets the model's +0x18c..0x194 to
+    // the light's ambient bytes, and the client adds that into the model's
+    // ambient (+0x1ac) on top of the scene's.
+    const vec3 highlightAmbient = vHighlight > 0.0
+        ? round(clamp(ambientColor.rgb, 0.0, 1.0) * 255.0) / 255.0 : vec3(0.0);
+
+    // The light the diffuse carries, which the stages then combine with, and
+    // how the traced terms will change it (rt_gbuffer.glsli), in its units.
+    vec3 light;
+    RtSurface rtSurface = rtSurfaceNone();
     if (unlit != 0) {
-        result = texColor.rgb * emissiveBoost;
-        if (emissiveBoost > 1.0) {
-            // Weighted by the texel's own brightness. Added flat it lit the
-            // whole quad, and a glow card is black everywhere but its middle,
-            // so the card's rectangle appeared as an orange panel hanging on
-            // whatever was behind the fire. Black has nothing to boost.
-            float emissiveWeight =
-                dot(texColor.rgb, vec3(0.299, 0.587, 0.114));
-            result += vec3(0.32, 0.14, 0.025) * (emissiveBoost - 1.0) *
-                      emissiveWeight;
-        }
+        // No light: the client draws an unlit batch with the batch colour alone
+        // and adds nothing.
+        light = vec3(1.0);
     } else {
-        vec3 viewDir = normalize(viewPos.xyz - FragPos);
-
-        float spec = 0.0;
-        float shadow = 1.0;
-        if (!isFoliage) {
-            vec3 halfDir = normalize(ldir + viewDir);
-            spec = pow(max(dot(norm, halfDir), 0.0), 32.0) * specularIntensity;
-        }
-
-        if (shadowParams.x > 0.5) {
-            float normalOffset = shadowTexel() * 2.0 * (1.0 - abs(dot(norm, ldir)));
-            vec3 biasedPos = FragPos + norm * normalOffset;
-            vec4 lsPos = lightSpaceMatrix * vec4(biasedPos, 1.0);
-            vec3 proj = lsPos.xyz / lsPos.w;
-            proj.xy = proj.xy * 0.5 + 0.5;
-            if (proj.x >= 0.0 && proj.x <= 1.0 &&
-                proj.y >= 0.0 && proj.y <= 1.0 &&
-                proj.z >= 0.0 && proj.z <= 1.0) {
-                float bias = max(0.0005 * (1.0 - abs(dot(norm, ldir))), 0.00005);
-                shadow = sampleShadowPCF(uShadowMap, vec3(proj.xy, proj.z - bias));
+        // Drawn into the G-buffer, with the traced terms neutral.
+        RtLight rt = kGbuffer ? rtNeutral() : rtLightAt(FragPos);
+        // A game object takes its own light, as a unit does: the light at its
+        // feet eased in, its direct light scaled in the terrain's baked shadow,
+        // an interior floor's colour where it stands on one (16). A doodad of a
+        // WMO interior group takes its MODD colour; any other doodad the zone's
+        // (model_light.glsli).
+        const bool worldObject = (vInteriorLit & 4) != 0;
+        if ((vInteriorLit & 1) != 0) {
+            light = modelBakedLight(rt, norm, vInteriorAmbient + highlightAmbient, vInteriorDirect.rgb,
+                                    vInteriorDirect.w, (vInteriorLit & 16) != 0, rtSurface);
+        } else {
+            float shadow = 1.0;
+            if (shadowParams.x > 0.5) {
+                float nl = dot(norm, ldir);
+                float bias = max(0.0005 * (1.0 - abs(nl)), 0.00005);
+                shadow = csmShadow(uShadowMap, FragPos, norm, nl, bias);
+                shadow = mix(1.0, shadow, shadowParams.y);
             }
-            shadow = mix(1.0, shadow, shadowParams.y);
-        }
-
-        // Leaf subsurface scattering (foliage only) - uses stable normal, no FragPos dependency
-        vec3 sss = vec3(0.0);
-        if (isFoliage) {
-            float backLit = max(-nDotL, 0.0);
-            float viewDotLight = max(dot(viewDir, -ldir), 0.0);
-            float sssAmount = backLit * pow(viewDotLight, 4.0) * 0.35 * texColor.a;
-            sss = sssAmount * vec3(1.0, 0.9, 0.5) * lightColor.rgb;
-        }
-
-        // Sky-bounce ambient for foliage: upward-facing leaves catch more
-        // ambient than the canopy underside, giving the crown depth instead
-        // of a uniformly-lit blob.
-        RtLight rt = rtLightAt(FragPos);
-        shadow = rtShadow(rt, shadow);
-        vec3 ambientTerm = rtAmbient(rt, ambientColor.rgb);
-        if (isFoliage) {
-            ambientTerm *= 0.82 + 0.30 * clamp(norm.z, 0.0, 1.0);
-        }
-        result = ambientTerm * texColor.rgb
-               + shadow * (diff * lightColor.rgb * texColor.rgb + spec * lightColor.rgb)
-               + sss;
-
-        if (interiorDarken > 0.0) {
-            result *= mix(1.0, 0.5, interiorDarken);
+            const vec3 ambient = (worldObject ? vInteriorAmbient : ambientColor.rgb) + highlightAmbient;
+            const vec3 direct = worldObject ? vInteriorDirect.rgb : lightColor.rgb;
+            light = modelZoneLight(rt, norm, FragPos, shadow, ambient, direct, rtSurface);
         }
     }
-
-    // Canopy ambient occlusion (foliage only). ModelHeight arrives as the
-    // fraction of the plant's own height, so the shading sits in the same
-    // place on a forty-yard tree and on a knee-high fern; it used to be raw
-    // model-space z against a hardcoded eighteen, which put the darkening on
-    // the trunk of anything tall and over the whole of anything short.
-    if (isFoliage) {
-        float aoFactor = mix(0.55, 1.0, smoothstep(0.0, 0.6, ModelHeight));
-        result *= aoFactor;
+    // The client's M2 point lights outside the ray traced lighting: added to
+    // what the zone or the room gives, and the sum held to 1 as the vertex
+    // programs hold it - where that sum is already past 1 it is left as it
+    // is. None under the tracing (the buffer holds none then) or unlit.
+    if (unlit == 0) light = min(light + vPointLight, max(light, vec3(1.0)));
+    vec3 result = combineStages(vec4(light * tint, batchFade), tex0, tex1).rgb;
+    // The stages are affine in the diffuse: what multiplies the light on its
+    // way through them multiplies the traced terms' part of it too.
+    if (kGbuffer) {
+        rtSurface.normal = norm;
+        rtSurfaceScale(rtSurface, combineStages(vec4(tint, batchFade), tex0, tex1).rgb -
+                                  combineStages(vec4(vec3(0.0), batchFade), tex0, tex1).rgb);
     }
 
-    if (unlit == 0) result += localLightContribution(FragPos, norm, texColor.rgb);
-
-    float dist = length(viewPos.xyz - FragPos);
-    if (blendMode >= 3) {
+    // The fog's distance is the view depth: every vertex program takes it from the
+    // model-view matrix's z row (c33) into ((end - z) / (end - start))^exp (c30),
+    // not the distance to the eye.
+    float dist = -(view * vec4(FragPos, 1.0)).z;
+    // The client's fog per blend mode: the world's fog for opaque, alpha key
+    // and alpha; black for the adds, white for Mod and grey for Mod2x - the
+    // colour that leaves the scene as it is - and none at all for an unfogged
+    // material (flag 0x2). Mode 7 reads past the table's end and gets none.
+    const bool fogOn = unfogged == 0 && blendMode != 7;
+    const float fogFactor = pow(clamp((fogParams.y - dist) / (fogParams.y - fogParams.x), 0.0, 1.0), max(fogColor.w, 1.0));
+    if (!fogOn) {
+        // Drawn as it is.
+    } else if (blendAdds()) {
         // Additive. Mixing toward the fog colour would give the card's black
         // corners the fog's colour, and additive then adds that to the scene -
         // the whole quad shows up as a lit rectangle hanging in the air, which
@@ -373,21 +432,18 @@ void main() {
         // Distance can only take an additive contribution away, and so can
         // the air in front of it: its own light is already in the scene
         // behind the card.
-        float fogFactor = clamp((fogParams.y - dist) / (fogParams.y - fogParams.x), 0.0, 1.0);
         result *= fogFactor;
         if (volumetricParams.x > 0.5) result *= fogVolumeAt(FragPos).a;
-    } else {
-        result = applyFog(result, FragPos, dist);
+    } else if (!blendMultiplies()) {
+        // A multiply fogs toward its neutral colour, below with its output. In
+        // a group of the camera's interior pass, the camera's fog colour.
+        result = applyFog(result, FragPos, dist, (vInteriorLit & 2) != 0 ? cameraFogColor.rgb : fogColor.rgb);
+        if (kGbuffer) rtSurfaceScale(rtSurface, vec3(fogShare(FragPos, dist)));
     }
 
-    float outAlpha = texColor.a * vFadeAlpha;
+    float outAlpha = stageAlpha;
     // Cutout materials output the sharpened coverage alpha computed above -
     // alpha-to-coverage turns it into per-sample coverage for smooth edges.
-    // Color-key-only materials have no meaningful texture alpha; keep them
-    // opaque after the discard.
-    if (colorKeyBlack != 0 && alphaTest == 0) {
-        outAlpha = vFadeAlpha;
-    }
     // The distance fade, for a batch drawn with no blending to fade through.
     // Sixteen ordered steps against the fragment's own screen position: a tree
     // at the edge of the draw distance thins out rather than switching off,
@@ -399,122 +455,22 @@ void main() {
         if (vFadeAlpha <= bayerDither4x4(ivec2(gl_FragCoord.xy))) discard;
         outAlpha = texColor.a;
     }
-    // Pressed on. The real client lifts the whole model while the button is
-    // down over it, which is what says "this one, and the click landed": a
-    // warm brightening rather than a tint, so a dark door reads as lit and a
-    // pale one does not blow out.
-    if (vHighlight > 0.0) {
-        float lift = clamp(vHighlight, 0.0, 1.0);
-        result = result * (1.0 + 0.6 * lift) + vec3(0.22, 0.19, 0.10) * lift;
+    if (blendMultiplies()) {
+        // The client draws a multiply unlit, with no diffuse and an emissive of
+        // 1.0 (Mod) or 0.5 (Mod2x), whatever the alpha: Mod2x's doubling then
+        // makes its net effect dst * texture.
+        result = combineStages(vec4(vec3(blendMode == 5 ? 1.0 : 0.5), batchFade), tex0, tex1).rgb;
+        if (fogOn) result = mix(vec3(blendMode == 5 ? 1.0 : 0.5019608), result, fogFactor);
+        // The instance's fade - in at the edge of the draw distance, out as it
+        // goes - has no alpha to work through in a multiply's factors: it
+        // moves toward 1 (Mod) or 0.5 (Mod2x), which leave the scene as it is,
+        // as the character shader's layers do. Without it these batches
+        // popped on and off while the rest of the doodad faded.
+        result = mix(vec3(blendMode == 5 ? 1.0 : 0.5019608), result, clamp(vFadeAlpha, 0.0, 1.0));
+    } else if (blendMode == 3) {
+        // NoAlphaAdd ignores alpha: the fade has to be in the colour.
+        result *= vFadeAlpha;
     }
-
-    // A shaft of light has no edge, and it is full of the air it lights.
-    //
-    // A searchlight, a god ray and a window shaft are all drawn as geometry -
-    // a card or a flattened cone - and the geometry ends somewhere. Where it
-    // ends the light stops dead, so the zeppelin's searchlight over Tirisfal
-    // came to a straight bright line across the sky with the polygon's corner
-    // plainly visible.
-    //
-    // Four attenuations soften it: the card's border, the cone's silhouette,
-    // haze through the volume, and distance from the emitter. All four are
-    // needed because no one of them reaches every beam - see each below.
-    //
-    // Applied to the whole model rather than only to batches whose blend mode
-    // reads additive. That guard was here to spare the lamp housing and is
-    // what kept the effect off the thing it was written for: the searchlight's
-    // batches carry a raw blend mode of 0 or 1 and are turned additive later,
-    // by the pass that draws them.
-    if (volumetricBeam != 0) {
-        vec2 fromEdge = min(TexCoord, vec2(1.0) - TexCoord);
-        float border = min(fromEdge.x, fromEdge.y);
-        float t = fogParams.z;
-        vec3 drift = vec3(0.02, 0.013, -0.007) * t;
-
-        // The edge, eaten into by the same air.
-        //
-        // A smooth falloff still reads as an edge, because it is the same
-        // width the whole way along and perfectly straight. Real light gives
-        // out against whatever is floating in front of it, so the boundary
-        // wanders. This pushes the falloff in and out with a finer octave of
-        // the same world-anchored field the haze uses - finer, so the edge
-        // frays rather than scallops, and world-anchored for the same reason
-        // as the haze: the fraying belongs to the air, so it must not travel
-        // with the beam.
-        float edgeNoise = beamHaze((FragPos + drift * 2.0) * 0.62) * 0.6
-                        + beamHaze((FragPos - drift * 1.3) * 1.6) * 0.4;
-        float wobble = (edgeNoise - 0.5) * 0.30;
-
-        float cardFade = smoothstep(0.0, 0.38, border + wobble * 0.55);
-
-        vec3 toEye = normalize(viewPos.xyz - FragPos);
-        float facing = abs(dot(normalize(Normal), toEye));
-        float coneFade = mix(1.0, smoothstep(0.0, 0.62, facing + wobble), 0.8);
-
-        // Three octaves of value noise on the world position: mist the beam
-        // sweeps through, not a texture painted on the blade.
-        //
-        // Sampled in world space, and barely drifting. At a third of a yard a
-        // second the drift and the sweep could not be told apart and the haze
-        // read as surface detail; what is wanted here is standing air, so the
-        // field is very nearly fixed and what moves is the beam. Coarse, too -
-        // a cell is about ten yards, the scale of a bank of mist, where three
-        // cells to a yard looked like noise on a surface.
-        float haze = beamHaze((FragPos + drift) * 0.17) * 0.55
-                   + beamHaze((FragPos - drift * 0.6) * 0.44) * 0.30
-                   + beamHaze((FragPos + drift * 1.7) * 1.05) * 0.15;
-        // Taken hard enough to punch holes, and never quite to nothing.
-        //
-        // A beam is several additive cards laid over each other and their
-        // contributions sum, so the core is saturated white: dimming a layer
-        // to a fifth still adds to white through the middle, which is why a
-        // 0.55-to-1.15 multiply showed nothing at all. The troughs have to go
-        // nearly black before the core breaks up - but not to zero, or the
-        // beam flickers inside its own haze rather than swirling.
-        haze = mix(0.26, 1.35, smoothstep(0.22, 0.78, haze));
-
-        // And a fade along the beam's own length, which does not care how the
-        // mesh was built or how its UVs run.
-        //
-        // The card fade above needs the UVs to reach 0 and 1 at the card's
-        // border to find it, and the zeppelin's upper beam does not: its
-        // triangle keeps a crisp outline while the lower beam softens. The
-        // cone fade cannot help there either, because a flat card turned
-        // toward the eye has no silhouette to catch. Distance from the
-        // emitter is the one handle every beam has, whatever its geometry -
-        // and a searchlight genuinely does give out as it reaches.
-        float reach = length(FragPos - InstanceOrigin);
-        float lengthFade = 1.0 - smoothstep(10.0, 52.0, reach) * 0.45;
-
-        // Four attenuations multiplied together take a beam to nothing long
-        // before any one of them looks wrong: at 0.7 each the product is a
-        // quarter, and the searchlight all but disappeared. Each is gentler
-        // now, and the whole is lifted so the middle of the beam comes back
-        // to roughly the brightness it had while the edges still go.
-        float beamFade = cardFade * coneFade * haze * lengthFade * 2.3;
-        outAlpha *= beamFade;
-        // Additive beams carry their brightness in the colour rather than the
-        // alpha, so fading one means dimming it.
-        if (blendMode >= 3) result *= beamFade;
-    }
-
-    // A flame stops before its card does.
-    //
-    // The bonfire's fire is drawn on cards whose material says opaque, so the
-    // black backing around the flame came out as a rectangle - a hard-edged
-    // slab with a straight top. Keying the black out and adding rather than
-    // covering deals with the backing; this deals with the edge, which is
-    // still an edge wherever the texture is bright right up to it.
-    //
-    // ModelHeight is how far up its own model this fragment sits, so the fade
-    // lands in the same place whatever size the fire is placed at.
-    if (fireCard != 0) {
-        float tipFade = 1.0 - smoothstep(0.55, 0.98, ModelHeight);
-        outAlpha *= tipFade;
-        // An additive card carries its brightness in the colour, so fading one
-        // means dimming it.
-        if (blendMode >= 3) result *= tipFade;
-    }
-
-    outColor = vec4(result, outAlpha);
+    outColor = vec4(rtGiDebug(result), outAlpha);
+    rtWriteGbuffer(rtSurface, outColor.rgb);
 }

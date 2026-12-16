@@ -1,6 +1,9 @@
 #include <catch_amalgamated.hpp>
 
 #include "game/inventory_slots.hpp"
+#include "game/item_slot_rules.hpp"
+
+#include <vector>
 
 using namespace wowee::game::slots;
 
@@ -99,6 +102,29 @@ TEST_CASE("A bank bag's container is its slot", "[bank][slots]") {
     }
 }
 
+// SMSG_OPEN_CONTAINER (0x113) names a container by guid, and the client turns
+// the guid into an interface bag id: 0 when the guid is the player's own, the
+// player object being the backpack's container, and otherwise that container's
+// place in the list of bags the player carries - a list the client walks eleven
+// entries deep. BAG_OPEN, BAG_CLOSED and ContainerFrame(n):GetID all speak that
+// numbering, so the walk and this layout's bags have to be the same length or
+// an open request names a container no frame has an id for.
+TEST_CASE("The containers a realm can name are the bags this layout carries",
+          "[bank][slots]") {
+    // The interface's own figure: NUM_CONTAINER_FRAMES = 13 at
+    // containerframe.lua:1, making ContainerFrame1..13 with GetID 0..12.
+    constexpr int NUM_CONTAINER_FRAMES = 13;
+    // Eleven for the later layout - four worn bags and the seven bank bags
+    // constants.lua counts - and ten for vanilla's six.
+    REQUIRE(kWornBagCount + bankLayoutFor(false).bagCount == 11);
+    REQUIRE(kWornBagCount + bankLayoutFor(true).bagCount == 10);
+    // And the id space is that list with the backpack's zero in front, so the
+    // highest id either layout can ask a frame to show is the last bank bag's -
+    // eleven - inside the thirteen frames containerframe.lua:1 counts out.
+    REQUIRE(kWornBagCount + bankLayoutFor(false).bagCount < NUM_CONTAINER_FRAMES);
+    REQUIRE(kWornBagCount + bankLayoutFor(true).bagCount < NUM_CONTAINER_FRAMES);
+}
+
 TEST_CASE("No two regions inside the no-container overlap", "[bank][slots]") {
     // Equipment, backpack, bank and keyring all address through kNoContainer,
     // so an overlap would make one region's slot mean another's.
@@ -126,6 +152,7 @@ TEST_CASE("An item picked up off the action bar names no source slot",
     REQUIRE_FALSE(cursorSourceIsInventory(kCursorNoSource));
 
     // The three kinds that do name a place, and still do.
+    REQUIRE(cursorSourceIsInventory(-2));   // the keyring (T422)
     REQUIRE(cursorSourceIsInventory(-1));   // the paperdoll
     REQUIRE(cursorSourceIsInventory(0));    // the backpack
     for (int bag = 1; bag <= kWornBagCount; ++bag) {
@@ -138,8 +165,62 @@ TEST_CASE("The no-source marker is not a container number", "[cursor][slots]") {
     // It has to sit outside every value a real source can take, or it would
     // read as one of them - which is exactly how the paperdoll came to stand
     // in for the action bar.
-    for (int bag = -1; bag <= kWornBagCount; ++bag) {
+    for (int bag = -2; bag <= 11; ++bag) {   // keyring, bank, backpack, bags, bank bags
         INFO("source " << bag);
         REQUIRE(kCursorNoSource != bag);
     }
+}
+
+TEST_CASE("the character's positions for a swap's bind ask", "[inventory][slots]") {
+    using wowee::game::slots::isCharacterPosition;
+    using wowee::game::slots::kNoContainer;
+    CHECK(isCharacterPosition(kNoContainer, 0));    // head
+    CHECK(isCharacterPosition(kNoContainer, 18));   // tabard
+    CHECK(isCharacterPosition(kNoContainer, 22));   // the last bag-bar slot
+    CHECK_FALSE(isCharacterPosition(kNoContainer, 23));  // the backpack's first
+    CHECK(isCharacterPosition(kNoContainer, 0x43));      // bank bags
+    CHECK(isCharacterPosition(kNoContainer, 0x49));
+    CHECK_FALSE(isCharacterPosition(kNoContainer, 0x4a));
+    CHECK_FALSE(isCharacterPosition(19, 0));             // a slot inside a bag
+}
+
+// The places an item can be put in.
+TEST_CASE("the places of the character an item fits", "[inventory][slots]") {
+    namespace rules = wowee::game::item_slots;
+    const auto places = [](uint32_t itemClass, uint32_t subClass, uint32_t type, bool relics = false, bool grip = false,
+                           uint32_t flags = 0) {
+        std::vector<int> out;
+        for (int p = -1; p <= 22; ++p) {
+            if (rules::fits({itemClass, subClass, type, flags}, p, relics, [&](uint32_t, uint32_t) { return grip; }))
+                out.push_back(p);
+        }
+        return out;
+    };
+    using V = std::vector<int>;
+    CHECK(places(4, 1, 1) == V{0});
+    CHECK(places(4, 0, 11) == V{10, 11});
+    CHECK(places(1, 0, 18) == V{19, 20, 21, 22});      // a bag
+    CHECK(places(2, 19, 26) == V{17});                  // a wand
+    CHECK(places(2, 19, 26, true).empty());             // of a class with relics
+    CHECK(places(4, 7, 28, true) == V{17});
+    CHECK(places(4, 7, 28).empty());
+    CHECK(places(6, 2, 24) == V{-1});                   // arrows
+    CHECK(places(2, 15, 13) == V{15, 16});              // a dagger
+    CHECK(places(2, 8, 17) == V{15});                   // a two-hander
+    CHECK(places(2, 8, 17, false, true) == V{15, 16});  // with Titan's Grip
+    CHECK(places(2, 7, 21) == V{15});
+    CHECK(places(2, 7, 22) == V{16});
+    CHECK(places(2, 13, 22, false, true) == V{16});     // a fist weapon never
+    CHECK(places(2, 7, 22, false, true, 0x40000000u) == V{16});
+    CHECK(places(15, 0, 0).empty());
+    // The bank takes anything; numbers that name no place.
+    CHECK(rules::fits({15, 0, 0, 0}, 39, false, [](uint32_t, uint32_t) { return false; }));
+    CHECK(rules::known(-1));
+    CHECK(rules::known(73));
+    CHECK_FALSE(rules::known(23));
+    CHECK_FALSE(rules::known(74));
+    CHECK_FALSE(rules::known(118));
+    CHECK(rules::bagPlace(19));
+    CHECK(rules::bagPlace(67));
+    CHECK_FALSE(rules::bagPlace(39));
 }

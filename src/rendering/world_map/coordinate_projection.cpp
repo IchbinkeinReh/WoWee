@@ -33,28 +33,6 @@ bool isLeafContinent(const std::vector<Zone>& zones, int idx) {
     return c.parentWorldMapID != 0;
 }
 
-int continentZoneIndex(const std::vector<Zone>& zones, uint32_t mapId) {
-    int firstWithNoArea = -1;
-    int firstNotRoot = -1;
-
-    for (int i = 0; i < static_cast<int>(zones.size()); ++i) {
-        if (zones[static_cast<size_t>(i)].mapID != mapId) continue;
-        if (zones[static_cast<size_t>(i)].areaID != 0) continue;
-
-        // A leaf is the best answer where one exists: its parent is the map
-        // above it and the zones hang off it.
-        if (isLeafContinent(zones, i)) return i;
-        if (firstWithNoArea < 0) firstWithNoArea = i;
-        if (firstNotRoot < 0 && !isRootContinent(zones, i)) firstNotRoot = i;
-    }
-
-    // Then one that is not a root - a root has leaf children, and the children
-    // are where the zones are. Then whatever row has no area at all, which is
-    // the shape 3.3.5 actually ships.
-    if (firstNotRoot >= 0) return firstNotRoot;
-    return firstWithNoArea;
-}
-
 // ── UV projection ────────────────────────────────────────────
 
 glm::vec2 renderPosToMapUV(const glm::vec3& renderPos,
@@ -192,6 +170,13 @@ int findZoneByAreaId(const std::vector<Zone>& zones, uint32_t areaId) {
     return -1;
 }
 
+int continentZoneForPlayer(const std::vector<Zone>& zones,
+                           const glm::vec3& playerRenderPos,
+                           uint32_t zoneId) {
+    if (zoneId == 0) return findZoneForPlayer(zones, playerRenderPos, 0);
+    return findZoneByAreaId(zones, zoneId);
+}
+
 int findZoneForPlayer(const std::vector<Zone>& zones,
                        const glm::vec3& playerRenderPos,
                        uint32_t authoritativeZoneId) {
@@ -244,49 +229,37 @@ int findZoneForPlayer(const std::vector<Zone>& zones,
 
 // ── Zone–continent relationship ──────────────────────────────
 
-bool zoneBelongsToContinent(const std::vector<Zone>& zones,
-                             int zoneIdx, int contIdx) {
+bool zoneBelongsToContinent(const std::vector<Zone>& zones, int zoneIdx, int contIdx) {
     if (zoneIdx < 0 || zoneIdx >= static_cast<int>(zones.size())) return false;
     if (contIdx < 0 || contIdx >= static_cast<int>(zones.size())) return false;
+    const Zone& zone = zones[static_cast<size_t>(zoneIdx)];
+    const Zone& continent = zones[static_cast<size_t>(contIdx)];
+    return zone.areaID != 0 && continent.areaID == 0 && continent.wmaID != 0 &&
+           zone.displayMapID == continent.mapID;
+}
 
-    const auto& z = zones[zoneIdx];
-    const auto& cont = zones[contIdx];
-    if (z.areaID == 0) return false;
+// ── Overlay layout ───────────────────────────────────────────
 
-    // Prefer explicit parent link if available
-    if (z.parentWorldMapID != 0 && cont.wmaID != 0)
-        return z.parentWorldMapID == cont.wmaID;
-
-    // Fallback: spatial overlap heuristic
-    auto rectMinX = [](const Zone& a) { return std::min(a.bounds.locLeft, a.bounds.locRight); };
-    auto rectMaxX = [](const Zone& a) { return std::max(a.bounds.locLeft, a.bounds.locRight); };
-    auto rectMinY = [](const Zone& a) { return std::min(a.bounds.locTop, a.bounds.locBottom); };
-    auto rectMaxY = [](const Zone& a) { return std::max(a.bounds.locTop, a.bounds.locBottom); };
-
-    float zMinX = rectMinX(z), zMaxX = rectMaxX(z);
-    float zMinY = rectMinY(z), zMaxY = rectMaxY(z);
-    if ((zMaxX - zMinX) < 0.001f || (zMaxY - zMinY) < 0.001f) return false;
-
-    int bestContIdx = -1;
-    float bestOverlap = 0.0f;
-    for (int i = 0; i < static_cast<int>(zones.size()); i++) {
-        const auto& c = zones[i];
-        if (c.areaID != 0) continue;
-        float cMinX = rectMinX(c), cMaxX = rectMaxX(c);
-        float cMinY = rectMinY(c), cMaxY = rectMaxY(c);
-        if ((cMaxX - cMinX) < 0.001f || (cMaxY - cMinY) < 0.001f) continue;
-
-        float ox = std::max(0.0f, std::min(zMaxX, cMaxX) - std::max(zMinX, cMinX));
-        float oy = std::max(0.0f, std::min(zMaxY, cMaxY) - std::max(zMinY, cMinY));
-        float overlap = ox * oy;
-        if (overlap > bestOverlap) { bestOverlap = overlap; bestContIdx = i; }
-    }
-    if (bestContIdx >= 0) return bestContIdx == contIdx;
-
-    float centerX = (z.bounds.locLeft + z.bounds.locRight) * 0.5f;
-    float centerY = (z.bounds.locTop + z.bounds.locBottom) * 0.5f;
-    return centerX >= rectMinX(cont) && centerX <= rectMaxX(cont) &&
-           centerY >= rectMinY(cont) && centerY <= rectMaxY(cont);
+OverlayPiece overlayPiece(const OverlayEntry& overlay, int pieceIndex) {
+    constexpr int kPiece = 256;
+    OverlayPiece piece;
+    if (overlay.tileCols <= 0 || pieceIndex < 0) return piece;
+    const int col = pieceIndex % overlay.tileCols;
+    const int row = pieceIndex / overlay.tileCols;
+    piece.width = std::min(kPiece, static_cast<int>(overlay.texWidth) - col * kPiece);
+    piece.height = std::min(kPiece, static_cast<int>(overlay.texHeight) - row * kPiece);
+    if (piece.width <= 0 || piece.height <= 0) return {};
+    piece.x = overlay.offsetX + col * kPiece;
+    piece.y = overlay.offsetY + row * kPiece;
+    // Sixteen is the smallest file the tools emit.
+    auto fileExtent = [](int pixels) {
+        int e = 16;
+        while (e < pixels) e *= 2;
+        return e;
+    };
+    piece.uMax = static_cast<float>(piece.width) / static_cast<float>(fileExtent(piece.width));
+    piece.vMax = static_cast<float>(piece.height) / static_cast<float>(fileExtent(piece.height));
+    return piece;
 }
 
 } // namespace world_map

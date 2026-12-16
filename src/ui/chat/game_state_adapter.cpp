@@ -17,7 +17,7 @@ GameStateAdapter::GameStateAdapter(game::GameHandler& gameHandler,
 uint64_t GameStateAdapter::getPlayerGuid() const { return gameHandler_.getPlayerGuid(); }
 uint64_t GameStateAdapter::getTargetGuid() const { return gameHandler_.getTargetGuid(); }
 uint64_t GameStateAdapter::getFocusGuid() const  { return gameHandler_.getFocusGuid(); }
-uint64_t GameStateAdapter::getPetGuid() const    { return gameHandler_.getPetGuid(); }
+uint64_t GameStateAdapter::getPetGuid() const    { return gameHandler_.petUnitGuid(); }
 uint64_t GameStateAdapter::getMouseoverGuid() const { return gameHandler_.getMouseoverGuid(); }
 
 // --- Player state ---
@@ -93,21 +93,38 @@ bool GameStateAdapter::hasFormAura() const {
 // --- Entity queries ---
 bool GameStateAdapter::entityExists(uint64_t guid) const {
     if (guid == 0 || guid == static_cast<uint64_t>(-1)) return false;
-    return gameHandler_.getEntityManager().getEntity(guid) != nullptr;
+    // The object, else the player's or a member's.
+    return gameHandler_.getEntityManager().getEntity(guid) != nullptr || gameHandler_.isPlayerOrGroupUnit(guid);
 }
 
 bool GameStateAdapter::entityIsDead(uint64_t guid) const {
+    if (guid == 0 || guid == static_cast<uint64_t>(-1)) return false;
+    // A unit with no health; one flagged dead (UNIT_DYNFLAG_DEAD) unless it is
+    // the player's or a member's; a ghost (PLAYER_FLAGS 0x10). No unit here:
+    // the member's status, dead or ghost.
     auto entity = gameHandler_.getEntityManager().getEntity(guid);
-    if (!entity) return false;
-    auto unit = std::dynamic_pointer_cast<game::Unit>(entity);
-    return unit && unit->getHealth() == 0;
+    if (!entity || !entity->isUnit()) {
+        for (const auto& m : gameHandler_.getPartyData().members)
+            if (m.guid == guid) return (m.onlineStatus & 0xcu) != 0;
+        return false;
+    }
+    const auto& unit = static_cast<const game::Unit&>(*entity);
+    if (unit.getHealth() == 0) return true;
+    if ((unit.getDynamicFlags() & game::UNIT_DYNFLAG_DEAD) != 0 && !gameHandler_.isPlayerOrGroupUnit(guid))
+        return true;
+    if (entity->getType() != game::ObjectType::PLAYER) return false;
+    const uint16_t flags = game::fieldIndex(game::UF::PLAYER_FLAGS);
+    return flags != 0xFFFF && (entity->getField(flags) & 0x10u) != 0;
 }
 
-bool GameStateAdapter::entityIsHostile(uint64_t guid) const {
-    auto entity = gameHandler_.getEntityManager().getEntity(guid);
-    if (!entity) return false;
-    auto unit = std::dynamic_pointer_cast<game::Unit>(entity);
-    return unit && gameHandler_.isHostileFactionPublic(unit->getFactionTemplate());
+bool GameStateAdapter::entityMayAttack(uint64_t guid) const {
+    return guid != 0 && guid != static_cast<uint64_t>(-1) &&
+           gameHandler_.unitMayAttack(gameHandler_.getPlayerGuid(), guid);
+}
+
+bool GameStateAdapter::entityMayAssist(uint64_t guid) const {
+    return guid != 0 && guid != static_cast<uint64_t>(-1) &&
+           gameHandler_.unitMayAssist(gameHandler_.getPlayerGuid(), guid);
 }
 
 } // namespace ui

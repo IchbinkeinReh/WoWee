@@ -57,25 +57,34 @@ public:
     /// Returns the render extent for the active post-process pipeline.
     /// Falls back to swapchain extent if nothing is active.
     [[nodiscard]] VkExtent2D getSceneRenderExtent() const;
+
+    /// The images the passes hold, for /mem: FSR 1 and FXAA scene targets,
+    /// FSR 2's scene targets, motion vectors, history and frame generation
+    /// output (GPU), and FSR 2's scratch buffer (CPU, 0 without the AMD SDK).
+    struct TargetBytes {
+        uint64_t fsr = 0, fxaa = 0, fsr2 = 0, fsr2Scratch = 0;
+    };
+    [[nodiscard]] TargetBytes targetBytes() const;
     // The images behind getSceneFramebuffer(), so the scene can be copied for
     // water refraction after it is drawn but before the water goes over it.
     [[nodiscard]] VkImage getSceneColorImage() const;
     [[nodiscard]] VkImage getSceneDepthImage() const;
     [[nodiscard]] bool sceneDepthIsMsaa() const;
+    /// The layout getSceneDepthImage() is in once executePostProcessing has
+    /// run this frame: the upscaler's passes leave it read-only, everything
+    /// else as the scene pass ended it.
+    [[nodiscard]] VkImageLayout sceneDepthLayout() const { return sceneDepthLayout_; }
+    /// The scene framebuffer's colour attachment 0 (its MSAA image under
+    /// MSAA) and depth, as views, and the depth image: what the ray traced
+    /// lighting's G-buffer pass draws into beside its own targets. False
+    /// without an off-screen scene.
+    bool getSceneAttachments(VkImageView& colour, VkImageView& depth, VkImage& depthImage) const;
 
 
     /// True when FXAA alone (no FSR2) needs its own off-screen pass.
     [[nodiscard]] bool useFXAAPostPass() const { return fxaa_.enabled; }
 
     // --- Frame-loop integration (called from Renderer::endFrame) ---
-
-    /// Called with the off-screen scene pass just closed and its depth still
-    /// in DEPTH_STENCIL_ATTACHMENT_OPTIMAL, before any upscaler touches it.
-    /// The one point a frame whose scene could not leave its pass earlier
-    /// (MSAA into an off-screen target) has for work that reads that depth.
-    void setSceneClosedHook(std::function<void(VkCommandBuffer)> hook) {
-        sceneClosedHook_ = std::move(hook);
-    }
 
     /// Execute all post-processing passes.  Returns true if an INLINE
     /// render pass was started (affects ImGui recording mode).
@@ -93,6 +102,13 @@ public:
     /// on is the render pass's depth resolve, and a device without depth
     /// resolve has no such image. Everywhere else the two run together.
     [[nodiscard]] bool isFsr2BlockingMsaa() const;
+
+    /// Counts every time a scene target of this pipeline (the FXAA, FSR or
+    /// temporal upscaler's colour and depth) is destroyed. What another
+    /// system made over those targets - a framebuffer, a view - is stale once
+    /// this has moved, even when the new targets' handles have the old values
+    /// (generation_keyed_cache.hpp).
+    [[nodiscard]] uint64_t targetsGeneration() const { return targetsGeneration_; }
 
     // --- Public API (delegated from Renderer) ---
 
@@ -140,23 +156,21 @@ public:
     // Brightness (1.0 = default, <1 darkens, >1 brightens)
     void setBrightness(float b) { brightness_ = b; }
     [[nodiscard]] float getBrightness() const { return brightness_; }
-    void setIntoxication(float amount) { intoxication_ = glm::clamp(amount, 0.0f, 1.0f); }
-    [[nodiscard]] float getIntoxication() const { return intoxication_; }
 
 private:
     VkContext* vkCtx_ = nullptr;
+    uint64_t targetsGeneration_ = 0;
 
-    std::function<void(VkCommandBuffer)> sceneClosedHook_;
     // Per-frame state set during executePostProcessing
     VkCommandBuffer currentCmd_ = VK_NULL_HANDLE;
+    VkImageLayout sceneDepthLayout_ = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     Camera* camera_ = nullptr;
     float lastDeltaTime_ = 0.0f;
 
     // Brightness
     float brightness_ = 1.0f;
-    float intoxication_ = 0.0f;
 
-    [[nodiscard]] bool needsFXAAPass() const { return fxaa_.enabled || intoxication_ > 0.001f; }
+    [[nodiscard]] bool needsFXAAPass() const { return fxaa_.enabled; }
 
     // FSR 1.0 upscaling state
     struct FSRState {

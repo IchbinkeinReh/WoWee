@@ -1,0 +1,642 @@
+// The ray traced water (water.frag built with RT_WATER, the "Ray traced
+// water" setting): the surface's reflection and what lies under it traced
+// through the scene the lighting traces (rt_trace_hw.glsli or
+// rt_trace_sw.glsli, set 3), rather than read off a planar reflection and a
+// screen-space offset. Mirrored in rt_water.hpp, which the tests check.
+//
+// A calm water surface is a mirror and a refractor, so each pixel's two rays
+// are fixed by its wave normal and there is no noise to gather over frames:
+// one ray each way, every frame, at the pixel's own wave normal - the
+// enhanced water's waves are what bend both.
+//
+// - Reflection: reflect(-V, N), traced up to rtWater.z yards. A hit is lit
+//   by its triangle's colour under the ambient and, past one shadow ray,
+//   the sun; the air between is the zone's distance fog. A miss is the sky,
+//   its horizon and zenith colours (rtSkyHorizon, rtSkyTop).
+// - Refraction: refract(-V, N, 1 / 1.333), traced up to rtWater2.x yards.
+//   The light that comes back up through the water is the bed's, taken from
+//   the frame drawn under the water where the hit is on screen there and
+//   matches it (its depth), and from the hit's own colour lit where it is
+//   not; over the path, Beer-Lambert absorption, exp(-sigma x d), and what
+//   the water scatters in, its body colour lit, by 1 - exp(-sigma x d). The
+//   sun on the bed is held back by the water it came down through (rtwSunDown).
+//   No hit within reach: all of it the water's own.
+// - The two by Schlick's Fresnel at the 1.333 interface (F0 0.02); from
+//   under the surface past the critical angle, all reflection.
+
+#include "rt_trace_detail.glsli"
+
+const float RTW_IOR = 1.333;
+const float RTW_F0 = 0.02;
+
+float rtwFresnel(float cosTheta) {
+    float c = clamp(1.0 - cosTheta, 0.0, 1.0);
+    return RTW_F0 + (1.0 - RTW_F0) * c * c * c * c * c;
+}
+
+// The sky a reflected ray that leaves the scene meets.
+vec3 rtwSky(vec3 dir) {
+    float up = clamp(dir.z, 0.0, 1.0);
+    return mix(rtSkyHorizon.rgb, rtSkyTop.rgb, sqrt(up));
+}
+
+// A traced hit's colour lit: its triangle's under the ambient, and the sun
+// where `sunVis` lets it through - the sum held to 1, as terrain.frag and
+// the models' shaders hold theirs.
+vec3 rtwLitHit(vec4 surface, vec3 n, vec3 toSun, vec3 sunVis) {
+    vec3 light = ambientColor.rgb + lightColor.rgb * max(dot(n, toSun), 0.0) * sunVis;
+    return surface.rgb * clamp(light, 0.0, 1.0);
+}
+
+// The way the sun goes down through the surface, up toward it from the bed.
+vec3 rtwSunUnderwater() {
+    return -refract(-normalize(rtSunRay.xyz), vec3(0.0, 0.0, 1.0), 1.0 / RTW_IOR);
+}
+
+// A direction in the cone of tangent `tanRadius` about d, in its quarter
+// `quarter` (0-3) of the disc: rtConeSample's, stratified.
+vec3 rtwConeQuarter(vec3 d, float tanRadius, uint quarter, inout uint rng) {
+    float u = rtRandom(rng), v = rtRandom(rng);
+    float r = sqrt(u) * tanRadius;
+    float phi = 1.57079632679 * (float(quarter) + v);
+    vec3 t, b;
+    rtBasis(d, t, b);
+    return normalize(d + t * (r * cos(phi)) + b * (r * sin(phi)));
+}
+
+// How far from `bed`, `depth` under the surface, the sun has come through water.
+float rtwSunPath(float depth) {
+    return depth / max(rtwSunUnderwater().z, 0.2);
+}
+
+// The frame drawn under the water (SceneColor) where a traced hit is on
+// screen and is what that pixel shows: its projected depth matches the
+// frame's, and the face hit looks toward the camera - the far side of a
+// wall or the underside of a bridge deck, which a reflection meets and the
+// camera does not see, sits within the depth tolerance of the near side.
+// That colour is the surface as drawn - textured, lit, shadowed, fogged -
+// rather than its triangle's one colour.
+//
+// Returns how much of the frame's colour to take: 1 well inside the screen,
+// falling to 0 over its outer 3% so the change to the traced colour where a
+// hit leaves it is not a line. 0 for no match.
+const float RTW_BED_SHORE = 0.5;
+// The bed's sun under the water (rtwRefraction): rays a pixel, and the
+// tangent of the cone they spread over - the land's shadows are softened by
+// their filter (rt_filter), this pass has none.
+const uint RTW_BED_SUN_RAYS = 4u;
+const float RTW_BED_SUN_TAN = 0.03;  // yards under the surface the ground's own sun has taken over by
+// Within this many yards of the camera the bed takes the cone's rays (an
+// edge all RTW_BED_SUN_RAYS); further off one ray at the disc's middle.
+// There a pixel is wider than the penumbra the disc casts (the cone's 0.06
+// over the half yard or so under a weed is some 0.03 yards, what a pixel
+// spans 20 yards off): the cone softened an edge narrower than the pixel,
+// and its rays cost the water pass 0.7 ms at Stonebull Lake (two a pixel, a
+// 32-pixel warp all four wherever one of its pixels lay on an edge). Frozen
+// and moving frames of the weed's shadows there match the cone's to the
+// frame's noise.
+const float RTW_BED_SUN_FULL_NEAR = 20.0;
+// The bed's sun below which its rays are not traced (rtwRefraction): a
+// quarter of an 8-bit step.
+const float RTW_BED_SUN_UNSEEN = 1.0 / 1024.0;
+bool rtwScreenReuse = true;  // off for the traced-only debug view and interior water
+
+// The sun through the air from a point on the water's surface: one ray at the
+// disc's middle for the land, the bank, the trees; the units near the player
+// from the shadow map's units' tile (shadow_unit_tile.hpp), as the land's
+// traced sun leaves them to the map (rt_trace.comp). Met by the one ray, a
+// wader's shadow on the bed was its rigid traced pieces' outline in hard
+// steps a pixel wide, and cut off square wherever the bed point lay inside
+// the wader's own box, which the ray passes by (rtInGroup) - round the feet
+// a hard-edged bite out of the shadow, at wading depth most of it (Stonebull
+// Lake at 14:00, user180) - beside the smooth shadow on the sand. Off the
+// tile, or with no map, the ray meets the units as before.
+//
+// The tile is read the cheap way: four bilinear compares half a texel either
+// side of the point (the four-tap filter of shadow_csm.glsli, over the same
+// 3 x 3 texels) under the bed, one at the surface, where it only gates the
+// glint and the light through the crests. The nine taps of csmUnitShadow,
+// twice a pixel, cost the water pass 1.3 to 1.9 ms at Stonebull Lake.
+float rtwUnitsLit(vec3 surface, vec3 sunRay, bool filtered) {
+    float nl = sunRay.z;
+    float bias = max(0.0005 * (1.0 - abs(nl)), 0.00005);
+    float offset = 1.5 * cascadeTexel[3].x * clamp(1.0 - abs(nl), 0.3, 1.0);
+    vec4 ls = cascadeMatrix[3] * vec4(surface + vec3(0.0, 0.0, offset), 1.0);
+    vec3 proj = ls.xyz / ls.w;
+    if (proj.z < 0.0 || proj.z > 1.0) return 1.0;
+    vec2 texel = cascadeTexel[3].yz;
+    vec2 lo = cascadeRect[3].xy + 0.5 * texel;
+    vec2 hi = cascadeRect[3].zw - 0.5 * texel;
+    float ref = proj.z - bias;
+    float lit;
+    if (filtered) {
+        lit = 0.0;
+        for (int x = 0; x < 2; ++x) {
+            for (int y = 0; y < 2; ++y) {
+                lit += texture(uShadowMap, vec3(clamp(proj.xy + (vec2(x, y) - 0.5) * texel, lo, hi), ref));
+            }
+        }
+        lit *= 0.25;
+    } else {
+        lit = texture(uShadowMap, vec3(clamp(proj.xy, lo, hi), ref));
+    }
+    return mix(1.0, lit, shadowParams.y);
+}
+float rtwSunThroughAir(vec3 surface, vec3 sunRay, bool filtered, inout uint rng) {
+    bool byMap = shadowParams.x > 0.5 && csmUnitTileHolds(surface);
+    // The units the map draws (T655): those it holds in this tile.
+    bool skipMapUnits = rtSkipMapUnits;
+    rtSkipMapUnits = skipMapUnits || byMap;
+    bool blocked = rtOccluded(surface + vec3(0.0, 0.0, 0.1), sunRay, 400.0, rng);
+    rtSkipMapUnits = skipMapUnits;
+    if (blocked) return 0.0;
+    return byMap ? rtwUnitsLit(surface, sunRay, filtered) : 1.0;
+}
+// (Interior water's mirror reads the capture by its own rules: rtwMirrorSeen.)
+const float RTW_MIRROR_EDGE = 0.12;   // of the screen, the fade at its edge
+const float RTW_MIRROR_REACH = 0.02;  // of its height, how far round a point the depth is asked
+// The frame's colour at the texel whose depth was asked at `uv` (SceneDepth
+// is read nearest, the colour and depth captures are the same size): read
+// filtered, a point on the bed at a body's outline took a share of the body's
+// texel beside it, and the bed round a swimmer showed a faint, streaky copy of
+// its outline (T653, camera 2.55 / pitch 34.65).
+vec3 rtwFrameColorAt(vec2 uv) {
+    ivec2 size = textureSize(SceneDepth, 0);
+    ivec2 px = clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1);
+    return texelFetch(SceneColor, px, 0).rgb;
+}
+// What the frame shows at `uv`, as a point of the world: along the camera's
+// ray through `p` (which projects there, `pw` its view depth), at the frame's
+// own depth there.
+vec3 rtwFramePoint(vec3 p, float pw, vec2 uv) {
+    float scene = linearizeDepth(texture(SceneDepth, uv).r, push.depthRange.x, push.depthRange.y);
+    return viewPos.xyz + (p - viewPos.xyz) * (scene / pw);
+}
+
+// The frame at the traced hit, when that is what the frame shows there.
+// Within the depth's tolerance (half a yard near the camera) is not enough:
+// under a swimmer the robe and the legs hang down to within that of the bed
+// behind them, and the bed's hits took the body's colour - the submerged
+// body a second time, where the frame has it, unbent, beside and below the
+// bent one the traced rays meet (Stonebull Lake at 19:30 in the rain, toward
+// the low sun). What the frame shows must also not stand out in front of
+// the hit's own face (RTW_FRAME_IN_FRONT, along its normal): a body, a
+// weed's frond over the bed are the traced scene's to show there.
+const float RTW_FRAME_IN_FRONT = 0.12;
+float rtwOnScreen(vec3 hit, vec3 hitNormal, out vec3 color) {
+    color = vec3(0.0);
+    if (!rtwScreenReuse || push.sceneValid < 0.5) return 0.0;
+    if (dot(hitNormal, viewPos.xyz - hit) <= 0.0) return 0.0;
+    vec4 clip = projection * view * vec4(hit, 1.0);
+    if (clip.w < 0.1) return 0.0;
+    vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+    vec2 edge = min(uv, 1.0 - uv);
+    float w = smoothstep(0.0, 0.03, min(edge.x, edge.y));
+    if (w <= 0.0) return 0.0;
+    float scene = linearizeDepth(texture(SceneDepth, uv).r, push.depthRange.x, push.depthRange.y);
+    if (abs(scene - clip.w) >= max(0.5, 0.03 * clip.w)) return 0.0;
+    vec3 shown = rtwFramePoint(hit, clip.w, uv);
+    if (dot(shown - hit, hitNormal) > max(RTW_FRAME_IN_FRONT, 0.01 * clip.w)) return 0.0;
+    color = rtwFrameColorAt(uv);
+    return w;
+}
+
+// The capture's colour for a mirror over a building's interior water, and how
+// far it can be trusted: only a point standing clear of `surfaceZ` whose depth
+// agrees with the capture's. Every test is a fade, and the depth's is taken over
+// the taps round the point, so what is rejected goes to the water's body over a
+// distance and not at a line: the edge of something in front of the point, the
+// screen's, the point's face turning away.
+float rtwMirrorDepthAgrees(vec2 uv, float depth, float tolerance) {
+    float scene = linearizeDepth(texture(SceneDepth, uv).r, push.depthRange.x, push.depthRange.y);
+    return 1.0 - smoothstep(tolerance, 2.0 * tolerance, abs(scene - depth));
+}
+float rtwMirrorSeen(vec3 hit, vec3 hitNormal, float surfaceZ, out vec3 color) {
+    color = vec3(0.0);
+    if (!(rtWater.y < 2.5) || push.sceneValid < 0.5) return 0.0;
+    vec4 clip = projection * view * vec4(hit, 1.0);
+    if (clip.w < 0.1) return 0.0;
+    vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+    vec2 edge = min(uv, 1.0 - uv);
+    float seen = smoothstep(0.0, RTW_MIRROR_EDGE, min(edge.x, edge.y));
+    seen *= smoothstep(0.0, 0.2, dot(hitNormal, normalize(viewPos.xyz - hit)));
+    seen *= smoothstep(0.05, 0.4, hit.z - surfaceZ);
+    if (seen <= 0.0) return 0.0;
+    float tolerance = max(0.25, 0.01 * clip.w);
+    float agree = rtwMirrorDepthAgrees(uv, clip.w, tolerance);
+    vec2 reach = vec2(RTW_MIRROR_REACH * push.screenSize.y / push.screenSize.x, RTW_MIRROR_REACH);
+    for (int i = 0; i < 8; ++i) {
+        float a = float(i) * 0.7853982;
+        vec2 ring = vec2(cos(a), sin(a)) * reach;
+        agree += rtwMirrorDepthAgrees(uv + ring, clip.w, tolerance);
+        agree += rtwMirrorDepthAgrees(uv + ring * 0.5, clip.w, tolerance);
+    }
+    color = texture(SceneColor, uv).rgb;
+    return seen * smoothstep(0.1, 0.9, agree / 17.0);
+}
+
+// What the frame drawn under the water shows at the surface point `p`'s own
+// pixel, when that is something below the surface - the bed seen straight
+// down, rather than something in front of the water there.
+// Only where what the frame shows there lies about as deep as the bed the
+// traced ray met (`bedDepth` under the surface, RTW_BEHIND_BED_SHARE of it at
+// least): over a swimmer, straight under the pixel is its own body, a hand
+// under the surface, and it was drawn there a second time, unbent.
+const float RTW_BEHIND_BED_SHARE = 0.7;
+bool rtwBehindSurface(vec3 p, float bedDepth, out vec3 color) {
+    color = vec3(0.0);
+    if (push.sceneValid < 0.5) return false;
+    vec4 clip = projection * view * vec4(p, 1.0);
+    if (clip.w < 0.1) return false;
+    vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return false;
+    float scene = linearizeDepth(texture(SceneDepth, uv).r, push.depthRange.x, push.depthRange.y);
+    if (scene < clip.w + 0.1) return false;
+    if (p.z - rtwFramePoint(p, clip.w, uv).z < RTW_BEHIND_BED_SHARE * bedDepth) return false;
+    color = rtwFrameColorAt(uv);
+    return true;
+}
+
+// A unit under the surface, refracted as the bed is: the frame drawn under
+// the water (SceneColor, SceneDepth) holds the swimmer as drawn, unbent, and
+// the bent ray is walked across it on the screen - the classic screen-space
+// refraction - to where it first passes behind what the frame has there: the
+// body, seen bent, pressed up toward the surface the flatter the view. The
+// client draws its liquid as a blended layer over that frame, so the body is
+// only ever its drawn self; met by the bent ray as the traced stand-in, it came
+// up as a second, pale or dark, ragged copy beside the drawn one, and asked
+// along the straight view instead it was never bent at all - at a grazing
+// angle the whole body showed at full length (T653, T665, Sunsail Anchorage).
+// Only what the traced scene does not hold counts - the units: the bed, a weed
+// or a rock the bent ray meets itself (`traced`, how far along it, the walk
+// stops short of it). What the frame shows above the surface - the head over
+// the water, a pier - is in front of the water, not under it, and is passed.
+// Returns how far along `dir` the frame's surface was met, or -1; `color` the
+// frame's colour there.
+const int RTW_SCREEN_STEPS = 16;
+const float RTW_SCREEN_REACH = 6.0;      // yards along the bent ray at most
+const float RTW_SCREEN_THICKNESS = 0.8;  // yards a drawn body is taken to be deep
+float rtwScreenDepthAt(vec2 uv) {
+    return linearizeDepth(texture(SceneDepth, uv).r, push.depthRange.x, push.depthRange.y);
+}
+// How far the frame's surface at `p`'s pixel lies in front of `p` (positive:
+// the frame has something nearer there), and whether that something lies
+// under the surface `surfaceZ`; false off the screen.
+bool rtwScreenGap(vec3 p, float surfaceZ, out float gap, out bool under, out vec2 uv) {
+    vec4 clip = projection * view * vec4(p, 1.0);
+    gap = 0.0;
+    under = false;
+    uv = vec2(0.0);
+    if (clip.w < 0.1) return false;
+    uv = clip.xy / clip.w * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return false;
+    float scene = rtwScreenDepthAt(uv);
+    gap = clip.w - scene;
+    under = rtwFramePoint(p, clip.w, uv).z < surfaceZ;
+    return true;
+}
+float rtwScreenRefraction(vec3 origin, vec3 dir, float traced, out vec3 color, inout uint rng) {
+    color = vec3(0.0);
+    if (!rtwScreenReuse || push.sceneValid < 0.5 || dir.z >= 0.0) return -1.0;
+    float reach = min(traced - 0.25, RTW_SCREEN_REACH);
+    if (reach <= 0.05) return -1.0;
+    float surfaceZ = origin.z + 0.02;
+    float stride = reach / float(RTW_SCREEN_STEPS);
+    float prev = 0.0;
+    for (int i = 1; i <= RTW_SCREEN_STEPS; ++i) {
+        float s = stride * float(i);
+        float gap;
+        bool under;
+        vec2 uv;
+        if (!rtwScreenGap(origin + dir * s, surfaceZ, gap, under, uv)) return -1.0;
+        float thick = RTW_SCREEN_THICKNESS + 0.01 * length(origin + dir * s - viewPos.xyz);
+        if (gap > 0.0 && gap < thick && under) {
+            // Between the last step and this one: halve it down to the face.
+            float lo = prev, hi = s;
+            for (int k = 0; k < 4; ++k) {
+                float mid = 0.5 * (lo + hi);
+                float g;
+                bool u;
+                vec2 m;
+                if (rtwScreenGap(origin + dir * mid, surfaceZ, g, u, m) && g > 0.0) {
+                    hi = mid;
+                    uv = m;
+                } else {
+                    lo = mid;
+                }
+            }
+            // What the frame has there must be what the traced scene does
+            // not: a bank or a weed rising between the camera and the ray -
+            // shallow water seen flat - is the traced bed's, not a unit's.
+            vec3 p = origin + dir * hi;
+            vec4 clip = projection * view * vec4(p, 1.0);
+            vec3 shown = rtwFramePoint(p, clip.w, uv);
+            vec3 back = normalize(viewPos.xyz - shown);
+            float tt;
+            vec3 hn;
+            vec4 hs;
+            rtSkipUnits = true;
+            bool structure = rtClosest(shown + back * 0.3, -back, 0.6, rng, tt, hn, hs);
+            rtSkipUnits = false;
+            if (structure) return -1.0;
+            color = rtwFrameColorAt(uv);
+            return hi;
+        }
+        prev = s;
+    }
+    return -1.0;
+}
+
+// The bed where the frame has something in front of it - most often the
+// swimmer, whose drawn body covers where the bed beyond its outline projects:
+// the frame's own bed filled in from that outline, the first point along each
+// direction round the hit that shows the bed's own face, nearest weighted
+// most. The traced colour there, lit apart from the frame, read as a pale
+// cut-out of the swimmer on the bed (T653). False where no point about it
+// shows the bed, and for a hit off the screen.
+const int RTW_BED_DIRECTIONS = 16;
+const int RTW_BED_STEPS = 12;
+const float RTW_BED_REACH = 0.3;  // of the screen's height
+bool rtwBedAround(vec3 hit, vec3 hitNormal, out vec3 color) {
+    color = vec3(0.0);
+    if (!rtwScreenReuse || push.sceneValid < 0.5) return false;
+    // The bed's face as the screen has it: 1 / depth goes linearly over a
+    // plane's projection, from the hit and two points beside it on its face.
+    vec3 t1, t2;
+    rtBasis(hitNormal, t1, t2);
+    vec4 c0 = projection * view * vec4(hit, 1.0);
+    vec4 c1 = projection * view * vec4(hit + t1 * 0.5, 1.0);
+    vec4 c2 = projection * view * vec4(hit + t2 * 0.5, 1.0);
+    if (min(c0.w, min(c1.w, c2.w)) < 0.1) return false;
+    vec2 uv = c0.xy / c0.w * 0.5 + 0.5;
+    // Hidden behind something on the screen, not off its edge: there the
+    // traced colour is all there is of it.
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return false;
+    vec2 d1 = c1.xy / c1.w * 0.5 + 0.5 - uv;
+    vec2 d2 = c2.xy / c2.w * 0.5 + 0.5 - uv;
+    float det = d1.x * d2.y - d1.y * d2.x;
+    if (abs(det) < 1e-7) return false;
+    float i1 = 1.0 / c1.w - 1.0 / c0.w, i2 = 1.0 / c2.w - 1.0 / c0.w;
+    vec2 slope = vec2(i1 * d2.y - i2 * d1.y, d1.x * i2 - d2.x * i1) / det;
+    float aspect = push.screenSize.y / push.screenSize.x;
+    // Filled in from the outline the bed hides behind: along each of the
+    // directions round the hit, the first point that shows the bed's own
+    // face, weighted by how near it lies on the screen. The bed points just
+    // past the outline are what the pixels beside the hidden patch show
+    // (their hits lie that much further on), so the patch meets them without
+    // an edge. Taps at a few fixed rings, weighted by the world's distance,
+    // took the sunlit bed far past the head where the arms hid the shaded bed
+    // beside it, and the patch stood out in the body's shifted outline - a
+    // faint second silhouette over the swimmer's head (T653, camera 2.55 /
+    // pitch 34.65 / yaw 43.83).
+    vec3 sum = vec3(0.0);
+    float weights = 0.0;
+    for (int i = 0; i < RTW_BED_DIRECTIONS; ++i) {
+        float a = 6.28318530718 * (float(i) + 0.5) / float(RTW_BED_DIRECTIONS);
+        vec2 way = vec2(cos(a) * aspect, sin(a));
+        for (int k = 1; k <= RTW_BED_STEPS; ++k) {
+            float f = float(k) / float(RTW_BED_STEPS);
+            float r = RTW_BED_REACH * f * f;
+            vec2 off = way * r;
+            vec2 tap = uv + off;
+            if (any(lessThan(tap, vec2(0.0))) || any(greaterThan(tap, vec2(1.0)))) break;
+            float inv = 1.0 / c0.w + dot(slope, off);
+            if (inv <= 0.0) break;
+            float expected = 1.0 / inv;
+            // The frame shows the bed's own face there, not what stands on it.
+            if (abs(rtwScreenDepthAt(tap) - expected) > max(0.2, 0.015 * expected)) continue;
+            float w = 1.0 / (r * r + 1e-6);
+            sum += rtwFrameColorAt(tap) * w;
+            weights += w;
+            break;
+        }
+    }
+    if (weights > 0.0) {
+        color = sum / weights;
+        return true;
+    }
+    return false;
+}
+
+// The width in yards of what one pixel's ray covers `t` past the surface at
+// `origin`: the pixel's angle over the whole path from the camera, doubled
+// for the waves' spread of it. Picks the level a hit's texture is read at.
+float rtwFootprint(vec3 origin, float t) {
+    float pixelAngle = 2.0 / (projection[1][1] * float(textureSize(SceneDepth, 0).y));
+    return (length(viewPos.xyz - origin) + t) * pixelAngle * 2.0;
+}
+
+// How much of the last reflection is the surface as drawn. A room's traced rock
+// has only its bare texture, not the light painted on it, so over a building's
+// interior water only that much of the mirror is shown: past it the water keeps
+// its own colour rather than a guess at what is off screen.
+float rtwReflectionSeen = 0.0;
+
+// The reflection along `dir` from `origin`.
+vec3 rtwReflection(vec3 origin, vec3 dir, vec3 toSun, inout uint rng) {
+    float t;
+    vec3 hn;
+    vec4 hs;
+    float reach = max(rtWater.z, 1.0);
+    rtwReflectionSeen = 0.0;
+    if (!rtClosest(origin, dir, reach, rng, t, hn, hs)) {
+        return rtwSky(dir);
+    }
+    vec3 hit = origin + dir * t;
+    vec3 shown;
+    if (push.interiorFog > 0.5) {
+        rtwReflectionSeen = rtwMirrorSeen(hit, hn, origin.z, shown);
+        return shown;
+    }
+    // Fogged already, over the camera's distance to it.
+    float onScreen = rtwOnScreen(hit, hn, shown);
+    rtwReflectionSeen = onScreen;
+    if (onScreen >= 1.0) return shown;
+    bool unit;
+    // Shadowed as the land is, by the sun its shadows follow (rtSunRay).
+    vec3 sunRay = normalize(rtSunRay.xyz);
+    float vis = dot(hn, sunRay) > 0.0 && !rtOccludedBy(hit + hn * 0.05, sunRay, 400.0, rng, unit) ? 1.0 : 0.0;
+    hs.rgb = rtHitColor(origin, dir, t, rtwFootprint(origin, t), hs.rgb);
+    vec3 c = rtwLitHit(hs, hn, toSun, vec3(vis));
+    // The air between the surface and what it shows.
+    float haze = clamp(t / max(fogParams.y, 1.0), 0.0, 1.0);
+    return mix(mix(c, fogColor.rgb, haze), shown, onScreen);
+}
+
+// How deep the ground (or a building's floor) lies straight under the surface
+// point `p`, by one ray down: -1 where nothing is met within `reach`, 0 where
+// the ray starts in the ground. The shore's masks go by this (water.frag): the
+// depth read off the screen is the depth where the view's ray meets the bed,
+// which on a beach rising toward a low camera lies yards further out and is
+// several times deeper than the water under the pixel - the shallows' wet band,
+// their surf line and the shore's fade were squeezed into a few pixels at the
+// waterline, and in front of the camera the shallows were drawn as deep water
+// over a bed shown as if through clear glass (Stonebull Lake, the camera at
+// 20 degrees). Units are not met: a swimmer is not the bed.
+float rtwDepthBelow(vec3 p, float reach, inout uint rng) {
+    const float LIFT = 0.02;
+    float t;
+    vec3 hn;
+    vec4 hs;
+    bool below;
+    rtStructureOnly = true;
+    bool met = rtClosestEx(p + vec3(0.0, 0.0, LIFT), vec3(0.0, 0.0, -1.0), reach + LIFT, rng, t, hn, hs, below);
+    rtStructureOnly = false;
+    if (!met) return -1.0;
+    return below ? 0.0 : max(t - LIFT, 0.0);
+}
+
+// How deep under the surface the bed the last refracted ray met lies, when it
+// met the bed or anything else standing in the water but a unit: -1 for none
+// (water.frag: the water's own colour over the path and the shore's masks).
+float rtwBedDepth = -1.0;
+
+// What comes up through the water along the refracted `dir` from `origin`:
+// rgb, and in a the path length the water absorbed over (rtWater2.x where
+// nothing was met).
+vec4 rtwRefraction(vec3 origin, vec3 dir, vec3 toSun, vec3 sigma, vec3 scatterColor, inout uint rng,
+                   out bool bedFromScreen) {
+    bedFromScreen = false;
+    float t;
+    vec3 hn;
+    vec4 hs;
+    float reach = max(rtWater2.x, 1.0);
+    vec3 bed = vec3(0.0);
+    float d = reach;
+    rtwBedDepth = -1.0;
+    // The bent ray passes every unit by looking down into the water: a unit
+    // under the surface is the frame's, refracted on the screen
+    // (rtwScreenRefraction, below). Met by the bent ray, a swimmer came up a
+    // second time beside the drawn body - the proxy's outline in a pale or a
+    // dark copy (T653, Sunsail Anchorage). Looking up from under the water
+    // the traced scene is all there is.
+    rtSkipUnits = dir.z < 0.0;
+    bool met = rtClosest(origin, dir, reach, rng, t, hn, hs);
+    rtSkipUnits = false;
+    {
+        vec3 drawn;
+        // The walk's own check of the frame's point traces too.
+        uint bentHit = rtHitInstance, bentTri = rtHitTri;
+        float s = rtwScreenRefraction(origin, dir, met ? t : reach, drawn, rng);
+        rtHitInstance = bentHit;
+        rtHitTri = bentTri;
+        if (s >= 0.0) {
+            bedFromScreen = true;
+            vec3 through = exp(-sigma * s);
+            return vec4(drawn * through + scatterColor * (1.0 - through), s);
+        }
+    }
+    if (met) {
+        d = t;
+        vec3 hit = origin + dir * t;
+        // The frame under the water has the bed as drawn - textured, lit,
+        // shadowed - wherever the hit is on screen there and is what that
+        // pixel shows; the hit's own colour only where it is not.
+        vec3 shown;
+        float onScreen = rtwOnScreen(hit, hn, shown);
+        // The ground under the water takes its sun here, not from the frame. The
+        // frame lights it as dry land in a hollow: a low sun's ray runs straight
+        // on through the bank, and the whole bed of a pond lay in the bank's
+        // shadow. The sun bends down at the surface, so what can stop it is what
+        // stands over the point it came in at, and the water it came through.
+        // That is the one sun on it, by the triangle's colour, so nothing is lit
+        // twice; near the shore, where no bank can stand between, it hands over
+        // to the frame, which the land beside it is.
+        // Lit as level: its triangles' own normals, each a flat face, lit the bed
+        // facet by facet, bands of light and shade with straight edges between.
+        bool ground = (rtInstances[rtHitInstance].flags & RT_MESH_TERRAIN) != 0u;
+        float depth = max(origin.z - hit.z, 0.0);
+        rtwBedDepth = depth;
+        float tracedShare = ground ? smoothstep(0.0, RTW_BED_SHORE, depth) : 0.0;
+        vec3 traced = vec3(0.0);
+        if (onScreen < 1.0 || tracedShare > 0.0) {
+            hs.rgb = rtHitColor(origin, dir, t, rtwFootprint(origin, t), hs.rgb);
+            vec3 sunRay = normalize(rtSunRay.xyz);
+            float sunPath = rtwSunPath(depth);
+            vec3 sunUnder = rtwSunUnderwater();
+            // Both stretches of the sun's way: through the water from the bed
+            // to the surface, and on from the surface through the air. Only
+            // the second was asked, from the surface: a swimmer under it,
+            // its body all in the first, cast no shadow on the bed, and a
+            // wader's box held the surface point the ray left from, so it
+            // passed the wader by too (rtInGroup) - in the water a character
+            // had no shadow, or a part of one (Stonebull Lake). The units'
+            // boxes are asked about the bed's own point (rtGroupFrom).
+            rtGroupFrom = hit;
+            rtGroupFromSet = true;
+            // Several rays over the sun's disc, widened to the softness the
+            // land's traced shadows have after their filter, and the alpha
+            // keys' masks read between their texels: one ray, all or
+            // nothing, drew the weed's shadows on the bed in hard steps a
+            // few pixels wide - the screen's rows and the masks' texels
+            // (Stonebull Lake at 17:00).
+            float vis = 0.0;
+            // The most the sun can add to this bed seen through the water:
+            // the triangle's colour in the sun's light on it, dimmed over the
+            // sun's way down and the view's way back up. Under a step of the
+            // output's last bit it cannot show whichever way the rays go -
+            // deep water, a dark bed, a face turned from the sun - and they
+            // are not traced.
+            vec3 litN = ground ? vec3(0.0, 0.0, 1.0) : hn;
+            vec3 sunGain = hs.rgb * lightColor.rgb * max(dot(litN, toSun), 0.0) * exp(-sigma * (sunPath + t));
+            bool sunShows = max(sunGain.r, max(sunGain.g, sunGain.b)) > RTW_BED_SUN_UNSEEN;
+            if (sunRay.z > 0.0 && sunShows) {
+                rtMaskJitter = true;
+                // The air above the surface first, from where the sun comes
+                // in (rtwSunThroughAir): one ray at the disc's middle, its
+                // 400 yards the dear part, for what stands well above the bed
+                // (the bank, a tree), where a spread of a few hundredths of a
+                // yard is lost in the waves' bending; and a wader's body by
+                // the shadow map's units' tile, smooth as its shadow on the
+                // sand. The soft edges in the water, the weed's, are the rays
+                // below.
+                float air = rtwSunThroughAir(hit + sunUnder * sunPath, sunRay, true, rng);
+                uint sunRays = 0u;
+                uint mostRays = distance(hit, viewPos.xyz) < RTW_BED_SUN_FULL_NEAR ? RTW_BED_SUN_RAYS : 1u;
+                if (air > 0.0) {
+                    for (uint k = 0u; k < mostRays; ++k) {
+                        // Each ray in its own quarter of the disc, the first
+                        // two on opposite sides of it (0, 2, 1, 3).
+                        uint quarter = (k & 1u) * 2u + (k >> 1u);
+                        vec3 under = mostRays == 1u ? sunUnder
+                                                    : rtwConeQuarter(sunUnder, RTW_BED_SUN_TAN, quarter, rng);
+                        vis += rtOccluded(hit + hn * 0.05, under, sunPath, rng) ? 0.0 : 1.0;
+                        ++sunRays;
+                        // Opposite sides of the disc in agreement - both lit or
+                        // both shaded - is the bed off a shadow's edge; only an
+                        // edge takes all four.
+                        if (sunRays == RTW_BED_SUN_RAYS / 2u && (vis == 0.0 || vis == float(sunRays))) break;
+                    }
+                }
+                rtMaskJitter = false;
+                vis = sunRays > 0u ? vis / float(sunRays) * air : 0.0;
+            }
+            rtGroupFromSet = false;
+            traced = rtwLitHit(hs, ground ? vec3(0.0, 0.0, 1.0) : hn, toSun, exp(-sigma * sunPath) * vis);
+        }
+        bed = shown;
+        if (onScreen < 1.0) {
+            // Not on screen as itself: off the edge, or behind something
+            // nearer - most often the swimmer, whose body covers where the
+            // bed beyond its outline projects. The traced colour there is lit
+            // apart from the frame and read as a pale cut-out of the swimmer on
+            // the bed, a body length beyond it. What the frame shows straight
+            // under this pixel is the same bed, without the bend.
+            // The frame's bed about the hit first (rtwBedAround): straight
+            // under this pixel is the bed a body length beyond the bent
+            // ray's, and round a swimmer at the edge of a sunlit patch that
+            // was the patch - a pale, ragged copy of the swimmer's outline
+            // shifted up the screen (T653).
+            vec3 under;
+            vec3 around;
+            vec3 hidden = rtwBedAround(hit, hn, around)        ? around
+                          : rtwBehindSurface(origin, depth, under) ? under
+                                                                 : traced;
+            bed = mix(hidden, shown, onScreen);
+        }
+        bed = mix(bed, traced, tracedShare);
+        bedFromScreen = onScreen >= 1.0;
+    }
+    vec3 transmit = exp(-sigma * d);
+    return vec4(bed * transmit + scatterColor * (1.0 - transmit), d);
+}

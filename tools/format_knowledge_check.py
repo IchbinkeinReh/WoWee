@@ -44,6 +44,10 @@ SETTLED = {
         "texture's alpha and not a terrain chunk's blend, it is interleaved "
         "per pixel rather than run through a map, and the two formats are free "
         "to change without each other.",
+    ("a point's texel in a chunk's alpha map", "src/pipeline/bc_encode.cpp"):
+        "BC1's 5:6:5 colour packing. Green has six bits, so a byte scales by "
+        "63/255 there; it is a texture block's colour endpoint, not a place in "
+        "a chunk's 64x64 alpha map.",
 }
 
 # (what it is, the file that owns it, a regex only that knowledge writes)
@@ -71,11 +75,11 @@ def main():
     for what, owner, pattern in RULES:
         rx = re.compile(pattern, re.MULTILINE)
         for path in sources:
-            rel = str(path.relative_to(ROOT))
+            rel = path.relative_to(ROOT).as_posix()
             if rel == owner:
                 continue
             try:
-                text = path.read_text(errors="ignore")
+                text = path.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
             if (what, rel) in SETTLED:

@@ -140,7 +140,7 @@ GrassSuitability evaluateGrass(const ChunkGrassContext& context, const MapChunk&
     // The map's own "nothing grows here" mask. Tilled farm rows, building
     // footprints and interior floors sit on textures whose effects grow, and
     // this per-quad bit is the only thing in the data that keeps clutter off
-    // them - it is how the original client kept grass out of the abbey.
+    // them - it is how the client kept grass out of the abbey.
     if (chunk.isEffectDisabled(quadY, quadX)) return out;
 
     // The alpha maps are 64x64 across the chunk, indexed the way the clutter
@@ -148,8 +148,9 @@ GrassSuitability evaluateGrass(const ChunkGrassContext& context, const MapChunk&
     const float u = fracX / GRASS_CHUNK_QUADS;
     const float v = fracY / GRASS_CHUNK_QUADS;
 
-    // Legacy layers paint over one another; big-alpha layers are independent
-    // weights. Use the same rule as the terrain shader for this map.
+    // Layers paint over one another, so the topmost takes its alpha and the
+    // ones beneath share what it leaves - which means walking them from the
+    // top down, not the bottom up.
     //
     // Bottom up gives the lowest layer the most weight, and on a road that is
     // the dirt underneath the cobblestone: the dirt grows, so grass came up
@@ -162,7 +163,7 @@ GrassSuitability evaluateGrass(const ChunkGrassContext& context, const MapChunk&
     for (size_t i = context.layerCount; i-- > 1;) {
         if (context.alpha[i].empty()) continue;
         const float a = clamp01(sampleAlpha(context.alpha[i], u, v));
-        weight[i] = chunk.bigAlpha ? a : remaining * a;
+        weight[i] = remaining * a;
         remaining -= weight[i];
     }
     weight[0] = std::max(remaining, 0.0f);
@@ -184,7 +185,7 @@ GrassSuitability evaluateGrass(const ChunkGrassContext& context, const MapChunk&
 
     // The quad's own layer, not a blend of every layer that grows. The map
     // assigns each quad the layer its ground effect comes from - the
-    // dominant paint - and the original client grows clutter from that layer
+    // dominant paint - and the client grows clutter from that layer
     // alone. Summing every growing layer's weight let a faint wash of grass
     // alpha seed ground whose dominant texture is bare dirt. The mapped
     // layer's blend weight still scales the density, so a boundary fades out

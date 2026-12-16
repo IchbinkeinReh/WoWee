@@ -17,90 +17,20 @@
 namespace wowee {
 namespace addons {
 
-// The stock binding editor is load-on-demand. Only its functions/scripts get
-// this environment: addon/profile APIs never change meaning with the selector.
-inline constexpr const char* kBindingDeviceEditor = R"LUA(
-if not KeyBindingFrame or not KeyBindingFrame_OnKeyDown or KeyBindingFrame.woweeDevices then return end
-local frame = KeyBindingFrame
-frame.woweeDevices = true
-local controller = false
-local env = setmetatable({}, {__index = _G})
-env.GetBinding = function(...) return (controller and WoweeGetControllerBinding or GetBinding)(...) end
-env.GetBindingKey = function(...) return (controller and WoweeGetControllerBindingKey or GetBindingKey)(...) end
-env.LoadBindings = function(which)
-    if which == 0 then
-        (controller and WoweeResetControllerBindings or WoweeResetKeyboardBindings)()
-        frame.bindingsChanged = 1
-    elseif not LoadBindings(which) then
-        error("Cannot reload bindings; current edits retained")
-    end
+/// The channel notices GlobalStrings has no format for
+/// (chat_channels::noticeFallbackFormat), in the client's language.
+///
+/// Run once the client's locale is known - LuaEngine::setLuaServices, which is
+/// what hands GetLocale the expansion profile. It ran in the bootstrap before,
+/// when GetLocale had no profile to read and answered enUS: a German client
+/// was told in English. Run again it puts the language right: what it set
+/// before is its own and is replaced, and a GlobalStrings that has the string
+/// keeps it.
+inline constexpr const char* kNoticeFallbackLua = R"LUA(
+if CHAT_NOT_IN_LFG_NOTICE == nil or CHAT_NOT_IN_LFG_NOTICE == __WoweeNoticeFallbackSet then
+    CHAT_NOT_IN_LFG_NOTICE = __WoweeNoticeFallback('NOT_IN_LFG', GetLocale and GetLocale() or 'enUS')
+    __WoweeNoticeFallbackSet = CHAT_NOT_IN_LFG_NOTICE
 end
-env.SaveBindings = function(which)
-    if not SaveBindings(which) then error("Cannot save bindings; current edits retained") end
-end
-setmetatable(env, {__index = _G, __newindex = _G})
-for name, fn in pairs(_G) do
-    if type(fn) == 'function' and (name:match('^KeyBindingFrame_') or name:match('^KeyBindingButton_')) then
-        setfenv(fn, env)
-    end
-end
-local function scope(widget)
-    for _, script in ipairs({'OnClick', 'OnKeyDown', 'OnKeyUp', 'OnShow', 'OnHide', 'OnMouseWheel', 'OnVerticalScroll'}) do
-        local fn = widget:GetScript(script)
-        if type(fn) == 'function' then setfenv(fn, env) end
-    end
-    for _, child in ipairs({widget:GetChildren()}) do scope(child) end
-end
-scope(frame)
-local original = KeyBindingFrame_OnKeyDown
-local function capture(self, key)
-    if not frame.selected then return original(self, key) end
-    local pad = key:match('^PAD') or key:match('%-PAD')
-    if (not not pad) ~= controller then
-        if key == 'ESCAPE' then KeyBindingFrame_SetSelected(nil); KeyBindingFrame_Update() end
-        return
-    end
-    if key == 'UNKNOWN' or key:match('^[LR]SHIFT$') or key:match('^[LR]CTRL$') or key:match('^[LR]ALT$') then return end
-    local mouse = ({LeftButton='BUTTON1', RightButton='BUTTON2', MiddleButton='BUTTON3'})[key]
-    key = mouse or key:gsub('^Button(%d+)$', 'BUTTON%1')
-    if key == 'BUTTON1' or key == 'BUTTON2' then return end
-    if not pad then
-        local shift, ctrl, alt = __WoweeBindingCaptureModifiers()
-        if shift then key = 'SHIFT-'..key end
-        if ctrl then key = 'CTRL-'..key end
-        if alt then key = 'ALT-'..key end
-    end
-    if not WoweeSetBindingSlot(frame.selected, frame.keyID, key, controller) then
-        KeyBindingFrameOutputText:SetText('Invalid binding'); return
-    end
-    KeyBindingFrameOutputText:SetText(KEY_BOUND)
-    KeyBindingFrame_SetSelected(nil)
-    if frame.buttonPressed then frame.buttonPressed:UnlockHighlight() end
-    frame.bindingsChanged = 1
-    KeyBindingFrame_Update()
-end
-KeyBindingFrame_OnKeyDown = capture
-frame:SetScript('OnKeyDown', capture)
-frame:SetScript('OnClick', capture)
-KeyBindingFrameUnbindButton:SetScript('OnClick', function()
-    if frame.selected and WoweeSetBindingSlot(frame.selected, frame.keyID, nil, controller) then
-        KeyBindingFrame_SetSelected(nil)
-        frame.bindingsChanged = 1
-        KeyBindingFrameOutputText:SetText('')
-        KeyBindingFrame_Update()
-    end
-end)
-local selector = CreateFrame('Button', 'WoweeBindingDeviceSelector', frame, 'UIPanelButtonTemplate')
-selector:SetSize(155, 22)
-selector:SetPoint('TOPLEFT', frame, 'TOPLEFT', 22, -28)
-selector:SetText('Keyboard / mouse')
-selector:SetScript('OnClick', function()
-    controller = not controller
-    selector:SetText(controller and 'Controller' or 'Keyboard / mouse')
-    KeyBindingFrame_SetSelected(nil)
-    KeyBindingFrameOutputText:SetText('')
-    KeyBindingFrame_Update()
-end)
 )LUA";
 
 /// The client's own settings, as panels in FrameXML's Interface Options.
@@ -112,6 +42,15 @@ local list = WoweeSettingList and WoweeSettingList()
 if not list or #list == 0 then return end
 
 local ROOT = "WoWee"
+
+-- The panels' own words in the client's language: German for a German
+-- client, as the rows themselves are (WoweeSettingList gives each its label,
+-- tooltip and choices that way); English otherwise.
+local GERMAN = GetLocale and GetLocale() == "deDE"
+local function say(en, de)
+    if GERMAN then return de end
+    return en
+end
 
 -- The panel container is 413 wide and 428 tall - measured off the real
 -- FrameXML rather than assumed, after "623 by a little under 500" had been
@@ -130,11 +69,21 @@ for _, s in ipairs(list) do byKey[s.key] = s end
 
 local kCategoryHost = {
     ["Graphics"]     = "video",
+    ["Shadows"]      = "video",
     ["Detail"]       = "video",
     ["Grass"]        = "video",
+    ["Water"]        = "video",
     ["Ray Tracing"]  = "video",
     ["Upscaling"]    = "video",
     ["Display"]      = "video",
+    -- The lighting's parts, by hand: graphics settings like the rest, so on
+    -- the Video frame, and last - after Display - since they are for looking
+    -- at the picture rather than for choosing it (kLastOnVideo).
+    ["Debug Graphics"] = "video",
+    ["Debug Time"]     = "video",
+    ["Debug Lights"]   = "video",
+    ["Debug Glow"]     = "video",
+    ["Debug Shadows"]  = "video",
     ["Sound"]        = "audio",
     ["Sound Effects"] = "audio",
 }
@@ -181,9 +130,16 @@ end
 -- The schema states the condition as "shadows" or "upscaling!=2", which says
 -- nothing to a player looking at a slider that will not move. Reported as
 -- "drop downs are greyed out" with no idea which of them were deliberate.
-local function waitingOn(setting)
-    local test = setting.enabledwhen
-    if not test or test == "" then return nil end
+-- Whether the ray traced lighting runs: asked for, and the device runs it.
+local function rayTracingOn()
+    local rt = byKey["raytracedlighting"]
+    if not rt or (rt.unavailable and rt.unavailable ~= "") then return false end
+    local mode = WoweeGetSetting("raytracedlighting")
+    return mode ~= nil and mode ~= "" and mode ~= "0"
+end
+
+-- One clause of enabledwhen ("key", "key=v", "key!=v") in words.
+local function clauseInWords(test)
     local key, want = test:match("^(.-)!=(.*)$")
     local negated = key ~= nil
     if not key then key, want = test:match("^(.-)=(.*)$") end
@@ -191,7 +147,7 @@ local function waitingOn(setting)
     local other = byKey[key]
     local name = other and other.label or key
     if want == nil then
-        return "Available when " .. name .. " is on."
+        return say("Available when " .. name .. " is on.", "Verfügbar, wenn " .. name .. " an ist.")
     end
     -- The value by its own label where the schema names one, so the line reads
     -- "when Upscaling is not FSR 2" rather than "is not 2".
@@ -203,12 +159,30 @@ local function waitingOn(setting)
             i = i + 1
         end
     end
-    if negated then return "Available when " .. name .. " is not " .. choice .. "." end
-    return "Available when " .. name .. " is " .. choice .. "."
+    if negated then
+        return say("Available when " .. name .. " is not " .. choice .. ".",
+                   "Verfügbar, außer bei " .. name .. ": " .. choice .. ".")
+    end
+    return say("Available when " .. name .. " is " .. choice .. ".",
+               "Verfügbar bei " .. name .. ": " .. choice .. ".")
 end
 
-local function isEnabled(setting)
+local function waitingOn(setting)
+    -- What this device lacks for it comes first: no other setting changes that.
+    if setting.unavailable and setting.unavailable ~= "" then return setting.unavailable end
+    -- What the traced lighting makes moot, greyed only while it is on.
+    if setting.rtignored and setting.rtignored ~= "" then return setting.rtignored end
     local test = setting.enabledwhen
+    if not test or test == "" then return nil end
+    -- Clauses joined by '&', each its own line.
+    local lines = {}
+    for clause in (test .. "&"):gmatch("([^&]*)&") do
+        if clause ~= "" then table.insert(lines, clauseInWords(clause)) end
+    end
+    return table.concat(lines, "\n")
+end
+
+local function clauseHolds(test)
     if not test or test == "" then return true end
     local key, want = test:match("^(.-)!=(.*)$")
     if key then return WoweeGetSetting(key) ~= want end
@@ -216,6 +190,17 @@ local function isEnabled(setting)
     if key then return WoweeGetSetting(key) == want end
     local value = WoweeGetSetting(test)
     return value ~= nil and value ~= "" and value ~= "0"
+end
+
+local function isEnabled(setting)
+    if setting.unavailable and setting.unavailable ~= "" then return false end
+    if setting.rtignored and setting.rtignored ~= "" and rayTracingOn() then return false end
+    local test = setting.enabledwhen
+    if not test or test == "" then return true end
+    for clause in (test .. "&"):gmatch("([^&]*)&") do
+        if not clauseHolds(clause) then return false end
+    end
+    return true
 end
 
 -- Greyed rather than hidden, so the panel keeps its shape and a player can see
@@ -366,6 +351,19 @@ end
 -- The three controls. Each answers a read function and a write function, so
 -- one refresh walks all of them without caring which kind it is holding.
 
+-- A label wider than the room it has takes the smaller font, so that it stays
+-- in its column rather than running under the next one. Measured once, with
+-- the widest text it will hold, before anything reads its colour.
+local function fitLabel(fontString, text, width)
+    if not fontString or not fontString.GetStringWidth or not fontString.SetFontObject then return end
+    local shown = fontString:GetText()
+    fontString:SetText(text)
+    if (fontString:GetStringWidth() or 0) > width and GameFontHighlightSmall then
+        fontString:SetFontObject(GameFontHighlightSmall)
+    end
+    fontString:SetText(shown)
+end
+
 local function addCheckButton(layout, panel, setting, onChanged)
     local x, y = reserve(layout, 27)
     local name = panel:GetName() .. setting.key
@@ -375,6 +373,7 @@ local function addCheckButton(layout, panel, setting, onChanged)
     local label = templateRegion(name, "Text")
                   or ownLabel(panel, button, "GameFontHighlight", "LEFT", "RIGHT", 2, 1)
     label:SetText(setting.label)
+    fitLabel(label, setting.label, layout.columnWidth - 30)
     button:SetScript("OnClick", function(self)
         WoweeSetSetting(setting.key, self:GetChecked() and "1" or "0")
         -- Ticking one of these can be what makes another control live -
@@ -420,6 +419,7 @@ local function addSlider(layout, panel, setting)
     local function showValue(value)
         valueText:SetText(setting.label .. ":  " .. num(value))
     end
+    fitLabel(valueText, setting.label .. ":  " .. num(setting.max), layout.columnWidth)
     -- Only a drag writes. read() moves the thumb to the setting, and SetValue
     -- fires this; writing from it put every slider on the page back each time
     -- the window opened - applied again, saved again, and as the float the
@@ -438,7 +438,12 @@ local function addSlider(layout, panel, setting)
             slider:SetValue(value)
             reading = false
             showValue(value)
-            setEnabled(slider, valueText, isEnabled(setting))
+            local enabled = isEnabled(setting)
+            setEnabled(slider, valueText, enabled)
+            -- Its range greys with it, as BlizzardOptionsPanel_Slider_Disable
+            -- greys the template's Low and High.
+            setEnabled(low, low, enabled)
+            setEnabled(high, high, enabled)
         end,
         write = function(value) WoweeSetSetting(setting.key, value) end,
     }
@@ -523,6 +528,24 @@ for _, setting in ipairs(list) do
     end
     table.insert(byCategory[setting.category], setting)
 end
+-- The Debug pages after every other one on the Video frame, in their own
+-- order. The schema lists them beside the graphics rows they tune, which put
+-- them between Detail and Upscaling in the frame's list.
+local kLastOnVideo = {
+    "Debug Graphics", "Debug Time", "Debug Lights", "Debug Glow", "Debug Shadows",
+}
+do
+    local isLast = {}
+    for _, name in ipairs(kLastOnVideo) do isLast[name] = true end
+    local kept = {}
+    for _, name in ipairs(order) do
+        if not isLast[name] then table.insert(kept, name) end
+    end
+    for _, name in ipairs(kLastOnVideo) do
+        if byCategory[name] then table.insert(kept, name) end
+    end
+    order = kept
+end
 
 -- Every panel registered, and every heading they nest under, so both can be
 -- opened once the whole list exists.
@@ -562,12 +585,16 @@ local function buildPanel(category, settings)
         panel:SetAllPoints(container)
         panel:Hide()
     end
-    panel.name = category
+    -- The name the lists show, in the client's language. The frame's own
+    -- name above keeps the schema's, which stays the same in every locale.
+    local shown = settings[1] and settings[1].categorylabel or category
+    if not shown or shown == "" then shown = category end
+    panel.name = shown
     panel.parent = ROOT
 
     local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", 16, -16)
-    title:SetText(ROOT .. ": " .. category)
+    title:SetText(ROOT .. ": " .. shown)
 
     local layout = newLayout(panel)
     local controls = {}
@@ -582,7 +609,9 @@ local function buildPanel(category, settings)
     for _, setting in ipairs(settings) do
         if setting.section ~= "" and setting.section ~= heading then
             heading = setting.section
-            addHeading(layout, heading, setting.kind == "bool" and 27 or 50)
+            local headingText = setting.sectionlabel
+            if not headingText or headingText == "" then headingText = heading end
+            addHeading(layout, headingText, setting.kind == "bool" and 27 or 50)
         end
         local control
         if setting.kind == "bool" then
@@ -766,13 +795,16 @@ blurb:SetPoint("TOPLEFT", 16, -42) -- needs 44
 blurb:SetWidth(CONTENT_WIDTH)
 blurb:SetJustifyH("LEFT")
 blurb:SetJustifyV("TOP")
-blurb:SetText("This client's own settings, under the headings below. "
+blurb:SetText(say("This client's own settings, under the headings below. "
     .. "Everything takes effect as you change it; Cancel puts back what was "
-    .. "there when you opened the panel.")
+    .. "there when you opened the panel.",
+    "Die eigenen Einstellungen dieses Clients, unter den Überschriften unten. "
+    .. "Alles wirkt sofort; Abbrechen stellt wieder her, was beim Öffnen "
+    .. "eingestellt war."))
 
 local elsewhere = root:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
 elsewhere:SetPoint("TOPLEFT", 16, -235) -- needs 15
-elsewhere:SetText("In the game's own panels")
+elsewhere:SetText(say("In the game's own panels", "In den Fenstern des Spiels"))
 
 local elsewhereRule = root:CreateTexture(nil, "ARTWORK")
 elsewhereRule:SetTexture("Interface\\Buttons\\WHITE8X8")
@@ -804,21 +836,24 @@ WOWEE_SETTINGS_ELSEWHERE = {
     -- Display pages, along with everything else the retired Effects panel
     -- used to carry. What is left of the game's Video options is the
     -- window itself.
-    { panel = "Video",             names = { "resolution", "interface scale" } },
+    { panel = say("Video", "Grafik"),
+      names = { say("resolution", "Auflösung"), say("interface scale", "UI-Skalierung") } },
     -- Sound had a row here and does not any more: the master volume, the mute
     -- and the effects scale are on this client's own Sound and Sound Effects
     -- pages, with the switches that used to sit beside them. Interface is
     -- gone the same way - mouse sensitivity, the minimap clock and friendly
     -- nameplates are rows on Camera, Minimap and Combat & HUD.
-    { panel = "Key Bindings",      names = { "every key" } },
+    { panel = say("Key Bindings", "Tastaturbelegung"), names = { say("every key", "jede Taste") } },
 }
 
 -- No blank line after the sentence. The panel is 428 tall and the content
 -- wants every line of that: a spacer here is one line of the four the About
 -- block needs at the bottom.
 local elsewhereLines = {
-    "Some settings are driven by the game's own controls rather than repeated "
-    .. "here, so that the two cannot disagree:" }
+    say("Some settings are driven by the game's own controls rather than repeated "
+    .. "here, so that the two cannot disagree:",
+    "Manche Einstellungen haben die eigenen Regler des Spiels, statt hier "
+    .. "wiederholt zu werden, damit beide nicht abweichen:") }
 for _, group in ipairs(WOWEE_SETTINGS_ELSEWHERE) do
     elsewhereLines[#elsewhereLines + 1] =
         "|cffffd100" .. group.panel .. "|r  ..  " .. table.concat(group.names, ", ")
@@ -829,7 +864,7 @@ elsewhereText:SetText(table.concat(elsewhereLines, "\n"))
 -- written here, where it would go stale the first time a tag was cut.
 local aboutTitle = root:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
 aboutTitle:SetPoint("TOPLEFT", 16, -341) -- needs 15
-aboutTitle:SetText("About")
+aboutTitle:SetText(say("About", "Über"))
 
 local aboutRule = root:CreateTexture(nil, "ARTWORK")
 aboutRule:SetTexture("Interface\\Buttons\\WHITE8X8")
@@ -849,10 +884,11 @@ aboutText:SetJustifyV("TOP")
 -- MIT for two months after the restriction was added. A licence nobody is
 -- shown is one nobody knows about, and this is the one screen in the client
 -- that says what this software is.
-aboutText:SetText("WoWee, a World of Warcraft client\n"
+aboutText:SetText(say("WoWee, a World of Warcraft client\n", "WoWee, ein World-of-Warcraft-Client\n")
     .. (WoweeVersion and WoweeVersion() or "") .. "\n"
-    .. "MIT, less commercial game use. See LICENSE.\n"
-    .. "Kelsi Davis  ..  |cff66b3ffgithub.com/Kelsidavis/WoWee|r")
+    .. say("MIT, less commercial game use. See LICENSE.\n",
+           "MIT, ohne kommerzielle Spielnutzung. Siehe LICENSE.\n")
+    .. "Kelsi Davis  ..  |cff66b3ffgithub.com/IchbinkeinReh/WoWee|r")
 
 -- Find a setting without knowing which panel it is on.
 --
@@ -862,7 +898,7 @@ aboutText:SetText("WoWee, a World of Warcraft client\n"
 -- says which panel each one is on.
 local searchTitle = root:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
 searchTitle:SetPoint("TOPLEFT", 16, -90) -- needs 15
-searchTitle:SetText("Find a setting")
+searchTitle:SetText(say("Find a setting", "Einstellung finden"))
 
 local searchRule = root:CreateTexture(nil, "ARTWORK")
 searchRule:SetTexture("Interface\\Buttons\\WHITE8X8")
@@ -906,9 +942,12 @@ local function runSearch(query)
     -- An empty section continues the one above, so the heading is tracked down
     -- the list rather than read off each row: FXAA has no section of its own
     -- and is still found by searching for anti-aliasing.
-    local heading = ""
+    local heading, headingShown = "", ""
     for _, setting in ipairs(list) do
-        if setting.section and setting.section ~= "" then heading = setting.section end
+        if setting.section and setting.section ~= "" then
+            heading = setting.section
+            headingShown = setting.sectionlabel or heading
+        end
         -- The tooltip counts too. It is the sentence saying what the setting
         -- does, it is already in the schema, and it is where the words a
         -- player reaches for live when the label is the client's word for the
@@ -916,7 +955,8 @@ local function runSearch(query)
         -- smooths them.
         local named = lower(setting.label):find(query, 1, true) or
                       lower(setting.key):find(query, 1, true) or
-                      lower(heading):find(query, 1, true)
+                      lower(heading):find(query, 1, true) or
+                      lower(headingShown):find(query, 1, true)
         local described = not named and lower(setting.tooltip or ""):find(query, 1, true)
         if named or described then
             found = found + 1
@@ -926,7 +966,8 @@ local function runSearch(query)
             -- descriptions merely mention it, and not be shown at all. Reading
             -- the descriptions is what made that possible: "the" matched almost
             -- nothing before and matches forty-five settings now.
-            local line = "|cffffd100" .. setting.label .. "|r  in  " .. setting.category
+            local line = "|cffffd100" .. setting.label .. "|r  in  " ..
+                         (setting.categorylabel or setting.category)
             if named then
                 byName = byName + 1
                 table.insert(shown, byName, line)
@@ -944,7 +985,8 @@ local function runSearch(query)
                 found = found + 1
                 if found <= 5 then
                     shown[#shown + 1] = "|cffffd100" .. name ..
-                                        "|r  in the game's own  " .. group.panel .. "  panel"
+                                        say("|r  in the game's own  " .. group.panel .. "  panel",
+                                            "|r  im Spielfenster  " .. group.panel)
                 end
             end
         end
@@ -956,10 +998,11 @@ local function runSearch(query)
     while #shown > 5 do table.remove(shown) end
 
     if found == 0 then
-        searchResults:SetText("|cff909090No setting matches that.|r")
+        searchResults:SetText(say("|cff909090No setting matches that.|r",
+                                  "|cff909090Keine Einstellung passt dazu.|r"))
     elseif found > 5 then
         searchResults:SetText(table.concat(shown, "\n") ..
-            "\n|cff909090... and " .. (found - 5) .. " more|r")
+            "\n|cff909090" .. say("... and ", "... und ") .. (found - 5) .. say(" more", " weitere") .. "|r")
     else
         searchResults:SetText(table.concat(shown, "\n"))
     end
@@ -981,13 +1024,18 @@ InterfaceOptions_AddCategory(root)
 -- frame's list.
 if VideoOptionsFrame then
     addHostHeading(VideoOptionsFrame,
-        "This client's own graphics settings, under the headings below. "
-        .. "The game's own Resolution and Effects panels are above.")
+        say("This client's own graphics settings, under the headings below. "
+        .. "The window size is in this client's settings window, on its Video tab.",
+        "Die eigenen Grafikeinstellungen dieses Clients, unter den Überschriften "
+        .. "unten. Die Fenstergröße steht im Einstellungsfenster dieses Clients, "
+        .. "auf seinem Reiter Video."))
 end
 if AudioOptionsFrame then
     addHostHeading(AudioOptionsFrame,
-        "This client's own sound settings. The game's Sound panel above "
-        .. "carries the master, music, ambience and effects volumes.")
+        say("This client's own sound settings, under the headings below: the "
+        .. "master, music, ambience and effects volumes with the rest.",
+        "Die eigenen Soundeinstellungen dieses Clients, unter den Überschriften "
+        .. "unten: Gesamt-, Musik-, Umgebungs- und Effektlautstärke und alles Übrige."))
 end
 
 -- Backwards, because a nested category is inserted directly after its parent:
@@ -1109,8 +1157,16 @@ inline constexpr const char* kAboutMenuLua = R"LUA(
 -- this snippet spent its first run returning at the first line.
 if not GameMenuFrame or rawget(_G, "GameMenuButtonWoweeAbout") then return end
 
-local kURL = "https://github.com/Kelsidavis/WoWee"
+local kURL = "https://github.com/IchbinkeinReh/WoWee"
 local kAuthor = "Kelsi Davis"
+
+-- In the client's language, as the options panels are.
+local german = GetLocale and GetLocale() == "deDE"
+local kBlurb = german and "Ein Client für World of Warcraft, von Grund auf neu geschrieben."
+    or "A World of Warcraft client, written from scratch."
+local kBy = german and "von " or "by "
+local kOpen = german and "Im Browser öffnen" or "Open in Browser"
+local kAbout = german and "Über WoWee" or "About WoWee"
 
 local function showAbout()
     local frame = rawget(_G, "WoweeAboutFrame")
@@ -1133,11 +1189,11 @@ local function showAbout()
 
         local blurb = frame:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
         blurb:SetPoint("TOP", version, "BOTTOM", 0, -14)
-        blurb:SetText("A World of Warcraft client, written from scratch.")
+        blurb:SetText(kBlurb)
 
         local author = frame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
         author:SetPoint("TOP", blurb, "BOTTOM", 0, -14)
-        author:SetText("by " .. kAuthor)
+        author:SetText(kBy .. kAuthor)
 
         local link = frame:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
         link:SetPoint("TOP", author, "BOTTOM", 0, -12)
@@ -1149,7 +1205,7 @@ local function showAbout()
         open:SetWidth(150)
         open:SetHeight(22)
         open:SetPoint("TOP", link, "BOTTOM", 0, -12)
-        open:SetText("Open in Browser")
+        open:SetText(kOpen)
         open:SetScript("OnClick", function()
             -- Refused rather than silently dropped: a browser that will not
             -- start is worth a line, since the address is on screen to copy.
@@ -1169,7 +1225,7 @@ end
 
 local about = CreateFrame("Button", "GameMenuButtonWoweeAbout", GameMenuFrame,
                           "GameMenuButtonTemplate")
-about:SetText("About WoWee")
+about:SetText(kAbout)
 about:SetPoint("TOP", GameMenuButtonQuit, "BOTTOM", 0, -1)
 about:SetScript("OnClick", function()
     HideUIPanel(GameMenuFrame)
@@ -1210,434 +1266,71 @@ end
 end
 )LUA";
 
-inline constexpr const char* kRemovedControlsLua = R"LUA(
-local kRemoved = {
-    -- Sound is mixed in software at the device's own rate, with no effect
-    -- chain and no voice cap: no quality tiers, no reverb, no HRTF, no
-    -- hardware path, no DSPs. The output device is whichever one the system
-    -- hands over and cannot be switched. Emotes have no sound of their own,
-    -- and a pet is voiced as any creature is.
-    "AudioOptionsSoundPanelSoundQuality",
-    "AudioOptionsSoundPanelSoundChannels",
-    "AudioOptionsSoundPanelReverb",
-    "AudioOptionsSoundPanelHRTF",
-    "AudioOptionsSoundPanelUseHardware",
-    "AudioOptionsSoundPanelEnableDSPs",
-    "AudioOptionsSoundPanelEmoteSounds",
-    "AudioOptionsSoundPanelPetSounds",
-    "AudioOptionsSoundPanelHardwareDropDown",
-    -- ...and the heading they sat under, which is left standing over nothing
-    -- once they go. It is the only heading on these panels that empties: the
-    -- others keep at least one control, and two frames that look like headings
-    -- here are not - the brightness and quality sliders carry no cvar of their
-    -- own, which is not the same as carrying no setting.
-    "AudioOptionsSoundPanelHardware",
-
-    -- The window and the swapchain are the desktop's business here. Buffering
-    -- follows the vertical sync setting, frames are not queued ahead, the
-    -- cursor is drawn by the interface, the window is sized by the desktop and
-    -- stays resizable, brightness is applied in this client's own pipeline,
-    -- and the refresh rate is not ours to set.
-    "VideoOptionsResolutionPanelTripleBuffer",
-    "VideoOptionsResolutionPanelFixInputLag",
-    "VideoOptionsResolutionPanelHardwareCursor",
-    "VideoOptionsResolutionPanelMaximized",
-    "VideoOptionsResolutionPanelDisableResize",
-    "VideoOptionsResolutionPanelDesktopGamma",
-    "VideoOptionsResolutionPanelRefreshDropDown",
-
-    -- Effects this pipeline has no stage for. Characters are composited at the
-    -- resolution their art already has, there is no full screen glow pass and
-    -- no death wash, and the terrain shader has no specular term.
-    "VideoOptionsEffectsPanelPlayerTexture",
-    "VideoOptionsEffectsPanelFullScreenGlow",
-    "VideoOptionsEffectsPanelDeathEffect",
-    "VideoOptionsEffectsPanelSpecularLighting",
-
-    -- This camera does not tilt with the ground, does not bob, does not pivot
-    -- at the ground, and uses one collision rule above and below water.
-    "InterfaceOptionsCameraPanelFollowTerrain",
-    "InterfaceOptionsCameraPanelHeadBob",
-    "InterfaceOptionsCameraPanelSmartPivot",
-    "InterfaceOptionsCameraPanelWaterCollision",
-
-    -- Click to move is a movement mode this client does not have, so neither
-    -- it nor the dropdown choosing its style has anything to do. The WoW mouse
-    -- setting belongs to a particular mouse's driver rather than to a client.
-    "InterfaceOptionsMousePanelClickToMove",
-    "InterfaceOptionsMousePanelClickMoveStyleDropDown",
-    "InterfaceOptionsMousePanelWoWMouse",
-
-    -- No tutorials are shown and the loading screen carries no tips.
-    "InterfaceOptionsHelpPanelShowTutorials",
-    "InterfaceOptionsHelpPanelLoadingScreenTips",
-    -- The button that puts the tutorials back is removed with them: there is
-    -- nothing for it to reset.
-    "InterfaceOptionsHelpPanelResetTutorials",
-
-    -- There are no arena enemy frames, so no cast bar over one.
-    "InterfaceOptionsUnitFramePanelArenaEnemyCastBar",
-
-    -- Whichever language's sound files are installed is what plays.
-    "InterfaceOptionsLanguagesPanelUseEnglishAudio",
-
-    -- No mature language filter. The real client takes its word list from the
-    -- locale data; the short English one written here filtered unevenly, and
-    -- what it masked it masked for a player who had not asked. Chat arrives as
-    -- it was sent. The spam filter beside it is a different thing and stays -
-    -- it matches the same line pasted over and over, not the words in it.
-    "InterfaceOptionsSocialPanelProfanityFilter",
-
-    -- Three that the schema now offers, so the game's own copies would be a
-    -- second control for one value: mouse sensitivity - which that panel
-    -- offered twice over, as sensitivity and as look speed, both writing the
-    -- same setting - the minimap clock, and friendly nameplates.
-    "InterfaceOptionsMousePanelMouseSensitivitySlider",
-    "InterfaceOptionsMousePanelMouseLookSpeedSlider",
-    "InterfaceOptionsDisplayPanelShowClock",
-    "InterfaceOptionsNamesPanelUnitNameplatesFriends",
-
-    -- More of the same, since the schema's pages sit in this window too. Each
-    -- of these writes a value the schema shows on a row of its own: vertical
-    -- sync, windowed mode and gamma on the Display page, gamma as brightness;
-    -- invert mouse, camera style, follow speed and max camera distance on
-    -- Camera; auto loot and the secure ability toggle on Gameplay; the four
-    -- extra bars on Action Bars, where Bottom Right drove nothing at all; and
-    -- chat style and both speech-bubble boxes on Chat.
-    "VideoOptionsResolutionPanelVSync",
-    "VideoOptionsResolutionPanelWindowed",
-    "VideoOptionsResolutionPanelGammaSlider",
-    "InterfaceOptionsMousePanelInvertMouse",
-    "InterfaceOptionsCameraPanelStyleDropDown",
-    "InterfaceOptionsCameraPanelFollowSpeedSlider",
-    "InterfaceOptionsCameraPanelMaxDistanceSlider",
-    "InterfaceOptionsControlsPanelAutoLootCorpse",
-    "InterfaceOptionsActionBarsPanelBottomLeft",
-    "InterfaceOptionsActionBarsPanelBottomRight",
-    "InterfaceOptionsActionBarsPanelRight",
-    "InterfaceOptionsActionBarsPanelRightTwo",
-    "InterfaceOptionsActionBarsPanelSecureAbilityToggle",
-    "InterfaceOptionsSocialPanelChatBubbles",
-    "InterfaceOptionsSocialPanelPartyChat",
-    "InterfaceOptionsSocialPanelChatStyle",
-    -- Two the client never reads. It draws its own bars, whole, and its own
-    -- buttons take the dragging; the lock and the always-show are for
-    -- FrameXML's bars, which are not the ones on screen.
-    "InterfaceOptionsActionBarsPanelLockActionBars",
-    "InterfaceOptionsActionBarsPanelAlwaysShowActionBars",
-
-    -- The same anti-aliasing the schema offers, in the same four steps.
-    -- The Resolution page keeps what is genuinely the window's: the size of
-    -- it and the interface scale.
-    "VideoOptionsResolutionPanelMultiSampleDropDown",
-
-    -- Effects this renderer has no reader for. Ground decals are drawn from
-    -- the client's own spell-marker catalogue rather than projected, so the
-    -- switch could only ever hide raid mechanics; texture and terrain
-    -- resolution are the files' own mips, sampled as they are.
-    "VideoOptionsEffectsPanelProjectedTextures",
-    "VideoOptionsEffectsPanelTextureResolution",
-    "VideoOptionsEffectsPanelTerrainDetail",
-
-    -- Not the Names page. Every box on it is read: the name-over-head
-    -- rows in renderNameplates choose their cvar by what the unit is -
-    -- player, totem, pet, guardian, critter or NPC, on either side - and
-    -- the pet, guardian and totem nameplate rows the same. A search that
-    -- wanted the cvar and the store lookup on one line missed them all,
-    -- and the whole page was hidden for one commit on that evidence.
-
-    -- The six engine-side rows at the top of Combat Text: the numbers the
-    -- real client floats over the target. This client floats its own, and
-    -- reads the enable switch and the dodge/parry/miss box below and none
-    -- of these. The rest of the page is Blizzard_CombatText's and stays.
-    "InterfaceOptionsCombatTextPanelTargetDamage",
-    "InterfaceOptionsCombatTextPanelPeriodicDamage",
-    "InterfaceOptionsCombatTextPanelPetDamage",
-    "InterfaceOptionsCombatTextPanelHealing",
-    "InterfaceOptionsCombatTextPanelTargetEffects",
-    "InterfaceOptionsCombatTextPanelOtherTargetEffects",
-
-    -- One each, the same reason: a cvar nothing reads. No ranged/melee
-    -- auto-switch, no raid range fade, no cinematics to subtitle, no
-    -- automatic quest progress or map difficulty colouring, no buff
-    -- consolidation - that came with the next expansion - and Lua errors
-    -- are reported the client's own way whatever the box says. Colourblind
-    -- mode and item level are not here: the tooltip Lua this client
-    -- injects reads both.
-    "InterfaceOptionsCombatPanelAutoRange",
-    "InterfaceOptionsUnitFramePanelRaidRange",
-    "InterfaceOptionsDisplayPanelCinematicSubtitles",
-    "InterfaceOptionsObjectivesPanelAutoQuestProgress",
-    "InterfaceOptionsObjectivesPanelMapQuestDifficulty",
-    "InterfaceOptionsBuffsPanelConsolidateBuffs",
-    "InterfaceOptionsHelpPanelShowLuaErrors",
-}
-
--- Whole pages, because every control on them is for a feature that is not
--- here. Voice chat is stubs throughout - IsVoiceChatAllowedByServer answers
--- false and every VoiceChat_ entry point returns nothing - and stereo 3D has
--- no second eye to render.
-local kRemovedCategories = {
-    "AudioOptionsVoicePanel",
-    "VideoOptionsStereoPanel",
-    -- Every row on it is a Battle.net toast, and this client has no
-    -- Battle.net: the friends list answers zero for it and always will.
-    "InterfaceOptionsBattlenetPanel",
-    -- The game's own graphics quality page. Every setting on it that this
-    -- renderer implements is a row in the schema now - view distance,
-    -- ground clutter and its radius, particle and weather detail, object
-    -- detail, texture filtering - and the schema's pages are hosted in this
-    -- same window, so leaving it would draw two sets of graphics controls
-    -- side by side in one list, in different words and different units.
-    -- Its remaining rows were the dead ones already hidden above.
-    "VideoOptionsEffectsPanel",
-    -- The game's own Sound page, for the same reason. Its volumes and its
-    -- six switches are rows in the schema now, and the schema's two sound
-    -- pages are hosted in this same window - so leaving it drew two sets of
-    -- sound controls in one list, one of them describing a master volume
-    -- this client had already been showing beside it.
-    "AudioOptionsSoundPanel",
-    -- Three Interface pages with nothing left on them once the controls
-    -- above are gone: Mouse kept only invert mouse, Camera only the three
-    -- the schema's Camera page has, and ActionBars only bars the schema's
-    -- Action Bars page toggles and two switches for bars this client does
-    -- not draw. Each would have sat beside the schema's page of the same
-    -- name, twice in one list.
-    "InterfaceOptionsMousePanel",
-    "InterfaceOptionsCameraPanel",
-    "InterfaceOptionsActionBarsPanel",
-    -- And the rest of the game's Interface pages, since 2026-09-06. Every
-    -- control on them that this client or its FrameXML reads is a row in
-    -- the schema, on the same CVar it always wrote - see SettingDesc::store
-    -- - so the list is one set of pages in one voice. Two controls did not
-    -- come across: the movable world map, which this client's own map does
-    -- not read, and the locale list, which had one entry.
-    "InterfaceOptionsControlsPanel",
-    "InterfaceOptionsCombatPanel",
-    "InterfaceOptionsDisplayPanel",
-    "InterfaceOptionsObjectivesPanel",
-    "InterfaceOptionsSocialPanel",
-    "InterfaceOptionsNamesPanel",
-    "InterfaceOptionsCombatTextPanel",
-    "InterfaceOptionsStatusTextPanel",
-    "InterfaceOptionsUnitFramePanel",
-    "InterfaceOptionsBuffsPanel",
-    "InterfaceOptionsFeaturesPanel",
-    "InterfaceOptionsHelpPanel",
-    "InterfaceOptionsLanguagesPanel",
-}
-
-local removed = {}
-__WoweeRemovedControlsMissing = __WoweeRemovedControlsMissing or {}
-for _, name in ipairs(kRemoved) do
-    local f = _G[name]
-    -- Asked for by name rather than assumed. A renamed or misspelled entry
-    -- removes nothing while the list goes on claiming it, which is how a list
-    -- like this rots without a sound.
-    if f and f.GetName and f:GetName() == name then
-        removed[f] = true
-    else
-        table.insert(__WoweeRemovedControlsMissing, name)
-    end
-end
-
--- Re-anchor one frame past anything removed, keeping the gap it held.
---
--- Runs before the hiding, and again on every panel refresh. Repeating it is
--- harmless: once a frame points past the removed control it no longer matches,
--- so the offsets are added once and not on each pass.
-local function closeGap(f)
-    if not f or not f.GetNumPoints or not f.GetPoint or not f.SetPoint then return end
-    local count = f:GetNumPoints()
-    if not count or count == 0 then return end
-    local pts, changed = {}, false
-    for i = 1, count do
-        local point, rel, relPoint, x, y = f:GetPoint(i)
-        x, y = x or 0, y or 0
-        local guard = 0
-        while rel and removed[rel] and guard < 16 do
-            guard = guard + 1
-            local _, rel2, relPoint2, x2, y2 = rel:GetPoint(1)
-            if not rel2 then break end
-            -- Take the removed control's own anchor, and its offset with it,
-            -- so what was below it moves up by exactly the space it held.
-            rel, relPoint = rel2, relPoint2
-            x, y = x + (x2 or 0), y + (y2 or 0)
-            changed = true
+// A DELIBERATE DEPARTURE from the client, by the user's wish (2026-11-26; listed
+// with T339's in fixes.md): the pet bar is shown again as soon as a vehicle is
+// left. In the client the bar stays away after a vehicle on this realm (seen in the
+// original by the user; /reload brings it back): UNIT_EXITING_VEHICLE comes out
+// of the move's handler before the pet's SMSG_PET_SPELLS, so its PET_BAR_UPDATE
+// finds MainMenuBar busy, and PetActionBarFrame.mode stays the "hide" of the
+// entry's slide (petactionbarframe.lua 195-228). Here, once the vehicle's
+// interface is gone and the main bar has stopped sliding, a pet with actions
+// has its bar put up with a finished slide - after a change of seats too, and
+// for any later pet - waiting up to ten seconds for the pet to come.
+inline constexpr const char* kPetBarAfterVehicleLua = R"LUA(
+if PetActionBarFrame and CreateFrame then
+    local pending, waited = false, 0
+    local watcher = CreateFrame("Frame")
+    watcher:RegisterEvent("UNIT_EXITED_VEHICLE")
+    watcher:RegisterEvent("UNIT_EXITING_VEHICLE")
+    watcher:SetScript("OnEvent", function(self, event, unit)
+        if unit == "player" then pending, waited = true, 0 end
+    end)
+    watcher:SetScript("OnUpdate", function(self, elapsed)
+        if not pending then return end
+        waited = waited + (elapsed or 0)
+        if waited > 10 then pending = false return end
+        if UnitHasVehicleUI("player") or (MainMenuBar and MainMenuBar.busy) then return end
+        if not PetHasActionBar() then return end
+        local bar = PetActionBarFrame
+        if (bar.showgrid or 0) == 0 and not (bar:IsShown() and bar.mode == "show") then
+            bar.mode = nil
+            ShowPetActionBar(true)
+            bar.mode = "show"
+            bar.completed = 1
+            bar.slideTimer = bar.timeToSlide or PETACTIONBAR_SLIDETIME
         end
-        pts[i] = { point, rel, relPoint, x, y }
-    end
-    if not changed then return end
-    f:ClearAllPoints()
-    for _, pt in ipairs(pts) do
-        if pt[2] then f:SetPoint(pt[1], pt[2], pt[3], pt[4], pt[5])
-        else f:SetPoint(pt[1], pt[4], pt[5]) end
-    end
+        pending = false
+    end)
 end
+)LUA";
 
--- Anchors closing the gap cannot work out on its own, because a panel can have
--- two columns with one anchored to the other. This held the windowed-mode
--- checkbox, which the resolution panel puts to the *right* of vertical sync
--- and which closing the gap under the removed refresh-rate dropdown pushed
--- into the UI scale slider. Both boxes are retired now - the Display page has
--- fullscreen and vertical sync - so nothing is moved, and the machinery stays
--- for the next control that has to be.
-local kMoved = {
-}
-
--- Resolved by name once, like kRemoved: a move that silently anchors nothing is
--- the same rot, and it would leave the frame stacked where it was. Reported
--- here rather than on every refresh, so the list is not repeated per pass.
-local moves = {}
-for _, m in ipairs(kMoved) do
-    local f, rel = _G[m[1]], _G[m[3]]
-    if f and rel and f.ClearAllPoints and f.SetPoint and f.GetName and rel.GetName
-       and f:GetName() == m[1] and rel:GetName() == m[3] then
-        table.insert(moves, { f, m[2], rel, m[4], m[5], m[6] })
-    else
-        table.insert(__WoweeRemovedControlsMissing, m[1])
-    end
-end
-
-local function applyMoves()
-    for _, m in ipairs(moves) do
-        m[1]:ClearAllPoints()
-        m[1]:SetPoint(m[2], m[3], m[4], m[5], m[6])
-    end
-end
-
--- Stop the removed controls committing, without taking them off their panel.
---
--- Hiding a control does not retire it. VideoOptionsPanel_Okay and
--- BlizzardOptionsPanel_OkayControl walk panel.controls and write each entry's
--- cached value back to its cvar whether or not it changed, so pressing Okay on
--- the video window replayed the vertical-sync checkbox's value from load time
--- over the Display page's own row: turn vertical sync on, press Okay, and
--- gxVSync came back as "0" and switched it off again. Windowed mode and gamma
--- sat behind the same loop.
---
--- Clearing the cached value is what stops that. Both loops read newValue, then
--- value, and do nothing when neither is set.
---
--- Taking the control out of panel.controls also stops it, and is wrong:
--- BlizzardOptionsPanel_SetupControl runs only for controls in that list, and
--- it is what assigns the uvar globals. SHOW_MULTI_ACTIONBAR_1 to _4 are four
--- of them, so unregistering the action bar checkboxes left
--- MultiActionBar_Update reading nil and the bottom bars gone. The list is
--- where a control is set up; only the value is what commits it.
-local function silenceRemoved()
-    for f in pairs(removed) do
-        f.value = nil
-        f.newValue = nil
-        -- Defaults applies this one: the Windowed box's is windowed.
-        f.defaultValue = nil
-    end
-end
-
-local panels = {}
-local function applyRemoval()
-    for f in pairs(removed) do
-        local panel = f.GetParent and f:GetParent()
-        if panel then panels[panel] = true end
-    end
-    -- Repeated on every refresh, like the hiding: the panel's own OnEvent runs
-    -- SetupControl and puts a value back, and this hook runs after it.
-    silenceRemoved()
-    for panel in pairs(panels) do
-        if panel.GetChildren then
-            for _, child in ipairs({ panel:GetChildren() }) do
-                if not removed[child] then closeGap(child) end
-            end
+inline constexpr const char* kWorldMapFitLua = R"LUA(
+-- The full-size world map is laid out on WorldMapPositioningGuide, 1024 by 768
+-- units, and WorldMapFrame_OnShow scales it with SetupFullscreenScale - which
+-- is the client's own now, and fills the height of the screen as the client's
+-- does at any interface scale. Neither runs again when the window or the scale
+-- changes while the map is open, and there is no event for the latter, so it
+-- is asked again then, and when the map changes size. The windowed map sits
+-- in UIParent and takes the interface scale like everything else there, so it
+-- is put back to 1 rather than keeping the full-size map's.
+if WorldMapFrame and WorldMapFrame.HookScript and SetupFullscreenScale then
+    local fitted = nil
+    local function fit()
+        local w, h = GetScreenWidth(), GetScreenHeight()
+        if not w or not h or w <= 0 or h <= 0 then return end
+        local windowed = WORLDMAP_SETTINGS ~= nil and
+                         WORLDMAP_SETTINGS.size == WORLDMAP_WINDOWED_SIZE
+        local key = string.format("%.1f:%.1f:%s", w, h, tostring(windowed))
+        if key == fitted then return end
+        fitted = key
+        if windowed then
+            WorldMapFrame:SetScale(1)
+        else
+            SetupFullscreenScale(WorldMapFrame)
         end
     end
-    for f in pairs(removed) do
-        if f.Hide then f:Hide() end
-    end
-    -- After the gap closing, which is what moved the frame out of place.
-    applyMoves()
-end
-
-applyRemoval()
-
--- And immediately before the panel acts. The hooks above run when a panel is
--- shown or hears an event - but OptionsFrame_OnShow shows the first page and
--- only then refreshes every page, and a checkbox's refresh stores its CVar as
--- the value. So the Windowed box came away from opening the Video window
--- holding gxWindow as it was then. Untick full screen on the Display page,
--- press Okay, and the replay wrote that value back - full screen again.
--- Silencing on the way into Okay, Cancel and Defaults holds whatever order the
--- refreshes came in.
-for panel in pairs(panels) do
-    for _, key in ipairs({ "okay", "cancel", "default" }) do
-        local original = panel[key]
-        if type(original) == "function" then
-            panel[key] = function(...)
-                silenceRemoved()
-                return original(...)
-            end
-        end
-    end
-end
-
--- A page with nothing left on it is the same puzzle as a disabled row, so it
--- leaves the list. The entry is the panel itself, and the list skips anything
--- marked hidden - which is what collapsed child categories already use.
---
--- Out of the list is not out of the frame: Okay, Cancel and Defaults still run
--- every registered page, and each of these puts back the values its refresh
--- read when the window opened. Mute on the Sound page, press Okay, and the
--- game's own Sound page wrote Enable Sound back on. Whatever of theirs this
--- client uses is a row on a page of ours, which does its own committing, so
--- they are given nothing to do.
-local function nothing() end
-for _, name in ipairs(kRemovedCategories) do
-    local panel = _G[name]
-    if panel then
-        panel.hidden = true
-        if panel.Hide then panel:Hide() end
-        panel.okay, panel.cancel, panel.default, panel.refresh =
-            nothing, nothing, nothing, nothing
-    end
-end
-for _, frameName in ipairs({ "AudioOptionsFrameCategoryFrame", "VideoOptionsFrameCategoryFrame" }) do
-    local catFrame = _G[frameName]
-    if catFrame and OptionsCategoryFrame_Update then
-        OptionsCategoryFrame_Update(catFrame)
-    end
-end
-
--- The Interface frame opens to Controls by name when nothing was open, and
--- Controls is retired: it would show a page the list no longer offers, every
--- box on it live. Sent to the root panel instead, whichever retired page is
--- asked for.
-if type(InterfaceOptionsFrame_OpenToCategory) == "function" then
-    local retired = {}
-    for _, name in ipairs(kRemovedCategories) do
-        local p = _G[name]
-        if p then
-            retired[p] = true
-            if p.name then retired[p.name] = true end
-        end
-    end
-    local open = InterfaceOptionsFrame_OpenToCategory
-    InterfaceOptionsFrame_OpenToCategory = function(panel, ...)
-        local root = rawget(_G, "WoweeOptionsRoot")
-        if retired[panel] and root then panel = root end
-        return open(panel, ...)
-    end
-end
-
--- ...and again after each panel's own refresh, which is the thing that undoes
--- it. HookScript runs after the script it hooks and hooks what the frame is
--- really holding, which neither a frame of our own watching
--- PLAYER_ENTERING_WORLD nor replacing the global handler manages.
-local hooked = {}
-for panel in pairs(panels) do
-    if panel.HookScript and not hooked[panel] then
-        hooked[panel] = true
-        panel:HookScript("OnShow", applyRemoval)
-        panel:HookScript("OnEvent", applyRemoval)
-    end
+    WorldMapFrame:HookScript("OnShow", function() fitted = nil; fit() end)
+    WorldMapFrame:HookScript("OnUpdate", fit)
 end
 )LUA";
 
@@ -1672,8 +1365,9 @@ end
 /// it is what makes the control usable at all. It also means a scale you
 /// cannot read is applied before you can decide whether you want it, and the
 /// way out of that is the options frame you have just made unreadable.
-/// WidgetTree::kMaxUserScale keeps it from ever reaching that, and this is the
-/// second line of defence: fifteen seconds to say keep, or it goes back.
+/// Up to WidgetTree::kFitUserScale the frames still fit; past it, up to the
+/// user's ceiling of 2.0 (kMaxUserScale), they may not, and this is the
+/// defence: fifteen seconds to say keep, or it goes back.
 ///
 /// StaticPopup already implements exactly this - StaticPopup_OnUpdate calls
 /// OnCancel with the reason "timeout" when timeleft runs out - so the dialog
@@ -1721,68 +1415,43 @@ if EffectsPanelOptions and EffectsPanelOptions.extShadowQuality then
 end
 )LUA";
 
-inline constexpr const char* kUiScaleConfirmLua = R"LUA(
-local kRevertSeconds = 15
-
--- FrameXML owns this table. This snippet runs whenever the interface was
--- *asked* for rather than when it actually arrived, so a data tree with no
--- interface directory reaches here with nothing defined - and indexing a table
--- that is not there raises on the first statement, taking the two hooks below
--- it with it. Everything else here already guards; this did not.
-StaticPopupDialogs = StaticPopupDialogs or {}
-
-StaticPopupDialogs["WOWEE_CONFIRM_UI_SCALE"] = {
-    text = "Keep this interface scale?",
-    button1 = KEEP_THIS_CHANGE or "Keep",
-    button2 = CANCEL or "Cancel",
-    timeout = kRevertSeconds,
-    whileDead = 1,
-    -- Escape would dismiss the dialog and leave the untried scale applied,
-    -- which is the state this exists to prevent.
-    hideOnEscape = 0,
-    OnAccept = function(self, data)
-        if data then data.baseline = nil end
-    end,
-    OnCancel = function(self, data, reason)
-        if data and data.baseline then
-            SetCVar("uiscale", data.baseline)
-            local slider = VideoOptionsResolutionPanelUIScaleSlider
-            if slider and slider.SetDisplayValue then
-                slider:SetDisplayValue(tonumber(data.baseline) or 1)
-            end
-        end
-    end,
-    OnUpdate = function(self, elapsed)
-        local text = _G[self:GetName() .. "Text"]
-        if text and self.timeleft then
-            text:SetFormattedText("Keep this interface scale?\n\nReverting in %d seconds.",
-                                  math.ceil(self.timeleft))
-        end
-    end,
-}
-
--- The baseline is read when the panel is shown rather than when the slider
--- moves: a drag is many changes and only the first of them knows what the
--- scale was before any of this started.
-local panel = VideoOptionsResolutionPanel
-if panel and panel.HookScript then
-    panel:HookScript("OnShow", function(self)
-        self.woweeUiScaleBaseline = GetCVar("uiscale")
-    end)
+/// The client's two video pages out of the Video options (user,
+/// 2026-12-03). They sat in the same list as this client's own Graphics,
+/// Shadows, Detail and Display pages, two sets of controls for the same
+/// settings.
+///
+/// VideoOptionsEffectsPanel ('Effects', EFFECTS_LABEL): what does something
+/// here is a row on one of those pages, on the same CVar - quality preset,
+/// farclip, particle and environment detail, ground clutter and its radius,
+/// texture filtering, weather, specular and full-screen glow, shadow quality
+/// and death effect. Terrain and texture detail, player texture detail and
+/// projected textures do nothing in this client and go with the page.
+///
+/// VideoOptionsResolutionPanel ('Resolution', RESOLUTION_LABEL): vertical
+/// sync, windowed mode (the fullscreen row), gamma (brightness) and the
+/// interface scale are Display rows, multisampling is Graphics'
+/// anti-aliasing, and the window size is the settings window's resolution.
+/// Refresh rate, triple buffering, hardware cursor, input lag, maximized,
+/// window lock and desktop gamma do nothing in this client and go with it.
+///
+/// Out of the list is not out of the frame: Okay, Cancel and Defaults still
+/// run every registered page, and these would write their controls' values
+/// back over what the rows set - so they are given nothing to do. A
+/// departure from the client, the user's.
+inline constexpr const char* kRetiredVideoPagesLua = R"LUA(
+local function nothing() end
+for _, panel in ipairs({ VideoOptionsEffectsPanel or false, VideoOptionsResolutionPanel or false }) do
+    if panel then
+        panel.hidden = true
+        if panel.Hide then panel:Hide() end
+        panel.okay, panel.cancel, panel.default, panel.refresh = nothing, nothing, nothing, nothing
+    end
 end
-
-local okay = VideoOptionsFrameOkay
-if okay and okay.HookScript then
-    okay:HookScript("OnClick", function()
-        local p = VideoOptionsResolutionPanel
-        local baseline = p and p.woweeUiScaleBaseline
-        local current = GetCVar("uiscale")
-        if baseline and current and baseline ~= current then
-            StaticPopup_Show("WOWEE_CONFIRM_UI_SCALE", nil, nil,
-                             { baseline = baseline })
-            if p then p.woweeUiScaleBaseline = current end
-        end
-    end)
+local list = VideoOptionsFrame and VideoOptionsFrame.categoryFrame or VideoOptionsFrameCategoryFrame
+if list and list.update then
+    list:update()
+elseif list and OptionsCategoryFrame_Update then
+    OptionsCategoryFrame_Update(list)
 end
 )LUA";
 
@@ -1931,14 +1600,14 @@ end
 /// roll with a blank icon and "Item #43102" where the name goes, which is what
 /// a need-or-greed on an unfamiliar drop looked like every time.
 ///
-/// GET_ITEM_INFO_RECEIVED is the client's own event for exactly this, and
-/// OnShow is the interface's own fill: re-running it is a redraw, not a rewrite
-/// of what the window says. Only the windows that are up, and only while a roll
-/// is on screen - the query answers hundreds of times over a login and this is
-/// nothing to do with any of them.
+/// WOWEE_ITEM_INFO_RECEIVED is WoWee's own name for exactly this, and OnShow is the
+/// interface's own fill: re-running it is a redraw, not a rewrite of what the
+/// window says. Only the windows that are up, and only while a roll is on screen -
+/// the query answers hundreds of times over a login and this is nothing to do with
+/// any of them.
 inline constexpr const char* kLootRollRefreshLua = R"LUA(
 local watcher = CreateFrame("Frame")
-watcher:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+watcher:RegisterEvent("WOWEE_ITEM_INFO_RECEIVED")
 watcher:SetScript("OnEvent", function()
     if type(GroupLootFrame_OnShow) ~= "function" then return end
     for i = 1, (NUM_GROUP_LOOT_FRAMES or 4) do
@@ -1951,56 +1620,6 @@ watcher:SetScript("OnEvent", function()
         end
     end
 end)
-)LUA";
-
-// The talent frame's preview: points picked with a click and held until Learn.
-//
-// Two things the game's own frame leaves to memory. A pick is drawn only as a
-// rank number, so which talents have points waiting is something to read off
-// every button - they are lit instead, the button's own highlight held on.
-// And the picks outlived the frame: closed and opened again, it still held a
-// half-made plan the player had walked away from. Closing it lets them go.
-//
-// Taking one point back is the frame's own right-click, which it already does.
-//
-// Installed when Blizzard_TalentUI loads, since the frame and the function
-// hooked here are that addon's, and it is loaded on demand.
-inline constexpr const char* kTalentPreviewLua = R"LUA(
-local function install()
-    if not PlayerTalentFrame or PlayerTalentFrame.__woweePreview then return end
-    PlayerTalentFrame.__woweePreview = true
-
-    PlayerTalentFrame:HookScript("OnHide", function(self)
-        if (GetGroupPreviewTalentPointsSpent(self.pet, self.talentGroup) or 0) > 0 then
-            ResetGroupPreviewTalentPoints(self.pet, self.talentGroup)
-        end
-    end)
-
-    hooksecurefunc("TalentFrame_Update", function(frame)
-        if frame ~= PlayerTalentFrame then return end
-        local preview = GetCVarBool("previewTalents")
-        local tab = PanelTemplates_GetSelectedTab(frame)
-        local prefix = frame:GetName() .. "Talent"
-        for i = 1, (MAX_NUM_TALENTS or 40) do
-            local button = _G[prefix .. i]
-            if not button then break end
-            local picked = false
-            if preview and tab and button:IsShown() then
-                local _, _, _, _, rank, _, _, _, previewRank =
-                    GetTalentInfo(tab, i, frame.inspect, frame.pet, frame.talentGroup)
-                picked = (previewRank or 0) > (rank or 0)
-            end
-            if picked then button:LockHighlight() else button:UnlockHighlight() end
-        end
-    end)
-end
-
-local watcher = CreateFrame("Frame")
-watcher:RegisterEvent("ADDON_LOADED")
-watcher:SetScript("OnEvent", function(_, _, addon)
-    if addon == "Blizzard_TalentUI" then install() end
-end)
-install()
 )LUA";
 
 inline constexpr const char* kChatInputBackgroundLua = R"LUA(
@@ -2228,8 +1847,52 @@ end)
 /// comparison is up and the arrival may be the worn item it is showing.
 inline constexpr const char* kTooltipItemDataRefreshLua = R"LUA(
 local watcher = CreateFrame("Frame")
-watcher:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+watcher:RegisterEvent("WOWEE_ITEM_INFO_RECEIVED")
+watcher:RegisterEvent("WOWEE_QUEST_QUERY_RECEIVED")
+watcher:RegisterEvent("WOWEE_ITEM_NAME_RECEIVED")
 watcher:SetScript("OnEvent", function(self, event, a1)
+    -- A quest link's tooltip drawn again once the quest is known, shown or
+    -- not.
+    if event == "WOWEE_QUEST_QUERY_RECEIVED" then
+        if __WoweeQuestQueryAnswered then __WoweeQuestQueryAnswered(tonumber(a1)) end
+        return
+    end
+    -- An item name (the item-name cache, which the set block reads) only
+    -- draws again the tooltips whose set waits on it.
+    local nameOnly = event == "WOWEE_ITEM_NAME_RECEIVED"
+    -- A tooltip set from a link before its item was known: set it again now
+    -- (see lua_Tooltip_SetHyperlink). The chat link's ItemRefTooltip is the
+    -- one this is for - nothing else fills it in.
+    local arrivedId = tonumber(a1)
+    local waiting = __WoweeLinkTooltipsWaiting
+    if arrivedId and waiting and not nameOnly then
+        -- Gathered first: setting the link again can put the tooltip back in
+        -- the table, and a key added during pairs() is undefined.
+        local due = {}
+        for tip, id in pairs(waiting) do
+            if id == arrivedId then due[#due + 1] = tip end
+        end
+        for _, tip in ipairs(due) do
+            waiting[tip] = nil
+            local link = rawget(tip, "__hyperlink")
+            if link and tip.IsShown and tip:IsShown() then tip:__WoweeRefillHyperlink(link) end
+        end
+    end
+    -- One that names a set of which this is a piece (see awaitSetPieces).
+    local sets = __WoweeSetTooltipsWaiting
+    if arrivedId and sets then
+        local due = {}
+        for tip in pairs(sets) do
+            local pieces = rawget(tip, "__setPieces")
+            if not pieces then sets[tip] = nil
+            elseif pieces[arrivedId] then due[#due + 1] = tip end
+        end
+        for _, tip in ipairs(due) do
+            local link = rawget(tip, "__hyperlink")
+            if link and tip.IsShown and tip:IsShown() then tip:__WoweeRefillHyperlink(link) end
+        end
+    end
+    if nameOnly then return end
     if not GameTooltip or not GameTooltip.IsShown or not GameTooltip:IsShown() then
         return
     end

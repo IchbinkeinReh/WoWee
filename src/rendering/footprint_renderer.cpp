@@ -1,4 +1,5 @@
 #include "rendering/footprint_renderer.hpp"
+#include "rendering/depth_convention.hpp"
 #include "pipeline/m2_loader.hpp"
 
 #include "core/logger.hpp"
@@ -83,7 +84,7 @@ void FootprintRenderer::shutdown() {
     if (!vkCtx_) return;
     VkDevice device = vkCtx_->getDevice();
     VmaAllocator allocator = vkCtx_->getAllocator();
-    vkDeviceWaitIdle(device);
+    ::wowee::rendering::deviceWaitIdle(device);
 
     for (auto& texture : textures_) texture.destroy(device, allocator);
     // Through the helpers, which clear each handle as they destroy it, so the
@@ -157,7 +158,7 @@ bool FootprintRenderer::createPipeline() {
         .setVertexInput({binding}, {pos, uv})
         .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
         .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
-        .setDepthTest(true, false, VK_COMPARE_OP_LESS_OR_EQUAL)
+        .setDepthTest(true, false, depth::kNearerOrEqual)
         .setColorBlendAttachment(PipelineBuilder::blendAlpha())
         .setMultisample(vkCtx_->getMsaaSamples())
         .setLayout(pipelineLayout_)
@@ -195,7 +196,7 @@ bool FootprintRenderer::createQuad() {
 }
 
 bool FootprintRenderer::loadFootprintData(pipeline::AssetManager* assets) {
-    // FootprintTextures IDs are sparse. These six rows are the original masks.
+    // FootprintTextures IDs are sparse. These six rows are the client's masks.
     const std::array<uint32_t, kTextureCount> textureIds{1, 4, 5, 3, 6, 7};
     std::unordered_map<uint32_t, uint8_t> indexById;
     auto textureDbc = assets->loadDBC("FootprintTextures.dbc");

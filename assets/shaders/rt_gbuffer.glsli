@@ -1,0 +1,352 @@
+// The G-buffer the opaque surfaces write beside their colour while the ray
+// traced lighting is on (docs/deferred_rt_design.md), and how the passes after
+// them read it back. Mirrored for the unit tests in rt_gbuffer_pack.hpp.
+//
+// A surface keeps computing its colour as the client does, in its own shader:
+// the textures, the stages, the vertex and baked light, the fog. What it cannot
+// know while it is drawn is what the trace will find, so it draws with the
+// traced terms at their neutral values - the sun's visibility 1 (the shadow map
+// alone shades it), no occlusion, no point lights, the baked colour unshaded -
+// and writes down here how its colour depends on them. Every lighting formula
+// of the forward shaders has, per channel, the same shape:
+//
+//     C = C0 + G (r - 1) - r max(0, Y (1 - ao) - E) + Kp P
+//
+// r: the sun's shadow scale over the one C0 was drawn with, times the baked
+// shade; ao: the occlusion; P: the point lights' light (rt_lighting.glsli).
+// G is what of C0 those two scale, Y and E the occlusion's slope and what the
+// clamps cut off (a chain of min(1, ...) over positive affine steps folds to a
+// single knee, so this is the formula, not an approximation of it), and Kp
+// what the point lights' light is multiplied by on its way to the screen.
+//
+// Stored relative to C0 they fit in a byte each. Two R16G16B16A16_UNORM
+// targets, eight 16-bit words:
+//     0  normal (octahedral) u, 10 bits | knee r, 5 | outside share bit 0
+//     1  normal v, 10 | knee g, 5 | outside share bit 1
+//     2  the shadow map's light, 8 | flags, 7 | outside share bit 2
+//     3  g.r | g.g          (g = G / C0)
+//     4  g.b | occ.r        (occ = (Y - E) / C0, the most the occlusion takes)
+//     5  occ.g | occ.b
+//     6  kp.r | kp.g        (kp = Kp / 2)
+//     7  kp.b | knee b, 5 | outside share bits 3-5   (knee = E / Y)
+// The outside share is a transition batch's (RT_GB_TRANSITION); on every
+// other surface they say whether it is a building's baked colour, which its
+// building's lights shade from their own storey only (storeyBound).
+// A cleared texel is no surface of the tracing's: the sky, grass, a debug view.
+
+const uint RT_GB_VALID = 1u;       // a surface the traced terms apply to
+const uint RT_GB_SUN = 2u;         // its colour is scaled by the sun's shadow
+const uint RT_GB_BAKED = 4u;       // its colour is baked light: the lamps' shade
+                                   // scales it, and only the other lights add
+const uint RT_GB_LIFT_AFTER = 8u;  // the edge-on lift after the traced shadow
+                                   // (character.frag), not before it
+const uint RT_GB_INTERIOR = 16u;   // baked light of an interior - the WMO's in
+                                   // the camera's interior pass, its doodads, a
+                                   // unit on its floor: the room's own light
+                                   // shades it too (rtInteriorShade)
+const uint RT_GB_UNIT_FLOOR = 32u; // a unit on an interior floor: its floor's
+                                   // colour as painted, the lamps' shadows
+                                   // and the room's light not over it
+const uint RT_GB_TRANSITION = 64u; // a WMO transition batch's two passes in
+                                   // one: the sun's shade scales only the
+                                   // outside pass's share, the baked shade
+                                   // only the inside pass's (rtSurfaceMix)
+// Not a transition, in the outside share's bits (RtSurface::storeyBound):
+const uint RT_GB_SHARE_STOREY = 1u;   // a building's baked colour
+const uint RT_GB_SHARE_TERRAIN = 2u;  // the ground
+// A building's floor outside its rooms whose normal is the one the lamps light
+// it by already (rtInteriorLampNormal, as a room's baked colour is), and is
+// measured by: its smooth normal where that agrees with its face. Orgrimmar's
+// streets are a building's floor (the city's WMO), triangles yards across that
+// bend a few degrees from each other: measured by its faces, a fire a few
+// yards over the Valley of Strength faded the triangles turned a degree from
+// it to nothing, hard dark wedges in its light (1594 -4402, 19:30).
+const uint RT_GB_SHARE_LAMP_NORMAL = 4u;
+// A character's or a creature's body: a smooth surface drawn by its
+// interpolated normal over low-poly faces. The trace lights it by that
+// normal alone and never takes one of its faces turned up for a floor
+// (rt_trace's smoothBody).
+const uint RT_GB_SHARE_SMOOTH = 8u;
+// Set by rt_prepare alone, never in the G-buffer: a room's baked colour
+// (RT_GB_BAKED with RT_GB_INTERIOR), which the sun through a door or a gap in
+// the roof lights by the trace's own visibility (rt_apply's room sun) and which
+// no shadow map is laid over - an interior group binds the blank one.
+// rt_trace's sun rays meet the units there.
+const uint RT_GB_SHARE_ROOM = 16u;
+
+vec2 rtOctEncode(vec3 n) {
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    vec2 e = n.xy;
+    if (n.z < 0.0) e = (1.0 - abs(n.yx)) * vec2(e.x >= 0.0 ? 1.0 : -1.0, e.y >= 0.0 ? 1.0 : -1.0);
+    return e;
+}
+
+vec3 rtOctDecode(vec2 e) {
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    return normalize(n);
+}
+
+// What a surface knows of how its colour depends on the traced terms, in the
+// colour's own units (after the stages and the fog).
+struct RtSurface {
+    vec3 normal;   // the normal it is lit by
+    float map;     // the shadow map's light it was drawn with
+    uint flags;
+    vec3 g;        // G
+    vec3 occY;     // Y
+    vec3 occE;     // E
+    vec3 kp;       // Kp
+    float outside; // RT_GB_TRANSITION: the outside pass's share of G
+    // Not a transition: bit 0 for a building's baked colour - an interior
+    // group's baked pass, an interior doodad's - which the building's own
+    // lights shade only from their storey (rt_light_storey.hpp, rt_trace);
+    // bit 1 (RT_GB_SHARE_TERRAIN) for the ground, whose smooth normal the
+    // lamps light it by (rt_trace).
+    uint storeyBound;
+};
+
+// Nothing traced applies: the colour is left as it is.
+RtSurface rtSurfaceNone() {
+    return RtSurface(vec3(0.0, 0.0, 1.0), 1.0, 0u, vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), 1.0, 0u);
+}
+
+// The occlusion's part of a light the Diffuse programs clamp,
+// min(cap, a * ao + d): its slope and what the cap cuts off with ao at 1.
+// The rest of the chain scales both (rtSurfaceScale).
+void rtSurfaceOcclusion(inout RtSurface s, vec3 a, vec3 d, vec3 cap) {
+    s.occY = a;
+    s.occE = max(a + d - cap, vec3(0.0));
+}
+
+// Everything after the light - the texture stages, a pass's doubling, the
+// fog's share - multiplies G, Y, E and Kp alike.
+void rtSurfaceScale(inout RtSurface s, vec3 m) {
+    s.g *= m;
+    s.occY *= m;
+    s.occE *= m;
+    s.kp *= m;
+}
+
+// Two surfaces drawn as one, a * t + b * (1 - t) - a WMO transition batch's
+// outside pass a and inside pass b. The traced terms scale each pass's share
+// on its own: the sun's shade the outside pass's (if it is shadowed), the
+// baked shade and the room's light the inside pass's (if it is baked light).
+// Taken together under one shade, the sun the trace finds blocked indoors
+// darkened the inside pass's baked colour as well, and with the room's own
+// light over it the floor at a door went black. G's outside share goes with
+// it (RtSurface::outside).
+RtSurface rtSurfaceMix(RtSurface a, RtSurface b, float t) {
+    RtSurface s = b;
+    s.flags = RT_GB_VALID | RT_GB_TRANSITION | (a.flags & RT_GB_SUN) |
+              (b.flags & (RT_GB_BAKED | RT_GB_INTERIOR));
+    vec3 ga = a.g * t;
+    vec3 gb = b.g * (1.0 - t);
+    float la = max(ga.r, max(ga.g, ga.b));
+    float lb = max(gb.r, max(gb.g, gb.b));
+    s.outside = la + lb > 1e-6 ? la / (la + lb) : t;
+    s.storeyBound = 0u;  // the share takes its bits: every light shades it
+    s.g = mix(b.g, a.g, t);
+    s.occY = mix(b.occY, a.occY, t);
+    s.occE = mix(b.occE, a.occE, t);
+    s.kp = mix(b.kp, a.kp, t);
+    return s;
+}
+
+uint rtByte(float v) { return uint(clamp(v, 0.0, 1.0) * 255.0 + 0.5); }
+uint rtBits5(float v) { return uint(clamp(v, 0.0, 1.0) * 31.0 + 0.5); }
+uint rtBits6(float v) { return uint(clamp(v, 0.0, 1.0) * 63.0 + 0.5); }
+uint rtBits10(float v) { return uint(clamp(v, 0.0, 1.0) * 1023.0 + 0.5); }
+
+// The two targets for a surface whose colour came out as c0.
+void rtSurfacePack(RtSurface s, vec3 c0, out vec4 gb0, out vec4 gb1) {
+    vec2 oct = rtOctEncode(s.normal) * 0.5 + 0.5;
+    vec3 inv = vec3(c0.r > 1e-5 ? 1.0 / c0.r : 0.0, c0.g > 1e-5 ? 1.0 / c0.g : 0.0,
+                    c0.b > 1e-5 ? 1.0 / c0.b : 0.0);
+    vec3 g = s.g * inv;
+    vec3 occ = max(s.occY - s.occE, vec3(0.0)) * inv;
+    vec3 knee = vec3(s.occY.r > 1e-6 ? s.occE.r / s.occY.r : 1.0,
+                     s.occY.g > 1e-6 ? s.occE.g / s.occY.g : 1.0,
+                     s.occY.b > 1e-6 ? s.occE.b / s.occY.b : 1.0);
+    vec3 kp = s.kp * 0.5;
+    uint f = (s.flags & RT_GB_TRANSITION) != 0u ? rtBits6(s.outside) : (s.storeyBound & 15u);
+    uint w0 = rtBits10(oct.x) | (rtBits5(knee.r) << 10) | ((f & 1u) << 15);
+    uint w1 = rtBits10(oct.y) | (rtBits5(knee.g) << 10) | (((f >> 1) & 1u) << 15);
+    uint w2 = rtByte(s.map) | ((s.flags & 127u) << 8) | (((f >> 2) & 1u) << 15);
+    uint w3 = rtByte(g.r) | (rtByte(g.g) << 8);
+    uint w4 = rtByte(g.b) | (rtByte(occ.r) << 8);
+    uint w5 = rtByte(occ.g) | (rtByte(occ.b) << 8);
+    uint w6 = rtByte(kp.r) | (rtByte(kp.g) << 8);
+    uint w7 = rtByte(kp.b) | (rtBits5(knee.b) << 8) | ((f >> 3) << 13);
+    gb0 = vec4(w0, w1, w2, w3) / 65535.0;
+    gb1 = vec4(w4, w5, w6, w7) / 65535.0;
+}
+
+// The same, read back, relative to C0.
+struct RtGbuf {
+    vec3 normal;
+    float map;
+    uint flags;
+    vec3 g;      // G / C0
+    vec3 occ;    // (Y - E) / C0
+    vec3 knee;   // E / Y
+    vec3 kp;     // Kp
+    float outside;  // RT_GB_TRANSITION: the outside pass's share of G
+    uint storeyBound;  // otherwise: RtSurface::storeyBound
+};
+
+uvec4 rtWords(vec4 v) { return uvec4(v * 65535.0 + 0.5); }
+float rtUnbyte(uint w, uint shift) { return float((w >> shift) & 255u) / 255.0; }
+
+uint rtGbufFlags(vec4 gb0) { return (rtWords(gb0).z >> 8) & 127u; }
+
+// The six bits of the outside share, or of storeyBound.
+uint rtGbufShareBits(uvec4 a, uvec4 b) {
+    return ((a.x >> 15) & 1u) | (((a.y >> 15) & 1u) << 1) | (((a.z >> 15) & 1u) << 2) | (((b.w >> 13) & 7u) << 3);
+}
+
+// RtSurface::storeyBound; 0 for a transition batch.
+uint rtGbufStoreyBound(vec4 gb0, vec4 gb1) {
+    uvec4 a = rtWords(gb0);
+    if ((((a.z >> 8) & 127u) & RT_GB_TRANSITION) != 0u) return 0u;
+    return rtGbufShareBits(a, rtWords(gb1));
+}
+
+// The normal the surface is lit by.
+vec3 rtGbufShadingNormal(vec4 gb0) {
+    uvec4 a = rtWords(gb0);
+    vec2 oct = vec2(float(a.x & 1023u), float(a.y & 1023u)) / 1023.0 * 2.0 - 1.0;
+    return rtOctDecode(oct);
+}
+
+RtGbuf rtGbufUnpack(vec4 gb0, vec4 gb1) {
+    uvec4 a = rtWords(gb0);
+    uvec4 b = rtWords(gb1);
+    RtGbuf r;
+    r.normal = rtGbufShadingNormal(gb0);
+    r.knee = vec3(float((a.x >> 10) & 31u), float((a.y >> 10) & 31u), float((b.w >> 8) & 31u)) / 31.0;
+    r.map = rtUnbyte(a.z, 0u);
+    r.flags = (a.z >> 8) & 127u;
+    uint share = rtGbufShareBits(a, b);
+    r.outside = float(share) / 63.0;
+    r.storeyBound = (r.flags & RT_GB_TRANSITION) != 0u ? 0u : share;
+    r.g = vec3(rtUnbyte(a.w, 0u), rtUnbyte(a.w, 8u), rtUnbyte(b.x, 0u));
+    r.occ = vec3(rtUnbyte(b.x, 8u), rtUnbyte(b.y, 0u), rtUnbyte(b.y, 8u));
+    r.kp = vec3(rtUnbyte(b.z, 0u), rtUnbyte(b.z, 8u), rtUnbyte(b.w, 0u)) * 2.0;
+    return r;
+}
+
+// The normal a room's baked colour is lit by, for the traced lamps' N.L: its
+// face's, with the surface bumps' tilt (the shading normal less the vertex
+// normal) laid on it. An interior's vertex normals (MONR) are smoothed with
+// the walls they meet: on Undercity's Trade Quarter floor they lean 50 to
+// 65 degrees off the face, and the shop lanterns, hung five yards over that
+// floor, came in so low that N.L went to nothing over whole patches of it -
+// a dark field with a hard edge in front of the barber, which the room's
+// shade (rtInteriorShade) took for a corner no lamp reaches. The client
+// lights these colours by no normal at all (the MOHD ambient pass), so the
+// smoothing was never meant to light by. Mirrored in rt_gbuffer_pack.hpp
+// (faceBasedNormal).
+vec3 rtFaceBasedNormal(vec3 face, vec3 vertexNormal, vec3 shading) {
+    vec3 n = face + (shading - vertexNormal);
+    return dot(n, n) > 1e-8 ? normalize(n) : face;
+}
+
+// How far a normal may lean from its face before the lamps light by the
+// face's instead: all of its own within 15 degrees, none of it past 35, a
+// smooth blend between. One rule for both places it is applied - a room's
+// baked colour in the G-buffer (rtInteriorLampNormal) and every other
+// surface in rt_trace (lightN) - so the two cannot drift apart. Mirrored in
+// rt_gbuffer_pack.hpp (normalAgreement). The two angles are the Ray Tracing
+// page's "Normal blend" sliders, as cosines (rt_normal_blend.hpp): x the
+// near one, y the far one; RT_NORMAL_AGREE_* are their defaults, for a block
+// nothing filled in.
+const float RT_NORMAL_AGREE_NEAR = 0.7660;  // cos 40 degrees (T660; was 30)
+const float RT_NORMAL_AGREE_FAR = 0.6428;  // cos 50 degrees
+//
+// Only a floor's, though - a face turned up (RT_NORMAL_FLOOR_Z) whose normal
+// leans down from it, toward the walls it was smoothed with, as the
+// barber's floor's does. A wall, a vault or a cave's rock is genuinely
+// curved where its normals lean off its faces: lit by the faces, a low-poly
+// cave (Thunder Bluff's Pools of Vision, its mushrooms' and pool's light)
+// showed its every triangle as a hard facet of light and shade.
+const float RT_NORMAL_FLOOR_Z = 0.7;
+float rtNormalAgreement(vec3 face, vec3 n, vec2 cosines) {
+    if (face.z < RT_NORMAL_FLOOR_Z || n.z >= face.z) return 1.0;
+    return smoothstep(cosines.y, cosines.x, dot(face, n));
+}
+
+// The normal a room's baked colour (RT_GB_INTERIOR) takes the traced lamps
+// by: its own, bumps and all, where its vertex normal lies within 15 degrees
+// of the face - a round pillar, a vault, an arch stay smooth - and the
+// face's with the bumps on it (rtFaceBasedNormal) past 35, where a floor's
+// MONR normals were smoothed with the walls (the Undercity barber's floor,
+// 50 to 65 degrees off). Resolved here, so rt_trace leaves it as it is
+// (rt_prepare marks it). Mirrored in rt_gbuffer_pack.hpp
+// (interiorLampNormal).
+//
+// Off a floor, its own vertex normal (RT_WALL_BUMP_SHARE of its bumps): the traced lamps light the
+// smooth surface (rtNormalAgreement) and rt_trace measures "behind" and "low
+// over it" by this normal, where a low particle light took every bump of a
+// cave wall's normal map turned from it as black (the Pools of Vision).
+const float RT_WALL_BUMP_SHARE = 0.0;
+vec3 rtInteriorLampNormal(vec3 face, vec3 vertexNormal, vec3 shading, vec2 cosines) {
+    if (face.z < RT_NORMAL_FLOOR_Z || vertexNormal.z >= face.z) {
+        vec3 w = vertexNormal + (shading - vertexNormal) * RT_WALL_BUMP_SHARE;
+        return dot(w, w) > 1e-8 ? normalize(w) : face;
+    }
+    vec3 byFace = rtFaceBasedNormal(face, vertexNormal, shading);
+    // Where its vertex normal is good, that without the bumps, as a wall: a low
+    // lamp took a cave floor's bumps turned from it as black streaks.
+    vec3 n = mix(byFace, vertexNormal, rtNormalAgreement(face, vertexNormal, cosines));
+    return dot(n, n) > 1e-8 ? normalize(n) : face;
+}
+
+// Inside, what a baked colour - an interior's vertex colours, a doodad's MODD
+// colour, a unit's floor colour - is scaled by: base where no point light
+// reaches, all of it where their light (shadowed, every light's, the
+// building's own baked ones included) is fullAt or more, linear between;
+// weighed in by how well the pixel found its own traced result, so where it
+// found none the colour is as painted. The painters lit every room evenly
+// from its lamps, which the client shows the same everywhere; this lets
+// the corners away from them fall dark and the places by them stay as
+// painted. Mirrored in rt_gbuffer_pack.hpp (interiorShade).
+// The light eases into full (lit (2 - lit)): taken linearly, a strong lamp's
+// light crossed fullAt near the end of its reach, and the room's colour
+// jumped there along an arc.
+// The most light the traced lights may add to a place (the Debug Lights
+// "Maximum light"; 0 or less: no limit): the sum of every point light, glow
+// and lava patch reaching it, in linear light, scaled whole so its brightest
+// channel is the cap - the hue kept, not each channel cut. Mirrored in
+// rt_gbuffer_pack.hpp (capLight).
+vec3 rtCapLight(vec3 light, float cap) {
+    float m = max(light.r, max(light.g, light.b));
+    return cap > 0.0 && m > cap ? light * (cap / m) : light;
+}
+
+float rtInteriorShade(vec3 pointLight, float weight, float base, float fullAt) {
+    float l = max(pointLight.r, max(pointLight.g, pointLight.b));
+    float lit = clamp(l / max(fullAt, 1e-3), 0.0, 1.0);
+    lit = lit * (2.0 - lit);
+    return mix(1.0, base + (1.0 - base) * lit, clamp(weight, 0.0, 1.0));
+}
+
+// How much of a baked colour the building's own lamps' shadows take, before
+// the Debug Graphics strength: their share of the colour, baked / (baked +
+// the rest of the bake, taken as half a lamp's worth), times the part of the
+// light that the trace finds blocked. Taken as min(baked, 1) as it was, a
+// strong lamp counted as the whole of the colour until the end of its reach,
+// and the shadow of a wall it shines past ended in a hard arc there.
+const float RT_BAKE_REST = 0.5;
+float rtBakedDarkness(float baked, float vis) {
+    baked = max(baked, 0.0);
+    return baked / (baked + RT_BAKE_REST) * (1.0 - vis);
+}
+
+// What the occlusion ao takes of C0, as a fraction of it: occ, the most it
+// can take (ao 0), once 1 - ao passes the knee.
+vec3 rtOcclusionLoss(RtGbuf s, float ao) {
+    vec3 x = vec3(1.0 - ao);
+    vec3 span = max(vec3(1.0) - s.knee, vec3(1e-3));
+    return s.occ * clamp((x - s.knee) / span, vec3(0.0), vec3(1.0));
+}

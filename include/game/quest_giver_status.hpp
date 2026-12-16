@@ -5,8 +5,8 @@
 ///
 /// The values are DIALOG_STATUS_* from the server's QuestDef.h and there are
 /// eleven of them. This client named six, and two of those it named wrongly:
-/// 7 was called "available, low level" when the server means available-with-
-/// reputation, and low-level-available is 2 - a value nothing here had a name
+/// 7 was called "available, low level" when the server means a repeatable
+/// quest available, and low-level-available is 2 - a value nothing here had a name
 /// for at all.
 ///
 /// A status with no name matched no branch in any of the four places that draw
@@ -15,8 +15,8 @@
 /// mark off the minimap - so the mark simply stopped appearing over exactly
 /// the NPCs a player has most of by mid-level, and appeared over the rest.
 ///
-/// Four places mapped the status to a symbol and a colour, and they are one
-/// mapping: the nameplate, the target frame, the focus frame and the minimap.
+/// Three places mapped the status to a symbol and a colour, and they are one
+/// mapping: the nameplate, the target frame and the focus frame.
 
 #include <cstdint>
 
@@ -42,36 +42,66 @@ struct QuestGiverMarker {
     const char* symbol = nullptr;  ///< "!", "?", or null to draw nothing
     bool dim = false;              ///< grey rather than gold
     const char* tooltip = nullptr;
-    /// Whether this also earns a dot on the minimap. Status 9 is the one that
-    /// does not, which is the only thing separating it from 10.
-    bool onMinimap = false;
 };
 
-/// One mapping, so the nameplate and the minimap cannot disagree about what an
-/// NPC is offering.
+/// One mapping, for the nameplate, the target frame and the focus frame. The
+/// minimap's blip is a different table (minimap_blips::questGiverIcon).
 inline QuestGiverMarker questGiverMarker(QuestGiverStatus status) {
     switch (status) {
         case QuestGiverStatus::AVAILABLE:
         case QuestGiverStatus::AVAILABLE_REP:
-            return {.symbol = "!", .dim = false, .tooltip = "Has a quest available", .onMinimap = true};
+            return {.symbol = "!", .dim = false, .tooltip = "Has a quest available"};
         case QuestGiverStatus::LOW_LEVEL_AVAILABLE:
         case QuestGiverStatus::LOW_LEVEL_AVAILABLE_REP:
-            return {.symbol = "!", .dim = true, .tooltip = "Has a low-level quest available", .onMinimap = true};
+            return {.symbol = "!", .dim = true, .tooltip = "Has a low-level quest available"};
         case QuestGiverStatus::REWARD:
         case QuestGiverStatus::REWARD_REP:
-            return {.symbol = "?", .dim = false, .tooltip = "Quest ready to turn in", .onMinimap = true};
-        // The same mark, and deliberately not on the minimap.
+            return {.symbol = "?", .dim = false, .tooltip = "Quest ready to turn in"};
+        // The same mark as 10.
         case QuestGiverStatus::REWARD2:
-            return {.symbol = "?", .dim = false, .tooltip = "Quest ready to turn in", .onMinimap = false};
+            return {.symbol = "?", .dim = false, .tooltip = "Quest ready to turn in"};
         case QuestGiverStatus::LOW_LEVEL_REWARD_REP:
-            return {.symbol = "?", .dim = true, .tooltip = "Quest ready to turn in", .onMinimap = true};
+            return {.symbol = "?", .dim = true, .tooltip = "Quest ready to turn in"};
         case QuestGiverStatus::INCOMPLETE:
-            return {.symbol = "?", .dim = true, .tooltip = "Quest in progress", .onMinimap = true};
+            return {.symbol = "?", .dim = true, .tooltip = "Quest in progress"};
         case QuestGiverStatus::NONE:
         case QuestGiverStatus::UNAVAILABLE:
             break;
     }
     return {};
+}
+
+/// The model hung over a questgiver's head: the status picks a row, which names
+/// a model in the table - the TalkToMe set under Interface\Buttons, each drawn
+/// at scale 1. Yellow for an ordinary quest, blue for a repeatable one (the
+/// _REP statuses), grey for one you cannot take yet or have not finished. The
+/// low-level statuses get their mark only while the minimap tracks trivial
+/// quests. Where that gives nothing, the green one over a flight master whose
+/// node is not known (SMSG_TAXINODE_STATUS). Null for none. The client names
+/// the .mdx and loads the .m2.
+inline const char* questGiverMarkerModel(QuestGiverStatus status, bool trackingTrivialQuests,
+                                         bool taxiNodeUnknown = false) {
+    constexpr const char* kYellowBang = "Interface\\Buttons\\TalkToMe.m2";
+    constexpr const char* kYellowQuestion = "Interface\\Buttons\\TalkToMeQuestionMark.m2";
+    constexpr const char* kBlueBang = "Interface\\Buttons\\TalkToMeBlue.m2";
+    constexpr const char* kBlueQuestion = "Interface\\Buttons\\TalkToMeQuestion_LTBlue.m2";
+    constexpr const char* kGreyBang = "Interface\\Buttons\\TalkToMeGrey.m2";
+    constexpr const char* kGreyQuestion = "Interface\\Buttons\\TalkToMeQuestion_Grey.m2";
+    const char* const others = taxiNodeUnknown ? "Interface\\Buttons\\TalkToMeGreen.m2" : nullptr;
+    switch (status) {
+        case QuestGiverStatus::UNAVAILABLE:             return kGreyBang;
+        case QuestGiverStatus::LOW_LEVEL_AVAILABLE:     return trackingTrivialQuests ? kYellowBang : others;
+        case QuestGiverStatus::LOW_LEVEL_REWARD_REP:    return trackingTrivialQuests ? kBlueQuestion : others;
+        case QuestGiverStatus::LOW_LEVEL_AVAILABLE_REP: return trackingTrivialQuests ? kBlueBang : others;
+        case QuestGiverStatus::INCOMPLETE:              return kGreyQuestion;
+        case QuestGiverStatus::REWARD_REP:              return kBlueQuestion;
+        case QuestGiverStatus::AVAILABLE_REP:           return kBlueBang;
+        case QuestGiverStatus::AVAILABLE:               return kYellowBang;
+        case QuestGiverStatus::REWARD2:
+        case QuestGiverStatus::REWARD:                  return kYellowQuestion;
+        case QuestGiverStatus::NONE:                    break;
+    }
+    return others;
 }
 
 }  // namespace wowee::game

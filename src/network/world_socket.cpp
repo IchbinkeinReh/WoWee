@@ -2,64 +2,40 @@
 #include "core/env_flag.hpp"
 #include "network/packet.hpp"
 #include "network/net_platform.hpp"
+#include "network/wire_format.hpp"
 #include "game/opcode_table.hpp"
 #include "auth/crypto.hpp"
 #include "core/logger.hpp"
 #include "core/profiler.hpp"
+#include "core/frame_profiler.hpp"
+#include "mcp/gate.hpp"
 #include <iomanip>
 #include <sstream>
 #include <cstdio>
 #include <fstream>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <iterator>
 #include <chrono>
 #include <thread>
 
 namespace {
 constexpr size_t kMaxReceiveBufferBytes = 8 * 1024 * 1024;
-// Per-frame packet budgets prevent a burst of server data from starving the
-// render loop. Tunable via env vars for debugging heavy-traffic scenarios
-// (e.g. SMSG_UPDATE_OBJECT floods on login to crowded zones).
-constexpr int kDefaultMaxParsedPacketsPerUpdate = 64;
-constexpr int kAbsoluteMaxParsedPacketsPerUpdate = 220;
-constexpr int kMinParsedPacketsPerUpdate = 8;
-constexpr int kDefaultMaxPacketCallbacksPerUpdate = 48;
-constexpr int kAbsoluteMaxPacketCallbacksPerUpdate = 64;
-constexpr int kMinPacketCallbacksPerUpdate = 1;
 constexpr int kMaxRecvCallsPerUpdate = 64;
 constexpr size_t kMaxRecvBytesPerUpdate = 512 * 1024;
-constexpr size_t kMaxQueuedPacketCallbacks = 4096;
+// Parsed packets the main thread has not taken yet. At this many the pump
+// stops reading the socket rather than going on queueing (see pumpNetworkIO),
+// so it bounds memory without throwing a session away.
+constexpr size_t kMaxQueuedPacketCallbacks = 65536;
 constexpr int kAsyncPumpSleepMs = 2;
 constexpr size_t kRecentPacketHistoryLimit = 96;
+// Parsed bytes left at the front of the receive buffer before they are moved
+// out, so a steady trickle does not memmove the buffer every update.
+constexpr size_t kCompactAfterReadBytes = 64 * 1024;
+// WotLK's RC4 header cipher throws away this much keystream before first use.
+constexpr size_t kRc4KeystreamDropBytes = 1024;
 constexpr auto kRecentPacketHistoryWindow = std::chrono::seconds(15);
-
-inline int parsedPacketsBudgetPerUpdate() {
-    static int budget = []() {
-        const char* raw = std::getenv("WOWEE_NET_MAX_PARSED_PACKETS");
-        if (!raw || !*raw) return kDefaultMaxParsedPacketsPerUpdate;
-        char* end = nullptr;
-        long parsed = std::strtol(raw, &end, 10);
-        if (end == raw) return kDefaultMaxParsedPacketsPerUpdate;
-        if (parsed < kMinParsedPacketsPerUpdate) return kMinParsedPacketsPerUpdate;
-        if (parsed > kAbsoluteMaxParsedPacketsPerUpdate) return kAbsoluteMaxParsedPacketsPerUpdate;
-        return static_cast<int>(parsed);
-    }();
-    return budget;
-}
-
-inline int packetCallbacksBudgetPerUpdate() {
-    static int budget = []() {
-        const char* raw = std::getenv("WOWEE_NET_MAX_PACKET_CALLBACKS");
-        if (!raw || !*raw) return kDefaultMaxPacketCallbacksPerUpdate;
-        char* end = nullptr;
-        long parsed = std::strtol(raw, &end, 10);
-        if (end == raw) return kDefaultMaxPacketCallbacksPerUpdate;
-        if (parsed < kMinPacketCallbacksPerUpdate) return kMinPacketCallbacksPerUpdate;
-        if (parsed > kAbsoluteMaxPacketCallbacksPerUpdate) return kAbsoluteMaxPacketCallbacksPerUpdate;
-        return static_cast<int>(parsed);
-    }();
-    return budget;
-}
 
 inline bool isLoginPipelineSmsg(uint16_t opcode) {
     switch (opcode) {
@@ -130,9 +106,7 @@ WorldSocket::WorldSocket() {
     }
     LOG_INFO("WorldSocket net opts: fast_recv_append=", useFastRecvAppend_ ? "on" : "off",
              " async_pump=", useAsyncPump_ ? "on" : "off",
-             " parse_scratch=", useParseScratchQueue_ ? "on" : "off",
-             " max_parsed_packets=", parsedPacketsBudgetPerUpdate(),
-             " max_packet_callbacks=", packetCallbacksBudgetPerUpdate());
+             " parse_scratch=", useParseScratchQueue_ ? "on" : "off");
 }
 
 WorldSocket::~WorldSocket() {
@@ -215,6 +189,8 @@ void WorldSocket::disconnect() {
         receiveReadOffset_ = 0;
         parsedPacketsScratch_.clear();
         headerBytesDecrypted = 0;
+        parseDeferred_ = false;
+        callbackQueueFullLogged_ = false;
         packetTraceStart_ = {};
         packetTraceUntil_ = {};
         packetTraceReason_.clear();
@@ -248,6 +224,20 @@ void WorldSocket::closeSocketNoJoin() {
 }
 
 void WorldSocket::recordRecentPacket(bool outbound, uint16_t opcode, uint16_t payloadLen) {
+    // Every packet's opcode and size at info level, for a trace without the
+    // whole debug log (tester's wish): WOWEE_PACKET_LOG=1. Names and sizes
+    // only - what is in them stays out of the log.
+    // Sends (TX) and receives (RX) alike; the session's authentication
+    // packets (CMSG_AUTH_SESSION, SMSG_AUTH_CHALLENGE / _RESPONSE) are never
+    // named in it, not even by opcode.
+    static const bool kPacketLog = core::envFlagEnabled("WOWEE_PACKET_LOG", false);
+    // 0x1EC-0x1EE are those three on the 3.3.5a wire, also before an opcode
+    // table is active.
+    if (kPacketLog && !(opcode >= 0x1EC && opcode <= 0x1EE) &&
+        std::strstr(opcodeNameForTrace(opcode), "_AUTH_") == nullptr) {
+        LOG_INFO("WS ", outbound ? "TX" : "RX", " opcode=0x", std::hex, opcode, std::dec,
+                 " logical=", opcodeNameForTrace(opcode), " payload=", payloadLen);
+    }
     const auto now = std::chrono::steady_clock::now();
     recentPacketHistory_.push_back(RecentPacketTrace{now, outbound, opcode, payloadLen});
     while (!recentPacketHistory_.empty() &&
@@ -279,6 +269,8 @@ void WorldSocket::dumpRecentPacketHistoryLocked(const char* reason, size_t buffe
 }
 
 void WorldSocket::send(const Packet& packet) {
+    // What the MCP server set off and may not (mcp/send_guard.hpp).
+    if (!mcp::gate::sendAllowed(packet.getOpcode(), packet.getData())) return;
     static const bool kLogCharCreatePayload = core::envFlagEnabled("WOWEE_NET_LOG_CHAR_CREATE", false);
     static const bool kLogSwapItemPackets = core::envFlagEnabled("WOWEE_NET_LOG_SWAP_ITEM", false);
     std::lock_guard<std::mutex> lock(ioMutex_);
@@ -361,35 +353,20 @@ void WorldSocket::send(const Packet& packet) {
                   " reason='", packetTraceReason_, "'");
     }
 
-    // WotLK 3.3.5 CMSG header (6 bytes total):
-    // - size (2 bytes, big-endian) = payloadLen + 4 (opcode is 4 bytes for CMSG)
-    // - opcode (4 bytes, little-endian)
-    // Note: Client-to-server uses 4-byte opcode, server-to-client uses 2-byte
-    uint16_t sizeField = payloadLen + 4;
+    // CMSG header: big-endian size (counting the 4-byte opcode), then the
+    // opcode widened to 4 bytes - the server sends only 2 (see wire_format.hpp).
+    const auto header = wire::encodeClientHeader(opcode, payloadLen);
 
     std::vector<uint8_t> sendData;
-    sendData.reserve(6 + payloadLen);
+    sendData.reserve(wire::kClientHeaderBytes + payloadLen);
+    sendData.insert(sendData.end(), header.begin(), header.end());
 
-    // Size (2 bytes, big-endian)
-    uint8_t size_hi = (sizeField >> 8) & 0xFF;
-    uint8_t size_lo = sizeField & 0xFF;
-    sendData.push_back(size_hi);
-    sendData.push_back(size_lo);
-
-    // Opcode (4 bytes, little-endian)
-    sendData.push_back(opcode & 0xFF);
-    sendData.push_back((opcode >> 8) & 0xFF);
-    sendData.push_back(0);  // High bytes are 0 for all WoW opcodes
-    sendData.push_back(0);
-
-    // Debug logging disabled - too spammy
-
-    // Encrypt header if encryption is enabled (all 6 bytes)
+    // Encrypt the header if encryption is enabled (all of it, opcode included)
     if (encryptionEnabled) {
         if (useVanillaCrypt) {
-            vanillaCrypt.encrypt(sendData.data(), 6);
+            vanillaCrypt.encrypt(sendData.data(), wire::kClientHeaderBytes);
         } else {
-            encryptCipher.process(sendData.data(), 6);
+            encryptCipher.process(sendData.data(), wire::kClientHeaderBytes);
         }
     }
 
@@ -434,6 +411,7 @@ void WorldSocket::send(const Packet& packet) {
 
 void WorldSocket::update() {
     ZoneScopedN("WorldSocket::update");
+    WOWEE_PROFILE_SCOPE("network: world socket", Cpu);
     if (!useAsyncPump_) {
         pumpNetworkIO();
     }
@@ -492,15 +470,45 @@ void WorldSocket::pumpNetworkIO() {
         receiveReadOffset_ = 0;
     };
 
+    // Backpressure. The main thread takes packets only between its frames, and
+    // a world load holds it for as long as the load takes - a cold one into
+    // Silvermoon ran 35 seconds - while the server goes on sending. Queueing
+    // all of that overflowed the callback queue, and the overflow disconnected
+    // the session. A full queue now stops the reading instead: what is
+    // unread waits in the kernel, TCP's window holds the server, and nothing
+    // is lost. The reading picks up once the main thread has taken some.
+    size_t queuedCallbacks = 0;
+    {
+        std::lock_guard<std::mutex> callbackLock(callbackMutex_);
+        queuedCallbacks = pendingPacketCallbacks_.size();
+    }
+    if (queuedCallbacks >= kMaxQueuedPacketCallbacks) {
+        if (!callbackQueueFullLogged_) {
+            callbackQueueFullLogged_ = true;
+            LOG_WARNING("World socket callback queue full (", queuedCallbacks,
+                        " packets the main thread has not taken) - reading paused until it catches up");
+        }
+        return;
+    }
+    // Said again only after the queue has properly drained: while the main
+    // thread works off a backlog the queue touches full every few frames.
+    if (queuedCallbacks < kMaxQueuedPacketCallbacks / 2) callbackQueueFullLogged_ = false;
+    const size_t callbackRoom = kMaxQueuedPacketCallbacks - queuedCallbacks;
+
     // Drain the socket. Some servers send an auth response and immediately close; a single recv()
     // may read the response, and a subsequent recv() can return 0 (FIN). If we disconnect right
     // away we lose the buffered response and the UI ends up with a generic "no characters" symptom.
+    //
+    // Not while a recv budget's worth is still waiting to be parsed: with the
+    // parse held to the queue's room, reading on would only move the backlog
+    // from the kernel into the receive buffer until that overflowed.
     bool sawClose = false;
     bool receivedAny = false;
     size_t bytesReadThisTick = 0;
     int readOps = 0;
     while (connected && readOps < kMaxRecvCallsPerUpdate &&
-           bytesReadThisTick < kMaxRecvBytesPerUpdate) {
+           bytesReadThisTick < kMaxRecvBytesPerUpdate &&
+           bufferedBytes() < kMaxRecvBytesPerUpdate) {
         uint8_t buffer[4096];
         ssize_t received = net::portableRecv(sockfd, buffer, sizeof(buffer));
 
@@ -584,19 +592,22 @@ void WorldSocket::pumpNetworkIO() {
         return;
     }
 
-    if (receivedAny) {
+    // Parsed also with nothing new read when the last parse stopped short of
+    // complete packets: once reading has paused, nothing new arrives to start
+    // it again, and those packets would wait on the server's next one.
+    if (receivedAny || parseDeferred_) {
         const bool debugLog = core::Logger::getInstance().shouldLog(core::LogLevel::DEBUG);
-        if (debugLog) {
+        if (debugLog && receivedAny) {
             LOG_DEBUG("World socket read ", bytesReadThisTick, " bytes in ", readOps,
                       " recv call(s), buffered=", bufferedBytes());
         }
         // Hex dump received bytes for auth debugging (debug-only to avoid per-frame string work)
-        if (debugLog && bytesReadThisTick <= 128) {
+        if (debugLog && receivedAny && bytesReadThisTick <= 128) {
             LOG_DEBUG("World socket raw bytes: ",
                       core::toHexString(receiveBuffer.data() + receiveReadOffset_,
                                         receiveBuffer.size() - receiveReadOffset_, true));
         }
-        tryParsePackets();
+        tryParsePackets(callbackRoom);
         if (debugLog && connected && bufferedBytes() > 0) {
             LOG_DEBUG("World socket parse left ", bufferedBytes(),
                      " bytes buffered (awaiting complete packet)");
@@ -617,8 +628,9 @@ void WorldSocket::pumpNetworkIO() {
     }
 }
 
-void WorldSocket::tryParsePackets() {
-    // World server packets have 4-byte incoming header: size(2) + opcode(2)
+void WorldSocket::tryParsePackets(size_t callbackRoom) {
+    // World server packets have a 4-byte header: size(2, BE) + opcode(2, LE)
+    parseDeferred_ = false;
     int parsedThisTick = 0;
     size_t parseOffset = receiveReadOffset_;
     size_t localHeaderBytesDecrypted = headerBytesDecrypted;
@@ -637,29 +649,43 @@ void WorldSocket::tryParsePackets() {
     } else {
         parsedPacketsLocal.reserve(32);
     }
-    const int maxParsedThisTick = parsedPacketsBudgetPerUpdate();
-    while ((receiveBuffer.size() - parseOffset) >= 4 && parsedThisTick < maxParsedThisTick) {
-        uint8_t rawHeader[4] = {0, 0, 0, 0};
-        std::memcpy(rawHeader, receiveBuffer.data() + parseOffset, 4);
+    // No more than the callback queue has room for, so it never passes its
+    // bound; the rest stays in the receive buffer for the next tick.
+    const int maxParsedThisTick = static_cast<int>(callbackRoom);
+    while ((receiveBuffer.size() - parseOffset) >= wire::kServerHeaderBytes &&
+           parsedThisTick < maxParsedThisTick) {
+        // The header as it came off the wire, kept for the desync logs below.
+        std::array<uint8_t, wire::kServerHeaderBytes> rawHeader{};
+        std::memcpy(rawHeader.data(), &receiveBuffer[parseOffset], rawHeader.size());
 
         // Decrypt header bytes in-place if encryption is enabled
         // Only decrypt bytes we haven't already decrypted
-        if (encryptionEnabled && localHeaderBytesDecrypted < 4) {
-            size_t toDecrypt = 4 - localHeaderBytesDecrypted;
+        auto decryptHeaderUpTo = [&](size_t headerBytes) {
+            if (!encryptionEnabled || localHeaderBytesDecrypted >= headerBytes) return;
+            uint8_t* stillEncrypted = &receiveBuffer[parseOffset + localHeaderBytesDecrypted];
+            const size_t toDecrypt = headerBytes - localHeaderBytesDecrypted;
             if (useVanillaCrypt) {
-                vanillaCrypt.decrypt(receiveBuffer.data() + parseOffset + localHeaderBytesDecrypted, toDecrypt);
+                vanillaCrypt.decrypt(stillEncrypted, toDecrypt);
             } else {
-                decryptCipher.process(receiveBuffer.data() + parseOffset + localHeaderBytesDecrypted, toDecrypt);
+                decryptCipher.process(stillEncrypted, toDecrypt);
             }
-            localHeaderBytesDecrypted = 4;
+            localHeaderBytesDecrypted = headerBytes;
+        };
+        decryptHeaderUpTo(wire::kServerHeaderBytes);
+
+        // A large packet's header is a byte longer; its first byte says so.
+        // Wait for that byte the way a short payload is waited for - the four
+        // already decrypted stay so in the buffer.
+        if (wire::isLargeServerHeader(receiveBuffer[parseOffset])) {
+            if ((receiveBuffer.size() - parseOffset) < wire::kLargeServerHeaderBytes) break;
+            decryptHeaderUpTo(wire::kLargeServerHeaderBytes);
         }
 
-        // Parse header (now decrypted in-place).
-        // Size: 2 bytes big-endian. For world packets, this includes opcode bytes.
-        uint16_t size = (receiveBuffer[parseOffset + 0] << 8) | receiveBuffer[parseOffset + 1];
-        // Opcode: 2 bytes little-endian.
-        uint16_t opcode = receiveBuffer[parseOffset + 2] | (receiveBuffer[parseOffset + 3] << 8);
-        if (size < 2) {
+        // Parse header (now decrypted in-place). The size counts the opcode.
+        const wire::ServerHeaderAny header = wire::decodeServerHeaderAny(receiveBuffer, parseOffset);
+        const uint32_t size = header.size;
+        const uint16_t opcode = header.opcode;
+        if (size < wire::kServerOpcodeBytes) {
             LOG_ERROR("World packet framing desync: invalid size=", size,
                       " rawHdr=", std::hex,
                       static_cast<int>(rawHeader[0]), " ",
@@ -670,7 +696,9 @@ void WorldSocket::tryParsePackets() {
             closeSocketNoJoin();
             return;
         }
-        constexpr uint16_t kMaxWorldPacketSize = 0x8000;  // 32KB - allows large guild rosters, auction lists
+        // A short header tops out at 0x7FFF by construction; a large one can
+        // say up to 8 MB, more than any packet a server sends.
+        constexpr uint32_t kMaxWorldPacketSize = 0x400000;
         if (size > kMaxWorldPacketSize) {
             LOG_ERROR("World packet framing desync: oversized packet size=", size,
                       " rawHdr=", std::hex,
@@ -683,8 +711,9 @@ void WorldSocket::tryParsePackets() {
             return;
         }
 
-        const uint16_t payloadLen = size - 2;
-        const size_t totalSize = 4 + payloadLen;
+        const size_t payloadLen = size - wire::kServerOpcodeBytes;
+        const size_t totalSize = header.headerBytes + payloadLen;
+        const size_t payloadStart = parseOffset + header.headerBytes;
 
         if (headerTracePacketsLeft > 0) {
             LOG_INFO("WS HDR TRACE raw=",
@@ -705,13 +734,20 @@ void WorldSocket::tryParsePackets() {
                      " buffered=", (receiveBuffer.size() - parseOffset));
             --headerTracePacketsLeft;
         }
+        if ((receiveBuffer.size() - parseOffset) < totalSize) {
+            // Not enough data yet - header stays decrypted in buffer
+            break;
+        }
+
+        // Logged once the whole packet is here, not once per partial read
+        // (T494).
         if (isLoginPipelineSmsg(opcode)) {
             LOG_INFO("WS RX LOGIN opcode=0x", std::hex, opcode, std::dec,
                      " size=", size, " payload=", payloadLen,
                      " buffered=", (receiveBuffer.size() - parseOffset),
                      " enc=", encryptionEnabled ? "yes" : "no");
         }
-        recordRecentPacket(false, opcode, payloadLen);
+        recordRecentPacket(false, opcode, static_cast<uint16_t>(std::min<size_t>(payloadLen, 0xFFFF)));
         const auto traceNow = std::chrono::steady_clock::now();
         if (packetTraceUntil_ > traceNow) {
             const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -723,17 +759,13 @@ void WorldSocket::tryParsePackets() {
                       " reason='", packetTraceReason_, "'");
         }
 
-        if ((receiveBuffer.size() - parseOffset) < totalSize) {
-            // Not enough data yet - header stays decrypted in buffer
-            break;
-        }
 
         // Extract payload (skip header). Guard allocation failures so malformed
         // streams cannot unwind into application-level OOM crashes.
         try {
             std::vector<uint8_t> packetData(payloadLen);
             if (payloadLen > 0) {
-                std::memcpy(packetData.data(), receiveBuffer.data() + parseOffset + 4, payloadLen);
+                std::memcpy(packetData.data(), &receiveBuffer[payloadStart], payloadLen);
             }
             // Queue packet; callbacks run after buffer state is finalized.
             parsedPackets->emplace_back(opcode, std::move(packetData));
@@ -756,7 +788,7 @@ void WorldSocket::tryParsePackets() {
         if (receiveReadOffset_ >= receiveBuffer.size()) {
             receiveBuffer.clear();
             receiveReadOffset_ = 0;
-        } else if (receiveReadOffset_ >= 64 * 1024 || receiveReadOffset_ * 2 >= receiveBuffer.size()) {
+        } else if (receiveReadOffset_ >= kCompactAfterReadBytes || receiveReadOffset_ * 2 >= receiveBuffer.size()) {
             const size_t remaining = receiveBuffer.size() - receiveReadOffset_;
             std::memmove(receiveBuffer.data(), receiveBuffer.data() + receiveReadOffset_, remaining);
             receiveBuffer.resize(remaining);
@@ -768,22 +800,22 @@ void WorldSocket::tryParsePackets() {
     // Queue parsed packets for main-thread dispatch.
     if (!parsedPackets->empty()) {
         std::lock_guard<std::mutex> callbackLock(callbackMutex_);
+        // Stamped as read: a world load holds the main thread for half a
+        // minute while this thread keeps reading, and what the server timed
+        // (a transport's path progress) is that much older when it is handled.
+        const int64_t readMs = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
         for (auto& packet : *parsedPackets) {
+            packet.setReceivedMs(readMs);
             pendingPacketCallbacks_.push_back(std::move(packet));
-        }
-        if (pendingPacketCallbacks_.size() > kMaxQueuedPacketCallbacks) {
-            LOG_ERROR("World socket callback queue overflow (", pendingPacketCallbacks_.size(),
-                      " packets). Disconnecting to recover.");
-            pendingPacketCallbacks_.clear();
-            closeSocketNoJoin();
-            return;
         }
     }
 
     const size_t buffered = (receiveBuffer.size() >= receiveReadOffset_)
         ? (receiveBuffer.size() - receiveReadOffset_)
         : 0;
-    if (parsedThisTick >= maxParsedThisTick && buffered >= 4) {
+    if (parsedThisTick >= maxParsedThisTick && buffered >= wire::kServerHeaderBytes) {
+        parseDeferred_ = true;
         LOG_DEBUG("World socket parse budget reached (", parsedThisTick,
                  " packets); deferring remaining buffered data=", buffered, " bytes");
     }
@@ -796,16 +828,7 @@ void WorldSocket::dispatchQueuedPackets() {
         if (!packetCallback || pendingPacketCallbacks_.empty()) {
             return;
         }
-        const int maxCallbacksThisTick = packetCallbacksBudgetPerUpdate();
-        for (int i = 0; i < maxCallbacksThisTick && !pendingPacketCallbacks_.empty(); ++i) {
-            localPackets.push_back(std::move(pendingPacketCallbacks_.front()));
-            pendingPacketCallbacks_.pop_front();
-        }
-        if (!pendingPacketCallbacks_.empty()) {
-            LOG_DEBUG("World socket callback budget reached (", localPackets.size(),
-                      " callbacks); deferring ", pendingPacketCallbacks_.size(),
-                      " queued packet callbacks");
-        }
+        localPackets.swap(pendingPacketCallbacks_);
     }
 
     while (!localPackets.empty()) {
@@ -839,13 +862,13 @@ void WorldSocket::initEncryption(const std::vector<uint8_t>& sessionKey, uint32_
             0x38, 0xA7, 0x83, 0x15, 0xF8, 0x92, 0x25, 0x30,
             0x71, 0x98, 0x67, 0xB1, 0x8C, 0x04, 0xE2, 0xAA
         };
-        std::vector<uint8_t> seed(kCmangosTbcSeed, kCmangosTbcSeed + sizeof(kCmangosTbcSeed));
+        std::vector<uint8_t> seed(std::begin(kCmangosTbcSeed), std::end(kCmangosTbcSeed));
         std::vector<uint8_t> headerKey = auth::Crypto::hmacSHA1(seed, sessionKey);
         vanillaCrypt.init(headerKey);
     } else {
         // WotLK: HMAC-SHA1(hardcoded seed, sessionKey) -> RC4 key
-        std::vector<uint8_t> encryptKey(ENCRYPT_KEY, ENCRYPT_KEY + 16);
-        std::vector<uint8_t> decryptKey(DECRYPT_KEY, DECRYPT_KEY + 16);
+        std::vector<uint8_t> encryptKey(std::begin(ENCRYPT_KEY), std::end(ENCRYPT_KEY));
+        std::vector<uint8_t> decryptKey(std::begin(DECRYPT_KEY), std::end(DECRYPT_KEY));
 
         std::vector<uint8_t> encryptHash = auth::Crypto::hmacSHA1(encryptKey, sessionKey);
         std::vector<uint8_t> decryptHash = auth::Crypto::hmacSHA1(decryptKey, sessionKey);
@@ -856,8 +879,8 @@ void WorldSocket::initEncryption(const std::vector<uint8_t>& sessionKey, uint32_
         decryptCipher.init(decryptHash); // codeql[cpp/weak-cryptographic-algorithm]
 
         // Drop first 1024 bytes of keystream (WoW WotLK protocol requirement)
-        encryptCipher.drop(1024);
-        decryptCipher.drop(1024);
+        encryptCipher.drop(kRc4KeystreamDropBytes);
+        decryptCipher.drop(kRc4KeystreamDropBytes);
     }
 
     encryptionEnabled = true;

@@ -160,11 +160,9 @@ bool TbcPacketParsers::parseMovementBlock(network::Packet& packet, UpdateBlock& 
             /*uint32_t splineId =*/ packet.readUInt32();
 
             uint32_t pointCount = packet.readUInt32();
-            // Cap waypoints to prevent DoS from malformed packets allocating huge arrays
-            if (pointCount > 256) return false;
 
             // points + endPoint (no splineMode in TBC)
-            if (rem() < static_cast<size_t>(pointCount) * 12 + 12) return false;
+            if (rem() < 12 || pointCount > (rem() - 12) / 12) return false;
             for (uint32_t i = 0; i < pointCount; i++) {
                 /*float px =*/ packet.readFloat();
                 /*float py =*/ packet.readFloat();
@@ -612,6 +610,20 @@ network::Packet TbcPacketParsers::buildCastSpell(uint32_t spellId, uint64_t targ
     return packet;
 }
 
+// TBC 2.4.3: spellId + castCount, then the targets - a destination is the
+// three floats with no transport guid before them (WotLK added that).
+network::Packet TbcPacketParsers::buildCastSpellAtLocation(uint32_t spellId, float x, float y, float z,
+                                                           uint8_t castCount, uint64_t /*transportGuid*/) {
+    network::Packet packet(wireOpcode(LogicalOpcode::CMSG_CAST_SPELL));
+    packet.writeUInt32(spellId);
+    packet.writeUInt8(castCount);
+    packet.writeUInt32(0x40); // TARGET_FLAG_DEST_LOCATION
+    packet.writeFloat(x);
+    packet.writeFloat(y);
+    packet.writeFloat(z);
+    return packet;
+}
+
 network::Packet TbcPacketParsers::buildCastGameObjectSpell(uint32_t spellId, uint64_t targetGuid, uint8_t castCount) {
     network::Packet packet(wireOpcode(LogicalOpcode::CMSG_CAST_SPELL));
     packet.writeUInt32(spellId);
@@ -634,14 +646,22 @@ network::Packet TbcPacketParsers::buildCastGameObjectSpell(uint32_t spellId, uin
 network::Packet TbcPacketParsers::buildUseItem(uint8_t bagIndex, uint8_t slotIndex,
                                                uint64_t itemGuid, uint32_t /*spellId*/,
                                                uint64_t targetGuid, uint64_t itemTargetGuid,
-                                               uint64_t gameObjectGuid) {
+                                               uint8_t /*castCount*/) {
     network::Packet packet(wireOpcode(LogicalOpcode::CMSG_USE_ITEM));
     packet.writeUInt8(bagIndex);
     packet.writeUInt8(slotIndex);
     packet.writeUInt8(0);          // item spell index
     packet.writeUInt8(0);          // cast count
     packet.writeUInt64(itemGuid);  // full 8-byte GUID
-    UseItemPacket::writeTargets(packet, targetGuid, itemTargetGuid, gameObjectGuid);
+    if (itemTargetGuid != 0) {
+        packet.writeUInt32(0x10);  // TARGET_FLAG_ITEM
+        packet.writePackedGuid(itemTargetGuid);
+    } else if (targetGuid != 0) {
+        packet.writeUInt32(0x02);  // TARGET_FLAG_UNIT
+        packet.writePackedGuid(targetGuid);
+    } else {
+        packet.writeUInt32(0x00);  // TARGET_FLAG_SELF
+    }
     return packet;
 }
 
@@ -726,8 +746,9 @@ bool TbcPacketParsers::parseQuestDetailsPreWotlk(network::Packet& packet, QuestD
         }
     }
 
+    // Signed: the same word pays or charges, depending on its sign.
     if (packet.hasRemaining(4))
-        data.rewardMoney = packet.readUInt32();
+        data.rewardMoney = static_cast<int32_t>(packet.readUInt32());
     // Remaining bytes are spell/honor/title trailing fields plus the emote
     // block - no XP field exists pre-WotLK.
     data.rewardXp = 0;
@@ -863,6 +884,7 @@ bool TbcPacketParsers::parseMailList(network::Packet& packet, std::vector<MailMe
     if (remaining < 1) return false;
 
     uint8_t count = packet.readUInt8();
+    mailListTotal_ = count;
     LOG_INFO("SMSG_MAIL_LIST_RESULT (TBC): count=", static_cast<int>(count));
 
     inbox.clear();
@@ -1321,7 +1343,7 @@ bool TbcPacketParsers::parseSpellHealLog(network::Packet& packet, SpellHealLogDa
 // ============================================================================
 
 bool TbcPacketParsers::parseMessageChat(network::Packet& packet, MessageChatData& data) {
-    return MessageChatParser::parse(packet, data);
+    return MessageChatParser::parse(packet, data, /*tbcLayout=*/true);
 }
 
 // ============================================================================
@@ -1354,20 +1376,20 @@ uint8_t TbcPacketParsers::readQuestGiverStatus(network::Packet& packet) {
 // metadata and joins channels named e.g. "l" instead of "General".
 // ============================================================================
 
-network::Packet TbcPacketParsers::buildJoinChannel(const std::string& channelName, const std::string& password) {
+network::Packet TbcPacketParsers::buildJoinChannel(const std::string& channelName, const std::string& password, uint32_t channelId, uint8_t byClient, uint8_t byPlayer) {
     network::Packet packet(wireOpcode(Opcode::CMSG_JOIN_CHANNEL));
-    packet.writeUInt32(0);  // channelId (unused)
-    packet.writeUInt8(0);   // hasVoice
-    packet.writeUInt8(0);   // joinedByZone
+    packet.writeUInt32(channelId);
+    packet.writeUInt8(byClient);
+    packet.writeUInt8(byPlayer);
     packet.writeString(channelName);
     packet.writeString(password);
     LOG_DEBUG("[TBC] Built CMSG_JOIN_CHANNEL: channel=", channelName);
     return packet;
 }
 
-network::Packet TbcPacketParsers::buildLeaveChannel(const std::string& channelName) {
+network::Packet TbcPacketParsers::buildLeaveChannel(const std::string& channelName, uint32_t channelId) {
     network::Packet packet(wireOpcode(Opcode::CMSG_LEAVE_CHANNEL));
-    packet.writeUInt32(0);  // channelId (unused)
+    packet.writeUInt32(channelId);
     packet.writeString(channelName);
     LOG_DEBUG("[TBC] Built CMSG_LEAVE_CHANNEL: channel=", channelName);
     return packet;

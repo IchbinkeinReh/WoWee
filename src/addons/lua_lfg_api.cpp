@@ -18,9 +18,13 @@
 //     player has answered - the victim arrives as a guid, not a name.
 //   * The role check knows which dungeons it is for and how many are
 //     answering it.
-//   * The proposal's per-member detail, party backfill and the raid browser's
-//     search are NOT modelled. They answer empty, and each says why where it
-//     is bound.
+//   * The deserter and cooldown marks are what they are in the client: one aura
+//     looked for on that unit, by spell id, with nothing else consulted.
+//   * The proposal's per-member detail and party backfill are NOT modelled. They
+//     answer empty, and each says why where it is bound. The raid browser's search
+//     is modelled — the rows, how they pair up, how they sort, the bosses they count
+//     and the class column — and the block above the bindings says what of it still
+//     answers nothing, and why.
 //
 // That list is worth keeping honest. It read "locks, rewards, the boot vote's
 // detail ... are NOT modelled" for some time after all three had been written,
@@ -29,10 +33,21 @@
 // An empty answer is chosen deliberately over a plausible one. Every caller
 // here guards, and a fabricated reward or lock reads as fact.
 #include "addons/lua_api_helpers.hpp"
+#include "addons/cvar_ids.hpp"
+#include "addons/lua_api_registrations.hpp"
+#include "addons/lua_taint.hpp"
 #include "addons/lua_engine.hpp"
 #include "game/game_utils.hpp"
+#include "game/lfg_roles.hpp"
+#include "game/interface_text.hpp"
+#include "core/app_clock.hpp"
+#include "pipeline/asset_manager.hpp"
+#include "pipeline/dbc_loader.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -41,6 +56,18 @@ namespace wowee::addons {
 
 namespace {
 
+/// The lock-info asks' throttle: the count goes up on every ask; past two, an
+/// ask within ten seconds of the stamp is refused, a later one resets count and
+/// stamp and goes.
+bool lfdLockAskAllowed(int& count, double& stamp) {
+    if (++count <= 2) return true;
+    const double now = core::appTimeSeconds();
+    if (now - stamp < 10.0) return false;
+    stamp = now;
+    count = 0;
+    return true;
+}
+
 /// FrameXML numbers a category header with the negative of its group id, and
 /// keeps headers and dungeons in one key space - LFGIsIDHeader is `id < 0`,
 /// while LFGListUpdateHeaderEnabledAndLockedStates indexes the same lists by
@@ -48,68 +75,173 @@ namespace {
 /// dungeon has to be the header's id, not the raw number from the DBC.
 int headerIdFor(uint32_t groupId) { return -static_cast<int>(groupId); }
 
-/// LFGDungeons.dbc has no name for a category. The real client carries these
-/// itself; they are the standard names for the groups the file actually uses,
-/// and group 10 is absent from the data rather than omitted here.
-const char* groupName(uint32_t groupId) {
-    switch (groupId) {
-        case 1:  return "Classic Dungeons";
-        case 2:  return "Burning Crusade Dungeons";
-        case 3:  return "Burning Crusade Heroic Dungeons";
-        case 4:  return "Wrath of the Lich King Dungeons";
-        case 5:  return "Wrath of the Lich King Heroic Dungeons";
-        case 6:  return "Classic Raids";
-        case 7:  return "Burning Crusade Raids";
-        case 8:  return "Wrath of the Lich King Raids (10)";
-        case 9:  return "Wrath of the Lich King Raids (25)";
-        case 11: return "Holiday Dungeons";
-        default: return "Dungeons";
+/// A category's name: its LfgDungeonGroup.dbc row, in the client's own locale.
+const char* groupName(game::GameHandler* gh, uint32_t groupId) {
+    return gh ? gh->lfgGroupName(groupId).c_str() : "";
+}
+
+/// How many the group is built for (T607): the MaxPlayers of the
+/// MapDifficulty.dbc row for the dungeon's map and difficulty and the client
+/// push it - nil where the file has no such row (a random dungeon's map).
+/// Molten Core is 40, Zul'Gurub 20, the Black Temple 25; this made every raid
+/// outside group 9 a ten.
+std::optional<uint32_t> maxPlayersFor(game::GameHandler* gh, const game::LfgDungeon& d) {
+    auto* am = gh ? gh->services().assetManager : nullptr;
+    if (!am || !am->isInitialized()) return std::nullopt;
+    auto md = am->loadDBCOptional("MapDifficulty.dbc");
+    // Fields: 1 MapID, 2 Difficulty, 21 MaxPlayers.
+    if (!md || !md->isLoaded() || md->getFieldCount() <= 21) return std::nullopt;
+    for (uint32_t i = 0; i < md->getRecordCount(); ++i) {
+        if (md->getUInt32(i, 1) == d.mapId && md->getUInt32(i, 2) == d.difficulty) return md->getUInt32(i, 21);
     }
+    return std::nullopt;
 }
 
-/// How many the group is built for. The file does not say, so it comes from
-/// what the group is: five for a dungeon, and the two Wrath raid groups are
-/// split ten from twenty-five, which is the whole reason they are two groups.
-int maxPlayersFor(const game::LfgDungeon& d) {
-    if (d.typeId == static_cast<uint32_t>(game::LfgTypeId::Raid)) {
-        return d.groupId == 9 ? 25 : 10;
+void pushMaxPlayers(lua_State* L, const std::optional<uint32_t>& n) {
+    if (n) lua_pushinteger(L, static_cast<lua_Integer>(*n));
+    else lua_pushnil(L);
+}
+
+/// The dungeon the raid browser's rows belong to: the list held with its type
+/// masked off, as its row of LFGDungeons. That row's map id and difficulty are the
+/// pair the client hands the encounter table for both the boss counts a row shows
+/// and the boss its tooltip names, and no count and no boss comes out without it.
+const game::LfgDungeon* browserDungeon(game::GameHandler* gh) {
+    const uint32_t id = gh->getLfgSearchListId() & 0xffffffu;
+    if (id == 0) return nullptr;
+    for (const auto& d : gh->getLfgDungeons()) {
+        if (d.id == id) return &d;
     }
-    return 5;
+    return nullptr;
 }
 
-/// The dungeon finder lists dungeons and the raid browser lists raids, so each
-/// asks for its own half of the same file.
-bool isDungeonSide(const game::LfgDungeon& d) {
-    return d.typeId == static_cast<uint32_t>(game::LfgTypeId::Dungeon) ||
-           d.typeId == static_cast<uint32_t>(game::LfgTypeId::Heroic) ||
-           d.typeId == static_cast<uint32_t>(game::LfgTypeId::Random);
-}
-bool isRaidSide(const game::LfgDungeon& d) {
-    return d.typeId == static_cast<uint32_t>(game::LfgTypeId::Raid);
-}
-
-/// Which dungeons the player has ticked, and which headers are folded up.
-/// Both are the panel's own state - FrameXML says so in a comment, "we
-/// maintain this list in Lua" - and the only reason they are here is that it
-/// asks the client for the starting value.
-std::unordered_map<int, bool>& enabledDungeons() {
-    static std::unordered_map<int, bool> enabled;
-    return enabled;
-}
-std::unordered_map<int, bool>& collapsedHeaders() {
-    static std::unordered_map<int, bool> collapsed;
-    return collapsed;
+/// One row of LFGDungeons.dbc by its id - the lookup the client's store does for
+/// the same three names, which bounds the id before it indexes its pointer array.
+/// Null when the file has no such row, which is also what an id of nought means.
+const game::LfgDungeon* lfgDungeonById(game::GameHandler* gh, uint32_t id) {
+    if (gh == nullptr || id == 0) return nullptr;
+    for (const auto& d : gh->getLfgDungeons()) {
+        if (d.id == id) return &d;
+    }
+    return nullptr;
 }
 
-int luaReturnTrue(lua_State* L)    { lua_pushboolean(L, 1); return 1; }
-int luaReturnNothing(lua_State* L) { (void)L; return 0; }
+/// The random-dungeon reward record SMSG_LFG_PLAYER_INFO left under a key - the
+/// entry as sent, the type in its high byte. Null when there is none.
+const game::LfgReward* lfgRewardByEntry(game::GameHandler* gh, uint32_t entry) {
+    if (gh == nullptr) return nullptr;
+    for (const auto& r : gh->getLfgRewards()) {
+        if (r.entry == entry) return &r;
+    }
+    return nullptr;
+}
 
-/// The roles the player has offered. Kept on the handler now - the ready
-/// dialog names the role it found you a group for, and a static in this file
-/// was not somewhere GetLFGProposal could reach.
+/// A catalogue row's values as GetLFGDungeonInfo answers them, pushed; how
+/// many, none for an id without a row.
+int pushLfgDungeonInfo(lua_State* L, game::GameHandler* gh, uint32_t id) {
+    const game::LfgDungeon* found = lfgDungeonById(gh, id);
+    if (!found) return 0;
+    const game::LfgDungeon& d = *found;
+    lua_pushstring(L, d.name.c_str());
+    lua_pushinteger(L, static_cast<lua_Integer>(d.typeId));
+    const auto lv = gh->lfgDungeonLevels(d);
+    lua_pushinteger(L, static_cast<lua_Integer>(lv.minLevel));
+    lua_pushinteger(L, static_cast<lua_Integer>(lv.maxLevel));
+    lua_pushinteger(L, static_cast<lua_Integer>(d.recLevel));
+    lua_pushinteger(L, static_cast<lua_Integer>(lv.minRecLevel));
+    lua_pushinteger(L, static_cast<lua_Integer>(lv.maxRecLevel));
+    lua_pushinteger(L, static_cast<lua_Integer>(d.expansion));
+    lua_pushinteger(L, headerIdFor(d.groupId));
+    lua_pushstring(L, d.texture.c_str());
+    lua_pushinteger(L, static_cast<lua_Integer>(d.difficulty));
+    pushMaxPlayers(L, maxPlayersFor(gh, d));
+    // Fourteen, not twelve. LFG_RETURN_VALUES names the first dozen and
+    // stops, but LFDQueueFrameRandom_UpdateFrame reads two more off the
+    // end - and it is the last of them that decides whether a dungeon
+    // is drawn as a holiday at all, so without it the seasonal bosses
+    // were listed as ordinary random dungeons with the wrong artwork.
+    lua_pushstring(L, d.description.c_str());   // 13: description
+    lua_pushboolean(L, d.isHoliday ? 1 : 0);    // 14: isHoliday
+    return 14;
+}
+
+/// CanPartyLFGBackfill's one gate, which three bindings read the same way:
+///
+///   * the party's member count in 1..3 - the group's own count, which is
+///     realGroupPartyCount(). The roster handler counts it out of the member
+///     list while filling the four party slots, and the same walk skips the
+///     player's own entry by guid (the client compares,
+///     which answers the local player's guid) and skips anyone whose subgroup
+///     byte differs from the header’s. The server’s roster is
+///     already written without the player in it, so the first skip changes nothing
+///     here, and in a party everyone shares subgroup nought, so the second
+///     does not either. A full five answers four and is refused; a solo queue
+///     answers nought and is refused too, which is right - a queue of one is
+///     filled by the finder itself.
+///   * a finder dungeon on the party;
+///   * bit 1 of the state byte the same roster's five bytes begin with clear
+/// the realm's word that the queue has not been filled out
+///     already.
+///
+/// The entry is answered, not nought, because the two readers both want it and
+/// the third is this notice's own button.
+uint32_t partyBackfillEntry(game::GameHandler* gh) {
+    if (gh == nullptr) return 0;
+    const uint32_t others = gh->realGroupPartyCount();
+    if (others == 0 || others > 3) return 0;
+    const auto& party = gh->getPartyData();
+    if (party.lfgDungeonEntry == 0) return 0;
+    if ((party.lfgState & 2) != 0) return 0;
+    return party.lfgDungeonEntry;
+}
+
+/// UnitHasLFGDeserter and UnitHasLFGRandomCooldown, which are the same question
+/// asked of two different spells. The client looks the unit up and then asks one
+/// thing of it: does its aura list hold 0x11581 = 71041 ("Deserter") or 0x116a0
+/// = 71328 ("Random Dungeon Cooldown"). For the local player the ask goes to its
+/// own aura block, and for anybody else to the unit's array of aura spell ids,
+/// at most 0x40 of them. Nothing
+/// else about the unit enters it: no level, no queue state, no server verb.
+template <uint32_t spellId>
+int lua_UnitHasLfgDebuff(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (!gh) return luaReturnFalse(L);
+    std::string uid = luaL_optstring(L, 1, "player");
+    toLowerInPlace(uid);
+    const std::vector<game::AuraSlot>* auras = nullptr;
+    if (uid == "player")      auras = &gh->getPlayerAuras();
+    else if (uid == "target") auras = &gh->getTargetAuras();
+    else if (const uint64_t guid = resolveUnitGuid(gh, uid); guid != 0)
+        auras = gh->getUnitAuras(guid);
+    else
+        return 0;   // A unit naming nobody answers nothing
+    if (!auras) return luaReturnFalse(L);
+    for (const auto& aura : *auras) {
+        if (aura.spellId == spellId) { lua_pushboolean(L, 1); return 1; }
+    }
+    return luaReturnFalse(L);
+}
+
+/// Which headers are folded up and which dungeons are ticked: the character's
+/// CVars.
+constexpr const char* kCollapsedHeaders = "lfdCollapsedHeaders";
+constexpr const char* kSelectedDungeons = "lfdSelectedDungeons";
+
+void putCVarId(const char* cvar, uint32_t id, bool in) {
+    setStoredCVar(cvar, cvarWithId(storedCVarValue(cvar, ""), id, in));
+}
+
+/// The roles the player has offered.
 uint8_t offeredRoles(game::GameHandler* gh) {
-    const uint8_t roles = gh ? gh->getLfgOfferedRoles() : 0;
-    return roles ? roles : 0x01;   // "player" is always set
+    return gh ? gh->getLfgOfferedRoles() : 0;
+}
+
+/// Whether a row of LFGDungeons is in the dungeon side's list: flag 0x2, neither a
+/// random dungeon (type 6) nor a holiday (flag 0x4) - or in the raid side's: a
+/// raid.
+bool lfgListed(const game::LfgDungeon& d, bool dungeonSide) {
+    return dungeonSide ? ((d.flags & 0x2u) != 0 && d.typeId != 6 && (d.flags & 0x4u) == 0)
+                       : d.typeId == static_cast<uint32_t>(game::LfgTypeId::Raid);
 }
 
 /// Build the ordered id list one side of the panel shows: a header, then the
@@ -117,20 +249,40 @@ uint8_t offeredRoles(game::GameHandler* gh) {
 void pushChoiceOrder(lua_State* L, game::GameHandler* gh, bool dungeonSide) {
     lua_newtable(L);
     if (!gh) return;
-    int n = 0;
-    uint32_t lastGroup = 0;
+    // The two lists as the client builds them: the rows (lfgListed), and on the
+    // dungeon side a header for every LfgDungeonGroup whose TypeID is set, on
+    // the raid side for every group. A header is the group's id negated.
+    struct Entry { int id; uint32_t group; const game::LfgDungeon* d; };
+    std::vector<Entry> rows;
     for (const auto& d : gh->getLfgDungeons()) {
-        // groupId 0 is a row that belongs under no header - the old
-        // per-zone entries - and LFDList_DefaultFilterFunction drops them
-        // anyway. Leaving them out here keeps the list honest either way.
-        if (d.groupId == 0) continue;
-        if (dungeonSide ? !isDungeonSide(d) : !isRaidSide(d)) continue;
-        if (d.groupId != lastGroup) {
-            lastGroup = d.groupId;
-            lua_pushinteger(L, headerIdFor(d.groupId));
-            lua_rawseti(L, -2, ++n);
+        if (lfgListed(d, dungeonSide)) rows.push_back({static_cast<int>(d.id), d.groupId, &d});
+    }
+    for (const auto& [id, g] : gh->lfgGroups()) {
+        if (dungeonSide && g.typeId == 0) continue;
+        rows.push_back({headerIdFor(id), id, nullptr});
+    }
+    // And sorted as the client sorts them: by the group's OrderIndex, a header
+    // before its own group's rows, then the dungeon's OrderIndex, then the
+    // middle of its level range for this account's expansion, then name.
+    std::sort(rows.begin(), rows.end(), [gh](const Entry& a, const Entry& b) {
+        if (a.group != b.group) {
+            const uint32_t ga = gh->lfgGroupOrder(a.group), gb = gh->lfgGroupOrder(b.group);
+            if (ga != gb) return ga < gb;
         }
-        lua_pushinteger(L, static_cast<lua_Integer>(d.id));
+        if ((a.d == nullptr) != (b.d == nullptr)) return a.d == nullptr;
+        if (!a.d || !b.d) return a.id < b.id;
+        if (a.d->orderIndex != b.d->orderIndex) return a.d->orderIndex < b.d->orderIndex;
+        const auto la = gh->lfgDungeonLevels(*a.d), lb = gh->lfgDungeonLevels(*b.d);
+        const int ma = static_cast<int>(la.minLevel + la.maxLevel) / 2;
+        const int mb = static_cast<int>(lb.minLevel + lb.maxLevel) / 2;
+        if (ma != mb) return ma < mb;
+        return std::lexicographical_compare(
+            a.d->name.begin(), a.d->name.end(), b.d->name.begin(), b.d->name.end(),
+            [](unsigned char x, unsigned char y) { return std::tolower(x) < std::tolower(y); });
+    });
+    int n = 0;
+    for (const Entry& e : rows) {
+        lua_pushinteger(L, e.id);
         lua_rawseti(L, -2, ++n);
     }
 }
@@ -141,7 +293,7 @@ void pushChoiceOrder(lua_State* L, game::GameHandler* gh, bool dungeonSide) {
 void pushInfoRow(lua_State* L, const char* name, int typeId, int minLevel,
                  int maxLevel, int recLevel, int minRecLevel, int maxRecLevel,
                  int expansion, int groupId, const char* texture,
-                 int difficulty, int maxPlayers) {
+                 int difficulty, std::optional<uint32_t> maxPlayers) {
     lua_newtable(L);
     auto set = [&](int idx, auto push) { push(); lua_rawseti(L, -2, idx); };
     set(1,  [&]{ lua_pushstring(L, name); });
@@ -155,7 +307,7 @@ void pushInfoRow(lua_State* L, const char* name, int typeId, int minLevel,
     set(9,  [&]{ lua_pushinteger(L, groupId); });
     set(10, [&]{ lua_pushstring(L, texture); });
     set(11, [&]{ lua_pushinteger(L, difficulty); });
-    set(12, [&]{ lua_pushinteger(L, maxPlayers); });
+    set(12, [&]{ pushMaxPlayers(L, maxPlayers); });
 }
 
 }  // namespace
@@ -163,12 +315,29 @@ void pushInfoRow(lua_State* L, const char* name, int typeId, int minLevel,
 void registerLfgLuaAPI(lua_State* L) {
     static const std::pair<const char*, lua_CFunction> api[] = {
 
+    // GetLFGTypes: the seven LFG_TYPE_* strings, NONE to RANDOM_DUNGEON, as the
+    // interface names them.
+    {"GetLFGTypes", [](lua_State* L) -> int {
+        static constexpr const char* kTypes[7] = {
+            "LFG_TYPE_NONE", "LFG_TYPE_DUNGEON", "LFG_TYPE_RAID", "LFG_TYPE_QUEST",
+            "LFG_TYPE_ZONE", "LFG_TYPE_HEROIC_DUNGEON", "LFG_TYPE_RANDOM_DUNGEON"};
+        for (const char* key : kTypes) {
+            lua_getglobal(L, key);
+            if (!lua_isstring(L, -1)) {
+                lua_pop(L, 1);
+                lua_pushstring(L, key);
+            }
+        }
+        return 7;
+    }},
+
     // ---- The catalogue ----
 
     // GetLFDChoiceInfo(t) / GetLFRChoiceInfo - every listable row keyed by id,
     // headers included. FrameXML calls this once and keeps the result: "this
     // will never change (without a patch)".
     {"GetLFDChoiceInfo", [](lua_State* L) -> int {
+        if (!lua_isnoneornil(L, 1) && !lua_istable(L, 1)) return luaL_error(L, "Usage: GetLFDChoiceInfo([table])");
         auto* gh = getGameHandler(L);
         lua_newtable(L);
         if (!gh) return 1;
@@ -180,27 +349,36 @@ void registerLfgLuaAPI(lua_State* L) {
                 // The header's own row. Its groupID is itself, which is how
                 // LFDList_SetHeaderCollapsed matches children to the header
                 // that was clicked.
-                pushInfoRow(L, groupName(d.groupId), 0, 0, 0, 0, 0, 0,
+                pushInfoRow(L, groupName(gh, d.groupId), 0, 0, 0, 0, 0, 0,
                             static_cast<int>(d.expansion), headerIdFor(d.groupId),
                             "", 0, 0);
                 lua_rawseti(L, -2, headerIdFor(d.groupId));
             }
+            const auto lv = gh->lfgDungeonLevels(d);
             pushInfoRow(L, d.name.c_str(), static_cast<int>(d.typeId),
-                        static_cast<int>(d.minLevel), static_cast<int>(d.maxLevel),
-                        static_cast<int>(d.recLevel), static_cast<int>(d.minRecLevel),
-                        static_cast<int>(d.maxRecLevel), static_cast<int>(d.expansion),
+                        static_cast<int>(lv.minLevel), static_cast<int>(lv.maxLevel),
+                        static_cast<int>(d.recLevel), static_cast<int>(lv.minRecLevel),
+                        static_cast<int>(lv.maxRecLevel), static_cast<int>(d.expansion),
                         headerIdFor(d.groupId), d.texture.c_str(),
-                        static_cast<int>(d.difficulty), maxPlayersFor(d));
+                        static_cast<int>(d.difficulty), maxPlayersFor(gh, d));
             lua_rawseti(L, -2, static_cast<lua_Integer>(d.id));
+        }
+        // A header for every group the order lists, rows or no rows.
+        for (const auto& [id, g] : gh->lfgGroups()) {
+            if (std::find(groupsSeen.begin(), groupsSeen.end(), id) != groupsSeen.end()) continue;
+            pushInfoRow(L, g.name.c_str(), 0, 0, 0, 0, 0, 0, 0, headerIdFor(id), "", 0, 0);
+            lua_rawseti(L, -2, headerIdFor(id));
         }
         return 1;
     }},
 
     {"GetLFDChoiceOrder", [](lua_State* L) -> int {
+        if (!lua_isnoneornil(L, 1) && !lua_istable(L, 1)) return luaL_error(L, "Usage: GetLFDChoiceOrder([table])");
         pushChoiceOrder(L, getGameHandler(L), /*dungeonSide=*/true);
         return 1;
     }},
     {"GetLFRChoiceOrder", [](lua_State* L) -> int {
+        if (!lua_isnoneornil(L, 1) && !lua_istable(L, 1)) return luaL_error(L, "Usage: GetLFRChoiceOrder([table])");
         pushChoiceOrder(L, getGameHandler(L), /*dungeonSide=*/false);
         return 1;
     }},
@@ -211,97 +389,176 @@ void registerLfgLuaAPI(lua_State* L) {
     // first read; these are the starting values.
 
     {"GetLFDChoiceEnabledState", [](lua_State* L) -> int {
+        if (!lua_isnoneornil(L, 1) && !lua_istable(L, 1)) return luaL_error(L, "Usage: GetLFDChoiceEnabledState([table])");
         lua_newtable(L);
-        for (const auto& [id, on] : enabledDungeons()) {
-            lua_pushboolean(L, on ? 1 : 0);
-            lua_rawseti(L, -2, id);
+        auto* gh = getGameHandler(L);
+        if (!gh) return 1;
+        const std::string selected = storedCVarValue(kSelectedDungeons, "");
+        for (const auto& d : gh->getLfgDungeons()) {
+            if (!(lfgListed(d, true) || lfgListed(d, false)) || !cvarHasId(selected, d.id)) continue;
+            lua_pushboolean(L, 1);
+            lua_rawseti(L, -2, static_cast<int>(d.id));
         }
         return 1;
     }},
     {"GetLFDChoiceCollapseState", [](lua_State* L) -> int {
+        if (!lua_isnoneornil(L, 1) && !lua_istable(L, 1)) return luaL_error(L, "Usage: GetLFDChoiceCollapseState([table])");
         lua_newtable(L);
-        for (const auto& [id, folded] : collapsedHeaders()) {
-            lua_pushboolean(L, folded ? 1 : 0);
+        auto* gh = getGameHandler(L);
+        if (!gh) return 1;
+        // A header's own, a dungeon's that of its group.
+        const std::string collapsed = storedCVarValue(kCollapsedHeaders, "");
+        const auto put = [L, &collapsed](int id, uint32_t group) {
+            lua_pushboolean(L, cvarHasId(collapsed, group) ? 1 : 0);
             lua_rawseti(L, -2, id);
-        }
+        };
+        for (const auto& [id, g] : gh->lfgGroups()) put(headerIdFor(id), id);
+        for (const auto& d : gh->getLfgDungeons())
+            if (lfgListed(d, true) || lfgListed(d, false)) put(static_cast<int>(d.id), d.groupId);
         return 1;
     }},
-    // Which dungeons the server will not let this character queue for. It
-    // says so in SMSG_LFG_PLAYER_INFO, which this client skipped wholesale -
-    // so every dungeon listed as queueable and the server did the refusing.
+    // Which dungeons this character or the party may not queue for, and why:
+    // the party's locks first - not a raid's - then the player's own, each
+    // dungeon's reason by its id.
     {"GetLFDChoiceLockedState", [](lua_State* L) -> int {
         auto* gh = getGameHandler(L);
         lua_newtable(L);
         if (!gh) return 1;
-        for (const auto& [dungeonId, status] : gh->getLfgLocks()) {
-            if (status == 0) continue;          // 0 is not a lock
-            lua_pushboolean(L, 1);
-            lua_rawseti(L, -2, static_cast<lua_Integer>(dungeonId));
+        constexpr uint32_t kRaidType = 2;
+        if (gh->hasLfgPartyLocks()) {
+            for (const auto& member : gh->getLfgPartyLocks()) {
+                for (const auto& [entry, status] : member.locks) {
+                    if ((entry >> 24) == kRaidType) continue;
+                    lua_pushnumber(L, static_cast<double>(status));
+                    lua_rawseti(L, -2, static_cast<lua_Integer>(entry & 0x00FFFFFFu));
+                }
+            }
+        }
+        if (gh->hasLfgPlayerLocks()) {
+            for (const auto& [dungeonId, status] : gh->getLfgLocks()) {
+                lua_pushnumber(L, static_cast<double>(status));
+                lua_rawseti(L, -2, static_cast<lua_Integer>(dungeonId));
+            }
         }
         return 1;
     }},
-    // GetLFDLockInfo(dungeonID, index) → playerName, lockedReason
-    //
-    // The reason is the server's lock status, which indexes
-    // LFG_INSTANCE_INVALID_CODES directly - 1 expansion, 2 level too low, 3
-    // too high, 4 and 5 gear, 6 raid locked. The name stays nil: the player
-    // block names nobody, and the party block that would is a different packet
-    // this client does not read.
-    // How many players the lock list covers. One - this character. The counting
-    // table answers zero for it, which was right while nothing was parsed and
-    // is not now: a zero here means the loop that prints why you cannot queue
-    // never runs, so the tooltip shows its heading and no reason.
-    //
-    // Binding it over the counting table is what that table's own comment
-    // describes: a real implementation replaces the stub by existing. The
-    // party's locks are a different packet this client does not read, so the
-    // answer stays one rather than the group's size.
+    // GetLFDLockPlayerCount - the player, and each party member whose locks the
+    // server has sent: none before the player's own have arrived, one until the
+    // party's have.
     {"GetLFDLockPlayerCount", [](lua_State* L) -> int {
-        lua_pushinteger(L, 1);
+        auto* gh = getGameHandler(L);
+        lua_Integer count = 0;
+        if (gh && gh->hasLfgPlayerLocks())
+            count = gh->hasLfgPartyLocks()
+                        ? static_cast<lua_Integer>(gh->getLfgPartyLocks().size()) + 1 : 1;
+        lua_pushinteger(L, count);
         return 1;
     }},
+    // GetLFDLockInfo(dungeonID, index) -> playerName, lockedReason
+    //
+    // Index 1 is the player, 2 on the party members in the order the server
+    // listed them. The name is the name cache's, or UNKNOWN - which it always
+    // is for the player, whose lock set carries no guid. The reason is the lock
+    // status, indexing LFG_INSTANCE_INVALID_CODES, and 0 for a dungeon that is
+    // not locked: the interface tests `lockedReason ~= 0`, so nil there
+    // formatted a reason for every unlocked dungeon.
     {"GetLFDLockInfo", [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+            return luaL_error(L, "Usage: GetLFDLockInfo(dungeonID, playerIndex)");
         auto* gh = getGameHandler(L);
-        const uint32_t dungeonId = static_cast<uint32_t>(luaL_optinteger(L, 1, 0));
-        if (!gh || dungeonId == 0) return luaReturnNil(L);
-        const auto& locks = gh->getLfgLocks();
-        auto it = locks.find(dungeonId);
-        if (it == locks.end()) return luaReturnNil(L);
-        lua_pushnil(L);
-        lua_pushinteger(L, static_cast<lua_Integer>(it->second));
+        const lua_Integer dungeonId = luaL_optinteger(L, 1, 0);
+        const lua_Integer index = luaL_optinteger(L, 2, 0);
+        if (!gh || dungeonId < 0) return 0;
+        const auto unknown = []() { return wowee::game::interfaceString("UNKNOWN", "Unknown"); };
+        uint32_t reason = 0;
+        if (index == 1) {
+            if (!gh->hasLfgPlayerLocks()) return 0;
+            const auto& locks = gh->getLfgLocks();
+            auto it = locks.find(static_cast<uint32_t>(dungeonId));
+            if (it != locks.end()) reason = it->second;
+            lua_pushstring(L, unknown().c_str());
+        } else {
+            if (!gh->hasLfgPartyLocks() || index < 2) return 0;
+            const auto& party = gh->getLfgPartyLocks();
+            if (static_cast<size_t>(index - 1) > party.size()) return 0;
+            const auto& member = party[static_cast<size_t>(index - 2)];
+            for (const auto& [entry, status] : member.locks) {
+                if ((entry & 0x00FFFFFFu) != static_cast<uint32_t>(dungeonId)) continue;
+                reason = status;
+                break;
+            }
+            const std::string& name = gh->lookupName(member.guid);
+            lua_pushstring(L, name.empty() ? unknown().c_str() : name.c_str());
+        }
+        lua_pushnumber(L, static_cast<double>(reason));
         return 2;
     }},
 
     {"SetLFGDungeonEnabled", [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetLFGDungeonEnabled(dungeonID, isEnabled)");
         const int id = static_cast<int>(luaL_optinteger(L, 1, 0));
-        if (id != 0) enabledDungeons()[id] = lua_toboolean(L, 2) != 0;
+        if (id > 0) putCVarId(kSelectedDungeons, static_cast<uint32_t>(id), luaClientSwitchArg(L, 2, true));  // (L,2,1)
         return 0;
     }},
     {"SetLFGHeaderCollapsed", [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetLFGHeaderCollapsed(headerID, isCollapsed)");
         const int id = static_cast<int>(luaL_optinteger(L, 1, 0));
-        if (id != 0) collapsedHeaders()[id] = lua_toboolean(L, 2) != 0;
+        auto* gh = getGameHandler(L);
+        if (!gh || id >= 0) return 0;
+        const uint32_t group = static_cast<uint32_t>(-id);
+        for (const auto& [known, g] : gh->lfgGroups())
+            if (known == group) {
+                putCVarId(kCollapsedHeaders, group, luaClientSwitchArg(L, 2, false));
+                break;
+            }
         return 0;
     }},
+    // ClearLFGDungeon(type, id): one slot taken out of the local join record -
+    // a type the client knows (under 7) and an id LFGDungeons.dbc has.
+    {"ClearLFGDungeon", [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1) && !lua_isnumber(L, 2)) {
+            return luaL_error(L, "Usage: ClearLFGDungeon(type, id)");
+        }
+        const int64_t type = std::llround(lua_tonumber(L, 1));
+        const int64_t id = std::llround(lua_tonumber(L, 2));
+        auto* gh = getGameHandler(L);
+        if (!gh || type < 0 || type >= 7) return 0;
+        for (const auto& d : gh->getLfgDungeons()) {
+            if (static_cast<int64_t>(d.id) != id) continue;
+            gh->lfgRemoveSlot((static_cast<uint32_t>(id) & 0x00FFFFFFu) |
+                              (static_cast<uint32_t>(type) << 24));
+            break;
+        }
+        return 0;
+    }},
+    // ClearAllLFGDungeons.
     {"ClearAllLFGDungeons", [](lua_State* L) -> int {
-        (void)L;
-        enabledDungeons().clear();
+        if (auto* gh = getGameHandler(L)) gh->lfgClearSlots();
         return 0;
     }},
-    // Picking the single dungeon a "specific" queue is for.
+    // SetLFGDungeon(id): the dungeon's slot - its LFGDungeons type in the top
+    // byte - added to the local join record. FrameXML calls it once per dungeon
+    // ticked, after ClearAllLFGDungeons.
     {"SetLFGDungeon", [](lua_State* L) -> int {
-        const int id = static_cast<int>(luaL_optinteger(L, 1, 0));
-        enabledDungeons().clear();
-        if (id != 0) enabledDungeons()[id] = true;
+        if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetLFGDungeon(type)");
+        auto* gh = getGameHandler(L);
+        if (!gh) return 0;
+        const uint32_t id = static_cast<uint32_t>(std::llround(lua_tonumber(L, 1)));
+        for (const auto& d : gh->getLfgDungeons()) {
+            if (d.id != id) continue;
+            gh->lfgAddSlot((d.typeId << 24) | (id & 0x00FFFFFFu));
+            break;
+        }
         return 0;
     }},
 
     // ---- Roles ----
 
-    // GetLFGRoles() → leader, tank, healer, damage. The client keeps the three
-    // role flags; nobody here is a leader of an LFG group that does not exist.
+    // GetLFGRoles() → leader, tank, healer, damage: the four role bits as
+    // SetLFGRoles kept them.
     {"GetLFGRoles", [](lua_State* L) -> int {
         const uint8_t roles = offeredRoles(getGameHandler(L));
-        lua_pushboolean(L, 0);
+        lua_pushboolean(L, (roles & 0x01) ? 1 : 0);   // leader
         lua_pushboolean(L, (roles & 0x02) ? 1 : 0);   // tank
         lua_pushboolean(L, (roles & 0x04) ? 1 : 0);   // healer
         lua_pushboolean(L, (roles & 0x08) ? 1 : 0);   // damage
@@ -310,11 +567,12 @@ void registerLfgLuaAPI(lua_State* L) {
     {"SetLFGRoles", [](lua_State* L) -> int {
         auto* gh = getGameHandler(L);
         if (!gh) return 0;
-        // arg 1 is leader, which the server does not take here.
-        uint8_t roles = 0x01;                                   // always "player"
-        if (lua_toboolean(L, 2)) roles |= 0x02;
-        if (lua_toboolean(L, 3)) roles |= 0x04;
-        if (lua_toboolean(L, 4)) roles |= 0x08;
+        // Leader, tank, healer, damage as bits 1, 2, 4, 8.
+        uint8_t roles = 0;
+        if (luaClientSwitchArg(L, 1, false)) roles |= 0x01;
+        if (luaClientSwitchArg(L, 2, false)) roles |= 0x02;
+        if (luaClientSwitchArg(L, 3, false)) roles |= 0x04;
+        if (luaClientSwitchArg(L, 4, false)) roles |= 0x08;
         gh->lfgSetRoles(roles);
         return 0;
     }},
@@ -326,28 +584,36 @@ void registerLfgLuaAPI(lua_State* L) {
         auto* gh = getGameHandler(L);
         const uint8_t cls = gh ? gh->getPlayerClass() : 0;
         // WARRIOR 1, PALADIN 2, PRIEST 5, SHAMAN 7, DRUID 11, DEATH KNIGHT 6
-        const bool tank   = cls == 1 || cls == 2 || cls == 11 || cls == 6;
-        const bool healer = cls == 2 || cls == 5 || cls == 7 || cls == 11;
-        lua_pushboolean(L, tank ? 1 : 0);
-        lua_pushboolean(L, healer ? 1 : 0);
-        lua_pushboolean(L, 1);
+        const uint8_t roles = game::lfgClassRoles(cls);
+        lua_pushboolean(L, (roles & 0x02) != 0);
+        lua_pushboolean(L, (roles & 0x04) != 0);
+        lua_pushboolean(L, (roles & 0x08) != 0);
         return 3;
     }},
-    // The role check a party leader starts. Answering it is CMSG_LFG_SET_ROLES,
-    // which SetLFGRoles above already sends, so this is the confirmation and
-    // has nothing left to send.
-    {"CompleteLFGRoleCheck",  luaReturnNothing},
+    // CompleteLFGRoleCheck(accept): the role check answered -
+    // CMSG_LFG_SET_ROLES with the roles kept, or none when declined - true when
+    // it went, false refused for want of a role.
+    {"CompleteLFGRoleCheck", [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        if (!gh) return 0;
+        const int r = gh->lfgCompleteRoleCheck(luaClientSwitchArg(L, 1, false));
+        if (r < 0) return 0;
+        lua_pushboolean(L, r);
+        return 1;
+    }},
     // GetLFGRoleUpdateSlot(index) → dungeonType, dungeonID
     //
     // The dungeons a role check is being run for. The popup names the one when
     // there is one and lists them in a tooltip when there are several; with
     // nothing to answer, every check read as "multiple dungeons".
     {"GetLFGRoleUpdateSlot", [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetLFGRoleUpdateSlot(index)");
         auto* gh = getGameHandler(L);
         const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
-        if (!gh || index < 1) return luaReturnNil(L);
+        // Nothing at all past the slots.
+        if (!gh || index < 1) return 0;
         const auto& dungeons = gh->getLfgRoleCheckDungeons();
-        if (index > static_cast<int>(dungeons.size())) return luaReturnNil(L);
+        if (index > static_cast<int>(dungeons.size())) return 0;
         const auto& d = dungeons[static_cast<size_t>(index) - 1];
         lua_pushnumber(L, d.typeId);
         lua_pushnumber(L, d.dungeonId);
@@ -356,29 +622,53 @@ void registerLfgLuaAPI(lua_State* L) {
 
     // ---- The queue ----
 
+    // JoinLFG: the local join record sent, as SetLFGDungeon built it - refused
+    // without a slot or a role.
     {"JoinLFG", [](lua_State* L) -> int {
         auto* gh = getGameHandler(L);
-        if (!gh) return 0;
-        // Everything ticked, in a settled order. CMSG_LFG_JOIN carries a list
-        // and the server queues for all of it, so a multi-select queue is one
-        // join rather than a choice between them.
-        //
-        // This used to send the first entry of an unordered map and stop, which
-        // is not the first dungeon the player picked - it is whichever one the
-        // container happened to hand back, and a different one between runs.
-        std::vector<uint32_t> chosen;
-        for (const auto& [id, on] : enabledDungeons()) {
-            if (on && id > 0) chosen.push_back(static_cast<uint32_t>(id));
-        }
-        std::sort(chosen.begin(), chosen.end());
-        gh->lfgJoin(chosen, offeredRoles(gh));
+        if (gh) gh->lfgJoinLocal(offeredRoles(gh));
         return 0;
+    }},
+    // GetLFGInfoLocal → joined, noPartialClear, achievements, comment,
+    // slotCount, and the three needs. The two flags and the needs are never set
+    // by anything in the client and stay as they start.
+    {"GetLFGInfoLocal", [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        const auto* join = gh ? gh->getLfgLocalJoin() : nullptr;
+        lua_pushboolean(L, join && join->joined);
+        lua_pushboolean(L, 0);
+        lua_pushboolean(L, 0);
+        lua_pushstring(L, join ? join->comment.c_str() : "");
+        lua_pushnumber(L, join ? static_cast<double>(join->slots.size()) : 0.0);
+        for (int i = 0; i < 3; ++i) lua_pushnumber(L, 0);
+        return 8;
+    }},
+    // GetLastQueueStatusIndex → where, among the queued slots, the one the
+    // client names sits, counted from one; nil when it is not there. Nothing in
+    // the client writes, so what is looked for is a zero slot.
+    {"GetLastQueueStatusIndex", [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        const auto* queued = gh ? gh->getLfgQueuedSlots() : nullptr;
+        constexpr uint32_t kLastQueueStatusSlot = 0;
+        if (queued) {
+            for (size_t i = 0; i < queued->size(); ++i) {
+                if ((*queued)[i] != kLastQueueStatusSlot) continue;
+                lua_pushnumber(L, static_cast<double>(i + 1));
+                return 1;
+            }
+        }
+        lua_pushnil(L);
+        return 1;
     }},
     // The two buttons on the dungeon-ready dialog, and the same pair on the
     // minimap's queue menu. Neither was bound, so a pop that did appear could
     // not be answered - and it did not appear either, because LFG_PROPOSAL_SHOW
     // was not fired.
+    //
+    // Both answer the proposal. Only AcceptProposal asks the taint check
+    // first; RejectProposal answers "no" and does nothing else.
     {"AcceptProposal", [](lua_State* L) -> int {
+        if (!taint::allowed(L, 9)) return 0;
         auto* gh = getGameHandler(L);
         if (gh && gh->getLfgProposalId() != 0) {
             gh->lfgAcceptProposal(gh->getLfgProposalId(), true);
@@ -393,64 +683,96 @@ void registerLfgLuaAPI(lua_State* L) {
         return 0;
     }},
 
+    // GetLFGQueuedList([table]) → the queued dungeons as keys, each true: the
+    // party's in a group, the player's otherwise. A table passed in is emptied
+    // and filled rather than a new one made.
     {"GetLFGQueuedList", [](lua_State* L) -> int {
+        if (lua_type(L, 1) != LUA_TTABLE && lua_gettop(L) > 0 && !lua_isnil(L, 1)) {
+            return luaL_error(L, "Usage: GetLFDQueuedList([table])");
+        }
+        if (lua_type(L, 1) == LUA_TTABLE) {
+            lua_settop(L, 1);
+            lua_pushnil(L);
+            while (lua_next(L, 1) != 0) {
+                lua_pop(L, 1);
+                lua_pushvalue(L, -1);
+                lua_pushnil(L);
+                lua_rawset(L, 1);
+            }
+        } else {
+            lua_settop(L, 0);
+            lua_newtable(L);
+        }
         auto* gh = getGameHandler(L);
-        lua_newtable(L);
-        if (gh && gh->isLfgQueued()) {
-            const uint32_t id = gh->getLfgDungeonId();
-            if (id != 0) {
+        if (const auto* queued = gh ? gh->getLfgQueuedSlots() : nullptr) {
+            for (const uint32_t slot : *queued) {
+                lua_pushnumber(L, slot & 0x00FFFFFFu);
                 lua_pushboolean(L, 1);
-                lua_rawseti(L, -2, static_cast<lua_Integer>(id));
+                lua_rawset(L, -3);
             }
         }
         return 1;
     }},
     // Whether a row can be queued for at all. Nothing is locked here - see
     // GetLFDChoiceLockedState - so the answer is yes and the server decides.
-    {"IsLFGDungeonJoinable", luaReturnTrue},
+    // IsLFGDungeonJoinable(dungeonID): nothing for a dungeon LFGDungeons has no
+    // row for; else false where the player's own lock list locks it, or - for
+    // any dungeon but type 2 - any party member's does, and true otherwise.
+    {"IsLFGDungeonJoinable", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: IsLFGDungeonJoinable(dungeonID)");
+            auto* gh = getGameHandler(L);
+            const auto id = static_cast<uint32_t>(lua_tointeger(L, 1)) & 0x00FFFFFFu;
+            const game::LfgDungeon* d = gh ? lfgDungeonById(gh, id) : nullptr;
+            if (!d) return 0;
+            bool joinable = true;
+            if (gh->hasLfgPlayerLocks()) {
+                const auto& locks = gh->getLfgLocks();
+                if (auto it = locks.find(id); it != locks.end() && it->second != 0) joinable = false;
+            }
+            if (joinable && d->typeId != 2 && gh->hasLfgPartyLocks()) {
+                for (const auto& member : gh->getLfgPartyLocks())
+                    for (const auto& [entry, status] : member.locks)
+                        if ((entry & 0x00FFFFFFu) == id && status != 0) joinable = false;
+            }
+            lua_pushboolean(L, joinable ? 1 : 0);
+            return 1;
+        }},
     // GetLFGQueueStats() → hasData, leaderNeeds, tankNeeds, healerNeeds,
     //   dpsNeeds, instanceType, instanceName, averageWait, tankWait,
     //   healerWait, damageWait, myWait, queuedTime
     //
-    // This answered nil because the numbers never arrived: the queue-status
-    // handler required a longer packet than the server sends and returned
-    // before reading any of it. With that fixed the whole row is real - how
-    // many of each role the queue still wants, and how long each has been
-    // waiting.
+    // Nothing at all unless the server's record for the player's side says
+    // joined (+0) and queued (+2) and a queue status has named a dungeon. The
+    // waits pass as the server sent them (-1 included); a dungeon without an
+    // LFGDungeons row answers its eight values nil. queuedTime is the moment
+    // fixed when the status came.
     {"GetLFGQueueStats", [](lua_State* L) -> int {
         auto* gh = getGameHandler(L);
-        if (!gh || !gh->isLfgQueued()) { lua_pushboolean(L, 0); return 1; }
-        const uint32_t dungeonId = gh->getLfgDungeonId();
+        const game::LfgUpdateBody* rec = gh ? gh->getLfgServerRecord() : nullptr;
+        if (!rec || !rec->extraInfo || !rec->queued || gh->getLfgQueueStatusDungeon() == 0)
+            return 0;
+        const uint32_t dungeonId = gh->getLfgQueueStatusDungeon();
         const game::LfgDungeon* d = nullptr;
         for (const auto& e : gh->getLfgDungeons()) {
             if (e.id == dungeonId) { d = &e; break; }
         }
-        // Seconds on the wire; the panel prints them with SecondsToTime.
-        auto wait = [](int32_t v) { return v >= 0 ? static_cast<double>(v) : 0.0; };
-
         lua_pushboolean(L, 1);                                   // 1: hasData
         lua_pushnumber(L, 0);                                    // 2: leaderNeeds
         lua_pushnumber(L, gh->getLfgNeedTank());                 // 3: tankNeeds
         lua_pushnumber(L, gh->getLfgNeedHealer());               // 4: healerNeeds
         lua_pushnumber(L, gh->getLfgNeedDps());                  // 5: dpsNeeds
-        lua_pushnumber(L, d ? d->typeId : 1);                    // 6: instanceType
-        lua_pushstring(L, d ? d->name.c_str() : "");             // 7: instanceName
+        if (!d) {
+            for (int i = 0; i < 8; ++i) lua_pushnil(L);
+            return 13;
+        }
+        lua_pushnumber(L, d->typeId);                            // 6: instanceType
+        lua_pushstring(L, d->name.c_str());                      // 7: instanceName
         lua_pushnumber(L, gh->getLfgAvgWaitSec());               // 8: averageWait
-        lua_pushnumber(L, wait(gh->getLfgWaitTank()));           // 9: tankWait
-        lua_pushnumber(L, wait(gh->getLfgWaitHealer()));         // 10: healerWait
-        lua_pushnumber(L, wait(gh->getLfgWaitDps()));            // 11: damageWait
-        // The player's own estimate, which is the one the panel prints as
-        // "Average Wait Time" - it was being given the time already waited, so
-        // the line described the past rather than the wait. -1 passes through:
-        // the panel hides the line for it, which is what the server not
-        // knowing yet should look like.
+        lua_pushnumber(L, gh->getLfgWaitTank());                 // 9: tankWait
+        lua_pushnumber(L, gh->getLfgWaitHealer());               // 10: healerWait
+        lua_pushnumber(L, gh->getLfgWaitDps());                  // 11: damageWait
         lua_pushnumber(L, gh->getLfgMyWaitSec());                // 12: myWait
-        // A moment, not a duration: LFDSearchStatus_Update computes
-        // GetTime() - queuedTime for the timer it counts up. Handed the
-        // duration, it subtracted a minute from the clock and reported a queue
-        // entered when the client started.
-        lua_pushnumber(L, luaGetTimeNow() -
-                          static_cast<double>(gh->getLfgQueuedSeconds())); // 13: queuedTime
+        lua_pushnumber(L, gh->getLfgQueuedSince());              // 13: queuedTime
         return 13;
     }},
 
@@ -468,26 +790,92 @@ void registerLfgLuaAPI(lua_State* L) {
     // server sends none, so those stay nil rather than being invented, and the
     // dialog draws a role icon and a tick per row, which is what it is for.
     {"GetLFGProposalMember", [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetLFGProposalMember(index)");
         auto* gh = getGameHandler(L);
         const int index = static_cast<int>(luaL_optinteger(L, 1, 0));
-        if (!gh || index < 1) return luaReturnNil(L);
+        // Nothing at all without a held proposal or for an index outside the
+        // five rows; a row the realm left empty reads as the zeroed row it is
+        // in the client's table.
+        if (!gh || gh->getLfgProposalId() == 0 || index < 1 || index > 5) return 0;
         const auto& members = gh->getLfgProposalMembers();
-        if (index > static_cast<int>(members.size())) return luaReturnNil(L);
-        const auto& m = members[static_cast<size_t>(index) - 1];
-        lua_pushboolean(L, 0);                       // 1: isLeader - not sent
+        static const game::LfgProposalMember kEmptyRow{};
+        const auto& m = index <= static_cast<int>(members.size())
+                            ? members[static_cast<size_t>(index) - 1] : kEmptyRow;
+        // The group leader of the offered party, which is not a separate field:
+        // it is bit 0 of the very mask the next value's name comes from.
+        lua_pushboolean(L, (m.role & 0x01) ? 1 : 0);  // 1: isLeader
         // The same tokens GetTexCoordsForRole indexes by. The mask is the one
         // SetLFGRoles sends: 2 tank, 4 healer, 8 damage.
         lua_pushstring(L, (m.role & 0x02) ? "TANK"
                         : (m.role & 0x04) ? "HEALER"
-                                          : "DAMAGER");   // 2: role
-        lua_pushnil(L);                              // 3: level - not sent
+                        : (m.role & 0x08) ? "DAMAGER"
+                                          : "UNKNOWN");   // 2: role
+        // Nought rather than nil, which is what the client answers here while
+        // leaving the two strings nil: the packet has no level either, but this
+        // one is read as a number by its callers.
+        lua_pushnumber(L, 0);                        // 3: level - not sent
         lua_pushboolean(L, m.answered ? 1 : 0);      // 4: responded
         lua_pushboolean(L, m.accepted ? 1 : 0);      // 5: accepted
         lua_pushnil(L);                              // 6: name - not sent
         lua_pushnil(L);                              // 7: class - not sent
         return 7;
     }},
-    {"GetLFGProposalEncounter", [](lua_State* L) -> int { return luaReturnNil(L); }},
+    // GetLFGProposalEncounter(index) - one boss of the dungeon being offered,
+    // by its position in DungeonEncounter.dbc. The client takes the proposal's
+    // own slot dword, masks its type byte off to get the LFGDungeons row, reads
+    // that row's map and difficulty (record +0x1c and +0x20, the pair the raid
+    // browser hands the same table), and counts that many bosses down out of
+    // the encounter table - the walk lfgEncounterAt already makes, and the
+    // third value the mask bit test:3062 does. With no proposal, or with a
+    // dungeon the DBC has no row for, it runs the identical walk with map,
+    // difficulty and index all nought, which matches no row and answers three
+    // nils; that call is reproduced rather than short-circuited so the answer
+    // stays the client's own even if the table ever names map nought.
+    //
+    // The number is required - the client raises "Usage:
+    // GetLFGProposalEncounter(index)" without it - and a non-number is what the
+    // arg check accepts and the number read turns into nought, which is the
+    // walk past the end of the list.
+    //
+    // The loop this feeds is lfdframe.lua:647-666, and it bounds itself: the
+    // count comes from select(8, GetLFGProposal()), the twelfth value is the
+    // holiday flag, and the handler returns at once when the count is nought or
+    // the flag is set.  So while the eighth was hardcoded this call was dead
+    // rather than wrong - a zero count and a nil name agree with each other -
+    // and only the pair being off together made the proposal's tooltip list no
+    // bosses at all while the raid browser's (SearchLFGGetEncounterResults, over
+    // there) listed them fine.  Nothing else has to arrive first for it to run:
+    // there is no separate boss-count name anywhere, neither in the interface nor
+    // in the client - GetLFGBosses is not a name it knows - and
+    // the count is one of the values above, derived from the same two tables.
+    {"GetLFGProposalEncounter", [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        if (!gh || !lua_isnumber(L, 1))
+            return luaL_error(L, "Usage: GetLFGProposalEncounter(index)");
+        const lua_Integer index = static_cast<lua_Integer>(lua_tonumber(L, 1));
+        const game::LfgDungeon* dungeon
+            = lfgDungeonById(gh, gh->getLfgProposalDungeonId());
+        const uint32_t mapId   = dungeon ? dungeon->mapId        : 0;
+        const uint32_t diff    = dungeon ? dungeon->difficulty   : 0;
+        const uint32_t mask    = dungeon ? gh->getLfgProposalEncountersDone() : 0;
+        // index - 1 as the client passes it, an int counting down: nought or
+        // less counts past the end and answers nothing.
+        const uint32_t which   = dungeon ? static_cast<uint32_t>(index - 1) : 0u;
+        const auto* boss = game::lfgEncounterAt(gh->getDungeonEncounters(),
+                                                mapId, diff, which);
+        if (!boss) {
+            lua_pushnil(L); lua_pushnil(L); lua_pushnil(L);
+            return 3;
+        }
+        lua_pushstring(L, boss->name.c_str());                   // 1: name
+        // Nil, which is the client's own answer: the spell-icon column of the
+        // DungeonEncounter.dbc on disk is zero in every row, so its lookup
+        // resolves to nothing (over in the note above
+        // SearchLFGGetEncounterResults).
+        lua_pushnil(L);                                        // 2: texture
+        lua_pushboolean(L, game::lfgEncounterDone(mask, *boss) ? 1 : 0);   // 3: isKilled
+        return 3;
+    }},
     // GetLFGBootProposal() → inProgress, didVote, myVote, targetName,
     //                          totalVotes, bootVotes, timeLeft, reason
     //
@@ -499,16 +887,19 @@ void registerLfgLuaAPI(lua_State* L) {
     // already answered from one it has not.
     {"GetLFGBootProposal", [](lua_State* L) -> int {
         auto* gh = getGameHandler(L);
-        if (!gh || !gh->isLfgBootInProgress()) return luaReturnNil(L);
+        // False alone while no vote runs.
+        if (!gh || !gh->isLfgBootInProgress()) {
+            lua_pushboolean(L, 0);
+            return 1;
+        }
         lua_pushboolean(L, 1);
         lua_pushboolean(L, gh->hasLfgBootVoted() ? 1 : 0);
         lua_pushboolean(L, gh->getLfgBootMyVote() ? 1 : 0);
-        // Sent as it is even when the guid has not resolved yet. lfdframe gates
-        // the popup on this being truthy, and an empty string is truthy in Lua
-        // - so a name still in flight costs a blank in the question rather than
-        // the vote itself, and the victim is a party member whose name the
-        // roster almost always already has.
-        lua_pushstring(L, gh->getLfgBootTargetName().c_str());
+        // The victim's name as the name cache answers it at the call, nil while
+        // it is not known.
+        const std::string target = gh->lookupName(gh->getLfgBootVictimGuid());
+        if (target.empty()) lua_pushnil(L);
+        else lua_pushstring(L, target.c_str());
         lua_pushnumber(L, gh->getLfgBootTotal());
         lua_pushnumber(L, gh->getLfgBootVotes());
         lua_pushnumber(L, gh->getLfgBootTimeLeft());
@@ -524,22 +915,24 @@ void registerLfgLuaAPI(lua_State* L) {
     // raises - and it runs from the same branch of the ready dialog that draws
     // the rest, which is the branch a fresh pop opens in.
     //
-    // The server sends one money and one experience figure with the variable
-    // parts zeroed, so the totals come out right either way.
+    // Nothing at all for an id LFGDungeons has no row for; else
+    // the record keyed id | row type << 24 - done, money (+0x14),
+    // var money (+0x1c), xp (+0x18), var xp (+0x20), each a signed int
+    // (fild), and the item count; without a record false and five noughts.
     {"GetLFGDungeonRewards", [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetLFGDungeonRewards(dungeonID)");
         auto* gh = getGameHandler(L);
         const uint32_t dungeonId = static_cast<uint32_t>(luaL_optinteger(L, 1, 0));
-        const game::LfgReward* r = nullptr;
-        if (gh) {
-            for (const auto& e : gh->getLfgRewards()) {
-                if (e.dungeonId == dungeonId) { r = &e; break; }
-            }
-        }
+        const game::LfgDungeon* row = lfgDungeonById(gh, dungeonId);
+        if (!row) return 0;
+        const game::LfgReward* r = lfgRewardByEntry(
+            gh, (dungeonId & 0x00FFFFFFu) | (row->typeId << 24));
+        const auto asInt = [](uint32_t v) { return static_cast<double>(static_cast<int32_t>(v)); };
         lua_pushboolean(L, r && r->done ? 1 : 0);                    // doneToday
-        lua_pushnumber(L, r ? r->money : 0);                         // moneyBase
-        lua_pushnumber(L, 0);                                        // moneyVar
-        lua_pushnumber(L, r ? r->experience : 0);                    // experienceBase
-        lua_pushnumber(L, 0);                                        // experienceVar
+        lua_pushnumber(L, r ? asInt(r->money) : 0);                  // moneyBase
+        lua_pushnumber(L, r ? asInt(r->moneyVar) : 0);               // moneyVar
+        lua_pushnumber(L, r ? asInt(r->experience) : 0);             // experienceBase
+        lua_pushnumber(L, r ? asInt(r->experienceVar) : 0);          // experienceVar
         lua_pushnumber(L, r ? static_cast<double>(r->items.size()) : 0);  // numRewards
         return 6;
     }},
@@ -550,67 +943,91 @@ void registerLfgLuaAPI(lua_State* L) {
     // an item query answers.
     // The four the dungeon finder calls and nothing answered.
     //
-    // Two of them run on their own: LFDDungeonReadyPopup asks for both lock
-    // infos in its OnShow, and suppressing that popup does not stop its
-    // handlers - a hidden frame still runs them - so with LFG_PROPOSAL_SHOW
-    // fired, forming a group raised on a nil global whether or not this
-    // element had been handed over.
-    // Sorting the raid browser's result list by a column. The browser itself is
-    // not built here - the SearchLFG family it belongs to is deliberately
-    // unfinished - but this one is an OnClick on a column header, so leaving it
-    // unbound meant clicking a header raised instead of doing nothing.
-    {"SearchLFGSort", [](lua_State* L) -> int { (void)L; return 0; }},
-    {"LeaveLFG", [](lua_State* L) -> int {
-        if (auto* gh = getGameHandler(L)) gh->lfgLeave();
+    // Two of them run on their own: LFDDungeonReadyPopup asks for both lock infos in
+    // its OnShow, and suppressing that popup does not stop its handlers - a hidden
+    // frame still runs them - so with LFG_PROPOSAL_SHOW fired, forming a group raised
+    // on a nil global whether or not this element had been handed over.
+    // SearchLFGSort("type") - an OnClick on one of the browse panel's seven
+    // column headers (lfrframe.xml:697-805 gives each its `sortType` word).
+    // "group" swaps which of the two arrays of rows is walked first and sorts
+    // nothing; any other word moves that key to the front of the seven, and
+    // reverses it if it was already front. With no word at all the client
+    // answers `Usage: SearchLFGSort("type")` and changes nothing, which is what
+    // happens here too.
+    {"SearchLFGSort", [](lua_State* L) -> int {
+        if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: SearchLFGSort(\"type\")");
+        auto* gh = getGameHandler(L);
+        if (!gh) return 0;
+        gh->sortLfgBrowser(lua_tostring(L, 1));
         return 0;
     }},
-    {"RequestLFDPlayerLockInfo", [](lua_State* L) -> int {
-        if (auto* gh = getGameHandler(L)) gh->requestLfgPlayerLockInfo();
+    // LeaveLFG.
+    {"LeaveLFG", [](lua_State* L) -> int {
+        if (auto* gh = getGameHandler(L)) gh->lfgLeaveLocal();
         return 0;
+    }},
+    // Each its own counter and stamp - more than two asks within ten seconds of
+    // the last reset are held back; true when the request went.
+    {"RequestLFDPlayerLockInfo", [](lua_State* L) -> int {
+        static int count = 0;
+        static double stamp = 0.0;
+        if (!lfdLockAskAllowed(count, stamp)) { lua_pushboolean(L, 0); return 1; }
+        if (auto* gh = getGameHandler(L)) gh->requestLfgPlayerLockInfo();
+        lua_pushboolean(L, 1);
+        return 1;
     }},
     {"RequestLFDPartyLockInfo", [](lua_State* L) -> int {
+        static int count = 0;
+        static double stamp = 0.0;
+        if (!lfdLockAskAllowed(count, stamp)) { lua_pushboolean(L, 0); return 1; }
         if (auto* gh = getGameHandler(L)) gh->requestLfgPartyLockInfo();
-        return 0;
+        lua_pushboolean(L, 1);
+        return 1;
     }},
     // GetLFGDungeonRewardLink(dungeonID, index) → the item link for a reward,
     // which shift-clicking a reward icon puts in chat. Same row
     // GetLFGDungeonRewardInfo below reads, said as a link.
+    // The client looks the record up as a RANDOM dungeon's whatever the id
+    // (id | 0x6000000, no LFGDungeons row asked) and answers nothing at all
+    // for no item there or one the cache does not hold.
     {"GetLFGDungeonRewardLink", [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2)) return luaL_error(L, "Usage: GetLFGDungeonRewardLink(dungeonID, lootIndex)");
         auto* gh = getGameHandler(L);
         const uint32_t dungeonId = static_cast<uint32_t>(luaL_optinteger(L, 1, 0));
         const int index = static_cast<int>(luaL_optinteger(L, 2, 0));
-        if (!gh || index < 1) return luaReturnNil(L);
-        for (const auto& e : gh->getLfgRewards()) {
-            if (e.dungeonId != dungeonId) continue;
-            if (index > static_cast<int>(e.items.size())) return luaReturnNil(L);
-            const auto& item = e.items[static_cast<size_t>(index) - 1];
-            gh->ensureItemInfo(item.itemId);
-            const auto* info = gh->getItemInfo(item.itemId);
-            if (!info || !info->valid) return luaReturnNil(L);
-            lua_pushstring(L, game::buildItemLink(item.itemId, info->quality,
-                                                  info->name).c_str());
-            return 1;
-        }
-        return luaReturnNil(L);
+        const game::LfgReward* e = lfgRewardByEntry(gh, (dungeonId & 0x00FFFFFFu) | 0x06000000u);
+        if (!e || index < 1 || index > static_cast<int>(e->items.size())) return 0;
+        const auto& item = e->items[static_cast<size_t>(index) - 1];
+        // The cache is read, nothing is asked.
+        const auto* info = gh->getItemInfo(item.itemId);
+        if (!info || !info->valid) return 0;
+        lua_pushstring(L, game::buildItemLink(item.itemId, info->quality,
+                                              info->name, gh->getPlayerLevel()).c_str());
+        return 1;
     }},
+    // Nothing at all for an id LFGDungeons has no row for, for a
+    // row that is neither type 6 (random) nor flagged 4 (the holiday rows),
+    // or for an index with no item in the record keyed id | row type << 24
     {"GetLFGDungeonRewardInfo", [](lua_State* L) -> int {
         auto* gh = getGameHandler(L);
         const uint32_t dungeonId = static_cast<uint32_t>(luaL_optinteger(L, 1, 0));
         const int index = static_cast<int>(luaL_optinteger(L, 2, 0));
-        if (!gh || index < 1) return luaReturnNil(L);
-        for (const auto& e : gh->getLfgRewards()) {
-            if (e.dungeonId != dungeonId) continue;
-            if (index > static_cast<int>(e.items.size())) return luaReturnNil(L);
-            const auto& item = e.items[static_cast<size_t>(index) - 1];
-            gh->ensureItemInfo(item.itemId);
-            const auto* info = gh->getItemInfo(item.itemId);
-            lua_pushstring(L, info ? info->name.c_str() : "");
-            const std::string icon = gh->getItemIconPath(item.displayInfoId);
-            if (icon.empty()) lua_pushnil(L); else lua_pushstring(L, icon.c_str());
-            lua_pushnumber(L, item.count);
-            return 3;
-        }
-        return luaReturnNil(L);
+        const game::LfgDungeon* row = lfgDungeonById(gh, dungeonId);
+        if (!row || (row->typeId != 6 && (row->flags & 4u) == 0)) return 0;
+        const game::LfgReward* e = lfgRewardByEntry(
+            gh, (dungeonId & 0x00FFFFFFu) | (row->typeId << 24));
+        if (!e || index < 1 || index > static_cast<int>(e->items.size())) return 0;
+        const auto& item = e->items[static_cast<size_t>(index) - 1];
+        const auto* info = gh->getItemInfo(item.itemId);
+        // An item not known yet answers an empty name and is asked for; the
+        // answer that finds it raises LFG_UPDATE_RANDOM_INFO, so the reward
+        // list fills itself in.
+        if (!info || !info->valid) askItemForEvent(gh, item.itemId, "LFG_UPDATE_RANDOM_INFO");
+        lua_pushstring(L, info && info->valid ? info->name.c_str() : "");
+        const std::string icon = gh->getItemIconPath(item.displayInfoId);
+        if (icon.empty()) lua_pushnil(L); else lua_pushstring(L, icon.c_str());
+        lua_pushnumber(L, item.count);
+        return 3;
     }},
     // The random dungeon the picker opens on. The first one offered that is
     // not locked, which is what "best choice" means with nothing better to
@@ -619,146 +1036,537 @@ void registerLfgLuaAPI(lua_State* L) {
     {"GetRandomDungeonBestChoice", [](lua_State* L) -> int {
         auto* gh = getGameHandler(L);
         if (!gh) return luaReturnNil(L);
+        // Of the random dungeons the realm offered, the unlocked one the client
+        // ranks best - the highest expansion, then the highest middle of the
+        // target range, then the highest minimum level, each range taken for
+        // this account's expansion. A later row wins a tie only by being
+        // strictly better, so the first stays.
         const auto& locks = gh->getLfgLocks();
+        const game::LfgDungeon* best = nullptr;
         for (const auto& r : gh->getLfgRewards()) {
             auto it = locks.find(r.dungeonId);
             if (it != locks.end() && it->second != 0) continue;
-            lua_pushinteger(L, static_cast<lua_Integer>(r.dungeonId));
-            return 1;
-        }
-        return luaReturnNil(L);
-    }},
-    // The random dungeon's own row, which the picker shows above the list.
-    // GetNumRandomDungeons() - how many of the catalogue are the random kind.
-    //
-    // Unbound, so opening the dungeon finder's type dropdown called a nil
-    // global and raised. Type 6 is random, which is the same field
-    // GetLFGRandomDungeonInfo below reports.
-    {"GetNumRandomDungeons", [](lua_State* L) -> int {
-        auto* gh = getGameHandler(L);
-        int n = 0;
-        if (gh) {
-            for (const auto& d : gh->getLfgDungeons()) {
-                if (d.typeId == 6) ++n;
+            const game::LfgDungeon* d = lfgDungeonById(gh, r.dungeonId & 0xffffffu);
+            if (!d || d->typeId != 6) continue;
+            if (best) {
+                if (d->expansion != best->expansion) {
+                    if (d->expansion < best->expansion) continue;
+                } else {
+                    const auto ld = gh->lfgDungeonLevels(*d), lb = gh->lfgDungeonLevels(*best);
+                    const int md = static_cast<int>(ld.minRecLevel + ld.maxRecLevel) / 2;
+                    const int mb = static_cast<int>(lb.minRecLevel + lb.maxRecLevel) / 2;
+                    if (md != mb) {
+                        if (md < mb) continue;
+                    } else if (!(lb.minLevel < ld.minLevel)) {
+                        continue;
+                    }
+                }
             }
+            best = d;
         }
-        lua_pushinteger(L, n);
+        if (!best) return 0;   // No values without a choice
+        lua_pushinteger(L, static_cast<lua_Integer>(best->id));
         return 1;
     }},
-    // GetLFGRandomDungeonInfo(index) → id, name
-    //
-    // An index into the random dungeons, counted the same way as the call
-    // above, and the id first. This took a dungeon id and answered name and
-    // type - so the one caller, which walks 1..GetNumRandomDungeons and reads
-    // id and name, looked up dungeon 1, then dungeon 2, and put the name into
-    // the id and the type into the name. IsLFGDungeonJoinable was then asked
-    // about a string.
-    {"GetLFGRandomDungeonInfo", [](lua_State* L) -> int {
+    // The random dungeon's own row, which the picker shows above the list.
+    // GetNumRandomDungeons - how many random dungeons the realm offers: the
+    // length of SMSG_LFG_PLAYER_INFO's list, not the catalogue's random rows.
+    {"GetNumRandomDungeons", [](lua_State* L) -> int {
         auto* gh = getGameHandler(L);
-        const int index = static_cast<int>(luaL_optinteger(L, 1, 0));
-        if (!gh || index < 1) return luaReturnNil(L);
-        int n = 0;
-        for (const auto& d : gh->getLfgDungeons()) {
-            if (d.typeId != 6) continue;
-            if (++n != index) continue;
-            lua_pushinteger(L, static_cast<lua_Integer>(d.id));
-            lua_pushstring(L, d.name.c_str());
-            return 2;
-        }
-        return luaReturnNil(L);
+        lua_pushinteger(L, gh ? static_cast<lua_Integer>(gh->getLfgRewards().size()) : 0);
+        return 1;
     }},
-    // GetLFGDungeonInfo(id) - the same twelve values as a row of the info
-    // table, asked one at a time. Answered from the same catalogue.
+    // GetLFGRandomDungeonInfo(index) → id, then the fourteen values
+    // GetLFGDungeonInfo gives for it. The index names an entry of the realm's
+    // list, in its order; the id is that entry's low 24 bits. An id with no
+    // catalogue row is the id alone; past the list, nothing.
+    {"GetLFGRandomDungeonInfo", [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetLFGRandomDungeonInfo(index)");
+        auto* gh = getGameHandler(L);
+        const lua_Integer index = static_cast<lua_Integer>(lua_tonumber(L, 1));
+        if (!gh) return 0;
+        const auto& list = gh->getLfgRewards();
+        if (index < 1 || static_cast<size_t>(index) > list.size()) return 0;
+        const uint32_t id = list[static_cast<size_t>(index - 1)].dungeonId & 0xFFFFFFu;
+        lua_pushinteger(L, static_cast<lua_Integer>(id));
+        return 1 + pushLfgDungeonInfo(L, gh, id);
+    }},
+    // GetLFGDungeonInfo(id) - the same values as a row of the info table, asked
+    // one at a time.
     {"GetLFGDungeonInfo", [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetLFGDungeonInfo(dungeonID)");
         auto* gh = getGameHandler(L);
         const uint32_t id = static_cast<uint32_t>(luaL_optinteger(L, 1, 0));
         if (!gh || id == 0) return luaReturnNil(L);
-        for (const auto& d : gh->getLfgDungeons()) {
-            if (d.id != id) continue;
-            lua_pushstring(L, d.name.c_str());
-            lua_pushinteger(L, static_cast<lua_Integer>(d.typeId));
-            lua_pushinteger(L, static_cast<lua_Integer>(d.minLevel));
-            lua_pushinteger(L, static_cast<lua_Integer>(d.maxLevel));
-            lua_pushinteger(L, static_cast<lua_Integer>(d.recLevel));
-            lua_pushinteger(L, static_cast<lua_Integer>(d.minRecLevel));
-            lua_pushinteger(L, static_cast<lua_Integer>(d.maxRecLevel));
-            lua_pushinteger(L, static_cast<lua_Integer>(d.expansion));
-            lua_pushinteger(L, headerIdFor(d.groupId));
-            lua_pushstring(L, d.texture.c_str());
-            lua_pushinteger(L, static_cast<lua_Integer>(d.difficulty));
-            lua_pushinteger(L, maxPlayersFor(d));
-            // Fourteen, not twelve. LFG_RETURN_VALUES names the first dozen and
-            // stops, but LFDQueueFrameRandom_UpdateFrame reads two more off the
-            // end - and it is the last of them that decides whether a dungeon
-            // is drawn as a holiday at all, so without it the seasonal bosses
-            // were listed as ordinary random dungeons with the wrong artwork.
-            lua_pushstring(L, d.description.c_str());   // 13: description
-            lua_pushboolean(L, d.isHoliday ? 1 : 0);    // 14: isHoliday
-            return 14;
-        }
-        return luaReturnNil(L);
+        const int n = pushLfgDungeonInfo(L, gh, id);
+        return n > 0 ? n : luaReturnNil(L);
     }},
-    // Per-boss lockouts inside a raid the character is saved to. The saved
-    // instance list has no encounter breakdown in it.
-    {"GetInstanceLockTimeRemainingEncounter", [](lua_State* L) -> int { return luaReturnNil(L); }},
+    // GetInstanceLockTimeRemainingEncounter(encounterIndex) → name, texture, isKilled
+    //
+    // The boss list the bind-or-leave dialog draws over its own text. What the
+    // note here used to say - that the saved-instance list has no encounter
+    // breakdown in it - is true of the listing of the *other* instances a
+    // character is locked to, and beside the point: this is the instance the
+    // character is standing in, whose bosses come from the very table the queue
+    // proposal's list and the raid browser's tooltip walk, joined on the
+    // realm-told map and difficulty pair instead of an offered dungeon's. The
+    // encounter reader is handed the realm's map and difficulty, which are what
+    // GetInstanceInfo and GetDungeonDifficulty answer from (a difficulty of
+    // SMSG_INSTANCE_DIFFICULTY's own, from nought).
+    //
+    // Answering nils was not a blank list either: InstanceLock_OnEnter
+    // (lfrframe.lua:684-700) walks `for i = 1, encountersTotal` the moment the
+    // mask names one boss down, and calls
+    // `GameTooltip:AddDoubleLine(nil, BOSS_ALIVE, …)` on the name that never
+    // came back - the handler the dialog itself registers, so hovering it
+    // raised a Lua error rather than saying nothing.
+    //
+    // The client hands out (milliseconds left, mask, previously-saved) and
+    // zeroes all three once the countdown has run out, and past that the client
+    // still walks the table, with map 0, difficulty 0, index 0 and an empty
+    // mask - a row the table has none of, which is the three nils either way.
+    // WoWee's prompt state lapses on the same countdown
+    // (social_handler.cpp:6038-6045), so one test says both.
+    {"GetInstanceLockTimeRemainingEncounter", [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        // The client's check is of the argument *count*, and every caller in the
+        // interface passes a loop counter; the miss is its own string.
+        if (!gh || !lua_isnumber(L, 1))
+            return luaL_error(L, "Usage: GetInstanceLockTimeRemainingEncounter(encounterIndex)");
+        const lua_Integer index = static_cast<lua_Integer>(lua_tonumber(L, 1));
+        float secondsLeft = 0.0f;
+        bool previouslySaved = false;
+        uint32_t completedMask = 0;
+        const bool prompt = gh->getInstanceLockPrompt(secondsLeft, previouslySaved, completedMask);
+        // index - 1 as the client passes it: nought or less counts down past the
+        // end of the instance's rows and answers nothing.
+        const auto* boss = prompt
+            ? game::lfgEncounterAt(gh->getDungeonEncounters(), gh->getCurrentMapId(),
+                                   gh->getInstanceDifficulty(),
+                                   static_cast<uint32_t>(index - 1))
+            : nullptr;
+        if (!boss) {
+            lua_pushnil(L); lua_pushnil(L); lua_pushnil(L);
+            return 3;
+        }
+        lua_pushstring(L, boss->name.c_str());   // 1: name, in the file's own order
+        // Nil, which is the client's own answer: the spell-icon column of the
+        // DungeonEncounter.dbc on disk is zero in every row, so its store lookup
+        // resolves to nothing.
+        lua_pushnil(L);                          // 2: texture
+        lua_pushboolean(L, game::lfgEncounterDone(completedMask, *boss) ? 1 : 0);   // 3: isKilled
+        return 3;
+    }},
     // The countdown on the bind-or-leave dialog, read every frame by its
     // OnUpdate. A zero closes the dialog, which is what should happen when
     // there is nothing pending.
+    //
+    // Four values, and the last two are derived rather than sent: one walk of
+    // the encounter table over this instance's map and difficulty counts the
+    // total, and among just those rows the ones whose bit the mask names count
+    // as done. The packet says which bosses are done, as a mask, and never how
+    // many there are, so neither number has a source of its own. Counting the
+    // mask's set bits, as this did, counts bosses the table does not name as
+    // done: the pair decides which rows belong to the instance at all, and
+    // where none do the client answers nought bosses killed while a population
+    // count of the mask answers as many as the realm ticked.
     {"GetInstanceLockTimeRemaining", [](lua_State* L) -> int {
         auto* gh = getGameHandler(L);
         float secondsLeft = 0.0f;
         bool previouslySaved = false;
         uint32_t completedMask = 0;
-        if (!gh || !gh->getInstanceLockPrompt(secondsLeft, previouslySaved, completedMask)) {
-            lua_pushnumber(L, 0);
-            lua_pushboolean(L, 0);
-            lua_pushinteger(L, 0);
-            lua_pushinteger(L, 0);
-            return 4;
-        }
-        // The mask says which encounters are done; its population count is how
-        // many, and the total comes from the map's own encounter list.
-        uint32_t complete = 0;
-        for (uint32_t bit = completedMask; bit; bit &= bit - 1) ++complete;
-        const uint32_t total = gh->getDungeonEncounterCount(gh->getCurrentMapId(),
-                                                            gh->getInstanceDifficulty());
-        lua_pushnumber(L, secondsLeft);
+        const bool prompt = gh && gh->getInstanceLockPrompt(secondsLeft, previouslySaved, completedMask);
+        // The pair is matched exactly, as the client matches it: both fields of
+        // the row against both of the instance's, with no "difficulty 0 means
+        // every difficulty" fallback - and the file does not need one. Trial of
+        // the Crusader, map 649, carries its five bosses at each of 0, 1, 2 and
+        // 3; an instance filed under 0 and 1 alone - Naxxramas at 533, fifteen
+        // rows at each - is one the client answers no bosses at for a
+        // difficulty its own file never lists it at.
+        //
+        // The walk also runs with no prompt pending: past the expiry the client
+        // zeroes the countdown, the mask and the saved flag and still asks for
+        // the pair, so a dialog that outlives its own countdown keeps this map's
+        // boss count and loses only the killed half of it, which is the empty
+        // mask doing that rather than a second branch.
+        const auto counts = gh
+            ? game::countLfgEncounters(gh->getDungeonEncounters(), gh->getCurrentMapId(),
+                                       gh->getInstanceDifficulty(), prompt ? completedMask : 0u)
+            : game::LfgEncounterCounts{};
+        // Whole seconds: the client divides its milliseconds by 1000 as
+        // integers. WoWee's countdown is a frame-decayed float, and the dialog
+        // takes SecondsToTime(ceil(lockTimeleft)) of what it is handed
+        // (staticpopup.lua:2452,2467), so a fraction displays as the second up.
+        lua_pushnumber(L, static_cast<double>(static_cast<uint32_t>(secondsLeft)));
         lua_pushboolean(L, previouslySaved ? 1 : 0);
-        lua_pushinteger(L, static_cast<lua_Integer>(total));
-        lua_pushinteger(L, static_cast<lua_Integer>(complete));
+        // Both as numbers, which is what the client pushes them as: the OnUpdate
+        // hands them straight to string.format's BOSSES_KILLED.
+        lua_pushnumber(L, static_cast<double>(counts.total));
+        lua_pushnumber(L, static_cast<double>(counts.complete));
         return 4;
     }},
     // Accept and be saved to the instance, or decline and go to the graveyard.
     // The server does neither until one of the two arrives.
     {"RespondInstanceLock", [](lua_State* L) -> int {
-        if (auto* gh = getGameHandler(L)) gh->respondInstanceLock(lua_toboolean(L, 1) != 0);
+        // 0 and "0" are no.
+        if (auto* gh = getGameHandler(L)) gh->respondInstanceLock(luaClientSwitchArg(L, 1, false));
         return 0;
     }},
-    // Whether the character is sitting out a deserter or random-dungeon
-    // cooldown. Both are auras; this client does not check for them, and
-    // answering yes would grey out a queue the server would have allowed.
-    {"UnitHasLFGDeserter",       luaReturnFalse},
-    {"UnitHasLFGRandomCooldown", luaReturnFalse},
-    // Filling an empty slot in a party already inside. Needs the party's own
-    // queue state, which is not tracked.
-    {"CanPartyLFGBackfill",      luaReturnFalse},
-    {"GetPartyLFGBackfillInfo",  [](lua_State* L) -> int { return luaReturnNil(L); }},
-    {"PartyLFGStartBackfill",    luaReturnNothing},
-    // A note shown beside the queue. Nothing carries it.
-    {"SetLFGComment",            luaReturnNothing},
+    // Whether a unit is sitting out a deserter or a random-dungeon cooldown.
+    //
+    // Both are one aura (lua_UnitHasLfgDebuff above). They used to answer no
+    // outright, which looked safe - "answering yes would grey out a queue the
+    // server would have allowed" - but nothing these two answer greys anything
+    // out. The only caller is lfdframe.lua:951-1031, over `party1`..`party4`:
+    // the queue frame's own list names each member and writes READY under the
+    // name in green, or DESERTER or ON COOLDOWN in red, and shows that list over
+    // the random-difficulty frame too when somebody is desertering. Whether a
+    // queue may start is the realm's to say, and it says the same whatever this
+    // answers here.
+    {"UnitHasLFGDeserter",       lua_UnitHasLfgDebuff<71041>},
+    {"UnitHasLFGRandomCooldown", lua_UnitHasLfgDebuff<71328>},
+    // The “continue examining” notice a queued party is offered:
+    // CanPartyLFGBackfill asks one gate, and GetPartyLFGBackfillInfo answers the
+    // same gate with three values off that dungeon's row of LFGDungeons.dbc.
+    // lfdframe.lua:124-135 puts the row's name into the queue frame's own banner,
+    // and lfgframe.lua:79-85 uses the same answer to decide whether the realm's
+    // offer dialog is still wanted.
+    //
+    // All three of the gate's parts were already being read but one. The roster
+    // The client takes the party's queue block inside its `groupType & 8`
+    // branch as one byte and a dword: the dword is kept
+    // here as lfgDungeonEntry, the count this wants is the same handler's member
+    // tally kept as realGroupPartyCount (partyBackfillEntry above), and the byte
+    // - which this client used to read and drop - is now kept as lfgState.
+    //
+    // The name, id and type are one row read through the entry's low twenty-four
+    // bits. The pointer the client indexes sits 0x40 into the record — its +0x1c
+    // and +0x20 are the map and difficulty this file reads as fields 23 and 24 —
+    // so what it calls [1] and [10] are the record's 17 and 26: the name, and the
+    // type kept here as typeId. An id with no row is answered from the entry's two
+    // halves, which is where that type is packed anyway; the client dereferences a
+    // null row there and dies inside its own store.
+    //
+    // Answering false was not inert. `not CanPartyLFGBackfill()` is what hides
+    // LFG_OFFER_CONTINUE on every PARTY_MEMBERS_CHANGED, and the realm offers
+    // that dialog on its own through SMSG_LFG_OFFER_CONTINUE, which this client
+    // already handles - so every roster of a party took the offer down with it.
+    {"CanPartyLFGBackfill", [](lua_State* L) -> int {
+        lua_pushboolean(L, partyBackfillEntry(getGameHandler(L)) != 0);
+        return 1;
+    }},
+    {"GetPartyLFGBackfillInfo", [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        const uint32_t entry = partyBackfillEntry(gh);
+        if (entry == 0) return 0;
+        const game::LfgDungeon* d = lfgDungeonById(gh, entry & 0xffffffu);
+        // name, row id, type. The name has to be a string: the banner
+        // concatenates it into a colour code, and nil there is a Lua error.
+        lua_pushstring(L, d ? d->name.c_str() : "");
+        lua_pushnumber(L, d ? static_cast<double>(d->id)
+                            : static_cast<double>(entry & 0xffffffu));
+        lua_pushnumber(L, d ? static_cast<double>(d->typeId)
+                            : static_cast<double>(entry >> 24));
+        return 3;
+    }},
+    // PartyLFGStartBackfill, LFG_OFFER_CONTINUE's accept
+    // (staticpopup.lua:2809): no roles in lfgSelectedRoles (leader bit aside)
+    // -> ERR_LFG_NO_ROLES_SELECTED (0x2bd); else in a party of 1-3 others with
+    // a dungeon entry and the LFG state's bit 2 clear (the entry
+    // GetPartyLFGBackfillInfo shows) the local record is emptied, the entry put
+    // in and CMSG_LFG_JOIN sent - answered true; otherwise nothing (T513).
+    {"PartyLFGStartBackfill", [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        if (!gh) return 0;
+        const uint8_t roles = offeredRoles(gh);
+        if ((roles & 0xfeu) == 0) {
+            gh->playGameErrorSound("ERR_LFG_NO_ROLES_SELECTED");
+            gh->addUIError(game::interfaceString("ERR_LFG_NO_ROLES_SELECTED", "You must select at least one role."));
+            return 0;
+        }
+        const uint32_t entry = partyBackfillEntry(gh);
+        if (entry == 0) return 0;
+        gh->lfgStartBackfill(entry, roles);
+        lua_pushboolean(L, 1);
+        return 1;
+    }},
+    // A note shown beside the queue. Nothing carries it. SetLFGComment([text]):
+    // kept for the next join, and sent at once while joined.
+    {"SetLFGComment", [](lua_State* L) -> int {
+        const char* text = lua_isstring(L, 1) ? lua_tostring(L, 1) : nullptr;
+        if (auto* gh = getGameHandler(L)) gh->lfgSetComment(text ? text : "");
+        return 0;
+    }},
 
     // ---- The raid browser ----
     //
     // A separate system from the queue: it searches for groups already forming
-    // rather than building one. None of it is implemented, and the counts
-    // answer zero so every loop over results runs zero times.
-    {"SearchLFGGetNumResults",     luaReturnZero},
-    {"SearchLFGGetResults",        [](lua_State* L) -> int { return luaReturnNil(L); }},
-    {"SearchLFGGetPartyResults",   [](lua_State* L) -> int { return luaReturnNil(L); }},
-    {"SearchLFGGetEncounterResults", [](lua_State* L) -> int { return luaReturnNil(L); }},
-    {"SearchLFGGetJoinedID",       luaReturnZero},
-    {"SearchLFGJoin",              luaReturnNothing},
-    {"SearchLFGLeave",             luaReturnNothing},
+    // rather than building one. None of it is implemented, and the counts answer
+    // zero so every loop over results runs zero times. What is answered here is
+    // shaped to the client's own answers rather than to "nothing", because a
+    // placeholder that answers the wrong *kind* of nothing switches the interface
+    // off somewhere else:
+    //
+    //   SearchLFGGetNumResults    two numbers (this client's returns both the
+    //                             shown count and the total, and lfrframe.lua
+    //                             names both: `numResults, totalResults`).
+    //   SearchLFGGetJoinedID      the joined id, or nothing while none is joined
+    //                             - see the binding itself for why zero will not
+    //                             do.
+    //
+    // The requests and the rows are both read now: this client sends
+    // CMSG_SEARCH_LFG_JOIN (0x35E) and CMSG_SEARCH_LFG_LEAVE (0x35F) at
+    // Each with the joined id packed as type<<24|id,
+    // and SMSG_UPDATE_LFG_LIST is parsed into rows by parseLfgList.
+    // Those rows are then paired the way the client resolves an index — a player
+    // record plus the listing attached to it, whose other listings are its
+    // members (buildLfgBrowserRows) — and what a pair answers is the field the
+    // client's own getter pushes from that record, the one for the fourteen
+    // below. Where that getter falls back, this falls back the same way:
+    //
+    //   SearchLFGGetNumResults    the rows shown (both arrays' sizes, +0x6c and
+    //                             +0x7c of the shown copy, member-less group
+    //                             records included), then the total: the sum of
+    //                             the two uint32s the list packet carries after
+    //                             its block counts (copied as the list is
+    //                             rebuilt). Both
+    //                             are zero while no list is held, which is the
+    //                             client's own guard.
+    //   SearchLFGGetResults       fourteen of the thirty-eight this getter pushes
+    //                             (the client adds 28 values that lfrframe.lua:539
+    //                             never asks for), at the row index the UI passes
+    //                             down (it counts from one). Name, level, comment,
+    //                             partyMembers and status come out of the packet:
+    //                             the name from the listing's own guid, falling
+    //                             back to "UNKNOWN" as that getter does
+    // the comment from the group record
+    //                             when the row has one and from the listing
+    //                             otherwise (+0x24 against +0x91), partyMembers as
+    //                             the client counts it — one under the members held,
+    //                             the row's own listing excluded.
+    //                             areaName stays "UNKNOWN": which store the client
+    //                             fetches this record from is not known. What its
+    //                             records hold can be read off how they are used — a
+    //                             name that the "class" sort key collates, a male and a female form
+    //                             that the client picks between by
+    //                             gender, and a string pushed as this
+    //                             getter's eighth value — which adds up to a class
+    //                             table record, so the local lfrframe.lua:539 calls
+    //                             `areaName` is named for a value this client's getter
+    //                             does not answer an area with. It is never read, so
+    //                             the fallback costs nothing visible and nothing is
+    //                             claimed about which store it is. The class column is
+    //                             not that store's: it comes from the row's guid, and
+    //                             see the two notes in the binding for what a row with
+    //                             no name known answers. The two boss counts are the rows
+    //                             DungeonEncounter.dbc holds for the joined
+    //                             dungeon's instance — the client walks that table
+    //                             by the map id and difficulty its own LFGDungeons
+    //                             row carries, and counts among them the bits the
+    //                             row's mask holds (fed by the row's
+    //                             reader). The last four are false: which record
+    //                             field answers isLeader / isTank / isHealer /
+    //                             isDamage is not established.
+    //                             A group record with no listing attached is a
+    //                             row the count includes; the client returns no
+    //                             values for it, and so does this.
+    //   SearchLFGGetPartyResults  the six lfrframe.lua:628 names, in that getter's
+    //                             order (name, level, relationship, className,
+    //                             areaName, comment — the two name fields swap
+    //                             against the row getter), from the member's own
+    //                             listing. The relationship is what the contact
+    //                             list answers by guid, "ignored" ahead of "friend"
+    //                             as the two lookups are tried in that
+    //                             order, and nothing for a stranger: the tooltip
+    //                             shows only members whose relationship is a
+    //                             string. A member no name is known for gets the
+    //                             client's own answer for that case — nil, an empty
+    //                             string, three nils.
+    //   SearchLFGGetEncounterResults the boss's name, nothing for its texture and
+    //                             whether it is done — see the binding. Nothing for
+    //                             the texture is what the client itself answers: the
+    //                             spell icon column of the copy on disk is zero in
+    //                             every row, so its store lookup answers nothing
+    // and lfrframe.lua:669 keeps
+    //                             three names but reads two of them.
+    {"SearchLFGGetNumResults",     [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        // The client pushes both as unsigned doubles.
+        lua_pushnumber(L, gh ? static_cast<double>(gh->getLfgBrowserRowCount()) : 0.0);
+        lua_pushnumber(L, gh ? static_cast<double>(gh->getLfgBrowserTotal()) : 0.0);
+        return 2;
+    }},
+    {"SearchLFGGetResults",        [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SearchLFGGetResults(index)");
+        auto* gh = getGameHandler(L);
+        const lua_Integer index = lua_isnumber(L, 1) ? lua_tointeger(L, 1) : 0;
+        const game::LfgBrowserRow* pair = (gh && index > 0)
+            ? gh->getLfgBrowserRow(static_cast<uint32_t>(index - 1)) : nullptr;
+        if (!pair) return 0;   // as the getter returns for an index out of its range
+        const auto* listing = gh->getLfgListRow(pair->listing);
+        if (!listing) return 0;
+        const auto* group = pair->player == game::kLfgNoRow
+            ? nullptr : gh->getLfgListRow(pair->player);
+        // The bosses counted are the joined dungeon's instance's, against the
+        // row's own mask - the group record's when the row has one and the
+        // listing's otherwise, which is the choice.
+        const game::LfgDungeon* dungeon = browserDungeon(gh);
+        const uint32_t mask = group ? group->encounterMask : listing->encounterMask;
+        const game::LfgEncounterCounts bosses = dungeon
+            ? game::countLfgEncounters(gh->getDungeonEncounters(), dungeon->mapId,
+                                       dungeon->difficulty, mask)
+            : game::LfgEncounterCounts{};
+        std::string name = gh->lookupName(listing->guid);
+        const bool nameKnown = !name.empty();
+        if (name.empty()) name = "UNKNOWN";
+        lua_pushstring(L, name.c_str());                             // name
+        lua_pushinteger(L, listing->level);                          // level
+        lua_pushstring(L, "UNKNOWN");                                // areaName
+        // The class is not in the list at all. The getter resolves the row's guid
+        // through the name cache and reads the class and the gender off the record
+        // that answer brought — +0x148 and +0x144 past the name pointer the lookup
+        // hands back. A row whose name is not known therefore has no class either, and
+        // the two fall back differently: the class column gets the client's "UNKNOWN"
+        // and the token gets nothing at all, which is the guard lfrframe.lua:553 is
+        // written around. Where a class is known the name is the store record's, which
+        // the client picks between a male and a female form by that gender (falling
+        // back to +0x10); this answers the one class name it has, as UnitClass does.
+        const uint8_t classId = nameKnown ? gh->lookupPlayerClass(listing->guid) : 0;
+        const char* token = luaClassToken(classId);
+        if (token) lua_pushstring(L, localizedClassName(gh, classId, 2).c_str());
+        else       lua_pushstring(L, "UNKNOWN");                     // className
+        lua_pushstring(L, (group ? group->comment : listing->comment).c_str());
+        lua_pushinteger(L, static_cast<lua_Integer>(pair->members.size()));  // partyMembers
+        lua_pushboolean(L, listing->listed ? 1 : 0);                 // status
+        if (token) lua_pushstring(L, token); else lua_pushnil(L);     // class
+        lua_pushinteger(L, bosses.total);                            // encountersTotal
+        lua_pushinteger(L, bosses.complete);                         // encountersComplete
+        lua_pushboolean(L, 0);                                       // isLeader
+        lua_pushboolean(L, 0);                                       // isTank
+        lua_pushboolean(L, 0);                                       // isHealer
+        lua_pushboolean(L, 0);                                       // isDamage
+        return 14;
+    }},
+    // The client wants both of its numbers and answers nothing without them,
+    // member rows from member[1] up.
+    {"SearchLFGGetPartyResults",   [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        if (!gh || !lua_isnumber(L, 1) || !lua_isnumber(L, 2)) return 0;
+        const lua_Integer index = lua_tointeger(L, 1);
+        const lua_Integer which = lua_tointeger(L, 2);
+        const game::LfgBrowserRow* pair = index > 0
+            ? gh->getLfgBrowserRow(static_cast<uint32_t>(index - 1)) : nullptr;
+        const game::LfgListRow* member =
+            (pair && which > 0 && which <= static_cast<lua_Integer>(pair->members.size()))
+            ? gh->getLfgListRow(pair->members[static_cast<uint32_t>(which - 1)]) : nullptr;
+        std::string name = member ? gh->lookupName(member->guid) : std::string();
+        if (name.empty()) {
+            lua_pushnil(L);
+            lua_pushstring(L, "");
+            lua_pushnil(L);
+            lua_pushnil(L);
+            lua_pushnil(L);
+            return 5;
+        }
+        const char* relationship = nullptr;
+        for (const auto& c : gh->getContacts())
+            if (c.guid == member->guid) {
+                if (c.isIgnored()) relationship = "ignored";
+                else if (c.isFriend()) relationship = "friend";
+                break;
+            }
+        lua_pushstring(L, name.c_str());
+        lua_pushinteger(L, member->level);
+        if (relationship) lua_pushstring(L, relationship); else lua_pushnil(L);
+        // The member's class comes from the same place the row's does — the record its
+        // guid resolves to, +0x148 — and its fallback is the empty string the client
+        // answers with here, not the "UNKNOWN" the row getter uses. Not a name the
+        // panel shows for a member: lfrframe.lua:628 keeps six values and reads the
+        // name, the level, the relationship and the comment.
+        const uint8_t memberClass = gh->lookupPlayerClass(member->guid);
+        if (luaClassToken(memberClass)) lua_pushstring(L, localizedClassName(gh, memberClass, 2).c_str());
+        else                            lua_pushstring(L, "");       // className
+        lua_pushstring(L, "UNKNOWN");                                // areaName
+        lua_pushstring(L, member->comment.c_str());
+        return 6;
+    }},
+    // SearchLFGGetEncounterResults(index, encounterIndex) wants both numbers and
+    // answers nothing at all when the joined list's dungeon has no row of
+    // LFGDungeons to read a map and difficulty off. The boss asked for is the
+    // encounterIndex-th of that instance in
+    // the order the table stores them, and whether it is done comes from the same
+    // mask the row's two counts were counted with. Past the end of either - no such
+    // row, or no such boss - the client pushes three nils; its own loop is bounded
+    // by encountersTotal, the count of this same walk, so lfrframe.lua never
+    // reaches the nil name it would SetText.
+    {"SearchLFGGetEncounterResults", [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+            return luaL_error(L, "Usage: SearchLFGGetEncounterResults(index, encounterIndex)");
+        auto* gh = getGameHandler(L);
+        if (!gh || !lua_isnumber(L, 1) || !lua_isnumber(L, 2)) return 0;
+        const game::LfgDungeon* dungeon = browserDungeon(gh);
+        if (!dungeon) return 0;
+        const lua_Integer index = lua_tointeger(L, 1);
+        const lua_Integer which = lua_tointeger(L, 2);
+        const game::LfgBrowserRow* pair = index > 0
+            ? gh->getLfgBrowserRow(static_cast<uint32_t>(index - 1)) : nullptr;
+        const auto* listing = pair ? gh->getLfgListRow(pair->listing) : nullptr;
+        if (!listing) {
+            lua_pushnil(L); lua_pushnil(L); lua_pushnil(L);
+            return 3;
+        }
+        const auto* group = pair->player == game::kLfgNoRow
+            ? nullptr : gh->getLfgListRow(pair->player);
+        const uint32_t mask = group ? group->encounterMask : listing->encounterMask;
+        const auto* boss = which > 0
+            ? game::lfgEncounterAt(gh->getDungeonEncounters(), dungeon->mapId,
+                                   dungeon->difficulty, static_cast<uint32_t>(which - 1))
+            : nullptr;
+        if (!boss) {
+            lua_pushnil(L); lua_pushnil(L); lua_pushnil(L);
+            return 3;
+        }
+        lua_pushstring(L, boss->name.c_str());
+        lua_pushnil(L);                                        // texture: see the row note
+        lua_pushboolean(L, game::lfgEncounterDone(mask, *boss) ? 1 : 0);
+        return 3;
+    }},
+    // The joined id, low twenty-four bits only, and nothing at all when no list
+    // is joined - this client pushes it only when that id is non-zero, and the
+    // browser's dropdown does `SearchLFGGetJoinedID or "none"`, so a zero would
+    // be a number true in Lua and the dropdown would select a value matching no
+    // button.
+    {"SearchLFGGetJoinedID",       [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        const uint32_t id = gh ? gh->getLfgJoinedListId() & 0x00FFFFFFu : 0;
+        if (id == 0) return 0;
+        lua_pushinteger(L, id);
+        return 1;
+    }},
+    // The two requests, checked the way the client checks them: two numbers, a
+    // type under the seven this client knows, and an id that names an
+    // LFGDungeonData row. Both ask the taint check (kind 9) - and a refused one
+    // does nothing at all.
+    {"SearchLFGJoin",              [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+            return luaL_error(L, "Usage: SearchLFGJoin(typeID, lfgID)");
+        if (!taint::allowed(L, 9)) return 0;
+        const uint32_t typeId = static_cast<uint32_t>(lua_tointeger(L, 1));
+        const uint32_t lfgId  = static_cast<uint32_t>(lua_tointeger(L, 2));
+        auto* gh = getGameHandler(L);
+        if (!gh || typeId >= 7) return 0;
+        bool knownRow = false;
+        for (const auto& d : gh->getLfgDungeons())
+            if (d.id == (lfgId & 0x00FFFFFFu)) { knownRow = true; break; }
+        if (!knownRow) return 0;
+        gh->lfgSearchJoin(typeId, lfgId);
+        return 0;
+    }},
+    {"SearchLFGLeave",             [](lua_State* L) -> int {
+        if (!taint::allowed(L, 9)) return 0;
+        if (auto* gh = getGameHandler(L)) gh->lfgSearchLeave();
+        return 0;
+    }},
     };
 
     for (const auto& [name, func] : api) {

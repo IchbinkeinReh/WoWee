@@ -1,6 +1,13 @@
 #pragma once
 
+#include "game/nearest_target_cycle.hpp"
+#include "game/melee_landing.hpp"
+#include "game/auto_attack.hpp"
+#include "game/threat_table.hpp"
+#include "game/tutorials.hpp"
+
 #include "game/world_packets.hpp"
+#include "game/xp_gain_line.hpp"
 #include "game/opcode_table.hpp"
 #include "game/spell_defines.hpp"
 #include "network/packet.hpp"
@@ -29,39 +36,56 @@ public:
     void registerOpcodes(DispatchTable& table);
 
     // --- Public API (delegated from GameHandler) ---
-    void startAutoAttack(uint64_t targetGuid);
+    /// False where the player may not start one now.
+    bool startAutoAttack(uint64_t targetGuid);
     void stopAutoAttack();
-    [[nodiscard]] bool isAutoAttacking() const { return autoAttacking_; }
-    [[nodiscard]] bool hasAutoAttackIntent() const { return autoAttackRequested_; }
-    [[nodiscard]] bool isInCombat() const { return autoAttacking_ || !hostileAttackers_.empty(); }
+    [[nodiscard]] bool isAutoAttacking() const { return attack_.attacking(); }
+    [[nodiscard]] bool isInCombat() const { return attack_.attacking() || !hostileAttackers_.empty(); }
     [[nodiscard]] bool isInCombatWith(uint64_t guid) const {
-        return guid != 0 &&
-               ((autoAttacking_ && autoAttackTarget_ == guid) ||
-                (hostileAttackers_.count(guid) > 0));
+        return guid != 0 && (attack_.target == guid || hostileAttackers_.count(guid) > 0);
     }
-    [[nodiscard]] uint64_t getAutoAttackTargetGuid() const { return autoAttackTarget_; }
-    [[nodiscard]] bool isAggressiveTowardPlayer(uint64_t guid) const { return hostileAttackers_.count(guid) > 0; }
+    [[nodiscard]] uint64_t getAutoAttackTargetGuid() const { return attack_.target; }
+    /// Another unit's melee target: set by its
+    /// SMSG_ATTACKSTART, cleared by its SMSG_ATTACKSTOP; 0 for none.
+    [[nodiscard]] uint64_t getUnitMeleeTarget(uint64_t guid) const {
+        auto it = unitMeleeTargets_.find(guid);
+        return it != unitMeleeTargets_.end() ? it->second : 0;
+    }
     [[nodiscard]] uint64_t getLastMeleeSwingMs() const { return lastMeleeSwingMs_; }
 
     // Floating combat text
     [[nodiscard]] const std::vector<CombatTextEntry>& getCombatText() const { return combatText_; }
+    /// How many hits that did the player damage have come in (a melee or
+    /// spell hit, a tick, a fall or lava) - counted whatever the combat text
+    /// filters show. The screen's damage flash goes by this, not by the
+    /// health falling: a buff running out or a piece of gear taken off lowers
+    /// the maximum and the health with it, and that is no hit.
+    [[nodiscard]] uint32_t playerDamageHits() const { return playerDamageHits_; }
+    /// A melee blow settled: its text over its victim and UNIT_COMBAT; and
+    /// landed, settled first: the victim's blood.
+    void settleMeleeBlow(const melee_landing::Blow& blow);
+    void bleedFromMeleeBlow(const melee_landing::Blow& blow);
+    /// Whether text of what `src` did to `dst` is for the player: its own or
+    /// its units', or done to it.
+    [[nodiscard]] bool combatTextOurs(uint64_t src, uint64_t dst) const;
     void updateCombatText(float deltaTime);
 
     // Combat log (persistent rolling history)
     [[nodiscard]] const std::deque<CombatLogEntry>& getCombatLog() const { return combatLog_; }
-    /// How many entries the log has ever been given. It holds the last 500, so
-    /// this, not its size, says how many arrived since a reader last looked.
-    [[nodiscard]] uint64_t getCombatLogAppended() const { return combatLogAppended_; }
+    void clearCombatLog() { combatLog_.clear(); }
 
     // Threat
-    struct ThreatEntry {
-        uint64_t victimGuid = 0;
-        uint32_t threat     = 0;
+    [[nodiscard]] const ThreatTable* getThreatTable(uint64_t unit) const;
+    /// How one stands on a unit's list, and how near it is to being the victim.
+    struct ThreatSituation {
+        ThreatTable::Standing standing;
+        float scaledPercent = 0.0f;
     };
-    [[nodiscard]] const std::vector<ThreatEntry>* getThreatList(uint64_t unitGuid) const {
-        auto it = threatLists_.find(unitGuid);
-        return (it != threatLists_.end()) ? &it->second : nullptr;
-    }
+    [[nodiscard]] ThreatSituation threatSituation(uint64_t victim, uint64_t unit) const;
+    /// One's status over every list it is on.
+    [[nodiscard]] uint8_t threatStatus(uint64_t victim) const;
+    /// The unit events queued since the last frame.
+    void raiseUnitEvents();
 
     // Hostile attacker tracking
     [[nodiscard]] bool isHostileAttacker(uint64_t guid) const { return hostileAttackers_.count(guid) > 0; }
@@ -70,30 +94,53 @@ public:
     // Forced faction reactions
     [[nodiscard]] const std::unordered_map<uint32_t, uint8_t>& getForcedReactions() const { return forcedReactions_; }
 
-    // Auto-attack timing state (read by GameHandler::update for retry/resend logic)
-    bool& autoAttackOutOfRangeRef() { return autoAttackOutOfRange_; }
-    float& autoAttackOutOfRangeTimeRef() { return autoAttackOutOfRangeTime_; }
-    float& autoAttackRangeWarnCooldownRef() { return autoAttackRangeWarnCooldown_; }
-    float& autoAttackResendTimerRef() { return autoAttackResendTimer_; }
-    bool& autoAttackRetryPendingRef() { return autoAttackRetryPending_; }
-
     // Combat text creation (used by other handlers, e.g. spell handler for periodic damage)
+    /// A line of world text over `unit`, of `kind`; with `replace`, the unit's
+    /// earlier line of that kind goes first.
+    void addWorldText(uint64_t unit, uint8_t kind, const std::string& text, bool replace = false,
+                      uint32_t rank = 0);
+    /// The spell-mechanic floaters an aura landing or refreshed raises over its
+    /// unit.
+    void addMechanicFloaters(uint64_t unit, uint64_t caster, uint32_t spellId);
+    /// The interrupted floater.
+    void addInterruptFloater(uint64_t unit, uint64_t caster, uint32_t spellId);
+    /// `spellFlag`: the client's input flag, the line is a spell's whatever its
+    /// spell (floaterIsSwing).
     void addCombatText(CombatTextEntry::Type type, int32_t amount, uint32_t spellId,
                        bool isPlayerSource, uint8_t powerType = 0,
-                       uint64_t srcGuid = 0, uint64_t dstGuid = 0);
+                       uint64_t srcGuid = 0, uint64_t dstGuid = 0, bool spellFlag = false, bool periodic = false);
 
     // Spellsteal dedup (used by aura update handler)
     bool shouldLogSpellstealAura(uint64_t casterGuid, uint64_t victimGuid, uint32_t spellId);
 
     // Called from GameHandler::update() each frame
-    void updateAutoAttack(float deltaTime);
+    void updateAutoAttack();
+    /// The player object gone with the old world: its attack with it.
+    void forgetAttack();
 
     // --- Targeting ---
     /// False for creature corpses that are neither lootable nor skinnable -
     /// those cannot be selected. Living units, players and non-units are always selectable.
     [[nodiscard]] bool isSelectableUnit(uint64_t guid) const;
     void setTarget(uint64_t guid);
+    /// What "target this unit" does: while a spell waits for a unit the unit is
+    /// offered to it and the target stays; else it becomes the target. False
+    /// when offered.
+    bool targetUnit(uint64_t guid);
     void clearTarget();
+    /// The unit is no longer the target, the last target, the last enemy or
+    /// friend, nor the focus.
+    void forgetUnit(uint64_t guid);
+    /// A unit leaving view (the unit's end): forgotten unless it
+    /// is one of the group not in a duel with the player.
+    void unitLeavesView(uint64_t guid);
+    /// SMSG_BREAK_TARGET: forgotten as a unit leaving view is, without the
+    /// threat clear.
+    void breakTarget(uint64_t guid);
+    /// Leaving the world: the target and the focus let go unless they are the
+    /// player or of the group, and the last target, last enemy and last friend
+    /// forgotten whatever they were.
+    void leaveWorld();
     [[nodiscard]] std::shared_ptr<Entity> getTarget() const;
     void setFocus(uint64_t guid);
     void clearFocus();
@@ -112,6 +159,8 @@ public:
     void targetNearestFriendPlayer(bool reverse);
     void targetNearestPartyMember(bool reverse);
     void targetNearestRaidMember(bool reverse);
+    /// The nearest unit, whatever it is.
+    void targetNearest(bool reverse);
 
     /// Back to the last hostile, or the last friendly, target.
     ///
@@ -125,10 +174,13 @@ public:
 
     // --- PvP ---
     void togglePvp();
+    /// SetPVP's request: CMSG_TOGGLE_PVP carrying the state.
+    void setPvpState(uint8_t state);
 
     // --- Death / Resurrection ---
     void releaseSpirit();
-    [[nodiscard]] bool canReclaimCorpse() const;
+    /// A prevent-resurrection aura refuses (said on screen).
+    bool resurrectionRefused();
     [[nodiscard]] float getCorpseReclaimDelaySec() const;
     void reclaimCorpse();
     void useSelfRes();
@@ -146,30 +198,38 @@ public:
     void clearCombatText();
     void removeCombatTextForGuid(uint64_t guid);
 
+    /// The unit becomes the target where the player has none - at a swing at
+    /// the player and at a cast begun at the player (SMSG_SPELL_START).
+    void autoTargetAttacker(uint64_t attackerGuid);
+
 private:
+    /// What can be cast now and could not before, said as combat text.
+    void announceReactiveSpells();
+    // Exhaustion.dbc, read once, for the experience line's rest-state forms.
+    xp_gain_line::ExhaustionRow exhaustionRow(int id);
+    std::unordered_map<int, xp_gain_line::ExhaustionRow> exhaustionRows_;
+    bool exhaustionLoaded_ = false;
+
     // Last tab-target press (steady-clock ms); a pause restarts the cycle
     // from the nearest enemy instead of resuming a stale rotation.
     uint64_t lastTabTargetMs_ = 0;
 
     // One remembered target of each kind, for targetLastEnemy/Friend. Written
-    // by setTarget as the old target is let go, so they are the target before
-    // this one rather than this one.
+    // by setTarget from the unit taken, so they are the last enemy and friend
+    // picked - the current one among them.
+    NearestTargetCycle nearestTargets_;
     uint64_t lastEnemyTargetGuid_ = 0;
     uint64_t lastFriendTargetGuid_ = 0;
+    /// Whether a remembered target can be taken again.
+    [[nodiscard]] bool rememberedTargetReachable(uint64_t guid) const;
 
-    /// The walk both cycles do: everything alive within range that `wanted`
-    /// accepts, nearest first, then step to the next one past the current
-    /// target. Written out twice with two predicates before this, and the two
-    /// had already drifted - one skipped the dead and the other did not, which
-    /// is right both times and was not written down anywhere.
-    void cycleTarget(bool reverse, const char* noneMessage,
-                     const std::function<bool(uint64_t, Entity&)>& wanted);
+    /// The TargetNearest family's walk (nearest_target_cycle.hpp).
+    void targetNext(NearestMode mode, bool reverse);
+    /// Whether a unit is one of a mode's targets.
+    [[nodiscard]] bool nearestCandidate(NearestMode mode, uint64_t guid) const;
 
     /// Whether a guid is in the player's group.
     [[nodiscard]] bool isGroupMemberGuid(uint64_t guid) const;
-
-    /// Whether Tab and TargetNearestEnemy may pick a living unit.
-    [[nodiscard]] bool isEnemyTarget(uint64_t guid, const Unit& unit) const;
 
     // --- Packet handlers ---
     void handleAttackStart(network::Packet& packet);
@@ -181,6 +241,7 @@ private:
     void handleHealthUpdate(network::Packet& packet);
     void handlePowerUpdate(network::Packet& packet);
     void handleUpdateComboPoints(network::Packet& packet);
+    void handlePetUpdateComboPoints(network::Packet& packet);
     void handlePvpCredit(network::Packet& packet);
     void handleProcResist(network::Packet& packet);
     void handleSpellDamageShield(network::Packet& packet);
@@ -195,24 +256,21 @@ private:
     void handlePetMode(network::Packet& packet);
     void handleResurrectFailed(network::Packet& packet);
 
-    void autoTargetAttacker(uint64_t attackerGuid);
+    /// CMSG_ATTACKSTOP, where there is an attack to stop.
+    void sendAttackStop();
 
     GameHandler& owner_;
 
     // --- Combat state ---
-    bool autoAttacking_ = false;
-    bool autoAttackRequested_ = false;
-    bool autoAttackRetryPending_ = false;
-    uint64_t autoAttackTarget_ = 0;
-    bool autoAttackOutOfRange_ = false;
-    float autoAttackOutOfRangeTime_ = 0.0f;
-    float autoAttackRangeWarnCooldown_ = 0.0f;
-    float autoAttackResendTimer_ = 0.0f;
+    AutoAttack attack_;
+    SwingRefusal swingRefusal_;
+    AttackStopCounter attackStops_;  ///< The client's tutorial counter
     std::unordered_set<uint64_t> hostileAttackers_;
+    std::unordered_map<uint64_t, uint64_t> unitMeleeTargets_;
     std::vector<CombatTextEntry> combatText_;
+    uint32_t playerDamageHits_ = 0;
     static constexpr size_t MAX_COMBAT_LOG = 500;
     std::deque<CombatLogEntry> combatLog_;
-    uint64_t combatLogAppended_ = 0;
 
     struct RecentSpellstealLogEntry {
         uint64_t casterGuid = 0;
@@ -225,16 +283,21 @@ private:
 
     uint64_t lastMeleeSwingMs_ = 0;
 
-    // unitGuid → sorted threat list (descending by threat value)
-    std::unordered_map<uint64_t, std::vector<ThreatEntry>> threatLists_;
-    /// Which mobs the player is currently top of the threat list for, so the
-    /// aggro warning sounds on becoming that rather than on every update that
-    /// says they still are. See the threat update handler.
-    std::unordered_set<uint64_t> playerTopThreatOn_;
+    /// The threat lists of the units in the world, by unit.
+    std::unordered_map<uint64_t, ThreatTable> threatTables_;
+    void applyThreatChanges(uint64_t unit, const ThreatTable::Changes& c);
+    void clearThreat(uint64_t unit);
+    /// For the player's status on `unit` moving to `now`.
+    void raiseThreatFloater(uint64_t unit, int before, int now);
+    std::vector<std::pair<uint64_t, std::string>> unitEvents_;
+    /// Whose a line is.
+    [[nodiscard]] int floaterSourceOf(uint64_t src, bool isPlayerSource) const;
+    void addMechanicFloater(uint64_t unit, uint64_t caster, uint32_t spellAttrEx6, uint32_t mechanicId);
     /// Whether an aggro warning applies at all where the player is - the same
     /// question IsThreatWarningEnabled answers for the indicator, asked from
     /// C++ so the sound and the picture agree about when they are wanted.
     [[nodiscard]] bool threatWarningWanted() const;
+    void queueUnitEvent(const char* event, uint64_t guid);
 
     // Forced faction reactions
     std::unordered_map<uint32_t, uint8_t> forcedReactions_;

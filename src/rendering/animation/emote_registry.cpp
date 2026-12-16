@@ -103,18 +103,9 @@ static std::unordered_set<uint32_t> makeFallbackStateEmoteIds() {
 }
 
 static std::string replacePlaceholders(const std::string& text, const std::string* targetName) {
-    if (text.empty()) return text;
-    std::string out;
-    out.reserve(text.size() + 16);
-    for (size_t i = 0; i < text.size(); ++i) {
-        if (text[i] == '%' && i + 1 < text.size() && text[i + 1] == 's') {
-            if (targetName && !targetName->empty()) out += *targetName;
-            i++;
-        } else {
-            out.push_back(text[i]);
-        }
-    }
-    return out;
+    // The player's own line: the sender is "you" and is not in the text; the
+    // target is its one name.
+    return game::fillTextEmoteTemplate(text, {targetName});
 }
 
 // ── EmoteRegistry implementation ─────────────────────────────────────────────
@@ -158,6 +149,7 @@ void EmoteRegistry::loadFromDbc() {
 
     std::unordered_map<uint32_t, uint32_t> emoteIdToAnim;
     animByEmotesId_.clear();
+    flagsByEmotesId_.clear();
     stateEmoteIds_.clear();
     if (auto emotesDbc = assetManager->loadDBC("Emotes.dbc"); emotesDbc && emotesDbc->isLoaded()) {
         emoteIdToAnim.reserve(emotesDbc->getRecordCount());
@@ -166,17 +158,26 @@ void EmoteRegistry::loadFromDbc() {
         // anim. Column 4 in every expansion's Emotes.dbc.
         uint32_t specField = emL ? (*emL)["EmoteSpecProc"] : 4;
         if (specField == 0xFFFFFFFF) specField = 4;
+        // EmoteFlags, column 3.
+        uint32_t flagsField = emL ? (*emL)["EmoteFlags"] : 3;
+        if (flagsField == 0xFFFFFFFF) flagsField = 3;
+        std::vector<std::pair<uint32_t, uint32_t>> gestureRows;
+        gestureRows.reserve(emotesDbc->getRecordCount());
         for (uint32_t r = 0; r < emotesDbc->getRecordCount(); ++r) {
             uint32_t emoteId = emotesDbc->getUInt32(r, emL ? (*emL)["ID"] : 0);
+            gestureRows.emplace_back(emoteId, emotesDbc->getUInt32(r, flagsField));
             uint32_t animId = emotesDbc->getUInt32(r, emL ? (*emL)["AnimID"] : 2);
             if (emotesDbc->getUInt32(r, specField) != 0) {
                 stateEmoteIds_.insert(emoteId);
             }
+            if (const uint32_t flags = emotesDbc->getUInt32(r, flagsField); flags != 0)
+                flagsByEmotesId_[emoteId] = flags;
             if (animId != 0) {
                 emoteIdToAnim[emoteId] = animId;
                 animByEmotesId_[emoteId] = animId;
             }
         }
+        chatGestureEmotes_ = chatGestureRows(gestureRows);
         LOG_DEBUG("Emotes: loaded ", emoteIdToAnim.size(), " anim mappings from Emotes.dbc");
     } else {
         LOG_WARNING("Emotes: Emotes.dbc failed to load - all emotes will use fallback animations");
@@ -211,9 +212,21 @@ void EmoteRegistry::loadFromDbc() {
         if (auto it = textData.find(othersTargetTextId); it != textData.end()) oTarget = it->second;
         if (auto it = textData.find(othersNoTargetTextId); it != textData.end()) oNoTarget = it->second;
 
+        // All sixteen, for the client's choice: the four above are slots 4, 0,
+        // 6 and 2 of them; 1 is another's emote at the player, 8-15 the same
+        // for a female sender.
+        game::EmoteTextSlots slots;
+        const uint32_t firstText = etL ? (*etL)["OthersTargetTextID"] : 3;
+        for (uint32_t i = 0; i < slots.size(); ++i) {
+            if (firstText + i >= emotesTextDbc->getFieldCount()) break;
+            if (auto it = textData.find(emotesTextDbc->getUInt32(r, firstText + i)); it != textData.end())
+                slots[i] = it->second;
+        }
+
         for (const std::string& cmd : parseEmoteCommands(cmdRaw)) {
             if (cmd.empty()) continue;
             EmoteInfo info;
+            info.slots = slots;
             info.animId = animId;
             info.dbcId = recordId;
             info.loop = isLoopingEmote(cmd);
@@ -312,6 +325,31 @@ std::optional<EmoteRegistry::EmoteResult> EmoteRegistry::findEmote(const std::st
     if (info.animId == 0) return std::nullopt;
     return EmoteResult{.animId = info.animId, .loop = info.loop};
 }
+// The rows from the last to the first, each written into the slot of the first
+// of its flags 0x8, 0x10, 0x20, 0x40, 0x100 - so the first row in the file with
+// a flag holds that slot.
+std::array<uint32_t, 5> EmoteRegistry::chatGestureRows(const std::vector<std::pair<uint32_t, uint32_t>>& rows) {
+    std::array<uint32_t, 5> out{};
+    for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
+        const uint32_t flags = it->second;
+        if (flags & 0x8u) out[0] = it->first;
+        else if (flags & 0x10u) out[1] = it->first;
+        else if (flags & 0x20u) out[2] = it->first;
+        else if (flags & 0x40u) out[3] = it->first;
+        else if (flags & 0x100u) out[4] = it->first;
+    }
+    return out;
+}
+
+uint32_t EmoteRegistry::chatGestureEmote(int kind) const {
+    return kind >= 0 && kind < 5 ? chatGestureEmotes_[static_cast<size_t>(kind)] : 0u;
+}
+
+uint32_t EmoteRegistry::flagsByEmotesId(uint32_t emoteId) const {
+    auto it = flagsByEmotesId_.find(emoteId);
+    return it != flagsByEmotesId_.end() ? it->second : 0u;
+}
+
 uint32_t EmoteRegistry::animByEmotesId(uint32_t emoteId) const {
     auto it = animByEmotesId_.find(emoteId);
     return it != animByEmotesId_.end() ? it->second : 0;
@@ -325,15 +363,16 @@ std::string EmoteRegistry::textFor(const std::string& emoteName,
                                    const std::string* targetName) const {
     auto it = emoteTable_.find(emoteName);
     if (it != emoteTable_.end()) {
+        // The text for the target, else the one without (the target bit
+        // cleared), else no line at all - STAND, SIT, TRAIN, MOUNTSPECIAL and
+        // PROMISE have no self text and print nothing, and SLEEP at a target
+        // prints its plain line (T453).
         const auto& info = it->second;
-        const std::string& base = (targetName ? info.textTarget : info.textNoTarget);
-        if (!base.empty()) {
-            return replacePlaceholders(base, targetName);
+        if (targetName && !targetName->empty() && !info.textTarget.empty()) {
+            return replacePlaceholders(info.textTarget, targetName);
         }
-        if (targetName && !targetName->empty()) {
-            return "You " + info.command + " at " + *targetName + ".";
-        }
-        return "You " + info.command + ".";
+        if (!info.textNoTarget.empty()) return replacePlaceholders(info.textNoTarget, nullptr);
+        return "";
     }
     return "";
 }
@@ -346,36 +385,14 @@ uint32_t EmoteRegistry::dbcIdFor(const std::string& emoteName) const {
     return 0;
 }
 
-std::string EmoteRegistry::textByDbcId(uint32_t dbcId,
+std::string EmoteRegistry::lineByDbcId(uint32_t dbcId, bool senderIsMe,
                                        const std::string& senderName,
-                                       const std::string* targetName) const {
+                                       const std::string& targetName,
+                                       const std::string& playerName, bool female) const {
     auto it = emoteByDbcId_.find(dbcId);
     if (it == emoteByDbcId_.end()) return "";
-
-    const EmoteInfo& info = *it->second;
-
-    if (targetName && !targetName->empty()) {
-        if (!info.othersTarget.empty()) {
-            std::string out;
-            out.reserve(info.othersTarget.size() + senderName.size() + targetName->size());
-            bool firstReplaced = false;
-            for (size_t i = 0; i < info.othersTarget.size(); ++i) {
-                if (info.othersTarget[i] == '%' && i + 1 < info.othersTarget.size() && info.othersTarget[i + 1] == 's') {
-                    out += firstReplaced ? *targetName : senderName;
-                    firstReplaced = true;
-                    ++i;
-                } else {
-                    out.push_back(info.othersTarget[i]);
-                }
-            }
-            return out;
-        }
-        return senderName + " " + info.command + "s at " + *targetName + ".";
-    }         if (!info.othersNoTarget.empty()) {
-            return replacePlaceholders(info.othersNoTarget, &senderName);
-        }
-        return senderName + " " + info.command + "s.";
-   
+    return game::textEmoteLine(it->second->slots, senderIsMe, senderName, targetName,
+                               playerName, female);
 }
 
 } // namespace rendering

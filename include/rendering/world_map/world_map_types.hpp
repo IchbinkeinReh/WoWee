@@ -4,6 +4,7 @@
 #pragma once
 
 #include <glm/glm.hpp>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -42,6 +43,18 @@ struct CosmicMapEntry {
     std::string label;
     // Clickable region in UV space (0-1 range on the cosmic composite)
     float uvLeft = 0, uvTop = 0, uvRight = 0, uvBottom = 0;
+    /// An Azeroth-map continent's highlight as UpdateMapHighlight answers it:
+    /// its WorldMapArea row's texture name, the part of the highlight texture
+    /// used, and its size and place on the map.
+    std::string fileName;
+    float texCoordX = 0, texCoordY = 0, textureX = 0, textureY = 0, scrollX = 0, scrollY = 0;
+};
+
+/// UpdateMapHighlight's eight answers.
+struct MapHighlight {
+    std::string name;
+    std::string fileName;
+    float texCoordX = 0, texCoordY = 0, textureX = 0, textureY = 0, scrollX = 0, scrollY = 0;
 };
 
 // ── Zone bounds (shared between Zone and coordinate projection) ──
@@ -76,6 +89,21 @@ struct OverlayEntry {
     bool tilesLoaded = false;
 };
 
+// ── One floor of a dungeon or zoned map (DungeonMap.dbc) ─────
+
+/// A floor row as the world map needs it: the number the art and the floor
+/// names count on, and the row's own id, which is what the client stores when
+/// it says which of a map's floors is showing.
+struct DungeonFloor {
+    uint32_t rowId = 0;       ///< The DungeonMap row's id.
+    uint32_t floorIndex = 0;  ///< The floor itself, which starts at one.
+    /// The WorldMapArea this floor belongs to, which is where the client's
+    /// ZoomOut lands when it is called from a floor (and the row's own field
+    /// seven). Zero on the rows that name no area.
+    uint32_t worldMapAreaId = 0;
+    ZoneBounds bounds;        ///< Its rectangle, in WorldMapArea's terms.
+};
+
 // ── Zone (from WorldMapArea.dbc) ─────────────────────────────
 
 struct Zone {
@@ -84,8 +112,28 @@ struct Zone {
     uint32_t areaID = 0;         // 0 = continent level
     std::string areaName;        // texture folder name (from DBC)
     ZoneBounds bounds;
+    /// WorldMapArea has a rectangle for it. One drawn by floors alone has its
+    /// first floor's in `bounds` (Dalaran).
+    bool ownRectangle = true;
+    /// The map this row is drawn on - its own map unless WorldMapArea moves it
+    /// to another continent (see worldMapDisplayMap).
     uint32_t displayMapID = 0;
     uint32_t parentWorldMapID = 0;
+    /// The dungeon floor the map opens on, and so which set of tiles it draws.
+    /// Zero for a map with no floors. Resolved through defaultDungeonFloorRowId,
+    /// because WorldMapArea names the row rather than the floor.
+    uint32_t dungeonFloor = 0;
+    /// Every floor the map this area sits on has, in floor order. Matched by
+    /// map id, the way the client matches them: a Northrend zone answers two, a
+    /// Kalimdor one none.
+    std::vector<DungeonFloor> dungeonFloors;
+    /// WorldMapArea's default-floor column, which holds a **DungeonMap row id**
+    /// and not a floor index - the client hands it to the same code that later
+    /// reads a floor off it. Dalaran names row 27, whose floor is 1. Zero is
+    /// "opens on no floor", and the -1 two rows carry means the floor list has a
+    /// surface level above them: the client answers one level more than there
+    /// are rows, and level one there is no floor at all.
+    int32_t defaultDungeonFloorRowId = 0;
     float virtualOffsetWowX = 0.0f;
     float virtualOffsetWowY = 0.0f;
     std::vector<uint32_t> exploreBits;  // all AreaBit indices (zone + subzones)
@@ -98,14 +146,6 @@ struct PartyDot {
     glm::vec3 renderPos;   ///< Position in render-space coordinates
     uint32_t  color;       ///< RGBA packed color (IM_COL32 format)
     std::string name;      ///< Member name (shown as tooltip on hover)
-};
-
-// ── Nearby rare/rare-elite creature marker (UI layer → world map overlay) ─
-
-struct RareMark {
-    glm::vec3 renderPos;   ///< Position in render-space coordinates
-    std::string name;      ///< Creature name (shown as tooltip on hover)
-    int rank = 4;          ///< Creature rank: 2 = Rare Elite, 4 = Rare
 };
 
 // ── Taxi (flight master) node (UI layer → world map overlay) ─
@@ -132,6 +172,15 @@ struct POI {
     uint32_t factionId = 0;     ///< 0=neutral, 67=Horde, 469=Alliance
     float wowX = 0, wowY = 0, wowZ = 0;  ///< Canonical WoW coordinates
     uint32_t mapId = 0;         ///< WoW internal map ID
+    /// AreaPOI's own flag word, at the same place the client's POI record
+    /// carries it. The client reads bit 0x80 as one of the three tests that
+    /// decide whether the drawn icon comes from the record at all, and bit
+    /// 0x200 becomes GetMapLandmarkInfo's seventh value - see minimap_blips.hpp
+    /// for the POI bits that have names.
+    uint32_t flags = 0;
+    uint32_t areaId = 0;        ///< Shown once this area is explored
+    uint32_t worldStateId = 0;  ///< Shown while this state is set, its icon the state's
+    std::array<int32_t, 9> icons{};
     std::string name;
     std::string description;
 };
@@ -148,6 +197,7 @@ struct QuestPOI {
     };
 
     float wowX = 0, wowY = 0;  ///< Canonical WoW coordinates (centroid)
+    uint32_t mapId = 0;         ///< of this map
     std::string name;           ///< Quest title
     Kind kind = Kind::OBJECTIVE;
     /// The objective's outline, canonical, when the map is shading it. Empty

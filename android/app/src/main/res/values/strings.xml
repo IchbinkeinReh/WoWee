@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">WoWee</string>
+
+    <!-- The notification that keeps the session open in the background; see
+         WoweeSessionService. -->
+    <string name="session_channel_name">Game session</string>
+    <string name="session_channel_description">Shown while WoWee keeps its connection to the server open in the background.</string>
+    <string name="session_notification_text">Staying connected while in the background</string>
 </resources>

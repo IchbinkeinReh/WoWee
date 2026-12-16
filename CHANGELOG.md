@@ -1,180 +1,5 @@
 # Changelog
 
-## [v3.1.54] - 2026-10-24
-
-### Fixed
-- **The TBC chat window showed no messages.** Pre-3.0 interfaces read event arguments from the `arg1`..`argN` globals, and only `arg1`..`arg9` were set. TBC's ChatFrame reads `arg11` for the player link, so every chat line raised an error. Handler globals now run to `arg20` on Classic, Turtle and TBC
-
-## [v3.1.53] - 2026-10-24
-
-### Fixed
-- **TBC logins on CMaNGOS realms stopped at the character list.** CMaNGOS holds the character list until Warden reads the client's system information, and the 2.4.3 Warden module, `g_theGxDevicePtr`, `CWorld::enables` and last-input addresses were left unset. They now point at the emulated runtime data, and the 3.3.5a Warden module address is set for CMaNGOS WotLK. Addresses come from CMaNGOS's scripted scans; live realm testing remains required
-- **Open-lock spells follow the 3.3.5a client's skill rule.** A known spell is cast only when its minimum points reach the lock's Skill, or 5 x the object's level when the lock has none. Classic and TBC keep the previous behavior
-- **Gameobject use range is measured against the display box on WotLK.** The box is scaled, rotated and extended by 5 yards, so large objects can be used along their full length and small ones require a closer approach. Fishing nodes reach 100 yards and spell focuses use a sphere. Classic and TBC keep the 10-yard sphere
-
-### Documentation
-- The README and quickstart advise limiting build jobs, for example `-j2`, on machines that run out of memory
-
-## [v3.1.52] - 2026-10-22
-
-### Added
-- **Classic and TBC Warden memory checks are graded offline.** Build 5875 fixtures cover 74 CMaNGOS and 80 vmangos checks; build 8606 fixtures cover 61 CMaNGOS TBC checks. All pass against the supplied 1.12.1 and 2.4.3 executables with three request keys. Set `WOWEE_TEST_CLASSIC_WOW_EXE` and `WOWEE_TEST_TBC_WOW_EXE` to run them. Scripted scans and live realm compatibility remain unverified
-- **Android uses a foreground service to keep the session alive in the background.** Device testing remains required
-
-### Changed
-- **Android starts FrameXML at the largest supported UI Scale.** Saved player settings still take precedence
-- **Warden code scans reuse HMAC setup across the search**, reducing repeated work
-
-### Fixed
-- **Classic Warden memory reads initialize the nameplate and follow distance limits.** Build 5875 checks now receive runtime defaults instead of zero-filled file values
-- **The shadows toggle is available again.** Disabling it stops shadow sampling while retaining the shadow pass; live GPU validation remains required
-- **AzerothCore code-scan grading checks the executable build**, so a Classic or TBC executable cannot be mistaken for the required build 12340
-
-### Documentation
-- Updated the README's interface and Warden descriptions and removed the Orgrimmar screenshot
-
-## [v3.1.51] - 2026-10-22
-
-### Added
-- **Warden answers AzerothCore and TrinityCore realms in full.** The 3.3.5a hash request is answered without a `.cr` file - from a built-in table for the module those servers send, or by any other module itself, run in the emulator - and the cheat checks that follow are answered as a genuine client answers them. `WOWEE_WARDEN_ANSWER_HASH=0` leaves the hash request unanswered, as before, and the server then sends no checks
-- **Warden check answers are graded against AzerothCore's own check list.** `test_warden_check_grader` lays the server's checks out as it sends them and grades the reply by its rules; the memory checks run when `WOWEE_TEST_WOW_EXE` names a build 12340 `WoW.exe`
-
-### Changed
-- **The cooldown tracker and damage meter are interface panels.** The meter keeps counting once the combat log is full
-- **The level-up and resurrection banners are interface frames**
-- **The Classic combat log goes to the 1.12 Combat Log tab as chat.** TBC's combat log events use TBC's layout, and 1.12 fonts have fallbacks
-- **The asset panel, its folder browser and the asset tool's window use the paper controls**
-- **Warden check rounds no longer fill the log with warnings.** A round is summarized at info level and each check is at debug level; warnings are left for a memory read that missed, an unknown check, or a `WoW.exe` of the wrong build
-
-### Fixed
-- **Warden memory checks were read from whichever `WoW.exe` was found first.** Each expansion's executable is read from its own `Data/expansions/<id>/misc`, one of the realm's build is preferred, and one of another build is named in the log. The 3.3.5a login state reads as it does in a running client
-- **Warden scans that found nothing were answered `0x00`.** TrinityCore and AzerothCore pass only `0xE9`, which vmangos and CMaNGOS also take as clean
-- **Genuine Blizzard Warden modules failed their signature check.** The signature and key are read little-endian, and the `NGIS` tag is left out of the signed data
-- **The Warden module could not run in the emulator.** Its entry point, exports and client services are thiscall, each Windows import pops its own arguments, and every call is bounded
-- **The PvP window re-centred itself on every 1.12 login**
-
-### Removed
-- **The native settings window, its chat tab and the chat background and fade settings.** The game menu and its options frames are the interface's on every expansion
-- **The native zone banner, and the zone, area trigger, discovery and quest complete toasts.** `ZoneTextFrame` is the only banner
-- **The reputation, honor, loot, quest progress, whisper and nearby level-up toasts.** Chat carries each message
-- **The native Classic combat log window, and the player info and entity list debug windows**
-
-## [v3.1.50] - 2026-10-22
-
-### Changed
-- **The pet talent reset and the duel countdown are interface frames.** The reset is a popup raised from `CONFIRM_PET_UNLEARN` with `ConfirmPetUnlearn` and `CancelPetUnlearn`; the countdown counts "3, 2, 1, Fight!" in the middle of the screen
-
-### Removed
-- **The instance lockouts and equipment set windows.** Nothing could open them; the interface's raid info and gear manager are the ones in use
-
-## [v3.1.49] - 2026-10-21
-
-### Added
-- **Item tooltips show restrictions.** `Classes:`, `Races:`, `Requires <faction> - <standing>` and `Socket Bonus:` lines
-
-### Fixed
-- **The Combat Log tab was empty.** Combat events reach it as `COMBAT_LOG_EVENT` in the layout the addon parses, and it keeps its history for a refilter. `/combatlog` selects the tab
-- **Windows: the update check failed with `certificate verify failed`.** TLS verification trusts the Windows root certificate store
-- **Android: the interface drew under display cutouts and rounded corners.** FrameXML and the movement stick stay inside the safe area, and the interface rescales when the window changes size or the device is folded
-- **Warden memory checks failed on phones.** The Android data subset carries the cached `WoW.exe` and its DLLs. The extractor and the client find them whatever their case, and a missing `.cr` file says what it means
-
-### Removed
-- **The native skills, combat log and threat windows, and `/threat`.** Skills are the character sheet's tab and threat reaches addons through `UnitDetailedThreatSituation`
-
-## [v3.1.48] - 2026-10-20
-
-### Added
-- **Command-based key bindings.** Gameplay, the interface and gamepad buttons share one binding system, with two keys per command and rebindable controller buttons. Autorun keeps `` ` `` and NumLock, existing saved bindings keep the new defaults, and Ctrl-walk and the camera reset are rebindable (#198)
-
-### Fixed
-- **Android: tapping an NPC only targeted it.** A second tap on the targeted unit talks to it, loots it or attacks it, as a right-click does
-- **Chests on AzerothCore gave no quest credit.** Clicks on a gameobject wait for its query, the lock is read on every expansion, and every use is reported (#196)
-- **A new character logged a quest resync timeout.** An empty quest log is taken as empty; a quest marker that is not drawn now logs why (#199)
-
-## [v3.1.47] - 2026-10-16
-
-### Fixed
-- **Chinese, Japanese and Korean names drew as `???`.** A CJK font is merged under every interface font: the localized client's own if the data has one, otherwise the system's, with a Korean face added on macOS and Windows (#157)
-- **The client failed to build against OpenSSL 4.** Hostname verification uses the `X509_VERIFY_PARAM` calls rather than the deprecated `SSL_set1_host` (#195)
-
-## [v3.1.46] - 2026-10-15
-
-### Added
-- **Mouse buttons 4 and 5.** Side buttons can be bound as keys and reach the interface as `Button4` and `Button5` (#194)
-
-### Fixed
-- **Dodges, parries and evades on WotLK melee hits showed nothing.** Melee hits are read in WotLK's layout and victim states with the servers' numbers; partial blocks show the blocked amount (#182)
-- **A second press of a queued swing ability unlit the first.** Only the refusal of the press that queued it clears it, and no press goes out with cast count 0 (#183)
-- **The pet menu offered Rename after the pet was named.** `PetCanBeRenamed` reads the pet's rename flag (#184)
-- **Spell misses showed the wrong result.** Miss types use the servers' numbering, and the spell miss log reads whole guids (#185)
-- **Combat log filters asked the wrong question.** `bit.band`, `bor` and `bxor` take any number of arguments (#186)
-- **Quest kill progress went to chat.** It is shown in the middle of the screen, with quest objects named from the object cache (#187)
-- **Dispels were attributed backwards.** The dispel, spellsteal, instakill and dispel-failed logs are read as the servers write them (#188)
-- **Interrupts, drains, burns and pet feeding showed nothing.** The spell execute log is read with the servers' effect numbers (#189)
-- **Recipes using CREATE_ITEM_2 had no created item.** It is effect 157, not 114 (#190)
-- **TBC energize, cast failure and cast delay logs were misread.** Their guids are packed (#191, #192)
-- **Classic item pushes were dropped.** Classic's item push result has no carried count (#193)
-
-## [v3.1.45] - 2026-10-14
-
-### Fixed
-- **Auto Shot read as repeating when it was not.** It repeats from the moment the press is sent until it is refused or cancelled, and another hunter stopping their shot no longer stops yours (#164)
-- **Action bar cooldowns were not drawn.** Buttons show the cooldown and global cooldown sweep, light up while their spell is being cast, and an on-next-swing ability stays lit until the swing (#160)
-- **The pet menu never offered Abandon.** `PetCanBeAbandoned` reads whether the pet is a tamed hunter pet (#178)
-- **Fog, sandstorms and thunderstorms were drawn as rain.** Weather is read as the server's weather states, and all weather packets post the chat line and addon event (#180)
-- **Feign Death was treated as dying.** The player stays alive while feigning, and a death during the feign still counts (#181)
-
-## [v3.1.44] - 2026-10-14
-
-### Fixed
-- **Tab skipped neutral mobs.** Tab and TargetNearestEnemy now pick hostile and neutral units alike, and skip friendly units, critters, and units the server marks unselectable, unattackable or immune to players (#161)
-- **Escape went straight to the game menu with a target selected.** It clears the target first, as the stock interface expects (#162)
-- **Key bindings marked to run on key release ran only on the press.** They now run their release half too (#163)
-- **Neutral units read as friend or enemy.** They are now neither, and `UnitReaction` answers for players as well as creatures, in either argument order (#165)
-- **The game clock stood still between server time packets.** It now advances at the server's speed and wraps at midnight (#166)
-- **Saved key bindings were not loaded until the bindings panel opened.** They load at startup, including a binding saved only in the second slot, and Default resets to the client's real defaults (#167)
-- **AFK, DND and `UnitPlayerControlled` read the wrong flag bits** (#168)
-- **/who asked only for players near your own level.** It asks for every level (#169)
-- **The resting state came from the rest XP byte and a misread quest packet.** It comes from the player flags only, and resets when switching characters (#170)
-- **Party frames stayed empty.** `GetPartyMember` reports filled slots, and raid party units resolve within your own subgroup (#171)
-- **WotLK shapeshift forms were read from the wrong field**, including on login while shapeshifted (#172)
-- **Spells that cost a percentage of base mana showed no cost** and were not checked against the right power type (#173)
-- **Taxi flights were detected with the wrong unit flag** (#174)
-- **Other players' vehicles were treated as your own** (#175)
-- **Minimap pings from other players had the wrong sender on WotLK** (#176)
-- **`/console` did nothing.** It sets console variables (#177)
-
-### Tests
-- A test harness that feeds server packets through the game handler (#179)
-
-### Build
-- The FidelityFX SDKs are fetched at their recorded submodule commits
-- CI retries stapling on transient network errors
-
-### Docs
-- Building StormLib from source on Arch (#158)
-
-## [v3.1.43] - 2026-10-13
-
-### Fixed
-- **Terrain did not blend and the minimap was black on some NVIDIA drivers.** Textures were uploaded with host image copy in formats the driver cannot take it for, such as the terrain's alpha maps, and every one failed to create. Host image copy is now used only where the format supports it, and anything else takes the staging path. `WOWEE_VK_NO_HOST_IMAGE_COPY=1` turns it off entirely (#155)
-- **Candelabra flames drew as large squares and the candelabra itself looked washed out.** A light fixture with a flame on each candle was taken for a spell effect (#156)
-- **Fireball and other spell missiles were invisible.** Missiles now fly from the caster to the target at the spell's speed, and the impact effect plays where they land (#156)
-- **Render pass mismatches with anti-aliasing off.** The scene continuation and water reflection passes no longer differ from the scene pass they have to match
-- **GPU markers inside the scene pass.** Checkpoints and timestamps were recorded where only secondary command buffers are allowed. They are recorded outside it now. The multithreaded path no longer breaks the world down pass by pass on the GPU timeline; `WOWEE_SINGLE_THREAD_RECORD` still does
-
-### Diagnostics
-- `WOWEE_PREVIEW_MSAA=1|2|4|8` sets the character preview's sample count, for the NVIDIA device loss at character select (#154, #157)
-- A texture that fails to create logs its format, usage and the driver's error code
-
-### Build
-- CI actions moved to their current major versions, off the deprecated Node.js 20 runtime
-
-## [v3.1.42] - 2026-10-03
-
-### Fixed
-- **Shared scene attachments are synchronized before reuse.** The swapchain framebuffers share their depth, multisample and depth-resolve images, and the next frame could start writing them before the last had finished (#154)
-
 ## [v3.1.41] - 2026-09-30
 
 ### Build
@@ -200,7 +25,7 @@
 - **Parts of Stormwind, and many other buildings, were very dark.** Light baked into a building's outer walls was used to darken them, and most of it is near black. It adds to the light now
 - **Sunlight lit the mist through mountains.** A ridge far off on the sun's side was not drawn into the shadow map, so it cast no shadow on the air or the ground near the player
 - **Water reflections jittered while the camera moved.** The reflection was sampled through the camera of the next frame
-- **Hyjal's world map showed a neighbouring zone, or nothing.** A zone with no map of its own opens its continent, as the original client does
+- **Hyjal's world map showed a neighbouring zone, or nothing.** A zone with no map of its own opens its continent, as the client does
 - **Cloaks, sheathed weapons and the no-cloak back.** Each cloak uses its own length, one-handed weapons sheathe at the hip and shields on the back, each arm reaches for the right weapon, and the back without a cloak is drawn with the torso's clothing and lighting (#150, #151, #152, thanks @banishlight)
 
 ### Changed
@@ -248,7 +73,7 @@
 - **The installed Mac app wrote its log inside itself.** It went to `Contents/Resources/logs` in the app bundle, where only Show Package Contents finds it, and changed a signed app on every run. The app writes to `~/Library/Logs/Wowee/wowee.log` now, which Console also shows
 
 ### Changed
-- **Attacking or casting at a target no longer turns the player to face it.** The original client does not; a target behind the player has to be faced first. "Turn to face the target (debug)" in the Combat settings turns it back on
+- **Attacking or casting at a target no longer turns the player to face it.** The client does not; a target behind the player has to be faced first. "Turn to face the target (debug)" in the Combat settings turns it back on
 
 ## [v3.1.36] - 2026-09-22
 
@@ -383,7 +208,7 @@
 ### Fixed
 - **"No MPQ archives found" on a folder with the archives plainly in it.** Two faults meeting. The panel checked the folder that was chosen *and* a Data folder inside it, so choosing the folder that has Data in it - which is what the field asks for - said "Found a game"; the extraction was then handed the path that had been typed rather than the one the check had verified, and looked only there. And the extractor itself read the one folder it was given. So the check passed, the run failed, and the message named a path with a Data folder sitting in plain sight. The extraction now reads the folder the check found, and the extractor looks inside a Data folder of its own accord
 - **The extractor finds the game wherever it reasonably sits.** Choosing the folder that has Data inside it, the Data folder itself, the folder everything was unzipped into with the game one level down, or any of those spelled `data` on a case-sensitive filesystem - all of them are a reasonable answer to "choose your World of Warcraft folder" and all of them work now. The search is breadth-first and bounded, so the nearest copy wins and pointing it at a home directory costs a look rather than a crawl. A folder with no archives but a .zip or an installer in it says the download has not been unpacked yet, which is the likeliest reason and not something a person can guess from "no game archives here"; a folder with neither says how many folders were looked in
-- **The Key Bindings panel listed nine bindings that could only ever raise an error.** Five to drive iTunes and four to work a movie recorder, all of them `platform="mac"` in Blizzard's own bindings.xml: the original client shipped them only in the Mac build, where features stood behind them. Their bodies call MusicPlayer_PlayPause, MovieRecording_Toggle and the like, and nothing defines those - not FrameXML, which never did, and not this client, which has neither feature on any platform. They are skipped where they are declared rather than tested against the platform this is running on, because "mac" meant the Mac build of a client with a music player to remote-control, and being on a Mac is not the same claim
+- **The Key Bindings panel listed nine bindings that could only ever raise an error.** Five to drive iTunes and four to work a movie recorder, all of them `platform="mac"` in Blizzard's own bindings.xml: the client shipped them only in the Mac build, where features stood behind them. Their bodies call MusicPlayer_PlayPause, MovieRecording_Toggle and the like, and nothing defines those - not FrameXML, which never did, and not this client, which has neither feature on any platform. They are skipped where they are declared rather than tested against the platform this is running on, because "mac" meant the Mac build of a client with a music player to remote-control, and being on a Mac is not the same claim
 - **Binding a key to anything it was not already bound to threw an error and bound nothing.** GetBindingAction answers with the command a key holds; ours answered nil for a key holding nothing, where the real client answers an empty string. The game's own key binding panel tests `oldAction ~= ""` before looking that command up, and nil is not equal to "" - so every press of an unheld key went into that branch with nil in hand and threw "bad argument #1 to 'GetBindingKey' (string expected, got nil)" out of OnKeyDown, before the new binding was ever set. A controller button is the case where the key is always unheld, which is why it looked like controller bindings in particular did not work
 - **This client's own page in the game's options frame drew a third of itself outside the window.** Every width on it was 560, which is not a number from anywhere: the frame the game puts these panels in is 648 wide and the container inside it 413, so the rules ran out past the border and the text beside them wrapped against nothing. The heights were guesses too, and three were short - the About block claimed 42 where four lines of that font are 58 - so the client's name and the author's line were drawn over the Okay and Cancel buttons. The widths come off the container now and the heights were measured, block by block, at the width the panel really has
 - **The Names page had four controls laid out past the bottom of it.** Twenty-five controls do not fit on a 413 by 428 panel: the last of them registered, refreshed, answered their values correctly and were not on screen. Nameplates are their own page now, which is the division the settings already made between them - names drawn over heads, and the plates with the health bars on them. The test that should have caught this was reading three constants the panel builder had stopped using when it started measuring its frame, and so was laying the schema out against a panel half again as wide and 64 taller than any that exists; those constants are gone and it measures the way the builder does
@@ -1189,7 +1014,7 @@ and the client went on as before. That number is 1.
 - **Every CVar was saved on exit and never applied again**, so a settings file
   full of choices did nothing on the next login
 - **The picture settings mean what they say.** View distance covers what the
-  engine can actually draw rather than stopping at the original client's limit,
+  engine can actually draw rather than stopping at the client's limit,
   ground clutter draws the grass the distance it names, and particle density,
   weather detail, environment detail, texture filtering and shadow quality each
   thin or sharpen the thing they are named after
@@ -1512,7 +1337,7 @@ dependency on the original-interface work. Most are backported from the
 - **"Your auction of … has sold!" named the wrong item ("Item #0").** The owner-notification packet was parsed with a phantom `action` field, which pushed the item-entry read to an offset holding a zero padding word; the real `item_template` sits at offset 20. It now parses correctly (and always reads as "sold", since expiry and outbids arrive on their own opcodes)
 - **Readable letter/note items resolve their `$`-tokens.** The item-text window drew the body raw, so a quest letter showed literal markup like "$g himself : herself;". It now runs the same placeholder replacer as quest and chat text, filling in gender ($g), player name ($n), line breaks ($b), and the rest
 - **The achievements window shows each achievement's real icon** instead of a gold star. Achievement.dbc's IconID (added to the DBC layout) resolves through SpellIcon.dbc to the artwork, rendered as a bordered 32px icon with the name and point value beside it; a star placeholder still fills the slot while an icon streams in or if it's missing
-- **Raid target markers never appeared on marked enemies.** Three separate faults stacked: `GameHandler` kept its own copy of the marks that nothing ever wrote, so the target frame, nameplates, minimap and party list all read zeros; the wire format was inverted, with the full list (which carries only the icons that are set, not a fixed eight) and the single-mark form (which leads with the setter's GUID on WotLK but not on classic or TBC) swapped; and the marks were drawn as text symbols the font has no code points for, so they rendered as '?' boxes. Marks now use Blizzard's icon artwork, floating above the unit as in the original client, and are covered by tests across both wire layouts
+- **Raid target markers never appeared on marked enemies.** Three separate faults stacked: `GameHandler` kept its own copy of the marks that nothing ever wrote, so the target frame, nameplates, minimap and party list all read zeros; the wire format was inverted, with the full list (which carries only the icons that are set, not a fixed eight) and the single-mark form (which leads with the setter's GUID on WotLK but not on classic or TBC) swapped; and the marks were drawn as text symbols the font has no code points for, so they rendered as '?' boxes. Marks now use Blizzard's icon artwork, floating above the unit as in the client, and are covered by tests across both wire layouts
 - Solo players can set target markers. The server only broadcasts them to a group, so marking while ungrouped did nothing and the feature could not be used, or tested, without a second player. Grouped marking stays server-authoritative
 - The DPS meter sits under the target frame instead of near the bottom of the screen, and can be dragged; the position persists, and right-click returns it home
 - **The bank window lists the cost of each unpurchased bag slot.** The "Buy Slot" button gave no price and let you click slots out of order; it now shows the gold cost per slot from `BankBagSlotPrices.dbc`, and only the next slot in sequence is buyable - later ones are locked with their price shown. Buying now goes through an "are you sure?" confirmation that names the cost, rather than spending gold on a single click

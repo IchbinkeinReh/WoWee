@@ -1,9 +1,11 @@
 #include "core/config_paths.hpp"
 
 #include "core/logger.hpp"
+#include "core/platform.hpp"
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <system_error>
 
 #if defined(_WIN32)
@@ -44,6 +46,11 @@ std::string perUserConfigDir() {
 #if defined(_WIN32)
     const char* appdata = std::getenv("APPDATA");
     return appdata ? std::string(appdata) + "\\wowee" : ".";
+#elif defined(WOWEE_IOS)
+    // An iOS app may write only inside its container's Documents, Library
+    // and tmp; ~/.wowee is beside them, at the container's root.
+    const char* home = std::getenv("HOME");
+    return home ? std::string(home) + "/Library/Application Support/wowee" : ".";
 #else
     const char* home = std::getenv("HOME");
     return home ? std::string(home) + "/.wowee" : ".";
@@ -103,6 +110,111 @@ std::string getConfigRoot() {
         }
     }
     return perUserConfigDir();
+}
+
+namespace {
+fs::path customDataRootFile() {
+    return fs::path(getConfigRoot()) / "data_folder.txt";
+}
+fs::path customDataBookmarkFile() {
+    return fs::path(getConfigRoot()) / "data_folder_bookmark.txt";
+}
+}  // namespace
+
+std::string getCustomDataRoot() {
+    std::ifstream in(customDataRootFile());
+    std::string line;
+    if (!in || !std::getline(in, line)) return {};
+    // Trimmed, so a file written by hand with a trailing newline or a CRLF
+    // from Notepad names the folder rather than one with a space on the end.
+    const auto first = line.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = line.find_last_not_of(" \t\r\n");
+    return line.substr(first, last - first + 1);
+}
+
+bool setCustomDataRoot(const std::string& path) {
+    std::error_code ec;
+    const fs::path file = customDataRootFile();
+    if (path.empty()) {
+        fs::remove(file, ec);
+        return !ec;
+    }
+    fs::create_directories(file.parent_path(), ec);
+    std::ofstream out(file, std::ios::trunc);
+    if (!out) return false;
+    out << path << '\n';
+    return static_cast<bool>(out);
+}
+
+std::string getCustomDataBookmark() {
+    std::ifstream in(customDataBookmarkFile());
+    std::string line;
+    if (!in || !std::getline(in, line)) return {};
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+    return line;
+}
+
+bool setCustomDataBookmark(const std::string& base64) {
+    std::error_code ec;
+    const fs::path file = customDataBookmarkFile();
+    if (base64.empty()) {
+        fs::remove(file, ec);
+        return !ec;
+    }
+    fs::create_directories(file.parent_path(), ec);
+    std::ofstream out(file, std::ios::trunc);
+    if (!out) return false;
+    out << base64 << '\n';
+    return static_cast<bool>(out);
+}
+
+namespace {
+fs::path dataStreamFile() {
+    return fs::path(getConfigRoot()) / "data_stream.txt";
+}
+std::string trimmed(std::string s) {
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = s.find_last_not_of(" \t\r\n");
+    return s.substr(first, last - first + 1);
+}
+}  // namespace
+
+DataStreamChoice getDataStream() {
+    DataStreamChoice c;
+    {
+        std::ifstream in(dataStreamFile());
+        std::string line;
+        if (in && std::getline(in, line)) c.url = trimmed(line);
+        if (in && std::getline(in, line)) c.key = trimmed(line);
+    }
+    if (const char* url = std::getenv("WOWEE_STREAM_URL"); url && *url) c.url = url;
+    if (const char* keyFile = std::getenv("WOWEE_STREAM_KEY_FILE"); keyFile && *keyFile) {
+        std::ifstream in(keyFile);
+        std::string line;
+        if (in && std::getline(in, line)) c.key = trimmed(line);
+    }
+    return c;
+}
+
+bool setDataStream(const DataStreamChoice& choice) {
+    std::error_code ec;
+    const fs::path file = dataStreamFile();
+    if (choice.url.empty()) {
+        fs::remove(file, ec);
+        return !ec;
+    }
+    fs::create_directories(file.parent_path(), ec);
+    {
+        std::ofstream out(file, std::ios::trunc);
+        if (!out) return false;
+        out << choice.url << '\n' << choice.key << '\n';
+        if (!out) return false;
+    }
+    // The key: for its owner only.
+    fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace, ec);
+    return true;
 }
 
 void migratePortableConfigIfNeeded() {

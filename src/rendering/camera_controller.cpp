@@ -1,12 +1,16 @@
+#include "rendering/drunk_sway.hpp"
 #include "rendering/camera_controller.hpp"
+#include "rendering/camera_near_sweep.hpp"
+#include "game/vehicle_mover.hpp"
+#include "game/vehicle_camera.hpp"
 
-#include "core/env_flag.hpp"
-#include "rendering/swim_wall.hpp"
+
 #include "core/click_drag.hpp"
 #include "core/coordinates.hpp"
 #include "ui/keybinding_manager.hpp"
 #include "ui/framexml_takeover.hpp"
 #include "rendering/movement_limits.hpp"
+#include <utility>
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -17,9 +21,21 @@
 #include "core/thread_pool.hpp"
 #include <imgui.h>
 #include "rendering/terrain_manager.hpp"
+#include "rendering/collision_ray.hpp"
+#include "rendering/collision_geometry.hpp"
+#include "rendering/collision_facets.hpp"
+#include "rendering/collision_sweep.hpp"
+#include "rendering/collision_fit.hpp"
+#include "rendering/collision_fall.hpp"
+#include "rendering/collision_swim.hpp"
+#include "rendering/collision_hover.hpp"
+#include "rendering/swim_motion.hpp"
 #include "rendering/wmo_renderer.hpp"
 #include "rendering/m2_renderer.hpp"
 #include "rendering/water_renderer.hpp"
+#include "rendering/liquid_query.hpp"
+#include "pipeline/wmo_doodad_light.hpp"
+#include "rendering/camera_inside_building.hpp"
 #include "rendering/character_renderer.hpp"
 #include "game/opcodes.hpp"
 #include "core/logger.hpp"
@@ -30,8 +46,396 @@
 namespace wowee {
 namespace rendering {
 
+void CameraController::gatherPortFacets(const glm::vec3& lo, const glm::vec3& hi,
+                                        std::vector<collision::Facet>& out) const {
+    if (terrainManager) terrainManager->gatherCollisionFacets(lo, hi, out);
+    if (wmoRenderer) wmoRenderer->gatherCollisionFacets(lo, hi, out);
+    if (m2Renderer) m2Renderer->gatherCollisionFacets(lo, hi, out, moverGhost_);
+}
+
+std::optional<std::vector<collision::Facet>> CameraController::gatherWorldFacets(const glm::vec3& lo,
+                                                                                const glm::vec3& hi) {
+    // Nothing for a box not wholly inside the map.
+    if (!collision::boxInsideMap(lo, hi)) return std::nullopt;
+    // An area whose ADT exists but is not loaded fails the gather; one with no
+    // ADT at all is simply empty. The box is a few yards at most, so its
+    // corners name every tile it reaches.
+    if (terrainManager) {
+        const glm::vec2 corners[4] = {{lo.x, lo.y}, {lo.x, hi.y}, {hi.x, lo.y}, {hi.x, hi.y}};
+        for (const auto& c : corners) {
+            if (!terrainManager->isTileSettledAt(c.x, c.y)) return std::nullopt;
+        }
+    }
+    std::vector<collision::Facet> out;
+    gatherPortFacets(lo, hi, out);
+    return out;
+}
+
+glm::vec3 CameraController::portMove(const glm::vec3& from, const glm::vec3& wanted, float dt) {
+    collision::Mover& m = portMover_;
+    // A water walker's ground includes the liquid's surface: the client adds
+    // liquid (0x10000) to the faces gathered for a mover with WATERWALKING
+    // (0x10000000) that does not swim. (The client also leaves it out when the
+    // unit is pitched down past -0.6457718 rad, a swimmer's dive; a walker here
+    // is not pitched.)
+    const bool waterWalkFloor = waterWalkActive_ && !m.swimming && waterRenderer;
+    collision::Sweeper sweeper([this, waterWalkFloor](const glm::vec3& lo, const glm::vec3& hi,
+                                                      std::vector<collision::Facet>& out) {
+        gatherPortFacets(lo, hi, out);
+        if (waterWalkFloor) waterRenderer->gatherLiquidFacets(lo, hi, out);
+    });
+    portBlocked_ = false;
+    // The mover follows the character wherever something else put it (a
+    // teleport, a transport); its stepping state only holds where it left it.
+    if (glm::length(m.pos - from) > 0.01f) m.stepping = false;
+    // The client does not move a unit before the world round it is loaded (it
+    // is behind the loading screen, and its sweep fails over a tile or a
+    // building that is not in). A tile here is in with everything that stands
+    // on it (TerrainManager commits it last), and where it is still coming
+    // nothing is moved at all (groundNotStreamedYet, moveFollowedCharacter): so
+    // what is not there now is not there, and a unit under the ground falls on
+    // through the bottom of the world, as the client's does. Asked for a face
+    // somewhere below it, one put a foot under the ground hung there for good,
+    // falling and unable to move. Put somewhere by a teleport or a world entry,
+    // a unit that is not moving starts to fall. The same-map teleport sets the
+    // place (which keeps only +0x44 & 0xf9003f00 of the movement flags) and
+    // then, for the active mover, starts the fall check; a unit placed from a
+    // movement block (the player's object at a world entry) with no movement
+    // flags does the same, or queues the event that does. The client starts the
+    // fall unless it swims, flies, levitates or already falls or is rooted or
+    // on a transport; no ground is asked for first. The fall's step lands it in
+    // the same step where there is ground under its feet, and a unit placed in
+    // the air falls. Only here is a standing unit made to fall: a unit standing
+    // still is not moved, so ground going from under it does not.
+    if (portPlacedFall_) {
+        portPlacedFall_ = false;
+        if (grounded && !m.swimming && !swimming && !gravityDisabled_ && !isFlightAirborne() &&
+            !movementRooted_) {
+            grounded = false;
+            verticalVelocity = 0.0f;
+            m.falling = false;
+            m.stepping = false;
+            // Its fall time from here, not from whenever it last stood:
+            // swimming before a teleport counted.
+            airborneSeconds_ = 0.0f;
+        }
+    }
+    // In the air, where the fall began moves with whatever moved the unit since
+    // the last step. The client keeps a passenger's place, and the height its
+    // fall began at, on its transport while it is attached, so a lift or a ship
+    // carries a jump along. Here both are in the world, the application carries
+    // the unit, and the fall (fallDrop) is measured from where it began: the
+    // start left behind pulled a rider jumping on the Undercity lift back to
+    // the height it jumped at, out of the car running down beneath it, through
+    // its floor. Up to ten yards a step: a lift running at 27 yd/s through a
+    // slow frame.
+    if (m.falling && portLastOutValid_ && glm::length(from - portLastOut_) <= 10.0f) {
+        m.fallStartZ += from.z - portLastOut_.z;
+    } else if (m.falling && portLastOutValid_) {
+        // Further: put there by something, which ends the fall it was in, and
+        // it falls from where it is put.
+        collision::startFall(m);
+        airborneSeconds_ = 0.0f;
+    }
+    m.pos = from;
+    // A slow fall (feather fall, levitation, a parachute): +0x44 0x20000000.
+    if (m.safeFall != featherFallActive_) {
+        collision::setSafeFall(m, featherFallActive_);
+        if (m.falling) airborneSeconds_ = 0.0f;
+    }
+    const uint32_t ms = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(dt * 1000.0f)));
+    const glm::vec2 horiz(wanted.x - from.x, wanted.y - from.y);
+    const float dist = glm::length(horiz);
+    bool fell = false;
+    const char* how = "stand";
+    // The active player falling (or jumping) with flight allowed and not yet
+    // flying takes to the air once there is no ground within half a yard under
+    // its feet - the landing's test turned round.
+    const auto groundGap = [this](const glm::vec3& feet) {
+        std::vector<collision::Facet> faces;
+        constexpr float kAside = 0.1f;
+        gatherPortFacets(feet - glm::vec3(kAside, kAside, 1.0f), feet + glm::vec3(kAside, kAside, 1.0f), faces);
+        return collision::groundUnderFeet(feet, faces);
+    };
+    if (flyingActive_ && !flightAirborne_ && m.falling && !m.swimming && !swimming) {
+        // A ray, not the body: down a steep slope the body met it beside the
+        // feet all the way and fell.
+        if (groundGap(m.pos) >= collision::kFlightGround) {
+            flightAirborne_ = true;
+            portFlyMs_ = 0;
+        }
+    }
+    // A flyer, and a unit with gravity disabled (MOVEMENTFLAG 0x400,
+    // levitating), move by the swim-and-fly step.
+    m.flying = isFlightAirborne() || gravityDisabled_;
+    // Taking to the air ends the fall it did it from, and so does levitating.
+    if (m.flying && m.falling) collision::land(m);
+    if (m.swimming || m.flying) {
+        // A plain sweep along the move in three dimensions; a swimmer also
+        // against the liquid's surface turned over.
+        how = m.swimming ? "swim" : "fly";
+        collision::Sweeper liquid([this](const glm::vec3& lo, const glm::vec3& hi,
+                                         std::vector<collision::Facet>& out) {
+            if (!waterRenderer) return;
+            std::vector<collision::Facet> up;
+            waterRenderer->gatherLiquidFacets(lo, hi, up);
+            for (const auto& f : up) out.push_back(collision::underside(f));
+        });
+        const glm::vec3 disp = wanted - from;
+        const float len = glm::length(disp);
+        bool jumped = false;
+        // Rising near the surface while moving along: out of the water by a
+        // jump, whatever stands in front, decided with the swim check
+        // (portSurfaceJump_).
+        const bool surfaceJump = portSurfaceJump_;
+        portSurfaceJump_ = false;
+        if (m.swimming && surfaceJump) {
+            collision::startSwimJump(m);
+            jumped = true;
+        } else if (len > 1e-6f) {
+            const collision::Mover before = m;
+            jumped = collision::swimFlyStep(m, ms, len, disp / len, sweeper, m.swimming ? &liquid : nullptr,
+                                            gravityDisabled_, portAscending_);
+            // WOWEE_FLOOR_DEBUG: the step as it went, written out with the
+            // faces round it if the swim stops after it (T634).
+            static const bool kSwimStepDebug = [] {
+                const char* v = std::getenv("WOWEE_FLOOR_DEBUG");
+                return v && v[0] && v[0] != '0';
+            }();
+            if (kSwimStepDebug && before.swimming) {
+                const glm::vec3 d = disp / len;
+                std::ostringstream s;
+                s.precision(9);
+                s << "from (" << before.pos.x << ", " << before.pos.y << ", " << before.pos.z << ") dir (" << d.x
+                  << ", " << d.y << ", " << d.z << ") dist " << len << " ms " << ms << " ascending "
+                  << portAscending_ << " gravityOff " << gravityDisabled_ << " r " << before.halfWidth << " h "
+                  << before.height << " stepH " << before.stepHeight << " -> (" << m.pos.x << ", " << m.pos.y
+                  << ", " << m.pos.z << ") jumped " << jumped << " falling " << m.falling;
+                portSwimStepDebug_ = s.str();
+            }
+        }
+        if (jumped) {
+            how = "swimjump";
+            swimming = false;
+            // Out of the water by a jump: MSG_MOVE_JUMP alone, in place of a
+            // STOP_SWIM.
+            swimJumpPending_ = true;
+            grounded = false;
+            // The jump's fall is timed from here. A swim begun in this very
+            // frame - fallen back in and jumped out again - never stood at a
+            // frame's end, and the hops' times in the air added up across them
+            // (V896 (b)).
+            airborneSeconds_ = 0.0f;
+            verticalVelocity = -m.fallV0;
+            m.fallSpeed = dt > 0.0f ? dist / dt : 0.0f;
+            m.fallDir = dist > 1e-6f ? horiz / dist : glm::vec2(0.0f);
+        } else if (m.flying) {
+            // A flyer lands where the ground is within half a yard under its
+            // feet, two seconds or more after it took off.
+            portFlyMs_ += ms;
+            const float gap = groundGap(m.pos);
+            grounded = gap < collision::kFlightGround && portFlyMs_ > 2000;
+            if (grounded) lastGroundZ = m.pos.z + 1.0f - gap;
+        }
+        if (!m.flying) portFlyMs_ = 0;
+    } else if (hoverActive_ && !m.falling) {
+        // Held the hover height (+0xb4, UNIT_FIELD_HOVERHEIGHT, which this
+        // client does not read: its default of one yard) over the ground; with
+        // none under it, a fall.
+        how = "hover";
+        m.hoverHeight = 1.0f;
+        const glm::vec3 disp = wanted - from;
+        const float len = glm::length(glm::vec2(disp));
+        const glm::vec3 d = len > 1e-6f ? glm::vec3(glm::vec2(disp) / len, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+        if (collision::hoverStep(m, ms, len, d, sweeper, gravityDisabled_)) {
+            grounded = true;
+            verticalVelocity = 0.0f;
+            lastGroundZ = m.pos.z;
+        } else {
+            grounded = false;
+            verticalVelocity = 0.0f;
+            m.fallSpeed = dt > 0.0f ? dist / dt : 0.0f;
+            m.fallDir = dist > 1e-6f ? horiz / dist : glm::vec2(0.0f);
+        }
+    } else if (grounded && verticalVelocity <= 0.0f) {
+        m.falling = false;
+        if (dist > 1e-6f) {
+            // Kept to the ground by the frame's whole move, as the client moves
+            // by a frame at once; the frame is split into equal steps here.
+            const collision::Mover before = m;
+            const float downMove = dist * static_cast<float>(physicsStepsThisFrame_);
+            const auto r = collision::walk(m, horiz / dist, dist, ms, sweeper, downMove);
+            fell = r.fell;
+            how = "walk";
+            if (r.blocked) portBlocking_ = r.blocking;
+            portBlocked_ = r.blocked;
+            portStepTrace_ = collision::lastStepUpTrace();
+            // WOWEE_FLOOR_DEBUG: a walk that barely moved - the mover as it
+            // went in and every face round it, enough to run the same walk
+            // again offline (T634). A few a session.
+            static const bool kStuckDebug = [] {
+                const char* v = std::getenv("WOWEE_FLOOR_DEBUG");
+                return v && v[0] && v[0] != '0';
+            }();
+            static int stuckDumps = 0;
+            if (kStuckDebug && stuckDumps < 6 && dist > 0.05f && !fell &&
+                glm::length(glm::vec2(m.pos - before.pos)) < 0.1f * dist) {
+                ++stuckDumps;
+                std::ostringstream head;
+                head.precision(9);
+                head << "WALK STUCK " << stuckDumps << ": from (" << before.pos.x << ", " << before.pos.y << ", "
+                     << before.pos.z << ") dir (" << horiz.x / dist << ", " << horiz.y / dist << ") dist " << dist
+                     << " ms " << ms << " downMove " << downMove << " r " << before.halfWidth << " h "
+                     << before.height << " stepH " << before.stepHeight << " stepping " << before.stepping
+                     << " stepBaseZ " << before.stepBaseZ << " -> (" << m.pos.x << ", " << m.pos.y << ", "
+                     << m.pos.z << ") stepping " << m.stepping << " stopped " << r.stopped;
+                LOG_WARNING(head.str());
+                std::vector<collision::Facet> faces;
+                const glm::vec3 reach(1.5f, 1.5f, 0.0f);
+                gatherPortFacets(before.pos - reach - glm::vec3(0.0f, 0.0f, 1.5f),
+                                 before.pos + reach + glm::vec3(0.0f, 0.0f, before.height + 2.0f), faces);
+                for (size_t i = 0; i < faces.size(); ++i) {
+                    const auto& f = faces[i];
+                    std::ostringstream line;
+                    line.precision(9);
+                    line << "WALK STUCK " << stuckDumps << " face " << i << " kind " << static_cast<int>(f.kind)
+                         << " owner " << f.owner << " mopy " << static_cast<int>(f.mopy) << " n (" << f.n.x << ", "
+                         << f.n.y << ", " << f.n.z << ")";
+                    for (const auto& v : f.v) line << " (" << v.x << ", " << v.y << ", " << v.z << ")";
+                    LOG_WARNING(line.str());
+                }
+            }
+        } else if (m.stepping) {
+            // Stopping while stepping up something: the client clears the
+            // stepping and, unless the unit swims, flies or rides, drops it
+            // from where it climbed to.
+            collision::startFall(m);
+            fell = true;
+            how = "stopstep";
+        } else {
+            // Standing: settled onto ground within a twentieth of a yard, and
+            // never made to fall. The client moves a unit only while it moves,
+            // so a unit standing still on a transport's deck as it carries it,
+            // or at the edge of anything, stays as it is.
+            const auto down = sweeper.run(m, glm::vec3(0.0f, 0.0f, -1.0f), 0.05f);
+            if (down.facet >= 0) m.pos.z -= down.allowed;
+        }
+        verticalVelocity = 0.0f;
+        // Where /unstuckgy puts the character back to.
+        if (!fell) {
+            safePosSaveTimer_ += dt;
+            if (safePosSaveTimer_ >= SAFE_POS_SAVE_INTERVAL || !hasLastSafe_) {
+                safePosSaveTimer_ = 0.0f;
+                lastSafePos_ = m.pos;
+                hasLastSafe_ = true;
+            }
+        }
+        if (fell) {
+            grounded = false;
+            // The client leaves +0x8c and the direction as the walk had them.
+            m.fallSpeed = dt > 0.0f ? dist / dt : 0.0f;
+            m.fallDir = dist > 1e-6f ? horiz / dist : glm::vec2(0.0f);
+        } else {
+            lastGroundZ = m.pos.z;
+            hasRealGround_ = true;
+        }
+    } else {
+        // In the air: the client's fall. It starts with the speed the unit
+        // leaves the ground with - a jump's, or none walking off an edge - and
+        // carries on across the ground at the speed and in the direction it was
+        // going then; no steering in the air.
+        how = "air";
+        if (!m.falling) {
+            collision::startFallAt(m, -verticalVelocity);
+            m.fallSpeed = dt > 0.0f ? dist / dt : 0.0f;
+            m.fallDir = dist > 1e-6f ? horiz / dist : glm::vec2(0.0f);
+        }
+        // Let go of by hovering it falls far at once.
+        if (portHoverOver_) m.fallingFar = true;
+        const auto r = collision::fallStep(m, ms, m.fallSpeed * dt, m.fallDir, sweeper);
+        // WOWEE_FLOOR_DEBUG: a rise stopped by a ceiling over the body.
+        static const bool kCeilingDebug = std::getenv("WOWEE_FLOOR_DEBUG") != nullptr;
+        if (kCeilingDebug && r.ceiling) {
+            LOG_WARNING("FALL CEILING: the rise stopped at (", m.pos.x, ", ", m.pos.y, ", ", m.pos.z, ")");
+        }
+        if (r.landed || !m.falling) {
+            lastFallDrop_ = collision::fallDropped(m);
+            grounded = true;
+            verticalVelocity = 0.0f;
+            lastGroundZ = m.pos.z;
+            hasRealGround_ = true;
+            how = "land";
+        } else {
+            // The fall's speed now, up positive, for whatever reads it.
+            verticalVelocity = -collision::fallSpeedNow(m);
+            grounded = false;
+        }
+    }
+    portHoverOver_ = false;
+    static const bool kFloorDebug = [] {
+        const char* v = std::getenv("WOWEE_FLOOR_DEBUG");
+        return v && v[0] && v[0] != '0';
+    }();
+    if (kFloorDebug) {
+        portDebugTimer_ += dt;
+        if (portDebugTimer_ >= 0.25f) {
+            portDebugTimer_ = 0.0f;
+            std::ostringstream line;
+            line << "FLOOR at (" << m.pos.x << ", " << m.pos.y << ", " << m.pos.z << ") terrain=- wmo=port"
+                 << " m2=- chose=" << m.pos.z << " port=" << how << " r=" << m.halfWidth << " stepping=" << m.stepping
+                 << " fell=" << fell << " grounded=" << grounded << " vz=" << verticalVelocity;
+            if (portBlocked_) {
+                const auto& b = portBlocking_;
+                line << " blocked=";
+                switch (b.kind) {
+                    case collision::Facet::Kind::Ground: line << "ground"; break;
+                    case collision::Facet::Kind::Building:
+                        line << "wmo" << (b.owner >> 12) << "/" << (b.owner & 0xfffu) << "/mopy0x" << std::hex
+                             << static_cast<unsigned>(b.mopy) << std::dec;
+                        break;
+                    case collision::Facet::Kind::Doodad:
+                        line << "m2:" << (m2Renderer ? m2Renderer->debugInstanceName(b.owner) : std::string("?"));
+                        break;
+                    default: line << "?"; break;
+                }
+                line << " n=(" << b.n.x << "," << b.n.y << "," << b.n.z << ")";
+                const auto& t = portStepTrace_;
+                if (t.tried) {
+                    line << " stepup rise=" << t.rise << " across=" << t.across << " sideHit=" << t.sideHit
+                         << " sideN=(" << t.sideN.x << "," << t.sideN.y << "," << t.sideN.z << ")";
+                    if (t.wentDown) {
+                        line << " went=" << t.went << " down=" << t.down << " downHit=" << t.downHit
+                             << " downN=(" << t.downN.x << "," << t.downN.y << "," << t.downN.z << ")";
+                    }
+                    line << " stepped=" << t.stepped;
+                }
+            }
+            if (wmoRenderer) {
+                const glm::vec3 up = m.pos + glm::vec3(0.0f, 0.0f, 0.5f);
+                line << " below=" << wmoRenderer->describeFacesAlong(up, up.z - 30.0f)
+                     << " above=" << wmoRenderer->describeFacesAlong(up, up.z + 30.0f);
+            }
+            LOG_WARNING(line.str());
+        }
+    }
+    return m.pos;
+}
+
+std::optional<float> CameraController::portLiquidLevelAt(const glm::vec3& feet) const {
+    const auto liquid = liquid_query::atUnit({waterRenderer, wmoRenderer, terrainManager}, feet);
+    return liquid ? std::optional<float>(liquid->level) : std::nullopt;
+}
+
 namespace {
 
+/// The longest single step the character's movement and grounding take.
+///
+/// A step, not a clamp on the frame: a longer frame is split into steps no
+/// longer than this (updateThirdPersonCamera), so the floor probes still see
+/// the feet move at most this far at once and nothing tunnels, but all of the
+/// frame's time is spent. Clamping the frame to it instead threw the rest of
+/// the time away, and below 30 fps everything the character did - a jump
+/// above all, whose arc has a known length - ran slower than the wall clock.
 constexpr float kMaxPhysicsDelta = 1.0f / 30.0f;
 
 /// WoW's own key bone id for the head, as the M2 skeleton names it.
@@ -84,85 +488,6 @@ std::optional<float> selectClosestFloor(const std::optional<float>& a,
     return std::nullopt;
 }
 
-std::optional<float> selectReachableFloor3(const std::optional<float>& a,
-                                           const std::optional<float>& b,
-                                           const std::optional<float>& c,
-                                           float refZ,
-                                           float maxStepUp) {
-    std::optional<float> best;
-    auto consider = [&](const std::optional<float>& h) {
-        if (!h) return;
-        if (*h > refZ + maxStepUp) return;
-        if (!best || *h > *best) best = h;
-    };
-    consider(a);
-    consider(b);
-    consider(c);
-    return best;
-}
-
-
-/// How flat a surface has to be to stand on rather than slide off.
-///
-/// Three names for one number. They are kept apart because the surfaces are:
-/// a WMO tunnel or bridge ramp is authored steeper than outdoor terrain, and if
-/// that ever needs different limits this is where they part. Today they agree.
-constexpr float MIN_WALKABLE_NORMAL_TERRAIN = movement::kMinWalkableNormalZ;
-constexpr float MIN_WALKABLE_NORMAL_WMO = movement::kMinWalkableNormalZ;
-constexpr float MIN_WALKABLE_NORMAL_M2 = movement::kMinWalkableNormalZ;
-
-/// The points around the feet a floor probe samples.
-///
-/// One ray straight down at the character's centre falls between two planks, or
-/// misses a stair tread, and the character drops through a floor that is plainly
-/// there. Sampling a ring around the feet instead is what stops it. Five points
-/// for a cheap check, nine when something has already gone wrong and a wider
-/// footprint is worth the queries.
-///
-/// The ring was written out five times, each with its own footprint constant
-/// spelled into nine brace pairs.
-std::array<glm::vec2, 5> feetCross(float footprint) {
-    return {{ {0.0f, 0.0f},
-              { footprint, 0.0f}, {-footprint, 0.0f},
-              {0.0f,  footprint}, {0.0f, -footprint} }};
-}
-
-std::array<glm::vec2, 9> feetRing(float footprint) {
-    return {{ {0.0f, 0.0f},
-              { footprint, 0.0f}, {-footprint, 0.0f},
-              {0.0f,  footprint}, {0.0f, -footprint},
-              { footprint,  footprint}, { footprint, -footprint},
-              {-footprint,  footprint}, {-footprint, -footprint} }};
-}
-
-/// The band a floor has to be in to be believed: high enough to step onto,
-/// low enough not to be the ceiling or another storey.
-struct FloorBand {
-    float minZ;
-    float maxZ;
-};
-
-/// The highest walkable floor among the sampled points, if any.
-///
-/// `query` is a renderer's getFloorHeight - it answers a height and writes the
-/// surface normal's Z, and a normal flatter than `minNormalZ` is a wall rather
-/// than something to stand on.
-template <typename Offsets, typename Query>
-std::optional<float> highestWalkableFloor(Query&& query, float x, float y,
-                                          const Offsets& offsets, float probeZ,
-                                          float minNormalZ, FloorBand band) {
-    std::optional<float> best;
-    for (const auto& o : offsets) {
-        float normalZ = 1.0f;
-        auto h = query(x + o.x, y + o.y, probeZ, &normalZ);
-        if (!h) continue;
-        if (normalZ < minNormalZ) continue;
-        if (*h > band.maxZ || *h < band.minZ) continue;
-        if (!best || *h > *best) best = h;
-    }
-    return best;
-}
-
 } // namespace
 
 CameraController::CameraController(Camera* cam) : camera(cam) {
@@ -170,21 +495,6 @@ CameraController::CameraController(Camera* cam) : camera(cam) {
     facingYaw = defaultYaw;
     pitch = defaultPitch;
     reset();
-}
-
-/// The floor dumps, which are a hunt rather than a fault.
-///
-/// Each is ten lines of every WMO group and doodad near a position, written
-/// whenever a floor probe comes up empty - which happens in ordinary play and
-/// is recovered from. In one six-minute session they were ninety-one lines of
-/// eleven hundred, at the level these logs carry, describing something that
-/// then worked. The one-line statement that a probe found nothing stays; the
-/// inventory behind it is asked for.
-///
-/// F8 still dumps on demand, which is somebody asking for exactly this.
-bool floorDiagEnabled() {
-    static const bool on = core::envFlagEnabled("WOWEE_FLOOR_DIAG", false);
-    return on;
 }
 
 void CameraController::startIntroPan(float durationSec, float orbitDegrees) {
@@ -267,18 +577,10 @@ std::optional<float> CameraController::cameraTerrainFloor(float x, float y,
     return best;
 }
 
-void CameraController::triggerShake(float magnitude, float frequency, float duration) {
-    // Scaled here rather than at each caller, so the setting covers the sources
-    // that exist - a spell's shake and a thunderstorm's - and any added later.
-    magnitude *= shakeScale_;
-    // Allow stronger shake to override weaker; don't allow zero magnitude.
-    if (magnitude <= 0.0f || duration <= 0.0f) return;
-    if (magnitude > shakeMagnitude_ || shakeElapsed_ >= shakeDuration_) {
-        shakeMagnitude_ = magnitude;
-        shakeFrequency_ = frequency;
-        shakeDuration_  = duration;
-        shakeElapsed_   = 0.0f;
-    }
+void CameraController::addCameraShake(const camera_shake::Shake& shake, const glm::vec3& origin) {
+    // A shake the setting turns off is not kept at all.
+    if (shakeScale_ <= 0.0f) return;
+    shakes_.push_back({.shake = shake, .origin = origin, .startSeconds = shakeClock_});
 }
 
 glm::vec3 CameraController::sweepAgainstWalls(const glm::vec3& from, const glm::vec3& to,
@@ -297,9 +599,18 @@ glm::vec3 CameraController::sweepAgainstWalls(const glm::vec3& from, const glm::
     for (int i = 0; i < steps; i++) {
         glm::vec3 candidate = stepPos + stepDelta;
 
+        static const bool kPushDebug = [] {
+            const char* v = std::getenv("WOWEE_FLOOR_DEBUG");
+            return v && v[0] && v[0] != '0';
+        }();
         if (wmoRenderer) {
             glm::vec3 adjusted;
             if (wmoRenderer->checkWallCollision(stepPos, candidate, adjusted, cachedInsideWMO)) {
+                if (kPushDebug && glm::length(glm::vec2(adjusted - candidate)) > 0.6f) {
+                    LOG_WARNING("WALL PUSH wmo: step (", stepPos.x, ", ", stepPos.y, ", ", stepPos.z, ") -> (",
+                                candidate.x, ", ", candidate.y, ") pushed to (", adjusted.x, ", ", adjusted.y,
+                                ") inside=", cachedInsideWMO);
+                }
                 candidate.x = adjusted.x;
                 candidate.y = adjusted.y;
                 // Up is a ramp; down would be a wall pulling the feet under the floor.
@@ -310,6 +621,10 @@ glm::vec3 CameraController::sweepAgainstWalls(const glm::vec3& from, const glm::
         if (includeDoodads && m2Renderer && !externalFollow_) {
             glm::vec3 adjusted;
             if (m2Renderer->checkCollision(stepPos, candidate, adjusted)) {
+                if (kPushDebug && glm::length(glm::vec2(adjusted - candidate)) > 0.6f) {
+                    LOG_WARNING("WALL PUSH m2: step (", stepPos.x, ", ", stepPos.y, ", ", stepPos.z, ") -> (",
+                                candidate.x, ", ", candidate.y, ") pushed to (", adjusted.x, ", ", adjusted.y, ")");
+                }
                 candidate.x = adjusted.x;
                 candidate.y = adjusted.y;
             }
@@ -317,7 +632,11 @@ glm::vec3 CameraController::sweepAgainstWalls(const glm::vec3& from, const glm::
 
         stepPos = candidate;
     }
-    return stepPos;
+    // A hold, not a throw (movement::holdWithinStep): the walls take motion
+    // away and never carry the body farther than the step and a radius of
+    // push-out each way. The widest radius either wall test uses.
+    constexpr float kBodyRadius = 0.5f;
+    return movement::holdWithinStep(from, to, stepPos, kBodyRadius);
 }
 
 // The camera that orbits a character and moves it.
@@ -330,6 +649,49 @@ glm::vec3 CameraController::sweepAgainstWalls(const glm::vec3& from, const glm::
 // The movement intent - walking, swimming, flying, jumping, falling - and the
 // swept wall collision that keeps it out of geometry. Answers the position it
 // arrived at; the floor has not been consulted yet.
+bool CameraController::takeJump(FrameInput& f) {
+    if (!f.nowJump || !grounded || movementRooted_) return false;
+    f.nowJump = false;
+    verticalVelocity = f.jumpVel;
+    jumpStarted_ = true;
+    jumpLocked_ = true;
+    jumpMoveDir_ = f.movement;
+    jumpMoveSpeed_ = f.speed;
+    grounded = false;
+    return true;
+}
+
+MoverStep CameraController::moverStep() const {
+    MoverStep s;
+    s.onGround = grounded;
+    s.swimming = swimming;
+    s.flying = isFlightAirborne();
+    s.floating = gravityDisabled_;
+    s.carried = externalFollow_;
+    s.saidFalling = moverState_.falling && moverState_.falling();
+    s.saidSwimming = moverState_.swimming ? moverState_.swimming() : wasSwimming;
+    return s;
+}
+
+void CameraController::tellFall() {
+    if (!moverState_.falling) return;
+    switch (fallChange(moverStep())) {
+        case FallChange::None: break;
+        case FallChange::Began:
+            if (moverState_.fallBegan)
+                moverState_.fallBegan(static_cast<uint32_t>(std::lround(airborneSeconds_ * 1000.0f)));
+            break;
+        case FallChange::Landed:
+            if (movementCallback) movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_FALL_LAND));
+            lastFallDrop_ = 0.0f;
+            break;
+        case FallChange::Over:
+            if (moverState_.fallOver) moverState_.fallOver();
+            break;
+    }
+    if (isFallingFar() && moverState_.fallsFar) moverState_.fallsFar();
+}
+
 void CameraController::setFlyingActive(bool active) {
     // Said when it changes, as take-off and landing are: whether space climbs
     // or jumps comes down to this one flag from the server, and a report that
@@ -345,6 +707,7 @@ void CameraController::setFlyingActive(bool active) {
 glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInput& f,
                                                   glm::vec3& prevTargetPos) {
     // Move the follow target (character position) instead of the camera
+    locomotionSpeed_ = 0.0f;
     prevTargetPos = *followTarget;
     glm::vec3 targetPos = *followTarget;
     if (!externalFollow_) {
@@ -356,348 +719,142 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
         }
     }
 
+    // A building the realm has made here and the disk has not brought yet:
+    // the client's gather fails in its box and the unit is not moved
+    // (core/ground_coming.hpp). A model's only holds one that would fall, and
+    // a flyer or a swimmer, who does not, is let be: the client's loads are
+    // shorter than its box is wide to them.
+    {
+        const glm::vec3 reach(0.5f, 0.5f, 0.0f);
+        const float below = 1.0f + std::max(-verticalVelocity, 0.0f) * std::min(f.physicsDeltaTime, 0.25f);
+        const bool models = !grounded || portPlacedFall_;
+        const bool held = objectHold_.step(!externalFollow_ && !isFlightAirborne() && !swimming && objectComing_ &&
+                                               objectComing_(targetPos - reach - glm::vec3(0.0f, 0.0f, below),
+                                                             targetPos + reach + glm::vec3(0.0f, 0.0f, 2.5f), models),
+                                           f.physicsDeltaTime);
+        if (held != objectHeld_)
+            LOG_WARNING("Movement: ", held ? "held, a game object here is not loaded yet" : "the game object is there");
+        objectHeld_ = held;
+    }
+
     if (!externalFollow_) {
-        // Enter swim only when water is deep enough (waist-deep+),
-        // not for shallow wading.
-        std::optional<float> waterH;
-        if (waterRenderer) {
-            waterH = waterRenderer->getWaterHeightAt(targetPos.x, targetPos.y);
-        }
-        constexpr float MAX_SWIM_DEPTH_FROM_SURFACE = 12.0f;
-        // Hysteresis: starting to swim needs deeper water than continuing to
-        // swim does. With one threshold, a character wading at the boundary
-        // flipped between swim and walk every frame - each flip restarts the
-        // locomotion animation and sends a START_SWIM/STOP_SWIM pair, which
-        // is what made walking out of water stutter. The two bounds sit
-        // either side of the single 1.0 this replaces.
-        constexpr float SWIM_ENTER_WATER_DEPTH = 1.15f;
-        constexpr float SWIM_EXIT_WATER_DEPTH  = 0.85f;
-        const float MIN_SWIM_WATER_DEPTH =
-            swimming ? SWIM_EXIT_WATER_DEPTH : SWIM_ENTER_WATER_DEPTH;
-        bool inWater = false;
-        // Water Walk: treat water surface as ground - player walks on top, not through.
-        if (waterWalkActive_ && waterH && targetPos.z >= *waterH - 0.5f) {
-            // Clamp to water surface so the player stands on it
-            targetPos.z = *waterH;
-            verticalVelocity = 0.0f;
-            grounded = true;
-            inWater = false;
-        } else if (waterH && targetPos.z < *waterH) {
-            std::optional<uint16_t> waterType;
-            if (waterRenderer) {
-                waterType = waterRenderer->getWaterTypeAt(targetPos.x, targetPos.y);
-            }
-            bool isOcean = false;
-            if (waterType && *waterType != 0) {
-                isOcean = (((*waterType - 1) % 4) == 1);
-            }
-            // Depth gate only applies when ENTERING swim (e.g. don't start
-            // swimming in a dry cave beneath a lake's water plane). Once
-            // swimming, any depth is fine - you can only get deep by
-            // deliberately diving through the water column.
-            bool depthAllowed = swimming || isOcean ||
-                                ((*waterH - targetPos.z) <= MAX_SWIM_DEPTH_FROM_SURFACE);
-            if (depthAllowed) {
-                std::optional<float> terrainH;
-                std::optional<float> wmoH;
-                std::optional<float> m2H;
-                if (terrainManager) terrainH = terrainManager->getHeightAt(targetPos.x, targetPos.y);
-                if (wmoRenderer) wmoH = wmoRenderer->getFloorHeight(targetPos.x, targetPos.y, targetPos.z + 2.0f);
-                if (m2Renderer) m2H = m2Renderer->getFloorHeight(targetPos.x, targetPos.y, targetPos.z + 1.0f);
-                auto floorH = selectHighestFloor(terrainH, wmoH, m2H);
-
-                // Prefer measured depth from floor; if floor sample is missing,
-                // fall back to feet-to-surface depth.
-                float depthFromFeet = (*waterH - targetPos.z);
-                inWater = (floorH && ((*waterH - *floorH) >= MIN_SWIM_WATER_DEPTH)) ||
-                          (!floorH && (depthFromFeet >= MIN_SWIM_WATER_DEPTH));
-
-                // Ramp exit assist: when swimming forward near the surface toward a
-                // reachable floor (dock/shore ramp), switch to walking sooner.
-                if (swimming && inWater && floorH && f.nowForward) {
-                    float floorDelta = *floorH - targetPos.z;
-                    float waterOverFloor = *waterH - *floorH;
-                    // Measured from where a swimmer actually floats, not from
-                    // a bare number.
-                    //
-                    // depthFromFeet is WATER_SURFACE_OFFSET exactly while
-                    // swimming - the feet are pinned that far under the
-                    // surface - so this constant was really "the float depth
-                    // plus a little". It was 1.45 against a float depth of 0.9.
-                    // Raising the float depth to 1.45 so the character treads at
-                    // chest height put the test exactly on its own threshold,
-                    // and the assist that walks a swimmer up a shore stopped
-                    // firing: the character stayed swimming in ankle-deep water,
-                    // shuddering on the boundary, and never fully left it.
-                    bool nearSurface = depthFromFeet <= WATER_SURFACE_OFFSET + 0.55f;
-                    bool reachableRamp = (floorDelta >= -0.30f && floorDelta <= 1.10f);
-                    bool shallowRampWater = waterOverFloor <= 1.55f;
-                    bool notDiving = f.forward3D.z > -0.20f && !f.xDown;
-                    if (nearSurface && reachableRamp && shallowRampWater && notDiving) {
-                        inWater = false;
-                    }
-                }
-
-                // Forward plank/ramp assist: sample structure floors ahead so water exit
-                // can happen when the ramp is in front of us (not only under our feet).
-                if (swimming && inWater && f.nowForward && f.forward3D.z > -0.20f && !f.xDown) {
-                    auto queryFloorAt = [&](float x, float y, float probeZ) -> std::optional<float> {
-                        std::optional<float> best;
-                        if (terrainManager) {
-                            best = terrainManager->getHeightAt(x, y);
-                        }
-                        if (wmoRenderer) {
-                            float nz = 1.0f;
-                            auto wh = wmoRenderer->getFloorHeight(x, y, probeZ, &nz);
-                            if (wh && nz >= 0.40f && (!best || *wh > *best)) best = wh;
-                        }
-                        if (m2Renderer && !externalFollow_) {
-                            float nz = 1.0f;
-                            auto mh = m2Renderer->getFloorHeight(x, y, probeZ, &nz);
-                            if (mh && nz >= 0.35f && (!best || *mh > *best)) best = mh;
-                        }
-                        return best;
-                    };
-
-                    glm::vec2 fwd2(f.forward.x, f.forward.y);
-                    float fwdLenSq = glm::dot(fwd2, fwd2);
-                    if (fwdLenSq > 1e-8f) {
-                        fwd2 *= glm::inversesqrt(fwdLenSq);
-                        std::optional<float> aheadFloor;
-                        const float probeZ = targetPos.z + 2.0f;
-                        const float dists[] = {0.45f, 0.90f, 1.25f};
-                        for (float d : dists) {
-                            float sx = targetPos.x + fwd2.x * d;
-                            float sy = targetPos.y + fwd2.y * d;
-                            auto h = queryFloorAt(sx, sy, probeZ);
-                            if (h && (!aheadFloor || *h > *aheadFloor)) aheadFloor = h;
-                        }
-
-                        if (aheadFloor) {
-                            float floorDelta = *aheadFloor - targetPos.z;
-                            float waterOverFloor = *waterH - *aheadFloor;
-                            bool nearSurface = depthFromFeet <= 1.65f;
-                            bool reachableRamp = (floorDelta >= -0.35f && floorDelta <= 1.25f);
-                            bool shallowRampWater = waterOverFloor <= 1.75f;
-                            if (nearSurface && reachableRamp && shallowRampWater) {
-                                inWater = false;
-                            }
-                        }
+        // Whether the unit swims is the client's decision from the liquid where
+        // it looks (portLiquidLevelAt); a jump out of the water is the swim
+        // step's (portMove). The swimmer's check jumps out first: rising near
+        // the surface while moving along, the swim step below jumps instead of
+        // the swim stopping. The rise is the one the server was told of
+        // (wasAscending_).
+        portMover_.pos = *followTarget;
+        const std::optional<float> liquidLevel = portLiquidLevelAt(*followTarget);
+        portMovingAlong_ = f.nowForward || f.nowBackward || f.nowStrafeLeft || f.nowStrafeRight;
+        portSurfaceJump_ = collision::surfaceJumpDue(portMover_, liquidLevel, wasAscending_, portMovingAlong_,
+                                                     gravityDisabled_);
+        if (!portSurfaceJump_) {
+            const bool swamBefore = portMover_.swimming;
+            collision::updateSwimming(portMover_, liquidLevel, true, gravityDisabled_);
+            // WOWEE_FLOOR_DEBUG: each change of swimming, where and how deep (T634).
+            static const bool kSwimDebug = [] {
+                const char* v = std::getenv("WOWEE_FLOOR_DEBUG");
+                return v && v[0] && v[0] != '0';
+            }();
+            if (kSwimDebug && swamBefore != portMover_.swimming) {
+                std::ostringstream line;
+                line.precision(7);
+                line << "SWIM " << (portMover_.swimming ? "start" : "stop") << " at (" << portMover_.pos.x << ", "
+                     << portMover_.pos.y << ", " << portMover_.pos.z << ") level ";
+                if (liquidLevel) line << *liquidLevel << " depth " << (*liquidLevel - portMover_.pos.z);
+                else line << "none";
+                line << " h " << portMover_.height << " falling " << portMover_.falling << " grounded " << grounded
+                     << " keys " << f.nowForward << f.nowBackward << f.nowStrafeLeft << f.nowStrafeRight
+                     << " up " << wasAscending_;
+                LOG_WARNING(line.str());
+                // A swim that stopped: the swim step before it and every
+                // solid and liquid face round it, to run both again offline.
+                // A few a session.
+                static int swimDumps = 0;
+                if (!portMover_.swimming && swimDumps < 4 && !portSwimStepDebug_.empty()) {
+                    ++swimDumps;
+                    LOG_WARNING("SWIM DUMP ", swimDumps, ": last step ", portSwimStepDebug_, " pitch ", swimPitchDeg_);
+                    const glm::vec3 c = portMover_.pos;
+                    const glm::vec3 lo = c - glm::vec3(2.0f, 2.0f, 2.0f);
+                    const glm::vec3 hi = c + glm::vec3(2.0f, 2.0f, portMover_.height + 2.0f);
+                    std::vector<collision::Facet> faces;
+                    gatherPortFacets(lo, hi, faces);
+                    const size_t solidCount = faces.size();
+                    if (waterRenderer) waterRenderer->gatherLiquidFacets(lo, hi, faces);
+                    for (size_t i = 0; i < faces.size(); ++i) {
+                        const auto& fc = faces[i];
+                        std::ostringstream fl;
+                        fl.precision(9);
+                        fl << "SWIM DUMP " << swimDumps << (i < solidCount ? " face " : " liquid ") << i << " kind "
+                           << static_cast<int>(fc.kind) << " owner " << fc.owner << " mopy "
+                           << static_cast<int>(fc.mopy) << " n (" << fc.n.x << ", " << fc.n.y << ", " << fc.n.z
+                           << ")";
+                        for (const auto& v : fc.v) fl << " (" << v.x << ", " << v.y << ", " << v.z << ")";
+                        LOG_WARNING(fl.str());
                     }
                 }
             }
         }
-        // Keep swimming through water-data gaps at chunk boundaries.
-        if (!inWater && swimming && !waterH) {
-            inWater = true;
-        }
-
+        const bool inWater = portMover_.swimming;
+        portAscending_ = f.spaceHeld && !f.noAscendDescend;
+        const float swimSpeed =
+            (swimSpeedOverride_ > 0.0f && swimSpeedOverride_ < 100.0f && !std::isnan(swimSpeedOverride_))
+                ? swimSpeedOverride_ : f.speed * SWIM_SPEED_FACTOR;
+        const float swimBackSpeed = (swimBackSpeedOverride_ > 0.0f && swimBackSpeedOverride_ < 100.0f &&
+                                     !std::isnan(swimBackSpeedOverride_))
+                                        ? swimBackSpeedOverride_ : swimSpeed * 0.5f;
+        collision::SwimFlyKeys keys;
+        keys.forward = f.nowForward;
+        keys.backward = f.nowBackward;
+        keys.left = f.nowStrafeLeft;
+        keys.right = f.nowStrafeRight;
+        // Flags2 0x1 holds the rise and the dive.
+        keys.rising = f.spaceHeld && !f.noAscendDescend;
+        keys.sinking = !keys.rising && f.xDown && !f.noAscendDescend;
 
         if (inWater) {
+        // Where it starts to swim its fall is over, and with it what it fell
+        // at: a swimmer moves only as its keys move it. Carried on, a fall off
+        // a pier took it yards under the surface it floats at. A flight is over
+        // too.
+        if (!swimming) {
+            verticalVelocity = 0.0f;
+            flightAirborne_ = false;
+        }
         swimming = true;
-        // Swim movement follows look pitch (f.forward/back), while strafe stays
-        // lateral for stable control.
-        float swimSpeed = (swimSpeedOverride_ > 0.0f && swimSpeedOverride_ < 100.0f && !std::isnan(swimSpeedOverride_))
-                              ? swimSpeedOverride_ : f.speed * SWIM_SPEED_FACTOR;
-        float waterSurfaceZ = waterH ? (*waterH - WATER_SURFACE_OFFSET) : targetPos.z;
-
-        // For auto-run/auto-swim: use character facing (immune to camera pan)
-        // For manual W key: use camera direction (swim where you look)
-        glm::vec3 swimForward;
-        if (autoRunning || (leftMouseDown && rightMouseDown)) {
-            // Auto-running: use character's horizontal facing direction
-            swimForward = f.forward;
-        } else {
-            // Manual control: use camera's 3D direction (swim where you look)
-            swimForward = glm::normalize(f.forward3D);
-            if (glm::dot(swimForward, swimForward) < 1e-8f) {
-                swimForward = f.forward;
-            }
-        }
-        // Use character's facing direction for strafe, not camera's right vector
-        glm::vec3 swimRight = f.right;  // Character's right (horizontal facing), not camera's
-
-        float swimBackSpeed = (swimBackSpeedOverride_ > 0.0f && swimBackSpeedOverride_ < 100.0f
-                                && !std::isnan(swimBackSpeedOverride_))
-                                   ? swimBackSpeedOverride_ : swimSpeed * 0.5f;
-
-        glm::vec3 swimMove(0.0f);
-        if (f.nowForward) swimMove += swimForward;
-        if (f.nowBackward) swimMove -= swimForward;
-        if (f.nowStrafeLeft) swimMove += swimRight;
-        if (f.nowStrafeRight) swimMove -= swimRight;
-
-        float swimMoveLenSq = glm::dot(swimMove, swimMove);
-        if (swimMoveLenSq > 1e-6f) {
-            swimMove *= glm::inversesqrt(swimMoveLenSq);
-            // Use backward swim speed when moving backwards only (not when combining with strafe)
-            float applySpeed = (f.nowBackward && !f.nowForward) ? swimBackSpeed : swimSpeed;
-            targetPos += swimMove * applySpeed * f.physicsDeltaTime;
-        }
-
-        // Spacebar = swim up, X = swim down (both continuous, not a jump)
-        bool diveKey = f.xDown;
-        bool diveIntent = diveKey || (f.nowForward && (f.forward3D.z < -0.28f));
-        if (f.spaceHeld) {
-            verticalVelocity = SWIM_BUOYANCY;
-        } else if (diveKey) {
-            verticalVelocity = -SWIM_BUOYANCY;
-        } else {
-            // No vertical key held. Retail holds depth here rather than
-            // pulling the swimmer back to the surface: a character can idle
-            // underwater and drown doing it, which a surface spring would
-            // make impossible. The old behaviour yanked you up unless you
-            // were actively diving, so a dive only held while a key was
-            // down. Bleed off whatever vertical momentum was carried in and
-            // then hover.
-            verticalVelocity *= std::max(0.0f, 1.0f - SWIM_VERTICAL_DAMPING * f.physicsDeltaTime);
-            if (std::abs(verticalVelocity) < 0.05f) verticalVelocity = 0.0f;
-
-            // Near the surface a body does float up to it, which is what
-            // keeps a swimmer's head out of the water instead of drifting
-            // just below. Only within a short band, and not while the look
-            // direction says the player is diving.
-            const float surfaceErr = waterSurfaceZ - targetPos.z;
-            if (!diveIntent && surfaceErr > 0.0f && surfaceErr < SWIM_FLOAT_BAND) {
-                verticalVelocity += surfaceErr * 6.0f * f.physicsDeltaTime;
-                if (surfaceErr < 0.06f && std::abs(verticalVelocity) < 0.35f) {
-                    verticalVelocity = 0.0f;
-                }
-            }
-        }
-
-        targetPos.z += verticalVelocity * f.physicsDeltaTime;
-
-        // Don't rise above water surface
-        if (waterH && targetPos.z > *waterH - WATER_SURFACE_OFFSET) {
-            targetPos.z = *waterH - WATER_SURFACE_OFFSET;
-            if (verticalVelocity > 0.0f) verticalVelocity = 0.0f;
-        }
-
-        // Prevent sinking/clipping through world floor while swimming.
-        // Cache floor queries (update every 3 frames or 1 unit f.movement)
-        std::optional<float> floorH;
-        float dx2D = targetPos.x - lastFloorQueryPos.x;
-        float dy2D = targetPos.y - lastFloorQueryPos.y;
-        float dist2DSq = dx2D * dx2D + dy2D * dy2D;
-        constexpr float kFloorDistSq = FLOOR_QUERY_DISTANCE_THRESHOLD * FLOOR_QUERY_DISTANCE_THRESHOLD;
-        bool updateFloorCache = (floorQueryFrameCounter++ >= FLOOR_QUERY_FRAME_INTERVAL) ||
-                                 (dist2DSq > kFloorDistSq);
-
-        if (updateFloorCache) {
-            floorQueryFrameCounter = 0;
-            lastFloorQueryPos = targetPos;
-            constexpr float MAX_SWIM_FLOOR_ABOVE_FEET = 0.25f;
-            constexpr float MIN_SWIM_CEILING_ABOVE_FEET = 0.30f;
-            constexpr float MAX_SWIM_CEILING_ABOVE_FEET = 1.80f;
-            std::optional<float> ceilingH;
-            auto considerFloor = [&](const std::optional<float>& h) {
-                if (!h) return;
-                // Swim-floor guard: only accept surfaces at or very slightly above feet.
-                if (*h <= targetPos.z + MAX_SWIM_FLOOR_ABOVE_FEET) {
-                    if (!floorH || *h > *floorH) floorH = h;
-                }
-                // Swim-ceiling guard: detect structures just above feet so upward swim
-                // can't clip through docks/platform undersides.
-                float dz = *h - targetPos.z;
-                if (dz >= MIN_SWIM_CEILING_ABOVE_FEET && dz <= MAX_SWIM_CEILING_ABOVE_FEET) {
-                    if (!ceilingH || *h < *ceilingH) ceilingH = h;
-                }
-            };
-
-            if (terrainManager) {
-                considerFloor(terrainManager->getHeightAt(targetPos.x, targetPos.y));
-            }
-            if (wmoRenderer) {
-                auto wh = wmoRenderer->getFloorHeight(targetPos.x, targetPos.y, targetPos.z + 2.0f);
-                considerFloor(wh);
-            }
-            if (m2Renderer && !externalFollow_) {
-                auto mh = m2Renderer->getFloorHeight(targetPos.x, targetPos.y, targetPos.z + 2.0f);
-                considerFloor(mh);
-            }
-
-            // Terrain is not a surface a swimmer can be underneath.
-            //
-            // considerFloor only takes a floor at or just above the feet, so a
-            // dive can pass under a dock rather than being held on top of it.
-            // Terrain has no underside to pass under, and once the feet are
-            // below the heightmap its sample is far above them: the guard drops
-            // it, no floor is left, and nothing pushes back. One fast frame
-            // through the surface and the swimmer is under the map for good.
-            //
-            // A structure floor found beneath the feet still owns the vertical,
-            // so a cave or an interior that genuinely sits below the heightmap
-            // keeps swimming as it did.
-            if (terrainManager && !floorH) {
-                auto th = terrainManager->getHeightAt(targetPos.x, targetPos.y);
-                if (th && *th > targetPos.z) floorH = th;
-            }
-
-            if (ceilingH && verticalVelocity > 0.0f) {
-                float ceilingLimit = *ceilingH - 0.35f;
-                if (targetPos.z > ceilingLimit) {
-                    targetPos.z = ceilingLimit;
-                    verticalVelocity = 0.0f;
-                }
-            }
-
-            cachedFloorHeight = floorH;
-        } else {
-            floorH = cachedFloorHeight;
-        }
-        if (floorH) {
-            float swimFloor = *floorH + 0.5f;
-            if (targetPos.z < swimFloor) {
-                targetPos.z = swimFloor;
-                if (verticalVelocity < 0.0f) verticalVelocity = 0.0f;
-            }
-        }
-
-        // Enforce collision while swimming too (horizontal only), skip when stationary.
-        {
-            // Horizontal only: the swim clamp owns the vertical.
-            glm::vec3 stepPos = sweepAgainstWalls(*followTarget, targetPos, true);
-
-            // Terrain is a wall to a swimmer, not only a floor.
-            //
-            // sweepAgainstWalls knows WMO walls and doodad collision, and a
-            // shoreline is neither: it is the heightmap, which the swim path
-            // only ever consulted downward, for something to float above. So
-            // nothing stopped a swimmer crossing into a hillside - and the
-            // floor probe above will not push them out of it either, because
-            // it takes a floor only at or just above the feet and a cliff face
-            // ahead is far above them. Leaving the water inside the hill then
-            // drops them through the world.
-            //
-            // Only a rise the swimmer could not float over counts. The clamp
-            // holds them half a yard above the floor, so a beach shelving up
-            // under them stays passable and they swim ashore as before.
-            constexpr float SWIM_TERRAIN_WALL_CLEARANCE = 0.9f;
-            if (terrainManager) {
-                const SwimStep allowed = swimStepAgainstTerrain(
-                    {followTarget->x, followTarget->y}, {stepPos.x, stepPos.y},
-                    targetPos.z + SWIM_TERRAIN_WALL_CLEARANCE,
-                    [&](float x, float y) { return terrainManager->getHeightAt(x, y); });
-                stepPos.x = allowed.x;
-                stepPos.y = allowed.y;
-            }
-
-            targetPos.x = stepPos.x;
-            targetPos.y = stepPos.y;
-        }
+        jumpLocked_ = false;
+        // By its keys alone: along its facing at its pitch, up and down at the
+        // swim speed. A depth kept is a depth held - there is no buoyancy, and
+        // one that logs in a yard under the surface drowns there if nothing is
+        // pressed, as the server has it. The swim-up and swim-down keys held,
+        // which tilt the body 45 degrees as it swims (swim_pitch.hpp).
+        swimRising_ = keys.rising;
+        swimDiving_ = keys.sinking;
+        const float applySpeed = collision::swimFlySpeed(keys, swimSpeed, swimBackSpeed);
+        targetPos += collision::swimFlyVelocity(keys, glm::vec2(f.forward), glm::vec2(f.right),
+                                                glm::radians(swimPitchDeg_), applySpeed) *
+                     f.physicsDeltaTime;
+        if (keys.moves()) locomotionSpeed_ = applySpeed;
+        // What holds it under the surface is the swim step itself (portMove):
+        // the liquid swept as a ceiling three quarters of a body over its feet,
+        // and a swimmer rising into it jumps out.
+        verticalVelocity = 0.0f;
 
         grounded = false;
         } else {
-        // Exiting water - boost upward to help climb onto shore/stairs.
-        if (wasSwimming) {
-            // Anchor lastGroundZ to current position so WMO floor probes
-            // start from a sensible height instead of stale pre-swim values.
-            lastGroundZ = targetPos.z;
-            grounded = true;  // Treat as grounded so step-up budget is full
-            // Small upward boost to clear stair lip geometry
-            if (verticalVelocity < 1.5f) {
-                verticalVelocity = 1.5f;
+        // Out of the water: the client starts a fall where the swimming ended
+        // (updateSwimming), so the step below is a fall's, not a walk's. That
+        // fall goes on across the ground as the swim's keys moved it: a swimmer
+        // pushed up a bank past the depth it stops swimming at lands further up
+        // it, not back in the water where it was (T634).
+        if (swimming) {
+            grounded = false;
+            if (portMover_.falling) {
+                glm::vec2 way(f.movement);
+                if (glm::dot(way, way) < 1e-6f && (keys.rising || keys.sinking)) way = glm::vec2(f.forward);
+                const float carry = keys.moves() ? collision::swimFlySpeed(keys, swimSpeed, swimBackSpeed) : 0.0f;
+                collision::keepSwimMotionInFall(portMover_, carry, way);
             }
         }
         swimming = false;
@@ -707,6 +864,8 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
         // once a flying mount is under the player.
         if (flyingActive_ && !flightAirborne_ && f.spaceHeld) {
             flightAirborne_ = true;
+            // The landing's two seconds are from here.
+            portFlyMs_ = 0;
             LOG_WARNING("Flight: took off");
         }
 
@@ -714,95 +873,53 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
         // Use 3D pitch-following movement with no gravity or grounding.
         if (flyingActive_ && flightAirborne_) {
             grounded = true;  // suppress fall-damage checks
+            jumpLocked_ = false;
             verticalVelocity = 0.0f;
-            jumpBufferTimer = 0.0f;
-            coyoteTimer = 0.0f;
 
-            // Forward/back along the mount's facing at the flight pitch - see
-            // flightForward. The camera's own look direction is not it.
-            glm::vec3 flyFwd = f.flightForward;
-            if (glm::dot(flyFwd, flyFwd) < 1e-8f) flyFwd = f.forward;
-            const glm::vec3 flightFrom = targetPos;
-            glm::vec3 flyMove(0.0f);
-            if (f.nowForward)     flyMove += flyFwd;
-            if (f.nowBackward)    flyMove -= flyFwd;
-            if (f.nowStrafeLeft)  flyMove += f.right;
-            if (f.nowStrafeRight) flyMove -= f.right;
+            // Along the mount's facing at the flight pitch. The camera's own
+            // look direction is not it.
+            const float flySpeed = (flightSpeedOverride_ > 0.0f && flightSpeedOverride_ < 200.0f &&
+                                    !std::isnan(flightSpeedOverride_))
+                                       ? flightSpeedOverride_ : f.speed;
+            const float flyBackSpeed = (flightBackSpeedOverride_ > 0.0f && flightBackSpeedOverride_ < 200.0f &&
+                                        !std::isnan(flightBackSpeedOverride_))
+                                           ? flightBackSpeedOverride_ : flySpeed * 0.5f;
             // Space = ascend, X = descend while airborne (works on foot too,
-            // e.g. .gm fly, not just on a flying mount).
-            bool flyDescend = !f.uiWantsKeyboard && f.xDown;
-            if (f.spaceHeld)     flyMove.z += 1.0f;
-            if (flyDescend)      flyMove.z -= 1.0f;
-            float flyMoveLenSq = glm::dot(flyMove, flyMove);
-            if (flyMoveLenSq > 1e-6f) {
-                flyMove *= glm::inversesqrt(flyMoveLenSq);
-                float flyFwdSpeed = (flightSpeedOverride_ > 0.0f && flightSpeedOverride_ < 200.0f
-                                     && !std::isnan(flightSpeedOverride_))
-                                        ? flightSpeedOverride_ : f.speed;
-                float flyBackSpeed = (flightBackSpeedOverride_ > 0.0f && flightBackSpeedOverride_ < 200.0f
-                                      && !std::isnan(flightBackSpeedOverride_))
-                                         ? flightBackSpeedOverride_ : flyFwdSpeed * 0.5f;
-                float flySpeed = (f.nowBackward && !f.nowForward) ? flyBackSpeed : flyFwdSpeed;
-                targetPos += flyMove * flySpeed * f.physicsDeltaTime;
-            }
-            targetPos.z += verticalVelocity * f.physicsDeltaTime;
+            // e.g..gm fly, not just on a flying mount). Flags2 0x1 holds both.
+            collision::SwimFlyKeys keys;
+            keys.forward = f.nowForward;
+            keys.backward = f.nowBackward;
+            keys.left = f.nowStrafeLeft;
+            keys.right = f.nowStrafeRight;
+            keys.rising = f.spaceHeld && !f.noAscendDescend;
+            keys.sinking = !keys.rising && f.xDown && !f.noAscendDescend;
+            const float applySpeed = collision::swimFlySpeed(keys, flySpeed, flyBackSpeed);
+            targetPos += collision::swimFlyVelocity(keys, glm::vec2(f.forward), glm::vec2(f.right),
+                                                    glm::radians(flightPitchDeg_), applySpeed) *
+                         f.physicsDeltaTime;
+            if (keys.moves()) locomotionSpeed_ = applySpeed;
 
-            // The ground holds a flying mount up - see flightStepAgainstGround.
-            // Not where a WMO floor lies at the feet under the heightfield: that
-            // is a tunnel burrowing under unholed ground, flown into, not over.
-            if (terrainManager) {
-                // Half a heightfield cell, as the slope reading in
-                // sampleFloorUnderFeet uses, for the same reason.
-                constexpr float kGroundNormalSpacing = 2.0f;
-                const glm::vec3 slid = movement::flightStepAgainstGround(
-                    [this](float x, float y) -> std::optional<float> {
-                        if (terrainManager->isHoleAt(x, y)) return std::nullopt;
-                        return terrainManager->getHeightAt(x, y);
-                    },
-                    flightFrom, targetPos, kGroundNormalSpacing);
-                if (slid != targetPos &&
-                    !(wmoRenderer && wmoRenderer->getFloorHeight(
-                          targetPos.x, targetPos.y, targetPos.z + 1.5f))) {
-                    targetPos = slid;
-                }
-            }
             // Skip all ground physics - go straight to collision/WMO sections
         } else {
+
+        // Mid-jump the air carries the character: input is ignored and the
+        // takeoff direction and speed hold until landing.
+        if (grounded) {
+            jumpLocked_ = false;
+        } else if (jumpLocked_) {
+            f.movement = jumpMoveDir_;
+            f.speed = jumpMoveSpeed_;
+        }
 
         float moveLenSq = glm::dot(f.movement, f.movement);
         if (moveLenSq > 1e-6f) {
             f.movement *= glm::inversesqrt(moveLenSq);
             targetPos += f.movement * f.speed * f.physicsDeltaTime;
+            locomotionSpeed_ = f.speed;
         }
 
-        // Apply server-driven knockback horizontal velocity (decays over time).
-        if (knockbackActive_) {
-            targetPos.x += knockbackHorizVel_.x * f.physicsDeltaTime;
-            targetPos.y += knockbackHorizVel_.y * f.physicsDeltaTime;
-            // Exponential drag: reduce each frame so the player decelerates naturally.
-            float drag = std::exp(-KNOCKBACK_HORIZ_DRAG * f.physicsDeltaTime);
-            knockbackHorizVel_ *= drag;
-            // Once negligible, clear the flag so collision/grounding work normally.
-            if (glm::dot(knockbackHorizVel_, knockbackHorizVel_) < 0.0025f) {
-                knockbackActive_ = false;
-                knockbackHorizVel_ = glm::vec2(0.0f);
-            }
-        }
-
-        // Jump with input buffering and coyote time
-        if (f.nowJump) jumpBufferTimer = JUMP_BUFFER_TIME;
-        if (grounded) coyoteTimer = COYOTE_TIME;
-
-        bool canJump = (coyoteTimer > 0.0f) && (jumpBufferTimer > 0.0f) && !mounted_;
-        if (canJump) {
-            verticalVelocity = f.jumpVel;
-            grounded = false;
-            jumpBufferTimer = 0.0f;
-            coyoteTimer = 0.0f;
-        }
-
-        jumpBufferTimer -= f.physicsDeltaTime;
-        coyoteTimer -= f.physicsDeltaTime;
+        // Mounted as on foot.
+        takeJump(f);
 
         // Apply gravity (skip when server has disabled f.gravity, e.g. Levitate spell)
         //
@@ -811,6 +928,15 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
         // them should be fallen through. Entering the world is faster than
         // streaming the tile under it on a slow device, so without this the
         // character falls from the spawn point until the server kills it.
+        //
+        // The height moved this step is at the mean of the step's start and end
+        // velocities. Under constant gravity that is exact - v*t + g*t*t/2, the
+        // closed form the client evaluates from the fall time (its 9.645553 is
+        // half of 19.291105) - so the arc's height and length do not depend on
+        // the step. Moving at the end velocity, as this did, took v0*t/2 off
+        // the apex: 0.07 yd of a 1.64 yd jump at 60 fps, 0.13 yd at 30.
+        const float startVerticalVelocity = verticalVelocity;
+        bool underGravity = false;
         if (seatedInChair_) {
             // In a chair, and the chair's height is the server's to decide.
             //
@@ -833,11 +959,13 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
             else verticalVelocity *= std::max(0.0f, 1.0f - 3.0f * f.physicsDeltaTime);
         } else {
             verticalVelocity += f.gravity * f.physicsDeltaTime;
-            // Feather Fall / Slow Fall: cap downward terminal velocity to ~2 m/s
-            if (featherFallActive_ && verticalVelocity < -2.0f)
-                verticalVelocity = -2.0f;
+            if (featherFallActive_) verticalVelocity = std::max(verticalVelocity, -collision::kSafeFallSpeed);
+            underGravity = true;
         }
-        targetPos.z += verticalVelocity * f.physicsDeltaTime;
+        const float stepVerticalVelocity = underGravity
+            ? 0.5f * (startVerticalVelocity + verticalVelocity)
+            : verticalVelocity;
+        targetPos.z += stepVerticalVelocity * f.physicsDeltaTime;
         } // end ground physics (not airborne in flight)
         } // end !inWater
     } else {
@@ -859,1123 +987,60 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
             bool prevInside = cachedInsideWMO;
             bool prevInsideInterior = cachedInsideInteriorWMO;
             cachedInsideWMO = wmoRenderer->isInsideWMO(targetPos.x, targetPos.y, targetPos.z + 1.0f, nullptr);
+            // Only on a building's floor: in a box with the ground under the
+            // feet nearer than any of its faces the unit is outside
+            // (camera_inside_building.hpp, T659).
+            if (cachedInsideWMO) {
+                namespace wl = pipeline::wmo_doodad_light;
+                const float startZ = targetPos.z + wl::kUnitFloorAbove;
+                const auto links =
+                    wmoRenderer->linksAlong(glm::vec3(targetPos.x, targetPos.y, startZ), startZ - wl::kFloorReach);
+                std::optional<float> floorZ;
+                if (links.collides) floorZ = startZ - links.collides->dist;
+                std::optional<float> ground;
+                if (terrainManager && !terrainManager->isHoleAt(targetPos.x, targetPos.y)) {
+                    ground = terrainManager->getHeightAt(targetPos.x, targetPos.y);
+                }
+                cachedInsideWMO = camera_inside::insideBuilding(true, startZ, floorZ, ground);
+            }
             cachedInsideInteriorWMO = cachedInsideWMO &&
                 wmoRenderer->isInsideInteriorWMO(targetPos.x, targetPos.y, targetPos.z + 1.0f);
             if (cachedInsideWMO != prevInside || cachedInsideInteriorWMO != prevInsideInterior) {
-                hasCachedFloor_ = false;
                 hasCachedCamFloor = false;
                 cachedPivotLift_ = 0.0f;
             }
         }
     }
 
-    // Sweep collisions in small steps to reduce tunneling through thin walls/floors.
-    // Skip entirely when stationary to avoid wasting collision calls.
-    // Use tighter steps when inside WMO for more precise collision.
-    targetPos = sweepAgainstWalls(*followTarget, targetPos, true);
-
+    // The client's own movement makes the move (collision_*.hpp, portMove).
+    // A unit over ground that has not streamed in yet is held where it is,
+    // as the client holds it behind its loading screen.
+    if (externalFollow_) return targetPos;
+    if (groundNotStreamedYet(targetPos.x, targetPos.y)) {
+        verticalVelocity = 0.0f;
+        return *followTarget;
+    }
+    targetPos = portMove(*followTarget, targetPos, f.physicsDeltaTime);
+    portLastOut_ = targetPos;
+    portLastOutValid_ = true;
+    // The client asks whether the unit swims after its move, so a fall that took it
+    // deep enough into liquid swims from this step: FALLING and FALLING_FAR end
+    // and START_SWIM goes out in this frame, not the next. Only the start from
+    // a fall is asked here; a swim that stops is still asked at the next
+    // frame's start.
+    if (portMover_.falling && !portMover_.swimming && !swimJumpPending_ && !gravityDisabled_ &&
+        !isFlightAirborne()) {
+        portMover_.pos = targetPos;
+        if (collision::updateSwimming(portMover_, portLiquidLevelAt(targetPos), true, gravityDisabled_)) {
+            // As the frame-start branch begins a swim: no fall speed or
+            // flight left, not on the ground.
+            swimming = true;
+            grounded = false;
+            verticalVelocity = 0.0f;
+            flightAirborne_ = false;
+        }
+    }
     return targetPos;
-}
-
-// Put the character on the floor, and publish where it ended up.
-//
-// The expensive half: terrain, WMO and doodad floor queries, the step-up
-// budget, the slope limit, the cache that skips all of it when barely moving.
-// Then the follow target is written, and a fall through the world is caught.
-// What the floor queries answer directly under the character.
-//
-// The expensive part of grounding: three renderers asked where their surface
-// is, two of them on other threads, and a cache that skips all of it when the
-// character has barely moved. The three centre samples come back with the
-// chosen floor because the recovery probes above need to know which surfaces
-// existed at all, not just which one won.
-CameraController::FloorSample CameraController::sampleFloorUnderFeet(const glm::vec3& targetPos,
-                                                                     float stepUpBudget) {
-    std::optional<float> groundH;
-    std::optional<float> centerTerrainH;
-    std::optional<float> centerWmoH;
-    std::optional<float> centerM2H;
-    // Collision cache: skip expensive checks if barely moved (15cm threshold)
-    float dmx = targetPos.x - lastCollisionCheckPos_.x;
-    float dmy = targetPos.y - lastCollisionCheckPos_.y;
-    float distMovedSq = dmx * dmx + dmy * dmy;
-    constexpr float kCollisionCacheDistSq = COLLISION_CACHE_DISTANCE * COLLISION_CACHE_DISTANCE;
-    bool useCached = grounded && hasCachedFloor_ && distMovedSq < kCollisionCacheDistSq;
-    if (useCached) {
-        // Never trust cached ground while actively descending or when
-        // vertical drift from cached floor is meaningful.
-        float dzCached = std::abs(targetPos.z - cachedFloorHeight_);
-        if (verticalVelocity < -0.4f || dzCached > 0.35f) {
-            useCached = false;
-        }
-    }
-
-    if (useCached) {
-        groundH = cachedFloorHeight_;
-    } else {
-        // Full collision check - run terrain/WMO/M2 queries in parallel
-        std::optional<float> terrainH;
-        std::optional<float> wmoH;
-        std::optional<float> m2H;
-        // When airborne, anchor probe to last ground level so the
-        // ceiling doesn't rise with the jump and catch roof geometry.
-        float wmoBaseZ = grounded ? std::max(targetPos.z, lastGroundZ) : lastGroundZ;
-        float wmoProbeZ = wmoBaseZ + stepUpBudget + 0.5f;
-        float wmoNormalZ = 1.0f;
-
-        // Launch WMO + M2 floor queries asynchronously while terrain runs on this thread.
-        // Collision scratch buffers are thread_local so concurrent calls are safe.
-        using FloorResult = std::pair<std::optional<float>, float>;
-        std::future<FloorResult> wmoFuture;
-        std::future<FloorResult> m2Future;
-        bool wmoAsync = false, m2Async = false;
-        float px = targetPos.x, py = targetPos.y;
-        if (wmoRenderer) {
-            wmoAsync = true;
-            // Closest to the feet, not the highest below the probe.
-            //
-            // Under an overhang - the doorways and portals of
-            // Undercity - the floor of the level above sits about a
-            // metre over the one you stand on, both inside the
-            // step-up window. The default highest-floor pick snapped
-            // the player up to the level above even standing still,
-            // the server pulled them back to the real floor, and the
-            // two fought once a second. Anchoring the pick to the
-            // player's own ground keeps them where they are; a real
-            // step onto a ledge still wins once the feet are level
-            // with it.
-            //
-            // The reference is the feet themselves, NOT wmoBaseZ:
-            // wmoBaseZ is max(z, lastGroundZ) so the probe can reach
-            // up for a step, but feeding that same raised value back
-            // as the arbitration anchor ratchets the pick upward -
-            // one stray upper-floor frame lifts lastGroundZ, and the
-            // reference then stays on the level above even after the
-            // server drags the player back down, which is the very
-            // yo-yo this pick was meant to stop. Grounded, the true
-            // feet are targetPos.z; airborne, aim at the last ground.
-            //
-            // Except that a player cannot be standing on a floor while
-            // their feet are a long way under it, and the flag says
-            // grounded anyway. At the Undercity elevator ramp the feet
-            // were 2.81 below the landing they had been standing on -
-            // still a candidate, at -41.4273 against a last ground of
-            // -41.4245 - and 2.39 above the Trade Quarter floor five
-            // yards further down. Measured from the feet the lower one
-            // is nearer by 0.42, so the pick took it and the player
-            // dropped through the ramp.
-            //
-            // Below the last ground by more than a step is falling,
-            // whatever the flag says, so anchor where the airborne case
-            // already anchors: the ground they were last on. That floor
-            // then wins by 5.2 instead of losing by 0.42. It cannot pull
-            // anyone up onto a floor they truly left, because a floor
-            // they have walked off is not a candidate at their feet.
-            const float feetRef = movement::floorArbitrationAnchor(
-                grounded, targetPos.z, lastGroundZ);
-            wmoFuture = core::ThreadPool::frameWorkers().submit(
-                [this, px, py, wmoProbeZ, feetRef]() -> FloorResult {
-                    float nz = 1.0f;
-                    auto h = wmoRenderer->getFloorHeight(px, py, wmoProbeZ, &nz, feetRef);
-                    return {h, nz};
-                });
-        }
-        if (m2Renderer && !externalFollow_) {
-            m2Async = true;
-            m2Future = core::ThreadPool::frameWorkers().submit(
-                [this, px, py, wmoProbeZ]() -> FloorResult {
-                    float nz = 1.0f;
-                    auto h = m2Renderer->getFloorHeight(px, py, wmoProbeZ, &nz);
-                    return {h, nz};
-                });
-        }
-        if (terrainManager) {
-            terrainH = terrainManager->getHeightAt(targetPos.x, targetPos.y);
-            // ...and how steep it is there, which the height alone cannot say.
-            // Sampled at a third of a yard: wide enough not to read the
-            // interpolation inside one heightfield cell as a cliff, narrow
-            // enough to still see the face of one.
-            if (terrainH) {
-                // Half a heightfield cell, so the difference measures the
-                // slope of the ground rather than the seam between two of the
-                // triangles it is built from.
-                //
-                // This was a third of a yard, chosen when the floor query
-                // interpolated the four corners of a cell and was smooth
-                // across it. It samples the real surface now - four triangles
-                // fanned from the cell's centre vertex - and at that spacing
-                // the two samples routinely land in different wedges, so the
-                // difference reads the crease between them and calls a walkable
-                // hillside a cliff. A cell is 4.17 yards; a real cliff spans
-                // several of them and is still seen.
-                constexpr float kSlopeSampleSpacing = 2.0f;
-                const float nz = movement::heightfieldNormalZ(
-                    [this](float sx, float sy) {
-                        return terrainManager->getHeightAt(sx, sy);
-                    },
-                    targetPos.x, targetPos.y, kSlopeSampleSpacing);
-                // The slope limit does NOT remove the ground.
-                //
-                // It used to: too steep, and terrainH was cleared. But a floor
-                // that is not there is not a wall - the player does not fail to
-                // climb the hill, they fall through it and keep going, which is
-                // how this was reported. Whatever the limit is worth, it is not
-                // worth dropping someone out of the world.
-                //
-                // A slope limit belongs on the movement: refuse the step onto
-                // ground too steep to stand on, and leave the ground where it
-                // is. Until that is written, a steep hillside is climbable
-                // again, which is what it was before the limit was added and is
-                // the lesser of the two faults.
-                (void)nz;
-            }
-        }
-        if (wmoAsync) {
-            try { auto [h, nz] = wmoFuture.get(); wmoH = h; wmoNormalZ = nz; }
-            catch (const std::exception& e) { LOG_ERROR("WMO floor query: ", e.what()); }
-        }
-        if (m2Async) {
-            try {
-                auto [h, nz] = m2Future.get();
-                m2H = h;
-                if (m2H && !ignoreSlopeLimit_ && nz < MIN_WALKABLE_NORMAL_M2) {
-                    m2H = std::nullopt;
-                }
-            } catch (const std::exception& e) { LOG_ERROR("M2 floor query: ", e.what()); }
-        }
-
-        // A tunnel mouth can overlap the outdoor heightfield before the
-        // player's eye point is inside the WMO bounds.  Treat a nearby WMO
-        // floor below that terrain as transition space immediately; waiting
-        // for cachedInsideWMO makes the outdoor terrain win one frame at a
-        // time (climbing through the roof), while rejecting a steep entrance
-        // ramp here makes the player fall through it.
-        bool atTunnelSeam = false;
-        if (terrainH && wmoH) {
-            const float terrainAboveWmo = *terrainH - *wmoH;
-            const float wmoDropFromPlayer = targetPos.z - *wmoH;
-            atTunnelSeam = terrainAboveWmo > 1.2f && terrainAboveWmo < 12.0f &&
-                           wmoDropFromPlayer >= -0.4f && wmoDropFromPlayer < 1.8f;
-        }
-        // A real tunnel mouth burrows into rising ground: the heightfield
-        // just ahead climbs above head height (or stops in a hole cut for
-        // the passage). WMO ramps that merely run beneath flat walkable
-        // streets must not steal the player from the terrain above them -
-        // that pulled players through the ground at the Stormwind gate
-        // ramparts and down ramps into the void. Inside an interior WMO
-        // group (tram entrance buildings) the heightfield under the city
-        // is meaningless, so it gets no veto - otherwise entry becomes
-        // dependent on approach angle.
-        if (atTunnelSeam && !cachedInsideInteriorWMO && terrainManager) {
-            glm::vec3 moveDir = targetPos - lastCollisionCheckPos_;
-            moveDir.z = 0.0f;
-            const float moveLen = glm::length(moveDir);
-            if (moveLen < 1e-3f) {
-                atTunnelSeam = false;  // stationary - nothing to enter
-            } else {
-                const glm::vec3 aheadPos = targetPos + moveDir * (2.5f / moveLen);
-                auto terrainAhead = terrainManager->getHeightAt(aheadPos.x, aheadPos.y);
-                atTunnelSeam = !terrainAhead ||
-                               *terrainAhead > targetPos.z + 2.2f;
-            }
-        }
-
-        // Reject steep WMO slopes. Tunnel ramps use the more permissive WMO
-        // limit even at the boundary, where isInsideWMO is not reliable yet.
-        float minWalkableWmo = (cachedInsideWMO || atTunnelSeam)
-            ? MIN_WALKABLE_NORMAL_WMO : MIN_WALKABLE_NORMAL_TERRAIN;
-        if (wmoH && !ignoreSlopeLimit_ && wmoNormalZ < minWalkableWmo) {
-            wmoH = std::nullopt;  // Treat as unwalkable
-        }
-
-        // Reject WMO floors far above last known ground when airborne
-        // (prevents snapping to roof/ceiling surfaces during jumps)
-        if (wmoH && !grounded && *wmoH > lastGroundZ + stepUpBudget + 0.5f) {
-            wmoH = std::nullopt;
-            centerWmoH = std::nullopt;
-        }
-        // An M2 doodad's collision sitting well below a valid WMO
-        // floor is BENEATH that floor - a decoration or structural
-        // base under the walkway, not a surface to stand on. Letting
-        // it win drops the player through the WMO floor: in Undercity
-        // the pick took an m2 floor ~6m below the wmo one (feet -48.8,
-        // wmo -48.15, m2 -54.23) and fell. When a WMO floor is present
-        // here, reject an m2 floor more than 1.5m below it. (If the
-        // player were standing ON the m2 platform, the higher WMO
-        // floor would be above the probe and not returned, so this
-        // cannot strand them off a legitimate lower deck.)
-        if (m2H && wmoH && *m2H < *wmoH - 1.5f) {
-            m2H = std::nullopt;
-        }
-        // A terrain hole is the artist saying there is no ground
-        // here - it is how cave mouths and sunken entrances get
-        // opened up, and the mesh builder already skips those
-        // quads, so nothing is drawn over them. getHeightAt does
-        // not ask: it interpolates straight across the gap and
-        // reports a surface right at the player's feet, which then
-        // wins the floor selection against the real floor below.
-        // At Gadgetzan's auction house that put the player out over
-        // the stairwell on ground that is not there, unable to walk
-        // down the steps and looking into a hole they were standing
-        // on. Every seam guard below is downstream of this and none
-        // of them could see it, because to them the terrain sample
-        // was real.
-        //
-        // Only ever hand the floor to the building underneath - a
-        // hole with nothing below it keeps the heightfield it has
-        // always had, so this cannot open a pit anywhere new.
-        if (terrainH && wmoH && terrainManager &&
-            terrainManager->isHoleAt(targetPos.x, targetPos.y)) {
-            terrainH = std::nullopt;
-        }
-
-        // Inside an interior WMO group - Undercity's halls, a
-        // building's rooms - the outdoor heightfield is the roof far
-        // overhead, never the floor. Veto it there so a brief gap in
-        // the WMO floor query does not kick the player up to the
-        // surface. (The seam case is handled above and keeps
-        // cachedInsideInteriorWMO false at entrances.)
-        //
-        // Only when it really is overhead, though. isInsideInteriorWMO
-        // is a bounding-box containment test, and an underground WMO's
-        // interior box reaches up through the ground above it - so
-        // standing on the grass over a cave counted as being inside
-        // it. Vetoing terrain there left the WMO as the only
-        // candidate, and the nearest WMO surface below is the cave's
-        // ceiling: the player dropped through the hillside they were
-        // walking on and stood on the roof of the room underneath.
-        //
-        // Higher than the player could step onto is the test, because
-        // that is the whole of what the veto meant: ground you cannot
-        // reach is not the ground you are standing on. Undercity's
-        // surface sits ~113m over the halls and is still vetoed; the
-        // hillside at your feet is not. The rule itself lives in
-        // movement_limits.hpp, where it is pinned by a test.
-        if (terrainH && movement::terrainIsOverheadRoof(
-                cachedInsideInteriorWMO, *terrainH,
-                targetPos.z, stepUpBudget)) {
-            terrainH = std::nullopt;
-        }
-
-        centerTerrainH = terrainH;
-        centerWmoH = wmoH;
-        centerM2H = m2H;
-
-        // Guard against extremely bad WMO void ramps, but keep normal tunnel
-        // transitions valid. Only reject when the WMO sample is implausibly far
-        // below terrain and player is not already descending.
-        if (terrainH && wmoH && !cachedInsideWMO) {
-            float terrainMinusWmo = *terrainH - *wmoH;
-            if (terrainMinusWmo > 12.0f && verticalVelocity > -8.0f) {
-                wmoH = std::nullopt;
-                centerWmoH = std::nullopt;
-            }
-        }
-
-        if ((cachedInsideWMO || atTunnelSeam) && wmoH) {
-            // The terrain wins at a seam unless it is not really there.
-            //
-            // Two ways it can fail to be. The quad is cut by a hole, which is
-            // how the map opens a cave mouth or a below-ground entrance - that
-            // is vetoed further up, before any of this, so there is simply no
-            // terrain candidate left here. Or it is standing overhead out of
-            // reach, which is what the heightfield is once the player is
-            // inside a passage burrowing under unholed ground: taking it would
-            // lift them back out. See wmoFloorIsWayIn.
-            //
-            // Anything else is real ground under real feet, and a WMO floor
-            // that happens to run beneath it is not a way in. Orgrimmar's
-            // valley entrance is the case: its ramp passes about 1.3 yards
-            // under the ground beside it, and there is no hole anywhere in
-            // that tile.
-            const bool preferWmoAtSeam =
-                atTunnelSeam &&
-                (!terrainH ||
-                 movement::wmoFloorIsWayIn(*terrainH, targetPos.z, stepUpBudget));
-            if (preferWmoAtSeam) {
-                groundH = wmoH;
-            } else if (terrainH) {
-                // Both real and both reachable: whichever is actually under the
-                // feet, rather than oscillating between the ground above and a
-                // deep WMO floor below.
-                groundH = selectClosestFloor(terrainH, wmoH, targetPos.z);
-            } else {
-                groundH = selectReachableFloor3(terrainH, wmoH, m2H, targetPos.z, stepUpBudget);
-            }
-        } else {
-            groundH = selectReachableFloor3(terrainH, wmoH, m2H, targetPos.z, stepUpBudget);
-        }
-
-        // Nothing to stand on at all, with a building overhead.
-        //
-        // The jump dump below only fires when a floor is chosen and it is a
-        // long way from the last one. Stepping onto an Undercity lift produces
-        // no floor whatsoever - the deck is an M2 transport and the shaft has
-        // no WMO floor under it - so the player simply falls, and the one dump
-        // that would name the deck never ran. UndeadElevator ships 68
-        // collision triangles and is not marked skipCollision, so what is
-        // wanted here is which test the instance fails, or whether it is a
-        // candidate at all.
-        if (!groundH && m2Renderer) {
-            static std::chrono::steady_clock::time_point lastNoFloorDump{};
-            const auto nowNoFloor = std::chrono::steady_clock::now();
-            if (nowNoFloor - lastNoFloorDump > std::chrono::seconds(5)) {
-                lastNoFloorDump = nowNoFloor;
-                // The centre pick's answer, not the final one: the recovery
-                // passes in groundFollowedCharacter run after this and often
-                // find a floor the one ray missed. Said plainly because the
-                // first wording read as "the player is over a void" and is
-                // what sent this hunt after the wrong thing.
-                LOG_WARNING("Centre floor probe found nothing (feet ", targetPos.z,
-                            ") - the recovery passes have not run yet");
-                if (floorDiagEnabled()) {
-                    if (wmoRenderer) {
-                        wmoRenderer->debugDumpGroupsAtPosition(
-                            targetPos.x, targetPos.y, targetPos.z);
-                    }
-                    m2Renderer->debugDumpFloorCandidatesAt(
-                        targetPos.x, targetPos.y, targetPos.z);
-                }
-            }
-        }
-
-        // Just arrived, and the buildings have not.
-        //
-        // On entering a world the heightfield is there before the WMOs are, and
-        // over anything that runs underground it lies well above where the
-        // player actually is. Logging out in the Undercity entrance tunnel and
-        // back in put them on its roof, and once the tunnel loaded its roof was
-        // a perfectly good floor to keep them there. Nothing far above the
-        // position the server gave is their floor while that is still true.
-        //
-        // Generous, because the server's Z and the floor under it disagree by a
-        // little at the best of times; two yards admits that and refuses forty.
-        if (entryFloorAnchorTimer_ > 0.0f && groundH &&
-            *groundH > entryFloorAnchorZ_ + 2.0f) {
-            groundH = std::nullopt;
-        }
-
-        // A storey down, with the floor still under the next step.
-        //
-        // One ray at the character's centre misses the lip of a surface, and
-        // the answer it comes back with is not "no floor" but whatever lies at
-        // the bottom of the room - at the top of the Undercity lift that is the
-        // shaft floor, ninety-six yards down. groundFollowedCharacter samples a
-        // foot cross afterwards and recovers, which is why this reads as almost
-        // falling rather than falling, but the frame in between is a dip the
-        // player sees.
-        //
-        // So before handing back a drop of more than a few yards, ask the four
-        // points around the feet. Only on that frame, so the hot path still
-        // casts one ray. A drop nothing around the feet can account for is a
-        // real one and is passed through untouched - walking off a ledge still
-        // works.
-        if (groundH && grounded && wmoRenderer &&
-            *groundH < lastGroundZ - 4.0f && targetPos.z > lastGroundZ - 4.0f) {
-            const float lipProbeZ = std::max(targetPos.z, lastGroundZ) + stepUpBudget + 0.6f;
-            auto lip = highestWalkableFloor(
-                [this](float x, float y, float z, float* nz) {
-                    return wmoRenderer->getFloorHeight(x, y, z, nz);
-                },
-                targetPos.x, targetPos.y, feetCross(0.35f), lipProbeZ,
-                MIN_WALKABLE_NORMAL_WMO,
-                {.minZ = lastGroundZ - 3.5f, .maxZ = targetPos.z + stepUpBudget});
-            if (lip) groundH = lip;
-        }
-
-        // The local player's own floor pick, named when it jumps.
-        //
-        // The movingEntityFloor log covers creatures and other
-        // players; this is the reporter's own character in
-        // Undercity. It says which floor was chosen for the player
-        // and the three candidates it chose among, so a jump that
-        // survived the closest-to-feet change shows what is still
-        // competing - and whether both floors are even offered here
-        // or only one is, which decides whether the fix belongs in
-        // the selection or deeper in the WMO query.
-        // Threshold sits below a floor gap (~1m) on purpose: the
-        // ratchet oscillation the feetRef fix targets stays under a
-        // metre frame to frame, so a 1.0 gate saw nothing while the
-        // player visibly bobbed. 0.4 catches the sub-metre bob.
-        if (groundH && std::abs(*groundH - lastGroundZ) > 0.4f) {
-            static std::chrono::steady_clock::time_point lastPlayerFloorLog{};
-            const auto now = std::chrono::steady_clock::now();
-            if (now - lastPlayerFloorLog > std::chrono::seconds(1)) {
-                lastPlayerFloorLog = now;
-                core::Logger::getInstance().warning(
-                    "Player floor jump: feet=", targetPos.z,
-                    " lastGround=", lastGroundZ, " -> chose ", *groundH,
-                    " grounded=", grounded ? 1 : 0,
-                    " (terrain=", terrainH ? *terrainH : -99999.0f,
-                    " wmo=", wmoH ? *wmoH : -99999.0f,
-                    " m2=", m2H ? *m2H : -99999.0f,
-                    " seam=", atTunnelSeam ? 1 : 0, ")");
-            }
-            // A jump - the floor query landed a level away, not a
-            // step - is the Undercity pull, and the one thing needed
-            // to solve it is which WMO groups and floors exist under
-            // the player when it happens. That is exactly what F8's
-            // dump prints, so dump it here automatically on a jump
-            // (rate-limited hard, it is verbose): the log then carries
-            // the answer from ordinary play, with no key to remember.
-            // Threshold matches the line above it, not a metre.
-            //
-            // 0.9 was chosen for a pull that crossed an overhang, and it
-            // never fired for the one actually reported in Undercity: the
-            // sink there is 0.41, 0.60, 0.56, 0.40 - the thickness of the
-            // floor slab, the player dropping onto the ceiling of the room
-            // beneath - and every one of those passed under the gate with
-            // the jump line printed and no group data behind it. Whatever
-            // is worth naming is worth dumping; the five second limiter is
-            // what keeps it cheap, not the size of the drop.
-            if (wmoRenderer && std::abs(*groundH - lastGroundZ) > 0.35f) {
-                static std::chrono::steady_clock::time_point lastFloorDump{};
-                if (floorDiagEnabled() && now - lastFloorDump > std::chrono::seconds(5)) {
-                    lastFloorDump = now;
-                    core::Logger::getInstance().warning(
-                        "Player floor jump: dumping WMO groups at the "
-                        "pull (feet ", targetPos.z, " -> ", *groundH, ")");
-                    wmoRenderer->debugDumpGroupsAtPosition(
-                        targetPos.x, targetPos.y, targetPos.z);
-                    // And the doodads, which is where the Undercity pull
-                    // actually lives: every one of these jumps happens while
-                    // the player is attached to a lift, and m2 comes back
-                    // empty each time even though UndeadElevator ships 68
-                    // collision triangles. The WMO dump alone could never say
-                    // why, because the deck it is looking for is not a WMO.
-                    if (m2Renderer) {
-                        m2Renderer->debugDumpFloorCandidatesAt(
-                            targetPos.x, targetPos.y, targetPos.z);
-                    }
-                }
-            }
-        }
-
-        // Update cache
-        lastCollisionCheckPos_ = targetPos;
-        if (groundH) {
-            cachedFloorHeight_ = *groundH;
-            hasCachedFloor_ = true;
-            // Ground found - cancel gravity suspension (WMO floor loaded)
-            if (gravitySuspendTimer_ > 0.0f) gravitySuspendTimer_ = 0.0f;
-        } else {
-            hasCachedFloor_ = false;
-        }
-    }
-    return {.floor = groundH, .terrain = centerTerrainH, .wmo = centerWmoH, .m2 = centerM2H};
-}
-
-void CameraController::groundFollowedCharacter(float deltaTime, FrameInput& f,
-                                               glm::vec3& targetPos,
-                                               const glm::vec3& prevTargetPos) {
-    // Seated: the server placed the character, and this pass would place them
-    // again from whatever is underneath.
-    //
-    // A chair is an M2 with collision whose seat is about a metre off the
-    // floor and nothing here can tell a seat from a step, so the feet went on
-    // top of the chair and the character sat in the air above it. Dropping the
-    // chair from the floor candidates was not enough: it only applied to the
-    // stand states that name a chair, and a server that answers a chair with a
-    // plain SIT - which is what the inn's chairs did - left the whole rule
-    // switched off while the pose said otherwise.
-    //
-    // Nothing drifts while this stands down: movement is blocked for as long
-    // as the character is seated, and the moment they stand up the pass runs
-    // again from wherever the server left them.
-    //
-    // One thing is still enforced: the floor. Standing the pass down entirely
-    // left nothing to catch a seat that ends up under the ground - a tile that
-    // streamed in after the sit, a server seating the character at a Z the
-    // floor here does not agree with - and a character below the floor is a
-    // character who falls through it when they stand. So the floor under the
-    // feet is still sampled and used one way only, upward, and never from the
-    // chair's own M2, which is what standing on the furniture was.
-    if (sitting) {
-        const FloorSample seated = sampleFloorUnderFeet(targetPos, movement::kMaxStepUp);
-        const std::optional<float> under = selectReachableFloor3(
-            seated.terrain, seated.wmo, std::nullopt, targetPos.z, movement::kMaxStepUp);
-        if (under && targetPos.z < *under) {
-            targetPos.z = *under;
-            lastGroundZ = *under;
-            hasRealGround_ = true;
-            grounded = true;
-            verticalVelocity = 0.0f;
-        }
-        return;
-    }
-
-    // Ground the character to terrain or WMO floor
-    // Skip entirely while swimming - the swim floor clamp handles vertical bounds.
-    if (!swimming) {
-        float stepUpBudget = grounded ? movement::kMaxStepUp : 1.2f;
-        // 1. Center-only sample for terrain/WMO floor selection.
-        //    Using only the center prevents tunnel entrances from snapping
-        //    to terrain when offset samples miss the WMO floor geometry.
-        // Slope limit: reject surfaces too steep to walk (prevent clipping).
-        // WMO tunnel/bridge ramps are often steeper than outdoor terrain ramps.
-        // The floor directly under the feet, and the surfaces that answered.
-        FloorSample sample = sampleFloorUnderFeet(targetPos, stepUpBudget);
-        std::optional<float> groundH = sample.floor;
-        const std::optional<float> centerTerrainH = sample.terrain;
-        const std::optional<float> centerWmoH = sample.wmo;
-        const std::optional<float> centerM2H = sample.m2;
-
-        // Transition safety: if no reachable floor was selected, choose the higher
-        // of terrain/WMO center surfaces when it is still near the player.
-        // This avoids dropping into void gaps at terrain<->WMO seams.
-        // Whether there is structure here at all, which gates every recovery
-        // below it - the multi-sample pass, the wider rescue rings, all of it.
-        //
-        // It rested on a ray at the character's centre, and a centre ray is the
-        // one thing that misses the lip of a surface: at the top of the
-        // Undercity lift the landing lies a third of a yard away in +y at the
-        // height of the feet, the centre finds nothing, so this said there is
-        // no structure nearby and shut off the passes that would have found it.
-        // The player steps off the deck and dips into the gap.
-        //
-        // The hint asks the foot cross now, the same four points the pass it
-        // guards would use. It is the last thing standing between the player
-        // and a fall, so it should not fail for the reason those passes exist.
-        const bool nearWmoSpace = cachedInsideWMO || centerWmoH.has_value();
-        bool nearStructureSpace = nearWmoSpace || centerM2H.has_value();
-        if (!nearStructureSpace && hasRealGround_) {
-            const auto nearLastGround = [&](std::optional<float> h) {
-                return h && std::abs(*h - lastGroundZ) <= 2.0f;
-            };
-            if (wmoRenderer) {
-                if (nearLastGround(highestWalkableFloor(
-                        [this](float x, float y, float z, float* nz) {
-                            return wmoRenderer->getFloorHeight(x, y, z, nz);
-                        },
-                        targetPos.x, targetPos.y, feetCross(0.35f), lastGroundZ + 1.5f,
-                        MIN_WALKABLE_NORMAL_WMO,
-                        {.minZ = lastGroundZ - 2.0f, .maxZ = lastGroundZ + 2.0f}))) {
-                    nearStructureSpace = true;
-                }
-            }
-            if (!nearStructureSpace && m2Renderer && !externalFollow_) {
-                if (nearLastGround(highestWalkableFloor(
-                        [this](float x, float y, float z, float* nz) {
-                            return m2Renderer->getFloorHeight(x, y, z, nz);
-                        },
-                        targetPos.x, targetPos.y, feetCross(0.35f), lastGroundZ + 1.5f,
-                        MIN_WALKABLE_NORMAL_M2,
-                        {.minZ = lastGroundZ - 2.0f, .maxZ = lastGroundZ + 2.0f}))) {
-                    nearStructureSpace = true;
-                }
-            }
-        }
-        if (!groundH) {
-            auto highestCenter = selectHighestFloor(centerTerrainH, centerWmoH, centerM2H);
-            if (highestCenter) {
-                float dz = targetPos.z - *highestCenter;
-                // Keep this fallback narrow: only for WMO seam cases, or very short
-                // transient misses while still almost touching the last floor.
-                bool allowFallback = nearStructureSpace || (noGroundTimer_ < 0.10f && dz < 0.6f);
-                if (allowFallback && dz >= -0.5f && dz < 2.0f) {
-                    groundH = highestCenter;
-                }
-            }
-        }
-
-        // Continuity guard only for WMO seam overlap: avoid instantly switching to a
-        // much lower floor sample at tunnel mouths (bad WMO ramp chains into void).
-        if (groundH && hasRealGround_ && nearWmoSpace && !cachedInsideInteriorWMO) {
-            float dropFromLast = lastGroundZ - *groundH;
-            if (dropFromLast > 1.5f) {
-                if (centerTerrainH && *centerTerrainH > *groundH + 1.5f) {
-                    groundH = centerTerrainH;
-                }
-            }
-        }
-
-        // Seam stability: while overlapping WMO shells, cap how fast floor height can
-        // step downward in a single frame to avoid following bad ramp samples into void.
-        if (groundH && nearWmoSpace && !cachedInsideInteriorWMO && lastGroundZ > 1.0f) {
-            float maxDropPerFrame = (verticalVelocity < -8.0f) ? 2.0f : 0.60f;
-            float minAllowed = lastGroundZ - maxDropPerFrame;
-            // Extra seam guard: outside interior groups, avoid accepting floors that
-            // are far below nearby terrain. Keeps shark-mouth transitions from
-            // following erroneous WMO ramps into void.
-            // Not while standing inside a building. Terrain is the ground
-            // *outside*, and a staircase descending below it - Gadgetzan's
-            // auction house, any cellar - is a legitimate floor far under
-            // nearby terrain, which is exactly what this refuses. The
-            // player hovered over the steps and sank at the clamp's rate
-            // instead of walking down them.
-            //
-            // The interior test above is not enough on its own: it wants
-            // the point a metre over the player's head inside a group
-            // flagged 0x2000, and at the top of a stairwell that group's
-            // box has not started yet. Being inside the WMO at all is the
-            // question this guard should have asked.
-            if (centerTerrainH && !cachedInsideWMO) {
-                // Never let terrain-based seam guard push floor above current feet;
-                // it should only prevent excessive downward drops.
-                float terrainGuard = std::min(*centerTerrainH - 1.0f, targetPos.z - 0.15f);
-                minAllowed = std::max(minAllowed, terrainGuard);
-            }
-            if (*groundH < minAllowed) {
-                *groundH = minAllowed;
-            }
-        }
-
-        // Structure continuity guard: if a floor query suddenly jumps far below
-        // recent support while near dock/bridge geometry, keep a conservative
-        // support height to avoid dropping through sparse collision seams.
-        if (groundH && hasRealGround_ && nearStructureSpace && !f.nowJump) {
-            float dropFromLast = lastGroundZ - *groundH;
-            // Only reject the lower sample while the feet are still up near
-            // lastGroundZ - that is the transient bad-ramp case this guard is
-            // for. Once the feet have actually descended below the clamp
-            // target the player is standing on the lower floor, and pinning
-            // groundH back up to lastGroundZ leaves the ground reference
-            // hanging above the feet so gravity and the snap fight over the
-            // gap forever. That is the Undercity overhang yo-yo: walk under
-            // the level above, lastGroundZ stays stuck on it (-43) while the
-            // real floor (-47) is refused, and the feet bob in between. If
-            // the feet are already past the target, let the real floor
-            // through so lastGroundZ can follow the player down onto it.
-            if (dropFromLast > 1.0f && verticalVelocity > -6.0f &&
-                targetPos.z > lastGroundZ - 0.20f) {
-                *groundH = std::max(*groundH, lastGroundZ - 0.20f);
-            }
-        }
-
-        // Void recovery: far beneath the terrain heightfield with no structure
-        // floor anywhere below usually means a seam heuristic already failed.
-        // Never use the heightfield as a rescue target while WMO containment says
-        // the player is inside, though: Ironforge's valid interior floor is over
-        // 200 units below the mountain terrain, and a transient floor-query miss
-        // must not teleport the player onto the mountain above the city.
-        if (!groundH && centerTerrainH && !cachedInsideWMO &&
-            targetPos.z < *centerTerrainH - 60.0f) {
-            LOG_WARNING("Void recovery: player at z=", targetPos.z,
-                        " with terrain at ", *centerTerrainH, " and no floor below");
-            targetPos.z = *centerTerrainH + 0.5f;
-            verticalVelocity = 0.0f;
-            groundH = centerTerrainH;
-        }
-
-        // WMO-only maps (Deeprun Tram, instances), and deep WMO interiors on
-        // terrain maps (Ironforge), must recover to the last structural floor
-        // rather than the unrelated outdoor heightfield above them.
-        if (!groundH && (!centerTerrainH || cachedInsideWMO) && hasLastGroundedPos_ &&
-            noGroundTimer_ > 2.5f && targetPos.z < lastGroundZ - 40.0f) {
-            LOG_WARNING("Void recovery (WMO/ no heightfield): player at z=", targetPos.z,
-                        " returning to last grounded pos (", lastGroundedPos_.x, ", ",
-                        lastGroundedPos_.y, ", ", lastGroundedPos_.z, ")");
-            targetPos = lastGroundedPos_ + glm::vec3(0.0f, 0.0f, 0.5f);
-            verticalVelocity = 0.0f;
-            groundH = lastGroundedPos_.z;
-        }
-
-        // 1b. Multi-sample WMO floors when in/near WMO space to avoid
-        // falling through narrow board/plank gaps where center ray misses.
-        if (wmoRenderer && nearWmoSpace) {
-            const float wmoMultiBaseZ = grounded ? std::max(targetPos.z, lastGroundZ) : lastGroundZ;
-            const float wmoProbeZ = wmoMultiBaseZ + stepUpBudget + 0.6f;
-            const float minWalkableWmo =
-                cachedInsideWMO ? MIN_WALKABLE_NORMAL_WMO : MIN_WALKABLE_NORMAL_TERRAIN;
-            // Airborne, anything above the last known ground is a roof rather
-            // than a step, so the ceiling of the band comes down.
-            float maxZ = targetPos.z + stepUpBudget;
-            if (!grounded) maxZ = std::min(maxZ, lastGroundZ + stepUpBudget + 0.5f);
-
-            auto wh = highestWalkableFloor(
-                [this](float x, float y, float z, float* nz) {
-                    return wmoRenderer->getFloorHeight(x, y, z, nz);
-                },
-                targetPos.x, targetPos.y, feetCross(0.35f), wmoProbeZ, minWalkableWmo,
-                {.minZ = lastGroundZ - 3.5f, .maxZ = maxZ});
-            if (wh && (!groundH || *wh > *groundH)) groundH = wh;
-        }
-
-        // WMO recovery probe: when no floor is found while descending, do a wider
-        // footprint sample around the player to catch narrow plank/stair misses.
-        if (!groundH && wmoRenderer && hasRealGround_ && verticalVelocity <= 0.0f) {
-            const float rescueProbeZ = std::max(lastGroundZ, targetPos.z) + stepUpBudget + 1.2f;
-            auto rescueFloor = highestWalkableFloor(
-                [this](float x, float y, float z, float* nz) {
-                    return wmoRenderer->getFloorHeight(x, y, z, nz);
-                },
-                targetPos.x, targetPos.y, feetRing(0.65f), rescueProbeZ,
-                MIN_WALKABLE_NORMAL_WMO,
-                {.minZ = lastGroundZ - 6.0f, .maxZ = lastGroundZ + stepUpBudget + 0.75f});
-            if (rescueFloor) groundH = rescueFloor;
-        }
-
-        // M2 recovery probe: Booty Bay-style wooden platforms can be represented
-        // as M2 collision where center probes intermittently miss.
-        if (!groundH && m2Renderer && !externalFollow_ && hasRealGround_ && verticalVelocity <= 0.0f) {
-            const float rescueProbeZ = std::max(lastGroundZ, targetPos.z) + stepUpBudget + 1.4f;
-            auto rescueFloor = highestWalkableFloor(
-                [this](float x, float y, float z, float* nz) {
-                    return m2Renderer->getFloorHeight(x, y, z, nz);
-                },
-                targetPos.x, targetPos.y, feetRing(0.75f), rescueProbeZ,
-                MIN_WALKABLE_NORMAL_M2,
-                {.minZ = lastGroundZ - 6.0f, .maxZ = lastGroundZ + stepUpBudget + 0.90f});
-            if (rescueFloor) groundH = rescueFloor;
-        }
-
-        // Path recovery probe: sample structure floors along the movement segment
-        // (prev -> current) to catch narrow plank gaps missed at endpoints.
-        if (!groundH && hasRealGround_ && (wmoRenderer || (m2Renderer && !externalFollow_))) {
-            std::optional<float> segmentFloor;
-            const float probeZ = std::max(lastGroundZ, targetPos.z) + stepUpBudget + 1.2f;
-            const float ts[] = {0.25f, 0.5f, 0.75f};
-            for (float t : ts) {
-                float sx = prevTargetPos.x + (targetPos.x - prevTargetPos.x) * t;
-                float sy = prevTargetPos.y + (targetPos.y - prevTargetPos.y) * t;
-
-                if (wmoRenderer) {
-                    float nz = 1.0f;
-                    auto wh = wmoRenderer->getFloorHeight(sx, sy, probeZ, &nz);
-                    if (wh && nz >= MIN_WALKABLE_NORMAL_WMO &&
-                        *wh <= lastGroundZ + stepUpBudget + 0.9f &&
-                        *wh >= lastGroundZ - 3.0f) {
-                        if (!segmentFloor || *wh > *segmentFloor) segmentFloor = wh;
-                    }
-                }
-                if (m2Renderer && !externalFollow_) {
-                    float nz = 1.0f;
-                    auto mh = m2Renderer->getFloorHeight(sx, sy, probeZ, &nz);
-                    if (mh && nz >= MIN_WALKABLE_NORMAL_M2 &&
-                        *mh <= lastGroundZ + stepUpBudget + 0.9f &&
-                        *mh >= lastGroundZ - 3.0f) {
-                        if (!segmentFloor || *mh > *segmentFloor) segmentFloor = mh;
-                    }
-                }
-            }
-            if (segmentFloor) {
-                groundH = segmentFloor;
-            }
-        }
-
-        // 2. Multi-sample for M2 objects (rugs, planks, bridges, ships) -
-        //    these are narrow and need offset probes to detect reliably.
-        if (m2Renderer && !externalFollow_) {
-            // Not highestWalkableFloor: this one prefers an M2 floor even when
-            // it is slightly lower than the terrain, so a ship's deck wins over
-            // the water under it.
-            const auto offsets = feetRing(0.6f);
-            float m2ProbeZ = std::max(targetPos.z, lastGroundZ) + 6.0f;
-            for (const auto& o : offsets) {
-                float m2NormalZ = 1.0f;
-                auto m2H = m2Renderer->getFloorHeight(
-                    targetPos.x + o.x, targetPos.y + o.y, m2ProbeZ, &m2NormalZ);
-
-                // Reject steep M2 slopes
-                if (m2H && m2NormalZ < MIN_WALKABLE_NORMAL_TERRAIN) {
-                    continue;  // Skip unwalkable M2 surface
-                }
-
-                // Prefer M2 floors (ships, platforms) even if slightly lower than terrain
-                // to prevent falling through ship decks to water below
-                if (m2H && *m2H <= targetPos.z + stepUpBudget) {
-                    if (!groundH || *m2H > *groundH ||
-                        (*m2H >= targetPos.z - 0.5f && *groundH < targetPos.z - 1.0f)) {
-                        groundH = m2H;
-                    }
-                }
-            }
-        }
-
-        // Outdoors the heightfield has exactly one surface per column, so feet
-        // below it means the player is inside the hill, which is never a valid
-        // position. Climbing a slope that rises faster than the step-up budget
-        // - a steep hill, or an ordinary one crossed in a long frame - got the
-        // terrain rejected as unreachable by selectReachableFloor3. Once inside,
-        // every later sample was rejected the same way and the gap only widened
-        // as the player fell, so nothing recovered until the void check fired 60
-        // yards down. Push back out to the surface instead.
-        //
-        // Only where there is nothing else the player could be standing in or
-        // under: a cave, a tunnel or Ironforge is legitimately beneath the
-        // heightfield, and must never be yanked up onto the mountain above it.
-        // Standing on something settles it before any of the probing below.
-        // Grounding has already resolved a floor for this exact position; if
-        // that floor sits under the heightfield and is right at the feet, the
-        // player is on a structure beneath the terrain, not buried inside it.
-        // That is better evidence than the probe further down, which asks
-        // from a fixed height above the feet and can miss what grounding
-        // already found.
-        //
-        // Stairs descending below ground are the case that needs it: a
-        // stairwell cut into a keep passes under the heightfield within a step
-        // or two, and being hauled back to the surface each time reads as not
-        // being able to walk down them at all.
-        const bool standingOnStructure =
-            groundH && centerTerrainH &&
-            *groundH < *centerTerrainH - 0.5f &&
-            *groundH >= targetPos.z - 2.0f &&
-            *groundH <= targetPos.z + 0.6f;
-
-        // In flight as well: flightStepAgainstGround keeps a mount from flying
-        // into a hill, and this is what brings one back out that is already in
-        // it.
-        if (!swimming && !hoverActive_ && !externalFollow_ &&
-            !cachedInsideWMO && !nearStructureSpace && !standingOnStructure &&
-            centerTerrainH && verticalVelocity <= 0.0f) {
-            const float penetration = *centerTerrainH - targetPos.z;
-            // Below the shallow bound is ordinary contact and sampling jitter;
-            // above the deep bound is somewhere this heuristic cannot vouch for,
-            // which the void recovery above already handles.
-            constexpr float kMinPenetration = 0.10f;
-            constexpr float kMaxPenetration = 12.0f;
-            if (penetration > kMinPenetration && penetration < kMaxPenetration) {
-                // Everywhere the player may legitimately stand below the
-                // heightfield - the Darkshire crypts, the tunnel under the hill
-                // into Booty Bay, any cave - is a structure sitting under the
-                // terrain at this column. Probe for one directly instead of
-                // trusting cachedInsideWMO and centerWmoH: the first lags by
-                // design, and the second is cleared outright for floors more
-                // than 12 yards below terrain while containment still reads
-                // false, which is exactly what descending a tunnel mouth looks
-                // like. Finding anything at all here means hands off - the
-                // player belongs under the terrain, and lifting them out would
-                // put them on the hillside above the entrance they just walked
-                // into.
-                // Probed from the player, not from the terrain surface: the
-                // floor query culls any group whose top sits more than 4 yards
-                // below the probe height, so probing from up at the heightfield
-                // would skip the crypt or the tunnel entirely and report clear
-                // ground - the exact opposite of the truth. From here the
-                // structure the player is standing in is right above them.
-                const float probeZ = targetPos.z + 1.5f;
-                bool structureBelowTerrain = false;
-                if (wmoRenderer &&
-                    wmoRenderer->getFloorHeight(targetPos.x, targetPos.y, probeZ)) {
-                    structureBelowTerrain = true;
-                }
-                if (!structureBelowTerrain && m2Renderer &&
-                    m2Renderer->getFloorHeight(targetPos.x, targetPos.y, probeZ)) {
-                    structureBelowTerrain = true;
-                }
-                // A hole-cut chunk is how a cave mouth or a below-ground
-                // entrance is opened in the first place. getHeightAt
-                // interpolates straight across the hole, so the surface this
-                // rescue would push up to is not there at all - and the
-                // structure underneath may still be too far below to have been
-                // found by the probes above.
-                if (!structureBelowTerrain && terrainManager &&
-                    terrainManager->chunkHasHoles(targetPos.x, targetPos.y)) {
-                    structureBelowTerrain = true;
-                }
-
-                if (!structureBelowTerrain) {
-                    if (!terrainRescueActive_) {
-                        terrainRescueActive_ = true;
-                        LOG_INFO("Terrain penetration rescue: feet ", penetration,
-                                 " below the heightfield at (", targetPos.x, ", ",
-                                 targetPos.y, ") with no structure under it");
-                    }
-                    targetPos.z = *centerTerrainH;
-                    verticalVelocity = 0.0f;
-                    groundH = centerTerrainH;
-                    lastGroundZ = *centerTerrainH;
-                } else {
-                    terrainRescueActive_ = false;
-                }
-            } else {
-                terrainRescueActive_ = false;
-            }
-        } else {
-            terrainRescueActive_ = false;
-        }
-
-        // On the ground under a building's floor.
-        //
-        // A raised floor sits a yard or so over the heightfield it is built on,
-        // which is more than a step. Once the feet are down on that ground -
-        // one frame at the doorway where the floor query misses the threshold
-        // is enough - the floor is out of reach of the step-up, so it is never
-        // chosen again, and the player walks about inside the building sunk to
-        // the chest in its floor. Reported entering a house at an angle.
-        //
-        // Nowhere legitimate to stand has a walkable floor across the whole
-        // footprint at waist height: the body would be inside it. Put the feet
-        // back on it. The centre is asked first, so the four around it cost
-        // nothing on the frames that matter least - every one where the answer
-        // is no.
-        if (!isFlightAirborne() && !hoverActive_ && !externalFollow_ && wmoRenderer &&
-            nearWmoSpace && groundH && centerTerrainH && *groundH == *centerTerrainH) {
-            constexpr float kWaistHeight = 1.8f;
-            const float feetZ = targetPos.z;
-            const auto slabAt = [&](const glm::vec2& o) -> std::optional<float> {
-                float nz = 1.0f;
-                const auto h = wmoRenderer->getFloorHeight(
-                    targetPos.x + o.x, targetPos.y + o.y, feetZ + kWaistHeight, &nz);
-                if (!h || nz < MIN_WALKABLE_NORMAL_WMO) return std::nullopt;
-                if (*h <= feetZ + stepUpBudget || *h >= feetZ + kWaistHeight) return std::nullopt;
-                return h;
-            };
-            const auto cross = feetCross(0.35f);
-            std::optional<float> slab = slabAt(cross[0]);
-            for (std::size_t i = 1; slab && i < cross.size(); ++i) {
-                if (!slabAt(cross[i])) slab = std::nullopt;
-            }
-            if (slab) {
-                LOG_WARNING("Under a floor: feet ", feetZ, " on the ground at (", targetPos.x,
-                            ", ", targetPos.y, ") with a WMO floor at ", *slab,
-                            " across the footprint - back onto it");
-                targetPos.z = *slab;
-                groundH = slab;
-                lastGroundZ = *slab;
-                verticalVelocity = 0.0f;
-            }
-        }
-
-        // WOWEE_FLOOR_DEBUG=1 - what every floor query answered and which
-        // one won, four times a second.
-        //
-        // Two fixes for one report of not being able to walk down a
-        // staircase were both aimed at the wrong thing, because from the
-        // outside "standing on nothing" looks the same whether the floor
-        // below was never found, was found and rejected, or was found and
-        // lost a selection. Those are different bugs in different places
-        // and this is the line that tells them apart.
-        {
-            static constexpr const char* kFloorDebugPath = "/tmp/wowee_floor.log";
-            static const bool kFloorDebug = [] {
-                const char* v = std::getenv("WOWEE_FLOOR_DEBUG");
-                return v && v[0] && v[0] != '0';
-            }();
-            if (kFloorDebug) {
-                floorDebugTimer_ += deltaTime;
-                if (floorDebugTimer_ >= 0.25f) {
-                    floorDebugTimer_ = 0.0f;
-                    auto say = [](const std::optional<float>& v) {
-                        return v ? std::to_string(*v) : std::string("-");
-                    };
-                    std::ostringstream line;
-                    line << "FLOOR at (" << targetPos.x << ", " << targetPos.y
-                         << ", " << targetPos.z << ")"
-                         << " terrain=" << say(centerTerrainH)
-                         << " wmo="     << say(centerWmoH)
-                         << " m2="      << say(centerM2H)
-                         << " chose="   << say(groundH)
-                         << " hole="    << (terrainManager &&
-                                terrainManager->isHoleAt(targetPos.x, targetPos.y))
-                         << " insideWMO="      << cachedInsideWMO
-                         << " insideInterior=" << cachedInsideInteriorWMO
-                         << " grounded="       << grounded
-                         << " vz="             << verticalVelocity
-                         << " lastGroundZ="    << lastGroundZ;
-                    LOG_WARNING(line.str());
-                    // Also to a file. The console is where this used to go
-                    // and it scrolled past - asking someone to reproduce a
-                    // bug and then hand back terminal scrollback is asking
-                    // twice. Truncated on the first line of a run so the
-                    // file is always this session's.
-                    static std::ofstream trace(kFloorDebugPath,
-                                               std::ios::out | std::ios::trunc);
-                    if (trace) trace << line.str() << '\n' << std::flush;
-                }
-            }
-        }
-
-        if (groundH) {
-            hasRealGround_ = true;
-            noGroundTimer_ = 0.0f;
-            lastGroundedPos_ = glm::vec3(targetPos.x, targetPos.y, *groundH);
-            hasLastGroundedPos_ = true;
-            float feetZ = targetPos.z;
-            float stepUp = stepUpBudget;
-            stepUp += 0.05f;
-            float fallCatch = 3.0f;
-            float dz = *groundH - feetZ;
-
-            // Only snap when:
-            // 1. Near ground (within step-up range above) - handles walking
-            // 2. Actually falling from height (was airborne + falling fast)
-            //    Scale snap range with fall speed so slow falls don't teleport
-            //    while extreme speeds still catch geometry penetration.
-            // 3. Was grounded + ground is close (grace for slopes)
-            bool nearGround = (dz >= 0.0f && dz <= stepUp);
-            float airSnapRange = std::min(fallCatch,
-                std::max(0.5f, std::abs(verticalVelocity) * f.physicsDeltaTime * 2.0f));
-            bool airFalling = (!grounded && verticalVelocity < -5.0f
-                               && dz >= -airSnapRange);
-            // Not while climbing in flight: a frame's climb at a high frame
-            // rate is less than the quarter yard this reaches down, so taking
-            // off was pulled back to the ground every frame and never left it.
-            bool slopeGrace = (grounded && verticalVelocity > -1.0f &&
-                               dz >= -0.25f && dz <= stepUp * 1.5f) &&
-                              !(isFlightAirborne() && f.spaceHeld);
-
-            if (dz >= -fallCatch && (nearGround || airFalling || slopeGrace)) {
-                // HOVER: float at fixed height above ground instead of standing on it
-                static constexpr float HOVER_HEIGHT = 4.0f;  // ~4 yards above ground
-                const float snapH = hoverActive_ ? (*groundH + HOVER_HEIGHT) : *groundH;
-                targetPos.z = snapH;
-                verticalVelocity = 0.0f;
-                grounded = true;
-                lastGroundZ = *groundH;
-            } else {
-                grounded = false;
-                lastGroundZ = *groundH;
-            }
-            } else {
-                hasRealGround_ = false;
-                noGroundTimer_ += f.physicsDeltaTime;
-
-                float dropFromLastGround = lastGroundZ - targetPos.z;
-                bool seamSizedGap = dropFromLastGround <= (nearStructureSpace ? 2.5f : 0.35f);
-                if (noGroundTimer_ < NO_GROUND_GRACE && seamSizedGap) {
-                    // Near WMO floors, prefer continuity over falling on transient
-                    // floor-query misses (stairs/planks/portal seams).
-                    float maxSlip = nearStructureSpace ? 1.0f : 0.10f;
-                    targetPos.z = std::max(targetPos.z, lastGroundZ - maxSlip);
-                    if (nearStructureSpace && verticalVelocity < -2.0f) {
-                        verticalVelocity = -2.0f;
-                    }
-                    grounded = false;
-                } else if (nearStructureSpace && noGroundTimer_ < 1.0f && dropFromLastGround <= 3.0f) {
-                    // Extended WMO rescue window: hold close to last valid floor so we
-                    // do not tunnel through walkable geometry during short hitches.
-                    targetPos.z = std::max(targetPos.z, lastGroundZ - 0.35f);
-                    if (verticalVelocity < -1.5f) {
-                        verticalVelocity = -1.5f;
-                    }
-                    grounded = false;
-                } else if (nearStructureSpace && noGroundTimer_ < 1.20f && dropFromLastGround <= 4.0f && !f.nowJump) {
-                    // Extended adhesion for sparse dock/bridge collision: keep us on the
-                    // last valid support long enough for adjacent structure probes to hit.
-                    targetPos.z = std::max(targetPos.z, lastGroundZ - 0.10f);
-                    if (verticalVelocity < -0.5f) verticalVelocity = -0.5f;
-                    grounded = true;
-                } else {
-                    grounded = false;
-                }
-            }
-        }
-
-    // Update follow target position
-    *followTarget = targetPos;
-
-    // --- Safe position caching + void fall detection ---
-    if (grounded && hasRealGround_ && !swimming && verticalVelocity >= 0.0f) {
-        // Player is safely on real geometry - save periodically
-        continuousFallTime_ = 0.0f;
-        autoUnstuckFired_ = false;
-        safePosSaveTimer_ += f.physicsDeltaTime;
-        if (safePosSaveTimer_ >= SAFE_POS_SAVE_INTERVAL) {
-            safePosSaveTimer_ = 0.0f;
-            lastSafePos_ = targetPos;
-            hasLastSafe_ = true;
-        }
-    } else if (!grounded && !swimming && !externalFollow_) {
-        // Falling (or standing on nothing past grace period) - accumulate fall time
-        continuousFallTime_ += f.physicsDeltaTime;
-        if (continuousFallTime_ >= AUTO_UNSTUCK_FALL_TIME && !autoUnstuckFired_) {
-            autoUnstuckFired_ = true;
-            if (autoUnstuckCallback_) {
-                autoUnstuckCallback_();
-            }
-        }
-    }
 }
 
 // The camera itself: where it sits relative to the character it follows.
@@ -1986,8 +1051,10 @@ void CameraController::groundFollowedCharacter(float deltaTime, FrameInput& f,
 void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
                                          const glm::vec3& targetPos) {
     // ===== WoW-style orbit camera =====
-    // Pivot point at upper chest/neck.
-    float mountedOffset = mounted_ ? mountHeightOffset_ : 0.0f;
+    // The pivot's height: the target the client eases to, drawn down by
+    // whatever is over the unit - the mount's seat and the rider's pose in it
+    // are in the target.
+    const float pivotHeightNow = collideFollowedPivot(targetPos, deltaTime);
     float pivotLift = 0.0f;
     if (terrainManager && !externalFollow_ && !cachedInsideInteriorWMO) {
         float plx = targetPos.x - lastPivotLiftQueryPos_.x;
@@ -2026,7 +1093,7 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
                 // That is why zooming in on a gnome put them at the bottom of
                 // the frame: the camera was aiming at a point nearly twice
                 // their height, on level ground, with no hill in sight.
-                const float basePivotZ = targetPos.z + followedPivotHeight() + mountedOffset;
+                const float basePivotZ = targetPos.z + pivotHeightNow;
                 // The camera sits behind the character along the look
                 // direction, which carries the pitch with it.
                 desiredLift = terrainPivotLift(basePivotZ, (-f.forward3D).z,
@@ -2045,7 +1112,7 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
                 pivotLiftActive_ = lifting;
                 LOG_WARNING("Camera pivot: terrain lift ",
                             lifting ? "on, raising the pivot by " : "off, was ",
-                            desiredLift, " (pivot ", followedPivotHeight(),
+                            desiredLift, " (pivot ", pivotHeightNow,
                             " above the feet, ground at the camera ",
                             terrainAtCam ? *terrainAtCam - targetPos.z : 0.0f,
                             " relative to them)");
@@ -2058,16 +1125,33 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
         // are not relevant for camera pivoting.
         cachedPivotLift_ = 0.0f;
     }
-    glm::vec3 pivot = targetPos + glm::vec3(0.0f, 0.0f, followedPivotHeight() + mountedOffset + pivotLift);
+    // Not out of the water the unit is under.
+    if (waterCollision_ && followedWater_ == camera_pivot::Water::Under) pivotLift = 0.0f;
+    glm::vec3 pivot = targetPos + glm::vec3(0.0f, 0.0f, pivotHeightNow + pivotLift);
 
     // Camera direction from yaw/pitch (already computed as forward3D)
     glm::vec3 camDir = -f.forward3D;  // Camera looks at pivot, so it's behind
+    // Turned by the vehicle's yaw offset as in a seat: the driver's camera, and
+    // the offset easing back to 0 once the seat is left.
+    if (vehicleYawOffset_.value != 0.0f) {
+        const float c = std::cos(-vehicleYawOffset_.value);
+        const float sn = std::sin(-vehicleYawOffset_.value);
+        camDir = glm::vec3(camDir.x * c - camDir.y * sn, camDir.x * sn + camDir.y * c, camDir.z);
+    }
 
-    // Smooth zoom toward user target
-    float zoomLerp = 1.0f - std::exp(-ZOOM_SMOOTH_SPEED * deltaTime);
-    currentDistance += (userTargetDistance - currentDistance) * zoomLerp;
+    // Smooth zoom toward user target - or, after a collision drew the camera
+    // in, back out to it along the client's ease: two seconds, half a cosine. A
+    // new zoom takes over from it.
+    if (pullInEase_.running && std::abs(pullInEase_.to - userTargetDistance) >= 0.001f) pullInEase_.running = false;
+    if (pullInEase_.running) {
+        pullInEase_.step(deltaTime);
+        currentDistance = pullInEase_.value;
+    } else {
+        float zoomLerp = 1.0f - std::exp(-ZOOM_SMOOTH_SPEED * deltaTime);
+        currentDistance += (userTargetDistance - currentDistance) * zoomLerp;
+    }
 
-    // Limit max zoom when inside a WMO with a ceiling (building interior)
+    // The active WMO group for the collision below.
     // Throttle: only recheck every 10 frames or when position changes >2 units.
     if (wmoRenderer) {
         glm::vec3 wmoCheckDelta = targetPos - lastInsideWMOCheckPos;
@@ -2078,33 +1162,11 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
             lastInsideWMOCheckPos = targetPos;
         }
 
-        // Pulled in indoors, and let back out again.
-        //
-        // This is the same containment test IsIndoors answers with - the one a
-        // macro's [indoors] reads and the one that says a mount is not allowed
-        // here - asked at the player rather than at the camera. Indoors the
-        // camera is forever being pushed off a wall and let back out, and that
-        // is what turns a corridor into a bout of motion sickness.
-        if (cachedInsideWMO) {
-            if (!indoorZoomHeld_) {
-                indoorZoomHeld_ = true;
-                outdoorTargetDistance_ = userTargetDistance;
-            }
-            if (userTargetDistance > MAX_DISTANCE_INTERIOR) {
-                userTargetDistance = MAX_DISTANCE_INTERIOR;
-            }
-        } else if (indoorZoomHeld_) {
-            indoorZoomHeld_ = false;
-            // Given back only if they have not chosen something closer while
-            // they were inside: their own wheel outranks the restore.
-            // Plus what the collision took: a zoom the sweep pulled in is not
-            // a zoom the player chose, and without this a walk down one
-            // corridor meant never getting the outdoor distance back.
-            if (userTargetDistance + collisionZoomDebt_ >= MAX_DISTANCE_INTERIOR - 0.01f &&
-                outdoorTargetDistance_ > userTargetDistance) {
-                userTargetDistance = outdoorTargetDistance_;
-            }
-        }
+        // No limit on the zoom indoors: the client's only limits are
+        // cameraDistanceMax times its factor, held to 50, and the collision. A
+        // six-yard cap here held the camera in every interior group -
+        // Silvermoon's covered streets among them - however far out the player
+        // had zoomed.
     }
 
     // ===== Camera collision (WMO raycast + terrain heightfield march) =====
@@ -2116,7 +1178,15 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
     // doorway or hill crest doesn't cause a zoom-out snap).
     collisionDistance = currentDistance;
 
-    if ((wmoRenderer || terrainManager) && currentDistance > MIN_DISTANCE) {
+    // How far out the obstruction is looked for: as far as the player asked
+    // to stand (the zoom plus what collisions took off it), not as far as the
+    // camera happens to be yet. Probed to the camera's own distance, a camera
+    // still on its way out - after the wheel, after an indoor cap was lifted
+    // on arrival - met "something" exactly where it stood, the pull below
+    // took that for a wall and took the zoom in, and the zoom crept back out
+    // a tenth of a yard a second while the player stood still.
+    const float probeDistance = std::max(currentDistance, userTargetDistance + collisionZoomDebt_);
+    if ((wmoRenderer || m2Renderer || terrainManager) && currentDistance > MIN_DISTANCE) {
         // Built geometry and the ground are treated separately from here on.
         //
         // A wall or a pillar is a thing with a side to step around, and it wants
@@ -2124,104 +1194,175 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
         // it is under the camera for as long as the slope lasts, and the height
         // it reports changes a little with every step the player takes. Feeding
         // the ground through the same sharp path made the camera jitter along a
-        // slope and shove forward at every rise.
+        // slope and shove forward at every rise. The client's sweep
+        // (camera_near_sweep.hpp): the line from the pivot, and the near clip's
+        // rectangle at 1.75 times its size swept along it, so no corner of the
+        // near plane reaches into a wall. It was the line alone, kept 0.54 off
+        // what it met: a wall the camera slid along at an angle never crossed
+        // the line, came inside the near plane's corners, and the building's
+        // interior showed through it. And the doodads that carry collision
+        // triangles - a table, a crate, a beam that is a model rather than part
+        // of the building: the camera's trace flags (0x100171) take bit 0x1,
+        // which walks each map chunk's doodads and keeps every one whose model
+        // has collision - and its 0x100000 keeps a game object's model with
+        // collision as well (the same walk, for a doodad with an object's GUID
+        // at +0xb8): a bench, a crate, a door. Their triangles, as the world has
+        // them, gathered once for the frame around the lines below.
+        static thread_local std::vector<glm::vec3> doodadTris;
+        doodadTris.clear();
+        // Wide enough for the swept box below (its larger rectangle about the
+        // line).
+        const float boxPad =
+            camera ? std::max(1.5f, glm::length(camera_sweep::nearHalfExtents(camera->getNearPlane(),
+                                                                              camera->getFovDegrees(),
+                                                                              camera->getAspectRatio()) *
+                                                camera_sweep::kNearRectScale) + 0.1f)
+                   : 1.5f;
+        if (m2Renderer) {
+            const glm::vec3 tip = pivot + camDir * probeDistance;
+            const glm::vec3 pad(boxPad);
+            m2Renderer->gatherCollisionTriangles(glm::min(pivot, tip) - pad, glm::max(pivot, tip) + pad,
+                                                 doodadTris, false, /*includeGameObjects=*/true);
+        }
+        // And the liquids' surfaces, from above and below, with
+        // cameraWaterCollision (the trace's 0x20000).
+        static thread_local std::vector<glm::vec3> waterTris;
+        waterTris.clear();
+        if (waterCollision_) {
+            const glm::vec3 tip = pivot + camDir * probeDistance;
+            const glm::vec3 pad(1.5f);
+            gatherWaterTriangles(glm::min(pivot, tip) - pad, glm::max(pivot, tip) + pad, waterTris);
+        }
+        const auto hitOf = [](const std::vector<glm::vec3>& tris, const glm::vec3& from, const glm::vec3& dir, float reach) {
+            float nearest = reach;
+            for (size_t i = 0; i + 2 < tris.size(); i += 3) {
+                const float t = rayTriangleIntersect(from, dir, tris[i], tris[i + 1], tris[i + 2]);
+                if (t > 0.0f && t < nearest) nearest = t;
+            }
+            return nearest;
+        };
+        const auto doodadHit = [&](const glm::vec3& from, const glm::vec3& dir, float reach) {
+            return hitOf(doodadTris, from, dir, reach);
+        };
         auto wmoLimitAlong = [&](const glm::vec3& dir) -> float {
-            if (!wmoRenderer) return currentDistance;
-            float hit = wmoRenderer->raycastBoundingBoxes(pivot, dir, currentDistance);
-            // hit == currentDistance means no hit (returns maxDistance on miss)
-            if (hit >= currentDistance) return currentDistance;
-            return std::max(MIN_DISTANCE, hit - CAM_SPHERE_RADIUS - CAM_EPSILON);
+            if (!wmoRenderer && !m2Renderer && waterTris.empty()) return probeDistance;
+            // hit == maxDistance means no hit
+            float nearest = wmoRenderer ? wmoRenderer->raycastBoundingBoxes(pivot, dir, probeDistance)
+                                        : probeDistance;
+            nearest = std::min(nearest, doodadHit(pivot, dir, nearest));
+            nearest = hitOf(waterTris, pivot, dir, nearest);
+            // From where the line left the camera, the near clip's rectangle
+            // swept as a box back to the pivot - every triangle in it, not eight
+            // rays past them - and the camera drawn in until its near rectangle
+            // lies past the one reaching nearest the pivot. The larger box
+            // (1.75) against the building and the doodads, the near clip's own
+            // against the liquids; one largest reach for both.
+            const float nearClip = camera->getNearPlane();
+            if (nearest - nearClip > 9.536743e-07f) {
+                const glm::vec3 eye = pivot + dir * nearest;
+                const float aspect = camera->getAspectRatio();
+                // The rectangle's own angle, not the world's.
+                const float fov = camera_sweep::sweptFovDegrees(camera->getFovDegrees(), aspect);
+                float reached = -1.0f;
+                const camera_sweep::Box solid =
+                    camera_sweep::box(eye, pivot, nearClip, fov, aspect, camera_sweep::kNearRectScale);
+                if (solid.length > 0.0f) {
+                    static thread_local std::vector<glm::vec3> buildingTris;
+                    buildingTris.clear();
+                    if (wmoRenderer) {
+                        glm::vec3 lo, hi;
+                        camera_sweep::bounds(solid, lo, hi);
+                        wmoRenderer->gatherCameraTriangles(lo, hi, buildingTris);
+                    }
+                    int kind = 0;
+                    for (const auto* tris : {&buildingTris, &doodadTris}) {
+                        for (size_t i = 0; i + 2 < tris->size(); i += 3) {
+                            const float r =
+                                camera_sweep::reach(solid, (*tris)[i], (*tris)[i + 1], (*tris)[i + 2]);
+                            if (r > reached) {
+                                reached = r;
+                                boxDiag_.kind = kind;
+                                boxDiag_.tri = {(*tris)[i], (*tris)[i + 1], (*tris)[i + 2]};
+                            }
+                        }
+                        ++kind;
+                    }
+                }
+                if (!waterTris.empty()) {
+                    const camera_sweep::Box own = camera_sweep::box(eye, pivot, nearClip, fov, aspect, 1.0f);
+                    for (size_t i = 0; i + 2 < waterTris.size(); i += 3) {
+                        const float r = camera_sweep::reach(own, waterTris[i], waterTris[i + 1], waterTris[i + 2]);
+                        if (r > reached) {
+                            reached = r;
+                            boxDiag_.kind = 2;
+                            boxDiag_.tri = {waterTris[i], waterTris[i + 1], waterTris[i + 2]};
+                        }
+                    }
+                }
+                boxDiag_.lineDistance = nearest;
+                boxDiag_.reached = reached;
+                nearest = camera_sweep::boxDistance(nearest, nearClip, reached);
+            }
+            return camera_sweep::sweptDistance(probeDistance, nearest, MIN_DISTANCE);
         };
 
+        boxDiag_ = {};
         float rawLimit = wmoLimitAlong(camDir);
+        pivotStanding_.distanceHit = false;
+        // Nothing in the way: the sweep answers as far as it looked, which is
+        // where the zoom is going. Not a limit to recover toward - see below.
+        constexpr float kClearEps = 1e-3f;
 
-        // Step around what is in the way rather than only backing away from it.
-        //
-        // Pulling straight in is what puts the camera on the player's neck the
-        // moment they set their back to a wall, and from inside their own head
-        // there is nothing to steer by. A few degrees of yaw usually clears the
-        // obstruction entirely - a pillar, a doorframe, the corner of a
-        // building - and keeps the shot.
-        //
-        // Two extra rays at most, and only on a frame that is actually blocked,
-        // which is the minority of them. The winner has to buy a real amount of
-        // clearance, so the camera does not wander for nothing.
-        constexpr float DEFLECT_MAX_DEG = 14.0f;
-        constexpr float DEFLECT_MIN_GAIN = 1.0f;   // yards of clearance worth turning for
-        float deflectTarget = 0.0f;
-        if (rawLimit < currentDistance - 0.5f && rawLimit < userTargetDistance) {
-            float bestLimit = rawLimit;
-            for (float trialDeg : {DEFLECT_MAX_DEG, -DEFLECT_MAX_DEG}) {
-                const float a = glm::radians(trialDeg);
-                const float ca = std::cos(a), sa = std::sin(a);
-                // Yaw about world Z: the camera should step sideways, not rise.
-                glm::vec3 trialDir(camDir.x * ca - camDir.y * sa,
-                                   camDir.x * sa + camDir.y * ca,
-                                   camDir.z);
-                float trialLimit = wmoLimitAlong(glm::normalize(trialDir));
-                if (trialLimit > bestLimit + DEFLECT_MIN_GAIN) {
-                    bestLimit = trialLimit;
-                    deflectTarget = trialDeg;
-                }
-            }
-            rawLimit = bestLimit;
-        }
+        // Only pulled in along the line it looks down, never turned aside: the
+        // client's sweep shortens the distance and leaves the yaw alone.
 
-        // Ease into and out of the turn; snapping to it reads as the camera
-        // being knocked sideways.
-        {
-            const float tau = (deflectTarget != 0.0f) ? 0.12f : 0.30f;
-            const float alpha = 1.0f - std::exp(-deltaTime / tau);
-            cameraDeflectDeg_ += (deflectTarget - cameraDeflectDeg_) * alpha;
-            if (std::abs(cameraDeflectDeg_) > 0.05f) {
-                const float a = glm::radians(cameraDeflectDeg_);
-                const float ca = std::cos(a), sa = std::sin(a);
-                camDir = glm::normalize(glm::vec3(camDir.x * ca - camDir.y * sa,
-                                                  camDir.x * sa + camDir.y * ca,
-                                                  camDir.z));
-            }
-        }
-
-        // The ground, folded in after the deflection and on its own timing.
+        // The ground, folded in on its own timing.
         //
-        // It is never a reason to turn: there is no side to a hillside to step
-        // past, so trying to yaw around one only wanders. And its own limit is
-        // smoothed before it is used, because the marched height changes a
-        // little every step the player takes and that arrives as a shudder if
-        // it is passed straight through.
+        // Its own limit is smoothed before it is used, because the marched
+        // height changes a little every step the player takes and that
+        // arrives as a shudder if it is passed straight through.
         if (!cachedInsideInteriorWMO) {
             const float terrainLimit =
-                raymarchTerrainCameraLimit(pivot, camDir, currentDistance);
+                raymarchTerrainCameraLimit(pivot, camDir, probeDistance);
             if (smoothedTerrainDist_ < 0.0f) smoothedTerrainDist_ = terrainLimit;
             // Slower coming in than the built geometry above, which is what
             // makes a slope feel like a slope rather than a series of nudges.
             const float terrainTau = (terrainLimit < smoothedTerrainDist_) ? 0.18f : 0.45f;
             const float terrainAlpha = 1.0f - std::exp(-deltaTime / terrainTau);
             smoothedTerrainDist_ += (terrainLimit - smoothedTerrainDist_) * terrainAlpha;
+            if (terrainLimit >= probeDistance - kClearEps) {
+                smoothedTerrainDist_ = std::max(smoothedTerrainDist_, terrainLimit);
+            }
             rawLimit = std::min(rawLimit, smoothedTerrainDist_);
         } else {
             smoothedTerrainDist_ = -1.0f;
         }
+
+        pivotStanding_.distanceHit = probeDistance > MIN_DISTANCE + 0.1f && rawLimit < probeDistance - kClearEps;
 
         // Initialise smoothed state on first use.
         if (smoothedCollisionDist_ < 0.0f) {
             smoothedCollisionDist_ = rawLimit;
         }
 
-        // Asymmetric smoothing:
-        //   • Pull-in: τ ≈ 60 ms  - react quickly to prevent clipping
-        //     (instant while actively rotating, matching the 1:1 drag snap)
-        //   • Recover: τ ≈ 400 ms - zoom out slowly after leaving geometry
-        bool rotatingNow = mouseButtonDown || f.nowTurnLeft || f.nowTurnRight;
-        if (rawLimit < smoothedCollisionDist_ && rotatingNow) {
-            smoothedCollisionDist_ = rawLimit;
-        } else {
-            const float tau = (rawLimit < smoothedCollisionDist_) ? 0.06f : 0.40f;
-            float alpha = 1.0f - std::exp(-deltaTime / tau);
-            smoothedCollisionDist_ += (rawLimit - smoothedCollisionDist_) * alpha;
-        }
+        // Taken as it is, in and out, each frame: the client places the camera
+        // at the line's hit less a ninth of a yard, no nearer than its eased
+        // distance allows and no farther, with nothing eased in between. Eased
+        // here - in over 60 ms, out over 400 - the camera crept back out after
+        // every pillar and doorway and met the next wall on its way: along a
+        // corridor or an inn's tables it pumped in and out the whole walk.
+        smoothedCollisionDist_ = rawLimit;
 
         collisionDistance = std::min(collisionDistance, smoothedCollisionDist_);
+        // More than a ninth short of where the camera stood, the distance
+        // itself is drawn in to just past the hit, and eases back out from
+        // there.
+        if (auto held = camera_pivot::pulledIn(currentDistance, collisionDistance)) {
+            currentDistance = *held;
+            pullInEase_.pullIn(*held);
+            pullInEase_.to = userTargetDistance;
+            pullInEase_.placed = true;
+        }
 
         // A collision takes the zoom in with it.
         //
@@ -2239,9 +1380,12 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
         // constantly. Pulling in there and handing it back a second later is a
         // slow breathe in and out at close range, which from the chair reads as
         // the view bobbing - reported as exactly that. A scripted view is not a
-        // player deciding how far back to stand.
-        const float bite = barberView_ ? 0.0f
-                                       : userTargetDistance - smoothedCollisionDist_;
+        // player deciding how far back to stand. Not any more: the client
+        // leaves the zoom where the player put it and moves only the camera.
+        // Taking the zoom in behind the camera and handing it back over seconds
+        // was the other half of the pumping.
+        const float bite = 0.0f;
+        (void)barberView_;
         if (bite > 0.1f) {
             collisionClearSeconds_ = 0.0f;
             // Toward what the sweep is asking for and no further, over about a
@@ -2266,6 +1410,7 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
             }
         }
     } else {
+        pivotStanding_.distanceHit = false;
         smoothedCollisionDist_ = -1.0f;   // Reset when no collision sources available
         smoothedTerrainDist_ = -1.0f;
     }
@@ -2280,6 +1425,51 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
 
     // Use collision distance (don't exceed user target)
     float actualDist = std::min(currentDistance, collisionDistance);
+
+    // WOWEE_CAMCOL_DIAG: once a second, what the camera's line from the pivot
+    // meets, unfiltered, beside the distance the collision gave.
+    static const bool kCamColDiag = std::getenv("WOWEE_CAMCOL_DIAG") != nullptr;
+    if (kCamColDiag) {
+        static float diagT = 0.0f;
+        diagT += deltaTime;
+        if (diagT >= 1.0f) {
+            diagT = 0.0f;
+            const float reach = std::max(currentDistance, 1.0f) + 1.0f;
+            LOG_WARNING("CAMCOL pivot=(", pivot.x, ", ", pivot.y, ", ", pivot.z, ") dir=(", camDir.x, ", ", camDir.y,
+                        ", ", camDir.z, ") cur=", currentDistance, " probe=", probeDistance, " coll=", collisionDistance,
+                        " actual=", actualDist, " interior=", cachedInsideInteriorWMO ? 1 : 0, " near=",
+                        camera ? camera->getNearPlane() : -1.0f);
+            if (wmoRenderer) LOG_WARNING("CAMCOL wmo ", wmoRenderer->describeRay(pivot, camDir, reach));
+            if (m2Renderer) LOG_WARNING("CAMCOL m2 ", m2Renderer->describeRay(pivot, camDir, std::max(actualDist, 0.1f)));
+            // What the swept box took: the triangle reaching nearest the pivot,
+            // its share of the way, and how far it lies from the pivot and off
+            // the line (T533).
+            if (boxDiag_.reached >= 0.0f) {
+                static constexpr const char* kKinds[] = {"wmo", "doodad", "water"};
+                const auto& t = boxDiag_.tri;
+                const glm::vec3 c = (t[0] + t[1] + t[2]) / 3.0f;
+                const glm::vec3 r = c - pivot;
+                const float along = glm::dot(r, camDir);
+                const float off = glm::length(r - camDir * along);
+                LOG_WARNING("CAMCOL box line=", boxDiag_.lineDistance, " reach=", boxDiag_.reached, " by ",
+                            kKinds[boxDiag_.kind], " tri=(", t[0].x, ", ", t[0].y, ", ", t[0].z, ")(", t[1].x, ", ",
+                            t[1].y, ", ", t[1].z, ")(", t[2].x, ", ", t[2].y, ", ", t[2].z, ") centre along=", along,
+                            " off=", off);
+            } else {
+                LOG_WARNING("CAMCOL box none line=", boxDiag_.lineDistance);
+            }
+            if (wmoRenderer) {
+                const glm::vec3 eye = pivot + camDir * actualDist;
+                if (auto fog = wmoRenderer->interiorFogAt(eye)) {
+                    LOG_WARNING("CAMCOL fog end=", fog->end, " startScalar=", fog->startScalar, " color=(",
+                                fog->color.r, ", ", fog->color.g, ", ", fog->color.b, ") inside=", fog->distanceInside,
+                                " flags=0x", std::hex, fog->flags, std::dec);
+                } else {
+                    LOG_WARNING("CAMCOL fog none");
+                }
+            }
+        }
+    }
 
     // Compute actual camera position
     glm::vec3 actualCam;
@@ -2311,8 +1501,11 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
     if (waterRenderer && actualDist >= MIN_DISTANCE + 0.1f) {
         const float band = std::max(0.05f, camera->getNearPlane()
                                            * std::tan(glm::radians(camera->getFovDegrees()) * 0.5f));
-        auto surfaceZ = waterRenderer->getNearestWaterHeightAt(
-            actualCam.x, actualCam.y, actualCam.z, 30.0f);
+        std::optional<float> surfaceZ;
+        if (const auto liquid = liquid_query::atCamera({waterRenderer, wmoRenderer, terrainManager}, actualCam, band);
+            liquid && !liquid->filled()) {
+            surfaceZ = liquid->level;
+        }
         // Clear of the band, not resting on its edge.
         //
         // Parking exactly at the edge puts the camera on the same threshold the
@@ -2349,14 +1542,10 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
         waterNudgeZ_ = 0.0f;
     }
 
-    // Smooth camera position to avoid jitter
-    if (glm::dot(smoothedCamPos, smoothedCamPos) < 1e-4f) {
-        smoothedCamPos = actualCam;  // Initialize
-    }
-    bool activelyRotating = mouseButtonDown || f.nowTurnLeft || f.nowTurnRight;
-    float camLerp = (activelyRotating && !smoothCameraFollow_)
-        ? 1.0f : (1.0f - std::exp(-camSmoothSpeed_ * deltaTime));
-    smoothedCamPos += (actualCam - smoothedCamPos) * camLerp;
+    // The camera sits exactly where it was computed, after collision has
+    // pulled it in along the line of sight: the client does not ease its
+    // position towards that point, and doing so made it trail sideways
+    // while strafing.
 
     // ===== Final floor clearance check =====
     // Use WMO-aware floor so the camera doesn't pop above tunnels/caves.
@@ -2364,25 +1553,25 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
     if (!cachedInsideWMO) {
         std::optional<float> camTerrainH;
         if (!cachedInsideInteriorWMO) {
-            camTerrainH = getTerrainFloorAt(smoothedCamPos.x, smoothedCamPos.y);
+            camTerrainH = getTerrainFloorAt(actualCam.x, actualCam.y);
         }
         std::optional<float> camWmoH;
         if (wmoRenderer) {
             // Skip expensive WMO floor query if camera barely moved
-            float cdx = smoothedCamPos.x - lastCamFloorQueryPos.x;
-            float cdy = smoothedCamPos.y - lastCamFloorQueryPos.y;
+            float cdx = actualCam.x - lastCamFloorQueryPos.x;
+            float cdy = actualCam.y - lastCamFloorQueryPos.y;
             float camDeltaSq = cdx * cdx + cdy * cdy;
             if (camDeltaSq < 0.09f && hasCachedCamFloor) {
                 camWmoH = cachedCamWmoFloor;
             } else {
-                float camFloorProbeZ = smoothedCamPos.z;
+                float camFloorProbeZ = actualCam.z;
                 if (cachedInsideInteriorWMO) {
                     // Inside tunnels/buildings, probe near player height so roof
                     // triangles above the camera don't get treated as floor.
-                    camFloorProbeZ = std::min(smoothedCamPos.z, targetPos.z + 1.0f);
+                    camFloorProbeZ = std::min(actualCam.z, targetPos.z + 1.0f);
                 }
                 camWmoH = wmoRenderer->getFloorHeight(
-                    smoothedCamPos.x, smoothedCamPos.y, camFloorProbeZ);
+                    actualCam.x, actualCam.y, camFloorProbeZ);
 
                 if (cachedInsideInteriorWMO && camWmoH) {
                     // Never let camera floor clamp latch to tunnel ceilings / upper decks.
@@ -2393,7 +1582,7 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
                 }
                 cachedCamWmoFloor = camWmoH;
                 hasCachedCamFloor = true;
-                lastCamFloorQueryPos = smoothedCamPos;
+                lastCamFloorQueryPos = actualCam;
             }
         }
         // When camera/character are inside a WMO, force WMO floor usage for camera
@@ -2408,11 +1597,11 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
                 camDropFromPlayer < 1.8f) {
                 camFloorH = camWmoH;
             } else {
-                camFloorH = selectClosestFloor(camTerrainH, camWmoH, smoothedCamPos.z);
+                camFloorH = selectClosestFloor(camTerrainH, camWmoH, actualCam.z);
             }
         } else {
             camFloorH = selectReachableFloor(
-                camTerrainH, camWmoH, smoothedCamPos.z, 0.5f);
+                camTerrainH, camWmoH, actualCam.z, 0.5f);
         }
         // Terrain has no underside. The reachability filter above is for
         // structure floors, where something half a yard over the camera may be
@@ -2422,29 +1611,53 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
         // counting as a ceiling. While the character stands on or above the
         // terrain, the camera belongs above it too.
         if (!cachedInsideInteriorWMO) {
-            auto groundH = cameraTerrainFloor(smoothedCamPos.x, smoothedCamPos.y, targetPos);
+            auto groundH = cameraTerrainFloor(actualCam.x, actualCam.y, targetPos);
             if (groundH && (!camFloorH || *groundH > *camFloorH)) camFloorH = groundH;
         }
-        if (camFloorH && smoothedCamPos.z < *camFloorH + MIN_FLOOR_CLEARANCE) {
-            smoothedCamPos.z = *camFloorH + MIN_FLOOR_CLEARANCE;
+        if (camFloorH && actualCam.z < *camFloorH + MIN_FLOOR_CLEARANCE) {
+            actualCam.z = *camFloorH + MIN_FLOOR_CLEARANCE;
+            pivotStanding_.distanceHit = true;
         }
     }
     // Never let camera sink below the character's feet plane.
-    smoothedCamPos.z = std::max(smoothedCamPos.z, targetPos.z + 0.15f);
+    actualCam.z = std::max(actualCam.z, targetPos.z + 0.15f);
 
-    camera->setPosition(smoothedCamPos);
+    camera->setPosition(actualCam);
+    // The pitch offset tilts the view, easing back to 0 out of a seat.
+    pivotStanding_.following = thirdPerson;
+    pivotStanding_.moving = f.nowForward || f.nowBackward || f.nowStrafeLeft || f.nowStrafeRight;
+    pivotStanding_.flying = isFlightAirborne();
+    pivotStanding_.pitch = -glm::radians(pitch);
+    smartPivot_.placed(smart_pivot::mayTilt(pivotStanding_), cameraClockMs_);
+    if (vehiclePitchOffset_.value != 0.0f || smartPivot_.tilt() != 0.0f) {
+        camera->setRotation(yaw, pitch + glm::degrees(vehiclePitchOffset_.value) + tiltUpDegrees());
+        viewTilted_ = true;
+    }
 
     // Hide player model when in first-person (camera too close)
     // WoW fades between ~1.0m and ~0.5m, hides fully below 0.5m
     // For now, just hide below first-person threshold
-    if (characterRenderer && playerInstanceId > 0) {
+    if (characterRenderer && followedInstance() > 0) {
+        const uint32_t followed = followedInstance();
+        // The client's own pivot on the model followed: its Breath attachment,
+        // at its scale - Metamorphosis' demon and a possessed unit by theirs.
+        float modelPivot = 0.0f;
+        if (characterRenderer->getInstanceCameraPivotZ(followed, modelPivot) && modelPivot > 0.01f &&
+            std::abs(modelPivot - followedModelPivot_) > 0.01f) {
+            LOG_WARNING("Camera pivot: model pivot ", modelPivot, " (Breath + 3.5/36), held to ",
+                        camera_pivot::clampPivot(modelPivot, camera_pivot::pivotCeiling(
+                                                                 followedCollisionHeight(), !followingOtherUnit())),
+                        " below collision height ", followedCollisionHeight());
+            followedModelPivot_ = modelPivot;
+        }
+        measureFollowedPoses();
         // How tall whoever is being followed actually is, so the pivot lands
         // on them rather than at a fixed distance above their feet. Measured
         // here because it changes with the model: a race change, a mount, a
         // shapeshift. Kept if it ever fails to measure, so a frame that could
         // not answer does not snap the camera.
         float height = 0.0f;
-        if (characterRenderer->getInstanceHeight(playerInstanceId, height) && height > 0.01f) {
+        if (characterRenderer->getInstanceHeight(followed, height) && height > 0.01f) {
             // The head bone, which is what the pivot is placed against. A
             // skeleton that does not name one leaves this zero and falls back
             // to the height.
@@ -2459,7 +1672,7 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
             // on the doorstep and stayed up.
             float headZ = 0.0f;
             const bool measuredHead =
-                characterRenderer->getInstanceKeyBonePivotZ(playerInstanceId, kKeyBoneHead, headZ)
+                characterRenderer->getInstanceKeyBonePivotZ(followed, kKeyBoneHead, headZ)
                 && headZ > 0.01f;
             if (!measuredHead) headZ = followedHeadZ_;
             if (std::abs(height - followedHeight_) > 0.01f ||
@@ -2493,7 +1706,8 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
         // extra term was meant for, since it reads the target distance, not
         // the squeezed one.
         bool shouldHidePlayer = isFirstPersonView();
-        characterRenderer->setInstanceVisible(playerInstanceId, !shouldHidePlayer);
+        characterRenderer->setInstanceVisible(followed, !shouldHidePlayer);
+        applyCameraFade(actualCam, glm::length(actualCam - pivot), pivot.z - targetPos.z);
 
         // Note: the Renderer's CharAnimState machine drives player character animations
         // (Run, Walk, Jump, Swim, etc.) - no additional animation driving needed here.
@@ -2501,18 +1715,82 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
 }
 
 void CameraController::updateThirdPersonCamera(float deltaTime, FrameInput& f) {
-    glm::vec3 prevTargetPos(0.0f);
-    glm::vec3 targetPos = moveFollowedCharacter(deltaTime, f, prevTargetPos);
-    groundFollowedCharacter(deltaTime, f, targetPos, prevTargetPos);
-    // Landing: flying down onto real ground, or skimming it, without climbing.
-    // Grounding has just put the feet on the floor if they were within reach
-    // of it; on a floor that was actually found, that is touching down.
-    if (isFlightAirborne() && grounded && hasRealGround_ && !f.spaceHeld &&
-        std::abs(targetPos.z - lastGroundZ) < 0.3f) {
-        flightAirborne_ = false;
-        LOG_WARNING("Flight: landed");
+    // The whole frame's time, in steps of at most kMaxPhysicsDelta.
+    //
+    // The client moves a unit by the real time that has passed - a fall is
+    // evaluated from its fall time in milliseconds - so a jump
+    // lasts the same 0.82 seconds however fast the frames come. This used to
+    // run once with the frame clamped to 1/30 s, which at 20 fps spent two
+    // thirds of the frame and dropped the rest: the jump took half as long
+    // again and looked like slow motion, and running lost ground the same way.
+    // The frame is the real one, up to a second of it (setFrameSeconds): cut at
+    // 0.1 s, the player ran slower than the server had it below ten frames a
+    // second.
+    int steps = 1;
+    if (deltaTime > kMaxPhysicsDelta) {
+        // Less a hair, so a frame of exactly n steps' length is not n + 1.
+        steps = static_cast<int>(std::ceil(deltaTime / kMaxPhysicsDelta - 1e-3f));
+        steps = std::max(steps, 1);
     }
-    updateOrbitCamera(deltaTime, f, targetPos);
+    const float stepTime = deltaTime / static_cast<float>(steps);
+    physicsStepsThisFrame_ = steps;
+
+    // Each step starts from this frame's input, as the next frame would:
+    // moving overwrites f.movement and f.speed (the jump's held takeoff
+    // direction, the swim clamp), and a jump pressed this frame is pressed
+    // once, in the first step - the jump buffer carries it on from there.
+    const glm::vec3 inputMovement = f.movement;
+    const float inputSpeed = f.speed;
+    const bool inputJump = f.nowJump;
+
+    glm::vec3 targetPos(0.0f);
+    for (int step = 0; step < steps; ++step) {
+        f.physicsDeltaTime = stepTime;
+        f.movement = inputMovement;
+        f.speed = inputSpeed;
+        f.nowJump = inputJump && step == 0;
+
+        glm::vec3 prevTargetPos(0.0f);
+        const glm::vec3 stepStart = *followTarget;
+        targetPos = moveFollowedCharacter(stepTime, f, prevTargetPos);
+        const glm::vec3 stepMoved = targetPos;
+        *followTarget = targetPos;
+        // A rider standing still on a transport is where the deck puts them:
+        // the client moves a unit only while it moves.
+        if (rideHeld_ && !f.nowJump) {
+            targetPos.x = stepStart.x;
+            targetPos.y = stepStart.y;
+            followTarget->x = stepStart.x;
+            followTarget->y = stepStart.y;
+        }
+        // WOWEE_FLOOR_DEBUG: a step that carried the character further across
+        // than its speed allows, and which stage did it.
+        {
+            static const bool kJumpDebug = [] {
+                const char* v = std::getenv("WOWEE_FLOOR_DEBUG");
+                return v && v[0] && v[0] != '0';
+            }();
+            const glm::vec2 across(followTarget->x - stepStart.x, followTarget->y - stepStart.y);
+            if (kJumpDebug && glm::length(across) > inputSpeed * stepTime + 0.3f) {
+                LOG_WARNING("MOVE JUMP: from (", stepStart.x, ", ", stepStart.y, ", ", stepStart.z,
+                            ") moved (", stepMoved.x, ", ", stepMoved.y, ", ", stepMoved.z,
+                            ") grounded (", followTarget->x, ", ", followTarget->y, ", ", followTarget->z,
+                            ") speed=", inputSpeed, " dt=", stepTime);
+            }
+        }
+        // Landing: flying down onto real ground, or skimming it, without climbing.
+        // Grounding has just put the feet on the floor if they were within reach
+        // of it; on a floor that was actually found, that is touching down.
+        if (isFlightAirborne() && grounded && hasRealGround_ && !f.spaceHeld &&
+            std::abs(targetPos.z - lastGroundZ) < 0.3f) {
+            flightAirborne_ = false;
+            LOG_WARNING("Flight: landed");
+        }
+    }
+    f.nowJump = inputJump;
+    // A driver's camera looks where its vehicle camera does, the vehicle moved
+    // by these keys.
+    updateOrbitCamera(deltaTime, f, vehiclePivot_ ? vehiclePulledIn(*vehiclePivot_, deltaTime) : targetPos);
 }
 
 // The camera that flies itself, used when nothing is being followed.
@@ -2554,26 +1832,22 @@ void CameraController::updateFreeFlyCamera(float /*deltaTime*/, FrameInput& f) {
         if (wmoRenderer) wmoH = wmoRenderer->getFloorHeight(newPos.x, newPos.y, feetZ + 2.0f);
         if (m2Renderer && !externalFollow_) m2H = m2Renderer->getFloorHeight(newPos.x, newPos.y, feetZ + 1.0f);
         auto floorH = selectHighestFloor(terrainH, wmoH, m2H);
-        // Hysteresis: starting to swim needs deeper water than continuing to
-        // swim does. With one threshold, a character wading at the boundary
-        // flipped between swim and walk every frame - each flip restarts the
-        // locomotion animation and sends a START_SWIM/STOP_SWIM pair, which
-        // is what made walking out of water stutter. The two bounds sit
-        // either side of the single 1.0 this replaces.
-        constexpr float SWIM_ENTER_WATER_DEPTH = 1.15f;
-        constexpr float SWIM_EXIT_WATER_DEPTH  = 0.85f;
-        const float MIN_SWIM_WATER_DEPTH =
-            swimming ? SWIM_EXIT_WATER_DEPTH : SWIM_ENTER_WATER_DEPTH;
+        // Deep enough to swim in: over three quarters of the collision height
+        // to start, and a thirty-sixth of a yard less to go on. The client's
+        // own margin keeps a character wading at the boundary from flipping
+        // between swim and walk: 1.15 and 0.85 made one swim in a pond the
+        // client wades through, a yard and a quarter deep.
+        const float MIN_SWIM_WATER_DEPTH = swimming ? swimExitDepth() : swimFloatDepth();
         inWater = (floorH && ((*waterH - *floorH) >= MIN_SWIM_WATER_DEPTH)) || (isOcean && !floorH);
         }
     }
 
-
     if (inWater) {
         swimming = true;
+        jumpLocked_ = false;
         float swimSpeed = (swimSpeedOverride_ > 0.0f && swimSpeedOverride_ < 100.0f && !std::isnan(swimSpeedOverride_))
                               ? swimSpeedOverride_ : f.speed * SWIM_SPEED_FACTOR;
-        float waterSurfaceCamZ = waterH ? (*waterH - WATER_SURFACE_OFFSET + eyeHeight) : newPos.z;
+        float waterSurfaceCamZ = waterH ? (*waterH - swimFloatDepth() + eyeHeight) : newPos.z;
         bool diveIntent = f.nowForward && (f.forward3D.z < -0.28f);
 
         float movLenSq = glm::dot(f.movement, f.movement);
@@ -2602,8 +1876,8 @@ void CameraController::updateFreeFlyCamera(float /*deltaTime*/, FrameInput& f) {
         newPos.z += verticalVelocity * f.physicsDeltaTime;
 
         // Don't rise above water surface (feet at water level)
-        if (waterH && (newPos.z - eyeHeight) > *waterH - WATER_SURFACE_OFFSET) {
-            newPos.z = *waterH - WATER_SURFACE_OFFSET + eyeHeight;
+        if (waterH && (newPos.z - eyeHeight) > *waterH - swimFloatDepth()) {
+            newPos.z = *waterH - swimFloatDepth() + eyeHeight;
             if (verticalVelocity > 0.0f) verticalVelocity = 0.0f;
         }
 
@@ -2611,25 +1885,20 @@ void CameraController::updateFreeFlyCamera(float /*deltaTime*/, FrameInput& f) {
     } else {
         swimming = false;
 
+        if (grounded) {
+            jumpLocked_ = false;
+        } else if (jumpLocked_) {
+            f.movement = jumpMoveDir_;
+            f.speed = jumpMoveSpeed_;
+        }
+
         float movLenSq2 = glm::dot(f.movement, f.movement);
         if (movLenSq2 > 1e-6f) {
             f.movement *= glm::inversesqrt(movLenSq2);
             newPos += f.movement * f.speed * f.physicsDeltaTime;
         }
 
-        // Jump with input buffering and coyote time
-        if (f.nowJump) jumpBufferTimer = JUMP_BUFFER_TIME;
-        if (grounded) coyoteTimer = COYOTE_TIME;
-
-        if (coyoteTimer > 0.0f && jumpBufferTimer > 0.0f && !mounted_) {
-            verticalVelocity = f.jumpVel;
-            grounded = false;
-            jumpBufferTimer = 0.0f;
-            coyoteTimer = 0.0f;
-        }
-
-        jumpBufferTimer -= f.physicsDeltaTime;
-        coyoteTimer -= f.physicsDeltaTime;
+        takeJump(f);
 
         // Apply f.gravity, unless the ground under the character has not
         // streamed in yet. See the note at the other gravity site.
@@ -2712,22 +1981,305 @@ void CameraController::updateFreeFlyCamera(float /*deltaTime*/, FrameInput& f) {
     camera->setPosition(newPos);
 }
 
+void CameraController::setVehicleCollisionOrigin(const std::optional<glm::vec3>& origin) {
+    if (!origin) vehiclePullIn_ = {};
+    vehicleCollisionOrigin_ = origin;
+}
+
+glm::vec3 CameraController::vehiclePulledIn(const glm::vec3& point, float deltaTime) {
+    if (!vehicleCollisionOrigin_) return point;
+    game::vehicle::easeCameraPullIn(vehiclePullIn_, deltaTime);
+    const glm::vec3 origin = *vehicleCollisionOrigin_;
+    const glm::vec3 way = point - origin;
+    const float length = glm::length(way);
+    if (length <= 1e-05f) return point;
+    const glm::vec3 dir = way / length;
+    const float reach = std::min(length + 1.0f, 200.0f);
+    // The world along the way: built geometry and the ground.
+    float hit = reach;
+    if (wmoRenderer) hit = std::min(hit, wmoRenderer->raycastBoundingBoxes(origin, dir, reach));
+    if (terrainManager && !cachedInsideInteriorWMO) hit = std::min(hit, raymarchTerrainCameraLimit(origin, dir, reach));
+    const std::optional<float> share = hit < reach ? std::optional<float>(hit / reach) : std::nullopt;
+    pivotStanding_.heightHit = share.has_value();
+    return game::vehicle::vehicleCameraPulledIn(origin, point, share, vehiclePullIn_);
+}
+
+void CameraController::measureFollowedPoses() {
+    // The client measures the poses on the model it follows - the Stand, Mount
+    // and Swim sequences' boxes - and the seat on the mount's (its attachment
+    // 0); on a flight path the mount's sequence 135 against its Stand.
+    if (!characterRenderer) return;
+    const uint32_t followed = followedInstance();
+    auto top = [&](uint32_t inst, uint32_t anim) -> std::optional<float> {
+        float z = 0.0f;
+        if (inst != 0 && characterRenderer->getInstanceSequenceTopZ(inst, anim, z)) return z;
+        return std::nullopt;
+    };
+    const auto stand = top(followed, camera_pivot::kAnimStand);
+    // Already at the instance's scale: the drop's scale is 1 here.
+    const float mountDrop = camera_pivot::poseDrop(stand, top(followed, camera_pivot::kAnimMount), 1.0f);
+    const float swimDrop = camera_pivot::poseDrop(stand, top(followed, camera_pivot::kAnimSwim), 1.0f);
+    float lift = 0.0f;
+    if (mountPivot_) {
+        float taxiDrop = 0.0f;
+        if (externalFollow_) {
+            taxiDrop = camera_pivot::poseDrop(top(mountPivot_->mountInstance, camera_pivot::kAnimStand),
+                                              top(mountPivot_->mountInstance, camera_pivot::kAnimTaxiSeat), 1.0f);
+        }
+        lift = camera_pivot::seatLift(mountPivot_->seatZ, mountPivot_->mountScale, taxiDrop);
+    }
+    if (std::abs(mountDrop - followedMountPoseDrop_) > 0.001f || std::abs(swimDrop - followedSwimPoseDrop_) > 0.001f ||
+        std::abs(lift - followedSeatLift_) > 0.001f) {
+        followedMountPoseDrop_ = mountDrop;
+        followedSwimPoseDrop_ = swimDrop;
+        followedSeatLift_ = lift;
+        const auto h = followedTargetHeights();
+        LOG_WARNING("Camera pivot: Mount pose drop ", mountDrop, ", Swim pose drop ", swimDrop, ", seat lift ", lift,
+                    followingMount() ? " (riding)" : "", " -> heights ground ", h.ground, " swim ", h.swim,
+                    " (collision height ",
+                    followingMount() && mountPivot_->collisionHeight > 0.0f ? mountPivot_->collisionHeight
+                                                                             : followedCollisionHeight(),
+                    ")");
+    }
+}
+
+void CameraController::gatherWaterTriangles(const glm::vec3& lo, const glm::vec3& hi,
+                                            std::vector<glm::vec3>& out) const {
+    if (!waterRenderer) return;
+    static thread_local std::vector<collision::Facet> facets;
+    facets.clear();
+    waterRenderer->gatherLiquidFacets(lo, hi, facets);
+    for (const collision::Facet& f : facets) out.insert(out.end(), std::begin(f.v), std::end(f.v));
+}
+
+float CameraController::collideFollowedPivot(const glm::vec3& feet, float deltaTime) {
+    // The target, eased to at cameraHeightSmoothSpeed; the first one taken at
+    // once.
+    pivotEase_.setTargetAtSpeed(followedPivotHeight(), camera_pivot::kHeightSmoothSpeed);
+    pivotEase_.step(deltaTime);
+    // Straight up from 0.8333 over the feet to the larger of the eased height
+    // and its target, against the world's built geometry and its doodads (the
+    // camera's trace, 0x100171).
+    const float wanted = std::max(pivotEase_.value, pivotEase_.to);
+    // Not under three quarters of the unit's collision height (+0x854 x
+    // 0.75), the mounted one on a mount.
+    const float height = followingMount() && mountPivot_->collisionHeight > 0.0f ? mountPivot_->collisionHeight
+                                                                                 : followedCollisionHeight();
+    // In the water it keeps to its side of the surface.
+    const auto surface = liquid_query::surfaceOverUnit({waterRenderer, wmoRenderer, terrainManager}, feet);
+    const std::optional<float> depth = surface ? std::optional<float>(*surface - feet.z) : std::nullopt;
+    const camera_pivot::Water water = camera_pivot::waterState(depth, height);
+    if (const auto turned = camera_pivot::pitchForWater(followedWater_, water, camera_smooth::kSubmergeFinalPitch,
+                                                        camera_smooth::kSurfaceFinalPitch);
+        turned && waterCollision_) {
+        // Eased at cameraPitchSmoothSpeed.
+        const float pitchTo = -*turned;   // the client counts down as positive
+        if (std::fabs(pitch - pitchTo) >= camera_smooth::kAtRest) {
+            const auto ms = static_cast<uint32_t>(std::fabs(pitch - pitchTo) / camera_smooth::kPitchSpeed * 1000.0f);
+            viewPitch_.startMs = viewPitch_.endMs;
+            viewPitch_.value = pitch;
+            viewPitch_.set(pitchTo, cameraClockMs_, cameraClockMs_ + ms);
+            viewBlending_ = true;
+        }
+    }
+    followedWater_ = water;
+    const camera_pivot::HeightRange range = camera_pivot::heightRange(
+        waterCollision_ ? water : camera_pivot::Water::None, depth.value_or(0.0f), pivotEase_.value);
+    const float reach = std::max(wanted - range.least, camera_pivot::kNinth);
+    const glm::vec3 from = feet + glm::vec3(0.0f, 0.0f, range.least);
+    const glm::vec3 up(0.0f, 0.0f, 1.0f);
+    float hit = reach;
+    if (wmoRenderer) hit = std::min(hit, wmoRenderer->raycastBoundingBoxes(from, up, reach));
+    static thread_local std::vector<glm::vec3> tris;
+    tris.clear();
+    const glm::vec3 pad(0.25f, 0.25f, 0.0f);
+    if (m2Renderer)
+        m2Renderer->gatherCollisionTriangles(from - pad, from + up * reach + pad, tris, false,
+                                             /*includeGameObjects=*/true);
+    if (waterCollision_) gatherWaterTriangles(from - pad, from + up * reach + pad, tris);
+    for (size_t i = 0; i + 2 < tris.size(); i += 3) {
+        const float t = rayTriangleIntersect(from, up, tris[i], tris[i + 1], tris[i + 2]);
+        if (t > 0.0f && t < hit) hit = t;
+    }
+    const std::optional<float> share = hit < reach ? std::optional<float>(hit / reach) : std::nullopt;
+    const float h = camera_pivot::collidedHeight(wanted, range, share, camera_pivot::unitHeightFloor(height));
+    // More than a ninth under the eased height, the height itself is drawn in
+    // and eases back over two seconds.
+    if (auto held = camera_pivot::pulledIn(pivotEase_.value, h)) pivotEase_.pullIn(*held);
+    static const bool kPivotDiag = std::getenv("WOWEE_CAMPIVOT_DIAG") != nullptr;
+    if (kPivotDiag) {
+        static float diagT = 0.0f;
+        static glm::vec4 last(-1.0f);
+        diagT += deltaTime;
+        const glm::vec4 now(pivotEase_.to, h, currentDistance, userTargetDistance);
+        const glm::vec4 d = glm::abs(now - last);
+        if (diagT >= 0.1f && (std::max(std::max(d.x, d.y), std::max(d.z, d.w)) > 0.01f || diagT >= 5.0f)) {
+            diagT = 0.0f;
+            last = now;
+            LOG_WARNING("CAMPIVOT target=", pivotEase_.to, " eased=", pivotEase_.value, " collided=", h,
+                        " overhead=", share ? hit : -1.0f, " mounted=", followingMount() ? 1 : 0,
+                        " swim=", swimming ? 1 : 0, " dist=", currentDistance, " zoom=", userTargetDistance);
+        }
+    }
+    pivotCollided_ = h;
+    return h;
+}
+
+void CameraController::applyCameraFade(const glm::vec3& cameraPos, float distance, float pivotHeight) {
+    // The camera's distance from its unit, less its near clip, between the
+    // fade's bounds; the alpha goes to the unit, or the vehicle it is on, and
+    // from it to whoever rides it.
+    float nearDistance = game::vehicle::kCameraFadeNear;
+    float farDistance = game::vehicle::kCameraFadeFar;
+    uint32_t target = followedInstance();
+    if (cameraFadeTarget_ && cameraFadeTarget_->instanceId != 0) {
+        target = cameraFadeTarget_->instanceId;
+        glm::vec3 center(0.0f);
+        float radius = 0.0f;
+        if (cameraFadeTarget_->scalars && characterRenderer->getInstanceBounds(target, center, radius)) {
+            nearDistance = cameraFadeTarget_->scalars->x * radius;
+            farDistance = cameraFadeTarget_->scalars->y * radius;
+            distance = glm::length(cameraPos - center);
+        }
+    }
+    farDistance = game::vehicle::cameraFadeFarBound(farDistance, barberView_, distance, pivotHeight,
+                                                    glm::radians(pitch));
+    const float nearClip = camera ? camera->getNearPlane() : 0.0f;
+    const float alpha = game::vehicle::cameraFadeAlpha(distance - nearClip, nearDistance, farDistance);
+    static const bool kFadeDiag = std::getenv("WOWEE_CAMPIVOT_DIAG") != nullptr;
+    if (kFadeDiag) {
+        static float lastAlpha = -1.0f;
+        if (std::abs(alpha - lastAlpha) > 0.02f || (alpha != lastAlpha && (alpha == 0.0f || alpha == 1.0f))) {
+            lastAlpha = alpha;
+            LOG_WARNING("CAMFADE distance=", distance, " nearClip=", nearClip, " far=", farDistance, " alpha=", alpha,
+                        " instance=", target);
+        }
+    }
+    // The vehicle's alpha goes to every passenger on it, and to theirs.
+    static thread_local std::vector<uint32_t> riders;
+    riders.clear();
+    if (cameraFadeTarget_ && cameraFadeTarget_->instanceId != 0) {
+        riders = cameraFadeTarget_->riders;
+    } else if (followingMount() && mountPivot_->mountInstance != 0) {
+        // The unit's alpha is its mount model's as well.
+        riders.push_back(mountPivot_->mountInstance);
+    }
+    auto fades = [&](uint32_t id) {
+        return id == target || std::find(riders.begin(), riders.end(), id) != riders.end();
+    };
+    if (cameraFadedInstance_ != 0 && !fades(cameraFadedInstance_))
+        characterRenderer->setInstanceCameraAlpha(cameraFadedInstance_, 1.0f);
+    for (const uint32_t id : cameraFadedRiders_) {
+        if (!fades(id)) characterRenderer->setInstanceCameraAlpha(id, 1.0f);
+    }
+    characterRenderer->setInstanceCameraAlpha(target, alpha);
+    for (const uint32_t id : riders) characterRenderer->setInstanceCameraAlpha(id, alpha);
+    cameraFadedInstance_ = target;
+    cameraFadedRiders_ = riders;
+}
+
+void CameraController::setSeatZoomLimits(std::optional<float> minDistance, std::optional<float> maxDistance) {
+    seatZoomMin_ = minDistance;
+    seatZoomMax_ = maxDistance;
+    if (seatZoomMin_) userTargetDistance = std::max(userTargetDistance, *seatZoomMin_);
+    if (seatZoomMax_) userTargetDistance = std::min(userTargetDistance, *seatZoomMax_);
+}
+
+void CameraController::zoomOverTime(float distance, float seconds) {
+    timedZoomFrom_ = userTargetDistance;
+    timedZoomTo_ = std::max(distance, MIN_DISTANCE);
+    timedZoomSeconds_ = std::max(seconds, 0.0f);
+    timedZoomElapsed_ = 0.0f;
+    if (timedZoomSeconds_ <= 0.0f) {
+        userTargetDistance = timedZoomTo_;
+        timedZoomElapsed_ = -1.0f;
+    }
+}
+
+void CameraController::setCameraDistanceMode(int mode, float seconds, bool animate,
+                                             std::optional<float> remembered) {
+    if (mode == distanceMode_) return;
+    seconds = std::max(seconds, 0.5f);
+    // The distance of the mode left.
+    const float leaving = remembered ? *remembered : userTargetDistance;
+    if (distanceMode_ == 0) savedDistance_ = leaving;
+    else savedVehicleDistance_ = leaving;
+    const float to = game::vehicle::savedModeDistance(mode, savedDistance_, savedVehicleDistance_);
+    distanceMode_ = mode;
+    if (animate && std::fabs(to - userTargetDistance) >= 0.001f) zoomOverTime(to, seconds);
+}
+
+void CameraController::setVehicleCameraOffsets(float yawOffset, float pitchOffset, float seconds) {
+    const uint32_t end = cameraClockMs_ + static_cast<uint32_t>(std::max(0.0f, seconds) * 1000.0f);
+    vehicleYawOffset_.set(yawOffset, cameraClockMs_, end);
+    vehiclePitchOffset_.set(pitchOffset, cameraClockMs_, end);
+}
+
+void CameraController::releaseVehicleCameraOffsets() {
+    if (vehicleYawOffset_.target() == 0.0f && vehiclePitchOffset_.target() == 0.0f) return;
+    setVehicleCameraOffsets(0.0f, 0.0f, 0.5f);
+}
+
 void CameraController::update(float deltaTime) {
+    deltaTime = frameSeconds_.value_or(deltaTime);
+    frameSeconds_.reset();
+    cameraClockMs_ += static_cast<uint32_t>(std::max(0.0f, deltaTime) * 1000.0f);
+    vehicleYawOffset_.step(cameraClockMs_);
+    vehiclePitchOffset_.step(cameraClockMs_);
+    smartPivot_.step(cameraClockMs_);
+    if (viewTilted_ && camera) {
+        camera->setRotation(yaw, pitch);
+        viewTilted_ = false;
+    }
+    if (viewBlending_) {
+        // Only the parts being eased are set; each ends as it arrives.
+        const bool distanceEasing = viewDistance_.easing();
+        const bool pitchEasing = viewPitch_.easing();
+        const bool yawEasing = viewYaw_.easing();
+        viewDistance_.step(cameraClockMs_);
+        viewPitch_.step(cameraClockMs_);
+        viewYaw_.step(cameraClockMs_);
+        if (distanceEasing) userTargetDistance = viewDistance_.value;
+        if (pitchEasing) pitch = viewPitch_.value;
+        if (yawEasing) {
+            yaw += viewYaw_.value - viewYawApplied_;
+            viewYawApplied_ = viewYaw_.value;
+        }
+        if (camera) camera->setRotation(yaw, pitch);
+        viewBlending_ = viewDistance_.easing() || viewPitch_.easing() || viewYaw_.easing();
+    }
+    if (timedZoomElapsed_ >= 0.0f) {
+        timedZoomElapsed_ += deltaTime;
+        const float t = std::min(timedZoomElapsed_ / timedZoomSeconds_, 1.0f);
+        userTargetDistance = timedZoomFrom_ + (timedZoomTo_ - timedZoomFrom_) * t;
+        if (t >= 1.0f) timedZoomElapsed_ = -1.0f;
+    }
+    stepViewMoves();
     if (!enabled || !camera) {
         return;
     }
     // Keep physics integration stable during render hitches to avoid floor tunneling.
+    // Only the free-fly camera takes this clamped step; the followed character
+    // spends the whole frame in steps of it (updateThirdPersonCamera).
     const float physicsDeltaTime = std::min(deltaTime, kMaxPhysicsDelta);
     intoxicationTime_ += deltaTime;
 
     // During taxi flights, skip movement logic but keep camera orbit/zoom controls.
     if (externalFollow_) {
+        tellFall();
+        // Carried by a server spline, the character is followed here and not
+        // below - so this is where the Fear state is planned. It was only in
+        // the path below, which a spline never reaches, and never ran.
+        if (thirdPerson && serverMoved_ && !yawFollowsVehicleCamera_) followServerSpline();
         // Cancel any active intro/idle orbit so mouse panning works during taxi.
         // The intro handling code (below) is unreachable during externalFollow_.
         introActive = false;
         idleOrbit_ = false;
         idleTimer_ = 0.0f;
 
+        // Carried, the view does not tilt against what is in its way.
+        smartPivot_.placed(false, cameraClockMs_);
+        pivotStanding_.distanceHit = pivotStanding_.heightHit = false;
         camera->setRotation(yaw, pitch);
         float zoomLerp = 1.0f - std::exp(-ZOOM_SMOOTH_SPEED * deltaTime);
         currentDistance += (userTargetDistance - currentDistance) * zoomLerp;
@@ -2735,15 +2287,23 @@ void CameraController::update(float deltaTime) {
 
         // Position camera behind character during taxi
         if (thirdPerson && followTarget) {
-            glm::vec3 targetPos = *followTarget;
+            // The vehicle camera's point, pulled in toward its vehicle where
+            // the world is in the way.
+            glm::vec3 targetPos = vehiclePivot_ ? vehiclePulledIn(*vehiclePivot_, deltaTime) : *followTarget;
             glm::vec3 forward3D = camera->getForward();
 
-            // Pivot point at upper chest/neck
-            float mountedOffset = mounted_ ? mountHeightOffset_ : 0.0f;
-            glm::vec3 pivot = targetPos + glm::vec3(0.0f, 0.0f, followedPivotHeight() + mountedOffset);
+            // The pivot's height, eased and drawn down as on foot.
+            glm::vec3 pivot = targetPos + glm::vec3(0.0f, 0.0f, collideFollowedPivot(targetPos, deltaTime));
 
-            // Camera direction from yaw/pitch
+            // Camera direction from yaw/pitch, turned about what it looks at by
+            // the vehicle's yaw offset - the other way round here, the render
+            // axes being the game's with x and y swapped.
             glm::vec3 camDir = -forward3D;
+            if (vehicleYawOffset_.value != 0.0f) {
+                const float c = std::cos(-vehicleYawOffset_.value);
+                const float sn = std::sin(-vehicleYawOffset_.value);
+                camDir = glm::vec3(camDir.x * c - camDir.y * sn, camDir.x * sn + camDir.y * c, camDir.z);
+            }
 
             // Use current distance
             float actualDist = std::min(currentDistance, collisionDistance);
@@ -2759,21 +2319,20 @@ void CameraController::update(float deltaTime) {
                 actualCam = pivot + camDir * actualDist;
             }
 
-            // Smooth camera position (1:1 while actively dragging, see main update()).
-            if (glm::dot(smoothedCamPos, smoothedCamPos) < 1e-4f) {
-                smoothedCamPos = actualCam;
-            }
-            float camLerp = (mouseButtonDown && !smoothCameraFollow_)
-                ? 1.0f : (1.0f - std::exp(-camSmoothSpeed_ * deltaTime));
-            smoothedCamPos += (actualCam - smoothedCamPos) * camLerp;
-
             // A flight path skims ridges and lands on hillsides.
-            if (auto groundH = cameraTerrainFloor(smoothedCamPos.x, smoothedCamPos.y, targetPos)) {
+            if (auto groundH = cameraTerrainFloor(actualCam.x, actualCam.y, targetPos)) {
                 constexpr float kTaxiFloorClearance = 0.35f;
-                smoothedCamPos.z = std::max(smoothedCamPos.z, *groundH + kTaxiFloorClearance);
+                actualCam.z = std::max(actualCam.z, *groundH + kTaxiFloorClearance);
             }
 
-            camera->setPosition(smoothedCamPos);
+            camera->setPosition(actualCam);
+            if (characterRenderer && followedInstance() > 0)
+                applyCameraFade(actualCam, glm::length(actualCam - pivot), pivot.z - targetPos.z);
+        }
+        // The vehicle's pitch offset tilts the view and not where it stands.
+        if (vehiclePitchOffset_.value != 0.0f || smartPivot_.tilt() != 0.0f) {
+            camera->setRotation(yaw, pitch + glm::degrees(vehiclePitchOffset_.value) + tiltUpDegrees());
+            viewTilted_ = true;
         }
 
         // The ground limits are not kept up in flight. Left as they were at
@@ -2793,39 +2352,67 @@ void CameraController::update(float deltaTime) {
     // about a chat box FrameXML draws, so on its own it let the character walk
     // away while someone was typing.
     bool uiWantsKeyboard = ImGui::GetIO().WantTextInput ||
-                           ui::interfaceTakingTypedInput();
+                           ui::interfaceTakingTypedInput() || cinematicKeysHeld_;
 
     // Suppress movement input after teleport/portal (keys may still be held)
     if (movementSuppressTimer_ > 0.0f) {
         movementSuppressTimer_ -= deltaTime;
     }
     bool movementSuppressed = movementSuppressTimer_ > 0.0f;
-
-    auto& bindings = ui::KeybindingManager::getInstance();
-    if (bindings.isCommandPressed("TOGGLERUN")) walking_ = !walking_;
-    if (bindings.isCommandPressed("CAMERAZOOMIN")) processMouseWheel(1.0f);
-    if (bindings.isCommandPressed("CAMERAZOOMOUT")) processMouseWheel(-1.0f);
-    if (bindings.isCommandPressed("WOWEERESETCAMERA")) resetAngles();
+    if (jumpSuppressTimer_ > 0.0f) jumpSuppressTimer_ -= deltaTime;
+    const bool jumpSuppressed = jumpSuppressTimer_ > 0.0f;
 
     // Determine current key states
-    // Arrow keys mirror WASD the way the original client maps them:
+    // Arrow keys mirror WASD the way the client maps them:
     // Up/Down move, Left/Right turn (strafe stays on Q/E).
-    bool keyW = !uiWantsKeyboard && !sitting && !movementSuppressed && bindings.isCommandDown("MOVEFORWARD");
-    bool keyS = !uiWantsKeyboard && !sitting && !movementSuppressed && bindings.isCommandDown("MOVEBACKWARD");
-    bool keyA = !uiWantsKeyboard && !sitting && !movementSuppressed && bindings.isCommandDown("TURNLEFT");
-    bool keyD = !uiWantsKeyboard && !sitting && !movementSuppressed && bindings.isCommandDown("TURNRIGHT");
-    bool keyQ = !uiWantsKeyboard && !sitting && !movementSuppressed && bindings.isCommandDown("STRAFELEFT");
-    bool keyE = !uiWantsKeyboard && !sitting && !movementSuppressed && bindings.isCommandDown("STRAFERIGHT");
+    // MoveForwardStart() and the rest hold their control the way the key does.
+    const auto held = [this](uint32_t bit) { return (bindingControls_ & bit) != 0; };
+    //
+    // The arrows are the game's while a line is typed into the chat too, with
+    // Alt they are its box's.
+    const bool arrowsFree = !ImGui::GetIO().WantTextInput && !cinematicKeysHeld_ && ui::editBoxLeavesArrows();
+    enum { kW, kS, kA, kD, kQ, kE, kUp, kDown, kLeft, kRight, kSpace, kX };
+    static_assert(kX + 1 == KeysHeldIntoTyping::kKeys);
+    const auto down = [&](size_t key, bool pressed) {
+        return heldIntoTyping_.down(key, pressed && !cinematicKeysHeld_, uiWantsKeyboard);
+    };
+    const auto arrow = [&](size_t key, bool pressed) { return down(key, pressed) || (arrowsFree && pressed); };
+    const bool wDown = down(kW, input.isKeyPressed(SDL_SCANCODE_W) || held(kControlForward));
+    const bool sDown = down(kS, input.isKeyPressed(SDL_SCANCODE_S) || held(kControlBackward));
+    // TurnLeftStart()/TurnRightStart() hold a turn the way the key does.
+    const bool aDown = down(kA, input.isKeyPressed(SDL_SCANCODE_A) || bindingTurnLeft_);
+    const bool dDown = down(kD, input.isKeyPressed(SDL_SCANCODE_D) || bindingTurnRight_);
+    const bool qDown = down(kQ, input.isKeyPressed(SDL_SCANCODE_Q) || held(kControlStrafeLeft));
+    const bool eDown = down(kE, input.isKeyPressed(SDL_SCANCODE_E) || held(kControlStrafeRight));
+    const bool upDown = arrow(kUp, input.isKeyPressed(SDL_SCANCODE_UP));
+    const bool downDown = arrow(kDown, input.isKeyPressed(SDL_SCANCODE_DOWN));
+    const bool leftDown = arrow(kLeft, input.isKeyPressed(SDL_SCANCODE_LEFT));
+    const bool rightDown = arrow(kRight, input.isKeyPressed(SDL_SCANCODE_RIGHT));
+    const bool ascendDown = down(kSpace, input.isKeyPressed(SDL_SCANCODE_SPACE) || held(kControlAscend));
+    const bool descendDown = down(kX, input.isKeyPressed(SDL_SCANCODE_X) || held(kControlDescend));
+    const bool mayMove = !sitting && !movementSuppressed;
+    bool keyW = mayMove && (wDown || upDown);
+    bool keyS = mayMove && (sDown || downDown);
+    bool keyA = mayMove && (aDown || leftDown);
+    bool keyD = mayMove && (dDown || rightDown);
+    bool keyQ = mayMove && qDown;
+    bool keyE = mayMove && eDown;
     bool shiftDown = !uiWantsKeyboard && (input.isKeyPressed(SDL_SCANCODE_LSHIFT) || input.isKeyPressed(SDL_SCANCODE_RSHIFT));
-    bool ctrlDown = !uiWantsKeyboard && (input.isKeyPressed(SDL_SCANCODE_LCTRL) || input.isKeyPressed(SDL_SCANCODE_RCTRL));
-    // Ctrl temporarily forces walking without changing the bindable toggle.
-    const bool walking = walking_ || ctrlDown;
-    bool nowJump = !uiWantsKeyboard && !sitting && !movementSuppressed && bindings.isCommandPressed("JUMP");
+    // Exploration mode's slow modifier only. In the game the client walks by
+    // the WALKING movement flag ToggleRun sets, not by a key held.
+    bool ctrlDown = !useWoWSpeed && !uiWantsKeyboard &&
+                    (input.isKeyPressed(SDL_SCANCODE_LCTRL) || input.isKeyPressed(SDL_SCANCODE_RCTRL));
+    // JumpOrAscendStart presses it once, as the key does. Sitting is no bar:
+    // the client stands the player up and jumps in the same press; only a dead
+    // stand state keeps it down (T638). The stand-up below goes out first.
+    bool nowJump = !uiWantsKeyboard && !jumpSuppressed &&
+                   (input.isKeyJustPressed(SDL_SCANCODE_SPACE) || bindingJump_);
+    bindingJump_ = false;
     // Swimming and flying need the held state, not the press edge: on land
     // space is a one-shot jump, but in water and in the air it is continuous
     // ascent, and an edge gave a single impulse that then bled away - or, in
     // flight, a single frame of climb per press.
-    bool spaceHeld = !uiWantsKeyboard && !sitting && !movementSuppressed && bindings.isCommandDown("JUMP");
+    bool spaceHeld = mayMove && ascendDown;
 
     // Idle camera: any input resets the timer; timeout triggers a slow orbit pan
     bool anyInput = leftMouseDown || rightMouseDown || keyW || keyS || keyA || keyD || keyQ || keyE || nowJump;
@@ -2872,64 +2459,98 @@ void CameraController::update(float deltaTime) {
         keyW = keyS = keyA = keyD = keyQ = keyE = nowJump = spaceHeld = false;
     }
 
-    // The same action the keybinding panel rebinds; forward/backward cancels it.
-    if (!uiWantsKeyboard && ui::KeybindingManager::getInstance().isActionPressed(
-            ui::KeybindingManager::Action::TOGGLE_AUTORUN)) {
+    // Tilde or NumLock toggles auto-run; any forward/backward key cancels it
+    bool tildeDown = !uiWantsKeyboard && (input.isKeyPressed(SDL_SCANCODE_GRAVE) ||
+                                           input.isKeyPressed(SDL_SCANCODE_NUMLOCKCLEAR));
+    const bool autorunPressed = tildeDown && !tildeWasDown;
+    if (autorunPressed) {
         autoRunning = !autoRunning;
     }
-    // Helper: cancel auto-follow and notify game handler
-    auto doCancelAutoFollow = [&]() {
-        if (autoFollowTarget_) {
-            autoFollowTarget_ = nullptr;
-            if (autoFollowCancelCallback_) autoFollowCancelCallback_();
-        }
-    };
+    tildeWasDown = tildeDown;
 
     if (keyW || keyS) {
         autoRunning = false;
-        doCancelAutoFollow();
     }
 
-    bool mouseAutorun = !uiWantsKeyboard && !sitting && leftMouseDown && rightMouseDown;
+    // The buttons are no keys: a line being typed keeps none of them.
+    bool mouseAutorun =
+        !ImGui::GetIO().WantTextInput && !cinematicKeysHeld_ && !sitting && leftMouseDown && rightMouseDown;
     if (mouseAutorun) {
         autoRunning = false;
-        doCancelAutoFollow();
     }
 
-    // Auto-follow: face target and run toward them when within range
-    bool autoFollowMove = false;
-    if (autoFollowTarget_ && followTarget && !movementRooted_) {
-        glm::vec3 myPos = *followTarget;
-        glm::vec3 tgtPos = *autoFollowTarget_;
-        float dx = tgtPos.x - myPos.x;
-        float dy = tgtPos.y - myPos.y;
-        float distSq2D = dx * dx + dy * dy;
-
-        if (distSq2D > FOLLOW_MAX_DIST * FOLLOW_MAX_DIST) {
-            doCancelAutoFollow();
-        } else if (distSq2D > FOLLOW_STOP_DIST * FOLLOW_STOP_DIST) {
-            // Face target (render-space yaw: atan2(-dx, -dy) -> degrees)
-            float targetYawRad = std::atan2(-dx, -dy);
-            float targetYawDeg = targetYawRad * 180.0f / core::coords::PI;
-            facingYaw = targetYawDeg;
-            yaw = targetYawDeg;
-            autoFollowMove = true;
+    // Click-to-move. A key that starts a move of its own ends it first: a mover
+    // it had going is stopped (MSG_MOVE_STOP), then the key's start goes out.
+    // Otherwise it turns the mover and starts or stops it as it steers.
+    {
+        const bool keysHeld = keyW || keyS || keyA || keyD || keyQ || keyE || mouseAutorun;
+        const bool keysStart = (keysHeld && !clickToMoveKeysHeld_) || nowJump || (autorunPressed && autoRunning);
+        clickToMoveKeysHeld_ = keysHeld;
+        if (keysStart && clickToMoveActive_) {
+            clickToMoveActive_ = false;
+            // The stop lets autorun go (stopClickToMoveMover); the autorun
+            // key that is the start sets it again after.
+            const bool autorunStart = autorunPressed && autoRunning;
+            const bool ctmForward = clickToMoveForward_;
+            if (clickToMoveCancel_) clickToMoveCancel_();
+            if (autorunStart) autoRunning = true;
+            if (ctmForward && wasMovingForward && movementCallback) {
+                movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_STOP));
+                wasMovingForward = false;
+            }
+            clickToMoveForward_ = false;
         }
-        // else: within stop distance, stay put
-
-        // Cancel on strafe/turn keys
-        if (keyA || keyD || keyQ || keyE) {
-            doCancelAutoFollow();
-            autoFollowMove = false;
+        if (clickToMoveSteer_ && thirdPerson && followTarget && !keysStart && !introActive) {
+            ClickToMoveMoverIn mover;
+            mover.pitchRad = glm::radians(swimming ? swimPitchDeg_ : isFlightAirborne() ? flightPitchDeg_ : 0.0f);
+            if (const auto liquid = portLiquidLevelAt(*followTarget)) mover.liquidAbove = *liquid - followTarget->z;
+            mover.swimDepth = swimFloatDepth();
+            const ClickToMoveSteer st = clickToMoveSteer_(facingYaw, deltaTime, rightMouseDown, mover);
+            // The pitch it set: where a swimmer or a flyer goes.
+            if (st.pitchRad) {
+                const float deg = glm::clamp(glm::degrees(*st.pitchRad), -90.0f, 90.0f);
+                if (swimming) swimPitchDeg_ = deg;
+                if (isFlightAirborne()) flightPitchDeg_ = deg;
+            }
+            // Taking to the air, as the jump key does.
+            if (st.takeOff && flyingActive_ && !flightAirborne_) {
+                flightAirborne_ = true;
+                portFlyMs_ = 0;
+            }
+            if (st.facingYawDeg) {
+                float delta = std::fmod(*st.facingYawDeg - facingYaw, 360.0f);
+                if (delta > 180.0f) delta -= 360.0f;
+                if (delta < -180.0f) delta += 360.0f;
+                facingYaw += delta;
+                // The camera turns with the mover as it does for the turn
+                // keys, unless a mouse button holds it.
+                if (!leftMouseDown && !rightMouseDown) yaw += delta;
+                camera->setRotation(yaw, pitch);
+            }
+            if (st.forward) clickToMoveForward_ = *st.forward;
+            if (!st.active) clickToMoveForward_ = false;
+            clickToMoveTrackAsMove_ = st.trackAsMove;
+            // Stopping a mover that goes forward or back lets its autorun go
+            // too.
+            if (st.stopForward && (wasMovingForward || wasMovingBackward)) {
+                autoRunning = false;
+                clickToMoveForward_ = false;
+            }
+            clickToMoveActive_ = st.active;
         }
     }
 
-    // When the server has rooted the player, suppress all horizontal movement input.
-    const bool movBlocked = movementRooted_;
-    // Auto-follow uses run speed (same as auto-run), not walk speed
-    if (autoFollowMove) autoRunning = true;
-    bool nowForward = !movBlocked && (keyW || mouseAutorun || autoRunning);
-    bool nowBackward = !movBlocked && keyS;
+    // A mover that may not move stops its autorun, and its keys start nothing.
+    const bool movBlocked = movementRooted_ || moverHeld_ || !moverKeysMove_;
+    if (movBlocked) autoRunning = false;
+    // A mover stopped by a cast stays stopped while its keys are held as they
+    // were, counted as it counts them.
+    const bool forwardKeys = keyW || mouseAutorun || autoRunning || clickToMoveForward_;
+    const int forwardCount = int(keyW) + int(mouseAutorun) + int(autoRunning) + int(clickToMoveForward_);
+    forwardBackStopped_ =
+        game::vehicle::forwardBackStopHolds(forwardBackStopped_, forwardCount, int(keyS), moverHeld_);
+    bool nowForward = !movBlocked && !forwardBackStopped_ && forwardKeys;
+    bool nowBackward = !movBlocked && !forwardBackStopped_ && keyS;
     bool nowStrafeLeft = false;
     bool nowStrafeRight = false;
     bool nowTurnLeft = false;
@@ -2948,26 +2569,87 @@ void CameraController::update(float deltaTime) {
         nowStrafeLeft = !movBlocked && (keyA || keyQ);
         nowStrafeRight = !movBlocked && (keyD || keyE);
     }
+    // The mover's flags2 0x1 holds the strafe keys, and 0x2 the jump.
+    if (moverNoStrafe_) nowStrafeLeft = nowStrafeRight = false;
+    if (moverNoJump_) nowJump = false;
+    // Nor a turn or a jump for a held mover.
+    if (moverHeld_) nowTurnLeft = nowTurnRight = nowJump = false;
+    if (!moverKeysTurn_) nowTurnLeft = nowTurnRight = false;
+    if (!moverKeysMove_) nowJump = false;
+    // Rising and sinking are the turn keys' gate's: a dead swimmer's Space and
+    // X move nothing (T541). A root does not hold them there.
+    const bool verticalKeys = !moverHeld_ && moverKeysTurn_;
+    if (!verticalKeys) spaceHeld = false;
+    if (nowJump && thirdPerson && followTarget && moverState_.jumpPressed) {
+        const auto liquid = portLiquidLevelAt(*followTarget);
+        nowJump = moverState_.jumpPressed(liquid ? *liquid - followTarget->z : 0.0f);
+    }
 
     // Keyboard turning updates camera yaw (character follows yaw in renderer).
     // Use server turn rate (rad/s) when set; otherwise fall back to WOW_TURN_SPEED (deg/s).
-    const float activeTurnSpeedDeg = (turnRateOverride_ > 0.0f && turnRateOverride_ < 20.0f
+    const float turnSpeedDeg = (turnRateOverride_ > 0.0f && turnRateOverride_ < 20.0f
                                        && !std::isnan(turnRateOverride_))
                                          ? glm::degrees(turnRateOverride_)
                                          : WOW_TURN_SPEED;
+    // Slower while it moves as well.
+    const float activeTurnSpeedDeg = turnSpeedDeg * (moverState_.turnShare ? moverState_.turnShare() : 1.0f);
+    // A driver's keys turn the vehicle alone; its camera follows the vehicle
+    // camera's chased facing.
+    //
+    // Otherwise the keys turn the character, and the camera only as it is held
+    // to the character. The client keeps the camera's yaw relative to the
+    // facing except while a mouse button holds it in freelook: pressing one
+    // adds the facing to make it a world yaw, letting go takes it off again. So
+    // with no button down a turn carries the camera round with the character,
+    // keeping whatever angle the left button left it at; with the left button
+    // down the camera stays where it was put and the character turns under it.
+    // Setting the facing to the camera's yaw here snapped the character round
+    // to wherever the camera had been orbited the moment a turn key was touched
+    // - that is what the right button does, not the keys.
+    float turnDeg = 0.0f;
     if (nowTurnLeft && !nowTurnRight) {
-        yaw += activeTurnSpeedDeg * deltaTime;
+        turnDeg = activeTurnSpeedDeg * deltaTime;
     } else if (nowTurnRight && !nowTurnLeft) {
-        yaw -= activeTurnSpeedDeg * deltaTime;
+        turnDeg = -activeTurnSpeedDeg * deltaTime;
     }
-    if (nowTurnLeft || nowTurnRight) {
+    if (yawFollowsVehicleCamera_) {
+        facingYaw += turnDeg;
+    } else if (nowTurnLeft || nowTurnRight) {
+        facingYaw += turnDeg;
+        if (!leftMouseDown && !rightMouseDown) yaw += turnDeg;
         camera->setRotation(yaw, pitch);
-        facingYaw = yaw;
+    }
+    // PitchUpStart / PitchDownStart hold 0x400 / 0x800. They pitch a swimming
+    // or flying mover (0x2200000) that may turn and is not mouselooking
+    // (0x2000001), at its pitch rate (pi a second). The
+    // mover's pitch follows the camera here, and the client's camera is brought
+    // to the mover's pitch, so the two pitch together.
+    const int pitchKeys = int(held(kControlPitchUp)) - int(held(kControlPitchDown));
+    const bool pitchKeysPitch = pitchKeys != 0 && !uiWantsKeyboard && !movementSuppressed && !rightMouseDown &&
+                                !moverHeld_ && moverKeysTurn_ && (swimming || isFlightAirborne());
+    nowPitchKeys_ = pitchKeysPitch ? pitchKeys : 0;
+    // The client runs the client also for a mover with movement flags2 0x20 (it
+    // may always pitch - a cannon, a catapult): off the water and the air the
+    // keys hold the aim keys' bits there and the mover pitches (over time to
+    // its row's limit, MovementHandler::setAimKey), not by the camera. The
+    // client asks only that the mover may turn, not that it may move: a rooted
+    // cannon aims too.
+    const bool aimKeysGate = !uiWantsKeyboard && !movementSuppressed && !rightMouseDown && moverKeysTurn_ &&
+                             !swimming && !isFlightAirborne() && moverState_.alwaysPitches &&
+                             moverState_.alwaysPitches();
+    nowAimKeys_ = aimKeysGate ? (int(held(kControlPitchUp)) | (int(held(kControlPitchDown)) << 1)) : 0;
+    if (pitchKeysPitch) {
+        const float pitched = float(pitchKeys) * 180.0f * (moverState_.pitchShare ? moverState_.pitchShare() : 1.0f) *
+                              deltaTime;
+        pitch = glm::clamp(pitch + pitched, pitchLimitMinDeg_, pitchLimitMaxDeg_);
+        if (isFlightAirborne())
+            flightPitchDeg_ = glm::clamp(flightPitchDeg_ + pitched, -90.0f, 90.0f);
+        if (swimming) swimPitchDeg_ = glm::clamp(swimPitchDeg_ + pitched, -90.0f, 90.0f);
+        camera->setRotation(yaw, pitch);
     }
 
     // Tick down gravity suspension timer (used after world entry to prevent
     // falling through WMO floors before collision is loaded)
-    if (entryFloorAnchorTimer_ > 0.0f) entryFloorAnchorTimer_ -= deltaTime;
     if (gravitySuspendTimer_ > 0.0f) {
         gravitySuspendTimer_ -= deltaTime;
     }
@@ -2986,14 +2668,15 @@ void CameraController::update(float deltaTime) {
     // Calculate movement speed based on direction and modifiers
     float speed;
     if (useWoWSpeed) {
-        // Movement speeds (WoW-like: Ctrl walk, default run, backpedal slower)
-        if (nowBackward && !nowForward) {
+        // The ground speed the client picks: the walk speed in walk mode,
+        // backwards or not; else backpedal, else run.
+        if (walkMode_) {
+            speed = (walkSpeedOverride_ > 0.0f && walkSpeedOverride_ < 100.0f && !std::isnan(walkSpeedOverride_))
+                        ? walkSpeedOverride_ : WOW_WALK_SPEED;
+        } else if (nowBackward && !nowForward) {
             speed = (runBackSpeedOverride_ > 0.0f && runBackSpeedOverride_ < 100.0f
                      && !std::isnan(runBackSpeedOverride_))
                         ? runBackSpeedOverride_ : WOW_BACK_SPEED;
-        } else if (walking) {
-            speed = (walkSpeedOverride_ > 0.0f && walkSpeedOverride_ < 100.0f && !std::isnan(walkSpeedOverride_))
-                        ? walkSpeedOverride_ : WOW_WALK_SPEED;
         } else if (runSpeedOverride_ > 0.0f && runSpeedOverride_ < 100.0f && !std::isnan(runSpeedOverride_)) {
             speed = runSpeedOverride_;
         } else {
@@ -3010,15 +2693,6 @@ void CameraController::update(float deltaTime) {
         }
     }
 
-    bool hasMoveInput = nowForward || nowBackward || nowStrafeLeft || nowStrafeRight;
-    if (useWoWSpeed) {
-        // "Sprinting" flag drives run animation/stronger footstep set.
-        // In WoW mode this means running pace (not walk/backpedal), not Shift.
-        runPace = hasMoveInput && !walking && !nowBackward;
-    } else {
-        runPace = hasMoveInput && shiftDown;
-    }
-
     // Get camera axes - project forward onto XY plane for walking
     glm::vec3 forward3D = camera->getForward();
     // In water the camera always steers, moving or turning, the way holding the
@@ -3031,24 +2705,65 @@ void CameraController::update(float deltaTime) {
     // happened to be left. Retail turns the swimmer to the camera and swims
     // them where they look.
     //
+    const bool hasMoveInput = nowForward || nowBackward || nowStrafeLeft || nowStrafeRight;
     // Only while there is movement input. Treading on the spot and orbiting the
     // camera to look around should not spin the character on the water.
     // steering_ is the touch controls saying a finger is dragging the view.
     // On a phone that is what the right mouse button is on a desktop: the
     // character turns to face where the player is looking, so that walking
     // forward goes where the screen points.
-    bool cameraDrivesFacing = rightMouseDown || mouseAutorun || steering_ ||
-                              (swimming && hasMoveInput);
+    // Not a swimmer click-to-move steers: it turns the mover itself.
+    // Nor one that may not be turned: the stunned, the dead, one sitting.
+    const bool mouseSteers = (rightMouseDown || mouseAutorun || steering_) && moverMouseTurns_;
+    bool cameraDrivesFacing =
+        mouseSteers || (swimming && hasMoveInput && !clickToMoveActive_ && moverKeysTurn_);
     // During taxi flights, orientation is controlled by the flight path, not player input
     if (cameraDrivesFacing && !externalFollow_) {
         facingYaw = yaw;
     }
-    float moveYaw = cameraDrivesFacing ? yaw : facingYaw;
-    if (intoxication_ > 0.34f) {
-        // Drunk and smashed characters weave while trying to walk. Keep facing
-        // authoritative; only the travel direction stumbles side to side.
-        moveYaw += std::sin(intoxicationTime_ * 2.1f) * 11.0f * intoxication_;
+    // The follow smoothing, decided as the controls change: moving, strafing or
+    // turning swings the camera back behind the character, standing still
+    // leaves it be.
+    {
+        // Click-to-move's own going is not the keys' Move: its controls
+        // (0x1e00000) make the Track state. The client reads Track as Move for
+        // a follow (kind 3) with autoInteract off.
+        const bool keyedForward = nowForward && (keyW || mouseAutorun || autoRunning);
+        const bool followMove = clickToMoveActive_ && clickToMoveTrackAsMove_;
+        const bool move = keyedForward || nowBackward || autoRunning || mouseAutorun || followMove;
+        const bool strafe = nowStrafeLeft || nowStrafeRight;
+        const bool turnKeys = nowTurnLeft || nowTurnRight;
+        const bool track = clickToMoveActive_ && !clickToMoveTrackAsMove_;
+        const uint32_t controls = (move ? 1u : 0u) | (strafe ? 2u : 0u) | (turnKeys ? 4u : 0u) |
+                                  (leftMouseDown ? 8u : 0u) | (rightMouseDown ? 16u : 0u) | (track ? 32u : 0u);
+        if (controls != followSmoothControls_) {
+            followSmoothControls_ = controls;
+            if (thirdPerson && !externalFollow_ && !yawFollowsVehicleCamera_)
+                startFollowSmoothing(camera_smooth::stateFor(move, strafe, turnKeys, rightMouseDown, track),
+                                     swimming || isFlightAirborne(), track);
+        }
+        // Carried by a server spline, the Fear state (followServerSpline). When
+        // the spline lets go, the controls' state is planned again; standing
+        // still, the eases stop where they are.
+        const bool fearNow = thirdPerson && serverMoved_ && !yawFollowsVehicleCamera_;
+        if (fearNow) {
+            followServerSpline();
+        } else if (fearPlanned_) {
+            fearPlanned_ = false;
+            if (thirdPerson)
+                startFollowSmoothing(camera_smooth::stateFor(move, strafe, turnKeys, rightMouseDown, track),
+                                     swimming || isFlightAirborne(), track);
+        }
     }
+    // Drunk, its facing sways while a movement key is down, and the camera that steers it
+    // with it - but for one the turn keys turn.
+    if (intoxication_ > 0.0f && hasMoveInput && !movementRooted_ && (cameraDrivesFacing || !(nowTurnLeft || nowTurnRight))) {
+        const float sway = glm::degrees(drunkSway(static_cast<double>(intoxicationTime_) * 1000.0, intoxication_)) *
+                           deltaTime * kDrunkUpdatesPerSecond;
+        facingYaw += sway;
+        if (cameraDrivesFacing) yaw += sway;
+    }
+    const float moveYaw = cameraDrivesFacing ? yaw : facingYaw;
     float moveYawRad = glm::radians(moveYaw);
     glm::vec3 forward(std::cos(moveYawRad), std::sin(moveYawRad), 0.0f);
     glm::vec3 right(-std::sin(moveYawRad), std::cos(moveYawRad), 0.0f);
@@ -3061,22 +2776,50 @@ void CameraController::update(float deltaTime) {
     if (cameraDrivesFacing && !externalFollow_) {
         const float len = glm::length(forward3D);
         if (len > 1e-4f) {
-            flightPitchDeg_ = glm::degrees(std::asin(std::clamp(forward3D.z / len, -1.0f, 1.0f)));
+            flightPitchDeg_ = std::clamp(
+                glm::degrees(std::asin(std::clamp(forward3D.z / len, -1.0f, 1.0f))) + tiltUpDegrees(), -90.0f, 90.0f);
         }
     }
+    // Not "swimming and moving", which turns the facing here: the pitch
+    // follows the camera only while the camera steers.
+    if (mouseSteers && !externalFollow_) {
+        const float len = glm::length(forward3D);
+        if (len > 1e-4f)
+            swimPitchDeg_ = std::clamp(
+                glm::degrees(std::asin(std::clamp(forward3D.z / len, -1.0f, 1.0f))) + tiltUpDegrees(), -90.0f, 90.0f);
+    }
     if (!isFlightAirborne()) flightPitchDeg_ = 0.0f;
+    // A swimmer's pitch is the unit's, as a flyer's is: it follows the camera
+    // only while the camera steers, and the pitch keys move it; swimming
+    // forward with the keyboard under a camera that only looks around goes
+    // level, not where the camera looks. Stopping swimming levels it.
+    if (!swimming) swimPitchDeg_ = 0.0f;
+    const float swimPitchRad = glm::radians(swimPitchDeg_);
+    const glm::vec3 swimForward3D(std::cos(moveYawRad) * std::cos(swimPitchRad),
+                                  std::sin(moveYawRad) * std::cos(swimPitchRad),
+                                  std::sin(swimPitchRad));
     const float flightPitchRad = glm::radians(flightPitchDeg_);
     const glm::vec3 flightForward(std::cos(moveYawRad) * std::cos(flightPitchRad),
                                   std::sin(moveYawRad) * std::cos(flightPitchRad),
                                   std::sin(flightPitchRad));
 
-    // Retain short taps/wheel pulses for sitting; diving still needs held input.
+    // X is SitStandOrDescendStart's key: it holds descend, and out of flight -
+    // the mover's 0x2000000 - it stands a sitting character up or sits a
+    // standing one. The sit is refused moving, swimming or falling (flags
+    // 0x2e0100f); mounted, as before.
     bool prevSitting = sitting;
-    bool xDown = bindings.isCommandDown("SITORSTAND");
-    if (bindings.isCommandPressed("SITORSTAND") && !mounted_ && !swimming) {
-        sitting = !sitting;
+    const bool xKey = !uiWantsKeyboard && input.isKeyPressed(SDL_SCANCODE_X);
+    const bool xDown = descendDown && verticalKeys;
+    const bool sitStandPress = (xKey && !xKeyWasDown) || std::exchange(bindingSitStand_, false);
+    const bool idleSit = std::exchange(sitDownAsked_, false) && !sitting;
+    if ((sitStandPress || idleSit) && !isFlightAirborne()) {
+        const bool moving = nowForward || nowBackward || nowStrafeLeft || nowStrafeRight ||
+                            nowTurnLeft || nowTurnRight;
+        if (sitting) sitting = false;
+        else if (!mounted_ && !swimming && grounded && !moving) sitting = true;
     }
     if (mounted_) sitting = false;
+    xKeyWasDown = xKey;
 
     // Stand up on any movement input or jump while sitting (WoW behaviour)
     //
@@ -3086,15 +2829,14 @@ void CameraController::update(float deltaTime) {
     // there was no way to move with the mouse at all: the input that would
     // have stood the character up was the one input that could not.
     if (sitting && !movementSuppressed) {
-        const bool anyMoveKey = bindings.isCommandDown("MOVEFORWARD") ||
-            bindings.isCommandDown("MOVEBACKWARD") || bindings.isCommandDown("TURNLEFT") ||
-            bindings.isCommandDown("TURNRIGHT") || bindings.isCommandDown("STRAFELEFT") ||
-            bindings.isCommandDown("STRAFERIGHT") || bindings.isCommandDown("JUMP");
+        const bool anyMoveKey = wDown || sDown || aDown || dDown || qDown || eDown || ascendDown;
+        const bool anyArrow = upDown || downDown || leftDown || rightDown;
         // Not gated on uiWantsKeyboard, which is a different question, and not
         // on the interface wanting the mouse either: both flags are already
         // cleared at the press when it did.
         const bool mouseWalk = leftMouseDown && rightMouseDown;
-        if (anyMoveKey || mouseWalk) sitting = false;
+        // A click-to-move stands the player as it starts.
+        if (anyMoveKey || anyArrow || mouseWalk || clickToMoveActive_) sitting = false;
     }
 
     // Notify server when the player stands up via local input
@@ -3135,6 +2877,7 @@ void CameraController::update(float deltaTime) {
     f.forward = forward;
     f.right = right;
     f.forward3D = forward3D;
+    f.swimForward3D = swimForward3D;
     f.flightForward = flightForward;
     f.movement = movement;
     f.nowForward = nowForward;
@@ -3146,7 +2889,7 @@ void CameraController::update(float deltaTime) {
     f.nowJump = nowJump;
     f.spaceHeld = spaceHeld;
     f.xDown = xDown;
-    f.uiWantsKeyboard = uiWantsKeyboard;
+    f.noAscendDescend = moverNoStrafe_;
 
     // Two cameras: one orbits a character and moves it, one flies itself.
     if (thirdPerson && followTarget) {
@@ -3203,43 +2946,93 @@ void CameraController::update(float deltaTime) {
         // Jump. Not in flight, where space climbs - and where grounded is held
         // true only to keep the fall-damage checks quiet, so every press sent
         // the server a jump from mid-air.
-        if (nowJump && !wasJumping && grounded && !isFlightAirborne()) {
+        //
+        // Nor only when the fall checks here call the feet grounded: on a lift
+        // running down at 27 yd/s the deck drops away from them between the
+        // application's placements, and a jump there went out as no jump at
+        // all. The server then measured the fall from the last place it had
+        // been told of - the top of the shaft, where the rider boarded - to
+        // the landing at the bottom, and killed the player. The client never
+        // marks a passenger standing on its transport as falling, so it jumps
+        // from the deck with MSG_MOVE_JUMP (fall time 0, its height now) and
+        // the server measures from there.
+        //
+        // And for the jump the physics above started this frame: it leaves the
+        // ground in the same update (grounded false), so asking grounded here
+        // sent no MSG_MOVE_JUMP for a jump from level ground at all - the
+        // server heard of it only from the heartbeats, and the client's jump
+        // never went out.
+        if (!isFlightAirborne() && jumpStarted_) {
             movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_JUMP));
         }
+        jumpStarted_ = false;
+    }
 
-        // Fall landing, for a fall that actually happened.
-        //
-        // A bump at riding speed breaks ground contact for a frame, and the
-        // frame after it this read as a landing: the packet went out, and
-        // every client in range played the landing animation on the mount.
-        // Crossing open ground did that several times a second, which is what
-        // other players see as a mount behaving erratically.
-        //
-        // Long enough to be a fall rather than a step. Well under the shortest
-        // real drop - a jump is airborne for about a second - so nothing a
-        // player would call a fall is lost.
-        constexpr float kFallReportSeconds = 0.15f;
-        if (wasFalling && grounded && airborneSeconds_ >= kFallReportSeconds) {
-            movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_FALL_LAND));
+    // The pitch keys' way: MSG_MOVE_START_PITCH_UP or _DOWN as the mover starts
+    // pitching that way, MSG_MOVE_STOP_PITCH as it stops.
+    if (movementCallback && nowPitchKeys_ != wasPitchKeys_) {
+        if (wasPitchKeys_ != 0) movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_STOP_PITCH));
+        if (nowPitchKeys_ > 0) movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_START_PITCH_UP));
+        if (nowPitchKeys_ < 0) movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_START_PITCH_DOWN));
+    }
+    wasPitchKeys_ = nowPitchKeys_;
+    // The aim keys' bits as they are held and let go.
+    if (moverState_.aimKey && nowAimKeys_ != wasAimKeys_) {
+        for (const int bit : {1, 2}) {
+            if ((nowAimKeys_ & bit) != (wasAimKeys_ & bit)) moverState_.aimKey(bit == 1, (nowAimKeys_ & bit) != 0);
         }
     }
+    wasAimKeys_ = nowAimKeys_;
 
     // Swimming state transitions
     if (movementCallback) {
-        if (swimming && !wasSwimming) {
+        if (swimJumpPending_) {
+            // Out of the water by a jump: the client sends the jump alone, its
+            // flags without SWIMMING. A rise begun this very frame went out
+            // first: the key starts the ascent and tells the server before the
+            // swim step meets the surface with it. One that fell back in and
+            // out again in this frame swam there for the client, which asks after
+            // the move: its START_SWIM goes out first (T635).
+            if (swimStartBeforeJump(moverStep())) {
+                movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_START_SWIM));
+            }
+            // The rise only for a swimmer of the frames before: a key held
+            // as it fell in was pressed out of the water.
+            if (wasSwimming && spaceHeld && !wasAscending_ && !moverNoStrafe_) {
+                movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_START_ASCEND));
+            }
+            movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_JUMP));
+        } else if (const SwimChange swim = swimChange(moverStep()); swim == SwimChange::Starts) {
             movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_START_SWIM));
-        } else if (!swimming && wasSwimming) {
+        } else if (swim == SwimChange::Stops) {
             movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_STOP_SWIM));
+            // Out of the water: the rise and the dive went with swimming (+0x44
+            // & 0xff1fff3f), on the STOP_SWIM itself, and nothing follows it -
+            // a STOP_ASCEND after it told the server of a rise it had already
+            // ended.
+            wasAscending_ = false;
+            wasDescending_ = false;
         }
     }
 
-    // Flight ascend/descend transitions (Space = ascend, X = descend while mounted+flying)
+    // Ascend/descend transitions: Space climbs and X sinks while flying - X
+    // only mounted - and while swimming. The client starts and stops them for a
+    // mover swimming or flying, so a swimmer going up or down tells the server
+    // as a flyer does: MSG_MOVE_START_ASCEND, _START_DESCEND, _STOP_ASCEND.
     if (movementCallback && !externalFollow_) {
+        // Out of the water by a jump this frame: the fall's start cleared
+        // ascending with swimming, and nothing follows it.
+        if (swimJumpPending_) {
+            wasAscending_ = false;
+            wasDescending_ = false;
+        }
         const bool airborne = isFlightAirborne();
-        const bool nowAscending = airborne && spaceHeld;
-        const bool nowDescending = airborne && xDown && mounted_;
+        const bool vertical = airborne || (swimming && !swimJumpPending_);
+        const bool nowAscending = vertical && spaceHeld && !moverNoStrafe_;
+        const bool nowDescending = vertical && !nowAscending && xDown && (mounted_ || swimming) &&
+                                   !moverNoStrafe_;
 
-        if (airborne) {
+        if (vertical) {
             if (nowAscending && !wasAscending_) {
                 movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_START_ASCEND));
             } else if (!nowAscending && wasAscending_) {
@@ -3252,7 +3045,7 @@ void CameraController::update(float deltaTime) {
                 movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_STOP_ASCEND));
             }
         } else {
-            // Left flight mode: clear any lingering vertical movement states
+            // Out of the air and the water: clear any lingering vertical movement states
             if (wasAscending_) {
                 movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_STOP_ASCEND));
             } else if (wasDescending_) {
@@ -3263,8 +3056,14 @@ void CameraController::update(float deltaTime) {
         wasDescending_ = nowDescending;
     }
 
+    // Last, on what the packets before it made of the flags: a swim's stop is a
+    // fall's start, which its next step lands.
+    airborneSeconds_ = grounded || swimming || isFlightAirborne() ? 0.0f : (airborneSeconds_ + deltaTime);
+    tellFall();
+
     // Update previous-frame state
     wasSwimming = swimming;
+    swimJumpPending_ = false;
     wasMovingForward = nowForward;
     wasMovingBackward = nowBackward;
     wasStrafingLeft = nowStrafeLeft;
@@ -3277,43 +3076,38 @@ void CameraController::update(float deltaTime) {
     turningRightActive = nowTurnRight;
     wasTurningLeft = nowTurnLeft;
     wasTurningRight = nowTurnRight;
-    wasJumping = nowJump;
-    wasFalling = !grounded && verticalVelocity <= 0.0f;
-    // Counted while airborne and zeroed the moment the ground is back, so the
-    // landing test above reads the length of the fall that just ended.
-    airborneSeconds_ = grounded ? 0.0f : (airborneSeconds_ + deltaTime);
-
     // R key is now handled above with chat safeguard (WantTextInput check)
 
-    // Camera shake (SMSG_CAMERA_SHAKE): apply sinusoidal offset to final camera position.
-    if (shakeElapsed_ < shakeDuration_) {
-        shakeElapsed_ += deltaTime;
-        float t = shakeElapsed_ / shakeDuration_;
-        // Envelope: fade out over the last 30% of shake duration
-        float envelope = (t < 0.7f) ? 1.0f : (1.0f - (t - 0.7f) / 0.3f);
-        float theta = shakeElapsed_ * shakeFrequency_ * core::coords::TWO_PI;
-        glm::vec3 offset(
-            shakeMagnitude_ * envelope * std::sin(theta),
-            shakeMagnitude_ * envelope * std::cos(theta * 1.3f),
-            shakeMagnitude_ * envelope * std::sin(theta * 0.7f) * 0.5f
-        );
-        if (camera) {
-            camera->setPosition(camera->getPosition() + offset);
-        }
+    // The camera's shakes move it, the strongest in each direction as the
+    // camera's distance fades it, along the character's facing.
+    shakeClock_ += deltaTime;
+    if (!shakes_.empty() && camera) {
+        const glm::vec3 offset = camera_shake::offset(shakes_, shakeClock_, camera->getPosition(),
+                                                      glm::radians(facingYaw));
+        camera->setPosition(camera->getPosition() + offset * shakeScale_);
     }
+}
 
-    // Scaled by the same setting as the shake above, because it is the same
-    // thing from the player's side: the view moving without being asked to.
-    //
-    // The stumble in the travel direction is deliberately not scaled with it.
-    // That one is what being drunk does to the character rather than to the
-    // picture, and turning it off would be an advantage rather than a comfort.
-    if (intoxication_ > 0.0f && camera) {
-        const float swayYaw = std::sin(intoxicationTime_ * 1.35f) * 2.5f * intoxication_ * shakeScale_;
-        const float swayPitch = std::sin(intoxicationTime_ * 1.8f + 0.7f) * 1.6f * intoxication_ * shakeScale_;
-        camera->setRotation(yaw + swayYaw,
-                            glm::clamp(pitch + swayPitch, MIN_PITCH, MAX_PITCH));
-    }
+/// The client's aspect pair, as multipliers rather than as divisors.
+///
+/// The client divides the two mouse deltas by `p/√(p²+1)` and
+/// `1/√(p²+1)` before the gains are applied, with `p` the resolution's ratio -
+/// 4/3 unless `widescreen` says otherwise. Carrying the division across to the
+/// gains gives these two multipliers, which is why the client's pitch turns
+/// *faster* than its yaw on a wide picture and slower on a square one, at the
+/// same registered 180 and 90.
+float CameraController::getMouseSensitivity() const {
+    const float aspect = camera ? camera->getAspectRatio() : 0.0f;
+    if (!(aspect > 0.0f)) return mouseSensitivity;
+    const float root = std::sqrt(aspect * aspect + 1.0f);
+    return mouseSensitivity * (root / aspect);
+}
+
+/// The pitch half of the pair above: multiplied by √(p²+1) instead.
+float CameraController::getMousePitchSensitivity() const {
+    const float aspect = camera ? camera->getAspectRatio() : 0.0f;
+    if (!(aspect > 0.0f)) return mousePitchSensitivity;
+    return mousePitchSensitivity * std::sqrt(aspect * aspect + 1.0f);
 }
 
 void CameraController::processMouseMotion(const SDL_MouseMotionEvent& event) {
@@ -3347,21 +3141,187 @@ void CameraController::processMouseMotion(const SDL_MouseMotionEvent& event) {
         rotateArmed_ = true;  // past the dead-zone: this is a deliberate drag
     }
 
-    // Directly update stored yaw/pitch (no lossy forward-vector derivation)
-    yaw -= event.xrel * mouseSensitivity;
+    // Directly update stored yaw/pitch (no lossy forward-vector derivation).
     // SDL yrel > 0 = mouse moved DOWN. In WoW, mouse-down = look down = pitch decreases.
     // invertMouse flips to flight-sim style (mouse-down = look up).
-    float invert = invertMouse ? 1.0f : -1.0f;
-    pitch += event.yrel * mouseSensitivity * invert;
+    const float invert = invertMouse ? 1.0f : -1.0f;
+    // Yaw has its own switch and its own cvar (mouseInvertYaw), signed at the
+    // same place the pitch is. Only here: the controller's other look caller,
+    // applyLookDelta, is the pad, the touch screen and the headset, and each of
+    // those names its own axes before asking for the turn.
+    const float invertY = invertYaw ? 1.0f : -1.0f;
+    // Each axis on its own gain, the picture's ratio inside both.
+    float pitchDown = event.yrel * getMousePitchSensitivity();
+    if (isMouseSteering()) {
+        // Steering, the view's move also aims the vehicle moved, or - the
+        // client's code - the pitch's step goes to the aim alone and the camera
+        // keeps its pitch.
+        steerLook_.moved = true;
+        if (mousePitchesVehicle_) {
+            steerLook_.downStep += glm::radians(pitchDown * -invert);
+            pitchDown = 0.0f;
+        }
+    }
+    mouseLook(event.xrel * getMouseSensitivity() * invertY, pitchDown, -invert);
+}
 
-    // WoW-style pitch limits: can look almost straight down, limited upward
-    pitch = glm::clamp(pitch, MIN_PITCH, MAX_PITCH);
+void CameraController::mouseLook(float yawDegrees, float pitchDownDegrees, float sign) {
+    smart_pivot::Limits limits = pivotLimits_;
+    limits.lowest = -glm::radians(pitchLimitMaxDeg_);
+    pivotStanding_.pitch = -glm::radians(pitch);
+    const auto pitched = smartPivot_.turn({glm::radians(yawDegrees), glm::radians(pitchDownDegrees), sign},
+                                          smart_pivot::mayTilt(pivotStanding_), pivotStanding_.pitch, limits,
+                                          cameraClockMs_);
+    lookBy(yawDegrees, pitched ? -glm::degrees(*pitched) : 0.0f);
+}
 
-    camera->setRotation(yaw, pitch);
+void CameraController::startViewMove(int direction, float speed, float rate) {
+    if (direction < 0 || direction >= 6) return;
+    auto& m = viewMoves_[static_cast<size_t>(direction)];
+    if (!m.started) {
+        m.started = true;
+        m.from = cameraClockMs_;
+    }
+    m.speed = speed;
+    m.rate = rate;
+    m.ends = 0;  // held until its Stop
+}
+
+void CameraController::stopViewMove(int direction) {
+    if (direction < 0 || direction >= 6) return;
+    auto& m = viewMoves_[static_cast<size_t>(direction)];
+    if (!m.started) return;
+    m.until = cameraClockMs_;
+    m.stopped = true;
+}
+
+void CameraController::stepViewMoves() {
+    for (int d = 0; d < 6; ++d) {
+        auto& m = viewMoves_[static_cast<size_t>(d)];
+        if (!m.started) continue;
+        // A timed one past its end stops there.
+        if (!m.stopped && m.ends != 0 &&
+            static_cast<int32_t>(cameraClockMs_ - m.ends) >= 0) {
+            m.until = m.ends;
+            m.stopped = true;
+        }
+        int32_t ms = 0;
+        if (!m.stopped) {
+            ms = static_cast<int32_t>(cameraClockMs_ - m.from);
+            if (ms < 0) continue;
+            m.from = cameraClockMs_;
+        } else {
+            ms = std::max(0, static_cast<int32_t>(m.until - m.from));
+            m.started = false;
+            m.stopped = false;
+            m.ends = 0;
+        }
+        const float amount = static_cast<float>(ms) * m.rate * m.speed * 0.001f;
+        // In and out move where the distance goes, held to the wheel's
+        // limits; left and right turn the yaw; up and down the pitch, up
+        // raising the camera (this client's pitch the other way round).
+        switch (d) {
+            case 0: zoomBy(amount); break;
+            case 1: zoomBy(-amount); break;
+            case 2: lookBy(amount, 0.0f); break;
+            case 3: lookBy(-amount, 0.0f); break;
+            case 4: lookBy(0.0f, -amount); break;
+            case 5: lookBy(0.0f, amount); break;
+            default: break;
+        }
+    }
+}
+
+void CameraController::followServerSpline() {
+    // Carried by a server spline - feared, charmed, charging (Fear,
+    // camera_smooth::stateFor): the client asks the client again every frame,
+    // and the ease to behind the character starts afresh, after its 0.4 s,
+    // whenever the way it faces changes - a fleeing character's every turn -
+    // and is otherwise left to run. The camera holds its own yaw meanwhile
+    // rather than turning with the facing.
+    const bool held = leftMouseDown || rightMouseDown;
+    if (held || !camera_smooth::fearPlansAgain(fearPlanned_, facingYaw, fearFacing_)) return;
+    fearFacing_ = facingYaw;
+    fearPlanned_ = true;
+    viewYaw_.startMs = viewYaw_.endMs;
+    startFollowSmoothing(camera_smooth::State::Fear, swimming || isFlightAirborne(), true);
+}
+
+void CameraController::startFollowSmoothing(camera_smooth::State state, bool pitchFree, bool trackOrFear) {
+    // Not with the camera let go sticky, nor on a view saved away from its
+    // default: the client then sets nothing going.
+    if (stickyCamera_ || !viewAllowsFollowSmoothing_) return;
+    // Under cameraSmoothStyle, or cameraSmoothTrackingStyle while click-to-move
+    // tracks or a spline carries. The eases are the view's own (+0x25c..+0x26c
+    // yaw, +0x22c..+0x23c pitch), as in the client, where a view blend and this
+    // share them.
+    const float fromFacing = std::remainder(yaw - facingYaw, 360.0f);
+    const int style = camera_smooth::styleFor(trackOrFear, smoothStyle_, smoothTrackingStyle_);
+    const camera_smooth::Plan plan =
+        camera_smooth::plan(state, fromFacing, -pitch, leftMouseDown || rightMouseDown, pitchFree, style);
+    // A factor of 0 stops an ease where it is.
+    if (plan.stopYaw) viewYaw_.startMs = viewYaw_.endMs;
+    if (plan.stopPitch) viewPitch_.startMs = viewPitch_.endMs;
+    // After the state's delay (Fear's 0.4 s), then over the plan's time.
+    const uint32_t start = cameraClockMs_ + static_cast<uint32_t>(plan.delay * 1000.0f);
+    const uint32_t end = start + static_cast<uint32_t>(plan.seconds * 1000.0f);
+    // One already easing to the same place is left to finish.
+    if (plan.easeYaw && !(viewYaw_.easing() &&
+                          std::fabs(viewYaw_.to - plan.yawTo) < camera_smooth::kAtRest)) {
+        viewYaw_.startMs = viewYaw_.endMs;
+        viewYaw_.value = fromFacing;
+        viewYawApplied_ = fromFacing;
+        viewYaw_.set(plan.yawTo, start, end);
+    }
+    const float pitchTo = -plan.pitchTo;
+    if (plan.easePitch && !(viewPitch_.easing() &&
+                            std::fabs(viewPitch_.to - pitchTo) < camera_smooth::kAtRest)) {
+        viewPitch_.startMs = viewPitch_.endMs;
+        viewPitch_.value = pitch;
+        viewPitch_.set(pitchTo, start, end);
+    }
+    viewBlending_ = viewDistance_.easing() || viewPitch_.easing() || viewYaw_.easing();
+}
+
+void CameraController::faceInFlight(float yawDegrees) {
+    turnWithVehicle(std::remainder(yawDegrees - facingYaw, 360.0f));
+    setFacingYaw(yawDegrees);
+}
+
+void CameraController::setOnFlight(bool onFlight) {
+    if (onFlight && !onFlight_) {
+        const float from = std::remainder(yaw - facingYaw, 360.0f);
+        const bool easingThere = viewYaw_.easing() && std::fabs(viewYaw_.to) < camera_smooth::kAtRest;
+        if (std::fabs(from) >= camera_smooth::kAtRest && !easingThere) {
+            viewYaw_.startMs = viewYaw_.endMs;
+            viewYaw_.value = from;
+            viewYawApplied_ = from;
+            viewYaw_.set(0.0f, cameraClockMs_,
+                         cameraClockMs_ + static_cast<uint32_t>(std::fabs(from) / camera_smooth::kYawSpeed * 1000.0f));
+            viewBlending_ = viewDistance_.easing() || viewPitch_.easing() || viewYaw_.easing();
+        }
+    }
+    onFlight_ = onFlight;
+}
+
+void CameraController::lookBy(float yawDegrees, float pitchDegrees) {
+    viewMovedByPlayer_ = true;
+    // The yaw being eased to turns with the camera. The ease is applied to the
+    // yaw as it changes, so the turn is kept as it is.
+    yaw += yawDegrees;
+    // Where the pitch eases from and to move with it, each held to the limits,
+    // and the ease goes on from there. WoW-style pitch limits: can look almost
+    // straight down, limited upward
+    pitch = glm::clamp(pitch + pitchDegrees, pitchLimitMinDeg_, pitchLimitMaxDeg_);
+    if (viewPitch_.easing()) {
+        viewPitch_.shift(pitchDegrees, pitchLimitMinDeg_, pitchLimitMaxDeg_);
+        pitch = viewPitch_.value;
+    }
+    if (camera) camera->setRotation(yaw, pitch);
 }
 
 void CameraController::processMouseButton(const SDL_MouseButtonEvent& event) {
-    if (!enabled && event.down) {
+    if (!enabled) {
         return;
     }
 
@@ -3374,14 +3334,32 @@ void CameraController::processMouseButton(const SDL_MouseButtonEvent& event) {
 
     if (event.button == SDL_BUTTON_LEFT) {
         leftMouseDown = (event.down) && !uiWantsMouse;
+        if (!event.down) releasedByLeft_ = true;
         if (event.down && event.clicks >= 2) {
             autoRunning = false;
         }
     }
     if (event.button == SDL_BUTTON_RIGHT) {
         rightMouseDown = (event.down) && !uiWantsMouse;
+        if (!event.down) releasedByLeft_ = false;
     }
+    updateMouseCapture();
+}
 
+void CameraController::setBindingControl(uint32_t bit, bool held) {
+    if (held) bindingControls_ |= bit; else bindingControls_ &= ~bit;
+    // The mouse's controls are the buttons' own, so the binding's stop lets go
+    // of a button held as well.
+    if (!(bit & (kControlMouselook | kControlLeftMouse))) return;
+    if (bit & kControlMouselook) rightMouseDown = held;
+    if (bit & kControlLeftMouse) leftMouseDown = held;
+    const bool wasCaptured = mouseButtonDown;
+    updateMouseCapture();
+    // No click to tell from a drag: the view turns from the first motion.
+    if (held && !wasCaptured) rotateArmed_ = true;
+}
+
+void CameraController::updateMouseCapture() {
     bool anyDown = leftMouseDown || rightMouseDown;
     if (anyDown && !mouseButtonDown) {
         // SDL3 captures per window rather than globally. The focused window is the one the player is pointing at, and relative mode means nothing for any other - so that is the one to ask.
@@ -3394,10 +3372,18 @@ void CameraController::processMouseButton(const SDL_MouseButtonEvent& event) {
         SDL_GetRelativeMouseState(nullptr, nullptr);
         // Arm the rotation dead-zone fresh for this press.
         rotateArmed_ = false;
+        // Freelook begins: the yaw and pitch eases end where they are - a
+        // follow swing, or a view's blend - and the mouse has the camera.
+        viewYaw_.startMs = viewYaw_.endMs;
+        viewPitch_.startMs = viewPitch_.endMs;
         dragOffsetX_ = 0.0f;
         dragOffsetY_ = 0.0f;
     } else if (!anyDown && mouseButtonDown) {
         SDL_SetWindowRelativeMouseMode(SDL_GetKeyboardFocus(), false);
+        // The last button off the camera: let go by the left one with
+        // STICKYCAMERA held, it stays where it was put - no follow smoothing -
+        // until a plain release.
+        stickyCamera_ = releasedByLeft_ && stickyCameraProbe_ && stickyCameraProbe_();
         rotateArmed_ = false;
     }
     mouseButtonDown = anyDown;
@@ -3414,14 +3400,6 @@ void CameraController::releaseMouseCapture() {
     SDL_ShowCursor();
 }
 
-void CameraController::resetAngles() {
-    if (!camera) return;
-    yaw = defaultYaw;
-    facingYaw = defaultYaw;
-    pitch = defaultPitch;
-    camera->setRotation(yaw, pitch);
-}
-
 void CameraController::reset() {
     if (!camera) {
         return;
@@ -3430,13 +3408,16 @@ void CameraController::reset() {
     yaw = defaultYaw;
     facingYaw = defaultYaw;
     pitch = defaultPitch;
+    smartPivot_.reset();
     verticalVelocity = 0.0f;
     grounded = true;
+    // Entering the world, the player's unit falls from where it is put unless
+    // it moves (portMove).
+    portPlacedFall_ = true;
+    jumpLocked_ = false;
     swimming = false;
     sitting = false;
     autoRunning = false;
-    noGroundTimer_ = 0.0f;
-    autoUnstuckFired_ = false;
 
     // Clear edge-state so movement packets can re-start cleanly after respawn.
     wasMovingForward = false;
@@ -3445,8 +3426,6 @@ void CameraController::reset() {
     wasStrafingRight = false;
     wasTurningLeft = false;
     wasTurningRight = false;
-    wasJumping = false;
-    wasFalling = false;
     wasSwimming = false;
     moveForwardActive = false;
     moveBackwardActive = false;
@@ -3484,12 +3463,28 @@ void CameraController::reset() {
     // position when no WMO floor is found (e.g. WMO not loaded yet in cities).
     // This prevents spawning under WMO cities like Stormwind.
     if (onlineMode) {
-        auto h = evalFloorAt(spawnPos.x, spawnPos.y, spawnPos.z);
-        if (h && std::abs(*h - spawnPos.z) < 16.0f) {
-            spawnPos.z = *h + 0.05f;
-        }
+        // The floor at or just under the server's position, as for any
+        // teleport (movement::teleportLandingFloor). Probing from above the
+        // terrain instead found a storey or heightfield overhead first: in the
+        // Goldshire inn's cellar (50.16) the ground over it (56.45) and the
+        // hall floor (55.99) were both "within 16 yards" and the higher won.
+        const float serverZ = spawnPos.z;
+        const float probeZ = serverZ + movement::kTeleportFloorReachUp;
+        // Asked where the player will stand, not where the collision focus
+        // was left: after a map change it still sat on the old map's
+        // position, every building here was outside it, and Darnassus'
+        // terrace was not found under the feet.
+        if (wmoRenderer) wmoRenderer->setCollisionFocus(spawnPos, 120.0f);
+        if (m2Renderer) m2Renderer->setCollisionFocus(spawnPos, 120.0f);
+        std::optional<float> terrainH, wmoH, m2H;
+        if (terrainManager) terrainH = terrainManager->getHeightAt(spawnPos.x, spawnPos.y);
+        if (wmoRenderer) wmoH = wmoRenderer->getFloorHeight(spawnPos.x, spawnPos.y, probeZ, nullptr, serverZ);
+        if (m2Renderer && !externalFollow_) m2H = m2Renderer->getFloorHeight(spawnPos.x, spawnPos.y, probeZ);
+        // On it: over it by a hair, the player fell to it from there, and a
+        // heartbeat with FALLING and a landing went out after every arrival.
+        if (auto h = movement::teleportLandingFloor({terrainH, wmoH, m2H}, serverZ)) spawnPos.z = *h;
         // else: keep server Z as-is
-        lastGroundZ = spawnPos.z - 0.05f;
+        lastGroundZ = spawnPos.z;
 
         camera->setRotation(yaw, pitch);
         glm::vec3 forward3D = camera->getForward();
@@ -3498,15 +3493,16 @@ void CameraController::reset() {
             *followTarget = spawnPos;
             currentDistance = userTargetDistance;
             collisionDistance = currentDistance;
-            float mountedOffset = mounted_ ? mountHeightOffset_ : 0.0f;
-            glm::vec3 pivot = spawnPos + glm::vec3(0.0f, 0.0f, followedPivotHeight() + mountedOffset);
+            // Placed anew: the next height is taken at once, as the client's
+            // new target takes its first.
+            pivotEase_.placed = false;
+            pullInEase_.running = false;
+            glm::vec3 pivot = spawnPos + glm::vec3(0.0f, 0.0f, currentPivotHeight());
             glm::vec3 camDir = -forward3D;
             glm::vec3 camPos = pivot + camDir * currentDistance;
-            smoothedCamPos = camPos;
             camera->setPosition(camPos);
         } else {
             spawnPos.z += eyeHeight;
-            smoothedCamPos = spawnPos;
             camera->setPosition(spawnPos);
         }
 
@@ -3639,36 +3635,54 @@ void CameraController::reset() {
 
         currentDistance = userTargetDistance;
         collisionDistance = currentDistance;
+        // Placed anew: the next height is taken at once, as the client's new
+        // target takes its first.
+        pivotEase_.placed = false;
+        pullInEase_.running = false;
 
-        float mountedOffset = mounted_ ? mountHeightOffset_ : 0.0f;
-        glm::vec3 pivot = spawnPos + glm::vec3(0.0f, 0.0f, followedPivotHeight() + mountedOffset);
+        glm::vec3 pivot = spawnPos + glm::vec3(0.0f, 0.0f, currentPivotHeight());
         glm::vec3 camDir = -forward3D;
         glm::vec3 camPos = pivot + camDir * currentDistance;
-        smoothedCamPos = camPos;
         camera->setPosition(camPos);
     } else {
         // Free-fly mode keeps camera eye-height above ground.
         if (foundBest) {
             spawnPos.z += eyeHeight;
         }
-        smoothedCamPos = spawnPos;
         camera->setPosition(spawnPos);
     }
 
     LOG_INFO("Camera reset to default position");
 }
 
-void CameraController::teleportTo(const glm::vec3& pos) {
+void CameraController::teleportTo(const glm::vec3& pos, bool onTransport) {
     if (!camera) return;
 
     verticalVelocity = 0.0f;
     grounded = true;
     swimming = false;
     sitting = false;
+    // The ground the player stood on before is gone with the old position: the
+    // floor probe now reaches up from the server's height, not from the old
+    // floor (movement::teleportLandingFloor), and a floor cached at the old
+    // place is not this one.
     lastGroundZ = pos.z;
-    noGroundTimer_ = 0.0f;  // Reset grace period so terrain has time to stream
-    autoUnstuckFired_ = false;
-    continuousFallTime_ = 0.0f;
+    // And it falls from there unless it is on ground (portMove), or a
+    // passenger.
+    portPlacedFall_ = !onTransport;
+    // The place it is put at keeps only +0x44 & 0xf9003f00 of its movement
+    // flags: swimming, rising and sinking are gone, and the acknowledgement and
+    // the heartbeat after it tell the server so (MovementHandler,
+    // MSG_MOVE_TELEPORT_ACK). Put into water, the unit starts to swim again on
+    // its next update: MSG_MOVE_START_SWIM, and the rise again for a key still
+    // held. Remembered as swimming, a .go from the water into the water sent
+    // nothing, and the server had the swimmer walking.
+    if (!onTransport) {
+        portMover_.swimming = false;
+        wasSwimming = false;
+        wasAscending_ = false;
+        wasDescending_ = false;
+    }
 
     // Invalidate active WMO group so it's re-detected at new position
     if (wmoRenderer) {
@@ -3679,15 +3693,16 @@ void CameraController::teleportTo(const glm::vec3& pos) {
         *followTarget = pos;
         camera->setRotation(yaw, pitch);
         glm::vec3 forward3D = camera->getForward();
-        float mountedOffset = mounted_ ? mountHeightOffset_ : 0.0f;
-        glm::vec3 pivot = pos + glm::vec3(0.0f, 0.0f, followedPivotHeight() + mountedOffset);
+        // Placed anew: the next height is taken at once, as the client's new
+        // target takes its first.
+        pivotEase_.placed = false;
+        pullInEase_.running = false;
+        glm::vec3 pivot = pos + glm::vec3(0.0f, 0.0f, currentPivotHeight());
         glm::vec3 camDir = -forward3D;
         glm::vec3 camPos = pivot + camDir * currentDistance;
-        smoothedCamPos = camPos;
         camera->setPosition(camPos);
     } else {
         glm::vec3 camPos = pos + glm::vec3(0.0f, 0.0f, eyeHeight);
-        smoothedCamPos = camPos;
         camera->setPosition(camPos);
     }
 
@@ -3695,17 +3710,20 @@ void CameraController::teleportTo(const glm::vec3& pos) {
 }
 
 bool CameraController::groundNotStreamedYet(float x, float y) const {
-    return terrainManager != nullptr && !terrainManager->isTileLoadedAt(x, y);
+    return objectHeld_ || (terrainManager != nullptr && terrainManager->isTileComingAt(x, y));
+}
+
+std::optional<glm::vec3> CameraController::eyePoint() const {
+    if (!followTarget) return std::nullopt;
+    const glm::vec3 base = vehiclePivot_ ? *vehiclePivot_ : *followTarget;
+    return base + glm::vec3(0.0f, 0.0f, currentPivotHeight());
 }
 
 void CameraController::applyLookDelta(float dxPixels, float dyPixels) {
     if (!enabled || !camera || introActive) return;
 
-    yaw -= dxPixels * mouseSensitivity;
     const float invert = invertMouse ? 1.0f : -1.0f;
-    pitch += dyPixels * mouseSensitivity * invert;
-    pitch = glm::clamp(pitch, MIN_PITCH, MAX_PITCH);
-    camera->setRotation(yaw, pitch);
+    lookBy(-dxPixels * getMouseSensitivity(), dyPixels * getMousePitchSensitivity() * invert);
 }
 
 void CameraController::processMouseWheel(float delta) {
@@ -3714,15 +3732,122 @@ void CameraController::processMouseWheel(float delta) {
     // on top of theirs a moment later.
     collisionZoomDebt_ = 0.0f;
     collisionClearSeconds_ = 0.0f;
-    // Scale zoom speed proportionally to current distance for fine control up close
-    float zoomSpeed = glm::max(userTargetDistance * 0.15f, 0.3f);
-    userTargetDistance -= delta * zoomSpeed;
-    // A multiple of the original client's limit rather than a choice between
-    // two numbers, so the game's own Max Camera Distance slider means something
-    // at every position instead of only at its ends.
-    float maxDist = MAX_DISTANCE_NORMAL * maxDistanceFactor_;
-    if (cachedInsideWMO) maxDist = std::min(maxDist, MAX_DISTANCE_INTERIOR);
-    userTargetDistance = glm::clamp(userTargetDistance, MIN_DISTANCE, maxDist);
+    // A yard a notch, in or out alike. This took a share of the distance
+    // instead - 15% of it, a step in from ten yards one and a half and the
+    // step back out from there one and a quarter - so the two ways went at
+    // different speeds, and neither at the client's.
+    zoomStep(delta);
+}
+
+void CameraController::zoomStep(float yards, float rate) {
+    if (yards == 0.0f || !(rate > 0.0f)) return;
+    const int dir = yards > 0.0f ? 0 : 1;
+    const uint32_t ms = static_cast<uint32_t>(std::lround(std::fabs(yards) / rate * 1000.0f));
+    // The other way, if it is moving, stops here.
+    auto& other = viewMoves_[static_cast<size_t>(1 - dir)];
+    if (other.started) {
+        other.until = cameraClockMs_;
+        other.stopped = true;
+    }
+    auto& m = viewMoves_[static_cast<size_t>(dir)];
+    // Still running from the last step: it runs on that much longer.
+    if (m.started && !m.stopped && m.ends != 0) {
+        m.ends += ms;
+        return;
+    }
+    // A move not yet running starts now; it ends `ms` from now.
+    if (!m.started || m.stopped) {
+        m.started = true;
+        m.stopped = false;
+        m.from = cameraClockMs_;
+    }
+    m.speed = 1.0f;
+    m.rate = rate;
+    m.ends = cameraClockMs_ + ms;
+}
+
+float CameraController::clampedZoomDistance(float distance) const {
+    // cameraDistanceMax times its factor, held to 50.
+    float maxDist = std::min(distanceMax_ * maxDistanceFactor_, MAX_DISTANCE_EXTENDED);
+    float minDist = MIN_DISTANCE;
+    // A seat's limits hold the wheel too. The vehicle distance mode lets it out
+    // to 50.
+    if (distanceMode_ == 1) maxDist = 50.0f;
+    if (seatZoomMax_) maxDist = *seatZoomMax_;
+    if (seatZoomMin_) minDist = std::max(minDist, *seatZoomMin_);
+    return glm::clamp(distance, minDist, std::max(minDist, maxDist));
+}
+
+void CameraController::zoomBy(float yards) {
+    collisionZoomDebt_ = 0.0f;
+    collisionClearSeconds_ = 0.0f;
+    // While a view's distance is eased to (+0x98 0x4000000) the wheel moves
+    // only where it ends (+0x1e8), not where it is (+0x118).
+    if (viewDistance_.easing())
+        viewDistance_.retarget(clampedZoomDistance(viewDistance_.to - yards));
+    else
+        userTargetDistance = clampedZoomDistance(userTargetDistance - yards);
+    timedZoomElapsed_ = -1.0f;
+    viewMovedByPlayer_ = true;
+}
+
+CameraController::ViewPose CameraController::currentViewPose() const {
+    ViewPose pose;
+    pose.distance = viewDistance_.easing() ? viewDistance_.target() : userTargetDistance;
+    pose.pitch = -(viewPitch_.easing() ? viewPitch_.target() : pitch);
+    // The yaw as it is and what is left of the ease, so a turn made meanwhile
+    // is in it as in +0x260.
+    pose.yaw = yaw - facingYaw;
+    if (viewYaw_.easing()) pose.yaw += viewYaw_.target() - viewYawApplied_;
+    pose.yaw = std::remainder(pose.yaw, 360.0f);
+    return pose;
+}
+
+void CameraController::goToViewPose(const ViewPose& pose, float seconds) {
+    viewMovedByPlayer_ = false;
+    const float distance = clampedZoomDistance(pose.distance);
+    const float toPitch = glm::clamp(-pose.pitch, pitchLimitMinDeg_, pitchLimitMaxDeg_);
+    // The yaw from the facing, taken to within half a turn of where it goes.
+    const float fromYaw = pose.yaw + std::remainder((yaw - facingYaw) - pose.yaw, 360.0f);
+    if (seconds <= 0.0f) {
+        viewBlending_ = false;
+        for (auto* part : {&viewDistance_, &viewPitch_, &viewYaw_}) part->startMs = part->endMs;
+        timedZoomElapsed_ = -1.0f;
+        userTargetDistance = distance;
+        currentDistance = distance;
+        // At once means at once: what the collision sweep last allowed goes
+        // to the new distance too. It recovers outward over 0.4 s, so after
+        // a zoom out it still held the old, nearer distance; the pull below
+        // (a collision takes the zoom in with it) took that gap for a wall,
+        // took the zoom back in and booked the difference, and handed it
+        // back over the next seconds - /cam stepped out instead of jumping.
+        // Something really in the way still pulls it in, within 60 ms.
+        smoothedCollisionDist_ = distance;
+        collisionDistance = distance;
+        collisionZoomDebt_ = 0.0f;
+        collisionClearSeconds_ = 0.0f;
+        pullInEase_.running = false;
+        pitch = toPitch;
+        yaw += pose.yaw - fromYaw;
+        if (camera) camera->setRotation(yaw, pitch);
+        return;
+    }
+    timedZoomElapsed_ = -1.0f;
+    const uint32_t end = cameraClockMs_ + static_cast<uint32_t>(seconds * 1000.0f);
+    // Each part eased only where it is 0.001 or more from the view; the rest is
+    // left at rest.
+    constexpr float kRadianDegrees = 57.29578f;
+    const auto ease = [&](game::vehicle::EasedCameraOffset& part, float from, float target,
+                          float threshold) {
+        part.value = from;
+        if (std::fabs(target - from) >= threshold) part.set(target, cameraClockMs_, end);
+        else part.startMs = part.endMs = cameraClockMs_;
+    };
+    ease(viewDistance_, userTargetDistance, distance, 0.001f);
+    ease(viewPitch_, pitch, toPitch, 0.001f * kRadianDegrees);
+    ease(viewYaw_, fromYaw, pose.yaw, 0.001f * kRadianDegrees);
+    viewYawApplied_ = fromYaw;
+    viewBlending_ = viewDistance_.easing() || viewPitch_.easing() || viewYaw_.easing();
 }
 
 void CameraController::setFollowTarget(glm::vec3* target) {
@@ -3745,6 +3870,7 @@ bool CameraController::isMoving() const {
 }
 
 void CameraController::clearMovementInputs() {
+    forwardBackStopped_ = false;
     moveForwardActive = false;
     moveBackwardActive = false;
     strafeLeftActive = false;
@@ -3754,41 +3880,97 @@ void CameraController::clearMovementInputs() {
     autoRunning = false;
 }
 
-bool CameraController::isSprinting() const {
-    return enabled && camera && runPace;
-}
-
-void CameraController::triggerMountJump() {
-    // Apply physics-driven mount jump: vz = sqrt(2 * g * h)
-    // Desired height and gravity are configurable constants
-    if (grounded || coyoteTimer > 0.0f) {
-        verticalVelocity = getMountJumpVelocity();
-        grounded = false;
-        coyoteTimer = 0.0f;
-    }
-}
-
 void CameraController::applyKnockBack(float vcos, float vsin, float hspeed, float vspeed) {
-    // The server sends (vcos, vsin) as the 2D direction vector in server/wire
-    // coordinate space.  After the server→canonical→render swaps, the direction
-    // in render space is simply (vcos, vsin) - the two swaps cancel each other.
-    knockbackHorizVel_ = glm::vec2(vcos, vsin) * hspeed;
-    knockbackActive_ = true;
-
-    // vspeed in the wire packet is negative when the server wants to launch the
-    // player upward (matches TrinityCore: data << float(-speedZ)).  Negate it
-    // here to obtain the correct upward initial velocity.
+    // Out of the water and the air, whatever fall it was in over and this one
+    // begun where it is. The server's and the render axes swap x and y twice
+    // between them, so the direction is as the packet has it.
+    if (followTarget) portMover_.pos = *followTarget;
+    portMover_.swimming = false;
+    swimming = false;
+    flightAirborne_ = false;
+    collision::startFallAt(portMover_, vspeed);
+    portMover_.fallingFar = false;
+    portMover_.fallSpeed = hspeed;
+    portMover_.fallDir = glm::vec2(vcos, vsin);
+    portPlacedFall_ = false;
+    jumpLocked_ = false;
     verticalVelocity = -vspeed;
     grounded = false;
-    coyoteTimer = 0.0f;
-    jumpBufferTimer = 0.0f;
+    airborneSeconds_ = 0.0f;
+}
 
-    // Notify the server that the player left the ground so the FALLING flag is
-    // set in subsequent movement heartbeats.  The normal jump detection
-    // (nowJump && grounded) does not fire during a server-driven knockback.
-    if (movementCallback) {
-        movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_JUMP));
+void CameraController::endFall() {
+    collision::land(portMover_);
+    portMover_.stepping = false;
+    portPlacedFall_ = false;
+    portLastOutValid_ = false;
+    if (!swimming) grounded = true;
+    verticalVelocity = 0.0f;
+    jumpLocked_ = false;
+    airborneSeconds_ = 0.0f;
+    lastFallDrop_ = 0.0f;
+}
+
+void CameraController::newMover() {
+    const bool fell = portMover_.falling;
+    const bool placed = portPlacedFall_;
+    endFall();
+    portPlacedFall_ = fell || placed;
+}
+
+void CameraController::setBarberShopView(bool on, float distance) {
+    if (on == barberView_) return;
+    barberView_ = on;
+    // Whatever the collision sweep had taken off the zoom goes with it.
+    // This view sets its own distance and restores the player's on the way
+    // out, and a debt carried across either edge is given back on top of a
+    // number it was never taken from.
+    collisionZoomDebt_ = 0.0f;
+    collisionClearSeconds_ = 0.0f;
+    if (on) {
+        savedBarberYaw_ = yaw;
+        savedBarberPitch_ = pitch;
+        savedBarberDistance_ = userTargetDistance;
+        savedBarberPivot_ = pivotHeight_;
+        // Camera view 7 as ENABLE_BARBER_SHOP sets it: the view's rows are
+        // {distance, pitch, yaw} at +0xc4 + 0xc x view, so view 7 is `distance`
+        // away, pitch 0 (level), yaw pi - half a turn from the character's
+        // facing, looking back at them.
+        yaw = facingYaw + 180.0f;
+        pitch = 0.0f;
+        userTargetDistance = distance;
+        pivotHeight_ = 1.7f;
+    } else {
+        yaw = savedBarberYaw_;
+        pitch = savedBarberPitch_;
+        userTargetDistance = savedBarberDistance_;
+        pivotHeight_ = savedBarberPivot_;
     }
+    // The view is only turned where something turns it: without this it stayed
+    // behind the character until the next turn by hand.
+    if (camera) camera->setRotation(yaw, pitch);
+}
+
+void CameraController::faceAfterTeleport(float yawDeg) {
+    facingYaw = yawDeg;
+    yaw = yawDeg;
+    // The view is only turned where something turns it; a teleport must.
+    if (camera) camera->setRotation(yaw, pitch);
+    // And the distance is the player's again at once. What a wall took off it
+    // at the old place (collisionZoomDebt_) was otherwise handed back here a
+    // little at a time once nothing stood in the way - the camera easing out
+    // by itself for seconds after a login or a teleport, the player standing
+    // still. A wall at the new place takes its share on the next frame.
+    if (collisionZoomDebt_ > 0.0f) {
+        userTargetDistance = clampedZoomDistance(userTargetDistance + collisionZoomDebt_);
+        collisionZoomDebt_ = 0.0f;
+    }
+    currentDistance = userTargetDistance;
+    collisionClearSeconds_ = 0.0f;
+    // The smoothed limits belonged to the old place too: eased up from there,
+    // the first frames here read as a wall and took the zoom in again.
+    smoothedCollisionDist_ = -1.0f;
+    smoothedTerrainDist_ = -1.0f;
 }
 
 } // namespace rendering

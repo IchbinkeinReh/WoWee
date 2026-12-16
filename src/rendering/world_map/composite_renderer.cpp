@@ -2,6 +2,8 @@
 // Extracted from WorldMap::initialize, shutdown, compositePass, loadZoneTextures,
 // loadOverlayTextures, destroyZoneTextures (Phase 7 of refactoring plan).
 #include "rendering/world_map/composite_renderer.hpp"
+#include "rendering/world_map/map_resolver.hpp"
+#include "rendering/world_map/coordinate_projection.hpp"
 #include "rendering/vk_context.hpp"
 #include "rendering/vk_texture.hpp"
 #include "rendering/vk_render_target.hpp"
@@ -237,7 +239,7 @@ void CompositeRenderer::shutdown() {
     VkDevice device = vkCtx->getDevice();
     VmaAllocator alloc = vkCtx->getAllocator();
 
-    vkDeviceWaitIdle(device);
+    ::wowee::rendering::deviceWaitIdle(device);
 
     destroy(device, tilePipeline);
     destroy(device, tilePipelineLayout);
@@ -261,9 +263,19 @@ void CompositeRenderer::shutdown() {
 }
 
 void CompositeRenderer::loadZoneTextures(int zoneIdx, std::vector<Zone>& zones,
-                                          const std::string& mapName) {
+                                          const std::string& /*mapName*/) {
     if (zoneIdx < 0 || zoneIdx >= static_cast<int>(zones.size())) return;
     ensureTextureSlots(zones.size(), zones);
+    zoneTextureSlots_[zoneIdx].tilesWanted = true;
+}
+
+void CompositeRenderer::loadOverlayTextures(int zoneIdx, std::vector<Zone>& zones) {
+    if (zoneIdx < 0 || zoneIdx >= static_cast<int>(zones.size())) return;
+    ensureTextureSlots(zones.size(), zones);
+    zoneTextureSlots_[zoneIdx].overlaysWanted = true;
+}
+
+void CompositeRenderer::fetchZoneTextures(int zoneIdx, const std::vector<Zone>& zones) {
     auto& slots = zoneTextureSlots_[zoneIdx];
     if (slots.tilesLoaded) return;
     slots.tilesLoaded = true;
@@ -273,38 +285,46 @@ void CompositeRenderer::loadZoneTextures(int zoneIdx, std::vector<Zone>& zones,
     if (folder.empty()) return;
 
     LOG_INFO("loadZoneTextures: zone[", zoneIdx, "] areaName='", zone.areaName,
-             "' areaID=", zone.areaID, " mapName='", mapName, "'");
+             "' areaID=", zone.areaID);
 
     VkDevice device = vkCtx->getDevice();
-    int loaded = 0;
 
-    for (int i = 0; i < 12; i++) {
-        std::string path = "Interface\\WorldMap\\" + folder + "\\" +
-                           folder + std::to_string(i + 1) + ".blp";
-        auto blpImage = assetManager->loadTexture(path);
-        if (!blpImage.isValid()) {
-            slots.tileTextures[i] = nullptr;
-            continue;
+    // One floor's twelve tiles into this slot, and how many of them arrived.
+    auto loadTiles = [&](uint32_t floor) {
+        int arrived = 0;
+        for (int i = 0; i < 12; i++) {
+            const std::string path = worldMapTilePath(folder, floor, i + 1);
+            auto blpImage = assetManager->loadTexture(path);
+            if (!blpImage.isValid()) {
+                slots.tileTextures[i] = nullptr;
+                continue;
+            }
+
+            auto tex = std::make_unique<VkTexture>();
+            tex->upload(*vkCtx, blpImage.data.data(), blpImage.width, blpImage.height,
+                        VK_FORMAT_R8G8B8A8_UNORM, false);
+            tex->createSampler(device, VK_FILTER_LINEAR, VK_FILTER_LINEAR,
+                               VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1.0f);
+
+            slots.tileTextures[i] = tex.get();
+            zoneTextures.push_back(std::move(tex));
+            arrived++;
         }
+        return arrived;
+    };
 
-        auto tex = std::make_unique<VkTexture>();
-        tex->upload(*vkCtx, blpImage.data.data(), blpImage.width, blpImage.height,
-                    VK_FORMAT_R8G8B8A8_UNORM, false);
-        tex->createSampler(device, VK_FILTER_LINEAR, VK_FILTER_LINEAR,
-                           VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1.0f);
-
-        slots.tileTextures[i] = tex.get();
-        zoneTextures.push_back(std::move(tex));
-        loaded++;
-    }
+    int loaded = loadTiles(zone.dungeonFloor);
+    // A floor number is not proof that the map's art is split by floor. An
+    // outdoor zone inherits its map's floors - Northrend's zones carry the two
+    // rows of the map beside them - and its art has no suffix at all. Nothing
+    // in the DBCs says which case a folder is; the files do, so an area that
+    // answered none with a floor asked falls back to the unsuffixed names.
+    if (loaded == 0 && zone.dungeonFloor > 0) loaded = loadTiles(0);
 
     LOG_INFO("CompositeRenderer: loaded ", loaded, "/12 tiles for '", folder, "'");
 }
 
-void CompositeRenderer::loadOverlayTextures(int zoneIdx, std::vector<Zone>& zones) {
-    if (zoneIdx < 0 || zoneIdx >= static_cast<int>(zones.size())) return;
-    ensureTextureSlots(zones.size(), zones);
-
+void CompositeRenderer::fetchOverlayTextures(int zoneIdx, const std::vector<Zone>& zones) {
     const auto& zone = zones[zoneIdx];
     auto& slots = zoneTextureSlots_[zoneIdx];
     if (zone.overlays.empty()) return;
@@ -367,6 +387,7 @@ void CompositeRenderer::detachZoneTextures() {
     for (auto& slots : zoneTextureSlots_) {
         for (auto& tex : slots.tileTextures) tex = nullptr;
         slots.tilesLoaded = false;
+        slots.tilesWanted = slots.overlaysWanted = false;
         for (auto& ov : slots.overlays) {
             for (auto& t : ov.tiles) t = nullptr;
             ov.tilesLoaded = false;
@@ -409,6 +430,10 @@ void CompositeRenderer::compositePass(VkCommandBuffer cmd,
 
     if (compositedIdx_ == zoneIdx) return;
     ensureTextureSlots(zones.size(), zones);
+    // Its pictures, read now that it is shown: the interface may set the map to
+    // any number of zones between two frames, with the map closed.
+    if (zoneTextureSlots_[zoneIdx].tilesWanted) fetchZoneTextures(zoneIdx, zones);
+    if (zoneTextureSlots_[zoneIdx].overlaysWanted) fetchOverlayTextures(zoneIdx, zones);
 
     const auto& zone = zones[zoneIdx];
     const auto& slots = zoneTextureSlots_[zoneIdx];
@@ -490,39 +515,23 @@ void CompositeRenderer::compositePass(VkCommandBuffer cmd,
                                         overlayPipelineLayout_, 0, 1,
                                         &overlayDescSets_[frameIdx][descSlot], 0, nullptr);
 
-                int tileCol = t % ov.tileCols;
-                int tileRow = t / ov.tileCols;
-
                 // An overlay is cut into 256px pieces and the last one in each
-                // direction is only as wide as the overlay has left. Drawing
-                // every piece as a full cell stretched those edges up to 256,
-                // which is why the explored region did not sit at the same
-                // scale as the map under it.
-                const int pieceW = std::min<int>(TILE_PX, ov.texWidth - tileCol * TILE_PX);
-                const int pieceH = std::min<int>(TILE_PX, ov.texHeight - tileRow * TILE_PX);
-                if (pieceW <= 0 || pieceH <= 0) continue;
-
-                // And the file holding a piece is padded out to the next power
-                // of two, so only part of it is the piece. Sixteen is the
-                // smallest the tools emit.
-                auto fileExtent = [](int pixels) {
-                    int e = 16;
-                    while (e < pixels) e *= 2;
-                    return e;
-                };
-
-                float px = static_cast<float>(ov.offsetX + tileCol * TILE_PX);
-                float py = static_cast<float>(ov.offsetY + tileRow * TILE_PX);
+                // direction is only as wide as the overlay has left, in a file
+                // padded out to a power of two. Drawing every piece as a full
+                // cell stretched those edges up to 256, which is why the
+                // explored region did not sit at the same scale as the map
+                // under it.
+                const OverlayPiece piece = overlayPiece(ov, t);
+                if (piece.width <= 0 || piece.height <= 0) continue;
 
                 OverlayPush ovPush{};
-                ovPush.gridOffset = glm::vec2(px / static_cast<float>(TILE_PX),
-                                              py / static_cast<float>(TILE_PX));
+                ovPush.gridOffset = glm::vec2(static_cast<float>(piece.x) / TILE_PX,
+                                              static_cast<float>(piece.y) / TILE_PX);
                 ovPush.gridCols = static_cast<float>(GRID_COLS);
                 ovPush.gridRows = static_cast<float>(GRID_ROWS);
-                ovPush.gridScale = glm::vec2(static_cast<float>(pieceW) / TILE_PX,
-                                             static_cast<float>(pieceH) / TILE_PX);
-                ovPush.uvScale = glm::vec2(static_cast<float>(pieceW) / fileExtent(pieceW),
-                                           static_cast<float>(pieceH) / fileExtent(pieceH));
+                ovPush.gridScale = glm::vec2(static_cast<float>(piece.width) / TILE_PX,
+                                             static_cast<float>(piece.height) / TILE_PX);
+                ovPush.uvScale = glm::vec2(piece.uMax, piece.vMax);
                 ovPush.tintColor = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f);
                 vkCmdPushConstants(cmd, overlayPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
                                    0, sizeof(WorldMapTilePush), &ovPush);

@@ -36,16 +36,40 @@ private:
     size_t pos_ = 0;
 };
 
+/// The two prefixes a macro line may carry and still not be executed.
+///
+/// The routine that runs a macro, from the bar, from RunMacro, from
+/// RunMacroText and from a "MACRO name" binding alike - walks the body line by
+/// line and hands over a line only when its first character is neither of
+/// these. '#' is the directive line the button reads a tooltip from (see
+/// macroShowtooltipArg); '-' the client skips beside it, and nothing the
+/// interface or this client writes into a macro body begins that way, so a line
+/// that starts with one is simply not something to run. It used to be here: a
+/// body line "-hello" said "-hello" in chat, where the real client says nothing
+/// at all.
+///
+/// The same loop ends with StopMacro (runMacroCommands).
+bool executedAsMacroLine(const std::string& line) {
+    return !line.empty() && line.front() != '#' && line.front() != '-';
+}
+
 }  // namespace
 
+// The client cuts the body on "\r\n": each run of
+// characters between line breaks is one line, a run of breaks gives no empty
+// lines, and nothing else is cut off - a line's leading spaces stay, so an
+// indented "/cast" goes to the edit box as typed (FrameXML's ChatEdit_ParseText
+// then reads it as no command) and an indented "#" or "-" line is run.
 std::vector<std::string> macroCommandLines(const std::string& macroText) {
     std::vector<std::string> commands;
-    LineReader reader(macroText);
-    std::string line;
-    while (reader.next(line)) {
-        if (!line.empty() && line.front() != '#') {
-            commands.push_back(line);
-        }
+    size_t pos = 0;
+    while (pos < macroText.size()) {
+        const size_t start = macroText.find_first_not_of("\r\n", pos);
+        if (start == std::string::npos) break;
+        const size_t end = macroText.find_first_of("\r\n", start);
+        const std::string line = macroText.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (executedAsMacroLine(line)) commands.push_back(line);
+        pos = end == std::string::npos ? macroText.size() : end;
     }
     return commands;
 }

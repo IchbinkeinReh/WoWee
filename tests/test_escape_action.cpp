@@ -62,19 +62,22 @@ TEST_CASE("A press the interface's edit box already took does nothing more",
     // over, and must not cancel a cast either.
     s.casting = true;
     s.vendorOpen = true;
+    s.settingsWindowShown = true;
     CHECK(resolveEscape(s) == EscapeAction::None);
 
     // With the flag clear the same state resolves as it always did, so this
     // guard cannot quietly disable the chain.
     s.interfaceConsumedKey = false;
-    CHECK(resolveEscape(s) == EscapeAction::CancelCast);
+    CHECK(resolveEscape(s) == EscapeAction::CloseSettingsWindow);
 }
 
 TEST_CASE("Each window closes itself when it is the only one open", "[escape]") {
     // One case per branch, so a branch that stops matching says which.
     struct Case { bool EscapeState::*flag; EscapeAction want; const char* what; };
     static const Case kCases[] = {
+        {&EscapeState::settingsWindowShown,   EscapeAction::CloseSettingsWindow,     "settings"},
         {&EscapeState::casting,               EscapeAction::CancelCast,              "casting"},
+        {&EscapeState::spellTargeting,        EscapeAction::StopTargeting,           "targeting"},
         {&EscapeState::lootOpen,              EscapeAction::CloseLoot,               "loot"},
         {&EscapeState::gossipOpen,            EscapeAction::CloseGossip,             "gossip"},
         {&EscapeState::vendorOpen,            EscapeAction::CloseVendor,             "vendor"},
@@ -95,9 +98,22 @@ TEST_CASE("Each window closes itself when it is the only one open", "[escape]") 
         INFO("only open: " << c.what);
         CHECK(resolveEscape(s) == c.want);
     }
-    // Fourteen, and the count is asserted: a branch added without a case here
+    // Sixteen, and the count is asserted: a branch added without a case here
     // would be untested and would look tested.
-    CHECK(sizeof(kCases) / sizeof(kCases[0]) == 14u);
+    CHECK(sizeof(kCases) / sizeof(kCases[0]) == 16u);
+}
+
+TEST_CASE("This client's own window is closed before anything under it",
+          "[escape]") {
+    // The settings window draws over everything. With it up, Escape has to
+    // take it and not the vendor behind it - otherwise the key closes a window
+    // the player cannot see the effect of while the one they are looking at
+    // stays.
+    EscapeState s;
+    s.vendorOpen = true;
+    s.mailboxOpen = true;
+    s.settingsWindowShown = true;
+    CHECK(resolveEscape(s) == EscapeAction::CloseSettingsWindow);
 }
 
 TEST_CASE("A cast in progress beats any window that happens to be open",
@@ -151,6 +167,9 @@ TEST_CASE("A held item is put back before any window is closed", "[escape]") {
     s.vendorOpen = true;
     CHECK(resolveEscape(s) == EscapeAction::ReturnHeldItem);
 
+    s.settingsWindowShown = true;
+    CHECK(resolveEscape(s) == EscapeAction::ReturnHeldItem);
+
     // ...but a press already spent on an edit box is still spent.
     s.interfaceConsumedKey = true;
     CHECK(resolveEscape(s) == EscapeAction::None);
@@ -159,5 +178,43 @@ TEST_CASE("A held item is put back before any window is closed", "[escape]") {
 TEST_CASE("With nothing held the chain is unchanged", "[escape]") {
     EscapeState s;
     s.vendorOpen = true;
+    CHECK(resolveEscape(s) == EscapeAction::CloseVendor);
+}
+
+TEST_CASE("With the interface loaded, its ToggleGameMenu orders the rest, as in the client",
+          "[escape]") {
+    // In the client Escape is the TOGGLEGAMEMENU binding and nothing more: a
+    // popup, the open game menu, the option frames and dropdowns go before
+    // SpellStopCasting, SpellStopTargeting, CloseAllWindows and ClearTarget,
+    // and the menu opens last. Taking the cast, the targeting spell or a
+    // vendor here first put them ahead of a popup or the menu itself.
+    EscapeState s;
+    s.interfaceOwnsWindows = true;
+    s.casting = true;
+    CHECK(resolveEscape(s) == EscapeAction::AskTheInterface);
+    s.casting = false;
+    s.spellTargeting = true;
+    CHECK(resolveEscape(s) == EscapeAction::AskTheInterface);
+    s.spellTargeting = false;
+    s.vendorOpen = true;
+    s.lootOpen = true;
+    s.tradeOpen = true;
+    CHECK(resolveEscape(s) == EscapeAction::AskTheInterface);
+
+    // What the client's binding never sees still goes first: the edit box
+    // that took the press, and this client's own settings window.
+    s.settingsWindowShown = true;
+    CHECK(resolveEscape(s) == EscapeAction::CloseSettingsWindow);
+    s.interfaceConsumedKey = true;
+    CHECK(resolveEscape(s) == EscapeAction::None);
+}
+
+TEST_CASE("Without the interface, this client's chain stands in for ToggleGameMenu",
+          "[escape]") {
+    EscapeState s;
+    s.casting = true;
+    s.vendorOpen = true;
+    CHECK(resolveEscape(s) == EscapeAction::CancelCast);
+    s.casting = false;
     CHECK(resolveEscape(s) == EscapeAction::CloseVendor);
 }

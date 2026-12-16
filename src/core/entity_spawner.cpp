@@ -1,6 +1,15 @@
 #include "core/entity_spawner.hpp"
+#include "rendering/unit_alpha.hpp"
+#include "core/asset_prefetch.hpp"
+#include "core/character_component.hpp"
+#include "core/player_dress_wait.hpp"
+#include "core/item_attachments.hpp"
+#include "core/weapon_attachment.hpp"
+#include "rendering/model_memory.hpp"
+#include <cstdio>
 #include "rendering/m2_model_classifier.hpp"
 #include "core/appearance_composer.hpp"
+#include "pipeline/item_visual.hpp"
 #include "pipeline/char_sections.hpp"
 #include "core/geoset_rules.hpp"
 #include "pipeline/item_textures.hpp"
@@ -14,18 +23,23 @@
 #include "rendering/character_renderer.hpp"
 #include "rendering/wmo_renderer.hpp"
 #include "rendering/m2_renderer.hpp"
+#include "rendering/spell_visual_system.hpp"
 #include "audio/npc_voice_manager.hpp"
 #include "pipeline/m2_loader.hpp"
 #include "pipeline/wmo_loader.hpp"
 #include "rendering/animation/animation_ids.hpp"
+#include "rendering/mount_seat.hpp"
+#include "rendering/rider_mount_wait.hpp"
 #include "rendering/animation/emote_registry.hpp"
 #include "pipeline/dbc_loader.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/dbc_layout.hpp"
 #include "game/game_handler.hpp"
+#include "game/spell_handler.hpp"
 #include "game/game_services.hpp"
 #include "game/transport_manager.hpp"
 
+#include <bit>
 #include <cmath>
 #include <algorithm>
 #include <cctype>
@@ -36,6 +50,16 @@
 
 namespace wowee {
 namespace core {
+
+namespace {
+/// Whether a model has a texture slot the client fills itself with this
+/// type - 6 the hair, 1 the body, 2 the cape.
+bool hasTextureOfType(const pipeline::M2Model& model, uint32_t type) {
+    for (const auto& texture : model.textures)
+        if (texture.type == type) return true;
+    return false;
+}
+}  // namespace
 
 // The geoset numbers come from appearance_composer.hpp, which this file used to
 // keep its own copy of.
@@ -72,63 +96,121 @@ void EntitySpawner::initialize() {
 }
 
 void EntitySpawner::update() {
+    if (!assetPrefetch_ && assetManager_ && assetManager_->isInitialized()) {
+        assetPrefetch_ = std::make_unique<AssetPrefetch>(*assetManager_);
+    }
+    auto stageStart = std::chrono::steady_clock::now();
+    const auto stage = [&](int index) {
+        const auto t = std::chrono::steady_clock::now();
+        updateStageMs_[index] += std::chrono::duration<double, std::milli>(t - stageStart).count();
+        stageStart = t;
+    };
+    if (assetPrefetch_) assetPrefetch_->pump();
+    stage(0);
+    forgetUnloadedModels();
     processPlayerSpawnQueue();
+    stage(1);
     processCreatureSpawnQueue();
+    stage(2);
     processAsyncNpcCompositeResults();
+    stage(3);
     processDeferredEquipmentQueue();
+    stage(4);
     processGameObjectSpawnQueue();
+    stage(5);
     processPendingTransportRegistrations();
     processPendingTransportDoodads();
     processPendingMount();
     processPendingRemotePlayerMounts();
-    syncCreatureStealthVisuals();
+    syncRiderMountWaits();
+    syncPlayerDressWaits();
+    refreshUnitScales();
+    syncCreatureParticleTwins();
+    syncAttachmentParticleTwins();
+    syncGroundTargetModel();
+    updateGameObjectCustomAnims();
+    updateGameObjectDestroyPending();
+    updateGameObjectArtKits();
+    updateDestructibles();
+    stage(6);
 }
 
-void EntitySpawner::syncCreatureStealthVisuals() {
-    if (!renderer_ || !gameHandler_) return;
-    auto* characterRenderer = renderer_->getCharacterRenderer();
-    if (!characterRenderer) return;
-
-    // Stealth flags flip rarely, but this scan visits every spawned creature.
-    // Doing that each frame with the mutex-locked getEntity() plus a
-    // dynamic_pointer_cast per creature was a measurable main-thread cost in
-    // crowded areas - a few sweeps per second is visually indistinguishable.
-    if (++stealthSyncFrameCounter_ % 15 != 0) return;
-
-    // EntitySpawner::update() runs on the main thread, so the unlocked
-    // getEntities() reference is safe and avoids a mutex acquire per creature.
-    const auto& entities = gameHandler_->getEntityManager().getEntities();
-
-    // Undetected stealth is culled by the server. Units that are sent with the
-    // CREEP visibility flag use the translucent detected-stealth presentation.
-    constexpr float kDetectedStealthOpacity = 0.35f;
-    for (const auto& [guid, instanceId] : creatureInstances_) {
-        auto entIt = entities.find(guid);
-        if (entIt == entities.end() || !entIt->second) continue;
-        const game::Entity* entity = entIt->second.get();
-        if (entity->getType() != game::ObjectType::UNIT &&
-            entity->getType() != game::ObjectType::PLAYER) continue;
-        const auto* unit = static_cast<const game::Unit*>(entity);
-
-        const bool stealthed = unit->hasCreepVisibility();
-        auto [it, inserted] = creatureWasStealthed_.try_emplace(guid, stealthed);
-        if (!inserted && it->second == stealthed) continue;
-
-        it->second = stealthed;
-        characterRenderer->setInstanceOpacity(
-            instanceId, stealthed ? kDetectedStealthOpacity : 1.0f);
+std::string EntitySpawner::takeStageTimes() {
+    static constexpr const char* kNames[kUpdateStageCount] = {
+        "prefetch", "players", "creatures", "npc dress", "equipment", "game objects", "rest", ""};
+    std::string out;
+    for (int i = 0; i < kUpdateStageCount && kNames[i][0]; ++i) {
+        if (!out.empty()) out += ", ";
+        out += std::string(kNames[i]) + " " + std::to_string(static_cast<int>(updateStageMs_[i])) + "ms";
+        updateStageMs_[i] = 0.0;
     }
+    return out;
+}
+
+void EntitySpawner::syncGroundTargetModel() {
+    // A guid no server object has: the client's own query for it runs under a
+    // high part of 0x1FE.
+    constexpr uint64_t kPreviewGuid = 0x1FE0000000000000ull;
+    auto drop = [&] {
+        if (groundTargetModelEntry_ == 0) return;
+        despawnGameObject(kPreviewGuid);
+        groundTargetModelEntry_ = 0;
+    };
+    if (!gameHandler_ || !renderer_) return drop();
+    const uint32_t entry = gameHandler_->groundTargetObjectEntry();
+    const auto place = gameHandler_->groundTargetCursor();
+    const auto* info = entry != 0 ? gameHandler_->getCachedGameObjectInfo(entry) : nullptr;
+    if (!place || !info || info->displayId == 0) return drop();
+    // A place the spell cannot take hides the model: the client hands the
+    // client's code the placement, which flags the scene object (+0x7c bit 4),
+    // and a flagged object's model is left out of the scene's draw list, its
+    // shadow and the world's collision.
+    auto* spells = gameHandler_->getSpellHandler();
+    if (spells && spells->groundTargetPlacement(place->canonical) !=
+                      static_cast<int>(game::ground_target::Placement::Acceptable))
+        return drop();
+    // Only a doodad model: a building would be in the way of the very ray
+    // that places it.
+    std::string path = getGameObjectModelPathForDisplayId(info->displayId);
+    std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (path.size() < 4 || path.compare(path.size() - 4, 4, ".wmo") == 0) return drop();
+
+    const float facing = gameHandler_->groundTargetObjectFacing();
+    const float size = info->size > 0.0f ? info->size : 1.0f;
+    auto* m2 = renderer_->getM2Renderer();
+    if (!m2) return;
+    auto it = gameObjectInstances_.find(kPreviewGuid);
+    if (groundTargetModelEntry_ != entry || it == gameObjectInstances_.end() || !m2->hasInstance(it->second.instanceId)) {
+        drop();
+        spawnOnlineGameObject(kPreviewGuid, entry, info->displayId, place->canonical.x, place->canonical.y,
+                              place->canonical.z, facing, size);
+        it = gameObjectInstances_.find(kPreviewGuid);
+        if (it == gameObjectInstances_.end() || it->second.isWmo) return;
+        groundTargetModelEntry_ = entry;
+        m2->setSkipCollision(it->second.instanceId, true);
+    }
+    // At the place, turned as the player faces, at the template's size.
+    glm::mat4 transform = glm::translate(glm::mat4(1.0f), core::coords::canonicalToRender(place->canonical));
+    transform = glm::rotate(transform, facing + glm::radians(90.0f), glm::vec3(0.0f, 0.0f, 1.0f));
+    transform = glm::scale(transform, glm::vec3(size));
+    m2->setInstanceTransform(it->second.instanceId, transform);
 }
 
 void EntitySpawner::shutdown() {
     clearAllQueues();
     // Clear all instances
     creatureInstances_.clear();
+    creatureParticleTwins_.clear();
+    mountParticleTwins_.clear();
+    attachmentParticleTwins_.clear();
+    attachmentsWithoutParticles_.clear();
     creatureModelIds_.clear();
     creatureDisplayIds_.clear();
     requestedCreatureDisplayIds_.clear();
     creatureRenderPosCache_.clear();
+    unitGroundNormals_.clear();
     creatureWasMoving_.clear();
+    unitBodies_.clear();
     creatureWasSwimming_.clear();
     creatureWasFlying_.clear();
     creatureWasWalking_.clear();
@@ -136,13 +218,23 @@ void EntitySpawner::shutdown() {
     creatureWalkingState_.clear();
     creatureFlyingState_.clear();
     creatureActiveEmotes_.clear();
-    creatureWasStealthed_.clear();
-    creatureWeaponsAttached_.clear();
-    creatureWeaponAttachAttempts_.clear();
+    unitWeaponsShown_.clear();
+    unitSheath_.clear();
+    corpseGuids_.clear();
+    corpseCreatureGuids_.clear();
+    corpseBonesInstances_.clear();
+    corpseBonesModelIds_.clear();
+    corpseSites_.clear();
+    paintedTabards_.clear();
+    lootSparkleModelId_ = 0;
+    lootSparkleModelTried_ = false;
+    animationDataDbc_.reset();
+    animationDataLoaded_ = false;
     playerInstances_.clear();
     onlinePlayerAppearance_.clear();
     remotePlayerMounts_.clear();
     pendingRemotePlayerMounts_.clear();
+    riderMountWaits_.clear();
     gameObjectInstances_.clear();
 }
 
@@ -163,18 +255,25 @@ void EntitySpawner::resetAllState() {
 
     // Clear all instance tracking
     creatureInstances_.clear();
+    creatureParticleTwins_.clear();
+    mountParticleTwins_.clear();
+    attachmentParticleTwins_.clear();
+    attachmentsWithoutParticles_.clear();
     creatureModelIds_.clear();
     creatureDisplayIds_.clear();
     requestedCreatureDisplayIds_.clear();
     creatureRenderPosCache_.clear();
+    unitGroundNormals_.clear();
     playerInstances_.clear();
     onlinePlayerAppearance_.clear();
     remotePlayerMounts_.clear();
     pendingRemotePlayerMounts_.clear();
+    riderMountWaits_.clear();
     gameObjectInstances_.clear();
 
     // Clear animation state maps
     creatureWasMoving_.clear();
+    unitBodies_.clear();
     creatureWasSwimming_.clear();
     creatureWasFlying_.clear();
     creatureWasWalking_.clear();
@@ -185,24 +284,66 @@ void EntitySpawner::resetAllState() {
     // Carried over, a stale entry matching the creature's current stealth state
     // suppresses the opacity call that would apply it, so a stealthed NPC came
     // back fully opaque after a relog. shutdown() already cleared this.
-    creatureWasStealthed_.clear();
-    creatureWeaponsAttached_.clear();
-    creatureWeaponAttachAttempts_.clear();
+    unitWeaponsShown_.clear();
+    unitSheath_.clear();
+    corpseGuids_.clear();
+    corpseCreatureGuids_.clear();
+    corpseBonesInstances_.clear();
+    corpseBonesModelIds_.clear();
+    corpseSites_.clear();
+    paintedTabards_.clear();
+    lootSparkleModelId_ = 0;
+    lootSparkleModelTried_ = false;
+    animationDataDbc_.reset();
+    animationDataLoaded_ = false;
     modelIdIsWolfLike_.clear();
 
     // Clear display/spawn caches
     nonRenderableCreatureDisplayIds_.clear();
     displayIdModelCache_.clear();
     displayIdTexturesApplied_.clear();
+    // Decoded skins waiting for their display's first spawn. Left here, every
+    // map change carried them on, and a zone-hopping session piled up hundreds
+    // of megabytes of textures no spawn would ever ask for.
+    displayIdPredecodedTextures_.clear();
     charSectionsCache_.clear();
     charSectionsCacheBuilt_ = false;
+    // The asset tree may differ next time - a failure is not carried over.
+    failedPlayerModelKeys_.clear();
 
     // Clear GO display caches
     gameObjectDisplayIdModelCache_.clear();
+    gameObjectMeshes_.clear();
     gameObjectDisplayIdWmoCache_.clear();
     gameObjectDisplayIdFailedCache_.clear();
     // Instance ids in here belong to a renderer that has just been cleared.
-    gameObjectPendingAnimPolicy_.clear();
+    gameObjectServerState_.clear();
+    gameObjectAnimState_.clear();
+    gameObjectCustomAnimEnd_.clear();
+    gameObjectPendingCustomAnim_.clear();
+    gameObjectDestroyPending_.clear();
+    gameObjectTransitionEnd_.clear();
+
+    // The passengers go with their units, and the player's vehicle camera with
+    // the player.
+    seatedPassengers_.clear();
+    // And what their seats held of them: a state written after the world had
+    // been left, on the way out of a seat, held the player's keys for good -
+    // nothing was there to end it.
+    if (gameHandler_) gameHandler_->vehicleRoster().forgetSeatStates();
+    // A move held for a vehicle's animation is let go only from here
+    // (stepHeldVehicleMoves), and the game handler holds the mover - its
+    // keys and its casts - for as long as it waits. With the vehicle's model
+    // gone it goes now, as one whose animation can no longer be read does.
+    std::vector<uint64_t> heldMovers;
+    heldMovers.reserve(heldVehicleMoves_.size());
+    for (const auto& [mover, held] : heldVehicleMoves_) heldMovers.push_back(mover);
+    heldVehicleMoves_.clear();
+    localSeatCamera_ = LocalSeatCamera{};
+    localVehicleCamera_ = LocalVehicleCamera{};
+    if (gameHandler_) {
+        for (const uint64_t mover : heldMovers) gameHandler_->releaseVehicleMove(mover);
+    }
 }
 
 void EntitySpawner::rebuildLookups() {
@@ -211,6 +352,7 @@ void EntitySpawner::rebuildLookups() {
     humanoidExtraMap_.clear();
     creatureModelIds_.clear();
     creatureRenderPosCache_.clear();
+    unitGroundNormals_.clear();
     nonRenderableCreatureDisplayIds_.clear();
     initialize();
 }
@@ -218,24 +360,189 @@ void EntitySpawner::rebuildLookups() {
 bool EntitySpawner::hasWorkPending() const {
     return !pendingCreatureSpawns_.empty() || !asyncCreatureLoads_.empty() ||
            !asyncNpcCompositeLoads_.empty() || !pendingPlayerSpawns_.empty() ||
+           !asyncPlayerModelLoads_.empty() ||
            !asyncEquipmentLoads_.empty() || !deferredEquipmentQueue_.empty() ||
-           !pendingGameObjectSpawns_.empty() || !asyncGameObjectLoads_.empty();
+           !pendingGameObjectSpawns_.empty() || !asyncGameObjectLoads_.empty() ||
+           !asyncGameObjectM2Loads_.empty() || !pendingWmoUploads_.empty();
+}
+
+std::string EntitySpawner::pendingWorkSummary() const {
+    std::string out;
+    out += "creatures " + std::to_string(pendingCreatureSpawns_.size()) +
+           " (+" + std::to_string(asyncCreatureLoads_.size()) + " loading, " +
+           std::to_string(asyncNpcCompositeLoads_.size()) + " dressing)";
+    out += ", players " + std::to_string(pendingPlayerSpawns_.size()) +
+           " (+" + std::to_string(asyncPlayerModelLoads_.size()) + " loading)";
+    out += ", equipment " + std::to_string(deferredEquipmentQueue_.size()) +
+           " (+" + std::to_string(asyncEquipmentLoads_.size()) + " loading)";
+    out += ", game objects " + std::to_string(pendingGameObjectSpawns_.size()) +
+           " (+" + std::to_string(asyncGameObjectLoads_.size() + asyncGameObjectM2Loads_.size()) + " loading, " +
+           std::to_string(pendingWmoUploads_.size()) + " uploading)";
+    out += ", spawned " + std::to_string(creatureInstances_.size()) + " creatures " +
+           std::to_string(playerInstances_.size()) + " players " +
+           std::to_string(gameObjectInstances_.size()) + " objects";
+    return out;
 }
 
 void EntitySpawner::clearMountState() {
     if (mountInstanceId_ != 0 && renderer_) {
+        removeMountParticleTwin(mountInstanceId_);
         if (auto* charRenderer = renderer_->getCharacterRenderer()) {
             charRenderer->removeInstance(mountInstanceId_);
         }
     }
     mountInstanceId_ = 0;
     mountModelId_ = 0;
+    mountDisplayId_ = 0;
     pendingMountDisplayId_ = 0;
+}
+
+uint32_t EntitySpawner::loadMountModel(uint32_t displayId) {
+    uint32_t modelId = 0;
+    float riderHeight = 0.0f;
+    std::string modelPath;
+    return loadRemoteMountModel(displayId, modelId, modelPath, riderHeight) ? modelId : 0u;
+}
+
+void EntitySpawner::mountUnitNow(uint64_t guid, uint32_t displayId, bool localPlayer) {
+    if (localPlayer) {
+        if (displayId == 0) {
+            if (mountInstanceId_ != 0) playDismountSound(guid, true);
+            clearMountState();
+            if (renderer_)
+                if (auto* ac = renderer_->getAnimationController()) ac->clearMount();
+            return;
+        }
+        pendingMountDisplayId_ = displayId;
+        processPendingMount();
+        return;
+    }
+    pendingRemotePlayerMounts_.erase(guid);
+    if (!applyRemotePlayerMount(guid, displayId)) pendingRemotePlayerMounts_[guid] = displayId;
+}
+
+uint32_t EntitySpawner::riderPose(uint64_t guid, uint32_t riderInstance) const {
+    // +0xb7c, which the client plays on the rider; Mount where the rider's
+    // model has not the pose a mount aura's kit gave it.
+    uint32_t pose = rendering::mount_seat::kRiderPoseMount;
+    if (renderer_)
+        if (auto* svs = renderer_->getSpellVisualSystem()) pose = svs->riderPose(guid);
+    auto* cr = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    if (pose != rendering::mount_seat::kRiderPoseMount && cr && !cr->hasAnimation(riderInstance, pose))
+        pose = rendering::mount_seat::kRiderPoseMount;
+    return pose;
 }
 
 void EntitySpawner::setRemotePlayerMountDisplayId(uint64_t guid, uint32_t displayId) {
     if (guid == 0) return;
     pendingRemotePlayerMounts_[guid] = displayId;
+    holdRiderForMount(guid, displayId);
+}
+
+void EntitySpawner::holdRiderForMount(uint64_t guid, uint32_t displayId) {
+    namespace rmw = rendering::rider_mount_wait;
+    if (displayId == 0 || !renderer_) return;
+    if (gameHandler_ && guid == gameHandler_->getPlayerGuid()) return;  // processPendingMount's
+    auto* cr = renderer_->getCharacterRenderer();
+    if (!cr) return;
+    // Not drawn yet: its spawn asks again once it is.
+    const uint32_t rider = characterInstanceIdForGuid(guid);
+    if (rider == 0) return;
+    if (auto it = riderMountWaits_.find(guid); it != riderMountWaits_.end() && it->second.riderInstance == rider)
+        return;
+    const RemotePlayerMount* mount = getRemotePlayerMount(guid);
+    // Posed is drawn, where it is in sight: a unit seen on foot or on
+    // another mount keeps that until the new mount is under it.
+    const rmw::Input in{.wantedMount = displayId,
+                        .drawnMount = mount ? mount->displayId : 0u,
+                        .revealed = cr->isInstancePosed(rider),
+                        .waitedSeconds = 0.0f};
+    if (rmw::decide(in) != rmw::Decision::Hold) return;
+    riderMountWaits_[guid] = {.riderInstance = rider, .since = std::chrono::steady_clock::now()};
+    cr->setInstanceHeldBack(rider, true);
+    LOG_INFO("Rider held for its mount: guid=0x", std::hex, guid, std::dec, " mountDisplayId=", displayId);
+}
+
+void EntitySpawner::syncRiderMountWaits() {
+    namespace rmw = rendering::rider_mount_wait;
+    if (riderMountWaits_.empty() || !renderer_) return;
+    auto* cr = renderer_->getCharacterRenderer();
+    if (!cr) return;
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = riderMountWaits_.begin(); it != riderMountWaits_.end();) {
+        const uint64_t guid = it->first;
+        const uint32_t rider = characterInstanceIdForGuid(guid);
+        // Gone, or rebuilt (its spawn holds the new instance itself).
+        if (rider == 0 || rider != it->second.riderInstance) {
+            it = riderMountWaits_.erase(it);
+            continue;
+        }
+        uint32_t wanted = 0;
+        if (gameHandler_) {
+            if (auto e = gameHandler_->getEntityManager().getEntity(guid); e && e->isUnit())
+                wanted = static_cast<const game::Unit&>(*e).getMountDisplayId();
+        }
+        const RemotePlayerMount* mount = getRemotePlayerMount(guid);
+        const uint32_t mountInstance = mount ? mount->instanceId : 0u;
+        const float waited = std::chrono::duration<float>(now - it->second.since).count();
+        const rmw::Decision d = rmw::decide({.wantedMount = wanted,
+                                             .drawnMount = mount ? mount->displayId : 0u,
+                                             .revealed = false,
+                                             .waitedSeconds = waited});
+        // Each frame while it waits: what it holds may be new. A rider still
+        // waiting for its clothes stays back with its mount (T661).
+        const bool hold = d == rmw::Decision::Hold || playerDressWaits_.count(guid) > 0;
+        cr->setInstanceHeldBack(rider, hold);
+        if (mountInstance != 0) cr->setInstanceHeldBack(mountInstance, hold);
+        if (hold) {
+            ++it;
+            continue;
+        }
+        if (d == rmw::Decision::ShowTimedOut) {
+            LOG_WARNING("Rider shown without its mount after ", waited, " s: guid=0x", std::hex, guid,
+                        std::dec, " mountDisplayId=", wanted, " drawn=", mount ? mount->displayId : 0u);
+        } else {
+            LOG_INFO("Rider shown: guid=0x", std::hex, guid, std::dec, " mountDisplayId=", wanted,
+                     " drawnMount=", mount ? mount->displayId : 0u, " after ",
+                     static_cast<int>(waited * 1000.0f), " ms");
+        }
+        it = riderMountWaits_.erase(it);
+    }
+}
+
+void EntitySpawner::syncPlayerDressWaits() {
+    namespace pdw = core::player_dress_wait;
+    if (playerDressWaits_.empty() || !renderer_) return;
+    auto* cr = renderer_->getCharacterRenderer();
+    if (!cr) return;
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = playerDressWaits_.begin(); it != playerDressWaits_.end();) {
+        const uint64_t guid = it->first;
+        // Gone, or rebuilt (its spawn holds the new instance itself).
+        auto inst = playerInstances_.find(guid);
+        if (inst == playerInstances_.end() || inst->second != it->second.instance) {
+            it = playerDressWaits_.erase(it);
+            continue;
+        }
+        pdw::Input in{.waitedSeconds = std::chrono::duration<float>(now - it->second.since).count()};
+        in.dressApplied = it->second.dressApplied;
+        if (gameHandler_) gameHandler_->otherPlayerDressState(guid, in.wearsAnything, in.itemsAsked);
+        const pdw::Decision d = pdw::decide(in);
+        if (d == pdw::Decision::Hold) {
+            ++it;
+            continue;
+        }
+        if (d == pdw::Decision::ShowTimedOut) {
+            LOG_WARNING("Player shown before its dress after ", in.waitedSeconds, " s: guid=0x", std::hex, guid,
+                        std::dec, " dressApplied=", in.dressApplied, " itemsAsked=", in.itemsAsked);
+        } else {
+            LOG_DEBUG("Player shown dressed: guid=0x", std::hex, guid, std::dec, " after ",
+                      static_cast<int>(in.waitedSeconds * 1000.0f), " ms");
+        }
+        const uint32_t instance = it->second.instance;
+        it = playerDressWaits_.erase(it);
+        if (!riderMountWaits_.count(guid)) cr->setInstanceHeldBack(instance, false);
+    }
 }
 
 void EntitySpawner::removeRemotePlayerMount(uint64_t guid) {
@@ -243,14 +550,54 @@ void EntitySpawner::removeRemotePlayerMount(uint64_t guid) {
     if (it == remotePlayerMounts_.end()) return;
     if (renderer_) {
         if (auto* cr = renderer_->getCharacterRenderer()) {
-            if (it->second.instanceId != 0) cr->removeInstance(it->second.instanceId);
+            if (it->second.instanceId != 0) {
+                removeMountParticleTwin(it->second.instanceId);
+                cr->removeInstance(it->second.instanceId);
+            }
             auto playerIt = playerInstances_.find(guid);
             if (playerIt != playerInstances_.end()) {
                 cr->playAnimation(playerIt->second, rendering::anim::STAND, true);
+            } else if (auto creatureIt = creatureInstances_.find(guid); creatureIt != creatureInstances_.end()) {
+                // Down from the seat onto its own feet; the render sync
+                // puts it back on the ground.
+                cr->playAnimation(creatureIt->second, rendering::anim::STAND, true);
             }
         }
     }
     remotePlayerMounts_.erase(it);
+}
+
+void EntitySpawner::playDismountSound(uint64_t guid, bool activePlayer) {
+    if (!renderer_ || !assetManager_) return;
+    auto* svs = renderer_->getSpellVisualSystem();
+    if (!svs) return;
+    // The row is found by its name once (set where the client registers
+    // FootstepSounds): SoundEntries column 2.
+    static uint32_t soundId = 0;
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
+        if (auto dbc = assetManager_->loadDBCOptional("SoundEntries.dbc"); dbc && dbc->getFieldCount() > 2) {
+            for (uint32_t i = 0; i < dbc->getRecordCount(); ++i) {
+                if (dbc->getString(i, 2) == "SpiritWolf (DONOTRENAME)") {
+                    soundId = dbc->getUInt32(i, 0);
+                    break;
+                }
+            }
+        }
+    }
+    if (soundId == 0) return;
+    if (activePlayer) {
+        // With Sound_ListenerAtCharacter at the listener at 0.65, else where
+        // the character is.
+        svs->playOwnSoundAt(soundId, renderer_->getCharacterPosition());
+        return;
+    }
+    auto* cr = renderer_->getCharacterRenderer();
+    const uint32_t instance = characterInstanceIdForGuid(guid);
+    glm::vec3 at(0.0f);
+    if (!cr || instance == 0 || !cr->getInstancePosition(instance, at)) return;
+    svs->playSoundAt(soundId, at);
 }
 
 void EntitySpawner::queueTransportRegistration(uint64_t guid, uint32_t entry, uint32_t displayId,
@@ -318,7 +665,73 @@ void EntitySpawner::queuePlayerEquipment(uint64_t guid,
     deferredEquipmentQueue_.push_back({guid, {displayInfoIds, inventoryTypes}});
 }
 
+void EntitySpawner::queuePlayerEquipmentFromServer(uint64_t guid,
+                                                    const std::array<uint32_t, 19>& displayInfoIds,
+                                                    const std::array<uint8_t, 19>& inventoryTypes) {
+    serverEquipment_[guid] = {displayInfoIds, inventoryTypes};
+    queueDressedEquipment(guid);
+}
+
+void EntitySpawner::setPlayerItemOverride(uint64_t guid, int equipSlot, uint32_t displayId, uint8_t inventoryType) {
+    if (equipSlot < 0 || equipSlot >= 19) return;
+    auto& worn = playerItemOverrides_[guid];
+    if (displayId == 0) worn.erase(equipSlot);
+    else worn[equipSlot] = {displayId, inventoryType};
+    if (worn.empty()) playerItemOverrides_.erase(guid);
+    queueDressedEquipment(guid);
+}
+
+void EntitySpawner::setNpcHeadItem(uint64_t guid, uint32_t displayId) {
+    auto inst = creatureInstances_.find(guid);
+    if (inst == creatureInstances_.end() || !renderer_) return;
+    if (displayId == 0) npcHeadItems_.erase(inst->second);
+    else npcHeadItems_[inst->second] = displayId;
+    const auto model = creatureModelIds_.find(guid);
+    const auto display = creatureDisplayIds_.find(guid);
+    if (model == creatureModelIds_.end() || display == creatureDisplayIds_.end()) return;
+    normalizeHumanoidClothingGeosets(inst->second, model->second, display->second);
+}
+
+void EntitySpawner::queueDressedEquipment(uint64_t guid) {
+    auto base = serverEquipment_.find(guid);
+    if (base == serverEquipment_.end()) return;
+    ServerEquipment dressed = base->second;
+    if (auto worn = playerItemOverrides_.find(guid); worn != playerItemOverrides_.end()) {
+        for (const auto& [slot, item] : worn->second) {
+            dressed.displayInfoIds[static_cast<size_t>(slot)] = item.first;
+            dressed.inventoryTypes[static_cast<size_t>(slot)] = item.second;
+        }
+    }
+    queuePlayerEquipment(guid, dressed.displayInfoIds, dressed.inventoryTypes);
+}
+
 // --- Immediate despawn wrappers ---
+
+bool EntitySpawner::objectComingIn(const glm::vec3& lo, const glm::vec3& hi, bool models) const {
+    if (pendingGameObjectSpawns_.empty() && asyncGameObjectLoads_.empty() && pendingWmoUploads_.empty()) return false;
+    const auto reaches = [&](uint64_t guid, uint32_t displayId, const glm::vec3& canonical, float scale) {
+        const auto box = gameObjectDisplayBoxes_.find(displayId);
+        if (box == gameObjectDisplayBoxes_.end()) return false;
+        if (gameHandler_ && gameHandler_->isTransportGuid(guid)) return false;
+        return ground_coming::reaches(box->second, core::coords::canonicalToRender(canonical), scale, lo, hi);
+    };
+    for (const auto& s : pendingGameObjectSpawns_) {
+        if (gameObjectInstances_.count(s.guid)) continue;
+        if (!reaches(s.guid, s.displayId, glm::vec3(s.x, s.y, s.z), s.scale)) continue;
+        const std::string path = getGameObjectModelPathForDisplayId(s.displayId);
+        if (path.empty() || !gameObjectShownByDifficulty(s.entry)) continue;
+        if (models || ground_coming::isBuilding(path)) return true;
+    }
+    for (const auto& load : asyncGameObjectLoads_) {
+        const auto& s = load.spawn;
+        if (reaches(s.guid, s.displayId, glm::vec3(s.x, s.y, s.z), s.scale)) return true;
+    }
+    for (const auto& up : pendingWmoUploads_) {
+        const auto& r = up.result;
+        if (reaches(r.guid, r.displayId, glm::vec3(r.x, r.y, r.z), r.scale)) return true;
+    }
+    return false;
+}
 
 void EntitySpawner::clearAllQueues() {
     pendingCreatureSpawns_.clear();
@@ -327,8 +740,11 @@ void EntitySpawner::clearAllQueues() {
     creatureSpawnRetryDeadlines_.clear();
     creaturePermanentFailureGuids_.clear();
     deadCreatureGuids_.clear();
+    unitVoiceLines_.clear();  // no line of this world is playing any more
     pendingPlayerSpawns_.clear();
     pendingPlayerSpawnGuids_.clear();
+    // Waits for a load still running: the worker reads through assetManager_.
+    asyncPlayerModelLoads_.clear();
     pendingOnlinePlayerEquipment_.clear();
     deferredEquipmentQueue_.clear();
     pendingGameObjectSpawns_.clear();
@@ -348,6 +764,9 @@ void EntitySpawner::clearAllQueues() {
     asyncEquipmentLoads_.clear();
     asyncNpcCompositeLoads_.clear();
     asyncGameObjectLoads_.clear();
+    // Each future's destructor waits for its worker; nothing of theirs is kept.
+    asyncGameObjectM2Loads_.clear();
+    asyncGameObjectM2Displays_.clear();
 }
 
 void EntitySpawner::despawnAllCreatures() {
@@ -373,154 +792,696 @@ void EntitySpawner::despawnAllGameObjects() {
 
 // --- Methods extracted from Application (with comments preserved) ---
 
-bool EntitySpawner::tryAttachCreatureVirtualWeapons(uint64_t guid, uint32_t instanceId) {
-    if (!renderer_ || !renderer_->getCharacterRenderer() || !assetManager_ || !gameHandler_) return false;
-    auto* charRenderer = renderer_->getCharacterRenderer();
-    if (!charRenderer) return false;
-
-    auto entity = gameHandler_->getEntityManager().getEntity(guid);
-    if (!entity || entity->getType() != game::ObjectType::UNIT) return false;
-    auto unit = std::static_pointer_cast<game::Unit>(entity);
-    if (!unit) return false;
-
-    // Virtual weapons are only appropriate for humanoid-style displays.
-    // Non-humanoids (wolves/boars/etc.) can expose non-zero virtual item fields
-    // and otherwise end up with comedic floating weapons.
-    uint32_t displayId = unit->getDisplayId();
-    auto dIt = displayDataMap_.find(displayId);
-    if (dIt == displayDataMap_.end()) return false;
-    uint32_t extraDisplayId = dIt->second.extraDisplayId;
-    if (extraDisplayId == 0 || humanoidExtraMap_.find(extraDisplayId) == humanoidExtraMap_.end()) {
-        return false;
-    }
-
-    auto itemDisplayDbc = assetManager_->loadDBC("ItemDisplayInfo.dbc");
-    if (!itemDisplayDbc) return false;
-    // Item.dbc is not distributed to clients in Vanilla 1.12; on those expansions
-    // item display IDs are resolved via the server-sent item cache instead.
-    auto itemDbc = assetManager_->loadDBCOptional("Item.dbc");
-    const auto* itemL = pipeline::getActiveDBCLayout()
-        ? pipeline::getActiveDBCLayout()->getLayout("Item") : nullptr;
-
-    auto resolveDisplayInfoId = [&](uint32_t rawId) -> uint32_t {
-        if (rawId == 0) return 0;
-        // Primary path: AzerothCore uses item entries in UNIT_VIRTUAL_ITEM_SLOT_ID.
-        // Resolve strictly through Item.dbc entry -> DisplayID to avoid
-        // accidental ItemDisplayInfo ID collisions (staff/hilt mismatches).
-        if (itemDbc) {
-            int32_t itemRec = itemDbc->findRecordById(rawId); // treat as item entry
-            if (itemRec >= 0) {
-                const uint32_t dispFieldPrimary = itemL ? (*itemL)["DisplayID"] : 5u;
-                uint32_t displayIdA = itemDbc->getUInt32(static_cast<uint32_t>(itemRec), dispFieldPrimary);
-                if (displayIdA != 0 && itemDisplayDbc->findRecordById(displayIdA) >= 0) {
-                    return displayIdA;
-                }
-            }
-        }
-        // Fallback: Vanilla 1.12 does not distribute Item.dbc to clients.
-        // Items arrive via SMSG_ITEM_QUERY_SINGLE_RESPONSE and are cached in
-        // itemInfoCache_. Use the server-sent displayInfoId when available.
-        if (!itemDbc && gameHandler_) {
-            if (const auto* info = gameHandler_->getItemInfo(rawId)) {
-                uint32_t displayIdB = info->displayInfoId;
-                if (displayIdB != 0 && itemDisplayDbc->findRecordById(displayIdB) >= 0) {
-                    return displayIdB;
-                }
-            }
-        }
-        return 0;
-    };
-
-    auto attachNpcWeaponDisplay = [&](uint32_t itemDisplayId, uint32_t attachmentId) -> bool {
-        uint32_t resolvedDisplayId = resolveDisplayInfoId(itemDisplayId);
-        if (resolvedDisplayId == 0) return false;
-        int32_t recIdx = itemDisplayDbc->findRecordById(resolvedDisplayId);
-        if (recIdx < 0) return false;
-
-        const auto art = pipeline::readItemDisplayArt(*itemDisplayDbc,
-                                                      static_cast<uint32_t>(recIdx));
-        if (art.modelFile.empty()) return false;
-        const std::string& modelFile = art.modelFile;
-        const std::string& textureName = art.textureName;
-
-        // Main-hand NPC weapon path: only use actual weapon models.
-        std::string m2Path = "Item\\ObjectComponents\\Weapon\\" + modelFile;
-        pipeline::M2Model weaponModel;
-        if (!loadWeaponM2(m2Path, weaponModel)) return false;
-
-        std::string texturePath;
-        if (!textureName.empty()) {
-            texturePath = "Item\\ObjectComponents\\Weapon\\" + textureName + ".blp";
-            if (!assetManager_->fileExists(texturePath)) texturePath.clear();
-        }
-
-        uint32_t weaponModelId = nextWeaponModelId_++;
-        return charRenderer->attachWeapon(instanceId, attachmentId, weaponModel, weaponModelId, texturePath);
-    };
-
-    auto hasResolvableWeaponModel = [&](uint32_t itemDisplayId) -> bool {
-        uint32_t resolvedDisplayId = resolveDisplayInfoId(itemDisplayId);
-        if (resolvedDisplayId == 0) return false;
-        int32_t recIdx = itemDisplayDbc->findRecordById(resolvedDisplayId);
-        if (recIdx < 0) return false;
-        const auto art = pipeline::readItemDisplayArt(*itemDisplayDbc,
-                                                      static_cast<uint32_t>(recIdx));
-        if (art.modelFile.empty()) return false;
-        const std::string& modelFile = art.modelFile;
-        return assetManager_->fileExists("Item\\ObjectComponents\\Weapon\\" + modelFile);
-    };
-
-    bool attachedMain = false;
-    bool hadWeaponCandidate = false;
-
-    const uint16_t candidateBases[] = {56, 57, 58, 70, 148, 149, 150, 151, 152};
-    for (uint16_t base : candidateBases) {
-        uint32_t v0 = entity->getField(static_cast<uint16_t>(base + 0));
-        if (v0 != 0) hadWeaponCandidate = true;
-        if (!attachedMain && v0 != 0) attachedMain = attachNpcWeaponDisplay(v0, 1);
-        if (attachedMain) break;
-    }
-
-    uint16_t unitEnd = game::fieldIndex(game::UF::UNIT_END);
-    uint16_t scanLo = 60;
-    uint16_t scanHi = (unitEnd != 0xFFFF) ? static_cast<uint16_t>(unitEnd + 96) : 320;
-    std::map<uint16_t, uint32_t> candidateByIndex;
-    for (const auto& [idx, val] : entity->getFields()) {
-        if (idx < scanLo || idx > scanHi) continue;
-        if (val == 0) continue;
-        if (hasResolvableWeaponModel(val)) {
-            candidateByIndex[idx] = val;
-            hadWeaponCandidate = true;
-        }
-    }
-    for (const auto& [idx, val] : candidateByIndex) {
-        if (!attachedMain) attachedMain = attachNpcWeaponDisplay(val, 1);
-        if (attachedMain) break;
-    }
-
-    // Force off-hand clear in NPC path to avoid incorrect shields/placeholder hilts.
-    charRenderer->detachWeapon(instanceId, 2);
-    // Success if main-hand attached when there was at least one candidate.
-    return hadWeaponCandidate && attachedMain;
+uint32_t EntitySpawner::animationBehavior(uint32_t instanceId) const {
+    return animationRecord(instanceId).behavior;
 }
 
-bool EntitySpawner::retryCreatureVirtualWeapons(uint64_t guid, uint32_t instanceId,
-                                                uint8_t maxAttempts) {
-    if (creatureWeaponsAttached_.count(guid)) return false;
-    const auto attemptIt = creatureWeaponAttachAttempts_.find(guid);
-    const uint8_t attempts = attemptIt != creatureWeaponAttachAttempts_.end()
-        ? attemptIt->second : 0;
-    if (attempts >= maxAttempts) return false;
+EntitySpawner::AnimationRecord EntitySpawner::animationRecord(uint32_t instanceId) const {
+    AnimationRecord out;
+    auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    uint32_t animId = 0;
+    float time = 0.0f, duration = 0.0f;
+    if (!charRenderer || !assetManager_ ||
+        !charRenderer->getAnimationState(instanceId, animId, time, duration)) {
+        return out;
+    }
+    out.animId = animId;
+    // AnimationData +8 WeaponFlags and +0x18 BehaviorID; an id not in the table
+    // reads as behavior 0x1fa.
+    if (!animationDataLoaded_) {
+        animationDataDbc_ = assetManager_->loadDBCOptional("AnimationData.dbc");
+        animationDataLoaded_ = true;
+    }
+    const auto& dbc = animationDataDbc_;
+    if (!dbc) return out;
+    const int32_t row = dbc->findRecordById(animId);
+    if (row < 0) return out;
+    const auto r = static_cast<uint32_t>(row);
+    out.known = true;
+    out.weaponFlags = dbc->getFieldCount() > 2 ? dbc->getUInt32(r, 2) : 0;
+    out.behavior = dbc->getFieldCount() > 6 ? dbc->getUInt32(r, 6) : animId;
+    return out;
+}
 
-    if (tryAttachCreatureVirtualWeapons(guid, instanceId)) {
-        creatureWeaponsAttached_.insert(guid);
-        creatureWeaponAttachAttempts_.erase(guid);
-    } else {
-        creatureWeaponAttachAttempts_[guid] = static_cast<uint8_t>(attempts + 1);
+bool EntitySpawner::resolveUnitWeaponItems(const UnitWeaponEntries& slots, std::array<UnitWeaponItem, 3>& items,
+                                           std::array<uint32_t, 3>& displays) const {
+    if (!assetManager_ || !gameHandler_) return false;
+    auto itemDbc = assetManager_->loadDBCOptional("Item.dbc");
+    // WotLK's eight columns: id, class, subclass, sound, material, display,
+    // inventory type, sheath. Other layouts wait for the query.
+    if (itemDbc && itemDbc->getFieldCount() < 8) itemDbc.reset();
+
+    // Each slot's item: the item query's template, or Item.dbc's row (class,
+    // subclass, display, inventory type, sheath) while the query is out.
+    items = {};
+    displays = {};
+    for (size_t i = 0; i < 3; ++i) {
+        const uint32_t entry = slots.entries[i];
+        if (entry == 0) continue;
+        if (slots.byDisplay) {
+            // Before WotLK the slot is the display, its INFO pair the rest.
+            items[i] = virtualItemInfo(slots.info[i * 2], slots.info[i * 2 + 1]);
+            displays[i] = entry;
+            continue;
+        }
+        if (slots.virtualSlots && itemDbc) {
+            // A creature's virtual item is Item.dbc's row (display +0x14,
+            // class, subclass, sound, material, inventory type, sheath); none,
+            // an empty hand. Never an item query, so its name stays out of the
+            // item cache (T560).
+            const int32_t row = itemDbc->findRecordById(entry);
+            if (row < 0) continue;
+            const auto r = static_cast<uint32_t>(row);
+            items[i] = {.sheath = itemDbc->getUInt32(r, 7),
+                        .inventoryType = static_cast<uint8_t>(itemDbc->getUInt32(r, 6)),
+                        .itemClass = itemDbc->getUInt32(r, 1),
+                        .subClass = itemDbc->getUInt32(r, 2),
+                        .material = static_cast<uint8_t>(itemDbc->getUInt32(r, 4))};
+            displays[i] = itemDbc->getUInt32(r, 5);
+            continue;
+        }
+        if (const auto* info = gameHandler_->getItemInfo(entry); info && info->valid) {
+            items[i] = {.sheath = info->sheath,
+                        .inventoryType = static_cast<uint8_t>(info->inventoryType),
+                        .itemClass = info->itemClass,
+                        .subClass = info->subClass,
+                        .material = static_cast<uint8_t>(info->material)};
+            displays[i] = info->displayInfoId;
+            continue;
+        }
+        gameHandler_->ensureItemInfo(entry);
+        const int32_t row = itemDbc ? itemDbc->findRecordById(entry) : -1;
+        if (row < 0) return false;
+        const auto r = static_cast<uint32_t>(row);
+        items[i] = {.sheath = itemDbc->getUInt32(r, 7),
+                    .inventoryType = static_cast<uint8_t>(itemDbc->getUInt32(r, 6)),
+                    .itemClass = itemDbc->getUInt32(r, 1),
+                    .subClass = itemDbc->getUInt32(r, 2),
+                    .material = static_cast<uint8_t>(itemDbc->getUInt32(r, 4))};
+        displays[i] = itemDbc->getUInt32(r, 5);
     }
     return true;
 }
 
+uint32_t EntitySpawner::itemDisplayId(uint32_t itemEntry) const {
+    if (itemEntry == 0 || !gameHandler_) return 0;
+    if (const auto* info = gameHandler_->getItemInfo(itemEntry); info && info->valid) return info->displayInfoId;
+    auto itemDbc = assetManager_ ? assetManager_->loadDBCOptional("Item.dbc") : nullptr;
+    const int32_t row = itemDbc && itemDbc->getFieldCount() >= 8 ? itemDbc->findRecordById(itemEntry) : -1;
+    return row >= 0 ? itemDbc->getUInt32(static_cast<uint32_t>(row), 5) : 0u;
+}
+
+void EntitySpawner::showUnitAmmo(uint64_t guid, uint32_t instanceId, uint32_t displayId, uint32_t ask) {
+    auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    if (!charRenderer || instanceId == 0 || !gameHandler_ || !assetManager_) return;
+    AmmoShown& shown = ammoShown_[instanceId];
+    // Nothing to do for the display already hung.
+    if (shown.displayId == displayId && shown.attached) return;
+    if (shown.attached) charRenderer->detachWeapon(instanceId, shown.attachment);
+    shown.attached = false;
+    shown.displayId = displayId;
+    if (displayId == 0) return;
+    // The unit's ranged item: thrown hangs at 25.
+    std::optional<uint8_t> rangedType;
+    if (guid == gameHandler_->getPlayerGuid()) {
+        const auto& slot = gameHandler_->getInventory().getEquipSlot(game::EquipSlot::RANGED);
+        if (!slot.empty()) {
+            if (const auto* info = gameHandler_->getItemInfo(slot.item.itemId); info && info->valid)
+                rangedType = static_cast<uint8_t>(info->inventoryType);
+        }
+    } else if (auto entity = gameHandler_->getEntityManager().getEntity(guid)) {
+        const bool isPlayer = entity->getType() == game::ObjectType::PLAYER;
+        if (const auto slots = unitWeaponEntries(guid, *entity, isPlayer); slots && slots->entries[2] != 0) {
+            std::array<UnitWeaponItem, 3> items{};
+            std::array<uint32_t, 3> displays{};
+            if (resolveUnitWeaponItems(*slots, items, displays)) rangedType = items[2].inventoryType;
+        }
+    }
+    const uint32_t attachment = ammoAttachment(ask, rangedType);
+    shown.attachment = attachment;
+    // The display's second model and texture (+8, +0x10), both named, from
+    // Ammo\ - or Weapon\ for a thrown one.
+    auto displayDbc = assetManager_->loadDBCOptional("ItemDisplayInfo.dbc");
+    const int32_t rec = displayDbc ? displayDbc->findRecordById(displayId) : -1;
+    if (rec < 0) return;
+    const auto* layouts = pipeline::getActiveDBCLayout();
+    const auto* layout = layouts ? layouts->getLayout("ItemDisplayInfo") : nullptr;
+    const uint32_t modelField = layout ? (*layout)["RightModel"] : 2u;
+    const uint32_t textureField = layout ? (*layout)["RightModelTexture"] : 4u;
+    if (modelField >= displayDbc->getFieldCount() || textureField >= displayDbc->getFieldCount()) return;
+    const std::string modelName = displayDbc->getString(static_cast<uint32_t>(rec), modelField);
+    const std::string textureName = displayDbc->getString(static_cast<uint32_t>(rec), textureField);
+    if (modelName.empty() || textureName.empty()) return;
+    const std::string dir = ammoModelFolder(attachment);
+    pipeline::M2Model model;
+    if (!loadWeaponM2(dir + pipeline::modelPathToM2(modelName), model)) return;
+    shown.attached =
+        charRenderer->attachWeapon(instanceId, attachment, model, nextWeaponModelId_++, dir + textureName + ".blp");
+}
+
+bool EntitySpawner::dressUnitWeapons(uint32_t instanceId, const UnitWeaponEntries& slots,
+                                     const UnitWeaponDress& dress) {
+    auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    if (!charRenderer || !assetManager_ || !gameHandler_) return false;
+    auto displayDbc = assetManager_->loadDBC("ItemDisplayInfo.dbc");
+    if (!displayDbc) return false;
+    std::array<UnitWeaponItem, 3> items{};
+    std::array<uint32_t, 3> displays{};
+    if (!resolveUnitWeaponItems(slots, items, displays)) return false;
+    const auto& entries = slots.entries;
+
+    // Every point a weapon can be on comes clear first; a change of state
+    // moves them between these.
+    for (uint32_t point : {attachment::kShield, attachment::kHandRight, attachment::kHandLeft,
+                           attachment::kSheathMainHand, attachment::kSheathOffHand,
+                           attachment::kSheathShield, attachment::kLargeWeaponLeft,
+                           attachment::kLargeWeaponRight, attachment::kHipWeaponLeft,
+                           attachment::kHipWeaponRight}) {
+        charRenderer->detachWeapon(instanceId, point);
+    }
+    constexpr WeaponSlot kSlots[3] = {WeaponSlot::MainHand, WeaponSlot::OffHand, WeaponSlot::Ranged};
+    UnitWeaponItems present{};
+    for (size_t i = 0; i < 3; ++i) present[i] = entries[i] != 0 ? &items[i] : nullptr;
+    // What each slot came to, for the log (T564: no creature showed its weapon).
+    std::string trace;
+    auto note = [&](size_t i, uint32_t point, const char* what) {
+        trace += " [" + std::to_string(i) + "] item " + std::to_string(entries[i]) + " display " +
+                 std::to_string(displays[i]) + " sheath " + std::to_string(items[i].sheath) + " point " +
+                 (point == attachment::kNone ? std::string("none") : std::to_string(point)) + ": " + what;
+    };
+    for (size_t i = 0; i < 3; ++i) {
+        if (entries[i] == 0) continue;
+        if (displays[i] == 0) { note(i, attachment::kNone, "no Item.dbc row / display"); continue; }
+        const uint32_t point = unitWeaponPoint(kSlots[i], present, dress);
+        if (point == attachment::kNone) { note(i, point, "not shown in this state"); continue; }
+        const int32_t rec = displayDbc->findRecordById(displays[i]);
+        if (rec < 0) { note(i, point, "no ItemDisplayInfo row"); continue; }
+        const auto art = pipeline::readItemDisplayArt(*displayDbc, static_cast<uint32_t>(rec));
+        if (art.modelFile.empty()) { note(i, point, "display has no model"); continue; }
+        // A shield (inventory type 14) is a shield model; the rest weapons.
+        const bool shield = items[i].inventoryType == 14;
+        const std::string dir = shield ? "Item\\ObjectComponents\\Shield\\" : "Item\\ObjectComponents\\Weapon\\";
+        pipeline::M2Model model;
+        if (!loadWeaponM2(dir + art.modelFile, model)) { note(i, point, ("model not loaded " + art.modelFile).c_str()); continue; }
+        std::string texturePath;
+        if (!art.textureName.empty()) texturePath = dir + art.textureName + ".blp";
+        if (!charRenderer->attachWeapon(instanceId, point, model, nextWeaponModelId_++, texturePath)) {
+            note(i, point, ("attach failed " + art.modelFile).c_str());
+            continue;
+        }
+        note(i, point, ("attached " + art.modelFile).c_str());
+        // The display's own item visual - a staff's glowing crystal - which the
+        // client puts on any unit's item model, a creature's included
+        // (ItemDisplayInfo column 23); a player's main and off hand show their
+        // enchant's instead where the display has none.
+        const std::array<uint32_t, 2> enchants = {game::visibleItemEnchantField(slots.enchants[i]),
+                                                  game::visibleItemTempEnchantField(slots.enchants[i])};
+        const uint32_t visual = dress.isPlayer && i < 2
+                                    ? pipeline::itemVisualOf(*assetManager_, displays[i], enchants)
+                                    : pipeline::displayItemVisual(*displayDbc, displays[i]);
+        attachDisplayItemVisual(instanceId, point, visual);
+    }
+    // Debug level since T564 is settled (V779): a line per creature dressing
+    // is too much for the normal log.
+    if (!dress.isPlayer && !trace.empty()) {
+        LOG_DEBUG("Unit weapons: instance ", instanceId, " model ", charRenderer->getInstanceModelId(instanceId),
+                 " state ", static_cast<int>(dress.state), trace);
+    }
+    return true;
+}
+
+void EntitySpawner::attachDisplayItemVisual(uint32_t instanceId, uint32_t point, uint32_t itemVisualId) {
+    auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    if (!charRenderer || !assetManager_ || itemVisualId == 0 || itemVisualId == 0xFFFFFFFFu) return;
+    auto visualsDbc = assetManager_->loadDBC("ItemVisuals.dbc");
+    auto effectsDbc = assetManager_->loadDBC("ItemVisualEffects.dbc");
+    if (!visualsDbc || !visualsDbc->isLoaded() || !effectsDbc || !effectsDbc->isLoaded()) return;
+    const auto models = pipeline::resolveItemVisualModels(itemVisualId, visualsDbc.get(), effectsDbc.get());
+    for (uint32_t slot = 0; slot < models.size(); ++slot) {
+        if (models[slot].empty()) continue;
+        // The table names .mdx; the files are .m2.
+        std::string m2Path = models[slot];
+        const size_t dot = m2Path.rfind('.');
+        m2Path = (dot != std::string::npos ? m2Path.substr(0, dot) : m2Path) + ".m2";
+        pipeline::M2Model effect;
+        if (!loadWeaponM2(m2Path, effect)) continue;
+        charRenderer->attachWeaponEffect(instanceId, point, slot, effect, nextWeaponModelId_++);
+    }
+}
+
+void EntitySpawner::refreshGuildTabards() {
+    if (!gameHandler_) return;
+    // PLAYER_GUILD_TIMESTAMP (UNIT_END + 9) beside PLAYER_GUILDID (+3).
+    const uint16_t unitEnd = game::fieldIndex(game::UF::UNIT_END);
+    if (unitEnd != 0xFFFF) {
+        auto note = [&](uint64_t guid) {
+            auto entity = gameHandler_->getEntityManager().getEntity(guid);
+            if (!entity || entity->getType() != game::ObjectType::PLAYER) return;
+            const uint32_t guildId = entity->getField(static_cast<uint16_t>(unitEnd + 3));
+            if (guildId != 0) gameHandler_->noteGuildTimestamp(guildId, entity->getField(static_cast<uint16_t>(unitEnd + 9)));
+        };
+        note(gameHandler_->getPlayerGuid());
+        for (const auto& [guid, instanceId] : playerInstances_) note(guid);
+    }
+
+    const uint32_t generation = gameHandler_->guildEmblemGeneration();
+    const bool designsArrived = generation != tabardEmblemGeneration_;
+    tabardEmblemGeneration_ = generation;
+    for (auto it = paintedTabards_.begin(); it != paintedTabards_.end();) {
+        const uint64_t guid = it->first;
+        PaintedTabard& painted = it->second;
+        const auto siteIt = corpseSites_.find(guid);
+        if (siteIt == corpseSites_.end() && !playerInstances_.count(guid)) {
+            it = paintedTabards_.erase(it);
+            continue;
+        }
+        ++it;
+        if (painted.repaintWait > 0) {
+            --painted.repaintWait;
+            continue;
+        }
+        // A corpse's guild is CORPSE_FIELD_GUILD; a player's PLAYER_GUILDID.
+        const uint32_t guildId =
+            siteIt != corpseSites_.end() ? siteIt->second.guildId : gameHandler_->getEntityGuildId(guid);
+        bool repaint = guildId != painted.guildId;
+        if (!repaint && designsArrived) {
+            repaint = game::tabardNeedsRepaint(painted.guildId, painted.emblem, guildId,
+                                               gameHandler_->lookupGuildEmblem(guildId));
+        }
+        if (repaint) {
+            painted.repaintWait = 120;
+            queuePlayerEquipment(guid, painted.displayIds, painted.inventoryTypes);
+        }
+    }
+}
+
+std::optional<EntitySpawner::UnitWeaponEntries> EntitySpawner::unitWeaponEntries(uint64_t guid,
+                                                                             const game::Entity& entity,
+                                                                             bool isPlayer) const {
+    UnitWeaponEntries out;
+    const uint16_t virtualItems = game::fieldIndex(game::UF::UNIT_VIRTUAL_ITEM_SLOT_ID);
+    const uint16_t virtualDisplays = game::fieldIndex(game::UF::UNIT_VIRTUAL_ITEM_SLOT_DISPLAY);
+    const uint16_t virtualInfoIndex = game::fieldIndex(game::UF::UNIT_VIRTUAL_ITEM_INFO);
+    if (isPlayer) {
+        // Main hand, off hand, ranged: equipment slots 15 to 17.
+        const auto* visible = gameHandler_->getOtherPlayerVisibleEquipment(guid);
+        if (!visible) return std::nullopt;
+        out.entries = {(*visible)[15], (*visible)[16], (*visible)[17]};
+        if (const auto* enchants = gameHandler_->getOtherPlayerVisibleEnchants(guid)) {
+            out.enchants = {(*enchants)[15], (*enchants)[16], (*enchants)[17]};
+        }
+    } else if (virtualItems != 0xFFFF) {
+        out.virtualSlots = true;
+        for (uint16_t i = 0; i < 3; ++i) out.entries[i] = entity.getField(static_cast<uint16_t>(virtualItems + i));
+    } else if (virtualDisplays != 0xFFFF && virtualInfoIndex != 0xFFFF) {
+        // Classic and TBC: UNIT_VIRTUAL_ITEM_SLOT_DISPLAY and _INFO.
+        out.byDisplay = true;
+        for (uint16_t i = 0; i < 3; ++i) {
+            out.entries[i] = entity.getField(static_cast<uint16_t>(virtualDisplays + i));
+        }
+        for (uint16_t i = 0; i < 6; ++i) out.info[i] = entity.getField(static_cast<uint16_t>(virtualInfoIndex + i));
+    } else {
+        return std::nullopt;
+    }
+    return out;
+}
+
+bool EntitySpawner::classMayDrawRanged(uint32_t classId) const {
+    if (!assetManager_) return false;
+    auto classes = assetManager_->loadDBCOptional("ChrClasses.dbc");
+    const int32_t row = classes ? classes->findRecordById(classId) : -1;
+    if (row < 0) return false;
+    // WotLK's layout: Flags (+0x24) is column 57.
+    if (classes->getFieldCount() != 60) return true;
+    return (classes->getUInt32(static_cast<uint32_t>(row), 57) & 8u) == 0;
+}
+
+void EntitySpawner::setUnitSheathState(uint64_t guid, UnitSheath& sheath, SheathState requested, bool fromServer) {
+    if (!gameHandler_) return;
+    auto entity = gameHandler_->getEntityManager().getEntity(guid);
+    if (!entity || !entity->isUnit()) return;
+    const bool isPlayer = entity->getType() == game::ObjectType::PLAYER;
+    SheathSetInput in{.current = sheath.state, .isPlayer = isPlayer, .fromServer = fromServer,
+                      .hasModel = sheath.instanceId != 0};
+    std::array<UnitWeaponItem, 3> storage{};
+    UnitWeaponItems items{};
+    if (const auto slots = unitWeaponEntries(guid, *entity, isPlayer)) {
+        std::array<uint32_t, 3> displays{};
+        if (resolveUnitWeaponItems(*slots, storage, displays)) {
+            for (size_t i = 0; i < 3; ++i) items[i] = slots->entries[i] != 0 ? &storage[i] : nullptr;
+        }
+    }
+    // For the animation the unit plays.
+    in.offHandFollowsAnimation = offHandFollowsAnimation(animationBehavior(sheath.instanceId), items[0] != nullptr);
+    if (isPlayer) {
+        const uint16_t bytes0 = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0);
+        in.classMayDrawRanged =
+            bytes0 != 0xFFFF && classMayDrawRanged((entity->getField(bytes0) >> 8) & 0xFFu);
+    } else {
+        // The creature cache's row (+0x964) and its type flags (+0xc).
+        const auto& creatures = gameHandler_->getCreatureInfoCache();
+        const auto it = creatures.find(static_cast<const game::Unit&>(*entity).getEntry());
+        in.doNotSheathe = it != creatures.end() && (it->second.typeFlags & kCreatureTypeFlagDoNotSheathe) != 0;
+    }
+    if (const auto state = sheathStateChange(requested, items, in)) sheath.state = *state;
+}
+
+SpellSheathInput EntitySpawner::spellSheathInput(uint32_t spellId, uint32_t displayId) const {
+    SpellSheathInput in;
+    if (!gameHandler_ || !assetManager_) return in;
+    if (const auto attributes = gameHandler_->getSpellAttributes(spellId)) {
+        in.known = true;
+        in.attributes = *attributes;
+    }
+    // The visual: SpellVisual +0x1c (HasMissile) with +0x20 (MissileModel),
+    // and its precast and cast kits' LeftWeaponEffect and RightWeaponEffect
+    // (SpellVisualKit +0x24, +0x28) naming a SpellVisualEffectName record.
+    const uint32_t visualId = gameHandler_->getSpellVisualId(spellId);
+    const auto* layout = pipeline::getActiveDBCLayout();
+    const auto* visualLayout = layout ? layout->getLayout("SpellVisual") : nullptr;
+    const auto* kitLayout = layout ? layout->getLayout("SpellVisualKit") : nullptr;
+    auto visuals = visualId ? assetManager_->loadDBCOptional("SpellVisual.dbc") : nullptr;
+    const int32_t visualRow = visuals ? visuals->findRecordById(visualId) : -1;
+    if (visualRow >= 0 && visualLayout) {
+        const auto row = static_cast<uint32_t>(visualRow);
+        const uint32_t hasMissile = visualLayout->tryField("HasMissile");
+        const uint32_t missileModel = visualLayout->tryField("MissileModel");
+        if (hasMissile < visuals->getFieldCount() && missileModel < visuals->getFieldCount() &&
+            visuals->getUInt32(row, hasMissile) != 0) {
+            in.missileModel = static_cast<int32_t>(visuals->getUInt32(row, missileModel));
+        }
+        auto kits = kitLayout ? assetManager_->loadDBCOptional("SpellVisualKit.dbc") : nullptr;
+        auto effects = kits ? assetManager_->loadDBCOptional("SpellVisualEffectName.dbc") : nullptr;
+        if (effects) {
+            for (const char* kitField : {"PrecastKit", "CastKit"}) {
+                const uint32_t kitColumn = visualLayout->tryField(kitField);
+                if (kitColumn >= visuals->getFieldCount()) continue;
+                const int32_t kitRow = kits->findRecordById(visuals->getUInt32(row, kitColumn));
+                if (kitRow < 0) continue;
+                for (const char* effectField : {"LeftWeaponEffect", "RightWeaponEffect"}) {
+                    const uint32_t column = kitLayout->tryField(effectField);
+                    if (column >= kits->getFieldCount()) continue;
+                    const uint32_t effect = kits->getUInt32(static_cast<uint32_t>(kitRow), column);
+                    if (effect != 0 && effects->findRecordById(effect) >= 0) in.kitWeaponEffect = true;
+                }
+            }
+        }
+    }
+    // The unit's CreatureModelData, whose +4 flag 0x10 keeps the weapons where
+    // they are.
+    if (in.kitWeaponEffect) {
+        if (const auto flags = creatureModelFlags(displayId)) in.modelHoldsEffects = (*flags & 0x10u) == 0;
+    }
+    return in;
+}
+
+std::optional<float> EntitySpawner::kitWeaponEffectHolder(uint32_t renderInstanceId) const {
+    if (!gameHandler_ || !assetManager_ || renderInstanceId == 0) return std::nullopt;
+    // The unit the instance draws: the player's own, or another's.
+    uint64_t guid = 0;
+    if (renderer_ && renderer_->getCharacterInstanceId() == renderInstanceId) guid = gameHandler_->getPlayerGuid();
+    for (const auto* instances : {&creatureInstances_, &playerInstances_}) {
+        for (const auto& [unitGuid, instanceId] : *instances) {
+            if (guid == 0 && instanceId == renderInstanceId) guid = unitGuid;
+        }
+    }
+    auto entity = guid ? gameHandler_->getEntityManager().getEntity(guid) : nullptr;
+    if (!entity || !entity->isUnit()) return 1.0f;
+    const uint32_t displayId = static_cast<const game::Unit&>(*entity).getDisplayId();
+    // CreatureModelData +4 flag 0x10 holds no weapon effect; +0x60,
+    // AttachedEffectScale, sizes one.
+    const auto flags = creatureModelFlags(displayId);
+    if (flags && (*flags & 0x10u) != 0) return std::nullopt;
+    return kitAttachedEffectScale(renderInstanceId);
+}
+
+bool EntitySpawner::unarmedKitsShown(uint64_t guid) const {
+    // +0xa30 0x10000, the weapons away (+0xb5c) and no cast (+0xa60).
+    auto it = unitSheath_.find(guid);
+    if (it == unitSheath_.end()) return false;
+    const UnitSheath& sheath = it->second;
+    return sheath.kitIdle && sheath.state == SheathState::Unarmed && sheath.castSpellId == 0;
+}
+
+float EntitySpawner::kitAttachedEffectScale(uint32_t renderInstanceId) const {
+    return kitModelDataScale(renderInstanceId, "AttachedEffectScale");
+}
+
+float EntitySpawner::kitWorldEffectScale(uint32_t renderInstanceId) const {
+    return kitModelDataScale(renderInstanceId, "WorldEffectScale");
+}
+
+uint32_t EntitySpawner::creatureTypeFlags(uint32_t renderInstanceId) const {
+    if (!gameHandler_ || renderInstanceId == 0) return 0;
+    for (const auto& [guid, instanceId] : creatureInstances_) {
+        if (instanceId != renderInstanceId) continue;
+        auto entity = gameHandler_->getEntityManager().getEntity(guid);
+        if (!entity || entity->getType() != game::ObjectType::UNIT) return 0;
+        const auto& creatures = gameHandler_->getCreatureInfoCache();
+        const auto it = creatures.find(static_cast<const game::Unit&>(*entity).getEntry());
+        return it != creatures.end() ? it->second.typeFlags : 0u;
+    }
+    return 0;
+}
+
+uint64_t EntitySpawner::unitGuidForInstance(uint32_t renderInstanceId) const {
+    if (!gameHandler_ || renderInstanceId == 0) return 0;
+    if (renderer_ && renderer_->getCharacterInstanceId() == renderInstanceId) return gameHandler_->getPlayerGuid();
+    for (const auto* instances : {&creatureInstances_, &playerInstances_}) {
+        for (const auto& [unitGuid, instanceId] : *instances) {
+            if (instanceId == renderInstanceId) return unitGuid;
+        }
+    }
+    return 0;
+}
+
+bool EntitySpawner::unitMeleeDrawn(uint64_t guid) const {
+    auto it = unitSheath_.find(guid);
+    return it != unitSheath_.end() && it->second.state == SheathState::Melee;
+}
+
+float EntitySpawner::unitGeoBoxHeight(uint32_t renderInstanceId) const {
+    const auto minZ = modelDataColumn(renderInstanceId, "GeoBoxMinZ");
+    const auto maxZ = modelDataColumn(renderInstanceId, "GeoBoxMaxZ");
+    return minZ && maxZ ? *maxZ - *minZ : 0.0f;
+}
+
+float EntitySpawner::kitModelDataScale(uint32_t renderInstanceId, const char* column) const {
+    return modelDataColumn(renderInstanceId, column).value_or(1.0f);
+}
+
+std::optional<float> EntitySpawner::modelDataColumn(uint32_t renderInstanceId, const char* column) const {
+    if (!gameHandler_ || !assetManager_ || renderInstanceId == 0) return std::nullopt;
+    const uint64_t guid = unitGuidForInstance(renderInstanceId);
+    auto entity = guid ? gameHandler_->getEntityManager().getEntity(guid) : nullptr;
+    if (!entity || !entity->isUnit()) return std::nullopt;
+    const uint32_t displayId = static_cast<const game::Unit&>(*entity).getDisplayId();
+    auto displays = assetManager_->loadDBCOptional("CreatureDisplayInfo.dbc");
+    auto models = assetManager_->loadDBCOptional("CreatureModelData.dbc");
+    const auto* layouts = pipeline::getActiveDBCLayout();
+    const auto* displayLayout = layouts ? layouts->getLayout("CreatureDisplayInfo") : nullptr;
+    const auto* modelLayout = layouts ? layouts->getLayout("CreatureModelData") : nullptr;
+    const uint32_t scaleField = modelLayout ? modelLayout->tryField(column) : 0xFFFFFFFFu;
+    const int32_t displayRow = displays ? displays->findRecordById(displayId) : -1;
+    if (displayRow < 0 || !models || scaleField >= models->getFieldCount()) return std::nullopt;
+    const int32_t modelRow = models->findRecordById(
+        displays->getUInt32(static_cast<uint32_t>(displayRow), displayLayout ? (*displayLayout)["ModelID"] : 1));
+    if (modelRow < 0) return std::nullopt;
+    return models->getFloat(static_cast<uint32_t>(modelRow), scaleField);
+}
+
+void EntitySpawner::onUnitSpellCastBegin(uint64_t guid, uint32_t spellId) {
+    auto it = unitSheath_.find(guid);
+    if (it == unitSheath_.end() || it->second.instanceId == 0 || !gameHandler_) return;
+    auto entity = gameHandler_->getEntityManager().getEntity(guid);
+    if (!entity || !entity->isUnit()) return;
+    const uint32_t displayId = static_cast<const game::Unit&>(*entity).getDisplayId();
+    // The client sets the sheath state for each of its reasons; the last
+    // stands.
+    if (const auto state = spellSheathState(spellSheathInput(spellId, displayId))) {
+        setUnitSheathState(guid, it->second, *state, false);
+    }
+}
+
+void EntitySpawner::onUnitAttackSwing(uint64_t guid) {
+    auto it = unitSheath_.find(guid);
+    if (it == unitSheath_.end() || it->second.instanceId == 0) return;
+    if (it->second.state != SheathState::Melee) setUnitSheathState(guid, it->second, SheathState::Melee, false);
+}
+
+void EntitySpawner::updateUnitWeapons(int attaches) {
+    auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    if (!charRenderer || !gameHandler_ || !assetManager_ || !assetManager_->isInitialized()) return;
+    const uint16_t bytes2 = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_2);
+    const uint16_t flagsIndex = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS);
+    const uint16_t flags2Index = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS_2);
+    const uint16_t channelObjectIndex = game::fieldIndex(game::UF::UNIT_FIELD_CHANNEL_OBJECT);
+    const uint16_t channelSpellIndex = game::fieldIndex(game::UF::UNIT_CHANNEL_SPELL);
+    const uint16_t goBytes1Index = game::fieldIndex(game::UF::GAMEOBJECT_BYTES_1);
+    const uint16_t healthIndex = game::fieldIndex(game::UF::UNIT_FIELD_HEALTH);
+    const uint64_t localGuid = gameHandler_->getPlayerGuid();
+    int budget = attaches;
+
+    // The client's own state for a unit, as each of its paths moves it.
+    auto updateSheath = [&](uint64_t guid, uint32_t instanceId, const game::Unit& unit) -> UnitSheath& {
+        const std::optional<SheathState> field =
+            bytes2 != 0xFFFF ? std::optional(static_cast<SheathState>(unit.getField(bytes2) & 0xFFu)) : std::nullopt;
+        uint64_t channelObject = 0;
+        if (channelObjectIndex != 0xFFFF) {
+            channelObject = static_cast<uint64_t>(unit.getField(channelObjectIndex)) |
+                            (static_cast<uint64_t>(unit.getField(static_cast<uint16_t>(channelObjectIndex + 1))) << 32);
+        }
+        auto [it, fresh] = unitSheath_.try_emplace(guid);
+        UnitSheath& sheath = it->second;
+        if (fresh || sheath.instanceId != instanceId) {
+            // A new model starts in the field's state; held without the field.
+            sheath = {.instanceId = instanceId,
+                      .state = field.value_or(SheathState::Melee),
+                      .fieldSeen = field,
+                      .standSeen = unit.getStandState(),
+                      .channelObjectSeen = channelObject};
+            return sheath;
+        }
+        // Every unit but the active player takes the field's change, as the
+        // server's (CREATURE_TYPEFLAGS 0x10000000 or not).
+        if (field && sheath.fieldSeen != field) {
+            if (sheath.fieldSeen) {
+                if (const auto state = fieldSheathChange(sheath.state, *sheath.fieldSeen, *field, false)) {
+                    setUnitSheathState(guid, sheath, *state, true);
+                }
+            }
+            sheath.fieldSeen = field;
+        }
+        // On a change of its stand state.
+        if (unit.getStandState() != sheath.standSeen) {
+            sheath.standSeen = unit.getStandState();
+            if (standStateSheathes(sheath.state, sheath.standSeen)) {
+                setUnitSheathState(guid, sheath, SheathState::Unarmed, false);
+            }
+        }
+        // On a change of its channel object.
+        if (channelObject != sheath.channelObjectSeen) {
+            sheath.channelObjectSeen = channelObject;
+            uint32_t objectType = 0;
+            if (auto object = channelObject ? gameHandler_->getEntityManager().getEntity(channelObject) : nullptr;
+                object && object->getType() == game::ObjectType::GAMEOBJECT) {
+                const auto* info = gameHandler_->getCachedGameObjectInfo(
+                    static_cast<const game::GameObject&>(*object).getEntry());
+                objectType = info ? info->type
+                                  : (goBytes1Index != 0xFFFF ? (object->getField(goBytes1Index) >> 8) & 0xFFu : 0);
+            }
+            const uint32_t channelSpell = channelSpellIndex != 0xFFFF ? unit.getField(channelSpellIndex) : 0;
+            if (const auto state = channelSheathState(sheath.state, objectType, channelSpell)) {
+                setUnitSheathState(guid, sheath, *state, false);
+            }
+        }
+        // After each change of animation, cast or attack.
+        const auto anim = animationRecord(instanceId);
+        const auto* cast = gameHandler_->getUnitCastState(guid);
+        const uint32_t castSpellId = cast && cast->casting ? cast->spellId : 0;
+        const bool alive = healthIndex == 0xFFFF || unit.getField(healthIndex) > 0;
+        const bool attacking = alive && gameHandler_->getUnitMeleeTarget(guid) != 0;
+        if (anim.animId != sheath.animId || castSpellId != sheath.castSpellId || attacking != sheath.attacking) {
+            sheath.animId = anim.animId;
+            sheath.castSpellId = castSpellId;
+            sheath.attacking = attacking;
+            AnimationSheathInput in{.current = sheath.state,
+                                    .animId = anim.animId,
+                                    .animKnown = anim.known,
+                                    .weaponFlags = anim.weaponFlags,
+                                    .behavior = anim.behavior,
+                                    .casting = castSpellId != 0,
+                                    .attacking = attacking,
+                                    .activePlayer = false,
+                                    .field = field.value_or(sheath.state)};
+            if (castSpellId != 0) {
+                const auto attributes = gameHandler_->getSpellAttributes(castSpellId);
+                in.castSheathes = attributes && (*attributes & 0x40000u) == 0;
+            }
+            if (const auto state = animationSheathState(in)) setUnitSheathState(guid, sheath, *state, false);
+            if (const auto idle = animationKitIdle(in)) sheath.kitIdle = *idle;
+        }
+        return sheath;
+    };
+
+    auto visit = [&](uint64_t guid, uint32_t instanceId, bool isPlayer) {
+        if (instanceId == 0) return;
+        auto entity = gameHandler_->getEntityManager().getEntity(guid);
+        if (!entity || !entity->isUnit()) return;
+        const auto& unit = static_cast<const game::Unit&>(*entity);
+        const uint8_t state = static_cast<uint8_t>(updateSheath(guid, instanceId, unit).state);
+        if (budget <= 0) return;
+        const auto slots = unitWeaponEntries(guid, *entity, isPlayer);
+        if (!slots) return;
+        const auto& entries = slots->entries;
+        const auto& info = slots->info;
+        const auto& enchants = slots->enchants;
+        // What else the client reads: the disarm bits and whether the animation
+        // playing dresses the off hand.
+        const uint32_t unitFlags = flagsIndex != 0xFFFF ? entity->getField(flagsIndex) & kUnitFlagDisarmed : 0;
+        const uint32_t unitFlags2 =
+            flags2Index != 0xFFFF ? entity->getField(flags2Index) & kUnitFlag2DisarmOffhand : 0;
+        const bool followsAnim = offHandFollowsAnimation(animationBehavior(instanceId), entries[0] != 0);
+        const uint32_t modelId = charRenderer->getInstanceModelId(instanceId);
+        auto [it, fresh] = unitWeaponsShown_.try_emplace(guid);
+        UnitWeaponsShown& shown = it->second;
+        if (!fresh && shown.instanceId == instanceId && shown.modelId == modelId && shown.entries == entries &&
+            shown.info == info && shown.enchants == enchants && shown.sheathState == state && shown.unitFlags == unitFlags && shown.unitFlags2 == unitFlags2 &&
+            shown.offHandFollowsAnimation == followsAnim) {
+            return;
+        }
+        // From ranged to melee the ranged weapon is put away; any other change,
+        // or new items, dresses the unit afresh.
+        const bool rangedJustPutAway = !fresh && shown.instanceId == instanceId && shown.entries == entries &&
+                                       shown.sheathState == static_cast<uint8_t>(SheathState::Ranged) &&
+                                       state == static_cast<uint8_t>(SheathState::Melee);
+        const UnitWeaponDress dress{.state = static_cast<SheathState>(state),
+                                    .rangedJustPutAway = rangedJustPutAway,
+                                    .isPlayer = isPlayer,
+                                    .unitFlags = unitFlags,
+                                    .unitFlags2 = unitFlags2,
+                                    .offHandFollowsAnimation = followsAnim};
+        if (!dressUnitWeapons(instanceId, *slots, dress)) {
+            // An item not known yet: try again once its query is back.
+            if (fresh) unitWeaponsShown_.erase(it);
+            else shown.instanceId = 0;
+            return;
+        }
+        --budget;
+        // What its hands hold for its combat ready.
+        uint32_t meleeReady = 25;
+        std::optional<uint32_t> rangedSubClass;
+        std::array<UnitWeaponItem, 3> items{};
+        std::array<uint32_t, 3> displays{};
+        if (resolveUnitWeaponItems(*slots, items, displays)) {
+            const rendering::base_animation::HandItem mainHand{items[0].itemClass, items[0].subClass};
+            const rendering::base_animation::HandItem offHand{items[1].itemClass, items[1].subClass};
+            meleeReady = rendering::base_animation::meleeReady(entries[0] != 0 ? &mainHand : nullptr,
+                                                               entries[1] != 0 ? &offHand : nullptr);
+            if (entries[2] != 0 && items[2].itemClass == 2) rangedSubClass = items[2].subClass;
+        }
+        shown = {.instanceId = instanceId,
+                 .modelId = modelId,
+                 .entries = entries,
+                 .info = info,
+                 .enchants = enchants,
+                 .sheathState = state,
+                 .unitFlags = unitFlags,
+                 .unitFlags2 = unitFlags2,
+                 .offHandFollowsAnimation = followsAnim,
+                 .meleeReady = meleeReady,
+                 .rangedSubClass = rangedSubClass};
+    };
+    for (const auto& [guid, instanceId] : creatureInstances_) visit(guid, instanceId, false);
+    for (const auto& [guid, instanceId] : playerInstances_) {
+        if (guid != localGuid) visit(guid, instanceId, true);
+    }
+    // Units gone from the world take their state with them.
+    for (auto it = unitSheath_.begin(); it != unitSheath_.end();) {
+        if (!creatureInstances_.count(it->first) && !playerInstances_.count(it->first)) it = unitSheath_.erase(it);
+        else ++it;
+    }
+}
 
 void EntitySpawner::buildCharSectionsCache() {
     if (charSectionsCacheBuilt_ || !assetManager_ || !assetManager_->isInitialized()) return;
@@ -592,6 +1553,16 @@ void EntitySpawner::buildCreatureDisplayLookups() {
                 const float displayScale = cdi->getFloat(i, scaleField);
                 if (displayScale > 0.0f) data.displayScale = displayScale;
             }
+            // Column 5 in every version of the file.
+            constexpr uint32_t kAlphaField = 5;
+            if (kAlphaField < cdi->getFieldCount()) data.modelAlpha = cdi->getUInt32(i, kAlphaField);
+            const uint32_t pcField = cdiL ? (*cdiL)["ParticleColorID"] : 0xFFFFFFFFu;
+            if (pcField != 0xFFFFFFFFu && pcField < cdi->getFieldCount()) {
+                data.particleColorId = cdi->getUInt32(i, pcField);
+            }
+            const uint32_t geosetField = cdiL ? (*cdiL)["CreatureGeosetData"] : 0xFFFFFFFFu;
+            if (geosetField != 0xFFFFFFFFu && geosetField < cdi->getFieldCount())
+                data.geosetData = cdi->getUInt32(i, geosetField);
             displayDataMap_[cdi->getUInt32(i, cdiL ? (*cdiL)["ID"] : 0)] = data;
         }
         LOG_INFO("Loaded ", displayDataMap_.size(), " display→model mappings");
@@ -665,8 +1636,71 @@ void EntitySpawner::buildCreatureDisplayLookups() {
                 const float modelScale = cmd->getFloat(i, scaleField);
                 if (modelScale > 0.0f) modelIdToScale_[modelId] = modelScale;
             }
+            // MountHeight (+0x40) and the box (+0x44..+0x58) the client sizes a
+            // unit's blob shadow by.
+            const uint32_t mountField = cmdL ? (*cmdL)["MountHeight"] : 0xFFFFFFFF;
+            const uint32_t boxField = cmdL ? (*cmdL)["GeoBoxMinX"] : 0xFFFFFFFF;
+            if (mountField != 0xFFFFFFFF && boxField != 0xFFFFFFFF &&
+                boxField + 5 < cmd->getFieldCount() && mountField < cmd->getFieldCount()) {
+                ModelGeoBox g;
+                g.box.min = {cmd->getFloat(i, boxField), cmd->getFloat(i, boxField + 1),
+                             cmd->getFloat(i, boxField + 2)};
+                g.box.max = {cmd->getFloat(i, boxField + 3), cmd->getFloat(i, boxField + 4),
+                             cmd->getFloat(i, boxField + 5)};
+                g.mountHeight = cmd->getFloat(i, mountField);
+                modelIdToGeoBox_[modelId] = g;
+            }
         }
         LOG_INFO("Loaded ", modelIdToPath_.size(), " model→path mappings");
+    }
+
+    // ParticleColor.dbc: a display's recolouring of its model's emitters - for
+    // each of three slots a start, mid and end colour.
+    if (auto pc = assetManager_->loadDBC("ParticleColor.dbc"); pc && pc->isLoaded()) {
+        const auto* pcL = pipeline::getActiveDBCLayout() ? pipeline::getActiveDBCLayout()->getLayout("ParticleColor") : nullptr;
+        if (pcL) {
+            const uint32_t fStart = (*pcL)["Start"], fMid = (*pcL)["Mid"], fEnd = (*pcL)["End"];
+            if (fEnd != 0xFFFFFFFFu && fEnd + 2 < pc->getFieldCount()) {
+                auto rgb = [](uint32_t argb) {
+                    return glm::vec3(((argb >> 16) & 0xFF) / 255.0f, ((argb >> 8) & 0xFF) / 255.0f,
+                                     (argb & 0xFF) / 255.0f);
+                };
+                for (uint32_t i = 0; i < pc->getRecordCount(); i++) {
+                    std::array<glm::vec3, 9> c{};
+                    for (uint32_t slot = 0; slot < 3; ++slot) {
+                        c[slot * 3 + 0] = rgb(pc->getUInt32(i, fStart + slot));
+                        c[slot * 3 + 1] = rgb(pc->getUInt32(i, fMid + slot));
+                        c[slot * 3 + 2] = rgb(pc->getUInt32(i, fEnd + slot));
+                    }
+                    particleColors_[pc->getUInt32(i, (*pcL)["ID"])] = c;
+                }
+            }
+        }
+        LOG_INFO("Loaded ", particleColors_.size(), " particle colour records");
+    }
+
+    // CreatureFamily.dbc: the size a beast family grows through as it levels.
+    // The client lets this override the display's own size - see
+    // creatureRenderScale - so a family's young are not drawn at the size
+    // their display alone asks for.
+    if (auto fam = assetManager_->loadDBC("CreatureFamily.dbc"); fam && fam->isLoaded()) {
+        const auto* famL = pipeline::getActiveDBCLayout() ? pipeline::getActiveDBCLayout()->getLayout("CreatureFamily") : nullptr;
+        const uint32_t fId = famL ? (*famL)["ID"] : 0;
+        const uint32_t fMin = famL ? (*famL)["MinScale"] : 1;
+        const uint32_t fMinLvl = famL ? (*famL)["MinScaleLevel"] : 2;
+        const uint32_t fMax = famL ? (*famL)["MaxScale"] : 3;
+        const uint32_t fMaxLvl = famL ? (*famL)["MaxScaleLevel"] : 4;
+        if (fMaxLvl < fam->getFieldCount()) {
+            for (uint32_t i = 0; i < fam->getRecordCount(); i++) {
+                FamilyScale f;
+                f.minScale = fam->getFloat(i, fMin);
+                f.minScaleLevel = static_cast<int32_t>(fam->getUInt32(i, fMinLvl));
+                f.maxScale = fam->getFloat(i, fMax);
+                f.maxScaleLevel = static_cast<int32_t>(fam->getUInt32(i, fMaxLvl));
+                familyScale_[fam->getUInt32(i, fId)] = f;
+            }
+        }
+        LOG_INFO("Loaded ", familyScale_.size(), " creature family scales");
     }
 
     // Resolve gryphon/wyvern display IDs by exact model path so taxi mounts have textures.
@@ -679,61 +1713,19 @@ void EntitySpawner::buildCreatureDisplayLookups() {
         for (char& c : s) if (c == '/') c = '\\';
         return toLower(s);
     };
-    // A display with no skin of its own, on a model that asks for one.
+    // A display with no skin of its own keeps none.
     //
-    // CreatureDisplayInfo leaves Skin1 empty in 545 of its rows. 517 of those
-    // carry an ExtraDisplayId: they are characters whose appearance is baked
-    // from CreatureDisplayInfoExtra instead, and they have to stay empty or the
-    // bake never runs. The other 28 are ordinary creatures with nothing to put
-    // in the slot their model marks replaceable (texture type 11), so the slot
-    // kept the white fallback and the creature drew untextured.
-    //
-    // 24 of those 28 have a sibling that names one - another display on the
-    // same model FILE. Several model IDs point at one .m2: 110 and 3105 are
-    // both WaterElemental.mdx, and 3105's only display is the empty one, so
-    // matching by model ID finds nothing and matching by path finds the
-    // skin every other water elemental in the game uses. That is the same
-    // recovery the taxi mounts below do, for the same reason.
-    {
-        struct SkinDonor {
-            uint32_t displayId = 0;
-            std::string skin1, skin2, skin3;
-        };
-        std::unordered_map<std::string, SkinDonor> donorByPath;
-        for (const auto& [dispId, data] : displayDataMap_) {
-            if (data.skin1.empty()) continue;
-            auto itPath = modelIdToPath_.find(data.modelId);
-            if (itPath == modelIdToPath_.end()) continue;
-            const std::string key = normalizePath(itPath->second);
-            auto it = donorByPath.find(key);
-            // Lowest display id wins, so the choice does not depend on the
-            // order an unordered_map happens to walk in.
-            if (it == donorByPath.end() || dispId < it->second.displayId) {
-                donorByPath[key] = SkinDonor{dispId, data.skin1, data.skin2, data.skin3};
-            }
-        }
-
-        int recovered = 0;
-        for (auto& [dispId, data] : displayDataMap_) {
-            (void)dispId;
-            if (!data.skin1.empty() || data.extraDisplayId != 0) continue;
-            auto itPath = modelIdToPath_.find(data.modelId);
-            if (itPath == modelIdToPath_.end()) continue;
-            auto donor = donorByPath.find(normalizePath(itPath->second));
-            if (donor == donorByPath.end()) continue;
-            data.skin1 = donor->second.skin1;
-            data.skin2 = donor->second.skin2;
-            data.skin3 = donor->second.skin3;
-            ++recovered;
-        }
-        if (recovered > 0) {
-            // Said out loud: this repairs the table the rest of the client
-            // trusts, and an NPC drawn white is the only other sign of it.
-            LOG_WARNING("Recovered skins for ", recovered,
-                     " creature display(s) whose own CreatureDisplayInfo row names none");
-        }
-    }
-
+    // CreatureDisplayInfo leaves Skin1 empty in 545 rows: 517 carry an
+    // ExtraDisplayId and are baked from CreatureDisplayInfoExtra, and the rest
+    // are ordinary creatures. 73 of those share a model file with a display
+    // that does name skins, and these used to borrow the lowest such sibling's.
+    // The client does not: the client builds a path for each of the three skins
+    // and skips an empty one, so the slot keeps what M2Shared gave it (the
+    // shared texture pass) - the file the model names, or for a replaceable
+    // slot with no filename a 1x1 white texture (0xffffffff). On the 25 of the
+    // 73 whose model has such a slot that is white, as here; on the other 48
+    // the borrowed skin had no slot to land in at all (a skeleton display
+    // carried a crab's skin, unseen).
     auto resolveDisplayIdForExactPath = [&](const std::string& exactPath) -> uint32_t {
         const std::string target = normalizePath(exactPath);
         // Collect ALL model IDs that map to this path (multiple model IDs can
@@ -771,54 +1763,11 @@ void EntitySpawner::buildCreatureDisplayLookups() {
     gameServices_->wyvernDisplayId  = wyvernDisplayId_;
     LOG_INFO("Taxi mount displayIds: gryphon=", gryphonDisplayId_, " wyvern=", wyvernDisplayId_);
 
-    // CharHairGeosets.dbc: maps (race, sex, hairStyleId) → skinSectionId for hair mesh
-    // Col 0: ID, Col 1: RaceID, Col 2: SexID, Col 3: VariationID, Col 4: GeosetID, Col 5: Showscalp
-    if (auto chg = assetManager_->loadDBC("CharHairGeosets.dbc"); chg && chg->isLoaded()) {
-        const auto* chgL = pipeline::getActiveDBCLayout() ? pipeline::getActiveDBCLayout()->getLayout("CharHairGeosets") : nullptr;
-        for (uint32_t i = 0; i < chg->getRecordCount(); i++) {
-            uint32_t raceId = chg->getUInt32(i, chgL ? (*chgL)["RaceID"] : 1);
-            uint32_t sexId = chg->getUInt32(i, chgL ? (*chgL)["SexID"] : 2);
-            uint32_t variation = chg->getUInt32(i, chgL ? (*chgL)["Variation"] : 3);
-            uint32_t geosetId = chg->getUInt32(i, chgL ? (*chgL)["GeosetID"] : 4);
-            // Showscalp/Bald means this style uses the default scalp instead
-            // of the extra hair-cap mesh. Ignoring it makes the cap physically
-            // poke through hair authored to expose the normal scalp.
-            const bool useDefaultScalp = chg->getFieldCount() > 5 && chg->getUInt32(i, 5) != 0;
-            const uint32_t key = appearanceKey(static_cast<uint8_t>(raceId),
-                                              static_cast<uint8_t>(sexId),
-                                              static_cast<uint8_t>(variation));
-            hairGeosetMap_[key] = static_cast<uint16_t>(useDefaultScalp ? 1 : geosetId);
-        }
-        LOG_INFO("Loaded ", hairGeosetMap_.size(), " hair geoset mappings from CharHairGeosets.dbc");
-    }
-
-    // CharacterFacialHairStyles.dbc: maps (race, sex, facialHairId) → geoset IDs
-    // No ID column: Col 0: RaceID, Col 1: SexID, Col 2: VariationID
-    // Col 3: Geoset100, Col 4: Geoset300, Col 5: Geoset200
-    if (auto cfh = assetManager_->loadDBC("CharacterFacialHairStyles.dbc"); cfh && cfh->isLoaded()) {
-        const auto* cfhL = pipeline::getActiveDBCLayout() ? pipeline::getActiveDBCLayout()->getLayout("CharacterFacialHairStyles") : nullptr;
-        const auto fhF = pipeline::detectFacialHairFields(cfh.get(), cfhL);
-        for (uint32_t i = 0; i < cfh->getRecordCount(); i++) {
-            uint32_t raceId = cfh->getUInt32(i, cfhL ? (*cfhL)["RaceID"] : 0);
-            uint32_t sexId = cfh->getUInt32(i, cfhL ? (*cfhL)["SexID"] : 1);
-            uint32_t variation = cfh->getUInt32(i, cfhL ? (*cfhL)["Variation"] : 2);
-            const uint32_t key = appearanceKey(static_cast<uint8_t>(raceId),
-                                              static_cast<uint8_t>(sexId),
-                                              static_cast<uint8_t>(variation));
-            FacialHairGeosets fhg;
-            // Which columns those are depends on the copy of the DBC. The
-            // nine-column file keeps them at 6-8 with three unused columns
-            // before them; the eight-column file - which is what ships here -
-            // keeps them at 3-5 and fills 6 and 7 with zero or 0xCCCCCCCC.
-            // detectFacialHairFields decides on the field count, since column 8
-            // exists only in the longer one.
-            fhg.geoset100 = static_cast<uint16_t>(cfh->getUInt32(i, fhF.geoset100));
-            fhg.geoset300 = static_cast<uint16_t>(cfh->getUInt32(i, fhF.geoset300));
-            fhg.geoset200 = static_cast<uint16_t>(cfh->getUInt32(i, fhF.geoset200));
-            facialHairGeosetMap_[key] = fhg;
-        }
-        LOG_INFO("Loaded ", facialHairGeosetMap_.size(), " facial hair geoset mappings from CharacterFacialHairStyles.dbc");
-    }
+    // CharHairGeosets.dbc and CharacterFacialHairStyles.dbc, as the character
+    // component reads them.
+    appearanceTables_ = core::loadAppearanceGeosetTables(*assetManager_);
+    LOG_INFO("Loaded ", appearanceTables_.hair.size(), " hair and ", appearanceTables_.facial.size(),
+             " facial hair geoset rows");
 
     creatureLookupsBuilt_ = true;
 }
@@ -828,24 +1777,16 @@ std::string EntitySpawner::getModelPathForDisplayId(uint32_t displayId) const {
     // beyond that are corrupted update-field data or packet parse errors.
     // Silently reject to avoid pointless DBC lookups and log spam.
     constexpr uint32_t kMaxReasonableDisplayId = 100000;
-    if (displayId == 0 || displayId > kMaxReasonableDisplayId) {
+    // Past that is also where a unit drawn as a player character gets its
+    // display of its own (mirrorDisplayId), which is real.
+    if (displayId == 0 ||
+        (displayId > kMaxReasonableDisplayId && displayId < game::kMirrorDisplayIdBase)) {
         return "";
     }
 
-    if (displayId == 30412) return "Creature\\Gryphon\\Gryphon.m2";
-    if (displayId == 30413) return "Creature\\Wyvern\\Wyvern.m2";
-
-    // WotLK servers can send display IDs that do not exist in older/local
-    // CreatureDisplayInfo datasets. Keep those creatures visible by falling
-    // back to a close base model instead of dropping spawn entirely.
-    switch (displayId) {
-        case 31048: // Diseased Young Wolf variants (AzerothCore WotLK)
-        case 31049: // Diseased Wolf variants (AzerothCore WotLK)
-            return "Creature\\Wolf\\Wolf.m2";
-        default:
-            break;
-    }
-
+    // No display id is special: CreatureDisplayInfo alone names the model, as
+    // in the client (30412/30413 are the gryphon and wind rider cubs' GryphonPet
+    // and WyvernPet, not the taxi models; 31048/31049 are in the data).
     auto itData = displayDataMap_.find(displayId);
     if (itData == displayDataMap_.end()) {
         // Some sources (e.g., taxi nodes) may provide a modelId directly.
@@ -853,8 +1794,6 @@ std::string EntitySpawner::getModelPathForDisplayId(uint32_t displayId) const {
         if (itPath != modelIdToPath_.end()) {
             return itPath->second;
         }
-        if (displayId == 30412) return "Creature\\Gryphon\\Gryphon.m2";
-        if (displayId == 30413) return "Creature\\Wyvern\\Wyvern.m2";
         if (warnedMissingDisplayDataIds_.insert(displayId).second) {
             LOG_WARNING("No display data for displayId ", displayId,
                         " (displayDataMap_ has ", displayDataMap_.size(), " entries)");
@@ -887,47 +1826,75 @@ std::string EntitySpawner::getModelPathForDisplayId(uint32_t displayId) const {
     return itPath->second;
 }
 
-audio::VoiceType EntitySpawner::detectVoiceTypeFromDisplayId(uint32_t displayId) const {
-    // Look up display data
-    auto itDisplay = displayDataMap_.find(displayId);
-    if (itDisplay == displayDataMap_.end() || itDisplay->second.extraDisplayId == 0) {
-        LOG_INFO("Voice detection: displayId ", displayId, " -> GENERIC (no display data)");
-        return audio::VoiceType::GENERIC;  // Not a humanoid or no extra data
+void EntitySpawner::setMirrorLook(const game::MirrorImageLook& look) {
+    auto it = mirrorLooks_.find(look.guid);
+    // A changed look - other gear, the barber - is a display of its own: the
+    // old one's model was textured for what it wore then.
+    if (it != mirrorLooks_.end() && !it->second.sameLookAs(look)) mirrorDisplayIds_.erase(look.guid);
+    mirrorLooks_[look.guid] = look;
+}
+
+uint32_t EntitySpawner::mirrorDisplayId(uint64_t guid, uint32_t serverDisplayId) {
+    const auto it = mirrorLooks_.find(guid);
+    if (it == mirrorLooks_.end() || !it->second.hasCharacter()) return serverDisplayId;
+    buildCreatureDisplayLookups();
+    const game::MirrorImageLook& look = it->second;
+    // The body is the race and sex's character model, as a player's is. The
+    // display the answer names is whatever the server dressed the unit in
+    // before - a bot's placeholder can be another race's NPC altogether - so
+    // it is taken only when it is that model.
+    const auto race = static_cast<game::Race>(look.raceId);
+    if (!game::hasPlayerModel(race)) return serverDisplayId;
+    const std::string wanted = game::getPlayerModelPath(
+        race, look.gender == 1 ? game::Gender::FEMALE : game::Gender::MALE);
+    const auto isWanted = [&](uint32_t displayId) {
+        const auto d = displayDataMap_.find(displayId);
+        if (d == displayDataMap_.end()) return false;
+        const auto p = modelIdToPath_.find(d->second.modelId);
+        return p != modelIdToPath_.end() && game::mirror_model_path::samePath(p->second, wanted);
+    };
+    uint32_t baseId = 0;
+    if (isWanted(look.displayId)) baseId = look.displayId;
+    else if (isWanted(serverDisplayId)) baseId = serverDisplayId;
+    else {
+        const uint64_t key = (static_cast<uint64_t>(look.raceId) << 8) | look.gender;
+        auto cached = mirrorBaseDisplays_.find(key);
+        if (cached == mirrorBaseDisplays_.end()) {
+            uint32_t found = 0;
+            for (const auto& [id, d] : displayDataMap_) {
+                if (id >= game::kMirrorDisplayIdBase) continue;
+                if (isWanted(id) && (found == 0 || id < found)) found = id;
+            }
+            cached = mirrorBaseDisplays_.emplace(key, found).first;
+        }
+        baseId = cached->second;
     }
+    auto base = displayDataMap_.find(baseId);
+    if (baseId == 0 || base == displayDataMap_.end()) return serverDisplayId;
 
-    // Look up humanoid extra data (race/sex info)
-    auto itExtra = humanoidExtraMap_.find(itDisplay->second.extraDisplayId);
-    if (itExtra == humanoidExtraMap_.end()) {
-        LOG_INFO("Voice detection: displayId ", displayId, " -> GENERIC (no humanoid extra data)");
-        return audio::VoiceType::GENERIC;
-    }
+    uint32_t& id = mirrorDisplayIds_[guid];
+    if (id == 0) id = nextMirrorDisplayId_++;
+    CreatureDisplayData data = base->second;
+    data.extraDisplayId = id;
+    // Nothing of the base's own skins: the look is composited from the
+    // character's sections, as for any NPC dressed by an extra.
+    data.skin1.clear();
+    data.skin2.clear();
+    data.skin3.clear();
+    displayDataMap_[id] = data;
 
-    uint8_t raceId = itExtra->second.raceId;
-    uint8_t sexId = itExtra->second.sexId;
-
-    const char* raceName = "Unknown";
-    const char* sexName = (sexId == 0) ? "Male" : "Female";
-
-    // Map (raceId, sexId) to VoiceType
-    // Race IDs: 1=Human, 2=Orc, 3=Dwarf, 4=NightElf, 5=Undead, 6=Tauren, 7=Gnome, 8=Troll
-    // Sex IDs: 0=Male, 1=Female
-    audio::VoiceType result;
-    switch (raceId) {
-        case 1: raceName = "Human"; result = (sexId == 0) ? audio::VoiceType::HUMAN_MALE : audio::VoiceType::HUMAN_FEMALE; break;
-        case 2: raceName = "Orc"; result = (sexId == 0) ? audio::VoiceType::ORC_MALE : audio::VoiceType::ORC_FEMALE; break;
-        case 3: raceName = "Dwarf"; result = (sexId == 0) ? audio::VoiceType::DWARF_MALE : audio::VoiceType::DWARF_FEMALE; break;
-        case 4: raceName = "NightElf"; result = (sexId == 0) ? audio::VoiceType::NIGHTELF_MALE : audio::VoiceType::NIGHTELF_FEMALE; break;
-        case 5: raceName = "Undead"; result = (sexId == 0) ? audio::VoiceType::UNDEAD_MALE : audio::VoiceType::UNDEAD_FEMALE; break;
-        case 6: raceName = "Tauren"; result = (sexId == 0) ? audio::VoiceType::TAUREN_MALE : audio::VoiceType::TAUREN_FEMALE; break;
-        case 7: raceName = "Gnome"; result = (sexId == 0) ? audio::VoiceType::GNOME_MALE : audio::VoiceType::GNOME_FEMALE; break;
-        case 8: raceName = "Troll"; result = (sexId == 0) ? audio::VoiceType::TROLL_MALE : audio::VoiceType::TROLL_FEMALE; break;
-        case 10: raceName = "BloodElf"; result = (sexId == 0) ? audio::VoiceType::BLOODELF_MALE : audio::VoiceType::BLOODELF_FEMALE; break;
-        case 11: raceName = "Draenei"; result = (sexId == 0) ? audio::VoiceType::DRAENEI_MALE : audio::VoiceType::DRAENEI_FEMALE; break;
-        default: result = audio::VoiceType::GENERIC; break;
-    }
-
-    LOG_INFO("Voice detection: displayId ", displayId, " -> ", raceName, " ", sexName, " (race=", static_cast<int>(raceId), ", sex=", static_cast<int>(sexId), ")");
-    return result;
+    HumanoidDisplayExtra extra;
+    extra.raceId = look.raceId;
+    extra.sexId = look.gender;
+    extra.skinId = look.skin;
+    extra.faceId = look.face;
+    extra.hairStyleId = look.hairStyle;
+    extra.hairColorId = look.hairColor;
+    extra.facialHairId = look.facialHair;
+    const auto items = look.itemsInExtraOrder();
+    for (size_t i = 0; i < items.size(); ++i) extra.equipDisplayId[i] = items[i];
+    humanoidExtraMap_[id] = extra;
+    return id;
 }
 
 void EntitySpawner::buildGameObjectDisplayLookups() {
@@ -948,6 +1915,11 @@ void EntitySpawner::buildGameObjectDisplayLookups() {
             // the first, so a .mdl gameobject had no model path at all.
             modelName = pipeline::modelPathToM2(modelName);
             gameObjectDisplayIdToPath_[displayId] = modelName;
+            const uint32_t boxCol = godiL ? godiL->tryField("GeoBoxMinX") : 12u;
+            if (boxCol != 0xFFFFFFFFu && boxCol + 6 <= godi->getFieldCount()) {
+                const auto at = [&](uint32_t k) { return godi->getFloat(i, boxCol + k); };
+                gameObjectDisplayBoxes_[displayId] = {glm::vec3(at(0), at(1), at(2)), glm::vec3(at(3), at(4), at(5))};
+            }
         }
         LOG_INFO("Loaded ", gameObjectDisplayIdToPath_.size(), " gameobject display mappings");
     } else {
@@ -1002,31 +1974,87 @@ bool EntitySpawner::getRenderBoundsForGuid(uint64_t guid, glm::vec3& outCenter, 
     if (goIt != gameObjectInstances_.end()) {
         const auto& go = goIt->second;
         if (go.isWmo) return false;
-        auto* m2 = renderer_->getM2Renderer();
+        const auto* m2 = renderer_->queryM2Renderer();
         return m2 && m2->getInstanceBounds(go.instanceId, outCenter, outRadius);
     }
 
-    if (!renderer_->getCharacterRenderer()) return false;
+    // The query accessors: these three run from the interface every frame
+    // while the world may still be recording, and only read.
+    const auto* characters = renderer_->queryCharacterRenderer();
+    if (!characters) return false;
     const uint32_t instanceId = characterInstanceIdForGuid(guid);
     if (instanceId == 0) return false;
 
-    return renderer_->getCharacterRenderer()->getInstanceBounds(instanceId, outCenter, outRadius);
+    return characters->getInstanceBounds(instanceId, outCenter, outRadius);
 }
 
-bool EntitySpawner::getRenderFootZForGuid(uint64_t guid, float& outFootZ) const {
-    if (!renderer_ || !renderer_->getCharacterRenderer()) return false;
-    const uint32_t instanceId = characterInstanceIdForGuid(guid);
-    if (instanceId == 0) return false;
+bool EntitySpawner::getGameObjectPickBounds(uint64_t guid, glm::vec3& outCenter, float& outRadius) const {
+    const auto goIt = gameObjectInstances_.find(guid);
+    if (goIt == gameObjectInstances_.end() || !renderer_) return false;
+    if (!goIt->second.isWmo) return getRenderBoundsForGuid(guid, outCenter, outRadius);
+    // A building: the box round its look as it stands. The 2.5-yard sphere at
+    // its foot this used to fall back on let the pointer find a destructible
+    // tower only near the ground (T669); the client asks every object's model's
+    // triangles, and the sphere here only narrows which are asked.
+    const auto* wmo = renderer_->queryWMORenderer();
+    glm::vec3 lo, hi;
+    if (!wmo || !wmo->getInstanceWorldBounds(goIt->second.instanceId, lo, hi)) return false;
+    outCenter = (lo + hi) * 0.5f;
+    outRadius = glm::length(hi - lo) * 0.5f;
+    return true;
+}
 
-    return renderer_->getCharacterRenderer()->getInstanceFootZ(instanceId, outFootZ);
+bool EntitySpawner::gameObjectDrawsNothing(uint64_t guid) const {
+    auto goIt = gameObjectInstances_.find(guid);
+    if (goIt == gameObjectInstances_.end() || goIt->second.isWmo || !renderer_) return false;
+    const auto* m2 = renderer_->queryM2Renderer();
+    return m2 && m2->instanceDrawsNothing(goIt->second.instanceId);
+}
+
+uint64_t EntitySpawner::gameObjectOfFace(bool building, uint32_t owner, const glm::vec3& at) const {
+    const auto* wmo = renderer_ ? renderer_->queryWMORenderer() : nullptr;
+    for (const auto& [guid, object] : gameObjectInstances_) {
+        if (object.isWmo != building) continue;
+        // A model's face has its instance's number; a map object's its
+        // file's, which two of them may share.
+        if (building ? wmo && wmo->instanceHasFace(object.instanceId, owner, at) : object.instanceId == owner)
+            return guid;
+    }
+    return 0;
+}
+
+rendering::pointer_pick::ObjectHit EntitySpawner::rayHitGameObject(uint64_t guid, const glm::vec3& origin,
+                                                                  const glm::vec3& direction,
+                                                                  float maxDistance) const {
+    const auto it = gameObjectInstances_.find(guid);
+    if (it == gameObjectInstances_.end() || !renderer_) return {};
+    if (it->second.isWmo) {
+        uint32_t building = 0;
+        const auto at = renderer_->pointerBlockedAt(origin, direction, maxDistance, false, &building);
+        return {.known = true, .at = building == it->second.instanceId ? at : std::nullopt};
+    }
+    const auto mesh = gameObjectMeshes_.find(it->second.modelId);
+    const auto* m2 = renderer_->queryM2Renderer();
+    if (!m2 || mesh == gameObjectMeshes_.end()) return {};
+    return {.known = true, .at = m2->rayHitInstance(it->second.instanceId, mesh->second, origin, direction, maxDistance)};
+}
+
+std::optional<float> EntitySpawner::rayHitUnit(uint64_t guid, const glm::vec3& origin,
+                                              const glm::vec3& direction, float maxDistance) const {
+    const auto* characters = renderer_ ? renderer_->queryCharacterRenderer() : nullptr;
+    if (!characters) return std::nullopt;
+    const uint32_t instanceId = characterInstanceIdForGuid(guid);
+    if (instanceId == 0) return std::nullopt;
+    return characters->rayHitInstance(instanceId, origin, direction, maxDistance);
 }
 
 bool EntitySpawner::getRenderPositionForGuid(uint64_t guid, glm::vec3& outPos) const {
-    if (!renderer_ || !renderer_->getCharacterRenderer()) return false;
+    const auto* characters = renderer_ ? renderer_->queryCharacterRenderer() : nullptr;
+    if (!characters) return false;
     const uint32_t instanceId = characterInstanceIdForGuid(guid);
     if (instanceId == 0) return false;
 
-    return renderer_->getCharacterRenderer()->getInstancePosition(instanceId, outPos);
+    return characters->getInstancePosition(instanceId, outPos);
 }
 
 EntitySpawner::CachedAttachmentModel
@@ -1233,7 +2261,12 @@ void EntitySpawner::playCreatureSpawnPose(uint64_t guid, uint32_t instanceId) {
     if (!charRenderer) return;
 // Spawn in the correct pose. If the server marked this creature dead before
 // the queued spawn was processed, start directly in death animation.
-if (deadCreatureGuids_.count(guid)) {
+if (const auto pose = corpsePose(guid); pose && corpseGuids_.count(guid) &&
+    charRenderer->hasAnimation(instanceId, rendering::anim::DEAD)) {
+    // A corpse lies in Dead, or Drowned under water.
+    charRenderer->playAnimation(instanceId, charRenderer->hasAnimation(instanceId, *pose) ? *pose : rendering::anim::DEAD,
+                                true);
+} else if (deadCreatureGuids_.count(guid)) {
     charRenderer->playAnimation(instanceId, rendering::anim::DEATH, false);
 } else {
     // Check if this NPC has a persistent emote state (e.g. working, eating, dancing)
@@ -1253,9 +2286,21 @@ if (deadCreatureGuids_.count(guid)) {
             npcEmoteAnim = activeIt->second;
         }
     }
+    uint32_t standLoop = 0;
+    if (gameHandler_) {
+        auto entity = gameHandler_->getEntityManager().getEntity(guid);
+        if (entity && entity->getType() == game::ObjectType::UNIT) {
+            const uint8_t st = std::static_pointer_cast<game::Unit>(entity)->getStandState();
+            if (st != 0) standLoop = rendering::anim::standStateAnims(st).loop;
+        }
+    }
     if (npcEmoteAnim != 0 && charRenderer->hasAnimation(instanceId, npcEmoteAnim)) {
         creatureActiveEmotes_[guid] = npcEmoteAnim;
         charRenderer->playAnimation(instanceId, npcEmoteAnim, true);
+    } else if (standLoop != 0 && charRenderer->hasAnimation(instanceId, standLoop)) {
+        // Spawned sitting, sleeping, kneeling or as a corpse (creature_addon.bytes1).
+        charRenderer->setRestAnimation(instanceId, standLoop);
+        charRenderer->playAnimation(instanceId, standLoop, true);
     } else if (charRenderer->hasAnimation(instanceId, rendering::anim::BIRTH)) {
         // Play birth animation (one-shot) - will return to STAND after
         charRenderer->playAnimation(instanceId, rendering::anim::BIRTH, false);
@@ -1278,338 +2323,146 @@ charRenderer->startFadeIn(instanceId, 0.5f);
 // CreatureDisplayInfoExtra and only the clothing groups are touched. Everything
 // else the model authored is left exactly as it is, because on a creature the
 // same group numbers mean unrelated geometry.
+bool EntitySpawner::creatureDressPrepared(uint32_t displayId) {
+    if (dressPrefetchBypass_ || !assetPrefetch_ || !assetManager_) return true;
+    auto filesIt = creatureDressFiles_.find(displayId);
+    if (filesIt == creatureDressFiles_.end()) {
+        DressFiles files;
+        auto itDD = displayDataMap_.find(displayId);
+        if (itDD != displayDataMap_.end() && itDD->second.extraDisplayId != 0) {
+            auto itExtra = humanoidExtraMap_.find(itDD->second.extraDisplayId);
+            if (itExtra != humanoidExtraMap_.end()) {
+                const HumanoidDisplayExtra& extra = itExtra->second;
+                // The helm and shoulders normalizeHumanoidClothingGeosets hangs on it.
+                core::itemAttachmentFiles(*assetManager_, extra.equipDisplayId[0], extra.raceId,
+                                          extra.sexId, extra.equipDisplayId[1], files.models, files.textures);
+                // The hair and skin applyHumanoidInstanceOverrides colours it with.
+                if (!charSectionsCacheBuilt_) buildCharSectionsCache();
+                for (const std::string& path :
+                     {lookupCharSection(extra.raceId, extra.sexId, 3, extra.hairStyleId, extra.hairColorId, 0),
+                      lookupCharSection(extra.raceId, extra.sexId, 0, 0, extra.skinId, 1),
+                      lookupCharSection(extra.raceId, extra.sexId, 0, 0, extra.skinId, 0)}) {
+                    // Not one the archives lack: every Tauren hair row names one
+                    // (see applyHumanoidInstanceOverrides), and there is
+                    // nothing to wait for in a file that will never arrive.
+                    if (!path.empty() && assetManager_->fileExists(path)) files.textures.push_back(path);
+                }
+            }
+        }
+        filesIt = creatureDressFiles_.emplace(displayId, std::move(files)).first;
+    }
+    const DressFiles& files = filesIt->second;
+    if (files.models.empty() && files.textures.empty()) return true;
+    // Textures the renderer already holds need nothing more.
+    auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    std::vector<std::string> textures;
+    for (const std::string& path : files.textures) {
+        if (!charRenderer || !charRenderer->hasTexture(path)) textures.push_back(path);
+    }
+    // A model shared already is not read again either; prefetch() keeps what
+    // it parsed, so asking is cheap once it has.
+    return assetPrefetch_->ready(files.models, textures);
+}
+
 void EntitySpawner::normalizeHumanoidClothingGeosets(uint32_t instanceId, uint32_t modelId,
                                                      uint32_t displayId) {
     auto* charRenderer = renderer_->getCharacterRenderer();
     if (!charRenderer) return;
+    // A display with a CreatureDisplayInfoExtra row is dressed through the
+    // client's character component, as a player is. Any other model keeps its
+    // own geosets: a creature's numbers mean nothing of the kind - elementals
+    // carry their wrist pieces in group 8.
     auto itDisplayData = displayDataMap_.find(displayId);
-// With full humanoid overrides disabled, some character-style NPC models still render
-// conflicting clothing geosets at once (global capes, robe skirts over trousers).
-// Normalize only clothing groups while leaving all other model batches untouched.
-if (const auto* md = charRenderer->getModelData(modelId)) {
-    std::unordered_set<uint16_t> allGeosets;
-    std::unordered_map<uint16_t, uint16_t> firstByGroup;
-    bool hasGroup3 = false;  // glove/forearm variants
-    bool hasGroup4 = false;  // glove/forearm variants (some models)
-    bool hasGroup5 = false;  // boot/shin variants
-    bool hasGroup8 = false;  // sleeve/wrist variants
-    bool hasGroup12 = false; // tabard variants
-    bool hasGroup13 = false; // trousers/robe skirt variants
-    bool hasGroup15 = false; // cloak variants
-    for (const auto& b : md->batches) {
-        const uint16_t sid = b.submeshId;
-        const uint16_t group = static_cast<uint16_t>(sid / 100);
-        allGeosets.insert(sid);
-        auto itFirst = firstByGroup.find(group);
-        if (itFirst == firstByGroup.end() || sid < itFirst->second) {
-            firstByGroup[group] = sid;
+    if (itDisplayData == displayDataMap_.end()) return;
+    if (itDisplayData->second.extraDisplayId == 0) {
+        // But for those its display picks: an iron dwarf's beard, head, hands
+        // and feet, of which its model has several each.
+        if (const uint32_t data = itDisplayData->second.geosetData; data != 0) {
+            const auto shown = core::creatureGeosets(modelSubmeshIds(modelId), data);
+            if (!shown.empty()) charRenderer->setActiveGeosets(instanceId, shown);
         }
-        if (group == 3) hasGroup3 = true;
-        if (group == 4) hasGroup4 = true;
-        if (group == 5) hasGroup5 = true;
-        if (group == 8) hasGroup8 = true;
-        if (group == 12) hasGroup12 = true;
-        if (group == 13) hasGroup13 = true;
-        if (group == 15) hasGroup15 = true;
+        return;
     }
+    auto itExtra = humanoidExtraMap_.find(itDisplayData->second.extraDisplayId);
+    if (itExtra == humanoidExtraMap_.end()) return;
+    const HumanoidDisplayExtra& extra = itExtra->second;
 
-    // These numeric submesh groups only mean clothing on player-character
-    // models. Creature models reuse the same IDs for unrelated authored
-    // geometry (elementals use them for their built-in wrist pieces), so a
-    // group-number heuristic alone can manufacture a second floating set of
-    // "bracers". CreatureDisplayInfoExtra is the authoritative indication
-    // that this display uses humanoid equipment geosets.
-    const bool hasHumanoidDisplayExtra =
-        itDisplayData != displayDataMap_.end() &&
-        itDisplayData->second.extraDisplayId != 0 &&
-        humanoidExtraMap_.find(itDisplayData->second.extraDisplayId) != humanoidExtraMap_.end();
-    if (hasHumanoidDisplayExtra &&
-        (hasGroup3 || hasGroup4 || hasGroup5 || hasGroup8 || hasGroup12 || hasGroup13 || hasGroup15)) {
-        bool hasRenderableCape = false;
-        std::string capeTexturePath;  // first found cape texture for override
-        bool hasEquippedTabard = false;
-        bool hasHumanoidExtra = false;
-        uint8_t extraRaceId = 0;
-        uint8_t extraSexId = 0;
-        // 1 is the bald cap, and it is also what a missed lookup leaves here.
-        //
-        // That ambiguity was the standing suspect for "taking a helmet off does
-        // not bring the hair back" - if the CharHairGeosets lookup always
-        // missed, the selected scalp would always be bald, hair would be drawn
-        // by texture alone, and the helm path's erase-group-0-and-insert-1
-        // would be a visual no-op.
-        //
-        // Measured 2026-08-11 and it is not that. The DBC reads 339 records
-        // across 334 distinct (race, sex, variation) keys and all 21 races; 22
-        // set Showscalp and 25 more carry GeosetID 0, so 40 of 339 resolve to
-        // the bald cap by design and the other 299 select a real geoset. The
-        // lookup works. What is left of that bug is updateCharacterTextures,
-        // which has not been traced.
-        uint16_t selectedHairScalp = 1;
-        uint16_t selectedFacial100 = 100;
-        uint16_t selectedFacial200 = 200;
-        uint16_t selectedFacial300 = 300;
-        uint32_t equipChestGG = 0, equipLegsGG = 0, equipFeetGG = 0, equipGlovesGG = 0, equipCapeGG = 0;
-        if (itDisplayData != displayDataMap_.end() &&
-            itDisplayData->second.extraDisplayId != 0) {
-            auto itExtra = humanoidExtraMap_.find(itDisplayData->second.extraDisplayId);
-            if (itExtra != humanoidExtraMap_.end()) {
-                hasHumanoidExtra = true;
-                extraRaceId = itExtra->second.raceId;
-                extraSexId = itExtra->second.sexId;
-                hasEquippedTabard = (itExtra->second.equipDisplayId[9] != 0);
-                const uint32_t hairKey = appearanceKey(
-                    extraRaceId, extraSexId, itExtra->second.hairStyleId);
-                auto itHairGeo = hairGeosetMap_.find(hairKey);
-                if (itHairGeo != hairGeosetMap_.end() && itHairGeo->second > 0) {
-                    selectedHairScalp = itHairGeo->second;
-                }
-                const uint32_t facialKey = appearanceKey(
-                    extraRaceId, extraSexId, itExtra->second.facialHairId);
-                auto itFacial = facialHairGeosetMap_.find(facialKey);
-                if (itFacial != facialHairGeosetMap_.end()) {
-                    // A zero variant means the character has none of that
-                    // feature, and x00 is an id no model carries - which is
-                    // what resolveGeoset reads as "none" further down.
-                    selectedFacial100 = static_cast<uint16_t>(100 + itFacial->second.geoset100);
-                    selectedFacial200 = static_cast<uint16_t>(200 + itFacial->second.geoset200);
-                    selectedFacial300 = static_cast<uint16_t>(300 + itFacial->second.geoset300);
-                }
-                auto itemDisplayDbc = assetManager_->loadDBC("ItemDisplayInfo.dbc");
-                const auto* idiL = pipeline::getActiveDBCLayout()
-                    ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
+    core::CharacterLook look;
+    look.raceId = extra.raceId;
+    look.genderId = extra.sexId;
+    look.skinId = extra.skinId;
+    look.faceId = extra.faceId;
+    look.hairGeoset = appearanceTables_.hairGeoset(extra.raceId, extra.sexId, extra.hairStyleId);
+    if (const auto* f = appearanceTables_.facialColumns(extra.raceId, extra.sexId, extra.facialHairId)) {
+        look.facial = *f;
+    }
+    // CreatureDisplayInfoExtra's NPCItemDisplay: head, shoulder, shirt, chest,
+    // belt, legs, feet, wrist, hands, tabard, cape. A kit's worn head item over
+    // it, its own back after.
+    const auto headIt = npcHeadItems_.find(instanceId);
+    const uint32_t headDisplayId = headIt != npcHeadItems_.end() ? headIt->second : extra.equipDisplayId[0];
+    look.worn.head = headDisplayId;
+    look.worn.shirt = extra.equipDisplayId[2];
+    look.worn.chest = extra.equipDisplayId[3];
+    look.worn.belt = extra.equipDisplayId[4];
+    look.worn.legs = extra.equipDisplayId[5];
+    look.worn.boots = extra.equipDisplayId[6];
+    look.worn.gloves = extra.equipDisplayId[8];
+    look.worn.tabard = extra.equipDisplayId[9];
+    look.worn.cape = extra.equipDisplayId[10];
+    charRenderer->setActiveGeosets(
+        instanceId, core::modelGeosetsShown(core::characterLookGeosets(*assetManager_, look),
+                                            modelSubmeshIds(modelId)));
+    // The helm and the shoulders, as the component hangs them on any character.
+    core::attachHelm(*charRenderer, *assetManager_, instanceId, headDisplayId, extra.raceId,
+                     extra.sexId, [this] { return nextWeaponModelId_++; }, assetPrefetch_.get());
+    core::attachShoulders(*charRenderer, *assetManager_, instanceId, extra.equipDisplayId[1],
+                          [this] { return nextWeaponModelId_++; }, assetPrefetch_.get());
 
-                uint32_t capeDisplayId = itExtra->second.equipDisplayId[10];
-                if (capeDisplayId != 0 && itemDisplayDbc) {
-                        int32_t recIdx = itemDisplayDbc->findRecordById(capeDisplayId);
-                        if (recIdx >= 0) {
-                            const uint32_t leftTexField = idiL ? (*idiL)["LeftModelTexture"] : 3u;
-                            const uint32_t rightTexField = idiL ? (*idiL)["RightModelTexture"] : 4u;
-                            std::vector<std::string> capeNames;
-                            auto addName = [&](const std::string& n) {
-                                if (!n.empty() &&
-                                    std::find(capeNames.begin(), capeNames.end(), n) == capeNames.end()) {
-                                    capeNames.push_back(n);
-                                }
-                            };
-                            addName(itemDisplayDbc->getString(static_cast<uint32_t>(recIdx), leftTexField));
-                            addName(itemDisplayDbc->getString(static_cast<uint32_t>(recIdx), rightTexField));
-
-                            const bool npcIsFemale = (itExtra->second.sexId == 1);
-                            // Same list, same order, one place:
-                            // pipeline/item_textures.hpp.
-                            std::vector<std::string> candidates;
-                            for (const auto& raw : capeNames) {
-                                for (auto& c : pipeline::capeTextureCandidates(raw, npcIsFemale)) {
-                                    if (std::find(candidates.begin(), candidates.end(), c) ==
-                                        candidates.end()) {
-                                        candidates.push_back(std::move(c));
-                                    }
-                                }
-                            }
-
-                            for (const auto& p : candidates) {
-                                if (assetManager_->fileExists(p)) {
-                                    hasRenderableCape = true;
-                                    capeTexturePath = p;
-                                    break;
-                                }
-                            }
-                        }
-                }
-
-                // Read GeosetGroup1 from equipment to drive clothed mesh selection
-                if (itemDisplayDbc) {
-                    const uint32_t fGG1 = idiL ? (*idiL)["GeosetGroup1"] : 7;
-                    auto readGG = [&](uint32_t did) -> uint32_t {
-                        if (did == 0) return 0;
-                        int32_t idx = itemDisplayDbc->findRecordById(did);
-                        return (idx >= 0) ? itemDisplayDbc->getUInt32(static_cast<uint32_t>(idx), fGG1) : 0;
-                    };
-                    equipChestGG = readGG(itExtra->second.equipDisplayId[3]);
-                    if (equipChestGG == 0) equipChestGG = readGG(itExtra->second.equipDisplayId[2]); // shirt fallback
-                    equipLegsGG = readGG(itExtra->second.equipDisplayId[5]);
-                    equipFeetGG = readGG(itExtra->second.equipDisplayId[6]);
-                    equipGlovesGG = readGG(itExtra->second.equipDisplayId[8]);
-                    equipCapeGG = readGG(itExtra->second.equipDisplayId[10]);
-                }
+    // The cape's texture, so the cloak mesh shows the cloak rather than the
+    // body's texture.
+    const uint32_t capeDisplayId = extra.equipDisplayId[10];
+    if (capeDisplayId == 0) return;
+    auto itemDisplayDbc = assetManager_->loadDBC("ItemDisplayInfo.dbc");
+    if (!itemDisplayDbc) return;
+    const auto* idiL = pipeline::getActiveDBCLayout()
+        ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
+    const int32_t recIdx = itemDisplayDbc->findRecordById(capeDisplayId);
+    if (recIdx < 0) return;
+    const uint32_t leftTexField = idiL ? (*idiL)["LeftModelTexture"] : 3u;
+    std::vector<std::string> capeNames;
+    auto addName = [&](const std::string& n) {
+        if (!n.empty() && std::find(capeNames.begin(), capeNames.end(), n) == capeNames.end()) {
+            capeNames.push_back(n);
+        }
+    };
+    // LeftModelTexture only.
+    addName(itemDisplayDbc->getString(static_cast<uint32_t>(recIdx), leftTexField));
+    const bool npcIsFemale = (extra.sexId == 1);
+    // Same list, same order, one place: pipeline/item_textures.hpp.
+    std::string capeTexturePath;
+    for (const auto& raw : capeNames) {
+        for (auto& c : pipeline::capeTextureCandidates(raw, npcIsFemale)) {
+            if (assetManager_->fileExists(c)) {
+                capeTexturePath = c;
+                break;
             }
         }
-
-        std::unordered_set<uint16_t> normalizedGeosets;
-        for (uint16_t sid : allGeosets) {
-            const uint16_t group = static_cast<uint16_t>(sid / 100);
-            if (group == 3 || group == 4 || group == 8 || group == 12 || group == 13 || group == 15) continue;
-            // Group 17 = eye glow (DK/Night Elf "shining eyes" overlay), group 18 = related
-            // glow geosets. NPCs are never DK/NE players opting into eye glow, so strip
-            // these groups so creatures don't get unwanted glowing blue night-elf eyes.
-            if (group == 17 || group == 18) continue;
-            // Some humanoid models carry cloak cloth in group 16. Strip this too
-            // when no cape is equipped to avoid "everyone has a cape".
-            if (!hasRenderableCape && group == 16) continue;
-            // Group 0 can contain multiple scalp/hair meshes. Keep only the selected
-            // race/sex/style scalp to avoid overlapping broken hair.
-            if (hasHumanoidExtra && sid < 100 && sid != 0 && sid != selectedHairScalp) {
-                continue;
-            }
-            // Group 1 is the first CharacterFacialHairStyles channel.
-            if (hasHumanoidExtra && group == 1) {
-                uint16_t resolvedFacial100 = selectedFacial100;
-                if (allGeosets.count(resolvedFacial100) == 0)
-                    resolvedFacial100 = allGeosets.count(101) > 0 ? 101 : firstByGroup[1];
-                if (sid != resolvedFacial100) continue;
-            }
-            // Group 2 facial variants: keep selected variant; fallback only if missing.
-            if (hasHumanoidExtra && group == 2) {
-                uint16_t resolvedFacial200 = selectedFacial200;
-                if (allGeosets.count(resolvedFacial200) == 0) {
-                    if (allGeosets.count(201) > 0) resolvedFacial200 = 201;
-                    else if (allGeosets.count(200) > 0) resolvedFacial200 = 200;
-                    else {
-                        auto itFirst = firstByGroup.find(2);
-                        resolvedFacial200 = (itFirst != firstByGroup.end()) ? itFirst->second : 0;
-                    }
-                }
-                if (sid != resolvedFacial200) continue;
-            }
-            normalizedGeosets.insert(sid);
-        }
-
-        // Intentionally do not add group 3 (glove/forearm accessory meshes).
-        // Even "bare" variants can produce unwanted looped arm geometry on NPCs.
-
-        // Group 4 is the forearms, so it is driven by the gloves. It used to be
-        // driven by the boots - the feet value applied to the arm group, one
-        // variant low - which the player and portrait paths never did.
-        if (hasGroup4) {
-            uint16_t wantForearms = (equipGlovesGG > 0)
-                ? equippedGeoset(equipment::kGlovesBare, equipGlovesGG)
-                : kGeosetBareForearms;
-            uint16_t forearmSid = resolveGeoset(wantForearms, allGeosets);
-            if (forearmSid != 0) normalizedGeosets.insert(forearmSid);
-        }
-
-        // Group 5 is the shins, driven by the boots. equipFeetGG was read out
-        // of equipDisplayId[6] beside its three siblings and then never used,
-        // so an NPC's boots changed nothing: the compiler had been reporting it
-        // as an unused variable throughout. The comment on group 4 above records
-        // the other half: the feet value used to be applied to the arm group,
-        // and when that was corrected to gloves no group 5 block was added.
-        if (hasGroup5) {
-            uint16_t wantShins = (equipFeetGG > 0)
-                ? equippedGeoset(equipment::kBootsBare, equipFeetGG)
-                : kGeosetBareShins;
-            uint16_t shinSid = resolveGeoset(wantShins, allGeosets);
-            if (shinSid != 0) normalizedGeosets.insert(shinSid);
-        }
-
-        // Add sleeve/wrist meshes when chest armor calls for them.
-        if (hasGroup8 && equipChestGG > 0) {
-            uint16_t wantSleeves = equippedGeoset(equipment::kChestBare, equipChestGG);
-            uint16_t sleeveSid = resolveGeoset(wantSleeves, allGeosets);
-            if (sleeveSid != 0) normalizedGeosets.insert(sleeveSid);
-        }
-
-        // Show tabard mesh only when CreatureDisplayInfoExtra equips one.
-        if (hasGroup12 && hasEquippedTabard) {
-            uint16_t wantTabard = kGeosetDefaultTabard;  // Default fallback
-
-            // Try to read tabard geoset variant from ItemDisplayInfo.dbc (slot 9)
-            if (hasHumanoidExtra && itDisplayData != displayDataMap_.end() &&
-                itDisplayData->second.extraDisplayId != 0) {
-                auto itExtra = humanoidExtraMap_.find(itDisplayData->second.extraDisplayId);
-                if (itExtra != humanoidExtraMap_.end()) {
-                    uint32_t tabardDisplayId = itExtra->second.equipDisplayId[9];
-                    if (tabardDisplayId != 0) {
-                        auto itemDisplayDbc = assetManager_->loadDBC("ItemDisplayInfo.dbc");
-                        const auto* idiL = pipeline::getActiveDBCLayout()
-                            ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
-                        if (itemDisplayDbc && idiL) {
-                            int32_t tabardIdx = itemDisplayDbc->findRecordById(tabardDisplayId);
-                            if (tabardIdx >= 0) {
-                                // Get geoset variant from ItemDisplayInfo GeosetGroup1 field
-                                const uint32_t ggField = (*idiL)["GeosetGroup1"];
-                                uint32_t tabardGG = itemDisplayDbc->getUInt32(static_cast<uint32_t>(tabardIdx), ggField);
-                                if (tabardGG > 0) {
-                                    wantTabard = equippedGeoset(equipment::kTabardBase, tabardGG);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            uint16_t tabardSid = resolveGeoset(wantTabard, allGeosets);
-            if (tabardSid != 0) normalizedGeosets.insert(tabardSid);
-        }
-
-        // Some mustache/goatee variants are authored in facial group 3xx.
-        // Re-add selected facial 3xx plus low-index facial fallbacks.
-        if (hasHumanoidExtra) {
-            uint16_t facial300Sid = resolveGeoset(selectedFacial300, allGeosets);
-            if (facial300Sid != 0) normalizedGeosets.insert(facial300Sid);
-            if (facial300Sid == 0) {
-                if (allGeosets.count(300) > 0) normalizedGeosets.insert(300);
-                else if (allGeosets.count(301) > 0) normalizedGeosets.insert(301);
-            }
-        }
-
-        // Night Elf NPC eyes require the model's eye overlay. Continue to
-        // strip it from other humanoids, but restore exactly one variant
-        // for the race that actually uses it.
-        if (hasHumanoidExtra && extraRaceId == 4) {
-            uint16_t eyeGlowSid = resolveGeoset(kGeosetEyeGlow, allGeosets);
-            if (eyeGlowSid != 0) normalizedGeosets.insert(eyeGlowSid);
-        }
-
-        // Prefer trousers geoset; use covered variant when legs armor exists.
-        if (hasGroup13) {
-            uint16_t wantPants = (equipLegsGG > 0)
-                ? equippedGeoset(equipment::kLegsBare, equipLegsGG)
-                : kGeosetBarePants;
-            uint16_t pantsSid = resolveGeoset(wantPants, allGeosets);
-            if (pantsSid != 0) normalizedGeosets.insert(pantsSid);
-        }
-
-        // Group 15: cloak mesh. Use "with cape" when equipped, otherwise
-        // use "no cape" back panel to cover the single-sided torso.
-        if (hasGroup15) {
-            if (hasRenderableCape) {
-                uint16_t capeSid = resolveGeoset(cloakGeoset(equipCapeGG), allGeosets);
-                if (capeSid != 0) normalizedGeosets.insert(capeSid);
-            } else if (allGeosets.count(kGeosetNoCape) > 0) {
-                // Only the real "no cape" panel, never a substitute. The
-                // group's other members are cloaks, so falling back to the
-                // first one hands a cape to a character wearing none - and
-                // with no cloak texture bound, a white sheet. The HD models
-                // have no 1501 at all, which is how every one of them came
-                // to be wearing one.
-                normalizedGeosets.insert(kGeosetNoCape);
-            }
-        }
-
-        if (!normalizedGeosets.empty()) {
-            charRenderer->setActiveGeosets(instanceId, normalizedGeosets);
-        }
-
-        // Apply cape texture override so the cloak mesh shows the actual cape
-        // instead of the default body texture.
-        if (hasRenderableCape && !capeTexturePath.empty()) {
-            rendering::VkTexture* capeTex = charRenderer->loadTexture(capeTexturePath);
-            const rendering::VkTexture* whiteTex = charRenderer->loadTexture("");
-            if (capeTex && capeTex != whiteTex) {
-                charRenderer->setGroupTextureOverride(instanceId, 15, capeTex);
-                if (const auto* md2 = charRenderer->getModelData(modelId)) {
-                    for (size_t ti = 0; ti < md2->textures.size(); ti++) {
-                        if (md2->textures[ti].type == 2) {
-                            charRenderer->setTextureSlotOverride(instanceId, static_cast<uint16_t>(ti), capeTex);
-                        }
-                    }
+        if (!capeTexturePath.empty()) break;
+    }
+    if (capeTexturePath.empty()) return;
+    rendering::VkTexture* capeTex = charRenderer->loadTexture(capeTexturePath);
+    const rendering::VkTexture* whiteTex = charRenderer->loadTexture("");
+    if (capeTex && capeTex != whiteTex) {
+        charRenderer->setGroupTextureOverride(instanceId, 15, capeTex);
+        if (const auto* md2 = charRenderer->getModelData(modelId)) {
+            for (size_t ti = 0; ti < md2->textures.size(); ti++) {
+                if (md2->textures[ti].type == 2) {
+                    charRenderer->setTextureSlotOverride(instanceId, static_cast<uint16_t>(ti), capeTex);
                 }
             }
         }
     }
-}
 }
 
 // The per-instance colouring of a humanoid NPC: its hair, its skin, and the
@@ -1634,6 +2487,22 @@ void EntitySpawner::applyHumanoidInstanceOverrides(uint32_t instanceId, uint32_t
                     rendering::VkTexture* whiteTex = charRenderer->loadTexture("");
                     std::string hairPath = lookupCharSection(
                         extra.raceId, extra.sexId, 3, extra.hairStyleId, extra.hairColorId, 0);
+                    // Only for a model with a hair slot, and only a file the
+                    // archives carry. The client loads the row's hair texture
+                    // and hands it to slot 6 - a no-op on a model without one,
+                    // and a load that fails without a word when the file is not
+                    // there. Both at once for every Tauren: neither Tauren
+                    // model has a type 6 texture, and each of their hair rows
+                    // names a file no 3.3.5a archive has
+                    // (Character\Tauren\Hair00_NN.blp, and for the males
+                    // Character\Tauren\TaurenMaleFaceLower04_18.blp). Loaded
+                    // anyway, every Tauren NPC in sight logged "Texture not
+                    // found" and "Failed to load texture" for art that could
+                    // not have been drawn on it.
+                    if (!hairPath.empty() &&
+                        (!hasTextureOfType(*md, 6) || !assetManager_->fileExists(hairPath))) {
+                        hairPath.clear();
+                    }
                     if (!hairPath.empty()) {
                         rendering::VkTexture* hairTex = charRenderer->loadTexture(hairPath);
                         if (hairTex && hairTex != whiteTex) {
@@ -1864,7 +2733,6 @@ void EntitySpawner::applyCreatureDisplayTextures(uint32_t displayId, uint32_t mo
                             uint32_t npcSex = static_cast<uint32_t>(extraCopy.sexId);
                             uint32_t npcSkin = static_cast<uint32_t>(extraCopy.skinId);
                             uint32_t npcFace = static_cast<uint32_t>(extraCopy.faceId);
-                            std::string npcFaceLower, npcFaceUpper;
                             std::vector<std::string> npcUnderwear;
 
                             // The one reader, in pipeline/char_sections.hpp.
@@ -1881,6 +2749,9 @@ void EntitySpawner::applyCreatureDisplayTextures(uint32_t displayId, uint32_t mo
                             who.faceId = static_cast<uint8_t>(npcFace);
                             who.hairStyleId = extraCopy.hairStyleId;
                             who.hairColorId = extraCopy.hairColorId;
+                            // CreatureDisplayInfoExtra's FacialHairID, as a
+                            // player's: its beard and scalp art are on the face.
+                            who.facialHairId = extraCopy.facialHairId;
 
                             const auto sections = pipeline::resolveCharacterSections(
                                 csDbc.get(), csF, who,
@@ -1890,80 +2761,36 @@ void EntitySpawner::applyCreatureDisplayTextures(uint32_t displayId, uint32_t mo
                                 am);
 
                             def.basePath = sections.bodySkin;
-                            npcFaceLower = sections.faceLower;
-                            npcFaceUpper = sections.faceUpper;
                             npcUnderwear = sections.underwear;
 
                             if (!def.basePath.empty()) {
                                 allPaths.push_back(def.basePath);
-                                if (!npcFaceLower.empty()) { def.overlayPaths.push_back(npcFaceLower); allPaths.push_back(npcFaceLower); }
-                                if (!npcFaceUpper.empty()) { def.overlayPaths.push_back(npcFaceUpper); allPaths.push_back(npcFaceUpper); }
+                                // The head's layers - face, facial hair, scalp - on its two regions.
+                                for (const auto& fl : pipeline::faceRegionLayers(sections)) {
+                                    def.overlayPaths.push_back(fl.path);
+                                    def.faceLayers.emplace_back(fl.path, fl.lower);
+                                    allPaths.push_back(fl.path);
+                                }
                                 for (const auto& uw : npcUnderwear) { def.overlayPaths.push_back(uw); allPaths.push_back(uw); }
                             }
                         }
                     }
 
                     // --- Equipment region layers (ItemDisplayInfo DBC) ---
+                    // The character component's layers, drawn layer by layer:
+                    // CreatureDisplayInfoExtra's shirt, chest, belt, legs,
+                    // boots, wrists, gloves and tabard are its items 2 to 9;
+                    // the helm, shoulders and cape are models.
                     auto idiDbc = am->loadDBC("ItemDisplayInfo.dbc");
                     if (idiDbc) {
-                        const auto* idiL = pipeline::getActiveDBCLayout()
-                            ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
-                        uint32_t texRegionFields[8];
-                        pipeline::getItemDisplayInfoTextureFields(*idiDbc, idiL, texRegionFields);
-                        const bool npcIsFemale = (extraCopy.sexId == 1);
-                        const bool npcHasArmArmor = (extraCopy.equipDisplayId[7] != 0 || extraCopy.equipDisplayId[8] != 0);
-
-                        // Which regions of the skin atlas a piece of equipment paints.
-                        //
-                        // ItemDisplayInfo already answers that: a row names a
-                        // texture for each region the item covers and leaves
-                        // the rest empty. It is why the player path reads all
-                        // eight and filters nothing at all - see the loop in
-                        // entity_spawner_player.cpp, which the same items go
-                        // through when a player wears them.
-                        //
-                        // The list here was narrower and dropped texture the
-                        // items do name: across a 3.3.5 install's NPC displays,
-                        // every belt's LegUpper (12790 of them), every boot's
-                        // LegLower (10597), every glove's ArmLower (7908) and
-                        // every bracer's ArmLower (3814). The bracers are where
-                        // it was noticed - forearms wearing nothing on an NPC
-                        // whose CreatureDisplayInfoExtra names a bracer and
-                        // whose bracer names a texture.
-                        //
-                        // Helm, shoulder and cape stay out. Those are geometry
-                        // rather than skin, they name no regions to begin with,
-                        // and a helm painting a face would be worse than a helm
-                        // that does not paint at all.
-                        auto regionAllowedForNpcSlot = [](int eqSlot, int region) -> bool {
-                            (void)region;
-                            switch (eqSlot) {
-                                case 0: case 1: case 10: return false;
-                                default: return true;
-                            }
-                        };
-
-                        for (int eqSlot = 0; eqSlot < 11; eqSlot++) {
-                            uint32_t did = extraCopy.equipDisplayId[eqSlot];
-                            if (did == 0) continue;
-                            int32_t recIdx = idiDbc->findRecordById(did);
-                            if (recIdx < 0) continue;
-
-                            for (int region = 0; region < 8; region++) {
-                                if (!regionAllowedForNpcSlot(eqSlot, region)) continue;
-                                if (eqSlot == 2 && !npcHasArmArmor && !(region == 3 || region == 4)) continue;
-                                std::string texName = idiDbc->getString(
-                                    static_cast<uint32_t>(recIdx), texRegionFields[region]);
-                                if (texName.empty()) continue;
-
-                                std::string fullPath = pipeline::resolveItemRegionTexture(
-                                    *am, region, texName, npcIsFemale);
-                                if (fullPath.empty()) continue;
-
-                                def.regionLayers.emplace_back(region, fullPath);
-                                allPaths.push_back(fullPath);
-                            }
+                        std::vector<core::ComponentItem> componentItems;
+                        for (int eqSlot = 2; eqSlot <= 9; ++eqSlot) {
+                            const uint32_t did = extraCopy.equipDisplayId[eqSlot];
+                            if (did != 0) componentItems.push_back({core::componentItemForNpcSlot(eqSlot), did});
                         }
+                        def.regionLayers = core::characterComponentLayers(*am, *idiDbc, componentItems,
+                                                                          extraCopy.sexId == 1, std::nullopt);
+                        for (const auto& layer : def.regionLayers) allPaths.push_back(layer.second);
                     }
 
                     // Determine compositing mode
@@ -1995,7 +2822,15 @@ void EntitySpawner::applyCreatureDisplayTextures(uint32_t displayId, uint32_t mo
                             def.hairTexturePath =
                                 pipeline::resolveCharacterSections(csDbc.get(), csF, who).hair;
 
-                            if (!def.hairTexturePath.empty()) {
+                            // Nothing to load for a model with no hair slot or
+                            // a file the archives do not carry - the Tauren
+                            // case, see applyHumanoidInstanceOverrides. Not
+                            // the bald case below either: the row names hair,
+                            // and the client draws no bake in its place.
+                            if (!def.hairTexturePath.empty() &&
+                                (def.hairTextureSlots.empty() || !am->fileExists(def.hairTexturePath))) {
+                                def.hairTexturePath.clear();
+                            } else if (!def.hairTexturePath.empty()) {
                                 allPaths.push_back(def.hairTexturePath);
                             } else if (def.hasBakedSkin && !def.hairTextureSlots.empty()) {
                                 def.useBakedForHair = true;
@@ -2127,9 +2962,298 @@ float EntitySpawner::creatureModelScale(uint32_t displayId) const {
     return it != modelIdToScale_.end() ? it->second : 1.0f;
 }
 
+float EntitySpawner::displayAlpha(uint32_t displayId) const {
+    auto it = displayDataMap_.find(displayId);
+    return it != displayDataMap_.end() ? rendering::unit_alpha::ofDisplay(it->second.modelAlpha) : 1.0f;
+}
+
 float EntitySpawner::creatureDisplayScale(uint32_t displayId) const {
     auto it = displayDataMap_.find(displayId);
     return it != displayDataMap_.end() ? it->second.displayScale : 1.0f;
+}
+
+float EntitySpawner::unitModelScale(uint64_t guid) const {
+    auto it = creatureAppliedScale_.find(guid);
+    return it != creatureAppliedScale_.end() && it->second > 0.0f ? it->second : 1.0f;
+}
+
+namespace {
+// OBJECT_FIELD_SCALE_X as the spawn path reads it: unset or implausible is 1.0.
+float unitServerScale(const game::Entity& entity) {
+    const uint16_t idx = game::fieldIndex(game::UF::OBJECT_FIELD_SCALE_X);
+    if (idx == 0xFFFF) return 1.0f;
+    const uint32_t raw = entity.getField(idx);
+    if (raw == 0) return 1.0f;
+    const float s = std::bit_cast<float>(raw);
+    return (s > 0.01f && s <= 100.0f) ? s : 1.0f;
+}
+} // namespace
+
+float EntitySpawner::creatureRenderScale(uint64_t guid, uint32_t displayId) const {
+    // The 3.3.5a client sizes a creature as the display's scale times its
+    // model's, and then lets the creature's beast family override that: the
+    // family grows linearly from minScale at minScaleLevel to maxScale at
+    // maxScaleLevel, and where that is larger - or the unit is a hunter pet,
+    // which always takes it - it wins. A Springpaw Cub is a cat on a 0.4
+    // display, so it is drawn at no less than the cat family's size for its
+    // level.
+    if (!gameHandler_) return creatureRenderScaleFor(nullptr, displayId);
+    auto entity = gameHandler_->getEntityManager().getEntity(guid);
+    return creatureRenderScaleFor(entity.get(), displayId);
+}
+
+float EntitySpawner::creatureRenderScaleFor(const game::Entity* entity, uint32_t displayId) const {
+    float s = creatureDisplayScale(displayId) * creatureModelScale(displayId);
+    if (!(s > 0.0f)) s = 1.0f;
+
+    if (!gameHandler_ || !entity || entity->getType() != game::ObjectType::UNIT) return s;
+    const auto* unit = static_cast<const game::Unit*>(entity);
+
+    // The family arrives with the creature query response, which can be
+    // later than the spawn; refreshUnitScales picks it up then.
+    const uint32_t familyId = gameHandler_->getCreatureFamily(unit->getEntry());
+    auto famIt = familyScale_.find(familyId);
+    if (familyId == 0 || famIt == familyScale_.end()) return s;
+    const FamilyScale& fam = famIt->second;
+
+    const int32_t level = static_cast<int32_t>(unit->getLevel());
+    const int32_t range = fam.maxScaleLevel - fam.minScaleLevel;
+    int32_t into = level < fam.minScaleLevel ? 0 : level - fam.minScaleLevel;
+    if (into > range) into = range;
+    const float t = range != 0 ? static_cast<float>(into) / static_cast<float>(range) : 0.0f;
+    const float familySize = fam.minScale + (fam.maxScale - fam.minScale) * t;
+
+    const uint16_t petIdx = game::fieldIndex(game::UF::UNIT_FIELD_PETNUMBER);
+    const bool isPet = petIdx != 0xFFFF && unit->getField(petIdx) != 0;
+    return (familySize > s || isPet) ? familySize : s;
+}
+
+float EntitySpawner::playerRenderScale(const game::Entity& player, uint32_t displayId) const {
+    return unitServerScale(player) * creatureRenderScaleFor(&player, displayId);
+}
+
+uint32_t EntitySpawner::nativeDisplay(const game::Entity& player) {
+    const uint16_t idx = game::fieldIndex(game::UF::UNIT_FIELD_NATIVEDISPLAYID);
+    const uint32_t native = idx != 0xFFFF ? player.getField(idx) : 0u;
+    return native != 0 || !player.isUnit() ? native : static_cast<const game::Unit&>(player).getDisplayId();
+}
+
+void EntitySpawner::refreshUnitScales() {
+    // Level, family and the server's scale can all change, or arrive, after
+    // the instance exists. A few sweeps a second is plenty for a size.
+    if (++scaleSyncFrameCounter_ % 15 != 0) return;
+    if (!renderer_ || !gameHandler_) return;
+    auto* charRenderer = renderer_->getCharacterRenderer();
+    if (!charRenderer) return;
+    const auto& entities = gameHandler_->getEntityManager().getEntities();
+    // Every unit's, a player's too.
+    const auto apply = [&](uint64_t guid, uint32_t instanceId, const game::Entity& entity, uint32_t displayId,
+                           bool fresh) {
+        const float want = unitServerScale(entity) * creatureRenderScaleFor(&entity, displayId);
+        auto& applied = creatureAppliedScale_[guid];
+        if (!fresh && std::abs(applied - want) <= 1e-4f) return;
+        charRenderer->setInstanceScale(instanceId, want);
+        applied = want;
+        // Its mount is its size times the mount display's.
+        if (auto mountIt = remotePlayerMounts_.find(guid); mountIt != remotePlayerMounts_.end()) {
+            RemotePlayerMount& mount = mountIt->second;
+            mount.scale = rendering::mount_seat::mountModelScale(want, creatureDisplayScale(mount.displayId));
+            mount.riderHeight = rendering::mount_seat::seatHeight(mount.seatZ, mount.scale);
+            charRenderer->setInstanceScale(mount.instanceId, mount.scale);
+        }
+    };
+    for (const auto& [guid, instanceId] : creatureInstances_) {
+        auto entIt = entities.find(guid);
+        if (entIt == entities.end() || !entIt->second) continue;
+        auto dispIt = creatureDisplayIds_.find(guid);
+        if (dispIt == creatureDisplayIds_.end()) continue;
+        apply(guid, instanceId, *entIt->second, dispIt->second, false);
+    }
+    for (const auto& [guid, instanceId] : playerInstances_) {
+        auto entIt = entities.find(guid);
+        if (entIt != entities.end() && entIt->second)
+            apply(guid, instanceId, *entIt->second, nativeDisplay(*entIt->second), false);
+    }
+    // One's own, in whatever body it is shown, which is another instance for each.
+    const uint64_t self = gameHandler_->getPlayerGuid();
+    const uint32_t body = renderer_->getCharacterInstanceId();
+    const auto me = entities.find(self);
+    if (self == 0 || body == 0 || me == entities.end() || !me->second || !me->second->isUnit()) return;
+    const uint32_t display = static_cast<const game::Unit&>(*me->second).getDisplayId();
+    const float before = unitModelScale(self);
+    apply(self, body, *me->second, display != 0 ? display : nativeDisplay(*me->second), body != scaledBody_);
+    scaledBody_ = body;
+    if (mountInstanceId_ != 0 && std::abs(unitModelScale(self) - before) > 1e-4f) scaleOwnMount();
+}
+
+void EntitySpawner::spawnCreatureParticleTwin(uint64_t guid, uint32_t displayId,
+                                              uint32_t charModelId, uint32_t charInstanceId) {
+    if (const uint32_t twin = spawnParticleTwin(displayId, charModelId, charInstanceId)) {
+        creatureParticleTwins_[guid] = twin;
+    }
+}
+
+void EntitySpawner::spawnMountParticleTwin(uint32_t displayId, uint32_t charModelId,
+                                           uint32_t mountInstanceId) {
+    if (const uint32_t twin = spawnParticleTwin(displayId, charModelId, mountInstanceId)) {
+        mountParticleTwins_[mountInstanceId] = twin;
+    }
+}
+
+void EntitySpawner::removeMountParticleTwin(uint32_t mountInstanceId) {
+    auto it = mountParticleTwins_.find(mountInstanceId);
+    if (it == mountParticleTwins_.end()) return;
+    if (auto* m2 = renderer_ ? renderer_->getM2Renderer() : nullptr) m2->removeInstance(it->second);
+    mountParticleTwins_.erase(it);
+}
+
+uint32_t EntitySpawner::spawnParticleTwin(uint32_t displayId, uint32_t charModelId,
+                                          uint32_t charInstanceId) {
+    auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    auto* m2 = renderer_ ? renderer_->getM2Renderer() : nullptr;
+    if (!charRenderer || !m2) return 0;
+    const pipeline::M2Model* data = charRenderer->getModelData(charModelId);
+    if (!data || (data->particleEmitters.empty() && data->ribbonEmitters.empty())) return 0;
+
+    // The same model, loaded once into the M2 renderer for its emitters and
+    // drawn for nothing else.
+    const uint32_t twinModelId = 0x5A000000u + charModelId;
+    if (!m2->hasModel(twinModelId)) {
+        if (!m2->loadModel(*data, twinModelId)) return 0;
+        m2->setModelParticlesOnly(twinModelId);
+    }
+    glm::mat4 model(1.0f);
+    const std::vector<glm::mat4>* bones = nullptr;
+    int seq = 0;
+    float t = 0.0f, gt = 0.0f;
+    if (!charRenderer->getInstancePose(charInstanceId, model, bones, seq, t, gt)) return 0;
+    const uint32_t twin = m2->createInstance(twinModelId, glm::vec3(model[3]), glm::vec3(0.0f), 1.0f,
+                                            /*allowPositionDedup=*/false);
+    if (twin == 0) return 0;
+    m2->setInstanceExternalPose(twin, model, *bones, seq, t, gt);
+    if (const auto colors = particleColorsOf(displayId)) m2->setInstanceParticleColors(twin, *colors);
+    return twin;
+}
+
+std::optional<std::array<glm::vec3, 9>> EntitySpawner::particleColorsOf(uint32_t displayId) const {
+    const auto disp = displayDataMap_.find(displayId);
+    if (disp == displayDataMap_.end() || disp->second.particleColorId == 0) return std::nullopt;
+    const auto colors = particleColors_.find(disp->second.particleColorId);
+    if (colors == particleColors_.end()) return std::nullopt;
+    return colors->second;
+}
+
+void EntitySpawner::syncCreatureParticleTwins() {
+    poseCreatureParticleTwins();
+}
+
+void EntitySpawner::poseParticleTwins() {
+    // After the units are posed for this frame (Renderer::update, past the
+    // character animation): the twins' emitters stand where the bodies and
+    // the hands are drawn this frame, not where they were the frame before -
+    // a running bearer's torch flame trailed behind the hand.
+    poseCreatureParticleTwins();
+    poseAttachmentParticleTwins();
+}
+
+void EntitySpawner::poseAttachmentParticleTwins() {
+    auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    auto* m2 = renderer_ ? renderer_->getM2Renderer() : nullptr;
+    if (!charRenderer || !m2) return;
+    for (const auto& [attached, twin] : attachmentParticleTwins_) {
+        glm::mat4 model(1.0f);
+        const std::vector<glm::mat4>* bones = nullptr;
+        int seq = 0;
+        float t = 0.0f, gt = 0.0f;
+        if (charRenderer->getInstancePose(attached, model, bones, seq, t, gt) && bones) {
+            m2->setInstanceExternalPose(twin, model, *bones, seq, t, gt);
+        }
+    }
+}
+
+void EntitySpawner::poseCreatureParticleTwins() {
+    if (creatureParticleTwins_.empty() && mountParticleTwins_.empty()) return;
+    auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    auto* m2 = renderer_ ? renderer_->getM2Renderer() : nullptr;
+    if (!charRenderer || !m2) return;
+    for (const auto& [guid, twin] : creatureParticleTwins_) {
+        auto it = creatureInstances_.find(guid);
+        if (it == creatureInstances_.end()) continue;
+        glm::mat4 model(1.0f);
+        const std::vector<glm::mat4>* bones = nullptr;
+        int seq = 0;
+        float t = 0.0f, gt = 0.0f;
+        if (charRenderer->getInstancePose(it->second, model, bones, seq, t, gt) && bones) {
+            m2->setInstanceExternalPose(twin, model, *bones, seq, t, gt);
+        }
+    }
+    for (const auto& [mountInstance, twin] : mountParticleTwins_) {
+        glm::mat4 model(1.0f);
+        const std::vector<glm::mat4>* bones = nullptr;
+        int seq = 0;
+        float t = 0.0f, gt = 0.0f;
+        if (charRenderer->getInstancePose(mountInstance, model, bones, seq, t, gt) && bones) {
+            m2->setInstanceExternalPose(twin, model, *bones, seq, t, gt);
+        }
+    }
+}
+
+void EntitySpawner::removeCreatureParticleTwin(uint64_t guid) {
+    auto it = creatureParticleTwins_.find(guid);
+    if (it == creatureParticleTwins_.end()) return;
+    if (auto* m2 = renderer_ ? renderer_->getM2Renderer() : nullptr) m2->removeInstance(it->second);
+    creatureParticleTwins_.erase(it);
+}
+
+void EntitySpawner::syncAttachmentParticleTwins() {
+    // What a unit wears or holds draws its own emitters and ribbons too - a
+    // helm's crest, a staff's glow, an enchant's sparks - as the client draws
+    // every M2 it attaches to a unit. The character renderer draws none of
+    // them, so each attached model with any
+    // gets a particles-only twin like a creature's, posed from it each frame
+    // and faded with its wearer.
+    auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    auto* m2 = renderer_ ? renderer_->getM2Renderer() : nullptr;
+    if (!charRenderer || !m2) return;
+    std::vector<rendering::CharacterRenderer::AttachedInstance> attached;
+    charRenderer->collectAttachedInstances(attached);
+    std::unordered_set<uint32_t> present;
+    present.reserve(attached.size());
+    for (const auto& a : attached) {
+        present.insert(a.instanceId);
+        auto twinIt = attachmentParticleTwins_.find(a.instanceId);
+        if (twinIt == attachmentParticleTwins_.end()) {
+            if (attachmentsWithoutParticles_.count(a.instanceId)) continue;
+            const pipeline::M2Model* data = charRenderer->getModelData(a.modelId);
+            if (!data) continue;  // not loaded yet
+            if (data->particleEmitters.empty() && data->ribbonEmitters.empty()) {
+                attachmentsWithoutParticles_.insert(a.instanceId);
+                continue;
+            }
+            const uint32_t twin = spawnParticleTwin(0, a.modelId, a.instanceId);
+            if (twin == 0) continue;
+            twinIt = attachmentParticleTwins_.emplace(a.instanceId, twin).first;
+        }
+        glm::mat4 model(1.0f);
+        const std::vector<glm::mat4>* bones = nullptr;
+        int seq = 0;
+        float t = 0.0f, gt = 0.0f;
+        if (charRenderer->getInstancePose(a.instanceId, model, bones, seq, t, gt) && bones) {
+            m2->setInstanceExternalPose(twinIt->second, model, *bones, seq, t, gt);
+        }
+        m2->setInstanceFade(twinIt->second, a.alpha);
+    }
+    for (auto it = attachmentParticleTwins_.begin(); it != attachmentParticleTwins_.end();) {
+        if (present.count(it->first)) {
+            ++it;
+            continue;
+        }
+        m2->removeInstance(it->second);
+        it = attachmentParticleTwins_.erase(it);
+    }
+    for (auto it = attachmentsWithoutParticles_.begin(); it != attachmentsWithoutParticles_.end();) {
+        it = present.count(*it) ? std::next(it) : attachmentsWithoutParticles_.erase(it);
+    }
 }
 
 void EntitySpawner::spawnOnlineCreature(uint64_t guid, uint32_t displayId, float x, float y, float z, float orientation, float scale) {
@@ -2185,7 +3309,7 @@ void EntitySpawner::spawnOnlineCreature(uint64_t guid, uint32_t displayId, float
     // model at 0.6 and at 1.5 both drawing at 1.0.
     const float dispScale = creatureDisplayScale(displayId);
     const float serverScale = scale;
-    scale *= dispScale * creatureModelScale(displayId);
+    scale *= creatureRenderScale(guid, displayId);
 
     // Measured: this server sends 1.0 for every creature whose display asks
     // for a size of its own, so it does not fold CreatureDisplayInfo's scale
@@ -2224,7 +3348,8 @@ void EntitySpawner::spawnOnlineCreature(uint64_t guid, uint32_t displayId, float
                         ", entry ", entry, ") draws ", path,
                         " at ", scale, " (server ", serverScale,
                         " x display ", dispScale,
-                        " x model ", creatureModelScale(displayId), ")");
+                        " x model ", creatureModelScale(displayId),
+                        ", family-adjusted ", creatureRenderScale(guid, displayId), ")");
         }
     }
 
@@ -2237,16 +3362,13 @@ void EntitySpawner::spawnOnlineCreature(uint64_t guid, uint32_t displayId, float
         applyCreatureDisplayTextures(displayId, modelId, itDisplayData->second);
     }
 
-    // Use the entity's latest server-authoritative position rather than the stale spawn
-    // position. Movement packets (SMSG_MONSTER_MOVE) can arrive while a creature is still
-    // queued in pendingCreatureSpawns_ and get silently dropped. getLatestX/Y/Z returns
-    // the movement destination if the entity is mid-move, which is always up-to-date
-    // regardless of distance culling (unlike getX/Y/Z which requires updateMovement).
+    // Where the unit is by now, not where it stood as the spawn was queued:
+    // its moves went on meanwhile.
     if (gameHandler_) {
         if (auto entity = gameHandler_->getEntityManager().getEntity(guid)) {
-            x = entity->getLatestX();
-            y = entity->getLatestY();
-            z = entity->getLatestZ();
+            x = entity->getX();
+            y = entity->getY();
+            z = entity->getZ();
             orientation = entity->getOrientation();
         }
     }
@@ -2270,17 +3392,11 @@ void EntitySpawner::spawnOnlineCreature(uint64_t guid, uint32_t displayId, float
         return;
     }
 
-    // CreatureDisplayInfoExtra identifies the character-style NPCs whose
-    // character geosets and composite textures still need the legacy rules.
-    // Other creature and vehicle atlases must obey their authored blend modes.
-    const bool humanoidAppearance = itDisplayData != displayDataMap_.end() &&
-        itDisplayData->second.extraDisplayId != 0 &&
-        humanoidExtraMap_.find(itDisplayData->second.extraDisplayId) != humanoidExtraMap_.end();
-    charRenderer->setInstanceCreatureMaterialRules(instanceId, !humanoidAppearance);
-
     // Per-instance hair, skin and head-detail overrides. These run for every
     // NPC, cached model or not, so two NPCs sharing a model still get their own
     // colouring.
+    // What the prefetch decoded for it is uploaded from there, not decoded again.
+    if (assetPrefetch_) charRenderer->setPredecodedBLPCache(&assetPrefetch_->textures());
     applyHumanoidInstanceOverrides(instanceId, modelId, displayId);
     // A humanoid NPC geoset mask used to be built here, behind
     // `static constexpr bool kEnableNpcSafeGeosetMask = false`. Same story as
@@ -2304,10 +3420,7 @@ void EntitySpawner::spawnOnlineCreature(uint64_t guid, uint32_t displayId, float
     // at once - a cape and no cape, a robe skirt over trousers. Pick one per
     // clothing group and leave every other batch of the model alone.
     normalizeHumanoidClothingGeosets(instanceId, modelId, displayId);
-
-    // Try attaching NPC held weapons; if update fields are not ready yet,
-    // IN_GAME retry loop will attempt again shortly.
-    bool weaponsAttachedNow = tryAttachCreatureVirtualWeapons(guid, instanceId);
+    charRenderer->setPredecodedBLPCache(nullptr);
 
     // Start the creature in the pose the server says it is already in: dead,
     // mid-emote, or newly arrived.
@@ -2315,15 +3428,29 @@ void EntitySpawner::spawnOnlineCreature(uint64_t guid, uint32_t displayId, float
 
     // Track instance
     creatureInstances_[guid] = instanceId;
+    charRenderer->setInstanceDisplayAlpha(instanceId, displayAlpha(displayId));
+    // A unit whose model has come in is announced to the interface -
+    // UNIT_PORTRAIT_UPDATE then UNIT_MODEL_CHANGED, for each token naming it -
+    // so a portrait asked for before the model was there is drawn again now
+    // that it is.
+    if (gameHandler_) {
+        for (const auto& unit : gameHandler_->unitTokensForGuid(guid)) {
+            gameHandler_->fireAddonEvent("UNIT_PORTRAIT_UPDATE", {unit});
+            gameHandler_->fireAddonEvent("UNIT_MODEL_CHANGED", {unit});
+        }
+    }
+    creatureAppliedScale_[guid] = scale;
+    spawnCreatureParticleTwin(guid, displayId, modelId, instanceId);
     creatureModelIds_[guid] = modelId;
     creatureDisplayIds_[guid] = displayId;
     creatureRenderPosCache_[guid] = renderPos;
-    if (weaponsAttachedNow) {
-        creatureWeaponsAttached_.insert(guid);
-        creatureWeaponAttachAttempts_.erase(guid);
-    } else {
-        creatureWeaponsAttached_.erase(guid);
-        creatureWeaponAttachAttempts_[guid] = 1;
+    // Already riding (UNIT_FIELD_MOUNTDISPLAYID in the create block, or a
+    // model rebuilt under a rider): its mount, as a player's.
+    if (gameHandler_) {
+        if (auto e = gameHandler_->getEntityManager().getEntity(guid); e && e->isUnit()) {
+            const uint32_t mount = static_cast<const game::Unit&>(*e).getMountDisplayId();
+            if (mount != 0) setRemotePlayerMountDisplayId(guid, mount);
+        }
     }
     LOG_DEBUG("Spawned creature: guid=0x", std::hex, guid, std::dec,
              " displayId=", displayId, " at (", x, ", ", y, ", ", z, ")");
@@ -2331,3 +3458,65 @@ void EntitySpawner::spawnOnlineCreature(uint64_t guid, uint32_t displayId, float
 
 } // namespace core
 } // namespace wowee
+
+namespace wowee {
+namespace core {
+
+void EntitySpawner::memoryReport(std::vector<rendering::MemoryEntry>& out) const {
+    uint64_t tex = 0;
+    size_t texCount = 0;
+    for (const auto& [displayId, textures] : displayIdPredecodedTextures_) {
+        (void)displayId;
+        for (const auto& [path, img] : textures) {
+            (void)path;
+            ++texCount;
+            tex += rendering::vectorBytes(img.data) + rendering::vectorBytes(img.mipmaps);
+            for (const auto& m : img.mipmaps) tex += rendering::vectorBytes(m);
+        }
+    }
+    uint64_t models = 0;
+    for (const auto& [path, m] : attachmentModelData_) {
+        (void)path;
+        if (m) models += rendering::m2ModelBytes(*m);
+    }
+    char name[192];
+    std::snprintf(name, sizeof(name), "Spawner: decoded textures waiting (%zu)", texCount);
+    out.push_back({name, 0, tex});
+    std::snprintf(name, sizeof(name), "Spawner: weapon models kept (%zu)", attachmentModelData_.size());
+    out.push_back({name, 0, models});
+    if (assetPrefetch_) {
+        const AssetPrefetch::MemoryUse use = assetPrefetch_->memoryUse();
+        std::snprintf(name, sizeof(name), "Asset prefetch: parsed item models kept (%zu)", use.models);
+        out.push_back({name, 0, use.modelBytes});
+        std::snprintf(name, sizeof(name), "Asset prefetch: decoded textures waiting (%zu)", use.textures);
+        out.push_back({name, 0, use.textureBytes});
+    }
+}
+
+}  // namespace core
+}  // namespace wowee
+
+namespace wowee {
+namespace core {
+
+void EntitySpawner::forgetUnloadedModels() {
+    auto* cr = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    if (!cr) return;
+    const std::vector<uint32_t> reaped = cr->drainReapedModelIds();
+    if (reaped.empty()) return;
+    const std::unordered_set<uint32_t> gone(reaped.begin(), reaped.end());
+    for (auto it = displayIdModelCache_.begin(); it != displayIdModelCache_.end();) {
+        if (gone.count(it->second)) {
+            // Its skins were applied to the model that went: apply them to
+            // the next one.
+            displayIdTexturesApplied_.erase(it->first);
+            it = displayIdModelCache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (uint32_t id : reaped) modelIdIsWolfLike_.erase(id);
+}
+
+}  // namespace core
+}  // namespace wowee

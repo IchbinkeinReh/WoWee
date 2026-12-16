@@ -43,14 +43,86 @@ def gitVersionCode = {
 def stagedAssets = layout.buildDirectory.dir("staged-assets")
 def stagedMusic = layout.buildDirectory.dir("staged-music")
 
+def shaderSources = file("${repoRoot}/assets/shaders")
+def shaderVariants = file("${repoRoot}/cmake/shader_variants.txt")
+def compiledShaders = layout.buildDirectory.dir("compiled-shaders")
+
+// Every shader compiled from its GLSL, with the glslc the NDK carries.
+//
+// The APK took the .spv committed beside the GLSL and nothing else, and
+// several shaders have never had one committed - the grass, the Hi-Z culling,
+// the world map's fog - so on Android those failed to load. The committed ones
+// could also be older than their source. CMake compiles them on the desktop,
+// but only with a glslc it finds on the host, which the Android build has no
+// reason to have; the NDK always does.
+tasks.register('compileShaders') {
+    inputs.files(fileTree(shaderSources) { include '*.glsl', '*.glsli' })
+    inputs.file(shaderVariants)
+    outputs.dir(compiledShaders)
+    doLast {
+        def hostTools = new File(android.ndkDirectory, 'shader-tools').listFiles()?.find { it.isDirectory() }
+        if (hostTools == null) {
+            throw new GradleException("No shader-tools in the NDK at ${android.ndkDirectory}")
+        }
+        def glslc = new File(hostTools, System.getProperty('os.name').toLowerCase().contains('windows')
+                ? 'glslc.exe' : 'glslc')
+        def out = compiledShaders.get().asFile
+        out.mkdirs()
+
+        def stages = [vert: 'vertex', frag: 'fragment', comp: 'compute', geom: 'geometry']
+        def jobs = []
+        fileTree(shaderSources) { include '*.glsl' }.each { src ->
+            def m = src.name =~ /\.(vert|frag|comp|geom)\.glsl$/
+            if (!m.find()) return
+            jobs << [src, src.name.replaceFirst(/\.glsl$/, '.spv'), ["-fshader-stage=${stages[m.group(1)]}"]]
+        }
+        // The variants built from one source with extra definitions, from
+        // the one list CMakeLists.txt reads too (cmake/shader_variants.txt:
+        // source|output|arguments; '#' lines are comments). This had its own
+        // copy of two of them, and the APK went without the rest - the MSAA
+        // masks of the sun shafts, the volumetric light and the eye
+        // adaptation among them.
+        shaderVariants.readLines().each { raw ->
+            def line = raw.trim()
+            if (line.isEmpty() || line.startsWith('#')) return
+            def parts = line.split(/\|/, -1)
+            if (parts.size() != 3) {
+                throw new GradleException("Bad line in ${shaderVariants}: ${line}")
+            }
+            def src = new File(shaderSources, parts[0].trim())
+            if (!src.isFile()) {
+                throw new GradleException("${shaderVariants} names a missing source: ${parts[0]}")
+            }
+            // The stage as CMakeLists.txt picks it: a fragment source by its
+            // name, everything else compute.
+            def stage = parts[0].trim().endsWith('.frag.glsl') ? 'fragment' : 'compute'
+            def extra = parts[2].trim().tokenize()
+            jobs << [src, parts[1].trim(), ["-fshader-stage=${stage}"] + extra]
+        }
+
+        jobs.each { job ->
+            exec {
+                commandLine([glslc.absolutePath] + job[2] +
+                            ['-O', job[0].absolutePath, '-o', new File(out, job[1]).absolutePath])
+            }
+        }
+        logger.lifecycle("Compiled ${jobs.size()} shaders with ${glslc}")
+    }
+}
+
 // The same payload the desktop and macOS releases ship: assets/ without the
 // original music, and the git-tracked Data JSONs. Game data is not here - the
 // player extracts that from their own install and copies it in.
 tasks.register('stageAssets', Copy) {
     into stagedAssets
+    // The shaders from compileShaders, not the committed .spv.
     from("${repoRoot}/assets") {
         into 'assets'
         exclude 'Original Music/**'
+        exclude 'shaders/*.spv'
+    }
+    from(tasks.named('compileShaders')) {
+        into 'assets/shaders'
     }
     // Exactly the files `git ls-files Data/` lists. A recursive glob here also
     // catches the overlay manifests a local extraction generates, which are
@@ -91,7 +163,13 @@ android {
 
         externalNativeBuild {
             cmake {
-                targets 'wowee'
+                // AGP packages only the shared libraries of the targets named
+                // here (and what they link), so libadrenotools' hook
+                // libraries, which wowee only depends on (CMakeLists.txt
+                // add_dependencies) and opens from nativeLibraryDir at run
+                // time, are named too - without them a custom GPU driver can
+                // never load (release build-776 held no hook .so).
+                targets 'wowee', 'main_hook', 'file_redirect_hook', 'gsl_alloc_hook'
                 arguments '-DANDROID_STL=c++_shared',
                           "-DOPENSSL_ROOT_DIR=${opensslFor('arm64-v8a')}",
                           "-DCMAKE_FIND_ROOT_PATH=${opensslFor('arm64-v8a')}"
@@ -108,16 +186,43 @@ android {
         }
     }
 
+    // The native libraries unpacked on install, into nativeLibraryDir: a
+    // custom GPU driver (src/core/android_gpu_driver.cpp) is opened through
+    // libadrenotools, whose hook libraries are loaded from that directory by
+    // path - which a library kept inside the APK does not have.
+    packaging {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+
     sourceSets.main.assets.srcDirs = [stagedAssets]
     // The music is the project's own and is git-tracked, but the release
     // archives leave it out, so the release APK does too. A debug build is what
     // a desktop build directory is: everything, music included.
     sourceSets.debug.assets.srcDirs = [stagedMusic]
 
+    // A key that stays the same from one build to the next, when the
+    // environment names one. Android only lets an APK replace an installed one
+    // signed by the same key, and the debug key is generated afresh on every CI
+    // runner - so without this each build had to be installed over an
+    // uninstall, taking the app's data with it.
+    def keystoreFile = System.getenv('WOWEE_KEYSTORE_FILE')
+    signingConfigs {
+        if (keystoreFile) {
+            stable {
+                storeFile file(keystoreFile)
+                storePassword System.getenv('WOWEE_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('WOWEE_KEY_ALIAS')
+                keyPassword System.getenv('WOWEE_KEYSTORE_PASSWORD')
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig signingConfigs.debug
+            signingConfig keystoreFile ? signingConfigs.stable : signingConfigs.debug
         }
     }
     compileOptions {

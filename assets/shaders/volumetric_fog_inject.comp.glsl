@@ -24,10 +24,19 @@ layout(set = 0, binding = 0) uniform PerFrame {
     vec4 shadowParams;
     vec4 playerPos;
     vec4 playerWake;
-    vec4 localLightPosRadius[64];
-    vec4 localLightColorIntensity[64];
-    ivec4 localLightMeta;
     vec4 volumetricParams;  // x = on, y = near, z = 1 / ln(far / near), w = slices
+    // Unread here; declared so the cascades below land where the renderer writes them.
+    vec4 rtParams;
+    vec4 cameraFogColor;
+    vec4 averagedDirectColor;
+    vec4 averagedAmbientColor;
+    vec4 windowLight;
+    vec4 specularColor;
+    // The shadow cascades (shadow_csm.glsli); GPUPerFrameData ends with them.
+    mat4 cascadeMatrix[4];
+    vec4 cascadeRect[4];
+    vec4 cascadeTexel[4];
+    vec4 cascadeInfo;
 };
 
 layout(set = 1, binding = 0) uniform VolumeParams {
@@ -35,10 +44,12 @@ layout(set = 1, binding = 0) uniform VolumeParams {
     vec4 rayCorner[4];   // rays one yard deep through uv (0,0), (1,0), (0,1), (1,1)
     mat4 prevViewProj;
     vec4 medium;         // x = density, y = layer base, z = 1 / layer height, w = floor
-    vec4 lighting;       // x = sun scatter, y = local light scatter, z = ambient scatter
+    vec4 lighting;       // x = sun scatter, y = how much of the sun is seen
+                         // from the eye (its occlusion), z = ambient scatter
     vec4 drift;          // xyz = how far the mist has blown, w = noise amount
     vec4 jitter;         // xyz = sample point inside the cell, w = history weight
     ivec4 dims;
+    vec4 sunTravel;      // xyz = the way the sunlight travels, from the drawn sun; w = its height
 } vol;
 
 layout(set = 1, binding = 1) uniform sampler2D uShadowDepth;
@@ -96,28 +107,73 @@ float airDensity(vec3 p, float depth) {
     return vol.medium.x * layer * banks * near;
 }
 
+// Where a point lies across cascade c's tile: -1..1, 0 at its centre. A
+// cascade's matrix gives atlas UV (shadow_csm.glsli), so the edge fade below
+// is measured in these rather than in the matrix's output.
+vec2 cascadeTileCoord(int c, vec2 uv) {
+    vec4 rect = cascadeRect[c];
+    return (uv - rect.xy) / (rect.zw - rect.xy) * 2.0 - 1.0;
+}
+
 // Whether the sun reaches this point, off the same shadow map the surfaces
-// use. One tap and no filter: the jitter and the history do the softening.
-// Fades out toward the edge of the map rather than ending on a wall of lit
-// air where its coverage stops.
+// use: the finest cascade whose tile holds it. One tap and no filter: the
+// jitter and the history do the softening. Fades out toward the edge of the
+// outer cascade rather than ending on a wall of lit air where its coverage
+// stops.
 float sunVisibility(vec3 p) {
     if (shadowParams.x < 0.5) return 1.0;
-    vec4 ls = lightSpaceMatrix * vec4(p, 1.0);
-    vec3 proj = ls.xyz / ls.w;
-    vec2 uv = proj.xy * 0.5 + 0.5;
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
-        return 1.0;
+    int count = min(int(cascadeInfo.x + 0.5), 4);
+    if (count < 1) return 1.0;
+
+    // The outer cascade decides the fade, whichever one is read.
+    int last = count - 1;
+    vec4 lsOuter = cascadeMatrix[last] * vec4(p, 1.0);
+    vec2 outer = abs(cascadeTileCoord(last, lsOuter.xy / lsOuter.w));
+    float edge = max(outer.x, outer.y);
+    if (edge > 1.0) return 1.0;
+
+    for (int c = 0; c < count; ++c) {
+        vec4 ls = cascadeMatrix[c] * vec4(p, 1.0);
+        vec3 proj = ls.xyz / ls.w;
+        vec2 tile = abs(cascadeTileCoord(c, proj.xy));
+        // A texel in from the tile's edge, so the tap stays on it.
+        vec2 inset = 2.0 * cascadeTexel[c].yz / (cascadeRect[c].zw - cascadeRect[c].xy);
+        if (tile.x > 1.0 - inset.x || tile.y > 1.0 - inset.y) continue;
+        if (proj.z < 0.0 || proj.z > 1.0) return 1.0;
+        float stored = textureLod(uShadowDepth, proj.xy, 0.0).r;
+        float lit = (proj.z - 0.0005 <= stored) ? 1.0 : 0.0;
+        return mix(lit, 1.0, smoothstep(0.8, 1.0, edge));
     }
-    float stored = textureLod(uShadowDepth, uv, 0.0).r;
-    float lit = (proj.z - 0.0005 <= stored) ? 1.0 : 0.0;
-    vec2 edge = abs(proj.xy);
-    return mix(lit, 1.0, smoothstep(0.8, 1.0, max(edge.x, edge.y)));
+    return 1.0;
 }
 
 // Henyey-Greenstein, scaled so scattering evenly in every direction is 1.
 float phaseHG(float cosTheta, float g) {
     float g2 = g * g;
     return (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4), 1.5);
+}
+
+// The light the air takes on, brought under white without changing its hue.
+//
+// What a surface or the sky does with the volume is color * a + rgb, and rgb
+// is this light averaged along the ray times 1 - a: a blend between what lies
+// behind and the air's own light. Kept at or under 1, that blend can never
+// pass white wherever the colour behind it does not. Over 1 it can, and the
+// frame clamps each channel on its own: toward a low sun the forward lobe
+// took the air to several times the sun's colour, every channel clipped over
+// a wide round of the sky and the ground - a flat grey-white disc - and at its
+// edge, where the channels came back under 1 one after another, a ring of
+// colours. Scaled as a whole by its brightest channel, the light keeps the
+// sun's hue, and the shoulder, smooth from the knee up, keeps the glow
+// fading outward instead of flat. fogAirLightShoulder (volumetric_fog_math.hpp)
+// is the same, for the tests.
+vec3 airLightShoulder(vec3 light) {
+    const float knee = 0.4;
+    float peak = max(max(light.r, light.g), light.b);
+    if (peak <= knee) return light;
+    float over = (peak - knee) / (1.0 - knee);
+    float shaped = knee + (1.0 - knee) * over / (1.0 + over);
+    return light * (shaped / peak);
 }
 
 void main() {
@@ -135,38 +191,30 @@ void main() {
     // zone's fog colour, at half: shade under trees is darker than the open
     // haze, and a shaft reads against the shade beside it. Sunlight comes on
     // top, and mostly forward, as it does off mist and dust: looking at the
-    // sun the air takes nineteen times the light it would scattering evenly,
-    // ten degrees off it twelve, thirty degrees off two and a half, and from
-    // forty five degrees on about one or less. That is where shafts are seen
-    // outdoors - toward a sun low enough to look at, through whatever stands
-    // in front of it.
+    // sun the air takes seven times the light it would scattering evenly,
+    // ten degrees off it six, thirty degrees off two and a half, forty five
+    // degrees off one and a half, and from sixty on about one or less. That
+    // is where shafts are seen outdoors - toward a sun low enough to look at,
+    // through whatever stands in front of it. A broad lobe rather than a
+    // spike: the shafts live thirty and forty degrees out, and a spike only
+    // piled light onto the sun's own place in the sky (see airLightShoulder).
     //
-    // Only while the sun is up. At night the light's direction points up
-    // from under the ground; the shadow map flips it to build its projection,
-    // but flipped here the forward lobe would glow in the night sky at a
-    // mirrored sun that is not there. It fades out as the sun sets instead.
-    vec3 travel = normalize(lightDir.xyz);
-    float sunUp = smoothstep(0.0, 0.08, -travel.z);
+    // Only while the sun is up, by the drawn sun's own height. At night the
+    // light's direction stands in for it, coming down from a sky with no sun
+    // in it, and the forward lobe would glow there. It fades out as the sun
+    // sets instead.
+    vec3 travel = normalize(vol.sunTravel.xyz);
+    float sunUp = smoothstep(0.0, 0.08, vol.sunTravel.w);
     vec3 toCamera = normalize(vol.rayOrigin.xyz - p);
-    float phase = mix(1.0, phaseHG(dot(travel, toCamera), 0.75), 0.65);
+    // The forward lobe only while the sun itself can be seen from the eye
+    // (lighting.y): behind a tree's crown or a roof the glow round it and the
+    // shafts toward it go, and the air keeps its even share of the sunlight.
+    float phase = mix(1.0, phaseHG(dot(travel, toCamera), 0.6), 0.65 * clamp(vol.lighting.y, 0.0, 1.0));
     vec3 light = fogColor.rgb * vol.lighting.z;
     if (sunUp > 0.0) {
         light += lightColor.rgb * (sunVisibility(p) * phase * sunUp * vol.lighting.x);
     }
-
-    // Torches, braziers and lava: the same set, falloff and intensity the
-    // surfaces are lit by, so the halo is where the pool of light is.
-    vec3 local = vec3(0.0);
-    for (int i = 0; i < min(localLightMeta.x, 64); ++i) {
-        vec3 toLight = localLightPosRadius[i].xyz - p;
-        float radius = localLightPosRadius[i].w;
-        float distSq = dot(toLight, toLight);
-        if (radius <= 0.0 || distSq >= radius * radius) continue;
-        float attenuation = 1.0 - sqrt(distSq) / radius;
-        local += localLightColorIntensity[i].rgb *
-                 (localLightColorIntensity[i].w * attenuation * attenuation);
-    }
-    light += local * vol.lighting.y;
+    light = airLightShoulder(max(light, vec3(0.0)));
 
     vec4 result = vec4(light * density, density);
 

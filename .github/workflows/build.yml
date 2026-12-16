@@ -7,20 +7,44 @@ on:
   pull_request:
     branches: [ master ]
 
-# A newer push to the same branch, or to the same pull request, supersedes
-# this run. Without it every commit queued its own full run, and a busy day
-# left the release build waiting hours behind builds nobody would look at.
+# One run per branch or pull request at a time. A run in progress finishes,
+# so master gets its release and the compiler caches get saved; pushes made
+# meanwhile wait, and only the newest of them runs next (GitHub replaces a
+# pending run with a newer one). Cancelling instead meant that on a busy day
+# no run ever finished and there was no release for days. Pull requests
+# still cancel: only their newest commit matters.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # The desktop jobs put ccache in front of the compiler (their own env:
+  # CMake reads CMAKE_<LANG>_COMPILER_LAUNCHER as the default). Most commits
+  # touch a few files, so a run restored from the last one's cache
+  # recompiles only those. The sloppiness is for the precompiled header: its
+  # mtime and the date/time macros must not make every object a miss.
+  CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+  CCACHE_MAXSIZE: 1500M
+  # The repository's Actions cache holds 10 GB, LRU-evicted past that, so the
+  # per-job sizes below add up to about 9 GB with apt / gradle / ffmpeg:
+  # Linux 2 x 1.5G, Windows x86-64 / arm64 1.5G each (full builds fill
+  # them), drop-in 0.75G, macOS 2 x 0.5G, iOS 0.5G, ThinLTO 2 x 0.3 GB,
+  # and the macOS Homebrew kegs (only those the install adds to the image:
+  # next to nothing on arm64, the from-source builds on Intel).
+  # ccache 4 compresses with zstd anyway; level 5 packs a little tighter for
+  # little time, as only the misses (~100 a run) are compressed.
+  CCACHE_COMPRESS: "true"
+  CCACHE_COMPRESSLEVEL: "5"
 
 jobs:
   build:
     name: Build (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     strategy:
       fail-fast: false
       matrix:
@@ -75,7 +99,8 @@ jobs:
           libwayland-dev \
           wayland-protocols \
           libdecor-0-dev \
-          libx11-dev
+          libx11-dev \
+          ccache
         sudo apt-get install -y libstorm-dev || true
 
     - name: Build SDL3 from source
@@ -92,6 +117,16 @@ jobs:
         cmake --build /tmp/SDL3/build --parallel "$(nproc)"
         sudo cmake --install /tmp/SDL3/build
         sudo ldconfig
+
+    - name: Restore compiler cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-linux-${{ matrix.arch }}-${{ github.sha }}
+        restore-keys: ccache-linux-${{ matrix.arch }}-
+
+    - name: Reset compiler cache statistics
+      run: ccache -z
 
     - name: Configure
       run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DWOWEE_BUILD_TESTS=ON
@@ -123,16 +158,32 @@ jobs:
     # work does not need it - so nothing was compiling it, here or locally, and
     # it rotted: twenty files lost an include and a helper lost a method that
     # twelve callers still used, and it sat broken with no signal at all.
-    # Built on this job only; one platform is enough to catch a missing include
-    # or a changed signature, and the other jobs stay as quick as they were.
+    # Built on the x86-64 job only; one platform is enough to catch a missing
+    # include or a changed signature, and the arm64 runner, which compiles
+    # with two jobs, spent a quarter of an hour on it.
     - name: Build editor
+      if: matrix.arch == 'x86-64'
       run: cmake --build build --target wowee_editor --parallel ${{ matrix.build_jobs }}
 
     - name: Run tests
       run: cd build && ctest --output-on-failure
 
+    - name: Compiler cache statistics
+      if: always()
+      run: ccache -s
+
+    - name: Save compiler cache
+      if: always() && !cancelled()
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-linux-${{ matrix.arch }}-${{ github.sha }}
+
+    # cpack builds `all` again before packaging (its preinstall target), and
+    # serially unless told otherwise. A clean tree makes that a no-op; the
+    # parallel level keeps it short if something ever leaves the tree dirty.
     - name: Package (DEB)
-      run: cd build && cpack -G DEB
+      run: cd build && CMAKE_BUILD_PARALLEL_LEVEL=${{ matrix.build_jobs }} cpack -G DEB
 
     - name: Upload DEB
       uses: actions/upload-artifact@v7
@@ -144,12 +195,44 @@ jobs:
   build-macos:
     name: Build (macOS ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    # Neither arch turns master red: GitHub often finds no Apple Silicon
+    # runner for this repository and drops the arm64 job unrun, and Homebrew
+    # has dropped Intel (Tier 3, few bottles, long source builds), so the
+    # x86-64 job may fail in its install (the user's decision, T683). Both
+    # still run and publish their DMG when they build.
+    continue-on-error: true
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      # A full build (all ~1570 objects, tests included) takes 0.2 GB (the
+      # f4784c1a7 run, 92 % misses into an empty cache); the 1.5 GB the old
+      # prefix filled was stale entries piling up to the cap. 0.5G keeps
+      # about two builds' worth inside the shared budget (top of file).
+      CCACHE_MAXSIZE: 500M
+      # The formulae the build needs (ccache comes from its own release).
+      # Homebrew has few Intel bottles, so on macos-15-intel most of these
+      # and their dependencies build from source. The kegs the install adds
+      # are cached below.
+      BREW_FORMULAE: >-
+        cmake pkg-config sdl3 glm openssl@3 zlib ffmpeg unicorn stormlib
+        vulkan-loader vulkan-headers molten-vk shaderc
+      # No tap update, no upgrade of installed formulae or their dependents,
+      # no cleanup pass.
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_UPGRADE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
     strategy:
       fail-fast: false
       matrix:
         include:
         - arch: arm64
-          runner: macos-15
+          # macos-latest rather than macos-15: the explicit label sat in GitHub's
+          # arm64 capacity queue until the job was dropped unrun ("not acquired
+          # by Runner of type hosted"), while build-ios on macos-latest ran.
+          runner: macos-latest
           verify_arch: arm64
         - arch: x86-64
           # macos-13 was the old Intel image and has been retired; a job asking
@@ -165,10 +248,241 @@ jobs:
       with:
         submodules: true
 
-    - name: Install dependencies
+    # The Homebrew cache: the kegs (Cellar/<name>/<version>) the install
+    # below adds to the runner image, as one archive, and the source archives
+    # it fetched. Keyed on the runner OS and arch, a hash of the formula list
+    # and the image version, and the ISO week. Every run that adds kegs saves
+    # them under a key of its own - a run that fails or times out as well -
+    # and the next run restores the newest by prefix and goes on from there,
+    # so a cold Intel cache fills over a few runs instead of never.
+    - name: Homebrew cache key
+      id: brewkey
       run: |
-        brew install cmake pkg-config sdl3 glm openssl@3 zlib ffmpeg unicorn \
-          stormlib vulkan-loader vulkan-headers molten-vk shaderc
+        set -euo pipefail
+        LIST_HASH=$(printf '%s\n' "$BREW_FORMULAE" "${ImageOS:-}" "${ImageVersion:-}" | shasum -a 256 | cut -c1-16)
+        WEEK=$(date -u +%G-W%V)
+        BASE="brew-v2-${RUNNER_OS}-${RUNNER_ARCH}-${LIST_HASH}"
+        echo "base=${BASE}" >> "$GITHUB_OUTPUT"
+        echo "week=${BASE}-${WEEK}" >> "$GITHUB_OUTPUT"
+        echo "key=${BASE}-${WEEK}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+        echo "dir=${RUNNER_TEMP}/brew-kegs" >> "$GITHUB_OUTPUT"
+        echo "downloads=$(brew --cache)/downloads" >> "$GITHUB_OUTPUT"
+        # What the image has, before the cache or the install adds to it.
+        (cd "$(brew --prefix)/Cellar" && ls -d */*/ 2>/dev/null | sed 's#/$##' | sort) > "${RUNNER_TEMP}/brew-kegs-before.txt"
+
+    - name: Restore Homebrew cache
+      id: brewrestore
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ${{ steps.brewkey.outputs.dir }}
+          ${{ steps.brewkey.outputs.downloads }}
+        key: ${{ steps.brewkey.outputs.key }}
+        restore-keys: |
+          ${{ steps.brewkey.outputs.week }}-
+          ${{ steps.brewkey.outputs.base }}-
+
+    - name: Put the cached Homebrew kegs in place
+      id: brewput
+      if: steps.brewrestore.outputs.cache-matched-key != ''
+      run: |
+        set -euo pipefail
+        DIR='${{ steps.brewkey.outputs.dir }}'
+        PREFIX=$(brew --prefix)
+        if [ ! -f "$DIR/kegs.tar.gz" ] || [ ! -s "$DIR/kegs.txt" ]; then
+          echo "No kegs in the restored cache; the install builds them."
+          exit 0
+        fi
+        # Whether the run that saved them finished its install: only then
+        # is the short timeout enough (run 49023136299 restored a cache a
+        # timed-out run had saved, and timed out again at 60 minutes).
+        if [ -f "$DIR/complete" ]; then
+          echo "complete=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "The cache is from an install that did not finish."
+        fi
+        tar -xzf "$DIR/kegs.tar.gz" -C "$PREFIX/Cellar"
+        # Each keg as brew install leaves it: its opt link, and linked into
+        # the prefix unless it is keg-only (brew link refuses those).
+        # --overwrite as in the install below: the image's python.org
+        # framework owns /usr/local/bin/idle3.15 and the like.
+        mkdir -p "$PREFIX/opt"
+        while IFS= read -r KEG; do
+          [ -n "$KEG" ] || continue
+          NAME=${KEG%%/*}
+          ln -sfn "../Cellar/$KEG" "$PREFIX/opt/$NAME"
+          brew unlink "$NAME" >/dev/null 2>&1 || true
+          brew link --overwrite "$NAME" >/dev/null 2>&1 || echo "not linked (keg-only): $NAME"
+        done < "$DIR/kegs.txt"
+        echo "Restored $(wc -l < "$DIR/kegs.txt" | tr -d ' ') kegs from ${{ steps.brewrestore.outputs.cache-matched-key }}."
+
+    # ccache from its own release, not Homebrew: on Intel its formula alone
+    # pulled 15 dependencies to build from source. A universal binary,
+    # checked against the release's sha256.
+    - name: Install ccache
+      env:
+        CCACHE_VERSION: 4.14.4
+        CCACHE_SHA256: de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72
+      run: |
+        set -euo pipefail
+        D="${RUNNER_TEMP}/ccache-bin"
+        mkdir -p "$D"
+        TGZ="${RUNNER_TEMP}/ccache.tar.gz"
+        curl -fsSL --retry 5 -o "$TGZ" \
+          "https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/ccache-${CCACHE_VERSION}-darwin.tar.gz"
+        echo "${CCACHE_SHA256}  ${TGZ}" | shasum -a 256 -c -
+        tar -xzf "$TGZ" -C "$D" --strip-components=1
+        test -x "$D/ccache"
+        echo "$D" >> "$GITHUB_PATH"
+        "$D/ccache" --version | head -1
+
+    # The named formulae the image lacks, with their dependencies (see the
+    # step's own notes).
+    #
+    # The longer timeout until a cache holds a finished install: its kegs
+    # are saved either way, so each run goes on from where the last one
+    # stopped, but a cache from a cut-off run still leaves hours of
+    # building (run 49023136299: python@3.15 from source alone took 25
+    # minutes).
+    - name: Install dependencies
+      id: brewinstall
+      timeout-minutes: ${{ steps.brewput.outputs.complete == 'true' && 60 || 150 }}
+      run: |
+        set -euo pipefail
+        # The build logs said after a failure are this step's only.
+        touch "${RUNNER_TEMP}/brew-install-start"
+        # The job's build environment is for the game's build, not brew's:
+        # CMAKE_*_COMPILER_LAUNCHER=ccache reached fmt's cmake configure,
+        # where brew's sanitized PATH has no ccache, and it failed (run
+        # 48865234739).
+        unset CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER
+        for V in $(env | sed -n 's/^\(CCACHE_[A-Z_]*\)=.*/\1/p'); do unset "$V"; done
+        has() { [ -n "$(ls -A "$(brew --cellar "$1")" 2>/dev/null)" ]; }
+        # The named formulae the image lacks: one it has in any version is
+        # left as it is (an installed one named again is an error under
+        # HOMEBREW_NO_INSTALL_UPGRADE).
+        #
+        # Their dependencies are brew's own to install, upgrades of the
+        # image's outdated ones among them: --ignore-dependencies, tried to
+        # skip those, also leaves every dependency off the superenv's build
+        # PATH and include paths, and fmt's configure could not run cmake
+        # (run 49011667615). What they cost is paid once: the kegs are
+        # cached, after a failed or timed-out run too, and a cold cache fills
+        # over a run or two.
+        MISSING=()
+        for F in $BREW_FORMULAE; do has "$F" || MISSING+=("$F"); done
+        if [ ${#MISSING[@]} -eq 0 ]; then
+          echo "Everything is installed."
+          exit 0
+        fi
+        echo "To install: ${MISSING[*]}"
+        # --overwrite covers the named formulae's links only. A dependency's
+        # link that meets a file already there - python@3.15 against the
+        # image's python.org framework links (/usr/local/bin/idle3.15) and
+        # python@3.14's python3 and pip3 (run 49023136299) - is "The brew
+        # link step did not complete successfully", and brew install exits
+        # 1 at the end though everything is built. So when it fails: if
+        # every formula and dependency is installed, the unlinked ones are
+        # linked over what is there and the step goes on; else it fails.
+        if ! brew install --overwrite "${MISSING[@]}" </dev/null; then
+          ALL=$(brew deps --union "${MISSING[@]}" 2>/dev/null; printf '%s\n' "${MISSING[@]}")
+          for F in $ALL; do
+            has "$F" || { echo "::error::$F is not installed"; exit 1; }
+          done
+          echo "::notice::brew install reported an error with everything installed; linking over conflicts."
+          for F in $ALL; do
+            brew link --overwrite "$F" >/dev/null 2>&1 || true
+          done
+        fi
+
+    - name: Homebrew build logs
+      if: ${{ failure() && steps.brewinstall.outcome == 'failure' }}
+      run: |
+        echo "::group::brew config"; brew config; echo "::endgroup::"
+        # The last 60 lines of each build log this install wrote (not the
+        # image's own, thousands of lines of them).
+        find "$HOME/Library/Logs/Homebrew" -type f -name '*.log' -newer "${RUNNER_TEMP}/brew-install-start" 2>/dev/null | sort |
+          while IFS= read -r LOG; do
+            echo "::group::${LOG#"$HOME"/Library/Logs/Homebrew/}"
+            tail -n 60 "$LOG"
+            echo "::endgroup::"
+          done
+
+    - name: Pack the Homebrew kegs
+      if: ${{ !cancelled() && steps.brewkey.outcome == 'success' }}
+      id: brewpack
+      run: |
+        set -euo pipefail
+        DIR='${{ steps.brewkey.outputs.dir }}'
+        PREFIX=$(brew --prefix)
+        mkdir -p "$DIR"
+        touch "$DIR/kegs.txt"
+        (cd "$PREFIX/Cellar" && ls -d */*/ 2>/dev/null | sed 's#/$##' | sort) > "${RUNNER_TEMP}/brew-kegs-after.txt"
+        # Only the kegs added to the image, and only finished ones: a keg
+        # gets its receipt last, so one cut off by the timeout stays out.
+        comm -13 "${RUNNER_TEMP}/brew-kegs-before.txt" "${RUNNER_TEMP}/brew-kegs-after.txt" |
+          while IFS= read -r KEG; do
+            [ -f "$PREFIX/Cellar/$KEG/INSTALL_RECEIPT.json" ] && echo "$KEG"
+          done > "${RUNNER_TEMP}/brew-kegs-now.txt" || true
+        echo "Kegs added to the image: $(wc -l < "${RUNNER_TEMP}/brew-kegs-now.txt" | tr -d ' ')"
+        # Whether this install finished (Put the cached Homebrew kegs in
+        # place reads it for the timeout).
+        WAS_COMPLETE=$([ -f "$DIR/complete" ] && echo yes || echo no)
+        if [ '${{ steps.brewinstall.outcome }}' = success ]; then touch "$DIR/complete"; else rm -f "$DIR/complete"; fi
+        IS_COMPLETE=$([ -f "$DIR/complete" ] && echo yes || echo no)
+        # Saved again only with kegs it did not have, a finished install
+        # it did not have, or in a new week.
+        MATCHED='${{ steps.brewrestore.outputs.cache-matched-key }}'
+        if cmp -s "$DIR/kegs.txt" "${RUNNER_TEMP}/brew-kegs-now.txt" && [ "$WAS_COMPLETE" = "$IS_COMPLETE" ] &&
+           [ -n "$MATCHED" ] && [ "${MATCHED#${{ steps.brewkey.outputs.week }}-}" != "$MATCHED" ]; then
+          echo "Nothing new for the cache."
+          echo "save=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        cp "${RUNNER_TEMP}/brew-kegs-now.txt" "$DIR/kegs.txt"
+        rm -f "$DIR/kegs.tar.gz"
+        if [ -s "$DIR/kegs.txt" ]; then
+          tar -czf "$DIR/kegs.tar.gz" -C "$PREFIX/Cellar" -T "$DIR/kegs.txt"
+        fi
+        du -sh "$DIR" || true
+        # Bottles come back quickly from ghcr.io; only source archives are
+        # worth keeping, and none past 300 MB in all.
+        DL='${{ steps.brewkey.outputs.downloads }}'
+        mkdir -p "$DL"
+        find "$DL" -type f -name '*bottle*' -delete
+        KB=$(du -sk "$DL" | cut -f1)
+        echo "Homebrew downloads: $((KB / 1024)) MB"
+        if [ "$KB" -gt 307200 ]; then find "$DL" -type f -delete; fi
+        echo "save=true" >> "$GITHUB_OUTPUT"
+
+    - name: Save Homebrew cache
+      if: ${{ !cancelled() && steps.brewpack.outputs.save == 'true' }}
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ${{ steps.brewkey.outputs.dir }}
+          ${{ steps.brewkey.outputs.downloads }}
+        key: ${{ steps.brewkey.outputs.key }}
+
+    - name: Restore compiler cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-macos-v2-${{ matrix.arch }}-${{ github.sha }}
+        restore-keys: ccache-macos-v2-${{ matrix.arch }}-
+
+    # ld64's ThinLTO cache (CMakeLists.txt, -cache_path_lto): wowee and
+    # test_game_replay are ThinLTO links, and with ccache's objects unchanged
+    # their modules come out of this cache instead of being re-optimised.
+    - name: Restore ThinLTO cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/build/thinlto-cache
+        key: thinlto-macos-v1-${{ matrix.arch }}-${{ github.sha }}
+        restore-keys: thinlto-macos-v1-${{ matrix.arch }}-
+
+    - name: Reset compiler cache statistics
+      run: ccache -z
 
     - name: Configure
       run: |
@@ -208,6 +522,37 @@ jobs:
     - name: Run tests
       run: cd build && ctest --output-on-failure
 
+    - name: Compiler cache statistics
+      if: always()
+      run: ccache -s
+
+    - name: Save compiler cache
+      if: always() && !cancelled()
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-macos-v2-${{ matrix.arch }}-${{ github.sha }}
+
+    - name: Bound the ThinLTO cache
+      if: always() && !cancelled()
+      run: |
+        # ld64 keeps adding entries; start it over once it passes 300 MB (one
+        # run's links take ~85 MB; the shared budget is at the top of file).
+        # Made when missing (a build that stopped before linking), so the
+        # save below always has its path.
+        D=build/thinlto-cache
+        mkdir -p "$D"
+        KB=$(du -sk "$D" | cut -f1)
+        echo "ThinLTO cache: $((KB / 1024)) MB"
+        if [ "$KB" -gt 307200 ]; then rm -rf "$D"; mkdir -p "$D"; fi
+
+    - name: Save ThinLTO cache
+      if: always() && !cancelled()
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/build/thinlto-cache
+        key: thinlto-macos-v1-${{ matrix.arch }}-${{ github.sha }}
+
     - name: Configure Developer ID signing
       env:
         APPLE_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_BASE64 }}
@@ -216,12 +561,10 @@ jobs:
       run: |
         if [ -z "${APPLE_CERT_P12}" ] || [ -z "${APPLE_CERT_PASSWORD}" ] || \
            [ -z "${APPLE_SIGNING_IDENTITY}" ]; then
-          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
-            echo "::error::Apple Developer ID secrets are required for trusted macOS builds."
-            exit 1
-          fi
+          # No Developer ID in this repository: sign ad hoc. The app then
+          # needs right-click > Open (or xattr -cr) on first launch.
           echo "MACOS_SIGNING_ENABLED=false" >> "${GITHUB_ENV}"
-          echo "::warning::Apple secrets are unavailable to this pull request; using ad-hoc signing."
+          echo "::warning::Apple Developer ID secrets are not set; using ad-hoc signing."
           exit 0
         fi
 
@@ -405,11 +748,7 @@ jobs:
         if [ "${MACOS_SIGNING_ENABLED}" != "true" ] || \
            [ -z "${APPLE_NOTARY_KEY}" ] || [ -z "${APPLE_NOTARY_KEY_ID}" ] || \
            [ -z "${APPLE_NOTARY_ISSUER_ID}" ]; then
-          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
-            echo "::error::Notarization credentials are required for trusted macOS builds."
-            exit 1
-          fi
-          echo "::warning::Notarization credentials are unavailable to this pull request."
+          echo "::warning::Not notarized: no Developer ID signing or notary credentials."
           exit 0
         fi
 
@@ -474,6 +813,10 @@ jobs:
   build-windows-arm:
     name: Build (windows-arm64)
     runs-on: windows-11-arm
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
     - name: Checkout
       uses: actions/checkout@v7
@@ -512,6 +855,7 @@ jobs:
           mingw-w64-clang-aarch64-shaderc
           mingw-w64-clang-aarch64-libtommath
           mingw-w64-clang-aarch64-libtomcrypt
+          mingw-w64-clang-aarch64-ccache
           git
         )
         for attempt in 1 2 3; do
@@ -538,9 +882,24 @@ jobs:
         cmake --build /tmp/StormLib/build --parallel $(nproc)
         cmake --install /tmp/StormLib/build
 
+    - name: Restore compiler cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-windows-arm64-${{ github.sha }}
+        restore-keys: ccache-windows-arm64-
+
+    - name: Reset compiler cache statistics
+      shell: msys2 {0}
+      run: ccache -z
+
     - name: Configure
       shell: msys2 {0}
-      run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      # The editor ships in the Windows package as well: in the default build,
+      # so the package's install rule picks it up. The tests are not built:
+      # they run on the Linux and macOS jobs, and this job never ran them - it
+      # only compiled and linked some four hundred executables for nothing.
+      run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWOWEE_BUILD_EDITOR=ON -DWOWEE_BUILD_TESTS=OFF
 
     - name: Assert AMD FSR2 target
       shell: msys2 {0}
@@ -567,6 +926,18 @@ jobs:
       shell: msys2 {0}
       run: cmake --build build --parallel $(nproc)
 
+    - name: Compiler cache statistics
+      shell: msys2 {0}
+      if: always()
+      run: ccache -s
+
+    - name: Save compiler cache
+      if: always() && !cancelled()
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-windows-arm64-${{ github.sha }}
+
     - name: Bundle DLLs
       shell: msys2 {0}
       run: |
@@ -578,7 +949,9 @@ jobs:
         test -x build/bin/wowee.exe
         test -x build/bin/asset_extract.exe
         test -x build/bin/wowee_assets.exe
-        for exe in build/bin/wowee.exe build/bin/asset_extract.exe build/bin/wowee_assets.exe; do
+        test -x build/bin/wowee_editor.exe
+        for exe in build/bin/wowee.exe build/bin/asset_extract.exe build/bin/wowee_assets.exe \
+                   build/bin/wowee_editor.exe; do
           ldd "$exe" \
             | awk '/=> \// { print $3 }' \
             | grep -iv '^/c/Windows' \
@@ -587,7 +960,7 @@ jobs:
 
     - name: Package (ZIP)
       shell: msys2 {0}
-      run: cd build && cpack -G ZIP
+      run: cd build && CMAKE_BUILD_PARALLEL_LEVEL=$(nproc) cpack -G ZIP
 
     - name: Upload ZIP
       uses: actions/upload-artifact@v7
@@ -599,6 +972,19 @@ jobs:
   build-windows:
     name: Build (windows-x86-64)
     runs-on: windows-latest
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      # Clang and LLD rather than GCC and GNU ld: the Release links of wowee
+      # and wowee_vr are then ThinLTO (CMake's IPO with Clang), which runs on
+      # every core, where GCC's full LTO through GNU ld ran mostly on one -
+      # about 90 s against 570 s per link on a 12-thread desktop. The client
+      # is no slower for it: the same in-game scenes, A/B, ran 4-9% faster
+      # where the CPU sets the frame rate and the same where the GPU does.
+      # Read by CMake at configure, and by the StormLib build as well.
+      CC: clang
+      CXX: clang++
     steps:
     - name: Checkout
       uses: actions/checkout@v7
@@ -624,7 +1010,10 @@ jobs:
       run: |
         packages=(
           mingw-w64-ucrt-x86_64-cmake
-          mingw-w64-ucrt-x86_64-gcc
+          # Clang brings GCC along (libstdc++, the runtime the DLLs bundled
+          # below come from); LLD is not a dependency of either.
+          mingw-w64-ucrt-x86_64-clang
+          mingw-w64-ucrt-x86_64-lld
           mingw-w64-ucrt-x86_64-ninja
           mingw-w64-ucrt-x86_64-pkgconf
           mingw-w64-ucrt-x86_64-sdl3
@@ -639,6 +1028,7 @@ jobs:
           mingw-w64-ucrt-x86_64-nsis
           mingw-w64-ucrt-x86_64-libtommath
           mingw-w64-ucrt-x86_64-libtomcrypt
+          mingw-w64-ucrt-x86_64-ccache
           git
         )
         for attempt in 1 2 3; do
@@ -661,9 +1051,30 @@ jobs:
         cmake --build /tmp/StormLib/build --parallel $(nproc)
         cmake --install /tmp/StormLib/build
 
+    - name: Restore compiler cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-windows-x86-64-clang-${{ github.sha }}
+        restore-keys: ccache-windows-x86-64-clang-
+
+    - name: Reset compiler cache statistics
+      shell: msys2 {0}
+      run: ccache -z
+
     - name: Configure
       shell: msys2 {0}
-      run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      # As on arm64: the editor ships, the tests are not built here. UCRT64's
+      # Clang links with GNU ld unless told otherwise; LLD is what makes the
+      # LTO link a parallel ThinLTO one.
+      run: |
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWOWEE_BUILD_EDITOR=ON -DWOWEE_BUILD_TESTS=OFF \
+          -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_MODULE_LINKER_FLAGS=-fuse-ld=lld
+        # The compiler is chosen by CC/CXX above, the LTO by the LLD flag
+        # (CMakeLists.txt, "LTO: on"). A build that lost either would still
+        # pass, only slower to link or to run, and say nothing.
+        grep -q 'set(CMAKE_CXX_COMPILER_ID "Clang")' build/CMakeFiles/*/CMakeCXXCompiler.cmake
+        grep -q -- '-flto=thin' build/build.ninja
 
     - name: Assert AMD FSR2 target
       shell: msys2 {0}
@@ -690,6 +1101,18 @@ jobs:
       shell: msys2 {0}
       run: cmake --build build --parallel $(nproc)
 
+    - name: Compiler cache statistics
+      shell: msys2 {0}
+      if: always()
+      run: ccache -s
+
+    - name: Save compiler cache
+      if: always() && !cancelled()
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-windows-x86-64-clang-${{ github.sha }}
+
     - name: Bundle DLLs
       shell: msys2 {0}
       run: |
@@ -701,7 +1124,13 @@ jobs:
         test -x build/bin/wowee.exe
         test -x build/bin/asset_extract.exe
         test -x build/bin/wowee_assets.exe
-        for exe in build/bin/wowee.exe build/bin/asset_extract.exe build/bin/wowee_assets.exe; do
+        test -x build/bin/wowee_editor.exe
+        # The headset client (cmake/WoweeVr.cmake), built by default here and
+        # installed beside wowee.exe; required, so a configure that lost it
+        # fails here rather than shipping without it.
+        test -x build/bin/wowee_vr.exe
+        for exe in build/bin/wowee.exe build/bin/asset_extract.exe build/bin/wowee_assets.exe \
+                   build/bin/wowee_editor.exe build/bin/wowee_vr.exe; do
           ldd "$exe" \
             | awk '/=> \// { print $3 }' \
             | grep -iv '^/c/Windows' \
@@ -710,13 +1139,137 @@ jobs:
 
     - name: Package (NSIS)
       shell: msys2 {0}
-      run: cd build && cpack -G NSIS
+      run: cd build && CMAKE_BUILD_PARALLEL_LEVEL=$(nproc) cpack -G NSIS
 
     - name: Upload installer
       uses: actions/upload-artifact@v7
       with:
         name: wowee-windows-x86-64-installer
         path: build/wowee-*.exe
+        if-no-files-found: error
+
+  # The two self-contained executables a release also offers on their own:
+  # wowee.exe and wowee_vr.exe, each copied alone into an installed 3.3.5a
+  # client folder (drop-in mode). tools/ci/build_windows_dropin.sh.
+  build-windows-dropin:
+    name: Build (windows-x86-64 drop-in)
+    runs-on: windows-latest
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      # wowee and wowee_vr compile most sources twice. With GCC the global
+      # 1500M evicted this job's cache (8.8 % hits, "1.5 / 1.5 GB" full); the
+      # Clang build holds 0.3 GB at 85 % hits (f4784c1a7 run), so 0.75G
+      # leaves it room inside the shared budget (top of file).
+      CCACHE_MAXSIZE: 750M
+      # Clang and LLD, as build-windows: the two Release links (wowee.exe,
+      # wowee_vr.exe) are ThinLTO on every core rather than GCC's full LTO
+      # through GNU ld on mostly one - each took 7.5 min of this job. The
+      # script passes -fuse-ld from WOWEE_DROPIN_LINKER and checks the
+      # configure came out Clang with ThinLTO. StormLib builds with Clang too;
+      # FFmpeg's configure takes no CC and stays on gcc (its static archives
+      # link fine with LLD).
+      CC: clang
+      CXX: clang++
+      WOWEE_DROPIN_LINKER: lld
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        submodules: true
+
+    - name: Set up MSYS2
+      uses: msys2/setup-msys2@v2
+      with:
+        msystem: UCRT64
+        update: false
+        cache: false
+
+    # No Unicorn: found, it would be linked as unicorn.dll, and these two must need no
+    # DLL beside them (the import check fails on it). Warden runs without it,
+    # as in every local Windows build, which has never had it.
+    - name: Install dependencies with mirror retry
+      shell: msys2 {0}
+      run: |
+        packages=(
+          mingw-w64-ucrt-x86_64-cmake
+          # gcc for FFmpeg's configure (and the libstdc++ / winpthread the
+          # static link takes); clang and lld for the client.
+          mingw-w64-ucrt-x86_64-gcc
+          mingw-w64-ucrt-x86_64-clang
+          mingw-w64-ucrt-x86_64-lld
+          mingw-w64-ucrt-x86_64-ninja
+          mingw-w64-ucrt-x86_64-pkgconf
+          mingw-w64-ucrt-x86_64-sdl3
+          mingw-w64-ucrt-x86_64-glm
+          mingw-w64-ucrt-x86_64-openssl
+          mingw-w64-ucrt-x86_64-zlib
+          mingw-w64-ucrt-x86_64-vulkan-loader
+          mingw-w64-ucrt-x86_64-vulkan-headers
+          mingw-w64-ucrt-x86_64-shaderc
+          mingw-w64-ucrt-x86_64-libtommath
+          mingw-w64-ucrt-x86_64-libtomcrypt
+          mingw-w64-ucrt-x86_64-ccache
+          git make diffutils curl
+        )
+        for attempt in 1 2 3; do
+          if pacman -S --noconfirm --needed "${packages[@]}"; then
+            exit 0
+          fi
+          echo "MSYS2 package download failed on attempt ${attempt}; retrying..."
+          sleep $((attempt * 10))
+        done
+        exit 1
+
+    - name: Build StormLib from source
+      shell: msys2 {0}
+      run: |
+        git clone --depth 1 https://github.com/ladislav-zezula/StormLib.git /tmp/StormLib
+        cmake -S /tmp/StormLib -B /tmp/StormLib/build -G Ninja           -DCMAKE_BUILD_TYPE=Release           -DCMAKE_INSTALL_PREFIX="$MINGW_PREFIX"           -DBUILD_SHARED_LIBS=OFF
+        cmake --build /tmp/StormLib/build --parallel $(nproc)
+        cmake --install /tmp/StormLib/build
+
+    - name: Restore compiler cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-windows-dropin-clang-${{ github.sha }}
+        restore-keys: ccache-windows-dropin-clang-
+
+    - name: Reset compiler cache statistics
+      shell: msys2 {0}
+      run: ccache -z
+
+    # The minimal static FFmpeg the drop-in links is rebuilt only when its
+    # version or its build scripts change (the script stamps the prefix).
+    - name: Cache the drop-in FFmpeg
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/wowee-dropin/ffmpeg
+        key: dropin-ffmpeg-${{ hashFiles('tools/ci/build_windows_dropin.sh', 'tools/build-ffmpeg-minimal.sh') }}
+
+    - name: Build the drop-in executables
+      shell: msys2 {0}
+      run: WOWEE_DROPIN_WORK="$(cygpath -u '${{ runner.temp }}')/wowee-dropin" bash tools/ci/build_windows_dropin.sh dropin-out
+
+    - name: Compiler cache statistics
+      shell: msys2 {0}
+      if: always()
+      run: ccache -s
+
+    - name: Save compiler cache
+      if: always() && !cancelled()
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-windows-dropin-clang-${{ github.sha }}
+
+    - name: Upload drop-in executables
+      uses: actions/upload-artifact@v7
+      with:
+        name: wowee-dropin
+        path: dropin-out/*.exe
         if-no-files-found: error
 
   build-android:
@@ -762,8 +1315,236 @@ jobs:
         export ANDROID_NDK_ROOT="${ANDROID_HOME}/ndk/28.2.13676358"
         tools/build-android-deps.sh arm64-v8a
 
+    - name: Cache Gradle downloads
+      # Maven Central answers 429 to a runner that asks for every plugin
+      # and library afresh; with the caches the build asks for almost none.
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: android-gradle-${{ hashFiles('android/**/*.gradle', 'android/gradle.properties', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+        restore-keys: android-gradle-
+
     - name: Build the APK
       working-directory: android
+      env:
+        # A repository with these secrets signs every build with one key, so
+        # each APK installs over the last; without them it is the debug key.
+        ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        WOWEE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        WOWEE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
       run: |
         export ANDROID_NDK_ROOT="${ANDROID_HOME}/ndk/28.2.13676358"
-        ./gradlew :app:assembleRelease --no-daemon
+        if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
+          export WOWEE_KEYSTORE_FILE="${RUNNER_TEMP}/wowee.jks"
+          echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${WOWEE_KEYSTORE_FILE}"
+        fi
+        # A 429 or a timeout from a repository is retried after a pause,
+        # three tries in all; a compile error fails the same way each time.
+        GRADLE_NET="-Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=60000 -Dorg.gradle.internal.repository.max.retries=5 -Dorg.gradle.internal.repository.initial.backoff=2000"
+        for try in 1 2 3; do
+          ./gradlew :app:assembleRelease --no-daemon ${GRADLE_NET} && exit 0
+          [ "${try}" -lt 3 ] && sleep $((try * 60))
+        done
+        exit 1
+
+    - name: Upload APK
+      uses: actions/upload-artifact@v5
+      with:
+        name: wowee-android-arm64-apk
+        path: android/app/build/outputs/apk/release/*.apk
+        if-no-files-found: error
+
+  build-ios:
+    name: Build (iOS arm64, unsigned)
+    runs-on: macos-latest
+    # Same Apple Silicon runner shortage as macOS arm64 above.
+    continue-on-error: true
+
+    # The same client as the Android one, built for iPhone and iPad through
+    # MoltenVK. Unsigned: CODE_SIGNING_ALLOWED=NO, so the .ipa installs only
+    # once something re-signs it (a developer account, AltStore, Sideloadly).
+    # Not in the release's needs until it has run green for a while.
+    #
+    # Ninja, not Xcode: the Xcode generator spent ~10 min configuring (every
+    # try_compile an xcodebuild of its own) and xcodebuild compiled without
+    # ccache. CMake builds the app bundle itself (MACOSX_BUNDLE, Info.plist
+    # from ios/Info.plist.in, the assets / Data post-build copies).
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      # Release, no tests: fewer objects than macOS's 0.2 GB full build.
+      CCACHE_MAXSIZE: 500M
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CMAKE_OBJC_COMPILER_LAUNCHER: ccache
+      CMAKE_OBJCXX_COMPILER_LAUNCHER: ccache
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+      with:
+        submodules: true
+        fetch-depth: 0
+
+    - name: Install host tools
+      # glslc for the shaders; the rest of the dependencies are built for iOS
+      # below, not taken from Homebrew.
+      run: brew install shaderc ninja ccache
+
+    - name: Restore compiler cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-ios-v1-arm64-${{ github.sha }}
+        restore-keys: ccache-ios-v1-arm64-
+
+    - name: Reset compiler cache statistics
+      run: ccache -z
+
+    - name: Cache OpenSSL and MoltenVK for iOS
+      id: cache-ios-deps
+      uses: actions/cache@v4
+      with:
+        path: build-ios-deps
+        key: ios-deps-${{ hashFiles('tools/build-ios-deps.sh') }}
+
+    - name: Build OpenSSL, fetch MoltenVK
+      run: tools/build-ios-deps.sh
+
+    - name: Configure
+      run: |
+        set -a; . build-ios-deps/paths.env; set +a
+        cmake -S . -B build-ios -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_SYSTEM_NAME=iOS \
+          -DCMAKE_OSX_SYSROOT=iphoneos \
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+          -DCMAKE_OSX_ARCHITECTURES=arm64 \
+          -DWOWEE_BUILD_TESTS=OFF \
+          -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR" \
+          -DOPENSSL_USE_STATIC_LIBS=ON \
+          -DWOWEE_MOLTENVK_LIB="$WOWEE_MOLTENVK_LIB" \
+          -DWOWEE_VULKAN_INCLUDE_DIR="$WOWEE_VULKAN_INCLUDE_DIR"
+
+    - name: Build
+      # Every file's errors in one run (-k 0), not the first file's only.
+      # Unsigned as before: nothing here signs the bundle.
+      run: cmake --build build-ios --target wowee --parallel "$(sysctl -n hw.logicalcpu)" -- -k 0
+
+    - name: Compiler cache statistics
+      if: always()
+      run: ccache -s
+
+    - name: Save compiler cache
+      if: always() && !cancelled()
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-ios-v1-arm64-${{ github.sha }}
+
+    - name: Package the .ipa
+      run: |
+        # Wherever the generator put it (CMake's output directory, not
+        # Xcode's Release-iphoneos).
+        APP="$(find build-ios -name 'Wowee.app' -type d -prune | head -1)"
+        if [ -z "$APP" ] || [ ! -x "$APP/Wowee" ]; then
+          echo "No Wowee.app with its executable under build-ios" >&2
+          find build-ios -name '*.app' >&2
+          exit 1
+        fi
+        echo "App bundle: $APP"
+        # Written by CMake from ios/Info.plist.in (Xcode used to process it).
+        if ! plutil -lint "$APP/Info.plist" ||
+           [ "$(plutil -extract CFBundleExecutable raw "$APP/Info.plist")" != "Wowee" ]; then
+          echo "Info.plist missing, malformed or not naming Wowee in $APP" >&2
+          exit 1
+        fi
+        # assets/ and Data/ are copied in by the target's post-build steps;
+        # the addons go beside them, where the addon search looks.
+        if [ ! -d "$APP/assets" ] || [ ! -d "$APP/Data" ]; then
+          echo "assets/ or Data/ missing from $APP" >&2
+          ls "$APP" >&2
+          exit 1
+        fi
+        cp -R addons "$APP/"
+        rm -rf "$APP/assets/Original Music"
+        mkdir -p Payload
+        cp -R "$APP" Payload/
+        zip -qry wowee-ios-arm64-unsigned.ipa Payload
+
+    - name: Upload .ipa
+      uses: actions/upload-artifact@v5
+      with:
+        name: wowee-ios-arm64-ipa
+        path: wowee-ios-arm64-unsigned.ipa
+        if-no-files-found: error
+
+  # Every push to master publishes what the builds above made as a GitHub
+  # release of its own, tagged with the run and the commit, and marked as the
+  # latest - so the newest build is always the one the release page offers.
+  # Pull requests and manual runs build only.
+  release:
+    name: Publish release
+    # always(): a macOS or iOS job GitHub never found a runner for ends as
+    # cancelled, and that alone must not hold back the release. An iOS job
+    # that actually failed still does, and the others have to have
+    # succeeded. The macOS jobs are waited for (their DMGs go up when they
+    # built) but hold nothing back: both arches are continue-on-error (T683),
+    # and a matrix job's result is that of whichever leg ended last.
+    if: >-
+      always() && github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+      needs.build.result == 'success' && needs.build-windows-arm.result == 'success' &&
+      needs.build-windows.result == 'success' && needs.build-windows-dropin.result == 'success' &&
+      needs.build-android.result == 'success' && needs.build-ios.result != 'failure'
+    needs: [ build, build-macos, build-windows-arm, build-windows, build-windows-dropin, build-android, build-ios ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - name: Download all artifacts
+      uses: actions/download-artifact@v5
+      with:
+        path: artifacts/
+
+    - name: Create GitHub release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        SHORT="${GITHUB_SHA::8}"
+        TAG="build-${GITHUB_RUN_NUMBER}-${SHORT}"
+        SUBJECT="$(gh api "repos/${GH_REPO}/commits/${GITHUB_SHA}" --jq '.commit.message' | head -n1)"
+
+        # Builds for different targets can name their packages alike (both
+        # Linux debs are wowee-<ver>-Linux.deb), and a release holds one asset
+        # per name, so each file goes up under its artifact's name as well.
+        mkdir -p dist
+        while IFS= read -r f; do
+          art="$(basename "$(dirname "$f")")"
+          # The drop-in executables keep their own names (wowee.exe,
+          # wowee_vr.exe): they are downloaded to sit in the client folder as they are.
+          if [ "${art}" = "wowee-dropin" ]; then
+            cp "$f" "dist/$(basename "$f")"
+          else
+            cp "$f" "dist/${art}-$(basename "$f")"
+          fi
+        done < <(find artifacts -type f)
+        mapfile -t FILES < <(find dist -type f | sort)
+        if [ "${#FILES[@]}" -eq 0 ]; then
+          echo "No artifacts to publish" >&2
+          exit 1
+        fi
+        printf 'Publishing %s\n' "${FILES[@]}"
+
+        if gh release view "${TAG}" >/dev/null 2>&1; then
+          gh release upload "${TAG}" --clobber "${FILES[@]}"
+          gh release edit "${TAG}" --latest
+        else
+          gh release create "${TAG}" \
+            --target "${GITHUB_SHA}" \
+            --title "Wowee build ${GITHUB_RUN_NUMBER} (${SHORT})" \
+            --notes "Built from ${GITHUB_SHA}: ${SUBJECT}" \
+            --latest \
+            "${FILES[@]}"
+        fi

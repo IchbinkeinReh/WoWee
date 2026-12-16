@@ -19,7 +19,7 @@ SkySystem (coordinator)
 └── LensFlare (sun glow effect)
 
 Renderer
-└── skyboxModelRenderer_ (M2Renderer in sky mode - the original client's sky M2,
+└── skyboxModelRenderer_ (M2Renderer in sky mode - the client's sky M2,
                           AUTHORITATIVE - includes baked stars, clouds, planets)
 ```
 

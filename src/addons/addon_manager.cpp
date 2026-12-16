@@ -1,5 +1,15 @@
+#include "addons/character_config.hpp"
+#include "addons/addon_load.hpp"
+#include "pipeline/asset_manager.hpp"
+#include "game/expansion_profile.hpp"
 #include "addons/addon_manager.hpp"
+#include "addons/addon_trust.hpp"
+#include "game/game_handler.hpp"
+#include "game/chat_handler.hpp"
+#include <zlib.h>
+#include "addons/interface_prefetch.hpp"
 #include "addons/lua_handler_globals.hpp"
+#include "addons/lua_taint.hpp"
 #include "addons/addon_lua_snippets.hpp"
 #include "addons/lua_api_registrations.hpp"
 
@@ -7,13 +17,18 @@ extern "C" {
 #include <lua.h>
 }
 #include "addons/addon_globals.hpp"
+#include "addons/client_saved_variables.hpp"
+#include "addons/chat_color_table.hpp"
+#include "game/handler_types.hpp"
 #include "ui/framexml_takeover.hpp"
 #include "core/logger.hpp"
+#include "core/log_privacy.hpp"
 #include "core/window.hpp"
 #include "core/config_paths.hpp"
 #include <sstream>
 #include "ui/xml_parser.hpp"
 #include "ui/framexml_emitter.hpp"
+#include "mcp/gate.hpp"
 #include <cctype>
 #include <algorithm>
 #include <set>
@@ -49,9 +64,13 @@ bool AddonManager::initialize(game::GameHandler* gameHandler, const LuaServices&
     luaServices_.isAddOnLoaded = [this](const std::string& name) {
         return isAddOnLoadedByName(name);
     };
+    luaServices_.isAddOnFinished = [this](const std::string& name) { return isAddOnFinishedByName(name); };
+    luaServices_.addOnRefusal = [this](const std::string& name) { return addOnRefusal(name); };
     luaServices_.setAddOnEnabled = [this](const std::string& name, bool enabled) {
         setAddonEnabled(name, enabled);
     };
+    luaServices_.resetAddOnsEnabled = [this]() { resetAddonEnabledState(); };
+    luaServices_.isAddOnEnabled = [this](const std::string& name) { return isAddonEnabled(name); };
     if (!luaEngine_.initialize()) return false;
     luaEngine_.setGameHandler(gameHandler);
     luaEngine_.setLuaServices(luaServices_);
@@ -97,13 +116,19 @@ std::filesystem::path resolvePath(const std::filesystem::path& base,
     return at;
 }
 
+std::string lowered(std::string v) {
+    for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return v;
+}
+
 } // namespace
 
 void AddonManager::scanAddons(const std::string& addonsPath) {
     addonsPath_ = addonsPath;
     addons_.clear();
     lodAddons_.clear();
-    lodLoaded_.clear();
+    loadedAddons_.clear();
+    finishedAddons_.clear();
 
     // Two places are searched. The game data's own Interface\AddOns is where a
     // player's existing addons already live, and an "addons" directory beside
@@ -145,7 +170,27 @@ void AddonManager::scanAddons(const std::string& addonsPath) {
         fs::path p = fs::absolute(local, rec);
         if (fs::is_directory(p, rec)) roots.push_back(fs::weakly_canonical(p, rec));
     }
+    // Drop-in mode (core::enterDropInRoot sets WOWEE_CLIENT_ROOT): the player's
+    // own addons, in the installed client's Interface\AddOns, read in place.
+    // Nothing is written there: their saved variables go to WoWee\ (see
+    // savedVariablesPath) and their enable state is read from the client's
+    // AddOns.txt, never written back (readClientAddOnsTxt).
+    clientAddonsRoot_.clear();
+    if (const char* client = std::getenv("WOWEE_CLIENT_ROOT"); client && *client) {
+        const fs::path interfaceDir = resolveChild(fs::path(client), "Interface");
+        const fs::path userAddons = interfaceDir.empty() ? fs::path() : resolveChild(interfaceDir, "AddOns");
+        if (!userAddons.empty() && fs::is_directory(userAddons, rec)) {
+            clientAddonsRoot_ = fs::weakly_canonical(userAddons, rec).generic_string();
+            roots.push_back(fs::weakly_canonical(userAddons, rec));
+        }
+    }
 
+    // Their pictures, fonts and sounds are files of these, too.
+    if (auto* assets = gameHandler_ ? gameHandler_->services().assetManager : nullptr) {
+        std::vector<std::string> folders;
+        for (const auto& root : roots) folders.push_back(root.string());
+        assets->setAddonRoots(std::move(folders));
+    }
     int scannedDirs = 0, loadOnDemand = 0, noToc = 0;
     std::vector<fs::path> dirs;
     for (const auto& root : roots) {
@@ -176,9 +221,15 @@ void AddonManager::scanAddons(const std::string& addonsPath) {
     std::set<std::string> lodSeen;
     int duplicates = 0;
 
+    const auto* profile = luaServices_.expansionRegistry ? luaServices_.expansionRegistry->getActive() : nullptr;
+    const std::string locale = profile ? profile->locale : std::string("enUS");
     for (const auto& dir : dirs) {
         ++scannedDirs;
         std::string dirName = dir.filename().string();
+        // The player's folder may hold Blizzard's own addons written out of
+        // the archives; the client loads Blizzard's from its archives, and
+        // this client from its own copy of them, never a loose one.
+        if (isClientAddon(dir.generic_string()) && dirName.rfind("Blizzard_", 0) == 0) continue;
         // The original interface is not an addon and must never be loaded as
         // one. It ships with a .toc of its own, so a scan that lands on
         // Data/interface rather than Data/interface/AddOns - which is what a
@@ -199,7 +250,7 @@ void AddonManager::scanAddons(const std::string& addonsPath) {
         }
 
         std::string tocPath = (dir / (dirName + ".toc")).string();
-        auto toc = parseTocFile(tocPath);
+        auto toc = parseTocFile(tocPath, locale);
         if (!toc) { ++noToc; continue; }
 
         if (toc->isLoadOnDemand()) {
@@ -234,6 +285,14 @@ void AddonManager::scanAddons(const std::string& addonsPath) {
              noToc, " without a .toc, ", duplicates, " duplicate)");
     // Load persisted enable/disable choices now that we know which addons exist.
     loadEnabledState();
+
+    // The interface's files, read into memory now, while the player logs in
+    // and the disk is the client's alone - not on the first frame in the
+    // world, when the terrain and model workers have it (interface_prefetch).
+    std::vector<std::string> prefetchRoots;
+    if (!frameXmlDir_.empty()) prefetchRoots.push_back(frameXmlDir_);
+    for (const auto& dir : dirs) prefetchRoots.push_back(dir.string());
+    interface_prefetch::start(std::move(prefetchRoots));
 }
 
 std::vector<std::string> AddonManager::deferredAddonGlobals() const {
@@ -329,6 +388,58 @@ std::vector<std::string> AddonManager::deferredAddonGlobals() const {
     return names;
 }
 
+/// The addons there are, for addon_load.hpp.
+struct AddonManager::LoadWorld : addon_load::World {
+    explicit LoadWorld(AddonManager& m) : manager(m) {}
+    AddonManager& manager;
+    std::unordered_map<std::string, addon_load::Addon> known;
+
+    const addon_load::Addon* find(const std::string& name) override {
+        const std::string key = lowered(name);
+        if (const auto it = known.find(key); it != known.end()) return &it->second;
+        const TocFile* toc = manager.findAddon(name);
+        if (!toc) return nullptr;
+        addon_load::Addon a;
+        a.name = toc->addonName;
+        a.enabled = manager.isAddonEnabled(toc->addonName);
+        // One the server banned (SMSG_ADDON_INFO).
+        a.banned = manager.isAddonBanned(toc->addonName);
+        a.onDemand = toc->isLoadOnDemand();
+        a.interface = toc->interfaceVersion();
+        a.optional = toc->getOptionalDependencies();
+        a.required = toc->getRequiredDependencies();
+        a.managers = toc->getLoadManagers();
+        for (const auto* list : {&manager.addons_, &manager.lodAddons_})
+            for (const TocFile& other : *list)
+                for (const std::string& with : other.getLoadWith())
+                    if (lowered(with) == key) a.withIt.push_back(other.addonName);
+        return &known.emplace(key, std::move(a)).first->second;
+    }
+    uint32_t interfaceVersion() override {
+        const auto* profile =
+            manager.luaServices_.expansionRegistry ? manager.luaServices_.expansionRegistry->getActive() : nullptr;
+        return !profile || profile->majorVersion >= 3 ? 30300u : profile->majorVersion == 2 ? 20400u : 11200u;
+    }
+    bool checkVersion() override { return storedCVarValue("checkAddonVersion", "1") != "0"; }
+    bool loaded(const addon_load::Addon& a) override { return manager.loadedAddons_.count(lowered(a.name)) != 0; }
+    void begin(const addon_load::Addon& a, bool on) override {
+        if (on) manager.loadedAddons_.insert(lowered(a.name));
+        else manager.loadedAddons_.erase(lowered(a.name));
+    }
+    void run(const addon_load::Addon& a) override {
+        const TocFile* toc = manager.findAddon(a.name);
+        if (!toc) return;
+        if (toc->isLoadOnDemand()) LOG_INFO("AddonManager: loading on demand: ", toc->addonName);
+        // A copy: a file that asks for an addon may have the lists read again.
+        const TocFile addon = *toc;
+        if (!manager.loadAddon(addon))
+            LOG_WARNING("AddonManager: '", addon.addonName, "' ran with errors");
+        // What it draws is on screen from here, which for some of them is a
+        // second copy of something this client is already drawing.
+        if (addon.isLoadOnDemand()) ui::frameXmlNoteAddOnLoaded(addon.addonName);
+    }
+};
+
 void AddonManager::loadAllAddons() {
     // The original interface, when asked for. Before any addon, because addons
     // are written against a world where FrameXML has already defined its frames
@@ -376,19 +487,26 @@ void AddonManager::loadAllAddons() {
                 static_cast<float>(luaServices_.window->getWidth()),
                 static_cast<float>(luaServices_.window->getHeight()));
         }
+        // The original interface is Blizzard's, and secure: loaded with no
+        // taint, as is everything this client runs in its place below.
+        taint::Scope secure(0, 0);
         luaEngine_.setUiSoundsSuppressed(true);
+        luaEngine_.noteGlobalsBefore();
         loadFrameXml(frameXmlDir_);
         luaEngine_.setUiSoundsSuppressed(false);
         // The client's own options, as a category in FrameXML's Interface
         // Options. After FrameXML rather than in the bootstrap, because
         // InterfaceOptions_AddCategory is FrameXML's - the bootstrap's stub for
         // it is overwritten when the real one loads, and registering against the
-        // stub would put the panel nowhere.
+        // stub would put the panel nowhere. The globals FrameXML registered for
+        // saving, read back from the account's and the character's
+        // SavedVariables.lua once FrameXML has loaded.
+        luaEngine_.loadSavedVariables(blizzardSavedVariablesPath(false));
+        if (const std::string perChar = blizzardSavedVariablesPath(true); !perChar.empty()) {
+            luaEngine_.loadSavedVariables(perChar);
+        }
         registerWoweeOptionsPanel();
         giveCoinAmountsClearance();
-        if (!luaEngine_.executeString(kBindingDeviceEditor)) {
-            LOG_WARNING("Binding device selector did not install: ", luaEngine_.lastError());
-        }
         // Populating a dropdown is not opening one. Catches the initializers
         // driven by the world-entry packet, which arrives long after this.
         if (!luaEngine_.executeString(kDropdownInitSilenceLua)) {
@@ -412,60 +530,180 @@ void AddonManager::loadAllAddons() {
         if (!luaEngine_.executeString(kOptionRangeFixesLua)) {
             LOG_WARNING("Option range fixes did not apply: ", luaEngine_.lastError());
         }
-        if (!luaEngine_.executeString(kUiScaleConfirmLua)) {
-            LOG_WARNING("UI scale confirmation did not apply: ",
-                        luaEngine_.lastError());
-        }
-        // Picked talents lit, and let go when the talent frame closes.
-        if (!luaEngine_.executeString(kTalentPreviewLua)) {
-            LOG_WARNING("Talent preview hooks did not install: ", luaEngine_.lastError());
+        // The original graphics page out of the Video list (user, 2026-12-03).
+        if (!luaEngine_.executeString(kRetiredVideoPagesLua)) {
+            LOG_WARNING("The original graphics page did not leave the Video list: ", luaEngine_.lastError());
         }
         // Said once, after the interface is up: anything neither handed over
         // nor hidden is about to be on screen twice.
         ui::frameXmlReportUnaccountedElements();
     }
 
-    // Only hand the Lua VM the addons that are actually enabled, so disabled ones
-    // don't appear via GetNumAddOns/IsAddOnLoaded either.
-    std::vector<TocFile> enabled;
-    enabled.reserve(addons_.size() + lodAddons_.size());
-    for (const auto& addon : addons_) {
-        if (isAddonEnabled(addon.addonName)) enabled.push_back(addon);
+    // The player's own addons, in their order, and behind them those that are known by name
+    // alone: Blizzard's, which the server vouches for.
+    {
+        std::vector<TocFile> all;
+        const auto listed = listedAddons();
+        for (const TocFile* addon : listed) all.push_back(*addon);
+        for (const auto* list : {&addons_, &lodAddons_})
+            for (const TocFile& addon : *list)
+                if (std::find(listed.begin(), listed.end(), &addon) == listed.end()) all.push_back(addon);
+        luaEngine_.setAddonList(all, listed.size());
     }
-    // Load-on-demand addons are listed too, as WoW lists them: an addon
-    // manager panel shows the talent tree and the auction house alongside
-    // everything else, and GetNumAddOns counts them. They carry a flag so
-    // IsAddOnLoaded does not mistake being listed for being loaded.
-    for (const auto& addon : lodAddons_) {
-        if (isAddonEnabled(addon.addonName)) enabled.push_back(addon);
-    }
-    luaEngine_.setAddonList(enabled);
-    int loaded = 0, failed = 0, skipped = 0;
-    for (const auto& addon : addons_) {
-        if (!isAddonEnabled(addon.addonName)) {
-            LOG_INFO("AddonManager: skipping disabled addon: ", addon.addonName);
-            skipped++;
-            continue;
+    // In their order, each with what it needs.
+    {
+        std::vector<std::string> names;
+        names.reserve(addons_.size() + lodAddons_.size());
+        for (const auto& addon : addons_) names.push_back(addon.addonName);
+        for (const auto& addon : lodAddons_) names.push_back(addon.addonName);
+        LoadWorld world(*this);
+        addon_load::loadAll(world, names);
+        for (const auto& addon : addons_) {
+            if (loadedAddons_.count(lowered(addon.addonName))) continue;
+            LOG_WARNING("AddonManager: not loading ", addon.addonName, ": ",
+                        addon_load::refusal(world, addon.addonName, false));
         }
-        if (loadAddon(addon)) loaded++;
-        else failed++;
     }
     addonsLoaded_ = true;
-    LOG_INFO("AddonManager: loaded ", loaded, " addons",
-             (failed > 0 ? (", " + std::to_string(failed) + " failed") : ""),
-             (skipped > 0 ? (", " + std::to_string(skipped) + " disabled") : ""));
+    // The character's CVars, where the realm has not begun them.
+    if (lua_State* L = luaEngine_.getState())
+        beginCharacterConfig(L, characterConfigCacheFile(core::getConfigRoot(), characterName_), true);
+    // The keys are not taken here: they come after VARIABLES_LOADED
+    // (readBindingsAndMacros). The frames the player placed, put back once the
+    // interface has loaded.
+    if (const std::string path = layoutCachePath(); !path.empty()) {
+        std::ifstream in(path);
+        if (in) {
+            std::stringstream text;
+            text << in.rdbuf();
+            luaEngine_.applyLayoutCache(text.str());
+        }
+    }
+    LOG_INFO("AddonManager: loaded ", finishedAddons_.size(), " of ", addons_.size(), " addons");
 }
 
 // ---- Per-addon enable/disable (persisted) ----------------------------------
 
+bool AddonManager::isAddonBanned(const std::string& addonName) const {
+    const auto* v = gameHandler_ ? gameHandler_->addonVerdict(addonName) : nullptr;
+    return v && v->banned;
+}
+
+std::vector<game::AuthSessionPacket::Addon> AddonManager::authSessionAddons() const {
+    // Every addon the client found, a Blizzard one (signed, its key's CRC sent)
+    // or not, with its .url's CRC where it has one.
+    std::vector<game::AuthSessionPacket::Addon> out;
+    auto add = [&](const TocFile& t) {
+        game::AuthSessionPacket::Addon a;
+        a.name = t.addonName;
+        a.signedByBlizzard = t.addonName.rfind("Blizzard_", 0) == 0;
+        std::ifstream url(t.basePath + "/" + t.addonName + ".url", std::ios::binary);
+        if (url) {
+            const std::string text((std::istreambuf_iterator<char>(url)), std::istreambuf_iterator<char>());
+            a.urlCrc = static_cast<uint32_t>(crc32(0L, reinterpret_cast<const Bytef*>(text.data()),
+                                                   static_cast<uInt>(text.size())));
+        }
+        out.push_back(std::move(a));
+    };
+    for (const auto& t : addons_) add(t);
+    for (const auto& t : lodAddons_) add(t);
+    return out;
+}
+
+void AddonManager::saveAddonUrls() const {
+    // A url the server sends is kept as Interface\AddOns\<name>\<name>.url.
+    if (!gameHandler_) return;
+    auto save = [&](const TocFile& t) {
+        const auto* v = gameHandler_->addonVerdict(t.addonName);
+        if (!v || v->url.empty()) return;
+        std::ofstream out(t.basePath + "/" + t.addonName + ".url", std::ios::binary | std::ios::trunc);
+        if (out) out << v->url;
+    };
+    for (const auto& t : addons_) save(t);
+    for (const auto& t : lodAddons_) save(t);
+}
+
 bool AddonManager::isAddonEnabled(const std::string& addonName) const {
     auto it = addonEnabled_.find(addonName);
-    return (it == addonEnabled_.end()) ? true : it->second;  // default: enabled
+    if (it != addonEnabled_.end()) return it->second;
+    // The installed client's list for the player's own addons; as its.toc says
+    // when it does not name one.
+    auto client = clientEnabled_.find(addonName);
+    if (client != clientEnabled_.end()) return client->second;
+    const TocFile* toc = findAddon(addonName);
+    return !toc || toc->enabledByDefault();
+}
+
+std::vector<const TocFile*> AddonManager::listedAddons() const {
+    std::vector<const TocFile*> out;
+    for (const auto* list : {&addons_, &lodAddons_})
+        for (const TocFile& addon : *list)
+            if (addon.addonName.rfind("Blizzard_", 0) != 0) out.push_back(&addon);
+    std::stable_sort(out.begin(), out.end(), [](const TocFile* a, const TocFile* b) { return listedBefore(*a, *b); });
+    return out;
+}
+
+bool AddonManager::isClientAddon(const std::string& basePath) const {
+    if (clientAddonsRoot_.empty()) return false;
+    std::error_code ec;
+    const std::string base = fs::weakly_canonical(fs::path(basePath), ec).generic_string();
+    return base.size() > clientAddonsRoot_.size() &&
+           base.compare(0, clientAddonsRoot_.size(), clientAddonsRoot_) == 0 &&
+           base[clientAddonsRoot_.size()] == '/';
+}
+
+void AddonManager::setClientIdentity(const std::string& account, const std::string& realm) {
+    clientAccount_ = account;
+    // Its folders (WTF\Account\<ACCOUNT>, AddOnsSaved\<ACCOUNT>) are in paths
+    // the log names: the logger writes the account as "<account>".
+    if (!account.empty()) core::setLogAccountName(account);
+    for (char& c : clientAccount_) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    clientRealm_ = realm;
+    readClientAddOnsTxt();
+}
+
+// The client's enable list: the character's WTF\Account\<ACCOUNT>\<realm>\<character>\AddOns.txt,
+// or WTF\Account\<ACCOUNT>\AddOns.txt when the character has none; lines "Name: enabled" or "Name:
+// disabled" (anything but "disabled" enables). Read only: this client never writes into WTF.
+void AddonManager::readClientAddOnsTxt() {
+    clientEnabled_.clear();
+    const char* client = std::getenv("WOWEE_CLIENT_ROOT");
+    if (!client || !*client || clientAccount_.empty()) return;
+    fs::path account = resolveChild(fs::path(client), "WTF");
+    if (!account.empty()) account = resolveChild(account, "Account");
+    if (!account.empty()) account = resolveChild(account, clientAccount_);
+    if (account.empty()) return;
+    fs::path file;
+    if (!clientRealm_.empty() && !characterName_.empty()) {
+        fs::path realm = resolveChild(account, clientRealm_);
+        fs::path character = realm.empty() ? fs::path() : resolveChild(realm, characterName_);
+        if (!character.empty()) file = resolveChild(character, "AddOns.txt");
+    }
+    if (file.empty()) file = resolveChild(account, "AddOns.txt");
+    if (file.empty()) return;
+    std::ifstream in(file);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string value = line.substr(colon + 1);
+        value.erase(0, value.find_first_not_of(' '));
+        if (value.empty()) continue;
+        std::string lower = value;
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        clientEnabled_[line.substr(0, colon)] = lower.rfind("disabled", 0) != 0;
+    }
+    LOG_INFO("AddonManager: read ", clientEnabled_.size(), " entries of the client's ", file.string());
 }
 
 void AddonManager::setAddonEnabled(const std::string& addonName, bool enabled) {
     addonEnabled_[addonName] = enabled;
-    saveEnabledState();
+}
+
+void AddonManager::resetAddonEnabledState() {
+    addonEnabled_.clear();
+    loadEnabledState();
 }
 
 std::string AddonManager::enabledStatePath() {
@@ -494,17 +732,78 @@ void AddonManager::saveEnabledState() const {
     // Persist an explicit line only for addons we actually know about, so stale
     // entries for removed addons don't accumulate.
     for (const auto& addon : addons_) {
+        // The player's own addons only when changed here: otherwise the
+        // client's AddOns.txt goes on deciding.
+        if (isClientAddon(addon.basePath) && addonEnabled_.find(addon.addonName) == addonEnabled_.end()) continue;
         out << addon.addonName << "=" << (isAddonEnabled(addon.addonName) ? "1" : "0") << "\n";
     }
 }
 
-std::string AddonManager::getSavedVariablesPath(const TocFile& addon) const {
-    return addon.basePath + "/" + addon.addonName + ".lua.saved";
+std::string AddonManager::blizzardSavedVariablesPath(bool perCharacter) const {
+    if (!perCharacter) return core::getConfigRoot() + "/SavedVariables.lua";
+    if (characterName_.empty()) return "";
+    return core::getConfigRoot() + "/characters/" + characterName_ + ".SavedVariables.lua";
 }
 
-std::string AddonManager::getSavedVariablesPerCharacterPath(const TocFile& addon) const {
+std::string AddonManager::chatCachePath() const {
     if (characterName_.empty()) return "";
-    return addon.basePath + "/" + addon.addonName + "." + characterName_ + ".lua.saved";
+    return core::getConfigRoot() + "/characters/" + characterName_ + ".chat-cache.txt";
+}
+
+std::string AddonManager::layoutCachePath() const {
+    if (characterName_.empty()) return "";
+    return core::getConfigRoot() + "/characters/" + characterName_ + ".layout-local.txt";
+}
+
+std::string AddonManager::characterBindingsPath() const {
+    if (characterName_.empty()) return "";
+    return core::getConfigRoot() + "/characters/" + characterName_ + ".bindings.cfg";
+}
+
+// Kept in the client's WTF\Account layout, not in the addon's folder:
+// AddOnsSaved\<ACCOUNT>\SavedVariables\<Addon>.lua (client_saved_variables.hpp).
+std::string AddonManager::savedVariablesPath(const TocFile& addon, bool perCharacter) const {
+    const fs::path p = client_sv::copyPath(core::getConfigRoot(), clientAccount_, clientRealm_, characterName_,
+                                           addon.addonName, perCharacter);
+    if (p.empty()) return "";
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    return p.string();
+}
+
+void AddonManager::copySavedVariables(const TocFile& addon) {
+    if (!isClientAddon(addon.basePath)) {
+        for (const bool perCharacter : {false, true}) {
+            const fs::path from =
+                client_sv::besideAddonPath(addon.basePath, addon.addonName, characterName_, perCharacter);
+            const std::string to = savedVariablesPath(addon, perCharacter);
+            std::error_code ec;
+            bool copied = false;
+            std::string error;
+            if (from.empty() || to.empty() || !fs::is_regular_file(from, ec)) continue;
+            if (!client_sv::copyIfNewer(from, to, copied, error)) LOG_WARNING("AddonManager: ", error);
+            else if (copied) LOG_INFO("AddonManager: copied saved variables ", from.string(), " -> ", to);
+        }
+        return;
+    }
+    const char* client = std::getenv("WOWEE_CLIENT_ROOT");
+    if (!client || !*client) return;
+    if (!client_sv::hasAccountFolder(client, clientAccount_)) {
+        if (!loggedNoWtfAccount_) {
+            LOG_INFO("AddonManager: the client's WTF has no folder for this account"
+                     " - no saved variables copied from it");
+            loggedNoWtfAccount_ = true;
+        }
+        return;
+    }
+    std::vector<client_sv::Copied> copied;
+    std::vector<std::string> errors;
+    client_sv::syncAddon(client, core::getConfigRoot(), clientAccount_, clientRealm_, characterName_,
+                         addon.addonName, copied, errors);
+    for (const auto& c : copied) {
+        LOG_INFO("AddonManager: copied saved variables ", c.from.string(), " -> ", c.to.string());
+    }
+    for (const auto& e : errors) LOG_WARNING("AddonManager: ", e);
 }
 
 // The client's settings, as panels in FrameXML's Interface Options.
@@ -591,20 +890,15 @@ void AddonManager::giveCoinAmountsClearance() {
         LOG_WARNING("Minimap north tag did not apply: ", luaEngine_.lastError());
     }
 
-    // Every control for something this client does not do, taken off the panel.
-    if (!luaEngine_.executeString(kRemovedControlsLua)) {
-        LOG_WARNING("Removed controls did not apply: ", luaEngine_.lastError());
+    // The full-size world map, refitted to the screen when it or the scale changes.
+    if (!luaEngine_.executeString(kWorldMapFitLua)) {
+        LOG_WARNING("World map fit did not apply: ", luaEngine_.lastError());
     }
-    // ...and the names it could not find, which is how a list of frame names
-    // goes stale without anybody noticing. Warning level: an entry naming
-    // nothing is a bug in the list, not a state of the interface.
-    if (!luaEngine_.executeString(
-            "if __WoweeRemovedControlsMissing and\n"
-            "   #__WoweeRemovedControlsMissing > 0 then\n"
-            "    WoweeReportMissingFixedControls(\n"
-            "        table.concat(__WoweeRemovedControlsMissing, ' '))\n"
-            "end\n")) {
-        LOG_WARNING("Removed control report did not run: ", luaEngine_.lastError());
+
+    // The pet bar back after a vehicle: a deliberate departure from the client, by
+    // the user's wish (kPetBarAfterVehicleLua).
+    if (!luaEngine_.executeString(kPetBarAfterVehicleLua)) {
+        LOG_WARNING("Pet bar after a vehicle did not apply: ", luaEngine_.lastError());
     }
 }
 
@@ -633,8 +927,10 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
     // `## Interface: 11200` is 1.12.0, `20400` is 2.4.3, `30300` is 3.3.5a.
     // Everything before 3.0 takes no handler arguments at all and reads the
     // frame off the global `this`, the event off `event` and the payload off
-    // `arg1`..`argN`; 3.0 replaced that with the arguments this client already
-    // passes. See LuaEngine::setLegacyHandlerGlobals.
+    // `arg1`..`argN`; 3.0 added the arguments this client already passes but
+    // kept the globals - the client's runner still sets them around every handler,
+    // and 3.3.5's own Blizzard_AuctionUI reads arg1/arg2 in its OnEvent (T416).
+    // They went in 4.0. See interfaceReadsHandlerGlobals.
     //
     // Read off the manifest rather than off the active expansion profile,
     // because it is a fact about the files about to be loaded and the two can
@@ -652,7 +948,7 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
         it != toc->directives.end()) {
         interfaceVersion = std::atoi(it->second.c_str());
     }
-    const bool legacyHandlers = interfaceVersion == 0 || interfaceVersion < 30000;
+    const bool legacyHandlers = interfaceReadsHandlerGlobals(interfaceVersion);
     setLegacyHandlerGlobals(legacyHandlers);
     // Published, because some of FrameXML's own signatures changed between
     // expansions and the snippets this client runs against them have to pick.
@@ -768,129 +1064,26 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
             LOG_WARNING("FrameXML: ", filename, " took ", ms, "ms");
         }
     }
-    // The colour of every kind of chat message, which nothing had ever sent.
+    // Screen insets the panel manager reads straight off UIParent. The real
+    // client supplies these; FrameXML only ever reads them, and
+    // UIParentManageFramePositions adds them to a coordinate on the next line,
+    // so absent they are arithmetic on nil the first time a panel opens.
     //
-    // chatframe.lua builds ChatTypeInfo with sticky and flashTab and no colour
-    // at all: r, g and b arrive from the client, one UPDATE_CHAT_COLOR per
-    // type, and the real client sends them as the interface comes up. This one
-    // never did, so every entry answered nil and every line of chat in the game
-    // drew white - guild, whisper, emote, loot and system alike, all of it
-    // indistinguishable.
-    //
-    // Fired straight into the interface rather than through ChangeChatColor.
-    // That binding asks the game handler to fire the event, and the application
-    // drops every event it is handed until addonsLoaded_ is true - which
-    // happens at world entry, long after this runs. So all twenty-six went
-    // nowhere and the table kept the white that chatframe.lua writes over it at
-    // file scope, and every line of chat in the game drew the same colour.
-    //
-    // Sent after FrameXML has loaded, since ChatFrame_OnLoad is what registers
-    // for the event. Same engine either way: the handler is what fills
-    // ChatTypeInfo and repaints the lines already on screen.
-    //
-    // 3.3.5's own palette. Anything not named here keeps white, which is what
-    // it had before, so a type left out is no worse than it was.
-    //
-    // Three decimals, because an event argument is only read back as a number
-    // when it is short: a full float arrives as a string and would be assigned
-    // straight into a colour field.
-    {
-        struct ChatColour { const char* type; float r, g, b; };
-        static constexpr ChatColour kChatColours[] = {
-            {"SYSTEM", 1.0f, 1.0f, 0.0f},    {"SAY", 1.0f, 1.0f, 1.0f},
-            {"YELL", 1.0f, 0.25f, 0.25f},    {"GUILD", 0.25f, 1.0f, 0.25f},
-            {"OFFICER", 0.25f, 0.75f, 0.25f},
-            {"GUILD_ACHIEVEMENT", 0.25f, 1.0f, 0.25f},
-            {"ACHIEVEMENT", 1.0f, 1.0f, 0.0f},
-            {"PARTY", 0.67f, 0.67f, 1.0f},   {"PARTY_LEADER", 0.46f, 0.78f, 1.0f},
-            {"RAID", 1.0f, 0.5f, 0.0f},      {"RAID_LEADER", 1.0f, 0.28f, 0.04f},
-            {"RAID_WARNING", 1.0f, 0.28f, 0.0f},
-            {"WHISPER", 1.0f, 0.5f, 1.0f},   {"WHISPER_INFORM", 1.0f, 0.5f, 1.0f},
-            {"EMOTE", 1.0f, 0.5f, 0.25f},    {"TEXT_EMOTE", 1.0f, 0.5f, 0.25f},
-            {"MONSTER_SAY", 1.0f, 1.0f, 1.0f},
-            {"MONSTER_YELL", 1.0f, 0.25f, 0.25f},
-            {"MONSTER_EMOTE", 1.0f, 0.5f, 0.25f},
-            {"MONSTER_WHISPER", 1.0f, 0.72f, 0.72f},
-            {"CHANNEL", 1.0f, 0.75f, 0.75f}, {"LOOT", 0.0f, 0.67f, 0.0f},
-            {"MONEY", 1.0f, 1.0f, 0.0f},
-            {"BG_SYSTEM_NEUTRAL", 1.0f, 1.0f, 0.5f},
-            {"BG_SYSTEM_ALLIANCE", 0.25f, 0.75f, 1.0f},
-            {"BG_SYSTEM_HORDE", 1.0f, 0.1f, 0.1f},
-        };
-        char r[16], g[16], b[16];
-        for (const auto& c : kChatColours) {
-            std::snprintf(r, sizeof(r), "%.3f", c.r);
-            std::snprintf(g, sizeof(g), "%.3f", c.g);
-            std::snprintf(b, sizeof(b), "%.3f", c.b);
-            luaEngine_.fireEvent("UPDATE_CHAT_COLOR", {c.type, r, g, b});
-        }
-    }
-
-    // Whether that landed. chatframe.lua sets every ChatTypeInfo entry to white
-    // at file scope and the colours only arrive from here, so if this says
-    // GUILD is still 1,1,1 the seeding did not reach the table - and every line
-    // of chat draws the same colour with nothing else to show for it.
-    {
-        lua_State* L = luaEngine_.getState();
-        if (L) {
-            lua_getglobal(L, "ChatTypeInfo");
-            if (lua_istable(L, -1)) {
-                lua_getfield(L, -1, "GUILD");
-                if (lua_istable(L, -1)) {
-                    lua_getfield(L, -1, "r"); const double r = lua_tonumber(L, -1); lua_pop(L, 1);
-                    lua_getfield(L, -1, "g"); const double g = lua_tonumber(L, -1); lua_pop(L, 1);
-                    lua_getfield(L, -1, "b"); const double b = lua_tonumber(L, -1); lua_pop(L, 1);
-                    // Only when it did not take. chatframe.lua writes white
-                    // over every entry at file scope and the colours arrive
-                    // only from here, so a GUILD still at white means the
-                    // seeding never reached the table - and every line of chat
-                    // draws the same colour with nothing else to show for it.
-                    if (r > 0.9 && g > 0.9 && b > 0.9) {
-                        LOG_WARNING("Chat colours did not take: GUILD is still ",
-                                    r, ",", g, ",", b, " - every kind of chat "
-                                    "message will draw the same colour");
-                    }
-                } else {
-                    LOG_WARNING("Chat colours: ChatTypeInfo has no GUILD entry");
-                }
-                lua_pop(L, 1);
-            } else {
-                LOG_WARNING("Chat colours: ChatTypeInfo is not a table");
-            }
-            lua_pop(L, 1);
-        }
-    }
-
-    // The three name tables the calendar reads its labels from.
-    //
-    // Blizzard_Calendar's own Localization.lua defines these in the real
-    // client; the copy here has the file but not the definitions, so the month
-    // title was blank and every weekday header with it. Built from the
-    // globalstrings the interface already carries rather than written out in
-    // English, so a localised data set names its own months.
-    //
-    // Before the addon loads, not after, so its Localization.lua still wins if
-    // a data set does define them. Sunday first, which is the order
-    // CALENDAR_WEEKDAY_NAMES is indexed in and the base CalendarGetDate
-    // already answers in.
+    // All six of them, because setting one wakes the panel manager and it then
+    // reads the rest: seeding only the two offsets moved the failure from
+    // LEFT_OFFSET to DEFAULT_FRAME_WIDTH one call deeper. The widths are
+    // Blizzard's own defaults for a standard panel.
     luaEngine_.executeString(
-        "if not CALENDAR_MONTH_NAMES then\n"
-        "  local m = {'JANUARY','FEBRUARY','MARCH','APRIL','MAY','JUNE',\n"
-        "             'JULY','AUGUST','SEPTEMBER','OCTOBER','NOVEMBER','DECEMBER'}\n"
-        "  local w = {'SUNDAY','MONDAY','TUESDAY','WEDNESDAY','THURSDAY',\n"
-        "             'FRIDAY','SATURDAY'}\n"
-        "  CALENDAR_MONTH_NAMES = {}\n"
-        "  CALENDAR_FULLDATE_MONTH_NAMES = {}\n"
-        "  CALENDAR_WEEKDAY_NAMES = {}\n"
-        "  for i, name in ipairs(m) do\n"
-        "    CALENDAR_MONTH_NAMES[i] = _G['MONTH_'..name] or name\n"
-        "    CALENDAR_FULLDATE_MONTH_NAMES[i] =\n"
-        "      _G['FULLDATE_MONTH_'..name] or CALENDAR_MONTH_NAMES[i]\n"
-        "  end\n"
-        "  for i, name in ipairs(w) do\n"
-        "    CALENDAR_WEEKDAY_NAMES[i] = _G['WEEKDAY_'..name] or name\n"
-        "  end\n"
-        "end\n");
+        std::string("__WoweeOwnsGameMenu = ") +
+        (ui::frameXmlOwns(ui::UiElement::GameMenu) ? "true" : "false") + "\n");
+
+    // The chat colours are not said here: the chat cache is read after the
+    // addons and VARIABLES_LOADED, so an addon's own OnLoad registration hears
+    // them too.
+
+    // No global CALENDAR_MONTH_NAMES / _FULLDATE_MONTH_NAMES / _WEEKDAY_NAMES:
+    // The client's Blizzard_Calendar.lua keeps all three as locals of its own
+    // (lines 366, 382, 397), so the client has no such globals.
 
     // The calendar's three option lists, which are spreads rather than tables.
     //
@@ -913,19 +1106,10 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
         "  return CALENDAR_TYPE_RAID, CALENDAR_TYPE_DUNGEON, CALENDAR_TYPE_PVP,\n"
         "         CALENDAR_TYPE_MEETING, CALENDAR_TYPE_OTHER\n"
         "end\n"
+        // The four.
         "function CalendarEventGetRepeatOptions()\n"
         "  return CALENDAR_REPEAT_NEVER, CALENDAR_REPEAT_WEEKLY,\n"
-        "         CALENDAR_REPEAT_BIWEEKLY\n"
-        "end\n"
-        // The nine the interface knows, in CALENDAR_INVITESTATUS_* order.
-        // Not the ten the server has: it also carries REMOVED, which is an
-        // instruction rather than a state and has no row to show.
-        "function CalendarEventGetStatusOptions()\n"
-        "  return CALENDAR_STATUS_INVITED, CALENDAR_STATUS_ACCEPTED,\n"
-        "         CALENDAR_STATUS_DECLINED, CALENDAR_STATUS_CONFIRMED,\n"
-        "         CALENDAR_STATUS_OUT, CALENDAR_STATUS_STANDBY,\n"
-        "         CALENDAR_STATUS_SIGNEDUP, CALENDAR_STATUS_NOT_SIGNEDUP,\n"
-        "         CALENDAR_STATUS_TENTATIVE\n"
+        "         CALENDAR_REPEAT_BIWEEKLY, CALENDAR_REPEAT_MONTHLY\n"
         "end\n");
 
     // Report the quest dialog's own geometry, at the moment it is built.
@@ -1054,6 +1238,20 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
         "  end)\n"
         "end\n");
 
+    // The game-menu button opens this client's settings.
+    //
+    // ToggleGameMenu is FrameXML's own function and it shows GameMenuFrame,
+    // which is suppressed - so the button did nothing at all. Replaced rather
+    // than hooked, and only while this client owns that panel: once the menu is
+    // FrameXML's, the original is drawn and should be the one that answers.
+    //
+    // After FrameXML has loaded, because a definition written before it would
+    // simply be overwritten by uiparent.lua.
+    luaEngine_.executeString(
+        "if not __WoweeOwnsGameMenu and __WoweeOpenClientSettings then\n"
+        "  ToggleGameMenu = function() __WoweeOpenClientSettings() end\n"
+        "end\n");
+
     // Where FrameXML's own chat output goes when this client owns the chat.
     //
     // Twenty-nine places write through DEFAULT_CHAT_FRAME:AddMessage - the
@@ -1108,14 +1306,32 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
         // collides: two different keys can name the same command.
         "  local taken = {}\n"
         "  for k, v in pairs(_G) do\n"
+        // ...and every emote command (EMOTE%d_CMD%d), which ChatEdit_ParseText
+        // tries after SlashCmdList: a registry /sit, /ready or /threat in
+        // SlashCmdList took the emote of that text away (T489).
         "    if type(k) == 'string' and type(v) == 'string' and\n"
-        "       string.sub(k, 1, 6) == 'SLASH_' then\n"
+        "       (string.sub(k, 1, 6) == 'SLASH_' or string.find(k, '^EMOTE%d+_CMD%d+$')) then\n"
         "      taken[string.lower(v)] = true\n"
         "    end\n"
         "  end\n"
+        // The client's own CONSOLE commands (see consoleCommandHere in
+        // lua_social_api.cpp) are not chat commands there: a bare /togglehelm
+        // in the client's chat gets HELP_TEXT_SIMPLE from ChatEdit_ParseText, and
+        // the name is reached through /console (/konsole) -> ConsoleExec, which
+        // runs them here too. Only this client's own names are bridged.
+        "  local console = {\n"
+        "    cvarlist = true, cvar_reset = true, cvar_default = true, set = true, ver = true,\n"
+        "    pitchlimit = true, togglehelm = true, togglecloak = true, memusage = true,\n"
+        "    heapusage2 = true, setmap = true, worldport = true, charmport = true,\n"
+        "    setrawpos = true, showdetaildoodads = true, updatepoi = true,\n"
+        "    changeplayerdifficulty = true,\n"
+        "  }\n"
         "  for _, name in ipairs(__WoweeClientCommandNames()) do\n"
         "    local slash = '/' .. name\n"
-        "    if not taken[slash] then\n"
+        // A channel number is FrameXML's own (ChatEdit_HandleChatType); one
+        // not joined falls through to HELP_TEXT_SIMPLE, not to the registry's
+        // English 'You are not in channel' line (T487).
+        "    if not taken[slash] and not console[string.lower(name)] and not string.find(name, '^%d+$') then\n"
         "      local key = 'WOWEE_' .. string.upper(name)\n"
         "      _G['SLASH_' .. key .. '1'] = slash\n"
         // Straight to the registry. Going back through the chat path would
@@ -1127,15 +1343,7 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
         "  end\n"
         "end\n");
 
-    // Screen insets the panel manager reads straight off UIParent. The real
-    // client supplies these; FrameXML only ever reads them, and
-    // UIParentManageFramePositions adds them to a coordinate on the next line,
-    // so absent they are arithmetic on nil the first time a panel opens.
-    //
-    // All six of them, because setting one wakes the panel manager and it then
-    // reads the rest: seeding only the two offsets moved the failure from
-    // LEFT_OFFSET to DEFAULT_FRAME_WIDTH one call deeper. The widths are
-    // Blizzard's own defaults for a standard panel.
+
     luaEngine_.executeString(
         "if UIParent and UIParent.SetAttribute then\n"
         "  local defaults = {\n"
@@ -1151,105 +1359,9 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
         "  local store = rawget(UIParent, '__attributes')\n"
         "  if not store then store = {}; rawset(UIParent, '__attributes', store) end\n"
         "  for name, value in pairs(defaults) do\n"
+        "    name = string.lower(name)\n"
         "    if store[name] == nil then store[name] = value end\n"
         "  end\n"
-        "end\n");
-
-    // The tracker's "quests in this zone" filter, which needs a table this
-    // client never filled.
-    //
-    // watchframe.lua drops a watched quest unless CURRENT_MAP_QUESTS holds it,
-    // and WatchFrame_GetCurrentMapQuests builds that from the map's quest
-    // markers - QuestMapUpdateAllQuests and QuestPOIGetQuestIDByVisibleIndex,
-    // both of which answer from the POIs the server has sent for whatever it
-    // was asked about rather than from the zone the player is standing in. So
-    // the table was never the current zone's quests, and the only way to see a
-    // tracker at all was to leave the remote-zones bit set and show every
-    // watched quest in the log.
-    //
-    // Rebuilt from the quest log instead. The log is already grouped under
-    // zone headers, and the header a quest sits under is the zone it belongs
-    // to - which is the question being asked, and one this client can answer
-    // without the server sending anything. Quests under a profession or class
-    // header match no zone name and are correctly left out.
-    //
-    // After FrameXML, because this replaces one of its functions. The tracker
-    // re-runs it on ZONE_CHANGED_NEW_AREA, so walking out of a zone empties it
-    // and walking into one fills it again.
-    luaEngine_.executeString(
-        "if WatchFrame_GetCurrentMapQuests and CURRENT_MAP_QUESTS then\n"
-        "  WatchFrame_GetCurrentMapQuests = function()\n"
-        "    table.wipe(CURRENT_MAP_QUESTS)\n"
-        "    local zone = GetRealZoneText and GetRealZoneText() or nil\n"
-        "    if not zone or zone == '' then return end\n"
-        "    local header = nil\n"
-        "    for i = 1, GetNumQuestLogEntries() do\n"
-        "      local title, _, _, _, isHeader, _, _, _, questID = GetQuestLogTitle(i)\n"
-        "      if isHeader then\n"
-        "        header = title\n"
-        // A collapsed header still holds its quests, and the tracker watches
-        // them whether the log shows them or not - so this walks the whole log
-        // rather than what is on screen.
-        "      elseif header == zone and questID and questID ~= 0 then\n"
-        "        CURRENT_MAP_QUESTS[questID] = i\n"
-        "      end\n"
-        "    end\n"
-        // Nothing matched, so the question could not be answered rather than
-        // answered with none. A quest sits under the zone its query response
-        // named, and until that lands it sits under Miscellaneous - which
-        // matches no zone, so a log of quests the server has not described yet
-        // filters down to an empty tracker. The panel then hides its own
-        // header and disables the button that would expand it, which reads as
-        // three faults: quests not being tracked, a collapsed panel, and a
-        // dead button. They are one.
-        //
-        // Showing a quest from the wrong zone is a smaller wrong than showing
-        // none, so an empty match falls back to every quest in the log.
-        "    if not next(CURRENT_MAP_QUESTS) then\n"
-        "      for i = 1, GetNumQuestLogEntries() do\n"
-        "        local _, _, _, _, isHeader, _, _, _, questID = GetQuestLogTitle(i)\n"
-        "        if not isHeader and questID and questID ~= 0 then\n"
-        "          CURRENT_MAP_QUESTS[questID] = i\n"
-        "        end\n"
-        "      end\n"
-        "    end\n"
-        "  end\n"
-        "end\n");
-
-    // The browse tab's column headers, which sort nothing on a single page.
-    //
-    // Clicking one calls AuctionFrameBrowse_Search rather than
-    // SortAuctionApplySort - the browse list is meant to be reordered by the
-    // realm and re-sent, and the ordering does travel with the query. But
-    // AzerothCore only sorts when the result runs past one page, so a search
-    // returning fifty rows or fewer comes back in the order the realm walked
-    // its map however the headers are clicked, and every click looked inert.
-    //
-    // Sorted here instead, immediately before the rows are drawn. The keys are
-    // the ones the header click already set, the sort is stable, and a page the
-    // realm ordered is left as it is - so this corrects the case the realm
-    // skipped and changes nothing in the case it did not.
-    //
-    // Wrapped rather than replaced: the body of that function is FrameXML's and
-    // this has no business being a copy of it.
-    //
-    // On ADDON_LOADED, because Blizzard_AuctionUI is load-on-demand and none of
-    // its functions exist until the player talks to an auctioneer - a wrapper
-    // written now would find nothing to wrap and fail quietly.
-    luaEngine_.executeString(
-        "do\n"
-        "  local f = CreateFrame('Frame')\n"
-        "  f:RegisterEvent('ADDON_LOADED')\n"
-        "  f:SetScript('OnEvent', function(self, event, name)\n"
-        "    if name ~= 'Blizzard_AuctionUI' then return end\n"
-        "    self:UnregisterEvent('ADDON_LOADED')\n"
-        "    if not AuctionFrameBrowse_Update or not SortAuctionApplySort then return end\n"
-        "    local inner = AuctionFrameBrowse_Update\n"
-        "    AuctionFrameBrowse_Update = function(...)\n"
-        "      SortAuctionApplySort('list')\n"
-        "      return inner(...)\n"
-        "    end\n"
-        "  end)\n"
         "end\n");
 
     // Let the bag windows, the character sheet and the PvP panels be dragged
@@ -1313,7 +1425,7 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
     // The matching is the client's, not this script's: the panel identifies a
     // service by its position in the list, and every one of the bindings that
     // takes a service index has to agree about which service index 3 is. So the
-    // box hands the text to SetTrainerServiceSearch and the list it filters is
+    // box hands the text to WoweeSetTrainerSearch and the list it filters is
     // the one GetNumTrainerServices already counts - see shownTrainerServices,
     // where the search and the type filters meet.
     //
@@ -1331,7 +1443,7 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
         "    if not ClassTrainerFrame or not ClassTrainerFrameFilterDropDown then return end\n"
         // Without the binding there is nothing to search with, and a box that
         // filters nothing is worse than no box.
-        "    if not SetTrainerServiceSearch then return end\n"
+        "    if not WoweeSetTrainerSearch then return end\n"
         "    local box = CreateFrame('EditBox', 'ClassTrainerFrameSearchBox',\n"
         "                            ClassTrainerFrame, 'InputBoxTemplate')\n"
         "    box:SetWidth(104)\n"
@@ -1352,7 +1464,7 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
         "      end\n"
         "    end\n"
         "    local function apply(self)\n"
-        "      SetTrainerServiceSearch(self:GetText() or '')\n"
+        "      WoweeSetTrainerSearch(self:GetText() or '')\n"
         "      hinting()\n"
         "    end\n"
         // Both, because they are not the same event here: typing raises
@@ -1374,7 +1486,7 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
         // hid would look like rows he does not teach.
         "    hooksecurefunc('ClassTrainerFrame_Show', function()\n"
         "      if (box:GetText() or '') ~= '' then box:SetText('') end\n"
-        "      SetTrainerServiceSearch('')\n"
+        "      WoweeSetTrainerSearch('')\n"
         "      hinting()\n"
         "    end)\n"
         "    hinting()\n"
@@ -1399,18 +1511,24 @@ bool AddonManager::loadXmlFile(const std::string& path, int depth) {
         return false;
     }
 
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        lastXmlError_ = "not on disk";
-        LOG_WARNING("AddonManager: XML not found: ", path);
-        return false;
+    // Read ahead while the player logged in (interface_prefetch.hpp), or
+    // from disk.
+    std::string text;
+    if (!interface_prefetch::take(path, text)) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            lastXmlError_ = "not on disk";
+            LOG_WARNING("AddonManager: XML not found: ", path);
+            return false;
+        }
+        std::stringstream buffer;
+        buffer << in.rdbuf();
+        text = buffer.str();
     }
-    std::stringstream buffer;
-    buffer << in.rdbuf();
 
     ui::XmlNode root;
     std::string error;
-    if (!ui::parseXml(buffer.str(), root, error)) {
+    if (!ui::parseXml(text, root, error)) {
         lastXmlError_ = "XML parse: " + error;
         LOG_ERROR("AddonManager: ", path, ": ", error);
         return false;
@@ -1484,12 +1602,22 @@ bool AddonManager::loadXmlFile(const std::string& path, int depth) {
         return dir / name;
     };
 
-    // Order matters and is not the order the emitter reports things in. Includes
-    // carry the templates a file inherits from, and scripts define the functions
-    // its handlers name, so both have to be in place before any frame is built.
-    // A file is only as loadable as what it pulls in, so the reason kept here is
-    // the first real one - the include or script that actually broke - rather
-    // than the name of whichever file happened to reference it.
+    // In document order, as the client reads a <Ui> file: what an <Include>
+    // or <Script> names is loaded when the reader reaches that element, after
+    // the frames and templates above it and before the ones below. Includes
+    // carry the templates a file inherits from and scripts the functions its
+    // handlers name, and Blizzard's files put both ahead of the frames that
+    // use them - but not always ahead of the templates the scripts use.
+    // SecureTemplates.xml declares SecureFrameTemplate and then runs
+    // SecureStateDriver.lua and SecureHoverDriver.lua, each of which builds its
+    // manager frame from that template at load. Loading every file before any
+    // frame ran them against a template not yet declared: "CreateFrame:
+    // template 'SecureFrameTemplate' is not defined" on every start, and both
+    // managers built without it.
+    //
+    // A file is only as loadable as what it pulls in, so the reason kept here
+    // is the first real one - the include or script that actually broke -
+    // rather than the name of whichever file happened to reference it.
     // Which element named the file does not decide how to read it - the
     // extension does.
     //
@@ -1504,7 +1632,7 @@ bool AddonManager::loadXmlFile(const std::string& path, int depth) {
                (name.compare(name.size() - 4, 4, ".lua") == 0 ||
                 name.compare(name.size() - 4, 4, ".LUA") == 0);
     };
-    for (const auto& inc : emitted.includeFiles) {
+    const auto loadInclude = [&](const std::string& inc) {
         const bool loaded = isLua(inc)
             ? luaEngine_.executeFile(sibling(inc).string())
             : loadXmlFile(sibling(inc).string(), depth + 1);
@@ -1515,8 +1643,8 @@ bool AddonManager::loadXmlFile(const std::string& path, int depth) {
             }
             ok = false;
         }
-    }
-    for (const auto& script : emitted.scriptFiles) {
+    };
+    const auto loadScript = [&](const std::string& script) {
         // A file the manifest names and the package does not ship is not a
         // failure. Addons carry these routinely - Bagnon's config lists seven
         // localisations and ships five, and a widget it no longer has - and
@@ -1530,7 +1658,7 @@ bool AddonManager::loadXmlFile(const std::string& path, int depth) {
         if (!fs::exists(sibling(script))) {
             LOG_WARNING("AddonManager: ", path, " names ", script,
                         ", which this addon does not ship - skipped");
-            continue;
+            return;
         }
         // And the other way round, for the same reason.
         const bool loaded = isLua(script)
@@ -1544,146 +1672,136 @@ bool AddonManager::loadXmlFile(const std::string& path, int depth) {
             LOG_ERROR("AddonManager: ", path, " referenced ", script, " which failed");
             ok = false;
         }
-    }
-    if (!emitted.lua.empty()) {
-        if (!luaEngine_.executeString(emitted.lua)) {
-            if (ok) lastXmlError_ = "frames: " + luaEngine_.lastError();
-            LOG_ERROR("AddonManager: frames from ", path, " failed to build");
-            ok = false;
-        } else {
-            LOG_INFO("AddonManager: built frames from ", path);
-        }
+    };
+
+    const bool built = luaEngine_.buildElements(emitted, fs::path(path).filename().string(), [&](const auto& at) {
+        if (at.include) loadInclude(at.file);
+        else loadScript(at.file);
+    });
+    if (!built) {
+        if (ok) lastXmlError_ = "frames: " + luaEngine_.lastError();
+        LOG_ERROR("AddonManager: not all of ", path, " could be built");
+        ok = false;
+    } else if (!emitted.lua.empty()) {
+        LOG_INFO("AddonManager: built frames from ", path);
     }
     return ok;
 }
 
+/// What an addon's code is tainted by: its own name, unless it is one of
+/// Blizzard's.
+///
+/// The client decides by signature. The signatures live in the game's archives
+/// and do not survive extraction, so here the name stands in for them: Blizzard
+/// ships its own interface addons as Blizzard_*, and only those are signed. This
+/// client's own, which replaces the bag functions the bars read, is as little an
+/// addon's (addonIsTheClients): tainted, it took the running code of every
+/// vehicle and every bar with it, which FrameXML sets up in combat.
+static int addonTaint(const TocFile& addon, bool fromPlayersFolder) {
+    return addonIsTheClients(addon.addonName, fromPlayersFolder) ? 0 : taint::intern(addon.addonName);
+}
+
 bool AddonManager::loadAddon(const TocFile& addon) {
-    // Load SavedVariables before addon code (so globals are available at load time)
-    auto savedVars = addon.getSavedVariables();
-    if (!savedVars.empty()) {
-        std::string svPath = getSavedVariablesPath(addon);
-        luaEngine_.loadSavedVariables(svPath);
-        LOG_DEBUG("AddonManager: loaded saved variables for '", addon.addonName, "'");
-    }
-    // Load per-character SavedVariables
-    auto savedVarsPC = addon.getSavedVariablesPerCharacter();
-    if (!savedVarsPC.empty()) {
-        std::string svpcPath = getSavedVariablesPerCharacterPath(addon);
-        if (!svpcPath.empty()) {
-            luaEngine_.loadSavedVariables(svpcPath);
-            LOG_DEBUG("AddonManager: loaded per-character saved variables for '", addon.addonName, "'");
-        }
-    }
-
+    // Everything the addon's files do runs under its taint, and so does every
+    // object they make - its saved variables included. ADDON_LOADED goes out
+    // after, secure again.
     bool success = true;
-    for (const auto& filename : addon.files) {
-        std::string lower = filename;
-        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    {
+        const bool clientAddon = isClientAddon(addon.basePath);
+        const int loadTaint = addonTaint(addon, clientAddon);
+        taint::Scope scope(loadTaint, loadTaint);
+        const LuaEngine::AddonFiles files(luaEngine_, addon.addonName);
+        for (const auto& filename : addon.files) {
+            std::string lower = filename;
+            for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
-        // Through resolvePath, because a .toc names its files the way Blizzard
-        // wrote them - Blizzard_TalentUI.xml - and this install has them in
-        // lower case. Concatenating the two finds nothing on a case-sensitive
-        // filesystem, which is every one of the Blizzard load-on-demand addons.
-        const fs::path resolved = resolvePath(fs::path(addon.basePath), filename);
-        const std::string fullPath =
-            resolved.empty() ? (addon.basePath + "/" + filename) : resolved.string();
+            // Through resolvePath, because a .toc names its files the way Blizzard
+            // wrote them - Blizzard_TalentUI.xml - and this install has them in
+            // lower case. Concatenating the two finds nothing on a case-sensitive
+            // filesystem, which is every one of the Blizzard load-on-demand addons.
+            const fs::path resolved = resolvePath(fs::path(addon.basePath), filename);
+            const std::string fullPath =
+                resolved.empty() ? (addon.basePath + "/" + filename) : resolved.string();
 
-        if (lower.size() >= 4 && lower.substr(lower.size() - 4) == ".lua") {
-            if (!luaEngine_.executeFile(fullPath)) {
-                LOG_ERROR("AddonManager: '", addon.addonName, "' failed on ", filename);
-                success = false;
-            } else {
-                LOG_INFO("AddonManager: ran ", addon.addonName, "/", filename);
+            if (lower.size() >= 4 && lower.substr(lower.size() - 4) == ".lua") {
+                if (!luaEngine_.executeFile(fullPath)) {
+                    LOG_ERROR("AddonManager: '", addon.addonName, "' failed on ", filename);
+                    success = false;
+                } else {
+                    LOG_INFO("AddonManager: ran ", addon.addonName, "/", filename);
+                }
+            } else if (lower.size() >= 4 && lower.substr(lower.size() - 4) == ".xml") {
+                if (!loadXmlFile(fullPath, 0)) success = false;
             }
-        } else if (lower.size() >= 4 && lower.substr(lower.size() - 4) == ".xml") {
-            if (!loadXmlFile(fullPath, 0)) success = false;
         }
+        // Its key bindings.
+        if (const fs::path bindings = resolveChild(fs::path(addon.basePath), "Bindings.xml");
+            !bindings.empty() && !loadXmlFile(bindings.string(), 0))
+            LOG_WARNING("AddonManager: could not read the key bindings of ", addon.addonName, ": ", lastXmlError_);
+        // What it saved, over what its files set: the account's, then the
+        // character's, copied from where it was kept before when missing or newer
+        // there. Like the client's loader, which runs both files when they exist,
+        // whatever the .toc declares.
+        copySavedVariables(addon);
+        for (const bool perCharacter : {false, true})
+            if (const std::string path = savedVariablesPath(addon, perCharacter); !path.empty())
+                luaEngine_.loadSavedVariables(path);
     }
-
-    // Fire ADDON_LOADED event after all addon files are executed
-    // This is the standard WoW pattern for addon initialization
-    if (success) {
-        if (addon.addonName == "Blizzard_BindingUI" && !luaEngine_.executeString(kBindingDeviceEditor)) {
-            LOG_WARNING("Binding device selector did not install: ", luaEngine_.lastError());
-        }
-        luaEngine_.fireEvent("ADDON_LOADED", {addon.addonName});
-    }
+    finishedAddons_.insert(lowered(addon.addonName));
+    // Whatever became of its files.
+    luaEngine_.fireEvent("ADDON_LOADED", {addon.addonName});
     return success;
 }
 
-namespace {
-std::string lowered(std::string v) {
-    for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return v;
+const TocFile* AddonManager::findAddon(const std::string& name) const {
+    const std::string key = lowered(name);
+    for (const auto* list : {&addons_, &lodAddons_})
+        for (const TocFile& addon : *list)
+            if (lowered(addon.addonName) == key) return &addon;
+    return nullptr;
 }
-}  // namespace
 
-bool AddonManager::isAddOnLoadedByName(const std::string& name) const {
-    return lodLoaded_.count(lowered(name)) != 0;
+bool AddonManager::isAddOnLoadedByName(const std::string& name) const { return loadedAddons_.count(lowered(name)) != 0; }
+
+bool AddonManager::isAddOnFinishedByName(const std::string& name) const {
+    return finishedAddons_.count(lowered(name)) != 0;
+}
+
+std::string AddonManager::addOnRefusal(const std::string& name) {
+    LoadWorld world(*this);
+    return addon_load::refusal(world, name, true);
 }
 
 bool AddonManager::loadAddOnByName(const std::string& name, std::string& reason) {
-    const std::string key = lowered(name);
     // Already loaded is success, not an error: FrameXML calls LoadAddOn every
     // time a panel is opened and only checks the first return.
-    if (lodLoaded_.count(key)) { reason.clear(); return true; }
-
-    const TocFile* found = nullptr;
-    for (const TocFile& a : lodAddons_) {
-        if (lowered(a.addonName) == key) { found = &a; break; }
-    }
-    if (!found) {
-        // Not on the on-demand list is not the same as not present. An addon
-        // whose .toc omits LoadOnDemand is loaded at startup instead, and
-        // FrameXML still asks for it by name: uiparent.lua calls
-        // UIParentLoadAddOn("Blizzard_TokenUI"), whose .toc has no such line,
-        // and that reported MISSING for an addon already running - raising the
-        // "Couldn't load" popup over a UI that was working.
-        for (const TocFile& a : addons_) {
-            if (lowered(a.addonName) != key) continue;
-            if (!isAddonEnabled(a.addonName)) { reason = "DISABLED"; return false; }
-            // Only once the startup pass has actually run it. Before that it is
-            // listed but not loaded, and saying otherwise would have the caller
-            // use frames that do not exist yet.
-            if (addonsLoaded_) { reason.clear(); return true; }
-            break;
-        }
-        reason = "MISSING";
-        return false;
-    }
-    if (!isAddonEnabled(found->addonName)) { reason = "DISABLED"; return false; }
-
-    // Recorded before loading, not after: the addon's own files run during
-    // this call and one of them may call LoadAddOn on the same name, which
-    // would otherwise recurse until the stack gave out.
-    lodLoaded_.insert(key);
-    LOG_INFO("AddonManager: loading on demand: ", found->addonName);
-    if (!loadAddon(*found)) {
-        // CORRUPT, not a token of our own. UIParentLoadAddOn builds a
-        // global name out of whatever comes back - _G["ADDON_"..reason] -
-        // and hands it to format, so a reason globalstrings does not have
-        // makes the report raise instead of reporting. See lua_LoadAddOn,
-        // which will not let an unknown one through either.
-        reason = "CORRUPT";
-        LOG_WARNING("AddonManager: '", found->addonName, "' failed to load on demand");
-        // Left in the loaded set deliberately. A half-run addon has already
-        // built frames and set globals, and running its files a second time
-        // would build them again - the duplicate-frame problem the scan goes
-        // out of its way to avoid.
-        return false;
-    }
-    // What it draws is on screen from here, which for some of them is a second
-    // copy of something this client is already drawing.
-    ui::frameXmlNoteAddOnLoaded(found->addonName);
-    return true;
+    reason.clear();
+    LoadWorld world(*this);
+    if (addon_load::load(world, name, true)) return true;
+    reason = addon_load::refusal(world, name, true);
+    if (reason.empty()) reason = "UNKNOWN_ERROR";
+    return false;
 }
 
 bool AddonManager::runScript(const std::string& code) {
-    return luaEngine_.executeString(code);
+    // What the player typed after /run or /script: SlashCmdList.SCRIPT hands it
+    // to RunScript, which runs it under the /run taint, so anything protected
+    // it reaches is MACRO_ACTION_FORBIDDEN.
+    //
+    // Typed and sent with Enter, so inside the hardware event the chat box's
+    // OnEnterPressed is run in - what lets a typed /run do what a click could.
+    if (!luaEngine_.isInitialized() || !mcp::gate::luaAllowed()) return false;
+    taint::HardwareEvent hardware;
+    luaEngine_.runScriptAs(code, taint::macro());
+    return true;
 }
 
 void AddonManager::runInterfaceCommand(const std::string& lua) {
     if (lua.empty()) return;
+    // The client acting through its own interface - opening a panel off a
+    // key, a click on a native button - which is Blizzard's code and secure
+    // whatever was running last, as the client's own calls into Lua are.
+    taint::Scope secure(0);
     if (!luaEngine_.executeString(lua)) {
         LOG_WARNING("interface command failed: ", lua);
     }
@@ -1691,11 +1809,22 @@ void AddonManager::runInterfaceCommand(const std::string& lua) {
 
 bool AddonManager::interfaceCommandBoolean(const std::string& expression) {
     if (expression.empty()) return false;
+    taint::Scope secure(0);   // as runInterfaceCommand
     return luaEngine_.evaluateBoolean(expression);
 }
 
 void AddonManager::fireEvent(const std::string& event, const std::vector<std::string>& args) {
     luaEngine_.fireEvent(event, args);
+}
+
+void AddonManager::fireEventValues(const std::string& event,
+                                   const std::vector<game::combat_log::Arg>& args) {
+    luaEngine_.fireEventValues(event, args);
+}
+
+void AddonManager::fireCombatLogEvent(const std::vector<game::combat_log::Arg>& args, bool filtered) {
+    if (filtered) luaEngine_.fireEventValues("COMBAT_LOG_EVENT", args);
+    luaEngine_.fireEventValues("COMBAT_LOG_EVENT_UNFILTERED", args);
 }
 
 void AddonManager::update(float deltaTime) {
@@ -1709,27 +1838,55 @@ void AddonManager::saveAllSavedVariables() {
     // the way out of the process would write every one of those files from a
     // state that never loaded them.
     if (!addonsLoaded_) return;
-    for (const auto& addon : addons_) {
-        auto savedVars = addon.getSavedVariables();
-        if (!savedVars.empty()) {
-            std::string svPath = getSavedVariablesPath(addon);
-            luaEngine_.saveSavedVariables(svPath, savedVars);
-        }
-        auto savedVarsPC = addon.getSavedVariablesPerCharacter();
-        if (!savedVarsPC.empty()) {
-            std::string svpcPath = getSavedVariablesPerCharacterPath(addon);
-            if (!svpcPath.empty()) {
-                luaEngine_.saveSavedVariables(svpcPath, savedVarsPC);
+    // The globals Blizzard's scripts registered, account-wide and for the
+    // character, and the two lists emptied as the client does.
+    for (const bool perCharacter : {false, true}) {
+        auto& names = luaEngine_.registeredForSave(perCharacter);
+        const std::string path = blizzardSavedVariablesPath(perCharacter);
+        if (!path.empty()) luaEngine_.saveSavedVariables(path, names);
+        names.clear();
+    }
+    // Where the player put their frames, as layout-local.txt.
+    if (const std::string path = layoutCachePath(); !path.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+        std::ofstream out(path, std::ios::trunc);
+        if (out) out << luaEngine_.layoutCacheText();
+    }
+    // The chat colour table, as chat-cache.txt's COLORS section, after the
+    // Guild Recruitment option's line that the client writes first.
+    if (const std::string path = chatCachePath(); !path.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+        std::ofstream out(path, std::ios::trunc);
+        auto* chat = gameHandler_ ? gameHandler_->getChatHandler() : nullptr;
+        if (out && chat) out << guildRecruitmentCacheLine(chat->guildRecruitmentOption());
+        if (out) out << chatColorTable().serialize();
+    }
+    // Of every addon that has been loaded, those on demand too: of one that was not, what
+    // its file holds stays.
+    for (const auto* list : {&addons_, &lodAddons_}) {
+        for (const TocFile& addon : *list) {
+            if (!finishedAddons_.count(lowered(addon.addonName))) continue;
+            for (const bool perCharacter : {false, true}) {
+                const auto names = perCharacter ? addon.getSavedVariablesPerCharacter() : addon.getSavedVariables();
+                if (names.empty()) continue;
+                if (const std::string path = savedVariablesPath(addon, perCharacter); !path.empty())
+                    luaEngine_.saveSavedVariables(path, names);
             }
         }
     }
 }
 
 bool AddonManager::unloadAll() {
+    ui::frameXmlInterfaceUnloaded();
     saveAllSavedVariables();
+    // The world UI's teardown is where the client writes AddOns.txt.
+    saveEnabledState();
     addons_.clear();
     lodAddons_.clear();
-    lodLoaded_.clear();
+    loadedAddons_.clear();
+    finishedAddons_.clear();
     addonsLoaded_ = false;
     // Closing the state is what disposes of the interface: the widget tree
     // goes down with it, so the frames FrameXML built are gone rather than
@@ -1750,6 +1907,88 @@ bool AddonManager::unloadAll() {
     return true;
 }
 
+void AddonManager::readBindingsAndMacros() {
+    // The client reads the default keys and asks for account data 2 and 3,
+    // whose answers take the character's own set or the account's; then the
+    // client ask for 4 and 5, each answer reading its macros and saying
+    // UPDATE_MACROS. WoWee holds the macros already; the two events are what
+    // the interface hears of them.
+    if (lua_State* L = luaEngine_.getState()) beginBindings(L, characterBindingsPath());
+    fireEvent("UPDATE_MACROS");
+    fireEvent("UPDATE_MACROS");
+}
+
+void AddonManager::readChatCache() {
+    // The colour of every kind of chat message, and whether its names are
+    // coloured by class: the client's chat colour table, read from this
+    // character's chat-cache COLORS section over the defaults, and told to the
+    // interface one UPDATE_CHAT_COLOR and one UPDATE_CHAT_COLOR_NAME_BY_CLASS
+    // per type and channel.
+    //
+    // chatframe.lua builds ChatTypeInfo with no colour at all and fills it
+    // from these events, so without them every line of chat draws white. An
+    // addon that registers for them in its OnLoad (a chat addon's own type
+    // table) hears them too, as it does in the client; said at FrameXML's load,
+    // before any addon, it heard none.
+    //
+    // Fired straight into the interface rather than through the game
+    // handler, which drops events until world entry.
+    //
+    // Three decimals, because an event argument is only read back as a number
+    // when it is short.
+    {
+        ChatColorTable& table = chatColorTable();
+        table.setDefaults();
+        if (const std::string path = chatCachePath(); !path.empty()) {
+            std::ifstream in(path);
+            if (in) {
+                std::stringstream text;
+                text << in.rdbuf();
+                table.parse(text.str());
+                // And the Guild Recruitment option kept with it.
+                if (const auto on = guildRecruitmentCacheOption(text.str()))
+                    if (auto* chat = gameHandler_ ? gameHandler_->getChatHandler() : nullptr)
+                        chat->guildRecruitmentCacheRead(*on);
+            }
+        }
+        char r[16], g[16], b[16];
+        for (const auto& c : table.entries()) {
+            std::snprintf(r, sizeof(r), "%.3f", c.r / 255.0);
+            std::snprintf(g, sizeof(g), "%.3f", c.g / 255.0);
+            std::snprintf(b, sizeof(b), "%.3f", c.b / 255.0);
+            luaEngine_.fireEvent("UPDATE_CHAT_COLOR", {c.name, r, g, b});
+            luaEngine_.fireEvent("UPDATE_CHAT_COLOR_NAME_BY_CLASS",
+                                 {c.name, c.nameByClass ? "1" : game::kEventNil});
+        }
+    }
+
+    // Whether that landed. chatframe.lua sets every ChatTypeInfo entry to white
+    // at file scope and the colours only arrive from here, so if this says
+    // GUILD is still 1,1,1 the seeding did not reach the table - and every line
+    // of chat draws the same colour with nothing else to show for it. Only
+    // with FrameXML loaded: without it there is no ChatTypeInfo to ask.
+    if (lua_State* L = luaEngine_.getState()) {
+        lua_getglobal(L, "ChatTypeInfo");
+        if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "GUILD");
+            if (lua_istable(L, -1)) {
+                lua_getfield(L, -1, "r"); const double r = lua_tonumber(L, -1); lua_pop(L, 1);
+                lua_getfield(L, -1, "g"); const double g = lua_tonumber(L, -1); lua_pop(L, 1);
+                lua_getfield(L, -1, "b"); const double b = lua_tonumber(L, -1); lua_pop(L, 1);
+                if (r > 0.9 && g > 0.9 && b > 0.9) {
+                    LOG_WARNING("Chat colours did not take: GUILD is still ",
+                                r, ",", g, ",", b, " - every kind of chat "
+                                "message will draw the same colour");
+                }
+            } else {
+                LOG_WARNING("Chat colours: ChatTypeInfo has no GUILD entry");
+            }
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+    }
+}
+
 bool AddonManager::reload() {
     LOG_INFO("AddonManager: reloading all addons...");
     if (!unloadAll()) {
@@ -1763,8 +2002,14 @@ bool AddonManager::reload() {
     return true;
 }
 
+void AddonManager::reapplyStoredCVars() {
+    if (lua_State* L = luaEngine_.getState()) applyStoredCVarSideEffects(L);
+}
+
 void AddonManager::shutdown() {
+    interface_prefetch::stop();
     saveAllSavedVariables();
+    saveEnabledState();
     addons_.clear();
     luaEngine_.shutdown();
 }

@@ -2,46 +2,50 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <unordered_map>
+#include <vector>
+#include <random>
 #include <glm/vec3.hpp>
+#include "audio/zone_ambience.hpp"
+#include "audio/zone_music.hpp"
 
 namespace wowee {
-namespace pipeline { class AssetManager; }
-namespace game { class ZoneManager; }
+namespace pipeline { class AssetManager; class DBCFile; }
 namespace audio {
 
 class MusicManager;
 class FootstepManager;
-class ActivitySoundManager;
-class MountSoundManager;
 class NpcVoiceManager;
 class PlayerVoiceManager;
 class AmbientSoundManager;
 class UiSoundManager;
 class CombatSoundManager;
-class SpellSoundManager;
-class MovementSoundManager;
 
 /// Flat context passed from Renderer into updateZoneAudio() each frame.
 /// All values are pre-queried so AudioCoordinator needs no rendering pointers.
 struct ZoneAudioContext {
     float deltaTime = 0.0f;
-    glm::vec3 cameraPosition{0.0f};
-    bool isSwimming = false;
-    bool insideWmo = false;
-    uint32_t insideWmoId = 0;
-    // Visual weather state for ambient audio sync
-    int weatherType = 0;      // 0=none, 1=rain, 2=snow, 3=storm
-    float weatherIntensity = 0.0f;
-    // Visible sky clock after zone ambience overrides (hours in [0, 24)).
+    // The game clock (hours in [0, 24)): the sound day.
     float gameTimeHours = 12.0f;
-    // Terrain tile for offline zone lookup
-    int tileX = 0, tileY = 0;
-    bool hasTile = false;
-    // Server-authoritative zone (from SMSG_INIT_WORLD_STATES); 0 = offline
-    uint32_t serverZoneId = 0;
-    // Zone manager pointer (for zone info and music queries)
-    game::ZoneManager* zoneManager = nullptr;
+    // Where the player is for the ambience, none until known.
+    std::optional<zone_ambience::Place> place;
+    glm::vec3 playerPosition{0.0f};
+    // The Weather.dbc row SMSG_WEATHER last named, and a count of them.
+    uint32_t weatherId = 0;
+    uint32_t weatherSerial = 0;
+    // The liquid the camera is in, 0 for none.
+    uint32_t cameraLiquidType = 0;
+    // The liquid cells about a point.
+    zone_ambience::LiquidQuery liquidQuery;
+    // The world states the server has sent.
+    const std::unordered_map<uint32_t, uint32_t>* worldStates = nullptr;
+    // The screen effect's SoundAmbience and ZoneMusic rows, 0 for none
+    // (ScreenEffect.dbc +0x20).
+    uint32_t screenEffectAmbienceId = 0;
+    uint32_t screenEffectZoneMusicId = 0;
+    pipeline::AssetManager* assetManager = nullptr;
 };
 
 /// Coordinates all audio subsystems.
@@ -49,10 +53,6 @@ struct ZoneAudioContext {
 /// Owned by Application; Renderer and UI components access through Application.
 class AudioCoordinator {
 public:
-    /// Loop Music, from the audio options. Takes effect on the next
-    /// track; a track already running is not restarted to obey it.
-    void setZoneMusicLooping(bool loop);
-
     AudioCoordinator();
     ~AudioCoordinator();
 
@@ -64,55 +64,107 @@ public:
     /// Shutdown all audio managers and engine.
     void shutdown();
 
-    /// Per-frame zone detection, music transitions, and ambient weather sync.
+    /// The world unloads - a logout, the client quitting from the world - or a
+    /// loading screen ends: a map change (SMSG_NEW_WORLD), a teleport of more
+    /// than 150 yards on the same map, or a far clip raised by more than 10
+    /// yards. An instance difficulty changed
+    /// (SMSG_CHANGEPLAYER_DIFFICULTY_RESULT 9) does it too.
+    ///
+    /// What the client's unload stops: the music channel's two tracks at once,
+    /// with SMSG_PLAY_MUSIC's slot emptied and the silence between tracks
+    /// ended, and the ambience's channels. The place they were for is forgotten
+    /// too, so the next world fills the slots afresh.
+    void leaveWorld();
+    /// The client alone: the music channel's tracks at once, SMSG_PLAY_MUSIC's
+    /// slot emptied, the script's music over half a second, the silence between
+    /// tracks over - as a cinematic's sounds start.
+    void stopMusicChannel();
+    /// Entering the world from the character screen: every intro may play again
+    /// at once.
+    void forgetIntroMusic();
+
+    /// SMSG_PLAY_MUSIC: the sound goes to the music's slot 3, above the zone's,
+    /// until it ends.
+    void playServerMusic(uint32_t soundId);
+    /// The script's PlayMusic: unless Sound_EnableMusic is off, the file loops
+    /// on its own track; once it plays the zone music falls over its own fall
+    /// and none starts until StopMusic.
+    void playScriptMusic(const std::string& path);
+    /// StopMusic: the script's file falls over half a second and the zone music
+    /// may start again.
+    void stopScriptMusic();
+    [[nodiscard]] bool scriptMusicPlaying() const { return scriptMusic_.held; }
+    /// Whether a cinematic keeps the zone music from starting - set each frame
+    /// by the cinematic's player.
+    void setCinematicHoldsMusic(bool held) { cinematicHoldsMusic_ = held; }
+    /// Sound_EnableMusic: off stops the music at once as the unload does, and
+    /// the script's as StopMusic does; the slots pick nothing while it is off.
+    void setMusicEnabled(bool enabled);
+    /// Sound_ZoneMusicNoDelay, the options' Loop Music: no silence between the
+    /// zone's tracks.
+    void setZoneMusicNoDelay(bool noDelay) { musicNoDelay_ = noDelay; }
+
+    /// Per-frame sound slots: the ambience and the music.
     /// Called from Renderer::update() with a pre-filled context.
     void updateZoneAudio(const ZoneAudioContext& ctx);
-
-    [[nodiscard]] const std::string& getCurrentZoneName() const { return currentZoneName_; }
-    [[nodiscard]] uint32_t getCurrentZoneId() const { return currentZoneId_; }
-
-    /// Called when the "Enable WoWee Music" setting is turned off. If one of
-    /// the WoWee (file-based) tracks is currently playing, crossfade to a
-    /// stock track so the disable takes effect immediately instead of waiting
-    /// for the track to end.
-    void onOriginalSoundtrackDisabled(game::ZoneManager* zm);
 
     // Accessors for all audio managers (same interface as Renderer had)
     MusicManager* getMusicManager() { return musicManager_.get(); }
     FootstepManager* getFootstepManager() { return footstepManager_.get(); }
-    ActivitySoundManager* getActivitySoundManager() { return activitySoundManager_.get(); }
-    MountSoundManager* getMountSoundManager() { return mountSoundManager_.get(); }
     NpcVoiceManager* getNpcVoiceManager() { return npcVoiceManager_.get(); }
     PlayerVoiceManager* getPlayerVoiceManager() { return playerVoiceManager_.get(); }
     AmbientSoundManager* getAmbientSoundManager() { return ambientSoundManager_.get(); }
     UiSoundManager* getUiSoundManager() { return uiSoundManager_.get(); }
     CombatSoundManager* getCombatSoundManager() { return combatSoundManager_.get(); }
-    SpellSoundManager* getSpellSoundManager() { return spellSoundManager_.get(); }
-    MovementSoundManager* getMovementSoundManager() { return movementSoundManager_.get(); }
 
 private:
-    void playZoneMusic(const std::string& music);
+    /// The slots from the place, the world states, the weather, the camera's
+    /// liquid and the screen effect, and the ambience and the liquid's sound.
+    void updateAmbience(const ZoneAudioContext& ctx);
+    /// The music channel, once a frame, and the ends of its tracks.
+    void updateMusic(const ZoneAudioContext& ctx);
+    /// A music slot from a ZoneMusic row (-1 or 0 for none).
+    void setMusicSlotZoneMusic(int slot, int64_t zoneMusicId);
+    /// An intro slot from a ZoneIntroMusicTable row.
+    void setMusicSlotIntro(int slot, int64_t introId);
+    [[nodiscard]] zone_music::Context musicContext() const;
+    [[nodiscard]] uint64_t nowMs() const;
 
     std::unique_ptr<MusicManager> musicManager_;
     std::unique_ptr<FootstepManager> footstepManager_;
-    std::unique_ptr<ActivitySoundManager> activitySoundManager_;
-    std::unique_ptr<MountSoundManager> mountSoundManager_;
     std::unique_ptr<NpcVoiceManager> npcVoiceManager_;
     std::unique_ptr<PlayerVoiceManager> playerVoiceManager_;
     std::unique_ptr<AmbientSoundManager> ambientSoundManager_;
     std::unique_ptr<UiSoundManager> uiSoundManager_;
     std::unique_ptr<CombatSoundManager> combatSoundManager_;
-    std::unique_ptr<SpellSoundManager> spellSoundManager_;
-    std::unique_ptr<MovementSoundManager> movementSoundManager_;
 
     bool audioAvailable_ = false;
 
-    // Zone/music state - moved from Renderer
-    uint32_t currentZoneId_ = 0;
-    std::string currentZoneName_;
-    bool inTavern_ = false;
-    bool inBlacksmith_ = false;
-    float musicSwitchCooldown_ = 0.0f;
+    // What the slots were last filled from.
+    std::optional<zone_ambience::Place> ambiencePlace_;
+    std::optional<zone_ambience::WorldStateSound> worldStateRow_;
+    // The place's reverb presets (slot 0 and, under liquid, slot 9).
+    uint32_t placeReverb_ = 0;
+    uint32_t placeReverbUnderwater_ = 0;
+    std::shared_ptr<pipeline::DBCFile> soundProviderPrefs_;
+    bool soundProviderPrefsLoaded_ = false;
+    std::vector<zone_ambience::WorldStateSound> worldStateSounds_;
+    bool worldStateSoundsLoaded_ = false;
+    uint32_t weatherSerialSeen_ = 0;
+    uint32_t screenEffectAmbienceId_ = 0;
+    uint32_t screenEffectZoneMusicId_ = 0;
+
+    // The music's slots and what the pick reads besides.
+    zone_music::Slots musicSlots_{};
+    int musicTime_ = 0;
+    bool musicEnabled_ = true;       ///< Sound_EnableMusic
+    bool musicNoDelay_ = false;      ///< Sound_ZoneMusicNoDelay
+    zone_music::ScriptMusicHold scriptMusic_;
+    bool cinematicHoldsMusic_ = false;
+    uint64_t silenceUntil_ = 0;
+    pipeline::AssetManager* cachedAssets_ = nullptr;
+    std::unordered_map<int32_t, uint64_t> introDue_;
+    std::mt19937 musicRng_{std::random_device{}()};
 };
 
 } // namespace audio

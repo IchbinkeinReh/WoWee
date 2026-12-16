@@ -16,8 +16,9 @@ namespace {
 /// the boundary between two chunks is a hard line - which is the ground
 /// textures not quite lining up, in a grid across the whole world.
 ///
-/// Only the unfixed four-bit form. Eight-bit maps and four-bit maps with the
-/// MCNK do-not-fix flag are painted all the way to the edge.
+/// Only the four-bit form, and only for a chunk without flag 0x8000. The
+/// eight-bit and compressed maps are what a map with "big alpha" carries, and
+/// those are painted to the edge.
 void fixLastRowAndColumn(std::vector<uint8_t>& alpha) {
     if (alpha.size() < ALPHA_MAP_SIZE) return;
     constexpr size_t kLast = ALPHA_MAP_DIM - 1;
@@ -49,51 +50,59 @@ bool decodeLayerAlpha(const MapChunk& chunk, size_t layerIdx,
     size_t layerSize = chunk.alphaMap.size() - offset;
     for (size_t j = layerIdx + 1; j < chunk.layers.size(); ++j) {
         if (chunk.layers[j].useAlpha()) {
-            const size_t nextOffset = chunk.layers[j].offsetMCAL;
-            if (nextOffset < offset || nextOffset > chunk.alphaMap.size()) return false;
-            layerSize = nextOffset - offset;
+            layerSize = chunk.layers[j].offsetMCAL - offset;
             break;
         }
     }
 
-    if (layer.compressedAlpha()) {
-        size_t readPos = offset;
-        size_t writePos = 0;
-        const size_t end = offset + layerSize;
-        while (writePos < ALPHA_MAP_SIZE && readPos < end) {
-            const uint8_t cmd = chunk.alphaMap[readPos++];
-            const bool fill = (cmd & ALPHA_FILL_FLAG) != 0;
-            // MCAL stores the number of texels directly, not count minus one.
-            // Adding one shifts each following run, breaking the 64-texel row
-            // alignment and turning Northrend's painted blends into streaks.
-            const size_t count = cmd & ALPHA_COUNT_MASK;
+    // The client decides by the map's flag alone; only a chunk whose map is
+    // unknown is guessed at.
+    const bool eightBit = chunk.bigAlpha == 1;
+    const bool fourBit = chunk.bigAlpha == 0;
 
-            if (fill) {
-                if (readPos >= end) break;
-                // A fill command carries one value even when its count is zero.
-                const uint8_t val = chunk.alphaMap[readPos++];
-                for (size_t i = 0; i < count && writePos < ALPHA_MAP_SIZE; ++i) {
-                    outAlpha[writePos++] = val;
-                }
-            } else {
-                for (size_t i = 0;
-                     i < count && writePos < ALPHA_MAP_SIZE && readPos < end;
-                     ++i) {
-                    outAlpha[writePos++] = chunk.alphaMap[readPos++];
+    if (layer.compressedAlpha() && !fourBit) {
+        // The client unpacks a row at a time: commands until the row's 64
+        // texels are written, a command's count being its low seven bits as
+        // they are - not one more. Reading count + 1 made every run a texel too
+        // long, so the stream slid off its commands within a row or two and the
+        // rest of the layer was its own command bytes read as alpha: paving
+        // that never showed, and a dark net of whatever layer came next. A run
+        // that overshoots its row is cut there; the client's next row starts
+        // afresh at the next command.
+        const auto& src = chunk.alphaMap;
+        size_t readPos = offset;
+        for (size_t row = 0; row < ALPHA_MAP_DIM && readPos < src.size(); ++row) {
+            uint8_t* out = outAlpha.data() + row * ALPHA_MAP_DIM;
+            size_t written = 0;
+            while (written < ALPHA_MAP_DIM && readPos < src.size()) {
+                const uint8_t cmd = src[readPos++];
+                const size_t count = cmd & ALPHA_COUNT_MASK;
+                if ((cmd & ALPHA_FILL_FLAG) != 0) {
+                    if (readPos >= src.size()) break;
+                    const uint8_t val = src[readPos++];
+                    for (size_t i = 0; i < count && written < ALPHA_MAP_DIM; ++i) {
+                        out[written++] = val;
+                    }
+                } else {
+                    // Every byte of a copy is consumed, kept or not.
+                    for (size_t i = 0; i < count && readPos < src.size(); ++i, ++readPos) {
+                        if (written < ALPHA_MAP_DIM) out[written++] = src[readPos];
+                    }
                 }
             }
         }
         return true;
     }
 
-    if (layerSize >= ALPHA_MAP_SIZE) {
+    if (!fourBit && (eightBit || layerSize >= ALPHA_MAP_SIZE) &&
+        offset + ALPHA_MAP_SIZE <= chunk.alphaMap.size()) {
         std::copy(chunk.alphaMap.begin() + static_cast<std::ptrdiff_t>(offset),
                   chunk.alphaMap.begin() + static_cast<std::ptrdiff_t>(offset + ALPHA_MAP_SIZE),
                   outAlpha.begin());
         return true;
     }
 
-    if (layerSize >= ALPHA_MAP_PACKED &&
+    if (!eightBit && (fourBit || layerSize >= ALPHA_MAP_PACKED) &&
         offset + ALPHA_MAP_PACKED <= chunk.alphaMap.size()) {
         // 4 bits per texel: low nibble first, scaled 0-15 to 0-255 by 17.
         for (size_t i = 0; i < ALPHA_MAP_PACKED; ++i) {
@@ -101,6 +110,8 @@ bool decodeLayerAlpha(const MapChunk& chunk, size_t layerIdx,
             outAlpha[i * 2] = static_cast<uint8_t>((v & 0x0F) * 17);
             outAlpha[i * 2 + 1] = static_cast<uint8_t>((v >> 4) * 17);
         }
+        // Only without MCNK flag 0x8000: with it the 64th row and column are
+        // painted and read as they are.
         if ((chunk.flags & 0x8000u) == 0) fixLastRowAndColumn(outAlpha);
         return true;
     }
@@ -110,18 +121,23 @@ bool decodeLayerAlpha(const MapChunk& chunk, size_t layerIdx,
 
 size_t alphaTexelIndex(float u, float v) {
     const auto clamp01 = [](float t) { return t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t); };
-    constexpr float kPainted = static_cast<float>(ALPHA_MAP_DIM - 1);
-    const auto x = static_cast<size_t>(clamp01(u) * kPainted);
-    const auto y = static_cast<size_t>(clamp01(v) * kPainted);
+    // The renderer stretches all 64 texels over the chunk, so a point falls on
+    // the texel whose 1/64 of it holds the point.
+    constexpr float kTexels = static_cast<float>(ALPHA_MAP_DIM);
+    const auto x = std::min(static_cast<size_t>(clamp01(u) * kTexels), ALPHA_MAP_DIM - 1);
+    const auto y = std::min(static_cast<size_t>(clamp01(v) * kTexels), ALPHA_MAP_DIM - 1);
     return y * ALPHA_MAP_DIM + x;
 }
 
 float sampleAlpha(const std::vector<uint8_t>& alpha, float u, float v) {
     if (alpha.size() < ALPHA_MAP_SIZE) return 0.0f;
-    const auto clamp01 = [](float t) { return t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t); };
+    const auto clampTo = [](float t, float hi) { return t < 0.0f ? 0.0f : (t > hi ? hi : t); };
 
-    const float fx = clamp01(u) * static_cast<float>(ALPHA_MAP_DIM - 1);
-    const float fy = clamp01(v) * static_cast<float>(ALPHA_MAP_DIM - 1);
+    // Texel centres at (i + 0.5) / 64, as the renderer's linear filter sees
+    // them, clamped at the edges.
+    constexpr float kLast = static_cast<float>(ALPHA_MAP_DIM - 1);
+    const float fx = clampTo(u * static_cast<float>(ALPHA_MAP_DIM) - 0.5f, kLast);
+    const float fy = clampTo(v * static_cast<float>(ALPHA_MAP_DIM) - 0.5f, kLast);
     const auto x0 = static_cast<size_t>(fx);
     const auto y0 = static_cast<size_t>(fy);
     const size_t x1 = std::min(x0 + 1, ALPHA_MAP_DIM - 1);

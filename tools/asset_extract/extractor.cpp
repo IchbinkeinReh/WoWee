@@ -1,6 +1,7 @@
 #include "extractor.hpp"
 #include "path_mapper.hpp"
 #include "manifest_writer.hpp"
+#include "loose_movies.hpp"
 #include "open_format_emitter.hpp"
 
 #include <StormLib.h>
@@ -736,7 +737,10 @@ bool enumerateFilesImpl(const Extractor::Options& opts,
     // Enumerate from highest priority first so first-seen files win
     for (auto it = archives.rbegin(); it != archives.rend(); ++it) {
         HANDLE hMpq = nullptr;
-        if (!SFileOpenArchive(it->c_str(), 0, 0, &hMpq)) {
+        // Read-only: flags of 0 ask for write access too, and every archive of
+        // an install the user cannot write to - a shared folder, a mounted
+        // disc, Program Files - failed to open, extracting nothing.
+        if (!SFileOpenArchive(it->c_str(), 0, MPQ_OPEN_READ_ONLY, &hMpq)) {
             std::cerr << "  Failed to open: " << *it << "\n";
             continue;
         }
@@ -864,7 +868,7 @@ bool Extractor::run(const Options& opts) {
     std::vector<SharedArchive> sharedHandles;
     for (const auto& path : archives) {
         HANDLE h = nullptr;
-        if (SFileOpenArchive(path.c_str(), 0, 0, &h)) {
+        if (SFileOpenArchive(path.c_str(), 0, MPQ_OPEN_READ_ONLY, &h)) {
             if (!opts.listFile.empty()) {
                 SFileAddListFile(h, opts.listFile.c_str());
             }
@@ -1039,6 +1043,10 @@ bool Extractor::run(const Options& opts) {
                   << "    - Another program (WoW client, antivirus) has the MPQ files locked\n"
                   << "    - Too many threads for the OS file-handle limit (try --threads 1)\n"
                   << "  Re-run with --verbose for detailed diagnostics.\n";
+    }
+
+    for (auto& entry : copyLooseMovies(opts.mpqDir, opts.locale, effectiveOutputDir)) {
+        manifestEntries.push_back(std::move(entry));
     }
 
     // Merge with existing manifest so partial extractions don't nuke prior entries

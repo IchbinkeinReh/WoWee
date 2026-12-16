@@ -1,5 +1,6 @@
 #pragma once
 
+#include "game/world_text.hpp"
 #include <cstdint>
 #include <ctime>
 #include <string>
@@ -35,13 +36,11 @@ struct AuraSlot {
  * Action bar slot
  */
 struct ActionBarSlot {
-    enum Type : uint8_t { EMPTY = 0, SPELL = 1, ITEM = 2, MACRO = 3 };
+    /// EQUIPMENT_SET is the client's action 0x20000000 | set id.
+    enum Type : uint8_t { EMPTY = 0, SPELL = 1, ITEM = 2, MACRO = 3, EQUIPMENT_SET = 4 };
     Type type = EMPTY;
-    uint32_t id = 0;              // spellId, itemId, or macroId
-    float cooldownRemaining = 0.0f;
-    float cooldownTotal = 0.0f;
+    uint32_t id = 0;              // spellId, itemId, macroId, or equipment set id
 
-    [[nodiscard]] bool isReady() const { return cooldownRemaining <= 0.0f; }
     [[nodiscard]] bool isEmpty() const { return type == EMPTY; }
 };
 
@@ -53,7 +52,10 @@ struct CombatTextEntry {
         MELEE_DAMAGE, SPELL_DAMAGE, HEAL, MISS, DODGE, PARRY, BLOCK,
         EVADE, CRIT_DAMAGE, CRIT_HEAL, PERIODIC_DAMAGE, PERIODIC_HEAL, ENVIRONMENTAL,
         ENERGIZE, POWER_DRAIN, XP_GAIN, IMMUNE, ABSORB, RESIST, DEFLECT, REFLECT, PROC_TRIGGER,
-        DISPEL, STEAL, INTERRUPT, INSTAKILL, HONOR_GAIN, GLANCING, CRUSHING
+        DISPEL, STEAL, INTERRUPT, INSTAKILL, HONOR_GAIN, GLANCING, CRUSHING,
+        /// A line of world text the client builds itself - experience,
+        /// an honourable kill, threat, a mechanic - shown as `text`.
+        WORLD_TEXT
     };
     Type type;
     int32_t amount = 0;
@@ -63,10 +65,24 @@ struct CombatTextEntry {
     uint8_t powerType = 0;      // For ENERGIZE/POWER_DRAIN: 0=mana,1=rage,2=focus,3=energy,6=runicpower
     uint64_t srcGuid = 0;       // Source entity (attacker/caster)
     uint64_t dstGuid = 0;       // Destination entity (victim/target) - used for world-space positioning
-    float xSeed = 0.0f;         // Random horizontal offset seed (-1..1) to stagger overlapping text
+    std::string text;           // WORLD_TEXT: the line itself
+    uint8_t worldKind = 0;      // WORLD_TEXT: the client's kind (FloaterKind)
+    /// The kind it is drawn as: how it rises, fades, is sized and how long it
+    /// lives (game/world_text.hpp).
+    uint8_t kind = 0;
+    /// An honourable kill's victim's rank, for its badge.
+    uint32_t rank = 0;
+    /// The colour its maker gave it, 0xAARRGGBB; zero for its kind's own
+    /// (world_text::colourOf).
+    uint32_t colour = 0;
+    /// Where it stands, fixed as it is first drawn: render coordinates, in the frame of the player's transport when it stands on
+    /// one then (drawn in the frame of whichever it is on). A line the client would not have made - over the camera's unit in
+    /// first person, or a fifth over one unit - is `dropped` then.
+    mutable bool anchored = false;
+    mutable bool dropped = false;
+    mutable float anchor[3] = {0.0f, 0.0f, 0.0f};
 
-    static constexpr float LIFETIME = 2.5f;
-    [[nodiscard]] bool isExpired() const { return age >= LIFETIME; }
+    [[nodiscard]] bool isExpired() const { return world_text::expired(kind, static_cast<uint32_t>(age * 1000.0f)); }
 };
 
 /**
@@ -303,17 +319,65 @@ inline const char* getSpellCastResultString(uint8_t result, int powerType = -1) 
     }
 }
 
-// ── SpellEffect - SMSG_SPELLLOGEXECUTE effectType field ───────────────────
-// The servers' SpellEffects enum, the same numbers in every expansion. Only the
-// effects this client reads from the log.
+// ── SpellEffect - SMSG_SPELLLOGEXECUTE effectType field (3.3.5a) ──────────
+// Full WoW enum has 165 entries; only values used in the codebase or commonly
+// relevant are defined here. Values match SharedDefines.h SpellEffects enum,
+// and the client's table of what each one logs agrees: power drain and burn 8
+// and 62, interrupt 68, feed pet 101, the items 24, 59, 157.
 namespace SpellEffect {
-    constexpr uint32_t POWER_DRAIN               = 8;
-    constexpr uint32_t HEALTH_LEECH              = 9;
-    constexpr uint32_t CREATE_ITEM               = 24;
-    constexpr uint32_t POWER_BURN                = 62;
-    constexpr uint32_t INTERRUPT_CAST            = 68;
-    constexpr uint32_t FEED_PET                  = 101;
-    constexpr uint32_t CREATE_ITEM2              = 157;
+    constexpr uint8_t NONE                      = 0;
+    constexpr uint8_t INSTAKILL                 = 1;
+    constexpr uint8_t SCHOOL_DAMAGE             = 2;
+    constexpr uint8_t DUMMY                     = 3;
+    constexpr uint8_t TELEPORT_UNITS            = 5;
+    constexpr uint8_t APPLY_AURA                = 6;
+    constexpr uint8_t ENVIRONMENTAL_DAMAGE      = 7;
+    constexpr uint8_t POWER_DRAIN               = 8;
+    constexpr uint8_t HEALTH_LEECH              = 9;
+    constexpr uint8_t HEAL                      = 10;
+    constexpr uint8_t QUEST_COMPLETE            = 16;
+    constexpr uint8_t WEAPON_DAMAGE_NOSCHOOL    = 17;
+    constexpr uint8_t RESURRECT                 = 18;
+    constexpr uint8_t EXTRA_ATTACKS             = 19;
+    constexpr uint8_t CREATE_ITEM               = 24;
+    constexpr uint8_t SUMMON                    = 28;
+    constexpr uint8_t ENERGIZE                  = 30;
+    constexpr uint8_t WEAPON_PERCENT_DAMAGE     = 31;
+    constexpr uint8_t OPEN_LOCK                 = 33;
+    constexpr uint8_t APPLY_AREA_AURA_PARTY     = 35;
+    constexpr uint8_t LEARN_SPELL               = 36;
+    constexpr uint8_t DISPEL                    = 38;
+    constexpr uint8_t TRANS_DOOR                = 50;
+    constexpr uint8_t ENCHANT_ITEM_PERM         = 53;
+    constexpr uint8_t ENCHANT_ITEM_TEMP         = 54;
+    constexpr uint8_t SUMMON_PET                = 56;
+    constexpr uint8_t LEARN_PET_SPELL           = 57;
+    constexpr uint8_t WEAPON_DAMAGE             = 58;
+    constexpr uint8_t CREATE_RANDOM_ITEM        = 59;
+    constexpr uint8_t POWER_BURN                = 62;
+    constexpr uint8_t TRIGGER_SPELL             = 64;
+    constexpr uint8_t APPLY_AREA_AURA_RAID      = 65;
+    constexpr uint8_t INTERRUPT_CAST            = 68;
+    constexpr uint8_t PULL                      = 70;
+    constexpr uint8_t SUMMON_OBJECT_WILD        = 76;
+    constexpr uint8_t CREATE_HOUSE              = 81;
+    constexpr uint8_t DUEL                      = 83;
+    constexpr uint8_t CHARGE                    = 96;
+    constexpr uint8_t KNOCK_BACK                = 98;
+    constexpr uint8_t FEED_PET                  = 101;
+    constexpr uint8_t DISMISS_PET               = 102;
+    constexpr uint8_t SUMMON_OBJECT_SLOT1       = 104;
+    constexpr uint8_t SUMMON_OBJECT_SLOT4       = 107;
+    constexpr uint8_t DISPEL_MECHANIC           = 108;
+    constexpr uint8_t DURABILITY_DAMAGE         = 111;
+    constexpr uint8_t RESURRECT_NEW             = 113;
+    constexpr uint8_t NORMALIZED_WEAPON_DMG     = 121;
+    constexpr uint8_t PROSPECTING               = 127;
+    constexpr uint8_t ACTIVATE_RUNE             = 146;
+    constexpr uint8_t TITAN_GRIP                = 155;
+    constexpr uint8_t CREATE_ITEM2              = 157;
+    constexpr uint8_t MILLING                   = 158;
+    constexpr uint8_t TOTAL_SPELL_EFFECTS       = 165;
 } // namespace SpellEffect
 
 // ── SpellMissInfo - SMSG_SPELLLOGMISS / SMSG_SPELL_GO miss type ─

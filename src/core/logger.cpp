@@ -10,14 +10,17 @@
 #include <iterator>
 #include <ranges>
 #include "core/local_time.hpp"
+#include "core/log_location.hpp"
 #include "core/log_privacy.hpp"
 #include <cstdio>
 #ifdef __ANDROID__
 #include <android/log.h>
+#include "pipeline/stream_wait.hpp"
 #endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
+#include "core/platform.hpp"
 
 namespace wowee {
 namespace core {
@@ -43,6 +46,10 @@ std::filesystem::path perUserLogDir() {
     if (const char* local = std::getenv("LOCALAPPDATA"); local && *local) {
         return std::filesystem::path(local) / "Wowee" / "logs";
     }
+#elif defined(WOWEE_IOS)
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return std::filesystem::path(home) / "Documents" / "logs";
+    }
 #elif defined(__APPLE__)
     if (const char* home = std::getenv("HOME"); home && *home) {
         return std::filesystem::path(home) / "Library" / "Logs" / "Wowee";
@@ -58,20 +65,17 @@ std::filesystem::path perUserLogDir() {
     return std::filesystem::temp_directory_path() / "wowee-logs";
 }
 
-/// Whether this process is the executable inside a macOS application bundle.
-///
-/// main() moves the working directory into the bundle's Resources so the
-/// assets resolve, and an app dragged to /Applications is writable there. So
-/// the log went into the app itself - Contents/Resources/logs, where nobody
-/// finds it without Show Package Contents - and every run modified a signed
-/// bundle. A bundled client always logs to the per-user directory instead.
+/// Whether this process logs to the per-user directory: on iOS always, else
+/// when its executable is inside an application bundle (core/log_location.hpp).
 bool runningFromAppBundle() {
-#if defined(__APPLE__)
+#if defined(WOWEE_IOS)
+    return logToPerUserDirectory({}, true);
+#elif defined(__APPLE__)
     uint32_t size = 0;
     _NSGetExecutablePath(nullptr, &size);
     std::string path(size, '\0');
     if (_NSGetExecutablePath(path.data(), &size) != 0) return false;
-    return path.find(".app/Contents/MacOS/") != std::string::npos;
+    return logToPerUserDirectory(path, false);
 #else
     return false;
 #endif
@@ -131,6 +135,10 @@ void Logger::ensureFile() {
     if (!runningFromAppBundle()) {
         std::filesystem::create_directories("logs", ec);
         fileStream.open(std::string("logs/") + logFile, std::ios::out | std::ios::trunc);
+        if (fileStream.is_open()) {
+            logDirectory_ = "logs";
+            logFilePath_ = std::filesystem::path("logs") / logFile;
+        }
     }
 
     // Beside the working directory when that is writable, which is how this is
@@ -147,6 +155,8 @@ void Logger::ensureFile() {
         const std::filesystem::path at = fallback / logFile;
         fileStream.open(at, std::ios::out | std::ios::trunc);
         if (fileStream.is_open()) {
+            logDirectory_ = fallback;
+            logFilePath_ = at;
             // Said on the console, because the file it names is the one thing
             // someone reading this needs and it is not where they will look.
             std::fprintf(stderr, "wowee: writing the log to %s\n",
@@ -156,11 +166,28 @@ void Logger::ensureFile() {
     lastFlushTime_ = std::chrono::steady_clock::now();
 }
 
+namespace {
+std::mutex& accountNameMutex() { static std::mutex m; return m; }
+std::string& accountNameRef() { static std::string name; return name; }
+}  // namespace
+
+void setLogAccountName(const std::string& account) {
+    std::lock_guard<std::mutex> lock(accountNameMutex());
+    accountNameRef() = account;
+}
+
 void Logger::emitLineLocked(LogLevel level, const std::string& rawMessage) {
-    // Every destination below gets the home directory as "~" - see
-    // log_privacy.hpp. Read once: it does not change while the client runs.
+    // Every destination below gets the home directory as "~" and the account
+    // as "<account>" - see log_privacy.hpp. The home is read once: it does not
+    // change while the client runs.
     static const std::string home = homeDirectory();
-    const std::string message = redactHome(rawMessage, home);
+    std::string account;
+    {
+        std::lock_guard<std::mutex> lock(accountNameMutex());
+        account = accountNameRef();
+    }
+    const std::string message = redactAccount(redactHome(rawMessage, home), account);
+    if (const Tap tap = tap_.load(std::memory_order_acquire)) tap(static_cast<int>(level), message);
 
     // Get current time
     auto now = std::chrono::system_clock::now();
@@ -218,6 +245,12 @@ void Logger::emitLineLocked(LogLevel level, const std::string& rawMessage) {
         // on its own still goes out immediately, because the interval has long
         // since elapsed by the time it arrives.
         bool shouldFlush = (level >= kLogLevelError);
+#ifdef __ANDROID__
+        // Behind a loading screen a phone may end the app without a signal
+        // (the low-memory killer, an unresponsive app): no line of the load
+        // may wait in the buffer for an interval that never comes.
+        if (pipeline::stream_wait::loadingScreenUp()) shouldFlush = true;
+#endif
         if (!shouldFlush) {
             auto nowSteady = std::chrono::steady_clock::now();
             auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(nowSteady - lastFlushTime_).count();
@@ -241,6 +274,14 @@ void Logger::flushIfStale() {
         std::chrono::duration_cast<std::chrono::milliseconds>(now - lastFlushTime_).count();
     if (elapsedMs < static_cast<long long>(flushIntervalMs_)) return;
     lastFlushTime_ = now;
+    fileStream.flush();
+    unflushed_ = false;
+}
+
+void Logger::flushNow() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!fileStream.is_open()) return;
+    lastFlushTime_ = std::chrono::steady_clock::now();
     fileStream.flush();
     unflushed_ = false;
 }

@@ -46,6 +46,13 @@ public:
     // Process deferred world entry (called from Application::update each frame)
     void processPendingEntry();
 
+    /// The world loaded again, here and now, into a renderer rebuilt after a
+    /// lost Vulkan device - where the player stands, or where a teleport not
+    /// yet taken is sending them - with every entity the session already
+    /// knows handed to the spawner again, since the server will not send
+    /// them twice. The same load as any other, loading screen and all.
+    void reloadAfterDeviceLoss(uint32_t mapId, float x, float y, float z);
+
     // Map name utilities
     static const char* mapIdToName(uint32_t mapId);
     static const char* mapDisplayName(uint32_t mapId);
@@ -70,6 +77,11 @@ public:
     [[nodiscard]] uint32_t getLoadedMapId() const { return loadedMapId_; }
     [[nodiscard]] bool isLoadingWorld() const { return loadingWorld_; }
     [[nodiscard]] bool hasPendingEntry() const { return pendingWorldEntry_.has_value(); }
+    /// A world is being entered or is about to be: from the server's word
+    /// (SMSG_NEW_WORLD, a far teleport) to the end of its load. The client has
+    /// no player to place in the world until then, so nothing asks where the
+    /// player stands.
+    [[nodiscard]] bool isWorldEntryUnderway() const { return loadingWorld_ || pendingWorldEntry_.has_value(); }
 
     // Get cached map name by ID (returns empty string if not found)
     [[nodiscard]] std::string getMapNameById(uint32_t mapId) const {
@@ -81,10 +93,20 @@ public:
     void setPendingEntry(uint32_t mapId, float x, float y, float z) {
         pendingWorldEntry_ = PendingWorldEntry{.mapId = mapId, .x = x, .y = y, .z = z};
     }
+    /// A teleport of more than 150 yards on the map that is loaded, taken
+    /// next frame behind the map's loading screen (relocateOnLoadedMap):
+    /// the area about the new place is read in, nothing else of the world
+    /// is touched and the world is not entered again.
+    void setPendingRelocation(uint32_t mapId, float x, float y, float z) {
+        pendingWorldEntry_ = PendingWorldEntry{.mapId = mapId, .x = x, .y = y, .z = z, .relocate = true};
+    }
+
+    /// The held MSG_MOVE_TELEPORT_ACK, once the place is in.
+    void releaseTeleportAck();
 
     // Reset methods (for logout / character switch)
     void resetLoadedMap() { loadedMapId_ = 0xFFFFFFFF; }
-    void resetMapNameCache() { mapNameCacheLoaded_ = false; mapNameById_.clear(); }
+    void resetMapNameCache() { mapNameCacheLoaded_ = false; mapNameById_.clear(); mapAreaById_.clear(); }
 
 private:
     /// The loading screen, while a world is being loaded into.
@@ -126,15 +148,32 @@ private:
 
     uint32_t loadedMapId_ = 0xFFFFFFFF;  // Map ID of currently loaded terrain (0xFFFFFFFF = none)
     bool loadingWorld_ = false;          // True while loadOnlineWorldTerrain is running
+    /// Set by reloadAfterDeviceLoss for the load it starts.
+    bool respawnKnownEntitiesOnLoad_ = false;
 
     struct PendingWorldEntry {
         uint32_t mapId; float x, y, z;
+        bool relocate = false;  ///< setPendingRelocation's
     };
+
+    /// The client's far teleport on the map it has loaded: the loading screen
+    /// up, the map's areas let go and the ones about the new place read in
+    /// until nothing of them is pending, the screen down. Its units, objects
+    /// and interface stay as they are, and no PLAYER_ENTERING_WORLD is raised -
+    /// the player never left the world.
+    void relocateOnLoadedMap(uint32_t mapId, float x, float y, float z);
+
+    /// Ground the player can stand on at a render position: a building's
+    /// floor or a doodad's near the height, or terrain not far under it.
+    bool floorUnder(const glm::vec3& renderPos) const;
     std::optional<PendingWorldEntry> pendingWorldEntry_;
 
     // Map.dbc name cache (loaded once per session)
     bool mapNameCacheLoaded_ = false;
     std::unordered_map<uint32_t, std::string> mapNameById_;
+    // Map.dbc's AreaTableID, where a map names one: the area a map that is
+    // a single building is in, wherever the player stands in it.
+    std::unordered_map<uint32_t, uint32_t> mapAreaById_;
 
     // Background world preloader - warms AssetManager file cache for the
     // expected world before the user clicks Enter World.

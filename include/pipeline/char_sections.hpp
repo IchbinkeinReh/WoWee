@@ -38,6 +38,8 @@ struct CharacterAppearance {
     uint8_t faceId = 0;
     uint8_t hairStyleId = 0;
     uint8_t hairColorId = 0;
+    /// PLAYER_BYTES_2's facial hair, -1 where the caller has none.
+    int facialHairId = -1;
 };
 
 /// The textures CharSections names for that character.
@@ -50,6 +52,14 @@ struct CharacterSectionTextures {
     std::string faceLower;
     std::string faceUpper;
     std::string hair;
+    /// The hair row's second and third textures, the scalp painted on the
+    /// head's two regions.
+    std::string scalpLower;
+    std::string scalpUpper;
+    /// The facial hair row's (section 2, the style and the hair colour)
+    /// two textures, for the same two regions.
+    std::string facialLower;
+    std::string facialUpper;
     std::vector<std::string> underwear;
 
     /// True when the exact (face, skin) pair was found rather than approximated.
@@ -61,15 +71,32 @@ struct CharacterSectionTextures {
 
 /// Scan CharSections.dbc for one character's textures.
 ///
-/// `keepUnderwear` is asked for each underwear path before it is kept - the
-/// tables name art that is not always present, and a caller that can check the
-/// filesystem should. Pass nothing to keep them all.
+/// `present` is asked for each underwear, facial hair and scalp path before it
+/// is kept - the tables name art that is not always present, and a caller that
+/// can check the filesystem should. Pass nothing to keep them all.
+///
+/// The 3.3.5a table names 188 textures that no archive carries: every Blood Elf
+/// facial hair and scalp row among them (FacialLowerHair00_00.blp and on), and
+/// most Draenei, Broken and Naga_ scalps. The client composites a head layer
+/// only once its image has loaded and skips one that never will without a word;
+/// a reader that kept the name warned twice for it on every login of such a
+/// character.
 CharacterSectionTextures resolveCharacterSections(
     const DBCFile* charSections,
     const CharSectionsFields& fields,
     const CharacterAppearance& who,
-    bool (*keepUnderwear)(const std::string&, void*) = nullptr,
-    void* keepUnderwearContext = nullptr);
+    bool (*present)(const std::string&, void*) = nullptr,
+    void* presentContext = nullptr);
+
+/// A layer on one of the head's two regions of the body texture.
+struct FaceRegionLayer {
+    std::string path;
+    bool lower = false;  ///< FaceLower (0, 192, 128x64 at 256); else FaceUpper
+};
+
+/// The head's layers in the order the client composites them: in each of the
+/// two regions the face, then the facial hair, then the scalp.
+std::vector<FaceRegionLayer> faceRegionLayers(const CharacterSectionTextures& textures);
 
 /// Put the resolved textures into a character model's runtime texture slots.
 ///

@@ -30,6 +30,16 @@
     "SexID": 1,
     "Variation": 2
   },
+  "ChatChannels": {
+    "FactionGroup": 2,
+    "Flags": 1,
+    "ID": 0,
+    "Name": 3,
+    "Shortcut": 12
+  },
+  "ChrClasses": {
+    "SpellClassSet": 14
+  },
   "CreatureDisplayInfo": {
     "CreatureModelScale": 4,
     "ExtraDisplayId": 3,
@@ -61,6 +71,13 @@
     "SexID": 2,
     "SkinID": 3
   },
+  "CreatureFamily": {
+    "ID": 0,
+    "MaxScale": 3,
+    "MaxScaleLevel": 4,
+    "MinScale": 1,
+    "MinScaleLevel": 2
+  },
   "CreatureModelData": {
     "ID": 0,
     "ModelPath": 2,
@@ -68,6 +85,7 @@
   },
   "Emotes": {
     "AnimID": 2,
+    "EmoteFlags": 3,
     "EmoteSpecProc": 4,
     "ID": 0
   },
@@ -109,6 +127,8 @@
     "EnemyGroup": 5,
     "Faction": 1,
     "FactionGroup": 3,
+    "Flags": 2,
+    "Friend0": 10,
     "FriendGroup": 4,
     "ID": 0
   },
@@ -117,6 +137,7 @@
     "ModelName": 1
   },
   "ItemDisplayInfo": {
+    "Flags": 9,
     "GeosetGroup1": 6,
     "GeosetGroup3": 8,
     "ID": 0,
@@ -138,8 +159,10 @@
     "ID": 0,
     "InnerRadius": 5,
     "LightParamsID": 7,
-    "LightParamsIDRain": 8,
-    "LightParamsIDUnderwater": 9,
+    "LightParamsIDDeath": 11,
+    "LightParamsIDStorm": 9,
+    "LightParamsIDStormUnderwater": 10,
+    "LightParamsIDUnderwater": 8,
     "MapID": 1,
     "OuterRadius": 6,
     "X": 2,
@@ -159,7 +182,18 @@
     "Value0": 18
   },
   "LightParams": {
-    "LightParamsID": 0
+    "LightParamsID": 0,
+    "HighlightSky": 1,
+    "LightSkyboxID": 2,
+    "Glow": 3,
+    "WaterShallowAlpha": 4,
+    "WaterDeepAlpha": 5,
+    "OceanShallowAlpha": 6,
+    "OceanDeepAlpha": 7
+  },
+  "LightSkybox": {
+    "ID": 0,
+    "Name": 1
   },
   "Map": {
     "ID": 0,
@@ -179,6 +213,7 @@
   "Spell": {
     "Attributes": 6,
     "AttributesEx": 7,
+    "AttributesEx3": 9,
     "CastingTimeIndex": 18,
     "CategoryRecoveryTime": 20,
     "Description": 138,
@@ -188,12 +223,14 @@
     "Effect1": 62,
     "Effect2": 63,
     "EffectApplyAuraName0": 91,
+    "EffectAmplitude0": 94,
     "EffectApplyAuraName1": 92,
     "EffectApplyAuraName2": 93,
     "EffectBasePoints0": 76,
     "EffectBasePoints1": 77,
     "EffectBasePoints2": 78,
     "EffectImplicitTargetA": 82,
+    "EffectImplicitTargetB": 85,
     "EffectItemType0": 103,
     "EffectItemType1": 104,
     "EffectItemType2": 105,
@@ -225,7 +262,8 @@
     "ReagentCount7": 57,
     "RecoveryTime": 19,
     "SchoolEnum": 1,
-    "Speed": 37,
+    "SpellFamilyFlags": 161,
+    "SpellFamilyName": 160,
     "SpellVisualID": 115,
     "TargetAuraState": 17,
     "Targets": 13,
@@ -237,6 +275,7 @@
   },
   "SpellItemEnchantment": {
     "ID": 0,
+    "ItemVisual": 19,
     "Name": 10
   },
   "SpellRange": {
@@ -252,9 +291,11 @@
   },
   "SpellVisualEffectName": {
     "FilePath": 2,
-    "ID": 0
+    "ID": 0,
+    "Name": 1
   },
   "SpellVisualKit": {
+    "AnimID": 2,
     "BaseEffect": 5,
     "BreathEffect": 8,
     "ChestEffect": 4,
@@ -306,6 +347,15 @@
     "X": 4,
     "Y": 5,
     "Z": 6
+  },
+  "WMOAreaTable": {
+    "ID": 0,
+    "WMOID": 1,
+    "NameSetID": 2,
+    "WMOGroupID": 3,
+    "Flags": 10,
+    "AreaTableID": 11,
+    "AreaName": 12
   },
   "WorldMapArea": {
     "AreaID": 2,

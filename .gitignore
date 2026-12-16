@@ -4,6 +4,7 @@ build_asan/
 build-asan/
 build-android/
 build-android-deps/
+build-ios-deps/
 build-debug/
 build-sanitize/
 bin/
@@ -178,3 +179,4 @@ android/local.properties
 # installation; it does not belong in this repository. See
 # docs/upgraded-assets.md.
 asset_packs/
+.ccache/

@@ -94,7 +94,7 @@ TEST_CASE("every setting a preset sets is also applied on load", "[settings]") {
     // at least the same set, or choosing a preset and restarting gives two
     // different pictures.
     const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
-    const auto presetKeys = namesIn(panel, "PresetKeys");
+    const auto presetKeys = namesIn(wowee::test::slurp("include/ui/graphics_presets.hpp"), "PresetKeys");
     const auto applyKeys = namesIn(panel, "ApplyKeys");
     REQUIRE(presetKeys.size() >= 10);
     REQUIRE(applyKeys.size() >= presetKeys.size());
@@ -110,22 +110,38 @@ TEST_CASE("the settings the user reported are on the applied list",
     const auto applyKeys =
         namesIn(wowee::test::slurp("src/ui/settings_panel.cpp"), "ApplyKeys");
     for (const char* key : {"viewdistance", "groundclutter", "shadows",
-                            "shadowdistance", "waterrefraction", "brightness"}) {
+                            "shadowdistance", "rtwater", "rtwaveamp", "rtwavefreq", "brightness"}) {
         INFO(key);
         CHECK(applyKeys.count(key) == 1);
     }
 }
 
+TEST_CASE("unit self-shadowing is an option of its own, kept and applied",
+          "[settings]") {
+    // Asked for apart from the point lights' self-shadowing: its own key on
+    // the applied list, its own line in the config file, its own label.
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    const auto applyKeys = namesIn(panel, "ApplyKeys");
+    CHECK(applyKeys.count("rtunitselfshadow") == 1);
+    CHECK(applyKeys.count("rtpointselfshadow") == 1);
+    CHECK(panel.find("setRtUnitSelfShadow(pendingRtUnitSelfShadow)") != std::string::npos);
+    const std::string cfg = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
+    CHECK(cfg.find("\"rt_unit_self_shadow=\"") != std::string::npos);
+    CHECK(cfg.find("key == \"rt_unit_self_shadow\"") != std::string::npos);
+    const std::string i18n = wowee::test::slurp("src/ui/settings_i18n.cpp");
+    CHECK(i18n.find("Figuren-Eigenschatten") != std::string::npos);
+}
+
 TEST_CASE("the graphics defaults have one home", "[settings]") {
     // The same two numbers were written in the settings panel, in the login
     // screen's copy of the same struct, and in the reset button's constant.
-    CHECK(wowee::ui::kDefaultViewDistance == 1900.0f);
+    CHECK(wowee::ui::kDefaultViewDistance == 1277.0f);
     CHECK(wowee::ui::kDefaultGroundClutter == 70);
 
     // And they have to be reachable on the sliders that show them, or the
     // panel opens on a value it cannot represent.
-    CHECK(wowee::ui::kDefaultViewDistance >= 400.0f);
-    CHECK(wowee::ui::kDefaultViewDistance <= 2400.0f);
+    CHECK(wowee::ui::kDefaultViewDistance >= 177.0f);
+    CHECK(wowee::ui::kDefaultViewDistance <= 1277.0f);
     CHECK(wowee::ui::kDefaultGroundClutter >= 0);
     CHECK(wowee::ui::kDefaultGroundClutter <= 150);
 }
@@ -137,9 +153,10 @@ TEST_CASE("no default is spelled out a second time", "[settings]") {
     REQUIRE(panelHeader.size() > 500);
     REQUIRE(authHeader.size() > 500);
 
-    CHECK(authHeader.find("kDefaultViewDistance") != std::string::npos);
-    CHECK(authHeader.find("kDefaultGroundClutter") != std::string::npos);
+    CHECK(panelHeader.find("kDefaultViewDistance") != std::string::npos);
+    CHECK(panelHeader.find("kDefaultGroundClutter") != std::string::npos);
     // The old value, in either header, would mean a fourth copy came back.
+    CHECK(panelHeader.find("1200.0f") == std::string::npos);
     CHECK(authHeader.find("1200.0f") == std::string::npos);
 }
 
@@ -271,35 +288,298 @@ TEST_CASE("field of view is applied where the camera exists", "[settings]") {
 // preset values, and they had drifted in four of ten columns: High was 350
 // yards of shadow with 4x MSAA and no FXAA in game, and 250 yards with 2x and
 // FXAA on at the login screen. Medium disagreed about clutter and
-// multisampling, and Low still turned shadows off there after the client
-// stopped honouring that at all.
+// multisampling, and Low still turned shadows off there while the client
+// drew the shadow pass whatever the setting said.
 
 TEST_CASE("the presets are written once", "[settings]") {
+    // The login screen had a copy of the preset table's application, and of
+    // the settings it applied them to. It shows the game's own settings now,
+    // so it has no preset of its own to get wrong.
     const std::string login = wowee::test::slurp("src/ui/auth_screen.cpp");
     REQUIRE(login.size() > 1000);
+    CHECK(login.find("kGraphicsPresets") == std::string::npos);
+    CHECK(login.find("applyPresetToState") == std::string::npos);
+}
 
-    const size_t at = login.find("void AuthScreen::applyPresetToState");
-    REQUIRE(at != std::string::npos);
-    const std::string body = login.substr(at, login.find("\n}\n", at) - at);
+TEST_CASE("Low turns dynamic shadows off and the client's other levels leave them on", "[settings]") {
+    // The client's own Low quality level has ShadowQuality 0 and every level
+    // from Good up has dynamic shadows. Off skips the shadow pass now, so the
+    // column means what it says. Super-Ultra, after the client's levels, is
+    // the user's picture (2026-11-14): the shadow map on beside the traced sun
+    // and moon shadows.
+    REQUIRE(wowee::ui::kGraphicsPresetCount == 5);
+    CHECK_FALSE(wowee::ui::kGraphicsPresets[0].shadows);
+    for (int i = 1; i < 5; ++i) {
+        INFO("preset index " << i << " turns shadows off");
+        CHECK(wowee::ui::kGraphicsPresets[i].shadows);
+    }
+    bool traced = false;
+    for (const auto& e : wowee::ui::kSuperUltraExtras) {
+        if (std::string(e.key) == "raytracedlighting") traced = e.value >= 1.0f;
+    }
+    CHECK(traced);
+}
 
-    INFO("the login screen builds its presets from the shared table");
-    CHECK(body.find("kGraphicsPresets") != std::string::npos);
-
-    // The numbers it used to carry. Any of them back here means a second
-    // opinion about what a preset is.
-    for (const char* literal : {"75.0f", "150.0f", "250.0f", "400.0f",
-                                "600.0f", "1000.0f", "1600.0f", "2400.0f"}) {
-        INFO("the login screen spells out " << literal << " again");
-        CHECK(body.find(literal) == std::string::npos);
+TEST_CASE("the presets carry the client's own detail levels", "[settings]") {
+    // GraphicsQualityLevels.lua levels 1, 3, 4 and 5 - the rows the view
+    // distances already come from: EnvironmentDetail, ClutterRadius,
+    // ParticleDensity and WeatherIntensity, in this client's units.
+    struct Row { int environment, clutterRadius, particles, weather; };
+    // Super-Ultra, after them, is the user's own (its own case below).
+    constexpr Row kClient[] = {{50, 70, 10, 0}, {100, 120, 60, 2}, {125, 130, 80, 3}, {150, 140, 100, 3}};
+    REQUIRE(wowee::ui::kGraphicsPresetCount == 5);
+    for (int i = 0; i < 4; ++i) {
+        const auto& p = wowee::ui::kGraphicsPresets[i];
+        INFO("preset index " << i);
+        CHECK(p.environmentDetail == kClient[i].environment);
+        CHECK(p.groundClutterDistance == kClient[i].clutterRadius);
+        CHECK(p.particleDensity == kClient[i].particles);
+        CHECK(p.weatherDetail == kClient[i].weather);
     }
 }
 
-TEST_CASE("no preset asks for shadows to be off", "[settings]") {
-    // setShadowsEnabled holds them on, so a preset that asks is a preset that
-    // writes shadows=0 to the config and has nothing act on it.
+TEST_CASE("a preset applies the detail levels it carries", "[settings]") {
+    // A column in the table that the panel does not assign is how Low came to
+    // leave the doodad distance at 100%.
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    const size_t at = panel.find("void SettingsPanel::applyGraphicsPreset");
+    REQUIRE(at != std::string::npos);
+    const std::string body = panel.substr(at, panel.find("\n}\n", at) - at);
+    for (const char* column : {"p.environmentDetail", "p.groundClutterDistance",
+                               "p.particleDensity", "p.weatherDetail", "p.shadows"}) {
+        INFO(column << " is not applied by applyGraphicsPreset");
+        CHECK(body.find(column) != std::string::npos);
+    }
+    const auto presetKeys = namesIn(wowee::test::slurp("include/ui/graphics_presets.hpp"), "PresetKeys");
+    for (const char* key : {"environmentdetail", "groundclutterdistance", "particledensity",
+                            "weatherdetail"}) {
+        INFO(key << " is not pushed out by a preset");
+        CHECK(presetKeys.count(key) == 1);
+    }
+}
+
+TEST_CASE("the client's own levels leave its missing extras off", "[settings]") {
+    // Lens flare, sharp stars, sun shafts, light shafts and sky-tinted fog are
+    // not in the client. They stay as opt-in extras; picking Low,
+    // Medium, High or Ultra turns each off. Super-Ultra is the user's own
+    // picture, which has them (see the next case).
+    for (int i = 0; i < 4; ++i) {
+        const auto& p = wowee::ui::kGraphicsPresets[i];
+        INFO("preset index " << i);
+        CHECK(p.lensFlare == 0.0f);
+        CHECK_FALSE(p.sharpStars);
+        CHECK_FALSE(p.sunShafts);
+        CHECK(p.lightShafts == 0);
+        CHECK(p.fogSkyBlend == 0.0f);
+    }
+}
+
+TEST_CASE("Ultra is the client's own top level, as before", "[settings]") {
+    // The client has Ultra (GlobalStrings VIDEO_QUALITY_LABEL5, and
+    // GraphicsQualityLevels.lua [5] "ULTRA mode"): it stays as it was, but
+    // for the grass, which no preset grows.
+    const auto& u = wowee::ui::kGraphicsPresets[3];
+    CHECK(u.viewDistance == 1277.0f);
+    CHECK(u.shadows);
+    CHECK(u.shadowDistance == 500.0f);
+    CHECK(u.antiAliasing == 3);
+    CHECK_FALSE(u.fxaa);
+    CHECK(u.normalMapStrength == 0.3f);
+    CHECK(u.groundClutter == 150);
+    CHECK_FALSE(u.grass);
+    CHECK(u.lensFlare == 0.0f);
+    CHECK_FALSE(u.sharpStars);
+    CHECK_FALSE(u.sunShafts);
+    CHECK(u.lightShafts == 0);
+    CHECK(u.interactiveWater);
+}
+
+namespace {
+
+/// What Super-Ultra sets, by schema key: the table's columns, the rest of the
+/// preset pages (presetRowValues) and the Debug pages it alone sets - in the
+/// order applyGraphicsPreset assigns them, so a later one wins.
+std::map<std::string, float> superUltraSettings() {
+    const auto& u = wowee::ui::kGraphicsPresets[4];
+    std::map<std::string, float> out = {
+        {"viewdistance", u.viewDistance},
+        {"shadows", u.shadows ? 1.0f : 0.0f},
+        {"shadowdistance", u.shadowDistance},
+        {"antialiasing", static_cast<float>(u.antiAliasing)},
+        {"fxaa", u.fxaa ? 1.0f : 0.0f},
+        {"normalmapping", u.normalMapping ? 1.0f : 0.0f},
+        {"normalmapstrength", u.normalMapStrength},
+        {"groundclutter", static_cast<float>(u.groundClutter)},
+        {"grassenabled", u.grass ? 1.0f : 0.0f},
+        {"grassdensity", static_cast<float>(u.grassDensity)},
+        {"grassheight", static_cast<float>(u.grassHeight)},
+        {"grassdistance", static_cast<float>(u.grassDistance)},
+        {"lensflare", u.lensFlare},
+        {"sharpstars", u.sharpStars ? 1.0f : 0.0f},
+        {"sunshafts", u.sunShafts ? 1.0f : 0.0f},
+        {"lightshafts", static_cast<float>(u.lightShafts)},
+        {"fogskyblend", u.fogSkyBlend},
+        {"specular", u.specular ? 1.0f : 0.0f},
+        {"environmentdetail", static_cast<float>(u.environmentDetail)},
+        {"groundclutterdistance", static_cast<float>(u.groundClutterDistance)},
+        {"particledensity", static_cast<float>(u.particleDensity)},
+        {"weatherdetail", static_cast<float>(u.weatherDetail)},
+        {"texturecompression", u.textureCompression ? 1.0f : 0.0f},
+        {"interactivewater", u.interactiveWater ? 1.0f : 0.0f},
+    };
+    for (const auto& r : wowee::ui::presetRowValues(true)) out[r.row->key] = r.value;
+    for (const auto& e : wowee::ui::kSuperUltraDebugValues) out[e.key] = e.value;
+    for (const auto& e : wowee::ui::kSuperUltraCameraValues) out[e.key] = e.value;
+    return out;
+}
+
+/// The settings file's key for a schema key: the same without underscores,
+/// but for these, which the file spells its own way (game_screen_minimap.cpp).
+std::string schemaKeyOfFileKey(const std::string& fileKey) {
+    static const std::map<std::string, std::string> kRenamed = {
+        {"ground_clutter_density", "groundclutter"},
+        {"dbg_interior_unlit", "dbginteriorbase"},
+        {"upscaling_mode", "upscaling"},
+        {"graphics_preset", "graphicspreset"},
+    };
+    if (auto it = kRenamed.find(fileKey); it != kRenamed.end()) return it->second;
+    std::string key;
+    for (char c : fileKey) {
+        if (c != '_') key += c;
+    }
+    return key;
+}
+
+}  // namespace
+
+TEST_CASE("Super-Ultra is the user's own settings of 2026-11-14", "[settings]") {
+    // User decision 2026-11-14: every setting of theirs, the Debug pages' too.
+    // tests/data/super_ultra_user_settings.cfg is the rows of their settings
+    // file a preset should set, copied as the file spells them; Super-Ultra
+    // has to give each exactly, and set nothing the file does not have.
+    const std::string file = wowee::test::slurp("tests/data/super_ultra_user_settings.cfg");
+    REQUIRE(file.size() > 500);
+    std::map<std::string, float> user;
+    std::istringstream lines(file);
+    for (std::string line; std::getline(lines, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        const auto eq = line.find('=');
+        REQUIRE(eq != std::string::npos);
+        user[schemaKeyOfFileKey(line.substr(0, eq))] = std::stof(line.substr(eq + 1));
+    }
+    // It is the fifth preset, stored as 5, so a saved 0-4 means what it did.
+    REQUIRE(user.count("graphicspreset") == 1);
+    CHECK(user["graphicspreset"] == 5.0f);
+    user.erase("graphicspreset");
+
+    std::size_t count = 0;
+    const auto* schema = wowee::ui::clientSettingsSchema(count);
+    const auto row = [&](const std::string& key) -> const wowee::ui::SettingDesc* {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (key == schema[i].key) return &schema[i];
+        }
+        return nullptr;
+    };
+
+    const auto produced = superUltraSettings();
+    for (const auto& [key, value] : user) {
+        INFO(key << ": the user has " << value);
+        REQUIRE(row(key) != nullptr);
+        const auto it = produced.find(key);
+        REQUIRE(it != produced.end());
+        CHECK(it->second == Catch::Approx(value).margin(1e-4));
+    }
+    for (const auto& [key, value] : produced) {
+        INFO(key << " is set by Super-Ultra to " << value);
+        // Rows only some builds have: off, and the debug build's jitter,
+        // at their defaults - the user's file has them so (framegen 0,
+        // fsr2_jitter_sign 0.38) but not under the schema's name.
+        if (key == "framegen" || key == "fsrjittersign") {
+            CHECK(value == row(key)->defaultValue);
+            continue;
+        }
+        CHECK(user.count(key) == 1);
+        // And inside the row's own range, which the loader clamps to.
+        const auto* r = row(key);
+        REQUIRE(r != nullptr);
+        if (r->kind != wowee::ui::SettingKind::Bool) {
+            CHECK(value >= r->minValue);
+            CHECK(value <= r->maxValue);
+        }
+    }
+}
+
+TEST_CASE("Super-Ultra alone sets the Debug pages, and never the debug view", "[settings]") {
+    std::size_t count = 0;
+    const auto* schema = wowee::ui::clientSettingsSchema(count);
+    std::set<std::string> keys;
+    for (const auto& e : wowee::ui::kSuperUltraDebugValues) {
+        INFO(e.key);
+        CHECK(keys.insert(e.key).second);
+        const wowee::ui::SettingDesc* r = nullptr;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (std::string(e.key) == schema[i].key) r = &schema[i];
+        }
+        REQUIRE(r != nullptr);
+        CHECK(std::string(r->category).rfind("Debug", 0) == 0);
+        // A diagnostic picture would make the game look broken.
+        CHECK(std::string(e.key) != "dbgview");
+    }
+    // Every Debug-page row the settings file keeps (all but the view).
+    for (std::size_t i = 0; i < count; ++i) {
+        if (std::string(schema[i].category).rfind("Debug", 0) != 0) continue;
+        const std::string key = schema[i].key;
+        INFO(key);
+        CHECK((key == "dbgview" || keys.count(key) == 1));
+    }
+    // The panel applies them under Super-Ultra only.
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    const size_t at = panel.find("void SettingsPanel::applyGraphicsPreset");
+    REQUIRE(at != std::string::npos);
+    const std::string body = panel.substr(at, panel.find("\n}\n", at) - at);
+    const size_t gate = body.find("if (preset == GraphicsPreset::SUPER_ULTRA)");
+    REQUIRE(gate != std::string::npos);
+    CHECK(body.find("kSuperUltraDebugValues", gate) != std::string::npos);
+    CHECK(body.find("kSuperUltraDebugValues") > gate);
+}
+
+TEST_CASE("ray tracing is no longer called an experiment", "[settings]") {
+    // User decision 2026-11-13: tested enough. Neither the row, its heading,
+    // the settings window's heading nor the German says otherwise.
+    const std::string schema = wowee::test::slurp("src/ui/settings_schema.cpp");
+    const std::string i18n = wowee::test::slurp("src/ui/settings_i18n.cpp");
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    for (const char* word : {"highly experimental", "Highly experimental", "HIGHLY EXPERIMENTAL"}) {
+        INFO(word);
+        CHECK(schema.find(word) == std::string::npos);
+        CHECK(panel.find(word) == std::string::npos);
+    }
+    for (const char* word : {"SEHR EXPERIMENTELL", "Sehr experimentell", "Raytracing (Experiment)"}) {
+        INFO(word);
+        CHECK(i18n.find(word) == std::string::npos);
+    }
+}
+
+TEST_CASE("the preset row offers Super-Ultra after Ultra", "[settings]") {
+    const std::string schema = wowee::test::slurp("src/ui/settings_schema.cpp");
+    CHECK(schema.find("\"Custom|Low|Medium|High|Ultra|Super-Ultra\"") != std::string::npos);
+    const std::string i18n = wowee::test::slurp("src/ui/settings_i18n.cpp");
+    CHECK(i18n.find("\"Benutzerdefiniert|Niedrig|Mittel|Hoch|Ultra|Super-Ultra\"") != std::string::npos);
+    const std::string load = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
+    CHECK(load.find("std::clamp(std::stoi(val), 0, 5)") != std::string::npos);
+}
+
+TEST_CASE("no preset grows grass, and grass is off by default", "[settings]") {
     for (int i = 0; i < wowee::ui::kGraphicsPresetCount; ++i) {
-        INFO("preset index " << i << " turns shadows off");
-        CHECK(wowee::ui::kGraphicsPresets[i].shadows);
+        INFO("preset index " << i);
+        CHECK_FALSE(wowee::ui::kGraphicsPresets[i].grass);
+    }
+    for (const auto& e : wowee::ui::kSuperUltraExtras) CHECK(std::string(e.key) != "grassenabled");
+    std::size_t count = 0;
+    const auto* schema = wowee::ui::clientSettingsSchema(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (std::string(schema[i].key) == "grassenabled") CHECK(schema[i].defaultValue == 0.0f);
     }
 }
 
@@ -314,148 +594,80 @@ TEST_CASE("the presets climb", "[settings]") {
         CHECK(hi.viewDistance >= lo.viewDistance);
         CHECK(hi.shadowDistance >= lo.shadowDistance);
         CHECK(hi.antiAliasing >= lo.antiAliasing);
-        CHECK(hi.parallaxQuality >= lo.parallaxQuality);
         CHECK(hi.groundClutter >= lo.groundClutter);
     }
 }
 
 // ---------------------------------------------------------------------------
-// Both screens read the same file, so they have to agree about what it may say.
-//
-// The login screen keeps its own loader with its own ranges. Four keys had no
-// clamp there at all - the preset index, the parallax quality, the upscaling
-// mode and the brightness - so a value outside its range was kept, shown
-// against a control that could not represent it, and written back on Apply. A
-// fifth, the shadow distance, clamped to a floor of 50 where the schema and the
-// game both use 40, which turned a saved 40 into a 50 just by visiting the
-// login screen.
+// The login screen once kept its own copy of eighteen graphics settings, with
+// its own loader, ranges, defaults and preset table. Each of those disagreed
+// with the game's at some point - a dropdown with two entries of a three-entry
+// scale, four keys with no clamp, a floor of 50 where the schema said 40, a
+// preset table four columns stale. Then a sheet of the schema's graphics pages
+// alone. User 2026-12-05: the settings before the world offer ALL the world's
+// options - one implementation, no reduced copy. The login gear and the
+// character list's Settings button open the world's own window.
 
-namespace {
-
-/// The lo,hi of every key a loader clamps, whichever of the two spellings it
-/// uses: std::clamp in the game's loader, clampF/clampI at the login screen.
-std::map<std::string, std::pair<double, double>> clampRanges(const std::string& src) {
-    std::map<std::string, std::pair<double, double>> out;
-    const std::regex entry(
-        // The gap must not cross another `key ==`, or a key with no clamp of
-        // its own takes the next one's: `shadows` is read as val == "1" and was
-        // paired with shadow_distance's 40..500, and the comparison below then
-        // agreed about a range neither key has.
-        R"RX(key == "([a-z0-9_]+)"\)?(?:(?!key ==)[\s\S]){0,200}?(?:std::clamp|clampF|clampI)\(\s*std::sto[if]\(val\)\s*,\s*([-0-9.]+)f?\s*,\s*([-0-9.]+)f?\s*\))RX");
-    for (std::sregex_iterator it(src.begin(), src.end(), entry), last; it != last; ++it) {
-        const std::string key = (*it)[1].str();
-        if (out.count(key)) continue;  // first spelling wins; they are per-key
-        out[key] = {std::stod((*it)[2].str()), std::stod((*it)[3].str())};
-    }
-    return out;
-}
-
-}  // namespace
-
-TEST_CASE("the two loaders clamp the same keys the same way", "[settings]") {
+TEST_CASE("the screens before the world open the world's own settings window", "[settings]") {
     const std::string login = wowee::test::slurp("src/ui/auth_screen.cpp");
-    const std::string game = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
+    const std::string header = wowee::test::slurp("include/ui/auth_screen.hpp");
+    const std::string chars = wowee::test::slurp("src/ui/character_screen.cpp");
+    const std::string manager = wowee::test::slurp("src/ui/ui_manager.cpp");
+    const std::string game = wowee::test::slurp("src/ui/game_screen.cpp");
     REQUIRE(login.size() > 1000);
+    REQUIRE(header.size() > 500);
+    REQUIRE(chars.size() > 1000);
+    REQUIRE(manager.size() > 1000);
     REQUIRE(game.size() > 1000);
 
-    const auto loginRanges = clampRanges(login);
-    const auto gameRanges = clampRanges(game);
-    REQUIRE(loginRanges.size() >= 8);
-    REQUIRE(gameRanges.size() >= 30);
-
-    int shared = 0;
-    for (const auto& [key, range] : loginRanges) {
-        auto other = gameRanges.find(key);
-        if (other == gameRanges.end()) continue;
-        ++shared;
-        INFO("the login screen clamps " << key << " to " << range.first << ".."
-             << range.second << " and the game clamps it to "
-             << other->second.first << ".." << other->second.second);
-        CHECK(range.first == other->second.first);
-        CHECK(range.second == other->second.second);
-    }
-    INFO("the two loaders were found to share almost no keys, which means the"
-         " parse stopped matching rather than that they agree");
-    // graphics_preset and pom_quality are not counted here: their bounds are
-    // kGraphicsPresetCount and kPomQualityCount, which is the stronger form of
-    // agreeing - they read the same constant rather than the same number.
-    CHECK(shared >= 8);
+    CHECK(header.find("LoginGraphicsState") == std::string::npos);
+    CHECK(login.find("loginGfx_") == std::string::npos);
+    CHECK(login.find("saveLoginGraphicsState") == std::string::npos);
+    // No sheet of its own any more: no schema rows drawn on the login card.
+    CHECK(login.find("renderLoginSettingsSheet") == std::string::npos);
+    CHECK(login.find("clientSettingsSchema") == std::string::npos);
+    CHECK(login.find("isGraphicsCategory") == std::string::npos);
+    // The gear and the character list's button open the window...
+    CHECK(login.find("settingsAccess_.open()") != std::string::npos);
+    CHECK(chars.find("openSettings_()") != std::string::npos);
+    CHECK(manager.find("gs->openSettings()") != std::string::npos);
+    CHECK(manager.find("characterScreen->setSettingsWindow(") != std::string::npos);
+    // ...which UIManager draws on both screens...
+    const size_t draw = manager.find("gameScreen->renderPreWorldSettings()");
+    REQUIRE(draw != std::string::npos);
+    const std::string before = manager.substr(manager.rfind("if (appState", draw), draw - manager.rfind("if (appState", draw));
+    CHECK(before.find("AppState::AUTHENTICATION") != std::string::npos);
+    CHECK(before.find("AppState::CHARACTER_SELECTION") != std::string::npos);
+    // ...and that is the world's window, the same call render() makes, with
+    // every tab and row (the Android GPU driver rows among them).
+    const size_t at = game.find("void GameScreen::renderPreWorldSettings");
+    REQUIRE(at != std::string::npos);
+    const std::string body = game.substr(at, game.find("\n}\n", at) - at);
+    CHECK(body.find("settingsPanel_.renderSettingsWindow(chatPanel_") != std::string::npos);
+    // The paper underneath hears nothing while it is up.
+    CHECK(chars.find("|| settingsUp") != std::string::npos);
+    CHECK(login.find("const bool sheetWasOpen = settingsShown();") != std::string::npos);
 }
 
-TEST_CASE("the login screen clamps every number it reads", "[settings]") {
-    // A key it parses with stoi/stof and does not clamp is one it will keep
-    // out of range and write back.
-    const std::string login = wowee::test::slurp("src/ui/auth_screen.cpp");
-    const size_t at = login.find("Clamped to the same ranges");
-    REQUIRE(at != std::string::npos);
-    const size_t end = login.find("void AuthScreen::saveLoginGraphicsState");
-    REQUIRE(end != std::string::npos);
-    const std::string body = login.substr(at, end - at);
-
-    const std::regex read(R"RX(key == "([a-z0-9_]+)"\)?\s+loginGfx_\.\w+\s*=\s*([^;]+);)RX");
-    for (std::sregex_iterator it(body.begin(), body.end(), read), last; it != last; ++it) {
-        const std::string key = (*it)[1].str();
-        const std::string expr = (*it)[2].str();
-        if (expr.find("std::stoi") == std::string::npos &&
-            expr.find("std::stof") == std::string::npos) {
-            continue;  // a bool read as val == "1" cannot be out of range
-        }
-        INFO(key << " is read as a number at the login screen and not clamped");
-        CHECK((expr.find("clampF") != std::string::npos ||
-               expr.find("clampI") != std::string::npos));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The login screen's struct is the third place a default is written.
-//
-// The schema holds one, the panel's pending field holds another, and
-// LoginGraphicsState holds a third - and the third was checked by nothing. A
-// fresh install with no config file shows whichever the screen it opened
-// happens to carry, so the same install can offer two different pictures before
-// anything has been chosen.
-
-TEST_CASE("the login screen starts where the schema says", "[settings]") {
-    const std::string login = wowee::test::slurp("include/ui/auth_screen.hpp");
-    REQUIRE(login.size() > 500);
-
-    const size_t at = login.find("struct LoginGraphicsState");
-    REQUIRE(at != std::string::npos);
-    const std::string body = login.substr(at, login.find("};", at) - at);
-
-    // schema key -> the field spelling in LoginGraphicsState. Only the ones the
-    // login screen actually offers; it is a subset of the panel on purpose.
-    const std::vector<std::pair<const char*, const char*>> mirrored = {
-        {"antialiasing", "antiAliasing"},
-        {"shadowdistance", "shadowDistance"},
-        {"fogskyblend", "fogSkyBlend"},
-        {"fogstrength", "fogStrength"},
-        {"parallaxquality", "pomQuality"},
-        {"upscaling", "upscalingMode"},
-    };
-
-    std::size_t count = 0;
-    const wowee::ui::SettingDesc* rows = wowee::ui::clientSettingsSchema(count);
-    REQUIRE(count > 0);
-
-    for (const auto& [key, field] : mirrored) {
-        const wowee::ui::SettingDesc* desc = nullptr;
-        for (std::size_t i = 0; i < count; ++i) {
-            if (std::string(rows[i].key) == key) { desc = &rows[i]; break; }
-        }
-        INFO(key << " is not in the schema any more, so this pairing is stale");
-        REQUIRE(desc != nullptr);
-
-        const std::regex init(std::string("\\b") + field + R"(\s*=\s*([-0-9.]+)f?\s*;)");
-        std::smatch m;
-        INFO("LoginGraphicsState has no plain initialiser for " << field);
-        REQUIRE(std::regex_search(body, m, init));
-
-        INFO(key << ": the schema starts at " << desc->defaultValue
-                 << " and the login screen's " << field << " starts at " << m[1].str());
-        // As floats: the schema holds 0.4f, which is not the double 0.4.
-        CHECK(std::stof(m[1].str()) == desc->defaultValue);
-    }
+TEST_CASE("the settings window holds up before the world", "[settings]") {
+    // Drawn over the login card and the character list too, where the world's
+    // parts are not built yet: what it reads of the renderer is null-checked,
+    // and the chat boxes' script runs only in the world.
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    REQUIRE(panel.size() > 1000);
+    CHECK(panel.find("auto* post = renderer ? renderer->getPostProcessPipeline() : nullptr;") != std::string::npos);
+    CHECK(panel.find("pendingUpscalingMode == 2 && post)") != std::string::npos);
+    const size_t chat = panel.find("key == \"chatboxvisible\"");
+    REQUIRE(chat != std::string::npos);
+    const std::string branch = panel.substr(chat, panel.find("runInterfaceCommand", chat) - chat);
+    CHECK(branch.find("WorldState::IN_WORLD") != std::string::npos);
+    // The GPU driver rows stay Android's, inside the one window.
+    const size_t gpu = panel.find("Choose GPU driver (.zip)...");
+    REQUIRE(gpu != std::string::npos);
+    const size_t guard = panel.rfind("#if defined(__ANDROID__)", gpu);
+    REQUIRE(guard != std::string::npos);
+    CHECK(panel.find("#endif", guard) > gpu);
+    CHECK(guard > panel.find("void SettingsPanel::renderSettingsWindow"));
 }
 
 // ---------------------------------------------------------------------------
@@ -511,7 +723,17 @@ TEST_CASE("every setting the panel binds is written down and read back", "[setti
     }
     REQUIRE(read.size() >= 60);
 
+    // Kept for the session on purpose: a debug view saved came back at the
+    // next start and was taken for a lighting bug (the "Probe light ratio"
+    // view drawing a night outdoors flat grey).
+    // The volumetric light's debug view (U23) is one of its entries.
+    const std::set<std::string> sessionOnly = {"dbgview"};
     for (const auto& [key, field] : bindings) {
+        if (sessionOnly.count(key)) {
+            INFO(key << " is meant to last only for the session, but is saved");
+            CHECK(written.count(field) == 0);
+            continue;
+        }
         INFO(key << " is bound to " << field
                  << ", which nothing writes to the config - it will work for the"
                     " session and be gone at the next login");
@@ -684,4 +906,145 @@ TEST_CASE("nothing writes a live setting without the field it is saved from", "[
             }
         }
     }
+}
+
+TEST_CASE("none of the client's own levels turns its specular option on", "[settings]") {
+    // The client's cvar defaults to "0" and the exe holds no quality presets
+    // that would set it; only VideoHardware.dbc rows do. Super-Ultra, the
+    // user's picture, has it on (2026-11-14).
+    for (int i = 0; i < 4; ++i) {
+        INFO("preset index " << i);
+        CHECK_FALSE(wowee::ui::kGraphicsPresets[i].specular);
+    }
+    const auto applyKeys =
+        namesIn(wowee::test::slurp("src/ui/settings_panel.cpp"), "ApplyKeys");
+    CHECK(applyKeys.count("specular") == 1);
+}
+
+TEST_CASE("the enhanced water is gone, and a file that names it still loads", "[settings]") {
+    // No row, no field, no switch on the login sheet: its water is the ray
+    // traced water's now, and without ray tracing the client's own.
+    const std::string schema = wowee::test::slurp("src/ui/settings_schema.cpp");
+    CHECK(schema.find("\"enhancedwater\"") == std::string::npos);
+    CHECK(wowee::test::slurp("include/ui/settings_panel.hpp").find("pendingEnhancedWater") == std::string::npos);
+    CHECK(wowee::test::slurp("include/ui/graphics_presets.hpp").find("enhancedWater") == std::string::npos);
+    // The game's loader reads past the old key and its saver no longer
+    // writes it. The login sheet saves through that saver, which writes the
+    // whole file, so the key goes from there too.
+    const std::string files = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
+    CHECK(files.find("else if (key == \"enhanced_water\") {}") != std::string::npos);
+    CHECK(files.find("out << \"enhanced_water=") == std::string::npos);
+    CHECK(files.find("out << \"rt_wave_amp=") != std::string::npos);
+    CHECK(files.find("out << \"rt_wave_freq=") != std::string::npos);
+    CHECK(wowee::test::slurp("src/ui/auth_screen.cpp").find("enhanced_water") == std::string::npos);
+}
+
+TEST_CASE("resetting the graphics resets the resolution to the first-run size", "[settings]") {
+    // The settings window's Restore Video Defaults puts the resolution back
+    // (the login screen's own Reset went with its sheet: the gear opens this
+    // window now), and to the size a first run opens at - the window's own -
+    // not to a number written beside it.
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    REQUIRE(panel.size() > 1000);
+    const size_t at = panel.find("\"Restore Video Defaults\"");
+    REQUIRE(at != std::string::npos);
+    const std::string body = panel.substr(at, panel.find("saveCallback();", at) - at);
+    CHECK(body.find("restoreDefaultResolution()") != std::string::npos);
+
+    const size_t res = panel.find("void SettingsPanel::restoreDefaultResolution");
+    REQUIRE(res != std::string::npos);
+    const std::string resBody = panel.substr(res, panel.find("\n}\n", res) - res);
+    CHECK(resBody.find("getFirstRunWidth") != std::string::npos);
+    CHECK(resBody.find("applyResolution") != std::string::npos);
+    CHECK(panel.find("kDefaultResW") == std::string::npos);
+}
+
+TEST_CASE("Restore Video Defaults puts back every graphics page but the Debug ones", "[settings]") {
+    // Its list of pages was written out by hand and left Grass off it. It is
+    // read off the schema now, so a page added there is restored here too.
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    REQUIRE(panel.size() > 1000);
+    const size_t button = panel.find("\"Restore Video Defaults\"");
+    REQUIRE(button != std::string::npos);
+    const std::string body = panel.substr(button, 1200);
+    CHECK(body.find("videoDefaultCategories()") != std::string::npos);
+    CHECK(body.find("\"Shadows\"") == std::string::npos);
+
+    const size_t fn = panel.find("SettingsPanel::videoDefaultCategories()");
+    REQUIRE(fn != std::string::npos);
+    const std::string fnBody = panel.substr(fn, panel.find("\n}\n", fn) - fn);
+    CHECK(fnBody.find("isGraphicsCategory") != std::string::npos);
+    CHECK(fnBody.find("\"Debug\"") != std::string::npos);
+
+    // And Grass is a graphics page, with its four rows.
+    CHECK(wowee::ui::isGraphicsCategory("Grass"));
+    std::size_t count = 0;
+    const wowee::ui::SettingDesc* rows = wowee::ui::clientSettingsSchema(count);
+    int grass = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (std::string(rows[i].category) == "Grass") ++grass;
+    }
+    CHECK(grass == 4);
+}
+
+TEST_CASE("a preset puts every other row on its pages back to its default", "[settings]") {
+    // User decision 2026-11-13: Ultra after Super-Ultra kept ray tracing on,
+    // the client's own levels never having touched the rows Super-Ultra adds.
+    // Every row on the preset pages a preset has no column for now gets its
+    // default - and under Super-Ultra its own value where it has one.
+    std::map<std::string, float> extras;
+    for (const auto& e : wowee::ui::kSuperUltraExtras) extras[e.key] = e.value;
+
+    const auto plain = wowee::ui::presetRowValues(false);
+    const auto superUltra = wowee::ui::presetRowValues(true);
+    REQUIRE(plain.size() == superUltra.size());
+    std::set<std::string> keys;
+    for (std::size_t i = 0; i < plain.size(); ++i) {
+        const std::string key = plain[i].row->key;
+        INFO(key);
+        keys.insert(key);
+        CHECK(plain[i].value == plain[i].row->defaultValue);
+        CHECK(superUltra[i].row == plain[i].row);
+        const auto it = extras.find(key);
+        CHECK(superUltra[i].value == (it != extras.end() ? it->second : plain[i].row->defaultValue));
+        CHECK(key != "graphicspreset");
+        for (const char* column : wowee::ui::kGraphicsPresetKeys) CHECK(key != column);
+    }
+    // Every Super-Ultra extra is one of those rows, so Ultra resets each.
+    for (const auto& [key, value] : extras) {
+        INFO(key << " is set by Super-Ultra but not put back by the other presets");
+        CHECK(keys.count(key) == 1);
+    }
+    // Ray tracing in particular: off under Low to Ultra.
+    CHECK(keys.count("raytracedlighting") == 1);
+    for (const auto& r : plain) {
+        if (std::string(r.row->key) == "raytracedlighting") CHECK(r.value == 0.0f);
+    }
+
+    // Every row on a preset page is either a column or one of these.
+    std::size_t count = 0;
+    const auto* schema = wowee::ui::clientSettingsSchema(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        bool onPage = false;
+        for (const char* page : wowee::ui::kGraphicsPresetPages) onPage = onPage || std::string(schema[i].category) == page;
+        if (!onPage) continue;
+        const std::string key = schema[i].key;
+        bool column = key == "graphicspreset";
+        for (const char* k : wowee::ui::kGraphicsPresetKeys) column = column || key == k;
+        INFO(key);
+        // A row on the game's CVar store - the client's own Shadow
+        // Quality and the like (user, 2026-12-03) - is no preset's.
+        if (schema[i].store[0] != '\0') {
+            CHECK(keys.count(key) == 0);
+            continue;
+        }
+        CHECK((column || keys.count(key) == 1));
+    }
+
+    // And the panel applies them for every preset, not only Super-Ultra.
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    const size_t at = panel.find("void SettingsPanel::applyGraphicsPreset");
+    REQUIRE(at != std::string::npos);
+    const std::string body = panel.substr(at, panel.find("\n}\n", at) - at);
+    CHECK(body.find("presetRowValues(preset == GraphicsPreset::SUPER_ULTRA)") != std::string::npos);
 }

@@ -293,6 +293,7 @@ bool TransportPathRepository::loadTransportAnimationDBC(pipeline::AssetManager* 
 
     // Group waypoints by transportEntry
     std::map<uint32_t, std::vector<std::pair<uint32_t, glm::vec3>>> waypointsByTransport;
+    std::map<uint32_t, std::map<uint32_t, uint32_t>> sequencesByTransport;
 
     for (uint32_t i = 0; i < dbc.getRecordCount(); i++) {
         // uint32_t id = dbc.getUInt32(i, 0);  // Not needed
@@ -324,6 +325,7 @@ bool TransportPathRepository::loadTransportAnimationDBC(pipeline::AssetManager* 
         }
 
         waypointsByTransport[transportEntry].emplace_back(timeIndex, glm::vec3(posX, posY, posZ));
+        sequencesByTransport[transportEntry][timeIndex] = dbc.getUInt32(i, 6);
     }
 
     // Create time-indexed paths from waypoints
@@ -410,29 +412,14 @@ bool TransportPathRepository::loadTransportAnimationDBC(pipeline::AssetManager* 
             keys.push_back({.timeMs = tMs - t0, .position = canonical});  // Normalize: subtract first timeIndex
         }
 
-        // Get base duration from last normalized timeIndex
-        uint32_t lastTimeMs = sortedWaypoints.back().first - t0;
+        animationSpans_[transportEntry] = {t0, sortedWaypoints.back().first};
 
-        // Calculate wrap duration (last → first segment)
-        // Use average segment duration as wrap duration
-        uint32_t totalDelta = 0;
-        int segmentCount = 0;
-        for (size_t i = 1; i < sortedWaypoints.size(); i++) {
-            uint32_t delta = sortedWaypoints[i].first - sortedWaypoints[i-1].first;
-            if (delta > 0) {
-                totalDelta += delta;
-                segmentCount++;
-            }
-        }
-        uint32_t wrapMs = (segmentCount > 0) ? (totalDelta / segmentCount) : 1000;
-
-        // Add duplicate first point at end with wrap duration
-        // This makes the wrap segment (last → first) have proper duration
-        const glm::vec3 fp = tramNormalize(sortedWaypoints.front().second);
-        glm::vec3 firstCanonical = transportAnimationOffsetToCanonical(transportEntry, fp);
-        keys.push_back({.timeMs = lastTimeMs + wrapMs, .position = firstCanonical});
-
-        // Build the spline (time-closed=false because we added explicit wrap point)
+        // No wrap segment: the client runs the keys modulo the last one's
+        // TimeIndex, and every path in the data ends where it starts. A made-up
+        // last-to-first segment of the average key spacing lengthened the
+        // period - the Undercity lifts' 16667 ms to 20000 ms - so a lift
+        // drifted off the server's timeline, the one its doors open on, by a
+        // fifth of a cycle every cycle.
         math::CatmullRomSpline spline(std::move(keys), false);
 
         // Detect Z-only paths (elevator/bobbing animation, not real XY travel)
@@ -457,10 +444,10 @@ bool TransportPathRepository::loadTransportAnimationDBC(pipeline::AssetManager* 
         glm::vec3 firstOffset = sk[0].position;
         size_t midIdx = sk.size() / 2;
         glm::vec3 midOffset = sk[midIdx].position;
-        glm::vec3 lastOffset = sk[sk.size() - 2].position;  // -2 to skip wrap duplicate
+        glm::vec3 lastOffset = sk.back().position;
         uint32_t durationMs = spline.durationMs();
-        LOG_INFO("  Transport ", transportEntry, ": ", sk.size() - 1, " waypoints + wrap, ",
-                 durationMs, "ms duration (wrap=", wrapMs, "ms, t0_normalized=", sk[0].timeMs, "ms)",
+        LOG_INFO("  Transport ", transportEntry, ": ", sk.size(), " keys, ",
+                 durationMs, "ms period (t0_normalized=", sk[0].timeMs, "ms)",
                  " rangeXY=(", rangeX, ",", rangeY, ") rangeZ=", rangeZ, " ",
                  (isZOnly ? "[Z-ONLY]" : "[XY-PATH]"),
                  " firstOffset=(", firstOffset.x, ", ", firstOffset.y, ", ", firstOffset.z, ")",
@@ -468,12 +455,57 @@ bool TransportPathRepository::loadTransportAnimationDBC(pipeline::AssetManager* 
                  " lastOffset=(", lastOffset.x, ", ", lastOffset.y, ", ", lastOffset.z, ")");
 
         // Store path
-        paths_.emplace(transportEntry, PathEntry(std::move(spline), transportEntry, isZOnly, true, false));
+        PathEntry entry(std::move(spline), transportEntry, isZOnly, true, false);
+        entry.linear = true;
+        for (const auto& [t, seq] : sequencesByTransport[transportEntry]) {
+            entry.keySequences.emplace_back(t - t0, seq);
+        }
+        paths_.emplace(transportEntry, std::move(entry));
         pathsLoaded++;
     }
 
     LOG_INFO("Loaded ", pathsLoaded, " transport paths from TransportAnimation.dbc");
     return pathsLoaded > 0;
+}
+
+// ── DBC: TransportRotation ─────────────────────────────────────
+
+bool TransportPathRepository::loadTransportRotationDBC(pipeline::AssetManager* assetMgr) {
+    if (!assetMgr) return false;
+    auto dbcData = assetMgr->readFile("DBFilesClient\\TransportRotation.dbc");
+    if (dbcData.empty()) {
+        LOG_WARNING("TransportRotation.dbc not found - transports will not turn along their paths");
+        return false;
+    }
+    pipeline::DBCFile dbc;
+    if (!dbc.load(dbcData)) {
+        LOG_ERROR("Failed to parse TransportRotation.dbc");
+        return false;
+    }
+    std::unordered_map<uint32_t, std::vector<transport_rotation::Key>> byEntry;
+    for (uint32_t i = 0; i < dbc.getRecordCount(); i++) {
+        transport_rotation::Key key;
+        key.timeMs = dbc.getUInt32(i, 2);
+        key.rotation = glm::quat(dbc.getFloat(i, 6), dbc.getFloat(i, 3), dbc.getFloat(i, 4), dbc.getFloat(i, 5));
+        byEntry[dbc.getUInt32(i, 1)].push_back(key);
+    }
+    for (auto& [entry, keys] : byEntry) storeRotationKeys(entry, std::move(keys));
+    LOG_INFO("Loaded TransportRotation.dbc: ", dbc.getRecordCount(), " rows for ", rotations_.size(),
+             " transports");
+    return true;
+}
+
+std::optional<TransportPathRepository::RotationTrack>
+TransportPathRepository::findRotationTrack(uint32_t entry) const {
+    const auto it = rotations_.find(entry);
+    if (it == rotations_.end() || it->second.size() < 2) return std::nullopt;
+    RotationTrack track;
+    track.keys = &it->second;
+    if (const auto span = animationSpans_.find(entry); span != animationSpans_.end()) {
+        track.startMs = span->second.first;
+        track.endMs = span->second.second;
+    }
+    return track;
 }
 
 // ── DBC: TaxiPathNode ──────────────────────────────────────────
@@ -680,6 +712,7 @@ bool TransportPathRepository::loadTaxiPathNodeDBC(pipeline::AssetManager* assetM
         uint32_t mapId;
         float x, y, z;
         uint32_t delaySeconds;
+        uint32_t flags;
     };
     std::map<uint32_t, std::vector<TaxiNode>> nodesByPath;
 
@@ -691,10 +724,11 @@ bool TransportPathRepository::loadTaxiPathNodeDBC(pipeline::AssetManager* assetM
         float posY = dbc.getFloat(i, 5);          // Y (server coords)
         float posZ = dbc.getFloat(i, 6);          // Z (server coords)
         uint32_t delaySeconds = dbc.getUInt32(i, 8); // Dock dwell time
+        uint32_t flags = dbc.getUInt32(i, 7);        // 1 teleport, 2 stop
 
         nodesByPath[pathId].push_back({.nodeIndex = nodeIdx, .mapId = mapId,
                                        .x = posX, .y = posY, .z = posZ,
-                                       .delaySeconds = delaySeconds});
+                                       .delaySeconds = delaySeconds, .flags = flags});
     }
 
     int pathsLoaded = 0;
@@ -709,7 +743,8 @@ bool TransportPathRepository::loadTaxiPathNodeDBC(pipeline::AssetManager* assetM
             route.nodes.push_back({
                 .position = core::coords::serverToCanonical(glm::vec3(node.x, node.y, node.z)),
                 .mapId = node.mapId,
-                .dwellMs = node.delaySeconds * 1000u});
+                .dwellMs = node.delaySeconds * 1000u,
+                .flags = node.flags});
         }
         route.circuit = taxiRouteIsCircuit(route);
 

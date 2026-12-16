@@ -1,18 +1,16 @@
 // SMSG_GUILD_BANK_LIST, whose tab-name block is optional.
 //
-// Guild::SendBankList writes the tab names under one flag - "with tab info" -
-// and the items after them. The reader gated the names on that flag *and* on
-// the list describing tab zero, which is Cataclysm's rule
-// (GuildBankQueryResults::Write tests `!Tab && FullUpdate`) and not 3.3.5's. On
-// a server that answers a tab query with the names attached, the block is on
-// the wire and was skipped: the item count came out of the tab count and the
-// items out of the names, so the panel drew nothing.
+// The client reads the tab names only when the list is a full update of tab
+// zero, which is when TrinityCore and AzerothCore 3.3.5 write them
+// (`sendAllSlots && !tabId`). A full update of any other tab has the item count
+// straight after the flag.
 //
-// The three shapes are pinned here because nothing about a mis-parse raises -
-// the bytes are all valid, they are just read a block early.
+// The shapes are pinned here because nothing about a mis-parse raises - the
+// bytes are all valid, they are just read a block early or late.
 #include <catch_amalgamated.hpp>
 
 #include <cstdint>
+#include <iterator>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -105,18 +103,17 @@ TEST_CASE("the opening list carries the tabs and the first tab's items") {
     CHECK(data.tabItems[1].stackCount == 20u);
 }
 
-TEST_CASE("a later tab may carry the names too") {
-    // The regression. Reading this as though the names were absent takes the
-    // tab count for the item count and the first name for a slot.
-    Writer w = header(2, true, {"Tab One", "Tab Two", "Tab Three"});
+TEST_CASE("a full update of a later tab carries no names") {
+    // Taking the flag alone as the names' marker read the item count as a tab
+    // count and the items as names, and the tab drew empty.
+    Writer w = header(2, false, {});
+    w.bytes.back() = 1;          // full update, no names: tab 2
     w.u8(1);
     w.item(5, 2589, 12);
 
     const GuildBankData data = parse(w);
     CHECK(data.tabId == 2);
-    CHECK(data.tabsIncluded);
-    REQUIRE(data.tabs.size() == 3);
-    CHECK(data.tabs[2].tabName == "Tab Three");
+    CHECK_FALSE(data.tabsIncluded);
     REQUIRE(data.tabItems.size() == 1);
     CHECK(data.tabItems[0].slotId == 5);
     CHECK(data.tabItems[0].itemEntry == 2589u);
@@ -157,4 +154,109 @@ TEST_CASE("an empty slot carries nothing after its entry") {
     CHECK(data.tabItems[1].slotId == 6);
     CHECK(data.tabItems[1].itemEntry == 858u);
     CHECK(data.tabItems[1].stackCount == 5u);
+}
+
+// MSG_GUILD_BANK_MONEY_WITHDRAWN's answer: one int32, the money the player may
+// still take today, -1 for no limit.
+TEST_CASE("the money left to withdraw is one int32, -1 for no limit") {
+    const auto read = [](std::vector<uint8_t> bytes, int32_t& out) {
+        wowee::network::Packet packet(0, std::move(bytes));
+        const bool ok = GuildBankMoneyWithdrawnParser::parse(packet, out);
+        if (ok) CHECK_FALSE(packet.hasData());   // all four bytes, nothing else
+        return ok;
+    };
+    int32_t remaining = 0;
+    REQUIRE(read({0x40, 0x0D, 0x03, 0x00}, remaining));   // 200000 copper, 20g
+    CHECK(remaining == 200000);
+    REQUIRE(read({0xFF, 0xFF, 0xFF, 0xFF}, remaining));
+    CHECK(remaining == -1);
+
+    // Cut short: nothing read, the last answer kept.
+    remaining = 5;
+    CHECK_FALSE(read({0x01, 0x02, 0x03}, remaining));
+    CHECK(remaining == 5);
+}
+
+// MSG_GUILD_PERMISSIONS's answer: rank id, rights, gold a day, the tabs bought
+// (one byte), then six pairs of tab flags and items a day.
+TEST_CASE("the guild permissions are the rank, its rights and six tab pairs") {
+    std::vector<uint8_t> bytes = {
+        0x02, 0x00, 0x00, 0x00,   // rank 2
+        0x43, 0x00, 0x0C, 0x00,   // rights 0x000C0043
+        0x40, 0x0D, 0x03, 0x00,   // 200000 copper a day
+        0x03,                     // three tabs bought
+    };
+    for (uint8_t t = 0; t < 6; ++t) {
+        const uint8_t flags[] = {static_cast<uint8_t>(t + 1), 0x00, 0x00, 0x00};
+        const uint8_t items[] = {static_cast<uint8_t>(10 * t), 0x00, 0x00, 0x00};
+        bytes.insert(bytes.end(), std::begin(flags), std::end(flags));
+        bytes.insert(bytes.end(), std::begin(items), std::end(items));
+    }
+    REQUIRE(bytes.size() == 61u);
+    {
+        wowee::network::Packet packet(0, bytes);
+        GuildPermissionsData data;
+        REQUIRE(GuildPermissionsParser::parse(packet, data));
+        CHECK_FALSE(packet.hasData());   // all 61 bytes, nothing else
+        CHECK(data.rankId == 2u);
+        CHECK(data.rank.rights == 0x000C0043u);
+        CHECK(data.rank.goldLimit == 200000u);
+        CHECK(data.purchasedTabs == 3u);
+        for (size_t t = 0; t < 6; ++t) {
+            CHECK(data.rank.bankTabRights[t] == t + 1);
+            CHECK(data.rank.bankTabSlotsPerDay[t] == 10 * t);
+        }
+    }
+    // Cut short by a byte: nothing read, what was there kept.
+    bytes.pop_back();
+    wowee::network::Packet packet(0, bytes);
+    GuildPermissionsData data;
+    data.rankId = 7;
+    CHECK_FALSE(GuildPermissionsParser::parse(packet, data));
+    CHECK(data.rankId == 7u);
+}
+
+// Guild bank review (found by Z in code): the client writes only the slots a
+// list names and keeps the rest of the tab - the realms send a deposit's or a
+// withdrawal's slot alone. Every list emptied the tab first, so after any move
+// the open tab showed one or two items until it was asked for again.
+TEST_CASE("a guild bank list changes only the slots it names", "[guildbank]") {
+    GuildBankData data;
+    const auto apply = [&data](Writer& w) {
+        wowee::network::Packet packet(0, std::move(w.bytes));
+        REQUIRE(GuildBankListParser::parse(packet, data));
+    };
+    Writer full = header(0, true, {"Eins", "Zwei"});
+    full.u8(2);
+    full.item(0, 6948, 1);
+    full.item(1, 4306, 20);
+    apply(full);
+    REQUIRE(data.tabItems.size() == 2);
+
+    Writer change = header(0, false, {});
+    change.u8(2);
+    change.u8(1);      // slot 1 emptied
+    change.u32(0);
+    change.item(2, 2589, 5);
+    apply(change);
+    const auto has = [&data](uint8_t slot, uint32_t entry) {
+        for (const auto& s : data.tabItems)
+            if (s.slotId == slot) return s.itemEntry == entry;
+        return false;
+    };
+    CHECK(has(0, 6948));
+    CHECK(has(1, 0));
+    CHECK(has(2, 2589));
+
+    // Another tab, then back: the first tab's slots are where it left them.
+    Writer second = header(1, false, {});
+    second.u8(1);
+    second.item(7, 2592, 3);
+    apply(second);
+    CHECK(data.tabItems.size() == 1);
+    Writer back = header(0, false, {});
+    back.u8(0);
+    apply(back);
+    CHECK(has(0, 6948));
+    CHECK(has(2, 2589));
 }

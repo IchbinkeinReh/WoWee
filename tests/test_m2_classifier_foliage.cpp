@@ -63,9 +63,6 @@ TEST_CASE("rigid props whose names contain a foliage token do not sway",
         // it - and here "bed" comes first, so it has to win outright.
         CHECK_FALSE(classify("InnBedCanopy").isFoliageLike);
         CHECK_FALSE(classify("InnBedCanopy").shadowWindFoliage);
-        // Its own animation was being turned off as well, which is what
-        // disableAnimation does to anything read as foliage.
-        CHECK_FALSE(classify("InnBedCanopy").disableAnimation);
         // Substring matching carries the wardrobes along, which is furniture
         // too: warDRoBEDwarven.
         CHECK_FALSE(classify("WardrobeDwarvenOrnate01").isFoliageLike);
@@ -120,48 +117,9 @@ TEST_CASE("a ruin misread as foliage would also lose its collision",
     const auto ruin = classify("StranglethornRuins07", 9.0f, 7.0f);
     CHECK_FALSE(ruin.isFoliageLike);
     CHECK_FALSE(ruin.collisionNoBlock);
-    CHECK_FALSE(ruin.disableAnimation);
 
     const auto tree = classify("DustwallowTree04", 9.0f, 7.0f);
     CHECK(tree.isFoliageLike);
-    CHECK(tree.disableAnimation);
-}
-
-// isForge forces the batch additive, so a false positive renders a solid model
-// as glowing translucent VFX - the same failure the Steam Tank had.
-TEST_CASE("only an actual forge is treated as forge fire", "[m2][classifier][forge]") {
-    SECTION("the city of Ironforge is not a forge") {
-        for (const char* n : {"IronforgeBench_Average01", "IronforgeStatue_01",
-                              "IronforgeCliff01", "IronforgeElevator",
-                              "IronforgeHangingLantern01", "IronforgeBanner01",
-                              "IronforgeSignpost", "ironforgepiston"}) {
-            INFO(n);
-            CHECK_FALSE(classify(n).isForge);
-        }
-    }
-
-    SECTION("nor is a part of one, or a panel that controls one") {
-        CHECK_FALSE(classify("Dalaran_ForgeArms").isForge);
-        CHECK_FALSE(classify("Dalaran_ForgeSmelter").isForge);
-        CHECK_FALSE(classify("BU_CrystalForgeController").isForge);
-        CHECK_FALSE(classify("UL_Forge_Iron_Press").isForge);
-    }
-
-    SECTION("real forges still are, with or without a numeric suffix") {
-        for (const char* n : {"DR_Forge_01", "OM_Forge_01", "BU_Forge_01",
-                              "ID_Forge", "TS_Forge_01", "BE_Forge01",
-                              "Dalaran_Forge", "SC_RuneForge_02",
-                              "ET_CrystalForge", "BlacksmithForge",
-                              "DarkIronForge", "Wolvar_Forge",
-                              "WORLD\\GENERIC\\HUMAN\\FORGE\\ID_FORGE.M2"}) {
-            INFO(n);
-            CHECK(classify(n).isForge);
-        }
-    }
-
-    SECTION("forge lava stays excluded as before") {
-        CHECK_FALSE(classify("UL_ForgeLava").isForge);
-    }
 }
 
 TEST_CASE("Blizzard's own misspellings are foliage too", "[m2][classifier]") {
@@ -309,21 +267,7 @@ TEST_CASE("a candelabra with a flame per candle is a fixture, not an effect",
 TEST_CASE("a waterfall is not foliage, whatever zone it is named for",
           "[m2][classifier][foliage]") {
     CHECK_FALSE(classify("StranglethornWaterfall01").isFoliageLike);
-    CHECK_FALSE(classify("StranglethornWaterfall01").disableAnimation);
     CHECK(classify("StranglethornWaterfall01").isWaterfall);
-}
-
-TEST_CASE("a moored boat is a boat; a wreck, a sign and a gate are not",
-          "[m2][classifier]") {
-    for (const char* n : {"RowBoat01", "BE_RowBoat", "DarkshoreBoat", "SwampBoat01", "TS_Boat_01"}) {
-        INFO(n);
-        CHECK(classify(n).isBoat);
-    }
-    for (const char* n : {"WreckedRowBoat", "BE_RowBoatWrecked", "HumanBoatHouseSign",
-                          "Alliance_Boat_Gate_BG", "RowBoat01_Vehicle"}) {
-        INFO(n);
-        CHECK_FALSE(classify(n).isBoat);
-    }
 }
 
 // "street" contains "tree", which this list already knew about for StreetSign
@@ -342,40 +286,15 @@ TEST_CASE("a street lamp is ironwork, not a sapling", "[m2][classifier]") {
     }
 }
 
-// Cloth hung from its top edge, which sways from the bar down rather than from
-// the ground up. The names are the real assets: Stormwind's gate and interior
-// banners are WMO doodads under PASSIVE DOODADS\BANNERS, and Karazhan's are
-// tapestries.
-TEST_CASE("hanging cloth is picked out by name", "[m2][classifier][cloth]") {
-    SECTION("banners, tapestries and flags") {
-        for (const char* n : {
-                 "WORLD\\GENERIC\\HUMAN\\PASSIVE DOODADS\\BANNERS\\STORMWINDLIONBANNER.m2",
-                 "world\\generic\\human\\passive doodads\\banners\\stormwindgriffonbanner01.m2",
-                 "world\\azeroth\\karazahn\\passivedoodads\\tapestries\\karazantapestry01.m2",
-                 "world\\azeroth\\elwynn\\passivedoodads\\battlegladebanner1\\battlegladebanner1.m2",
-                 "AllianceFlag01", "HordePennant02"}) {
-            INFO(n);
-            CHECK(classify(n).isHangingCloth);
-        }
-    }
-
-    SECTION("what is not cloth") {
-        // A flagstone is a floor, and swaying a floor is worse than a still
-        // banner. Foliage keeps its own sway rather than taking this one.
-        for (const char* n : {"Flagstone01", "ElwynnFlagstoneFloor",
-                              "StormwindBrazier01", "ElwynnTree01"}) {
-            INFO(n);
-            CHECK_FALSE(classify(n).isHangingCloth);
-        }
-    }
-}
-
 // A stump is a tree by name and timber by nature.
 //
-// shadowWindFoliage is what bends a model in the wind, and it was set for
+// shadowWindFoliage was what bent a model in the wind, and it was set for
 // anything foliage-like - which a name carrying "tree" always is. So the cut
 // stumps and fallen logs scattered through Elwynn and Duskwood swayed like
-// saplings, trunk and all, with no canopy to justify it.
+// saplings, trunk and all, with no canopy to justify it. The wind is gone -
+// the client moves a model only by its own animation - and the flag now only
+// puts a caster in the alpha-tested foliage shadow pass, which a stump with
+// no leaf cards does not belong in either.
 //
 // The classifier already separates the wooden parts of a tree from the leafy
 // ones: hardTreePart is trunk, stump and log, and it is what the collision
@@ -462,26 +381,50 @@ TEST_CASE("a fire whose name runs its words together is still a fire",
     }
 }
 
-// The ambient sound system asks the same question with its own entry point.
-// It had its own copy of the test and the two had already drifted: a model
-// could be drawn as flame and play no fire, or the reverse.
-TEST_CASE("the fire sound and the fire rendering agree on what a fire is",
-          "[m2][classifier][fire]") {
-    using wowee::rendering::AmbientEmitterType;
-    const auto emitter = [](const char* name) {
-        return wowee::rendering::classifyAmbientEmitter(name);
-    };
+// A lit fire is drawn as flame; one named as put out, or only named for
+// fire, is not.
+TEST_CASE("only a lit fire is drawn as one", "[m2][classifier][fire]") {
     for (const char* name : {"orcbonfire", "orcpvpbonfirelarge", "blackrockorccampfire",
                              "largefirepit01", "valgarde_fire"}) {
         CAPTURE(name);
         CHECK(classify(std::string(name) + ".m2").isBrazierOrFire);
-        const auto type = emitter(name);
-        CHECK((type == AmbientEmitterType::FireplaceSmall ||
-               type == AmbientEmitterType::FireplaceLarge));
     }
     for (const char* name : {"firewoodpile03", "gunshopfireworks01", "orcbonfireoff"}) {
         CAPTURE(name);
         CHECK_FALSE(classify(std::string(name) + ".m2").isBrazierOrFire);
-        CHECK(emitter(name) == AmbientEmitterType::None);
+    }
+}
+
+// Undercity's hanging lanterns are named torches (Undead_Torch01/02, three
+// in the barber shop beside Edward Cairn): glass on a chain, no emitter, no
+// flame texture. The ray traced lighting gave them a fire's light; they are
+// lamps. Torches that burn - by particles or by fire-animation cards with no
+// emitter at all - stay torches. Texture lists as the 3.3.5a data has them.
+TEST_CASE("a torch of glass and no flame is a lantern", "[m2][classifier][fire]") {
+    using wowee::rendering::torchIsLantern;
+    using V = std::vector<std::string>;
+    CHECK(classify("undead_torch02.m2").isTorch);  // by name alone, still a torch
+
+    SECTION("Undercity's hanging lanterns") {
+        const V uc{"World\\Generic\\Undead\\Passive Doodads\\Undercity Torches\\jlo_Undercity_torch.blp",
+                   "World\\Generic\\Undead\\Passive Doodads\\UndercityChandeliers\\UndeadLantern01.blp",
+                   "DUNGEONS\\TEXTURES\\DECORATION\\JLO_UNDEADZIGG_CHAIN.BLP"};
+        CHECK(torchIsLantern(0, uc));
+        // The same glass with a flame emitter would burn.
+        CHECK_FALSE(torchIsLantern(1, uc));
+    }
+    SECTION("torches that burn stay torches") {
+        // Particles (Torch.m2, GeneralTorch01).
+        CHECK_FALSE(torchIsLantern(1, V{"TORCH2.BLP", "FLAMELICKSMALL.BLP", "GLOWORANGE32.BLP"}));
+        // Fire-animation cards, no emitter, next to lamp-post wood (VR_Torch_01).
+        CHECK_FALSE(torchIsLantern(0, V{"VR_HANGINGLIGHT_01.BLP", "T_VFX_FIRE_ANIM02_128_FULL_DESAT.BLP",
+                                        "T_VFX_DOOR_BLACK.BLP", "GLOW32.BLP", "VR_TORCH_01.BLP",
+                                        "VRYKULLAMPOST02.BLP"}));
+        CHECK_FALSE(torchIsLantern(0, V{"NR_TORCH.BLP", "T_VFX_FIRE_ANIM02_128_FULL_DESAT.BLP",
+                                        "T_VFX_DOOR_BLACK.BLP"}));
+        // No glass at all (ZulDrak_Torch_01_Low, Torch_Out).
+        CHECK_FALSE(torchIsLantern(0, V{"ZULDRAK_TORCH_01.BLP", "GENERICGLOW64.BLP"}));
+        CHECK_FALSE(torchIsLantern(0, V{"torch2.blp"}));
+        CHECK_FALSE(torchIsLantern(0, V{}));
     }
 }

@@ -13,31 +13,55 @@ layout(set = 0, binding = 0) uniform PerFrame {
     vec4 shadowParams;
     vec4 playerPos;   // xyz = player world position, w = horizontal speed
     vec4 playerWake;  // xyz = trailing player position (springback reference)
-    vec4 localLightPosRadius[64];
-    vec4 localLightColorIntensity[64];
-    ivec4 localLightMeta;
     vec4 volumetricParams;  // x = on, y = near, z = 1 / ln(far / near), w = slices
-    mat4 rtViewProj;
-    vec4 rtCameraPos;
     vec4 rtParams;
+    vec4 cameraFogColor;
+    vec4 averagedDirectColor;
+    vec4 averagedAmbientColor;
+    vec4 windowLight;
+    vec4 specularColor;  // the light's specular colour; w 1 with the 'specular' option
+    // The shadow cascades (shadow_csm.glsli); GPUPerFrameData ends with them.
+    mat4 cascadeMatrix[4];
+    vec4 cascadeRect[4];
+    vec4 cascadeTexel[4];
+    vec4 cascadeInfo;
+    // The probe volume (rt_lighting.glsli); GPUPerFrameData ends with it.
+    vec4 giVolume[2];
+    vec4 giVolumeMod[2];
+    vec4 giSky;
+    vec4 giGround;
+    vec4 giParams;
+    vec4 rtTune;
+    vec4 lightTune;
+    vec4 rtTune2;
 };
 
 #include "rt_lighting.glsli"
+#include "texture_filter.glsli"
+#include "shadow_csm.glsli"
 
 layout(set = 1, binding = 0) uniform sampler2D uBaseTexture;
 layout(set = 1, binding = 1) uniform sampler2D uLayer1Texture;
 layout(set = 1, binding = 2) uniform sampler2D uLayer2Texture;
 layout(set = 1, binding = 3) uniform sampler2D uLayer3Texture;
-layout(set = 1, binding = 4) uniform sampler2D uLayer1Alpha;
-layout(set = 1, binding = 5) uniform sampler2D uLayer2Alpha;
-layout(set = 1, binding = 6) uniform sampler2D uLayer3Alpha;
+// The chunk's blend maps, packed (TerrainRenderer::createBlendTexture): layer
+// 1, 2 and 3's alpha in rgb, and in a the baked shadow (MCSH), 1 lit and 0
+// shadowed - 1 everywhere for a chunk without one. Each was a texture of its
+// own, at the same size and coordinate; one fetch reads all four. Bindings 5,
+// 6 and 8 held them and are no longer read.
+layout(set = 1, binding = 4) uniform sampler2D uBlendMaps;
+
+// Layer 0 of an env chunk: a cube map sampled at the reflection.
+layout(set = 1, binding = 9) uniform samplerCube uEnvCube;
 
 layout(set = 1, binding = 7) uniform TerrainParams {
     int layerCount;
     int hasLayer1;
     int hasLayer2;
     int hasLayer3;
-    int bigAlpha;
+    ivec4 layerFlags;  // MCLY flags of layers 0..3: 0x40 scrolls, 0x80 unlit
+    int weightedLayers;  // MPHD 0x4: Terrain1's weighted variants
+    int envLayer;        // layer 0 from uEnvCube (MCLY 0x400)
 };
 
 layout(set = 0, binding = 1) uniform sampler2DShadow uShadowMap;
@@ -47,81 +71,36 @@ layout(location = 0) in vec3 FragPos;
 layout(location = 1) in vec3 Normal;
 layout(location = 2) in vec2 TexCoord;
 layout(location = 3) in vec2 LayerUV;
+layout(location = 4) in vec3 Shading;  // MCCV, 1 neutral
 
 layout(location = 0) out vec4 outColor;
 
-// One texel of the shadow map, handed in by the renderer. The map is 512,
-// 1024, 2048 or 4096 a side by the quality setting; this used to be a
-// constant for 4096, so at 512 the filter taps all landed inside one texel
-// and the bias shrank eightfold. The fallback covers a per-frame block that
-// never filled the slot in, such as the character preview's.
-float shadowTexel() {
-    return shadowParams.z > 0.0 ? shadowParams.z : 1.0 / 4096.0;
+// The layers' alpha, as the client samples them: each 64x64 map stretched over
+// the chunk, nothing more. A blur near the chunk's edges was here to hide
+// seams; the client has none.
+
+// A scrolling layer's offset (MCLY 0x40), as terrainLayerAnimOffset in
+// pipeline/terrain_mesh.hpp works it out: the direction (flags & 7) times the
+// time, a positive component wrapping at 64, over the speed's divisor, the y
+// moving u and the x moving v, both against it.
+vec2 layerAnimOffset(int flags) {
+    if ((flags & 0x40) == 0) return vec2(0.0);
+    const vec2 kDir[8] = vec2[8](vec2(-1, 0), vec2(-1, 1), vec2(0, 1), vec2(1, 1),
+                                 vec2(1, 0), vec2(1, -1), vec2(0, -1), vec2(-1, -1));
+    const float kDivisor[8] = float[8](64.0, 48.0, 32.0, 16.0, 8.0, 4.0, 2.0, 1.0);
+    vec2 dir = kDir[flags & 7];
+    vec2 acc = dir * fogParams.z;
+    if (dir.x > 0.0) acc.x = mod(acc.x, 64.0);
+    if (dir.y > 0.0) acc.y = mod(acc.y, 64.0);
+    return -acc.yx / kDivisor[(flags >> 3) & 7];
 }
 
-float sampleShadowPCF(sampler2DShadow smap, vec3 coords) {
-    float shadow = 0.0;
-    for (int x = -1; x <= 1; ++x) {
-        for (int y = -1; y <= 1; ++y) {
-            shadow += texture(smap, vec3(coords.xy + vec2(x, y) * shadowTexel(), coords.z));
-        }
-    }
-    return shadow / 9.0;
-}
-
-vec3 localLightContribution(vec3 pos, vec3 normal, vec3 albedo) {
-    vec3 sum = vec3(0.0);
-    for (int i = 0; i < min(localLightMeta.x, 64); ++i) {
-        vec3 toLight = localLightPosRadius[i].xyz - pos;
-        float radius = localLightPosRadius[i].w;
-        // Rejected on the squared distance, before the square root and the
-        // divide: most of the sixty-four are out of range of any one pixel,
-        // and this is what each of them costs.
-        float distSq = dot(toLight, toLight);
-        if (radius <= 0.0 || distSq >= radius * radius) continue;
-        float dist = sqrt(distSq);
-        float attenuation = 1.0 - dist / radius;
-        attenuation *= attenuation;
-        float wrappedDiffuse = 0.22 + 0.78 * max(dot(normal, toLight / max(dist, 0.001)), 0.0);
-        sum += albedo * localLightColorIntensity[i].rgb *
-               (localLightColorIntensity[i].w * attenuation * wrappedDiffuse);
-    }
-    return sum;
-}
-
-/// How much of the seam blur below is worth paying for at this distance.
-/// Set once in main() from the fragment's distance; see sampleAlpha.
-float gBlurDistFade = 1.0;
-
-float sampleAlpha(sampler2D tex, vec2 uv) {
-    // Smooth 9-tap box near chunk edges to hide alpha-map seams;
-    // blends gradually to avoid a visible ring at the transition.
-    // Wider feather (8 texels) makes per-chunk alpha differences
-    // bleed across the boundary so the chunk grid stops reading
-    // as a hard step.
-    vec2 edge = min(uv, 1.0 - uv);
-    float border = min(edge.x, edge.y);
-    float blurWeight = 1.0 - smoothstep(1.0 / 64.0, 8.0 / 64.0, border);
-    // The seam this hides is a chunk edge seen close up. Far enough away a
-    // whole chunk is a few pixels across and the blur is hiding something
-    // nobody can see - while still costing four taps per layer, on the band
-    // that is 44% of every chunk, on the pass that covers the screen. At a
-    // 2400-yard view distance that is most of the terrain drawn.
-    blurWeight *= gBlurDistFade;
-    float center = texture(tex, uv).r;
-    if (blurWeight < 0.001) return center;
-    // Four taps at half-texel offsets, not nine at whole ones. The sampler
-    // is linear, so each tap already averages a 2x2 block, and the four
-    // together cover the same 3x3 footprint as a tent rather than a box.
-    // The band this runs in is 44% of every chunk, on the pass that
-    // covers most of the screen, so the tap count is what this costs.
-    vec2 h = vec2(0.5 / 64.0);
-    float avg = texture(tex, uv + vec2(-h.x, -h.y)).r
-              + texture(tex, uv + vec2( h.x, -h.y)).r
-              + texture(tex, uv + vec2(-h.x,  h.y)).r
-              + texture(tex, uv + vec2( h.x,  h.y)).r;
-    avg *= 0.25;
-    return mix(center, avg, blurWeight);
+// A layer's colour, its scroll applied.
+vec4 layerTexel(sampler2D tex, int flags) {
+    // The scroll does not change across a pixel, so the coordinate's own
+    // derivatives are the layer's.
+    return textureFilteredGrad(tex, TexCoord + layerAnimOffset(flags), dFdx(TexCoord), dFdy(TexCoord),
+                               textureFilterMode(viewPos.w));
 }
 
 // The air between the camera and this point, out of the fog volume: rgb is
@@ -137,13 +116,14 @@ vec4 fogVolumeAt(vec3 worldPos) {
     return textureLod(uFogVolume, vec3(uv, slice - 0.5 / volumetricParams.w), 0.0);
 }
 
-// The zone's distance fog, then the air in front of it. The distance fog is
-// the far haze the sky is painted to meet, so it goes on first; the volume is
-// everything between the camera and that, sunlit shafts and torch glow
-// included.
-vec3 applyFog(vec3 color, vec3 worldPos, float dist) {
-    float fogFactor = clamp((fogParams.y - dist) / (fogParams.y - fogParams.x), 0.0, 1.0);
-    color = mix(fogColor.rgb, color, fogFactor);
+// The zone's distance fog, then the air in front of it. The distance fog is the
+// far haze the sky is painted to meet, so it goes on first; the volume is
+// everything between the camera and that, sunlit shafts included.
+// `distanceFog`: the zone's fog colour here.
+vec3 applyFog(vec3 color, vec3 worldPos, float dist, vec3 distanceFog) {
+    // Raised to fogColor.w: 1 before map 530, the later fog's exponent after.
+    float fogFactor = pow(clamp((fogParams.y - dist) / (fogParams.y - fogParams.x), 0.0, 1.0), max(fogColor.w, 1.0));
+    color = mix(distanceFog, color, fogFactor);
     if (volumetricParams.x > 0.5) {
         vec4 air = fogVolumeAt(worldPos);
         color = color * air.a + air.rgb;
@@ -151,123 +131,149 @@ vec3 applyFog(vec3 color, vec3 worldPos, float dist) {
     return color;
 }
 
+// How much of a colour applyFog lets through: it takes c to c * fogShare + the
+// fog's own light. The ray traced lighting's G-buffer scales what it writes
+// by it (rtSurfaceScale).
+float fogShare(vec3 worldPos, float dist) {
+    float share = pow(clamp((fogParams.y - dist) / (fogParams.y - fogParams.x), 0.0, 1.0), max(fogColor.w, 1.0));
+    if (volumetricParams.x > 0.5) share *= fogVolumeAt(worldPos).a;
+    return share;
+}
+
 void main() {
-    float fragDist = length(viewPos.xyz - FragPos);
-    gBlurDistFade = 1.0 - smoothstep(140.0, 260.0, fragDist);
+    // The fog's distance is the view depth: the Terrain vertex program takes it
+    // from the model-view matrix's z row (c2) into ((end - z) / (end - start))^exp
+    // (c12), not the distance to the eye.
+    float fragDist = -(view * vec4(FragPos, 1.0)).z;
 
-    vec4 baseColor = texture(uBaseTexture, TexCoord);
-
-    // Legacy alpha maps paint each layer over the preceding one. We use the
-    // WDT big-alpha flag to select independent coverage weights, as in
-    // Northrend: the base gets what the three overlay weights leave.
-    float a1 = 0.0;
-    float a2 = 0.0;
-    float a3 = 0.0;
-    vec4 color1 = vec4(0.0);
-    vec4 color2 = vec4(0.0);
-    vec4 color3 = vec4(0.0);
-    if (hasLayer1 != 0) {
-        a1 = sampleAlpha(uLayer1Alpha, LayerUV);
-        if (a1 > 0.0) color1 = texture(uLayer1Texture, TexCoord);
-    }
-    if (hasLayer2 != 0) {
-        a2 = sampleAlpha(uLayer2Alpha, LayerUV);
-        if (a2 > 0.0) color2 = texture(uLayer2Texture, TexCoord);
-    }
-    if (hasLayer3 != 0) {
-        a3 = sampleAlpha(uLayer3Alpha, LayerUV);
-        if (a3 > 0.0) color3 = texture(uLayer3Texture, TexCoord);
-    }
-    vec4 finalColor;
-    if (bigAlpha != 0) {
-        finalColor = baseColor * max(1.0 - a1 - a2 - a3, 0.0)
-                   + color1 * a1 + color2 * a2 + color3 * a3;
+    // The layers' weights, as the Terrain1 pixel programs blend them: one over
+    // another by its alpha (lerp after lerp), or on a map with MPHD flag 0x4
+    // the weighted variants' base x (1 - saturate(a1 + a2 + a3)) plus each
+    // layer by its own alpha.
+    const vec4 blend = texture(uBlendMaps, LayerUV);
+    float a1 = hasLayer1 != 0 ? blend.r : 0.0;
+    float a2 = hasLayer2 != 0 ? blend.g : 0.0;
+    float a3 = hasLayer3 != 0 ? blend.b : 0.0;
+    vec4 w;
+    if (weightedLayers != 0) {
+        w = vec4(1.0 - clamp(a1 + a2 + a3, 0.0, 1.0), a1, a2, a3);
     } else {
-        finalColor = mix(mix(mix(baseColor, color1, a1), color2, a2), color3, a3);
+        w = vec4((1.0 - a1) * (1.0 - a2) * (1.0 - a3), a1 * (1.0 - a2) * (1.0 - a3),
+                 a2 * (1.0 - a3), a3);
     }
 
+    // A layer is lit - 2 x the vertex colour times its texel - or with MCLY
+    // 0x80 its texel as it is (the per-layer variants' c1). The blend is
+    // linear, so the lit and the unlit layers are summed apart. Where a layer
+    // has no weight its fetch is skipped; a layer covers part of a chunk, so
+    // whole regions of the screen take that branch together.
+    vec3 litColor = vec3(0.0);
+    vec3 unlitColor = vec3(0.0);
     vec3 norm = normalize(Normal);
-
-    // Derivative-based normal mapping: perturb vertex normal using texture detail.
-    // Fade out with distance and near chunk edges (dFdx/dFdy are invalid across
-    // chunk draw-call boundaries, producing visible seams if not faded).
-    float bumpFade = 1.0 - smoothstep(50.0, 125.0, fragDist);
-    float edgeDist = min(min(LayerUV.x, 1.0 - LayerUV.x), min(LayerUV.y, 1.0 - LayerUV.y));
-    bumpFade *= smoothstep(0.0, 0.06, edgeDist);
-    if (bumpFade > 0.001) {
-        float lum = dot(finalColor.rgb, vec3(0.299, 0.587, 0.114));
-        float dLdx = dFdx(lum);
-        float dLdy = dFdy(lum);
-        vec3 dpdx = dFdx(FragPos);
-        vec3 dpdy = dFdy(FragPos);
-        // Unit tangents, not the raw position derivatives.
-        //
-        // cross(norm, dpdy) is as long as a pixel is wide in world space, and
-        // multiplying a luminance step by it made the perturbation grow with
-        // the size of the pixel's footprint on the ground. Standing in an inn
-        // a pixel covers a centimetre and this is invisible; looking out
-        // across a Dragonblight snowfield it covers tens of yards, so a
-        // luminance step of 0.02 became a perturbation many times longer than
-        // the unit normal it was subtracted from. The normal then pointed
-        // wherever the derivative did - constant across each triangle, because
-        // dFdx of a planar surface is - and the ground broke into hard-edged
-        // facets and streaks. Snow shows it worst: it has no real detail to
-        // enhance, so all that is amplified is sampling noise.
-        //
-        // Normalised, the strength means what it says: how far the normal
-        // tilts per unit of luminance change from one pixel to the next,
-        // whatever the pixel happens to cover.
-        vec3 tangentU = cross(norm, dpdy);
-        vec3 tangentV = cross(dpdx, norm);
-        float lenU = length(tangentU);
-        float lenV = length(tangentV);
-        if (lenU > 1e-6 && lenV > 1e-6) {
-            vec3 perturbation = (dLdx * (tangentU / lenU) + dLdy * (tangentV / lenV))
-                              * (9.0 * bumpFade);
-            // A texture edge is a step, not a slope. Left unbounded, one
-            // crossing a sharp boundary still turns the normal further than
-            // any real ground ever slopes.
-            float amount = length(perturbation);
-            if (amount > 0.7) perturbation *= 0.7 / amount;
-            vec3 candidate = norm - perturbation;
-            float len2 = dot(candidate, candidate);
-            norm = (len2 > 1e-8) ? candidate * inversesqrt(len2) : norm;
+    // The texels' alpha, blended alike: the highlight's mask.
+    float specMask = 0.0;
+    {
+        // An env chunk's layer 0 is a cube at the reflection: the Terrain env
+        // vertex programs reflect the view-space position about the normal,
+        // back to the world by c8-c10, swizzled xzy (the client's z up).
+        vec4 t0;
+        if (envLayer != 0) {
+            vec3 r = reflect(FragPos - viewPos.xyz, norm);
+            t0 = texture(uEnvCube, vec3(r.y, r.x, r.z).xzy);
+        } else {
+            t0 = layerTexel(uBaseTexture, layerFlags.x);
         }
+        vec3 t = t0.rgb * w.x;
+        specMask += t0.a * w.x;
+        if ((layerFlags.x & 0x80) != 0) unlitColor += t; else litColor += t;
+    }
+    if (w.y > 0.002) {
+        vec4 t = layerTexel(uLayer1Texture, layerFlags.y) * w.y;
+        specMask += t.a;
+        if ((layerFlags.y & 0x80) != 0) unlitColor += t.rgb; else litColor += t.rgb;
+    }
+    if (w.z > 0.002) {
+        vec4 t = layerTexel(uLayer2Texture, layerFlags.z) * w.z;
+        specMask += t.a;
+        if ((layerFlags.z & 0x80) != 0) unlitColor += t.rgb; else litColor += t.rgb;
+    }
+    if (w.w > 0.002) {
+        vec4 t = layerTexel(uLayer3Texture, layerFlags.w) * w.w;
+        specMask += t.a;
+        if ((layerFlags.w & 0x80) != 0) unlitColor += t.rgb; else litColor += t.rgb;
     }
 
-    vec3 lightDir2 = normalize(-lightDir.xyz);
-    vec3 ambient = ambientColor.rgb * finalColor.rgb;
-    // Lambert, as every other surface has it. This took abs() of the angle
-    // and floored it at 0.2, so a slope turned from the sun was lit as one
-    // turned toward it, and hills had no shape at low sun. The ambient term
-    // is what keeps the shaded side from black, as it does for the models
-    // standing on it.
-    float diff = max(dot(norm, lightDir2), 0.0);
-    vec3 diffuse = diff * lightColor.rgb * finalColor.rgb;
+    // The vertex colour, which the pixel program doubles: the Terrain vertex
+    // program's clamp(ambient + clamp(N.L) x direct) (c25, c24, c26), clamped
+    // to one before the chunk's vertex shading (MCCV) scales it. Drawn into
+    // the G-buffer, with the traced terms neutral (rt_lighting.glsli).
+    RtLight rt = kGbuffer ? rtNeutral() : rtLightAt(FragPos);
+    float ndl = clamp(dot(norm, normalize(-lightDir.xyz)), 0.0, 1.0);
+    vec3 ambientLit = rtAmbient(rt, ambientColor.rgb, FragPos, norm);
+    vec3 light = clamp(ambientLit + ndl * lightColor.rgb, 0.0, 1.0) * Shading;
 
-    float shadow = 1.0;
+    // The shadow: the baked one (MCSH, the alpha texture's fourth channel),
+    // or with the sun's shadow map on, the map alone. Whatever is lit, lit
+    // and unlit layers alike, is scaled by 0.7 + 0.3 x the light let through
+    // (Terrain2/Terrain3).
+    //
+    // The client takes the lesser of the two, but its map is a coarse one
+    // and off by default. Beside this one the baked mask - laid down offline
+    // for one sun, trees and buildings included - is a second set of
+    // shadows that matches neither the sun overhead nor anything standing
+    // there, soft streaks across open ground with no caster in sight.
+    // The painted mask as strong as the Debug Shadows setting asks
+    // (ambientColor.w, 1 as the client draws it; past 1 deeper than it).
+    float lit = 1.0 - (1.0 - blend.a) * max(ambientColor.w, 0.0);
     if (shadowParams.x > 0.5) {
         vec3 ldir = normalize(-lightDir.xyz);
-        float normalOffset = shadowTexel() * 2.0 * (1.0 - abs(dot(norm, ldir)));
-        vec3 biasedPos = FragPos + norm * normalOffset;
-        vec4 lsPos = lightSpaceMatrix * vec4(biasedPos, 1.0);
-        vec3 proj = lsPos.xyz / lsPos.w;
-        proj.xy = proj.xy * 0.5 + 0.5;
-        if (proj.x >= 0.0 && proj.x <= 1.0 && proj.y >= 0.0 && proj.y <= 1.0 && proj.z >= 0.0 && proj.z <= 1.0) {
-            float bias = max(0.0005 * (1.0 - abs(dot(norm, ldir))), 0.00005);
-            shadow = sampleShadowPCF(uShadowMap, vec3(proj.xy, proj.z - bias));
-            shadow = mix(1.0, shadow, shadowParams.y);
-        }
+        float nl = dot(norm, ldir);
+        float bias = max(0.0005 * (1.0 - abs(nl)), 0.00005);
+        float shadow = csmShadow(uShadowMap, FragPos, norm, nl, bias);
+        shadow = mix(1.0, shadow, shadowParams.y);
+        lit = rtShadow(rt, shadow);
+    } else {
+        // No map: the traced shadow where there is one - it follows the sun
+        // and whatever stands in it, the units included - and the baked mask
+        // where there is not.
+        lit = mix(lit, rt.sun, rt.weight);
     }
 
-    RtLight rt = rtLightAt(FragPos);
-    shadow = rtShadow(rt, shadow);
-    ambient = rtAmbient(rt, ambientColor.rgb) * finalColor.rgb;
+    const float shadowScale = rtShadowScale(rt, lit);
+    vec3 result = (litColor * light + unlitColor) * shadowScale;
+    // The torches' and lamps' light, where the ray tracing has it, on the lit
+    // layers.
+    result += litColor * rtPointLight(rt);
 
-    vec3 result = ambient + shadow * diffuse;
-    result += localLightContribution(FragPos, norm, finalColor.rgb);
+    // The 'specular' option (off by default): the specular vertex programs'
+    // secondary colour, pow(max(N.H, 0), 20) x the light's specular (c27),
+    // H halfway between the eye and the light, added by the texels' alpha
+    // and the shadow (Terrain1: secondary x tex.a x shadow).
+    if (specularColor.w > 0.5) {
+        vec3 h = normalize(normalize(viewPos.xyz - FragPos) + normalize(-lightDir.xyz));
+        float s = pow(max(dot(norm, h), 0.0), 20.0);
+        result += s * specularColor.rgb * specMask * lit;
+    }
 
-    result = applyFog(result, FragPos, fragDist);
+    // What the traced terms will make of it (rt_gbuffer.glsli): all of it
+    // scaled by the sun's shadow, the occlusion inside the light's clamp, the
+    // point lights on the lit layers - here, before the fog, nothing else.
+    RtSurface surface = rtSurfaceNone();
+    if (kGbuffer) {
+        surface.normal = norm;
+        surface.map = lit;
+        surface.flags = RT_GB_VALID | RT_GB_SUN;
+        surface.storeyBound = RT_GB_SHARE_TERRAIN;
+        surface.g = result;
+        rtSurfaceOcclusion(surface, ambientLit, ndl * lightColor.rgb, vec3(1.0));
+        surface.occY *= litColor * Shading * shadowScale;
+        surface.occE *= litColor * Shading * shadowScale;
+        surface.kp = litColor;
+        rtSurfaceScale(surface, vec3(fogShare(FragPos, fragDist)));
+    }
 
-    outColor = vec4(result, 1.0);
+    result = applyFog(result, FragPos, fragDist, fogColor.rgb);
+
+    outColor = vec4(rtGiDebug(result), 1.0);
+    rtWriteGbuffer(surface, outColor.rgb);
 }

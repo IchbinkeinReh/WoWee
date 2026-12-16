@@ -3,7 +3,11 @@
 #include "game/transport_path_repository.hpp"
 #include "core/coordinates.hpp"
 #include "game/transport_clock_sync.hpp"
+#include "game/transport_route_clock.hpp"
 #include "game/transport_animator.hpp"
+#include "game/ship_path.hpp"
+#include <functional>
+#include <memory>
 #include <chrono>
 #include <cstdint>
 #include <vector>
@@ -13,6 +17,8 @@
 #include <optional>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+
+#include "game/transport_physics.hpp"
 
 namespace wowee::rendering {
     class WMORenderer;
@@ -27,9 +33,24 @@ namespace wowee::game {
 
 struct ActiveTransport {
     uint64_t guid;              // Entity GUID
+    // A ship's or zeppelin's route as the client flies it (ShipPath), from
+    // its taxi path and its template's speed and acceleration, and the map
+    // this client is on; posed from it rather than from the keyed spline.
+    std::shared_ptr<const ShipPath> shipPath;
+    uint32_t shipMapId = 0;
     uint32_t wmoInstanceId;     // WMO renderer instance ID
     uint32_t pathId;            // Current path
     uint32_t entry = 0;         // GameObject entry (for MO_TRANSPORT path updates)
+    // The rotation before the sway went on, and with it: where a frame
+    // leaves the rotation as it was (a dock dwell), the sway goes on the
+    // unswayed one again rather than on top of itself.
+    glm::quat unswayedRotation{1.0f, 0.0f, 0.0f, 0.0f};
+    glm::quat swayedRotation{1.0f, 0.0f, 0.0f, 0.0f};
+    bool swayed = false;
+    /// The route state the client hands an MO_TRANSPORT's ObjectEffects: 0
+    /// stopped, 0xa2 speeding up, 0xa3 at speed, 0xa4 slowing down; -1 while it
+    /// is not on a route of its own.
+    int32_t routeState = -1;
     uint32_t displayId = 0;     // GameObject display id, used for model-family-specific behavior
     glm::vec3 basePosition;     // Spawn position (base offset for path)
     glm::vec3 position;         // Current world position
@@ -48,11 +69,21 @@ struct ActiveTransport {
 
     // Time-based animation (deterministic, no drift)
     uint32_t localClockMs;         // Local path time in milliseconds
+    // The part of a millisecond the frames have run that localClockMs has
+    // not taken yet. Dropped, a 16.7 ms frame counted 16 and the clock ran
+    // some 4% slow - a lift a few seconds behind the server's within minutes.
+    double localClockRemainderMs = 0.0;
+    // A lift's path time as the client keeps it: the clock's ms plus the offset
+    // taken when its create block gave the server's path time, modulo the path.
+    // Read off a real clock every frame, it cannot fall behind through capped
+    // frame times or loading hitches the way a summed delta does; and taken
+    // again, slewed or snapped, whenever the server sends the time again.
+    TransportRouteClock pathClock;
     bool hasServerClock;            // Whether we've synced with server time
     int32_t serverClockOffsetMs;   // Offset: serverClock - localNow
     bool useClientAnimation;        // Use client-side path animation
     bool clientAnimationReverse;    // Run client animation in reverse along the selected path
-    float serverYaw;                // Server-authoritative yaw (radians)
+    float serverYaw;                // The server's yaw for it, canonical (radians)
     bool hasServerYaw;              // Whether we've received server yaw
     float dockYaw;                  // Authored server spawn yaw used during route dwell
     bool hasDockYaw;                // Whether dockYaw was captured before client route assignment
@@ -61,11 +92,24 @@ struct ActiveTransport {
     // tangent to derive one from, and deriving anyway is how a lift ended up
     // sideways.
     float spawnYaw = 0.0f;
-    bool serverYawFlipped180;       // Auto-correction when server yaw is consistently opposite movement
-    int serverYawAlignmentScore;    // Hysteresis score for yaw flip detection
+    // The facing the client gives it, in the wire's convention, which its passengers' facings are kept
+    // relative to (transport_local). A game object's is the yaw of its own rotation: where the server
+    // placed it, an elevator or a tram included, which the client moves along TransportAnimation.dbc
+    // without turning - unless it has TransportRotation.dbc rows, which turn it
+    // (TransportManager::applyPathRotation). A ship on its TaxiPath route is turned along it, facing back
+    // down the way it goes. rotation above is the hull as drawn, by this facing - a tram's along its
+    // track excepted.
+    float facing = 0.0f;
+    // GAMEOBJECT_PARENTROTATION, on the wire's axes: what a transport turning
+    // by TransportRotation.dbc is turned by besides.
+    glm::quat parentRotation{1.0f, 0.0f, 0.0f, 0.0f};
+    // The rotation TransportRotation.dbc last turned it to, on the wire's
+    // axes (applyPathRotation): its passengers' frame, tilt and all. None
+    // for a transport turned by its facing alone.
+    std::optional<glm::quat> pathRotation;
 
     double lastServerUpdate;         // Time of last server movement update
-    int serverUpdateCount;          // Number of server updates received
+    uint32_t serverUpdateCount;     // Number of server updates received
 
     // Dead-reckoning from latest authoritative updates (used only when updates are sparse).
     glm::vec3 serverLinearVelocity;
@@ -128,23 +172,29 @@ struct ActiveTransport {
     // doodad attached after the last push would otherwise keep its spawn state.
     bool atDockDwell = false;
     int appliedDoodadAnim = -1;
+    /// The TransportAnimation key sequence the model was last told to play; -1
+    /// before the first.
+    int appliedNodeSequence = -1;
     size_t appliedDoodadCount = 0;
 
-    // The server's own route clock, when it publishes one (WotLK MO_TRANSPORT).
-    // routePhase is the fraction of the route period the hull was at as of
-    // routePhaseAtTime; routePeriodMs is that period. Preferred over the client's
-    // invented period, which is what let a ferry lap its shore while the server's
-    // schedule caught up.
-    bool hasServerRouteClock = false;
-    float routePhase = 0.0f;
-    uint32_t routePeriodMs = 0;
-    double routePhaseAtTime = 0.0;
+    // The server's own route clock, when it publishes one (WotLK MO_TRANSPORT):
+    // its path progress and route period (GAMEOBJECT_LEVEL), anchored to the
+    // steady clock and re-anchored whenever the server sends them again.
+    // Preferred over the client's invented period, which is what let a ferry
+    // lap its shore while the server's schedule caught up.
+    TransportRouteClock routeClock;
+    [[nodiscard]] bool hasServerRouteClock() const { return routeClock.valid(); }
+    [[nodiscard]] uint32_t routePeriodMs() const { return routeClock.periodMs(); }
 };
 
 class TransportManager {
 public:
     TransportManager();
     ~TransportManager();
+
+    // A monotonic millisecond clock (core::steadyNow's, as the packets' wait is
+    // measured), for a path time kept as an offset from it.
+    static int64_t nowSteadyMs();
 
     // Absolute wall-clock ms. Used to seed a client-animated transport's starting phase
     // so it's deterministic across clients/restarts instead of depending on when this
@@ -171,8 +221,8 @@ public:
     // Single source of truth for a transport hull's fixed orientation offset:
     // its rendered facing is (direction of travel) + this constant. Every
     // orientation path funnels through here rather than re-listing ships.
-    // Server-position-driven transports (trams, zeppelins) never reach it - they
-    // measure the same offset live from heading-vs-velocity in updateYawAlignment().
+    // Server-position-driven transports (trams, zeppelins) never reach it -
+    // they are drawn by the facing the server gives them.
     //
     // Measured from the art rather than guessed: every transport hull in the WoW
     // data is authored with its bow at model-space -X, so the offset is PI for
@@ -223,20 +273,26 @@ public:
     // entirely on the client.
     void setRiderTransport(uint64_t guid) { riderTransportGuid_ = guid; }
 
-    /// Whether a point stands over an M2 transport's actual footprint.
-    ///
-    /// getTransportDeckFloorHeight refuses an M2 outright, so the ship path's
-    /// deck test has never been available to a lift, and boarding one is
-    /// decided on a radius about its origin instead - twelve yards across and
-    /// fifteen tall for anything that is not a tram or a Thunder Bluff lift.
-    /// An Undercity lift car is about fifteen wide, so that radius reaches
-    /// well past the deck and out into the shaft: standing beside one attaches
-    /// you to it, and it then carries you down through the floor.
-    ///
-    /// Nullopt where the renderer has no bounds for the instance, so a caller
-    /// can keep its old test rather than refuse a board it cannot judge.
-    [[nodiscard]] std::optional<bool> isPointOverM2Footprint(
-        uint64_t transportGuid, const glm::vec3& canonicalPosition) const;
+    /// The transport whose own floor is the ground under the feet at a point,
+    /// or 0 where it is no transport's - the owner of the face a step stands
+    /// on, which the client hands. The highest deck within a step of the feet,
+    /// M2 car or WMO hull. The deck's height there goes to deckZ when one is
+    /// found.
+    [[nodiscard]] uint64_t groundTransportUnder(const glm::vec3& canonicalPosition,
+                                                float* deckZ = nullptr) const;
+    /// Whether a transport still holds a passenger at a point though the ground
+    /// under it is the world's: an M2 one while the point is inside its model's
+    /// collision box, its top raised a head's height; a WMO one - a ship, a
+    /// zeppelin - while the point is inside the convex volume its root's MCVP
+    /// planes bound. A WMO without them (most elevators) holds nobody here, as
+    /// before: the client's answer for one is that it holds everyone, which
+    /// here would carry a rider who walked off it along with it wherever it
+    /// went.
+    [[nodiscard]] bool stillHoldsPassenger(uint64_t transportGuid,
+                                           const glm::vec3& canonicalPosition) const;
+    /// Whether a transport's hold on its passengers is known here: an M2's
+    /// box, or a WMO's convex volume (MCVP) once its model has loaded.
+    [[nodiscard]] bool hasPassengerHold(uint64_t transportGuid) const;
     void registerTransport(uint64_t guid,
                            uint32_t wmoInstanceId,
                            uint32_t pathId,
@@ -248,7 +304,24 @@ public:
     // Logical transport GUIDs are only unique within the current map. Clear all
     // active instances on map transitions so a reused GUID cannot retain the
     // previous map's entry/path while merely rebinding to a new render model.
-    void clearTransports();
+    //
+    // Only for the player leaving the map or the session (SMSG_NEW_WORLD to
+    // another map, a disconnect, a logout, a character login): the reason is
+    // logged with every transport it takes ("TRANSPORT REMOVE").
+    void clearTransports(const char* reason);
+    /// One transport gone from this map (out of range, destroyed): nothing
+    /// of it is moved or drawn again. Only the server takes a transport away
+    /// - SMSG_DESTROY_OBJECT or SMSG_UPDATE_OBJECT's out-of-range list - and
+    /// the reason is logged ("TRANSPORT REMOVE").
+    void removeTransport(uint64_t guid, const char* reason);
+    /// The transport's render model is gone while the transport is not: the
+    /// client dropped the model itself (a world rebuild, a lost device, a
+    /// model reloaded). It goes on along its route on the server's clock,
+    /// carrying its passengers' frame, and the next model spawned for it is
+    /// bound to it (rebindTransportInstance). Logged ("TRANSPORT KEEP").
+    void unbindRenderInstance(uint64_t guid, const char* reason);
+    /// unbindRenderInstance for every transport.
+    void releaseRenderInstances(const char* reason);
 
     ActiveTransport* getTransport(uint64_t guid);
     // MAIN-THREAD-ONLY: this reference is not lock-protected, matching EntityManager's
@@ -265,13 +338,59 @@ public:
         }
         return snapshot;
     }
+    /// A passenger's canonical place in the world: its offset put through the
+    /// transport's matrix now, so a transport that turns carries it round.
     glm::vec3 getPlayerWorldPosition(uint64_t transportGuid, const glm::vec3& localOffset);
+    /// getPlayerWorldPosition's inverse, as boarding takes an offset. None for
+    /// a transport not known.
+    [[nodiscard]] std::optional<glm::vec3> worldToTransportLocal(uint64_t transportGuid,
+                                                                 const glm::vec3& canonicalWorld) const;
+    /// The render-space matrix getPlayerWorldPosition puts a passenger's offset
+    /// into the world with (the object's +0xc4): the WMO transport's transform,
+    /// or an M2 one's place and rotation. None for a transport not known.
+    [[nodiscard]] std::optional<glm::mat4> passengerRenderFrame(uint64_t transportGuid) const;
+    /// The same matrix for a transport in hand.
+    [[nodiscard]] static glm::mat4 passengerFrame(const ActiveTransport& transport);
+    /// Of a transport that is not registered yet too: its kind is asked of
+    /// whoever knows its display (setDisplayIsWmo). A passenger's offset was
+    /// taken for an M2's until the hull's model was in, so one logged in on a
+    /// zeppelin stood across its deck, and said so to the server.
     [[nodiscard]] glm::vec3 serverToTransportLocal(uint64_t transportGuid,
                                      const glm::vec3& serverOffset) const;
-    // Adopt the server's published route phase for a transport. phase is a
-    // fraction in [0,1) of periodMs. Cheap and idempotent - safe to call on every
-    // object update that carries the fields.
-    void applyServerRouteClock(uint64_t transportGuid, float phase, uint32_t periodMs);
+    /// serverToTransportLocal's inverse: a passenger's offset as the wire
+    /// carries it, for the movement the client sends.
+    [[nodiscard]] glm::vec3 transportLocalToServer(uint64_t transportGuid,
+                                                   const glm::vec3& localOffset) const;
+    /// Whether the display of the transport of this guid is a WMO's file; none
+    /// where the object is not known.
+    using DisplayIsWmo = std::function<std::optional<bool>(uint64_t)>;
+    void setDisplayIsWmo(DisplayIsWmo ask) { displayIsWmo_ = std::move(ask); }
+    /// The transport's facing as the client has it (ActiveTransport::facing),
+    /// for its passengers' facings. None for a transport not known.
+    [[nodiscard]] std::optional<float> transportFacing(uint64_t transportGuid) const;
+    using RouteClockSource = ::wowee::game::RouteClockSource;
+    [[nodiscard]] static const char* routeClockSourceName(RouteClockSource source);
+    /// A create or movement block's time is the server's progress itself; a
+    /// values update's DYNAMIC is a 16-bit share some servers get wrong.
+    [[nodiscard]] static bool isAuthoritativeSource(RouteClockSource source) {
+        return source != RouteClockSource::DynamicField;
+    }
+    // Adopt the server's route clock for a transport: its path progress in ms
+    // as the wire has it (not wrapped to the period) and the route's period,
+    // as of the steady-clock moment sampleSteadyMs. Re-anchors the client's
+    // path time every time it is called - slewing a small error out, snapping
+    // a large one - and logs it ("TRANSPORT RESYNC").
+    void applyServerRouteClock(uint64_t transportGuid, uint32_t progressMs, uint32_t periodMs,
+                               RouteClockSource source, int64_t sampleSteadyMs);
+    /// The path time an elevator's create block carries (UPDATEFLAG_TRANSPORT).
+    /// The client runs a route-less transport at that time plus what has passed
+    /// since, modulo the path - the same timeline the server opens and shuts
+    /// the doors on. sampleSteadyMs is the steady-clock moment the time stands
+    /// for (when its packet was read); negative means now. Every later sample
+    /// is a resync of the lift's clock.
+    void noteServerPathTime(uint64_t transportGuid, uint32_t pathTimeMs,
+                            RouteClockSource source = RouteClockSource::CreateBlock,
+                            int64_t sampleSteadyMs = -1);
 
     // Ship machinery follows the hull: ShipMoving while under way, ShipStop when
     // holding at a dock. Cheap to call every frame - it only reaches the
@@ -289,15 +408,36 @@ public:
     [[nodiscard]] std::optional<float> getTransportDeckFloorHeight(
         uint64_t transportGuid,
         const glm::vec3& canonicalPosition) const;
+    /// An M2 car's own floor under a point, as it stands now: the highest
+    /// face of its collision a step above the point or lower, in world Z.
+    [[nodiscard]] std::optional<float> m2DeckFloorHeight(
+        uint64_t transportGuid,
+        const glm::vec3& canonicalPosition) const;
 
     void loadPathFromNodes(uint32_t pathId, const std::vector<glm::vec3>& waypoints, bool looping = true, float speed = 18.0f);
     void setDeckBounds(uint64_t guid, const glm::vec3& min, const glm::vec3& max);
 
     // Load transport paths from TransportAnimation.dbc
     bool loadTransportAnimationDBC(pipeline::AssetManager* assetMgr);
+    // And their turns along them, TransportRotation.dbc.
+    bool loadTransportRotationDBC(pipeline::AssetManager* assetMgr);
+    /// A transport's GAMEOBJECT_PARENTROTATION (x, y, z, w), kept for when it
+    /// registers if it has not yet.
+    void setParentRotation(uint64_t transportGuid, const glm::quat& rotation);
+    /// Turn a transport by its TransportRotation.dbc rows at a path time, as
+    /// the client does; false where it has fewer than two and keeps its own.
+    bool applyPathRotation(ActiveTransport& transport, uint32_t pathTimeMs) const;
 
     // Load transport paths from TaxiPathNode.dbc (world-coordinate paths for MO_TRANSPORT)
     bool loadTaxiPathNodeDBC(pipeline::AssetManager* assetMgr);
+    /// TransportPhysics.dbc, the sway rows.
+    bool loadTransportPhysicsDBC(pipeline::AssetManager* assetMgr);
+    /// The TransportPhysics row an MO_TRANSPORT template names (its sixth
+    /// datum); 0 for none.
+    void setTransportPhysicsForEntry(uint32_t entry, uint32_t physicsId);
+    /// The transport's route state (ActiveTransport::routeState), none off a
+    /// route of its own.
+    [[nodiscard]] std::optional<uint32_t> routeState(uint64_t guid) const;
 
     // Check if a TaxiPathNode path exists for a given taxiPathId (on any map)
     [[nodiscard]] bool hasTaxiPath(uint32_t taxiPathId) const;
@@ -307,7 +447,8 @@ public:
     // Assign a TaxiPathNode path to an existing transport (called when GO query response arrives).
     // mapId selects the per-map segment (cross-map boat paths only have valid world
     // geometry on the transport's current map). Returns true if the transport was updated.
-    bool assignTaxiPathToTransport(uint32_t entry, uint32_t taxiPathId, uint32_t mapId);
+    bool assignTaxiPathToTransport(uint32_t entry, uint32_t taxiPathId, uint32_t mapId,
+                                   float moveSpeed = 0.0f, float accelRate = 0.0f);
 
     // Check if a path exists for a given GameObject entry
     [[nodiscard]] bool hasPathForEntry(uint32_t entry) const;
@@ -359,11 +500,25 @@ public:
     [[nodiscard]] bool isClientSideAnimation() const { return clientSideAnimation_; }
 
 private:
+    /// Its passengers' offsets on the wire's axes (transport_local.hpp).
+    [[nodiscard]] bool isWmo(uint64_t transportGuid) const;
+    DisplayIsWmo displayIsWmo_;
+
+    void poseShip(ActiveTransport& transport, uint32_t splineTimeMs, uint32_t splineDurationMs);
     void updateTransportMovement(ActiveTransport& transport, float deltaTime);
     void updateTransformMatrices(ActiveTransport& transport);
     void pushTransform(ActiveTransport& transport);
     /// Take the hull out of the world, or put it back. See ActiveTransport::onThisMap.
     void setInstanceHidden(const ActiveTransport& transport, bool hidden);
+    /// Put an elevator at the server's path time, if its create block gave one.
+    void seedFromServerPathTime(ActiveTransport& transport);
+    /// The periodic check that a transport's drawn path time has not wandered
+    /// from the server's time base it was last anchored to.
+    void checkClockBounds(ActiveTransport& transport, int64_t steadyNowMs);
+    /// Erases one transport and everything held for it; the caller logs.
+    void eraseTransportState(uint64_t guid);
+    /// The steady-clock moment of the last sanity check.
+    int64_t lastClockCheckSteadyMs_ = 0;
 
     TransportPathRepository pathRepo_;
     TransportClockSync clockSync_;
@@ -375,9 +530,22 @@ private:
     /// A transport is registered once its model has loaded, several frames
     /// after its create block arrives - and the create block is where the
     /// server puts the route phase. See applyServerRouteClock.
-    struct PendingRouteClock { float phase; uint32_t periodMs; };
+    struct PendingRouteClock {
+        uint32_t progressMs;
+        uint32_t periodMs;
+        int64_t sampleSteadyMs;
+        RouteClockSource source;
+    };
     std::unordered_map<uint64_t, PendingRouteClock> pendingRouteClocks_;
+    /// noteServerPathTime's samples: the path time, and nowSteadyMs() on arrival.
+    struct ServerPathTime { uint32_t pathTimeMs; int64_t receivedSteadyMs; RouteClockSource source; };
+    std::unordered_map<uint64_t, ServerPathTime> serverPathTimes_;
+    std::unordered_map<uint64_t, glm::quat> parentRotations_;
     uint64_t riderTransportGuid_ = 0;
+    std::unordered_map<uint32_t, transport_physics::Physics> physicsRows_;
+    std::unordered_map<uint32_t, uint32_t> physicsByEntry_;
+    /// The sway of a ship on its own route at `pathTimeMs`.
+    void applySway(ActiveTransport& transport, const PathEntry& path, uint32_t pathTimeMs);
     rendering::WMORenderer* wmoRenderer_ = nullptr;
     rendering::M2Renderer* m2Renderer_ = nullptr;
     bool clientSideAnimation_ = false;  // DISABLED - use server positions instead of client prediction

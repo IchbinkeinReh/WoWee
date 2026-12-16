@@ -22,6 +22,7 @@
 #include "rendering/vk_context.hpp"
 #include "core/window.hpp"
 #include "game/game_handler.hpp"
+#include "game/interface_text.hpp"
 #include "game/auction_filters.hpp"
 #include "game/packed_time.hpp"
 #include "pipeline/asset_manager.hpp"
@@ -38,6 +39,14 @@
 #include <numeric>
 #include <string>
 #include <fstream>
+
+namespace {
+    using namespace wowee::ui::colors;
+
+    constexpr auto& kColorGray        = kGray;
+    constexpr auto& kColorDarkGray    = kDarkGray;
+
+} // anonymous namespace
 
 namespace wowee {
 namespace ui {
@@ -110,17 +119,38 @@ void WindowManager::ensureBarberState(game::GameHandler& gameHandler) {
     // over - and stale originals would price a change against the wrong hair.
     if (!gameHandler.isBarberShopOpen()) {
         // Out of the chair with the preview still on them - closed by the
-        // server, walked away from, or escaped out of. Put back what they came
-        // in wearing; a style is only theirs once it is paid for.
+        // server, walked away from, or escaped out of. Put back what the unit
+        // wears now: a paid style is in PLAYER_BYTES by then, and putting back
+        // what they came in wearing undid it (T462).
         if (barberPreviewActive_) {
             barberPreviewActive_ = false;
-            gameHandler.previewPlayerAppearance(barberOrigAppearanceBytes_,
-                                                barberOrigFacialHair_);
+            uint32_t bytes = barberOrigAppearanceBytes_;
+            uint8_t facial = barberOrigFacialHair_;
+            (void)gameHandler.getPlayerAppearanceFromFields(bytes, facial);
+            gameHandler.previewPlayerAppearance(bytes, facial);
         }
         barberInitialized_ = false;
         return;
     }
-    if (barberInitialized_) return;
+    if (barberInitialized_) {
+        // The client measures every answer against the player's fields as they are
+        // now, not as they were when the chair opened: isCurrent, the price,
+        // the buy and BarberShopReset all read player +0x1008 on each call. A
+        // style the realm sets while the player still sits (the shop stays
+        // open) is the one worn from then on: no price, 'current', and what
+        // Reset goes back to. The selectors stay where they are.
+        uint32_t wornBytes = barberOrigAppearanceBytes_;
+        uint8_t wornFacial = barberOrigFacialHair_;
+        if (gameHandler.getPlayerAppearanceFromFields(wornBytes, wornFacial) &&
+            (wornBytes != barberOrigAppearanceBytes_ || wornFacial != barberOrigFacialHair_)) {
+            barberOrigAppearanceBytes_ = wornBytes;
+            barberOrigSkinColor_ = static_cast<uint8_t>(wornBytes & 0xFF);
+            barberOrigHairStyle_ = static_cast<uint8_t>((wornBytes >> 16) & 0xFF);
+            barberOrigHairColor_ = static_cast<uint8_t>((wornBytes >> 24) & 0xFF);
+            barberOrigFacialHair_ = wornFacial;
+        }
+        return;
+    }
     const auto* ch = gameHandler.getActiveCharacter();
     if (!ch) return;
 
@@ -130,17 +160,23 @@ void WindowManager::ensureBarberState(game::GameHandler& gameHandler) {
     // BarberShopStyle IDs, rather than the visible appearance numbers, are the
     // wire values expected by a WotLK server. Build the race/sex-specific lists
     // once each time the chair opens.
-    barberOrigAppearanceBytes_ = ch->appearanceBytes;
+    // The unit's own fields, as the client reads the styles it starts from: the
+    // character record can still hold an older appearance (T462).
+    uint32_t wornBytes = ch->appearanceBytes;
+    uint8_t wornFacial = ch->facialFeatures;
+    (void)gameHandler.getPlayerAppearanceFromFields(wornBytes, wornFacial);
+    if (wornBytes != ch->appearanceBytes || wornFacial != ch->facialFeatures) {
+        gameHandler.previewPlayerAppearance(wornBytes, wornFacial);
+    }
+    barberOrigAppearanceBytes_ = wornBytes;
     barberPreviewActive_ = false;
-    barberOrigSkinColor_ = static_cast<uint8_t>(ch->appearanceBytes & 0xFF);
-    barberOrigHairStyle_ = static_cast<uint8_t>((ch->appearanceBytes >> 16) & 0xFF);
-    barberOrigHairColor_ = static_cast<uint8_t>((ch->appearanceBytes >> 24) & 0xFF);
-    barberOrigFacialHair_ = ch->facialFeatures;
+    barberOrigSkinColor_ = static_cast<uint8_t>(wornBytes & 0xFF);
+    barberOrigHairStyle_ = static_cast<uint8_t>((wornBytes >> 16) & 0xFF);
+    barberOrigHairColor_ = static_cast<uint8_t>((wornBytes >> 24) & 0xFF);
+    barberOrigFacialHair_ = wornFacial;
     barberHairStyles_.clear();
     barberFacialStyles_.clear();
     barberSkinStyles_.clear();
-    // Entry zero tells the server to retain the existing skin.
-    barberSkinStyles_.push_back({.entryId = 0, .appearanceId = barberOrigSkinColor_, .name = "Current"});
 
     if (services_.assetManager) {
         auto dbc = services_.assetManager->loadDBC("BarberShopStyle.dbc");
@@ -150,12 +186,19 @@ void WindowManager::ensureBarberState(game::GameHandler& gameHandler) {
                     continue;
                 const uint32_t appearance = dbc->getUInt32(row, 39);
                 if (appearance > 255) continue;
+                // DisplayName and Description, each a block of locale
+                // columns (2-17, 19-34), then CostModifier (36).
                 std::string name;
                 for (uint32_t field = 2; field <= 17 && name.empty(); ++field)
                     name = dbc->getString(row, field);
                 if (name.empty()) name = "Style " + std::to_string(appearance);
+                std::string description;
+                for (uint32_t field = 19; field <= 34 && description.empty(); ++field)
+                    description = dbc->getString(row, field);
                 BarberStyleOption option{.entryId = dbc->getUInt32(row, 0),
-                                         .appearanceId = static_cast<uint8_t>(appearance), .name = std::move(name)};
+                                         .appearanceId = static_cast<uint8_t>(appearance), .name = std::move(name),
+                                         .description = std::move(description),
+                                         .costModifier = dbc->getFloat(row, 36)};
                 switch (dbc->getUInt32(row, 1)) {
                     case 0: barberHairStyles_.push_back(std::move(option)); break;
                     case 2: barberFacialStyles_.push_back(std::move(option)); break;
@@ -188,19 +231,15 @@ void WindowManager::ensureBarberState(game::GameHandler& gameHandler) {
     };
     normalizeOptions(barberHairStyles_);
     normalizeOptions(barberFacialStyles_);
-    if (barberSkinStyles_.size() > 1) {
-        std::sort(barberSkinStyles_.begin() + 1, barberSkinStyles_.end(),
-                  [](const auto& a, const auto& b) { return a.appearanceId < b.appearanceId; });
-        barberSkinStyles_.erase(std::unique(barberSkinStyles_.begin() + 1,
-                                            barberSkinStyles_.end(),
-                                            [](const auto& a, const auto& b) {
-                                                return a.appearanceId == b.appearanceId;
-                                            }), barberSkinStyles_.end());
-    }
+    normalizeOptions(barberSkinStyles_);
 
     barberHairStyle_ = barberFindAppearance(barberHairStyles_, barberOrigHairStyle_);
     barberFacialHair_ = barberFindAppearance(barberFacialStyles_, barberOrigFacialHair_);
-    barberSkinColor_ = 0;
+    // The skin selector starts on the shop's row for the skin worn; without
+    // such a row there is no skin selector at all (CanAlterSkin) and the buy
+    // sends 0 for the skin. There is no 'keep' entry.
+    barberSkinColor_ = barberFindAppearance(barberSkinStyles_, barberOrigSkinColor_);
+    if (barberSkinColor_ < 0) barberSkinStyles_.clear();
     rebuildBarberHairColors(barberOrigHairStyle_, barberOrigHairColor_, raceId, sexId);
     barberInitialized_ = true;
 }
@@ -233,34 +272,80 @@ WindowManager::BarberSelection WindowManager::barberSelection(game::GameHandler&
     return out;
 }
 
+namespace {
+/// The option a selector stands on, nullptr for none.
+template <typename Option>
+const Option* barberOptionAt(const std::vector<Option>& list, int index) {
+    return index >= 0 && index < static_cast<int>(list.size()) ? &list[static_cast<size_t>(index)] : nullptr;
+}
+/// A style's price: the level's base, rounded, times its modifier, rounded.
+uint32_t barberPrice(float base, float modifier) {
+    return static_cast<uint32_t>(std::lround(static_cast<float>(std::lround(base)) * modifier));
+}
+}  // namespace
+
+// GetBarberShopTotalCost: a new hair style at its own price, or else a new
+// colour at half the base; a new facial style and a new skin at theirs.
 uint32_t WindowManager::barberTotalCostCopper(game::GameHandler& gameHandler) {
     const BarberSelection sel = barberSelection(gameHandler);
-    float cost = 0.0f;
-    if (sel.hairStyle != barberOrigHairStyle_)      cost += barberBaseCost_;
-    else if (sel.hairColor != barberOrigHairColor_) cost += barberBaseCost_ * 0.5f;
-    if (sel.facialHair != barberOrigFacialHair_)    cost += barberBaseCost_ * 0.75f;
-    if (sel.skin != barberOrigSkinColor_)           cost += barberBaseCost_ * 0.75f;
-    return static_cast<uint32_t>(cost);
+    uint32_t cost = 0;
+    if (sel.hairStyle != barberOrigHairStyle_) {
+        if (const auto* o = barberOptionAt(barberHairStyles_, barberHairStyle_))
+            cost += barberPrice(barberBaseCost_, o->costModifier);
+    } else if (sel.hairColor != barberOrigHairColor_) {
+        cost += barberPrice(barberBaseCost_, 0.5f);
+    }
+    if (sel.facialHair != barberOrigFacialHair_) {
+        if (const auto* o = barberOptionAt(barberFacialStyles_, barberFacialHair_))
+            cost += barberPrice(barberBaseCost_, o->costModifier);
+    }
+    if (sel.skin != barberOrigSkinColor_) {
+        if (const auto* o = barberOptionAt(barberSkinStyles_, barberSkinColor_))
+            cost += barberPrice(barberBaseCost_, o->costModifier);
+    }
+    return cost;
 }
 
 void WindowManager::barberResetSelections(game::GameHandler& gameHandler) {
     ensureBarberState(gameHandler);
+    // Out of the chair (the stand-up's takeBarberLeft): ensureBarberState has
+    // just put the unit's own fields back on the model and dropped the state.
+    // Re-previewing the pre-visit selections from here drew the hair the player
+    // had just paid to change - the realm's new PLAYER_BYTES had come before
+    // the stand-up, so nothing redrew it after (V661).
+    if (!gameHandler.isBarberShopOpen()) return;
     const auto* ch = gameHandler.getActiveCharacter();
     if (!ch) return;
     const uint32_t raceId = static_cast<uint32_t>(ch->race);
     const uint32_t sexId = (ch->gender == game::Gender::FEMALE || ch->useFemaleModel) ? 1u : 0u;
     barberHairStyle_ = barberFindAppearance(barberHairStyles_, barberOrigHairStyle_);
     barberFacialHair_ = barberFindAppearance(barberFacialStyles_, barberOrigFacialHair_);
-    barberSkinColor_ = 0;
+    // The model's skin goes back to the worn one; the skin row with it, so the
+    // selector shows what the model wears.
+    if (const int worn = barberFindAppearance(barberSkinStyles_, barberOrigSkinColor_); worn >= 0)
+        barberSkinColor_ = worn;
     rebuildBarberHairColors(barberOrigHairStyle_, barberOrigHairColor_, raceId, sexId);
     // And put the character back the way they walked in, since the preview has
     // been changing them as the selectors moved.
     barberPreview(gameHandler);
 }
 
+// ApplyBarberShopStyle: only in the chair, only when a selector differs from
+// the character (skin only where the shop has skins), and with too little money
+// ERR_NOT_ENOUGH_MONEY (0x28) and nothing sent.
 void WindowManager::barberApplySelection(game::GameHandler& gameHandler) {
     ensureBarberState(gameHandler);
+    if (!gameHandler.isBarberShopOpen()) return;
     const BarberSelection sel = barberSelection(gameHandler);
+    const bool changed = sel.hairStyle != barberOrigHairStyle_ || sel.hairColor != barberOrigHairColor_ ||
+                         sel.facialHair != barberOrigFacialHair_ ||
+                         (!barberSkinStyles_.empty() && sel.skin != barberOrigSkinColor_);
+    if (!changed) return;
+    if (gameHandler.getMoneyCopper() < barberTotalCostCopper(gameHandler)) {
+        gameHandler.addUIError(game::interfaceString("ERR_NOT_ENOUGH_MONEY", "You don't have enough money."));
+        gameHandler.playGameErrorSound("ERR_NOT_ENOUGH_MONEY");
+        return;
+    }
     // The server is sent BarberShopStyle.dbc entry ids, not the appearance
     // numbers the preview uses - the two are different numbering spaces and
     // only the entry id means anything on the wire.
@@ -274,41 +359,42 @@ void WindowManager::barberApplySelection(game::GameHandler& gameHandler) {
                                     entryOf(barberSkinStyles_, barberSkinColor_));
 }
 
-bool WindowManager::barberStyleInfo(game::GameHandler& gameHandler, int selector,
-                                    std::string& name, bool& isCurrent) {
+bool WindowManager::barberStyleInfo(game::GameHandler& gameHandler, int selector, BarberStyleInfo& out) {
     ensureBarberState(gameHandler);
     const BarberSelection sel = barberSelection(gameHandler);
+    auto fromOption = [&](const BarberStyleOption* o, bool current) {
+        if (!o) return false;
+        out = {.name = o->name, .description = o->description,
+               .cost = barberPrice(barberBaseCost_, o->costModifier), .isCurrent = current};
+        return true;
+    };
     switch (selector) {
         case 1:
-            if (barberHairStyle_ < 0 ||
-                barberHairStyle_ >= static_cast<int>(barberHairStyles_.size())) return false;
-            name = barberHairStyles_[static_cast<size_t>(barberHairStyle_)].name;
-            isCurrent = sel.hairStyle == barberOrigHairStyle_;
+            return fromOption(barberOptionAt(barberHairStyles_, barberHairStyle_),
+                              sel.hairStyle == barberOrigHairStyle_);
+        case 2:
+            // A colour has no name or description of its own, and costs half.
+            if (barberHairColor_ < 0 || barberHairColor_ >= static_cast<int>(barberHairColors_.size()))
+                return false;
+            out = {.name = {}, .description = {}, .cost = barberPrice(barberBaseCost_, 0.5f),
+                   .isCurrent = sel.hairColor == barberOrigHairColor_};
             return true;
-        case 2: {
-            if (barberHairColor_ < 0 ||
-                barberHairColor_ >= static_cast<int>(barberHairColors_.size())) return false;
-            // The colours have no names of their own in the data, so they are
-            // numbered the way the character creation screen numbers them.
-            name = "Color " + std::to_string(barberHairColor_ + 1);
-            isCurrent = sel.hairColor == barberOrigHairColor_;
-            return true;
-        }
         case 3:
-            if (barberFacialHair_ < 0 ||
-                barberFacialHair_ >= static_cast<int>(barberFacialStyles_.size())) return false;
-            name = barberFacialStyles_[static_cast<size_t>(barberFacialHair_)].name;
-            isCurrent = sel.facialHair == barberOrigFacialHair_;
-            return true;
+            return fromOption(barberOptionAt(barberFacialStyles_, barberFacialHair_),
+                              sel.facialHair == barberOrigFacialHair_);
         case 4:
-            if (barberSkinColor_ < 0 ||
-                barberSkinColor_ >= static_cast<int>(barberSkinStyles_.size())) return false;
-            name = barberSkinStyles_[static_cast<size_t>(barberSkinColor_)].name;
-            isCurrent = sel.skin == barberOrigSkinColor_;
-            return true;
+            return fromOption(barberOptionAt(barberSkinStyles_, barberSkinColor_),
+                              sel.skin == barberOrigSkinColor_);
         default:
             return false;
     }
+}
+
+bool WindowManager::barberCanAlterSkin(game::GameHandler& gameHandler) {
+    ensureBarberState(gameHandler);
+    // The skin cursor is set - the shop has a row for the
+    // skin worn when the chair opened (ensureBarberState).
+    return !barberSkinStyles_.empty();
 }
 
 void WindowManager::barberCycleStyle(game::GameHandler& gameHandler, int selector,
@@ -364,6 +450,307 @@ void WindowManager::barberPreview(game::GameHandler& gameHandler) {
         }
     }
 }
+
+
+
+
+
+
+
+
+
+void WindowManager::renderInstanceLockouts(game::GameHandler& gameHandler) {
+    if (!showInstanceLockouts_) return;
+
+    ImGui::SetNextWindowSize(ImVec2(480, 0), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(
+        ImVec2(ImGui::GetIO().DisplaySize.x / 2 - 240, 140), ImGuiCond_Appearing);
+
+    if (!ImGui::Begin("Instance Lockouts", &showInstanceLockouts_,
+                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::End();
+        return;
+    }
+
+    const auto& lockouts = gameHandler.getInstanceLockouts();
+
+    if (lockouts.empty()) {
+        ImGui::TextColored(kColorGray, "No active instance lockouts.");
+    } else {
+        auto difficultyLabel = [](uint32_t diff) -> const char* {
+            const char* name = game::instanceDifficultyName(diff);
+            return name ? name : "Unknown";
+        };
+
+        // Current UTC time for reset countdown
+        auto nowSec = static_cast<uint64_t>(std::time(nullptr));
+
+        if (ImGui::BeginTable("lockouts", 4,
+                              ImGuiTableFlags_SizingStretchProp |
+                              ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter)) {
+            ImGui::TableSetupColumn("Instance",   ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Difficulty", ImGuiTableColumnFlags_WidthFixed, 110.0f);
+            ImGui::TableSetupColumn("Resets In",  ImGuiTableColumnFlags_WidthFixed, 100.0f);
+            ImGui::TableSetupColumn("Status",     ImGuiTableColumnFlags_WidthFixed, 60.0f);
+            ImGui::TableHeadersRow();
+
+            for (const auto& lo : lockouts) {
+                ImGui::TableNextRow();
+
+                // Instance name - use GameHandler's Map.dbc cache (avoids duplicate DBC load)
+                ImGui::TableSetColumnIndex(0);
+                std::string mapName = gameHandler.getMapName(lo.mapId);
+                if (!mapName.empty()) {
+                    ImGui::TextUnformatted(mapName.c_str());
+                } else {
+                    ImGui::Text("Map %u", lo.mapId);
+                }
+
+                // Difficulty
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextUnformatted(difficultyLabel(lo.difficulty));
+
+                // Reset countdown
+                ImGui::TableSetColumnIndex(2);
+                if (lo.resetTime > nowSec) {
+                    uint64_t remaining = lo.resetTime - nowSec;
+                    uint64_t days  = remaining / 86400;
+                    uint64_t hours = (remaining % 86400) / 3600;
+                    if (days > 0) {
+                        ImGui::Text("%llud %lluh",
+                            static_cast<unsigned long long>(days),
+                            static_cast<unsigned long long>(hours));
+                    } else {
+                        uint64_t mins = (remaining % 3600) / 60;
+                        ImGui::Text("%lluh %llum",
+                            static_cast<unsigned long long>(hours),
+                            static_cast<unsigned long long>(mins));
+                    }
+                } else {
+                    ImGui::TextColored(kColorDarkGray, "Expired");
+                }
+
+                // Locked / Extended status
+                ImGui::TableSetColumnIndex(3);
+                if (lo.extended) {
+                    ImGui::TextColored(ImVec4(0.3f, 0.7f, 1.0f, 1.0f), "Ext");
+                } else if (lo.locked) {
+                    ImGui::TextColored(colors::kSoftRed, "Locked");
+                } else {
+                    ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1.0f), "Open");
+                }
+            }
+
+            ImGui::EndTable();
+        }
+    }
+
+    ImGui::End();
+}
+
+// ============================================================================
+// Battleground score frame
+//
+// Displays the current score for the player's battleground using world states.
+// Shown in the top-centre of the screen whenever SMSG_INIT_WORLD_STATES has
+// been received for a known BG map.  The layout adapts per battleground:
+//
+//   WSG  489 – Alliance / Horde flag captures (max 3)
+//   AB   529 – Alliance / Horde resource scores (max 1600)
+//   AV    30 – Alliance / Horde reinforcements
+//   EotS 566 – Alliance / Horde resource scores (max 1600)
+// ============================================================================
+// ─── Who Results Window ───────────────────────────────────────────────────────
+// ─── Combat Log Window ────────────────────────────────────────────────────────
+
+
+
+
+// ─── Inspect Window ───────────────────────────────────────────────────────────
+// ─── Equipment Set Manager Window ─────────────────────────────────────────────
+// Nothing sets showEquipSetWindow_ true, anywhere - this window has no way to
+// be opened and never draws. Left rather than removed because the equipment-set
+// packets it reads were repaired this week and FrameXML's GearManagerDialog is
+// the path that reaches them now: the manager is behind the equipmentManager
+// CVar, which the interface options can set and which persists since cvars.cfg
+// exists. If this client ever wants its own again, the window is here.
+void WindowManager::renderEquipSetWindow(game::GameHandler& gameHandler) {
+    if (!showEquipSetWindow_) return;
+
+    ImGui::SetNextWindowSize(ImVec2(280, 320), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(260, 180), ImGuiCond_FirstUseEver);
+
+    if (!ImGui::Begin("Equipment Sets##equipsets", &showEquipSetWindow_)) {
+        ImGui::End();
+        return;
+    }
+
+    const auto& sets = gameHandler.getEquipmentSets();
+
+    if (sets.empty()) {
+        ImGui::TextDisabled("No equipment sets saved.");
+        ImGui::Spacing();
+        ImGui::TextWrapped("Create equipment sets in-game using the default WoW equipment manager (Shift+click the Equipment Sets button).");
+        ImGui::End();
+        return;
+    }
+
+    ImGui::TextUnformatted("Click a set to equip it:");
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::BeginChild("##equipsetlist", ImVec2(0, 0), false);
+    for (const auto& set : sets) {
+        ImGui::PushID(static_cast<int>(set.setId));
+
+        // Icon placeholder (use a coloured square if no icon texture available)
+        ImVec2 iconSize(32.0f, 32.0f);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.25f, 0.20f, 0.10f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.40f, 0.30f, 0.15f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.60f, 0.45f, 0.20f, 1.0f));
+        if (ImGui::Button("##icon", iconSize)) {
+            gameHandler.useEquipmentSet(std::string(set.name), false);
+        }
+        ImGui::PopStyleColor(3);
+
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Equip set: %s", set.name.c_str());
+        }
+
+        ImGui::SameLine();
+
+        // Name and equip button
+        ImGui::BeginGroup();
+        ImGui::TextUnformatted(set.name.c_str());
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.35f, 0.15f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.50f, 0.22f, 1.0f));
+        if (ImGui::SmallButton("Equip")) {
+            gameHandler.useEquipmentSet(std::string(set.name), false);
+        }
+        ImGui::PopStyleColor(2);
+        ImGui::EndGroup();
+
+        ImGui::Spacing();
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+
+    ImGui::End();
+}
+
+void WindowManager::renderSkillsWindow(game::GameHandler& gameHandler) {
+    if (!showSkillsWindow_) return;
+
+    ImGui::SetNextWindowSize(ImVec2(380, 480), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(220, 130), ImGuiCond_FirstUseEver);
+
+    if (!ImGui::Begin("Skills & Professions", &showSkillsWindow_)) {
+        ImGui::End();
+        return;
+    }
+
+    const auto& skills = gameHandler.getPlayerSkills();
+    if (skills.empty()) {
+        ImGui::TextDisabled("No skill data received yet.");
+        ImGui::End();
+        return;
+    }
+
+    // Organise skills by category
+    // WoW SkillLine.dbc categories: 6=Weapon, 7=Class, 8=Armor, 9=Secondary, 11=Professions, others=Misc
+    struct SkillEntry {
+        uint32_t skillId;
+        const game::PlayerSkill* skill;
+    };
+    std::map<uint32_t, std::vector<SkillEntry>> byCategory;
+    for (const auto& [id, sk] : skills) {
+        uint32_t cat = gameHandler.getSkillCategory(id);
+        byCategory[cat].push_back({.skillId = id, .skill = &sk});
+    }
+
+    static constexpr struct { uint32_t cat; const char* label; } kCatOrder[] = {
+        {.cat = 11, .label = "Professions"},
+        { .cat = 9, .label = "Secondary Skills"},
+        { .cat = 7, .label = "Class Skills"},
+        { .cat = 6, .label = "Weapon Skills"},
+        { .cat = 8, .label = "Armor"},
+        { .cat = 5, .label = "Languages"},
+        { .cat = 0, .label = "Other"},
+    };
+
+    // Collect handled categories to fall back to "Other" for unknowns
+    static constexpr uint32_t kKnownCats[] = {11, 9, 7, 6, 8, 5};
+
+    // Redirect unknown categories into bucket 0
+    for (auto& [cat, vec] : byCategory) {
+        bool known = false;
+        for (uint32_t kc : kKnownCats) if (cat == kc) { known = true; break; }
+        if (!known && cat != 0) {
+            auto& other = byCategory[0];
+            other.insert(other.end(), vec.begin(), vec.end());
+            vec.clear();
+        }
+    }
+
+    ImGui::BeginChild("##skillscroll", ImVec2(0, 0), false);
+
+    for (const auto& [cat, label] : kCatOrder) {
+        auto it = byCategory.find(cat);
+        if (it == byCategory.end() || it->second.empty()) continue;
+
+        auto& entries = it->second;
+        // Sort alphabetically within each category
+        std::sort(entries.begin(), entries.end(), [&](const SkillEntry& a, const SkillEntry& b) {
+            return gameHandler.getSkillName(a.skillId) < gameHandler.getSkillName(b.skillId);
+        });
+
+        if (ImGui::CollapsingHeader(label, ImGuiTreeNodeFlags_DefaultOpen)) {
+            for (const auto& e : entries) {
+                const std::string& name = gameHandler.getSkillName(e.skillId);
+                const char* displayName = name.empty() ? "Unknown" : name.c_str();
+                uint16_t val = e.skill->effectiveValue();
+                uint16_t maxVal = e.skill->maxValue;
+
+                ImGui::PushID(static_cast<int>(e.skillId));
+
+                // Name column
+                ImGui::TextUnformatted(displayName);
+                ImGui::SameLine(170.0f);
+
+                // Progress bar
+                float fraction = (maxVal > 0) ? static_cast<float>(val) / static_cast<float>(maxVal) : 0.0f;
+                char overlay[32];
+                snprintf(overlay, sizeof(overlay), "%u / %u", val, maxVal);
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.20f, 0.55f, 0.20f, 1.0f));
+                ImGui::ProgressBar(fraction, ImVec2(160.0f, 14.0f), overlay);
+                ImGui::PopStyleColor();
+
+                if (ImGui::IsItemHovered()) {
+                    ImGui::BeginTooltip();
+                    ImGui::Text("%s", displayName);
+                    ImGui::Separator();
+                    ImGui::Text("Base: %u", e.skill->value);
+                    if (e.skill->bonusPerm > 0)
+                        ImGui::Text("Permanent bonus: +%u", e.skill->bonusPerm);
+                    if (e.skill->bonusTemp > 0)
+                        ImGui::Text("Temporary bonus: +%u", e.skill->bonusTemp);
+                    ImGui::Text("Max: %u", maxVal);
+                    ImGui::EndTooltip();
+                }
+
+                ImGui::PopID();
+            }
+            ImGui::Spacing();
+        }
+    }
+
+    ImGui::EndChild();
+    ImGui::End();
+}
+
+
+
+
 
 } // namespace ui
 } // namespace wowee

@@ -1,10 +1,13 @@
 // data_repository.cpp - DBC data loading, ZMP pixel map, and zone/POI/overlay storage.
 // Extracted from WorldMap::loadZonesFromDBC, loadPOIData, buildCosmicView
 // (Phase 5 of refactoring plan).
+#include "rendering/world_map/coordinate_projection.hpp"
 #include "rendering/world_map/data_repository.hpp"
 #include "rendering/world_map/map_resolver.hpp"
+#include "rendering/world_map/poi_row.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/dbc_layout.hpp"
+#include "core/coordinates.hpp"
 #include "core/logger.hpp"
 #include "core/application.hpp"
 #include "game/expansion_profile.hpp"
@@ -24,16 +27,64 @@ void DataRepository::clear() {
     cosmicMaps_.clear();
     azerothRegions_.clear();
     exploreFlagByAreaId_.clear();
+    explorationLevelByAreaId_.clear();
     areaNameByAreaId_.clear();
     areaIdToZoneIdx_.clear();
+    parentByAreaId_.clear();
     zmpZoneBounds_.clear();
     zmpGrid_.fill(0);
     zmpLoaded_ = false;
     cosmicIdx_ = -1;
     worldIdx_ = -1;
     currentMapId_ = -1;
+    entrance_ = {};
     cosmicEnabled_ = true;
     poisLoaded_ = false;
+}
+
+namespace {
+
+/// DisplayMapID is -1 on an ordinary row, so 0 is the Eastern Kingdoms -
+/// unless the file has no -1 at all, which is a file without the column.
+bool hasMinusOne(const pipeline::DBCFile& areas, uint32_t displayField) {
+    for (uint32_t i = 0; i < areas.getRecordCount(); ++i)
+        if (areas.getUInt32(i, displayField) == UINT32_MAX) return true;
+    return false;
+}
+
+}  // namespace
+
+const std::vector<MapContinent>& DataRepository::continents(pipeline::AssetManager& assetManager) {
+    if (continentsLoaded_) return continents_;
+    auto areas = assetManager.loadDBC("WorldMapArea.dbc");
+    auto maps = assetManager.loadDBC("Map.dbc");
+    auto names = assetManager.loadDBC("AreaTable.dbc");
+    if (!areas || !areas->isLoaded() || !maps || !maps->isLoaded() || !names || !names->isLoaded())
+        return continents_;
+    continentsLoaded_ = true;
+
+    const auto* layout = pipeline::getActiveDBCLayout();
+    const auto* wmaL = layout ? layout->getLayout("WorldMapArea") : nullptr;
+    const uint32_t displayField = wmaL ? (*wmaL)["DisplayMapID"] : 8;
+    const bool minusOne = hasMinusOne(*areas, displayField);
+    std::vector<MapAreaRow> rows;
+    for (uint32_t i = 0; i < areas->getRecordCount(); ++i) {
+        MapAreaRow row;
+        row.id = areas->getUInt32(i, wmaL ? (*wmaL)["ID"] : 0);
+        row.mapId = areas->getUInt32(i, wmaL ? (*wmaL)["MapID"] : 1);
+        row.areaId = areas->getUInt32(i, wmaL ? (*wmaL)["AreaID"] : 2);
+        row.shownMapId = worldMapDisplayMap(row.mapId, areas->getUInt32(i, displayField), minusOne);
+        rows.push_back(row);
+    }
+    const auto text = [](const pipeline::DBCFile& dbc, uint32_t id, uint32_t field) {
+        const int32_t row = dbc.findRecordById(id);
+        return row >= 0 && field < dbc.getFieldCount() ? dbc.getString(static_cast<uint32_t>(row), field)
+                                                       : std::string();
+    };
+    continents_ = mapContinents(
+        rows, [&](uint32_t id) { return text(*maps, id, mapDbcNameField(maps->getFieldCount())); },
+        [&](uint32_t id) { return text(*names, id, 11); });
+    return continents_;
 }
 
 // --------------------------------------------------------
@@ -48,6 +99,7 @@ void DataRepository::loadZones(const std::string& mapName,
     const auto* mapL = activeLayout ? activeLayout->getLayout("Map") : nullptr;
 
     int mapID = -1;
+    entrance_ = {};
     auto mapDbc = assetManager.loadDBC("Map.dbc");
     if (mapDbc && mapDbc->isLoaded()) {
         for (uint32_t i = 0; i < mapDbc->getRecordCount(); i++) {
@@ -55,6 +107,19 @@ void DataRepository::loadZones(const std::string& mapName,
             if (dir == mapName) {
                 mapID = static_cast<int>(mapDbc->getUInt32(i, mapL ? (*mapL)["ID"] : 0));
                 LOG_INFO("DataRepository: Map.dbc '", mapName, "' -> mapID=", mapID);
+                // Where an instance is entered from: the map and spot a ghost
+                // is sent back to. The client opens the map of an instance
+                // that has none of its own on the zone holding that spot.
+                // 3.3.5's 66-field Map.dbc has it at 59-61; the older files
+                // are laid out differently and are left without.
+                if (mapDbc->getFieldCount() == 66) {
+                    entrance_.mapId = mapDbc->getUInt32(i, 59);
+                    entrance_.x = mapDbc->getFloat(i, 60);
+                    entrance_.y = mapDbc->getFloat(i, 61);
+                    entrance_.valid = entrance_.mapId != UINT32_MAX &&
+                                      static_cast<int>(entrance_.mapId) != mapID &&
+                                      (entrance_.x != 0.0f || entrance_.y != 0.0f);
+                }
                 break;
             }
         }
@@ -74,25 +139,23 @@ void DataRepository::loadZones(const std::string& mapName,
         }
     }
 
+    // DungeonMapChunk: ID, MapID, WMOGroupID (MOGP's group id), DungeonMapID,
+    // MinZ - in the file's order, which the client keeps.
+    dungeonChunks_.clear();
+    if (auto chunks = assetManager.loadDBC("DungeonMapChunk.dbc"); chunks && chunks->isLoaded() &&
+        chunks->getFieldCount() >= 5) {
+        for (uint32_t i = 0; i < chunks->getRecordCount(); ++i) {
+            dungeonChunks_.push_back({chunks->getUInt32(i, 1), chunks->getUInt32(i, 2),
+                                      chunks->getInt32(i, 3), chunks->getFloat(i, 4)});
+        }
+    }
+
     // Physical-map regions that the UI presents on another continent. In
     // particular, Azuremyst/Bloodmyst use map 530 terrain but are projected
     // onto Kalimdor (map 1) with a +10133.333/+17600 coordinate offset.
-    auto transformsDbc = assetManager.loadDBC("WorldMapTransforms.dbc");
-    if (transformsDbc && transformsDbc->isLoaded() &&
-        transformsDbc->getFieldCount() >= 9) {
-        for (uint32_t i = 0; i < transformsDbc->getRecordCount(); ++i) {
-            MapTransform tr;
-            tr.sourceMapId = transformsDbc->getUInt32(i, 1);
-            tr.minX = transformsDbc->getFloat(i, 2);
-            tr.minY = transformsDbc->getFloat(i, 3);
-            tr.maxX = transformsDbc->getFloat(i, 4);
-            tr.maxY = transformsDbc->getFloat(i, 5);
-            tr.targetMapId = transformsDbc->getUInt32(i, 6);
-            tr.offsetX = transformsDbc->getFloat(i, 7);
-            tr.offsetY = transformsDbc->getFloat(i, 8);
-            mapTransforms_.push_back(tr);
-        }
-    }
+    const auto transformsDbc = assetManager.loadDBC("WorldMapTransforms.dbc");
+    mapTransforms_ = game::readWorldMapTransforms(transformsDbc.get());
+    entrance_ = entranceShown(mapTransforms_, entrance_);
 
     // Use expansion-aware DBC layout when available; fall back to WotLK stock field
     // indices (ID=0, ParentAreaNum=2, ExploreFlag=3) when layout metadata is missing.
@@ -111,9 +174,12 @@ void DataRepository::loadZones(const std::string& mapName,
             const uint32_t exploreFlag = areaDbc->getUInt32(i, atL ? (*atL)["ExploreFlag"] : 3);
             const uint32_t parentArea = areaDbc->getUInt32(i, parentField);
             if (areaId != 0) exploreFlagByAreaId[areaId] = exploreFlag;
+            // ExplorationLevel (+0x28 of the client's row).
+            if (areaId != 0 && fieldCount > 11) explorationLevelByAreaId_[areaId] = areaDbc->getInt32(i, 10);
             if (areaId != 0)
                 mapIdByAreaId_[areaId] = areaDbc->getUInt32(i, atL ? (*atL)["MapID"] : 1);
             if (parentArea != 0) childBitsByParent[parentArea].push_back(exploreFlag);
+            if (areaId != 0 && parentArea != 0) parentByAreaId_[areaId] = parentArea;
             // Cache area display name (field 11 = AreaName_lang enUS)
             if (areaId != 0 && fieldCount > 11) {
                 std::string areaDispName = areaDbc->getString(i, 11);
@@ -130,11 +196,21 @@ void DataRepository::loadZones(const std::string& mapName,
     }
 
     const auto* wmaL = activeLayout ? activeLayout->getLayout("WorldMapArea") : nullptr;
+    const uint32_t displayField = wmaL ? (*wmaL)["DisplayMapID"] : 8;
+    // Taken as written, the -1 was a map id of its own: it named the "World"
+    // view, and opening the map anywhere but on a moved zone loaded that, an
+    // empty map, and stayed there.
+    const bool displayHasMinusOne = hasMinusOne(*wmaDbc, displayField);
+    const uint32_t floorField = [&] {
+        const uint32_t f = wmaL ? wmaL->tryField("DefaultDungeonFloor") : UINT32_MAX;
+        return f != UINT32_MAX ? f : 9u;
+    }();
 
     int continentIdx = -1;
     for (uint32_t i = 0; i < wmaDbc->getRecordCount(); i++) {
         uint32_t recMapID = wmaDbc->getUInt32(i, wmaL ? (*wmaL)["MapID"] : 1);
-        uint32_t displayMapID = wmaDbc->getUInt32(i, wmaL ? (*wmaL)["DisplayMapID"] : 8);
+        uint32_t displayMapID = worldMapDisplayMap(
+            recMapID, wmaDbc->getUInt32(i, displayField), displayHasMinusOne);
         // WorldMapArea can place a zone on one physical map while displaying it
         // under another continent. Azuremyst/Bloodmyst physically live on map
         // 530, but DisplayMapID=1 makes them children of Kalimdor. Include those
@@ -153,24 +229,32 @@ void DataRepository::loadZones(const std::string& mapName,
         zone.bounds.locBottom = wmaDbc->getFloat(i, wmaL ? (*wmaL)["LocBottom"] : 7);
         zone.displayMapID = displayMapID;
         zone.parentWorldMapID = wmaDbc->getUInt32(i, wmaL ? (*wmaL)["ParentWorldMapID"] : 10);
+        // -1 is no parent, as zero is; every reader asks "is there one" with != 0.
+        if (zone.parentWorldMapID == UINT32_MAX) zone.parentWorldMapID = 0;
+        // Read as written this column looked like a floor number, and only
+        // Dalaran's row has a value that is not zero or -1 - which is why no
+        // map ever took its floor from it. It names a DungeonMap **row**
+        // instead, and the client keeps it as one. Resolved below, once the
+        // rows are known.
+        zone.defaultDungeonFloorRowId =
+            static_cast<int32_t>(wmaDbc->getUInt32(i, floorField));
         if (recMapID != static_cast<uint32_t>(mapID) && displayMapID == static_cast<uint32_t>(mapID)) {
-            const float centerX = (zone.bounds.locLeft + zone.bounds.locRight) * 0.5f;
-            const float centerY = (zone.bounds.locTop + zone.bounds.locBottom) * 0.5f;
-            for (const MapTransform& tr : mapTransforms_) {
-                const float minX = std::min(tr.minX, tr.maxX);
-                const float maxX = std::max(tr.minX, tr.maxX);
-                const float minY = std::min(tr.minY, tr.maxY);
-                const float maxY = std::max(tr.minY, tr.maxY);
-                if (tr.sourceMapId != recMapID || tr.targetMapId != displayMapID ||
-                    centerX < minX || centerX > maxX || centerY < minY || centerY > maxY) {
-                    continue;
-                }
-                zone.virtualOffsetWowX = tr.offsetX;
-                zone.virtualOffsetWowY = tr.offsetY;
-                zone.bounds.locLeft += tr.offsetX;
-                zone.bounds.locRight += tr.offsetX;
-                zone.bounds.locTop += tr.offsetY;
-                zone.bounds.locBottom += tr.offsetY;
+            // As the highlight asks it: the zone's top left corner - LocTop is world X, LocLeft world Y - inside the region
+            // (both ends included), and the region's offset moves X onto top and bottom, Y onto left and right. This tested
+            // the left and right against the X range and the top and bottom against the Y range, which no zone passes:
+            // Azuremyst, Bloodmyst and the Exodar were never moved onto Kalimdor.
+            const float x = zone.bounds.locTop;
+            const float y = zone.bounds.locLeft;
+            for (const game::WorldMapTransform& tr : mapTransforms_) {
+                if (tr.shownMapId != displayMapID || !tr.holds(recMapID, x, y)) continue;
+                // In canonical axes (x is the wire Y): what a canonical
+                // position on the zone is moved by.
+                zone.virtualOffsetWowX = tr.offsetY;
+                zone.virtualOffsetWowY = tr.offsetX;
+                zone.bounds.locTop += tr.offsetX;
+                zone.bounds.locBottom += tr.offsetX;
+                zone.bounds.locLeft += tr.offsetY;
+                zone.bounds.locRight += tr.offsetY;
                 break;
             }
         }
@@ -225,6 +309,78 @@ void DataRepository::loadZones(const std::string& mapName,
                 cont.bounds.locRight = std::min(cont.bounds.locRight, z.bounds.locRight);
                 cont.bounds.locTop = std::max(cont.bounds.locTop, z.bounds.locTop);
                 cont.bounds.locBottom = std::min(cont.bounds.locBottom, z.bounds.locBottom);
+            }
+        }
+    }
+
+    // DungeonMap.dbc is one row per floor of a map: ID, MapID, FloorIndex,
+    // MinY, MaxY, MinX, MaxX. The rows belong to the map rather than to the
+    // area, and the client's floor count matches them on the WorldMapArea row's
+    // own map id - which is what answers two floors for every Northrend zone,
+    // one for the Eastern Kingdoms, and none at all for a Kalimdor one. Both
+    // rows of a duplicated floor are kept: the floor the area names as its
+    // default is picked by id, and the count the interface gets dedupes the
+    // floors itself the way the client's bitmask does.
+    auto dungeonDbc = assetManager.loadDBC("DungeonMap.dbc");
+    if (dungeonDbc && dungeonDbc->isLoaded() && dungeonDbc->getFieldCount() >= 7) {
+        // Field seven is the WorldMapArea the floor belongs to, which is what
+        // the client's ZoomOut shows when it is called from a floor. Older
+        // layouts end at the rectangle.
+        const uint32_t areaField = dungeonDbc->getFieldCount() > 7 ? 7u : 0u;
+        for (auto& z : zones_) {
+            for (uint32_t i = 0; i < dungeonDbc->getRecordCount(); ++i) {
+                if (dungeonDbc->getUInt32(i, 1) != z.mapID) continue;
+                z.dungeonFloors.push_back({dungeonDbc->getUInt32(i, 0),
+                                           dungeonDbc->getUInt32(i, 2),
+                                           areaField ? dungeonDbc->getUInt32(i, areaField) : 0u,
+                                           floorRectangle(dungeonDbc->getFloat(i, 3), dungeonDbc->getFloat(i, 4),
+                                                          dungeonDbc->getFloat(i, 5), dungeonDbc->getFloat(i, 6))});
+            }
+            std::sort(z.dungeonFloors.begin(), z.dungeonFloors.end(),
+                      [](const DungeonFloor& a, const DungeonFloor& b) {
+                          return a.floorIndex < b.floorIndex;
+                      });
+            for (const auto& f : z.dungeonFloors) {
+                if (static_cast<int32_t>(f.rowId) == z.defaultDungeonFloorRowId) {
+                    z.dungeonFloor = f.floorIndex;
+                    break;
+                }
+            }
+        }
+
+        // An area with no rectangle of its own in WorldMapArea - all four edges
+        // zero - is a map that is only ever drawn by floor, and its art carries
+        // the floor in the file name ("Naxxramas1_1.blp"). An area that names no
+        // default floor kept the floor at zero, which asked for
+        // "Naxxramas1.blp" - a file no client build has - and drew nothing at
+        // all, rectangle included. Such a map opens on the lowest floor it has.
+        //
+        // Only the areas with no rectangle take this: the rows beside them on
+        // the same map are outdoor zones with art of their own, and giving them
+        // a floor would both mis-suffix their tiles and make them look like
+        // dungeons to everything that reads a floor as one.
+        const auto noRectangle = [](const Zone& z) {
+            return std::abs(z.bounds.locLeft - z.bounds.locRight) < 0.001f &&
+                   std::abs(z.bounds.locTop - z.bounds.locBottom) < 0.001f;
+        };
+        for (auto& z : zones_) {
+            if (z.dungeonFloor != 0 || z.areaID == 0 || z.dungeonFloors.empty() ||
+                !noRectangle(z)) {
+                continue;
+            }
+            z.dungeonFloor = z.dungeonFloors.front().floorIndex;
+        }
+
+        // The rectangle comes from the same floor row, in WorldMapArea's terms:
+        // left = max Y, right = min Y, top = max X, bottom = min X.
+        for (auto& z : zones_) {
+            if (z.areaID == 0 || z.dungeonFloor == 0) continue;
+            if (!noRectangle(z)) continue;
+            z.ownRectangle = false;
+            for (const DungeonFloor& floor : z.dungeonFloors) {
+                if (floor.floorIndex != z.dungeonFloor) continue;
+                z.bounds = floor.bounds;
+                break;
             }
         }
     }
@@ -312,7 +468,30 @@ void DataRepository::loadZones(const std::string& mapName,
 
     // Build views based on active expansion
     buildCosmicView();
-    buildAzerothView();
+    buildAzerothView(assetManager);
+}
+
+int DataRepository::dungeonMapForChunk(uint32_t mapId, uint32_t wmoId, float z) const {
+    int found = -1;
+    bool inMap = false, inBuilding = false;
+    for (const DungeonChunk& c : dungeonChunks_) {
+        if (c.mapId != mapId) {
+            if (inMap) break;      // past the map's run of rows
+            continue;
+        }
+        inMap = true;
+        if (c.wmoId != wmoId) {
+            if (inBuilding) break; // past the building's run
+            continue;
+        }
+        inBuilding = true;
+        if (c.minZ <= z) found = c.dungeonMap;
+    }
+    return found;
+}
+
+DataRepository::Place DataRepository::shownPlace(uint32_t mapId, float wireX, float wireY) const {
+    return game::shownPlace(mapTransforms_, mapId, wireX, wireY);
 }
 
 glm::vec3 DataRepository::transformRenderPosition(
@@ -320,17 +499,15 @@ glm::vec3 DataRepository::transformRenderPosition(
     if (currentMapId_ < 0 || sourceMapId == static_cast<uint32_t>(currentMapId_)) {
         return renderPos;
     }
-    const float wowX = renderPos.y;
-    const float wowY = renderPos.x;
-    for (const MapTransform& tr : mapTransforms_) {
-        const float minX = std::min(tr.minX, tr.maxX);
-        const float maxX = std::max(tr.minX, tr.maxX);
-        const float minY = std::min(tr.minY, tr.maxY);
-        const float maxY = std::max(tr.minY, tr.maxY);
-        if (tr.sourceMapId == sourceMapId &&
-            tr.targetMapId == static_cast<uint32_t>(currentMapId_) &&
-            wowX >= minX && wowX <= maxX && wowY >= minY && wowY <= maxY) {
-            return glm::vec3(wowY + tr.offsetY, wowX + tr.offsetX, renderPos.z);
+    // WorldMapTransforms is in the wire's axes: its X is the wire X, which is
+    // canonical y and render x here, its Y the wire Y (canonical x, render y).
+    // Tested the other way round, no position matched and nothing on Azuremyst
+    // or Bloodmyst reached Kalimdor's map.
+    const float wireX = renderPos.x;
+    const float wireY = renderPos.y;
+    for (const game::WorldMapTransform& tr : mapTransforms_) {
+        if (tr.shownMapId == static_cast<uint32_t>(currentMapId_) && tr.holds(sourceMapId, wireX, wireY)) {
+            return glm::vec3(wireX + tr.offsetX, wireY + tr.offsetY, renderPos.z);
         }
     }
     return renderPos;
@@ -465,6 +642,21 @@ int DataRepository::zoneIndexForAreaId(uint32_t areaId) const {
     return -1;
 }
 
+int DataRepository::zmpZoneAtServer(float serverX, float serverY) const {
+    // The client's "Inside Instance": the cell of the continent's grid at
+    // the (transformed) entrance.
+    const int cell = zmpLoaded_ ? zmpCellAtServer(serverX, serverY) : -1;
+    if (cell < 0) return -1;
+    uint32_t areaId = zmpGrid_[static_cast<size_t>(cell)];
+    if (areaId == 0) return -1;
+    // The loader stores the WorldMapArea row of the cell's area, or of its
+    // parent where AreaTable names one (+8), on this continent - one step, no
+    // overlay search.
+    if (const auto p = parentByAreaId_.find(areaId); p != parentByAreaId_.end()) areaId = p->second;
+    const auto it = areaIdToZoneIdx_.find(areaId);
+    return it != areaIdToZoneIdx_.end() ? it->second : -1;
+}
+
 void DataRepository::loadPOIs(pipeline::AssetManager& assetManager) {
     if (poisLoaded_) return;
     poisLoaded_ = true;
@@ -475,29 +667,18 @@ void DataRepository::loadPOIs(pipeline::AssetManager& assetManager) {
         return;
     }
 
+    const auto* activeLayout = pipeline::getActiveDBCLayout();
+    const auto cols = PoiColumns::of(activeLayout ? activeLayout->getLayout("AreaPOI") : nullptr);
+
     const uint32_t fieldCount = poiDbc->getFieldCount();
-    if (fieldCount < 17) {
+    if (fieldCount <= cols.name) {
         LOG_WARNING("DataRepository: AreaPOI.dbc has too few fields (", fieldCount, ")");
         return;
     }
 
-    // AreaPOI.dbc field layout (WotLK 3.3.5a):
-    // 0:ID, 1:Importance, 2-10:Icon[9], 11:FactionID,
-    // 12:X, 13:Y, 14:Z, 15:MapID,
-    // 16:Name_lang (enUS), ...
     int loaded = 0;
     for (uint32_t i = 0; i < poiDbc->getRecordCount(); i++) {
-        POI poi;
-        poi.id = poiDbc->getUInt32(i, 0);
-        poi.importance = poiDbc->getUInt32(i, 1);
-        poi.iconType = poiDbc->getUInt32(i, 2);
-        poi.factionId = poiDbc->getUInt32(i, 11);
-        poi.wowX = poiDbc->getFloat(i, 12);
-        poi.wowY = poiDbc->getFloat(i, 13);
-        poi.wowZ = poiDbc->getFloat(i, 14);
-        poi.mapId = poiDbc->getUInt32(i, 15);
-        poi.name = poiDbc->getString(i, 16);
-
+        POI poi = readPoiRow(*poiDbc, i, cols);
         if (poi.name.empty()) continue;
 
         poiMarkers_.push_back(std::move(poi));
@@ -543,34 +724,69 @@ void DataRepository::buildCosmicView(int /*expLevel*/) {
     LOG_INFO("DataRepository: cosmic view built with ", cosmicMaps_.size(), " landmasses");
 }
 
-void DataRepository::buildAzerothView(int /*expLevel*/) {
+void DataRepository::buildAzerothView(pipeline::AssetManager& assetManager) {
     azerothRegions_.clear();
+    worldContinents_.clear();
+    continentGrids_.clear();
 
-    // Clickable continent regions on the Azeroth world map (azeroth1-12.blp).
-    // UV coordinates are approximate positions of each landmass on the combined map.
-
-    // Eastern Kingdoms - right side of the Azeroth map
-    // Measured off the world map art rather than rounded to a twentieth. Eastern
-    // Kingdoms began at 0.55 - the middle of the ocean, overlapping Northrend's
-    // box - so pointing at Northrend's eastern half highlighted the wrong
-    // continent, and whichever was listed first won.
-    azerothRegions_.push_back({.mapId = 0, .label = mapDisplayName(0),
-                               .uvLeft = 0.700f, .uvTop = 0.155f,
-                               .uvRight = 0.960f, .uvBottom = 0.915f});
-
-    // Kalimdor - left side of the Azeroth map
-    azerothRegions_.push_back({.mapId = 1, .label = mapDisplayName(1),
-                               .uvLeft = 0.085f, .uvTop = 0.185f,
-                               .uvRight = 0.355f, .uvBottom = 0.935f});
-
-    if (game::isActiveExpansion("wotlk")) {
-        // WotLK: Northrend - top-center of the Azeroth map
-        // Its western tip and Kalimdor's eastern islands are a whisker apart,
-        // so the two boxes are parted over open sea where neither is being
-        // pointed at.
-        azerothRegions_.push_back({.mapId = 571, .label = mapDisplayName(571),
-                                   .uvLeft = 0.365f, .uvTop = 0.020f,
-                                   .uvRight = 0.690f, .uvBottom = 0.310f});
+    // The continents on the Azeroth map are where WorldMapContinent puts them
+    // each row's grid bounds (Left, Right, Top, Bottom, +8..+0x14)
+    // scaled by its Scale (+0x20) and moved by its ContinentOffset (+0x18,
+    // +0x1c), in the 1002x668 map frame:
+    //   x = ((31.3125 - 32*scale) + offsetX + col*scale) / 62.625
+    //   y = ((20.875  - 32*scale) + offsetY + row*scale) / 41.75
+    // with the right and bottom edges one cell past. A row whose column 13 is
+    // clear (Outland's) is not on this map, and the first rectangle holding the
+    // point is the one picked, in WorldMapArea's order.
+    auto wmc = assetManager.loadDBC("WorldMapContinent.dbc");
+    auto wma = assetManager.loadDBC("WorldMapArea.dbc");
+    if (!wmc || !wmc->isLoaded() || wmc->getFieldCount() < 14 || !wma || !wma->isLoaded()) {
+        LOG_WARNING("DataRepository: WorldMapContinent.dbc missing - no continents on the Azeroth map");
+        return;
+    }
+    for (uint32_t r = 0; r < wmc->getRecordCount(); ++r) {
+        continentGrids_.push_back({.mapId = wmc->getUInt32(r, 1),
+                                   .left = static_cast<int32_t>(wmc->getUInt32(r, 2)),
+                                   .right = static_cast<int32_t>(wmc->getUInt32(r, 3)),
+                                   .top = static_cast<int32_t>(wmc->getUInt32(r, 4)),
+                                   .bottom = static_cast<int32_t>(wmc->getUInt32(r, 5))});
+        if (wmc->getUInt32(r, 13) == 0) continue;
+        worldContinents_.push_back({.mapId = wmc->getUInt32(r, 1), .offsetX = wmc->getFloat(r, 6),
+                                    .offsetY = wmc->getFloat(r, 7), .scale = wmc->getFloat(r, 8)});
+    }
+    for (uint32_t i = 0; i < wma->getRecordCount(); ++i) {
+        if (wma->getUInt32(i, 2) != 0) continue;   // a continent's own row: AreaID 0
+        const int mapId = static_cast<int>(wma->getUInt32(i, 1));
+        for (uint32_t r = 0; r < wmc->getRecordCount(); ++r) {
+            if (static_cast<int>(wmc->getUInt32(r, 1)) != mapId) continue;
+            if (wmc->getUInt32(r, 13) == 0) break;
+            const float scale = wmc->getFloat(r, 8);
+            const float fx = ((31.3125f - scale * 32.0f) + wmc->getFloat(r, 6)) / 62.625f;
+            const float fy = ((20.875f - scale * 32.0f) + wmc->getFloat(r, 7)) / 41.75f;
+            CosmicMapEntry e;
+            e.mapId = mapId;
+            // Map.dbc's name, in the client's language.
+            e.label = mapDisplayName(static_cast<uint32_t>(mapId));
+            for (const MapContinent& continent : continents(assetManager))
+                if (continent.mapId == static_cast<uint32_t>(mapId) && !continent.name.empty()) e.label = continent.name;
+            e.uvLeft = static_cast<float>(wmc->getInt32(r, 2)) * scale / 62.625f + fx;
+            e.uvRight = static_cast<float>(wmc->getInt32(r, 3) + 1) * scale / 62.625f + fx;
+            e.uvTop = static_cast<float>(wmc->getInt32(r, 4)) * scale / 41.75f + fy;
+            e.uvBottom = static_cast<float>(wmc->getInt32(r, 5) + 1) * scale / 41.75f + fy;
+            // Its highlight: the grid's own width and height, the longer side
+            // the whole texture.
+            const float w = static_cast<float>(wmc->getInt32(r, 3) - wmc->getInt32(r, 2) + 1);
+            const float h = static_cast<float>(wmc->getInt32(r, 5) - wmc->getInt32(r, 4) + 1);
+            e.fileName = wma->getString(i, 3);
+            if (w <= h) { e.texCoordX = w / h; e.texCoordY = 1.0f; }
+            else        { e.texCoordX = 1.0f; e.texCoordY = h / w; }
+            e.textureX = scale * w / 62.625f;
+            e.textureY = scale * h / 41.75f;
+            e.scrollX = e.uvLeft;
+            e.scrollY = e.uvTop;
+            azerothRegions_.push_back(std::move(e));
+            break;
+        }
     }
 
     LOG_INFO("DataRepository: Azeroth view built with ", azerothRegions_.size(), " continent regions");

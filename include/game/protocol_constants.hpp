@@ -29,8 +29,6 @@ constexpr uint32_t UNIT_FLAG_IN_COMBAT   = 0x00080000;
 /// summoner, and only the one the player steers answers to this.
 constexpr uint32_t UNIT_FLAG_PLAYER_CONTROLLED = 0x00000008;
 constexpr uint32_t UNIT_FLAG_NOT_SELECTABLE = 0x02000000;
-constexpr uint32_t UNIT_FLAG_NON_ATTACKABLE = 0x00000002;
-constexpr uint32_t UNIT_FLAG_IMMUNE_TO_PC   = 0x00000100;
 
 // Unit visibility flags (byte 2 of UNIT_FIELD_BYTES_1).
 // CREEP marks a unit using the client-side stealth presentation. The server
@@ -68,6 +66,11 @@ constexpr uint32_t NPC_FLAG_SPIRIT_GUIDE   = 0x00008000;
 constexpr uint32_t NPC_FLAG_INNKEEPER      = 0x00010000;
 constexpr uint32_t NPC_FLAG_BANKER         = 0x00020000;
 constexpr uint32_t NPC_FLAG_AUCTIONEER     = 0x00200000;
+// The last two are the bits the client's own windows key on, not names from a
+// header: the client watches UNIT_NPC_FLAGS and closes the guild bank's window
+// when 0x00800000 goes away, and the mailbox's when 0x04000000 does.
+constexpr uint32_t NPC_FLAG_GUILD_BANKER   = 0x00800000;
+constexpr uint32_t NPC_FLAG_POSTMASTER     = 0x04000000;
 
 // ---------------------------------------------------------------------------
 // Default action-bar spell IDs
@@ -90,6 +93,8 @@ constexpr uint32_t ITEM_SUBCLASS_BANDAGE = 7;
 /// Class 12 is the quest item. It is never equipment, whatever its INVTYPE
 /// says - and some of them do carry one.
 constexpr uint32_t ITEM_CLASS_QUEST      = 12;
+/// Class 6, arrows and bullets: put in as the ammunition rather than worn.
+constexpr uint32_t ITEM_CLASS_PROJECTILE = 6;
 
 // ---------------------------------------------------------------------------
 // Class IDs
@@ -144,12 +149,8 @@ constexpr float    WARDEN_GATE_LOG_INTERVAL_SEC = 30.0f;
 constexpr float    CLASSIC_PING_INTERVAL_SEC    = 10.0f;
 
 // ---------------------------------------------------------------------------
-// Heartbeat / area-trigger intervals (seconds)
+// Area-trigger interval (seconds)
 // ---------------------------------------------------------------------------
-constexpr float HEARTBEAT_INTERVAL_TAXI             = 0.25f;
-constexpr float HEARTBEAT_INTERVAL_STATIONARY_COMBAT = 0.75f;
-constexpr float HEARTBEAT_INTERVAL_MOVING_COMBAT    = 0.20f;
-constexpr float AREA_TRIGGER_CHECK_INTERVAL         = 0.25f;
 
 // ---------------------------------------------------------------------------
 // Gameplay distance thresholds

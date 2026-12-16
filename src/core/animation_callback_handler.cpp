@@ -1,4 +1,3 @@
-#include "rendering/animation/melee_anim_chains.hpp"
 #include "core/animation_callback_handler.hpp"
 #include "core/appearance_composer.hpp"
 #include "core/entity_spawner.hpp"
@@ -6,10 +5,12 @@
 #include "core/logger.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/character_renderer.hpp"
+#include "rendering/spell_visual_system.hpp"
 #include "rendering/camera_controller.hpp"
-#include "rendering/animation_controller.hpp"
 #include "rendering/animation/animation_ids.hpp"
 #include "rendering/animation/emote_registry.hpp"
+#include "rendering/animation/jump_landing.hpp"
+#include "rendering/unit_model_events.hpp"
 #include "game/game_handler.hpp"
 #include "game/spell_classification.hpp"
 #include "game/world_packets.hpp"
@@ -25,161 +26,14 @@ namespace wowee { namespace core {
 AnimationCallbackHandler::AnimationCallbackHandler(
     EntitySpawner& entitySpawner,
     rendering::Renderer& renderer,
-    game::GameHandler& gameHandler,
-    AppearanceComposer& appearanceComposer)
+    game::GameHandler& gameHandler)
     : entitySpawner_(entitySpawner)
     , renderer_(renderer)
     , gameHandler_(gameHandler)
-    , appearanceComposer_(appearanceComposer)
 {
 }
 
-void AnimationCallbackHandler::resetChargeState() {
-    chargeActive_ = false;
-    chargeTimer_ = 0.0f;
-    chargeDuration_ = 0.0f;
-    chargeTargetGuid_ = 0;
-}
-
-bool AnimationCallbackHandler::updateCharge(float deltaTime) {
-    if (!chargeActive_) return false;
-
-    // Warrior Charge: lerp position from start to end using smoothstep
-    chargeTimer_ += deltaTime;
-    float t = std::min(chargeTimer_ / chargeDuration_, 1.0f);
-    // smoothstep for natural acceleration/deceleration
-    float s = t * t * (3.0f - 2.0f * t);
-    glm::vec3 renderPos = chargeStartPos_ + (chargeEndPos_ - chargeStartPos_) * s;
-    renderer_.getCharacterPosition() = renderPos;
-
-    // Keep facing toward target and emit charge effect
-    glm::vec3 dir = chargeEndPos_ - chargeStartPos_;
-    float dirLenSq = glm::dot(dir, dir);
-    if (dirLenSq > 1e-4f) {
-        dir *= glm::inversesqrt(dirLenSq);
-        float yawDeg = glm::degrees(std::atan2(dir.x, dir.y));
-        renderer_.setCharacterYaw(yawDeg);
-        if (auto* ac = renderer_.getAnimationController()) ac->emitChargeEffect(renderPos, dir);
-    }
-
-    // Sync to game handler
-    glm::vec3 canonical = core::coords::renderToCanonical(renderPos);
-    gameHandler_.setPosition(canonical.x, canonical.y, canonical.z);
-
-    // Update camera follow target
-    if (renderer_.getCameraController()) {
-        glm::vec3* followTarget = renderer_.getCameraController()->getFollowTargetMutable();
-        if (followTarget) {
-            *followTarget = renderPos;
-        }
-    }
-
-    // Charge complete
-    if (t >= 1.0f) {
-        chargeActive_ = false;
-        if (auto* ac = renderer_.getAnimationController()) ac->setCharging(false);
-        if (auto* ac = renderer_.getAnimationController()) ac->stopChargeEffect();
-        renderer_.getCameraController()->setExternalFollow(false);
-        renderer_.getCameraController()->setExternalMoving(false);
-
-        // Snap to melee range of target's CURRENT position (it may have moved)
-        if (chargeTargetGuid_ != 0) {
-            auto targetEntity = gameHandler_.getEntityManager().getEntity(chargeTargetGuid_);
-            if (targetEntity) {
-                glm::vec3 targetCanonical(targetEntity->getX(), targetEntity->getY(), targetEntity->getZ());
-                glm::vec3 targetRender = core::coords::canonicalToRender(targetCanonical);
-                glm::vec3 toTarget = targetRender - renderPos;
-                float dSq = glm::dot(toTarget, toTarget);
-                if (dSq > 2.25f) {
-                    // Place us 1.5 units from target (well within 8-unit melee range)
-                    glm::vec3 snapPos = targetRender - toTarget * (1.5f * glm::inversesqrt(dSq));
-                    renderer_.getCharacterPosition() = snapPos;
-                    glm::vec3 snapCanonical = core::coords::renderToCanonical(snapPos);
-                    gameHandler_.setPosition(snapCanonical.x, snapCanonical.y, snapCanonical.z);
-                    if (renderer_.getCameraController()) {
-                        glm::vec3* ft = renderer_.getCameraController()->getFollowTargetMutable();
-                        if (ft) *ft = snapPos;
-                    }
-                }
-            }
-            gameHandler_.startAutoAttack(chargeTargetGuid_);
-            if (auto* ac = renderer_.getAnimationController()) ac->triggerMeleeSwing();
-        }
-
-        // Send movement heartbeat so server knows our new position
-        gameHandler_.sendMovement(game::Opcode::MSG_MOVE_HEARTBEAT);
-    }
-
-    return true; // charge is active
-}
-
 void AnimationCallbackHandler::setupCallbacks() {
-    // Sprint aura callback - use SPRINT(143) animation when sprint-type buff is active
-    gameHandler_.setSprintAuraCallback([this](bool active) {
-        auto* ac = renderer_.getAnimationController();
-        if (ac) ac->setSprintAuraActive(active);
-    });
-
-    // Vehicle state callback - hide player character when inside a vehicle
-    gameHandler_.setVehicleStateCallback([this](bool entered, uint32_t /*vehicleId*/) {
-        auto* cr = renderer_.getCharacterRenderer();
-        uint32_t instId = renderer_.getCharacterInstanceId();
-        if (!cr || instId == 0) return;
-        cr->setInstanceVisible(instId, !entered);
-    });
-
-    // Charge callback - warrior rushes toward target
-    gameHandler_.setChargeCallback([this](uint64_t targetGuid, float tx, float ty, float tz) {
-        if (!renderer_.getCameraController()) return;
-
-        // Get current player position in render coords
-        glm::vec3 startRender = renderer_.getCharacterPosition();
-        // Convert target from canonical to render
-        glm::vec3 targetRender = core::coords::canonicalToRender(glm::vec3(tx, ty, tz));
-
-        // Compute direction and stop 2.0 units short (melee reach)
-        glm::vec3 dir = targetRender - startRender;
-        float distSq = glm::dot(dir, dir);
-        if (distSq < 9.0f) return; // Too close, nothing to do
-        float invDist = glm::inversesqrt(distSq);
-        glm::vec3 dirNorm = dir * invDist;
-        glm::vec3 endRender = targetRender - dirNorm * 2.0f;
-
-        // Face toward target BEFORE starting charge
-        float yawRad = std::atan2(dirNorm.x, dirNorm.y);
-        float yawDeg = glm::degrees(yawRad);
-        renderer_.setCharacterYaw(yawDeg);
-        // Sync canonical orientation to server so it knows we turned
-        float canonicalYaw = core::coords::characterYawDegToCanonical(yawDeg);
-        gameHandler_.setOrientation(canonicalYaw);
-        gameHandler_.sendMovement(game::Opcode::MSG_MOVE_SET_FACING);
-
-        // Set charge state
-        chargeActive_ = true;
-        chargeTimer_ = 0.0f;
-        chargeDuration_ = std::max(std::sqrt(distSq) / 25.0f, 0.3f); // ~25 units/sec
-        chargeStartPos_ = startRender;
-        chargeEndPos_ = endRender;
-        chargeTargetGuid_ = targetGuid;
-
-        // Disable player input, play charge animation
-        renderer_.getCameraController()->setExternalFollow(true);
-        renderer_.getCameraController()->clearMovementInputs();
-        if (auto* ac = renderer_.getAnimationController()) ac->setCharging(true);
-
-        // Start charge visual effect (red haze + dust)
-        glm::vec3 chargeDir = glm::normalize(endRender - startRender);
-        if (auto* ac = renderer_.getAnimationController()) ac->startChargeEffect(startRender, chargeDir);
-
-        // Charge's cast kit points at SoundEntries 3330 ("HeroicLeap"), whose file name
-        // carries Blizzard's own typo. There is no Sound\Spells\Charge.wav.
-        auto& audio = audio::AudioEngine::instance();
-        if (!audio.playSound2D("Sound\\Spells\\HeroricLeap.wav", 0.8f)) {
-            // Fallback: weapon whoosh
-            audio.playSound2D("Sound\\Item\\Weapons\\WeaponSwings\\mWooshLarge1.wav", 0.9f);
-        }
-    });
-
     // GUID → CharacterRenderer instance for bone-attached spell visuals:
     // local player uses the dedicated character instance, other units the
     // spawner's creature/player instances (0 = not rendered, no attachment).
@@ -189,15 +43,37 @@ void AnimationCallbackHandler::setupCallbacks() {
         if (instanceId == 0) instanceId = entitySpawner_.getPlayerInstanceId(guid);
         return instanceId;
     });
+    gameHandler_.setModellessSeatResolver([this](uint64_t guid) { return entitySpawner_.modellessSeatPosition(guid); });
+    // An animation's length on a unit's model: its first variation's sequence,
+    // for the NPC dialog emotes' spacing.
+    gameHandler_.setUnitAnimationLengthResolver([this](uint64_t guid, uint32_t animId) -> uint32_t {
+        auto* cr = renderer_.getCharacterRenderer();
+        const uint32_t instanceId = gameHandler_.resolveUnitRenderInstance(guid);
+        std::vector<pipeline::M2Sequence> sequences;
+        if (!cr || instanceId == 0 || !cr->getAnimationSequences(instanceId, sequences)) return 0;
+        for (const auto& s : sequences) {
+            if (s.id == animId && s.variationIndex == 0) return s.duration;
+        }
+        return 0;
+    });
 
-    // NPC/player death callback (online mode) - play death animation
+    // NPC/player death callback (online mode) - play death animation What it
+    // says as it dies, before anything else - the same branch that takes up the
+    // dead state asks the line, and the ask has to come first for a unit this
+    // notices twice to say it once. Only a unit seen dying: one created dead,
+    // or a corpse coming into view, says nothing (the death callback below
+    // still lays it down).
+    gameHandler_.setUnitDiedCallback([this](uint64_t guid) { entitySpawner_.playUnitDeathSound(guid); });
     gameHandler_.setNpcDeathCallback([this](uint64_t guid) {
         entitySpawner_.markCreatureDead(guid);
         if (!renderer_.getCharacterRenderer()) return;
         uint32_t instanceId = entitySpawner_.getCreatureInstanceId(guid);
         if (instanceId == 0) instanceId = entitySpawner_.getPlayerInstanceId(guid);
+        // Drown or DeathStart, AnimationData taking DeathStart back to Death
+        // for a model without it.
         if (instanceId != 0) {
-            renderer_.getCharacterRenderer()->playAnimation(instanceId, rendering::anim::DEATH, false);
+            renderer_.getCharacterRenderer()->playAnimation(instanceId, entitySpawner_.dyingAnimation(guid, instanceId),
+                                                            false);
         }
     });
 
@@ -217,97 +93,91 @@ void AnimationCallbackHandler::setupCallbacks() {
         }
     });
 
-    // NPC/player swing callback (online mode) - play attack animation
-    // Probes the model for the best available attack animation:
-    //   ATTACK_1H(17) → ATTACK_2H(18) → ATTACK_2H_LOOSE(19) → ATTACK_UNARMED(16)
-    gameHandler_.setNpcSwingCallback([this](uint64_t guid) {
-        if (!renderer_.getCharacterRenderer()) return;
-        uint32_t instanceId = entitySpawner_.getCreatureInstanceId(guid);
-        if (instanceId == 0) instanceId = entitySpawner_.getPlayerInstanceId(guid);
-        if (instanceId != 0) {
-            auto* cr = renderer_.getCharacterRenderer();
-            const auto attackAnims =
-                rendering::anim::meleeAnimChain(rendering::anim::MeleeChain::Generic);
-            bool played = false;
-            for (uint32_t anim : attackAnims) {
-                if (cr->hasAnimation(instanceId, anim)) {
-                    cr->playAnimation(instanceId, anim, false);
-                    played = true;
-                    break;
-                }
-            }
-            if (!played) cr->playAnimation(instanceId, rendering::anim::ATTACK_UNARMED, false);
-        }
-    });
-
-    // Hit reaction callback - plays one-shot dodge/block/wound animation on the victim
-    gameHandler_.setHitReactionCallback([this](uint64_t victimGuid, game::GameHandler::HitReaction reaction) {
-        auto* cr = renderer_.getCharacterRenderer();
-        if (!cr) return;
-
-        // Determine animation based on reaction type
-        uint32_t animId = rendering::anim::COMBAT_WOUND;
-        switch (reaction) {
-            case game::GameHandler::HitReaction::DODGE:      animId = rendering::anim::DODGE; break;
-            case game::GameHandler::HitReaction::PARRY:      break; // Parry already handled by existing system
-            case game::GameHandler::HitReaction::BLOCK:      animId = rendering::anim::BLOCK; break;
-            case game::GameHandler::HitReaction::SHIELD_BLOCK: animId = rendering::anim::SHIELD_BLOCK; break;
-            case game::GameHandler::HitReaction::CRIT_WOUND: animId = rendering::anim::COMBAT_CRITICAL; break;
-            case game::GameHandler::HitReaction::WOUND:      animId = rendering::anim::COMBAT_WOUND; break;
-        }
-
-        // For local player: use AnimationController state
-        bool isLocalPlayer = (victimGuid == gameHandler_.getPlayerGuid());
-        if (isLocalPlayer) {
-            auto* ac = renderer_.getAnimationController();
-            if (ac) {
-                uint32_t charInstId = renderer_.getCharacterInstanceId();
-                if (charInstId && cr->hasAnimation(charInstId, animId))
-                    ac->triggerHitReaction(animId);
-            }
-            return;
-        }
-
-        // For NPCs/other players: direct playAnimation
-        uint32_t instanceId = entitySpawner_.getCreatureInstanceId(victimGuid);
-        if (instanceId == 0) instanceId = entitySpawner_.getPlayerInstanceId(victimGuid);
-        if (instanceId != 0 && cr->hasAnimation(instanceId, animId))
-            cr->playAnimation(instanceId, animId, false);
-    });
-
-    // Stun state callback - enters/exits STUNNED animation on local player
-    gameHandler_.setStunStateCallback([this](bool stunned) {
-        auto* ac = renderer_.getAnimationController();
-        if (ac) ac->setStunned(stunned);
-    });
-
-    // Stealth state callback - switches to stealth animation variants
-    gameHandler_.setStealthStateCallback([this](bool stealthed) {
-        auto* ac = renderer_.getAnimationController();
-        if (ac) ac->setStealthed(stealthed);
-    });
-
-    // Player health callback - switches to wounded idle when HP < 20%
-    gameHandler_.setPlayerHealthCallback([this](uint32_t health, uint32_t maxHealth) {
-        auto* ac = renderer_.getAnimationController();
-        if (!ac) return;
-        bool lowHp = (maxHealth > 0) && (health > 0) && (health * 5 <= maxHealth);
-        ac->setLowHealth(lowHp);
-    });
-
-    // Unit animation hint callback - plays jump (38=JumpMid) animation on other players/NPCs.
-    // Swim/walking state is now authoritative from the move-flags callback below.
-    // animId=38 (JumpMid): airborne jump animation; land detection is via per-frame sync.
-    gameHandler_.setUnitAnimHintCallback([this](uint64_t guid, uint32_t animId) {
+    // Another unit's jump, as the client plays it for one. MSG_MOVE_JUMP plays
+    // JumpStart, and when that ends the Jump loop follows, held while the unit
+    // is in the air by the sync loops in Application::update. Touching down
+    // plays the landing the client picks from the flags the unit lands with:
+    // JumpEnd back to its rest animation, JumpLandRun back to Run, or nothing -
+    // the sync loop then takes a unit left in an airborne loop back to its
+    // locomotion. Taking off into flight plays JumpStart too, unless the unit
+    // is falling (Fall playing), and landing from flight JumpLandRun; the sync
+    // loop picks the locomotion after either.
+    //
+    // A mounted player's jump is its mount's. The client plays a unit's
+    // animations on its mount model when it has one, and the rider holds the
+    // mounted pose (+0xb7c, Mount unless the mount says otherwise) throughout.
+    gameHandler_.setUnitJumpCallback([this](uint64_t guid, game::ReportedJump jump) {
         auto* cr = renderer_.getCharacterRenderer();
         if (!cr) return;
         uint32_t instanceId = entitySpawner_.getPlayerInstanceId(guid);
-        if (instanceId == 0) instanceId = entitySpawner_.getCreatureInstanceId(guid);
+        if (instanceId != 0) {
+            if (const auto* mount = entitySpawner_.getRemotePlayerMount(guid)) {
+                instanceId = mount->instanceId;
+            }
+        }
+        if (instanceId == 0) {
+            instanceId = entitySpawner_.getCreatureInstanceId(guid);
+            // A creature rides as a player does.
+            if (const auto* mount = instanceId != 0 ? entitySpawner_.getRemotePlayerMount(guid) : nullptr)
+                instanceId = mount->instanceId;
+        }
         if (instanceId == 0) return;
+        auto entity = gameHandler_.getEntityManager().getEntity(guid);
+        if (!entity) return;
+        // Its own jump sound goes with it, asked of the unit outright as the
+        // client's movement handlers ask it: its JumpStart as it leaves the
+        // ground, its JumpEnd as it comes down. Of the 1306 sound kits 30 name
+        // either column, 25 of those the universal flying mount's (SoundEntries
+        // 10905 taking off, 10904 landing); no player's kit does, so a
+        // character jumping or landing a flying mount is as silent here as the
+        // client leaves it.
+        const auto jumpSound = [&](uint32_t slot) {
+            if (entity->isUnit())
+                entitySpawner_.playUnitJumpSound(static_cast<const game::Unit&>(*entity), slot);
+        };
         // Don't override Death animation
         uint32_t curAnim = 0; float curT = 0.0f, curDur = 0.0f;
         if (cr->getAnimationState(instanceId, curAnim, curT, curDur) && curAnim == rendering::anim::DEATH) return;
-        cr->playAnimation(instanceId, animId, /*loop=*/true);
+        const bool takeOff =
+            jump == game::ReportedJump::TakeOff && curAnim != rendering::anim::FALL;
+        if (jump == game::ReportedJump::Launch || takeOff) {
+            // The launch's sound goes first, whether or not the model has an
+            // animation for it.
+            jumpSound(rendering::unit_event::kSlotJumpStart);
+            if (cr->hasAnimation(instanceId, rendering::anim::JUMP_START)) {
+                cr->playAnimation(instanceId, rendering::anim::JUMP_START, /*loop=*/false,
+                                  rendering::anim::JUMP);
+            } else if (cr->hasAnimation(instanceId, rendering::anim::JUMP)) {
+                cr->playAnimation(instanceId, rendering::anim::JUMP, /*loop=*/true);
+            }
+            return;
+        }
+        if (jump == game::ReportedJump::FlightLand) {
+            jumpSound(rendering::unit_event::kSlotJumpEnd);
+            if (cr->hasAnimation(instanceId, rendering::anim::JUMP_LAND_RUN)) {
+                cr->playAnimation(instanceId, rendering::anim::JUMP_LAND_RUN, /*loop=*/false);
+            }
+            return;
+        }
+        if (jump != game::ReportedJump::Land) return;
+        const uint32_t flags = entity->getReportedMoveFlags();
+        const auto& speeds = entity->getMovementSpeeds();
+        const rendering::JumpLanding landing = rendering::jumpLandingForFlags(
+            flags, game::Entity::speedForFlags(speeds, flags), speeds.walk);
+        // The client asks the landing sound in the two branches that play a
+        // landing animation, and not as the unit goes straight back to its
+        // locomotion.
+        if (landing == rendering::JumpLanding::End) {
+            jumpSound(rendering::unit_event::kSlotJumpEnd);
+            if (cr->hasAnimation(instanceId, rendering::anim::JUMP_END))
+                cr->playAnimation(instanceId, rendering::anim::JUMP_END, /*loop=*/false);
+        } else if (landing == rendering::JumpLanding::LandRun) {
+            jumpSound(rendering::unit_event::kSlotJumpEnd);
+            if (cr->hasAnimation(instanceId, rendering::anim::JUMP_LAND_RUN)) {
+                cr->playAnimation(instanceId, rendering::anim::JUMP_LAND_RUN, /*loop=*/false,
+                                  rendering::anim::RUN);
+            }
+        }
     });
 
     // Unit move-flags callback - updates swimming and walking state from every MSG_MOVE_* packet.
@@ -341,6 +211,12 @@ void AnimationCallbackHandler::setupCallbacks() {
         auto entity = gameHandler_.getEntityManager().getEntity(guid);
         const bool isCreature = entity && entity->getType() == game::ObjectType::UNIT;
         auto& activeEmotes = entitySpawner_.getCreatureActiveEmotes();
+        // Out of an emote a unit stands; a rider's mount goes on as it moves.
+        const auto stand = [cr](uint32_t instanceId) {
+            const auto* unit = cr->unitAnimationState(instanceId);
+            if (unit && unit->riding) cr->playBaseAnimation(instanceId);
+            else cr->playAnimation(instanceId, rendering::anim::STAND, true);
+        };
         if (isCreature && isState) {
             // State emotes can arrive while the creature's model is still loading.
             // Retain the raw animation so spawnOnlineCreature can apply it once the
@@ -357,12 +233,12 @@ void AnimationCallbackHandler::setupCallbacks() {
                 // resume it instead (Westfall woodworkers hammer through these).
                 if (isState) activeEmotes.erase(guid);
                 auto retained = activeEmotes.find(guid);
-                uint32_t resumeAnim = rendering::anim::STAND;
                 if (retained != activeEmotes.end() &&
                     cr->hasAnimation(emoteInstanceId, retained->second)) {
-                    resumeAnim = retained->second;
+                    cr->playAnimation(emoteInstanceId, retained->second, true);
+                } else {
+                    stand(emoteInstanceId);
                 }
-                cr->playAnimation(emoteInstanceId, resumeAnim, true);
             } else if (isState) {
                 // A state emote loops the animation its Emotes.dbc row names -
                 // STATE_DANCE is 69, the dance itself. 3.3.5 has no separate
@@ -381,10 +257,21 @@ void AnimationCallbackHandler::setupCallbacks() {
             }
             return;
         }
+        // The active player's own: not asleep or swimming, not what it already
+        // plays, not while it channels or casts, and in combat only LiftOff and
+        // Land.
+        if (guid == gameHandler_.getPlayerGuid()) {
+            const uint32_t self = renderer_.getCharacterInstanceId();
+            const auto* unit = self ? cr->unitAnimationState(self) : nullptr;
+            if (self == 0 || (unit && !rendering::upper_body::serverEmotePlays(*unit, emoteAnim, cr->unitPlaying(self))))
+                return;
+            cr->playAnimation(self, emoteAnim, isState);
+            return;
+        }
         emoteInstanceId = entitySpawner_.getPlayerInstanceId(guid);
         if (emoteInstanceId != 0) {
             if (emoteAnim == 0) {
-                cr->playAnimation(emoteInstanceId, rendering::anim::STAND, true);
+                stand(emoteInstanceId);
             } else if (isState) {
                 // Looped, as the NPC branch above does.
                 cr->playAnimation(emoteInstanceId, emoteAnim, true);
@@ -394,295 +281,112 @@ void AnimationCallbackHandler::setupCallbacks() {
         }
     });
 
-    // Spell cast animation callback - play cast animation on caster (player or NPC/other player)
-    // WoW-accurate 3-phase spell animation sequence:
-    //   SPELL_PRECAST (31)              - one-shot wind-up
-    //   READY_SPELL_DIRECTED/OMNI (51/52) - looping hold while cast bar fills
-    //   SPELL_CAST_DIRECTED/OMNI/AREA (53/54/33) - one-shot release at completion
-    // Channels use CHANNEL_CAST_DIRECTED/OMNI (124/125).
-    // castType comes from the spell packet's targetGuid:
-    //   DIRECTED - spell targets a specific unit  (Frostbolt, Heal)
-    //   OMNI     - self-cast / no explicit target (Arcane Explosion, buffs)
-    //   AREA     - ground-targeted AoE           (Blizzard, Rain of Fire)
-    gameHandler_.setSpellCastAnimCallback([this](uint64_t guid, bool start, bool isChannel,
-                                                  game::SpellCastType castType) {
+    // A mount rearing - not one that stands deep in water.
+    gameHandler_.setMountSpecialCallback([this](uint64_t guid) {
         auto* cr = renderer_.getCharacterRenderer();
         if (!cr) return;
-
-        // Determine if this is the local player
-        bool isLocalPlayer = false;
         uint32_t instanceId = 0;
-        {
-            uint32_t charInstId = renderer_.getCharacterInstanceId();
-            if (charInstId != 0 && guid == gameHandler_.getPlayerGuid()) {
-                instanceId = charInstId;
-                isLocalPlayer = true;
-            }
+        if (guid == gameHandler_.getPlayerGuid()) {
+            instanceId = renderer_.getCharacterInstanceId();
+        } else {
+            const auto entity = gameHandler_.getEntityManager().getEntity(guid);
+            if (!entity || !entity->isUnit()) return;
+            if (entitySpawner_.deepInLiquid(static_cast<const game::Unit&>(*entity))) return;
+            instanceId = entitySpawner_.getPlayerInstanceId(guid);
+            if (instanceId == 0) instanceId = entitySpawner_.getCreatureInstanceId(guid);
         }
-        if (instanceId == 0) instanceId = entitySpawner_.getCreatureInstanceId(guid);
+        if (instanceId != 0) cr->playAnimation(instanceId, rendering::anim::MOUNT_SPECIAL, false);
+    });
+
+    // An emote's voice line. The client asks it of the unit the emote shows on
+    // - the client's emote-flagged branch, which is also where both emote CVars
+    // are read - so what reaches the spawner is the narrated emote's EmotesText
+    // id and nothing else.
+    gameHandler_.setEmoteSoundCallback([this](uint64_t guid, uint32_t emotesTextId) {
+        auto entity = gameHandler_.getEntityManager().getEntity(guid);
+        if (!entity || !entity->isUnit()) return;
+        entitySpawner_.playUnitEmoteSound(static_cast<const game::Unit&>(*entity), emotesTextId);
+    });
+
+    // A reaction, which the unit answers out loud for two of its values. The
+    // client resolves the unit first, then hands the reaction to the unit
+    // itself.
+    gameHandler_.setUnitReactionSoundCallback([this](uint64_t guid, uint32_t reaction) {
+        auto entity = gameHandler_.getEntityManager().getEntity(guid);
+        if (!entity || !entity->isUnit()) return;
+        entitySpawner_.playUnitReactionSound(static_cast<const game::Unit&>(*entity), reaction);
+    });
+
+    // What a pet says about the order it was just given. The client resolves a
+    // unit by the guid first and asks nothing where there is
+    // none.
+    gameHandler_.setPetActionSoundCallback([this](uint64_t guid, uint32_t action) {
+        auto entity = gameHandler_.getEntityManager().getEntity(guid);
+        if (!entity || !entity->isUnit()) return;
+        entitySpawner_.playUnitPetActionSound(static_cast<const game::Unit&>(*entity), action);
+    });
+
+    // A pet sent off, saying the line the model the packet names owns. No unit is
+    // resolved for it - the client asks the model, not the pet, and the pet may
+    // be gone from everything but the packet by the time the line is heard.
+    gameHandler_.setPetDismissSoundCallback([this](uint32_t modelId, glm::vec3 at) {
+        entitySpawner_.playPetDismissSound(modelId, at);
+    });
+
+    // Other units' stand state (UNIT_FIELD_BYTES_1 byte 0), as the client takes
+    // its change: the base animation, from the state its animation was given
+    // for, sits it down, lies it down, kneels it or gets it up, and the
+    // transition's end asks its loop. A unit not yet drawn takes its pose at
+    // spawn.
+    gameHandler_.setUnitStandStateCallback([this](uint64_t guid, uint8_t /*oldState*/, uint8_t newState) {
+        auto* cr = renderer_.getCharacterRenderer();
+        if (!cr) return;
+        uint32_t instanceId = entitySpawner_.getCreatureInstanceId(guid);
         if (instanceId == 0) instanceId = entitySpawner_.getPlayerInstanceId(guid);
         if (instanceId == 0) return;
-
-        const bool isDirected = (castType == game::SpellCastType::DIRECTED);
-        const bool isArea     = (castType == game::SpellCastType::AREA);
-
-        if (start) {
-            uint32_t currentSpell = isLocalPlayer ? gameHandler_.getCurrentCastSpellId() : 0;
-            bool isFishing = isChannel && game::spellclass::isFishingCast(currentSpell);
-
-            // Helper: pick first animation the model supports from a list
-            auto pickFirst = [&](std::initializer_list<uint32_t> ids) -> uint32_t {
-                for (uint32_t id : ids)
-                    if (cr->hasAnimation(instanceId, id)) return id;
-                return 0;
-            };
-
-            bool isBandage = false;
-            bool isMining = false;
-            bool isGathering = false;
-            game::spellclass::RestChannelKind restChannel =
-                game::spellclass::RestChannelKind::NONE;
-            if (isLocalPlayer && currentSpell != 0) {
-                gameHandler_.loadSpellNameCache();
-                auto it = gameHandler_.spellNameCacheRef().find(currentSpell);
-                isBandage = (it != gameHandler_.spellNameCacheRef().end() &&
-                             it->second.name.find("Bandage") != std::string::npos);
-                if (it != gameHandler_.spellNameCacheRef().end()) {
-                    restChannel = game::spellclass::classifyRestChannel(it->second.name);
-                }
-                if (!isBandage && !isFishing && it != gameHandler_.spellNameCacheRef().end()) {
-                    const auto& nm = it->second.name;
-                    isMining = (nm == "Mining" || nm == "Smelting");
-                    if (!isMining) {
-                        isGathering = gameHandler_.isProfessionSpell(currentSpell);
-                        if (!isGathering)
-                            isGathering = (nm == "Opening" || nm == "Open Lock");
-                    }
-                }
-            }
-
-            if (restChannel != game::spellclass::RestChannelKind::NONE) {
-                if (auto* ac = renderer_.getAnimationController()) {
-                    if (restChannel == game::spellclass::RestChannelKind::CANNIBALIZE) {
-                        // Standing, and looping for the length of the channel.
-                        //
-                        // Not the food path: that seats the player and swaps
-                        // the seated idle, and cannibalize does not sit - the
-                        // character stays on their feet over the corpse. Not
-                        // the potion path either, which is one swig and done,
-                        // where this runs until the channel ends.
-                        uint32_t eatAnim = pickFirst({rendering::anim::EMOTE_EAT,
-                                                      rendering::anim::EATING_LOOP});
-                        if (eatAnim != 0) {
-                            ac->startSpellCast(0, eatAnim, /*castLoop=*/true, 0);
-                        }
-                    } else if (restChannel == game::spellclass::RestChannelKind::POTION ||
-                        restChannel == game::spellclass::RestChannelKind::ALCOHOL) {
-                        // Potions/alcohol are drunk standing: one EmoteEat swig.
-                        uint32_t swigAnim = pickFirst({rendering::anim::EMOTE_EAT});
-                        if (swigAnim != 0) {
-                            ac->startSpellCast(0, swigAnim, false, 0);
-                        }
-                    } else {
-                        // Weapons go straight to the back before the sit - the real
-                        // client auto-sheathes on consume with no sheath animation
-                        // (playing one here would fight the FSM's sit-down one-shot).
-                        if (!appearanceComposer_.isWeaponsSheathed()) {
-                            appearanceComposer_.setWeaponsSheathed(true);
-                            appearanceComposer_.loadEquippedWeapons();
-                        }
-                        // Food and water keep the player seated (UNIT_FIELD_BYTES_1)
-                        // with the plain seated idle, exactly like the real client:
-                        // player models ship NO seated eating animation - EmoteEat is
-                        // authored standing (root bone stays at stand height) and
-                        // looping it while seated pops the model upright. Only
-                        // override the seated idle for models that truly have the
-                        // dedicated EatingLoop sequence.
-                        ac->setSeatedLoopAnimation(
-                            pickFirst({rendering::anim::EATING_LOOP}));
-                    }
-                }
-                // Food/water consume sounds repeat from SpellHandler::updateTimers
-                // for the whole aura; potions get their single swig sound here.
-                if (restChannel == game::spellclass::RestChannelKind::POTION ||
-                    restChannel == game::spellclass::RestChannelKind::ALCOHOL) {
-                    if (auto* audio = gameHandler_.services().audioCoordinator) {
-                        if (auto* ui = audio->getUiSoundManager()) {
-                            ui->playDrinking();
-                        }
-                    }
-                }
-            } else if (isMining) {
-                appearanceComposer_.showMiningPick(true);
-                uint32_t mineAnim = pickFirst({
-                    rendering::anim::ATTACK_1H,
-                    rendering::anim::EMOTE_WORK,
-                    rendering::anim::EMOTE_USE_STANDING
-                });
-                if (auto* ac = renderer_.getAnimationController()) {
-                    ac->startSpellCast(0, mineAnim ? mineAnim : rendering::anim::STAND, true, 0);
-                }
-            } else if (isBandage || isGathering) {
-                uint32_t useStart = isChannel ? 0 : pickFirst({
-                    rendering::anim::USE_STANDING_START,
-                    rendering::anim::EMOTE_USE_STANDING_NO_SHEATHE,
-                    rendering::anim::EMOTE_USE_STANDING
-                });
-                uint32_t useLoop = pickFirst({
-                    rendering::anim::USE_STANDING_LOOP,
-                    rendering::anim::EMOTE_USE_STANDING_NO_SHEATHE,
-                    rendering::anim::EMOTE_USE_STANDING,
-                    rendering::anim::CHANNEL_CAST_OMNI,
-                    rendering::anim::READY_SPELL_OMNI,
-                    rendering::anim::STAND
-                });
-                uint32_t useEnd = isChannel ? 0 : pickFirst({
-                    rendering::anim::USE_STANDING_END,
-                    rendering::anim::STAND
-                });
-                if (auto* ac = renderer_.getAnimationController()) {
-                    ac->startSpellCast(useStart, useLoop ? useLoop : rendering::anim::STAND, true, useEnd);
-                }
-            } else if (isFishing && cr->hasAnimation(instanceId, rendering::anim::FISHING_LOOP)) {
-                // Fishing is a one-shot pole cast followed by the channel idle. If the
-                // player had weapons sheathed, move the equipped pole into their hand
-                // before starting so the cast animation actually swings it.
-                if (isLocalPlayer) {
-                    if (appearanceComposer_.isWeaponsSheathed()) {
-                        appearanceComposer_.setWeaponsSheathed(false);
-                        appearanceComposer_.loadEquippedWeapons();
-                    }
-                    appearanceComposer_.showFishingPole(true);
-                    auto* ac = renderer_.getAnimationController();
-                    if (ac) {
-                        uint32_t castAnim = cr->hasAnimation(instanceId, rendering::anim::FISHING_CAST)
-                            ? rendering::anim::FISHING_CAST : 0;
-                        ac->startSpellCast(castAnim, rendering::anim::FISHING_LOOP, true, 0);
-                    }
-                } else {
-                    cr->playAnimation(instanceId, rendering::anim::FISHING_LOOP, true);
-                }
-            } else {
-            // Precast wind-up (one-shot, non-channels only)
-            uint32_t precastAnim = 0;
-            if (!isChannel) {
-                precastAnim = pickFirst({rendering::anim::SPELL_PRECAST});
-            }
-
-            // Cast hold (looping while cast bar fills / channel active)
-            uint32_t castAnim = 0;
-            if (isChannel) {
-                // Channel hold: prefer DIRECTED/OMNI based on spell target classification
-                if (isDirected) {
-                    castAnim = pickFirst({
-                        rendering::anim::CHANNEL_CAST_DIRECTED,
-                        rendering::anim::CHANNEL_CAST_OMNI,
-                        rendering::anim::READY_SPELL_DIRECTED,
-                        rendering::anim::SPELL
-                    });
-                } else {
-                    // OMNI or AREA channels (Blizzard channel, Tranquility, etc.)
-                    castAnim = pickFirst({
-                        rendering::anim::CHANNEL_CAST_OMNI,
-                        rendering::anim::CHANNEL_CAST_DIRECTED,
-                        rendering::anim::READY_SPELL_OMNI,
-                        rendering::anim::SPELL
-                    });
-                }
-            } else {
-                // Regular cast hold: READY_SPELL_DIRECTED/OMNI while cast bar fills
-                if (isDirected) {
-                    castAnim = pickFirst({
-                        rendering::anim::READY_SPELL_DIRECTED,
-                        rendering::anim::READY_SPELL_OMNI,
-                        rendering::anim::SPELL_CAST_DIRECTED,
-                        rendering::anim::SPELL_CAST,
-                        rendering::anim::SPELL
-                    });
-                } else {
-                    // OMNI (self-buff) or AREA (AoE targeting)
-                    castAnim = pickFirst({
-                        rendering::anim::READY_SPELL_OMNI,
-                        rendering::anim::READY_SPELL_DIRECTED,
-                        rendering::anim::SPELL_CAST_OMNI,
-                        rendering::anim::SPELL_CAST,
-                        rendering::anim::SPELL
-                    });
-                }
-            }
-            // TBC models may omit the legacy SPELL (2) sequence; idle is a
-            // quieter fallback than asking the renderer to play a missing anim.
-            if (castAnim == 0) castAnim = rendering::anim::STAND;
-
-            // Finalization release (one-shot after cast completes)
-            // Animation chosen by spell target type: AREA → SPELL_CAST_AREA,
-            // DIRECTED → SPELL_CAST_DIRECTED, OMNI → SPELL_CAST_OMNI
-            uint32_t finalizeAnim = 0;
-            if (isLocalPlayer && !isChannel) {
-                if (isArea) {
-                    // Ground-targeted AoE: SPELL_CAST_AREA → SPELL_CAST_OMNI
-                    finalizeAnim = pickFirst({
-                        rendering::anim::SPELL_CAST_AREA,
-                        rendering::anim::SPELL_CAST_OMNI,
-                        rendering::anim::SPELL_CAST,
-                        rendering::anim::SPELL
-                    });
-                } else if (isDirected) {
-                    // Single-target: SPELL_CAST_DIRECTED → SPELL_CAST_OMNI
-                    finalizeAnim = pickFirst({
-                        rendering::anim::SPELL_CAST_DIRECTED,
-                        rendering::anim::SPELL_CAST_OMNI,
-                        rendering::anim::SPELL_CAST,
-                        rendering::anim::SPELL
-                    });
-                } else {
-                    // OMNI (self-buff, Arcane Explosion): SPELL_CAST_OMNI → SPELL_CAST_AREA
-                    finalizeAnim = pickFirst({
-                        rendering::anim::SPELL_CAST_OMNI,
-                        rendering::anim::SPELL_CAST_AREA,
-                        rendering::anim::SPELL_CAST,
-                        rendering::anim::SPELL
-                    });
-                }
-            }
-
-            if (isLocalPlayer) {
-                auto* ac = renderer_.getAnimationController();
-                if (ac) ac->startSpellCast(precastAnim, castAnim, true, finalizeAnim);
-            } else {
-                cr->playAnimation(instanceId, castAnim, true);
-            }
-            } // end !isFishing
-        } else {
-            // Cast/channel ended - plays finalization anim completely then returns to idle
-            if (isLocalPlayer) {
-                appearanceComposer_.showMiningPick(false);
-                appearanceComposer_.showFishingPole(false);
-                auto* ac = renderer_.getAnimationController();
-                if (ac) {
-                    ac->setSeatedLoopAnimation(0);
-                    ac->stopSpellCast();
-                }
-            } else if (isChannel) {
-                cr->playAnimation(instanceId, rendering::anim::STAND, true);
-            }
-        }
+        uint32_t curAnim = 0; float curT = 0.0f, curDur = 0.0f;
+        if (cr->getAnimationState(instanceId, curAnim, curT, curDur) &&
+            curAnim == rendering::anim::DEATH) return;
+        cr->standStateChanged(instanceId, newState);
     });
 
-    // Ghost state callback - make player semi-transparent when in spirit form
-    gameHandler_.setGhostStateCallback([this](bool isGhost) {
+    // A cast's start and end: what its caster plays is its spell's kits', the
+    // player's as any unit's.
+    gameHandler_.setSpellCastAnimCallback([this](uint64_t guid, bool start, bool isChannel,
+                                                  game::SpellCastType /*castType*/) {
         auto* cr = renderer_.getCharacterRenderer();
         if (!cr) return;
-        uint32_t charInstId = renderer_.getCharacterInstanceId();
-        if (charInstId == 0) return;
-        cr->setInstanceOpacity(charInstId, isGhost ? 0.5f : 1.0f);
+        const bool isLocalPlayer = guid == gameHandler_.getPlayerGuid();
+        uint32_t instanceId = isLocalPlayer ? renderer_.getCharacterInstanceId() : 0;
+        if (instanceId == 0 && !isLocalPlayer) instanceId = entitySpawner_.getCreatureInstanceId(guid);
+        if (instanceId == 0 && !isLocalPlayer) instanceId = entitySpawner_.getPlayerInstanceId(guid);
+        if (instanceId == 0) return;
+
+        // Its spell's kits animate it as they are played on it - the
+        // PrecastKit's StartAnimID or AnimID at the cast's start, the CastKit's
+        // as it goes, the cast loop between and a channel's ChannelKit over
+        // all. The end of a cast whose PrecastKit animates it asks the base
+        // animation again, as does a channel's.
+        auto* svs = renderer_.getSpellVisualSystem();
+        if (start) {
+            uint32_t spell = 0;
+            if (isLocalPlayer) {
+                spell = gameHandler_.getCurrentCastSpellId();
+            } else if (const auto* cast = gameHandler_.getUnitCastState(guid)) {
+                spell = cast->spellId;
+            }
+            castSpells_[guid] = spell;
+            return;
+        }
+        const uint32_t spell = castSpells_.count(guid) ? castSpells_[guid] : 0u;
+        castSpells_.erase(guid);
+        if (isChannel || (svs && svs->castAnimations(spell).animates())) cr->playBaseAnimation(instanceId);
     });
 
-    // Stand state animation callback - route through AnimationController state machine
-    // for proper sit/sleep/kneel transition animations (down → loop → up)
+    // The player's stand state as the server has it (SMSG_STANDSTATE_UPDATE):
+    // sat down, laid down, knelt or got up from the state its animation was
+    // given for.
     gameHandler_.setStandStateCallback([this](uint8_t standState) {
-        using AC = rendering::AnimationController;
-
         // The camera controller's two flags, from the one number: movement is
         // blocked while sitting or kneeling, and grounding stands down while
         // the server has the character in a chair.
@@ -696,38 +400,9 @@ void AnimationCallbackHandler::setupCallbacks() {
         if (auto* cc = renderer_.getCameraController()) {
             cc->applyServerStandState(standState);
         }
-
-        auto* ac = renderer_.getAnimationController();
-        if (!ac) return;
-
-        // Death is special - play directly, not through sit state machine
-        if (standState == AC::STAND_STATE_DEAD) {
-            auto* cr = renderer_.getCharacterRenderer();
-            if (!cr) return;
-            uint32_t charInstId = renderer_.getCharacterInstanceId();
-            if (charInstId == 0) return;
-            cr->playAnimation(charInstId, rendering::anim::DEATH, false);
-            return;
-        }
-
-        ac->setStandState(standState);
-        // Restoration food/water is an aura rather than MSG_CHANNEL_START on
-        // supported realms. The aura update starts its loop; standing up ends it.
-        // Only stop the cast presentation while restoring - the server also
-        // stands a seated player when a real cast begins, and stopping there
-        // would kill that cast's animation as it starts.
-        if (standState == AC::STAND_STATE_STAND) {
-            ac->setSeatedLoopAnimation(0);
-            if (gameHandler_.isRestoring()) ac->stopSpellCast();
-        }
-    });
-
-    // Loot window callback - play kneel/loot animation while looting
-    gameHandler_.setLootWindowCallback([this](bool open) {
-        auto* ac = renderer_.getAnimationController();
-        if (!ac) return;
-        if (open) ac->startLooting();
-        else      ac->stopLooting();
+        auto* cr = renderer_.getCharacterRenderer();
+        const uint32_t instanceId = renderer_.getCharacterInstanceId();
+        if (cr && instanceId != 0) cr->standStateChanged(instanceId, standState);
     });
 }
 

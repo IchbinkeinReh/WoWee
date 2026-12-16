@@ -1,9 +1,12 @@
 #pragma once
 
+#include "pipeline/background_warm.hpp"
 #include "pipeline/blp_loader.hpp"
 #include "pipeline/dbc_loader.hpp"
 #include "pipeline/asset_manifest.hpp"
 #include "pipeline/loose_file_reader.hpp"
+#include "pipeline/mpq_archive_set.hpp"
+#include <chrono>
 #include <atomic>
 #include <memory>
 #include <string>
@@ -11,6 +14,7 @@
 #include <map>
 #include <unordered_map>
 #include <mutex>
+#include "pipeline/file_lru_cache.hpp"
 #include <shared_mutex>
 
 namespace wowee {
@@ -56,6 +60,16 @@ public:
     [[nodiscard]] const std::string& getDataPath() const { return dataPath; }
     [[nodiscard]] const AssetManifest& getManifest() const { return manifest_; }
 
+    /// Whether the files come from the installed client's MPQ archives rather
+    /// than an extracted tree (decided at initialize from what the data
+    /// folder holds; WOWEE_DATA_MODE=mpq|extracted overrides).
+    [[nodiscard]] bool isMpqMode() const { return mpq_ != nullptr; }
+    [[nodiscard]] const MpqArchiveSet* mpqArchives() const { return mpq_.get(); }
+
+    /// Every file whose normalised path starts with `prefix`, sorted, from
+    /// whichever source is active (the manifest, or the archives' listfiles).
+    [[nodiscard]] std::vector<std::string> listFiles(const std::string& prefix) const;
+
     /**
      * Load a BLP texture
      * @param path Virtual path to BLP file (e.g., "Textures\\Minimap\\Background.blp")
@@ -64,6 +78,12 @@ public:
     /// keepCompressed asks the loader to leave a DXT texture in its blocks.
     /// A PNG override is decoded regardless - it has no blocks to keep.
     BLPImage loadTexture(const std::string& path, bool keepCompressed = false);
+
+    /// loadTexture for the main thread in play: never waits for the network
+    /// (streaming mode, pipeline/stream_wait.hpp). Invalid with `pending` set
+    /// when the file is still being fetched in the background - not missing,
+    /// to be asked for again; invalid without it when it is missing.
+    BLPImage loadTextureNoWait(const std::string& path, bool keepCompressed, bool& pending);
 
     /**
      * Set expansion-specific data path for CSV DBC lookup.
@@ -124,6 +144,10 @@ public:
     std::shared_ptr<DBCFile> loadDBCOptional(const std::string& name);
 
 
+    /// The folders addons are in: a path under Interface\\AddOns that no archive
+    /// has is a file of theirs.
+    void setAddonRoots(std::vector<std::string> roots);
+
     /**
      * Check if a file exists
      * @param path Virtual file path
@@ -149,9 +173,21 @@ public:
     /**
      * Get file cache stats
      */
-    [[nodiscard]] size_t getFileCacheSize() const { return fileCacheTotalBytes; }
+    [[nodiscard]] size_t getFileCacheSize() const { return fileCache.bytes(); }
     [[nodiscard]] size_t getFileCacheHits() const { return fileCacheHits; }
     [[nodiscard]] size_t getFileCacheMisses() const { return fileCacheMisses; }
+    /// What the two caches hold, for /mem: the raw files kept for reuse and
+    /// the DBC tables, with how many of each and the file cache's budget.
+    struct CacheStats {
+        size_t fileBytes = 0;
+        size_t fileCount = 0;
+        size_t fileBudget = 0;
+        size_t fileHits = 0;
+        size_t fileMisses = 0;
+        size_t dbcBytes = 0;
+        size_t dbcCount = 0;
+    };
+    [[nodiscard]] CacheStats cacheStats() const;
 
     /**
      * Clear all cached resources
@@ -162,6 +198,19 @@ public:
      * Clear only DBC cache (forces reload on next loadDBC call)
      */
     void clearDBCCache();
+
+    /// Drops the file cache alone, for the system's low-memory warning: every
+    /// file in it is read again from disk when next asked for. The DBCs stay,
+    /// since what holds one expects it to.
+    void clearFileCache();
+
+    /// Streaming mode: every DBC this session has not opened yet read once on
+    /// a thread of its own (pipeline/background_warm.hpp), so that one first
+    /// opened in play - on the main thread, where two hundred places expect
+    /// it at once - is a disk read as on a local install, not a wait for the
+    /// server. The bytes are not kept; the stream's chunk cache holds them.
+    /// Nothing outside streaming. Started at world entry.
+    void warmDbcsInBackground();
 
 
     /**
@@ -175,6 +224,8 @@ public:
     [[nodiscard]] std::string resolveFile(const std::string& normalizedPath) const;
 
 private:
+    /// A read on the main thread in play that waited for the streaming server.
+    static void noteStreamWait(const std::string& normalized, std::chrono::steady_clock::time_point start);
     bool initialized = false;
     std::string dataPath;
     std::string expansionDataPath_;  // e.g. "Data/expansions/wotlk"
@@ -182,6 +233,13 @@ private:
 
     // Base manifest (loaded from dataPath/manifest.json)
     AssetManifest manifest_;
+
+    // The client's archives, when they are the source instead of a manifest.
+    // Set by the main thread, read by every thread that resolves a path. Not a
+    // std::atomic of it, which libc++ does not have.
+    mutable std::mutex addonRootsMutex_;
+    std::shared_ptr<const std::vector<std::string>> addonRoots_;
+    std::unique_ptr<MpqArchiveSet> mpq_;
 
     // Optional base-path fallback: used when manifest_ doesn't contain a file.
     // Populated by setBaseFallbackPath(); ignored if baseFallbackDataPath_ is empty.
@@ -193,29 +251,25 @@ private:
     // a data race for a diagnostic.
     mutable std::atomic<uint64_t> baseFallbackHits_{0};
 
+    BackgroundWarm dbcWarm_;
+
     // (resolveFile moved to public - declaration above.)
 
     // dbcCache under cacheMutex. The load between them runs unlocked.
     [[nodiscard]] std::shared_ptr<DBCFile> cachedDBC(const std::string& name) const;
     std::shared_ptr<DBCFile> cacheDBC(const std::string& name, std::shared_ptr<DBCFile> dbc);
 
-    // Guards fileCache, dbcCache, fileCacheTotalBytes, fileCacheAccessCounter, and
+    // Guards fileCache, dbcCache and
     // fileCacheBudget.  Shared lock for read-only cache lookups (readFile cache hit,
     // loadDBC cache hit); exclusive lock for inserts and eviction.
     mutable std::shared_mutex cacheMutex;
     // THREAD-SAFE: protected by cacheMutex (exclusive lock for writes).
     std::unordered_map<std::string, std::shared_ptr<DBCFile>> dbcCache;
 
-    // File cache (LRU, dynamic budget based on system RAM)
-    struct CachedFile {
-        std::vector<uint8_t> data;
-        uint64_t lastAccessTime;
-    };
-    // THREAD-SAFE: protected by cacheMutex (shared_mutex - shared_lock for reads,
-    // exclusive lock_guard for writes/eviction).
-    mutable std::unordered_map<std::string, CachedFile> fileCache;
-    mutable size_t fileCacheTotalBytes = 0;
-    mutable uint64_t fileCacheAccessCounter = 0;
+    // File cache, least recently read out first (file_lru_cache.hpp).
+    // THREAD-SAFE: protected by cacheMutex (shared_lock for lookups,
+    // exclusive lock_guard for inserts and clearing).
+    mutable FileLruCache fileCache;
     // THREAD-SAFE: atomic - incremented from any thread after releasing cacheMutex.
     mutable std::atomic<size_t> fileCacheHits{0};
     mutable std::atomic<size_t> fileCacheMisses{0};

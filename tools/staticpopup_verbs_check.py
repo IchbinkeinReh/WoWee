@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Globals a static popup's buttons call, that nothing answers.
 
-    tools/staticpopup_verbs_check.py
+    tools/staticpopup_verbs_check.py ["<the extracted interface>"]
 
 A static popup is the last thing between a player and an irreversible action:
 "this item will bind to you", "abandon your pet", "log out". Its OnAccept is a
@@ -37,10 +37,17 @@ import re
 import sys
 import pathlib as _pathlib
 sys.path.insert(0, str(_pathlib.Path(__file__).resolve().parent))
-from framexml_source import without_comments
+from framexml_source import loaded_files, without_comments
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-XML = ROOT / "Data/interface"
+# The interface root on the command line; Data/interface is the fallback and is
+# not tracked in the checkout.
+XML = (pathlib.Path(sys.argv[1]) if len(sys.argv) > 1
+       else ROOT / "Data/interface")
+# Naming FrameXML rather than the folder above it means the same interface to a
+# reader; loaded_files() walks the .toc from the folder above.
+if XML.name.lower() == "framexml":
+    XML = XML.parent
 ADDONS = ROOT / "src/addons"
 
 
@@ -54,8 +61,17 @@ def bound_names():
         # The bootstrap's name lists, which are Lua source inside C strings.
         out |= set(re.findall(r"'(\w+)'", text))
         out |= set(re.findall(r'^\s*"?\s*(\w+)\s*=\s*function', text, re.M))
-    for path in XML.rglob("*.lua"):
-        text = path.read_text(errors="ignore")
+    # Definitions count only when the client loads the file that holds them, and
+    # an XML script body is a definition site like any .lua - the loader runs it
+    # as a chunk. `XML.rglob("*.lua")` reached gluexml and lcdxml and the twelve
+    # FrameXML files no Include reaches, so a name defined only in a file nobody
+    # opens was credited, and a name defined only in a frame's OnLoad body was
+    # not. Measured: 0 findings before, 0 after - the sets moved, the answer did
+    # not, and the reason to change it anyway is that the next finding would land
+    # in whichever of those two places the answer is wrong about.
+    for path in sorted(p for p in loaded_files(XML)
+                       if p.suffix.lower() in (".lua", ".xml")):
+        text = path.read_text(encoding="utf-8", errors="ignore")
         out |= set(re.findall(r"^\s*function\s+([A-Za-z_]\w*)\s*\(", text, re.M))
         out |= set(re.findall(r"^([A-Za-z_]\w*)\s*=\s*function", text, re.M))
     return out
@@ -95,15 +111,6 @@ EXPECTED = {
     # and there is no click path to it.
     "AcceptLevelGrant": "LEVEL_GRANT_PROPOSED unreachable",
     "DeclineLevelGrant": "LEVEL_GRANT_PROPOSED unreachable",
-    # END_REFUND and END_BOUND_TRADEABLE have two ways in and neither runs.
-    # The events are fired nowhere; the item socketing frame raises the same
-    # two popups from its Socket button, but only behind
-    # GetSocketItemRefundable and GetSocketItemBoundTradeable, which both
-    # answer nil - the per-item timer behind them is server state this client
-    # is never sent, and answering yes would promise a refund that does not
-    # exist.
-    "EndRefund": "END_REFUND unreachable by event or by click",
-    "EndBoundTradeable": "END_BOUND_TRADEABLE unreachable by event or by click",
     # This client does not put an enchant on the trade window, so
     # TRADE_REPLACE_ENCHANT has nothing to fire it.
     "ReplaceTradeEnchant": "TRADE_REPLACE_ENCHANT unreachable",
@@ -111,8 +118,14 @@ EXPECTED = {
 
 
 def main():
+    popups = XML / "framexml/staticpopup.lua"
+    if not popups.is_file():
+        # bound_names() would come back with the engine's side only, and every
+        # verb a dialog calls would read unanswered.
+        print(f"No staticpopup.lua at {popups} - the dialogs are not here; "
+              "name the unpacked interface on the command line.")
+        return 2
     bound = bound_names()
-    popups = ROOT / "Data/interface/framexml/staticpopup.lua"
     text = popups.read_text(errors="ignore")
     # Line comments as well as block ones. Blizzard leaves dead calls in
     # these hooks with a note beside them - CAMP's OnAccept carries

@@ -40,6 +40,12 @@ public:
      * Get record count
      */
     uint32_t getRecordCount() const { return recordCount; }
+    /// What the table holds in memory: its records, its strings and the id
+    /// lookup once built. For /mem.
+    [[nodiscard]] size_t memoryBytes() const {
+        return recordData.capacity() + stringBlock.capacity() +
+               idToIndexCache.size() * (sizeof(uint32_t) * 2 + 16);
+    }
 
     /**
      * Get field count (number of 32-bit fields per record)
@@ -55,6 +61,8 @@ public:
      * Get string block size
      */
     uint32_t getStringBlockSize() const { return stringBlockSize; }
+    /// The string block's bytes as the file holds them (stringBlockSize).
+    const uint8_t* getStringBlockData() const { return stringBlock.data(); }
 
     /**
      * Get a record by index
@@ -143,6 +151,19 @@ private:
     mutable bool idCacheBuilt = false;
 
     void buildIdCache() const;
+
+    /**
+     * Move the strings of a non-English client into the enUS columns.
+     *
+     * A localized string is a block of locale columns (16 in TBC/WotLK, 8 in
+     * vanilla) plus a flags column, and a client fills only its own locale's
+     * column: a German client leaves enUS empty and writes deDE, three columns
+     * later. Every reader here asks for the enUS column, so on such a client
+     * every spell, zone and map name read as empty. Blocks whose enUS column is
+     * empty in every record and whose only populated column holds string
+     * offsets get that column copied into enUS. An English file is untouched.
+     */
+    void promoteLocalizedStrings();
 
     /**
      * Load from CSV text format (produced by dbc_to_csv tool).

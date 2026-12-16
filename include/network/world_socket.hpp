@@ -27,8 +27,9 @@ namespace network {
  * Supports vanilla/classic raw XOR, CMaNGOS TBC HMAC-derived XOR, and WotLK RC4.
  *
  * Key Differences from Auth Server:
- * - Outgoing: 6-byte header (2 bytes size + 4 bytes opcode, big-endian)
- * - Incoming: 4-byte header (2 bytes size + 2 bytes opcode)
+ * - Outgoing: 6-byte header (2 bytes size big-endian + 4 bytes opcode little-endian)
+ * - Incoming: 4-byte header (2 bytes size big-endian + 2 bytes opcode little-endian)
+ *   (both layouts are spelled out in network/wire_format.hpp)
  * - Headers are encrypted after CMSG_AUTH_SESSION
  * - Packet bodies remain unencrypted
  * - Size field includes opcode bytes (payloadLen = size - 2)
@@ -85,7 +86,7 @@ private:
     /**
      * Try to parse complete packets from receive buffer
      */
-    void tryParsePackets();
+    void tryParsePackets(size_t callbackRoom);
     void pumpNetworkIO();
     void dispatchQueuedPackets();
     void asyncPumpLoop();
@@ -127,6 +128,12 @@ private:
     // THREAD-SAFE: protected by callbackMutex_.
     // Parsed packets waiting for callback dispatch; drained with a strict per-update budget.
     std::deque<Packet> pendingPacketCallbacks_;
+    // THREAD-SAFE: protected by ioMutex_.
+    // The last parse stopped on its budget or the queue's room with complete
+    // packets still buffered, so the next pump parses even if it reads nothing.
+    bool parseDeferred_ = false;
+    // A full callback queue is said once until it has room again.
+    bool callbackQueueFullLogged_ = false;
 
     // Runtime-gated network optimization toggles (default off).
     bool useFastRecvAppend_ = false;

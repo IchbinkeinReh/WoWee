@@ -34,6 +34,17 @@ jobs:
         with:
           submodules: true
 
+      - name: Free disk space
+        run: |
+          # The analysis ran out of room on the runner ("No space left on
+          # device" with 250 MB left). The SDKs this job never uses go first;
+          # the tool cache stays, CodeQL lives there.
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium
+          sudo docker image prune --all --force || true
+          df -h /
+
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -107,9 +118,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          # Not "3.x": semgrep-core crashes (exit -11) under 3.15, which is
-          # what that resolved to once it was released.
-          python-version: "3.13"
+          python-version: "3.14"  # semgrep has no wheel for 3.15 yet; its engine crashes there
 
       - name: Install Semgrep
         run: |

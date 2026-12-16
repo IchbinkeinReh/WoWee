@@ -4,6 +4,7 @@
 #include "network/tcp_socket.hpp"
 #include "network/packet.hpp"
 #include "core/logger.hpp"
+#include "core/log_privacy.hpp"
 #include "core/data_paths.hpp"
 #include <sstream>
 #include <iomanip>
@@ -13,12 +14,6 @@
 
 namespace wowee {
 namespace auth {
-
-// WoW login security flags (CMD_AUTH_LOGON_CHALLENGE response, securityFlags byte).
-// Multiple flags can be set simultaneously; the client must satisfy all of them.
-constexpr uint8_t kSecurityFlagPin           = 0x01;  // PIN grid challenge
-constexpr uint8_t kSecurityFlagMatrixCard    = 0x02;  // Matrix card (unused by most servers)
-constexpr uint8_t kSecurityFlagAuthenticator = 0x04;  // TOTP authenticator token
 
 bool isLegacyVanillaAuth(const ClientInfo& info) {
     return info.majorVersion == 1 && info.protocolVersion < 8;
@@ -138,7 +133,8 @@ void AuthHandler::authenticate(const std::string& user, const std::string& pass,
         return;
     }
 
-    LOG_INFO("Starting authentication for user: ", user);
+    core::setLogAccountName(user);
+    LOG_INFO("Starting authentication");
 
     username = user;
     password = pass;
@@ -174,7 +170,8 @@ void AuthHandler::authenticateWithHash(const std::string& user, const std::vecto
         return;
     }
 
-    LOG_INFO("Starting authentication for user (with hash): ", user);
+    core::setLogAccountName(user);
+    LOG_INFO("Starting authentication (with hash)");
 
     username = user;
     password.clear();
@@ -328,6 +325,9 @@ void AuthHandler::sendLogonProof() {
         }
         // Legacy flat extraction layout.
         for (const auto& root : roots) candidateDirs.push_back(root + "/misc");
+        // The installed client itself, when its Data folder is what is read:
+        // the executable sits one level up.
+        for (const auto& root : roots) candidateDirs.push_back(root + "/..");
         // Common turtle repack location used in this workspace
         if (const char* home = std::getenv("HOME")) {
             if (home && *home) {
@@ -451,7 +451,6 @@ void AuthHandler::handleLogonProofResponse(network::Packet& packet) {
     LOG_INFO("========================================");
     LOG_INFO("   AUTHENTICATION SUCCESSFUL!");
     LOG_INFO("========================================");
-    LOG_INFO("User: ", username);
     LOG_INFO("Session key size: ", sessionKey.size(), " bytes");
 
     if (onSuccess) {

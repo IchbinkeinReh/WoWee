@@ -1,9 +1,11 @@
 #include "ui/framexml_takeover.hpp"
 
 #include "core/logger.hpp"
+#include "ui/cursor_art.hpp"
 
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cstdlib>
 #include <mutex>
 #include <set>
@@ -31,10 +33,10 @@ namespace {
 /// fails if they disagree. Seventeen rows outlived their element before that
 /// rule existed.
 ///
-/// Three elements are left drawing: the minimap, the world map and the taxi
-/// picker. They are shared surfaces, where this client draws into a frame
-/// FrameXML owns rather than beside it, so this flag has no last one to turn
-/// off.
+/// Five elements are left drawing: the minimap, the world map, the zone text,
+/// the taxi picker and the settings panel behind the game menu. The first four
+/// are shared surfaces, where this client draws into a frame FrameXML owns
+/// rather than beside it, so this flag has no last one to turn off.
 struct Entry {
     UiElement element;
     std::string_view name;
@@ -79,7 +81,7 @@ constexpr std::array<Entry, 52> kElements{{
     {UiElement::Petition,     "petition", false},
     {UiElement::Buffs,        "buffs", false},
     {UiElement::Durability,   "durability", false},
-    {UiElement::ZoneText,     "zonetext", false},
+    {UiElement::ZoneText,     "zonetext"},
     {UiElement::Trade,        "trade", false},
     {UiElement::ReadyCheck,   "readycheck", false},
     {UiElement::RaidWarning,  "raidwarning", false},
@@ -89,7 +91,7 @@ constexpr std::array<Entry, 52> kElements{{
     {UiElement::Taxi,         "taxi"},
     {UiElement::Stable,       "stable", false},
     {UiElement::Book,         "book", false},
-    {UiElement::GameMenu,          "gamemenu", false},
+    {UiElement::GameMenu,          "gamemenu"},
     {UiElement::Help,              "help", false},
     {UiElement::BattlegroundScore, "bgscore", false},
     {UiElement::Totems,       "totems", false},
@@ -153,6 +155,26 @@ void frameXmlSetCursorItem(const std::string& iconPath) { gCursorItem = iconPath
 const std::string& frameXmlCursorItem() { return gCursorItem; }
 
 namespace {
+/// The cursor a script asked for: a kind out of the client's own list, plus
+/// the path it named when the kind is the custom one. The client holds the
+/// same pair, the kind and the last path it loaded. Main thread only, like the
+/// item the cursor carries.
+int gScriptCursorKind = kCursorKindNone;
+std::string gScriptCursorPath;
+} // namespace
+
+void frameXmlSetScriptCursor(int kind, std::string path) {
+    // Two setters in the client over one number. The named one refuses 0x35,
+    // which is the slot a path's picture goes into, so no name reaches past 52
+    // and a caller choosing a kind by name cannot ask for the custom one. The
+    // path one writes that slot itself, which is what `path` is for here.
+    gScriptCursorKind = kind;
+    gScriptCursorPath = kind == kCursorKindCustom ? std::move(path) : std::string();
+}
+int frameXmlScriptCursorKind() { return gScriptCursorKind; }
+const std::string& frameXmlScriptCursorPath() { return gScriptCursorPath; }
+
+namespace {
 std::function<bool(uint8_t&, uint8_t&)> gCursorHeldSlot;
 std::function<void()> gCursorPutDown;
 } // namespace
@@ -177,8 +199,8 @@ void frameXmlNoteMouseOwned(bool owned) {
 bool frameXmlOwnsMouse() { return gMouseOwned.load(std::memory_order_relaxed); }
 
 namespace {
-/// Set by the Lua engine once its widget tree is up: the tree is the only thing
-/// that knows what a point in the window lands on.
+/// Set by the Lua engine while its widget tree exists: the tree is the only
+/// thing that knows what a point in the window lands on.
 std::function<bool(float, float)> gPointTest;
 } // namespace
 
@@ -190,7 +212,24 @@ bool frameXmlPointOwnsMouse(float x, float y) {
     return gPointTest && gPointTest(x, y);
 }
 
-namespace { std::atomic<bool> gCombatTextAddOn{false}; }
+namespace {
+std::function<bool(float, float)> gTakesDrag;
+std::function<void()> gArmDrag;
+} // namespace
+
+void frameXmlSetDragBridge(std::function<bool(float, float)> takesDrag, std::function<void()> armDrag) {
+    gTakesDrag = std::move(takesDrag);
+    gArmDrag = std::move(armDrag);
+}
+
+bool frameXmlPointTakesDrag(float x, float y) {
+    return gTakesDrag && gTakesDrag(x, y);
+}
+
+void frameXmlArmDrag() {
+    if (gArmDrag) gArmDrag();
+}
+
 
 namespace {
 /// Every load-on-demand addon that has actually loaded.
@@ -215,6 +254,14 @@ bool frameXmlAddOnLoaded(std::string_view addOnName) {
     return gLoadedAddOns.count(lower) != 0;
 }
 
+void frameXmlInterfaceUnloaded() {
+    {
+        std::lock_guard<std::mutex> guard(gLoadedAddOnsLock);
+        gLoadedAddOns.clear();
+    }
+    gReleased.store(0, std::memory_order_relaxed);
+}
+
 void frameXmlNoteAddOnLoaded(const std::string& addOnName) {
     // Matched without regard to case, because the interface asks for
     // "Blizzard_CombatText" and the directory is blizzard_combattext.
@@ -227,27 +274,37 @@ void frameXmlNoteAddOnLoaded(const std::string& addOnName) {
         gLoadedAddOns.insert(lower);
     }
     if (lower == "blizzard_combattext") {
-        gCombatTextAddOn.store(true, std::memory_order_relaxed);
-        LOG_INFO("FrameXML: Blizzard_CombatText loaded; this client's floating "
-                 "combat text stands down");
+        // Nothing stands down when this arrives. The addon's column and this
+        // client's numbers over the world are different features and the
+        // client it is modelled on runs both; frameXmlDrawsCombatText keeps the
+        // reason at the draw.
+        LOG_INFO("FrameXML: Blizzard_CombatText loaded; its column joins the "
+                 "combat text drawn over the world");
     }
 }
 
 bool frameXmlDrawsCombatText() {
-    // False while the client sends no COMBAT_TEXT_UPDATE, whatever is loaded.
+    // False, and no longer waiting to change.
     //
-    // Standing down for Blizzard_CombatText assumed it would draw what this
-    // client had stopped drawing. It cannot: every damage and healing number it
-    // shows arrives on COMBAT_TEXT_UPDATE, and this client has never fired that
-    // event once. What it does fire reaches the addon as the bare event name -
-    // which is why entering combat still announces itself from the middle of
-    // the screen while nothing else does, and why the handover read as working.
+    // This used to return gCombatTextAddOn the moment the addon loaded, on the
+    // reading that the column beside the player frame and the numbers over the
+    // world are one feature wearing two skins, and that handing the event over
+    // means standing these down. The event is sent now - every combat record
+    // whose destination is the character raises it, the way the client does it
+    // from its own record handlers behind - and the reading is still wrong.
     //
-    // The two are not the same element either. Blizzard's is a column beside
-    // the player frame; this client's is drawn in the world at whoever dealt or
-    // took the damage. Restoring COMBAT_TEXT_UPDATE would put a second copy of
-    // the numbers in that column, not on top of these, and this returns to
-    // gCombatTextAddOn on the day it is sent.
+    // The two are different features and the client runs both. What it raises names what happened
+    // *to* the character - the destination guid is what its the client tests, in the damage handler
+    // and in the heal one, where the name it hands along is the healer's. The numbers over the
+    // world are the engine's own floating combat text: a different set of cvars (CombatDamage,
+    // CombatHealing and their pet and periodic rows - not enableCombatText, which is the addon's),
+    // drawn over the unit the player or the pet hurt or healed and never over the player, and gated
+    // by nothing that knows an add-on is drawing a column somewhere else. Loading the add-on is the
+    // player asking for one more thing to be shown, not for the other to stop.
+    //
+    // The function stays because a load-on-demand addon is a gate no UiElement
+    // can describe - it arrives mid-run - and this is the shape
+    // framexml_ungated_draws.py needs to see here.
     return false;
 }
 
@@ -325,12 +382,22 @@ const Suppress kSuppress[] = {
         // this, talking to a flight master put TaxiFrame over this client's
         // map, each with its own set of pins.
         {UiElement::Taxi,       "TaxiFrame"},
+        // The menu itself is FrameXML's. The three options frames behind it
+        // are not: its Video, Sound and Interface buttons are routed to this
+        // client's settings panel, because FrameXML's own are shells and the
+        // sixty-odd settings live here.
+        {UiElement::GameMenu,   "InterfaceOptionsFrame "
+                                "VideoOptionsFrame AudioOptionsFrame"},
         // Found by the unaccounted-element check on its first run. The world
         // map was neither handed over nor hidden, so FrameXML's drew over this
         // client's own. It appears in the check list, which is what made it
         // look accounted for on every reading by eye.
         {UiElement::WorldMap,   "WorldMapFrame WorldMapDetailFrame "
                                 "WorldMapButton WorldMapZoneMinimapDropDown"},
+        // Both, because the sub-zone line is a separate frame that fades on its
+        // own - naming only the zone would leave "Trade District" announcing
+        // itself twice while "Stormwind City" announced itself once.
+        {UiElement::ZoneText,   "ZoneTextFrame SubZoneTextFrame"},
         // MinimapCluster carries the ring, the zoom buttons and the zone text,
         // so hiding it hides the rest. Naming only the ring left FrameXML's
         // minimap drawn beside this client's own.
@@ -482,7 +549,12 @@ const Check kChecks[] = {
         {UiElement::RepBar,       "ReputationWatchBar ReputationWatchStatusBar"},
         {UiElement::StanceBar,    "ShapeshiftBarFrame ShapeshiftButton1"},
         {UiElement::CastBar,      "CastingBarFrame CastingBarFrameBorder CastingBarFrameText"},
-        {UiElement::Chat,         "ChatFrame1 ChatFrame1EditBox GeneralDockManager"},
+        // The two buttons over the chat frame's button strip are chat's as
+        // well: FloatingChatFrame.xml declares both on UIParent rather than in
+        // ChatFrame1, which is why the on-screen sweep found them unclaimed.
+        // The client shows both; this one draws neither.
+        {UiElement::Chat,         "ChatFrame1 ChatFrame1EditBox GeneralDockManager "
+                                  "ChatFrameMenuButton FriendsMicroButton"},
         // Both are hidden except during the fade, so NOT BUILT is the fault to
         // look for here and hidden is the normal state.
         {UiElement::ZoneText,     "ZoneTextFrame ZoneTextString SubZoneTextFrame"},
@@ -565,16 +637,37 @@ const Check kChecks[] = {
         {UiElement::Social,       "FriendsFrame FriendsFrameTitleText"},
         {UiElement::Trade,        "TradeFrame TradeFrameRecipientNameText"},
         {UiElement::ReadyCheck,   "ReadyCheckFrame ReadyCheckFrameText"},
+        // Only the top frame, for the reason BuffButton1 is left out: the two
+        // slot FontStrings RaidNotice_AddMessage writes into are in the xml and
+        // correctly hidden until a warning is on screen, so naming one says
+        // nothing the frame itself does not already say. RaidWarning had no row
+        // while this client still drew its own banner, and the missing row
+        // outlived the banner: CHAT_MSG_RAID_WARNING is fired for every raid
+        // warning line (chat_handler.cpp), so FrameXML's is the only raid
+        // warning on screen - and an element handed over with no row is one
+        // reportUncheckedElements warns about and
+        // frameXmlReleaseUnbuiltElements cannot hand back.
+        {UiElement::RaidWarning,  "RaidWarningFrame"},
         {UiElement::Taxi,         "TaxiFrame TaxiRouteMap"},
         {UiElement::Stable,       "PetStableFrame"},
         {UiElement::Book,         "ItemTextFrame ItemTextPageText"},
-        // The options frames behind the menu are FrameXML's as well: the Video,
-        // Sound and Interface buttons open them, and the client's own settings
-        // are a category of the Interface one. After GameMenuFrame, so a 1.12
-        // interface without them does not hand the menu back.
-        {UiElement::GameMenu,     "GameMenuFrame GameMenuButtonLogout InterfaceOptionsFrame "
-                                  "VideoOptionsFrame AudioOptionsFrame"},
+        {UiElement::GameMenu,     "GameMenuFrame GameMenuButtonLogout"},
         {UiElement::Help,         "HelpFrame TicketStatusFrame"},
+        // Both halves of one element: the objective bar that sits on screen
+        // during a battleground and the final scoreboard that replaces it. They
+        // come from the same file, WorldStateFrame.xml, which framexml.toc
+        // loads at line 122 - so neither is load-on-demand, and a row here is
+        // what says whether that file arrived at all. No row existed while this
+        // client still drew its own scoreboard; the scoreboard bindings are all
+        // answered now, out of the parsed log (social_handler.cpp's
+        // PvpLogDataParser, which UPDATE_BATTLEFIELD_SCORE was added to tell),
+        // and FrameXML's is the only one there is.
+        //
+        // The player rows are not named: they are per-battleground and filled
+        // from that store, which is a question for the bindings, not for the
+        // frame tree.
+        {UiElement::BattlegroundScore,
+                                  "WorldStateScoreFrame WorldStateAlwaysUpFrame"},
         {UiElement::Totems,       "TotemFrame MultiCastActionBarFrame"},
         {UiElement::UiErrors,     "UIErrorsFrame"},
 
@@ -672,6 +765,21 @@ void appendFrames(const char* frames, std::vector<std::string>& out) {
 
 std::vector<std::string> frameXmlAccountedFrames() {
     std::vector<std::string> out;
+    // Considered and belonging to no element. CombatText is Blizzard_CombatText's
+    // column, which the options panel's "Show Combat Text" checkbox loads at
+    // start-up when enableCombatText is on (its default). What happens to the
+    // character is that column's alone; this client's numbers over the world
+    // are the engine's, over other units only - see frameXmlDrawsCombatText
+    // and CombatUI::renderCombatText.
+    out.push_back("CombatText");
+    // GameTooltip is the interface's one tooltip, FrameXML's to fill: the
+    // world's mouseover reaches it through commitMouseover (SetUnit and the
+    // rest), the minimap's blips through showMinimapHover, and every FrameXML
+    // button through its own OnEnter. This client's own tooltips are ImGui's,
+    // inside its own windows and over its own minimap only - not up while
+    // FrameXML holds those - so there is nothing of this client's to be drawn
+    // beside it.
+    out.push_back("GameTooltip");
     // Both tables, and every element in them rather than only the owned ones:
     // the question is whether a name has been considered at all, not whether
     // its element won.

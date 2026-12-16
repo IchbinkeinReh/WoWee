@@ -112,6 +112,35 @@ TEST_CASE("DBCFile getFloat", "[dbc]") {
     REQUIRE(dbc.getFloat(0, 1) == Catch::Approx(3.14f));
 }
 
+TEST_CASE("DBCFile reads no field past the end of its row", "[dbc]") {
+    // Two 6-byte rows of 3 columns (a word and two bytes, as a file with
+    // byte fields has): column 2 would start at byte 8, past the row.
+    std::vector<uint8_t> data = {'W', 'D', 'B', 'C'};
+    auto writeU32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) data.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    writeU32(2);  // records
+    writeU32(3);  // fields
+    writeU32(6);  // record size
+    writeU32(1);  // string block
+    writeU32(0x11111111);
+    data.push_back(0xAA);
+    data.push_back(0xBB);
+    writeU32(0x22222222);
+    data.push_back(0xCC);
+    data.push_back(0xDD);
+    data.push_back(0);
+
+    DBCFile dbc;
+    REQUIRE(dbc.load(data));
+    CHECK(dbc.getUInt32(0, 0) == 0x11111111u);
+    CHECK(dbc.getUInt32(1, 0) == 0x22222222u);
+    CHECK(dbc.getUInt32(0, 1) == 0u);
+    CHECK(dbc.getUInt32(0, 2) == 0u);
+    CHECK(dbc.getUInt32(1, 2) == 0u);
+    CHECK(dbc.getFloat(1, 2) == 0.0f);
+}
+
 TEST_CASE("DBCFile getString", "[dbc]") {
     std::string strings;
     strings += '\0';
@@ -381,7 +410,7 @@ TEST_CASE("detectEnchantmentNameField ignores an out-of-range layout override", 
 // Enchant → ItemVisuals → ItemVisualEffects is what puts the glint on a freshly
 // sharpened blade. The ItemVisual column moves with the record like the name does
 // (Vanilla 19, TBC 30, WotLK 31).
-TEST_CASE("resolveEnchantItemVisuals walks enchant to effect model paths", "[dbc][enchant]") {
+TEST_CASE("an enchant's visual is the models of its effects", "[dbc][enchant]") {
     using namespace wowee::pipeline;
 
     std::string strings;
@@ -411,7 +440,11 @@ TEST_CASE("resolveEnchantItemVisuals walks enchant to effect model paths", "[dbc
     DBCFile effects;
     REQUIRE(effects.load(effectData));
 
-    auto models = resolveEnchantItemVisuals(40, &sie, &visuals, &effects, nullptr);
+    const auto modelsOf = [&](uint32_t enchant, const DBCFile& of) {
+        return resolveItemVisualModels(itemVisualOf(0, std::vector<uint32_t>{enchant}, &of, &visuals, nullptr), &visuals,
+                                       &effects);
+    };
+    auto models = modelsOf(40, sie);
     REQUIRE(models[0] == "Spells\\Enchantments\\Sparkle_A.mdx");
     for (size_t i = 1; i < models.size(); ++i) REQUIRE(models[i].empty());
 
@@ -421,8 +454,56 @@ TEST_CASE("resolveEnchantItemVisuals walks enchant to effect model paths", "[dbc
     auto plainData = buildSyntheticDBC(1, 38, {plainRec}, std::string(1, '\0'));
     DBCFile plain;
     REQUIRE(plain.load(plainData));
-    auto none = resolveEnchantItemVisuals(2629, &plain, &visuals, &effects, nullptr);
+    auto none = modelsOf(2629, plain);
     for (const auto& m : none) REQUIRE(m.empty());
+}
+
+// Another player's weapon: the display's own visual where ItemVisuals has it,
+// else the permanent enchant's, else the temporary one's.
+TEST_CASE("an item's visual is its display's, then its enchants' in turn", "[dbc][enchant]") {
+    using namespace wowee::pipeline;
+    std::vector<uint32_t> crusader(38, 0), oil(38, 0), plain(38, 0);
+    crusader[0] = 1900;
+    crusader[31] = 61;
+    oil[0] = 2629;
+    oil[31] = 28;
+    plain[0] = 3790;
+    auto sieData = buildSyntheticDBC(3, 38, {crusader, oil, plain}, std::string(1, '\0'));
+    DBCFile sie;
+    REQUIRE(sie.load(sieData));
+    auto visualData = buildSyntheticDBC(2, 6, {{28, 1, 0, 0, 0, 0}, {164, 2, 0, 0, 0, 0}}, std::string(1, '\0'));
+    DBCFile visuals;
+    REQUIRE(visuals.load(visualData));
+
+    const auto visual = [&](uint32_t own, std::vector<uint32_t> enchants) {
+        return itemVisualOf(own, enchants, &sie, &visuals, nullptr);
+    };
+    // A staff's own glow stays whatever is on it.
+    REQUIRE(visual(164, {1900, 2629}) == 164);
+    // A display visual ItemVisuals does not have counts as none.
+    REQUIRE(visual(999, {1900, 0}) == 61);
+    // The permanent enchant before the temporary one, and past one with none.
+    REQUIRE(visual(0, {1900, 2629}) == 61);
+    REQUIRE(visual(0, {3790, 2629}) == 28);
+    REQUIRE(visual(0, {0, 0}) == 0);
+    REQUIRE(visual(0, {3790, 0}) == 0);
+    // A link's gems after its enchant.
+    REQUIRE(visual(0, {0, 3790, 2629, 1900}) == 28);
+
+    // The display's own: the column after its eight textures.
+    for (const uint32_t columns : {25u, 23u}) {
+        std::vector<uint32_t> staff(columns, 0), none(columns, 0);
+        staff[0] = 5;
+        staff[columns == 25 ? 23 : 22] = 164;
+        none[0] = 6;
+        none[columns == 25 ? 23 : 22] = 0xFFFFFFFFu;
+        auto displayData = buildSyntheticDBC(2, columns, {staff, none}, std::string(1, '\0'));
+        DBCFile displays;
+        REQUIRE(displays.load(displayData));
+        CHECK(displayItemVisual(displays, 5) == 164);
+        CHECK(displayItemVisual(displays, 6) == 0);
+        CHECK(displayItemVisual(displays, 7) == 0);
+    }
 }
 
 TEST_CASE("Spell.dbc's timing columns come from the file's shape", "[dbc][spell]") {
@@ -484,6 +565,126 @@ TEST_CASE("Spell.dbc's timing columns come from the file's shape", "[dbc][spell]
     }
 }
 
+TEST_CASE("A localized client's strings are read where the enUS ones would be", "[dbc][locale]") {
+    // A German client writes each string into its deDE column, three past
+    // enUS, and leaves enUS empty - so every spell name read as empty and
+    // every cast bar said "Unknown". Two WotLK-shaped blocks: name and rank,
+    // sixteen locale columns and a flags column each.
+    std::string strings(1, '\0');
+    auto add = [&](const std::string& s) {
+        uint32_t off = static_cast<uint32_t>(strings.size());
+        strings += s;
+        strings += '\0';
+        return off;
+    };
+    const uint32_t heal   = add("Geringes Heilen");
+    const uint32_t rank1  = add("Rang 1");
+    const uint32_t smite  = add("Heiliges Feuer");
+    const uint32_t flags  = 0x00FF01FEu;
+
+    // [ID, school, name x16, flags, rank x16, flags]
+    constexpr uint32_t kFields = 2 + 17 + 17;
+    constexpr uint32_t kName = 2, kRank = 19;
+    auto row = [&](uint32_t id, uint32_t locale, uint32_t name, uint32_t rank) {
+        std::vector<uint32_t> r(kFields, 0);
+        r[0] = id;
+        r[1] = 2;
+        r[kName + locale] = name;
+        r[kName + 16] = flags;
+        r[kRank + locale] = rank;
+        r[kRank + 16] = flags;
+        return r;
+    };
+
+    SECTION("deDE") {
+        DBCFile dbc;
+        REQUIRE(dbc.load(buildSyntheticDBC(2, kFields,
+            {row(2050, 3, heal, rank1), row(585, 3, smite, 0)}, strings)));
+        CHECK(dbc.getString(0, kName) == "Geringes Heilen");
+        CHECK(dbc.getString(0, kRank) == "Rang 1");
+        CHECK(dbc.getString(1, kName) == "Heiliges Feuer");
+        CHECK(dbc.getString(1, kRank).empty());
+        CHECK(dbc.getUInt32(0, 1) == 2);
+        CHECK(dbc.getUInt32(0, kName + 16) == flags);
+    }
+
+    SECTION("enUS is left as it is") {
+        DBCFile dbc;
+        REQUIRE(dbc.load(buildSyntheticDBC(2, kFields,
+            {row(2050, 0, heal, rank1), row(585, 0, smite, 0)}, strings)));
+        CHECK(dbc.getString(0, kName) == "Geringes Heilen");
+        CHECK(dbc.getString(0, kRank) == "Rang 1");
+        for (uint32_t l = 1; l < 16; ++l) {
+            CHECK(dbc.getUInt32(0, kName + l) == 0);
+            CHECK(dbc.getUInt32(0, kRank + l) == 0);
+        }
+    }
+
+    SECTION("an English file's zero columns before a path are not a block") {
+        // Name block in enUS, then two unused columns and a path: the path
+        // with the zeros before it is shaped like a deDE block.
+        std::string s(1, '\0');
+        const uint32_t name = static_cast<uint32_t>(s.size()); s += "Lesser Heal"; s += '\0';
+        const uint32_t path = static_cast<uint32_t>(s.size()); s += "Spells\\Holy.m2"; s += '\0';
+        std::vector<uint32_t> r(1 + 17 + 3 + 16, 0);
+        r[0] = 2050;
+        r[1] = name;
+        r[17] = flags;
+        r[21] = path;  // columns 18-20 zero, path at 18 + 3
+        DBCFile dbc;
+        REQUIRE(dbc.load(buildSyntheticDBC(1, static_cast<uint32_t>(r.size()), {r}, s)));
+        CHECK(dbc.getUInt32(0, 18) == 0);
+        CHECK(dbc.getString(0, 21) == "Spells\\Holy.m2");
+    }
+
+    SECTION("a column of zeros before a deDE block") {
+        // [ID, an int that is zero in every row, name x16, flags]. Read from
+        // the zero column, the block is just as well shaped - enUS empty,
+        // one text column - only one column early and with deDE at four:
+        // the name went into the zero column and enUS stayed empty.
+        constexpr uint32_t kN = 2;
+        std::vector<uint32_t> r(kN + 17, 0);
+        r[0] = 2050;
+        r[kN + 3] = heal;
+        r[kN + 16] = flags;
+        DBCFile dbc;
+        REQUIRE(dbc.load(buildSyntheticDBC(1, static_cast<uint32_t>(r.size()), {r}, strings)));
+        CHECK(dbc.getString(0, kN) == "Geringes Heilen");
+        CHECK(dbc.getUInt32(0, 1) == 0);
+    }
+
+    SECTION("two columns of zeros before a deDE block") {
+        // ItemRandomProperties: [ID, internal name, enchant x5, name x16,
+        // flags], its last two enchant slots zero in every row. Read from
+        // either zero column the block is shaped just as well, two or one
+        // columns early; the suffix went into the first of them.
+        constexpr uint32_t kN = 7;
+        std::vector<uint32_t> r(kN + 17, 0);
+        r[0] = 17;
+        r[2] = 5;
+        r[kN + 3] = heal;
+        r[kN + 16] = flags;
+        DBCFile dbc;
+        REQUIRE(dbc.load(buildSyntheticDBC(1, static_cast<uint32_t>(r.size()), {r}, strings)));
+        CHECK(dbc.getString(0, kN) == "Geringes Heilen");
+        CHECK(dbc.getUInt32(0, 5) == 0);
+        CHECK(dbc.getUInt32(0, 6) == 0);
+    }
+
+    SECTION("vanilla deDE, eight locale columns") {
+        // [ID, name x8, flags, 0...]
+        std::vector<uint32_t> r(12, 0);
+        r[0] = 2050;
+        r[1 + 3] = heal;
+        r[9] = flags;
+        r[10] = 7;
+        DBCFile dbc;
+        REQUIRE(dbc.load(buildSyntheticDBC(1, 12, {r}, strings)));
+        CHECK(dbc.getString(0, 1) == "Geringes Heilen");
+        CHECK(dbc.getUInt32(0, 10) == 7);
+    }
+}
+
 TEST_CASE("Spell.dbc's created item comes from CREATE_ITEM and CREATE_ITEM_2", "[dbc][spell]") {
     // WotLK's columns: Effect at 71, EffectItemType at 107. Smelt Copper is
     // effect 24 and Bold Bloodstone, like the other 80 WotLK recipes with a
@@ -506,4 +707,56 @@ TEST_CASE("Spell.dbc's created item comes from CREATE_ITEM and CREATE_ITEM_2", "
     CHECK(wowee::pipeline::spellCreatedItem(dbc, 0, effectFields, itemTypeFields) == 2840);
     CHECK(wowee::pipeline::spellCreatedItem(dbc, 1, effectFields, itemTypeFields) == 39900);
     CHECK(wowee::pipeline::spellCreatedItem(dbc, 2, effectFields, itemTypeFields) == 0);
+}
+
+// T414: GetMapLandmarkInfo's second value came back '' for every pin - the
+// world map's loader read the name block and never the description block. A
+// German file's shape: enUS columns empty, the text in deDE (locale 3).
+#include "rendering/world_map/poi_row.hpp"
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+
+TEST_CASE("AreaPOI rows carry their description (T414)", "[dbc][T414]") {
+    using namespace wowee::rendering::world_map;
+    std::string strings(1, '\0');
+    const uint32_t hof = static_cast<uint32_t>(strings.size());
+    strings += "Hof"; strings += '\0';
+    const uint32_t contested = static_cast<uint32_t>(strings.size());
+    strings += "Umk\xc3\xa4mpft"; strings += '\0';
+    std::vector<uint32_t> row(53, 0);
+    row[0] = 1633; row[2] = 34; row[15] = 529; row[16] = 0x200;
+    row[18 + 3] = hof;        // Name_lang deDE
+    row[35 + 3] = contested;  // Description_lang deDE
+    row[34] = row[51] = 0x00FFFFFEu;  // the two blocks' locale flags
+    row[52] = 1767;
+    DBCFile dbc;
+    REQUIRE(dbc.load(buildSyntheticDBC(1, 53, {row}, strings)));
+
+    SECTION("3.3.5a's columns without a layout") {
+        const POI poi = readPoiRow(dbc, 0, PoiColumns{});
+        CHECK(poi.name == "Hof");
+        CHECK(poi.description == "Umk\xc3\xa4mpft");
+        CHECK(poi.worldStateId == 1767);
+    }
+    SECTION("an installed layout that predates the Description column") {
+        wowee::pipeline::DBCFieldMap old;
+        old.dbc = "AreaPOI";
+        old.fields = {{"ID", 0}, {"Importance", 1}, {"Icon0", 2}, {"FactionID", 11}, {"X", 12},
+                      {"Y", 13}, {"Z", 14}, {"ContinentID", 15}, {"Flags", 16}, {"AreaID", 17},
+                      {"Name", 18}, {"WorldStateID", 52}};
+        const POI poi = readPoiRow(dbc, 0, PoiColumns::of(&old));
+        CHECK(poi.name == "Hof");
+        CHECK(poi.description == "Umk\xc3\xa4mpft");
+    }
+    SECTION("the shipped wotlk layout") {
+        const char* root = std::getenv("WOWEE_SOURCE_DIR");
+        if (!root) SKIP("WOWEE_SOURCE_DIR not set");
+        wowee::pipeline::DBCLayout layout;
+        REQUIRE(layout.loadFromJson(std::string(root) + "/Data/expansions/wotlk/dbc_layouts.json"));
+        const auto* l = layout.getLayout("AreaPOI");
+        REQUIRE(l);
+        CHECK(l->tryField("Description") == 35);
+        CHECK(readPoiRow(dbc, 0, PoiColumns::of(l)).description == "Umk\xc3\xa4mpft");
+    }
 }

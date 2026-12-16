@@ -1,6 +1,6 @@
 #include "ui/graphics_choices.hpp"
-#include "game/game_utils.hpp"
 #include "ui/game_screen.hpp"
+#include "game/ground_target.hpp"
 #include "ui/gamepad_controls.hpp"
 #include "core/gamepad.hpp"
 
@@ -10,7 +10,9 @@
 #include "ui/escape_action.hpp"
 #include "ui/display_modes.hpp"
 #include "ui/framexml_takeover.hpp"
+#include "ui/cursor_art.hpp"
 #include "ui/scene_pick.hpp"
+#include "core/frame_profiler.hpp"
 #include "ui/ui_colors.hpp"
 #include "ui/ui_helpers.hpp"
 #include "ui/ui_texture_load.hpp"
@@ -18,8 +20,11 @@
 #include "core/application.hpp"
 #include "core/appearance_composer.hpp"
 #include "addons/addon_manager.hpp"
+#include "addons/lua_api_helpers.hpp"   // RunningMacroScope - what a macro run records
+#include "addons/binding_lookup.hpp"    // keyNamedSlash
 #include "ui/link_hit.hpp"
 #include "core/coordinates.hpp"
+#include "game/transport_manager.hpp"
 #include "core/input.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/post_process_pipeline.hpp"
@@ -28,23 +33,23 @@
 #include "rendering/wmo_renderer.hpp"
 #include "rendering/terrain_manager.hpp"
 #include "rendering/minimap.hpp"
+#include "rendering/selection_circle.hpp"
 #include "rendering/world_map.hpp"
 #include "rendering/character_renderer.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/camera_controller.hpp"
+#include "rendering/rt_memory_guard.hpp"
+#include "core/rt_session_marker.hpp"
+#include "core/config_paths.hpp"
+#include "core/memory_monitor.hpp"
 #include "audio/audio_coordinator.hpp"
 #include "audio/audio_engine.hpp"
 #include "audio/music_manager.hpp"
-#include "game/zone_manager.hpp"
 #include "audio/footstep_manager.hpp"
-#include "audio/activity_sound_manager.hpp"
-#include "audio/mount_sound_manager.hpp"
 #include "audio/npc_voice_manager.hpp"
 #include "audio/ambient_sound_manager.hpp"
 #include "audio/ui_sound_manager.hpp"
 #include "audio/combat_sound_manager.hpp"
-#include "audio/spell_sound_manager.hpp"
-#include "audio/movement_sound_manager.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/dbc_loader.hpp"
 #include "pipeline/dbc_layout.hpp"
@@ -52,15 +57,20 @@
 #include "game/expansion_profile.hpp"
 #include "game/character.hpp"
 #include "game/shapeshift_forms.hpp"
+#include "game/pvp_flags.hpp"
+#include "game/game_utils.hpp"
+#include "game/game_object_type.hpp"
+#include "game/world_pick.hpp"
 #include "core/logger.hpp"
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstring>
 #include <sstream>
+#include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <filesystem>
 #include <fstream>
 #include <cctype>
@@ -72,6 +82,12 @@
 namespace {
     using namespace wowee::ui::colors;
     using namespace wowee::ui::helpers;
+    /// How far along the pointer's ray the ground is looked for while a
+    /// spell waits for a place.
+    constexpr float kGroundPickDistance = 300.0f;
+    constexpr auto& kColorRed        = kRed;
+    constexpr auto& kColorBrightGreen= kBrightGreen;
+    constexpr auto& kColorYellow     = kYellow;
 
     // Upper bound on a game object's cursor-pick sphere. A wide/tall M2 GO (a forge, an
     // anvil, a large brazier) reports a legitimately big visual radius, but its bounding
@@ -112,6 +128,9 @@ namespace {
 
 namespace wowee { namespace ui {
 
+bool playerMayAttackPlayer(game::GameHandler& gameHandler, const game::Unit& other);
+glm::vec4 targetCircleColor(game::GameHandler& gameHandler, const game::Unit& unit);
+
 GameScreen::GameScreen() {
     loadSettings();
 }
@@ -127,6 +146,39 @@ void GameScreen::applySavedAntiAliasing(rendering::Renderer* renderer) {
     settingsPanel_.msaaSettingsApplied_ = true;
     if (settingsPanel_.pendingAntiAliasing <= 0) return;
     renderer->setMsaaSamples(msaaSamplesForChoice(settingsPanel_.pendingAntiAliasing));
+}
+
+void GameScreen::reapplySettingsAfterGpuRebuild(rendering::Renderer* renderer) {
+    auto& panel = settingsPanel_;
+    panel.minimapSettingsApplied_ = false;
+    panel.terrainSettingsApplied_ = false;
+    panel.lightingSettingsApplied_ = false;
+    panel.fxaaSettingsApplied_ = false;
+    panel.lensFlareApplied_ = false;
+    panel.normalMapSettingsApplied_ = false;
+    panel.fsrSettingsApplied_ = false;
+    // The rebuilt context starts single-sampled, as at startup.
+    applySavedAntiAliasing(renderer);
+    panel.applyLoadedSettings();
+    // And the camera's, which is made again with the renderer: the graphics
+    // list above does not carry them, because at startup the camera is given
+    // them by the stored CVars instead.
+    for (const char* key : {"fov", "camerashake", "mousespeed", "cameramaxdistance",
+                            "pivotheight", "idleorbit", "invertmouse", "invertyaw"}) {
+        panel.applySettingSideEffects(key);
+    }
+}
+
+void GameScreen::applySavedGroundClutter(rendering::Renderer* renderer) {
+    if (!renderer) return;
+    renderer->setGroundClutterDensity(static_cast<float>(settingsPanel_.pendingGroundClutterDensity) / 100.0f);
+    renderer->setGroundClutterDistance(static_cast<float>(settingsPanel_.pendingGroundClutterDistance));
+}
+
+void GameScreen::applySavedSurfaceDetail(rendering::Renderer* renderer) {
+    if (!renderer) return;
+    renderer->setWmoSurfaceDetail(settingsPanel_.pendingNormalMapping,
+                                  settingsPanel_.pendingNormalMapStrength);
 }
 
 void GameScreen::applySavedDisplayMode(core::Window* window) {
@@ -148,6 +200,30 @@ void GameScreen::applySavedDisplayMode(core::Window* window) {
 }
 
 // Set UI services and propagate to child components
+
+namespace {
+
+/// The place a click on the world at this renderer point lands, with the
+/// MO_TRANSPORT whose building it hit (wmoInstanceId, 0 for none) and the point
+/// in its frame, in the axes its movement offsets use
+/// (TransportManager::serverToTransportLocal).
+game::ground_target::Place groundPlaceAt(game::GameHandler& gameHandler, const glm::vec3& renderPos,
+                                         uint32_t wmoInstanceId) {
+    game::ground_target::Place place;
+    place.canonical = core::coords::renderToCanonical(renderPos);
+    auto* transports = gameHandler.getTransportManager();
+    if (wmoInstanceId == 0 || !transports) return place;
+    for (const auto& [guid, transport] : transports->getTransports()) {
+        if (transport.isM2 || transport.wmoInstanceId != wmoInstanceId) continue;
+        if ((guid >> 52) != 0x1FCu) continue;
+        place.transportGuid = guid;
+        place.transportOffset = glm::vec3(transport.invTransform * glm::vec4(renderPos, 1.0f));
+        break;
+    }
+    return place;
+}
+
+}  // namespace
 
 namespace {
 using core::clickDragThreshold;
@@ -185,6 +261,7 @@ void GameScreen::setResolutionIndex(int index) {
     if (index < 0 || index >= kNumDisplayResolutions) return;
     // Asked for what is already chosen: the panel replaying its value on Okay.
     if (index == getResolutionIndex()) return;
+    settingsPanel_.pendingResIndex = index;
     settingsPanel_.pendingResolutionWidth  = kDisplayResolutions[index][0];
     settingsPanel_.pendingResolutionHeight = kDisplayResolutions[index][1];
     if (services_.window)
@@ -261,19 +338,20 @@ void GameScreen::setServices(const UIServices& services) {
 void GameScreen::applyCameraControlSettings() {
     auto* renderer = services_.renderer;
     if (!renderer) return;
+    // The camera is read by the doodad worker, which may still be recording.
+    renderer->syncWorldRecording();
 
     // Field of view is on the camera rather than its controller, and the
-    // camera is built asking for 60 - so a saved fov, and the 70 the schema
-    // defaults to, only ever reached it when the slider was moved.
+    // camera is built asking for 54 - so a saved fov only ever reached it
+    // when the slider was moved.
     if (auto* cam = renderer->getCamera()) cam->setFov(settingsPanel_.pendingFov);
 
     if (auto* cam = renderer->getCameraController()) {
-        cam->setMouseSensitivity(settingsPanel_.pendingMouseSensitivity);
+        cam->setMouseLook(settingsPanel_.pendingMouseSensitivity);
         cam->setInvertMouse(settingsPanel_.pendingInvertMouse);
-        cam->setCameraSmoothSpeed(settingsPanel_.pendingCameraStiffness);
+        cam->setInvertYaw(settingsPanel_.pendingInvertYaw);
         cam->setPivotHeight(settingsPanel_.pendingPivotHeight);
         cam->setIdleOrbitEnabled(settingsPanel_.pendingIdleCameraOrbit);
-        cam->setSmoothCameraFollow(settingsPanel_.pendingSmoothCameraFollow);
         cam->setShakeScale(settingsPanel_.pendingCameraShake);
         cam->setMaxDistanceFactor(cameraDistanceFactor(settingsPanel_.pendingCameraMaxDistance));
     }
@@ -287,39 +365,37 @@ void GameScreen::applyCameraControlSettings() {
     core::gamepad().setStickDeadzone(settingsPanel_.pendingGamepadDeadzone);
 }
 
-namespace {
-
-/// Put the bags up, for a vendor or the guild bank.
-///
-/// Not OpenAllBags: that one toggles, and its reopen path hides every open bag
-/// before showing them all again. ContainerFrame_GenerateFrame indexes its bag
-/// list by a counter ContainerFrame_OnHide maintains, and this client runs
-/// OnHide at the end of the frame rather than from Hide, so the count is stale
-/// for the whole sequence and the reopened bags write themselves over one
-/// index. The anchor pass then had one name where three belonged, and every
-/// bag but the first kept the position its XML gave it - the same one. Walking
-/// up to a vendor with bags already open stacked them.
-///
-/// OpenBackpack and OpenBag are the interface's own openers and no-op on a bag
-/// that is already showing, so nothing is hidden and the list stays whole.
-/// This is what FrameXML's own merchant frame does with the backpack.
-///
-/// The bag *keybind* still goes through OpenAllBags, deliberately: that one is
-/// a toggle and the player is asking it to toggle. It is still exposed to the
-/// same fault, which goes away when OnHide runs from Hide.
-constexpr const char* kOpenBagsCommand =
-    "OpenBackpack() for i = 1, 4 do OpenBag(i) end";
-
-void openBagsForTrading(game::GameHandler& gameHandler) {
-    gameHandler.runInterfaceCommand(kOpenBagsCommand);
+void GameScreen::renderPreWorldSettings() {
+    if (!settingsPanel_.showSettingsWindow) return;
+    // Nothing to draw it in yet (no window handed over): not left "open",
+    // or the screen under it would stay inert with nothing on top.
+    if (!services_.window) {
+        settingsPanel_.showSettingsWindow = false;
+        return;
+    }
+    // As render() does in the world: the window's scale before any Begin(),
+    // and the interface opacity over it. The trace resolution is not given
+    // to the renderer here - the tracing is the world's, and render() hands
+    // over one set meanwhile at the first frame in it.
+    settingsPanel_.applyWindowUiScale();
+    const float prevAlpha = ImGui::GetStyle().Alpha;
+    ImGui::GetStyle().Alpha = settingsPanel_.uiOpacity_;
+    settingsPanel_.renderSettingsWindow(chatPanel_, [this]() { saveSettings(); });
+    ImGui::GetStyle().Alpha = prevAlpha;
+    // Escape closes it, as in the world (EscapeAction::CloseSettingsWindow);
+    // not while one of its controls is held or typed in.
+    if (settingsPanel_.showSettingsWindow && !ImGui::IsAnyItemActive() &&
+        ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        settingsPanel_.showSettingsWindow = false;
+    }
 }
-
-}  // namespace
 
 void GameScreen::render(game::GameHandler& gameHandler) {
     // Apply before any Begin() calls so a scale change cannot alter style
     // metrics halfway through an ImGui frame.
     settingsPanel_.applyWindowUiScale();
+    // A trace resolution set since, once no slider is held (applies on release).
+    settingsPanel_.applyPendingRtTraceScale();
 
     // Set up chat bubble callback (once) and cache game handler in ChatPanel
     chatPanel_.setupCallbacks(gameHandler);
@@ -330,23 +406,6 @@ void GameScreen::render(game::GameHandler& gameHandler) {
             inventoryScreenCharGuid_ = 0;  // force preview re-sync on next frame
         });
         appearanceCallbackSet_ = true;
-    }
-
-    // Set up UI error frame callback (once)
-    if (!uiErrorCallbackSet_) {
-        gameHandler.setUIErrorCallback([this](const std::string& msg) {
-            // The sound first, and outside the gate. It belongs to no
-            // element - the error is the same error whoever draws the text -
-            // and it sat after the return, so handing the errors over would
-            // have taken the sound with them.
-            if (auto* ac = services_.audioCoordinator) {
-                if (auto* sfx = ac->getUiSoundManager()) sfx->playError();
-            }
-            // UIErrorsFrame draws the text now. The sound above is still
-            // ours: FrameXML plays none for these, so it would go silent.
-            (void)msg;
-        });
-        uiErrorCallbackSet_ = true;
     }
 
     // No flash callback here. The red overlay on a failed cast belonged to
@@ -368,8 +427,7 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     }
 
     // Apply initial settings when renderer becomes available
-    if (!settingsPanel_.minimapSettingsApplied_ || !settingsPanel_.zoneSettingsApplied_ ||
-        !settingsPanel_.terrainSettingsApplied_) {
+    if (!settingsPanel_.minimapSettingsApplied_ || !settingsPanel_.terrainSettingsApplied_) {
         auto* renderer = services_.renderer;
         if (renderer) {
             // Re-read from disk once. This screen is constructed by UIManager's
@@ -397,23 +455,10 @@ void GameScreen::render(game::GameHandler& gameHandler) {
                     settingsPanel_.minimapSettingsApplied_ = true;
                 }
             }
-            if (!settingsPanel_.zoneSettingsApplied_) {
-            if (auto* zm = renderer->getZoneManager()) {
-                zm->setUseOriginalSoundtrack(settingsPanel_.pendingUseOriginalSoundtrack);
-                // Setting the flag alone is not the whole apply: music that
-                // already started during the loading screen keeps playing
-                // through a disabled setting.
-                if (!settingsPanel_.pendingUseOriginalSoundtrack) {
-                    if (auto* ac = renderer->getAudioCoordinator()) {
-                        ac->onOriginalSoundtrackDisabled(zm);
-                    }
-                }
-                settingsPanel_.zoneSettingsApplied_ = true;
-            }
-            }
             if (!settingsPanel_.terrainSettingsApplied_) {
             if (auto* tm = renderer->getTerrainManager()) {
-                tm->setGroundClutterDensityScale(
+                (void)tm;
+                renderer->setGroundClutterDensity(
                     static_cast<float>(settingsPanel_.pendingGroundClutterDensity) / 100.0f);
                 renderer->setGrassEnabled(settingsPanel_.pendingGrassEnabled);
                 renderer->setGrassScales(
@@ -495,19 +540,16 @@ void GameScreen::render(game::GameHandler& gameHandler) {
         }
     }
 
-    // Apply saved water refraction setting once when renderer is available
-    if (!settingsPanel_.waterRefractionApplied_) {
-        auto* renderer = services_.renderer;
-        if (renderer) {
-            renderer->setWaterRefractionEnabled(settingsPanel_.pendingWaterRefraction);
-            settingsPanel_.waterRefractionApplied_ = true;
-        }
-    }
+    pollRtMemory(gameHandler);
 
     // The saved frame limit, once the window exists to take it.
     if (!settingsPanel_.frameCapApplied_) {
         if (services_.window) {
-            services_.window->setFrameCap(frameCapFpsForChoice(settingsPanel_.pendingFrameCap));
+            const int fps = frameCapFpsForChoice(settingsPanel_.pendingFrameCap);
+            services_.window->setFrameCap(fps);
+            // Stored under the client's name as well, which is the limit its
+            // own frame wait reads next to the background one.
+            addons::setStoredCVar("maxFPS", std::to_string(fps));
             settingsPanel_.frameCapApplied_ = true;
         }
     }
@@ -527,29 +569,18 @@ void GameScreen::render(game::GameHandler& gameHandler) {
         }
     }
 
-    // Apply saved normal mapping / POM settings once when WMO renderer is available
+    // Apply saved normal mapping settings once when WMO renderer is available
     if (!settingsPanel_.normalMapSettingsApplied_) {
         auto* renderer = services_.renderer;
         if (renderer) {
-            if (auto* wr = renderer->getWMORenderer()) {
-                wr->setNormalMappingEnabled(settingsPanel_.pendingNormalMapping);
-                wr->setNormalMapStrength(settingsPanel_.pendingNormalMapStrength);
-                wr->setPOMEnabled(settingsPanel_.pendingPOM);
-                wr->setPOMQuality(settingsPanel_.pendingPOMQuality);
-                if (auto* cr = renderer->getCharacterRenderer()) {
-                    cr->setNormalMappingEnabled(settingsPanel_.pendingNormalMapping);
-                    cr->setNormalMapStrength(settingsPanel_.pendingNormalMapStrength);
-                    cr->setPOMEnabled(settingsPanel_.pendingPOM);
-                    cr->setPOMQuality(settingsPanel_.pendingPOMQuality);
-                    // Both told before this is done with. The two renderers are
-                    // built one after the other in the same function today, so
-                    // the character one is never missing while the WMO one is
-                    // here - but marking it applied from inside the outer guard
-                    // meant that if it ever were, characters would keep the
-                    // defaults and nothing would try again. Re-telling the WMO
-                    // renderer on a later frame costs four setters.
-                    settingsPanel_.normalMapSettingsApplied_ = true;
-                }
+            if (renderer->getWMORenderer()) {
+                applySavedSurfaceDetail(renderer);
+                // Buildings only. The client has no normal maps; these are
+                // made from the colour texture, which on stone, brick and
+                // planks follows the relief - and on skin and cloth follows
+                // painted folds and shading, so characters came out with
+                // bumps where there are none.
+                settingsPanel_.normalMapSettingsApplied_ = true;
             }
         }
     }
@@ -597,7 +628,6 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     }
 
     // Apply auto-loot / auto-sell settings to GameHandler every frame (cheap bool sync)
-    gameHandler.setAutoLoot(settingsPanel_.pendingAutoLoot);
     gameHandler.setAutoFaceTarget(settingsPanel_.pendingAutoFaceTarget);
     // Pushed rather than applied once: a /reload makes a new engine.
     if (services_.addonManager) {
@@ -619,6 +649,15 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     processTargetInput(gameHandler);
 
 
+    // Render windows
+    if (showPlayerInfo) {
+        renderPlayerInfo(gameHandler);
+    }
+
+    if (showEntityWindow) {
+        renderEntityList(gameHandler);
+    }
+
     // The chat window is FrameXML's and this client no longer draws one, but
     // the slash commands still belong here: FrameXML's edit box hands an
     // unknown command to runClientChatCommand, which is this client's own
@@ -630,6 +669,7 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     {
         auto cmds = chatPanel_.consumeSlashCommands();
         if (cmds.showInspect) openInspectWindow(gameHandler);
+        if (cmds.toggleThreat) combatUI_.showThreatWindow_ = !combatUI_.showThreatWindow_;
         // Both windows are gated on their element, so with either handed over
         // the slash command set a flag whose only reader is switched off.
         if (cmds.showBgScore) {
@@ -643,14 +683,7 @@ void GameScreen::render(game::GameHandler& gameHandler) {
         if (cmds.showWho) {
             gameHandler.runInterfaceCommand("ToggleFriendsFrame(2)");
         }
-        // The combat log is the chat frame's second window in every
-        // interface: Blizzard_CombatLog's from 2.4 on, and 1.12's own
-        // ChatFrame2 before it. COMBATLOG names it where it exists.
-        if (cmds.toggleCombatLog) {
-            gameHandler.runInterfaceCommand(
-                "local f = COMBATLOG or ChatFrame2 "
-                "if f and FCF_SelectDockFrame then FCF_SelectDockFrame(f) end");
-        }
+        if (cmds.toggleCombatLog) combatUI_.showCombatLog_ = !combatUI_.showCombatLog_;
         if (cmds.takeScreenshot) takeScreenshot();
         switch (cmds.recording) {
             case ChatPanel::SlashCommands::Recording::Toggle: toggleRecording(); break;
@@ -662,26 +695,42 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     reportRecordingFailure();
 
     // ---- New UI elements ----
-    renderNameplates(gameHandler);  // player names always shown; NPC plates gated by the enemyplates row
-    combatUI_.playSoundsForNewChat(gameHandler);
-    // Blizzard_CombatText draws its own once it is loaded, which happens the
-    // moment the player touches the float-mode dropdown in the interface
-    // options. Not an element gate: the addon arrives mid-run, so this has to
-    // keep drawing until it does and then stand down.
+    renderNameplates(gameHandler);  // names over heads and nameplates
+    commitMouseover(gameHandler);
+    // The extra action bars as the realm keeps them for the character
+    // (PLAYER_FIELD_BYTES byte 2): drawn from that when it arrives or changes -
+    // bottom left bit 0, right bit 2, the left (the interface's fourth
+    // multi-bar) bit 3.
+    if (const auto bars = gameHandler.getActionBarToggles(); bars && bars != appliedBarToggles_) {
+        appliedBarToggles_ = bars;
+        settingsPanel_.pendingShowActionBar2 = (*bars & 0x1u) != 0;
+        settingsPanel_.pendingShowRightBar = (*bars & 0x4u) != 0;
+        settingsPanel_.pendingShowLeftBar = (*bars & 0x8u) != 0;
+    }
+    // cameraDistanceMax, the other half of the zoom limit.
+    if (auto* renderer = services_.renderer; renderer && renderer->getCameraController()) {
+        float yards = 15.0f;
+        try { yards = std::stof(addons::storedCVarValue("cameraDistanceMax", "15.0")); } catch (...) {}
+        renderer->getCameraController()->setDistanceMax(yards);
+    }
+    renderLightKindOverlay();       // Debug Graphics: the lights' kinds
     offerPendingTradeItem(gameHandler);
-    // The master switch for the damage and healing numbers, which the panel
-    // offers and nothing read: the numbers were drawn whatever it said. Its own
-    // eighteen filters - fctDamage, fctHealing and the rest - are still
-    // unread; this is the one that turns the whole thing off, which is what
-    // somebody who does not want numbers over the world actually reaches for.
-    if (!frameXmlDrawsCombatText() &&
-        addons::storedCVarValue("enableCombatText", "1") != "0") {
+    // Not under enableCombatText: that is Blizzard_CombatText's switch, and
+    // the numbers over the world answer to CombatDamage and CombatHealing,
+    // which the handler reads as each one arrives (renderCombatText).
+    if (!frameXmlDrawsCombatText()) {
         combatUI_.renderCombatText(gameHandler);
     }
+    dialogManager_.renderDialogs(gameHandler);
     // FriendsFrame is what "social" suppresses, and its tabs are the friends
     // list, the who list and the guild roster. Only the friends list was gated
     // on this side, so handing social over left two of this client's three
     // windows drawing beside FrameXML's tabs.
+    windowManager_.renderInstanceLockouts(gameHandler);
+    combatUI_.renderCombatLog(gameHandler, spellbookScreen);
+    windowManager_.renderSkillsWindow(gameHandler);
+    windowManager_.renderEquipSetWindow(gameHandler);
+    combatUI_.renderThreatWindow(gameHandler);
     // The blips, whoever draws the ring around them.
     //
     // This was gated on the element the way every other pass is, and the
@@ -698,12 +747,19 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     if (showMinimap_) {
         renderMinimapMarkers(gameHandler);
     }
+    dialogManager_.renderLateDialogs(gameHandler);
     chatPanel_.renderBubbles(gameHandler);
     // Not gated on GameMenu ownership. FrameXML's own options frames are shells
     // - its menu buttons are routed here through ShowUIPanel - and this window
     // draws nothing unless something opened it, so leaving it out cost every
     // setting in it the moment the menu was handed over.
-    renderWeatherOverlay(gameHandler);
+    settingsPanel_.renderSettingsWindow(chatPanel_, [this]() { saveSettings(); });
+    toastManager_.renderLateToasts(gameHandler);
+    // No weather is drawn here. An ImGui overlay used to paint rain lines (and
+    // snow dots, and a storm vignette) across the screen whenever the server
+    // named a weather: the same lines sliding down the glass, with no depth,
+    // over the world's own rain. The client draws its weather only in the
+    // world, and so does WoWee now (test_no_screen_weather).
 
     // Always, because this is the only thing that feeds the map its data and
     // the only thing that draws it. Skipping it when FrameXML owns the map
@@ -713,6 +769,7 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     // whether the map is wanted; under FrameXML that is FrameXML's frame being
     // on screen rather than this client's own flag.
     renderWorldMap(gameHandler);
+    renderTouchChatButton(gameHandler);
 
     // Insert spell link into chat if player shift-clicked a spellbook entry
     {
@@ -738,27 +795,6 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     // Set vendor mode before rendering inventory
     inventoryScreen.setGameHandler(&gameHandler);
 
-    // Auto-open bags once when vendor window first opens
-    if (gameHandler.isVendorWindowOpen()) {
-        if (!windowManager_.vendorBagsOpened_) {
-            windowManager_.vendorBagsOpened_ = true;
-            openBagsForTrading(gameHandler);
-        }
-    } else {
-        windowManager_.vendorBagsOpened_ = false;
-    }
-
-    // Auto-open bags once when the guild bank first opens, so items can be
-    // right-clicked to deposit into the vault.
-    if (gameHandler.isGuildBankOpen()) {
-        if (!windowManager_.guildBankBagsOpened_) {
-            windowManager_.guildBankBagsOpened_ = true;
-            openBagsForTrading(gameHandler);
-        }
-    } else {
-        windowManager_.guildBankBagsOpened_ = false;
-    }
-
     inventoryScreen.setGameHandler(&gameHandler);
     // Item-target cursor (sharpening stone / oil awaiting the item it applies to)
     inventoryScreen.renderItemTargetCursor();
@@ -771,181 +807,98 @@ void GameScreen::render(game::GameHandler& gameHandler) {
         }
     }
 
-    if (inventoryScreen.consumeEquipmentDirty() || gameHandler.consumeOnlineEquipmentDirty()) {
-        updateCharacterGeosets(gameHandler.getInventory());
-        updateCharacterTextures(gameHandler.getInventory());
+    // The player's guild, and its tabard design arriving - or the tabard
+    // designer's design, painted as it changes and the guild's again as it
+    // closes. With the designer open the body wears the design and the tabard's
+    // geosets whatever is worn, and goes back as it closes.
+    const bool tabardDesigner = gameHandler.getTabardVendorGuid() != 0;
+    bool tabardEmblemChanged = tabardDesigner != playerTabardDesigner_ ||
+                               (tabardDesigner && gameHandler.getPlayerTabardEmblem() != playerTabardEmblem_);
+    if (!tabardEmblemChanged && !gameHandler.getInventory().getEquipSlot(game::EquipSlot::TABARD).empty()) {
+        const uint32_t guildId = gameHandler.getPlayerGuildId();
+        const auto emblem = gameHandler.getPlayerTabardEmblem();
+        tabardEmblemChanged = game::tabardNeedsRepaint(playerTabardGuildId_, playerTabardEmblem_, guildId, emblem);
+    }
+    if (inventoryScreen.consumeEquipmentDirty() || gameHandler.consumeOnlineEquipmentDirty() ||
+        tabardEmblemChanged) {
+        // With any spell's worn items over the equipped (CharProc 17).
+        game::Inventory dressed = appearanceComposer_ ? appearanceComposer_->dressedInventory(gameHandler.getInventory())
+                                                      : gameHandler.getInventory();
+        updateCharacterGeosets(dressed);
+        updateCharacterTextures(dressed);
+        playerTabardDesigner_ = tabardDesigner;
         if (appearanceComposer_) appearanceComposer_->loadEquippedWeapons();
-        // Update renderer weapon type for animation selection
-        auto* r = services_.renderer;
-        if (r) {
-            const auto& mh = gameHandler.getInventory().getEquipSlot(game::EquipSlot::MAIN_HAND);
-            const auto& oh = gameHandler.getInventory().getEquipSlot(game::EquipSlot::OFF_HAND);
-            if (mh.empty()) {
-                if (auto* ac = r->getAnimationController()) ac->setEquippedWeaponType(0, false);
-            } else {
-                // Polearms and staves use ATTACK_2H_LOOSE instead of ATTACK_2H
-                bool is2HLoose = (mh.item.subclassName == "Polearm" || mh.item.subclassName == "Staff");
-                bool isFist = (mh.item.subclassName == "Fist Weapon");
-                bool isDagger = (mh.item.subclassName == "Dagger");
-                bool hasOffHand = !oh.empty() &&
-                    game::isOffHandWeaponInventoryType(oh.item.inventoryType);
-                bool hasShield = !oh.empty() && oh.item.inventoryType == game::InvType::SHIELD;
-                bool offHandIsFist = hasOffHand && oh.item.subclassName == "Fist Weapon";
-                bool offHandIsDagger = hasOffHand && oh.item.subclassName == "Dagger";
-                if (auto* ac = r->getAnimationController()) ac->setEquippedWeaponType(mh.item.inventoryType, is2HLoose, isFist, isDagger, hasOffHand, hasShield, offHandIsFist, offHandIsDagger);
-            }
-            // Detect ranged weapon type from RANGED slot
-            const auto& rangedSlot = gameHandler.getInventory().getEquipSlot(game::EquipSlot::RANGED);
-            if (rangedSlot.empty()) {
-                if (auto* ac = r->getAnimationController()) ac->setEquippedRangedType(rendering::RangedWeaponType::NONE);
-            } else if (rangedSlot.item.inventoryType == game::InvType::RANGED_BOW) {
-                // subclassName distinguishes Bow vs Crossbow
-                if (rangedSlot.item.subclassName == "Crossbow") {
-                    if (auto* ac = r->getAnimationController()) ac->setEquippedRangedType(rendering::RangedWeaponType::CROSSBOW);
-                } else {
-                    if (auto* ac = r->getAnimationController()) ac->setEquippedRangedType(rendering::RangedWeaponType::BOW);
-                }
-            } else if (rangedSlot.item.inventoryType == game::InvType::RANGED_GUN) {
-                // That inventory type is guns, crossbows and wands together, so
-                // the subclass is what tells them apart - as it already does for
-                // a crossbow above. Without this a wand was shouldered and fired
-                // like a rifle.
-                if (rangedSlot.item.subclassName == "Wand") {
-                    if (auto* ac = r->getAnimationController()) ac->setEquippedRangedType(rendering::RangedWeaponType::WAND);
-                } else if (auto* ac = r->getAnimationController()) {
-                    ac->setEquippedRangedType(rendering::RangedWeaponType::GUN);
-                }
-            } else if (rangedSlot.item.inventoryType == game::InvType::THROWN) {
-                if (auto* ac = r->getAnimationController()) ac->setEquippedRangedType(rendering::RangedWeaponType::THROWN);
-            } else {
-                if (auto* ac = r->getAnimationController()) ac->setEquippedRangedType(rendering::RangedWeaponType::NONE);
-            }
-        }
     }
 
-    // Update renderer face-target position and selection circle
+    // The ghost's opacity and the selection circle
     auto* renderer = services_.renderer;
     if (renderer) {
-        if (auto* ac = renderer->getAnimationController()) ac->setInCombat(gameHandler.isInCombat() &&
-                              !gameHandler.isPlayerDead() &&
-                              !gameHandler.isPlayerGhost());
-        if (auto* cr = renderer->getCharacterRenderer()) {
-            uint32_t charInstId = renderer->getCharacterInstanceId();
-            if (charInstId != 0) {
-                const bool isGhost = gameHandler.isPlayerGhost();
-                if (!ghostOpacityStateKnown_ ||
-                    ghostOpacityLastState_ != isGhost ||
-                    ghostOpacityLastInstanceId_ != charInstId) {
-                    cr->setInstanceOpacity(charInstId, isGhost ? 0.5f : 1.0f);
-                    ghostOpacityStateKnown_ = true;
-                    ghostOpacityLastState_ = isGhost;
-                    ghostOpacityLastInstanceId_ = charInstId;
-                }
+        // The renderer is asked for only once there is something to change.
+        // Asking for it waits for the world's doodads to finish recording, and
+        // asking every frame made this the point where the interface stopped
+        // overlapping them.
+        const uint32_t charInstId = renderer->getCharacterInstanceId();
+        const bool isGhost = gameHandler.isPlayerGhost();
+        if (charInstId != 0 &&
+            (!ghostOpacityStateKnown_ ||
+             ghostOpacityLastState_ != isGhost ||
+             ghostOpacityLastInstanceId_ != charInstId)) {
+            if (auto* cr = renderer->getCharacterRenderer()) {
+                cr->setInstanceOpacity(charInstId, isGhost ? 0.5f : 1.0f);
+                ghostOpacityStateKnown_ = true;
+                ghostOpacityLastState_ = isGhost;
+                ghostOpacityLastInstanceId_ = charInstId;
             }
         }
-        static glm::vec3 targetGLPos;
+        // The pet's ring for a second after it is given a target.
+        if (const auto pulse = gameHandler.petPulse())
+            renderer->setPetPulse(pulse->first, pulse->second);
+        else
+            renderer->setPetPulse(0, 0);
+        // The ring on where a click-to-move is going.
+        if (const auto marker = gameHandler.clickToMoveMarker())
+            renderer->setMoveMarker(std::make_pair(core::coords::canonicalToRender(marker->first), marker->second));
+        else
+            renderer->setMoveMarker(std::nullopt);
         if (gameHandler.hasTarget()) {
             auto target = gameHandler.getTarget();
             if (target) {
-                // Prefer the renderer's actual instance position so the selection
-                // circle tracks the rendered model (not a parallel entity-space
-                // interpolator that can drift from the visual position).
-                glm::vec3 instPos;
-                if (core::Application::getInstance().getRenderPositionForGuid(target->getGuid(), instPos)) {
-                    targetGLPos = instPos;
-                    // Override Z with foot position to sit the circle on the ground.
-                    float footZ = 0.0f;
-                    if (core::Application::getInstance().getRenderFootZForGuid(target->getGuid(), footZ)) {
-                        targetGLPos.z = footZ;
-                    }
-                } else {
-                    // Fallback: entity game-logic position (no CharacterRenderer instance yet)
-                    targetGLPos = core::coords::canonicalToRender(
-                        glm::vec3(target->getX(), target->getY(), target->getZ()));
-                    float footZ = 0.0f;
-                    if (core::Application::getInstance().getRenderFootZForGuid(target->getGuid(), footZ)) {
-                        targetGLPos.z = footZ;
-                    }
-                }
-                if (auto* ac = renderer->getAnimationController()) ac->setTargetPosition(&targetGLPos);
-
-                // Selection circle color by reaction (NPCs) and PvP flag (players), as the original client.
-                bool showSelectionCircle = false;
-                glm::vec3 circleColor(1.0f, 1.0f, 0.3f); // default yellow
-                float circleRadius = 1.5f;
-                {
-                    glm::vec3 boundsCenter;
-                    float boundsRadius = 0.0f;
-                    if (core::Application::getInstance().getRenderBoundsForGuid(target->getGuid(), boundsCenter, boundsRadius)) {
-                        float r = boundsRadius * 1.1f;
-                        circleRadius = std::min(std::max(r, 0.8f), 8.0f);
-                    }
-                }
-                if (target->getType() == game::ObjectType::UNIT ||
-                    target->getType() == game::ObjectType::PLAYER) {
-                    showSelectionCircle = true;
-                    auto unit = std::static_pointer_cast<game::Unit>(target);
-                    // HighlightColor.dbc colours: hostile, unfriendly, neutral, friendly, player, dead.
-                    const glm::vec3 kRed(1.0f, 0.0f, 0.0f), kOrange(1.0f, 0.5f, 0.0f),
-                        kYellow(1.0f, 1.0f, 0.0f), kGreen(0.0f, 1.0f, 0.0f), kBlue(0.0f, 0.0f, 1.0f);
-                    auto pvpFlagged = [&](uint64_t guid) {
-                        auto e = gameHandler.getEntityManager().getEntity(guid);
-                        return e && (e->getField(game::fieldIndex(game::UF::UNIT_FIELD_FLAGS)) & 0x00001000u);
-                    };
-                    if (unit->getHealth() == 0 && unit->getMaxHealth() > 0) {
-                        circleColor = glm::vec3(0.5f, 0.5f, 0.5f); // gray (dead)
-                    } else if (target->getType() == game::ObjectType::PLAYER) {
-                        // Players: blue unflagged, green friendly flagged, yellow hostile
-                        // flagged while we are not, red when both are flagged.
-                        if (!pvpFlagged(target->getGuid())) circleColor = kBlue;
-                        else if (!unit->isHostile()) circleColor = kGreen;
-                        else circleColor = pvpFlagged(gameHandler.getPlayerGuid()) ? kRed : kYellow;
-                    } else {
-                        const int reaction = gameHandler.unitReactionToPlayer(*unit);
-                        if (reaction <= 2 || gameHandler.isAggressiveTowardPlayer(target->getGuid()))
-                            circleColor = kRed;
-                        else if (reaction == 3) circleColor = kOrange;
-                        else if (reaction == 4) circleColor = kYellow;
-                        else circleColor = kGreen;
-                    }
-                }
-                // Nothing else gets one. WoW draws a selection circle under a
-                // unit and a player and under nothing else - a door, a mailbox,
-                // a bank vault is used rather than selected, and a ring on the
-                // floor around one reads as a creature being fought.
-                if (showSelectionCircle) {
-                    renderer->setSelectionCircle(targetGLPos, circleRadius, circleColor);
+                // The circle under the target: a unit or a player, never the
+                // player itself, while ObjectSelectionCircle is on (its
+                // default). Coloured as UnitSelectionColor would colour it,
+                // sized by the model.
+                const bool isUnit = target->getType() == game::ObjectType::UNIT ||
+                                    target->getType() == game::ObjectType::PLAYER;
+                // Its place is asked by the renderer as it lays the circle down
+                // (Renderer::setSelectionCircleTarget). Not with the interface
+                // hidden.
+                if (isUnit && gameHandler.isUiVisible() && target->getGuid() != gameHandler.getPlayerGuid()) {
+                    const auto& unit = static_cast<const game::Unit&>(*target);
+                    renderer->setSelectionCircleTarget(target->getGuid(), targetCircleColor(gameHandler, unit));
                 } else {
                     renderer->clearSelectionCircle();
                 }
             } else {
-                if (auto* ac = renderer->getAnimationController()) ac->setTargetPosition(nullptr);
                 renderer->clearSelectionCircle();
             }
         } else {
-            if (auto* ac = renderer->getAnimationController()) ac->setTargetPosition(nullptr);
             renderer->clearSelectionCircle();
         }
     }
 
-    // Screen edge damage flash - red vignette that fires on HP decrease
+    // Screen edge damage flash - a red vignette when a hit does the player
+    // damage (GameHandler::numPlayerDamageHits): a melee or spell hit, a tick,
+    // a fall. Not on the health merely falling - a buff running out or gear
+    // taken off lowers the maximum and the health with it, and flashed as a
+    // hit. The client draws no such flash; its own red edge (LowHealthFrame)
+    // is the interface's, from the combat state.
     {
         const bool deadOrGhost = gameHandler.isPlayerDead() || gameHandler.isPlayerGhost();
-        auto playerEntity = gameHandler.getEntityManager().getEntity(gameHandler.getPlayerGuid());
-        uint32_t currentHp = 0;
-        if (playerEntity && (playerEntity->getType() == game::ObjectType::PLAYER ||
-                             playerEntity->getType() == game::ObjectType::UNIT)) {
-            auto unit = std::static_pointer_cast<game::Unit>(playerEntity);
-            if (unit->getMaxHealth() > 0)
-                currentHp = unit->getHealth();
-        }
-
-        // Detect HP drop (ignore transitions from 0 - entity just spawned or uninitialized)
-        if (!deadOrGhost && settingsPanel_.damageFlashEnabled_ &&
-            lastPlayerHp_ > 0 && currentHp < lastPlayerHp_ && currentHp > 0) {
+        const uint32_t hits = gameHandler.numPlayerDamageHits();
+        if (!deadOrGhost && settingsPanel_.damageFlashEnabled_ && hits != lastPlayerDamageHits_) {
             damageFlashAlpha_ = 1.0f;
         }
-        lastPlayerHp_ = currentHp;
+        lastPlayerDamageHits_ = hits;
 
         // Spirit release can leave a low/non-zero health value on the local
         // entity. Never carry a pre-death damage flash into ghost form.
@@ -1008,6 +961,59 @@ void GameScreen::offerPendingTradeItem(game::GameHandler& gameHandler) {
     pendingTradeItem_ = PendingTradeItem{};
 }
 
+void GameScreen::renderPlayerInfo(game::GameHandler& gameHandler) {
+    ImGui::SetNextWindowSize(ImVec2(350, 250), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(10, 30), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Player Info", &showPlayerInfo);
+
+    const auto& movement = gameHandler.getMovementInfo();
+
+    ImGui::Text("Position & Movement");
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // Position
+    ImGui::Text("Position:");
+    ImGui::Indent();
+    ImGui::Text("X: %.2f", movement.x);
+    ImGui::Text("Y: %.2f", movement.y);
+    ImGui::Text("Z: %.2f", movement.z);
+    ImGui::Text("Orientation: %.2f rad (%.1f deg)", movement.orientation, movement.orientation * 180.0f / core::coords::PI);
+    ImGui::Unindent();
+
+    ImGui::Spacing();
+
+    // Movement flags
+    ImGui::Text("Movement Flags: 0x%08X", movement.flags);
+    ImGui::Text("Time: %u ms", movement.time);
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // Connection state
+    ImGui::Text("Connection State:");
+    ImGui::Indent();
+    auto state = gameHandler.getState();
+    switch (state) {
+        case game::WorldState::IN_WORLD:
+            ImGui::TextColored(kColorBrightGreen, "In World");
+            break;
+        case game::WorldState::AUTHENTICATED:
+            ImGui::TextColored(kColorYellow, "Authenticated");
+            break;
+        case game::WorldState::ENTERING_WORLD:
+            ImGui::TextColored(kColorYellow, "Entering World...");
+            break;
+        default:
+            ImGui::TextColored(kColorRed, "State: %d", static_cast<int>(state));
+            break;
+    }
+    ImGui::Unindent();
+
+    ImGui::End();
+}
+
 /// A cursor picture, uploaded once and kept.
 ///
 /// Only a successful upload is cached, so a transient descriptor-pool failure
@@ -1018,6 +1024,8 @@ void GameScreen::offerPendingTradeItem(game::GameHandler& gameHandler) {
 VkDescriptorSet cursorTexture(pipeline::AssetManager* assets, core::Window* window,
                               const char* path) {
     static std::unordered_map<std::string, VkDescriptorSet> loaded;
+    static uint32_t generationSeen = 0;
+    if (ui::uiTexturesReplaced(generationSeen)) loaded.clear();
     auto it = loaded.find(path);
     if (it != loaded.end() && it->second != VK_NULL_HANDLE) return it->second;
 
@@ -1035,9 +1043,20 @@ VkDescriptorSet cursorTexture(pipeline::AssetManager* assets, core::Window* wind
     return VK_NULL_HANDLE;
 }
 
+namespace {
+/// The picture drawn in place of the pointer this frame - the last one drawn
+/// wins, as it covers the others - and the one the frame before settled on.
+/// Null is the glove.
+VkDescriptorSet cursorDrawnThisFrame = VK_NULL_HANDLE;
+VkDescriptorSet cursorDrawnLastFrame = VK_NULL_HANDLE;
+/// Which kind of held cast the cursor had last frame (1 place, 2 unit, 0 none).
+int cursorHeldLastFrame = 0;
+}  // namespace
+
 /// Draw one in place of the pointer. The tip sits at the mouse position, the
 /// way the art is authored.
 void drawCursorTexture(VkDescriptorSet tex) {
+    cursorDrawnThisFrame = tex;
     ImGui::SetMouseCursor(ImGuiMouseCursor_None);
     const ImVec2 at = ImGui::GetIO().MousePos;
     constexpr float kSize = 32.0f;
@@ -1045,30 +1064,104 @@ void drawCursorTexture(VkDescriptorSet tex) {
         (ImTextureID)(uintptr_t)tex, at, ImVec2(at.x + kSize, at.y + kSize));
 }
 
-/// Which cursor a game object wears, by its GameObjectType.
+/// The art of the cursor a script asked for, empty when none was.
 ///
-/// The numbers are 3.3.5's own: 0 door, 1 button, 2 questgiver, 3 chest,
-/// 7 chair, 17 fishing node, 19 mailbox, 20 auction house. Anything else is
-/// something to interact with, which is what the hand with the gear says.
-const char* objectCursorPath(uint32_t goType) {
-    switch (goType) {
-        case 2:  return "Interface\\Cursor\\Quest.blp";
-        case 3:  return "Interface\\Cursor\\LootAll.blp";
-        case 17: return "Interface\\Cursor\\Fishing.blp";
-        case 19: return "Interface\\Cursor\\Mail.blp";
-        default: return "Interface\\Cursor\\Interact.blp";
-    }
+/// SetCursor's argument is either one of the client's own names or a texture
+/// path, and ui/cursor_art.hpp is the table the names come out of.
+std::string scriptCursorPath() {
+    const int kind = frameXmlScriptCursorKind();
+    if (kind == kCursorKindNone) return {};
+    if (kind == kCursorKindCustom) return frameXmlScriptCursorPath();
+    return cursorPathForKind(kind);
 }
 
-/// Interface\\Cursor\\Buy.blp under the pointer while it is over a vendor.
+namespace {
+
+/// A unit's PvP flags as the client reads them: byte 1 of UNIT_FIELD_BYTES_2 in
+/// WotLK; before it, UNIT_FIELD_FLAGS' PvP flag (game::unitPvpFlags).
+uint32_t pvpFlagsOf(const game::Entity& unit) {
+    const uint16_t bytes2Field = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_2);
+    const bool bytes2HoldsPvp = bytes2Field != 0xFFFF && !game::isPreWotlk();
+    const uint32_t bytes2 = bytes2HoldsPvp ? unit.getField(bytes2Field) : 0;
+    const uint16_t flagsField = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS);
+    const uint32_t unitFlags = flagsField != 0xFFFF ? unit.getField(flagsField) : 0;
+    return game::unitPvpFlags(bytes2HoldsPvp, bytes2, unitFlags);
+}
+
+/// Both in the same duel: both name one duel flag.
+bool inSameDuel(const game::Entity& a, const game::Entity& b) {
+    const uint16_t arbiterField = game::fieldIndex(game::UF::PLAYER_DUEL_ARBITER);
+    if (arbiterField == 0xFFFF) return false;
+    const auto arbiter = [&](const game::Entity& e) {
+        return e.getField(arbiterField) | (static_cast<uint64_t>(e.getField(arbiterField + 1)) << 32);
+    };
+    return arbiter(a) != 0 && arbiter(a) == arbiter(b);
+}
+
+/// The client's attack test between the player and another player-controlled unit, the
+/// player attacking when `playerAttacks`: never a dead or unattackable victim,
+/// never one the attacker regards as friendly; the same duel; otherwise the
+/// victim flagged for PvP, or either side marked contested (flag 2), and
+/// neither in a sanctuary (8) - or both in free-for-all (4).
+bool mayAttackBetween(game::GameHandler& gameHandler, const game::Unit& other, bool playerAttacks) {
+    const auto me = gameHandler.getEntityManager().getEntity(gameHandler.getPlayerGuid());
+    const game::Unit* victim = &other;
+    if (!playerAttacks) {
+        if (!me || !me->isUnit()) return false;
+        victim = static_cast<const game::Unit*>(me.get());
+    }
+    if (victim->getHealth() == 0) return false;
+    if (victim->getUnitFlags() & (0x00000002u | game::UNIT_FLAG_NOT_SELECTABLE)) return false;
+    // The client asked by the attacker: friendly (4) or better.
+    if (me && (playerAttacks ? gameHandler.unitReaction(*me, other) : gameHandler.unitReaction(other, *me)) >= 4)
+        return false;
+    if (!me) return playerAttacks && (other.getUnitFlags() & game::kUnitFlagPvp) != 0;
+    if (inSameDuel(*me, other)) return true;
+    return playerAttacks ? game::pvpFlagsAllowAttack(pvpFlagsOf(*me), pvpFlagsOf(other))
+                         : game::pvpFlagsAllowAttack(pvpFlagsOf(other), pvpFlagsOf(*me));
+}
+
+}  // namespace
+
+/// Whether the player may attack another player, as the client decides it.
+bool playerMayAttackPlayer(game::GameHandler& gameHandler, const game::Unit& other) {
+    return mayAttackBetween(gameHandler, other, true);
+}
+
+/// The colour of the circle under the target.
+glm::vec4 targetCircleColor(game::GameHandler& gameHandler, const game::Unit& unit) {
+    rendering::selection_circle::ColorInput in;
+    in.playerControlled = (unit.getUnitFlags() & game::UNIT_FLAG_PLAYER_CONTROLLED) != 0;
+    in.dead = unit.getHealth() == 0 || (unit.getDynamicFlags() & game::UNIT_DYNFLAG_DEAD) != 0;
+    in.reaction = gameHandler.unitReactionToPlayer(unit);
+    if (in.playerControlled) {
+        in.targetMayAttackPlayer = mayAttackBetween(gameHandler, unit, false);
+        in.playerMayAttackTarget = mayAttackBetween(gameHandler, unit, true);
+        const auto me = gameHandler.getEntityManager().getEntity(gameHandler.getPlayerGuid());
+        const uint32_t theirs = pvpFlagsOf(unit);
+        const uint32_t mine = me ? pvpFlagsOf(*me) : 0u;
+        in.pvp = (theirs & game::pvp::kPvp) != 0 && (theirs & game::pvp::kSanctuary) == 0 &&
+                 (mine & game::pvp::kSanctuary) == 0;
+        // The player's own pet or a member, while in a group.
+        if (gameHandler.isInGroup()) {
+            const uint64_t guid = unit.getGuid();
+            in.groupMember = guid == gameHandler.getPetGuid();
+            for (const auto& m : gameHandler.getPartyData().members) {
+                if (m.guid == guid) in.groupMember = true;
+            }
+        }
+        // On the friends list.
+        for (const auto& c : gameHandler.getContacts()) {
+            if (c.guid == unit.getGuid() && (c.flags & 0x1) != 0) in.friendListed = true;
+        }
+    }
+    return rendering::selection_circle::color(in);
+}
+
+/// The cursor over a unit or another player.
 ///
-/// Every interactable answered the same hand cursor, so a merchant looked like
-/// a door: what a unit is for is known before it is clicked, and the real
-/// client says so with the art. The bag is the one WoW uses for a vendor.
-///
-/// False when the unit is not a vendor to trade with, and the caller falls back
-/// to the hand. A hostile is not one - it is the attack cursor's business - and
-/// neither is a corpse, which is loot.
+/// False when there is none, and the caller leaves the glove pointer, as the
+/// client does.
 bool GameScreen::drawVendorCursor(game::GameHandler& gameHandler,
                                   const ui::ScenePick& pick) {
     // resolve(), not closestGuid. closestGuid is whatever the ray touched
@@ -1079,45 +1172,20 @@ bool GameScreen::drawVendorCursor(game::GameHandler& gameHandler,
     // asking it a different question put the two back into disagreement, and
     // the vendor cursor lost every argument to the scenery around the vendor.
     const uint64_t guid = pick.resolve();
-    if (guid == 0 || guid == pick.hostileUnitGuid || guid == pick.deadUnitGuid) {
-        return false;
-    }
+    if (guid == 0) return false;
     auto entity = gameHandler.getEntityManager().getEntity(guid);
-    if (!entity || entity->getType() != game::ObjectType::UNIT) return false;
-    auto unit = std::static_pointer_cast<game::Unit>(entity);
-    if ((unit->getNpcFlags() & game::NPC_FLAG_ANY_VENDOR) == 0) return false;
+    if (!entity) return false;
+    const bool isPlayer = entity->getType() == game::ObjectType::PLAYER;
+    if (entity->getType() != game::ObjectType::UNIT && !isPlayer) return false;
+    const std::string path = gameHandler.unitCursorArt(guid);
+    if (path.empty()) return false;
 
-    // Only a successful upload is cached, so a transient descriptor-pool
-    // failure is retried rather than leaving the cursor plain for good.
-    static VkDescriptorSet cursorTex = VK_NULL_HANDLE;
-    if (!cursorTex) {
-        ui::UiTextureLoad why = ui::UiTextureLoad::Ok;
-        cursorTex = ui::uploadUiTextureFromBlp(
-            services_.assetManager, "Interface\\Cursor\\Buy.blp", services_.window, &why);
-        // Said once. A cursor that will not load and a unit that is not a
-        // vendor both end as the plain hand, and from the chair they are the
-        // same thing - so the one that is a fault has to name itself.
-        if (!cursorTex) {
-            static bool said = false;
-            if (!said) {
-                said = true;
-                LOG_WARNING("Vendor cursor: Interface\\Cursor\\Buy.blp did not load (",
-                            static_cast<int>(why),
-                            ") - the pointer stays the plain hand over merchants");
-            }
-        }
-    }
-    if (!cursorTex) return false;
-
+    VkDescriptorSet tex = cursorTexture(services_.assetManager, services_.window, path.c_str());
+    if (!tex) return false;
     // Drawn in place of the pointer rather than beside it, which is what a
-    // cursor is - so the arrow goes for as long as the bag is up. The tip sits
-    // at the mouse position, the way the art is authored.
-    ImGui::SetMouseCursor(ImGuiMouseCursor_None);
-    const ImVec2 at = ImGui::GetIO().MousePos;
-    constexpr float kSize = 32.0f;
-    ImGui::GetForegroundDrawList()->AddImage(
-        (ImTextureID)(uintptr_t)cursorTex, at,
-        ImVec2(at.x + kSize, at.y + kSize));
+    // cursor is. The tip sits at the mouse position, the way the art is
+    // authored.
+    drawCursorTexture(tex);
     return true;
 }
 
@@ -1127,54 +1195,242 @@ bool GameScreen::drawWorldObjectCursor(game::GameHandler& gameHandler,
     // would act on, and asking the hover a different question puts the two
     // back into disagreement.
     //
-    // ...and where a click would act on nothing, the object the pointer is on
-    // anyway. A signpost, a banner, a shop's board are generic scenery: WoW
-    // uses none of them either, and all three carry the name that is the whole
-    // point of them - "Mage Quarter", "Everyday Merchandise". Named, with no
-    // cursor of its own, since nothing will happen if it is clicked.
-    uint64_t guid = pick.resolve();
-    const bool usable = guid != 0;
-    if (guid == 0) guid = pick.namedObjectGuid;
+    // ...and where a click would act on nothing, the object the client still
+    // lets the pointer rest on - an anvil, a forge - which it names without a
+    // cursor of its own. Scenery it does not track (a signpost, a banner) gets
+    // neither.
+    const bool usable = pick.resolve() != 0;
+    const uint64_t guid = pick.mouseover();
     if (guid == 0) return false;
     auto entity = gameHandler.getEntityManager().getEntity(guid);
     if (!entity || entity->getType() != game::ObjectType::GAMEOBJECT) return false;
 
-    auto go = std::static_pointer_cast<game::GameObject>(entity);
-    const auto* info = gameHandler.getCachedGameObjectInfo(go->getEntry());
-    if (usable) {
-        VkDescriptorSet tex = cursorTexture(services_.assetManager, services_.window,
-                                            objectCursorPath(info ? info->type : 0u));
+    const std::string cursorPath = usable ? gameHandler.gameObjectCursorArt(guid) : std::string();
+    if (!cursorPath.empty()) {
+        VkDescriptorSet tex = cursorTexture(services_.assetManager, services_.window, cursorPath.c_str());
         if (!tex) return false;
         drawCursorTexture(tex);
     }
 
-    // ...and what it is, beside the pointer, which is the whole of what the
-    // real client shows for an object: a cursor saying what it is for and a
-    // name saying what it is. An object whose name has not come back yet is
-    // left silent rather than labelled "Unknown".
+    // What it is, GameTooltip says as the mouseover's (through
+    // commitMouseover). Scenery with nothing to say is not worth taking the
+    // pointer for.
     const std::string name = game::entityDisplayName(entity);
-    if (!name.empty() && name != "Unknown") {
-        ImGui::BeginTooltip();
-        ImGui::TextUnformatted(name.c_str());
-        ImGui::EndTooltip();
-    } else if (!usable) {
-        // Scenery with nothing to say is not worth taking the pointer for.
-        return false;
-    }
+    if ((name.empty() || name == "Unknown") && !usable) return false;
     return true;
+}
+
+void GameScreen::commitMouseover(game::GameHandler& gameHandler) {
+    // The mouseover as the client keeps it: one guid, changed at most once a
+    // frame, the old one's tooltip let go and the new one's shown - a unit's by
+    // SetUnit, a game object's by its own, a corpse's by its owner's name.
+    const uint64_t guid = plateMouseover_ != 0 ? plateMouseover_ : worldMouseover_;
+    const uint64_t old = gameHandler.getMouseoverGuid();
+    auto* engine = services_.addonManager ? services_.addonManager->getLuaEngine() : nullptr;
+    if (guid == old) {
+        if (engine) engine->retryCorpseTooltip(guid);
+        return;
+    }
+    gameHandler.setMouseoverGuid(guid);
+    if (!engine) return;
+    const auto entity = guid != 0 ? gameHandler.getEntityManager().getEntity(guid) : nullptr;
+    using Kind = addons::LuaEngine::MouseoverKind;
+    Kind kind = Kind::None;
+    if (entity && !(mouseoverFromFrame_ && guid == worldMouseover_ && plateMouseover_ == 0)) {
+        switch (entity->getType()) {
+            case game::ObjectType::UNIT: case game::ObjectType::PLAYER: kind = Kind::Unit; break;
+            case game::ObjectType::GAMEOBJECT: kind = Kind::GameObject; break;
+            case game::ObjectType::CORPSE: kind = Kind::Corpse; break;
+            default: break;
+        }
+    }
+    engine->worldMouseoverChanged(old, guid, kind);
+}
+
+void GameScreen::renderEntityList(game::GameHandler& gameHandler) {
+    ImGui::SetNextWindowSize(ImVec2(500, 400), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(10, 290), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Entities", &showEntityWindow);
+
+    const auto& entityManager = gameHandler.getEntityManager();
+    const auto& entities = entityManager.getEntities();
+
+    ImGui::Text("Entities in View: %zu", entities.size());
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    if (entities.empty()) {
+        ImGui::TextDisabled("No entities in view");
+    } else {
+        // Entity table
+        if (ImGui::BeginTable("EntitiesTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY)) {
+            ImGui::TableSetupColumn("GUID", ImGuiTableColumnFlags_WidthFixed, 140.0f);
+            ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 100.0f);
+            ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Position", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+            ImGui::TableSetupColumn("Distance", ImGuiTableColumnFlags_WidthFixed, 80.0f);
+            ImGui::TableHeadersRow();
+
+            const auto& playerMovement = gameHandler.getMovementInfo();
+            float playerX = playerMovement.x;
+            float playerY = playerMovement.y;
+            float playerZ = playerMovement.z;
+
+            for (const auto& [guid, entity] : entities) {
+                ImGui::TableNextRow();
+
+                // GUID
+                ImGui::TableSetColumnIndex(0);
+                char guidStr[24];
+                snprintf(guidStr, sizeof(guidStr), "0x%016llX", (unsigned long long)guid);
+                ImGui::Text("%s", guidStr);
+
+                // Type
+                ImGui::TableSetColumnIndex(1);
+                switch (entity->getType()) {
+                    case game::ObjectType::PLAYER:
+                        ImGui::TextColored(kColorBrightGreen, "Player");
+                        break;
+                    case game::ObjectType::UNIT:
+                        ImGui::TextColored(kColorYellow, "Unit");
+                        break;
+                    case game::ObjectType::GAMEOBJECT:
+                        ImGui::TextColored(ImVec4(0.3f, 0.8f, 1.0f, 1.0f), "GameObject");
+                        break;
+                    default:
+                        ImGui::Text("Object");
+                        break;
+                }
+
+                // Name (for players and units)
+                ImGui::TableSetColumnIndex(2);
+                if (entity->getType() == game::ObjectType::PLAYER) {
+                    auto player = std::static_pointer_cast<game::Player>(entity);
+                    ImGui::Text("%s", player->getName().c_str());
+                } else if (entity->getType() == game::ObjectType::UNIT) {
+                    auto unit = std::static_pointer_cast<game::Unit>(entity);
+                    if (!unit->getName().empty()) {
+                        ImGui::Text("%s", unit->getName().c_str());
+                    } else {
+                        ImGui::TextDisabled("--");
+                    }
+                } else {
+                    ImGui::TextDisabled("--");
+                }
+
+                // Position
+                ImGui::TableSetColumnIndex(3);
+                ImGui::Text("%.1f, %.1f, %.1f", entity->getX(), entity->getY(), entity->getZ());
+
+                // Distance from player
+                ImGui::TableSetColumnIndex(4);
+                float dx = entity->getX() - playerX;
+                float dy = entity->getY() - playerY;
+                float dz = entity->getZ() - playerZ;
+                float distance = std::sqrt(dx*dx + dy*dy + dz*dz);
+                ImGui::Text("%.1f", distance);
+            }
+
+            ImGui::EndTable();
+        }
+    }
+
+    ImGui::End();
 }
 
 void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
     auto& io = ImGui::GetIO();
     auto& input = core::Input::getInstance();
 
-    auto& bindings = KeybindingManager::getInstance();
-    if (bindings.isCommandPressed("OPENCHATSLASH")) {
+    // If the user is typing (or about to focus chat this frame), do not allow
+    // A-Z or 1-0 shortcuts to fire.
+    // Enter and slash open the chat box. Which chat box depends on who owns it.
+    //
+    // These reached this client's panel unconditionally, and its render is
+    // gated on the same ownership - so with the chat handed over they set a
+    // focus flag on a panel that is never drawn, and the interface's own edit
+    // box stayed shut. There was no other way in: FrameXML's OPENCHAT and
+    // OPENCHATSLASH bindings are not in this client's route table, so with the
+    // chat owned there was no key at all that opened it.
+    //
+    // The keystrokes that follow do need a guard, and the reason they were
+    // thought not to is worth keeping: the application's key loop does hand
+    // FrameXML's focused box every press and stop there - but only on the
+    // event path. What is below reads the key state directly, once a frame,
+    // and a poll never went through that loop to be stopped by it. So typing
+    // did walk the character and did fire bindings, and the one question both
+    // paths now ask is interfaceTakingTypedInput.
+    // The key named '/' (OPENCHATSLASH's): the one whose character without
+    // modifiers is '/', as the client names keys (addons::keyNamedSlash). Not the
+    // US slash position - a German board has '-' there, bound to
+    // ACTIONBUTTON11, and one press ran both (T521) - and not a '/' typed with
+    // Shift: German Shift-7 is SHIFT-7, and the client opens no chat from it.
+    const int slashKey = addons::keyNamedSlash(SDL_SCANCODE_COUNT, [](int key) {
+        return SDL_GetKeyFromScancode(static_cast<SDL_Scancode>(key), SDL_KMOD_NONE, false);
+    });
+    if (!io.WantTextInput && !interfaceTakingTypedInput() && slashKey > 0 &&
+        input.isKeyJustPressed(static_cast<SDL_Scancode>(slashKey))) {
         gameHandler.runInterfaceCommand("ChatFrame_OpenChat(\"/\")");
+        // The box now holds the slash; the keypress that put it there is still
+        // on its way as a text event.
         noteChatOpenedBySlash();
     }
-    if (bindings.isCommandPressed("OPENCHAT"))
+    // The same one line as Escape, for the same reason: the chain reads sound
+    // and the key does nothing, so what is wanted is which branch ran. The
+    // guards are reported too, because being refused before the branch is the
+    // likeliest answer and is the one that leaves no other trace.
+    if (KeybindingManager::getInstance().isActionPressed(KeybindingManager::Action::TOGGLE_CHAT, false)) {
+        if (io.WantTextInput || interfaceTakingTypedInput() ||
+            interfaceConsumedKey(ImGuiKey_Enter)) {
+            LOG_WARNING("Chat key: refused - ImGui wants text: ",
+                     io.WantTextInput ? "yes" : "no",
+                     ", the interface's box has focus: ",
+                     interfaceTakingTypedInput() ? "yes" : "no",
+                     ", the interface's box already took this press: ",
+                     interfaceConsumedKey(ImGuiKey_Enter) ? "yes" : "no");
+        } else {
+            LOG_WARNING("Chat key: opening the interface's box");
+        }
+    }
+    // The interface's box gets this press first when it has focus, and Enter
+    // is where it says it is done: ChatEdit_OnEnterPressed sends the line and
+    // ends in ChatEdit_OnEscapePressed, which hides the box. That is also what
+    // clears the focus this poll's guard reads - so the press that sent the
+    // message opened the box again behind it.
+    //
+    // Read both ways round, because the binding alone was not opening it.
+    //
+    // Slash has always come from this client's own input layer and has always
+    // worked; Enter came only from the keybinding, which ends in
+    // ImGui::IsKeyPressed - and in the world that never answered true, so there
+    // was no key that opened the box and typing began at a slash. The binding
+    // stays first so a rebound key still works; the direct read is what makes
+    // the default one work at all.
+    const bool enterPressed = input.isKeyJustPressed(SDL_SCANCODE_RETURN) ||
+                              input.isKeyJustPressed(SDL_SCANCODE_KP_ENTER);
+    // Said once, because the two disagreeing is the fault above and it is
+    // otherwise invisible: the binding refuses silently and the log's existing
+    // line is inside the branch that never runs.
+    if (enterPressed &&
+        !KeybindingManager::getInstance().isActionPressed(KeybindingManager::Action::TOGGLE_CHAT, false)) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            LOG_WARNING("Enter reached this client's input but not the "
+                        "TOGGLE_CHAT binding - ImGui wants text: ",
+                        io.WantTextInput ? "yes" : "no",
+                        ", the interface's box has focus: ",
+                        interfaceTakingTypedInput() ? "yes" : "no",
+                        ", it already took this press: ",
+                        interfaceConsumedKey(ImGuiKey_Enter) ? "yes" : "no");
+        }
+    }
+    if (!io.WantTextInput &&
+        !interfaceConsumedKey(ImGuiKey_Enter) &&
+        (KeybindingManager::getInstance().isActionPressed(KeybindingManager::Action::TOGGLE_CHAT, false) ||
+         (enterPressed && !interfaceTakingTypedInput()))) {
         gameHandler.runInterfaceCommand("ChatFrame_OpenChat(\"\")");
+    }
 
     // Anything at all is taking typed input: this client's chat box, an ImGui
     // field, or one of the interface's own edit boxes.
@@ -1192,13 +1448,51 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
     // WantCaptureKeyboard so that toggle keys like M, C, I still work when an
     // ImGui window (character panel, map, etc.) happens to have focus.
     {
-        // The manager filters consumed physical presses, not unrelated pad
-        // sources of the same command.
-        if (!textFocus && bindings.isCommandPressed("TARGETNEARESTENEMY")) {
-            const auto& movement = gameHandler.getMovementInfo();
-            gameHandler.tabTarget(movement.x, movement.y, movement.z);
+        // Escape (TOGGLE_SETTINGS) must not fire while chat input is active -
+        // otherwise pressing Escape to close chat also closes any open window or
+        // opens the escape menu, since ImGui deactivates InputText on Escape but
+        // the same press still propagates here. KeybindingManager only blocks
+        // A-Z/0-9 during text input, not Escape.
+        // Said out loud, at info, because this chain has now been read end to
+        // end five times without the fault appearing in it. Every link checks
+        // out on paper and the key still does nothing, which means the answer
+        // is which branch actually runs - and that is the one thing reading
+        // cannot tell you. One line per press, invisible unless someone asks
+        // for info, and it names the branch rather than the key.
+        //
+        // Asked of the key rather than of the binding, deliberately. The
+        // binding declines to fire while either interface is taking typed
+        // input, so routing this through it means a press that was swallowed
+        // for that reason produces no line - which reads exactly like a press
+        // that never arrived, and those are the two remaining explanations.
+        // Every press of the bound key now says something.
+        const ImGuiKey escapeKey = KeybindingManager::getInstance().getKeyForAction(
+            KeybindingManager::Action::TOGGLE_SETTINGS);
+        const bool escapePressed =
+            escapeKey != ImGuiKey_None && ImGui::IsKeyPressed(escapeKey, true);
+        // Nothing bound is its own explanation and looks identical to every
+        // other one from a log: no line at all. The keybindings are read from a
+        // config file that can rebind or clear this, and setKeyForAction turns
+        // a movement key into ImGuiKey_None outright - so "the action has no
+        // key" is a state the client can genuinely be in, and it would make
+        // Escape do nothing while every branch below remains correct.
+        //
+        // Said once rather than per frame, since it is a fact about the
+        // configuration and not about a press.
+        if (escapeKey == ImGuiKey_None) {
+            static bool saidUnbound = false;
+            if (!saidUnbound) {
+                saidUnbound = true;
+                LOG_WARNING("Escape: nothing is bound to the game-menu action, "
+                            "so no press can reach the chain");
+            }
         }
-
+        if (escapePressed && textFocus) {
+            LOG_WARNING("Escape: swallowed before the chain - ",
+                     "ImGui wants text: ", io.WantTextInput ? "yes" : "no",
+                     ", the interface's box has focus: ",
+                     interfaceTakingTypedInput() ? "yes" : "no");
+        }
         if (!textFocus &&
             KeybindingManager::getInstance().isActionPressed(KeybindingManager::Action::TOGGLE_SETTINGS, true)) {
             // Gathered, then decided, then done - rather than decided while
@@ -1208,16 +1502,18 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
             // situation. resolveEscape is that question on its own, and its
             // test states each situation directly.
             EscapeState st;
-            // Capture was checked per source by the manager. A consumed
-            // keyboard Escape must not swallow a simultaneous controller B.
-            st.interfaceConsumedKey  = false;
+            st.interfaceConsumedKey  = interfaceConsumedKey(ImGuiKey_Escape);
+            st.settingsWindowShown   = settingsPanel_.showSettingsWindow;
+            st.interfaceOwnsWindows  = frameXmlOwns(UiElement::Vendor);
             // Either cursor. With the bags handed over an item is picked up
             // through FrameXML's, and Escape has to put that one down too -
             // this read only the bag window's, so Escape opened the menu with
             // an item still stuck to the pointer.
             st.holdingItem           = inventoryScreen.isHoldingItem() ||
                                        !frameXmlCursorItem().empty();
-            st.casting               = gameHandler.isCasting();
+            // A channel is no cast to stop, and neither is a meal.
+            st.casting               = gameHandler.getSpellHandler() && gameHandler.getSpellHandler()->hasOwnCast();
+            st.spellTargeting        = gameHandler.isGroundTargeting() || gameHandler.isUnitTargeting();
             st.lootOpen              = gameHandler.isLootWindowOpen();
             st.gossipOpen            = gameHandler.isGossipWindowOpen();
             st.vendorOpen            = gameHandler.isVendorWindowOpen();
@@ -1247,7 +1543,11 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
             // One line per press, and Escape is not a key anyone holds down.
             LOG_WARNING("Escape: ", escapeActionName(action));
             switch (action) {
+                case EscapeAction::CloseSettingsWindow:
+                    settingsPanel_.showSettingsWindow = false;
+                    break;
                 case EscapeAction::CancelCast:             gameHandler.cancelCast(); break;
+                case EscapeAction::StopTargeting:          gameHandler.cancelGroundTargeting(); break;
                 case EscapeAction::CloseLoot:              gameHandler.closeLoot(); break;
                 case EscapeAction::CloseGossip:            gameHandler.closeGossip(); break;
                 case EscapeAction::ReturnHeldItem:
@@ -1266,7 +1566,9 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
                 case EscapeAction::DeclineQuest:           gameHandler.declineQuest(); break;
                 case EscapeAction::CloseQuestOfferReward:  gameHandler.closeQuestOfferReward(); break;
                 case EscapeAction::CloseQuestRequestItems: gameHandler.closeQuestRequestItems(); break;
-                case EscapeAction::CancelTrade:            gameHandler.cancelTrade(); break;
+                // Without FrameXML only: the interface's Escape hides
+                // TradeFrame, whose OnHide is CloseTrade.
+                case EscapeAction::CancelTrade:            gameHandler.closeTrade(); break;
                 case EscapeAction::None: break;
                 case EscapeAction::AskTheInterface: {
                     // Asked only here, because asking closes things. Everything
@@ -1366,16 +1668,9 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
         }
 
         if (!textFocus) {
-            // Toggle character screen (C) and inventory/bags (I)
-            if (KeybindingManager::getInstance().isActionPressed(KeybindingManager::Action::TOGGLE_CHARACTER_SCREEN)) {
-                // The route table in application.cpp calls ToggleCharacter for
-                // this key. Calling it here as well was the whole of a bug
-                // reported three times: IsKeyPressed does not consume, so both
-                // sites saw the same press and toggled in the same frame -
-                // open, then shut, and nothing on screen.
-                if (gameHandler.isConnected()) gameHandler.requestPlayedTime();
-            }
-
+            // Inventory/bags (I). The character screen (C) is the route table's
+            // in application.cpp alone, as TOGGLECHARACTER0 in bindings.xml is
+            // a ToggleCharacter and nothing more.
             if (KeybindingManager::getInstance().isActionPressed(KeybindingManager::Action::TOGGLE_INVENTORY)) {
                 // ToggleAllBags is a later addition and is not in this
                 // FrameXML, so this key did nothing at all once the bags were
@@ -1384,16 +1679,25 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
                 gameHandler.runInterfaceCommand("OpenAllBags()");
             }
 
-            if ((bindings.isCommandPressed("NAMEPLATES") || bindings.isCommandPressed("FRIENDNAMEPLATES"))) {
-                // Through the setter and saved, like the panel's boxes. Both
-                // are bound to CVars, and the store is applied over the
-                // settings file at start-up - flipped here alone, the choice
-                // lasted until the client was closed.
-                const bool friendly = bindings.isCommandPressed("FRIENDNAMEPLATES");
-                const bool shown = friendly ? settingsPanel_.showFriendlyNameplates_
-                                            : settingsPanel_.showEnemyNameplates_;
-                settingsPanel_.setSettingValue(friendly ? "friendlyplates" : "enemyplates",
-                                               shown ? "0" : "1");
+            if (KeybindingManager::getInstance().isActionPressed(KeybindingManager::Action::TOGGLE_NAMEPLATES)) {
+                // The client's three nameplate bindings: NAMEPLATES (V) flips
+                // nameplateShowEnemies, FRIENDNAMEPLATES (Shift-V)
+                // nameplateShowFriends, and ALLNAMEPLATES (Ctrl-V) turns both
+                // off when both are on and both on otherwise. Through the
+                // setter and saved, like the panel's boxes, since both are
+                // bound to those CVars.
+                const ImGuiIO& keys = ImGui::GetIO();
+                const bool enemies = settingsPanel_.showEnemyNameplates_;
+                const bool friends = settingsPanel_.showFriendlyNameplates_;
+                if (keys.KeyCtrl) {
+                    const char* v = (enemies && friends) ? "0" : "1";
+                    settingsPanel_.setSettingValue("enemyplates", v);
+                    settingsPanel_.setSettingValue("friendlyplates", v);
+                } else if (keys.KeyShift) {
+                    settingsPanel_.setSettingValue("friendlyplates", friends ? "0" : "1");
+                } else {
+                    settingsPanel_.setSettingValue("enemyplates", enemies ? "0" : "1");
+                }
                 saveSettings();
             }
 
@@ -1427,7 +1731,11 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
             if (KeybindingManager::getInstance().isActionPressed(KeybindingManager::Action::TOGGLE_SKILLS)) {
                 // The skills list is a tab of the character sheet in FrameXML
                 // rather than a window of its own.
-                gameHandler.runInterfaceCommand("ToggleCharacter(\"SkillFrame\")");
+                if (frameXmlOwns(UiElement::CharacterFrame)) {
+                    gameHandler.runInterfaceCommand("ToggleCharacter(\"SkillFrame\")");
+                } else {
+                    windowManager_.showSkillsWindow_ = !windowManager_.showSkillsWindow_;
+                }
             }
 
             // H, which in WoW is TOGGLECHARACTER4: the Player vs Player panel,
@@ -1443,57 +1751,16 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
                 gameHandler.runInterfaceCommand("TogglePVPFrame()");
             }
 
-            if (bindings.isCommandPressed("SCREENSHOT")) takeScreenshot();
-            if (bindings.isCommandPressed("WOWEETOGGLERECORDING")) toggleRecording();
-
-            // Cache only immutable names, as strings to avoid per-poll conversions.
-            // Bindings and the character's known forms must stay live.
-            static const std::array<std::string, 8> shapeshiftCommands = {
-                "SHAPESHIFTBUTTON1", "SHAPESHIFTBUTTON2", "SHAPESHIFTBUTTON3", "SHAPESHIFTBUTTON4",
-                "SHAPESHIFTBUTTON5", "SHAPESHIFTBUTTON6", "SHAPESHIFTBUTTON7", "SHAPESHIFTBUTTON8"};
-            std::vector<game::ShapeshiftForm> forms;
-            bool formsLoaded = false;
-            for (size_t i = 0; i < shapeshiftCommands.size(); ++i) {
-                if (!bindings.isCommandPressed(shapeshiftCommands[i])) continue;
-                // One snapshot per frame with a press, even if several forms fire.
-                if (!formsLoaded) {
-                    forms = game::knownShapeshiftForms(
-                        gameHandler.getPlayerClass(), gameHandler.getKnownSpells());
-                    formsLoaded = true;
-                }
-                if (i < forms.size()) gameHandler.castSpell(forms[i].spellId);
-            }
-
-            static const std::array<std::string, 12> actionCommands = {
-                "ACTIONBUTTON1", "ACTIONBUTTON2", "ACTIONBUTTON3", "ACTIONBUTTON4",
-                "ACTIONBUTTON5", "ACTIONBUTTON6", "ACTIONBUTTON7", "ACTIONBUTTON8",
-                "ACTIONBUTTON9", "ACTIONBUTTON10", "ACTIONBUTTON11", "ACTIONBUTTON12"};
-            static const std::array<std::string, 12> bottomCommands = {
-                "MULTIACTIONBAR1BUTTON1", "MULTIACTIONBAR1BUTTON2", "MULTIACTIONBAR1BUTTON3",
-                "MULTIACTIONBAR1BUTTON4", "MULTIACTIONBAR1BUTTON5", "MULTIACTIONBAR1BUTTON6",
-                "MULTIACTIONBAR1BUTTON7", "MULTIACTIONBAR1BUTTON8", "MULTIACTIONBAR1BUTTON9",
-                "MULTIACTIONBAR1BUTTON10", "MULTIACTIONBAR1BUTTON11", "MULTIACTIONBAR1BUTTON12"};
-            static_assert(actionCommands.size() == game::GameHandler::SLOTS_PER_BAR);
-            static_assert(bottomCommands.size() == game::GameHandler::SLOTS_PER_BAR);
-            const auto& bar = gameHandler.getActionBar();
-            for (int i = 0; i < game::GameHandler::SLOTS_PER_BAR; ++i) {
-                for (const bool bottom : {false, true}) {
-                    if (!bindings.isCommandPressed((bottom ? bottomCommands : actionCommands)[i])) continue;
-                    const int page = bottom ? ActionBarPanel::kBottomLeftActionPage : actionBarPanel_.getMainActionBarPage();
-                    int slot = ActionBarPanel::actionSlotForPage(page, i);
-                    if (!bottom && page == 1) {
-                        if (const uint32_t bonus = gameHandler.getBonusActionBarOffset(); bonus > 0)
-                            slot = ActionBarPanel::actionSlotForPage(ActionBarPanel::kFrameXmlActionBarPages + static_cast<int>(bonus), i);
-                    }
-                    if (bar[slot].type == game::ActionBarSlot::SPELL && bar[slot].isReady()) {
-                        gameHandler.castSpell(bar[slot].id, gameHandler.hasTarget() ? gameHandler.getTargetGuid() : 0);
-                    } else if (bar[slot].type == game::ActionBarSlot::ITEM && bar[slot].id != 0) {
-                        gameHandler.useItemById(bar[slot].id);
-                    } else if (bar[slot].type == game::ActionBarSlot::MACRO) {
-                        chatPanel_.executeMacroText(gameHandler, gameHandler.getMacroText(bar[slot].id));
-                    }
+            // Screenshot (PrintScreen key), and with Shift held, start or
+            // stop a recording.
+            if (input.isKeyJustPressed(SDL_SCANCODE_PRINTSCREEN)) {
+                if (input.isKeyPressed(SDL_SCANCODE_LSHIFT) || input.isKeyPressed(SDL_SCANCODE_RSHIFT)) {
+                    toggleRecording();
+                } else {
+                    takeScreenshot();
                 }
             }
+
         }
 
     }
@@ -1520,10 +1787,65 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
         }
     }
 
-    // Cursor affordance: show hand cursor over interactable entities.
-    // Not while the cursor is over a frame FrameXML owns: ImGui has never heard
-    // of those, so its own answer is no wherever they are.
-    if (!io.WantCaptureMouse && !frameXmlOwnsMouse()) {
+    // Cursor affordance: show hand cursor over interactable entities. Not while
+    // the cursor is over a frame FrameXML owns: ImGui has never heard of those,
+    // so its own answer is no wherever they are. The game object highlight
+    // follows the mouseover when the interface is shown (SetUIVisibility) or
+    // the unitHighlights cvar is set.
+    uint64_t highlightGuid = 0;
+    cursorDrawnThisFrame = VK_NULL_HANDLE;
+    // A spell waiting for a place (each frame the pointer is over the world):
+    // the ground under the pointer, the circle there in the spell's area held
+    // to 20, or the small one where the place is out of reach, and the Cast or
+    // UnableCast cursor.
+    if (auto* renderer = services_.renderer) {
+        bool placed = false;
+        if (gameHandler.isGroundTargeting() && !io.WantCaptureMouse && !frameXmlOwnsMouse()) {
+            auto* camera = renderer->getCamera();
+            auto* window = services_.window;
+            if (camera && window) {
+                const glm::vec2 mousePos = input.getMousePosition();
+                const rendering::Ray ray = camera->screenToWorldRay(
+                    mousePos.x, mousePos.y, static_cast<float>(window->getWidth()),
+                    static_cast<float>(window->getHeight()));
+                uint32_t building = 0;
+                const auto ground = renderer->pickGround(ray.origin, ray.direction, kGroundPickDistance,
+                                                         (gameHandler.worldPickFlags() & game::world_pick::kLiquid) != 0,
+                                                         &building);
+                const auto aim = gameHandler.aimGroundTarget(
+                    ground ? std::optional<game::ground_target::Place>(groundPlaceAt(gameHandler, *ground, building))
+                           : std::nullopt);
+                if (ground && aim) {
+                    namespace gt = game::ground_target;
+                    const auto where = static_cast<gt::Placement>(aim->placement);
+                    if (where != gt::Placement::TooFar) {
+                        renderer->setSpellTargetCircle(*ground, aim->circleRadius,
+                                                       where != gt::Placement::Acceptable);
+                    } else {
+                        renderer->clearSpellTargetCircle();
+                    }
+                    if (VkDescriptorSet tex = cursorTexture(services_.assetManager, services_.window,
+                                                            gt::cursorFor(where))) {
+                        drawCursorTexture(tex);
+                    }
+                    placed = true;
+                }
+            }
+        }
+        if (!placed) {
+            renderer->clearSpellTargetCircle();
+            if (gameHandler.isGroundTargeting()) gameHandler.aimGroundTarget(std::nullopt);
+        }
+    }
+    worldMouseover_ = 0;
+    mouseoverFromFrame_ = false;
+    // The cursor off: a pad driving the world with its pointer away, or a key
+    // bound to TOGGLEMOUSE.
+    if (gamepadControls().cursorTurnedOff() || addons::cursorTurnedOffByBinding()) {
+        // The cursor off: the mouseover is the object most nearly ahead of the
+        // mover that would answer it, not one under a pointer.
+        worldMouseover_ = gameHandler.softInteractTarget();
+    } else if (!io.WantCaptureMouse && !frameXmlOwnsMouse() && !gameHandler.isGroundTargeting()) {
         auto* renderer = services_.renderer;
         auto* camera = renderer ? renderer->getCamera() : nullptr;
         auto* window = services_.window;
@@ -1531,19 +1853,116 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
             glm::vec2 mousePos = input.getMousePosition();
             float screenW = static_cast<float>(window->getWidth());
             float screenH = static_cast<float>(window->getHeight());
+            // WOWEE_PICK_AT=x,y (fractions of the window): the pointer held
+            // there for the hover pick, to test what it finds without a mouse.
+            static const std::optional<glm::vec2> pickAt = []() -> std::optional<glm::vec2> {
+                const char* v = std::getenv("WOWEE_PICK_AT");
+                float x = 0.0f, y = 0.0f;
+                if (v && std::sscanf(v, "%f,%f", &x, &y) == 2) return glm::vec2(x, y);
+                return std::nullopt;
+            }();
+            if (pickAt) mousePos = *pickAt * glm::vec2(screenW, screenH);
             rendering::Ray ray = camera->screenToWorldRay(mousePos.x, mousePos.y, screenW, screenH);
             // The same picker the click uses, so the cursor affordance cannot
             // disagree with what clicking would actually select - including the
             // tighter sphere critters get, which this copy did not have.
-            const ui::ScenePick hoverPick =
-                ui::pickScene(gameHandler, ray, ui::ScenePickParams{});
-            if (hoverPick.closestGuid != 0) {
-                if (!drawVendorCursor(gameHandler, hoverPick) &&
-                    !drawWorldObjectCursor(gameHandler, hoverPick)) {
-                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            const ui::ScenePick hoverPick = [&] {
+                WOWEE_PROFILE_SCOPE("interface: hover pick", Cpu);
+                return ui::pickScene(gameHandler, ray, ui::ScenePickParams{});
+            }();
+            if (gameHandler.isUnitTargeting()) {
+                // A spell waiting for a unit: Cast over one it would take
+                // within its reach, else UnableCast.
+                const uint64_t over = hoverPick.mouseover();
+                if (VkDescriptorSet tex = cursorTexture(
+                        services_.assetManager, services_.window,
+                        over != 0 && gameHandler.spellCanTargetUnit(over) ? game::ground_target::kCastCursor
+                                                                          : game::ground_target::kUnableCastCursor)) {
+                    drawCursorTexture(tex);
                 }
+            } else if (!drawVendorCursor(gameHandler, hoverPick)) {
+                // The client changes the pointer only over what a click can
+                // act on; anywhere else it stays the glove (drawn by the
+                // interface manager once nothing here has taken the pointer).
+                drawWorldObjectCursor(gameHandler, hoverPick);
             }
+            highlightGuid = hoverPick.mouseover();
+            worldMouseover_ = highlightGuid;
         }
+    } else if (frameXmlOwnsMouse() && !io.WantCaptureMouse) {
+        // A protected unit frame under the pointer - a party, raid or target
+        // frame - makes its unit the mouseover, as one in the world would, so
+        // [target=mouseover] macros and UnitExists ("mouseover") work over the
+        // frames. Without the world tooltip: the client shows that only while
+        // the world frame has the mouse.
+        auto* engine = services_.addonManager ? services_.addonManager->getLuaEngine() : nullptr;
+        if (engine) {
+            worldMouseover_ = engine->protectedFocusUnitGuid();
+            mouseoverFromFrame_ = worldMouseover_ != 0;
+        }
+    }
+    // A cursor the interface asked for with SetCursor, drawn last so it covers
+    // whatever the hover decisions above settled on rather than sitting under it.
+    //
+    // The client keeps one kind for both the script's cursor and the world's,
+    // and the hovered-unit code writes that same kind, so a script cursor there
+    // lasts only until the pointer moves onto something. That is not reproducible
+    // here, because the cursor decisions above run every frame rather than on a
+    // hover change: the script's cursor would be overwritten in the frame after
+    // it was asked for and never be seen. So it is kept until the script hands it
+    // back, which is the pairing FrameXML writes against - uiparent.lua's
+    // CursorUpdate asks for INSPECT_CURSOR while the ctrl key is held over an
+    // item and calls ResetCursor the moment it is not.
+    //
+    // Not gated on the interface owning the mouse, unlike everything above: the
+    // callers that use it are FrameXML's own handlers over FrameXML's own frames,
+    // which is exactly the case that gate refuses.
+    if (const std::string scriptArt = scriptCursorPath(); !scriptArt.empty()) {
+        if (VkDescriptorSet tex = cursorTexture(services_.assetManager, services_.window,
+                                               scriptArt.c_str())) {
+            drawCursorTexture(tex);
+        }
+        // A path the script named that this client has no art for leaves the
+        // pointer alone. The client paints that slot with nothing instead and
+        // raises a Lua error over it, which is how floatingchatframe.xml's
+        // SetCursor("UI-Cursor-Size") behaves - a texture name from a newer
+        // interface's texture set, and there is no file for it in this one.
+    }
+    // CURSOR_UPDATE whenever the pointer's picture changes. The client's
+    // three setters - a named kind, a texture path and back to the world's own
+    // - each raise it (0x113) when, and only when, the picture they keep is a
+    // new one: the hover code over units and objects, the spell-target cursors
+    // and SetCursor/ResetCursor all go through them. WoWee raised it only for
+    // what the cursor carries; the picture here is settled anew each frame, so
+    // the change is found by comparing it with the last frame's.
+    //
+    // A held cast's start and end already said it where they happened: taking it
+    // sets UnableCast, letting it go the glove (the send). So the picture they
+    // set is what this frame is compared with - only a move on to Cast over an
+    // acceptable place or unit, or on to another hover cursor after the end,
+    // says it again. While held and nothing here drew one (the pointer over a
+    // frame), the kind set last stays.
+    {
+        const int held = gameHandler.isGroundTargeting() ? 1 : gameHandler.isUnitTargeting() ? 2 : 0;
+        if (held != cursorHeldLastFrame) {
+            cursorHeldLastFrame = held;
+            cursorDrawnLastFrame = held != 0 ? cursorTexture(services_.assetManager, services_.window,
+                                                             game::ground_target::kUnableCastCursor)
+                                             : VK_NULL_HANDLE;
+        }
+        if (held != 0 && cursorDrawnThisFrame == VK_NULL_HANDLE) cursorDrawnThisFrame = cursorDrawnLastFrame;
+    }
+    if (cursorDrawnThisFrame != cursorDrawnLastFrame) {
+        cursorDrawnLastFrame = cursorDrawnThisFrame;
+        if (auto& fire = gameHandler.addonEventCallbackRef()) fire("CURSOR_UPDATE", {});
+    }
+    {
+        auto entity = highlightGuid ? gameHandler.getEntityManager().getEntity(highlightGuid)
+                                    : nullptr;
+        const bool highlights =
+            gameHandler.isUiVisible() || addons::storedCVarValue("unitHighlights", "1") != "0";
+        // On whatever the pointer rests on - a unit as well as an object.
+        core::Application::getInstance().setHighlightedGameObject(highlights && entity ? highlightGuid : 0);
     }
 
     // Left-click targeting: only on mouse-up if the mouse didn't drag (camera rotate)
@@ -1552,28 +1971,6 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
         input.isMouseButtonJustPressed(SDL_BUTTON_LEFT) && !input.isMouseButtonPressed(SDL_BUTTON_RIGHT)) {
         leftClickPressPos_ = input.getMousePosition();
         leftClickWasPress_ = true;
-
-        // Light the object being pressed on.
-        //
-        // A game object is used rather than selected, so nothing else says the
-        // press landed on it - a unit has its circle and its frame, and an
-        // object had only the cursor, which does not change when the button
-        // goes down. Lit on the press and dark again on the release, which is
-        // where the real client puts it too.
-        if (auto* camera = services_.renderer ? services_.renderer->getCamera() : nullptr) {
-            if (auto* window = services_.window) {
-                const rendering::Ray pressRay = camera->screenToWorldRay(
-                    leftClickPressPos_.x, leftClickPressPos_.y,
-                    static_cast<float>(window->getWidth()),
-                    static_cast<float>(window->getHeight()));
-                const uint64_t pressed =
-                    ui::pickScene(gameHandler, pressRay, ui::ScenePickParams{}).resolve();
-                auto entity = pressed ? gameHandler.getEntityManager().getEntity(pressed)
-                                      : nullptr;
-                core::Application::getInstance().setPressedGameObject(
-                    entity && entity->getType() == game::ObjectType::GAMEOBJECT ? pressed : 0);
-            }
-        }
     }
 
     // A touch screen has no right button, so interacting is a second tap on
@@ -1581,13 +1978,6 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
     bool tapInteract = false;
 
     // On mouse-up, check if it was a click (not a drag)
-    if (input.isMouseButtonJustReleased(SDL_BUTTON_LEFT)) {
-        // Dark again the moment the button comes up, whatever the release
-        // turns out to mean - a click, a drag that turned the camera, or a
-        // press that ended somewhere else entirely.
-        core::Application::getInstance().setPressedGameObject(0);
-    }
-
     if (leftClickWasPress_ && input.isMouseButtonJustReleased(SDL_BUTTON_LEFT)) {
         leftClickWasPress_ = false;
         glm::vec2 releasePos = input.getMousePosition();
@@ -1605,6 +1995,18 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
                 float screenH = static_cast<float>(window->getHeight());
 
                 rendering::Ray ray = camera->screenToWorldRay(leftClickPressPos_.x, leftClickPressPos_.y, screenW, screenH);
+
+                // With a spell waiting for a place, the click is that place:
+                // the ground under the pointer, whatever unit stands there.
+                if (gameHandler.isGroundTargeting()) {
+                    uint32_t building = 0;
+                    if (auto ground = renderer->pickGround(
+                            ray.origin, ray.direction, kGroundPickDistance,
+                            (gameHandler.worldPickFlags() & game::world_pick::kLiquid) != 0, &building)) {
+                        gameHandler.placeGroundTarget(groundPlaceAt(gameHandler, *ground, building));
+                    }
+                    return;
+                }
 
                 // Use the same authoritative position and forgiving click volume
                 // as right-click for a hooked bobber. Its tiny, partly submerged
@@ -1631,30 +2033,38 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
                     gameHandler, ray, ui::ScenePickParams{});
                 uint64_t closestGuid = pick.resolve();
 
-                // Dropping what the cursor is carrying onto another player
-                // opens a trade with them, which is how a trade begins in WoW
-                // and was reachable here only by typing /trade.
-                // Either cursor again: the item being offered usually comes
-                // from FrameXML's bags now, and asking only the bag window's
-                // meant a drag onto a player did nothing.
-                const bool carrying = inventoryScreen.isHoldingItem() ||
-                                      !frameXmlCursorItem().empty();
-                if (closestGuid != 0 && carrying) {
+                // With a spell waiting for a unit, what is clicked is offered
+                // to it rather than targeted.
+                if (closestGuid != 0 && gameHandler.isUnitTargeting()) {
+                    gameHandler.spellTargetUnit(closestGuid);
+                    return;
+                }
+
+                // What the cursor holds is let go of - or asked about - by a
+                // click on no unit and no object, and the target stays.
+                if (auto* engine = services_.addonManager ? services_.addonManager->getLuaEngine() : nullptr;
+                    engine && engine->worldLeftClickTakenByCursor(closestGuid != 0))
+                    return;
+
+                // An item or money held by the interface's cursor and dropped
+                // on a player: the bag, dead, side and already-trading
+                // refusals, else a trade asked for with it (it goes in as the
+                // window opens) or an item onto the open one; the click then
+                // goes on to the player as any other.
+                if (auto* engine = services_.addonManager ? services_.addonManager->getLuaEngine() : nullptr;
+                    engine && closestGuid != 0)
+                    engine->worldClickDropsCursorOnPlayer(closestGuid);
+
+                // Without FrameXML's bags: the bag window's own held item
+                // dropped onto another player opens a trade with them.
+                if (closestGuid != 0 && inventoryScreen.isHoldingItem()) {
                     auto entity = gameHandler.getEntityManager().getEntity(closestGuid);
                     if (entity && entity->getType() == game::ObjectType::PLAYER) {
                         uint8_t srcBag = 0xFF, srcSlot = 0;
-                        const bool haveSource =
-                            inventoryScreen.isHoldingItem()
-                                ? inventoryScreen.heldItemSource(srcBag, srcSlot)
-                                : frameXmlCursorWireSlot(srcBag, srcSlot);
-                        if (haveSource) {
+                        if (inventoryScreen.heldItemSource(srcBag, srcSlot)) {
                             pendingTradeItem_ = PendingTradeItem{.active = true, .bag = srcBag, .slot = srcSlot};
                             gameHandler.initiateTrade(closestGuid);
-                            // Whichever cursor was carrying it.
-                            if (inventoryScreen.isHoldingItem())
-                                inventoryScreen.releaseHeldItem();
-                            else
-                                frameXmlPutCursorDown();
+                            inventoryScreen.releaseHeldItem();
                             return;
                         }
                     }
@@ -1689,7 +2099,8 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
                     if (picked && picked->getType() == game::ObjectType::GAMEOBJECT) {
                         gameHandler.interactWithGameObject(closestGuid);
                     } else {
-                        gameHandler.setTarget(closestGuid);
+                        gameHandler.clickVoice(closestGuid);
+                        gameHandler.targetUnit(closestGuid);
                     }
                 } else if (addons::storedCVarValue("deselectOnClick", "1") != "0") {
                     // Clicked empty space - deselect current target, unless the
@@ -1712,6 +2123,10 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
     // Record the press position; the action only fires on release for a tap (below),
     // never for a right-drag camera rotate - otherwise turning the view toward a nearby
     // mob would auto-attack it without the player intending to engage.
+    if (input.isMouseButtonJustPressed(SDL_BUTTON_RIGHT)) {
+        LOG_DEBUG("Right-click pressed: imgui wants mouse ", io.WantCaptureMouse, ", interface owns it ",
+                  frameXmlOwnsMouse(), ", left held ", input.isMouseButtonPressed(SDL_BUTTON_LEFT));
+    }
     if (!io.WantCaptureMouse && !frameXmlOwnsMouse() &&
         input.isMouseButtonJustPressed(SDL_BUTTON_RIGHT) && !input.isMouseButtonPressed(SDL_BUTTON_LEFT)) {
         rightClickPressPos_ = input.getMousePosition();
@@ -1722,11 +2137,16 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
     if (tapInteract || (rightClickWasPress_ && input.isMouseButtonJustReleased(SDL_BUTTON_RIGHT))) {
         rightClickWasPress_ = false;
         glm::vec2 rDragDelta = input.getMousePosition() - rightClickPressPos_;
+        LOG_DEBUG("Right-click released at (", input.getMousePosition().x, ", ", input.getMousePosition().y,
+                  ") drag ", glm::length(rDragDelta));
         const float RCLICK_THRESHOLD = clickDragThreshold();
         if (glm::dot(rDragDelta, rDragDelta) >= RCLICK_THRESHOLD * RCLICK_THRESHOLD) {
             // Treated as a camera rotate - do not interact/attack.
             return;
         }
+        // A right click puts a spell waiting for a place down, or turns effect
+        // 81's model a quarter, and does nothing else.
+        if (gameHandler.turnOrCancelGroundTargeting()) return;
         // Fishing bobbers are tiny and partly submerged, so their model bounds can
         // miss a cursor ray that visibly lands on the float. Test the authoritative
         // water position first with a forgiving sphere and reel directly, before
@@ -1757,24 +2177,9 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
             }
         }
 
-        // If a gameobject is already targeted, prioritize interacting with that target
-        // instead of re-picking under cursor (which can hit nearby decorative GOs).
-        // Exclude chair-type GOs (type 7): otherwise any right-click (including the
-        // start of a camera rotate) auto-sits the player whenever a chair is targeted.
-        if (gameHandler.hasTarget()) {
-            auto target = gameHandler.getTarget();
-            if (target && target->getType() == game::ObjectType::GAMEOBJECT) {
-                auto go = std::static_pointer_cast<game::GameObject>(target);
-                auto* goInfo = gameHandler.getCachedGameObjectInfo(go->getEntry());
-                if (!goInfo || goInfo->type != 7) {
-                    LOG_DEBUG("[GO-DIAG] Right-click: re-interacting with targeted GO 0x",
-                                std::hex, target->getGuid(), std::dec);
-                    gameHandler.setTarget(target->getGuid());
-                    gameHandler.interactWithGameObject(target->getGuid());
-                    return;
-                }
-            }
-        }
+        // A targeted object is not used again ahead of the pick: the right
+        // click is whatever is under the pointer, an object there, the ground
+        // (walked to with autoInteract) or nothing.
 
         // If no target or right-clicking in world, try to pick one under cursor
         {
@@ -1806,13 +2211,14 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
                 float screenH = static_cast<float>(window->getHeight());
                 rendering::Ray ray = camera->screenToWorldRay(mousePos.x, mousePos.y, screenW, screenH);
                 // The right-click picker wants a slightly taller, tighter fallback
-                // sphere than the target picker, and must ignore chairs: their wide
-                // sphere is easy to catch while right-drag-rotating the camera, which
-                // sits the player down.
+                // sphere than the target picker. A chair under the cursor is used
+                // like any object - the client sits the player on a bench or a
+                // chair right-clicked (CMSG_GAMEOBJ_USE; the server picks the
+                // seat, turns and seats them). A right-drag that turns the
+                // camera is no click (above), so it sits nobody down.
                 ui::ScenePickParams params;
                 params.unitHitRadius = 1.5f;
                 params.unitHeightOffset = 1.5f;
-                params.skipChairs = true;
 
                 float closestQuestGoT = 1e30f;
                 uint64_t closestQuestGoGuid = 0;
@@ -1856,76 +2262,132 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
                                       : game::ObjectType::UNIT;
                 }
 
+                LOG_DEBUG("Right-click picked 0x", std::hex, closestGuid, std::dec,
+                          closestType == game::ObjectType::GAMEOBJECT ? " (object)" : " (unit or none)");
                 if (closestGuid != 0) {
                     if (closestType == game::ObjectType::GAMEOBJECT) {
                         LOG_DEBUG("[GO-DIAG] Right-click: raypick hit GO 0x",
                                     std::hex, closestGuid, std::dec);
-                        gameHandler.setTarget(closestGuid);
+                        gameHandler.targetUnit(closestGuid);
                         gameHandler.interactWithGameObject(closestGuid);
                         return;
                     }
-                    gameHandler.setTarget(closestGuid);
+                    gameHandler.targetUnit(closestGuid);
+                } else if (!tapInteract) {
+                    // A right click on no object is the ground's or nothing's,
+                    // never the target's: with autoInteract the ground under
+                    // the pointer is walked to, and a click on nothing turns
+                    // the player that way and runs on. Without it the click
+                    // does nothing.
+                    uint32_t building = 0;
+                    if (auto ground = renderer->pickGround(
+                            ray.origin, ray.direction, kGroundPickDistance,
+                            (gameHandler.worldPickFlags() & game::world_pick::kLiquid) != 0, &building)) {
+                        gameHandler.clickToMoveTo(groundPlaceAt(gameHandler, *ground, building).canonical);
+                    } else {
+                        gameHandler.clickToMoveFaceDirection(core::coords::renderToCanonical(ray.direction));
+                    }
+                    return;
                 }
             }
         }
-        if (gameHandler.hasTarget()) {
-            auto target = gameHandler.getTarget();
-            if (target) {
-                if (target->getType() == game::ObjectType::UNIT) {
-                    // Check if unit is dead (health == 0) → loot, otherwise interact/attack
-                    auto unit = std::static_pointer_cast<game::Unit>(target);
-                    if (unit->getHealth() == 0 && unit->getMaxHealth() > 0) {
-                        gameHandler.lootTarget(target->getGuid());
-                    } else {
-                        // Interact with service NPCs; otherwise treat non-interactable living units
-                        // as attackable fallback (covers bad faction-template classification).
-                        auto isSpiritNpc = [&]() -> bool {
-                            constexpr uint32_t NPC_FLAG_SPIRIT_GUIDE = 0x00004000;
-                            constexpr uint32_t NPC_FLAG_SPIRIT_HEALER = 0x00008000;
-                            if (unit->getNpcFlags() & (NPC_FLAG_SPIRIT_GUIDE | NPC_FLAG_SPIRIT_HEALER)) {
-                                return true;
-                            }
-                            std::string name = unit->getName();
-                            std::transform(name.begin(), name.end(), name.begin(),
-                                           [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
-                            return (name.find("spirit healer") != std::string::npos) ||
-                                   (name.find("spirit guide") != std::string::npos);
-                        };
-                        bool allowSpiritInteract = (gameHandler.isPlayerDead() || gameHandler.isPlayerGhost()) && isSpiritNpc();
-                        bool canInteractNpc = unit->isInteractable() || allowSpiritInteract;
-                        bool shouldAttackByFallback = !canInteractNpc;
-                        if (!unit->isHostile() && canInteractNpc) {
-                            gameHandler.interactWithNpc(target->getGuid());
-                        } else if (unit->isHostile() || shouldAttackByFallback) {
-                            // Said once per unit: a creature nobody thinks is
-                            // hostile, attacked because it carries no NPC flags,
-                            // is a talk that never left this client.
-                            if (!unit->isHostile()) {
-                                static std::unordered_set<uint64_t> said;
-                                if (said.insert(target->getGuid()).second) {
-                                    LOG_WARNING("Right-click: ", unit->getName(),
-                                                " is not hostile and has no NPC flags,"
-                                                " so it was attacked rather than spoken to");
-                                }
-                            }
-                            gameHandler.startAutoAttack(target->getGuid());
+        interactWithTarget(gameHandler);
+    }
+}
+
+
+void GameScreen::interactWithTarget(game::GameHandler& gameHandler) {
+    // What a right-click does to what is targeted, and InteractUnit with it.
+    if (gameHandler.hasTarget()) {
+        auto target = gameHandler.getTarget();
+        if (target) {
+            if (target->isUnit()) {
+                using Click = game::unit_pointer::Click;
+                const uint64_t guid = target->getGuid();
+                // With autoInteract each of these walks to it first when it is
+                // out of reach.
+                const bool clickToMove = gameHandler.clickToMoveAllowed();
+                switch (gameHandler.unitClick(guid)) {
+                    case Click::Nothing: break;
+                    case Click::Dead: gameHandler.clickDeadUnit(guid, clickToMove); break;
+                    case Click::Speak: gameHandler.interactWithNpc(guid, clickToMove); break;
+                    case Click::Attack:
+                        if (gameHandler.startAutoAttack(guid)) {
+                            // Then closed in on, or turned to.
+                            gameHandler.clickToMoveAttack(guid);
+                        } else {
+                            gameHandler.clickVoice(guid);
                         }
-                    }
-                } else if (target->getType() == game::ObjectType::GAMEOBJECT) {
-                    // Skip chairs: auto-sit must only happen when the chair is
-                    // under the cursor, never as a side effect of right-click.
-                    auto go = std::static_pointer_cast<game::GameObject>(target);
-                    auto* goInfo = gameHandler.getCachedGameObjectInfo(go->getEntry());
-                    if (!goInfo || goInfo->type != 7) {
-                        gameHandler.interactWithGameObject(target->getGuid());
-                    }
-                } else if (target->getType() == game::ObjectType::PLAYER) {
-                    // Right-click another player could start attack in PvP context
+                        break;
+                    case Click::Voice: gameHandler.clickVoice(guid); break;
+                    // The attack command (0x7000002).
+                    case Click::PetAttack: gameHandler.sendPetAction(0x07000002u, guid); break;
+                }
+            } else if (target->getType() == game::ObjectType::GAMEOBJECT) {
+                // Skip chairs: auto-sit must only happen when the chair is
+                // under the cursor, never as a side effect of right-click.
+                auto go = std::static_pointer_cast<game::GameObject>(target);
+                const auto* goInfo = gameHandler.getCachedGameObjectInfo(go->getEntry());
+                if (game::gameObjectTypeOf(*go, goInfo) != 7) {
+                    gameHandler.interactWithGameObject(target->getGuid());
                 }
             }
         }
     }
 }
 
+
+void GameScreen::pollRtMemory(game::GameHandler& gameHandler) {
+    auto* renderer = services_.renderer;
+    if (!renderer) return;
+    namespace rtm = rendering::rt_memory;
+
+    // The marker, every ten seconds while the tracing runs; taken away when
+    // it stops. A clean exit takes it away too (Application::shutdown).
+    const std::string markerFile = core::getConfigRoot() + "/rt_session.marker";
+    const double now = ImGui::GetTime();
+    if (renderer->rtTracingActive()) {
+        if (now - rtMarkerWrittenAt_ >= 10.0) {
+            rtMarkerWrittenAt_ = now;
+            const auto pm = core::MemoryMonitor::processMemory();
+            core::rt_session::Numbers n;
+            n.availableMB = renderer->memorySnapshot().ramAvailable / rtm::kMiB;
+            n.tracingMB = renderer->rtHeldBytes() / rtm::kMiB;
+            n.privateMB = pm.privateBytes / rtm::kMiB;
+            core::rt_session::write(markerFile, n);
+            rtMarkerPresent_ = true;
+        }
+    } else if (rtMarkerPresent_) {
+        core::rt_session::clear(markerFile);
+        rtMarkerPresent_ = false;
+    }
+
+    const auto refusal = renderer->takeRtMemoryRefusal();
+    if (!refusal) return;
+    if (refusal->switchedOff) {
+        // Off, and saved so: the next start does not try again.
+        if (settingsPanel_.setSettingValue("raytracedlighting", "0")) saveSettings();
+    }
+    bool german = false;
+    if (auto* registry = core::Application::getInstance().getExpansionRegistry();
+        registry && registry->getActive()) {
+        german = registry->getActive()->locale == "deDE";
+    }
+    const std::string text = rtm::message(*refusal, german);
+    // The client's own dialog (StaticPopup), not movable, over the world. Its
+    // buttons the interface's OKAY and CANCEL where it has them.
+    std::string script =
+        "StaticPopupDialogs['WOWEE_RT_MEMORY'] = { text = [==[" + text + "]==], ";
+    if (refusal->switchedOff) {
+        script += "button1 = OKAY, ";
+    } else {
+        script += std::string("button1 = [==[") +
+                  (german ? "Raytracing ausschalten" : "Turn ray tracing off") +
+                  "]==], button2 = CANCEL, OnAccept = function() WoweeSetSetting('raytracedlighting', 0) end, ";
+    }
+    script += "timeout = 0, whileDead = 1, hideOnEscape = 1, showAlert = 1 } "
+              "StaticPopup_Show('WOWEE_RT_MEMORY')";
+    gameHandler.runInterfaceCommand(script);
+}
 
 }} // namespace wowee::ui

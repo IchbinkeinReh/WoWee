@@ -30,20 +30,16 @@ enum M2BlendMode : uint8_t {
     M2_BLEND_ALPHA = 2,       ///< blended by the texture's alpha
     M2_BLEND_ADD = 3,         ///< added to what is behind; black is invisible
     M2_BLEND_ADD_ALPHA = 4,   ///< additive, scaled by alpha where there is one
-    M2_BLEND_MODULATE = 5,
-    M2_BLEND_MODULATE2X = 6,
+    M2_BLEND_MODULATE = 5,    ///< multiplies what is behind (DST_COLOR, ZERO)
+    M2_BLEND_MODULATE2X = 6,  ///< twice that (DST_COLOR, SRC_COLOR)
+    M2_BLEND_ALPHA_ALT = 7,   ///< the 3.3.5a client draws this as plain alpha
 };
 
-/// Back-face culling for solid/cutout foliage with an authored one-sided
-/// material. Do not guess when a material is missing, or when a draw group
-/// contains mirrored/degenerate transforms whose winding can differ. The sky,
-/// transparent effects and other models keep their existing pipelines.
-inline bool m2UseFoliageCull(bool enabled, bool foliage, bool sky,
-                             bool hasAuthoredMaterial, bool windingPreserved,
-                             uint16_t materialFlags, uint16_t blendMode) {
-    constexpr uint16_t kTwoSided = 0x04;
-    return enabled && foliage && !sky && hasAuthoredMaterial && windingPreserved &&
-           !(materialFlags & kTwoSided) && blendMode <= M2_BLEND_ALPHA_KEY;
+/// True for the modes that multiply the framebuffer rather than covering it.
+/// Their factors ignore alpha, and white (Mod) or mid-grey (Mod2x) is the
+/// colour that leaves the scene unchanged.
+inline bool m2BlendIsModulate(uint8_t blendMode) {
+    return blendMode == M2_BLEND_MODULATE || blendMode == M2_BLEND_MODULATE2X;
 }
 
 /// True when the mode adds to the framebuffer rather than covering it.
@@ -78,23 +74,16 @@ inline bool m2BlendIsAdditive(uint8_t blendMode) {
 /// Safe to lean on, because hasAlpha is measured rather than guessed:
 /// BLPImage::hasTransparency walks level 0 and, for DXT1, counts a block only
 /// when it is in punch-through mode and a texel actually selects index 3.
-inline bool m2BatchNeedsAlphaTest(uint8_t blendMode, bool hasAlpha) {
-    if (blendMode == M2_BLEND_ALPHA_KEY) return hasAlpha;
-    if (m2BlendIsAdditive(blendMode)) return false;
-    return blendMode >= M2_BLEND_ALPHA && !hasAlpha;
-}
-
-/// Should this batch have its black keyed out?
 ///
-/// The key discards every texel darker than a threshold, and exists so a card
-/// authored with a black backing can be drawn opaquely without the backing
-/// showing. An additive batch has no such problem - black adds nothing - and
-/// the key actively destroys it: a glow card is a radial gradient from black
-/// to white, so discarding everything below the threshold turns a soft falloff
-/// into a hard-edged disc. Orgrimmar's bonfires used a threshold of 0.7 on
-/// exactly such a card.
-inline bool m2BatchWantsColorKey(uint8_t blendMode, bool textureIsKeyed) {
-    return textureIsKeyed && !m2BlendIsAdditive(blendMode);
+/// The 3.3.5a client settles it by blend mode alone: alpha key is tested at
+/// 224/255, every blended mode only loses what is fully transparent, and opaque
+/// is never tested. A blended batch without alpha is blended - by an alpha of
+/// 1, which is opaque - rather than cut out. hasAlpha is kept for the callers;
+/// an alpha-key texture with none passes the test everywhere, so the answer is
+/// the same either way.
+inline bool m2BatchNeedsAlphaTest(uint8_t blendMode, bool hasAlpha) {
+    (void)hasAlpha;
+    return blendMode == M2_BLEND_ALPHA_KEY;
 }
 
 }  // namespace wowee::rendering

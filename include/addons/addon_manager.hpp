@@ -2,6 +2,7 @@
 
 #include "addons/lua_engine.hpp"
 #include "addons/toc_parser.hpp"
+#include "game/world_packets.hpp"
 #include <memory>
 #include <set>
 #include <string>
@@ -18,6 +19,14 @@ public:
     bool initialize(game::GameHandler* gameHandler, const LuaServices& services = {});
     void scanAddons(const std::string& addonsPath);
     void loadAllAddons();
+    /// The keys (UPDATE_BINDINGS) and the macros (UPDATE_MACROS, once for the
+    /// account's and once for the character's) as the client's interface load
+    /// takes them: right after VARIABLES_LOADED, before the chat cache.
+    void readBindingsAndMacros();
+    /// The character's chat cache read in and its colours told to the
+    /// interface: after the addons and VARIABLES_LOADED, right after
+    /// UPDATE_CHAT_WINDOWS, as the client's interface load runs it last.
+    void readChatCache();
     /// Parse an XML file, build what it declares, and follow its includes and
     /// scripts. depth guards against a file that includes itself.
     bool loadXmlFile(const std::string& path, int depth);
@@ -43,10 +52,24 @@ public:
 
 
     void fireEvent(const std::string& event, const std::vector<std::string>& args = {});
+    /// An event whose arguments keep their Lua types. COMBAT_TEXT_UPDATE's do:
+    /// its payload is compared by the interface (`arg3 > 0`), and Lua 5.1
+    /// raises on a string meeting a number there rather than coercing, so the
+    /// amounts have to go out as the numbers the client's %d pushed.
+    void fireEventValues(const std::string& event, const std::vector<game::combat_log::Arg>& args);
+    /// A combat log entry announced: COMBAT_LOG_EVENT when a filter took it,
+    /// then COMBAT_LOG_EVENT_UNFILTERED.
+    void fireCombatLogEvent(const std::vector<game::combat_log::Arg>& args, bool filtered);
     void update(float deltaTime);
     void shutdown();
+    /// Every stored CVar acted on again, as loadAllAddons does once the
+    /// interface is up: for the camera, model renderers and minimap that a
+    /// renderer rebuilt after a lost Vulkan device made afresh.
+    void reapplyStoredCVars();
 
     [[nodiscard]] const std::vector<TocFile>& getAddons() const { return addons_; }
+    /// The player's own, those on demand too, in the order of their list.
+    [[nodiscard]] std::vector<const TocFile*> listedAddons() const;
     /// The addons that wait to be asked for. Half the interface's own panels
     /// are here - the talent tree, the achievements, the macro editor - and
     /// each is loaded whole or not at all, so one of them raising during load
@@ -58,19 +81,51 @@ public:
     /// directory on a case-sensitive filesystem is blizzard_talentui.
     bool loadAddOnByName(const std::string& name, std::string& reason);
     [[nodiscard]] bool isAddOnLoadedByName(const std::string& name) const;
+    [[nodiscard]] bool isAddOnFinishedByName(const std::string& name) const;
+    /// Why LoadAddOn would not load it, "" where it would (addon_load.hpp).
+    [[nodiscard]] std::string addOnRefusal(const std::string& name);
     LuaEngine* getLuaEngine() { return &luaEngine_; }
     [[nodiscard]] bool isInitialized() const { return luaEngine_.isInitialized(); }
 
-    // Per-addon enable/disable (persisted). Disabled addons are skipped by
-    // loadAllAddons; changes take effect on the next load (world enter or /reload).
+    // Per-addon enable/disable. Disabled addons are skipped by loadAllAddons;
+    // changes take effect on the next load (world enter or /reload).
+    //
+    // A change is held in memory until the interface is torn down, as the
+    // client's EnableAddOn and DisableAddOn are: AddOns.txt is written, which
+    // only the world UI's teardown calls, and ResetDisabledAddOns reads it back
+    // over the pending list.
     [[nodiscard]] bool isAddonEnabled(const std::string& addonName) const;
+    /// Banned by the server's SMSG_ADDON_INFO (D5).
+    [[nodiscard]] bool isAddonBanned(const std::string& addonName) const;
+    /// The addons for CMSG_AUTH_SESSION's addon block.
+    [[nodiscard]] std::vector<game::AuthSessionPacket::Addon> authSessionAddons() const;
+    /// Write each url SMSG_ADDON_INFO sent beside its addon.
+    void saveAddonUrls() const;
     void setAddonEnabled(const std::string& addonName, bool enabled);
+    /// Write the pending enable state now.
+    void saveAddonEnabledState() const { saveEnabledState(); }
+    /// Throw away unsaved changes by reading the saved state back.
+    void resetAddonEnabledState();
     // True once any addon has been loaded this session (so the UI can note that a
     // toggle only applies after the next reload).
     [[nodiscard]] bool addonsLoaded() const { return addonsLoaded_; }
 
     void saveAllSavedVariables();
     void setCharacterName(const std::string& name) { characterName_ = name; }
+    /// The account and realm the installed client's WTF files are named by,
+    /// for its AddOns.txt (drop-in mode; readClientAddOnsTxt).
+    void setClientIdentity(const std::string& account, const std::string& realm);
+    /// Whether this addon came from the installed client's Interface\AddOns
+    /// (drop-in mode: the player's own addons).
+    [[nodiscard]] bool isClientAddon(const std::string& basePath) const;
+    /// Where this character's chat colour table is kept, the COLORS section
+    /// of the client's chat-cache.txt. Empty before a character is known.
+    [[nodiscard]] std::string chatCachePath() const;
+    [[nodiscard]] std::string layoutCachePath() const;
+    [[nodiscard]] std::string characterBindingsPath() const;
+    /// Where the globals RegisterForSave and RegisterForSavePerCharacter name
+    /// are kept: the account's SavedVariables.lua and the character's.
+    [[nodiscard]] std::string blizzardSavedVariablesPath(bool perCharacter) const;
 
     /// Take the interface down, leaving a live but empty Lua state.
     ///
@@ -93,7 +148,8 @@ private:
     std::vector<TocFile> addons_;
     /// Declared LoadOnDemand: known, listed, and not run until asked for.
     std::vector<TocFile> lodAddons_;
-    std::set<std::string> lodLoaded_;
+    /// Loaded, and those of them whose files have all run (+0x18, +0x19).
+    std::set<std::string> loadedAddons_, finishedAddons_;
     game::GameHandler* gameHandler_ = nullptr;
     LuaServices luaServices_;
     std::string addonsPath_;
@@ -105,12 +161,25 @@ private:
     [[nodiscard]] std::vector<std::string> deferredAddonGlobals() const;
 
     bool loadAddon(const TocFile& addon);
-    [[nodiscard]] std::string getSavedVariablesPath(const TocFile& addon) const;
-    [[nodiscard]] std::string getSavedVariablesPerCharacterPath(const TocFile& addon) const;
+    struct LoadWorld;
+    /// The .toc of an addon, in any case of its name.
+    [[nodiscard]] const TocFile* findAddon(const std::string& name) const;
+    [[nodiscard]] std::string savedVariablesPath(const TocFile& addon, bool perCharacter) const;
     std::string characterName_;
 
     // addonName -> enabled. Absent means enabled (default on).
     std::unordered_map<std::string, bool> addonEnabled_;
+    // Drop-in mode: the installed client's Interface\AddOns (empty otherwise),
+    // and its AddOns.txt for this character, read only (readClientAddOnsTxt).
+    std::string clientAddonsRoot_;
+    std::string clientAccount_;
+    std::string clientRealm_;
+    std::unordered_map<std::string, bool> clientEnabled_;
+    void readClientAddOnsTxt();
+    /// What an addon saved elsewhere into AddOnsSaved (client_saved_variables.hpp): drop-in mode,
+    /// the client's WTF of one of the player's own addons; else from beside the addon.
+    void copySavedVariables(const TocFile& addon);
+    bool loggedNoWtfAccount_ = false;
     std::string frameXmlDir_;
     /// The same directory as it is actually spelled on disk.
     ///

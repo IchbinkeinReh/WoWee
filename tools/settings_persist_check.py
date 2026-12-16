@@ -46,6 +46,13 @@ EXPECTED = {
     # Not stored: it is whatever the settings it covers currently amount to,
     # worked out by updateGraphicsPresetFromCurrentSettings on load.
     "graphicspreset": "derived from the settings it covers",
+    # Not stored on purpose: a Debug Graphics view lasts for the session. Saved,
+    # the "Probe light ratio" view came back at the next start and was taken
+    # for a grey, fogged night.
+    "dbgview": "a debug view lasts for the session",
+    # The volumetric light's debug view (U23), the same: the light alone over
+    # black, for the session it is picked in.
+    "dbgvlonly": "a debug view lasts for the session",
 }
 
 
@@ -98,7 +105,7 @@ def chatAliases():
     there was until the speech-bubble rows arrived under names of their own.
     """
     out = {}
-    for m in re.finditer(r'\b\w+&\s+(\w+)\s*=\s*settings\.(\w+)\s*;', CHAT_PANEL.read_text()):
+    for m in re.finditer(r'\b\w+&\s+(\w+)\s*=\s*settings\.(\w+)\s*;', CHAT_PANEL.read_text(encoding="utf-8")):
         out[m.group(2)] = m.group(1)
     return out
 
@@ -108,9 +115,9 @@ def mentions(where, member):
 
 
 def main():
-    schema = SCHEMA.read_text()
-    panel = PANEL.read_text()
-    persist = PERSIST.read_text()
+    schema = SCHEMA.read_text(encoding="utf-8")
+    panel = PANEL.read_text(encoding="utf-8")
+    persist = PERSIST.read_text(encoding="utf-8")
 
     keys = schema_keys(schema)
     if not keys:

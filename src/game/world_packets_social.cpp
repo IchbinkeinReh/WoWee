@@ -1,4 +1,5 @@
 #include "game/world_packets.hpp"
+#include "game/visible_item_fields.hpp"   // visibleItemEntryField
 #include "game/packed_time.hpp"
 #include "game/packet_parsers.hpp"
 #include "game/opcodes.hpp"
@@ -53,25 +54,36 @@ bool decodeAddonChatPayload(const MessageChatData& data,
     prefix.clear();
     payload.clear();
 
+    // A line in the addon language (-1) and no other is addon traffic. Its text
+    // is split at the first tab - the prefix before it, the message after; with
+    // no tab the whole text is the prefix and the message is empty. A tab in a
+    // line of a spoken language is chat.
+    if (data.language != ChatLanguage::ADDON) return false;
     const size_t separator = data.message.find('\t');
-    const bool hasEnvelope = separator != std::string::npos &&
-                             separator > 0 && separator <= 16 &&
-                             data.message.substr(0, separator).find(' ') == std::string::npos;
-    const bool supportsLegacyEnvelope =
-        data.type != ChatType::SAY && data.type != ChatType::YELL &&
-        data.type != ChatType::EMOTE && data.type != ChatType::TEXT_EMOTE &&
-        data.type != ChatType::MONSTER_SAY && data.type != ChatType::MONSTER_YELL;
-    if (data.language != ChatLanguage::ADDON &&
-        (!supportsLegacyEnvelope || !hasEnvelope)) return false;
-
-    if (hasEnvelope) {
-        prefix = data.message.substr(0, separator);
-        payload = data.message.substr(separator + 1);
+    if (separator == std::string::npos) {
+        prefix = data.message;
+        return true;
     }
+    prefix = data.message.substr(0, separator);
+    payload = data.message.substr(separator + 1);
     return true;
 }
 
-bool MessageChatParser::parse(network::Packet& packet, MessageChatData& data) {
+const char* addonChatDistribution(ChatType type) {
+    // The client's switch on the chat type for CHAT_MSG_ADDON's third value.
+    switch (type) {
+        case ChatType::PARTY: return "PARTY";
+        case ChatType::RAID: return "RAID";
+        case ChatType::GUILD: return "GUILD";
+        case ChatType::WHISPER:
+        case ChatType::WHISPER_FOREIGN:
+        case ChatType::BATTLENET: return "WHISPER";
+        case ChatType::BATTLEGROUND: return "BATTLEGROUND";
+        default: return "UNKNOWN";
+    }
+}
+
+bool MessageChatParser::parse(network::Packet& packet, MessageChatData& data, bool tbcLayout) {
     // SMSG_MESSAGECHAT format (WoW 3.3.5a):
     // uint8 type
     // uint32 language
@@ -98,8 +110,8 @@ bool MessageChatParser::parse(network::Packet& packet, MessageChatData& data) {
     // Read sender GUID
     data.senderGuid = packet.readUInt64();
 
-    // Read unknown field
-    packet.readUInt32();
+    // The dword after the guid, which a spam report sends back.
+    data.senderFlags = packet.readUInt32();
 
     // Type-specific data
     // WoW 3.3.5 SMSG_MESSAGECHAT format: after senderGuid+unk, most types
@@ -111,24 +123,22 @@ bool MessageChatParser::parse(network::Packet& packet, MessageChatData& data) {
         case ChatType::MONSTER_WHISPER:
         case ChatType::MONSTER_PARTY:
         case ChatType::RAID_BOSS_EMOTE:
-        case ChatType::RAID_BOSS_WHISPER: {
+        case ChatType::RAID_BOSS_WHISPER:
+        case ChatType::BATTLENET: {
             // Length-prefixed, bounds-checked against the packet, terminator stripped.
             packet.readSizedString(data.senderName);
             // Read receiver GUID (NamedGuid: guid + optional name for non-player targets)
             data.receiverGuid = packet.readUInt64();
-            if (data.receiverGuid != 0) {
-                // WoW GUID type encoding: bits 48-63 identify entity type.
-                // Players have highGuid=0x0000. Pets use 0xF040 (active pet) or
-                // 0xF014 (creature treated as pet). Mask 0xF0FF isolates the type
-                // nibbles while ignoring the server-specific middle bits.
-                constexpr uint16_t kGuidTypeMask   = 0xF0FF;
-                constexpr uint16_t kGuidTypePet     = 0xF040;
-                constexpr uint16_t kGuidTypeVehicle = 0xF014;
-                uint16_t highGuid = static_cast<uint16_t>(data.receiverGuid >> 48);
-                bool isPlayer = (highGuid == 0x0000);
-                bool isPet = ((highGuid & kGuidTypeMask) == kGuidTypePet) ||
-                             ((highGuid & kGuidTypeMask) == kGuidTypeVehicle);
-                if (!isPlayer && !isPet) {
+            {
+                // The receiver's name follows for a guid that is not a player's
+                // ((hi & 0xF0000000) != 0, or low 0 with hi & 0xF07FFFFF 0) and
+                // not a pet's ((hi & 0xF0F00000) == 0xF0400000).
+                const uint32_t hi = static_cast<uint32_t>(data.receiverGuid >> 32);
+                const uint32_t lo = static_cast<uint32_t>(data.receiverGuid);
+                const bool named = data.receiverGuid != 0 &&
+                                   ((hi & 0xF0000000u) != 0 || (lo == 0 && (hi & 0xF07FFFFFu) == 0)) &&
+                                   (hi & 0xF0F00000u) != 0xF0400000u;
+                if (named) {
                     // The receiver's name, which an NPC's $n is filled from.
                     // Bounds-checked: a length past the end walked the read
                     // position off the buffer, and the message length below
@@ -172,10 +182,38 @@ bool MessageChatParser::parse(network::Packet& packet, MessageChatData& data) {
 
         case ChatType::BG_SYSTEM_NEUTRAL:
         case ChatType::BG_SYSTEM_ALLIANCE:
-        case ChatType::BG_SYSTEM_HORDE:
-            // BG/Arena system messages - no sender GUID or name field, just message.
-            // Reclassify as SYSTEM for consistent display.
-            data.type = ChatType::SYSTEM;
+        case ChatType::BG_SYSTEM_HORDE: {
+            if (tbcLayout) {
+                // As it was read for 2.4.3, which this does not touch.
+                data.type = ChatType::SYSTEM;
+                break;
+            }
+            // The target's guid, and its name after it when it is not a
+            // player's. Read as nothing, the guid was taken for the message
+            // length and every battleground announcement came out empty; and
+            // they keep their own type, CHAT_MSG_BG_SYSTEM_*, in their own
+            // colours, rather than passing as system lines.
+            data.receiverGuid = packet.readUInt64();
+            const uint32_t hi = static_cast<uint32_t>(data.receiverGuid >> 32);
+            const uint32_t lo = static_cast<uint32_t>(data.receiverGuid);
+            if (data.receiverGuid != 0 &&
+                ((hi & 0xF0000000u) != 0 || (lo == 0 && (hi & 0xF07FFFFFu) == 0))) {
+                if (!packet.readSizedString(data.receiverName)) return false;
+            }
+            break;
+        }
+
+        case ChatType::WHISPER_FOREIGN:
+            if (tbcLayout) {
+                data.receiverGuid = packet.readUInt64();
+                break;
+            }
+            // The sender's name, then the receiver - and from there on it is a
+            // whisper.
+            if (!packet.readSizedString(data.senderName)) return false;
+            data.receiverGuid = packet.readUInt64();
+            data.type = ChatType::WHISPER;
+            data.foreignWhisper = true;
             break;
 
         default:
@@ -235,6 +273,20 @@ bool MessageChatParser::parse(network::Packet& packet, MessageChatData& data) {
     return true;
 }
 
+bool gmChatCarriesSenderName(uint8_t type) {
+    switch (static_cast<ChatType>(type)) {
+        case ChatType::MONSTER_SAY: case ChatType::MONSTER_PARTY: case ChatType::MONSTER_YELL:
+        case ChatType::MONSTER_WHISPER: case ChatType::MONSTER_EMOTE:
+        case ChatType::RAID_BOSS_EMOTE: case ChatType::RAID_BOSS_WHISPER: case ChatType::BATTLENET:
+        case ChatType::WHISPER_FOREIGN:
+        case ChatType::BG_SYSTEM_NEUTRAL: case ChatType::BG_SYSTEM_ALLIANCE: case ChatType::BG_SYSTEM_HORDE:
+        case ChatType::ACHIEVEMENT: case ChatType::GUILD_ACHIEVEMENT:
+            return false;
+        default:
+            return true;
+    }
+}
+
 const char* getChatTypeString(ChatType type) {
     switch (type) {
         case ChatType::SYSTEM: return "SYSTEM";
@@ -286,7 +338,10 @@ const char* getChatTypeString(ChatType type) {
         case ChatType::RESTRICTED: return "RESTRICTED";
         case ChatType::ACHIEVEMENT: return "ACHIEVEMENT";
         case ChatType::GUILD_ACHIEVEMENT: return "GUILD_ACHIEVEMENT";
+        case ChatType::BATTLENET: return "BATTLENET";
+        case ChatType::ARENA_POINTS: return "ARENA_POINTS";
         case ChatType::PARTY_LEADER: return "PARTY_LEADER";
+        case ChatType::TARGETICONS: return "TARGETICONS";
         default: return "UNKNOWN";
     }
 }
@@ -337,20 +392,30 @@ bool TextEmoteParser::parse(network::Packet& packet, TextEmoteData& data, bool l
 // Channel System
 // ============================================================
 
-network::Packet JoinChannelPacket::build(const std::string& channelName, const std::string& password) {
+network::Packet JoinChannelPacket::build(const std::string& channelName, const std::string& password,
+                                         uint32_t channelId, uint8_t byClient, uint8_t byPlayer) {
     network::Packet packet(wireOpcode(Opcode::CMSG_JOIN_CHANNEL));
-    packet.writeUInt32(0);  // channelId (unused)
-    packet.writeUInt8(0);   // hasVoice
-    packet.writeUInt8(0);   // joinedByZone
+    // The id is what makes the server treat the name as its zone channel; a
+    // zero joins a channel of the player's own by that name, which is how
+    // "General" sent as text made a private channel called General.
+    //
+    // Then the two join bytes, in that order: the client's own joins send 1
+    // and 0 and an
+    // asked-for one sends 0 and the interface's fourth argument, which the
+    // installed tree always spells 1. This wrote 0 for the second of them
+    // whoever asked.
+    packet.writeUInt32(channelId);
+    packet.writeUInt8(byClient);
+    packet.writeUInt8(byPlayer);
     packet.writeString(channelName);
     packet.writeString(password);
     LOG_DEBUG("Built CMSG_JOIN_CHANNEL: channel=", channelName);
     return packet;
 }
 
-network::Packet LeaveChannelPacket::build(const std::string& channelName) {
+network::Packet LeaveChannelPacket::build(const std::string& channelName, uint32_t channelId) {
     network::Packet packet(wireOpcode(Opcode::CMSG_LEAVE_CHANNEL));
-    packet.writeUInt32(0);  // channelId (unused)
+    packet.writeUInt32(channelId);
     packet.writeString(channelName);
     LOG_DEBUG("Built CMSG_LEAVE_CHANNEL: channel=", channelName);
     return packet;
@@ -364,10 +429,44 @@ bool ChannelNotifyParser::parse(network::Packet& packet, ChannelNotifyData& data
     }
     data.notifyType = static_cast<ChannelNotifyType>(packet.readUInt8());
     data.channelName = packet.readString();
-    // Some notification types have additional fields (guid, etc.)
-    bytesLeft = packet.getRemainingSize();
-    if (bytesLeft >= 8) {
-        data.senderGuid = packet.readUInt64();
+    // What follows the name depends on the type, as the client reads it. It
+    // used to be "a guid if eight bytes are left", which took YOU_JOINED's
+    // flags, channel id and instance for a guid and lost all three - and the
+    // channel id is what says which zone channel was joined.
+    const auto has = [&](size_t n) { return packet.hasRemaining(n); };
+    const auto guid = [&](uint64_t& out) { if (has(8)) out = packet.readUInt64(); };
+    switch (static_cast<uint8_t>(data.notifyType)) {
+        case 0x02:  // YOU_JOINED: flags, id, instance
+            if (has(1)) data.channelFlags = packet.readUInt8();
+            if (has(4)) data.zoneChannelId = packet.readUInt32();
+            if (has(4)) data.instanceId = packet.readUInt32();
+            break;
+        case 0x03:  // YOU_LEFT: id, constant
+            if (has(4)) data.zoneChannelId = packet.readUInt32();
+            if (has(1)) data.constant = packet.readUInt8() != 0;
+            break;
+        case 0x00: case 0x01:  // PLAYER_JOINED, PLAYER_LEFT
+        case 0x07: case 0x08:  // PASSWORD_CHANGED, OWNER_CHANGED
+        case 0x0D: case 0x0E: case 0x0F: case 0x10:  // announcements, moderation
+        case 0x17: case 0x18:  // PLAYER_ALREADY_MEMBER, INVITE
+        case 0x22: case 0x23: case 0x24:  // voice
+            guid(data.senderGuid);
+            break;
+        case 0x0C:  // MODE_CHANGE: who, old flags, new flags
+            guid(data.senderGuid);
+            // The flags before and after.
+            if (has(1)) data.oldMemberFlags = packet.readUInt8();
+            if (has(1)) data.newMemberFlags = packet.readUInt8();
+            break;
+        case 0x12: case 0x14: case 0x15:  // PLAYER_KICKED, PLAYER_BANNED, PLAYER_UNBANNED
+            guid(data.senderGuid);
+            guid(data.targetGuid);
+            break;
+        case 0x09: case 0x0B: case 0x16: case 0x1D: case 0x1E:  // named players
+            if (has(1)) data.playerName = packet.readString();
+            break;
+        default:
+            break;
     }
     return true;
 }
@@ -390,13 +489,60 @@ network::Packet SetActiveMoverPacket::build(uint64_t guid) {
     return packet;
 }
 
+network::Packet VehiclePackets::requestExit() {
+    return network::Packet(wireOpcode(Opcode::CMSG_REQUEST_VEHICLE_EXIT));
+}
+
+network::Packet VehiclePackets::requestPrevSeat() {
+    return network::Packet(wireOpcode(Opcode::CMSG_REQUEST_VEHICLE_PREV_SEAT));
+}
+
+network::Packet VehiclePackets::requestNextSeat() {
+    return network::Packet(wireOpcode(Opcode::CMSG_REQUEST_VEHICLE_NEXT_SEAT));
+}
+
+network::Packet VehiclePackets::requestSwitchSeat(uint64_t vehicleGuid, uint8_t seat) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_REQUEST_VEHICLE_SWITCH_SEAT));
+    packet.writePackedGuid(vehicleGuid);
+    packet.writeUInt8(seat);
+    return packet;
+}
+
+network::Packet VehiclePackets::ejectPassenger(uint64_t passengerGuid) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_CONTROLLER_EJECT_PASSENGER));
+    packet.writeUInt64(passengerGuid);
+    return packet;
+}
+
+network::Packet VehiclePackets::changeSeatsOnControlledVehicle(uint64_t moverGuid, const MovementInfo& wire,
+                                                               uint64_t vehicleGuid, uint8_t seat) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_CHANGE_SEATS_ON_CONTROLLED_VEHICLE));
+    packet.writePackedGuid(moverGuid);
+    MovementPacket::writeMovementPayload(packet, wire);
+    packet.writePackedGuid(vehicleGuid);
+    packet.writeUInt8(seat);
+    return packet;
+}
+
+network::Packet VehiclePackets::dismissControlledVehicle(uint64_t moverGuid, const MovementInfo& wire) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_DISMISS_CONTROLLED_VEHICLE));
+    packet.writePackedGuid(moverGuid);
+    MovementPacket::writeMovementPayload(packet, wire);
+    return packet;
+}
+
+network::Packet VehiclePackets::farSight(bool on) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_FAR_SIGHT));
+    packet.writeUInt8(on ? 1 : 0);
+    return packet;
+}
+
 network::Packet InspectPacket::build(uint64_t targetGuid) {
     network::Packet packet(wireOpcode(Opcode::CMSG_INSPECT));
-    if (isActiveExpansion("classic") || isActiveExpansion("tbc") || isActiveExpansion("turtle")) {
-        packet.writeUInt64(targetGuid);
-    } else {
-        packet.writePackedGuid(targetGuid);
-    }
+    // A full uint64 in every version: the client's NotifyInspect writes the guid (8
+    // bytes), and the realm reads 8 - a packed guid left CMSG_INSPECT
+    // unanswered (T551/T552).
+    packet.writeUInt64(targetGuid);
     LOG_DEBUG("Built CMSG_INSPECT: target=0x", std::hex, targetGuid, std::dec);
     return packet;
 }
@@ -459,24 +605,42 @@ bool PlayedTimeParser::parse(network::Packet& packet, PlayedTimeData& data) {
     return true;
 }
 
-network::Packet WhoPacket::build(uint32_t minLevel, uint32_t maxLevel,
-                                 const std::string& playerName,
-                                 const std::string& guildName,
-                                 uint32_t raceMask, uint32_t classMask,
-                                 uint32_t zones) {
+network::Packet WhoPacket::build(const who_filter::Request& r) {
     network::Packet packet(wireOpcode(Opcode::CMSG_WHO));
-    packet.writeUInt32(minLevel);
-    packet.writeUInt32(maxLevel);
-    packet.writeString(playerName);
-    packet.writeString(guildName);
-    packet.writeUInt32(raceMask);
-    packet.writeUInt32(classMask);
-    packet.writeUInt32(zones);    // Number of zone IDs (0 = no zone filter)
-    // Zone ID array would go here if zones > 0
-    packet.writeUInt32(0);        // stringCount (number of search strings)
-    // String array would go here if stringCount > 0
-    LOG_DEBUG("Built CMSG_WHO: player=", playerName);
+    packet.writeUInt32(r.minLevel);
+    packet.writeUInt32(r.maxLevel);
+    packet.writeString(r.name);
+    packet.writeString(r.guild);
+    packet.writeUInt32(r.raceMask);
+    packet.writeUInt32(r.classMask);
+    packet.writeUInt32(static_cast<uint32_t>(r.zones.size()));
+    for (uint32_t zone : r.zones) packet.writeUInt32(zone);
+    packet.writeUInt32(static_cast<uint32_t>(r.strings.size()));
+    for (const auto& s : r.strings) packet.writeString(s);
+    LOG_DEBUG("Built CMSG_WHO: levels ", r.minLevel, "-", r.maxLevel, " name=", r.name);
     return packet;
+}
+
+bool WhoResultParser::parse(network::Packet& packet, bool hasGender, std::vector<WhoEntry>& rows,
+                            uint32_t& displayCount, uint32_t& onlineCount) {
+    rows.clear();
+    if (!packet.hasRemaining(8)) return false;
+    displayCount = packet.readUInt32();
+    onlineCount = packet.readUInt32();
+    for (uint32_t i = 0; i < displayCount; ++i) {
+        if (!packet.hasRemaining(1)) return false;
+        WhoEntry e;
+        e.name = packet.readString();
+        e.guildName = packet.readString();
+        if (!packet.hasRemaining(hasGender ? 17 : 16)) return false;
+        e.level = packet.readUInt32();
+        e.classId = packet.readUInt32();
+        e.raceId = packet.readUInt32();
+        if (hasGender) e.gender = packet.readUInt8();
+        e.zoneId = packet.readUInt32();
+        if (rows.size() < kMaxRows) rows.push_back(std::move(e));
+    }
+    return true;
 }
 
 // ============================================================
@@ -558,16 +722,37 @@ network::Packet DelIgnorePacket::build(uint64_t ignoreGuid) {
     return packet;
 }
 
-network::Packet ComplainPacket::build(uint64_t targetGuid, const std::string& reason) {
+// The name goes out as the client writes it: one string, nothing in front of
+// it.
+network::Packet AddVoiceIgnorePacket::build(const std::string& playerName) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_ADD_VOICE_IGNORE));
+    packet.writeString(playerName);
+    LOG_DEBUG("Built CMSG_ADD_VOICE_IGNORE: player=", playerName);
+    return packet;
+}
+
+// And the GUID as a pair of dwords, which is how the client's mute array holds
+// it.
+network::Packet DelVoiceIgnorePacket::build(uint64_t muteGuid) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_DEL_VOICE_IGNORE));
+    packet.writeUInt64(muteGuid);
+    LOG_DEBUG("Built CMSG_DEL_VOICE_IGNORE: guid=0x", std::hex, muteGuid, std::dec);
+    return packet;
+}
+
+network::Packet ComplainPacket::build(uint64_t targetGuid, uint32_t senderFlags, uint32_t chatType,
+                                      uint32_t zoneChannelId, uint32_t ageSeconds, const std::string& description) {
+    // 1 (a chat line), the sender, the record's +0x08, +0x17ac (type), +0x17b0
+    // (channel), now less +0x17b8 (age), +0x3c (description).
     network::Packet packet(wireOpcode(Opcode::CMSG_COMPLAIN));
-    packet.writeUInt8(1);               // complaintType: 1 = spam
+    packet.writeUInt8(1);
     packet.writeUInt64(targetGuid);
-    packet.writeUInt32(0);              // unk
-    packet.writeUInt32(0);              // messageType
-    packet.writeUInt32(0);              // channelId
-    packet.writeUInt32(static_cast<uint32_t>(time(nullptr))); // timestamp
-    packet.writeString(reason);
-    LOG_DEBUG("Built CMSG_COMPLAIN: target=0x", std::hex, targetGuid, std::dec, " reason=", reason);
+    packet.writeUInt32(senderFlags);
+    packet.writeUInt32(chatType);
+    packet.writeUInt32(zoneChannelId);
+    packet.writeUInt32(ageSeconds);
+    packet.writeString(description);
+    LOG_DEBUG("Built CMSG_COMPLAIN: target=0x", std::hex, targetGuid, std::dec, " type=", chatType);
     return packet;
 }
 
@@ -611,15 +796,22 @@ network::Packet StandStateChangePacket::build(uint8_t state) {
     return packet;
 }
 
+network::Packet SetSheathedPacket::build(uint32_t sheathState) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_SET_SHEATHED));
+    packet.writeUInt32(sheathState);
+    return packet;
+}
+
 // ============================================================
 // Action Bar
 // ============================================================
 
 network::Packet SetActionButtonPacket::build(uint8_t button, uint8_t type, uint32_t id, bool isClassic) {
     // Classic/Turtle (1.12): uint8 button + uint16 id + uint8 type + uint8 misc(0)
-    //   type encoding: 0=spell, 1=item, 64=macro
+    //   type encoding: 0=spell, 1=item, 64=macro, 65=character's macro
     // TBC/WotLK:       uint8 button + uint32 packed (type<<24 | id)
-    //   type encoding: 0x00=spell, 0x80=item, 0x40=macro
+    //   type encoding: 0x00=spell, 0x80=item, 0x40=macro, whose id has the
+    //   bit over the 24 for one of the character's
     //   packed=0 means clear the slot
     network::Packet packet(wireOpcode(Opcode::CMSG_SET_ACTION_BUTTON));
     packet.writeUInt8(button);
@@ -628,7 +820,7 @@ network::Packet SetActionButtonPacket::build(uint8_t button, uint8_t type, uint3
         // Map ActionBarSlot::Type (0=EMPTY,1=SPELL,2=ITEM,3=MACRO) → classic type byte
         uint8_t classicType = 0; // 0 = spell
         if (type == 2 /* ITEM */)  classicType = 1;
-        if (type == 3 /* MACRO */) classicType = 64;
+        if (type == 3 /* MACRO */) classicType = static_cast<uint8_t>(64 | ((id >> 24) & 1u));
         packet.writeUInt16(static_cast<uint16_t>(id));
         packet.writeUInt8(classicType);
         packet.writeUInt8(0); // misc
@@ -639,7 +831,12 @@ network::Packet SetActionButtonPacket::build(uint8_t button, uint8_t type, uint3
         uint8_t packedType = 0x00; // spell
         if (type == 2 /* ITEM */)  packedType = 0x80;
         if (type == 3 /* MACRO */) packedType = 0x40;
-        uint32_t packed = (id == 0) ? 0 : (static_cast<uint32_t>(packedType) << 24) | (id & 0x00FFFFFF);
+        // An equipment set is 0x20 over its set id, and set 0 is a set: the
+        // action is not zero for it.
+        if (type == 4 /* EQUIPMENT_SET */) packedType = 0x20;
+        const bool clears = type == 0 || (id == 0 && type != 4);
+        const uint32_t kept = type == 3 ? 0x01FFFFFFu : 0x00FFFFFFu;
+        uint32_t packed = clears ? 0 : (static_cast<uint32_t>(packedType) << 24) | (id & kept);
         packet.writeUInt32(packed);
         LOG_DEBUG("Built CMSG_SET_ACTION_BUTTON (TBC/WotLK): button=", static_cast<int>(button),
                   " packed=0x", std::hex, packed, std::dec);
@@ -669,8 +866,9 @@ network::Packet ShowingCloakPacket::build(bool show) {
 // PvP
 // ============================================================
 
-network::Packet TogglePvpPacket::build() {
+network::Packet TogglePvpPacket::build(std::optional<uint8_t> state) {
     network::Packet packet(wireOpcode(Opcode::CMSG_TOGGLE_PVP));
+    if (state) packet.writeUInt8(*state);
     LOG_DEBUG("Built CMSG_TOGGLE_PVP");
     return packet;
 }
@@ -1028,7 +1226,8 @@ bool parseGuildRosterBody(network::Packet& packet, GuildRosterData& data,
         }
         auto& m = data.members[i];
         m.guid = packet.readUInt64();
-        m.online = (packet.readUInt8() != 0);
+        m.statusFlags = packet.readUInt8();
+        m.online = m.statusFlags != 0;
 
         // Validate before reading name string
         if (!packet.hasData()) {
@@ -1188,21 +1387,58 @@ network::Packet DuelCancelPacket::build(uint64_t arbiterGuid) {
 // Party/Raid Management
 // ============================================================
 
-// Kicking a party member is addressed by name everywhere above this - the
-// interface calls UninviteUnit with one and nothing on the way down resolves a
-// guid - so the opcode has to be the name-addressed one.
+// The name-addressed kick, which the client's UninviteUnit does not use.
+// It stays as the fallback for the one case the guid verb cannot serve: a name
+// this client's own roster does not carry, which the client would not
+// have sent at all, and which would otherwise leave a typed /kick doing nothing.
 //
-// This sent the name under CMSG_GROUP_UNINVITE_GUID, which the server reads as
-// an eight-byte guid and then a reason string. A name is not a guid: the first
-// eight characters were taken as one, which matches nobody, and a name shorter
-// than eight ran the read off the end of the buffer and had the whole request
-// dropped. Either way the member stayed in the group while the client had
-// already said "Removed X from the group." CMSG_GROUP_UNINVITE takes the name
-// and is in every expansion profile at 0x75.
+// Sending a name under CMSG_GROUP_UNINVITE_GUID is what this used to do, and it
+// is not the same packet: the server reads that one as an eight-byte guid and
+// then a reason string, so the first eight characters of a name were taken as a
+// guid matching nobody, and a name shorter than eight ran the read off the end
+// of the buffer and had the whole request dropped. GroupUninviteGuidPacket
+// below sends that verb with what it asks for.
 network::Packet GroupUninvitePacket::build(const std::string& playerName) {
     network::Packet packet(wireOpcode(Opcode::CMSG_GROUP_UNINVITE));
     packet.writeString(playerName);
     LOG_DEBUG("Built CMSG_GROUP_UNINVITE for player: ", playerName);
+    return packet;
+}
+
+/// The reason field as the client fills it, before the guid is sent beside it.
+///
+/// The binding zeroes a 256-byte buffer, and only when the argument is a
+/// non-empty string does it run:
+/// The client copies at most 255 bytes out of the argument **leaving every '|'
+/// behind** - the pipe is the hyperlink marker, so a reason cannot smuggle one -
+/// and then the copy is walked counting UTF-8 lead bytes and cut at the 64th.
+/// Sixty-four is also the boot-vote box's own limit (`maxLetters = 64`,
+/// staticpopup.lua:2774), so the cut is only ever seen coming from an add-on.
+///
+/// A buffer left empty is sent as an empty string: the packet is built either
+/// way, so "no reason given" is a field and not an omission.
+static std::string groupKickReason(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (char c : text) {
+        if (out.size() >= 0xFF) break;
+        if (c != '|') out.push_back(c);
+    }
+    size_t chars = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if ((static_cast<unsigned char>(out[i]) & 0xC0) != 0x80) {
+            if (chars == 0x40) { out.resize(i); break; }
+            ++chars;
+        }
+    }
+    return out;
+}
+
+network::Packet GroupUninviteGuidPacket::build(uint64_t guid, const std::string& reason) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_GROUP_UNINVITE_GUID));
+    packet.writeUInt64(guid);
+    packet.writeString(groupKickReason(reason));
+    LOG_DEBUG("Built CMSG_GROUP_UNINVITE_GUID, reason: ", reason.empty() ? "(none)" : "given");
     return packet;
 }
 
@@ -1283,10 +1519,13 @@ bool RaidTargetUpdateParser::parse(network::Packet& packet, RaidTargetUpdateData
 
     // Single set. WotLK: whoGuid + icon + targetGuid (17 bytes); classic/TBC:
     // icon + targetGuid (9). Size tells them apart, so no expansion check is
-    // needed and a server that differs from its era still decodes.
+    // needed and a server that differs from its era still decodes. The one pair
+    // the client reads after it is the mark, and the name of the player who
+    // placed it is what the client's own chat line is built from, so it is kept
+    // rather than stepped over.
     const size_t remaining = packet.getRemainingSize();
     if (remaining >= 17) {
-        packet.readUInt64();  // whoGuid - who placed the mark, not needed
+        data.whoGuid = packet.readUInt64();
     } else if (remaining < 9) {
         return false;
     }
@@ -1326,8 +1565,9 @@ network::Packet CancelTradePacket::build() {
     return packet;
 }
 
-network::Packet AcceptTradePacket::build() {
+network::Packet AcceptTradePacket::build(uint32_t traderStateIndex) {
     network::Packet packet(wireOpcode(Opcode::CMSG_ACCEPT_TRADE));
+    packet.writeUInt32(traderStateIndex);
     LOG_DEBUG("Built CMSG_ACCEPT_TRADE");
     return packet;
 }
@@ -1372,6 +1612,61 @@ network::Packet InitiateTradePacket::build(uint64_t targetGuid) {
     packet.writeUInt64(targetGuid);
     LOG_DEBUG("Built CMSG_INITIATE_TRADE for target: 0x", std::hex, targetGuid, std::dec);
     return packet;
+}
+
+bool readInspectEnchantments(network::Packet& packet, std::array<uint32_t, 19>& items,
+                             std::array<ItemLinkInstance, 19>& gear) {
+    // Read with only the mask and the enchantments, the random property, the
+    // creator and the suffix of each item were taken for the next one, and
+    // every slot after the first came out of the wrong bytes.
+    constexpr int kEquipmentSlots = 19;
+    constexpr int kEnchantmentSlots = 12;
+    bool sawGear = false;
+    if (!packet.hasRemaining(4)) return false;
+    const uint32_t slotMask = packet.readUInt32();
+    for (int slot = 0; slot < kEquipmentSlots; ++slot) {
+        if (!(slotMask & (1u << slot))) continue;
+        if (!packet.hasRemaining(6)) break;
+        // A negative entry is the item's id with a flag.
+        const int32_t entry = static_cast<int32_t>(packet.readUInt32());
+        items[slot] = visibleItemEntryField(entry);
+        sawGear = true;
+        // The mask is over the item's twelve enchantment **blocks**, not over
+        // gems: the client writes one id per set bit into successive dwords of
+        // the record starting at its enchantment slot, so block 0 is the
+        // permanent enchant, block 1 the temporary one and blocks 2, 3 and 4
+        // the three sockets - the same triples an item object's fields give
+        // (blobs 16, 19 and 22/25/28). A cleared bit moves the next block up
+        // one dword all the same, which is why the loop tests bits rather than
+        // counting ids.
+        const uint16_t enchantMask = packet.readUInt16();
+        ItemLinkInstance inst;
+        for (int e = 0; e < kEnchantmentSlots; ++e) {
+            if (!(enchantMask & (1u << e))) continue;
+            if (!packet.hasRemaining(2)) return sawGear;
+            const uint16_t enchId = packet.readUInt16();
+            if (e == 0)      inst.enchantId = enchId;
+            // e == 1 is the temporary enchant - the oil or stone on the item.
+            // The record keeps it beside the permanent one, an item link has no
+            // number for it, and nothing else has asked for it yet.
+            else if (e >= 2 && e <= 4) inst.gems[e - 2] = enchId;
+        }
+        if (!packet.hasRemaining(2)) break;
+        // The random property, as the record holds it: a **word**. The client
+        // then reads it back with movzwl for the link number, so a prefix - a
+        // negative id on the wire - reaches the link as 0xFFxx, while the
+        // tooltip feeder sign-extends the same word. Zero-extending
+        // here is what makes the number and the name agree with what the client
+        // prints: at 65494 there is no property row to name, and the client
+        // prints the bare name with that number in the link.
+        inst.randomPropertyId = static_cast<int32_t>(packet.readUInt16());
+        if (!packet.hasFullPackedGuid()) break;
+        packet.readPackedGuid();             // creator
+        if (!packet.hasRemaining(4)) break;
+        inst.seed = packet.readUInt32();     // suffix factor
+        gear[slot] = inst;
+    }
+    return sawGear;
 }
 
 } // namespace game

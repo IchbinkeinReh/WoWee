@@ -6,9 +6,13 @@
 #include "catch_amalgamated.hpp"
 #include "ui/text_wrap.hpp"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
+using wowee::ui::fitText;
+using wowee::ui::linesThatFit;
+using wowee::ui::textHeight;
 using wowee::ui::WrapRun;
 using wowee::ui::wrapText;
 
@@ -72,14 +76,13 @@ TEST_CASE("the space a break replaces does not start the next line",
     }
 }
 
-TEST_CASE("a word wider than the box stands alone by default", "[text_wrap]") {
-    // Without nonspacewrap there is nowhere to break it, so it overflows on a
-    // line of its own rather than being cut.
+TEST_CASE("a word wider than the box ends the text by default", "[text_wrap]") {
+    // Without nonspacewrap there is nowhere to break it: the line has what fits
+    // of it, and there is no other after it.
     const auto out = lines("hi extraordinarily ok", 6.0f);
-    REQUIRE(out.size() == 3);
+    REQUIRE(out.size() == 2);
     REQUIRE(out[0] == "hi ");
-    REQUIRE(out[1] == "extraordinarily ");
-    REQUIRE(out[2] == "ok");
+    REQUIRE(out[1] == "extrao");
 }
 
 TEST_CASE("nonspacewrap breaks inside a word too long to fit", "[text_wrap]") {
@@ -157,6 +160,33 @@ TEST_CASE("a break between two runs does not merge their styles",
     REQUIRE(out[0][1].hasColor);
 }
 
+TEST_CASE("a colour code inside a word is no break point (T370)", "[text_wrap]") {
+    // "... für 2 |cffff0000Schattenschaden|r.(1510 Schaden)": the coloured
+    // school word and the ".(1510" after its |r are one word (the client breaks
+    // only at a space), so they go to the next line together.
+    WrapRun head;
+    head.text = "xxxxxxxx 2 ";
+    WrapRun school;
+    school.text = "Schatten";
+    school.hasColor = true;
+    school.rgba[0] = 1.0f; school.rgba[1] = 0.0f; school.rgba[2] = 0.0f;
+    WrapRun tail;
+    tail.text = ".(15 Schaden)";
+    // 11 + 8 = 19 fits a width of 21, ".(15" does not.
+    const auto out = wrapText({head, school, tail}, 21.0f, false, charWidth);
+    REQUIRE(out.size() == 2);
+    CHECK(joined(out[0]) == "xxxxxxxx 2 ");
+    CHECK(joined(out[1]) == "Schatten.(15 Schaden)");
+    REQUIRE(out[1].size() == 2);
+    CHECK(out[1][0].hasColor);
+    CHECK_FALSE(out[1][1].hasColor);
+    // With room for the whole word it stays on the first line.
+    const auto wide = wrapText({head, school, tail}, 23.0f, false, charWidth);
+    REQUIRE(wide.size() == 2);
+    CHECK(joined(wide[0]) == "xxxxxxxx 2 Schatten.(15 ");
+    CHECK(joined(wide[1]) == "Schaden)");
+}
+
 TEST_CASE("a newline breaks the line even with no wrapping", "[text_wrap]") {
     // |n is WoW's spelling of one and the markup parser turns it into this, so
     // a label with an explicit break gets one whether or not anything wraps.
@@ -202,35 +232,203 @@ TEST_CASE("an empty string produces one empty line", "[text_wrap]") {
 // out past the left of its box and lost its first characters to the clip, so
 // the video options' resolution read "920x1080 (Wide)".
 
-using wowee::ui::fitWithEllipsis;
+namespace {
+// What a box of so many lines shows.
+std::string shown(const std::string& text, float width, int most, bool nonSpaceWrap = false) {
+    return fitText(text, [&](const std::string& t) {
+        bool stopped = false;
+        const auto lines = wrapText(plain(t), width, nonSpaceWrap, charWidth, 0.0f, &stopped);
+        return !stopped && (most == 0 || wowee::ui::fittedLineCount(lines.size(), t) <= static_cast<size_t>(most));
+    });
+}
+std::vector<std::string> linesOf(const std::string& text, float width, bool nonSpaceWrap = false, bool* stopped = nullptr) {
+    std::vector<std::string> out;
+    for (const auto& line : wrapText(plain(text), width, nonSpaceWrap, charWidth, 0.0f, stopped)) {
+        std::string t;
+        for (const auto& run : line) t += run.text;
+        out.push_back(t);
+    }
+    return out;
+}
+}  // namespace
 
 TEST_CASE("text that fits is left alone", "[wrap][ellipsis]") {
-    CHECK(fitWithEllipsis("1920x1080", 9.0f, charWidth) == "1920x1080");
-    CHECK(fitWithEllipsis("", 0.0f, charWidth).empty());
+    CHECK(shown("1920x1080", 9.0f, 1) == "1920x1080");
+    CHECK(shown("", 5.0f, 1).empty());
+    CHECK(shown("one two three", 5.0f, 0) == "one two three");
 }
 
 TEST_CASE("text that does not fit keeps its start and loses its end", "[wrap][ellipsis]") {
-    // Sixteen characters in fifteen: the dots take three, so twelve remain.
-    const std::string cut = fitWithEllipsis("1920x1080 (Wide)", 15.0f, charWidth);
-    CHECK(cut == "1920x1080 (W...");
-    CHECK(charWidth(cut) <= 15.0f);
-    CHECK(cut.rfind("1920", 0) == 0);
-}
-
-TEST_CASE("no space is left hanging before the dots", "[wrap][ellipsis]") {
-    // "Long " would be cut to fit six, and the space before the dots dropped.
-    CHECK(fitWithEllipsis("Long quest name", 8.0f, charWidth) == "Long...");
+    CHECK(shown("Sehr langer Name", 10.0f, 1) == "Sehr la...");
+    CHECK(shown("Eins zwei drei vier acht", 9.0f, 2) == "Eins zwei drei v...");
+    CHECK(shown("Eins zwei drei vier", 9.0f, 1) == "Eins z...");
+    // One letter more would not fit.
+    CHECK(shown("abcdefghij", 8.0f, 1) == "abcde...");
 }
 
 TEST_CASE("a character is never cut in half", "[wrap][ellipsis]") {
-    // "é" is two bytes. Measured in bytes here, so the cut has to back up over
-    // the continuation byte rather than land between the two.
-    const std::string cut = fitWithEllipsis("caf\xC3\xA9 au lait", 7.0f, charWidth);
-    CHECK(cut == "caf...");
-    const std::string whole = fitWithEllipsis("caf\xC3\xA9 au lait", 8.0f, charWidth);
-    CHECK(whole == "caf\xC3\xA9...");
+    // Measured in bytes here: the cut falls before the two of the e, or after.
+    CHECK(shown("caf\xC3\xA9" "aulait", 7.0f, 1) == "caf...");
+    CHECK(shown("caf\xC3\xA9" "aulait", 8.0f, 1) == "caf\xC3\xA9...");
 }
 
 TEST_CASE("a box too small for the dots gets the dots", "[wrap][ellipsis]") {
-    CHECK(fitWithEllipsis("Anything", 2.0f, charWidth) == "...");
+    CHECK(shown("Anything", 2.0f, 1) == "...");
+}
+
+// T101: "Anglerwettbewerb im Schlingendorntal" was drawn over three lines with
+// the rest of its first word gone.
+TEST_CASE("a word too long for its line ends the text", "[wrap][ellipsis]") {
+    bool stopped = false;
+    CHECK(linesOf("im Anglerwettbewerb und mehr", 8.0f, false, &stopped) ==
+          std::vector<std::string>{"im ", "Anglerwe"});
+    CHECK(stopped);
+    CHECK(linesOf("im Anglerwettbewerb und mehr", 8.0f, true, &stopped).size() > 3);
+    CHECK_FALSE(stopped);
+    CHECK(shown("Anglerwettbewerb im Tal", 8.0f, 2) == "Angle...");
+    CHECK(shown("im Anglerwettbewerb und mehr", 8.0f, 5) == "im Angle...");
+    CHECK(shown("im Anglerwettbewerb und mehr", 8.0f, 0) == "im Angle...");
+}
+
+TEST_CASE("the spaces after a word do not make it too wide", "[wrap]") {
+    CHECK(linesOf("abc def ghi", 7.0f) == std::vector<std::string>{"abc def ", "ghi"});
+    CHECK(linesOf("abcdefg hi", 7.0f) == std::vector<std::string>{"abcdefg ", "hi"});
+}
+
+TEST_CASE("a line is as tall as its font, with the spacing between lines", "[wrap][height]") {
+    CHECK(textHeight(0, 12.0f, 2.0f) == 0.0f);
+    CHECK(textHeight(1, 12.0f, 2.0f) == 12.0f);
+    CHECK(textHeight(3, 12.0f, 2.0f) == 40.0f);
+    CHECK(textHeight(3, 10.0f, 0.0f) == 30.0f);
+    CHECK(linesThatFit(24.0f, 10.0f, 0.0f) == 2);
+    CHECK(linesThatFit(30.0f, 10.0f, 0.0f) == 3);
+    CHECK(linesThatFit(29.9f, 10.0f, 0.0f) == 2);
+    // One at least.
+    CHECK(linesThatFit(4.0f, 10.0f, 0.0f) == 1);
+    CHECK(linesThatFit(40.0f, 12.0f, 2.0f) == 3);
+    CHECK(linesThatFit(39.0f, 12.0f, 2.0f) == 2);
+}
+
+// ---------------------------------------------------------------------------
+// Where a line starts in its box. A message frame's lines were drawn with no
+// justify at all, so UIErrorsFrame (512 wide, justifyH="CENTER") started every
+// error at its left edge: only a line nearly as wide as the frame looked
+// centred, and "Not enough mana" sat well left of the middle of the screen.
+
+using wowee::ui::justifyOffset;
+
+TEST_CASE("a centred line sits in the middle of its box whatever its length", "[wrap][justify]") {
+    // The middle of the line is the middle of the box, for a short line and a
+    // long one alike - which is what made the old drawing look right only
+    // sometimes.
+    CHECK(justifyOffset("CENTER", 512.0f, 120.0f) + 120.0f * 0.5f == 256.0f);
+    CHECK(justifyOffset("CENTER", 512.0f, 500.0f) + 500.0f * 0.5f == 256.0f);
+    CHECK(justifyOffset("CENTER", 512.0f, 512.0f) == 0.0f);
+}
+
+TEST_CASE("each wrapped line of a centred message is centred on its own", "[wrap][justify]") {
+    // Two lines of different widths, and each one's middle on the box's.
+    const auto lines = wowee::ui::wrapText(
+        {wowee::ui::WrapRun{"aaaaaaa bb"}}, 8.0f, false, charWidth);
+    REQUIRE(lines.size() == 2);
+    const float w0 = charWidth(lines[0][0].text);
+    const float w1 = charWidth(lines[1][0].text);
+    REQUIRE(w0 != w1);
+    CHECK(justifyOffset("CENTER", 8.0f, w0) + w0 * 0.5f == 4.0f);
+    CHECK(justifyOffset("CENTER", 8.0f, w1) + w1 * 0.5f == 4.0f);
+}
+
+TEST_CASE("left, right, unknown and missing justify", "[wrap][justify]") {
+    CHECK(justifyOffset("RIGHT", 512.0f, 112.0f) == 400.0f);
+    CHECK(justifyOffset("LEFT", 512.0f, 112.0f) == 0.0f);
+    CHECK(justifyOffset("JUSTIFY", 512.0f, 112.0f) == 0.0f);
+    CHECK(justifyOffset(nullptr, 512.0f, 112.0f) == 0.0f);
+}
+
+TEST_CASE("a box with no width has nothing to justify in", "[wrap][justify]") {
+    // An auto-sized label is as wide as its text and starts where it is put.
+    CHECK(justifyOffset("CENTER", 0.0f, 112.0f) == 0.0f);
+    CHECK(justifyOffset("RIGHT", 0.0f, 112.0f) == 0.0f);
+}
+
+// The dashes beside the world map's objectives ("-|n"): no width, set at the
+// bottom of a box two lines tall, and drawn in the second of them.
+TEST_CASE("a break at the end is a line of the string's height", "[textwrap]") {
+    const auto lines = [](const std::string& text) {
+        std::vector<WrapRun> runs(1);
+        runs[0].text = text;
+        return wrapText(runs, 0.0f, false, [](const std::string& piece) { return 7.0f * static_cast<float>(piece.size()); }).size();
+    };
+    REQUIRE(lines("-\n") == 2);
+    REQUIRE(lines("-") == 1);
+    CHECK(textHeight(lines("-\n"), 12.0f, 0.0f) == Catch::Approx(24.0f));
+    CHECK(textHeight(lines("-\n-\n"), 12.0f, 0.0f) == Catch::Approx(36.0f));
+}
+
+// One without a height.
+TEST_CASE("a text that is not shortened ends without dots", "[text_wrap]") {
+    const auto upTo = [](size_t most) { return [most](const std::string& t) { return t.size() <= most; }; };
+    CHECK(fitText("Anglerwettbewerb", upTo(6), "") == "Angler");
+    CHECK(fitText("Anglerwettbewerb", upTo(6)) == "Ang...");
+    CHECK(fitText("Angler", upTo(6), "") == "Angler");
+}
+
+TEST_CASE("a box as wide as its text shows it", "[text_wrap]") {
+    // The pieces of a line add up to a fraction more than the whole of it.
+    const auto pieces = [](const std::string& t) { return t.empty() ? 0.0f : static_cast<float>(t.size()) + 0.1f; };
+    const std::string text = "Toreks Angriff heute";
+    const float whole = pieces(text);
+    CHECK(wrapText(plain(text), whole, false, pieces).size() == 1);
+    CHECK(wrapText(plain(text), whole - 1.0f, false, pieces).size() == 2);
+    bool stopped = false;
+    wrapText(plain("Anglerwettbewerb"), pieces("Anglerwettbewerb") - 0.1f, false, pieces, 0.0f, &stopped);
+    CHECK_FALSE(stopped);
+}
+
+// The client lays out no line after a text's last break; a break at the start
+// of a line is a blank line (V563, T444).
+TEST_CASE("trailing breaks that the client does not lay out", "[text_wrap]") {
+    using wowee::ui::trailingBreakLinesDropped;
+    CHECK(trailingBreakLinesDropped("A") == 0);
+    CHECK(trailingBreakLinesDropped("A\n") == 1);
+    CHECK(trailingBreakLinesDropped("A\n\n") == 1);
+    CHECK(trailingBreakLinesDropped("\nA\nB\n\n") == 1);
+    CHECK(trailingBreakLinesDropped("A\n\n\n") == 1);
+    CHECK(trailingBreakLinesDropped("\n") == 1);
+    CHECK(trailingBreakLinesDropped("") == 0);
+}
+
+// T637: the chat settings' class colour legend sets 'Krieger\n' into a font
+// string one line high. The client lays out 'Krieger' with its break and stops at
+// the terminator: all of it shown, no dots.
+TEST_CASE("a break at the end of a text needs no room to fit (T637)", "[wrap][ellipsis]") {
+    using wowee::ui::fittedLineCount;
+    CHECK(fittedLineCount(2, "Krieger\n") == 1);
+    CHECK(fittedLineCount(1, "Krieger") == 1);
+    CHECK(fittedLineCount(3, "A\n\n") == 2);
+    CHECK(fittedLineCount(1, "\n") == 1);
+    CHECK(fittedLineCount(0, "") == 0);
+    CHECK(shown("Krieger\n", 10.0f, 1) == "Krieger\n");
+    // A blank line between two others, and text after a break, still count.
+    CHECK(shown("Krieger\n\n", 10.0f, 1) == "Krieger...");
+    CHECK(shown("Krieger\nJaeger", 10.0f, 1) == "Krieger...");
+    CHECK(shown("Krieger\nJaeger", 10.0f, 2) == "Krieger\nJaeger");
+}
+
+// T444: Grelin Weissbarts Tagebuch, page 1 21 lines, page 2 20, each set as
+// "\n"..text.."\n\n" into ItemTextPageText (font 15, 15 below the scroll
+// child's top) in the 355-high ItemTextScrollFrame. The client lays out 1 + n + 1
+// lines, so page 1 reaches 15 + 23 * 15 = 360 (range 5) and the last line can
+// be scrolled to, page 2 345 (range 0).
+TEST_CASE("a book page's scroll range from its laid-out lines (T444)", "[text_wrap]") {
+    using wowee::ui::trailingBreakLinesDropped;
+    const auto range = [](int textLines) {
+        std::string text = "\n";
+        for (int i = 0; i < textLines; ++i) text += i ? "\nline" : "line";
+        text += "\n\n";
+        const int laid = static_cast<int>(lines(text, 40.0f).size()) - trailingBreakLinesDropped(text);
+        return std::max(0, 15 + laid * 15 - 355);
+    };
+    CHECK(range(21) == 5);
+    CHECK(range(20) == 0);
 }

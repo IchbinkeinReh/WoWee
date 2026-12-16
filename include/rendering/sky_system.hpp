@@ -1,10 +1,12 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <glm/glm.hpp>
 #include <vulkan/vulkan.h>
 
 namespace wowee {
+namespace pipeline { class AssetManager; }
 namespace rendering {
 
 class Camera;
@@ -22,6 +24,11 @@ class LightingManager;
 struct SkyParams {
     // Sun/moon positioning
     glm::vec3 directionalDir{0.0f, -1.0f, 0.3f};
+    /// From the eye toward the sun and the moon, unit length: the client's own
+    /// curves for them (LightingParams::sunDir, moonDir).
+    glm::vec3 sunDir{0.0f, 0.0f, 1.0f};
+    glm::vec3 moonDir{0.0f, 0.0f, -1.0f};
+    /// ch9: the sun's and moons' sprite colour.
     glm::vec3 sunColor{1.0f, 1.0f, 0.9f};
 
     // Sky colors (for skybox tinting/blending)
@@ -29,18 +36,33 @@ struct SkyParams {
     glm::vec3 skyMiddleColor{0.7f, 0.85f, 1.0f};
     glm::vec3 skyBand1Color{0.9f, 0.95f, 1.0f};
     glm::vec3 skyBand2Color{1.0f, 0.98f, 0.9f};
+    glm::vec3 skySmogColor{0.7f, 0.7f, 0.7f};   // ch6
+    glm::vec3 skyFogColor{0.7f, 0.7f, 0.7f};    // ch7: the horizon, the fog's colour
+    /// The dawn and dusk glow on the dome's bands, 0..1: the time curve times
+    /// LightParams.HighlightSky.
+    float skyHighlight = 0.0f;
+
+    /// The clouds' colours: ch10 sunlit, ch11 by thinness, ch12 base.
+    glm::vec3 cloudSunColor{1.0f, 1.0f, 1.0f};
+    glm::vec3 cloudShadeColor{0.5f, 0.5f, 0.5f};
+    glm::vec3 cloudBaseColor{0.3f, 0.3f, 0.3f};
 
     // Atmospheric effects
-    float cloudDensity = 0.0f;      // 0-1
-    float fogDensity = 0.0f;        // 0-1
-    float horizonGlow = 0.3f;       // 0-1
-    float weatherIntensity = 0.0f;  // 0-1 (rain/snow intensity, attenuates lens flare)
+    float cloudDensity = 0.0f;      // float band 3, the clouds' coverage
+    float weatherIntensity = 0.0f;  // 0-1, any kind of weather
+    /// What the weather hands the light (Weather::lightValue); the storm sets
+    /// blend in by min(1, 4 x this).
+    float weatherLight = 0.0f;
     // How much of the line from the eye to the sun is blocked, 0 clear to 1
     // solid. The lens flare had no such input: it asked only whether the sun
     // was in front of the camera and on screen, so a hillside, a building or a
     // ceiling between the two changed nothing and the flare hung over the
     // terrain that was covering it.
     float sunOcclusion = 0.0f;
+    /// The same for the White Lady, for her glare.
+    float moonOcclusion = 0.0f;
+    /// The heaviest sky model up, 0..1: the glare fades under it.
+    float skyboxWeight = 0.0f;
 
     // Time
     float timeOfDay = 12.0f;    // 0-24 hours
@@ -48,7 +70,6 @@ struct SkyParams {
 
     // Skybox selection (future: from LightSkybox.dbc)
     uint32_t skyboxModelId = 0;
-    bool skyboxHasStars = false;  // Does loaded skybox include baked stars?
     bool useOriginalSkybox = false; // Original camera-centered client M2 is active
 };
 
@@ -87,9 +108,21 @@ public:
      * @param perFrameSet Per-frame descriptor set (set 0, camera UBO)
      * @param camera      Camera for legacy sub-renderers (lens flare, etc.)
      * @param params      Sky parameters from lighting system
+     * @param drawStarModel Draws the client's stars model, called first,
+     *                    before the sun, the moons, the dome and the clouds,
+     *                    which is where the client draws it. Empty for none.
      */
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
-                const Camera& camera, const SkyParams& params);
+                const Camera& camera, const SkyParams& params,
+                const std::function<void(VkCommandBuffer)>& drawStarModel = {});
+
+    /// Steps the sun's and the White Lady's glare once a frame, whether or not
+    /// the procedural sky is drawn. Main thread.
+    void updateGlare(const Camera& camera, const SkyParams& params);
+    /// The glare, over the finished world with no depth test.
+    void renderGlare(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
+    /// How much the sun's glare darkens the world's light.
+    [[nodiscard]] float getSunGlareDim() const;
 
     /**
      * Enable/disable procedural stars (DEBUG/FALLBACK)
@@ -109,14 +142,8 @@ public:
      */
     [[nodiscard]] glm::vec3 getSunPosition(const SkyParams& params) const;
 
-    /**
-     * Enable/disable moon phase cycling
-     */
-    void setMoonPhaseCycling(bool enabled);
-
-    void setBlueChildPhase(float phase);
-
-    [[nodiscard]] float getBlueChildPhase() const;
+    /// The sun's and moons' textures, once there is an asset manager.
+    void loadTextures(pipeline::AssetManager* assetManager);
 
     // Component accessors (for direct control if needed)
     [[nodiscard]] Skybox*    getSkybox()    const { return skybox_.get(); }

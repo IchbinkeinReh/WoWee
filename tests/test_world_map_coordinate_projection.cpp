@@ -1,5 +1,7 @@
 // Tests for the extracted world map coordinate projection module
 #include <catch_amalgamated.hpp>
+#include "core/coordinates.hpp"
+#include "game/world_map_transforms.hpp"
 #include "rendering/world_map/coordinate_projection.hpp"
 #include "rendering/world_map/world_map_types.hpp"
 
@@ -86,22 +88,61 @@ TEST_CASE("renderPosToMapUV: continent applies vertical offset", "[world_map][co
 
 // ── zoneBelongsToContinent ───────────────────────────────────
 
-TEST_CASE("zoneBelongsToContinent: parent match", "[world_map][coordinate_projection]") {
+// Dalaran, whose parent is the zone below it, opened the continent.
+TEST_CASE("a zone is its continent's by the map it is shown on", "[world_map][coordinate_projection]") {
     std::vector<Zone> zones;
-    // Continent at index 0
-    zones.push_back(makeZone(1, 0, 5000.0f, -5000.0f, 5000.0f, -5000.0f, 0, 0, "EK"));
-    // Zone at index 1: parentWorldMapID matches continent's wmaID
-    zones.push_back(makeZone(2, 100, 1000.0f, -1000.0f, 1000.0f, -1000.0f, 0, 1, "Elwynn"));
-
-    REQUIRE(zoneBelongsToContinent(zones, 1, 0) == true);
+    zones.push_back(makeZone(485, 0, 9217.0f, -8534.0f, 10593.0f, -1240.0f, 571, 0, "Northrend"));
+    zones.push_back(makeZone(510, 2817, 1443.0f, -1279.0f, 6502.0f, 4687.0f, 571, 0, "CrystalsongForest"));
+    zones.push_back(makeZone(504, 4395, 0.0f, 0.0f, 0.0f, 0.0f, 571, 510, "Dalaran"));
+    zones.push_back(makeZone(30, 12, 1535.0f, -1935.0f, -7939.0f, -10254.0f, 0, 0, "Elwynn"));
+    zones[0].mapID = zones[1].mapID = zones[2].mapID = 571;
+    CHECK(zoneBelongsToContinent(zones, 1, 0));
+    CHECK(zoneBelongsToContinent(zones, 2, 0));
+    CHECK_FALSE(zoneBelongsToContinent(zones, 3, 0));
+    CHECK_FALSE(zoneBelongsToContinent(zones, 0, 0));
+    CHECK_FALSE(zoneBelongsToContinent(zones, 2, 1));
 }
 
-TEST_CASE("zoneBelongsToContinent: no relation", "[world_map][coordinate_projection]") {
-    std::vector<Zone> zones;
-    zones.push_back(makeZone(1, 0, 5000.0f, -5000.0f, 5000.0f, -5000.0f, 0, 0, "EK"));
-    zones.push_back(makeZone(99, 100, 1000.0f, -1000.0f, 1000.0f, -1000.0f, 0, 50, "Far"));
+TEST_CASE("a floor's map spans the floor", "[world_map][coordinate_projection]") {
+    Zone dalaran = makeZone(504, 4395, 1052.5f, 222.5f, 6066.7f, 5513.3f, 571, 510, "Dalaran");
+    dalaran.dungeonFloors = {{27, 1, 504, {1052.5f, 222.5f, 6066.7f, 5513.3f}},
+                             {26, 2, 504, {915.9f, 352.6f, 5975.3f, 5599.9f}}};
+    CHECK(shownBounds(dalaran, 27).locLeft == 1052.5f);
+    CHECK(shownBounds(dalaran, 26).locLeft == 915.9f);
+    CHECK(shownBounds(dalaran, 26).locBottom == 5599.9f);
+    CHECK(shownBounds(dalaran, -1).locLeft == 1052.5f);
+}
 
-    REQUIRE(zoneBelongsToContinent(zones, 1, 0) == false);
+// Dalaran's player was off its map: the columns were taken for X, X, Y, Y.
+TEST_CASE("a floor's rectangle is its row's", "[world_map][coordinate_projection]") {
+    const ZoneBounds streets = floorRectangle(222.495f, 1052.51f, 5513.33f, 6066.67f);
+    const glm::vec2 uv = renderPosToMapUV(glm::vec3(5804.0f, 624.0f, 647.8f), streets, false);
+    CHECK(uv.x == Catch::Approx(0.516f).margin(0.001f));
+    CHECK(uv.y == Catch::Approx(0.475f).margin(0.001f));
+}
+
+TEST_CASE("with a floor selected a unit on another is off the map", "[world_map][coordinate_projection]") {
+    CHECK(onShownFloor(27, 27));
+    CHECK_FALSE(onShownFloor(27, 26));
+    CHECK_FALSE(onShownFloor(27, -1));
+    CHECK(onShownFloor(-1, 27));
+    CHECK(onShownFloor(0, -1));
+}
+
+// On a zone's map the player, the party, a corpse and the quests' places were
+// at the continent's fraction of it.
+TEST_CASE("what is on a zone's map is placed by the zone's rectangle", "[world_map][coordinate_projection]") {
+    std::vector<Zone> zones;
+    zones.push_back(makeZone(13, 0, 17066.6f, -19733.21f, 12799.9f, -11733.3f, 1, 0, "Kalimdor"));
+    zones.push_back(makeZone(9, 215, 2047.917f, -3089.583f, -272.917f, -3697.917f, 1, 0, "Mulgore"));
+    const glm::vec3 place = wowee::core::coords::canonicalToRender(
+        wowee::core::coords::serverToCanonical(glm::vec3(-2200.0f, -900.0f, 0.0f)));
+    const glm::vec2 onZone = renderPosToMapUV(place, mapBounds(zones, 1, 0, 0), false);
+    CHECK(onZone.x == Catch::Approx(0.5738f).margin(0.001f));
+    CHECK(onZone.y == Catch::Approx(0.5626f).margin(0.001f));
+    const glm::vec2 onContinent = renderPosToMapUV(place, mapBounds(zones, 0, 0, 0), true);
+    CHECK(onContinent.x == Catch::Approx(0.4882f).margin(0.001f));
+    CHECK(onContinent.y == Catch::Approx(0.6114f).margin(0.001f));
 }
 
 TEST_CASE("zoneBelongsToContinent: out of bounds returns false", "[world_map][coordinate_projection]") {
@@ -259,65 +300,68 @@ TEST_CASE("findZoneByAreaId: exact, and -1 for unknown or zero",
     REQUIRE(findZoneByAreaId(zones, 0) == -1);
 }
 
-// ── continentZoneIndex ───────────────────────────────────────
-//
-// The world map's zone dropdown was empty on every continent, and choosing a
-// continent did nothing. Both read the continent's row out of the zone list,
-// and the lookup insisted that row be a leaf - a continent whose
-// parentWorldMapID names the map above it. 3.3.5's WorldMapArea.dbc leaves
-// that field zero on all four of them, so the lookup answered -1 for Kalimdor,
-// Azeroth, Expansion01 and Northrend alike: every continent in the game.
-
-TEST_CASE("a continent row with no parent is still the continent",
+// T479: on a continent the client's handler ("Normal Map") opens the WorldMapArea
+// row of the player's zone, or the continent when that zone has none there - at
+// the Razorfen Downs entrance (area 722, no row on Kalimdor) the continent, not
+// Dustwallow or the Barrens whose rectangles both hold the spot.
+TEST_CASE("continentZoneForPlayer: a zone without a row opens the continent",
           "[world_map][coordinate_projection]") {
-    std::vector<Zone> zones;
-    // Exactly the shape the game ships: areaID 0, parentWorldMapID 0.
-    Zone azeroth;  azeroth.mapID = 0; azeroth.areaID = 0; azeroth.wmaID = 14;
-    azeroth.parentWorldMapID = 0;
-    Zone elwynn;   elwynn.mapID = 0; elwynn.areaID = 12; elwynn.wmaID = 30;
-    zones.push_back(azeroth);
-    zones.push_back(elwynn);
-
-    REQUIRE(isLeafContinent(zones, 0) == false);   // the reason it used to fail
-    REQUIRE(continentZoneIndex(zones, 0) == 0);
+    std::vector<Zone> zones = {
+        makeZone(1, 0,   5000.0f, -5000.0f, 5000.0f, -5000.0f, 0, 0, "Kalimdor"),
+        makeZone(2, 15,  1000.0f, -1000.0f, 1000.0f, -1000.0f, 0, 0, "Dustwallow"),
+        makeZone(3, 17,  1200.0f, -1200.0f, 1200.0f, -1200.0f, 0, 0, "Barrens"),
+    };
+    const glm::vec3 pos = atWow(0.0f, 0.0f);
+    REQUIRE(continentZoneForPlayer(zones, pos, 722) == -1);
+    REQUIRE(continentZoneForPlayer(zones, pos, 17) == 2);
+    // Not told the zone yet: the rectangles still guess.
+    REQUIRE(continentZoneForPlayer(zones, pos, 0) == findZoneForPlayer(zones, pos, 0));
 }
 
-TEST_CASE("a leaf continent is preferred over the root above it",
-          "[world_map][coordinate_projection]") {
-    std::vector<Zone> zones;
-    Zone root;  root.mapID = 0; root.areaID = 0; root.wmaID = 100;
-    root.parentWorldMapID = 0;
-    Zone leaf;  leaf.mapID = 0; leaf.areaID = 0; leaf.wmaID = 101;
-    leaf.parentWorldMapID = 100;         // its parent is the row above
-    zones.push_back(root);
-    zones.push_back(leaf);
-
-    // The zones hang off the leaf, so the leaf is the one worth finding.
-    REQUIRE(isRootContinent(zones, 0) == true);
-    REQUIRE(isLeafContinent(zones, 1) == true);
-    REQUIRE(continentZoneIndex(zones, 0) == 1);
+// GetMapInfo's heights.
+TEST_CASE("mapInfoHeight rounds the extents into the 1002-wide frame", "[world_map]") {
+    // A zone's rectangle 1.5:1 -> 668.
+    CHECK(mapInfoHeight(3000.0f, 2000.0f) == 668u);
+    CHECK(mapInfoHeight(0.0f, 2000.0f) == 0u);
+    CHECK(mapInfoHeight(3000.0f, 0.0f) == 0u);
+    // A continent grid, e.g. 48 by 32 cells: 32 * 1002 / 48 = 668.
+    CHECK(mapInfoHeight(48.0f, 32.0f) == 668u);
+    CHECK(mapInfoHeight(3.0f, 1.0f) == 334u);
 }
 
-TEST_CASE("a map with no continent row answers -1",
-          "[world_map][coordinate_projection]") {
-    std::vector<Zone> zones;
-    Zone onlyAZone; onlyAZone.mapID = 0; onlyAZone.areaID = 12; onlyAZone.wmaID = 30;
-    zones.push_back(onlyAZone);
-
-    REQUIRE(continentZoneIndex(zones, 0) == -1);
-    REQUIRE(continentZoneIndex(zones, 571) == -1);   // a map with nothing at all
+TEST_CASE("mapInfoPaddedHeight raises the low byte to a power of two", "[world_map]") {
+    CHECK(mapInfoPaddedHeight(668u) == 768u);    // 0x29c -> 0x200 + 0x100
+    CHECK(mapInfoPaddedHeight(0x300u) == 0x300u);
+    CHECK(mapInfoPaddedHeight(0x240u) == 0x240u);
+    CHECK(mapInfoPaddedHeight(0x105u) == 0x108u);
+    CHECK(mapInfoPaddedHeight(0u) == 0u);
+    CHECK(mapInfoPaddedHeight(0x1ffu) == 0x200u);
 }
 
-TEST_CASE("each continent finds its own row, not another map's",
-          "[world_map][coordinate_projection]") {
-    std::vector<Zone> zones;
-    for (uint32_t mapId : {uint32_t(1), uint32_t(0), uint32_t(530), uint32_t(571)}) {
-        Zone c; c.mapID = mapId; c.areaID = 0; c.wmaID = 10 + mapId;
-        c.parentWorldMapID = 0;
-        zones.push_back(c);
-    }
-    REQUIRE(continentZoneIndex(zones, 1) == 0);
-    REQUIRE(continentZoneIndex(zones, 0) == 1);
-    REQUIRE(continentZoneIndex(zones, 530) == 2);
-    REQUIRE(continentZoneIndex(zones, 571) == 3);
+// T558: the client moves a position by WorldMapTransforms before it projects
+// it, as WorldMapFacade::mapUVForWire does for the quest POI areas. The
+// Ghostlands' row (463, map 530) is shown under the Eastern Kingdoms, its
+// bounds moved at load by the same row's offset.
+TEST_CASE("a Ghostlands place is moved before it is put on the Ghostlands map (T558)", "[world_map]") {
+    const std::vector<wowee::game::WorldMapTransform> transforms = {
+        {530, 4800.0f, -10133.333f, 16000.0f, -2666.6667f, 0, -2400.0f, 2400.0f}};
+    // WorldMapArea 463 as the loader keeps it: L R T B moved by (-2400, 2400).
+    ZoneBounds ghostlands;
+    ghostlands.locLeft = -5283.333f + 2400.0f;
+    ghostlands.locRight = -8583.333f + 2400.0f;
+    ghostlands.locTop = 8266.666f - 2400.0f;
+    ghostlands.locBottom = 6066.6665f - 2400.0f;
+    const auto uvOf = [&](float wireX, float wireY) {
+        const auto place = wowee::game::shownPlace(transforms, 530, wireX, wireY);
+        return renderPosToMapUV(wowee::core::coords::canonicalToRender(glm::vec3(place.y, place.x, 0.0f)),
+                                ghostlands, false);
+    };
+    // Tranquillien (7552.8, -6763.6): where the player arrow is.
+    const glm::vec2 uv = uvOf(7552.8f, -6763.6f);
+    CHECK(uv.x == Catch::Approx(0.448f).margin(0.002f));
+    CHECK(uv.y == Catch::Approx(0.324f).margin(0.002f));
+    // Unmoved, the same place fell off the map's right edge.
+    const glm::vec2 raw = renderPosToMapUV(
+        wowee::core::coords::canonicalToRender(glm::vec3(-6763.6f, 7552.8f, 0.0f)), ghostlands, false);
+    CHECK(raw.x > 1.0f);
 }

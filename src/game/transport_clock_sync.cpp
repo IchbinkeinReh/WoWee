@@ -18,59 +18,69 @@ bool TransportClockSync::computePathTime(
     const math::CatmullRomSpline& spline,
     double elapsedTime,
     float deltaTime,
-    uint32_t& outPathTimeMs) const
+    uint32_t& outPathTimeMs,
+    int64_t steadyNowMs) const
 {
-    uint32_t nowMs = static_cast<uint32_t>(elapsedTime * 1000.0);
-    uint32_t durationMs = spline.durationMs();
+    const uint32_t durationMs = spline.durationMs();
+    if (durationMs == 0) return false;
+    // In 64-bit milliseconds: a 32-bit cast of the elapsed seconds times a
+    // thousand is undefined once a session has run 49.7 days.
+    const int64_t elapsedMs = static_cast<int64_t>(std::llround(std::max(0.0, elapsedTime) * 1000.0));
+    const int64_t nowMs = steadyNowMs >= 0 ? steadyNowMs : elapsedMs;
 
     // The server's own route clock wins over anything the client worked out for
-    // itself. It publishes the phase as a fraction of the route period, so it
-    // maps onto whatever timeline this spline happens to have without needing the
-    // two periods to agree - and it keeps agreeing as the ride goes on, because
-    // the phase advances at the server's rate rather than one derived from
+    // itself. Its path time is a share of the route period, so it maps onto
+    // whatever timeline this spline happens to have without needing the two
+    // periods to agree - and it keeps agreeing as the ride goes on, because the
+    // phase advances at the server's rate rather than one derived from
     // distance over speed.
     //
     // Without it the client picked its own period, and a ferry whose period came
     // out shorter than the server's simply lapped its shore until the server's
     // schedule caught up.
-    if (transport.hasServerRouteClock && transport.routePeriodMs > 0 && durationMs > 0) {
-        const double sinceSampleMs =
-            std::max(0.0, (elapsedTime - transport.routePhaseAtTime) * 1000.0);
-        const double serverMs =
-            static_cast<double>(transport.routePhase) * transport.routePeriodMs + sinceSampleMs;
-        double wrapped = std::fmod(serverMs, static_cast<double>(transport.routePeriodMs));
-        if (wrapped < 0.0) wrapped += transport.routePeriodMs;
-        const double fraction = wrapped / static_cast<double>(transport.routePeriodMs);
-        outPathTimeMs = static_cast<uint32_t>(fraction * durationMs) % durationMs;
+    if (transport.routeClock.valid() && transport.routeClock.periodMs() > 0) {
+        const double fraction =
+            transport.routeClock.pathTimeAt(nowMs) / static_cast<double>(transport.routeClock.periodMs());
+        outPathTimeMs = static_cast<uint32_t>(fraction * static_cast<double>(durationMs)) % durationMs;
         return true;
     }
 
     if (transport.hasServerClock) {
         // Predict server time using clock offset (works for both client and server-driven modes)
-        int64_t serverTimeMs = static_cast<int64_t>(nowMs) + transport.serverClockOffsetMs;
-        int64_t mod = static_cast<int64_t>(durationMs);
-        int64_t wrapped = serverTimeMs % mod;
-        if (wrapped < 0) wrapped += mod;
-        outPathTimeMs = static_cast<uint32_t>(wrapped);
+        outPathTimeMs = positiveModMs(elapsedMs + transport.serverClockOffsetMs, durationMs);
+        return true;
+    }
+
+    if (transport.useClientAnimation && transport.pathClock.valid() &&
+        !transport.clientAnimationReverse) {
+        // A lift on the server's path time: the clock plus its offset, in 32
+        // bits as the server keeps it, modulo the path.
+        transport.localClockMs = transport.pathClock.periodMs() == durationMs
+            ? static_cast<uint32_t>(transport.pathClock.pathTimeAt(nowMs)) % durationMs
+            : transport.pathClock.serverProgressAt(nowMs) % durationMs;
+        outPathTimeMs = transport.localClockMs;
         return true;
     }
 
     if (transport.useClientAnimation) {
-        // Pure local clock (no server sync yet, client-driven)
-        uint32_t dtMs = static_cast<uint32_t>(deltaTime * 1000.0f);
+        // Pure local clock (no server sync yet, client-driven), counting
+        // whole milliseconds and carrying the rest to the next frame. Kept
+        // inside the path, so the counter never reaches the 32-bit wrap,
+        // where a modulo of the wrapped sum would jump.
+        transport.localClockRemainderMs += std::max(0.0, static_cast<double>(deltaTime) * 1000.0);
+        const double wholeMs = std::floor(transport.localClockRemainderMs);
+        transport.localClockRemainderMs -= wholeMs;
+        const uint32_t dtMs = static_cast<uint32_t>(
+            static_cast<uint64_t>(wholeMs) % static_cast<uint64_t>(durationMs));
+        const uint32_t current = transport.localClockMs % durationMs;
         if (!transport.clientAnimationReverse) {
-            transport.localClockMs += dtMs;
+            transport.localClockMs = static_cast<uint32_t>(
+                (static_cast<uint64_t>(current) + dtMs) % durationMs);
         } else {
-            if (dtMs > durationMs) {
-                dtMs %= durationMs;
-            }
-            if (transport.localClockMs >= dtMs) {
-                transport.localClockMs -= dtMs;
-            } else {
-                transport.localClockMs = durationMs - (dtMs - transport.localClockMs);
-            }
+            transport.localClockMs = current >= dtMs ? current - dtMs : durationMs - (dtMs - current);
         }
-        outPathTimeMs = transport.localClockMs % durationMs;
+        transport.localClockMs %= durationMs;
+        outPathTimeMs = transport.localClockMs;
         return true;
     }
 
@@ -140,8 +150,9 @@ void TransportClockSync::processServerUpdate(
     transport.position = position;
     transport.serverYaw = orientation;
     transport.hasServerYaw = true;
-    float effectiveYaw = transport.serverYaw + (transport.serverYawFlipped180 ? glm::pi<float>() : 0.0f);
-    transport.rotation = glm::angleAxis(effectiveYaw, glm::vec3(0.0f, 0.0f, 1.0f));
+    // Drawn by its facing, as the client draws a game object by its rotation,
+    // so the hull and its passengers agree.
+    transport.rotation = glm::angleAxis(transport.facing, glm::vec3(0.0f, 0.0f, 1.0f));
 
     if (hadPrevUpdate) {
         const double dt = elapsedTime - prevUpdateTime;
@@ -151,8 +162,6 @@ void TransportClockSync::processServerUpdate(
             constexpr float kMinAuthoritativeSpeed = 0.15f;
             constexpr float kMaxSpeed = 60.0f;
             if (speedSq >= kMinAuthoritativeSpeed * kMinAuthoritativeSpeed) {
-                updateYawAlignment(transport, v);
-
                 if (speedSq > kMaxSpeed * kMaxSpeed) {
                     v *= (kMaxSpeed * glm::inversesqrt(speedSq));
                 }
@@ -160,10 +169,6 @@ void TransportClockSync::processServerUpdate(
                 transport.serverLinearVelocity = v;
                 transport.serverAngularVelocity = 0.0f;
                 transport.hasServerVelocity = true;
-
-                // Re-apply potentially corrected yaw this frame after alignment check.
-                effectiveYaw = transport.serverYaw + (transport.serverYawFlipped180 ? glm::pi<float>() : 0.0f);
-                transport.rotation = glm::angleAxis(effectiveYaw, glm::vec3(0.0f, 0.0f, 1.0f));
             }
         }
     } else {
@@ -203,57 +208,6 @@ void TransportClockSync::processServerUpdate(
         } else if (!transport.allowBootstrapVelocity) {
             LOG_INFO("Transport 0x", std::hex, transport.guid, std::dec,
                      " DBC bootstrap velocity disabled for this transport");
-        }
-    }
-}
-
-void TransportClockSync::updateYawAlignment(
-    ActiveTransport& transport,
-    const glm::vec3& velocity) const
-{
-    // Auto-detect 180-degree yaw mismatch by comparing heading to movement direction.
-    // Some transports appear to report yaw opposite their actual travel direction.
-    //
-    // This is the server-driven analogue of TransportManager::transportModelBowOffset:
-    // the same per-model "bow vs. direction of travel" offset, but measured live from the
-    // authoritative position stream instead of read from a seed table. Position-driven
-    // transports can learn it here; client-animated TaxiPath ships never stream motion, so
-    // they read the seed table instead. Both feed the one rule: facing = travel + offset.
-    glm::vec2 horizontalV(velocity.x, velocity.y);
-    float hLenSq = glm::dot(horizontalV, horizontalV);
-    if (hLenSq > 0.04f) {
-        horizontalV *= glm::inversesqrt(hLenSq);
-        // The velocity is canonical, so the heading has to be too. A server yaw s
-        // is canonical yaw s - PI/2, and canonical yaw is atan2(-dy, dx), which
-        // puts the direction at (sin s, cos s) - see core/coordinates.hpp.
-        //
-        // This read it as (cos s, sin s), the two components swapped. That is a
-        // reflection, not a rotation, so the dot product it produced was not the
-        // alignment of anything: a transport facing exactly along its travel
-        // measured as sin(2s), which is +1 near a heading of 45 degrees and -1
-        // near 135. The check then flipped correctly-oriented transports through
-        // 180 degrees purely on which way their route happened to run.
-        const float canonicalYaw = core::coords::serverToCanonicalYaw(transport.serverYaw);
-        glm::vec2 heading(std::cos(canonicalYaw), -std::sin(canonicalYaw));
-        float alignDot = glm::dot(heading, horizontalV);
-
-        if (alignDot < -0.35f) {
-            transport.serverYawAlignmentScore = std::max(transport.serverYawAlignmentScore - 1, -12);
-        } else if (alignDot > 0.35f) {
-            transport.serverYawAlignmentScore = std::min(transport.serverYawAlignmentScore + 1, 12);
-        }
-
-        if (!transport.serverYawFlipped180 && transport.serverYawAlignmentScore <= -4) {
-            transport.serverYawFlipped180 = true;
-            LOG_INFO("Transport 0x", std::hex, transport.guid, std::dec,
-                     " enabled 180-degree yaw correction (alignScore=",
-                     transport.serverYawAlignmentScore, ")");
-        } else if (transport.serverYawFlipped180 &&
-                   transport.serverYawAlignmentScore >= 4) {
-            transport.serverYawFlipped180 = false;
-            LOG_INFO("Transport 0x", std::hex, transport.guid, std::dec,
-                     " disabled 180-degree yaw correction (alignScore=",
-                     transport.serverYawAlignmentScore, ")");
         }
     }
 }

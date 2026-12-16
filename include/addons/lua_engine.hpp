@@ -1,12 +1,20 @@
 #pragma once
 
+#include "ui/framexml_emitter.hpp"
 #include "addons/lua_services.hpp"
+#include "game/combat_log.hpp"
+#include "ui/chat/chat_bubble_view.hpp"
+#include "ui/nameplate_view.hpp"
+#include "ui/world_mouse.hpp"
+#include "ui/text_changes.hpp"
 #include "ui/widget_tree.hpp"
 #include <map>
 #include <functional>
 #include <unordered_map>
+#include <array>
 #include <string>
 #include <utility>
+#include <set>
 #include <vector>
 
 struct lua_State;
@@ -18,6 +26,8 @@ namespace wowee::addons {
 struct TocFile;  // forward declaration
 
 class LuaEngine {
+    bool chatBubblesUp_ = false;
+    bool namePlatesUp_ = false;   ///< any were shown the frame before
 public:
     LuaEngine();
     ~LuaEngine();
@@ -36,10 +46,45 @@ public:
     LuaEngine& operator=(const LuaEngine&) = delete;
 
     bool initialize();
+    /// What is in _G now is the client's, in place of what the interface will make: the interface's
+    /// own frames take its names (publishObject).
+    void noteGlobalsBefore();
     void shutdown();
 
+    /// Runs a macro's commands as the interface does: each line is
+    /// EXECUTE_CHAT_LINE, and FrameXML's MacroEditBox sends it as one typed into
+    /// the chat. False where nothing listens for it.
+    bool runMacro(const std::string& text);
+    /// While an addon's files run: each gets the addon's name and a table of the
+    /// addon's own. FrameXML's get nothing.
+    class AddonFiles {
+    public:
+        AddonFiles(LuaEngine& engine, const std::string& name);
+        ~AddonFiles();
+        AddonFiles(const AddonFiles&) = delete;
+        AddonFiles& operator=(const AddonFiles&) = delete;
+
+    private:
+        LuaEngine& engine_;
+        std::string outerName_;
+        int outerTable_;
+    };
     bool executeFile(const std::string& path);
     bool executeString(const std::string& code);
+    /// An XML file's elements, in their order, each for itself as the client builds them: one
+    /// that fails ends nothing but itself. `onFile` is given the files where they are named.
+    /// Whether all of it was built; lastError is the first that was not.
+    bool buildElements(const ui::EmitResult& emitted, const std::string& fileName,
+                       const std::function<void(const ui::EmitResult::FileAt&)>& onFile);
+    /// The chat bubbles there are (chat_bubble_lua.hpp); `unitsPerDdc`: how many units of a
+    /// 768th of the screen's height there are to the client's one (DDC).
+    void showChatBubbles(float unitsPerDdc, const std::vector<ui::ChatBubbleView>& bubbles);
+    /// The nameplates there are (nameplate_lua.hpp).
+    void showNamePlates(float unitsPerDdc, const std::vector<ui::NamePlateView>& plates);
+
+    /// Run typed text the way RunScript does: tainted by `taint`, with a
+    /// failure handed to the interface's error handler.
+    void runScriptAs(const std::string& code, int taint);
 
     /// Run a Lua expression and answer whether it came out true.
     ///
@@ -47,6 +92,14 @@ public:
     /// the interface: whether Escape closed one of its panels is FrameXML's
     /// answer to give, not something this client can work out from outside.
     bool evaluateBoolean(const std::string& expression);
+
+    /// Run a chunk for the one value it returns, which `read` is given the
+    /// stack index of. The host's own question, run as nobody's code: it
+    /// neither taints nor is tainted, and an error in it is the caller's and
+    /// not the interface's. Two seconds at most. `traced`: the error with the
+    /// stack it was raised on, as a frame script's has it.
+    bool query(const std::string& code, const std::function<void(lua_State*, int)>& read, std::string& error,
+               bool traced = false);
 
     /// Error from the last executeFile/executeString that returned false.
     /// Lets a caller loading many files report them together rather than
@@ -59,18 +112,31 @@ public:
     // Fire a WoW event to all registered Lua handlers.
     void fireEvent(const std::string& eventName,
                    const std::vector<std::string>& args = {});
+    /// The same, with arguments that keep their Lua types: a combat log entry's
+    /// numbers stay numbers and its nils stay nil.
+    void fireEventValues(const std::string& eventName,
+                         const std::vector<game::combat_log::Arg>& args);
 
     // Try to dispatch a slash command via SlashCmdList. Returns true if handled.
     bool dispatchSlashCommand(const std::string& command, const std::string& args);
 
     // Call OnUpdate scripts on all frames that have one.
     void dispatchOnUpdate(float elapsed);
-    /// Run the OnTextChanged handlers owed by text set from code.
+    /// Run the OnTextChanged handlers owed by the edit boxes shown
+    /// (ui/text_changes.hpp); one more owed; and one box's now.
     void drainPendingTextChanged();
+    void noteTextChanged(uint32_t wid, bool userInput);
+    void settleTextChanged(uint32_t wid);
+    /// The focused box's text one line on or back in its history.
+    void walkEditHistory(bool on);
     /// Run the OnAnimFinished handlers owed by frames shown to animate.
     void drainPendingAnimFinished();
     /// Age message-frame lines and drop the expired ones.
     void expireMessages(float elapsed);
+    /// layout-local.txt's text for the frames the player placed.
+    [[nodiscard]] std::string layoutCacheText() const;
+    /// Put those frames back where layout-local.txt says.
+    void applyLayoutCache(const std::string& text);
 
     /// Feed the mouse to the widget tree: hover changes fire OnEnter/OnLeave,
     /// and a press and release on the same frame is a click. Coordinates are
@@ -84,6 +150,7 @@ public:
         bool left = false;
         bool right = false;
         bool middle = false;
+        /// The side buttons, BUTTON4 and BUTTON5 to the client.
         bool button4 = false;
         bool button5 = false;
     };
@@ -91,7 +158,20 @@ public:
     /// window height - converted here rather than by the caller, so the
     /// tree's coordinate space has one entrance.
     void dispatchMouse(float x, float y, float screenH, MouseButtons buttons);
-    void noteMouseModifiers(int button, int modifiers);
+
+    /// The right button went down with no frame holding the mouse: whether the
+    /// cursor let something go for it, in which case the press is spent and
+    /// nothing else hears it (ahead of every frame and of the world).
+    [[nodiscard]] bool rightPressPutsCursorDown();
+
+    /// A left click into the world with something on the cursor: true when that
+    /// was all the click did. `onObject`: it is on a unit or an object.
+    [[nodiscard]] bool worldLeftClickTakenByCursor(bool onObject);
+
+    /// A left click into the world on `guid` with an item or the player's money
+    /// on the cursor: a trade with that player asked for, or an item put on the
+    /// open one. The click still goes on to the unit.
+    void worldClickDropsCursorOnPlayer(uint64_t guid);
 
     /// Whether the interface is holding a press: a button went down on a frame
     /// and has not come up, or a frame is being dragged or moved.
@@ -122,7 +202,7 @@ public:
     /// Returns true when a frame took it, so the caller knows not to also zoom
     /// the camera - scrolling a quest log and pulling the camera in at the same
     /// time is what happens otherwise. delta is WoW's: positive is up.
-    bool dispatchMouseWheel(float x, float y, float delta, int modifiers = -1);
+    bool dispatchMouseWheel(float x, float y, float delta);
 
     /// How many notches a unit of wheel travel is worth in the interface's
     /// scrolling windows. 1 is a notch per click of a wheel; a trackpad's many
@@ -150,9 +230,15 @@ public:
     /// Noticed after layout rather than fired from Show, because hiding a
     /// frame hides everything under it and none of those were told.
     void updateVisibility();
+    /// A frame the interface has shown or hidden: the OnShow and OnHide of all
+    /// that comes up or goes with it run now, as the client runs them inside
+    /// Show and Hide.
+    void frameShown(uint32_t id);
+    /// A script of a frame's, without an argument.
+    void runFrameScript(uint32_t wid, const char* script) { callFrameScript(wid, script); }
+    void frameHidden(uint32_t id);
 
-    /// Fires OnSizeChanged for anything whose rect changed. Declared by
-    /// FrameXML and used heavily by addons, and never fired until now.
+    /// OnSizeChanged of what has another size than it was told last.
     void updateSizeChanges();
 
     /// Says once, a little after loading, how many frames are listening for
@@ -170,20 +256,33 @@ public:
 private:
     bool eventListenersReported_ = false;
     int  eventReportFrames_ = 0;
+    /// The one dispatch both fireEvent and fireEventValues go through:
+    /// `pushArgs` puts `nargs` arguments after the event's name.
+    void fireEventWith(const std::string& eventName, int nargs,
+                       const std::function<void(lua_State*)>& pushArgs, const std::string& traceArg);
 public:
 
     /// Typed text, one UTF-8 chunk as the platform reports it.
     void dispatchText(const char* utf8);
     /// A key that is not text: backspace, the arrows, enter, escape.
-    void dispatchKey(int sdlKeycode, bool ctrlHeld);
+    /// Shift extends the selection with the caret keys.
+    void dispatchKey(int sdlKeycode, bool ctrlHeld, bool shiftHeld = false);
+    /// The caret of an edit box to where a press at (x, y), in the tree's units, is in its
+    /// text, its selection gone; and as the press is held and the pointer moves, what is
+    /// between the press and there selected.
+    void pressInEditBox(uint32_t wid, float x, float y);
+    void dragInEditBox(float x, float y);
     /// A key for a frame rather than an edit box. Returns true when a frame
     /// took it, so the caller knows not to also treat it as a movement key or
-    /// a binding - which is the whole reason a dialog can be typed into.
-    // Binding capture uses physical positions; ordinary dialogs keep layout keys.
-    // modifiers is the event-position SDL mask, not SDL's final pumped state.
-    bool dispatchFrameKey(int sdlKeycode, bool down, int bindingKeycode = 0, int modifiers = -1);
-    /// Release the original script/frame recipients on focus loss or teardown.
-    void releaseInput();
+    /// a binding - which is the whole reason a dialog can be typed into. A
+    /// repeat is the frame's that holds the key and runs nothing.
+    bool dispatchFrameKey(int sdlKeycode, bool down, bool repeat = false);
+    /// A shift, control or alt key that reached the world frame - no edit box
+    /// and no keyboard frame took it. Its release says 0 only when the press
+    /// was the world frame's. Not a modifier: nothing.
+    void worldFrameModifierKey(int sdlKeycode, bool down);
+    /// 'LSHIFT'.. 'RALT' for the six modifier keys, else null.
+    [[nodiscard]] static const char* modifierKeyName(int sdlKeycode);
 
     /// A typed character, for a frame that asked for the keyboard and is not an
     /// edit box. OnChar is where a dialog reads digits: StackSplitFrame's own
@@ -201,21 +300,29 @@ public:
     /// because most bindings toggle something and two answers to one press
     /// cancel out.
     ///
-    /// A release runs the command its press ran, and only for the commands
-    /// bindings.xml marks runOnUp. Every action bar but the main one clicks
-    /// its button on the release.
+    /// A held key's auto-repeat runs nothing again - the press ran the binding
+    /// once - but is still claimed when the key holds a binding, so it reaches
+    /// nothing further either.
+    /// Key codes for the mouse's side buttons, outside SDL's keycode range,
+    /// so a binding to BUTTON4 / BUTTON5 goes through the same dispatch as a
+    /// key (wowKeyName names them).
+    static constexpr int kBindingKeyButton3 = 0x7F000003;
+    static constexpr int kBindingKeyButton4 = 0x7F000004;
+    static constexpr int kBindingKeyButton5 = 0x7F000005;
     bool dispatchBindingKey(int sdlKeycode, bool shift, bool ctrl, bool alt,
-                            bool down);
-    bool dispatchBindingInput(const std::string& key, bool shift, bool ctrl, bool alt, bool down);
+                            bool down, bool repeat = false);
 
     /// The command this key holds, or empty. Whether the client would run it is
     /// a separate question - see clientActsOnBinding - and keeping the two
     /// apart is what lets a declined key be told from an unbound one.
     std::string bindingCommandFor(int sdlKeycode, bool shift, bool ctrl,
-                                  bool alt);
+                                  bool alt, std::string* matched = nullptr);
     /// The command a key holds, by WoW's name for it - "SHIFT-1", "PAD3" - or
     /// empty.
-    std::string bindingCommandForKey(const std::string& key);
+    std::string bindingCommandForKey(const std::string& key, std::string* matched = nullptr);
+    /// A turn of the wheel, by its binding name: pressed and let go. False
+    /// where nothing, or the camera's zoom, is bound to it.
+    bool dispatchWheelBinding(bool up, bool shift, bool ctrl, bool alt);
 
     /// A controller button, by its binding name.
     ///
@@ -227,9 +334,7 @@ public:
         bool taken = false;   ///< the panel captured it, or a binding script ran
         std::string command;  ///< a command the client performs itself, else empty
     };
-    PadKeyOutcome dispatchPadKey(const char* padKey, bool down = true);
-    /// Whether the top keyboard frame blocks native keys (not controller commands).
-    bool keyboardFrameBlocksInput() const;
+    PadKeyOutcome dispatchPadKey(const char* padKey);
     /// Whether an edit box currently has focus, so the client knows not to
     /// treat the same keystrokes as movement.
     ///
@@ -240,21 +345,62 @@ public:
     /// panel destroyed with focus inside it, or one that went invisible
     /// through a parent before the frame that would have noticed ran.
     [[nodiscard]] bool editBoxHasFocus() const;
+    /// Whether a frame takes the characters typed, with its OnChar.
+    [[nodiscard]] bool frameListensForChars() { return topKeyboardFrame("OnChar") != 0; }
+    /// Whether it leaves the arrow keys to the game (ignoreArrows, without
+    /// Alt), and whether a key is one of them.
+    [[nodiscard]] bool editBoxLeavesArrows(bool altHeld) const;
+    [[nodiscard]] bool keyIsTheGames(int sdlKeycode, uint16_t mods) const;
     void setEditFocus(uint32_t wid);
+    /// The edit box taking keystrokes, or zero (GetCurrentKeyBoardFocus).
+    [[nodiscard]] uint32_t editFocus() const { return focusedWid_; }
+
+    /// The globals Blizzard's scripts registered with RegisterForSave (0) and
+    /// RegisterForSavePerCharacter (1) - the client's two lists, written to the
+    /// account's and the character's SavedVariables.lua and emptied as they
+    /// are.
+    std::vector<std::string>& registeredForSave(bool perCharacter) {
+        return registeredForSave_[perCharacter ? 1 : 0];
+    }
 
     // SavedVariables: load globals from file, save globals to file
     bool loadSavedVariables(const std::string& path);
     bool saveSavedVariables(const std::string& path, const std::vector<std::string>& varNames);
 
     // Store addon info in registry for GetAddOnInfo/GetNumAddOns
-    void setAddonList(const std::vector<TocFile>& addons);
+    /// The addons there are: the first `listed` by their index too, the rest by name alone.
+    void setAddonList(const std::vector<TocFile>& addons, size_t listed);
 
     /// The widget tree CreateFrame and CreateTexture build into. Owned here so
     /// its lifetime matches the Lua state that holds handles into it.
     ui::WidgetTree& widgets() { return widgets_; }
+    /// The world mouseover changed: the old one's tooltip fades, and a unit's,
+    /// a game object's or a corpse's is shown.
+    enum class MouseoverKind { None, Unit, GameObject, Corpse };
+    void worldMouseoverChanged(uint64_t oldGuid, uint64_t newGuid, MouseoverKind kind);
+    /// Each frame with the mouseover unchanged: a corpse whose owner's name,
+    /// or a unit whose own name, was not yet known gets its tooltip once the
+    /// name arrives (T597 for the unit).
+    void retryCorpseTooltip(uint64_t mouseover);
+    /// The unit a protected frame under the pointer stands for, made the
+    /// mouseover as a unit in the world would be: the frame's
+    /// SecureButton_GetModifiedUnit, run secure and kept only if it stayed
+    /// secure. Zero when the pointer is not on a protected frame or the frame
+    /// names no unit that exists.
+    uint64_t protectedFocusUnitGuid();
+    /// The minimap's hover: GameTooltip at the cursor against Minimap with the
+    /// text, or hidden where the text is empty.
+    void showMinimapTooltip(const std::string& text);
 
     lua_State* getState() { return L_; }
+    /// A global string of the interface's - GlobalStrings.lua's, which is where
+    /// the client's global-string lookup looks its text up. Empty when there is
+    /// no such string or no interface.
+    [[nodiscard]] std::string globalText(const char* name) const;
     [[nodiscard]] bool isInitialized() const { return L_ != nullptr; }
+    /// Counts the states this engine has made: a reload makes a new one, so
+    /// what was read out of the last (a globalText, say) can be told stale.
+    [[nodiscard]] uint32_t stateGeneration() const { return stateGeneration_; }
 
     /// Abort a chunk that runs longer than this many milliseconds, naming the
     /// Lua source and line it was on. Zero disables it.
@@ -266,6 +412,21 @@ public:
     void setChunkTimeoutMs(unsigned long long ms) { chunkTimeoutMs_ = ms; }
 
     // Optional callback for Lua errors (displayed as UI errors to the player)
+    /// Open this client's own settings window.
+    ///
+    /// The micro menu's game-menu button calls ToggleGameMenu, and the frame
+    /// that answers it is suppressed - so the button did nothing at all. This
+    /// client has settings of its own and that is what the button should
+    /// reach, which is a decision about which interface owns the panel rather
+    /// than a gap in the other one.
+    using OpenSettingsCallback = std::function<void()>;
+    void setOpenSettingsCallback(OpenSettingsCallback cb) {
+        openSettingsCallback_ = std::move(cb);
+    }
+    [[nodiscard]] const OpenSettingsCallback& openSettingsCallbackRef() const {
+        return openSettingsCallback_;
+    }
+
     using LuaErrorCallback = std::function<void(const std::string&)>;
     void setLuaErrorCallback(LuaErrorCallback cb) { luaErrorCallback_ = std::move(cb); }
 
@@ -280,41 +441,38 @@ public:
     void noteLuaError(const std::string& message);
     void writeLuaErrorReport() const;
 
+    /// An item's lock taken over without an announcement - the cursor's lock
+    /// becoming a move's that waits for the realm - so the next look at the
+    /// locks (noteItemLocks) does not report it as new.
+    void adoptItemLock(uint64_t guid);
+
 private:
     lua_State* L_ = nullptr;
+    uint32_t stateGeneration_ = 0;
     ui::WidgetTree widgets_;
-    /// runOnUp commands whose key is down, by keycode, so the release reaches
-    /// the same command even when a modifier was let go first.
-    struct HeldBinding {
-        std::string command;
-        int releaseScript = -2; // LUA_NOREF; retain the actual runOnUp function.
-    };
-    std::unordered_map<std::string, HeldBinding> heldBindings_;
-    struct HeldFrameKey {
-        uint32_t frame;
-        std::string key;
-        bool consumed;
-    };
-    // Only the editor capture helper reads this; ordinary addon APIs keep SDL semantics.
-    int bindingCaptureModifiers_ = -1;
-    std::unordered_map<int, HeldFrameKey> heldFrameKeys_;
-    std::unordered_map<std::string, HeldFrameKey> heldPadFrameKeys_;
+    uint64_t corpseTooltipWaiting_ = 0;
+    uint64_t unitTooltipWaiting_ = 0;
     game::GameHandler* gameHandler_ = nullptr;
     LuaServices luaServices_;
     LuaErrorCallback luaErrorCallback_;
     /// Distinct Lua errors this session and how often each fired. A handler
     /// that raises on every frame is one entry, not forty thousand.
     std::map<std::string, uint64_t> luaErrors_;
+    OpenSettingsCallback openSettingsCallback_;
     /// How many events are being dispatched inside one another right now.
     /// Guards against two handlers triggering each other without end.
     int eventDepth_ = 0;
+    /// The action bars' 144 usability answers rewritten, and
+    /// ACTIONBAR_UPDATE_USABLE raised when one moved; only in the world.
+    void rewriteActionUsability();
+    /// One element: `body`, from `offset` on of what the emitter wrote, behind `before`. The
+    /// scripts in it that do not compile are reported and left unset.
+    bool executeElement(const std::string& before, const std::string& body, const std::string& name,
+                        std::size_t offset, const std::vector<ui::EmitResult::Script>& scripts);
+    /// The error on top of the stack, reported and popped.
+    void reportChunkError();
     std::string lastError_;
     unsigned long long chunkTimeoutMs_ = 0;
-
-    /// A 1.12 combat log line: the event, the GlobalStrings pattern and its
-    /// arguments, as buildClassicCombatMessage decided them. Formats the
-    /// pattern the interface defines and fires the chat event with the result.
-    void fireClassicCombatLine(const std::vector<std::string>& args);
 
     /// Runs a bootstrap Lua chunk and says so when it fails.
     ///
@@ -323,14 +481,64 @@ private:
     /// only symptom was a method quietly answering as though unimplemented.
     void bootstrap(const char* code);
 
-    /// The frame a typed key belongs to - see dispatchFrameKey.
-    [[nodiscard]] const ui::Widget* topKeyboardFrame() const;
+    /// ITEM_LOCK_CHANGED for each item put into a window or taken out of it since
+    /// the last look.
+    void noteItemLocks();
+    std::vector<uint64_t> lockedItems_;
+
+    /// The frame a typed key belongs to: the topmost with one of these scripts
+    /// (ui::topKeyboardFrame) - see dispatchFrameKey. 0 for none.
+    [[nodiscard]] uint32_t topKeyboardFrame(const char* script, const char* orScript = nullptr);
+    /// The frame that took each key now down.
+    std::unordered_map<int, uint32_t> frameKeysHeld_;
+    /// The modifier keys whose press the world frame took (one bit each).
+    uint8_t worldModifiersHeld_ = 0;
     /// Runs a binding command's script. False when it has none, or it failed.
-    bool runBindingScript(const std::string& command, bool down, int scriptRef = -2);
-    /// Whether bindings.xml marks the command runOnUp.
-    bool bindingRunsOnUp(const std::string& command);
+    bool runBindingScript(const std::string& command, bool down);
 
     void callFrameScript(uint32_t wid, const char* script, const char* arg = nullptr);
+    /// A click of a button: PreClick, OnClick and PostClick, with the mouse
+    /// button and whether it is the press - none where the button is disabled
+    /// or in a click already.
+public:
+    void clickButton(uint32_t wid, const char* button, bool down);
+    /// A CLICK binding's key on a button, down and up, and whether the button
+    /// is registered for that.
+    void pressByBinding(uint32_t wid, const char* button, bool down, bool takes);
+    /// A frame made, and one that has handlers about to be built and built, its
+    /// OnLoad run: what is made in view is shown, and its OnShow runs once it
+    /// is built. The frames the interface is loaded with are told by
+    /// updateVisibility, once it is all there.
+    void frameMade(uint32_t wid) { widgets_.noteMade(wid); }
+    void frameLoading(uint32_t wid);
+    void frameBuilt(uint32_t wid);
+    /// A key pressed with no edit box to have it: the box in view, the topmost
+    /// one, that takes the keyboard by itself.
+    void takeKeyboard();
+    /// A frame whose attributes anybody may change until the next update.
+    void noteAttributesAllowed(uint32_t wid);
+    /// GameTooltip is to be filled anew, with the next update, where it shows
+    /// the unit.
+    void unitTooltipChanged(uint64_t guid) { changedTooltipUnits_.insert(guid); }
+    /// An edit box made.
+    void noteEditBox(uint32_t wid) { editBoxes_.push_back(wid); }
+private:
+    void refreshUnitTooltip();
+    /// A multi-line edit box takes the height of its text.
+    void fitEditBox(uint32_t wid);
+    std::string addonName_;   ///< whose files run, and its table in the registry
+    int addonTable_ = -2;
+    std::set<uint64_t> changedTooltipUnits_;
+    std::vector<uint32_t> editBoxes_;
+    std::vector<uint32_t> attributesAllowed_;
+    bool toldOnce_ = false;
+    /// Whether a button is registered for the press, or the release, of a
+    /// mouse button: the left one's release where nothing is.
+    bool frameTakesClick(uint32_t wid, const char* button, bool down);
+    /// A button let go: its click while it is pushed, where it takes that, or
+    /// its double click in place of one, and it is not pushed any more.
+    void releaseButton(uint32_t wid, const char* button, bool takes);
+    void tellVisibility(uint32_t id, bool up, bool shown = true);
     /// The same, with a number. A handler that compares its argument against
     /// zero cannot be handed a numeric string.
     void callFrameScriptNumber(uint32_t wid, const char* script, double arg);
@@ -339,8 +547,17 @@ private:
     /// Announce where the caret is, which is what sets cursorOffset on the
     /// interface's scrolling edit boxes.
     void fireCursorChanged(uint32_t wid);
-    /// Three string arguments, which OnHyperlinkClick takes: the link, the
-    /// text it drew, and the mouse button.
+    /// An edit box's text changed: the caret first and then
+    /// OnTextChanged(userInput), as the client tells both.
+    void fireTextChanged(uint32_t wid, bool userInput);
+    ui::TextChanges textChanges_;
+    /// OnEnter and OnLeave: whether the mouse moved.
+    void callFrameScriptMotion(uint32_t wid, const char* script, bool motion);
+    /// OnHyperlinkEnter and OnHyperlinkLeave: the link and its text.
+    void callFrameScript2(uint32_t wid, const char* script, const char* a, const char* b);
+    void callFrameScriptNumbers(uint32_t wid, const char* script, double a, double b);
+    /// Three string arguments, which OnHyperlinkClick takes: the link, its
+    /// text, and the mouse button.
     void callFrameScript3(uint32_t wid, const char* script, const char* a,
                           const char* b, const char* c);
     /// Whether a frame declares a script. Used to find which ancestor of a
@@ -369,6 +586,8 @@ private:
     /// whole drag, so sliding from one onto the other does not switch which is
     /// being moved.
     uint32_t pickerPart_ = 0;
+    /// The edit box a held press selects in, 0 for none.
+    uint32_t editDragWid_ = 0;
     bool frameAcceptsClick(uint32_t wid, const char* button);
     /// The nearest frame at or above `wid` registered for this button, or `wid`
     /// itself when none is. A click lands on the topmost frame taking the
@@ -376,6 +595,11 @@ private:
     /// The frame at or above this one that takes a drop, or zero.
     uint32_t dropOwnerOf(uint32_t wid);
     uint32_t clickOwnerOf(uint32_t wid, const char* button);
+    /// The frame a press of button `index` on `wid` drags: the nearest at or
+    /// above it registered for a drag on that button, or zero. A slider or an
+    /// edit box on the way ends the walk with zero (`stopped` says so): the
+    /// press is theirs.
+    uint32_t dragOwnerOf(uint32_t wid, int index, bool* stopped = nullptr);
 
     /// Whether the last dispatched mouse position landed on any FrameXML
     /// widget. Dropping a carried item on the world rather than on a frame is
@@ -383,14 +607,32 @@ private:
     /// apart - and only the widget tree knows.
 public:
     [[nodiscard]] bool mouseOverFrameXml() const { return lastMouseHit_ != 0; }
+    /// A pointer less steady than a mouse - a headset's controller - wants a
+    /// press to travel further before it is a drag, and a second click more
+    /// time to be a double. The defaults are WoW's (4 units, 0.3 s).
+    void setPointerTolerance(float dragThreshold, double doubleClickSeconds) {
+        dragThreshold_ = dragThreshold;
+        doubleClickSeconds_ = doubleClickSeconds;
+    }
+    /// Whether a left press at this point, in window pixels from the top-left
+    /// against the last dispatch's window height, lands on a frame that would
+    /// be dragged by it (dragOwnerOf of the frame the press goes to).
+    [[nodiscard]] bool pointTakesLeftDrag(float x, float y);
+    /// The next left press drags from the first dispatch it is held in, with
+    /// no travel asked of it - a touch held still and then moved (see
+    /// ui::frameXmlArmDrag). Spent by that press: by its drag, or by its
+    /// release if it was no drag after all.
+    void armLeftDrag() { leftDragArmed_ = true; }
+    [[nodiscard]] bool leftDragArmed() const { return leftDragArmed_; }
 private:
+    bool leftDragArmed_ = false;
     uint32_t lastMouseHit_ = 0;
     /// Where the cursor last was, in interface units. Static so a widget
     /// method can reach it without a handle on the engine.
     static inline float sLastMouseX_ = 0.0f;
     static inline float sLastMouseY_ = 0.0f;
-    /// The height the last dispatch was measured against, kept so a point can
-    /// be put into tree space between dispatches.
+    /// The window height the last dispatch was measured against, kept so a
+    /// point can be put into tree space between dispatches.
     static inline float sLastScreenH_ = 0.0f;
 public:
     static float lastMouseX() { return sLastMouseX_; }
@@ -405,27 +647,49 @@ public:
 private:
 
     uint32_t hoverWid_ = 0;
-    /// The last frame clicked and when, so a second click on it can be told
-    /// from the first. WoW's threshold, near enough.
-    uint32_t lastClickWid_ = 0;
-    double   lastClickTime_ = 0.0;
-    static constexpr double kDoubleClickSeconds = 0.4;
+    /// The link under the mouse: the frame that hears of it, the link and its text.
+    struct HoverLink {
+        uint32_t owner = 0;
+        std::string link, text;
+        friend bool operator==(const HoverLink&, const HoverLink&) = default;
+    };
+    HoverLink hoverLink_;
+    /// The link at a place, if it is what the mouse is on there, and the frame that
+    /// has one of the scripts of it.
+    [[nodiscard]] HoverLink linkUnder(float x, float y, uint32_t hit, const char* script, const char* orScript = nullptr);
+    /// How long after a click a second one is a double click: 300 ms, unless
+    /// setPointerTolerance says otherwise.
+    double   doubleClickSeconds_ = 0.3;
+    /// How far a press travels before it is a drag, in interface units: 4,
+    /// as WoW draws the line, unless setPointerTolerance says otherwise.
+    float    dragThreshold_ = 4.0f;
 
     /// The edit box taking keystrokes, or zero. One at a time, which is
     /// what focus means.
     uint32_t focusedWid_ = 0;
+    std::array<std::vector<std::string>, 2> registeredForSave_;
+    /// Keys held down on a SPELL, ITEM, MACRO or CLICK binding, or on one whose
+    /// script runs on the release too (runOnUp), by key code, with the command
+    /// they were pressed on. The release is that binding's whatever the
+    /// modifiers are by then, as the client keeps the modifiers a key went down
+    /// with for its release.
+    std::unordered_map<int, std::string> heldDirectBindings_;
+    /// Whether letting go of a key on the command does anything.
+    bool actsOnRelease(const std::string& command);
+    /// The command the key itself holds, no modifier left off.
+    std::string bindingCommandForExactKey(const std::string& key);
     /// Per button, because a press and its release belong together: sliding off
     /// a button between them is how a player changes their mind, and holding
     /// one button while clicking another must not confuse the first.
     static constexpr int kMouseButtons = 5;
-    uint32_t pressedWid_[kMouseButtons] = {0, 0, 0};
-    bool buttonDown_[kMouseButtons] = {false, false, false};
-    int mouseModifiers_[kMouseButtons] = {-1, -1, -1, -1, -1};
+    uint32_t pressedWid_[kMouseButtons] = {};
+    bool buttonDown_[kMouseButtons] = {};
+    ui::WorldPresses<kMouseButtons> worldPresses_;
     /// Where each button went down, so a drag can be told from a click by how
     /// far the cursor has travelled since. Without a threshold every click is a
     /// one-pixel drag and nothing would ever reach OnClick.
-    float pressX_[kMouseButtons] = {0.0f, 0.0f, 0.0f};
-    float pressY_[kMouseButtons] = {0.0f, 0.0f, 0.0f};
+    float pressX_[kMouseButtons] = {};
+    float pressY_[kMouseButtons] = {};
     /// The frame whose OnDragStart has run and not yet been stopped, and the
     /// button that started it. The frame is not always the one the press landed
     /// on - a drag belongs to the nearest ancestor registered for it - so the

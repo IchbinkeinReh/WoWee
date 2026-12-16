@@ -1,17 +1,33 @@
+#include <utility>
 #include <cstring>
+#include "pipeline/tga_image.hpp"
+#include "ui/alpha_gradient.hpp"
+#include "ui/region_colour.hpp"
+#include "ui/tooltip_layout.hpp"
+#include "ui/texture_variant.hpp"
+#include "ui/interface_file.hpp"
 #include "ui/widget_renderer.hpp"
+#include "ui/texture_variants.hpp"
+#include "ui/font_follow.hpp"
 #include "ui/text_markup.hpp"
 #include "ui/simple_html.hpp"
 #include "ui/link_hit.hpp"
+#include "ui/edit_lines.hpp"
 #include "ui/text_wrap.hpp"
 #include <deque>
 #include <set>
 
 #include "ui/widget_tree.hpp"
 #include "ui/framexml_takeover.hpp"
+#include "ui/touch_press.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/blp_loader.hpp"
+#include "pipeline/stream_wait.hpp"
 #include "rendering/vk_context.hpp"
+#include "rendering/imgui_blend.hpp"
+#include "rendering/imgui_texture.hpp"
+#include "pipeline/blp_loader.hpp"
+#include "ui/movie_playback.hpp"
 #include "core/app_clock.hpp"
 #include "core/env_flag.hpp"
 #include "ui/interface_fonts.hpp"
@@ -44,11 +60,54 @@ uint32_t packColor(const float rgba[4], float alpha) {
     return IM_COL32(ch(rgba[0]), ch(rgba[1]), ch(rgba[2]), ch(rgba[3] * alpha));
 }
 
+/// A texture's vertex colour. Desaturate.bls reads the vertex alpha alone, so
+/// a desaturated texture takes no tint from SetVertexColor.
+uint32_t textureColor(const Widget& w) {
+    if (!w.desaturated) return packColor(w.color, w.drawAlpha);
+    const float white[4] = {1.0f, 1.0f, 1.0f, w.color[3]};
+    return packColor(white, w.drawAlpha);
+}
+
+
+/// The shadow under words of this alpha (region_colour.hpp).
+uint32_t shadowColor(const Widget& font, float words, float drawAlpha) {
+    const float rgba[4] = {font.shadowColor[0], font.shadowColor[1], font.shadowColor[2],
+                           region_colour::shadow(font.shadowColor[3], words)};
+    return packColor(rgba, drawAlpha);
+}
+uint32_t shadowColor(const Widget& w, float words) { return shadowColor(w, words, w.drawAlpha); }
 
 /// WoW's inline markup, split into runs of text that share a colour.
 ///
 using TextRun = wowee::ui::WrapRun;
 using wowee::ui::parseMarkup;
+
+/// Whether a focused edit box's caret is showing: it shows and hides once every
+/// blink-speed seconds, and a speed of 0 leaves it shown. The widget whose
+/// playing Rotation turns this texture: the texture itself or the frame it is
+/// drawn in.
+const Widget* rotationOwner(const WidgetTree& tree, const Widget& w) {
+    if (w.animRadians != 0.0f) return &w;
+    if (const Widget* p = w.parent ? tree.get(w.parent) : nullptr; p && p->animRadians != 0.0f) return p;
+    return nullptr;
+}
+
+bool caretBlinkOn(const Widget& w) {
+    // Moved: shown, and the count from nothing.
+    if (w.cursorPos != w.editCaretAt) {
+        w.editCaretAt = w.cursorPos;
+        w.editCaretClock = 0.0f;
+        w.editCaretShown = true;
+    }
+    // A speed of 0 leaves it as it stands.
+    if (!(w.editBlinkSpeed > 0.0f)) return w.editCaretShown;
+    w.editCaretClock += ImGui::GetIO().DeltaTime;
+    if (w.editBlinkSpeed < w.editCaretClock) {
+        w.editCaretShown = !w.editCaretShown;
+        w.editCaretClock = 0.0f;
+    }
+    return w.editCaretShown;
+}
 
 /// The same string with every escape taken out, for measuring.
 std::string strippedText(const std::string& in) {
@@ -65,24 +124,18 @@ void WidgetRenderer::initialize(pipeline::AssetManager* assets,
     vkCtx_ = vkCtx;
 }
 
-// Additive art is uploaded as its own image, because the same file can be
-// asked for both ways and the two differ in their alpha channel.
-static std::string cacheKey(const std::string& path, bool add) {
-    return add ? path + "|add" : path;
-}
-
 const VkDescriptorSet* WidgetRenderer::cachedTexture(const std::string& path,
-                                                     bool add) const {
-    // The suffixed key is only built for additive art, which is a handful of
-    // frames rather than the whole screen. Everything else looks the path up
-    // as it stands and allocates nothing.
-    auto it = add ? textures_.find(cacheKey(path, true)) : textures_.find(path);
+                                                     uint8_t variant) const {
+    // The suffixed key is only built for additive or desaturated art, which
+    // is a handful of frames rather than the whole screen. Everything else
+    // looks the path up as it stands and allocates nothing.
+    auto it = variant != 0 ? textures_.find(textureKey(path, variant)) : textures_.find(path);
     return (it == textures_.end()) ? nullptr : &it->second;
 }
 
-VkDescriptorSet WidgetRenderer::resident(const std::string& path, bool add) const {
+VkDescriptorSet WidgetRenderer::resident(const std::string& path, uint8_t variant) const {
     if (path.empty()) return kMissing;
-    const VkDescriptorSet* set = cachedTexture(path, add);
+    const VkDescriptorSet* set = cachedTexture(path, variant);
     return set ? *set : kMissing;
 }
 
@@ -90,29 +143,14 @@ std::vector<uint8_t> WidgetRenderer::readTextureFile(const std::string& path,
                                                      std::string& resolvedOut) {
     if (!assets_ || path.empty()) return {};
 
-    // Addons write "Interface\\Foo\\Bar" without the extension as often as with
-    // it, and the real client accepts both.
-    std::string resolved = path;
-    auto endsWith = [&resolved](const char* ext) {
-        if (resolved.size() <= 4) return false;
-        const size_t at = resolved.size() - 4;
-        for (size_t i = 0; i < 4; ++i) {
-            if (std::tolower(static_cast<unsigned char>(resolved[at + i])) != ext[i]) {
-                return false;
-            }
-        }
-        return true;
-    };
-    // .tga means .blp. Blizzard's own markup still names 33 files that way -
-    // the world map's quest icons and small frame edges, the login screen's
-    // rating art - and no .tga has shipped in the archives since long before
-    // 3.3.5. The real client accepts the name and loads the BLP beside it;
-    // taking the extension at its word left every one of those blank, which
-    // looks exactly like art nobody meant to draw.
-    if (endsWith(".tga")) resolved.replace(resolved.size() - 4, 4, ".blp");
-    else if (!endsWith(".blp")) resolved += ".blp";
-
+    std::string resolved = textureFileOf(path);
     auto data = assets_->readFile(resolved);
+    // Streaming, under texture()'s NoWait: still on its way, not missing -
+    // no other spelling is tried and nothing is remembered.
+    if (data.empty() && pipeline::stream_wait::deferredNow()) {
+        resolvedOut = resolved;
+        return data;
+    }
     if (data.empty()) {
         // The interface is WotLK's; the assets are whichever expansion this
         // install carries, and the two do not always agree on a folder. The
@@ -133,46 +171,52 @@ std::vector<uint8_t> WidgetRenderer::readTextureFile(const std::string& path,
             alt.replace(at, std::strlen(swap.from), swap.to);
             data = assets_->readFile(alt);
             if (!data.empty()) { resolved = alt; break; }
+            if (pipeline::stream_wait::deferredNow()) return {};
         }
+    }
+    if (data.empty()) {
+        resolved = textureTgaOf(path);
+        data = assets_->readFile(resolved);
     }
     resolvedOut = resolved;
     return data;
 }
 
-VkDescriptorSet WidgetRenderer::texture(const std::string& path, bool add) {
-    const std::string key = cacheKey(path, add);
+VkDescriptorSet WidgetRenderer::texture(const std::string& path, uint8_t variant) {
+    const std::string key = textureKey(path, variant);
     auto it = textures_.find(key);
     if (it != textures_.end()) return it->second;
     if (!assets_ || !vkCtx_ || path.empty()) return kMissing;
 
+    // On the main thread in play: streaming, a file not here yet is fetched
+    // in the background and asked for again next frame (the draw wants every
+    // uncached texture it shows), drawn as nothing until then - a buff icon
+    // on mounting no longer holds the frame for the server.
     std::string resolved;
-    auto data = readTextureFile(path, resolved);
+    std::vector<uint8_t> data;
+    {
+        pipeline::stream_wait::NoWait noWait;
+        data = readTextureFile(path, resolved);
+        if (data.empty() && noWait.deferred()) return kMissing;
+    }
     if (data.empty()) {
         LOG_WARNING("Widget texture not found: ", path);
         textures_[key] = kMissing;
         return kMissing;
     }
-    auto image = pipeline::BLPLoader::load(data);
+    auto image = pipeline::loadInterfaceImage(data);
     if (!image.isValid()) {
         LOG_WARNING("Widget texture unreadable: ", resolved);
         textures_[key] = kMissing;
         return kMissing;
     }
-    if (add) {
-        // Additive blending is not something a single ImGui draw list can be
-        // asked for - it has one pipeline and one blend state. But the art it
-        // is used for is a glow on black, with no alpha channel of its own, and
-        // over a dark scene "add" and "blend with alpha taken from brightness"
-        // put nearly the same pixels on the screen. Black stays invisible,
-        // which is the whole difference between a glow and a slab.
-        for (size_t i = 0; i + 3 < image.data.size(); i += 4) {
-            const uint8_t lum = std::max({image.data[i], image.data[i + 1],
-                                          image.data[i + 2]});
-            image.data[i + 3] = static_cast<uint8_t>((image.data[i + 3] * lum) / 255);
-        }
-    }
-    VkDescriptorSet set = vkCtx_->uploadImGuiTexture(image.data.data(),
-                                                     image.width, image.height);
+    // Desaturate.bls reads the texture's own colour and only the vertex
+    // alpha, so the draw passes white for the rest (textureColor).
+    if (variant & kVariantDesaturate) prepareDesaturated(image.data);
+    if (variant & kVariantAlphaMask) prepareAlphaMask(image.data);
+    VkDescriptorSet set = vkCtx_->uploadImGuiTexture(image.data.data(), image.width, image.height,
+                                                     (variant & kVariantRepeatAcross) != 0,
+                                                     (variant & kVariantRepeatDown) != 0);
     textures_[key] = set;
     return set;
 }
@@ -193,7 +237,7 @@ bool WidgetRenderer::textureSize(const std::string& path, float& w, float& h) {
     std::string resolved;
     auto data = readTextureFile(path, resolved);
     if (data.empty()) { textureSizes_[path] = {0.0f, 0.0f}; return false; }
-    const auto image = pipeline::BLPLoader::load(data);
+    const auto image = pipeline::loadInterfaceImage(data);
     if (!image.isValid() || image.width == 0 || image.height == 0) {
         textureSizes_[path] = {0.0f, 0.0f};
         return false;
@@ -218,6 +262,9 @@ bool WidgetRenderer::textureSize(const std::string& path, float& w, float& h) {
 /// One texture, sized from its own image. See sizeArtAndText.
 void WidgetRenderer::sizeTextureWidget(Widget* w) {
     if (!assets_) return;
+    // Of the picture it has now, whatever it had before.
+    if (std::exchange(w->widthFromImage, false)) w->width = 0.0f;
+    if (std::exchange(w->heightFromImage, false)) w->height = 0.0f;
     if (w->texturePath.empty()) return;
     // A texture with no anchors at all fills its parent, and that rule is
     // older and stronger than this one. Sizing it from its image instead
@@ -250,6 +297,8 @@ void WidgetRenderer::sizeTextureWidget(Widget* w) {
     if (!textureSize(w->texturePath, iw, ih)) return;
     if (needsW) w->width = iw;
     if (needsH) w->height = ih;
+    w->widthFromImage = needsW;
+    w->heightFromImage = needsH;
 }
 
 /// One label, sized from its own text. See sizeArtAndText.
@@ -273,9 +322,26 @@ void WidgetRenderer::sizeFontStringWidget(Widget* w, ImFont* font) {
     // button. The entries were there and the buttons were there; the names
     // were invisible, so nothing could be read or clicked, and no setting
     // added to the schema could be reached however correctly it registered.
-    const bool spansX = anchorsSpanAxis(w->anchors, true);
-    const bool spansY = anchorsSpanAxis(w->anchors, false);
-    if (spansX && spansY) return;
+    // What it was measured as before it was held there is not its size.
+    const auto forget = [w] {
+        if (w->autoSized) w->width = 0.0f;
+        if (!w->heightGiven && (w->autoSized || w->wrapsBetweenAnchors)) w->height = 0.0f;
+        w->autoSized = w->wrapsBetweenAnchors = false;
+        w->measuredText.clear();
+    };
+    TextSizing sizing = textSizing(*w);
+    if (sizing == TextSizing::Held) {
+        if (w->autoSized || w->wrapsBetweenAnchors) forget();
+        return;
+    }
+    if (sizing != TextSizing::BetweenSides && w->wrapsBetweenAnchors) {
+        forget();
+        sizing = textSizing(*w);
+    }
+    if (sizing == TextSizing::Box) {
+        w->wrapsToWidth = false;
+        return;
+    }
 
     // A width with no height is a paragraph, not a request to be measured.
     //
@@ -289,9 +355,8 @@ void WidgetRenderer::sizeFontStringWidget(Widget* w, ImFont* font) {
     // So it drew one line out through the side of the scroll frame that
     // clips it, and everything anchored beneath it sat on top of the lines
     // that should have pushed it down.
-    const bool paragraph =
-        w->wrapsToWidth ||
-        (!w->autoSized && w->width > 0.0f && w->height <= 0.0f);
+    const bool paragraph = sizing == TextSizing::Paragraph;
+    const bool spansX = sizing == TextSizing::BetweenSides;
 
     // The size the draw will use, not a flat twelve.
     //
@@ -304,12 +369,7 @@ void WidgetRenderer::sizeFontStringWidget(Widget* w, ImFont* font) {
     //
     // Same face too - the widget's own, then the interface default -
     // rather than whichever face this measure happened to be handed.
-    ImFont* runFont = interfaceFaceOrDefault(w->fontFace);
-    if (!runFont) runFont = font;
     const float size = interfaceFontSize(w->fontHeight);
-    const auto measureRun = [&](const std::string& piece) {
-        return runFont->CalcTextSizeA(size, FLT_MAX, 0.0f, piece.c_str()).x;
-    };
 
     // Already the right size for this text, measured the way it would be
     // measured now. A label that has changed what it says is measured
@@ -323,14 +383,52 @@ void WidgetRenderer::sizeFontStringWidget(Widget* w, ImFont* font) {
     // box it was given, the backpack's coin amounts among them: that rect
     // is anchored to end exactly where the coin picture begins, so the
     // overspill lands on the coin.
+    const Widget::TextLayout layout = textLayout(*w);
     const bool sameMeasurement = w->measuredText == w->text &&
+                                 w->measuredLayout == layout &&
                                  w->measuredSize == size &&
-                                 w->measuredFace == w->fontFace;
-    if (paragraph) {
-        if (sameMeasurement) return;
-    } else {
-        if (w->autoSized && sameMeasurement) return;
-        if (!w->autoSized && w->width > 0.0f && w->height > 0.0f) return;
+                                 w->measuredFace == w->fontFace &&
+                                 (w->measuredScale == w->effScale * textScreen().uiScale ||
+                                  w->text.find("|T") == std::string::npos);
+    // Held by its sides: as wide as they are apart, and as tall as its own lines
+    // where it has no height of its own: they are broken at a width it was given
+    // alone, never at its sides.
+    if (spansX) {
+        if (sameMeasurement && w->wrapsBetweenAnchors) return;
+        if (w->autoSized) forget();
+    } else if (paragraph) {
+        if (sameMeasurement && w->wrapsToWidth) return;
+    } else if (w->autoSized && sameMeasurement) {
+        return;
+    }
+
+    // The face only once there is something to measure: looking it up
+    // normalises the name and searches a map, and this runs over every
+    // FontString of the interface each frame - nearly all of them already
+    // measured. Ahead of the checks above, it was most of the 2.5 ms the
+    // sizing pass took over 28,000 widgets.
+    ImFont* runFont = interfaceFaceOrDefault(w->fontFace);
+    if (!runFont) runFont = font;
+    const auto measureRun = [&](const std::string& piece) {
+        return runFont->CalcTextSizeA(size, FLT_MAX, 0.0f, piece.c_str()).x;
+    };
+
+    const PictureUnits pictures = pictureUnits(size, w->effScale);
+
+    if (spansX) {
+        const int rows = static_cast<int>(
+            wrapText(parseMarkup(w->text, pictures), w->wordWrap ? givenWidth(*w) : 0.0f, w->nonSpaceWrap, measureRun,
+                     w->indentedWordWrap && linkScale_ > 0.0f ? kIndentedWrapPixels / linkScale_ : 0.0f)
+                .size());
+        w->wrappedLines = rows > 0 ? rows : 1;
+        if (!w->heightGiven) w->height = textHeight(static_cast<size_t>(w->wrappedLines), size, w->lineSpacing);
+        w->wrapsBetweenAnchors = true;
+        w->measuredText = w->text;
+        w->measuredLayout = textLayout(*w);
+        w->measuredSize = size;
+        w->measuredFace = w->fontFace;
+        w->measuredScale = w->effScale * textScreen().uiScale;
+        return;
     }
 
     if (paragraph) {
@@ -340,33 +438,35 @@ void WidgetRenderer::sizeFontStringWidget(Widget* w, ImFont* font) {
         // exactly the kind that has one.
         w->wrapsToWidth = true;
         const int rows = static_cast<int>(
-            wrapText(parseMarkup(w->text), w->width, w->nonSpaceWrap,
-                     measureRun).size());
+            wrapText(parseMarkup(w->text, pictures), w->wordWrap ? w->width : 0.0f, w->nonSpaceWrap,
+                     measureRun,
+                     w->indentedWordWrap && linkScale_ > 0.0f ? kIndentedWrapPixels / linkScale_ : 0.0f)
+                .size());
         w->wrappedLines = rows > 0 ? rows : 1;
-        w->height = size * 1.2f * static_cast<float>(w->wrappedLines);
+        w->height = textHeight(static_cast<size_t>(w->wrappedLines), size, w->lineSpacing);
         w->measuredText = w->text;
+        w->measuredLayout = textLayout(*w);
         w->measuredSize = size;
         w->measuredFace = w->fontFace;
+        w->measuredScale = w->effScale * textScreen().uiScale;
         return;
     }
 
-    const ImVec2 measured =
-        runFont->CalcTextSizeA(size, FLT_MAX, 0.0f, strippedText(w->text).c_str());
-    w->width = measured.x;
+    w->width = markupWidth(w->text, pictures, measureRun);
     // As tall as the lines it holds. A label sized by its own text can
     // still be several lines: |n breaks one at any width, and giving it a
     // single line's height put whatever anchors below it over the top of
     // the rest.
     const int rows = static_cast<int>(
-        wrapText(parseMarkup(w->text), 0.0f, false, measureRun).size());
+        wrapText(parseMarkup(w->text, pictures), 0.0f, false, measureRun).size());
     w->wrappedLines = rows > 0 ? rows : 1;
-    if (w->height <= 0.0f || w->autoSized) {
-        w->height = size * 1.2f * static_cast<float>(w->wrappedLines);
-    }
+    if (!w->heightGiven) w->height = textHeight(static_cast<size_t>(w->wrappedLines), size, w->lineSpacing);
     w->autoSized = true;
     w->measuredText = w->text;
+    w->measuredLayout = textLayout(*w);
     w->measuredSize = size;
     w->measuredFace = w->fontFace;
+    w->measuredScale = w->effScale * textScreen().uiScale;
 }
 
 /// One tooltip, sized from its own lines - and the lines placed with it.
@@ -399,6 +499,19 @@ std::string withRealBreaks(const std::string& text) {
 }
 }  // namespace
 
+namespace {
+/// A tooltip line's font height: its font string's, or the tooltip's own.
+float tooltipLineSize(WidgetTree& tree, const Widget& tip, size_t i) {
+    if (i < tip.tooltipLineAnchors.size() && tip.tooltipLineAnchors[i] != 0)
+        if (const Widget* fs = tree.get(tip.tooltipLineAnchors[i]); fs && fs->fontHeight > 0.0f) return fs->fontHeight;
+    if (!tip.name.empty())
+        if (const Widget* fs = tree.findByName(tip.name + "TextLeft" + std::to_string(i == 0 ? 1 : 2));
+            fs && fs->fontHeight > 0.0f)
+            return fs->fontHeight;
+    return interfaceFontSize(tip.fontHeight);
+}
+}  // namespace
+
 void WidgetRenderer::sizeTooltipWidget(Widget* w, ImFont* font, WidgetTree& tree) {
     if (w->tooltipLines.empty()) return;
     // Only something that really is a tooltip. The flag is set by whichever
@@ -408,32 +521,20 @@ void WidgetRenderer::sizeTooltipWidget(Widget* w, ImFont* font, WidgetTree& tree
     // reason: one line of text plus a tooltip's padding, in place of the
     // 233x215 its XML asks for.
     if (w->objectType != "GameTooltip") return;
-
-    const float size = interfaceFontSize(w->fontHeight);
-    const float lineH = size * 1.2f;
-    // Ten units of padding a side, which is what the tooltip backdrop's
-    // own insets come to.
-    constexpr float kPad = 10.0f;
-    // A wrapped line breaks to fit rather than setting the width, so the
-    // width comes from the lines that cannot break. Bounded either way: a
-    // tooltip of one long sentence used to stretch across the screen, and
-    // one of nothing but short lines should not force prose into a column.
-    constexpr float kMinWrap = 180.0f, kMaxWrap = 320.0f;
-    float widest = 0.0f;
-    // A picture counts toward the width, as it does when the line is
-    // drawn. Measured from the stripped text alone, a sell price came out
-    // as wide as its digits and the coins hung off the end.
+    namespace tl = tooltip_layout;
+    constexpr float kPad = tl::kPad;
+    // A line in its own font: the first is the header's (GameTooltipHeaderText),
+    // the rest the text's, as their font strings have them.
+    const auto sizeOfLine = [&](size_t i) { return tooltipLineSize(tree, *w, i); };
+    // A picture counts toward the width, as it does when the line is drawn.
     // The widest of its lines, where a line breaks: runs are added up only
-    // until a newline, or a colour change on the second line would be
-    // measured as sitting at the end of the first.
-    const auto measure = [&](const std::string& text) {
+    // until a newline.
+    const auto measure = [&](const std::string& text, float lineSize) {
         float widestLine = 0.0f;
         float total = 0.0f;
-        for (const auto& run : parseMarkup(text)) {
+        for (const auto& run : parseMarkup(text, pictureUnits(lineSize, w->effScale))) {
             if (!run.texture.empty()) {
-                total += run.texWidth > 0.0f    ? run.texWidth
-                       : run.texHeight > 0.0f   ? run.texHeight
-                                                : size;
+                total += run.texWidth;
                 continue;
             }
             std::size_t at = 0;
@@ -441,7 +542,7 @@ void WidgetRenderer::sizeTooltipWidget(Widget* w, ImFont* font, WidgetTree& tree
                 const std::size_t brk = run.text.find('\n', at);
                 const std::string piece = run.text.substr(
                     at, brk == std::string::npos ? std::string::npos : brk - at);
-                total += font->CalcTextSizeA(size, FLT_MAX, 0.0f, piece.c_str()).x;
+                total += font->CalcTextSizeA(lineSize, FLT_MAX, 0.0f, piece.c_str()).x;
                 if (brk == std::string::npos) break;
                 widestLine = std::max(widestLine, total);
                 total = 0.0f;
@@ -450,79 +551,47 @@ void WidgetRenderer::sizeTooltipWidget(Widget* w, ImFont* font, WidgetTree& tree
         }
         return std::max(widestLine, total);
     };
-    for (const auto& line : w->tooltipLines) {
-        // A wrapping line does not set the width - that is what the comment
-        // above says and what the rest of this function assumes. Returning
-        // here left the whole tooltip unsized instead of skipping the line:
-        // a spell tooltip's description wraps, so the function gave up before
-        // it ever set a height, the box kept whatever size it had, and the
-        // lines past that drew below its bottom edge.
-        if (line.wrap) continue;
-        float wide = measure(line.left);
-        if (!line.right.empty()) {
-            // Left and right text share a line with a gap between them.
-            wide += 20.0f + measure(line.right);
-        }
-        if (wide > widest) widest = wide;
+    const float screenUnits = tree.uiScale() > 0.0f ? ImGui::GetIO().DisplaySize.x / tree.uiScale() : 0.0f;
+    std::vector<tl::Line> sized;
+    for (size_t i = 0; i < w->tooltipLines.size(); ++i) {
+        const auto& line = w->tooltipLines[i];
+        sized.push_back({.wrap = line.wrap,
+                         .leftShown = line.leftVisible(),
+                         .rightShown = !line.right.empty() && line.rightVisible(),
+                         .left = measure(line.left, sizeOfLine(i)),
+                         .right = measure(line.right, sizeOfLine(i)),
+                         .texture = line.icon.empty() ? 0.0f : sizeOfLine(i) + tl::kTextureGap * screenUnits});
     }
-    const float wrapW = std::clamp(widest > 0.0f ? widest : kMinWrap,
-                                   kMinWrap, kMaxWrap);
-
-    // What the draw must wrap at as well; see Widget::tooltipWrapWidth.
-    w->tooltipWrapWidth = wrapW;
-
-    int rows = 0;
-    for (const auto& line : w->tooltipLines) {
-        // Every line is at least one row, and wrapText does not promise that:
-        // it returns nothing at all for empty text, and nothing for a zero
-        // wrap width. A tooltip's blank separator lines are the first, and
-        // every line that does not wrap was asking it the second - so this
-        // counted 3 rows for the 8 lines of the micro button's tooltip, gave
-        // the frame a height for 3, and the other 5 were drawn out of the
-        // bottom of the box.
-        //
-        // A line that does not wrap is one row by definition; only a wrapping
-        // one has to be measured. Which is what the draw has always done -
-        // the two now count the same way.
-        // A line can carry its own breaks. Spell.dbc writes Eviscerate's
-        // description as one string with a newline before each combo point,
-        // and the draw honours those - so counting the string as one row
-        // measured six lines as one and the other five fell out of the box.
-        int n = 0;
-        std::size_t at = 0;
-        const std::string text = withRealBreaks(line.left);
-        while (at <= text.size()) {
-            std::size_t brk = text.find('\n', at);
-            std::string segment = text.substr(
-                at, brk == std::string::npos ? std::string::npos : brk - at);
-            if (!segment.empty() && segment.back() == '\r') segment.pop_back();
-
-            int rowsHere = 1;
-            if (line.wrap && !segment.empty()) {
-                rowsHere = static_cast<int>(
-                    wrapText(parseMarkup(segment), wrapW, false,
-                             [&](const std::string& piece) {
-                                 return font->CalcTextSizeA(size, FLT_MAX, 0.0f,
-                                                            piece.c_str()).x;
-                             }).size());
-                if (rowsHere < 1) rowsHere = 1;
-            }
-            n += rowsHere;
-
-            if (brk == std::string::npos) break;
-            at = brk + 1;
+    const auto rowsAt = [&](size_t i, float width) {
+        const float lineSize = sizeOfLine(i);
+        return wrapText(parseMarkup(withRealBreaks(w->tooltipLines[i].left), pictureUnits(lineSize, w->effScale)), width,
+                        false, [&](const std::string& piece) {
+            return font->CalcTextSizeA(lineSize, FLT_MAX, 0.0f, piece.c_str()).x;
+        });
+    };
+    const auto room = tl::widths(sized, w->tooltipMinWidth, w->tooltipMinWidthForced, [&](size_t i, float width) {
+        float widest = 0.0f;
+        for (const auto& row : rowsAt(i, width)) {
+            float total = 0.0f;
+            for (const auto& run : row) total += run.texture.empty() ? measure(run.text, sizeOfLine(i)) : run.texWidth;
+            widest = std::max(widest, total);
         }
-        line.lines = n > 0 ? n : 1;
-        rows += line.lines;
+        return widest;
+    });
+    float down = 0.0f;
+    for (size_t i = 0; i < w->tooltipLines.size(); ++i) {
+        auto& line = w->tooltipLines[i];
+        line.wrapAt = room.wrapAt[i];
+        line.size = sizeOfLine(i);
+        // At least one row, and as many as it has breaks of its own.
+        line.lines = std::max<int>(1, static_cast<int>(rowsAt(i, line.wrapAt).size()));
+        if (!line.leftVisible()) continue;
+        if (down > 0.0f) down += tl::kGap;
+        down += line.size * static_cast<float>(line.lines);
     }
-
-    // The floor SetMinimumWidth asked for, applied to the finished width
-    // rather than to the text box, because that is what FrameXML measures
-    // against: it compares the money frame's width to GetMinimumWidth and
-    // widens the tooltip to hold it.
-    w->width  = std::max(std::max(widest, wrapW) + kPad * 2.0f,
-                         w->tooltipMinWidth);
-    w->height = lineH * static_cast<float>(rows) + kPad * 2.0f;
+    w->tooltipWrapWidth = room.lines;
+    w->width = room.lines + kPad * 2.0f + w->tooltipPadding;
+    w->height = down + kPad * 2.0f;
     if (std::getenv("WOWEE_TOOLTIP_DIAG") != nullptr) {
         // The arithmetic, printed rather than reasoned about: the caller was
         // reporting the same height whether this counted three rows or eight,
@@ -532,11 +601,9 @@ void WidgetRenderer::sizeTooltipWidget(Widget* w, ImFont* font, WidgetTree& tree
         const double now = core::appTimeSeconds();
         if (now - saidAt > 0.4) {
             saidAt = now;
-            LOG_WARNING("  sizeTooltip '", w->name, "': rows=", rows,
-                        " fontHeight=", w->fontHeight, " size=", size,
-                        " lineH=", lineH, " -> height=", w->height,
-                        " width=", w->width, " (widest=", widest,
-                        " wrapW=", wrapW, " minW=", w->tooltipMinWidth, ")");
+            LOG_WARNING("  sizeTooltip '", w->name, "': lines=", w->tooltipLines.size(),
+                        " fontHeight=", w->fontHeight, " -> height=", w->height,
+                        " width=", w->width, " minW=", w->tooltipMinWidth, ")");
         }
     }
 
@@ -545,13 +612,13 @@ void WidgetRenderer::sizeTooltipWidget(Widget* w, ImFont* font, WidgetTree& tree
     // GameTooltipTextLeft<n> is a real FontString - the template declares
     // the first two and anything past that is made on demand - and
     // FrameXML anchors to them by name: SetTooltipMoney hangs the coin
-    // frame off TextLeft<NumLines()>. The text of a line lives in
-    // tooltipLines here and is drawn from there, so those FontStrings hold
-    // nothing, size to nothing, and the template's own chain chases that:
-    // TextLeft2 sits at TextLeft1's BOTTOMLEFT less two units, and with
-    // every height zero the whole column collapses into the top of the
-    // tooltip two units apart. The flight cost was drawn across the
-    // destination's name for exactly that reason.
+    // frame off TextLeft<NumLines()>. The text of a line is drawn from
+    // tooltipLines here; the font strings hold a copy of it for the
+    // interface (mirrorTooltipLines) and are not drawn, so their own sizes
+    // do not follow the rows. The template's chain - TextLeft2 at
+    // TextLeft1's BOTTOMLEFT less two units - then puts each where the rows
+    // are not: the flight cost was drawn across the destination's name for
+    // exactly that reason.
     //
     // Their own anchors are replaced rather than their heights corrected,
     // so the boxes agree with the rows actually drawn instead of
@@ -561,25 +628,35 @@ void WidgetRenderer::sizeTooltipWidget(Widget* w, ImFont* font, WidgetTree& tree
             w->tooltipLineAnchors.resize(w->tooltipLines.size(), 0);
         float top = kPad;
         for (size_t i = 0; i < w->tooltipLines.size(); ++i) {
-            const float rowH = lineH * static_cast<float>(w->tooltipLines[i].lines);
+            const float rowH = w->tooltipLines[i].size * static_cast<float>(w->tooltipLines[i].lines);
             uint32_t& rid = w->tooltipLineAnchors[i];
             if (rid == 0) {
                 const std::string ln = w->name + "TextLeft" + std::to_string(i + 1);
                 if (const Widget* found = tree.findByName(ln)) rid = found->id;
             }
+            // Its picture, and the text past that.
+            const auto& line = w->tooltipLines[i];
+            const float past = line.icon.empty() ? 0.0f : line.size + tl::kTextureGap * screenUnits;
+            Anchor a;
+            a.point = "TOPLEFT";
+            a.relativeTo = w->id;
+            a.relativePoint = "TOPLEFT";
+            a.x = kPad;
+            a.y = -top;
+            if (line.iconWidget != 0) {
+                tree.clearPoints(line.iconWidget);
+                tree.addPoint(line.iconWidget, a);
+                tree.setWidth(line.iconWidget, line.size);
+                tree.setHeight(line.iconWidget, line.size);
+            }
             if (rid != 0) {
-                Anchor a;
-                a.point = "TOPLEFT";
-                a.relativeTo = w->id;
-                a.relativePoint = "TOPLEFT";
-                a.x = kPad;
-                a.y = -top;
+                a.x = kPad + past;
                 tree.clearPoints(rid);
                 tree.addPoint(rid, a);
-                tree.setWidth(rid, std::max(w->width - kPad * 2.0f, 1.0f));
+                tree.setWidth(rid, std::max(w->width - kPad * 2.0f - past, 1.0f));
                 tree.setHeight(rid, rowH);
             }
-            top += rowH;
+            if (w->tooltipLines[i].leftVisible()) top += rowH + tl::kGap;
         }
     }
 }
@@ -595,69 +672,135 @@ void WidgetRenderer::sizeTooltipWidget(Widget* w, ImFont* font, WidgetTree& tree
 /// dispatching on kind gives the same result.
 ///
 /// Tooltips are deliberately not in here; see sizeTooltipWidget.
+///
+/// And only the widgets that changed. One scan was still 2.3ms a frame, over
+/// 28,215 widgets of which nearly every one had been measured already and
+/// answered "same text, same face, same size" - a cache miss apiece to learn
+/// nothing. A measurement reads only the widget's own fields plus a few
+/// things every widget shares, so the tree marks a widget whenever one of its
+/// fields changes (WidgetTree::markMeasureDirty), and everything is marked
+/// whenever one of the shared things does. Measuring a widget that did not
+/// need it changes nothing, so marking too much is only ever slower.
 void WidgetRenderer::sizeArtAndText(WidgetTree& tree) {
     ImFont* font = interfaceFace("frizqt__");
     if (!font) font = ImGui::GetFont();
 
-    for (size_t id = 1; id < tree.size(); ++id) {
-        Widget* w = tree.get(static_cast<uint32_t>(id));
-        if (!w) continue;
+    // What the measurements depend on beyond the widget itself. The
+    // interface's own typeface is registered after the first frames have been
+    // laid out, a label with no height of its own takes the current font
+    // size, and a texture cannot be sized until there are assets to read it
+    // from - any of those moving means every earlier answer may be wrong.
+    const SizingInputs inputs{
+        .tree = &tree,
+        .assets = assets_,
+        .defaultFace = font,
+        .currentFont = ImGui::GetCurrentContext() ? ImGui::GetFont() : nullptr,
+        .currentFontSize = ImGui::GetCurrentContext() ? ImGui::GetFontSize() : 0.0f,
+        .uiScale = tree.uiScale(),
+        .faceGeneration = interfaceFaceGeneration(),
+    };
+    if (!(inputs == sizingInputs_)) {
+        sizingInputs_ = inputs;
+        tree.markAllMeasureDirty();
+    }
+
+    const auto measure = [&](Widget* w) {
         if (font && w->kind == WidgetKind::FontString) sizeFontStringWidget(w, font);
         else if (w->kind == WidgetKind::Texture) sizeTextureWidget(w);
+        else if (w->isSimpleHtml) sizeSimpleHtmlWidget(tree, w);
+    };
+    for (uint32_t id = tree.takeMeasureDirty(1); id != 0;
+         id = tree.takeMeasureDirty(id + 1)) {
+        Widget* w = tree.get(id);
+        if (!w) continue;
+        // No face to measure with is not a measurement; keep it for when
+        // there is one. The scan used to retry it every frame the same way.
+        if (!font && w->kind == WidgetKind::FontString) {
+            measureDeferred_.push_back(id);
+            continue;
+        }
+        measure(w);
+    }
+    for (uint32_t id : measureDeferred_) tree.markMeasureDirty(id);
+    measureDeferred_.clear();
+
+    // A slow sweep under the marks, as a net. Every field a measurement reads
+    // is written in a handful of places that mark the widget, but a new
+    // binding that writes one directly and forgets to would leave a label at a
+    // stale size for good. This re-measures a slice of the tree each frame,
+    // all of it every second or so at the frame rates this runs at, so such a
+    // miss costs a moment of a wrong size rather than the session. 512 of
+    // 28,000 widgets is about 2% of what the full scan cost.
+    constexpr uint32_t kSweepPerFrame = 512;
+    const uint32_t count = static_cast<uint32_t>(tree.size());
+    for (uint32_t n = 0; n < kSweepPerFrame && count > 1; ++n) {
+        if (sizingSweepAt_ == 0 || sizingSweepAt_ >= count) sizingSweepAt_ = 1;
+        if (Widget* w = tree.get(sizingSweepAt_)) measure(w);
+        ++sizingSweepAt_;
     }
 }
 
 
 
-float WidgetRenderer::drawMarkupText(ImDrawList* dl, ImFont* font, float size,
+float WidgetRenderer::drawMarkupText(ImDrawList* dl, ImFont* font, float size, float frameScale,
                                      ImVec2 at, uint32_t fallback, float alpha,
                                      const std::string& text, float wrapWidth,
                                      bool nonSpaceWrap, const char* justifyH,
                                      bool forceColor, WidgetTree* linkSink,
-                                     uint32_t linkOwner) {
-    const auto lines = wrapText(parseMarkup(text), wrapWidth, nonSpaceWrap,
+                                     uint32_t linkOwner, float indent, float spacing) {
+    gradientGlyph_ = 0;
+    const auto lines = wrapText(parseMarkup(text, pictureUnits(size, frameScale)), wrapWidth, nonSpaceWrap,
                                 [&](const std::string& piece) {
                                     return font->CalcTextSizeA(size, FLT_MAX, 0.0f,
                                                                piece.c_str()).x;
-                                });
-    const float lineH = size * 1.2f;
+                                }, indent);
+    // An indented line's offset: in from the left for LEFT, in from the right
+    // for RIGHT, none for a centred one.
+    const bool justRight = justifyH && std::strcmp(justifyH, "RIGHT") == 0;
+    const bool justCenter = justifyH && std::strcmp(justifyH, "CENTER") == 0;
+    bool firstLine = true;
+    // A picture contributes its own width, not its (empty) text's, or a
+    // centred line of coins would be justified as if it were blank.
+    const auto runWidth = [&](const TextRun& run) {
+        if (!run.texture.empty()) return run.texWidth;
+        return font->CalcTextSizeA(size, FLT_MAX, 0.0f, run.text.c_str()).x;
+    };
+    const auto widthOf = [&](const std::vector<TextRun>& line) {
+        float wide = 0.0f;
+        for (const TextRun& run : line) wide += runWidth(run);
+        return wide;
+    };
+    // What breaks its lines itself is as wide as the widest of them.
+    float boxWidth = wrapWidth;
+    if (wrapWidth <= 0.0f && lines.size() > 1)
+        for (const auto& line : lines) boxWidth = std::max(boxWidth, widthOf(line));
+    // Each line lower by the font's height and its spacing.
+    const float lineH = size + spacing;
     float y = at.y;
     for (const auto& line : lines) {
-        // A picture contributes its own width, not its (empty) text's, or a
-        // centred line of coins would be justified as if it were blank.
-        const auto runWidth = [&](const TextRun& run) {
-            if (!run.texture.empty()) {
-                return run.texWidth > 0.0f    ? run.texWidth
-                     : run.texHeight > 0.0f   ? run.texHeight
-                                              : size;
-            }
-            return font->CalcTextSizeA(size, FLT_MAX, 0.0f, run.text.c_str()).x;
-        };
-        float lineW = 0.0f;
-        for (const TextRun& run : line) lineW += runWidth(run);
+        const float lineW = widthOf(line);
         // Each line justifies inside the box on its own, which is what makes a
         // centred paragraph look centred rather than ragged from one offset.
-        float x = at.x;
-        if (wrapWidth > 0.0f && justifyH) {
-            if (std::string(justifyH) == "CENTER") x = at.x + (wrapWidth - lineW) * 0.5f;
-            else if (std::string(justifyH) == "RIGHT") x = at.x + wrapWidth - lineW;
-        }
+        float x = at.x + justifyOffset(justifyH, boxWidth, lineW);
+        if (!firstLine && indent > 0.0f && !justCenter) x += justRight ? -indent : indent;
+        firstLine = false;
         for (const TextRun& run : line) {
             if (!run.texture.empty()) {
-                const float w = runWidth(run);
-                const float h = run.texHeight > 0.0f ? run.texHeight : size;
+                const float w = run.texWidth;
+                const float h = run.texHeight;
                 // Only on the pass that draws the text. The shadow and outline
                 // passes repeat the same runs offset by a pixel, and an icon
                 // drawn three times reads as a smear rather than as depth.
-                if (!forceColor) {
+                if (!forceColor && dl) {
                     VkDescriptorSet tex = resident(run.texture);
                     if (tex != kMissing) {
                         // Sat on the baseline like a capital, which is where
                         // the interface's own money frames put a coin.
-                        const float top = y + (lineH - h) * 0.5f;
+                        const float top = y + (size - h) * 0.5f - run.texY;
+                        const float left = x + run.texX;
                         dl->AddImage(reinterpret_cast<ImTextureID>(tex),
-                                     ImVec2(x, top), ImVec2(x + w, top + h),
-                                     ImVec2(0, 0), ImVec2(1, 1),
+                                     ImVec2(left, top), ImVec2(left + w, top + h),
+                                     ImVec2(run.uv[0], run.uv[2]), ImVec2(run.uv[1], run.uv[3]),
                                      IM_COL32(255, 255, 255,
                                               static_cast<int>(alpha * 255.0f)));
                     }
@@ -672,14 +815,42 @@ float WidgetRenderer::drawMarkupText(ImDrawList* dl, ImFont* font, float size,
                 float rgba[4] = {run.rgba[0], run.rgba[1], run.rgba[2], run.rgba[3]};
                 col = packColor(rgba, alpha);
             }
-            dl->AddText(font, size, ImVec2(x, y), col, run.text.c_str());
             const float runW = font->CalcTextSizeA(size, FLT_MAX, 0.0f,
                                                    run.text.c_str()).x;
+            if (!dl) {
+                // Measured only (drawSimpleHtml's measuring pass).
+            } else if (gradientStart_ < 0) {
+                dl->AddText(font, size, ImVec2(x, y), col, run.text.c_str());
+            } else {
+                // Glyph by glyph under an alpha gradient: whole before the
+                // start, then two steps of alpha / length down a glyph, none
+                // past the ramp. Spaces draw nothing and count for nothing.
+                float gx = x;
+                const std::string& t = run.text;
+                for (size_t at = 0; at < t.size();) {
+                    const unsigned char lead = static_cast<unsigned char>(t[at]);
+                    const size_t n = lead < 0x80 ? 1 : (lead >> 5) == 0x6 ? 2 : (lead >> 4) == 0xe ? 3
+                                   : (lead >> 3) == 0x1e ? 4 : 1;
+                    const std::string glyph = t.substr(at, n);
+                    at += n;
+                    const float gw = font->CalcTextSizeA(size, FLT_MAX, 0.0f, glyph.c_str()).x;
+                    if (glyph != " " && glyph != "\t") {
+                        const int k = gradientGlyph_++;
+                        const float f = gradientAlpha(gradientStart_, gradientLength_, k);
+                        if (f > 0.0f) {
+                            const uint32_t a = static_cast<uint32_t>(((col >> IM_COL32_A_SHIFT) & 0xffu) * f);
+                            dl->AddText(font, size, ImVec2(gx, y),
+                                        (col & ~IM_COL32_A_MASK) | (a << IM_COL32_A_SHIFT), glyph.c_str());
+                        }
+                    }
+                    gx += gw;
+                }
+            }
             // Where the link landed, for the click that arrives in another
             // pass entirely. Only from the pass that draws the text itself -
             // the outline and shadow draw the same glyphs and would file the
             // same link two or three times over.
-            if (linkSink && !forceColor && !run.link.empty()) {
+            if (dl && linkSink && !forceColor && !run.link.empty()) {
                 // Into the space the click arrives in, which is not the space
                 // this draws in. dispatchMouse takes DisplaySize.y - MousePos.y
                 // and divides by the interface scale, so the tree is in
@@ -688,7 +859,7 @@ float WidgetRenderer::drawMarkupText(ImDrawList* dl, ImFont* font, float size,
                 // Filing the pixels would have made the hit test miss by the
                 // scale factor and by the whole height of the screen.
                 linkSink->addLinkRect(linkRectFromDraw(
-                    linkOwner, run.link, run.text, x, y, runW, lineH,
+                    linkOwner, run.link, run.linkText, x, y, runW, size,
                     linkScreenH_, linkScale_));
             }
             x += runW;
@@ -698,16 +869,21 @@ float WidgetRenderer::drawMarkupText(ImDrawList* dl, ImFont* font, float size,
     return y - at.y;
 }
 
-void WidgetRenderer::drawSimpleHtml(ImDrawList* dl, WidgetTree& tree,
-                                    const Widget& w, float ws,
-                                    float x0, float y0, float x1) {
-    ImFont* font = interfaceFaceOrDefault(w.fontFace);
-    const float size = interfaceFontSize(w.fontHeight) * ws;
+float WidgetRenderer::drawSimpleHtml(ImDrawList* dl, WidgetTree& tree,
+                                     const Widget& w, float ws,
+                                     float x0, float y0, float x1) {
     const float boxW = x1 - x0;
-    const float wrapW = boxW > size ? boxW : 0.0f;
     float y = y0;
-    for (const HtmlBlock& b : parseSimpleHtml(w.text)) {
-        const std::string& align = b.align.empty() ? w.justifyH : b.align;
+    for (const HtmlBlock& b : parseSimpleHtml(w.text, w.htmlLinkFormat)) {
+        // A heading's own font, where it has one.
+        const Widget* heading = b.element >= 1 && b.element <= 3 ? tree.get(w.htmlHeadingFont[b.element - 1]) : nullptr;
+        const Widget& of = heading && !heading->fontFace.empty() ? *heading : w;
+        ImFont* font = interfaceFaceOrDefault(of.fontFace);
+        const float size = interfaceFontSize(of.fontHeight) * ws;
+        const float spacing = of.lineSpacing * ws;
+        const float wrapW = boxW > size ? boxW : 0.0f;
+        const float indent = of.indentedWordWrap ? kIndentedWrapPixels : 0.0f;
+        const std::string& align = b.align.empty() ? of.justifyH : b.align;
         if (b.kind == HtmlBlock::Kind::Image) {
             // The size the tag asked for, the picture's own where it asked
             // nothing, and the other side in proportion where it gave one.
@@ -736,37 +912,66 @@ void WidgetRenderer::drawSimpleHtml(ImDrawList* dl, WidgetTree& tree,
             float ix = x0;
             if (align == "CENTER") ix = x0 + (boxW - dw) * 0.5f;
             else if (align == "RIGHT") ix = x1 - dw;
-            VkDescriptorSet tex = resident(b.src);
+            VkDescriptorSet tex = dl ? resident(b.src) : kMissing;
             if (tex != kMissing) {
                 dl->AddImage(reinterpret_cast<ImTextureID>(tex), ImVec2(ix, y),
                              ImVec2(ix + dw, y + dh), ImVec2(0, 0), ImVec2(1, 1),
                              IM_COL32(255, 255, 255,
-                                      static_cast<int>(w.alpha * 255.0f)));
+                                      static_cast<int>(w.drawAlpha * 255.0f)));
             }
             y += dh;
             continue;
         }
-        if (w.hasShadow) {
-            float sc[4] = {w.shadowColor[0], w.shadowColor[1],
-                           w.shadowColor[2], w.shadowColor[3]};
-            drawMarkupText(dl, font, size,
-                           ImVec2(x0 + w.shadowX * ws, y - w.shadowY * ws),
-                           packColor(sc, w.alpha * w.shadowColor[3]), w.alpha,
-                           b.text, wrapW, false, align.c_str(), true);
+        const float* color = of.color;
+        if (of.hasShadow && dl) {
+            drawMarkupText(dl, font, size, w.effScale,
+                           ImVec2(x0 + of.shadowX * ws, y - of.shadowY * ws),
+                           shadowColor(of, color[3], w.drawAlpha), w.drawAlpha,
+                           b.text, wrapW, false, align.c_str(), true, nullptr, 0, indent, spacing);
         }
-        float h = drawMarkupText(dl, font, size, ImVec2(x0, y),
-                                 packColor(w.color, w.alpha), w.alpha, b.text,
-                                 wrapW, false, align.c_str(), false, &tree, w.id);
+        float h = drawMarkupText(dl, font, size, w.effScale, ImVec2(x0, y),
+                                 packColor(color, w.drawAlpha), w.drawAlpha * color[3], b.text,
+                                 wrapW, false, align.c_str(), false, &tree, w.id, indent, spacing);
         // A break at the end of a block finishes its last line rather than
         // opening another: "text<BR/></P>" is one line, and a lone <BR/>
         // between paragraphs is one blank line, not two.
-        if (!b.text.empty() && b.text.back() == '\n') h -= size * 1.2f;
+        if (!b.text.empty() && b.text.back() == '\n') h -= size + spacing;
         y += h;
     }
+    return y - y0;
 }
 
-void WidgetRenderer::drawBackdrop(ImDrawList* dl, const Widget& w, float scale,
+void WidgetRenderer::sizeSimpleHtmlWidget(WidgetTree& tree, Widget* w) {
+    // Laid out as the draw lays it out, at the scale it is drawn at, and kept
+    // in interface units: how far the page's text reaches below its top, which
+    // is what its scroll frame's range is made of
+    // (WidgetTree::scrollContentExtent).
+    const float s = tree.uiScale();
+    float height = 0.0f;
+    if (!w->text.empty() && s > 0.0f) {
+        const float ws = s * (w->effScale > 0.0f ? w->effScale : 1.0f);
+        const float boxW = w->rectW * s;
+        if (looksLikeSimpleHtml(w->text)) {
+            height = drawSimpleHtml(nullptr, tree, *w, ws, 0.0f, 0.0f, boxW);
+        } else if (ImFont* font = interfaceFaceOrDefault(w->fontFace)) {
+            const float size = interfaceFontSize(w->fontHeight) * ws;
+            height = drawMarkupText(nullptr, font, size, w->effScale, ImVec2(0.0f, 0.0f), 0u, 1.0f,
+                                    w->text, boxW > size ? boxW : 0.0f, false, w->justifyH.c_str());
+            // ItemTextFrame sets "\n"..text.."\n\n"; the client lays out no line
+            // after the last break, the one before it is a blank line: the page
+            // that fits has range 0, a longer one scrolls (V563, T444).
+            height = std::max(0.0f, height - static_cast<float>(trailingBreakLinesDropped(w->text)) * size);
+        }
+        height /= s;
+    }
+    w->htmlTextHeight = height;
+}
+
+void WidgetRenderer::drawBackdrop(ImDrawList* dl, const Widget& w, DrawPart part, float scale,
                                   float x0, float y0, float x1, float y1) {
+    // Textures of the frame in BACKGROUND and BORDER, which it can have disabled.
+    const DrawLayer layer = part == DrawPart::Ground ? DrawLayer::Background : DrawLayer::Border;
+    if ((w.drawLayersOff >> static_cast<unsigned>(layer)) & 1u) return;
     // Background sits inside the insets, which is what keeps it from showing
     // through the border drawn over it. The insets are interface units and the
     // rect is pixels, so they are scaled here - without it a tooltip's border
@@ -776,20 +981,17 @@ void WidgetRenderer::drawBackdrop(ImDrawList* dl, const Widget& w, float scale,
     const float by0 = y0 + w.insetTop * scale;
     const float bx1 = x1 - w.insetRight * scale;
     const float by1 = y1 - w.insetBottom * scale;
-    if (bx1 > bx0 && by1 > by0) {
-        VkDescriptorSet bg = resident(w.bgFile);
-        const uint32_t col = packColor(w.backdropColor, w.alpha);
+    if (part == DrawPart::Ground && bx1 > bx0 && by1 > by0) {
+        VkDescriptorSet bg = resident(w.bgFile, backdropVariantOf(w));
+        const uint32_t col = packColor(w.backdropColor, w.drawAlpha);
         if (bg != kMissing) {
             // Tiling repeats the art at its own size instead of stretching it,
             // which is the difference between a stone wall and a smear.
-            float u1 = 1.0f, v1 = 1.0f;
-            if (w.tileBackground && w.edgeSize > 0.0f) {
-                // In units on both sides of the division, so the art repeats
-                // at its authored size rather than at a rate that changes with
-                // the window.
-                u1 = (bx1 - bx0) / (w.edgeSize * scale);
-                v1 = (by1 - by0) / (w.edgeSize * scale);
-            }
+            // In units on both sides of the division, so the art repeats at
+            // its authored size rather than at a rate that changes with the
+            // window.
+            const float u1 = backdropRepeats(w, (bx1 - bx0) / scale);
+            const float v1 = backdropRepeats(w, (by1 - by0) / scale);
             dl->AddImage(reinterpret_cast<ImTextureID>(bg), ImVec2(bx0, by0), ImVec2(bx1, by1),
                          ImVec2(0.0f, 0.0f), ImVec2(u1, v1), col);
         }
@@ -800,6 +1002,7 @@ void WidgetRenderer::drawBackdrop(ImDrawList* dl, const Widget& w, float scale,
         // still being read.
     }
 
+    if (part != DrawPart::Border) return;
     VkDescriptorSet edge = resident(w.edgeFile);
     if (edge == kMissing || w.edgeSize <= 0.0f) return;
 
@@ -807,7 +1010,7 @@ void WidgetRenderer::drawBackdrop(ImDrawList* dl, const Widget& w, float scale,
     // rather than assumed: UI-Tooltip-Border is 128x16 and UI-DialogBox-Border
     // 256x32, both exactly eight tiles wide.
     const float e = w.edgeSize * scale;
-    const uint32_t col = packColor(w.borderColor, w.alpha);
+    const uint32_t col = packColor(w.borderColor, w.drawAlpha);
     auto piece = [&](int index, float px0, float py0, float px1, float py1) {
         const float u0 = index / 8.0f, u1 = (index + 1) / 8.0f;
         dl->AddImage(reinterpret_cast<ImTextureID>(edge), ImVec2(px0, py0), ImVec2(px1, py1),
@@ -905,16 +1108,22 @@ void WidgetRenderer::drawStatusBar(ImDrawList* dl, const Widget& w,
     // in screen terms means growing upward from y1.
     const float fx1 = w.barVertical ? x1 : x0 + (x1 - x0) * f;
     const float fy0 = w.barVertical ? y1 - (y1 - y0) * f : y0;
-    const uint32_t col = packColor(w.barColor, w.alpha);
+    const uint32_t col = packColor(w.barColor, w.drawAlpha);
 
     VkDescriptorSet tex = resident(w.barTexture);
     if (tex != kMissing) {
         // The texture is cropped to the filled part rather than squashed into
-        // it, so a bar at half value shows half its art at its own scale.
-        const float u1 = w.barVertical ? 1.0f : f;
-        const float v0 = w.barVertical ? (1.0f - f) : 0.0f;
-        dl->AddImage(reinterpret_cast<ImTextureID>(tex), ImVec2(x0, fy0), ImVec2(fx1, y1),
-                     ImVec2(0.0f, v0), ImVec2(u1, 1.0f), col);
+        // it, so a bar at half value shows half its art at its own scale. The
+        // filled part, as fractions of the bar from its top left:
+        const float sx1 = w.barVertical ? 1.0f : f;
+        const float sy0 = w.barVertical ? (1.0f - f) : 0.0f;
+        // A rotated bar's art is turned a quarter.
+        auto uv = [&](float sx, float sy) {
+            return w.barRotatesTexture ? ImVec2(sy, 1.0f - sx) : ImVec2(sx, sy);
+        };
+        dl->AddImageQuad(reinterpret_cast<ImTextureID>(tex), ImVec2(x0, fy0), ImVec2(fx1, fy0),
+                         ImVec2(fx1, y1), ImVec2(x0, y1), uv(0.0f, sy0), uv(sx1, sy0),
+                         uv(sx1, 1.0f), uv(0.0f, 1.0f), col);
     } else if (w.barTexture.empty()) {
         dl->AddRectFilled(ImVec2(x0, fy0), ImVec2(fx1, y1), col);
     }
@@ -1084,7 +1293,7 @@ void WidgetRenderer::drawSlider(ImDrawList* dl, const Widget& w,
     // The thumb sits at the value along the track, and is as wide as the track
     // is narrow - a scroll bar's grip is square to its channel.
     const float f = w.barFraction();
-    const uint32_t col = packColor(w.barColor, w.alpha);
+    const uint32_t col = packColor(w.barColor, w.drawAlpha);
     if (w.barVertical) {
         const float size = x1 - x0;
         // Screen y grows downward while a slider's value grows upward, so the
@@ -1102,47 +1311,115 @@ void WidgetRenderer::drawSlider(ImDrawList* dl, const Widget& w,
     }
 }
 
+WidgetRenderer::~WidgetRenderer() {
+    // Gone with the process, never destroyed against a device that may
+    // already be: this object outlives the Vulkan context at shutdown.
+    if (movieTexture_) {
+        (void)movieTexture_->texture.release();
+        movieTexture_->descriptorSet = VK_NULL_HANDLE;
+    }
+}
+
+void WidgetRenderer::retireMovieTexture() {
+    if (!movieTexture_) return;
+    if (vkCtx_) {
+        // Still bound by the frames in flight.
+        auto old = std::move(movieTexture_);
+        rendering::VkContext* ctx = vkCtx_;
+        vkCtx_->deferAfterAllFrameFences([old, ctx]() { old->destroy(ctx->getDevice(), ctx->getAllocator()); });
+    }
+    movieTexture_.reset();
+}
+
+void WidgetRenderer::drawMovie(ImDrawList* dl, const Widget& w, float x0, float y0, float x1, float y1) {
+    if (movie::owner() != w.id) return;
+    auto retire = [this]() { retireMovieTexture(); };
+    if (movieGeneration_ != movie::generation()) {
+        retire();
+        movieGeneration_ = movie::generation();
+    }
+    int pw = 0, ph = 0;
+    if (vkCtx_ && movie::takeFrame(movieScratch_, pw, ph)) {
+        pipeline::BLPImage image;
+        image.width = pw;
+        image.height = ph;
+        image.data = std::move(movieScratch_);
+        auto tex = std::make_shared<rendering::ImGuiTexture>(rendering::makeImGuiTexture(*vkCtx_, image));
+        movieScratch_ = std::move(image.data);
+        if (tex->descriptorSet != VK_NULL_HANDLE) {
+            retire();
+            movieTexture_ = std::move(tex);
+        }
+    }
+    if (pw == 0) movie::pictureSize(pw, ph);
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(0, 0, 0, 255));
+    if (!movieTexture_ || pw <= 0 || ph <= 0) return;
+    // The whole picture, as large as it fits, centred.
+    const float bw = x1 - x0, bh = y1 - y0;
+    const float scale = std::min(bw / static_cast<float>(pw), bh / static_cast<float>(ph));
+    const float dw = static_cast<float>(pw) * scale, dh = static_cast<float>(ph) * scale;
+    const float dx = x0 + (bw - dw) * 0.5f, dy = y0 + (bh - dh) * 0.5f;
+    dl->AddImage(reinterpret_cast<ImTextureID>(movieTexture_->descriptorSet), ImVec2(dx, dy), ImVec2(dx + dw, dy + dh));
+}
+
+// The pictures of a cooldown.
+static const std::string kCooldownStar = "Interface\\Cooldown\\star4.blp";
+static const std::string kCooldownEdge = "Interface\\Cooldown\\edge.blp";
+
 void WidgetRenderer::drawCooldown(ImDrawList* dl, const Widget& w,
                                   float x0, float y0, float x1, float y1) {
-    if (w.cooldownDuration <= 0.0) return;
-    const double elapsed = core::appTimeSeconds() - w.cooldownStart;
-    if (elapsed < 0.0 || elapsed >= w.cooldownDuration) return;
-    const float done = static_cast<float>(elapsed / w.cooldownDuration);
-    // Reversed, the wedge covers what has passed rather than what is left.
-    const float remaining = w.cooldownReverse ? done : (1.0f - done);
-
-    // A wedge from twelve o'clock, shrinking clockwise as the time runs out.
-    // Drawn to the corners rather than to an inscribed circle - the thing being
-    // covered is a square icon, and a circle would leave its corners lit - and
-    // clipped to the frame so the overrun does not spill onto its neighbours.
-    const ImVec2 centre((x0 + x1) * 0.5f, (y0 + y1) * 0.5f);
-    const float radius = std::sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
-    constexpr float kTwoPi = 6.2831853f;
-    constexpr int kSegments = 48;
-    const int used = std::max(1, static_cast<int>(kSegments * remaining));
-
-    dl->PushClipRect(ImVec2(x0, y0), ImVec2(x1, y1), true);
-    dl->PathClear();
-    dl->PathLineTo(centre);
-    for (int i = 0; i <= used; ++i) {
-        // -pi/2 starts at the top; positive sweep runs clockwise on a screen
-        // whose y grows downward.
-        const float a = -kTwoPi * 0.25f +
-                        kTwoPi * remaining * (static_cast<float>(i) / used);
-        dl->PathLineTo(ImVec2(centre.x + std::cos(a) * radius,
-                              centre.y + std::sin(a) * radius));
+    if (!w.cooldown.drawn) return;
+    const uint32_t now = cooldown_sweep::msOf(core::appTimeSeconds());
+    const auto at = [&](const cooldown_sweep::Point& p) {
+        return ImVec2(x0 + (x1 - x0) * p.u, y0 + (y1 - y0) * p.v);
+    };
+    const auto quad = [&](VkDescriptorSet tex, const std::array<cooldown_sweep::Point, 4>& uv, uint32_t col) {
+        dl->AddImageQuad(reinterpret_cast<ImTextureID>(tex), ImVec2(x0, y0), ImVec2(x1, y0), ImVec2(x1, y1),
+                         ImVec2(x0, y1), ImVec2(uv[0].u, uv[0].v), ImVec2(uv[1].u, uv[1].v),
+                         ImVec2(uv[3].u, uv[3].v), ImVec2(uv[2].u, uv[2].v), col);
+    };
+    if (w.cooldown.flashing) {
+        // The star, added on in light blue, for its second.
+        const uint32_t elapsed = now - w.cooldown.startMs;
+        if (elapsed >= w.cooldown.durationMs) return;
+        const VkDescriptorSet star = resident(kCooldownStar);
+        if (star == kMissing) return;
+        const auto f = cooldown_sweep::flash(elapsed);
+        const float tint[4] = {80.0f / 255.0f, 160.0f / 255.0f, 1.0f, f.alpha};
+        rendering::setImGuiBlend(dl, rendering::ImGuiBlend::Add);
+        quad(star, cooldown_sweep::turned(f.angle, f.scale), packColor(tint, w.drawAlpha));
+        rendering::setImGuiBlend(dl, rendering::ImGuiBlend::Blend);
+        return;
     }
-    dl->PathFillConvex(IM_COL32(0, 0, 0, 160));
+    const float progress = cooldown_sweep::progress(w.cooldown, w.cooldownReverse, now);
+    if (progress < 0.0f) return;
+
+    // The shade, a fan round the middle: straight to the rect's own sides, so
+    // there is nothing to clip, and no softened edges to show where its
+    // triangles meet. Black at 0xa0 of the frame's alpha.
+    std::array<cooldown_sweep::Point, 10> rim;
+    const int n = cooldown_sweep::rim(progress, w.cooldownReverse, rim);
+    const float shade[4] = {0.0f, 0.0f, 0.0f, 160.0f / 255.0f};
+    const uint32_t col = packColor(shade, w.drawAlpha);
+    const ImVec2 white = ImGui::GetFontTexUvWhitePixel();
+    dl->PrimReserve((n - 1) * 3, n + 1);
+    const unsigned int first = dl->_VtxCurrentIdx;
+    dl->PrimWriteVtx(at({0.5f, 0.5f}), white, col);
+    for (int i = 0; i < n; ++i) dl->PrimWriteVtx(at(rim[i]), white, col);
+    for (int i = 1; i < n; ++i) {
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(first));
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(first + i));
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(first + i + 1));
+    }
+
     if (w.cooldownDrawEdge) {
-        // One bright spoke along the leading edge, which is what makes a slow
-        // sweep readable at a glance.
-        const float edge = -kTwoPi * 0.25f + kTwoPi * remaining;
-        dl->AddLine(centre,
-                    ImVec2(centre.x + std::cos(edge) * radius,
-                           centre.y + std::sin(edge) * radius),
-                    IM_COL32(255, 255, 255, 180), 1.5f);
+        if (const VkDescriptorSet edge = resident(kCooldownEdge); edge != kMissing) {
+            const float full[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            quad(edge, cooldown_sweep::turned(cooldown_sweep::edgeAngle(progress),
+                                             w.effScale > 0.0f ? w.effScale * textScreen().uiScale : 1.0f),
+                 packColor(full, w.drawAlpha));
+        }
     }
-    dl->PopClipRect();
 }
 
 void WidgetRenderer::render(WidgetTree& tree, float screenW, float screenH) {
@@ -1151,6 +1428,18 @@ void WidgetRenderer::render(WidgetTree& tree, float screenW, float screenH) {
 }
 
 void WidgetRenderer::layout(WidgetTree& tree, float screenW, float screenH) {
+    if (!tree.hasTooltipSizer()) {
+        tree.setTooltipSizer([this, &tree, alive = std::weak_ptr<bool>(alive_)](Widget& w) {
+            if (alive.expired() || !ImGui::GetCurrentContext()) return;
+            if (ImFont* font = interfaceFaceOrDefault(w.fontFace)) sizeTooltipWidget(&w, font, tree);
+        });
+        tree.setPictureSizer([this, alive = std::weak_ptr<bool>(alive_)](const std::string& path, float& w, float& h) {
+            return !alive.expired() && assets_ && textureSize(path, w, h);
+        });
+        tree.setTextureSizer([this, alive = std::weak_ptr<bool>(alive_)](Widget& w) {
+            if (!alive.expired()) sizeTextureWidget(&w);
+        });
+    }
     linkScreenH_ = screenH;
     linkScale_ = tree.uiScale();
     // Every descriptor set in this cache belongs to the context, which frees
@@ -1932,7 +2221,7 @@ void WidgetRenderer::reportWidgetDiagnostics(WidgetTree& tree,
                     w->rectW <= 0.0f || w->rectH <= 0.0f || offscreen ||
                     (w->visible && w->kind == WidgetKind::Texture &&
                      w->externalTexture == 0 && !w->texturePath.empty() &&
-                     resident(w->texturePath, w->blendAdd) == kMissing);
+                     resident(w->texturePath, textureVariantOf(*w)) == kMissing);
                 if (!askedFor && !troubled) { ++quiet; continue; }
                 report("  ", name,
                             (w->visible ? " shown" : " HIDDEN"), mouse, kindName, anchors,
@@ -1954,7 +2243,7 @@ void WidgetRenderer::reportWidgetDiagnostics(WidgetTree& tree,
                             // a .blp that was on disk all along.
                             (w->visible && w->kind == WidgetKind::Texture &&
                              w->externalTexture == 0 && !w->texturePath.empty() &&
-                             resident(w->texturePath, w->blendAdd) == kMissing
+                             resident(w->texturePath, textureVariantOf(*w)) == kMissing
                                  ? " NOTRESIDENT" : ""),
                             (w->texturePath.empty() ? "" : " tex="), w->texturePath);
             }
@@ -1978,13 +2267,13 @@ void WidgetRenderer::reportWidgetDiagnostics(WidgetTree& tree,
             LOG_WARNING("  ", (w->name.empty() ? "(unnamed)" : w->name),
                         " kind=", static_cast<int>(w->kind),
                         " rect=(", w->left, ",", w->bottom, " ", w->rectW, "x", w->rectH, ")",
-                        " alpha=", w->alpha,
+                        " alpha=", w->drawAlpha,
                         // Whether its art has actually reached the GPU. A
                         // texture with a correct rect and nothing uploaded
                         // draws nothing at all, and looks identical in a list
                         // of what was "drawn" to one that worked.
                         (w->kind == WidgetKind::Texture && !w->solidColor
-                             ? (resident(w->texturePath, w->blendAdd) == kMissing
+                             ? (resident(w->texturePath, textureVariantOf(*w)) == kMissing
                                     ? " NOTRESIDENT" : "")
                              : ""),
                         // The vertex colour multiplies the image, so a zero
@@ -2022,6 +2311,7 @@ void WidgetRenderer::reportWidgetDiagnostics(WidgetTree& tree,
 }
 
 void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
+    if (movieTexture_ && !movie::playing()) retireMovieTexture();
     // Cleared here rather than in layout(), which is the half that runs before
     // the frame's clicks are resolved. Emptying the list there and refilling it
     // here would leave nothing to click against in between, and a chat link
@@ -2053,8 +2343,12 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
         // six rounds of reasoning about the code had each been wrong.
         static const bool tipDiag = std::getenv("WOWEE_TOOLTIP_DIAG") != nullptr;
         int seenTooltip = 0, seenVisible = 0, seenWithLines = 0, sized = 0;
-        for (size_t id = 1; id < tree.size(); ++id) {
-            Widget* w = tree.get(static_cast<uint32_t>(id));
+        // Over the widgets that may be visible, not all of them: only a
+        // visible tooltip is sized, and reading isTooltip out of each of
+        // 28,000 widgets was a cache miss apiece - 1.1 ms a frame.
+        for (uint32_t id = tree.nextMaybeVisible(1); id != 0;
+             id = tree.nextMaybeVisible(id + 1)) {
+            Widget* w = tree.get(id);
             if (!w || !w->isTooltip) continue;
             ++seenTooltip;
             if (w->visible) ++seenVisible;
@@ -2126,8 +2420,14 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
     // exactly like nothing happening.
     if (const std::string& carried = frameXmlCursorItem(); !carried.empty()) {
         if (VkDescriptorSet icon = texture(carried); icon != kMissing) {
-            const ImVec2 at = ImGui::GetIO().MousePos;
+            ImVec2 at = ImGui::GetIO().MousePos;
             const float side = 32.0f * tree.uiScale();
+            // Under a finger the pointer is the finger, and an icon drawn from
+            // its tip down and to the right is under the hand carrying it.
+            if (ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen) {
+                const touch::Corner c = touch::carriedIconCorner(at.x, at.y, side);
+                at = ImVec2(c.x, c.y);
+            }
             ImDrawList* fg = ImGui::GetForegroundDrawList();
             fg->AddImage(reinterpret_cast<ImTextureID>(icon),
                          ImVec2(at.x, at.y),
@@ -2147,7 +2447,7 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
     // fails, and the device is lost. Hoisting them out means the wait happens
     // between frames instead of during one, and the budget means a screen full
     // of new art costs several quiet frames rather than one very long one.
-    // Three, not eight.
+    // Once three a frame, not eight (and now a time budget - see below).
     //
     // Each one is a BLP decode, a staging buffer, a copy and a wait - and the
     // batch around them is synchronous, so the whole cost lands inside
@@ -2162,14 +2462,33 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
     // during a load. Spreading the same work over more frames costs a texture
     // appearing a frame or two later, which is invisible, and shortens each
     // stall to something that cannot sit across a driver's patience.
-    constexpr int kUploadsPerFrame = 3;
-    std::vector<std::pair<const std::string*, bool>> wanted;
+    //
+    // Counted in time, not in files. Three a frame was a frame or two for a
+    // window with a few pieces of art, but the achievement panel names some
+    // sixty (header, parchments, borders, shields, one icon per row), and at
+    // three a frame it opened as bare text on the dark tutorial background and
+    // filled in over a couple of seconds - long enough to be what a screenshot
+    // of it caught. The client loads a region's file when SetTexture names it,
+    // so the window is whole on the frame it first draws. Here the files are
+    // still read between frames, but as many as fit in a few milliseconds of
+    // decoding, which is most windows in one frame and the largest in two or
+    // three, while the wait at the end stays one batch and one short copy.
+    constexpr int kUploadsPerFrame = 96;
+    static const double kUploadBudgetMs = [] {
+        const char* v = std::getenv("WOWEE_UI_UPLOAD_MS");
+        const double ms = (v && *v) ? std::atof(v) : 12.0;
+        return ms > 0.0 ? ms : 12.0;
+    }();
+    // At least this many go every frame however slow the files are, so a run
+    // of large ones still makes progress.
+    constexpr int kUploadsAlways = 3;
+    std::vector<std::pair<const std::string*, uint8_t>> wanted;
     wanted.reserve(kUploadsPerFrame);
-    auto want = [&](const std::string& path, bool add = false) {
+    auto want = [&](const std::string& path, uint8_t variant = 0) {
         if (static_cast<int>(wanted.size()) >= kUploadsPerFrame || path.empty()) return;
-        if (cachedTexture(path, add)) return;
-        for (const auto& p : wanted) if (*p.first == path && p.second == add) return;
-        wanted.emplace_back(&path, add);
+        if (cachedTexture(path, variant)) return;
+        for (const auto& p : wanted) if (*p.first == path && p.second == variant) return;
+        wanted.emplace_back(&path, variant);
     };
     // An inline texture is named inside the text rather than in a field of
     // its own, so this pass never saw one: |TInterface\MoneyFrame\UI-GoldIcon|t
@@ -2187,7 +2506,7 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
         for (const auto& run : parseMarkup(text)) {
             if (run.texture.empty()) continue;
             if (static_cast<int>(wanted.size()) >= kUploadsPerFrame) return;
-            if (cachedTexture(run.texture, false)) continue;
+            if (cachedTexture(run.texture, 0)) continue;
             markupPaths.push_back(run.texture);
             want(markupPaths.back());
         }
@@ -2196,7 +2515,7 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
     for (const Widget* w : order) {
         if (static_cast<int>(wanted.size()) >= kUploadsPerFrame) break;
         if (w->kind == WidgetKind::Texture && !w->solidColor)
-            want(w->texturePath, w->blendAdd);
+            want(w->texturePath, textureVariantOf(*w));
         if (!w->text.empty()) wantMarkup(w->text);
         for (const auto& line : w->tooltipLines) {
             wantMarkup(line.left);
@@ -2209,15 +2528,22 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
             for (const HtmlBlock& b : parseSimpleHtml(w->text)) {
                 if (b.kind != HtmlBlock::Kind::Image) continue;
                 if (static_cast<int>(wanted.size()) >= kUploadsPerFrame) break;
-                if (cachedTexture(b.src, false)) continue;
+                if (cachedTexture(b.src, 0)) continue;
                 markupPaths.push_back(b.src);
                 want(markupPaths.back());
             }
         }
         if (w->kind == WidgetKind::Frame) {
-            if (w->hasBackdrop) { want(w->bgFile); want(w->edgeFile); }
+            if (w->hasBackdrop) {
+                want(w->bgFile, backdropVariantOf(*w));
+                want(w->edgeFile);
+            }
             if (w->isStatusBar) want(w->barTexture);
             if (w->isSlider) want(w->thumbTexture);
+            if (w->isCooldown) {
+                want(kCooldownStar);
+                if (w->cooldownDrawEdge) want(kCooldownEdge);
+            }
         }
     }
 
@@ -2232,9 +2558,24 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
     // landed. Nothing to upload means no batch at all, so an idle frame does
     // not allocate a command buffer to record nothing into.
     if (!wanted.empty() && vkCtx_) {
+        static const bool uploadDiag = std::getenv("WOWEE_UI_UPLOAD_DIAG") != nullptr;
+        const auto t0 = std::chrono::steady_clock::now();
+        int done = 0;
         vkCtx_->beginUploadBatch();
-        for (const auto& p : wanted) texture(*p.first, p.second);
+        for (const auto& p : wanted) {
+            if (done >= kUploadsAlways &&
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() >
+                    kUploadBudgetMs)
+                break;
+            texture(*p.first, p.second);
+            ++done;
+        }
         vkCtx_->endUploadBatchSync();
+        if (uploadDiag) {
+            LOG_WARNING("UI uploads: ", done, " of ", wanted.size(), " wanted in ",
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                        " ms (budget ", kUploadBudgetMs, " ms)");
+        }
     }
 
     // Interface units to pixels. The tree is laid out against a virtual screen
@@ -2261,7 +2602,41 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                      ImVec2(440.0f, 440.0f));
     }
 
-    for (const Widget* w : order) {
+    // A texture is put on what is under it as its blend mode says, all else over it.
+    struct BlendGuard {
+        ImDrawList* dl;
+        rendering::ImGuiBlend now = rendering::ImGuiBlend::Blend;
+        void use(rendering::ImGuiBlend blend) {
+            if (blend != now) rendering::setImGuiBlend(dl, blend);
+            now = blend;
+        }
+        ~BlendGuard() { use(rendering::ImGuiBlend::Blend); }
+    } blending{.dl = dl};
+    const auto blendOf = [](const Widget& w) {
+        if (w.kind != WidgetKind::Texture) return rendering::ImGuiBlend::Blend;
+        switch (w.blend) {
+            case TextureBlend::Disable: return rendering::ImGuiBlend::Opaque;
+            case TextureBlend::AlphaKey: return rendering::ImGuiBlend::AlphaKey;
+            case TextureBlend::Add: return rendering::ImGuiBlend::Add;
+            case TextureBlend::Mod: return rendering::ImGuiBlend::Mod;
+            default: return rendering::ImGuiBlend::Blend;
+        }
+    };
+    for (size_t at = 0; at < order.size(); ++at) {
+        const Widget* w = order[at];
+        // A title region draws nothing; it is only where the frame is held.
+        if (w->isTitleRegion) continue;
+        blending.use(blendOf(*w));
+        // A tooltip's line font strings hold its lines for the interface to
+        // read and write; the tooltip draws those lines itself (see
+        // ui/tooltip_line_strings.hpp), so drawn here as well each line would
+        // be on screen twice.
+        if (w->tooltipLineOwner != 0) continue;
+        // A region in a layer its frame has disabled is not drawn.
+        if ((w->kind == WidgetKind::Texture || w->kind == WidgetKind::FontString) && w->parent) {
+            const Widget* owner = tree.get(w->parent);
+            if (owner && (owner->drawLayersOff >> static_cast<unsigned>(w->layer)) & 1u) continue;
+        }
         // Anything inside a scroll frame is bounded by it. Without this a
         // scroll child taller than its window draws over everything above and
         // below, which is not a window onto it at all.
@@ -2353,10 +2728,23 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
             }
         }
 
-        const float x0 = w->left * s;
-        const float y0 = screenH - (w->bottom + w->rectH) * s;
-        const float x1 = (w->left + w->rectW) * s;
-        const float y1 = screenH - w->bottom * s;
+        float x0 = w->left * s;
+        float y0 = screenH - (w->bottom + w->rectH) * s;
+        float x1 = (w->left + w->rectW) * s;
+        float y1 = screenH - w->bottom * s;
+        // Sized by what animations play on it and on what it is in, each about
+        // its own origin.
+        float animSize = 1.0f;
+        for (const Widget* a = w; a; a = a->parent ? tree.get(a->parent) : nullptr) {
+            if (a->animScaleX == 1.0f && a->animScaleY == 1.0f) continue;
+            const float px = (a->left + a->animScaleFx * a->rectW + a->animScaleOx) * s;
+            const float py = screenH - (a->bottom + a->animScaleFy * a->rectH + a->animScaleOy) * s;
+            x0 = px + (x0 - px) * a->animScaleX;
+            x1 = px + (x1 - px) * a->animScaleX;
+            y0 = py + (y0 - py) * a->animScaleY;
+            y1 = py + (y1 - py) * a->animScaleY;
+            animSize *= a->animScaleY;
+        }
 
         // Pixels per unit for what is drawn *inside* this widget: the
         // interface's scale, and the frame's own scale on top of it.
@@ -2374,22 +2762,32 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
         // string is centred in its box - was lifted clear of that box and over
         // the heading above it. The quest title sat on its own objectives and
         // "Description" sat on its own first line.
-        const float ws = s * (w->effScale > 0.0f ? w->effScale : 1.0f);
+        const float ws = s * (w->effScale > 0.0f ? w->effScale : 1.0f) * animSize;
 
         if (w->kind == WidgetKind::Frame) {
             // Whatever the client rendered for it, under its own regions -
             // a model frame is a window onto a scene and the art around it
             // belongs on top.
-            if (w->externalTexture != 0) {
+            // Over the frame's own backdrop.
+            const auto drawModel = [&] {
+                if (w->externalTexture == 0) return;
+                float tint[4] = {w->color[0], w->color[1], w->color[2], w->color[3]};
+                if (w->externalPremultiplied) {
+                    rendering::setImGuiBlend(dl, rendering::ImGuiBlend::Premultiplied);
+                    for (int i = 0; i < 3; ++i) tint[i] *= w->color[3] * w->drawAlpha;
+                }
                 // NOLINTNEXTLINE(performance-no-int-to-ptr) - the widget holds
                 // the handle as an integer and ImTextureID is a pointer, so
                 // the cast is the API boundary rather than a choice.
                 dl->AddImage(reinterpret_cast<ImTextureID>(
                                  reinterpret_cast<VkDescriptorSet>(w->externalTexture)),
-                             ImVec2(x0, y0), ImVec2(x1, y1),
+                             ImVec2(x0 - w->modelPad * s, y0 - w->modelPad * s),
+                             ImVec2(x1 + w->modelPad * s, y1 + w->modelPad * s),
                              ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
-                             packColor(w->color, w->alpha));
-            }
+                             packColor(tint, w->drawAlpha));
+                if (w->externalPremultiplied) rendering::setImGuiBlend(dl, rendering::ImGuiBlend::Blend);
+            };
+            if (!w->hasBackdrop) drawModel();
             // A tooltip's rows, counted once: the box below is drawn to hold
             // them and the text further down is laid out by them.
             //
@@ -2406,35 +2804,41 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                                        w->objectType == "GameTooltip" &&
                                        !w->tooltipLines.empty();
             ImFont* tipFont = nullptr;
-            float tipSize = 0.0f, tipLineH = 0.0f, tipPad = 0.0f, tipTextW = 0.0f;
+            float tipGap = 0.0f, tipPad = 0.0f, tipHeight = 0.0f;
             std::vector<int> tipRows;
-            float tipHeight = 0.0f;
+            const auto tipLineSize = [&](size_t i) {
+                const float own = w->tooltipLines[i].size;
+                return (own > 0.0f ? own : interfaceFontSize(w->fontHeight)) * ws;
+            };
+            const auto tipWrap = [&](size_t i) {
+                const auto& line = w->tooltipLines[i];
+                return !line.wrap && line.wrapAt <= 0.0f ? 0.0f
+                       : (line.wrapAt > 0.0f ? line.wrapAt : w->tooltipWrapWidth) * ws;
+            };
             if (isGameTooltip) {
                 tipFont = interfaceFaceOrDefault(w->fontFace);
-                tipSize = interfaceFontSize(w->fontHeight) * ws;
-                tipLineH = tipSize * 1.2f;
-                tipPad = 10.0f * ws;
-                tipTextW = (x1 - x0) - tipPad * 2.0f;
+                tipGap = tooltip_layout::kGap * ws;
+                tipPad = tooltip_layout::kPad * ws;
                 tipRows.reserve(w->tooltipLines.size());
-                int rows = 0;
-                for (const auto& line : w->tooltipLines) {
+                for (size_t i = 0; i < w->tooltipLines.size(); ++i) {
+                    const auto& line = w->tooltipLines[i];
                     // As many rows as the sizing pass counted, breaks and
                     // all; only a wrapping line is re-counted at this width.
                     int n = std::max(line.lines, 1);
-                    if (line.wrap && tipFont) {
+                    if (tipWrap(i) > 0.0f && tipFont) {
                         const auto broken = wrapText(
-                            parseMarkup(line.left), tipTextW, false,
+                            parseMarkup(line.left, pictureUnits(tipLineSize(i), w->effScale)), tipWrap(i), false,
                             [&](const std::string& piece) {
-                                return tipFont->CalcTextSizeA(
-                                    tipSize, FLT_MAX, 0.0f, piece.c_str()).x;
+                                return tipFont->CalcTextSizeA(tipLineSize(i), FLT_MAX, 0.0f, piece.c_str()).x;
                             });
-                        n = std::max(static_cast<int>(broken.empty() ? 1 : broken.size()),
-                                     line.lines);
+                        n = std::max(static_cast<int>(broken.empty() ? 1 : broken.size()), line.lines);
                     }
                     tipRows.push_back(n);
-                    rows += n;
+                    if (!line.leftVisible()) continue;
+                    if (tipHeight > 0.0f) tipHeight += tipGap;
+                    tipHeight += tipLineSize(i) * static_cast<float>(n);
                 }
-                tipHeight = tipLineH * static_cast<float>(rows) + tipPad * 2.0f;
+                tipHeight += tipPad * 2.0f;
             }
 
             // The box, grown to hold them and then moved up until it fits.
@@ -2465,37 +2869,45 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
             // With the frame's own scale in it: a backdrop's insets and edge
             // size are in the frame's units, the same as a font height, and a
             // scaled frame's border is drawn to the same ruler as its rect.
-            if (w->hasBackdrop) drawBackdrop(dl, *w, ws, x0, boxY0, x1, boxY1);
+            if (const auto part = tree.drawPart(at); part != DrawPart::Own) {
+                drawBackdrop(dl, *w, part, ws, x0, boxY0, x1, boxY1);
+                continue;
+            }
+            if (w->hasBackdrop) drawModel();
             if (w->isStatusBar) drawStatusBar(dl, *w, x0, y0, x1, y1);
             if (w->isSlider) drawSlider(dl, *w, x0, y0, x1, y1);
             if (w->isCooldown) drawCooldown(dl, *w, x0, y0, x1, y1);
+            if (w->isMovieFrame) drawMovie(dl, *w, x0, y0, x1, y1);
+            if (w->isQuestAreas && questAreaDrawer_) questAreaDrawer_(dl);
+            if (w->isMinimap && minimapDrawer_) minimapDrawer_(dl);
             // A tooltip reads downward from the top, which is the other way
             // round from chat.
             if (isGameTooltip) {
                 ImFont* font = tipFont;
-                const float size = tipSize;
-                const float lineH = tipLineH;
                 const float pad = tipPad;
                 float y = boxY0 + pad;
-                const float textW = tipTextW;
-                size_t rowIdx = 0;
-                for (const auto& line : w->tooltipLines) {
+                for (size_t i = 0; i < w->tooltipLines.size(); ++i) {
+                    const auto& line = w->tooltipLines[i];
+                    const float size = tipLineSize(i);
                     float lc[4] = {line.lc[0], line.lc[1], line.lc[2], line.lc[3]};
-                    drawMarkupText(dl, font, size, ImVec2(x0 + pad, y),
-                                   packColor(lc, w->alpha), w->alpha, line.left,
-                                   line.wrap ? textW : 0.0f);
-                    if (!line.right.empty()) {
-                        float rc[4] = {line.rc[0], line.rc[1], line.rc[2], line.rc[3]};
-                        const float rw = font->CalcTextSizeA(
-                            size, FLT_MAX, 0.0f, strippedText(line.right).c_str()).x;
-                        drawMarkupText(dl, font, size, ImVec2(x1 - pad - rw, y),
-                                       packColor(rc, w->alpha), w->alpha, line.right);
+                    float textX = x0 + pad;
+                    if (!line.icon.empty()) textX += size + tooltip_layout::kTextureGap * screenW;
+                    // A side whose font string was hidden keeps its row
+                    // and shows nothing, as a hidden region does.
+                    if (line.leftVisible()) {
+                        drawMarkupText(dl, font, size, w->effScale, ImVec2(textX, y),
+                                       packColor(lc, w->drawAlpha), w->drawAlpha, line.left, tipWrap(i));
                     }
-                    // As tall as the rows counted for it above, which were
-                    // counted against this same width.
-                    y += lineH * static_cast<float>(
-                        rowIdx < tipRows.size() ? tipRows[rowIdx] : 1);
-                    ++rowIdx;
+                    if (!line.right.empty() && line.rightVisible()) {
+                        float rc[4] = {line.rc[0], line.rc[1], line.rc[2], line.rc[3]};
+                        const float rw = markupWidth(line.right, pictureUnits(size, w->effScale), [&](const std::string& piece) {
+                            return font->CalcTextSizeA(size, FLT_MAX, 0.0f, piece.c_str()).x;
+                        });
+                        drawMarkupText(dl, font, size, w->effScale, ImVec2(x1 - pad - rw, y),
+                                       packColor(rc, w->drawAlpha), w->drawAlpha, line.right);
+                    }
+                    if (!line.leftVisible()) continue;
+                    y += size * static_cast<float>(i < tipRows.size() ? tipRows[i] : 1) + tipGap;
                 }
             }
 
@@ -2506,7 +2918,8 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
             if (w->isMessageFrame && !w->messages.empty()) {
                 ImFont* font = interfaceFaceOrDefault(w->fontFace);
                 const float size = interfaceFontSize(w->fontHeight) * ws;
-                const float lineH = size * 1.15f + w->messagePadding * ws;
+                // Font strings on each other, the font's spacing between them.
+                const float lineH = size + w->lineSpacing * ws + w->messagePadding * ws;
                 // A chat line is wrapped to the frame, not run off the end of
                 // it. Every other label in the interface has wrapped for as
                 // long as there has been a wrapper; this surface drew each
@@ -2516,19 +2929,60 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                 auto lineCount = [&](const std::string& text) {
                     if (wrapW <= 0.0f) return size_t{1};
                     const auto lines = wrapText(
-                        parseMarkup(text), wrapW, false,
+                        parseMarkup(text, pictureUnits(size, w->effScale)), wrapW, w->nonSpaceWrap,
                         [&](const std::string& piece) {
                             return font->CalcTextSizeA(size, FLT_MAX, 0.0f,
                                                        piece.c_str()).x;
-                        });
+                        }, (w->indentedWordWrap ? kIndentedWrapPixels : 0.0f));
                     return lines.empty() ? size_t{1} : lines.size();
                 };
-                float y = y1 - lineH;
+                // With insertMode TOP the newest line is the frame's uppermost and the
+                // older hang below it, with BOTTOM the lowest and they stand upon it.
+                // A list with TOP has its newest in front, the other at its end.
+                // UIErrorsFrame asks for TOP: a lone "Nicht genug Mana" is on the
+                // first of its 60 units.
+                const bool topDown = w->messagesInsertTop;
+                const int count = static_cast<int>(w->messages.size());
+                // Every message's lines, measured again only where the width
+                // moved; a message that came in while the frame was scrolled
+                // back moves the view back by its lines past the first.
+                int totalLines = 0;
+                for (const auto& m : w->messages) {
+                    if (m.rowsWidth != wrapW) {
+                        m.rows = static_cast<int>(lineCount(m.text));
+                        m.rowsWidth = wrapW;
+                    }
+                    if (m.scrollCredit) {
+                        m.scrollCredit = false;
+                        if (w->messageScroll > 0) w->messageScroll += m.rows - 1;
+                    }
+                    totalLines += m.rows;
+                }
+                w->messageLinesTotal = totalLines;
+                // The lines of a plain MessageFrame are counted from its top: its lowest
+                // is the last that fits whole.
+                const float lowest = w->objectType == "MessageFrame"
+                                         ? y0 + (std::max(std::floor((y1 - y0) / lineH + 1e-3f), 1.0f) - 1.0f) * lineH
+                                         : y1 - lineH;
+                float y = topDown ? y0 : lowest;
                 int painted = 0;
-                const int scroll = w->messageScroll;
-                for (int i = static_cast<int>(w->messages.size()) - 1 - scroll;
-                     i >= 0 && y >= y0; --i) {
+                int paintedLines = 0;
+                // Scrolled back by display lines (the client's ring holds the
+                // wrapped lines): those at the newest end are passed over, a
+                // message only partly passed over showing the lines away from it.
+                int skipLines = std::max(w->messageScroll, 0);
+                for (int k = 0; k < count && (topDown ? y < y1 : y >= y0); ++k) {
+                    const int i = topDown ? k : count - 1 - k;
                     const auto& m = w->messages[static_cast<size_t>(i)];
+                    int passedOver = 0;
+                    if (skipLines > 0) {
+                        if (skipLines >= m.rows) {
+                            skipLines -= m.rows;
+                            continue;
+                        }
+                        passedOver = skipLines;
+                        skipLines = 0;
+                    }
                     // A line whose time is up is still in the history - it
                     // comes back when the frame is scrolled - but it takes no
                     // room on screen, so the ones still lit pack together.
@@ -2547,8 +3001,15 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                     // upward, because the newest sits at the bottom: the block
                     // starts as many lines above the cursor as it needs, and
                     // the cursor then moves past all of them.
-                    const size_t rows = lineCount(m.text);
-                    const float top = y - static_cast<float>(rows - 1) * lineH;
+                    const size_t rows = static_cast<size_t>(std::max(m.rows, 1));
+                    const size_t shownRows = rows - static_cast<size_t>(passedOver);
+                    const float top = topDown ? y - static_cast<float>(passedOver) * lineH
+                                              : y - static_cast<float>(shownRows - 1) * lineH;
+                    // Top-down the block grows downward instead, and one that
+                    // would run out of the bottom stops the same way - unless it
+                    // is the first, which the original shows regardless.
+                    if (topDown && painted > 0 &&
+                        y + static_cast<float>(shownRows) * lineH > y1 + 0.5f) break;
                     // A message that does not fit whole is not drawn at all.
                     //
                     // The loop's own bound only knows where the *last* row of
@@ -2562,25 +3023,52 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                     // Stopping rather than skipping: these are drawn newest
                     // first and upward, so the next one back starts higher
                     // still and nothing after this can fit either.
-                    if (top < y0) break;
+                    if (!topDown && top < y0) break;
                     // Under the line, the same single offset copy a font
                     // string draws. ChatFontNormal declares one; this surface
                     // ignored it, which is what left chat pale over bright
                     // ground. No link rects filed for it - the pass above owns
                     // those, and filing them twice would double every click.
+                    //
+                    // Both from the same whole pixel, the offset whole too and
+                    // at least one: ImGui truncates a text position, so a
+                    // fraction-of-a-pixel offset (the 1,-1 under a UI scale
+                    // below one) landed the shadow in the text's own row on
+                    // some lines and a row lower on others, by where each
+                    // line's top fell - every other line looked unshadowed.
+                    const auto shadowPx = [](float v) {
+                        const float r = std::round(v);
+                        return (v != 0.0f && r == 0.0f) ? std::copysign(1.0f, v) : r;
+                    };
+                    const float bx = std::floor(x0);
+                    const float by = std::floor(top);
+                    // The lines scrolled past are outside the frame: cut there.
+                    if (passedOver > 0) dl->PushClipRect(ImVec2(x0, y0), ImVec2(x1, y1), true);
                     if (w->hasShadow) {
-                        float sc[4] = {w->shadowColor[0], w->shadowColor[1],
-                                       w->shadowColor[2], w->shadowColor[3]};
-                        drawMarkupText(dl, font, size,
-                                       ImVec2(x0 + w->shadowX * s, top - w->shadowY * s),
-                                       packColor(sc, w->alpha * w->shadowColor[3]),
-                                       w->alpha, m.text, wrapW, false, nullptr, true);
+                        // Fading with its line, not left behind it.
+                        drawMarkupText(dl, font, size, w->effScale,
+                                       ImVec2(bx + shadowPx(w->shadowX * s), by - shadowPx(w->shadowY * s)),
+                                       shadowColor(*w, rgba[3]),
+                                       w->drawAlpha, m.text, wrapW, w->nonSpaceWrap,
+                                       w->justifyH.c_str(), true, nullptr, 0,
+                                       (w->indentedWordWrap ? kIndentedWrapPixels : 0.0f), lineH - size);
                     }
-                    drawMarkupText(dl, font, size, ImVec2(x0, top),
-                                   packColor(rgba, w->alpha), w->alpha, m.text,
-                                   wrapW, false, nullptr, false, &tree, w->id);
-                    y -= lineH * static_cast<float>(rows);
+                    // Justified the way the frame's own font instance says,
+                    // inside the frame's width - each line of a message on its
+                    // own, as the original lays them out (a line is a font
+                    // string as wide as the frame). Passing no justify here
+                    // started every line at the left edge, which UIErrorsFrame
+                    // (justifyH="CENTER", 512 wide, top middle) shows as
+                    // errors that are centred only when they are long.
+                    // ChatFrameTemplate declares LEFT, so chat is unchanged.
+                    drawMarkupText(dl, font, size, w->effScale, ImVec2(bx, by),
+                                   packColor(rgba, w->drawAlpha), w->drawAlpha * rgba[3], m.text,
+                                   wrapW, w->nonSpaceWrap, w->justifyH.c_str(), false, &tree, w->id,
+                                   (w->indentedWordWrap ? kIndentedWrapPixels : 0.0f), lineH - size);
+                    if (passedOver > 0) dl->PopClipRect();
+                    y += lineH * static_cast<float>(shownRows) * (topDown ? 1.0f : -1.0f);
                     ++painted;
+                    paintedLines += static_cast<int>(shownRows);
                 }
                 // A window holding lines and painting none of them.
                 //
@@ -2592,7 +3080,9 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                 // one place that can say which of the reasons it was.
                 //
                 // Once per frame per session - it means nothing is on screen,
-                // so it cannot be noisy for long.
+                // so it cannot be noisy for long. In display lines, the unit
+                // PageUp and GetNumLinesDisplayed count in.
+                w->messagesDisplayed = paintedLines;
                 if (painted == 0) {
                     int lit = 0;
                     for (const auto& m : w->messages) {
@@ -2603,7 +3093,9 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                     // errors for five seconds and is supposed to end up empty.
                     // The fault is lines that are lit and still not painted,
                     // or any line at all in a frame that never fades.
-                    const bool fadesAndHasFaded = w->messageDuration > 0.0f && lit == 0;
+                    const bool fades = w->messageFading &&
+                                       (w->messageDuration > 0.0f || w->messageFadeDuration > 0.0f);
+                    const bool fadesAndHasFaded = fades && lit == 0;
                     static std::set<uint32_t> saidBlank;
                     if (!fadesAndHasFaded && saidBlank.insert(w->id).second) {
                         LOG_WARNING("'", w->name.empty() ? "(unnamed)" : w->name,
@@ -2646,7 +3138,7 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                                 y0, " to ", x1, ",", y1, "), font height ",
                                 w->fontHeight, " scaled ",
                                 interfaceFontSize(w->fontHeight) * s,
-                                ", colour a=", w->color[3], " alpha=", w->alpha,
+                                ", colour a=", w->color[3], " alpha=", w->drawAlpha,
                                 ", visible=", w->visible ? 1 : 0);
                 }
             }
@@ -2659,16 +3151,14 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                 // The shadow under the words, the single offset copy a font
                 // string draws, for the same reason it does.
                 if (w->hasShadow) {
-                    float sc[4] = {w->shadowColor[0], w->shadowColor[1],
-                                   w->shadowColor[2], w->shadowColor[3]};
-                    drawMarkupText(dl, font, size,
+                    drawMarkupText(dl, font, size, w->effScale,
                                    ImVec2(x0 + w->shadowX * s, y0 - w->shadowY * s),
-                                   packColor(sc, w->alpha * w->shadowColor[3]),
-                                   w->alpha, w->text, wrapW, false,
+                                   shadowColor(*w, w->color[3]),
+                                   w->drawAlpha, w->text, wrapW, false,
                                    w->justifyH.c_str(), true);
                 }
-                drawMarkupText(dl, font, size, ImVec2(x0, y0),
-                               packColor(w->color, w->alpha), w->alpha, w->text,
+                drawMarkupText(dl, font, size, w->effScale, ImVec2(x0, y0),
+                               packColor(w->color, w->drawAlpha), w->drawAlpha * w->color[3], w->text,
                                wrapW, false, w->justifyH.c_str(), false,
                                &tree, w->id);
             }
@@ -2678,51 +3168,78 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                 // while it has focus so it is clear which box is listening.
                 ImFont* font = interfaceFaceOrDefault(w->fontFace);
                 const float size = interfaceFontSize(w->fontHeight) * ws;
-                const uint32_t col = packColor(w->color, w->alpha);
+                const uint32_t col = packColor(w->color, w->drawAlpha);
                 // Between the top and bottom insets rather than the whole
                 // frame, so a box with art above its text does not sit high.
                 const float boxTop = y0 + w->textInsetTop * s;
                 const float boxBottom = y1 - w->textInsetBottom * s;
-                const float ty = boxTop + ((boxBottom - boxTop) - size) * 0.5f;
+                // A multi-line box's lines from the top on (justifyV TOP), any
+                // other's one line in the middle.
+                const auto& starts = editBoxLines(*w);
+                const float pitch = size + w->lineSpacing * ws;
+                const float ty = w->editMultiLine ? boxTop : boxTop + ((boxBottom - boxTop) - size) * 0.5f;
                 const float pad = w->textInsetLeft * s;
-                if (!w->editText.empty()) {
-                    // The shadow first, under the words, as a font string's
-                    // is. ChatFontNormal declares one and every edit box in
-                    // the interface inherits it, and this path drew none - so
-                    // what the player typed was thin pale ARIALN over the
-                    // world with nothing behind it to lift it off.
-                    if (w->hasShadow) {
-                        float sc[4] = {w->shadowColor[0], w->shadowColor[1],
-                                       w->shadowColor[2], w->shadowColor[3]};
-                        drawMarkupText(dl, font, size,
-                                       ImVec2(x0 + pad + w->shadowX * s,
-                                              ty - w->shadowY * s),
-                                       packColor(sc, w->alpha * w->shadowColor[3]),
-                                       w->alpha, w->editText, 0.0f, false,
-                                       nullptr, true);
+                // A password box draws a '*' for each byte it holds.
+                const std::string masked = w->editPassword
+                    ? std::string(w->editText.size(), '*') : std::string();
+                const std::string& shown = w->editPassword ? masked : w->editText;
+                // How far into its line a place in the text is drawn: measured
+                // against what is drawn, not what is held - to the left of a
+                // link is its display name.
+                const auto across = [&](size_t line, size_t at) {
+                    at = std::min(at, editBoxLineEnd(*w, shown, line));
+                    if (!font || at <= starts[line]) return 0.0f;
+                    const std::string upTo = strippedText(shown.substr(starts[line], at - starts[line]));
+                    return font->CalcTextSizeA(size, FLT_MAX, 0.0f, upTo.c_str()).x;
+                };
+                const auto lineTop = [&](size_t line) { return ty + static_cast<float>(line) * pitch; };
+                // The highlighted run, under the words: Shift with the arrows,
+                // Ctrl+A, the mouse, or HighlightText from the interface. Only
+                // while the box has focus, which is the only time the run means
+                // anything. Line by line: from the run's start to its line's
+                // end, whole lines, and to its end.
+                if (w->editFocused && w->hasSelection && w->selEnd > w->selStart &&
+                    font && w->selEnd <= w->editText.size()) {
+                    const size_t first = editLineOf(starts, w->selStart), last = editLineOf(starts, w->selEnd);
+                    for (size_t line = first; line <= last; ++line) {
+                        const float sa = line == first ? across(line, w->selStart) : 0.0f;
+                        const float sb = across(line, line == last ? w->selEnd : editBoxLineEnd(*w, shown, line));
+                        if (sb <= sa) continue;
+                        dl->AddRectFilled(ImVec2(x0 + pad + sa, lineTop(line)), ImVec2(x0 + pad + sb, lineTop(line) + size),
+                                          IM_COL32(110, 140, 220, static_cast<int>(140.0f * w->drawAlpha)));
                     }
-                    // Through the markup parser like everything else. An edit
-                    // box holds what the player typed, which used to mean plain
-                    // words - but shift-clicking a link puts the whole
-                    // "|Hitem:3299|h[Fractured Canine]|h" into it, and drawn
-                    // raw that is what the player sees themselves typing.
-                    // Links are only clickable at all as of this branch, so
-                    // this became reachable at the same moment.
-                    drawMarkupText(dl, font, size, ImVec2(x0 + pad, ty), col,
-                                   w->alpha, w->editText);
                 }
-                if (w->editFocused) {
-                    // Measured against what is drawn, not what is held. The
-                    // caret sits after the text to its left, and to the left of
-                    // a link is its display name - measuring the raw string
-                    // would put the caret an escape sequence too far right.
-                    const std::string upTo = strippedText(w->editText.substr(
-                        0, std::min(w->cursorPos, w->editText.size())));
-                    const float caret = font
-                        ? font->CalcTextSizeA(size, FLT_MAX, 0.0f, upTo.c_str()).x
-                        : 0.0f;
-                    const float cx = x0 + pad + caret;
-                    dl->AddLine(ImVec2(cx, ty), ImVec2(cx, ty + size), col);
+                if (!w->editText.empty()) {
+                    for (size_t line = 0; line < starts.size(); ++line) {
+                        if (lineTop(line) + size < dl->GetClipRectMin().y || lineTop(line) > dl->GetClipRectMax().y)
+                            continue;
+                        const size_t end = editBoxLineEnd(*w, shown, line);
+                        if (end <= starts[line]) continue;
+                        const std::string text = (w->editPassword ? std::string() : editOpenColour(shown, starts[line])) +
+                                                 shown.substr(starts[line], end - starts[line]);
+                        // The shadow first, under the words, as a font string's
+                        // is. ChatFontNormal declares one and every edit box in
+                        // the interface inherits it.
+                        if (w->hasShadow) {
+                            drawMarkupText(dl, font, size, w->effScale,
+                                           ImVec2(x0 + pad + w->shadowX * s,
+                                                  lineTop(line) - w->shadowY * s),
+                                           shadowColor(*w, w->color[3]),
+                                           w->drawAlpha, text, 0.0f, false,
+                                           nullptr, true);
+                        }
+                        // Through the markup parser like everything else:
+                        // shift-clicking a link puts the whole
+                        // "|Hitem:3299|h[Fractured Canine]|h" into the box.
+                        drawMarkupText(dl, font, size, w->effScale, ImVec2(x0 + pad, lineTop(line)), col,
+                                       w->drawAlpha * w->color[3], text);
+                    }
+                }
+                if (w->editFocused && caretBlinkOn(*w)) {
+                    const size_t at = std::min(w->cursorPos, shown.size());
+                    const size_t line = editLineOf(starts, at);
+                    const float cx = x0 + pad + across(line, at);
+                    dl->AddLine(ImVec2(cx, lineTop(line)), ImVec2(cx, lineTop(line) + size), col);
                 }
             }
             continue;
@@ -2765,8 +3282,20 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
             // painted every undecided region in the default white, which for a
             // full-width backdrop is a white slab across the screen.
             if (w->solidColor) {
-                dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1),
-                                  packColor(w->color, w->alpha));
+                if (w->gradient) {
+                    // The colour as the texture, times each corner's gradient.
+                    auto corner = [&](int c) {
+                        float rgba[4];
+                        for (int i = 0; i < 4; ++i) rgba[i] = w->solid[i] * w->gradientColor[c][i];
+                        return packColor(rgba, w->drawAlpha);
+                    };
+                    dl->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(x1, y1), corner(0), corner(2), corner(3),
+                                                corner(1));
+                    continue;
+                }
+                float rgba[4];
+                for (int i = 0; i < 4; ++i) rgba[i] = w->solid[i] * w->color[i];
+                dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), packColor(rgba, w->drawAlpha));
                 continue;
             }
             // A texture the client renders into has no file and does not need
@@ -2792,7 +3321,7 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                 // Only what is already resident. Anything still queued draws on
                 // a later frame rather than forcing an upload here.
                 const VkDescriptorSet* set =
-                    cachedTexture(w->texturePath, w->blendAdd);
+                    cachedTexture(w->texturePath, textureVariantOf(*w));
                 if (!set || *set == kMissing) continue;
                 tex = *set;
             }
@@ -2831,7 +3360,56 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                     uv1 = ImVec2(0.5f + halfU, 0.5f + halfV);
                 }
             }
-            if (!live && w->texCoordRotated) {
+            // SetHorizTile / SetVertTile: every coordinate across that is not 0
+            // becomes the region's size in interface units over the image's in
+            // pixels, so the image repeats at its own size.
+            if (!live && (w->horizTile || w->vertTile) && s > 0.0f) {
+                float iw = 0.0f, ih = 0.0f;
+                if (textureSize(w->texturePath, iw, ih)) {
+                    if (w->horizTile && iw > 0.0f && x1 > x0) {
+                        const float tu = ((x1 - x0) / s) / iw;
+                        if (uv0.x != 0.0f) uv0.x = tu;
+                        if (uv1.x != 0.0f) uv1.x = tu;
+                    }
+                    if (w->vertTile && ih > 0.0f && y1 > y0) {
+                        const float tv = ((y1 - y0) / s) / ih;
+                        if (uv0.y != 0.0f) uv0.y = tv;
+                        if (uv1.y != 0.0f) uv1.y = tv;
+                    }
+                }
+            }
+            if (!live && w->gradient) {
+                // SetGradient's colours, one per corner, times the texture's
+                // alpha; a desaturated texture keeps their alpha only.
+                ImVec2 uvUL(uv0.x, uv0.y), uvLL(uv0.x, uv1.y), uvUR(uv1.x, uv0.y), uvLR(uv1.x, uv1.y);
+                if (w->texCoordRotated) {
+                    const float* q = w->texCoordQuad;
+                    uvUL = ImVec2(q[0], q[1]);
+                    uvLL = ImVec2(q[2], q[3]);
+                    uvUR = ImVec2(q[4], q[5]);
+                    uvLR = ImVec2(q[6], q[7]);
+                }
+                auto corner = [&](int c) {
+                    float rgba[4] = {w->gradientColor[c][0], w->gradientColor[c][1], w->gradientColor[c][2],
+                                     w->gradientColor[c][3]};
+                    if (w->desaturated) rgba[0] = rgba[1] = rgba[2] = 1.0f;
+                    return packColor(rgba, w->drawAlpha);
+                };
+                dl->PushTextureID(reinterpret_cast<ImTextureID>(tex));
+                dl->PrimReserve(6, 4);
+                const auto base = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+                dl->PrimWriteVtx(ImVec2(x0, y0), uvUL, corner(0));
+                dl->PrimWriteVtx(ImVec2(x1, y0), uvUR, corner(2));
+                dl->PrimWriteVtx(ImVec2(x1, y1), uvLR, corner(3));
+                dl->PrimWriteVtx(ImVec2(x0, y1), uvLL, corner(1));
+                dl->PrimWriteIdx(base);
+                dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + 1));
+                dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + 2));
+                dl->PrimWriteIdx(base);
+                dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + 2));
+                dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + 3));
+                dl->PopTextureID();
+            } else if (!live && w->texCoordRotated) {
                 // A UV per corner, so the art can sit in the frame at any
                 // angle. WoW's order is upper-left, lower-left, upper-right,
                 // lower-right; the quad wants them going round the rect.
@@ -2843,9 +3421,10 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                                  ImVec2(q[4], q[5]),   // upper-right
                                  ImVec2(q[6], q[7]),   // lower-right
                                  ImVec2(q[2], q[3]),   // lower-left
-                                 packColor(w->color, w->alpha));
-            } else if (live && w->isUnitPortrait &&
-                       std::fabs((x1 - x0) - (y1 - y0)) <= 0.02f * (x1 - x0)) {
+                                 textureColor(*w));
+            } else if ((live && w->isUnitPortrait &&
+                        std::fabs((x1 - x0) - (y1 - y0)) <= 0.02f * (x1 - x0)) ||
+                       (!live && w->portraitDisc)) {
                 // A face, drawn as the disc the interface expects.
                 //
                 // Every portrait the interface draws is a circular image whose
@@ -2861,7 +3440,7 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                 const ImVec2 centre((x0 + x1) * 0.5f, (y0 + y1) * 0.5f);
                 const float rx = (x1 - x0) * 0.5f;
                 const float ry = (y1 - y0) * 0.5f;
-                const ImU32 col = packColor(w->color, w->alpha);
+                const ImU32 col = textureColor(*w);
                 dl->PushTextureID(reinterpret_cast<ImTextureID>(tex));
                 dl->PrimReserve(kSegments * 3, kSegments + 1);
                 const unsigned int base = dl->_VtxCurrentIdx;
@@ -2885,10 +3464,27 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                         static_cast<ImDrawIdx>(base + 1 + ((i + 1) % kSegments)));
                 }
                 dl->PopTextureID();
+            } else if (const Widget* turner = rotationOwner(tree, *w)) {
+                // Turned by a playing Rotation, its own or its frame's, about
+                // that one's origin (screen y runs down, so the angle flips).
+                const float tx0 = turner->left * s;
+                const float ty1 = screenH - turner->bottom * s;
+                const float px = tx0 + turner->animOriginFx * turner->rectW * s + turner->animOriginX * s;
+                const float py = ty1 - turner->animOriginFy * turner->rectH * s - turner->animOriginY * s;
+                const float cs = std::cos(-turner->animRadians), sn = std::sin(-turner->animRadians);
+                auto turn = [&](float x, float y) {
+                    const float dx = x - px, dy = y - py;
+                    return ImVec2(px + dx * cs - dy * sn, py + dx * sn + dy * cs);
+                };
+                dl->AddImageQuad(reinterpret_cast<ImTextureID>(tex),
+                                 turn(x0, y0), turn(x1, y0), turn(x1, y1), turn(x0, y1),
+                                 ImVec2(uv0.x, uv0.y), ImVec2(uv1.x, uv0.y),
+                                 ImVec2(uv1.x, uv1.y), ImVec2(uv0.x, uv1.y),
+                                 textureColor(*w));
             } else {
                 dl->AddImage(reinterpret_cast<ImTextureID>(tex),
                              ImVec2(x0, y0), ImVec2(x1, y1), uv0, uv1,
-                             packColor(w->color, w->alpha));
+                             textureColor(*w));
             }
         } else if (w->kind == WidgetKind::FontString) {
             // Font objects carry a height, and honouring it is most of what
@@ -2913,26 +3509,14 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
             // the label a hundred lines tall - worse than the overflow this
             // exists to stop.
             const float boxWidth = x1 - x0;
-            // A region one line tall cannot show two. Wrapping there does not
-            // fit the text, it spills it over whatever is drawn beneath - and
-            // in a list of fixed-height rows that is the next row.
-            //
-            // The quest log is the case. QuestLogTitleButton_Resize measures the
-            // title, works out how much of it would overrun the (Complete) tag,
-            // and calls SetWidth with the room that is actually left. That is a
-            // request to CUT the title there, not to reflow it: the row is 16
-            // tall and the font string declares 10, one line. Reflowing put the
-            // tail of every long quest name - and of any zone header wider than
-            // its box - on top of the row below it.
-            //
-            // Measured in pixels on both sides. rectH is in the interface's own
-            // units and `size` is already scaled, so comparing the two directly
-            // would read as one line or many purely by the window's size.
-            const float boxHeightPx = y1 - y0;
-            const bool fitsOneLineOnly = (boxHeightPx > 0.0f && boxHeightPx < size * 1.8f);
-            const float wrapW =
-                (!w->autoSized && w->wordWrap && !fitsOneLineOnly && boxWidth > size)
-                ? boxWidth : 0.0f;
+            const float spacing = w->lineSpacing * ws;
+            // Where its box is what it was given - not one its own text made -
+            // the lines are broken at its sides, and as many of them shown as
+            // its height has room for.
+            const bool boxed = !w->autoSized && boxWidth > size;
+            const float wrapW = boxed && w->wordWrap ? boxWidth : 0.0f;
+            const bool ownHeight = w->wrapsToWidth && !w->wrapsBetweenAnchors;
+            const int most = boxed && !ownHeight && y1 - y0 > 0.0f ? linesThatFit(y1 - y0, size, spacing) : 0;
             // Held to its box when the box is what decides its width. A string
             // sized from its own text has no box to be held to and is left
             // alone; one given a width has been told how much room it gets, so
@@ -2951,47 +3535,43 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                 ImDrawList* dl; bool on;
                 ~ClipPop() { if (on) dl->PopClipRect(); }
             } clipPop{.dl = dl, .on = clipToBox};
-            // Measured stripped, which is how the sizing pass measured it.
-            //
-            // sizeFontStringWidget measures strippedText, and that measurement is
-            // what this label's rect came from. Measuring the raw string here
-            // counts the markup as glyphs, so the extent came back wider than
-            // the box by however long the escapes were - and the justify below
-            // divides that difference in half and moves the text by it. A
-            // centred label therefore drew to the *left* of its own rect, by
-            // half the width of characters that are never drawn at all.
-            //
-            // "|cff20ff20Available|r" is twelve characters of colour code
-            // around nine of word, and the trainer's filter menu is the one
-            // place in the interface whose dropdown entries carry them: its
-            // three rows drew a good way left of where they were placed, over
-            // the ticks sitting in the gutter at each row's left edge, while
-            // every plain label in every other dropdown sat correctly. The
-            // anchors were right the whole time, which is why reading them
-            // back said nothing was wrong.
-            //
-            // The glyphs themselves were never in question - drawMarkupText
-            // parses the runs and draws only the visible ones, in their
-            // colours. It was the width the placement is computed from.
-            const std::string measured = strippedText(w->text);
-            ImVec2 extent =
-                font ? font->CalcTextSizeA(size, FLT_MAX, 0.0f, measured.c_str())
-                     : ImGui::CalcTextSize(measured.c_str());
+            const float indent = w->indentedWordWrap ? kIndentedWrapPixels : 0.0f;
+            if (boxed && (w->fittedFrom != w->text || w->fittedWidth != boxWidth || w->fittedSize != size ||
+                          w->fittedLines != (w->wordWrap ? most : -most - 2) || w->fittedFace != w->fontFace ||
+                          w->fittedNonSpace != w->nonSpaceWrap)) {
+                w->fittedText = interfaceFittedText(w->text, font, size, boxWidth, w->wordWrap ? most : std::min(most, 1), w->wordWrap,
+                                                    w->nonSpaceWrap, indent, w->effScale);
+                w->fittedFrom = w->text;
+                w->fittedWidth = boxWidth;
+                w->fittedSize = size;
+                w->fittedLines = w->wordWrap ? most : -most - 2;
+                w->fittedFace = w->fontFace;
+                w->fittedNonSpace = w->nonSpaceWrap;
+            }
+            const std::string& shown = boxed ? w->fittedText : w->text;
+            ImVec2 extent = ImGui::CalcTextSize("");
             // Counted even when nothing wraps: |n is a line break at any
             // width, so a label with one in it is two lines tall whether or
-            // not it is also being broken to fit.
+            // not it is also being broken to fit. As wide as the widest of them, the
+            // markup not counted and the pictures as wide as they are drawn.
             if (font) {
-                const auto lines = wrapText(
-                    parseMarkup(w->text), wrapW, w->nonSpaceWrap,
-                    [&](const std::string& piece) {
-                        return font->CalcTextSizeA(size, FLT_MAX, 0.0f,
-                                                   piece.c_str()).x;
-                    });
-                w->wrappedLines = static_cast<int>(lines.size());
-                if (wrapW > 0.0f) {
-                    extent.x = wrapW;
-                    extent.y = size * 1.2f * static_cast<float>(lines.size());
+                const auto letters = [&](const std::string& piece) {
+                    return font->CalcTextSizeA(size, FLT_MAX, 0.0f, piece.c_str()).x;
+                };
+                const auto lines = wrapText(parseMarkup(shown, pictureUnits(size, w->effScale)), wrapW, w->nonSpaceWrap,
+                                            letters, indent);
+                extent.x = 0.0f;
+                for (const auto& line : lines) {
+                    float wide = 0.0f;
+                    for (const TextRun& run : line) wide += run.texture.empty() ? letters(run.text) : run.texWidth;
+                    extent.x = std::max(extent.x, wide);
                 }
+                w->wrappedLines = static_cast<int>(lines.size());
+                if (wrapW > 0.0f) extent.x = wrapW;
+                // Its lines, the last one among them though it be empty: a
+                // string set at the bottom with a break at its end was a line
+                // too low (the world map's dashes).
+                extent.y = textHeight(std::max<size_t>(lines.size(), 1), size, spacing);
             } else {
                 w->wrappedLines = 1;
             }
@@ -3004,55 +3584,58 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
             // button, and this is the label, so it comes from the parent - and
             // only while that parent is the frame being held.
             float pushX = 0.0f, pushY = 0.0f;
-            if (const uint32_t held = tree.pressedWidget(); held != 0) {
-                if (const Widget* owner = tree.get(w->parent)) {
-                    if (owner->id == held &&
-                        (owner->pushedTextOffsetX != 0.0f ||
-                         owner->pushedTextOffsetY != 0.0f)) {
-                        pushX = owner->pushedTextOffsetX * s;
-                        // Down the screen for a negative y, as with the shadow:
-                        // the interface counts y upward and this draws downward.
-                        pushY = -owner->pushedTextOffsetY * s;
-                    }
-                }
+            // Pushed by the mouse or by SetButtonState.
+            if (const Widget* owner = tree.get(w->parent); owner && owner->enabled && owner->pushed) {
+                pushX = owner->pushedTextOffsetX * s;
+                // Down the screen for a negative y, as with the shadow:
+                // the interface counts y upward and this draws downward.
+                pushY = -owner->pushedTextOffsetY * s;
             }
             const float boxW = x1 - x0, boxH = y1 - y0;
-            // Too long, on one line, for the box it was given: cut at the end
-            // with "...", as WoW does, and set from the box's left edge
-            // whatever the justification. Justified as it was, a right-aligned
-            // label started out past the left of its box and lost its first
-            // characters to the clip - the video options' resolution read
-            // "920x1080 (Wide)", 90 units of text in an 85-unit box.
-            //
-            // Plain text only. A label with markup keeps its runs and is only
-            // moved, so it still loses its end rather than its start.
+            // One line too long even so - not a letter fits beside the dots - is
+            // set from the box's left edge whatever the justification.
             const bool overflows = clipToBox && wrapW <= 0.0f && extent.x > boxW + 0.5f;
-            std::string fitted;
-            if (overflows && font && measured == w->text &&
-                w->text.find('\n') == std::string::npos) {
-                fitted = fitWithEllipsis(w->text, boxW, [&](const std::string& piece) {
-                    return font->CalcTextSizeA(size, FLT_MAX, 0.0f, piece.c_str()).x;
-                });
-            }
-            const std::string& shown = fitted.empty() ? w->text : fitted;
+            // The gradient, for every copy of the words drawn below - the
+            // outline and the shadow fade with them.
+            struct GradientScope {
+                WidgetRenderer& r;
+                ~GradientScope() { r.gradientStart_ = -1; }
+            } gradientScope{*this};
+            gradientStart_ = alphaGradientOn(w->alphaGradientStart, w->alphaGradientLength) ? w->alphaGradientStart : -1;
+            gradientLength_ = w->alphaGradientLength;
             float tx = x0;
             if (wrapW <= 0.0f && !overflows) {
                 if (w->justifyH == "CENTER")     tx = x0 + (boxW - extent.x) * 0.5f;
                 else if (w->justifyH == "RIGHT") tx = x1 - extent.x;
             }
             float ty = y0 + (boxH - extent.y) * 0.5f;
-            if (w->justifyV == "TOP")         ty = y0;
+            // No vertical bit (SetJustifyV of a horizontal name, 'UNKNOWN')
+            // is drawn from the top.
+            if (w->justifyV == "TOP" || w->justifyV == "UNKNOWN") ty = y0;
             else if (w->justifyV == "BOTTOM") ty = y1 - extent.y;
             tx += pushX;
             ty += pushY;
+            // A button's label takes its colour from the button's state. The
+            // colour lives on the parent because that is where the template
+            // declares it; only the colour changes, never the size, or a label
+            // would jump about as the cursor crossed it.
+            float textColor[4] = {w->color[0], w->color[1], w->color[2], w->color[3]};
+            if (const Widget* owner = tree.get(w->parent); owner && (w->fontOwn & font_follow::kColor) == 0) {
+                const float* state = nullptr;
+                if (!owner->enabled && owner->hasDisabledColor) state = owner->disabledColor;
+                else if (owner->enabled && owner->hasHighlightColor && owner->id == tree.hoveredWidget())
+                    state = owner->highlightColor;
+                for (int i = 0; state && i < 4; ++i) textColor[i] = i < 3 ? state[i] : state[i] * w->color[3];
+            }
+            const float textAlpha = w->drawAlpha * textColor[3];
             // An outline is drawn as the same glyphs in black around the text.
             // ImGui has no outlined draw, and offsetting a few copies is what
             // the effect amounts to at these sizes - it is what keeps a
             // nameplate legible against whatever is behind it.
-            if (!w->fontOutline.empty()) {
-                const float d = (w->fontOutline == "THICK") ? 2.0f : 1.0f;
+            if (w->fontOutline.find("OUTLINE") != std::string::npos) {
+                const float d = w->fontOutline.find("THICKOUTLINE") != std::string::npos ? 2.0f : 1.0f;
                 const uint32_t shadow = IM_COL32(0, 0, 0,
-                    static_cast<int>(std::clamp(w->alpha, 0.0f, 1.0f) * 255.0f));
+                    static_cast<int>(std::clamp(textAlpha, 0.0f, 1.0f) * 255.0f));
                 const ImVec2 around[8] = {
                     {-d, 0}, {d, 0}, {0, -d}, {0, d},
                     {-d, -d}, {d, -d}, {-d, d}, {d, d},
@@ -3062,9 +3645,10 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                     // it was one long line behind a wrapped label - a second
                     // copy of the words in a darker shade, out of line with
                     // the ones on top of it.
-                    drawMarkupText(dl, font, size, ImVec2(tx + o.x, ty + o.y),
-                                   shadow, w->alpha, shown, wrapW,
-                                   w->nonSpaceWrap, w->justifyH.c_str(), true);
+                    drawMarkupText(dl, font, size, w->effScale, ImVec2(tx + o.x, ty + o.y),
+                                   shadow, textAlpha, shown, wrapW,
+                                   w->nonSpaceWrap, w->justifyH.c_str(), true,
+                                   nullptr, 0, indent, spacing);
                 }
             }
             // The shadow sits under the text and over the outline: it is a
@@ -3072,31 +3656,16 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
             // interface units like everything the font object states, so it
             // scales with the rest.
             if (w->hasShadow) {
-                float sc[4] = {w->shadowColor[0], w->shadowColor[1],
-                               w->shadowColor[2], w->shadowColor[3]};
-                drawMarkupText(dl, font, size,
+                drawMarkupText(dl, font, size, w->effScale,
                                ImVec2(tx + w->shadowX * s, ty - w->shadowY * s),
-                               packColor(sc, w->alpha * w->shadowColor[3]),
-                               w->alpha, shown, wrapW, w->nonSpaceWrap,
-                               w->justifyH.c_str(), true);
+                               shadowColor(*w, textColor[3]),
+                               textAlpha, shown, wrapW, w->nonSpaceWrap,
+                               w->justifyH.c_str(), true, nullptr, 0, indent, spacing);
             }
-            // A button's label takes its colour from the button's state. The
-            // colour lives on the parent because that is where the template
-            // declares it; only the colour changes, never the size, or a label
-            // would jump about as the cursor crossed it.
-            const float* textColor = w->color;
-            if (const Widget* owner = tree.get(w->parent)) {
-                if (!owner->enabled && owner->hasDisabledColor) {
-                    textColor = owner->disabledColor;
-                } else if (owner->enabled && owner->hasHighlightColor &&
-                           owner->id == tree.hoveredWidget()) {
-                    textColor = owner->highlightColor;
-                }
-            }
-            drawMarkupText(dl, font, size, ImVec2(tx, ty),
-                           packColor(textColor, w->alpha), w->alpha, shown,
+            drawMarkupText(dl, font, size, w->effScale, ImVec2(tx, ty),
+                           packColor(textColor, w->drawAlpha), textAlpha, shown,
                            wrapW, w->nonSpaceWrap, w->justifyH.c_str(), false,
-                           &tree, w->id);
+                           &tree, w->id, indent, spacing);
         }
     }
 }

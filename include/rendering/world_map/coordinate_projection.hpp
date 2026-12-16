@@ -5,6 +5,8 @@
 
 #include "rendering/world_map/world_map_types.hpp"
 #include <glm/glm.hpp>
+#include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace wowee {
@@ -61,8 +63,18 @@ int findZoneForPlayer(const std::vector<Zone>& zones,
 /// Index of the zone with this AreaID, or -1. Exact, no geometry.
 int findZoneByAreaId(const std::vector<Zone>& zones, uint32_t areaId);
 
-/// Test if a zone spatially belongs to a given continent.
-/// Uses parentWorldMapID when available, falls back to overlap heuristic.
+/// The zone a continent's map opens on for a player standing on it ("Normal
+/// Map"): the continent's WorldMapArea row of the player's zone, or -1 for the
+/// continent itself when that zone has no row there - whatever map the zone's
+/// AreaTable row names (the Razorfen Downs entrance area names the instance's
+/// map) and whichever rectangles the position lies in (T479). Only an unknown
+/// zone (0) falls to the rectangles.
+int continentZoneForPlayer(const std::vector<Zone>& zones,
+                           const glm::vec3& playerRenderPos,
+                           uint32_t zoneId);
+
+/// Whether a zone is one of a continent's: shown on its map, whatever parent it
+/// names - Dalaran's is the zone below it.
 bool zoneBelongsToContinent(const std::vector<Zone>& zones,
                              int zoneIdx, int contIdx);
 
@@ -72,19 +84,77 @@ bool isRootContinent(const std::vector<Zone>& zones, int idx);
 /// Check whether the zone at idx is a leaf continent (parentWorldMapID != 0, areaID == 0).
 bool isLeafContinent(const std::vector<Zone>& zones, int idx);
 
-/// The zone-list index of the continent shown on `mapId`, or -1.
+/// A DungeonMap row's rectangle, its four columns in the file's order.
+inline ZoneBounds floorRectangle(float minY, float maxY, float minX, float maxX) {
+    return {.locLeft = maxY, .locRight = minY, .locTop = maxX, .locBottom = minX};
+}
+
+/// Whether a unit is on what a zone's map shows: with a floor selected, on that
+/// floor.
+[[nodiscard]] constexpr bool onShownFloor(int selectedRow, int unitRow) {
+    return selectedRow <= 0 || unitRow == selectedRow;
+}
+
+/// What a zone's map spans with a floor selected: the floor's rectangle, else
+/// the zone's own.
+inline const ZoneBounds& shownBounds(const Zone& zone, int floorRowId) {
+    for (const DungeonFloor& floor : zone.dungeonFloors)
+        if (floorRowId > 0 && static_cast<int>(floor.rowId) == floorRowId) return floor.bounds;
+    return zone.bounds;
+}
+
+/// GetMapInfo's second value: the shown map's height in the 1002-pixel-wide
+/// frame, round(across-down extent * 1002 / across extent), 0 when either
+/// extent is 0. A zone or floor gives its rectangle's (left - right, top -
+/// bottom); a continent WorldMapContinent's grid, (right - left + 1, bottom -
+/// top + 1).
+[[nodiscard]] inline uint32_t mapInfoHeight(float across, float down) {
+    if (across == 0.0f || down == 0.0f) return 0;
+    return static_cast<uint32_t>(static_cast<int64_t>(
+        std::nearbyint(static_cast<double>(down) * 1002.0 / static_cast<double>(across))));
+}
+
+/// GetMapInfo's third value: the height with its low byte raised to the next
+/// power of two (668 = 0x29c -> 0x200 + 0x100 = 768).
+[[nodiscard]] constexpr uint32_t mapInfoPaddedHeight(uint32_t height) {
+    uint32_t low = height & 0xffu;
+    const uint32_t high = height - low;
+    if ((low & (low - 1u)) != 0) {
+        for (int bit = 7; bit > 0; --bit) {
+            if (low & (1u << bit)) {
+                low = 1u << (bit + 1);
+                break;
+            }
+        }
+    }
+    return high + low;
+}
+
+/// What the shown map spans: a zone's rectangle on a zone's map, the
+/// continent's on the continent's.
+inline ZoneBounds mapBounds(const std::vector<Zone>& zones, int shownIdx, int continentIdx, int floorRowId) {
+    const Zone& shown = zones[static_cast<size_t>(shownIdx)];
+    if (shown.areaID != 0) return shownBounds(shown, floorRowId);
+    bool isContinent = false;
+    return projectionBoundsFor(zones, continentIdx, isContinent);
+}
+
+/// Where one piece of an explored-area overlay goes on the 1024 by 768 map,
+/// and how much of its file it is.
 ///
-/// A continent is the row with no area of its own on that map. Which of
-/// several such rows to take depends on the data: where a root continent has
-/// leaf children beneath it, the leaf is the one with zones, and where nothing
-/// is marked at all any row with no area is the continent.
-///
-/// That last case is not a corner. 3.3.5's WorldMapArea.dbc leaves
-/// parentWorldMapID zero on all four continent rows - Kalimdor, Azeroth,
-/// Expansion01 and Northrend - so a lookup that insists on a leaf finds
-/// nothing for any continent in the game, which is what emptied the world
-/// map's zone dropdown and made choosing a continent do nothing.
-int continentZoneIndex(const std::vector<Zone>& zones, uint32_t mapId);
+/// What WorldMapFrame_Update does with GetMapOverlayInfo: an overlay of
+/// textureWidth by textureHeight is cut into 256-pixel pieces, numbered across
+/// then down from one, and piece k of row j sits at offsetX + 256 (k - 1),
+/// offsetY + 256 (j - 1) from the map's top-left. Every piece is 256 across but
+/// the last in a row or column, which is what is left of the overlay - and the
+/// file holding that one is padded to the next power of two from 16, so only
+/// part of it is the piece.
+struct OverlayPiece {
+    int x = 0, y = 0;          ///< top-left on the map, in map pixels
+    int width = 0, height = 0; ///< size on the map; zero when there is no such piece
+    float uMax = 1.0f, vMax = 1.0f;  ///< how much of the file to sample
+};
+OverlayPiece overlayPiece(const OverlayEntry& overlay, int pieceIndex);
 
 } // namespace world_map
 } // namespace rendering

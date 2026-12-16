@@ -1,16 +1,23 @@
 #pragma once
 
+#include "game/client_text_copy.hpp"
+#include "game/equipment_sets.hpp"
 #include "game/world_packets.hpp"
+#include "game/auction_query_gate.hpp"
 #include "game/opcode_table.hpp"
+#include "game/item_text.hpp"      // ItemLinkInstance - what a trade row's link carries
 #include "game/inventory.hpp"
+#include "game/inventory_change.hpp"
 #include "game/handler_types.hpp"
 #include "network/packet.hpp"
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -20,6 +27,27 @@ namespace wowee {
 namespace game {
 
 class GameHandler;
+
+/// One row of the paper-style list the mail compose frame offers.
+struct StationeryOption {
+    /// Stationery.dbc's row id, which is what CMSG_SEND_MAIL carries and what
+    /// the realm hands back on the letter this one wrote.
+    uint32_t id = 0;
+    /// The item the paper is sold as, and the thing the player has to be
+    /// carrying to be offered the row at all - unless its flag says otherwise.
+    uint32_t itemId = 0;
+    /// Stationery.dbc's art column, pasted into Interface\Stationery\..1 and ..2.
+    std::string texture;
+    /// That item's name, empty until its query answer lands.
+    std::string name;
+    /// What a vendor asks for it, in copper - only when the player is not
+    /// carrying one.
+    uint32_t cost = 0;
+    /// False draws no price at all, which is how the client marks a paper the
+    /// player already has.
+    bool hasCost = false;
+    bool owned = false;
+};
 
 class InventoryHandler {
 public:
@@ -35,6 +63,25 @@ public:
     /// id redraws nothing at all. That is why an item dragged to a new slot
     /// stayed drawn in its old one until the bag was closed and reopened.
     void fireBagUpdates();
+    /// A change of the item itself that its slot does not show - an
+    /// enchantment, its flags: told as the client does, for the bag it is in.
+    void announceItemChanged(uint64_t itemGuid);
+    /// An item object of the player's ends: called while the bags still hold
+    /// it.
+    void announceItemDestroyed(uint64_t itemGuid);
+    /// A vendor's row asked for an item not known yet: asked of the server, and
+    /// counted until it is answered. MERCHANT_UPDATE goes out with the last of
+    /// them, not with each.
+    void askMerchantItem(uint32_t itemId);
+    /// A cost item (GetMerchantItemCostItem) or a buyback row's item
+    /// (GetBuybackItemInfo) not known yet: asked of the server with the
+    /// callback, which raises MERCHANT_UPDATE when the record comes, window
+    /// open or not. `join` adds no callback while one is already waiting for
+    /// that item; a buyback row adds one per call.
+    void askMerchantRecord(uint32_t itemId, bool join);
+    /// SMSG_ITEM_PUSH_RESULT's tutorials, once the item's template is known.
+    void triggerItemPushTutorials(uint64_t receiver, const ItemQueryResponseData& info, uint8_t bagSlot,
+                                  uint32_t slot);
 
     void registerOpcodes(DispatchTable& table);
 
@@ -50,7 +97,7 @@ public:
     // ---- Item text (books / readable items) ----
     bool isItemTextOpen() const { return itemTextOpen_; }
     const std::string& getItemText() const { return itemText_; }
-    void closeItemText();
+    void dropItemText();
     void queryItemText(uint64_t itemGuid);
 
     // ---- Trade ----
@@ -69,6 +116,45 @@ public:
         uint32_t displayId   = 0;
         uint32_t stackCount  = 0;
         uint64_t itemGuid    = 0;
+        /// What the offer said about *this copy* of the item: the permanent
+        /// enchant, the three socketed gems, the rolled property and its seed.
+        /// The extended packet carries all six per slot - the client keeps them
+        /// in the row it mirrors for the partner's half (0x50 bytes a slot) and
+        /// answers its link and its name from them, so a traded item that was
+        /// enchanted, socketed or rolled reads as itself.
+        ItemLinkInstance inst;
+        /// The rest of the row the packet lays down for a slot. Nothing in the
+        /// window reads any of it; the client keeps a copy of each of these
+        /// words for the partner's half and compares the next offer against that
+        /// copy, so an offer whose durability, charge count, lock or maker moved
+        /// is a slot that changed and the slot's frame is told about it.
+        uint64_t creatorGuid     = 0;
+        uint64_t giftCreatorGuid = 0;
+        uint32_t wrapped         = 0;
+        uint32_t charges         = 0;
+        uint32_t lockId          = 0;
+        uint32_t maxDurability   = 0;
+        uint32_t durability      = 0;
+
+        /// The words a slot row is compared with - seventeen of the row's twenty
+        /// dwords: everything but the display id (+0x04), which the client
+        /// neither mirrors nor compares, and the two spare dwords (+0x1c, +0x2c)
+        /// that a slot's row fills with zeroes.
+        [[nodiscard]] bool sameOffer(const TradeSlot& other) const {
+            return itemId == other.itemId
+                && stackCount == other.stackCount
+                && inst.enchantId == other.inst.enchantId
+                && inst.gems == other.inst.gems
+                && inst.randomPropertyId == other.inst.randomPropertyId
+                && inst.seed == other.inst.seed
+                && creatorGuid == other.creatorGuid
+                && giftCreatorGuid == other.giftCreatorGuid
+                && wrapped == other.wrapped
+                && charges == other.charges
+                && lockId == other.lockId
+                && maxDurability == other.maxDurability
+                && durability == other.durability;
+        }
     };
 
     TradeStatus getTradeStatus() const { return tradeStatus_; }
@@ -76,21 +162,47 @@ public:
     bool isTradeOpen() const { return tradeStatus_ == TradeStatus::Open || tradeStatus_ == TradeStatus::Accepted; }
     const std::string& getTradePeerName() const { return tradePeerName_; }
     uint64_t getTradePeerGuid() const { return tradePeerGuid_; }
+    /// A player's name has come: ERR_INITIATE_TRADE_S if it is the one a trade
+    /// request went to.
+    void onPlayerNameKnown(uint64_t guid, const std::string& name);
     const std::array<TradeSlot, TRADE_SLOT_COUNT>& getMyTradeSlots() const { return myTradeSlots_; }
+    /// The item put into each own trade slot, 0 for none.
+    const std::array<uint64_t, TRADE_SLOT_COUNT>& getMyTradeItemGuids() const { return myTradeItemGuids_; }
     const std::array<TradeSlot, TRADE_SLOT_COUNT>& getPeerTradeSlots() const { return peerTradeSlots_; }
     uint64_t getMyTradeGold() const { return myTradeGold_; }
     uint64_t getPeerTradeGold() const { return peerTradeGold_; }
+    /// The spell an offer's enchant slot names: the extended packet's last
+    /// header dword, which picks the half the update is stored in. Keyed by
+    /// the packet's own discriminator (true = this player's
+    /// offer). The trade window's bindings read the *other* side's - see
+    /// lua_GetTradePlayerItemInfo for why that is the client and not a slip.
+    uint32_t getTradeEnchantSpell(bool ownSide) const {
+        return tradeEnchantSpell_[ownSide ? 0 : 1];
+    }
     void acceptTradeRequest();
     void declineTradeRequest();
     void acceptTrade();
     void unacceptTrade();
     void cancelTrade();
-    void setTradeItem(uint8_t tradeSlot, uint8_t srcBag, uint8_t srcSlot);
+    /// CancelTrade: CMSG_CANCEL_TRADE alone, whatever the state; the realm's
+    /// TRADE_STATUS closes what was open.
+    void sendCancelTrade();
+    /// BeginTrade: CMSG_BEGIN_TRADE alone, whatever the state.
+    void sendBeginTrade();
+    /// CloseTrade, the trade window's OnHide.
+    void closeTrade();
+    /// `sayItemChanged`: TRADE_PLAYER_ITEM_CHANGED after it; the window's
+    /// opening with a held item says none.
+    void setTradeItem(uint8_t tradeSlot, uint8_t srcBag, uint8_t srcSlot, bool sayItemChanged = true);
     void clearTradeItem(uint8_t tradeSlot);
     void setTradeGold(uint64_t amount);
 
     // ---- Loot ----
     void lootTarget(uint64_t targetGuid);
+    /// The loot the player asks for other than by CMSG_LOOT (+0x18e0): the
+    /// chest of the player's own open-lock cast (SPELL_GO), 0 at a new
+    /// character's world entry.
+    void setAskedLoot(uint64_t guid) { pendingLootGuid_ = guid; }
     /// Take the coin on the corpse. Its own request, with no slot:
     /// money is not one of the numbered loot slots on the wire even
     /// though the interface shows it as one.
@@ -99,10 +211,19 @@ public:
     /// shaman's weapon imbue. Slot zero is the main hand and one the off hand,
     /// which is how the request numbers them; the interface counts from one.
     void cancelTempEnchantment(uint8_t handIndex);
-    void closeLoot();
+    /// A disenchanted, prospected or milled loot (types 4, 7, 8) still holding
+    /// anything is taken at once before it is let go - unless the close comes
+    /// from moving (the (1, 1, 0) callers), which leaves it.
+    void closeLoot(bool takeRest = true);
     bool isLootWindowOpen() const { return lootWindowOpen_; }
     const LootResponseData& getCurrentLoot() const { return currentLoot_; }
-    void setAutoLoot(bool enabled) { autoLoot_ = enabled; }
+    /// The player's +0x18e8: whether the loot the player is opening now is
+    /// taken at once - set by what begins it. The switch, and a loot already
+    /// open is taken at once when it goes on (its guid +0x18e0).
+    void setAutoLoot(bool enabled);
+    /// The open loot taken, as far as it may be. `closing` is its argument 1:
+    /// no LOOT_OPENED and no close of its own.
+    void autoTakeLoot(bool closing = false);
     bool isAutoLoot() const { return autoLoot_; }
     void setAutoSellGrey(bool enabled) { autoSellGrey_ = enabled; }
     bool isAutoSellGrey() const { return autoSellGrey_; }
@@ -111,7 +232,11 @@ public:
 
     // Master loot candidates (from SMSG_LOOT_MASTER_LIST)
     const std::vector<uint64_t>& getMasterLootCandidates() const { return masterLootCandidates_; }
-    bool hasMasterLootCandidates() const { return !masterLootCandidates_.empty(); }
+    bool hasMasterLootCandidates() const {
+        for (const uint64_t guid : masterLootCandidates_)
+            if (guid != 0) return true;
+        return false;
+    }
     void lootMasterGive(uint8_t lootSlot, uint64_t targetGuid);
 
     // Group loot roll (aliased from handler_types.hpp)
@@ -129,6 +254,13 @@ public:
         return nullptr;
     }
     void sendLootRoll(uint64_t objectGuid, uint32_t slot, uint8_t rollType);
+    /// A worldport: every roll not yet answered is passed (CMSG_LOOT_ROLL, 0)
+    /// and its window taken down (CANCEL_LOOT_ROLL); none is left.
+    void passLootRollsForWorldport();
+    /// Leaving the world: the rolls are dropped, nothing sent and nothing said.
+    void dropLootRolls() { lootRolls_.clear(); }
+    /// Leaving the world: the mailbox's letters are let go.
+    void forgetMailbox();
 
     // ---- Equipment Sets (aliased from handler_types.hpp) ----
     using EquipmentSetInfo = game::EquipmentSetInfo;
@@ -136,73 +268,126 @@ public:
     /// The items a saved set holds, by equipment slot, and which slots it was
     /// told to leave alone. Held as item guids, which is what the server sends.
     /// Null when no set has that id.
+    /// A slot the set leaves alone holds the guid 1.
     const std::array<uint64_t, 19>* getEquipmentSetItems(uint32_t setId) const {
         for (const auto& set : equipmentSets_) {
-            if (set.setId == setId) return &set.itemGuids;
+            if (set.setId == setId) return &set.items;
         }
         return nullptr;
     }
     uint32_t getEquipmentSetIgnoreMask(uint32_t setId) const {
         for (const auto& set : equipmentSets_) {
-            if (set.setId == setId) return set.ignoreSlotMask;
+            if (set.setId == setId) return equipment_sets::ignoreMask(set);
         }
         return 0;
     }
     bool supportsEquipmentSets() const;
-    void useEquipmentSet(uint32_t setId);
-    void saveEquipmentSet(const std::string& name, const std::string& iconName = "INV_Misc_QuestionMark",
-                          uint64_t existingGuid = 0, uint32_t setIndex = 0xFFFFFFFF);
-    void deleteEquipmentSet(uint64_t setGuid);
+    /// Asks for the set's items to be put on; false when that is refused, with
+    /// its error said. `itemOnCursor`: an item is held.
+    bool useEquipmentSet(const std::string& name, bool itemOnCursor);
+    /// ignoredSlotMask: bit i set leaves equipment slot i out of the set.
+    void saveEquipmentSet(const std::string& name, const std::string& iconName, uint32_t ignoredSlotMask);
+    void renameEquipmentSet(const std::string& oldName, const std::string& newName, uint32_t ignoredSlotMask);
+    void deleteEquipmentSet(const std::string& name);
 
     // ---- Vendor ----
-    struct BuybackItem {
-        uint64_t itemGuid = 0;
-        ItemDef item;
-        uint32_t count = 1;
-        // Inventory slot sent in CMSG_BUYBACK_ITEM (74..85).  This is server
-        // identity, not the item's current row in the buyback UI.
-        uint32_t wireSlot = 0;
-    };
+    using BuybackItem = game::BuybackItem;
     void openVendor(uint64_t npcGuid);
     void closeVendor();
     // Drop the session-persistent buyback mirror (fresh character world entry).
     void clearBuybackState();
     void buyItem(uint64_t vendorGuid, uint32_t itemId, uint32_t slot, uint32_t count);
+    /// Bought into a chosen place, CMSG_BUY_ITEM_IN_SLOT - the vendor, the item
+    /// and its vendor slot, the container's guid, the slot in it (u8) and the
+    /// count.
+    void buyItemInSlot(uint64_t vendorGuid, uint32_t itemId, uint32_t vendorSlot,
+                       uint8_t wireBag, uint8_t wireSlot, uint32_t count);
+    /// The guid of a container as the wire numbers it: the player's own for
+    /// 0xFF (backpack, bank, keyring), else the bag sitting in that slot.
+    [[nodiscard]] uint64_t containerGuid(uint8_t wireBag) const;
     void sellItem(uint64_t vendorGuid, uint64_t itemGuid, uint32_t count);
     void sellItemBySlot(int backpackIndex);
     void sellItemInBag(int bagIndex, int slotIndex);
-    void buyBackItem(uint32_t buybackSlot);
-    /// Tell the interface durability moved - the armour indicator redraws
-    /// from an event, not by polling.
-    void announceDurabilityChange();
+    /// `row` is the number the buyback tab gave the row (BuybackItem(i) in
+    /// FrameXML), resolved through buybackRow to the ring slot it stands for.
+    void buyBackItem(uint32_t row);
     void repairItem(uint64_t vendorGuid, uint64_t itemGuid);
     void repairAll(uint64_t vendorGuid, bool useGuildBank = false);
     uint32_t estimateRepairAllCost() const;
+    /// One item's repair cost from its lost durability.
+    uint32_t estimateItemRepairCost(uint64_t itemGuid) const;
+    /// The sale mirror, in the order the sales happened.  What the interface
+    /// sees is buybackRowCount / buybackRow.
     const std::deque<BuybackItem>& getBuybackItems() const { return buybackItems_; }
+    /// A player who left the world: its helm / cloak switches go with it, as
+    /// its visible items do (the next create brings PLAYER_FLAGS again).
+    void forgetPlayerHideBits(uint64_t guid) { otherPlayerHideBits_.erase(guid); }
+    /// What taking a ring slot back costs, straight out of the player fields.
+    ///
+    /// The realm sets this, not the item's record: the client reads
+    /// PLAYER_FIELD_BUYBACK_PRICE_1 + (wireSlot - 74) - bounds the index at 11
+    /// and answers 0 past it - and the client pushes exactly that as the row's
+    /// third value, never the DBC sell price. So a row can carry a price the
+    /// item's own record does not mention, and the client shows the realm's.
+    uint32_t buybackFieldPrice(uint32_t wireSlot) const;
+    /// The buyback rows as the interface numbers them: ring slots the server has
+    /// confirmed, in the order it publishes them, and nothing else.
+    ///
+    /// merchantframe.lua walks rows 1..GetNumBuybackItems and asks each one for its item, so
+    /// whatever is counted is whatever gets drawn and clicked. The client's list
+    /// holds only ring slots that actually hold an item and a price, and GetNumBuybackItems
+    /// answers no rows at all unless a merchant is open - it reads the merchant guid pair,
+    /// the same globals the merchant frame's repair cost reads. So a sale not confirmed into
+    /// the ring yet has no row here either, rather than a row the window would draw and a
+    /// click could take.
+    uint32_t buybackRowCount() const;
+    /// The row's item, or nullptr past the end of the list.
+    const BuybackItem* buybackRow(uint32_t row) const;
     // ---- Equipping, and the prompt before something binds ----
     //
     // `confirmed` is how a caller says the player has already been asked. Both
     // interfaces ask - this client's own popup and FrameXML's EQUIP_BIND - and
     // both come back through here, so without it the answer to the prompt
     // raises the prompt again.
-    void equipItemToSlot(uint64_t itemGuid, uint8_t equipSlot);
+    void equipItemToSlot(uint64_t itemGuid, uint8_t equipSlot, bool confirmed = false);
     void autoEquipItemBySlot(int backpackIndex, bool confirmed = false);
     void autoEquipItemInBag(int bagIndex, int slotIndex, bool confirmed = false);
+    /// An item of class 6 is not equipped but made the ammunition,
+    /// CMSG_SET_AMMO with its entry (u32). False for any other item.
+    bool setAmmoInstead(uint32_t itemId);
+    /// CMSG_SET_AMMO with any entry, zero taking the ammunition off (0x268, as
+    /// the paperdoll's ammo slot sends it).
+    void setAmmo(uint32_t itemId);
 
     /// Whether equipping what is in a slot would bind it - ItemDef carries
     /// the rule; these two just find the item.
     bool equipWouldBindFromBackpack(int backpackIndex) const;
     bool equipWouldBindFromBag(int bagIndex, int slotIndex) const;
 
-    /// The equip held back waiting for an answer. One at a time - FrameXML's
-    /// dialog is exclusive and this client's is modal, so a second cannot be
-    /// raised while the first is up.
+    /// An equip held back waiting for an answer, one entry of the client's
+    /// queue of pending equips (0x20 bytes an entry).
     struct PendingEquip {
         bool    active  = false;
         bool    fromBag = false;
+        /// The request named the equipment slot it wanted (`/equipslot`), so
+        /// neither a backpack index nor a bag slot identifies it - itemGuid does.
+        bool    toSlot  = false;
         int     bag     = 0;
         int     slot    = 0;
-        uint8_t wireSlot = 0;   ///< what the event carried, for the reply
+        uint8_t wireSlot = 0;   ///< where the reply sends it: an equipment slot, or a bag position
+        uint64_t itemGuid = 0;  ///< the item a named-slot request named
+    };
+    /// The exchange held back by the same prompt, from the other verb: dropping
+    /// what the cursor holds onto a position on the character. It is the wire's
+    /// own pair of positions, so they are kept that way; one prompt can be up
+    /// at a time, whichever of the two held the move back.
+    struct PendingSwap {
+        bool    active  = false;
+        uint8_t fromBag = 0;    ///< where the carried item is, as the wire counts it
+        uint8_t fromSlot = 0;
+        uint8_t toBag = 0;      ///< the position on the character it was dropped on
+        uint8_t toSlot = 0;
+        bool    applyLocally = true;  ///< the caller's own flag, kept for the reply
     };
     // ---- Looting, and the prompt before something binds ----
     //
@@ -214,6 +399,8 @@ public:
     /// and going back through lootItem with the slot would raise the prompt
     /// again, which is a loop rather than a confirmation.
     void confirmPendingLoot();
+    /// The server slot of the loot item whose bind prompt is waiting, -1 for none.
+    [[nodiscard]] int pendingLootSlot() const { return pendingLootActive_ ? pendingLootSlot_ : -1; }
 
     /// Send the use that was held back by the bind-on-use prompt. USE_BIND
     /// carries no slot at all - FrameXML shows it and calls this with nothing -
@@ -221,10 +408,37 @@ public:
     void confirmBindOnUse();
 
     /// Apply the enchant that was held back by the replace prompt.
-    void replaceEnchant();
+    /// ReplaceEnchant casts it at once. With askReplace the checks run
+    /// again(item, 1) runs them for BindEnchant, EndRefund(1) and
+    /// EndBoundTradeable ("itemenchant"): the bind, refund and bound-tradeable
+    /// questions are passed, REPLACE_ENCHANT may still be asked.
+    void replaceEnchant(bool askReplace = false);
 
-    void equipPendingItem();
-    void cancelPendingEquip();
+    /// ClickTargetTradeButton(7) with a spell waiting for an item: the
+    /// partner's "will not be traded" slot is what it goes on. A permanent
+    /// enchant (effect 53) aimed at an item already carrying one asks first -
+    /// TRADE_REPLACE_ENCHANT with the two enchants' names - and leaves the
+    /// spell waiting; anything else is cast at the slot straight away.
+    void clickPartnerNonTradedSlot();
+    /// Which ReplaceTradeEnchant also runs: the waiting spell sent at the trade
+    /// window's slot 6 (TARGET_FLAG_TRADE_ITEM 0x1000, the slot number where
+    /// the item's guid would go), the server finding the item in the partner's
+    /// half. False with nothing waiting. `endOnceSent` is
+    /// ReplaceTradeEnchant's: the cast it sent then ends,
+    /// UNIT_SPELLCAST_FAILED_QUIET untold.
+    bool castPendingAtTradeSlot(bool endOnceSent = false);
+
+    /// EquipPendingItem / CancelPendingEquip: the queue entry at `index`,
+    /// replayed confirmed or let go, and then emptied.
+    void equipPendingItem(int index);
+    /// How many moves wait on the bind prompt: one more after a move than
+    /// before it, and that move was parked rather than made.
+    [[nodiscard]] size_t pendingMoveCount() const {
+        size_t n = 0;
+        for (const PendingMove& m : pendingMoves_) n += m.active() ? 1 : 0;
+        return n;
+    }
+    void cancelPendingEquip(int index);
     /// `unitTarget` names who the item is used on, and overrides the default
     /// the item's own class implies. Only the interface's /use handling passes
     /// it - `/use [target=Bob] Heavy Runecloth Bandage` - and zero keeps the
@@ -245,6 +459,8 @@ public:
     // ---- Item-targeted item use (sharpening stones, weightstones, weapon oils) ----
     /// True while a used item is waiting for the player to pick the item it applies to.
     bool isAwaitingItemTarget() const;
+    /// The spell waiting on the cursor for an item, 0 for none.
+    uint32_t getPendingItemTargetSpellId() const;
     /// Entry of the item awaiting a target (0 if none) - drives the targeting cursor.
     uint32_t getPendingItemTargetSourceItemId() const;
     void cancelItemTargeting();
@@ -261,19 +477,32 @@ public:
     void cancelUnitTargeting();
     /// Sends the parked CMSG_USE_ITEM against the unit the player clicked.
     void completeItemUseOnUnit(uint64_t targetUnitGuid);
+    /// The use the spell cursor held (SpellHandler's unit target with its item,
+    /// T625) at the unit it took: the cast checks, then CMSG_USE_ITEM.
+    void useItemOnClickedUnit(uint8_t bag, uint8_t slot, uint64_t itemGuid, uint32_t spellId, uint32_t itemId,
+                              uint64_t targetUnitGuid);
 
     /// Arm item targeting for a spell that must be cast at an item. The cast is
     /// sent once the player picks one.
     void beginSpellItemTargeting(uint32_t spellId, const std::string& spellName);
     /// Sends the parked CMSG_USE_ITEM with TARGET_FLAG_ITEM against targetItemGuid.
-    void completeItemUseOnItem(uint64_t targetItemGuid, bool confirmed = false);
+    void completeItemUseOnItem(uint64_t targetItemGuid, bool confirmed = false, bool askReplace = false);
 
     void openItemBySlot(int backpackIndex);
+    /// Gift wrapping: using a wrapper puts it on the cursor as the paper; the
+    /// next item clicked is wrapped in it (CMSG_WRAP_ITEM), and putting the
+    /// cursor down ends it.
+    [[nodiscard]] bool wrapping() const { return wrapPaperGuid_ != 0; }
+    void wrapItemAt(uint8_t wireBag, uint8_t wireSlot);
+    void cancelWrapping() { wrapPaperGuid_ = 0; }
+    /// The paper taken up: locked for as long as wrapping lasts, so a click on
+    /// the paper itself wraps nothing (T568).
+    [[nodiscard]] uint64_t wrapPaperGuid() const { return wrapPaperGuid_; }
     void openItemInBag(int bagIndex, int slotIndex);
     void readItemBySlot(int backpackIndex);
     void readItemInBag(int bagIndex, int slotIndex);
     void destroyItem(uint8_t bag, uint8_t slot, uint8_t count = 1);
-    void splitItem(uint8_t srcBag, uint8_t srcSlot, uint8_t count);
+    void splitItem(uint8_t srcBag, uint8_t srcSlot, uint32_t count);
     /// Split `count` off a stack into a named slot.
     ///
     /// The interface's SplitContainerItem does not choose a destination: it puts
@@ -281,12 +510,16 @@ public:
     /// is right only for this client's own bag window, which has no cursor to
     /// put it on.
     void splitItemTo(uint8_t srcBag, uint8_t srcSlot,
-                     uint8_t dstBag, uint8_t dstSlot, uint8_t count);
+                     uint8_t dstBag, uint8_t dstSlot, uint32_t count);
     /// applyLocally=false sends the move without touching the model, for a
     /// caller that has already put the items where this would move them -
     /// see GameHandler::sortBags.
+    ///
+    /// `confirmed` is the answer to the bind prompt: only equipPendingItem
+    /// passes it, and only for an exchange whose other side is a position on the
+    /// character..
     void swapContainerItems(uint8_t srcBag, uint8_t srcSlot, uint8_t dstBag,
-                            uint8_t dstSlot, bool applyLocally = true);
+                            uint8_t dstSlot, bool applyLocally = true, bool confirmed = false);
     /// Read and write a model slot by the wire's flat numbering.
     bool readWireSlot(uint8_t container, uint8_t slot, game::ItemDef& out) const;
     bool writeWireSlot(uint8_t container, uint8_t slot, const game::ItemDef& item);
@@ -315,6 +548,7 @@ public:
         [[nodiscard]] bool occupied() const { return itemGuid != 0; }
     };
     bool isMailboxOpen() const { return mailboxOpen_; }
+    uint64_t getMailboxGuid() const { return mailboxGuid_; }
     const std::vector<MailMessage>& getMailInbox() const { return mailInbox_; }
     /// Writable, for the backfill that fills in a mail's sender once the name
     /// packet for that guid arrives.
@@ -332,19 +566,100 @@ public:
     void setMailComposeShowing(bool showing) { showMailCompose_ = showing; }
     void openMailCompose() { showMailCompose_ = true; clearMailAttachments(); }
     void closeMailCompose() { showMailCompose_ = false; clearMailAttachments(); }
-    bool hasNewMail() const { return hasNewMail_; }
+    /// Mail waits at the mailbox: the time to the next letter has run down to
+    /// zero (HasNewMail).
+    bool hasNewMail() const { return std::fabs(nextMailTime_) < kMailTimeEpsilon; }
+    /// One letter on its way, as MSG_QUERY_NEXT_MAIL_TIME lists it: the sender,
+    /// the paper, and the seconds until it is there.
+    struct PendingMail {
+        uint64_t senderGuid = 0;
+        uint32_t senderEntry = 0;
+        uint32_t messageType = 0;
+        uint32_t stationery = 0;
+        float delay = 0.0f;
+        bool empty() const { return senderGuid == 0 && senderEntry == 0 && messageType == 0; }
+    };
+    /// The server's latest three, empty slots included.
+    const std::array<PendingMail, 3>& pendingMail() const { return pendingMail_; }
+    /// A world entered: the letters on their way forgotten (0x48 bytes) and the
+    /// next mail time asked for.
+    void queryNextMailTimeAtEntry();
+    /// The countdowns, once a frame.
+    void tickPendingMail(float deltaTime);
+    /// CheckInbox: ask for the list, at most once a minute; a call inside the
+    /// minute only redraws what is there (MAIL_INBOX_UPDATE).
+    void checkInbox();
+    uint32_t mailTotalCount() const { return mailTotalCount_; }
     void openMailbox(uint64_t guid);
+    /// An item put down by a move the realm has not answered yet: the client drops
+    /// the cursor without unlocking it, and the lock goes when the realm puts
+    /// the item in a slot (the slot field's callback), changes its stack or
+    /// refuses the move (SMSG_INVENTORY_CHANGE_FAILURE, both items).
+    void lockItemUntilRealmAnswers(uint64_t guid);
+    bool itemAwaitsRealm(uint64_t guid) const;
+    const std::vector<uint64_t>& itemsAwaitingRealm() const { return awaitingRealm_; }
+    /// A stack count changed: that item, and for a stackable one every item of
+    /// its entry, let go.
+    void itemStackChanged(uint64_t guid, uint32_t entry, bool stackable);
+    void forgetItemsAwaitingRealm() { awaitingRealm_.clear(); }
+    bool equipmentSetListReceived() const { return equipmentSetListReceived_; }
+    /// A set's swap asked for and not answered yet.
+    bool equipmentSwapPending() const { return equipmentSwapPending_; }
+    /// A swap's answer is being told and its bags-full line comes after
+    /// EQUIPMENT_SWAP_FINISHED: the bars' usability is rewritten after that
+    /// line, not after the event.
+    bool equipmentSwapErrorFollows() const { return equipmentSwapErrorFollows_; }
+    /// A character entered: no set list yet and no swap waiting.
+    void forgetEquipmentSetList() {
+        equipmentSetListReceived_ = false;
+        equipmentSwapPending_ = false;
+    }
+    /// The local player object made anew: every tab's slots gone, no tabs
+    /// bought, each tab's full list and text to be asked for again.
+    void resetGuildBankForNewPlayer();
     void closeMailbox();
-    /// What the server's mail refusal means, in words.
-    ///
-    /// SMSG_SEND_MAIL_RESULT carries a number from MailResponseResult and the
-    /// client printed it bare - "Failed to send mail (error 19)" says nothing
-    /// about what to do differently, and 19 is the one a player can actually
-    /// act on: something on the letter cannot be mailed.
-    static const char* mailResultText(uint32_t error);
+    /// Look for mail, as SMSG_RECEIVED_MAIL does with its delay: with the
+    /// mailbox open, only once it closes; otherwise ask the server
+    /// (MSG_QUERY_NEXT_MAIL_TIME) and, with no delay, show the letter
+    /// meanwhile.
+    void checkForMail(float delay);
 
     /// Put paper in the compose frame, so its Send button can be enabled.
     void selectDefaultStationery();
+
+    /// The papers on offer, re-evaluated on every read from Stationery.dbc's
+    /// rows, which are read once.
+    ///
+    /// The client's rule: a row is offered when its flag bit
+    /// 0 is set - the paper a letter can be written on without buying anything
+    /// - or when the player is carrying the item that row is sold as
+    /// It caches that list and rebuilds it when an inventory change or an item
+    /// query says the answer may have changed. Here the table's rows are kept
+    /// (stationeryRows_) and only what can change - whether the paper is in the
+    /// bags, and its item's name and price - is read on each call; a paper's
+    /// item is asked for once, not once per call while the answer is on its way.
+    ///
+    /// The order is the client's too: papers already in the bags first, then
+    /// the rest by their item's name.
+    const std::vector<StationeryOption>& stationeryOptions();
+
+    /// The chosen paper, as the Stationery.dbc id the send packet carries.
+    uint32_t selectedStationery() const { return selectedStationery_; }
+    /// SelectPackage: the Package.dbc row the letter goes in, 0 for none;
+    /// cleared with the rest of the mail store.
+    void selectPackage(uint32_t packageId) { selectedPackage_ = packageId; }
+    uint32_t selectedPackage() const { return selectedPackage_; }
+
+    /// Choose by the popup's one-based index. Out of range clears the choice,
+    /// which is what SelectStationery does, and clearing it is what disables the
+    /// Send button again (SendMailFrame_CanSend counts it).
+    void selectStationery(uint32_t index);
+
+    /// One row of Stationery.dbc by id, offered or not. A choice outlives the
+    /// reason it was offered - the paper can be sold out of the bags after it
+    /// was picked - and the client reads the art out of the table for the chosen
+    /// id rather than out of its list.
+    std::optional<std::string> stationeryArt(uint32_t id) const;
 
     /// Say why a letter is not going out, and tell the compose frame so it
     /// puts its Send button back.
@@ -352,13 +667,36 @@ public:
 
     void sendMail(const std::string& recipient, const std::string& subject,
                   const std::string& body, uint64_t money, uint64_t cod = 0);
-    bool attachItemFromBackpack(int backpackIndex);
+    /// Which row the item goes into: `attachIndex` names one of the letter's
+    /// rows, or -1 takes the first one with room.  See attachAt.
+    bool attachItemFromBackpack(int backpackIndex, int attachIndex = -1);
     /// Raise MAIL_LOCK_SEND_ITEMS when the attachment still has a refund
     /// window, which posting it ends.
     void noteMailAttachRefundable(int attachIndex);
-    bool attachItemFromBag(int bagIndex, int slotIndex);
+    /// Whether MAIL_LOCK_SEND_ITEMS is waiting for its answer, which this
+    /// takes: RespondMailLockSendItem does nothing without one.
+    bool takeMailLockQuestion() {
+        const bool asked = mailLockAsked_;
+        mailLockAsked_ = false;
+        return asked;
+    }
+    bool attachItemFromBag(int bagIndex, int slotIndex, int attachIndex = -1);
     bool detachMailAttachment(int attachIndex);
     void clearMailAttachments();
+    /// The letter being written emptied - its attachments let go, money, COD,
+    /// the send waiting, the paper and the package cleared - and, with
+    /// `announce`, SEND_MAIL_MONEY_CHANGED, SEND_MAIL_COD_CHANGED and
+    /// MAIL_SEND_SUCCESS.
+    void clearSendMail(bool announce);
+    /// The money and COD put on the letter being written.
+    uint32_t& sendMailMoneyRef() { return sendMailMoney_; }
+    uint32_t& sendMailCODRef() { return sendMailCOD_; }
+    /// A mail request out and unanswered: TakeInboxItem, TakeInboxMoney,
+    /// DeleteInboxItem, ReturnInboxItem, SendMail and CheckInbox send nothing
+    /// meanwhile.
+    [[nodiscard]] bool mailBusy() const { return mailTakePending_ || inboxCheckPending_; }
+    /// A mail request has gone out that the next mail answer settles.
+    void noteMailRequestOut() { mailTakePending_ = true; }
 
     /// Tell the compose frame its attachments changed.
     ///
@@ -374,6 +712,9 @@ public:
     int getMailAttachmentCount() const;
     void mailTakeMoney(uint32_t mailId);
     void mailTakeItem(uint32_t mailId, uint32_t itemGuidLow);
+    /// AutoLootMailItem: the letter's money, then its attachments one at a
+    /// time, each after the last one's answer.
+    void autoLootMail(uint32_t mailId);
     void mailDelete(uint32_t mailId);
     void mailReturnToSender(uint32_t mailId);
     void mailMarkAsRead(uint32_t mailId);
@@ -404,6 +745,13 @@ public:
     bool setSocketGem(int index, uint64_t gemGuid, uint32_t gemItemId);
     /// Commits every pending gem. Nothing is sent when none are pending.
     void acceptSockets();
+    /// An item object gone (from the item's destructor): the socketed item
+    /// closes the window, a placed gem leaves its socket.
+    void socketObjectGone(uint64_t guid);
+    /// SMSG_SOCKET_GEMS_RESULT: the four enchantment ids now in the item's
+    /// sockets and bonus slot go into its ENCHANTMENT_3_1..6_1 fields at once (a
+    /// zero leaves its field), then the item is redrawn.
+    void socketGemsResult(uint64_t itemGuid, const std::array<uint32_t, 4>& enchantIds);
 
     // ---- Bank ----
     void openBank(uint64_t guid);
@@ -418,23 +766,36 @@ public:
     uint64_t getBankerGuid() const { return bankerGuid_; }
     int getEffectiveBankSlots() const { return effectiveBankSlots_; }
     int getEffectiveBankBagSlots() const { return effectiveBankBagSlots_; }
+    /// The item in a bank slot (0-based), 0 when empty or out of range.
+    uint64_t getBankSlotGuid(int slot) const {
+        return (slot >= 0 && slot < effectiveBankSlots_) ? bankSlotGuids_[static_cast<size_t>(slot)] : 0;
+    }
+    /// The item in a bank bag's slot (both 0-based), 0 when empty.
+    uint64_t getBankBagItemGuid(int bag, int slot) const;
 
     // ---- Guild Bank ----
     void openGuildBank(uint64_t guid);
     void closeGuildBank();
     void queryGuildBankTab(uint8_t tabId);
+    /// The guild bank's tabs by the count bought, in copper.
+    static constexpr std::array<uint32_t, 6> kGuildBankTabCost{1000000u, 2500000u, 5000000u, 10000000u, 25000000u, 50000000u};
     void buyGuildBankTab();
     void depositGuildBankMoney(uint32_t amount);
     void withdrawGuildBankMoney(uint32_t amount);
     void guildBankWithdrawItem(uint8_t tabId, uint8_t bankSlot, uint8_t destBag,
                                uint8_t destSlot, uint32_t splitCount = 0);
-    /// Put a glyph from a bag slot into a socket.
-    ///
-    /// There is no separate socketing opcode in 3.3.5: the glyph item is used
-    /// with the socket written into the glyphIndex field CMSG_USE_ITEM already
-    /// carries, and the server applies the item's spell to that socket. The
-    /// wire's bag and slot are the same ones a plain use writes.
-    void placeGlyphFromBag(uint8_t wireBag, uint8_t wireSlot, uint32_t socketIndex);
+    // ---- A glyph waiting for its socket ----
+    /// A used glyph's spell, held until a socket is picked: the pending spell
+    /// with the glyph-socket target flag 0x20000 outstanding - what
+    /// SpellCanTargetGlyph asks.
+    bool isAwaitingGlyphTarget() const;
+    uint32_t getPendingGlyphSpellId() const;
+    void cancelGlyphTargeting();
+    /// PlaceGlyphInSocket's step: the socket checked - unlocked, of the glyph's
+    /// kind, not holding the glyph already - and the item used with it. A
+    /// refusal is reported as the cast's failure and drops the pending spell.
+    /// True when the use was sent.
+    bool placePendingGlyph(uint32_t socketIndex);
 
     /// Ask for a tab's info text, and read back what arrived.
     ///
@@ -444,6 +805,15 @@ public:
     /// and had no way to read it, so a tab's description could be saved and
     /// never seen again.
     void queryGuildBankText(uint8_t tabId);
+    /// Guild event 0x13: the tab's text changed and is to be asked again.
+    void markGuildBankTextStale(uint8_t tabId) {
+        if (tabId < guildBankTextStale_.size()) guildBankTextStale_[tabId] = true;
+    }
+    /// QueryGuildBankLog's request: only at a banker.
+    void requestGuildBankLog(uint8_t tabId);
+    /// SetGuildBankText's request: at a banker and for a tab the guild has
+    /// bought.
+    void setGuildBankTabText(uint8_t tabId, const std::string& text);
     const std::string& getGuildBankTabText(uint8_t tabId) const;
 
     /// Rename a guild bank tab and pick its icon.
@@ -454,39 +824,169 @@ public:
     /// why the empty name the popup allows is refused here rather than sent.
     void setGuildBankTabInfo(uint8_t tabId, const std::string& name,
                              const std::string& icon);
-    void guildBankDepositItem(uint8_t tabId, uint8_t bankSlot, uint8_t srcBag, uint8_t srcSlot);
+    /// The client's refusals of an item for the guild bank; true when refused.
+    bool guildBankRefusesDeposit(uint8_t srcBag, uint8_t srcSlot);
+    /// The client's refusals for an item with a use spell, before the spell
+    /// goes; true when it may be used (leaving a form first where it must).
+    bool itemUseAllowed(uint8_t wowBag, uint8_t wowSlot, uint64_t itemGuid,
+                        const ItemQueryResponseData& info, uint32_t spellId);
+    /// The item at the wire's bag and slot, 0 when none is known there.
+    [[nodiscard]] uint64_t itemGuidAtWire(uint8_t bag, uint8_t slot) const;
+    /// An item sent off to the bank or the guild bank by a right-click: its
+    /// put-down sound waits for the slot it leaves or lands in to change. A
+    /// guid of 0 (a guild bank withdrawal) waits for any slot.
+    void notePendingItemMove(uint64_t guid, uint32_t entry) {
+        pendingMoveGuid_ = guid;
+        pendingMoveEntry_ = entry;
+    }
+    /// A slot's item changed: the waiting move's sound where it is that item's,
+    /// and the move forgotten either way.
+    void slotItemChanged(uint64_t before, uint64_t after);
+    /// One of the player's own items put on the trade table.
+    [[nodiscard]] bool itemInTrade(uint64_t itemGuid) const;
+    /// An enchantment in any of the item's twelve slots binds
+    /// (SpellItemEnchantment Flags 1), unless its template carries 0x2000.
+    [[nodiscard]] bool itemBoundByEnchant(uint64_t itemGuid) const;
+    /// Soulbound (ITEM_FIELD_FLAGS 0x1) or bound by an enchantment.
+    [[nodiscard]] bool itemBound(uint64_t itemGuid) const;
+    /// Bound, and not one still tradeable (flag 0x100, made less than two hours
+    /// of played time ago).
+    [[nodiscard]] bool itemBoundForTrade(uint64_t itemGuid) const;
+    /// The trade slot's bag refusals for the item at the wire's bag
+    /// and slot: a container with anything in it is ERR_TRADE_BAG, one worn in
+    /// a bag slot 19-22 is ERR_TRADE_EQUIPPED_BAG; null for neither.
+    [[nodiscard]] const char* tradeBagRefusal(uint8_t bag, uint8_t slot) const;
+    /// The item used on the partner's non-traded slot from the bags: locked
+    /// until another is, the partner's slot 7 changes or the trade ends.
+    void setTradeEnchantItem(uint64_t itemGuid) { tradeEnchantItemGuid_ = itemGuid; }
+    [[nodiscard]] uint64_t tradeEnchantItem() const { return tradeEnchantItemGuid_; }
+    /// TRADE_POTENTIAL_BIND_ENCHANT's answer for an item.
+    [[nodiscard]] bool enchantWouldBind(uint64_t itemGuid) const;
+    /// False where it was refused and nothing was sent. `split` is the part of
+    /// the bag stack the cursor carries, 0 for all.
+    bool guildBankDepositItem(uint8_t tabId, uint8_t bankSlot, uint8_t srcBag, uint8_t srcSlot,
+                              uint32_t split = 0);
+    /// What became of a guild bank item put down inside the bank.
+    enum class GuildBankMove { Ignored, Refused, Dropped, Sent };
+    /// A guild bank item held on the cursor (its entry, tab and slot from zero,
+    /// the split asked for or 0) put down on a tab's slot: the destination tab
+    /// needs the deposit right 0x02 and, across tabs, the source tab - and the
+    /// destination too when it holds an item - items a day, or
+    /// ERR_GUILD_PERMISSIONS and the cursor stays (Refused). Onto the same item
+    /// the amount is what the destination's stack has room for (Dropped when
+    /// the item's stack size is unknown: nothing sent); onto another item 0 (a
+    /// swap), onto an empty slot the split.
+    GuildBankMove guildBankMoveItem(uint8_t destTab, uint8_t destSlot, uint32_t srcEntry,
+                                    uint8_t srcTab, uint8_t srcSlot, uint32_t split);
+    /// AutoStoreGuildBankItem's request, tab and slot from zero: nothing for an
+    /// empty slot; the tab's items a day for the player's rank or
+    /// ERR_GUILD_PERMISSIONS; then the slot's entry and stack sent to the bags
+    /// and GUILDBANKBAGSLOTS_CHANGED.
+    void guildBankAutoStore(uint8_t tab, uint8_t slot);
     // Deposit an inventory item into the first free slot of the viewed tab.
     void guildBankDepositFromInventory(uint8_t srcBag, uint8_t srcSlot);
     bool isGuildBankOpen() const { return guildBankOpen_; }
+    uint64_t getGuildBankerGuid() const { return guildBankerGuid_; }
     const GuildBankData& getGuildBankData() const { return guildBankData_; }
     /// The guild bank's balance as SMSG_GUILD_EVENT reports it. The bank list
     /// is only sent to whoever is standing at the banker; everyone else learns
     /// the new total from the event, and GetGuildBankMoney has to answer with
     /// it or the panel shows the figure it opened with.
     void setGuildBankMoney(uint64_t money);
+    /// Ask how much guild money the player may still take today
+    /// (MSG_GUILD_BANK_MONEY_WITHDRAWN, empty), and the answer: -1 for no
+    /// limit, 0 until it arrives.
+    void requestGuildBankWithdrawMoney();
+    int32_t getGuildBankWithdrawMoney() const { return guildBankWithdrawMoney_; }
     uint8_t getGuildBankActiveTab() const { return guildBankActiveTab_; }
     void setGuildBankActiveTab(uint8_t tab) { guildBankActiveTab_ = tab; }
+    /// The tabs the guild has bought: set by the bank list's tab names and by
+    /// MSG_GUILD_PERMISSIONS, one more on guild event 15. GetNumGuildBankTabs,
+    /// the cost of the next and the one BuyGuildBankTab buys all count from it.
+    uint8_t getGuildBankTabCount() const { return guildBankTabCount_; }
+    void setGuildBankTabCount(uint8_t count) { guildBankTabCount_ = count; }
+    /// Guild event 0x10: a tab's new name and icon.
+    void storeGuildBankTabInfo(uint8_t tab, const std::string& name, const std::string& icon) {
+        if (tab >= 6) return;
+        if (guildBankData_.tabs.size() <= tab) guildBankData_.tabs.resize(tab + 1u);
+        // The name as the client keeps it (16 characters, one
+        // line, no '|').
+        guildBankData_.tabs[tab].tabName = clientTextCopy(name, 0x10, 0x40, true);
+        guildBankData_.tabs[tab].tabIcon = icon;
+    }
 
     // ---- Auction House ----
-    void openAuctionHouse(uint64_t guid);
+    void openAuctionHouse(uint64_t guid, uint32_t houseId = 0);
     void closeAuctionHouse();
     void auctionSearch(const std::string& name, uint8_t levelMin, uint8_t levelMax,
                        uint32_t quality, uint32_t itemClass, uint32_t itemSubClass,
                        uint32_t invTypeMask, uint8_t usableOnly, uint32_t offset = 0,
-                       const std::vector<AuctionSortKey>& sort = {});
+                       const std::vector<AuctionSortKey>& sort = {}, bool getAll = false);
     void auctionSellItem(int backpackIndex, uint32_t bid,
                          uint32_t buyout, uint32_t duration);
     // Post an auction for an item identified by its server GUID, so items in any
     // container (backpack or equipped bags) can be listed, not just the backpack.
+    /// One auction drawn from several bag items (WotLK); see AuctionSellItemPacket.
+    void auctionSellItems(const std::vector<std::pair<uint64_t, uint32_t>>& sources, uint32_t bid,
+                          uint32_t buyout, uint32_t duration);
     void auctionSellItemByGuid(uint64_t itemGuid, uint32_t stackCount, uint32_t bid,
                                uint32_t buyout, uint32_t duration);
-    void auctionPlaceBid(uint32_t auctionId, uint32_t amount);
-    void auctionBuyout(uint32_t auctionId, uint32_t buyoutPrice);
+    /// StartAuction of several stacks: AUCTION_MULTISELL_START, then one
+    /// auction of stackSize at a time from the sources (taken from the end);
+    /// the next goes only after the realm took the one before
+    /// (SMSG_AUCTION_COMMAND_RESULT), each answer raising
+    /// AUCTION_MULTISELL_UPDATE done/total. A refusal, sources running out or
+    /// the house closing give up. The end and a give-up let the sell box go
+    /// (releaseAuctionSellSlot).
+    void auctionMultisellStart(std::vector<std::pair<uint64_t, uint32_t>> sources, uint32_t stackSize,
+                               uint32_t stacks, uint32_t bid, uint32_t buyout, uint32_t duration);
+    [[nodiscard]] bool auctionMultisellActive() const { return multisell_.active; }
+    /// CancelSell: a multisell running is given up (the box let go,
+    /// AUCTION_MULTISELL_FAILURE); nothing otherwise.
+    void cancelAuctionMultisell() { if (multisell_.active) auctionMultisellGiveUp(); }
+    /// The bag items a multisell still draws from, locked while it runs.
+    [[nodiscard]] std::vector<uint64_t> auctionMultisellSourceGuids() const {
+        std::vector<uint64_t> out;
+        if (!multisell_.active) return out;
+        for (const auto& src : multisell_.sources) out.push_back(src.first);
+        return out;
+    }
+    /// The sell box: the item dropped on it, as the flat (container, slot) pair
+    /// the cursor speaks in. Filled by the interface's
+    /// ClickAuctionSellItemButton; let go by releaseAuctionSellSlot.
+    struct AuctionSellBox {
+        bool    held = false;
+        uint8_t bag  = 0;
+        uint8_t slot = 0;
+    };
+    [[nodiscard]] AuctionSellBox& auctionSellBox() { return sellBox_; }
+    /// The box let go, NEW_AUCTION_UPDATE when it held an item - at a post, a
+    /// multisell's end or give-up, the house closing and the house opening.
+    void releaseAuctionSellSlot();
+    /// PlaceAuctionBid's checks and request.
+    void auctionBid(const AuctionEntry& auction, uint32_t bid);
+    /// Whether `count` more of the item fit its MaxCount and its
+    /// ItemLimitCategory against what the player owns, saying why not when
+    /// `speak`.
+    bool canOwnMore(const ItemQueryResponseData& item, uint32_t count, bool speak);
+    void assessLootRoll(LootRollEntry& roll, const ItemQueryResponseData& item);
     void auctionCancelItem(uint32_t auctionId);
     void auctionListOwnerItems(uint32_t offset = 0);
     void auctionListBidderItems(uint32_t offset = 0);
+    /// What the interface asks for: the own auctions and those bid on, where
+    /// something of them may have changed, no answer is due and the realm's wait
+    /// is over; and whether a list - 0 the search's, 1 the bid on, 2 the own -
+    /// may be asked for.
+    void requestOwnerAuctions();
+    void requestBidderAuctions(uint32_t page);
+    [[nodiscard]] bool auctionListMayBeAsked(int list) const;
+    /// The same without the auction house open: only the list's answers due and
+    /// its wait.
+    [[nodiscard]] bool auctionListThrottleAllows(int list) const;
     bool isAuctionHouseOpen() const { return auctionOpen_; }
     uint64_t getAuctioneerGuid() const { return auctioneerGuid_; }
+    /// The open house's AuctionHouse.dbc row, 0 with none open.
+    uint32_t getAuctionHouseId() const { return auctionHouseId_; }
     const AuctionListResult& getAuctionBrowseResults() const { return auctionBrowseResults_; }
     const AuctionListResult& getAuctionOwnerResults() const { return auctionOwnerResults_; }
     const AuctionListResult& getAuctionBidderResults() const { return auctionBidderResults_; }
@@ -499,6 +999,13 @@ public:
     int getAuctionActiveTab() const { return auctionActiveTab_; }
     void setAuctionActiveTab(int tab) { auctionActiveTab_ = tab; }
     float getAuctionSearchDelay() const { return auctionSearchDelayTimer_; }
+    /// Whether a getAll query may go out: fifteen minutes since the last one
+    /// this session.
+    bool auctionGetAllAllowed() const;
+    /// The selected row (from 0) of list 0 "list", 1 "owner" or 2 "bidder",
+    /// kept as the auction's id and found again by it; -1 for none.
+    int auctionSelectedRow(int list) const;
+    void setAuctionSelectedRow(int list, int row);
     // Ticked from GameHandler::update - this member is the authoritative
     // timer (GameHandler used to decrement its own never-set copy, leaving
     // the search button disabled forever after the first search).
@@ -518,28 +1025,59 @@ public:
     const TrainerListData& getTrainerSpells() const { return currentTrainerList_; }
     void trainSpell(uint32_t spellId);
     void closeTrainer();
+    /// CMSG_TRAINER_LIST is about to ask this unit: it becomes the trainer
+    /// whose list is shown (never cleared), and an open trainer window closes
+    /// first.
+    void askTrainer(uint64_t guid);
+    /// The rows the trainer list showed: GetNumTrainerServices answers it after
+    /// the close too, until the world is left. Noted by the interface as it
+    /// counts.
+    void noteTrainerShown(uint32_t rows) { trainerShownKept_ = rows; }
+    [[nodiscard]] uint32_t trainerShownKept() const { return trainerShownKept_; }
+    /// Leaving the world: the trainer's type and greeting go too, which the
+    /// close keeps.
+    void forgetTrainer();
     const std::vector<TrainerTab>& getTrainerTabs() const { return trainerTabs_; }
     void resetTradeState();
 
     // ---- Methods moved from GameHandler ----
     void initiateTrade(uint64_t targetGuid);
-    uint32_t getTempEnchantRemainingMs(uint32_t slot) const;
     void addMoneyCopper(uint32_t amount);
 
     // ---- Inventory field / rebuild methods (moved from GameHandler) ----
     void queryItemInfo(uint32_t entry, uint64_t guid);
+    /// The items still without an answer, once more.
+    void askItemsAgain();
+    void sendItemQuery(uint32_t entry, uint64_t guid);
     uint64_t resolveOnlineItemGuid(uint32_t itemId) const;
     void detectInventorySlotBases(const FlatFieldMap& fields);
-    bool applyInventoryFields(const FlatFieldMap& fields);
+    /// Read the inventory fields off an update block.
+    ///
+    /// initial = true for the create block, and for any re-read of fields
+    /// already held: those slots did not just move, so they announce nothing.
+    /// The client's equipment watchers are put on the object after it is
+    /// created, so a create block never reaches them.
+    bool applyInventoryFields(const FlatFieldMap& fields, bool initial = false);
     void extractContainerFields(uint64_t containerGuid, const FlatFieldMap& fields);
     ItemDef buildItemDef(uint32_t entry, uint32_t stackCount, uint32_t curDur, uint32_t maxDur, uint64_t guid,
                          uint32_t flags = 0, int32_t randomPropertyId = 0, uint32_t suffixFactor = 0);
     void rebuildOnlineInventory();
     /// Announce the bank slots that moved, once their items are current.
     void fireBankSlotEvents();
+    /// Announce the equipment slots that moved, once their items are current.
+    ///
+    /// The client watches its own equipment fields and fires per slot:
+    /// PLAYER_EQUIPMENT_CHANGED carrying that slot's Lua number, and for the
+    /// two weapon hands and the ranged slot the name whose numbers the
+    /// character sheet prints. A single argument-less event for the whole block
+    /// reached none of them.
+    void fireEquipSlotEvents();
     void maybeDetectVisibleItemLayout();
     void updateOtherPlayerVisibleItems(uint64_t guid, const FlatFieldMap& fields);
-    void cacheInspectedPlayerEquipment(uint64_t guid, const std::array<uint32_t, 19>& itemEntries);
+    /// The entries and, from WotLK's inspect block, the instance numbers that
+    /// came with them - see GameHandler::cacheInspectedPlayerEquipment.
+    void cacheInspectedPlayerEquipment(uint64_t guid, const std::array<uint32_t, 19>& itemEntries,
+                                       const std::array<ItemLinkInstance, 19>& instances = {});
     void emitOtherPlayerEquipment(uint64_t guid);
     /// The same resolution, answered rather than announced - see the
     /// definition for why both shapes exist.
@@ -549,6 +1087,8 @@ public:
     bool resolveOtherPlayerEquipment(uint64_t guid,
                                      std::array<uint32_t, 19>& displayIds,
                                      std::array<uint8_t, 19>& invTypes) const;
+    /// GameHandler::otherPlayerDressState.
+    void otherPlayerDressState(uint64_t guid, bool& wearsAnything, bool& itemsAsked) const;
     /// What this character is wearing, in the same nineteen slots and the same
     /// order the visible-item fields use.
     ///
@@ -559,8 +1099,42 @@ public:
                                 std::array<uint8_t, 19>& invTypes) const;
     void emitAllOtherPlayerEquipment();
     void handleItemQueryResponse(network::Packet& packet);
+    /// SMSG_ITEM_QUERY_MULTIPLE_RESPONSE: a count byte, then records.
+    void handleItemQueryMultipleResponse(network::Packet& packet);
+    /// One item record read from where the packet stands; false when it
+    /// could not be read (its length then unknown).
+    bool handleItemQueryRecord(network::Packet& packet);
 
+    /// The family a bag in inventory slot `slot` holds, by name, for
+    /// ERR_WRONG_BAG_TYPE_SUBCLASS; empty for none.
+    std::string wrongBagFamilyName(uint8_t slot) const;
+    /// The currencies held now taken as told, when the world entry's
+    /// CURRENCY_DISPLAY_UPDATE goes out: the next bag change says it again only
+    /// if a currency moved.
+    void takeCurrencySignature() { currencySignature_ = currencySignatureNow(); }
 private:
+    /// What the currency items (class 10) the player holds sum to.
+    uint64_t currencySignatureNow() const;
+    /// The inventory as the interface was last told of it (fireBagUpdates).
+    Inventory announcedInventory_;
+    /// The bags the current rebuild's diff named (fireBagUpdates); the item's
+    /// own change announced right after it does not name them again.
+    InventoryChange diffTold_;
+    void announceInventoryChange(const InventoryChange& change);
+    std::set<uint32_t> merchantWaits_;
+    /// askMerchantRecord's callbacks still waiting, per item.
+    std::map<uint32_t, int> merchantRecordWaits_;
+    void merchantItemAnswered(uint32_t itemId);
+    /// A guild bank slot's item template has come: the wait for it is over, and
+    /// GUILDBANKBAGSLOTS_CHANGED comes with the last one.
+    void guildBankItemAnswered(uint32_t itemId);
+    /// What the currency items the player holds summed to at the last
+    /// CURRENCY_DISPLAY_UPDATE fireBagUpdates raised (~0: none raised yet).
+    uint64_t currencySignature_ = ~uint64_t{0};
+    /// Each other player's PLAYER_FLAGS hide-helm and hide-cloak bits.
+    std::unordered_map<uint64_t, uint32_t> otherPlayerHideBits_;
+    uint32_t hiddenFor(uint64_t guid) const;
+
     // --- Packet handlers ---
     void handleLootResponse(network::Packet& packet);
     void handleLootReleaseResponse(network::Packet& packet);
@@ -572,6 +1146,8 @@ private:
     void handleTradeStatusExtended(network::Packet& packet);
     void handleLootRoll(network::Packet& packet);
     void handleLootRollWon(network::Packet& packet);
+    /// A rolled item's chat link, its random suffix in the name.
+    std::string rollItemLink(uint32_t itemId, int32_t randomProp, uint32_t seed);
 
     /// Tell the interface a roll is over, by the id it was opened with.
     ///
@@ -581,12 +1157,21 @@ private:
     LootRollEntry& beginLootRoll(uint64_t objectGuid, uint32_t slot);
     LootRollEntry* findLootRoll(uint64_t objectGuid, uint32_t slot);
     void endLootRoll(uint64_t objectGuid, uint32_t slot);
+    /// A roll decided (all passed, won): the open loot's slot is no longer
+    /// rolled for.
+    void lootSlotRollDecided(uint64_t lootGuid, uint32_t slot);
     void handleShowBank(network::Packet& packet);
     void handleBuyBankSlotResult(network::Packet& packet);
     void handleGuildBankList(network::Packet& packet);
     void handleAuctionHello(network::Packet& packet);
     void handleAuctionListResult(network::Packet& packet);
     void handleAuctionOwnerListResult(network::Packet& packet);
+    /// SMSG_AUCTION_LIST_PENDING_SALES.
+    void handleAuctionPendingSales(network::Packet& packet);
+    /// The owner's list with its rows of one kind put in place of the old ones
+    /// of that kind - the auctions or the pending sales - and
+    /// AUCTION_OWNED_LIST_UPDATE once both answers due are in.
+    void replaceOwnerRows(std::vector<AuctionEntry> rows, bool pending);
     void handleAuctionBidderListResult(network::Packet& packet);
     void handleAuctionCommandResult(network::Packet& packet);
     void handleShowMailbox(network::Packet& packet);
@@ -594,8 +1179,13 @@ private:
     void handleSendMailResult(network::Packet& packet);
     void handleReceivedMail(network::Packet& packet);
     void handleQueryNextMailTime(network::Packet& packet);
-    // Update the unread-mail flag, announcing (chat + sound) once on the rising edge.
-    void setHasNewMail(bool value);
+    /// Ask the server for the next mail time, knowing nothing until it answers.
+    void queryNextMailTime();
+    /// The time to the next letter changed: UPDATE_PENDING_MAIL, and the
+    /// letter sound when it has just reached zero.
+    void nextMailTimeChanged();
+    /// Senders whose letters are all read leave the list.
+    void dropReadPendingSenders();
     void handleEquipmentSetList(network::Packet& packet);
 
     void categorizeTrainerSpells();
@@ -627,8 +1217,13 @@ private:
     };
     // mutable: isAwaitingItemTarget() drops the pending use when out of world.
     mutable std::optional<PendingItemTarget> pendingItemTarget_;
+    uint64_t wrapPaperGuid_ = 0;
+    uint8_t wrapPaperBag_ = 0;
+    uint8_t wrapPaperSlot_ = 0;
     /// The same, for an item waiting on a unit rather than on another item.
     mutable std::optional<PendingItemTarget> pendingUnitTarget_;
+    /// The same, for a glyph waiting on a socket.
+    mutable std::optional<PendingItemTarget> pendingGlyphTarget_;
 
     // Per-equip-slot (permanentEnchant << 32 | temporaryEnchant), so an enchant
     // change marks equipment dirty even though the displayInfoId is unchanged.
@@ -648,23 +1243,79 @@ private:
     bool tradeSelfAccepted_ = false;
     bool tradePartnerAccepted_ = false;
     void fireTradeAcceptUpdate();
+    /// Both accepts taken back, each said where it was set; the player's own
+    /// with CMSG_UNACCEPT_TRADE.
+    void takeBackTradeAccepts();
+    /// The last open window closed by a completed trade; CloseTrade raises
+    /// PLAYER_TRADE_MONEY only without it.
+    bool        tradeClosedComplete_ = false;
     uint64_t    tradePeerGuid_= 0;
+    /// This player asked for the trade.
+    bool        tradeInitiated_ = false;
+    /// When the client next sends a request, 0 before the first.
+    uint32_t    tradeResendAtMs_ = 0;
+    /// The one asked, whose name ERR_INITIATE_TRADE_S waits for.
+    uint64_t    tradeRequestNameGuid_ = 0;
     std::string tradePeerName_;
     std::array<TradeSlot, TRADE_SLOT_COUNT> myTradeSlots_{};
+    /// The item put into each of the player's own trade slots - the offer
+    /// packet names the entry, not the copy.
+    std::array<uint64_t, TRADE_SLOT_COUNT> myTradeItemGuids_{};
     std::array<TradeSlot, TRADE_SLOT_COUNT> peerTradeSlots_{};
+    /// The item the client used on the partner's slot 7.
+    uint64_t tradeEnchantItemGuid_ = 0;
     uint64_t myTradeGold_   = 0;
     uint64_t peerTradeGold_ = 0;
+    /// The enchant spell each side's offer names.
+    uint32_t tradeEnchantSpell_[2] = {};
+    /// Each side's state index: 1 as the window opens, then the third uint32 of
+    /// that side's SMSG_TRADE_STATUS_EXTENDED. CMSG_ACCEPT_TRADE carries the
+    /// trader's.
+    uint32_t tradeStateIndex_[2] = {1, 1};
+    /// The trade's id: read from OPEN_WINDOW (status 2), and an offer naming
+    /// another is not this trade's.
+    uint32_t tradeId_ = 0;
+    /// What the window has already been told, per side and per slot: the rows
+    /// the last offers announced and the enchant spells they announced with
+    /// them. The client keeps exactly this, beside the partner's mirrored
+    /// display, and fires the slot's changed-event off the difference - which is
+    /// the only way a slot taken off the table by being left out of the packet
+    /// reaches the window at all.
+    std::array<TradeSlot, TRADE_SLOT_COUNT> shownTradeSlots_[2]{};
+    uint32_t shownTradeEnchantSpell_[2] = {};
 
     // ---- Loot state ----
     bool lootWindowOpen_ = false;
     bool autoLoot_ = false;
+    void lootReady();
+    void beginOpenItem(uint64_t itemGuid);
+    /// An item's own sound, 0 picked up, 1 put down.
+    void playItemSound(uint32_t displayInfoId, int which);
+    uint64_t pendingMoveGuid_ = 0;
+    uint32_t pendingMoveEntry_ = 0;
     bool autoSellGrey_ = false;
     bool autoRepair_ = false;
     LootResponseData currentLoot_;
+    /// The loot the player asked for (+0x18e0): by CMSG_LOOT, by opening an
+    /// item, by an open-lock cast on a chest; kept while that loot is open, let
+    /// go with it. Only an answer for it is taken, and a refusal of it shown
+    /// and spoken (game/loot_error.hpp).
+    uint64_t pendingLootGuid_ = 0;
     std::vector<uint64_t> masterLootCandidates_;
 
     // Group loot roll state
     std::vector<LootRollEntry> lootRolls_;
+    /// The roll frames up: START_LOOT_ROLL is raised for at most four rolls at
+    /// once, the rest waiting until one ends.
+    int lootRollFramesUp_ = 0;
+    /// Items of the open loot the item cache is still to answer.
+    int lootItemsAwaited_ = 0;
+    /// Rows a SMSG_LOOT_SLOT_CHANGED filled with an item the cache did not
+    /// hold: the item's answer raises their LOOT_SLOT_CHANGED. By row of
+    /// currentLoot_.items.
+    std::array<bool, 18> lootRowsChangedUnknown_{};
+    /// Raise START_LOOT_ROLL for a roll, or queue it behind the four up.
+    void openLootRollFrame(int rollId);
     /// Never reused within a session, so a window that outlives its roll finds
     /// nothing rather than somebody else's item.
     int           nextLootRollId_ = 1;
@@ -674,7 +1325,8 @@ private:
         bool itemAutoLootSent = false;
     };
     std::unordered_map<uint64_t, LocalLootState> localLootState_;
-    void announceLootMoney(uint64_t lootGuid, uint32_t amount);
+    /// soleLooter: YOU_LOOT_MONEY; otherwise the group's share, LOOT_MONEY_SPLIT.
+    void announceLootMoney(uint64_t lootGuid, uint32_t amount, bool soleLooter = true);
     /// The coin is gone from the open loot window, because the server has said
     /// so. Idempotent: both packets that report it call this.
     void clearLootMoney();
@@ -689,12 +1341,26 @@ private:
     std::deque<BuybackItem> buybackItems_;
     std::unordered_map<uint64_t, BuybackItem> pendingSellToBuyback_;
     std::array<uint64_t, 12> buybackSlotGuids_{};
+    // The realm's two buyback arrays, read off the player block. Position k of
+    // each belongs to ring slot 74+k, and one watch covers all twenty-four
+    // dwords: PLAYER_FIELD_BUYBACK_PRICE_1 and
+    // PLAYER_FIELD_BUYBACK_TIMESTAMP_1. What the row builder
+    // does with them says what they are for: a row is admitted only when that
+    // ring slot holds an item *and* price[k] is non-zero, and the admitted ring
+    // slots are published sorted ascending by timestamp[k]. Hence the buyback
+    // list is in sell order - row 1 the oldest, the newest at GetNumBuybackItems
+    // - and the price asked for a row is price[ring slot - 74], not price[row].
+    std::array<uint32_t, 12> buybackPrices_{};
+    std::array<uint32_t, 12> buybackTimestamps_{};
     int pendingBuybackSlot_ = -1;
     uint32_t pendingBuybackWireSlot_ = 0;
     uint32_t pendingBuyItemId_ = 0;
     uint32_t pendingBuyItemSlot_ = 0;
 
-    void reconcileBuybackSlots();
+    /// `notify`: raise MERCHANT_UPDATE when the rows changed. False from a
+    /// field update of a layout with the ring's prices / timestamps, whose one
+    /// watch raises it already.
+    void reconcileBuybackSlots(bool notify = true);
 
     /// Tell the merchant window its buyback list changed.
     ///
@@ -706,7 +1372,17 @@ private:
 
     // ---- Mail state ----
     SocketSession socketSession_;
-    PendingEquip pendingEquip_;
+    /// The client's queue of moves waiting on the bind prompt, either verb's.
+    /// An entry is free once answered; a new one takes the first free index,
+    /// which is the number the prompt's event carries.
+    struct PendingMove {
+        PendingEquip equip;
+        PendingSwap swap;
+        [[nodiscard]] bool active() const { return equip.active || swap.active; }
+    };
+    std::vector<PendingMove> pendingMoves_;
+    /// Park a move and say which prompt to raise with its index.
+    void parkPendingMove(const PendingMove& move, const char* event);
     /// The use held back waiting for an answer. Kept whole rather than as a
     /// slot pair: the item may be gone from that slot by the time the player
     /// answers, and re-reading it would use whatever moved into its place.
@@ -716,6 +1392,8 @@ private:
         uint8_t  wowSlot = 0;
         uint64_t itemGuid = 0;
         ItemDef  item;
+        /// The unit it was used on, kept beside it for the confirmed use.
+        uint64_t unitTarget = 0;
     };
     PendingUse pendingUse_;
     /// The enchant held back waiting for an answer, with the request it was
@@ -735,12 +1413,82 @@ private:
     bool pendingLootActive_ = false;
     uint8_t pendingLootSlot_ = 0;
     bool mailboxOpen_ = false;
+    /// A look for mail held over until the mailbox closes.
+    bool mailCheckOnClose_ = false;
     uint64_t mailboxGuid_ = 0;
+    /// A take the auto-loot sent and has had no answer to: nothing more is sent
+    /// until it comes.
+    bool mailTakePending_ = false;
+    /// The letters asked to be deleted or sent back: kept until the letter goes or the next list
+    /// comes, so a refused one is not asked again before that.
+    std::set<uint32_t> mailDeleting_;
+    /// A letter that had something taken from it: an auction's, one flagged 0x8, or one with no
+    /// text, that holds nothing more, is deleted with `reason`.
+    void deleteMailIfEmptied(const MailMessage& mail, uint32_t reason);
+    /// CLOSE_INBOX_ITEM (event 0x1c5) with the letter's place in the inbox, from 1.
+    void closeInboxItem(uint32_t mailId);
+    /// The letter whose remaining attachments the auto-loot takes next, as each
+    /// answer comes back; 0 for none.
+    uint32_t mailAutoLootId_ = 0;
+    /// The next attachment of that letter, if the player can pay its COD.
+    void autoLootNextAttachment(uint32_t mailId);
     std::vector<MailMessage> mailInbox_;
     int selectedMailIndex_ = -1;
     bool showMailCompose_ = false;
-    bool hasNewMail_ = false;
+    static constexpr float kMailTimeEpsilon = 2.3841858e-07f;
+    /// Seconds to the next letter; zero is mail waiting, negative none known
+    /// (-1 while a query is out).
+    float nextMailTime_ = -1.0f;
+    std::array<PendingMail, 3> pendingMail_{};
+    /// The mailbox's letter count as the last list gave it.
+    uint32_t mailTotalCount_ = 0;
+    /// CheckInbox's throttle: when the next list may be asked for, and whether
+    /// one is outstanding.
+    std::chrono::steady_clock::time_point inboxCheckAllowedAt_{};
+    bool inboxCheckPending_ = false;
+    /// The paper the next letter is written on - a Stationery.dbc row id, or 0
+    /// for none, which is also what the client sends when nothing was picked.
+    uint32_t selectedStationery_ = 0;
+    uint32_t selectedPackage_ = 0;
+    uint32_t sendMailMoney_ = 0;
+    uint32_t sendMailCOD_ = 0;
+    /// A letter sent and not answered yet.
+    bool mailSendPending_ = false;
+    /// Kept as a member only so the bindings can read it through a reference;
+    /// rebuilt on every read from the rows below.
+    std::vector<StationeryOption> stationeryOptions_;
+    /// Stationery.dbc as the popup needs it, read once: id, the item it is sold
+    /// as, its art and whether a letter may be written on it without buying it.
+    struct StationeryRow {
+        uint32_t id = 0;
+        uint32_t itemId = 0;
+        std::string texture;
+        bool freebie = false;
+    };
+    mutable std::vector<StationeryRow> stationeryRows_;
+    mutable bool stationeryRowsLoaded_ = false;
+    /// The papers' items already asked for, so a template on its way is not
+    /// asked for again by every call of the popup's bindings.
+    std::unordered_set<uint32_t> stationeryItemsQueried_;
+    /// Reads the rows the first time they are wanted. False while there is no
+    /// table to read.
+    bool loadStationeryRows() const;
     std::array<MailAttachSlot, MAIL_MAX_ATTACHMENTS> mailAttachments_{};
+    /// MAIL_LOCK_SEND_ITEMS asked and not yet answered; the letter cleared
+    /// drops it.
+    bool mailLockAsked_ = false;
+
+    /// Write one attachment row, which is all either attach path does once it
+    /// has found the item.
+    ///
+    /// `attachIndex` names a row, or -1 means "the first one with room", which
+    /// is exactly how the client chooses: handed -1 it walks rows from zero to
+    /// the first empty one, and handed anything else it writes only that row,
+    /// refusing when it is not one of the letter's. Writing clears any other
+    /// row holding the same item first, which is what
+    /// stops one item riding on a letter twice.
+    bool attachAt(int attachIndex, uint64_t itemGuid, const game::ItemDef& item,
+                  uint8_t srcBag, uint8_t srcSlot);
 
     // ---- Bank state ----
     bool bankOpen_ = false;
@@ -751,6 +1499,9 @@ private:
     /// written the items the bank frame reads. Announcing earlier redraws the
     /// slot from what it held before the move.
     std::vector<int> pendingBankSlotEvents_;
+    /// Equipment slots whose guid changed, held for the same reason and drained
+    /// in the same place. Wire index, so the Lua slot number is index + 1.
+    std::vector<int> pendingEquipSlotEvents_;
     int effectiveBankSlots_ = 28;
     int effectiveBankBagSlots_ = 7;
 
@@ -758,53 +1509,107 @@ private:
     bool guildBankOpen_ = false;
     uint64_t guildBankerGuid_ = 0;
     std::array<std::string, 6> guildBankTabText_{};
+    /// Per tab, the client's: a full list wanted - the byte QueryGuildBankTab sends.
+    std::array<bool, 6> guildBankTabWantsFull_{true, true, true, true, true, true};
+    /// Per tab: the text to be asked for again (set at start and by guild event
+    /// 0x13, cleared when asked).
+    std::array<bool, 6> guildBankTextStale_{true, true, true, true, true, true};
     GuildBankData guildBankData_;
+    int32_t guildBankWithdrawMoney_ = 0;
     uint8_t guildBankActiveTab_ = 0;
+    uint8_t guildBankTabCount_ = 0;
+    /// The listed slots whose item template is still owed, and how many slots
+    /// wait on each entry (one cache callback per slot).
+    uint32_t guildBankItemWaitCount_ = 0;
+    std::unordered_map<uint32_t, uint32_t> guildBankItemWaits_;
 
     // ---- Auction House state ----
     bool auctionOpen_ = false;
     uint64_t auctioneerGuid_ = 0;
+    uint32_t auctionHouseId_ = 0;
+    /// A multisell under way.
+    struct Multisell {
+        bool active = false;
+        std::vector<std::pair<uint64_t, uint32_t>> sources;
+        uint32_t stackSize = 0, total = 0, remaining = 0, bid = 0, buyout = 0, duration = 0;
+    } multisell_;
+    AuctionSellBox sellBox_;
+    void auctionMultisellStep();
+    void auctionMultisellGiveUp();
     AuctionListResult auctionBrowseResults_;
     AuctionListResult auctionOwnerResults_;
     AuctionListResult auctionBidderResults_;
     int auctionActiveTab_ = 0;
     float auctionSearchDelayTimer_ = 0.0f;
-    struct AuctionSearchParams {
-        std::string name;
-        uint8_t levelMin = 0, levelMax = 0;
-        uint32_t quality = 0xFFFFFFFF;
-        uint32_t itemClass = 0xFFFFFFFF;
-        uint32_t itemSubClass = 0xFFFFFFFF;
-        uint32_t invTypeMask = 0;
-        uint8_t usableOnly = 0;
-        uint32_t offset = 0;
-        /// Carried so the re-query after a successful bid asks for the same
-        /// ordering. Dropping it there would reorder the list under the player
-        /// at the moment they bought something.
-        std::vector<AuctionSortKey> sort;
-    };
-    AuctionSearchParams lastAuctionSearch_;
-    bool hasAuctionSearch_ = false;  // true after any search (including empty-name browse-all)
+    /// When the last getAll query went (steady milliseconds, 0 never).
+    uint64_t auctionGetAllSentMs_ = 0;
+    /// Each list's selected auction id.
+    std::array<uint32_t, 3> auctionSelectedIds_{kNoAuctionSelected, kNoAuctionSelected,
+                                                kNoAuctionSelected};
     enum class AuctionResultTarget { BROWSE, OWNER, BIDDER };
-    AuctionResultTarget pendingAuctionTarget_ = AuctionResultTarget::BROWSE;
+    void takeAuctionList(network::Packet& packet, AuctionResultTarget target);
+    /// How many owner list answers are still to come: two for each request, the
+    /// auctions and the pending sales.
+    int ownerListAnswersDue_ = 0;
+    int bidderListAnswersDue_ = 0;
+    bool ownerListWanted_ = true;
+    bool bidderListWanted_ = true;
+    std::array<uint64_t, 3> auctionAskedMs_{};  ///< By list; 0 never
+    uint32_t auctionListDelayMs_ = 5000;   ///< What the last answer said
+    uint32_t bidderListOffset_ = 0;
+    uint32_t auctionBidSent_ = 0;
+    /// The search's and the bid on's rows whose item was not known when the
+    /// list came, one per row by item: the list's event waits until the last of
+    /// them is answered.
+    std::vector<uint32_t> auctionBrowseItemsDue_;
+    std::vector<uint32_t> auctionBidderItemsDue_;
+    /// The own list's two halves alike: the auctions and the sales still to pay
+    /// out. AUCTION_OWNED_LIST_UPDATE waits for both and for the answers due.
+    std::vector<uint32_t> auctionOwnerItemsDue_;
+    std::vector<uint32_t> auctionPendingItemsDue_;
+    bool ownerListMayBeTold() const {
+        return auctionOwnerItemsDue_.empty() && auctionPendingItemsDue_.empty() && ownerListAnswersDue_ < 1;
+    }
+    void auctionItemAnswered(uint32_t itemId);
+    void requestPendingSales();
+public:
+    void forgetAuction(uint32_t auctionId);
+    /// What is left of a row's time, in ms (its expiry +0x8c less the
+    /// clock): below 0 once it has run out.
+    [[nodiscard]] int64_t auctionMsLeft(const AuctionEntry& e) const;
+private:
+    /// A bid the realm tells of, in the search's and the bid on's rows - or, on
+    /// one of the player's own auctions, the own list's.
+    void auctionBidIs(uint32_t auctionId, uint32_t bid, uint32_t increment, uint64_t bidder, bool inSearch,
+                      bool ownAuction = false, bool keepTime = false);
+    /// The auctions the player was outbid on, their house and number, which the
+    /// bid on are asked for with.
+    std::vector<std::pair<uint32_t, uint32_t>> auctionsOutbid_;
 
     // ---- Trainer state ----
     bool trainerWindowOpen_ = false;
     TrainerListData currentTrainerList_;
+    /// The trainer CMSG_TRAINER_LIST last asked.
+    uint64_t trainerAsked_ = 0;
+    uint64_t trainerListSerial_ = 0;
+    uint32_t trainerShownKept_ = 0;
     std::vector<TrainerTab> trainerTabs_;
 
     // ---- Equipment set state ----
-    struct EquipmentSet {
-        uint64_t setGuid = 0;
-        uint32_t setId = 0;
-        std::string name;
-        std::string iconName;
-        uint32_t ignoreSlotMask = 0;
-        std::array<uint64_t, 19> itemGuids{};
-    };
-    std::vector<EquipmentSet> equipmentSets_;
-    std::string pendingSaveSetName_;
-    std::string pendingSaveSetIcon_;
+    std::vector<equipment_sets::Set> equipmentSets_;
+    /// SMSG_EQUIPMENT_SET_LIST has come this session - SaveEquipmentSet waits
+    /// for it.
+    bool equipmentSetListReceived_ = false;
+    [[nodiscard]] equipment_sets::Worn wornGuids() const;
+    void sendEquipmentSet(const equipment_sets::Set& set);
+    void rebuildEquipmentSetInfo();
+    /// What the interface lists (equipmentSetInfo_) and EQUIPMENT_SETS_CHANGED.
+    void equipmentSetsChanged();
+    /// The set a CMSG_EQUIPMENT_SET_USE is out for, whose name
+    /// EQUIPMENT_SWAP_FINISHED carries when the answer comes.
+    uint32_t pendingUseSetId_ = 0;
+    bool equipmentSwapPending_ = false;
+    bool equipmentSwapErrorFollows_ = false;
     std::vector<EquipmentSetInfo> equipmentSetInfo_;
 
     // ---- Repair cost DBC cache ----
@@ -814,7 +1619,7 @@ private:
     // DurabilityQuality.dbc: [id] -> quality_mod float
     mutable std::unordered_map<uint32_t, float> durabilityQuality_;
     void loadRepairDbc() const;
-    uint32_t estimateItemRepairCost(uint64_t itemGuid) const;
+    std::vector<uint64_t> awaitingRealm_;
 };
 
 } // namespace game

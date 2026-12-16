@@ -10,14 +10,18 @@
 // actually wrong in one of the copies.
 #include <catch_amalgamated.hpp>
 
+#include <glm/gtc/matrix_transform.hpp>
 #include <algorithm>
 #include <limits>
 #include <string>
 #include <vector>
 
+#include "rendering/m2_deck_floor.hpp"
+#include "rendering/m2_mesh_drawn.hpp"
 #include "core/character_paths.hpp"
 #include "game/inventory.hpp"
 #include "game/item_text.hpp"
+#include "game/visible_item_fields.hpp"
 #include "game/world_packets.hpp"
 #include "pipeline/item_textures.hpp"
 #include "pipeline/m2_loader.hpp"
@@ -27,6 +31,37 @@
 #include "ui/settings_schema.hpp"
 
 using namespace wowee;
+
+// T299: an Undercity lift's door took whoever stood in front of it for its passenger.
+TEST_CASE("one stands on a model's faces that face up", "[m2]") {
+    // A slab from 0 to 8: its top and its underside.
+    const std::vector<glm::vec3> verts = {{-1, -1, 8}, {1, -1, 8}, {1, 1, 8}, {-1, 1, 8},
+                                          {-1, -1, 0}, {1, -1, 0}, {1, 1, 0}, {-1, 1, 0}};
+    const std::vector<uint16_t> indices = {0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6};
+    const std::vector<uint32_t> all = {0, 1, 2, 3};
+    const glm::mat4 at = glm::translate(glm::mat4(1.0f), glm::vec3(100.0f, 50.0f, -41.6f));
+    const auto under = [&](float x, float z) {
+        return rendering::m2DeckUnder(at, glm::inverse(at), verts, indices, all, glm::vec3(x, 50.2f, z));
+    };
+    // At its foot: nothing to stand on. On top of it: the top.
+    CHECK_FALSE(under(100.3f, -41.0f).has_value());
+    REQUIRE(under(100.3f, -33.0f).has_value());
+    CHECK(*under(100.3f, -33.0f) == Catch::Approx(-33.6f));
+    CHECK_FALSE(under(102.0f, -33.0f).has_value());
+}
+
+// T288: the twin made for a figure's particles was drawn over it, in white.
+TEST_CASE("a particle twin's triangles are in no view", "[m2]") {
+    using wowee::rendering::m2MeshDrawn;
+    CHECK_FALSE(m2MeshDrawn(true, true, true, true));
+    CHECK_FALSE(m2MeshDrawn(true, true, true, false));
+    CHECK(m2MeshDrawn(true, false, false, true));
+    CHECK(m2MeshDrawn(true, false, false, false));
+    // A trap: in the world not, in a view of its own.
+    CHECK_FALSE(m2MeshDrawn(true, true, false, false));
+    CHECK(m2MeshDrawn(true, true, false, true));
+    CHECK_FALSE(m2MeshDrawn(false, false, false, true));
+}
 
 TEST_CASE("a setting's value is written the way a CVar carries one", "[settings]") {
     // The fault this exists for: std::to_string gives six decimals for
@@ -379,20 +414,34 @@ TEST_CASE("an item's colour by quality", "[item]") {
 }
 
 TEST_CASE("an item hyperlink as 3.3.5a writes one", "[item]") {
-    // Nine fields after "item:": id, enchant, four gems, suffix, unique id and
-    // level. Sixteen places built this by hand; the ones that wrote eight gave
+    // Nine numbers after "item:", each one named for the field the client reads
+    // it out of the item object's field block: the entry, ITEM_FIELD_ENCHANTMENT_
+    // 1_1, the three socket triples (ENCHANTMENT_3_1, _4_1 and _5_1), a hard
+    // zero, ITEM_FIELD_RANDOM_PROPERTIES_ID, ITEM_FIELD_PROPERTY_SEED, and then a
+    // level that is not the item's at all - the client reads UNIT_FIELD_LEVEL off
+    // its own player object and appends it to every link it formats, record links
+    // included. Sixteen places built this by hand; the ones that wrote eight gave
     // an addon a differently shaped link from the one a shift-click produced.
+    // T281: as the client has it.
+    using Enchants = std::array<uint32_t, 5>;
+    CHECK(game::itemLinkEnchants("item:34336:803:0:0:0:0:0:0") == Enchants{803, 0, 0, 0, 0});
+    CHECK(game::itemLinkEnchants("|cffa335ee|Hitem:50613:3823:3524:3525:0:7:-12:99:80|h[x]|h|r") ==
+          Enchants{3823, 3524, 3525, 0, 7});
+    CHECK(game::itemLinkEnchants("item:34336") == Enchants{});
+    CHECK(game::itemLinkEnchants("item:34336::5") == Enchants{0, 5, 0, 0, 0});
+    CHECK(game::itemLinkEnchants("enchant:803") == Enchants{});
     CHECK(game::itemChatLink(3299, 0, "Fractured Canine") ==
           "|cff9d9d9d|Hitem:3299:0:0:0:0:0:0:0:0|h[Fractured Canine]|h|r");
     CHECK(game::itemChatLink(19019, 4, "Thunderfury") ==
           "|cffa335ee|Hitem:19019:0:0:0:0:0:0:0:0|h[Thunderfury]|h|r");
 
-    SECTION("an enchant and a suffix keep the field count") {
+    SECTION("an enchant, gems and a seed keep the field count") {
         // The guild bank wrote eight fields where everything else wrote nine,
         // dropping the level, so a link from a bank slot had a different shape
         // from the same item linked out of a bag.
-        const std::string link = game::itemChatLink(19019, 4, "Thunderfury", 2504, -37);
-        CHECK(link == "|cffa335ee|Hitem:19019:2504:0:0:0:0:-37:0:0"
+        const game::ItemLinkInstance forged{2504, {3149, 3149, 0}, -37, 12};
+        const std::string link = game::itemChatLink(19019, 4, "Thunderfury", forged, 80);
+        CHECK(link == "|cffa335ee|Hitem:19019:2504:3149:3149:0:0:-37:12:80"
                       "|h[Thunderfury]|h|r");
         const std::string plain = game::itemChatLink(19019, 4, "Thunderfury");
         auto fields = [](const std::string& s) {
@@ -408,6 +457,28 @@ TEST_CASE("an item hyperlink as 3.3.5a writes one", "[item]") {
         CHECK(link.find("|Hitem:1:") != std::string::npos);
         CHECK(link.substr(0, 10) == "|cffffffff");
     }
+}
+
+TEST_CASE("the visible-item pair as the client's record reads it", "[item]") {
+    // The client's reader is the only one these fields have, and it stores
+    // three things: the entry's magnitude at record+0x08, the enchantment
+    // dword's low halfword at +0x0c and its high halfword at +0x10. The
+    // magnitude is what every consumer sees, so a field of -40546 is item 40546
+    // to the paperdoll, the link and the model - and the halfwords are the
+    // item's own permanent and temporary enchantments, the same two an item
+    // object carries three dwords apart as ENCHANTMENT_1_1 and ENCHANTMENT_2_1.
+    CHECK(game::visibleItemEntryField(0xFFFF619Eu) == 40546u);   // -40546
+    CHECK(game::visibleItemEntryField(40546u) == 40546u);
+    CHECK(game::visibleItemEntryField(0u) == 0u);
+    // The most negative int32 has no positive partner; negating it in 32 bits
+    // hands back the same bits, which is why this widens first.
+    CHECK(game::visibleItemEntryField(0x80000000u) == 0x80000000u);
+    CHECK(game::visibleItemEnchantField(0x0B100A64u) == 2660u);  // 0x0A64
+    CHECK(game::visibleItemTempEnchantField(0x0B100A64u) == 2832u);
+    // A permanent enchant above 0xFFFF is not representable, and clipping it
+    // rather than carrying the whole dword is what a halfword read does.
+    CHECK(game::visibleItemEnchantField(0x00010002u) == 2u);
+    CHECK(game::visibleItemTempEnchantField(0x00010002u) == 1u);
 }
 
 TEST_CASE("the .skin beside a model", "[m2]") {
@@ -434,7 +505,7 @@ TEST_CASE("the .m2 a model reference means", "[m2]") {
     CHECK(pipeline::modelPathToM2("World\\Tree.mdx") == "World\\Tree.m2");
 
     SECTION(".mdl too, which is the half three of the nine copies missed") {
-        // Those three left the reference as ".mdl", the asset manager found
+        // Those three left the client as ".mdl", the asset manager found
         // nothing, and the doodad did not appear - with nothing logged, since
         // a model that is not there is an ordinary thing.
         CHECK(pipeline::modelPathToM2("World\\Tree.mdl") == "World\\Tree.m2");
@@ -457,34 +528,14 @@ TEST_CASE("the .m2 a model reference means", "[m2]") {
     }
 }
 
-TEST_CASE("where a cape's art might be", "[item]") {
+TEST_CASE("where a cape's art is", "[item]") {
+    // One path, Item\ObjectComponents\Cape\<name>.blp, for either sex (decided
+    // D13).
     const auto c = pipeline::capeTextureCandidates("Cloak_A_01", false);
-    REQUIRE(c.size() == 6);
-
-    SECTION("both folders unsuffixed first, which is what the shipped art uses") {
-        CHECK(c[0] == "Item\\ObjectComponents\\Cape\\Cloak_A_01.blp");
-        CHECK(c[1] == "Item\\TextureComponents\\Cape\\Cloak_A_01.blp");
-    }
-
-    SECTION("then the wearer's suffix and the unisex one") {
-        CHECK(c[2] == "Item\\ObjectComponents\\Cape\\Cloak_A_01_M.blp");
-        CHECK(c[3] == "Item\\ObjectComponents\\Cape\\Cloak_A_01_U.blp");
-    }
-
-    SECTION("a female wearer asks for _F where a male asks for _M") {
-        const auto f = pipeline::capeTextureCandidates("Cloak_A_01", true);
-        CHECK(f[2] == "Item\\ObjectComponents\\Cape\\Cloak_A_01_F.blp");
-    }
-
-    SECTION("a name that already carries a folder is taken as given") {
-        const auto d = pipeline::capeTextureCandidates("Item\\Special\\Cloak.blp", false);
-        REQUIRE(d.size() == 1);
-        CHECK(d[0] == "Item\\Special\\Cloak.blp");
-    }
-
-    SECTION("nothing to look for") {
-        CHECK(pipeline::capeTextureCandidates("", false).empty());
-    }
+    REQUIRE(c.size() == 1);
+    CHECK(c[0] == "Item\\ObjectComponents\\Cape\\Cloak_A_01.blp");
+    CHECK(pipeline::capeTextureCandidates("Cloak_A_01", true) == c);
+    CHECK(pipeline::capeTextureCandidates("", false).empty());
 }
 
 TEST_CASE("the eight texture regions are in ItemDisplayInfo's own order", "[item]") {

@@ -32,6 +32,16 @@ namespace wowee::addons {
 void setLegacyHandlerGlobals(bool on);
 bool legacyHandlerGlobals();
 
+/// Whether an interface of this `## Interface:` number reads them. T416: every
+/// client before 4.0 publishes them - 3.3.5a's handler runner sets `this`,
+/// `event` and arg1..argN around each call and puts the old values back after -
+/// so 30300 too; 3.x's handlers also get the arguments, but Blizzard_AuctionUI
+/// and many addons still read the globals. A manifest that does not say (0)
+/// counts as old.
+[[nodiscard]] constexpr bool interfaceReadsHandlerGlobals(int interfaceVersion) {
+    return interfaceVersion == 0 || interfaceVersion < 40000;
+}
+
 /// pcall a frame's handler, publishing those globals around the call.
 ///
 /// The same stack contract as lua_pcall - the function, then the frame, then
@@ -55,9 +65,40 @@ int pcallScript(lua_State* L, const char* script, int nargs, int errfunc);
 /// the first line of an OnLoad is how nearly every frame in the file gets off
 /// the screen.
 ///
-/// Not a pcall. An OnLoad that raises has always taken the rest of its file
-/// with it, and loadFrameXml's failure list is built on that; this only puts a
-/// name in scope around the call.
+/// Run through the client like any other script: an error is reported, and what the
+/// frame is in goes on being built.
 int lua_WoweeFireOnLoad(lua_State* L);
+
+// ---- Script slots on objects that are not frames ---------------------------
+//
+// An animation and an animation group carry scripts of the client's own kind,
+// each a reference held beside the taint of whoever set it and run through the
+// client like a frame's: secure to begin with, then under that taint, one
+// script at a time. The animation system here is written in Lua, so these are
+// what it sets, reads and runs them through - kept in the object's __scripts as
+// a frame's are, reached quietly.
+
+/// __WoweeSetScriptSlot(obj, "name", func or nil): SetScript.
+int lua_WoweeSetScriptSlot(lua_State* L);
+/// __WoweeGetScriptSlot(obj, "name"): GetScript.
+int lua_WoweeGetScriptSlot(lua_State* L);
+/// __WoweeHookScriptSlot(obj, "name", func): HookScript, the original first
+/// under its own taint and the hook after under the hooker's.
+int lua_WoweeHookScriptSlot(lua_State* L);
+/// HookScript's body for anything keeping its scripts in __scripts, given (obj,
+/// "name", func) at 1..3: with nothing set it calls `setScript` with them, as
+/// the client does, and otherwise wraps the two.
+using ScriptSetter = int (*)(lua_State* L);
+int hookScriptWith(lua_State* L, ScriptSetter setScript);
+/// __WoweeRunScriptSlot(obj, "name", ...): run the script if there is one,
+/// with obj as self, as the client's dispatch runs it - so one addon's script
+/// taints neither its caller nor the next object's. An error goes to the
+/// reporter rather than up, as a script's does.
+int lua_WoweeRunScriptSlot(lua_State* L);
+
+/// Where a script slot's error is reported: given the state with the message
+/// on top, which it pops. Unset, the message is dropped.
+using ScriptErrorReporter = void (*)(lua_State* L, const char* script);
+void setScriptErrorReporter(ScriptErrorReporter reporter);
 
 }  // namespace wowee::addons

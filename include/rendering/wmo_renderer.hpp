@@ -1,19 +1,34 @@
 #pragma once
 
+#include "rendering/memory_report.hpp"
+
+#include "audio/zone_ambience.hpp"
+#include "rendering/frustum.hpp"
+#include "rendering/liquid_place.hpp"
+#include "rendering/minimap_indoor.hpp"
+#include "rendering/wmo_portal_walk.hpp"
+#include "rendering/collision_cell_lists.hpp"
 #include "rendering/collision_geometry.hpp"
+#include "rendering/collision_facets.hpp"
 #include "rendering/vk_shader.hpp"
 #include "rendering/spatial_grid.hpp"
 #include "rendering/shadow_params.hpp"
 
 #include "pipeline/blp_loader.hpp"
 #include "pipeline/grass_clearing.hpp"
+#include "pipeline/wmo_loader.hpp"
+#include "pipeline/wmo_doodad_light.hpp"
+#include "rendering/rt_glow.hpp"
+#include "rendering/rt_light_storey.hpp"
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 #include <glm/glm.hpp>
+#include <glm/ext/vector_uint4_sized.hpp>
 #include <atomic>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#include <array>
 #include <vector>
 #include <string>
 #include <optional>
@@ -34,6 +49,7 @@ class Camera;
 class Frustum;
 class M2Renderer;
 class RtScene;
+namespace rt_lights { struct PointLight; }
 class VkContext;
 class VkTexture;
 
@@ -76,8 +92,25 @@ public:
     /// Bring the scene's instances in line with this renderer's: added,
     /// moved, hidden and removed. Once a frame, and only while the lighting
     /// is on; one pass over the instances is cheaper than hooking every one
-    /// of the half-dozen ways they change.
+    /// of the half-dozen ways they change. A transport, and anything else
+    /// seen to move, is one of the scene's dynamic instances.
     void syncRtScene();
+    /// The ray tracing switched on: every loaded model registered again,
+    /// from its own data; off: every one let go of (RtScene keeps none).
+    void onRtActive(bool on);
+    /// The omni lights (MOLT) of the instances near `eye`, placed in the
+    /// world: lamps, braziers; and what of them glows (ModelData::glows):
+    /// glow cards and lava outside. None of it depends on the hour.
+    void collectRtLights(const glm::vec3& eye, float range, std::vector<rt_lights::PointLight>& out) const;
+    /// The light's window level this frame (0..1, wmo_sidn.hpp), which the
+    /// windows' glow lights by.
+    void setRtWindowLevel(float level) { rtWindowLevel_ = level; }
+    /// The storey of a building's light at `world` (rt_light_storey.hpp):
+    /// from the floor straight below it to the face straight above it, in
+    /// world z, in the buildings whose boxes hold it - the highest floor and
+    /// the lowest ceiling where they nest. None outside every building, or
+    /// with no floor below.
+    std::optional<rt_light_storey::Storey> lightStorey(const glm::vec3& world) const;
 
     /**
      * Load WMO model and create GPU resources
@@ -145,6 +178,11 @@ public:
      * @param transform World transform matrix
      */
     void setInstanceTransform(uint32_t instanceId, const glm::mat4& transform);
+    /// Drawn moved by `delta` (world space) on top of its transform, its
+    /// doodads too - a ship's ride on the waves (Renderer::updateWaveRide) -
+    /// and nothing else: its collision, the floor it gives and every query
+    /// stay where the transform puts it. Identity for none.
+    void setInstanceVisualDelta(uint32_t instanceId, const glm::mat4& delta);
 
     /// Mark an instance as a moving transport. Its collision still answers the
     /// static-world floor query (you walk onto a hull, you stand on a lift), but
@@ -162,6 +200,17 @@ public:
     /// continent. Hidden instances are skipped by drawing and by every spatial
     /// query, which is where collision comes from.
     void setInstanceHidden(uint32_t instanceId, bool hidden);
+    /// An instance's world box as it stands (its look's groups, its
+    /// placement); false for none.
+    bool getInstanceWorldBounds(uint32_t instanceId, glm::vec3& outMin, glm::vec3& outMax) const;
+    /// The instance's placement, null where there is no such instance.
+    [[nodiscard]] std::optional<glm::mat4> getInstanceModelMatrix(uint32_t instanceId) const;
+    /// Whether a face of this owner (gatherCollisionFacets) at this place
+    /// may be the instance's: of its file, and within its bounds.
+    [[nodiscard]] bool instanceHasFace(uint32_t instanceId, uint32_t owner, const glm::vec3& at) const;
+    /// The game object highlight. One at a time: clear, then set.
+    void setInstanceHighlight(uint32_t instanceId, bool on);
+    void clearInstanceHighlights();
 
     /**
      * Add doodad (child M2) to WMO instance
@@ -170,11 +219,24 @@ public:
      * @param localTransform Local transform relative to WMO origin
      */
     void addDoodadToInstance(uint32_t instanceId, uint32_t m2InstanceId, const glm::mat4& localTransform);
+    /// A doodad (MODD index `doodadIndex`) the building placed as its own M2
+    /// instance: one of its rooms alone (MODR) is drawn only where such a
+    /// room is seen (updateRoomDoodads). Others are left as they are.
+    void addRoomDoodad(uint32_t instanceId, uint32_t m2InstanceId, uint32_t doodadIndex);
+    /// Once a frame, before the M2s are drawn: shows or hides each room's
+    /// doodad by whether its room is seen from the camera (U14,
+    /// wmo_portal_walk::groupsSeen / doodadSeen).
+    void updateRoomDoodads(const Camera& camera);
 
     // Forward declare DoodadTemplate for public API
     struct DoodadTemplate {
         std::string m2Path;
         glm::mat4 localTransform;
+        // A doodad of an interior group, lit by its MODD colour
+        // (pipeline::wmo_doodad_light).
+        bool interiorLit = false;
+        glm::vec3 interiorAmbient{0.0f};
+        glm::vec3 interiorDirect{0.0f};
     };
 
     /**
@@ -182,11 +244,17 @@ public:
      * @param modelId WMO model ID
      * @return Vector of doodad templates (empty if no doodads or model not found)
      */
-    /// Set an animation on every child doodad of an instance. Returns how many
-    /// doodads were addressed, so a caller streaming them in over several frames
-    /// can tell when the set has grown and re-apply. A doodad lacking the
-    /// sequence is left as it is.
-    size_t setInstanceDoodadAnimation(uint32_t instanceId, uint32_t animationId, bool loop);
+    /// How many doodads an instance has.
+    [[nodiscard]] size_t instanceDoodadCount(uint32_t instanceId) const;
+    /// A transport's doodads: only those with `onlyWith` among their own
+    /// sequences (the hull's machinery, not its benches and lamps) play
+    /// `animationId` - once and then `thenAnimationId` looping when one is
+    /// given (>= 0), else looping, from the one at `from` on. Returns how many
+    /// doodads the instance has.
+    size_t setInstanceShipDoodadAnimation(uint32_t instanceId, uint32_t onlyWith, uint32_t animationId,
+                                          int thenAnimationId, size_t from = 0);
+    /// The first such doodad's M2 instance, for a trace of what it plays; 0 if none.
+    [[nodiscard]] uint32_t firstDoodadWithAnimation(uint32_t instanceId, uint32_t animationId) const;
     const std::vector<DoodadTemplate>* getDoodadTemplates(uint32_t modelId) const;
 
     /**
@@ -220,8 +288,26 @@ public:
     /// viewerPos is the character; portal culling seeds from it as well as from
     /// the camera, because at a doorway the two stand in different groups and
     /// neither alone is reliably the right place to start.
+    ///
+    /// The blended batches are drawn among the opaque ones, group by group, as
+    /// the client draws them - unless gbuffer, when the opaque ones are drawn
+    /// into the ray traced lighting's G-buffer pass and the blended are kept
+    /// for renderBlended, which draws them after its trace.
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
-                const glm::vec3* viewerPos = nullptr);
+                const glm::vec3* viewerPos = nullptr, bool gbuffer = false);
+    /// The ground under the camera, where there is some (no hole), for
+    /// whether the camera is in a room or on the ground over one.
+    void setCameraGround(std::optional<float> z) { cameraGround_ = z; }
+    [[nodiscard]] const std::optional<float>& cameraGround() const { return cameraGround_; }
+    /// For scripted runs (__WoweeTestWmoExterior): whether a camera in a room
+    /// hides the outside at all, and what that came to in the last frame, one
+    /// entry per building it was in a room of.
+    static inline bool testExteriorRule = true;
+    static inline bool testExteriorTrace = false;
+    [[nodiscard]] const std::string& lastExteriorCull() const { return lastExteriorCull_; }
+
+    /// The blended batches the last render(gbuffer) kept, in its order.
+    void renderBlended(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
 
     /**
      * Initialize shadow pipeline (Phase 7)
@@ -233,6 +319,9 @@ public:
      */
     void renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMatrix,
                       const glm::vec3& shadowCenter = glm::vec3(0), float shadowRadius = 1e9f);
+    /// Once a frame before the cascades: the alpha-keyed batches' texture
+    /// sets of this frame in flight start over (their pool is reset).
+    void beginShadowFrame(uint32_t frameIndex);
 
     /**
      * Get number of loaded models
@@ -251,6 +340,8 @@ public:
      */
     uint32_t getInstanceCount() const { return instances.size(); }
     size_t getLoadedModelCount() const { return loadedModels.size(); }
+    /// The memory it holds, by owner, for /mem.
+    void memoryReport(std::vector<MemoryEntry>& out) const;
 
     /**
      * Remove models that have no instances referencing them
@@ -269,17 +360,14 @@ public:
     uint32_t getDrawCallCount() const { return lastDrawCalls; }
 
     /**
-     * Normal mapping / Parallax Occlusion Mapping settings
+     * Normal mapping settings
      */
-    void setNormalMappingEnabled(bool enabled) { normalMappingEnabled_ = enabled; materialSettingsDirty_ = true; }
+    // Turning it on also fills in the textures cached while it was off
+    // (processNormalMapBackfill).
+    void setNormalMappingEnabled(bool enabled) { normalMappingEnabled_ = enabled; materialSettingsDirty_ = true; normalMapBackfillScan_ = true; }
     void setNormalMapStrength(float s) { normalMapStrength_ = s; materialSettingsDirty_ = true; }
-    void setPOMEnabled(bool enabled) { pomEnabled_ = enabled; materialSettingsDirty_ = true; }
-    void setPOMQuality(int q) { pomQuality_ = q; materialSettingsDirty_ = true; }
-    void setWMOOnlyMap(bool v) { wmoOnlyMap_ = v; materialSettingsDirty_ = true; }
     bool isNormalMappingEnabled() const { return normalMappingEnabled_; }
     float getNormalMapStrength() const { return normalMapStrength_; }
-    bool isPOMEnabled() const { return pomEnabled_; }
-    int getPOMQuality() const { return pomQuality_; }
 
     /**
      * Enable/disable wireframe rendering
@@ -307,7 +395,7 @@ public:
     }
     bool isDistanceCullingEnabled() const { return distanceCulling; }
     float getMaxGroupDistance() const { return maxGroupDistance; }
-    void setViewDistance(float distance) { viewDistance_ = std::clamp(distance, 400.0f, 2400.0f); }
+    void setViewDistance(float distance) { viewDistance_ = std::clamp(distance, 183.33333f, 1583.3334f); }
 
     /**
      * Get number of groups culled by portals last frame
@@ -318,6 +406,8 @@ public:
      * Get number of groups culled by distance last frame
      */
     uint32_t getDistanceCulledGroups() const { return lastDistanceCulledGroups; }
+    /// Groups the last render() left out as wholly outside its frustum.
+    uint32_t getFrustumCulledGroups() const { return lastFrustumCulledGroups; }
 
     /**
      * Enable/disable GPU occlusion query culling (stubbed in Vulkan)
@@ -347,19 +437,39 @@ public:
     /// `referenceZ` (the querier's actual feet height) to instead get the floor
     /// closest to the feet - which is what keeps a player standing on the lower
     /// of two stacked floors under an overhang, rather than being snapped up to
-    /// the level above them.
+    /// the level above them. The triangles a blob shadow is laid on from the
+    /// buildings in a world box: each group's collision triangles that reach it
+    /// and face up, less those flagged 0x08. World-space corners, three to a
+    /// triangle.
+    void gatherBlobShadowGround(const glm::vec3& boxMin, const glm::vec3& boxMax,
+                                std::vector<glm::vec3>& out) const;
+    /// The buildings' faces for the movement sweep: every face of a shown
+    /// instance's groups the box reaches, whichever way it faces, but a group
+    /// flagged 0x80 and a detail face (collision_facets.hpp). At most 0x2000 a
+    /// query, as the client keeps.
+    void gatherCollisionFacets(const glm::vec3& boxMin, const glm::vec3& boxMax,
+                               std::vector<collision::Facet>& out) const;
+    /// With `outGroundType`, the TerrainType id of the floor found (its
+    /// triangle's MOMT ground type), or -1. `reportMiss` false: no "No WMO
+    /// floor" report when a building covers the spot and nothing is found - for
+    /// a probe where finding nothing is an ordinary answer rather than
+    /// something to fall through.
     std::optional<float> getFloorHeight(float glX, float glY, float glZ,
                                         float* outNormalZ = nullptr,
                                         float referenceZ =
-                                            std::numeric_limits<float>::quiet_NaN()) const;
+                                            std::numeric_limits<float>::quiet_NaN(),
+                                        int32_t* outGroundType = nullptr,
+                                        bool reportMiss = true) const;
 
     /** Query floor collision from one moving WMO instance. */
+    /// The planes of an instance's model's convex volume (MCVP), in the model's
+    /// own space - a transport's hold on its passengers. False for an instance
+    /// or model not loaded; true with no planes for a model that has none.
+    bool getInstanceConvexVolume(uint32_t instanceId, std::vector<glm::vec4>& outPlanes) const;
+
     std::optional<float> getInstanceFloorHeight(uint32_t instanceId,
                                                 float glX, float glY, float glZ,
                                                 float* outNormalZ = nullptr) const;
-
-    /** Dump diagnostic info about WMO groups overlapping a position */
-    void debugDumpGroupsAtPosition(float glX, float glY, float glZ) const;
 
     /**
      * Append the 2D footprints of instances touching the given window, for
@@ -385,6 +495,16 @@ public:
     /// rather than a step, so no player radius and no step height. See the
     /// definition for why checkWallCollision cannot answer this.
     bool segmentBlocked(const glm::vec3& from, const glm::vec3& to) const;
+    /// How far from `from` to `to` (0..1) the first WMO collision face is,
+    /// either side, as the world's intersect asks with 0x120111: every group,
+    /// no detail face. `skipFaces` is the mask the client makes of the trace's
+    /// flags (pointer_pick::buildingFaceMask): 0x04 for 0x120111, 0x08 for the
+    /// weather's 0x220122, 0x108 for the pointer's 0x1000124 (0x100: no face
+    /// whose material blends). `hitInstanceId`: the building met, left alone
+    /// where none is.
+    [[nodiscard]] std::optional<float> segmentHit(const glm::vec3& from, const glm::vec3& to,
+                                                  uint32_t skipFaces = 0x04,
+                                                  uint32_t* hitInstanceId = nullptr) const;
 
     /**
      * Check if a position is inside any WMO
@@ -399,11 +519,152 @@ public:
      */
     bool isInsideInteriorWMO(float glX, float glY, float glZ) const;
 
-    /** Gather local orange point lights derived from visible lava materials. */
-    uint32_t gatherLavaLights(const glm::vec3& cameraPos,
-                              glm::vec4* outPosRadius,
-                              glm::vec4* outColorIntensity,
-                              uint32_t maxLights) const;
+    /// The fog of the WMO interior the camera is in, as the client finds it:
+    /// the first group around `pos` that is neither exterior nor exterior-lit
+    /// (flags 0x48), the model's fog 0 lerped toward each of that group's fog
+    /// spheres the camera is within, farthest first, and how far the camera is
+    /// from the way out - the client walks portals to an exterior group; this
+    /// is the straight distance to the nearest portal of the group that opens
+    /// onto one.
+    struct InteriorFog {
+        float end = 0.0f;           ///< yards
+        float startScalar = 0.0f;   ///< start as a fraction of end
+        glm::vec3 color{0.0f};
+        float liquidEnd = 0.0f;     ///< the second fog, for the camera in liquid
+        float liquidStartScalar = 0.0f;
+        glm::vec3 liquidColor{0.0f};
+        uint32_t flags = 0;         ///< MFOG flags
+        float distanceInside = 0.0f;
+    };
+    [[nodiscard]] std::optional<InteriorFog> interiorFogAt(const glm::vec3& pos) const;
+
+    /// The WMO floor a world object's floor search meets: the first triangle
+    /// straight from `start` to `endZ`, across every WMO there, passing over
+    /// groups with 0x80, 0x10000 or 0x400000. `light` is what the object is lit
+    /// by when that is an interior group's floor with vertex colours
+    /// (pipeline::wmo_doodad_light::unitLight of the colour there), none on an
+    /// exterior or exterior-lit group's floor - the zone's light then. On a
+    /// transition face the floor's alpha says how far toward the outside's
+    /// light it is (FloorLight::towardOutside).
+    struct ObjectFloor {
+        float z = 0.0f;
+        std::optional<pipeline::wmo_doodad_light::FloorLight> light;
+    };
+    [[nodiscard]] std::optional<ObjectFloor> floorAlong(const glm::vec3& start, float endZ) const;
+
+    /// Works out which groups are drawn in the camera's interior pass
+    /// (pipeline::wmo_doodad_light::interiorPassGroups): a walk through the
+    /// portals from the groups the camera is in, through those it can see
+    /// (`frustum`, or every portal when null). Once a frame, before the lights
+    /// and the draw.
+    void updateInteriorPass(const glm::vec3& cameraPos, const Frustum* frustum);
+    /// Whether a point is in a group drawn in that pass: what sets an object's
+    /// 0x8000, and the camera's fog colour with it.
+    [[nodiscard]] bool inInteriorPass(const glm::vec3& pos) const;
+    /// Whether a building's group is drawn in that pass: the group's own 0x8000
+    /// clear, which also gives its liquid the camera's fog.
+    [[nodiscard]] bool groupInInteriorPass(uint32_t instanceId, uint32_t group) const;
+
+    using GroupRef = minimap_indoor::GroupRef;
+    struct GroupAlong {
+        GroupRef ref;
+        /// How far along the line it was met, in yards.
+        float dist = 0.0f;
+    };
+    /// The groups an object is linked to: the group of the first face going
+    /// straight from `start` to `endZ` that collides, and of the first that is
+    /// drawn - floorAlong's faces and groups. Of buildings in the world only.
+    /// Whether the ground is nearer is the caller's to say.
+    struct Links {
+        std::optional<GroupAlong> collides;
+        std::optional<GroupAlong> drawn;
+    };
+    [[nodiscard]] Links linksAlong(const glm::vec3& start, float endZ) const;
+    /// The groups the client asks for liquid when a unit is in none: of each
+    /// shown building whose box holds the point, the groups not flagged 0x2000
+    /// whose own box holds it, in the building's order.
+    void exteriorGroupsHolding(const glm::vec3& world, std::vector<GroupRef>& out) const;
+    /// The group the camera is in: the building's, else the transport's; none
+    /// outside and none in an exterior group. `ground`: the terrain's height
+    /// there.
+    [[nodiscard]] std::optional<GroupRef> cameraGroupAt(const glm::vec3& cameraPos,
+                                                        const std::optional<float>& ground) const;
+    /// The LiquidType of a group that is liquid throughout
+    /// (liquid_place::groupFilled), 0 of any other.
+    [[nodiscard]] uint32_t filledLiquidType(const GroupRef& ref) const;
+    /// Whether any model loaded so far has such a group.
+    [[nodiscard]] bool filledGroupsLoaded() const { return filledGroupsLoaded_; }
+    /// For the collision port's floor debug line: every building face
+    /// straight from `start` down to `endZ`, nearest first, as
+    /// "wmoId/group/MOGPflags/MOPY@z" (no face filter, no group skipped).
+    [[nodiscard]] std::string describeFacesAlong(const glm::vec3& start, float endZ) const;
+    /// The group the area of a place is read from: the first face from `start`
+    /// to `endZ` that is not detail, of any group, of buildings in the world
+    /// that are not moved about.
+    [[nodiscard]] std::optional<GroupAlong> areaGroupAlong(const glm::vec3& start, float endZ) const;
+    /// What WMOAreaTable is asked about a group with: the building's WMOID,
+    /// the placement's name set and MOGP's group id; and MOGI's flags, and
+    /// whether its building is a moving one (a transport, the client's 0x400).
+    struct GroupArea {
+        uint32_t wmoId = 0;
+        uint32_t nameSet = 0;
+        int32_t areaGroupId = 0;
+        uint32_t flags = 0;
+        bool dynamic = false;
+    };
+    [[nodiscard]] std::optional<GroupArea> groupArea(const GroupRef& ref) const;
+
+    /// The building the indoor minimap is drawn from, from the groups the
+    /// player is linked to (`links`, in order) and the area of `radius` about
+    /// `pos`: the groups through the portals that reach it
+    /// (minimap_indoor::connectedGroups), or the building's own pictures
+    /// (minimap_indoor::buildingPictures). None outdoors, and none for a
+    /// building whose name is not known.
+    [[nodiscard]] std::optional<minimap_indoor::Scene>
+    indoorMinimapAt(const glm::vec3& pos, float radius, const std::vector<GroupRef>& links) const;
+    /// What the liquid's sound asks for with the player at `pos` linked to
+    /// `links`: the buildings' groups the portal walk from each link meets, in
+    /// order and as often as it meets them, and whether the ground's liquid is
+    /// asked for too.
+    struct LiquidSources {
+        bool ground = true;
+        std::vector<GroupRef> groups;
+    };
+    [[nodiscard]] LiquidSources liquidSourcesAt(const glm::vec3& pos, const std::vector<GroupRef>& links) const;
+    /// WMOAreaTable's rows, which decide what is indoors. Not owned; null for
+    /// none.
+    void setAreaRows(const minimap_indoor::AreaRows* table) { areaRows_ = table; }
+    /// The ADT placement's name set (MODF), for WMOAreaTable.
+    void setInstanceNameSet(uint32_t instanceId, uint32_t nameSet);
+    /// The building and interior group `pos` stands in, as the minimap tells
+    /// one indoor area from another: none outside or in a group open to the
+    /// sky.
+    struct IndoorArea {
+        uint32_t instanceId = 0;
+        uint32_t group = 0;
+    };
+    [[nodiscard]] std::optional<IndoorArea> indoorAreaAt(const glm::vec3& pos) const;
+    /// Changes whenever the set of those groups does.
+    [[nodiscard]] uint64_t interiorPassGeneration() const { return interiorPassGeneration_; }
+    /// Changes whenever a WMO instance is added or removed: what was found
+    /// (or not) on the floors below the world's objects may have changed with
+    /// it (CharacterRenderer::refreshInteriorLights,
+    /// M2Renderer::refreshGameObjectLights).
+    [[nodiscard]] uint64_t instanceGeneration() const { return instanceGeneration_; }
+    /// The world bounds of each instance added or removed since the last
+    /// call, moved into `out` (cleared first): what caches the ground under
+    /// the buildings (the weather's heights) asks those places again.
+    void takeChangedBounds(std::vector<std::pair<glm::vec3, glm::vec3>>& out) {
+        out.clear();
+        out.swap(changedBounds_);
+    }
+    /// The same boxes, kept apart for the ray traced lights' storey cache
+    /// (Renderer::recordRtLighting): it forgets only the lights inside them
+    /// rather than every light at each instance added or removed anywhere.
+    void takeStoreyChangedBounds(std::vector<std::pair<glm::vec3, glm::vec3>>& out) {
+        out.clear();
+        out.swap(storeyChangedBounds_);
+    }
 
     /**
      * Raycast against WMO bounding boxes for camera collision
@@ -413,6 +674,15 @@ public:
      * @return Distance to first intersection, or maxDistance if no hit
      */
     float raycastBoundingBoxes(const glm::vec3& origin, const glm::vec3& direction, float maxDistance) const;
+    /// The building faces the camera collides with (the same as
+    /// raycastBoundingBoxes takes: not hidden, in the collision focus, MOPY
+    /// 0x02 clear, not degenerate) whose bounds touch the box, appended as
+    /// world-space triangles (three points each) - for the camera's box sweep.
+    void gatherCameraTriangles(const glm::vec3& boxMin, const glm::vec3& boxMax,
+                               std::vector<glm::vec3>& out) const;
+    /// WOWEE_CAMCOL_DIAG: every building face the segment crosses, nearest
+    /// first, unfiltered, as "dist:wmoId/group/MOPY/mat/texture".
+    [[nodiscard]] std::string describeRay(const glm::vec3& origin, const glm::vec3& direction, float maxDistance) const;
 
     /**
      * Limit expensive collision/raycast queries to objects near a focus point.
@@ -429,58 +699,83 @@ public:
      */
     void updateActiveGroup(float glX, float glY, float glZ);
 
-    // Floor cache persistence (zone-specific files)
+    // The map loaded now.
     void setMapName(const std::string& name) { mapName_ = name; }
     const std::string& getMapName() const { return mapName_; }
-    bool saveFloorCache() const;  // Saves to cache/wmo_floor_<mapName>.bin
-    bool loadFloorCache();        // Loads from cache/wmo_floor_<mapName>.bin
-    size_t getFloorCacheSize() const { return precomputedFloorGrid.size(); }
-
-    // Pre-compute floor cache for all loaded WMO instances
-    void precomputeFloorCache();
 
     // Pre-decoded BLP cache: set before calling loadModel() to skip main-thread BLP decode
     void setPredecodedBLPCache(std::unordered_map<std::string, pipeline::BLPImage>* cache) { predecodedBLPCache_ = cache; }
 
-    // Normal/height pixels may be generated by terrain workers alongside the
+    // Normal map pixels may be generated by terrain workers alongside the
     // decoded diffuse textures. loadTexture() then only performs the bounded GPU
     // upload while building the WMO model on the main thread.
-    void setPredecodedNormalMapCache(
-        std::unordered_map<std::string, pipeline::BLPImage>* cache,
-        std::unordered_map<std::string, float>* variances) {
+    void setPredecodedNormalMapCache(std::unordered_map<std::string, pipeline::BLPImage>* cache) {
         predecodedNormalMapCache_ = cache;
-        predecodedNormalMapVariances_ = variances;
     }
-    static pipeline::BLPImage generateNormalHeightMapPixels(
-        const uint8_t* pixels, uint32_t width, uint32_t height, float& outVariance);
+    static pipeline::BLPImage generateNormalMapPixels(
+        const uint8_t* pixels, uint32_t width, uint32_t height);
 
-    // Defer normal/height map generation during streaming to avoid CPU stalls
+    /**
+     * Normal maps for cached textures that went without one, made off the
+     * render thread and bound into the batches already built over them.
+     *
+     * A texture is cached once for the session. One cached while normal
+     * mapping was off - every building of the first world
+     * load, which happened before the saved setting was applied - or one
+     * loaded during streaming that the terrain worker had not prepared, kept
+     * the flat map for good, and the batches built over it bound that.
+     *
+     * Called from the frame's update, outside command recording: it uploads.
+     */
+    void processNormalMapBackfill();
+
+    // Defer normal map generation during streaming to avoid CPU stalls
     void setDeferNormalMaps(bool defer) { deferNormalMaps_ = defer; }
 
 private:
+    float rtWindowLevel_ = 0.0f;  ///< setRtWindowLevel
     // WMO material UBO - matches WMOMaterial in wmo.frag.glsl
     struct WMOMaterialUBO {
         int32_t hasTexture;        // 0
         int32_t alphaTest;         // 4
-        int32_t unlit;             // 8
-        int32_t isInterior;        // 12
+        int32_t outsideLight;      // 8: a transition batch's first pass, the client's mode (BatchLight)
+        int32_t insideLight;       // 12: its second pass, or the only one
         float specularIntensity;   // 16
-        int32_t isWindow;          // 20
+        int32_t transition;        // 20: a transition batch, its two passes blended by the output alpha
         int32_t enableNormalMap;   // 24
-        int32_t enablePOM;         // 28
-        float pomScale;            // 32 (height scale)
-        int32_t pomMaxSamples;     // 36 (max ray-march steps)
-        float heightMapVariance;   // 40 (low variance = skip POM)
-        float normalMapStrength;   // 44 (0=flat, 1=full, 2=exaggerated)
-        int32_t isLava;            // 48 (1=lava/magma UV scroll)
-        float wmoAmbientR;         // 52 (interior ambient color R)
-        float wmoAmbientG;         // 56 (interior ambient color G)
-        float wmoAmbientB;         // 60 (interior ambient color B)
-        int32_t emissive;           // 64 (0 none, 1 lamp glass, 2 firelit)
-        int32_t hasVertexColors;    // 68: the group carries MOCV (MOGP flag 0x4)
-        int32_t padding1;           // 72
-        int32_t padding2;           // 76
+        float normalMapStrength;   // 28 (0=flat, 1=full, 2=exaggerated)
+        int32_t fogs;              // 32: per pass, bits 0-1 the first and 2-3 the second: 0 none, 1 the zone's, 2 the group's inside fog
+        float wmoAmbientR;         // 36 (interior ambient color R)
+        float wmoAmbientG;         // 40 (interior ambient color G)
+        float wmoAmbientB;         // 44 (interior ambient color B)
+        int32_t unifiedPath;        // 48: MOHD flag 0x2, the MapObjU* programs
+        int32_t hasVertexColors;    // 52: 0 no MOCV, 1 as the MOCV has them (MOHD 0x8), 2 as the client left them
+        int32_t shadowed;           // 56: bit 0 the first pass samples the sun's shadow map, bit 1 the second
+        int32_t program;            // 60: the pixel program (wmo_doodad_light::SurfaceProgram)
+        float alphaRef;             // 64: the alpha test's reference, 0 for none
+        float sidnR;                // 68: MOMT sidnColor where flag 0x10, else 0 (wmo_sidn.hpp)
+        float sidnG;                // 72
+        float sidnB;                // 76
     };  // 80 bytes total
+
+    /// What a group's draw pushes to wmo.frag after the model matrix:
+    /// interiorPass 1 when the group is drawn in the camera's interior pass
+    /// (wmo_doodad_light::interiorPassGroups), whose interior batches the
+    /// client fogs in the camera's colour. The vertex stage's push: the model
+    /// matrix.
+    struct WMOInstancePush {
+        glm::mat4 model{1.0f};
+    };
+    struct WMOGroupPush {
+        int32_t interiorPass = 0;
+        int32_t highlight = 0;  ///< the light's ambient added into c29
+        /// 1 for a group of a building's inside (wmo_doodad_light::
+        /// isInteriorGroup), wherever the camera is: what the traced interior
+        /// shade goes by (rtInteriorShade), so a room looks the same seen
+        /// through its door as from within.
+        int32_t interiorGroup = 0;
+        int32_t pad = 0;
+    };
 
     /**
      * WMO group GPU resources
@@ -496,14 +791,24 @@ private:
         glm::vec3 boundingBoxMax;
 
         uint32_t groupFlags = 0;
+        /// The group's own number (MOGI's index), which WMOAreaTable's rows,
+        /// the minimap's pictures and the portals go by. Not this one's place
+        /// in ModelData::groups: an empty group is not kept there.
+        uint32_t groupIndex = 0;
+        bool neverReached = false;   // pipeline::wmoGroupNeverReached
+        bool farShell = false;       // pipeline::wmoGroupFarShell
         bool allUntextured = false;  // True if ALL batches use fallback white texture (collision/placeholder group)
-        bool isLOD = false;          // Distance-only group (skip when camera is close)
 
         // Material batches (start index, count, material ID)
         struct Batch {
             uint32_t startIndex;   // First index in EBO
             uint32_t indexCount;   // Number of indices to draw
             uint8_t materialId;    // Material/texture reference
+            /// One of MOGP's first transBatchCount batches, drawn as a blend of
+            /// the outside and inside light.
+            bool transition = false;
+            /// One of the intBatchCount that follow them.
+            bool interior = false;
         };
         std::vector<Batch> batches;
 
@@ -511,7 +816,6 @@ private:
         struct MergedBatch {
             VkTexture* texture = nullptr;   // from cache, NOT owned
             VkTexture* normalHeightMap = nullptr;  // generated from diffuse, NOT owned
-            float heightMapVariance = 0.0f; // variance of height map (low = flat texture)
             VkDescriptorSet materialSet = VK_NULL_HANDLE;  // set 1
             ::VkBuffer materialUBO = VK_NULL_HANDLE;
             VmaAllocation materialUBOAlloc = VK_NULL_HANDLE;
@@ -519,33 +823,25 @@ private:
             bool alphaTest = false;
             bool unlit = false;
             bool isTransparent = false;     // blendMode >= 2
-            bool isWindow = false;          // F_SIDN or F_WINDOW material
-            bool isLava = false;            // lava/magma texture (UV scroll)
-            /// Cloth hung in the building's own mesh: where the bar is, how
-            /// far the cloth drops below it, and where it hangs.
-            ///
-            /// Stormwind's gate banners are geometry in the city WMO rather
-            /// than doodads - the material is STORMWINDBANNER01 - so the sway
-            /// a banner model gets has to be applied to the batch that draws
-            /// one. Zero drop means the batch is not cloth.
-            float clothTop = 0.0f;
-            float clothDrop = 0.0f;
-            float clothCentreX = 0.0f;
-            float clothCentreY = 0.0f;
-            // 0 = not luminous, 1 = authored lamp glass (bright), 2 = firelit
-            // from behind with a flicker (clock faces). See wmo.frag's emissive
-            // branch for how each level is shaded.
-            uint8_t emissiveLevel = 0;
+            bool transition = false;        // Batch::transition
+            bool unfogged = false;          // F_UNFOGGED (0x2), read only on a transition batch
+            bool averaged = false;          // material flag 0x20 where the client reads it: light mode 2
+            bool culled = true;             // back faces culled: MOMT flag 0x4 clear
+            VkTexture* envTexture = nullptr;  // MOMT texture_2 for MapObjEnv/EnvMetal, NOT owned
+            uint32_t surfaceKey = 0;        // the lights, fogs, shadows and program packed (WMOMaterialUBO)
+            uint32_t sidn = 0;              // MOMT sidnColor where flag 0x10 (WMOMaterialUBO)
             // For multi-draw: store index ranges
             struct DrawRange { uint32_t firstIndex; uint32_t indexCount; };
             std::vector<DrawRange> draws;
         };
         std::vector<MergedBatch> mergedBatches;
-        // Local-space center/radius for each authored lava draw range.
-        std::vector<glm::vec4> lavaLights;
 
         // Collision geometry (positions only, for floor raycasting)
         std::vector<glm::vec3> collisionVertices;
+        /// The vertices' normals, for RtScene to tell a triangle's front.
+        std::vector<glm::vec3> collisionNormals;
+        /// And their first UVs, for its alpha-keyed batches' cutouts.
+        std::vector<glm::vec2> collisionUVs;
         std::vector<uint16_t> collisionIndices;
 
         // 2D spatial grid for fast triangle lookup (built at load time).
@@ -554,12 +850,12 @@ private:
         int gridCellsX = 0;
         int gridCellsY = 0;
         glm::vec2 gridOrigin;  // XY of bounding box min
-        // cellTriangles[cellY * gridCellsX + cellX] = list of triangle start indices
-        std::vector<std::vector<uint32_t>> cellTriangles;
-
-        // Pre-classified triangle lists per cell (built at load time)
-        std::vector<std::vector<uint32_t>> cellFloorTriangles;  // abs(normal.z) >= 0.35
-        std::vector<std::vector<uint32_t>> cellWallTriangles;   // abs(normal.z) < 0.35
+        // Pre-classified triangle lists per cell (built at load time), cell
+        // cellY * gridCellsX + cellX, each a list of triangle start indices in
+        // triangle order. A cell's whole list is the two merged
+        // (forEachMerged), so it is not kept a third time.
+        CollisionCellLists cellFloorTriangles;  // abs(normal.z) >= 0.35
+        CollisionCellLists cellWallTriangles;   // abs(normal.z) < 0.35
 
         // Pre-computed per-triangle Z bounds for fast vertical reject
         struct TriBounds { float minZ; float maxZ; };
@@ -570,6 +866,14 @@ private:
 
         // Per-collision-triangle MOPY flags (indexed by collision tri index, i.e. triStart/3)
         std::vector<uint8_t> triMopyFlags;
+        /// And their MOPY material ids, for the ground a unit stands on
+        /// (ModelData::materialGroundTypes).
+        std::vector<uint8_t> triMaterials;
+        /// An interior group's vertex colours (MOCV, rgba 0..255) as the
+        /// client keeps them once loaded (wmo_doodad_light::loadedVertexColor),
+        /// one per collision vertex, for the light a unit standing on it
+        /// takes (floorAlong). Empty for the other groups.
+        std::vector<glm::u8vec4> collisionColors;
         /// True when no triangle in this group blocks: no collision hull, and
         /// nothing rendered that is not detail. Detail never blocks, so such a
         /// group is walk-through in its entirety - which is a thing to be
@@ -585,10 +889,11 @@ private:
 
 
         // Get triangle indices for a local-space XY range (for wall collision)
-        /// The triangles of one of the three cell arrays that a query box
-        /// reaches, deduplicated. The three queries below differ only in
-        /// which array they pass.
-        void gatherCellTriangles(const std::vector<std::vector<uint32_t>>& cells,
+        /// The triangles of the cell lists that a query box reaches,
+        /// deduplicated: floors, walls, or both (merged per cell into
+        /// triangle order). The three queries below differ only in which.
+        enum class CellKind : uint8_t { All, Floor, Wall };
+        void gatherCellTriangles(CellKind kind,
                                  float minX, float minY, float maxX, float maxY,
                                  std::vector<uint32_t>& out) const;
 
@@ -605,18 +910,8 @@ private:
     /**
      * Portal data for visibility culling
      */
-    struct PortalData {
-        uint16_t startVertex;
-        uint16_t vertexCount;
-        glm::vec3 normal;
-        float distance;
-    };
-
-    struct PortalRef {
-        uint16_t portalIndex;
-        uint16_t groupIndex;
-        int16_t side;
-    };
+    using PortalData = wmo_portal_walk::Portal;
+    using PortalRef = wmo_portal_walk::Ref;
 
     /**
      * Loaded WMO model data
@@ -627,6 +922,18 @@ private:
         glm::vec3 boundingBoxMin;
         glm::vec3 boundingBoxMax;
         glm::vec3 wmoAmbientColor{0.5f, 0.5f, 0.5f};  // From MOHD, used for interior lighting
+        std::vector<pipeline::WMOLight> lights;        // MOLT, for the ray traced lighting
+        /// What glows of it, for the ray traced lighting (rt_lights::glowLight):
+        /// per exterior group, its additive batches where no MOLT light sits
+        /// already (no windows, no unlit opaque ones). Gathered as its groups
+        /// load.
+        std::vector<rt_lights::GlowPatch> glows;
+        /// An interior group's glow: in its baked colours, shadows only.
+        std::vector<rt_lights::GlowPatch> bakedGlows;
+        /// The windows (MOMT 0x10): sidnColor x texture, by the window level
+        /// at draw time; animatedBatch 1 for an interior group's.
+        std::vector<rt_lights::GlowPatch> windowGlows;
+        uint32_t mohdFlags = 0;                        // MOHD flags (0x2: see floorAlong)
         bool isLowPlatform = false;
 
         // Doodad templates (M2 models placed in WMO, stored for instancing)
@@ -645,6 +952,18 @@ private:
 
         // Material flags (materialId -> flags; 0x01 = unlit)
         std::vector<uint32_t> materialFlags;
+        /// MOMT's ground type (materialId -> TerrainType id, +0x20).
+        std::vector<uint32_t> materialGroundTypes;
+
+        // MOMT's shader (materialId, the effect table's index)
+        std::vector<uint32_t> materialShaders;
+        /// MOMT sidnColor (+0x10) where the material has flag 0x10, else 0:
+        /// what its windows are lit by at night (wmo_sidn.hpp).
+        std::vector<uint32_t> materialSidn;
+
+        // MOMT's texture_2 (materialId -> texture index, ~0u for none): the
+        // map MapObjEnv and MapObjEnvMetal reflect.
+        std::vector<uint32_t> materialEnvTextureIndices;
 
         // Portal visibility data
         std::vector<PortalData> portals;
@@ -652,6 +971,34 @@ private:
         std::vector<PortalRef> portalRefs;
         // For each group: which portal refs belong to it (start index, count)
         std::vector<std::pair<uint16_t, uint16_t>> groupPortalRefs;
+        /// Every group's flags as the portal walk reads them, by the group's
+        /// own number: MOGI's, and 0x10000 from the group itself.
+        std::vector<uint32_t> portalWalkFlags;
+        /// By MODD index: the groups whose MODR lists the doodad.
+        std::vector<std::vector<uint32_t>> doodadGroups;
+        [[nodiscard]] wmo_portal_walk::Building portalWalk() const {
+            return {portalVertices, portals, portalRefs, groupPortalRefs, portalWalkFlags};
+        }
+        /// For the indoor minimap: the name its pictures are filed under,
+        /// every group as MOGI has it (by the group's own number, which the
+        /// pictures and the portals use) and the groups past each one's
+        /// portals.
+        std::string minimapBase;
+        std::vector<minimap_indoor::GroupInfo> minimapGroups;
+        std::vector<std::vector<minimap_indoor::PortalLink>> minimapLinks;
+        std::vector<std::vector<glm::vec3>> minimapPortals;
+        /// Every group as the liquid's portal walk reads it.
+        std::vector<audio::zone_ambience::WalkGroup> liquidWalk;
+        /// Per group (its own number): the LiquidType of one that is liquid
+        /// throughout, else 0.
+        std::vector<uint32_t> filledLiquid;
+        /// MOHD's WMOAreaTable WMOID.
+        uint32_t wmoId = 0;
+        // MFOG, and each group's four indices into it (0 = none)
+        std::vector<pipeline::WMOFog> fogs;
+        /// MCVP: the convex volume a transport holds its passengers in.
+        std::vector<glm::vec4> convexVolumePlanes;
+        std::vector<std::array<uint8_t, 4>> groupFogIndices;
 
         // Set once the textures and materials below have been populated, so a
         // resumed load skips straight to the groups it has left.
@@ -685,6 +1032,13 @@ private:
         float scale;
         glm::mat4 modelMatrix;
         glm::mat4 invModelMatrix;  // Cached inverse for collision
+        /// A ship riding the traced water's waves (setInstanceVisualDelta):
+        /// drawn, shadowed and traced by visualDelta * modelMatrix, its
+        /// doodads with it. Collision, bounds and every query keep
+        /// modelMatrix.
+        bool hasVisualDelta = false;
+        glm::mat4 visualDelta{1.0f};
+        [[nodiscard]] glm::mat4 drawMatrix() const { return hasVisualDelta ? visualDelta * modelMatrix : modelMatrix; }
         glm::vec3 worldBoundsMin;
         glm::vec3 worldBoundsMax;
         std::vector<std::pair<glm::vec3, glm::vec3>> worldGroupBounds;
@@ -695,6 +1049,14 @@ private:
             glm::mat4 localTransform;    // Local transform relative to WMO origin
         };
         std::vector<DoodadInfo> doodads;
+        /// Its rooms' doodads (addRoomDoodad): the M2 instance and its MODD
+        /// index, and whether it was last hidden.
+        struct RoomDoodad {
+            uint32_t m2InstanceId = 0;
+            uint32_t doodadIndex = 0;
+            bool hidden = false;
+        };
+        std::vector<RoomDoodad> roomDoodads;
 
         // A moving transport (ship hull, elevator). It keeps ordinary collision -
         // a rider gets exact deck height from getInstanceFloorHeight, but everyone
@@ -703,10 +1065,14 @@ private:
         // this deck, so a lift cycling past a bystander cannot become their ground
         // (the Undercity elevator yo-yo).
         bool isTransport = false;
+        /// MODF's name set: WMOAreaTable's NameSetID (setInstanceNameSet).
+        uint32_t nameSet = 0;
 
         /// Loaded, positioned, and not in the world right now. See
         /// setInstanceHidden.
         bool hidden = false;
+        /// The game object highlight (setInstanceHighlight).
+        bool highlighted = false;
 
         void updateModelMatrix();
     };
@@ -732,7 +1098,8 @@ private:
     /**
      * Create GPU resources for a WMO group
      */
-    bool createGroupResources(const pipeline::WMOGroup& group, GroupResources& resources, uint32_t groupFlags = 0);
+    bool createGroupResources(const pipeline::WMOGroup& group, GroupResources& resources, uint32_t groupFlags = 0,
+                              uint32_t mohdFlags = 0);
 
     /**
      * Check if group is visible in frustum
@@ -759,6 +1126,29 @@ private:
                                      const glm::mat4& modelMatrix,
                                      std::unordered_set<uint32_t>& outVisibleGroups) const;
 
+    /// The building the camera is in a room of, and what of the outside it
+    /// sees from there: the rooms (wmo_portal_walk::cameraGroups) and the
+    /// frustum through the exits in sight, none where none is.
+    struct CameraRoom {
+        size_t instance = 0;
+        std::vector<uint32_t> groups;
+        std::optional<wmo_portal_walk::Rect> outside;
+        Frustum outsideFrustum;
+    };
+    /// The client's two, the building and the transport: of each kind the one
+    /// the first face below the camera is of, where that face comes before the
+    /// ground and is a room's.
+    std::vector<CameraRoom> cameraRooms(const glm::vec3& cameraPos, const glm::mat4& viewProj) const;
+    /// The first face a mile below the camera, or to the ground if that comes
+    /// first, of a building and of a transport.
+    struct FaceBelow {
+        const WMOInstance* instance = nullptr;
+        const ModelData* model = nullptr;
+        uint32_t group = 0;
+        float distance = 0.0f;
+    };
+    std::array<FaceBelow, 2> facesBelowCamera(const glm::vec3& cameraPos, const std::optional<float>& ground) const;
+
     /**
      * Test if a portal polygon is visible from a position through a frustum
      */
@@ -773,17 +1163,19 @@ private:
     VkTexture* loadTexture(const std::string& path);
     std::unordered_map<std::string, pipeline::BLPImage>* predecodedBLPCache_ = nullptr;
     std::unordered_map<std::string, pipeline::BLPImage>* predecodedNormalMapCache_ = nullptr;
-    std::unordered_map<std::string, float>* predecodedNormalMapVariances_ = nullptr;
 
     /**
-     * Generate normal+height map from diffuse RGBA8 pixels
+     * Generate a normal map from diffuse RGBA8 pixels
      * @param pixels RGBA8 pixel data
      * @param width Texture width
      * @param height Texture height
-     * @param outVariance Receives height map variance (for POM threshold)
-     * @return Generated VkTexture (RGBA8: RGB=normal, A=height)
+     * @return Generated VkTexture (RGBA8: RGB=normal)
      */
-    std::unique_ptr<VkTexture> generateNormalHeightMap(const uint8_t* pixels, uint32_t width, uint32_t height, float& outVariance);
+    std::unique_ptr<VkTexture> generateNormalMap(const uint8_t* pixels, uint32_t width, uint32_t height);
+
+    /// Writes a batch's four material bindings into `set`; false when one of
+    /// its textures is not sampleable (the set is then left unwritten).
+    bool writeMaterialSet(VkDescriptorSet set, const GroupResources::MergedBatch& mb);
 
     /**
      * Allocate a material descriptor set from the pool
@@ -800,6 +1192,14 @@ private:
 
     void rebuildSpatialIndex();
     void gatherCandidates(const glm::vec3& queryMin, const glm::vec3& queryMax, std::vector<size_t>& outIndices) const;
+    /// Every triangle going straight from `start` to `endZ` (floorAlong and the
+    /// area queries): `onHit(instance, model, group, triStart, mopy, dist,
+    /// hitLocal)` for each face `takesFace(mopy)` lets through, of groups with
+    /// none of `groupSkip` - and with `startInBox`, only those the client asks
+    /// (game::outdoors::groupAskedAlong).
+    template <typename FaceFilter, typename OnHit>
+    void walkTrianglesAlong(const glm::vec3& start, float endZ, uint32_t groupSkip,
+                            FaceFilter&& takesFace, OnHit&& onHit, bool startInBox = false) const;
 
     // Vulkan context
     VkContext* vkCtx_ = nullptr;
@@ -821,21 +1221,42 @@ private:
     std::unordered_map<uint32_t, RtInstanceRecord> rtInstances_;  // WMO instance id ->
     uint64_t rtSyncGeneration_ = 0;
     void registerRtModel(uint32_t modelId, const ModelData& model);
+    /// ModelData::glows, from its groups' batches once they are loaded.
+    static void gatherGlows(ModelData& modelData);
     void releaseRtModel(uint32_t modelId);
 
-    // Current map name for zone-specific floor cache
+    // Current map name
     std::string mapName_;
 
     // Vulkan pipelines
     VkPipeline opaquePipeline_ = VK_NULL_HANDLE;
     VkPipeline transparentPipeline_ = VK_NULL_HANDLE;
-    VkPipeline glassPipeline_ = VK_NULL_HANDLE;      // alpha blend + depth write (windows)
     VkPipeline wireframePipeline_ = VK_NULL_HANDLE;
+    // The opaque and wireframe pipelines for the G-buffer pass.
+    VkPipeline gbufferOpaquePipeline_ = VK_NULL_HANDLE;
+    VkPipeline gbufferWireframePipeline_ = VK_NULL_HANDLE;
+    // The same with back faces culled, for every material without MOMT's
+    // two-sided flag 0x4: the client sets its cull state from it for each
+    // batch.
+    VkPipeline opaqueCulledPipeline_ = VK_NULL_HANDLE;
+    VkPipeline transparentCulledPipeline_ = VK_NULL_HANDLE;
+    VkPipeline gbufferOpaqueCulledPipeline_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
 
     // Shadow rendering (Phase 7)
     VkPipeline shadowPipeline_ = VK_NULL_HANDLE;
+    /// The alpha-keyed batches' (MOMT blend 1): shadow.frag cuts them out of
+    /// their texture as the M2 foliage pass does, where the depth-only one
+    /// cast their whole quad - a grille, a fence, a vine card.
+    VkPipeline shadowAlphaPipeline_ = VK_NULL_HANDLE;
     VkPipelineLayout shadowPipelineLayout_ = VK_NULL_HANDLE;
+    static constexpr uint32_t kShadowTexPoolFrames = 2;
+    VkDescriptorPool shadowTexPool_[kShadowTexPoolFrames] = {};
+    uint32_t shadowFrame_ = 0;
+    std::unordered_map<VkImageView, VkDescriptorSet> shadowTexSetCache_;
+    /// The shadow set (set 0) with `tex` sampled; VK_NULL_HANDLE while its
+    /// image is not there yet or the frame's sets ran out.
+    VkDescriptorSet shadowTexSet(VkTexture* tex);
     /// The set the shadow pass binds. Five separate members before,
     /// built and torn down here and in three other renderers.
     ShadowParamsSet shadowParams_;
@@ -850,12 +1271,26 @@ private:
     // Texture cache (path -> VkTexture)
     struct TextureCacheEntry {
         std::unique_ptr<VkTexture> texture;
-        std::unique_ptr<VkTexture> normalHeightMap;  // generated normal+height from diffuse
-        float heightMapVariance = 0.0f;  // variance of generated height map
+        std::unique_ptr<VkTexture> normalHeightMap;  // generated normal map from diffuse
+        bool alphaChannel = false;       // the BLP has alpha bits
         size_t approxBytes = 0;
         uint64_t lastUse = 0;
+        /// A normal map was made for it, or asked for (processNormalMapBackfill).
+        bool normalMapTried = false;
     };
     std::unordered_map<std::string, TextureCacheEntry> textureCache;
+    struct NormalMapJobResult {
+        pipeline::BLPImage pixels;
+    };
+    struct NormalMapJob {
+        std::string key;
+        uint64_t epoch = 0;
+        std::future<NormalMapJobResult> result;
+    };
+    std::vector<NormalMapJob> normalMapJobs_;
+    uint64_t textureCacheEpoch_ = 0;     // bumped whenever textureCache is emptied
+    bool normalMapBackfillScan_ = true;  // a cached texture may lack its normal map
+    uint32_t normalMapBackfilled_ = 0;   // made since the last time all were done (logged)
     size_t textureCacheBytes_ = 0;
     uint64_t textureCacheCounter_ = 0;
     size_t textureCacheBudgetBytes_ = 8192ull * 1024 * 1024;  // 8 GB default, overridden at init
@@ -885,14 +1320,13 @@ private:
 
     bool initialized_ = false;
 
-    // Normal mapping / POM settings
-    bool normalMappingEnabled_ = true;   // on by default
+    // Normal mapping settings
+    // off by default: the client has none. Atomic: the terrain workers read
+    // it to skip preparing maps nothing would use (TerrainManager).
+    std::atomic<bool> normalMappingEnabled_{false};
     bool deferNormalMaps_ = false;       // skip normal map gen during streaming
-    float normalMapStrength_ = 0.8f;     // 0.0 = flat, 1.0 = full, 2.0 = exaggerated
-    bool pomEnabled_ = true;             // on by default
-    int pomQuality_ = 1;                 // 0=Low(16), 1=Medium(32), 2=High(64)
+    float normalMapStrength_ = 0.3f;     // 0.0 = flat, 1.0 = full, 2.0 = exaggerated
     bool materialSettingsDirty_ = false; // rebuild UBOs when settings change
-    bool wmoOnlyMap_ = false;            // true for dungeon/instance WMO-only maps
 
     // Rendering state
     bool wireframeMode = false;
@@ -916,12 +1350,18 @@ private:
     /// WOWEE_WMO_CULL=1 puts portal and distance culling back, for measuring
     /// what it costs or for chasing this again.
     bool cullingEnabled_ = false;
+    /// The per-group view-frustum test, independent of the switch above and
+    /// on by default (see render()). WOWEE_WMO_FRUSTUM_CULL=0 turns it off.
+    bool frustumCullGroups_ = true;
+    std::optional<float> cameraGround_;
+    std::string lastExteriorCull_;
     float maxGroupDistance = 500.0f;
     float maxGroupDistanceSq = 250000.0f;  // maxGroupDistance^2
     float viewDistance_ = 1200.0f;
     uint32_t lastDrawCalls = 0;
     mutable uint32_t lastPortalCulledGroups = 0;
     mutable uint32_t lastDistanceCulledGroups = 0;
+    mutable uint32_t lastFrustumCulledGroups = 0;
 
     // Optional query-space culling for collision/raycast hot paths.
     CollisionFocus collisionFocus;
@@ -940,28 +1380,54 @@ private:
         std::vector<uint32_t> visibleGroups;  // group indices that passed culling
         uint32_t portalCulled = 0;
         uint32_t distanceCulled = 0;
+        uint32_t frustumCulled = 0;
     };
     std::vector<size_t> visibleInstances_;      // reused per frame
     std::vector<InstanceDrawList> drawLists_;    // reused per frame
+    /// A blended batch render(gbuffer) kept for renderBlended.
+    struct DeferredBlend {
+        const GroupResources* group = nullptr;
+        const GroupResources::MergedBatch* batch = nullptr;
+        size_t instanceIndex = 0;
+        WMOGroupPush push{};
+    };
+    std::vector<DeferredBlend> deferredBlends_;  // reused per frame
     std::unordered_set<uint32_t> portalVisibleGroupSet_; // reused per frame (portal culling scratch)
+    /// The camera's interior pass (updateInteriorPass): per instance id, a
+    /// flag per group, and the world bounds of the groups flagged.
+    /// filledGroupsLoaded().
+    bool filledGroupsLoaded_ = false;
+    std::unordered_map<uint32_t, std::vector<uint8_t>> interiorPass_;
+    std::vector<std::pair<glm::vec3, glm::vec3>> interiorPassBounds_;
+    /// The box around all of them: most of what is asked - every doodad in a
+    /// city, each time the pass changes - is outside it.
+    glm::vec3 interiorPassUnionMin_{0.0f}, interiorPassUnionMax_{-1.0f};
+    const minimap_indoor::AreaRows* areaRows_ = nullptr;
+    uint64_t interiorPassGeneration_ = 0;
+    uint64_t instanceGeneration_ = 0;
+    /// See takeChangedBounds; held to a bound when nobody takes them.
+    std::vector<std::pair<glm::vec3, glm::vec3>> changedBounds_;
+    /// The same boxes for takeStoreyChangedBounds (its own taker).
+    std::vector<std::pair<glm::vec3, glm::vec3>> storeyChangedBounds_;
+    static void appendChangedBounds(std::vector<std::pair<glm::vec3, glm::vec3>>& list,
+                                    const glm::vec3& lo, const glm::vec3& hi) {
+        if (list.size() >= 1024) {
+            list.assign(1, {glm::vec3(-1e9f), glm::vec3(1e9f)});
+            return;
+        }
+        list.emplace_back(lo, hi);
+    }
+    void noteChangedBounds(const glm::vec3& lo, const glm::vec3& hi) {
+        appendChangedBounds(changedBounds_, lo, hi);
+        appendChangedBounds(storeyChangedBounds_, lo, hi);
+    }
 
     // Collision query profiling - atomic because getFloorHeight is dispatched
     // on async threads from camera_controller while the main thread reads these.
     mutable std::atomic<double> queryTimeMs{0.0};
     mutable std::atomic<uint32_t> queryCallCount{0};
 
-    // Floor height cache - persistent precomputed grid
-    static constexpr float FLOOR_GRID_CELL_SIZE = 2.0f;  // 2 unit grid cells
-    mutable std::unordered_map<uint64_t, float> precomputedFloorGrid;  // key -> floor height
     mutable uint32_t currentFrameId = 0;
-
-    uint64_t floorGridKey(float x, float y) const {
-        int32_t ix = static_cast<int32_t>(std::floor(x / FLOOR_GRID_CELL_SIZE));
-        int32_t iy = static_cast<int32_t>(std::floor(y / FLOOR_GRID_CELL_SIZE));
-        return (static_cast<uint64_t>(static_cast<uint32_t>(ix)) << 32) |
-               static_cast<uint64_t>(static_cast<uint32_t>(iy));
-    }
-
 
     // Active WMO group tracking - reduces per-query group iteration
     struct ActiveGroupInfo {

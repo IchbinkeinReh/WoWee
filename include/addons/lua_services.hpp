@@ -10,6 +10,7 @@
 namespace wowee::core  { class Window; }
 namespace wowee::audio { class AudioCoordinator; }
 namespace wowee::game  { class ExpansionRegistry; }
+namespace wowee::rendering { class CameraController; class Camera; }
 
 namespace wowee::addons {
 
@@ -36,8 +37,9 @@ struct LuaServices {
     /// How far the ground cover is drawn - the game's Ground Clutter Radius.
     std::function<void(float)> setGroundDetailDistance;
 
-    /// Loop Music - whether a zone track runs on or stops at its end.
-    std::function<void(bool)> setZoneMusicLooping;
+    /// Loop Music, Sound_ZoneMusicNoDelay: no silence between the zone's
+    /// tracks.
+    std::function<void(bool)> setZoneMusicNoDelay;
 
     /// Which page of the main action bar is showing.
     ///
@@ -63,8 +65,14 @@ struct LuaServices {
     /// the game's Particle Density.
     std::function<void(float)> setParticleDensity;
 
-    /// How much of the weather to draw, 0 to 1 - the game's Weather Detail.
+    /// The weatherDensity setting, 0 to 3.
     std::function<void(float)> setWeatherDensity;
+
+    /// Why a client setting cannot be used on this device, or "" when it can:
+    /// the ray tracing rows where the GPU cannot run the ray traced lighting
+    /// (rendering/rt_capability.hpp). WoweeSettingList hands it to the
+    /// options panels as `unavailable`, which grey the row and say why.
+    std::function<std::string(const std::string& key)> settingUnavailable;
 
     /// Ask for the interface to be reloaded, as ReloadUI() does.
     ///
@@ -106,14 +114,14 @@ struct LuaServices {
     /// it before the switches are composed over them again.
     std::function<void()> reapplyAudioVolumes;
 
-
-    /// Play an emote's animation on the player, by emote name.
+    /// Open this client's settings window, on a named tab when one is given.
     ///
-    /// DoEmote sent the emote to the server and stopped there, so the player
-    /// stood still while everyone was told they had danced. This client's own
-    /// chat panel had always done both halves - the animation was one of the
-    /// cases handing chat over to FrameXML quietly dropped.
-    std::function<void(const std::string&)> playEmoteAnimation;
+    /// FrameXML's GameMenuFrame has Video, Sound and Interface buttons that
+    /// call ShowUIPanel on option frames the shim only creates as shells. This
+    /// is where those go instead - the settings themselves live in this
+    /// client's panel, and handing over the menu must not hide them.
+    std::function<void(const std::string&)> openSettings;
+
 
     /// Screen gamma, for the interface's own video options. Callbacks rather
     /// than a renderer pointer, to keep this header off the rendering ones.
@@ -136,18 +144,31 @@ struct LuaServices {
     /// The folder the shown map's art lives in, which is what GetMapInfo
     /// answers with and what the interface builds every tile path from.
     std::function<std::string()> getMapFileName;
+    /// GetMapInfo's height; 0 where the map has no row.
+    std::function<uint32_t()> getMapInfoHeight;
 
     struct MapLandmark {
         std::string name;
         std::string description;
         int   icon = 0;
         float x = 0.0f, y = 0.0f;   ///< [0,1] across the map being shown
+        /// The point's own flags, as AreaPOI carries them - which is how the
+        /// interface gets to ask whether a pin belongs on a battlefield's
+        /// minimap as well (minimap_blips.hpp, kPoiOnBattleMap).
+        uint32_t flags = 0;
     };
     std::function<std::vector<MapLandmark>()> getMapLandmarks;
 
     /// The zone under a point on the map, in [0,1] map space, or empty. This
     /// is what names the label under the cursor.
     std::function<std::string(float, float)> getMapZoneNameAt;
+    /// UpdateMapHighlight's eight answers for the point: name, fileName (empty
+    /// for none), texCoordX/Y, textureX/Y, scrollChildX/Y.
+    struct MapHighlightAnswer {
+        std::string name, fileName;
+        float texCoordX = 0, texCoordY = 0, textureX = 0, textureY = 0, scrollX = 0, scrollY = 0;
+    };
+    std::function<MapHighlightAnswer(float, float)> getMapHighlightAt;
     /// Drill into that zone, as clicking it does. False when there is none.
     std::function<bool(float, float)> clickMapPoint;
     /// Step out one level: zone to continent, continent to world.
@@ -172,15 +193,48 @@ struct LuaServices {
     /// Back to the zone the player is standing in, which the interface asks
     /// for every time it shows the map.
     std::function<void()> showPlayerMapZone;
-    /// The WorldMapArea id being shown, and setting the map from one. Zero
-    /// when a continent rather than a zone is shown, which is the branch the
-    /// interface takes to ask about continents instead.
-    /// Where a canonical world position falls on the map now showing, 0..1
-    /// across the image. False when it is off this map. GetPlayerMapPosition
-    /// answers in this space - FrameXML multiplies it by the map frame's width.
+    /// The WorldMapArea id being shown, and setting the map from one. Zero when
+    /// a continent rather than a zone is shown, which is the branch the
+    /// interface takes to ask about continents instead. Where a canonical
+    /// position on the player's map falls on the map now showing, 0..1 across
+    /// the image. False when it is off this map, or the map shows another.
+    /// GetPlayerMapPosition answers in this space - FrameXML multiplies it by
+    /// the map frame's width.
     std::function<bool(float, float, float, float&, float&)> mapUVForWorldPos;
+    /// The same of a place on the map given, wherever the player is.
+    std::function<bool(uint32_t, float, float, float, float&, float&)> mapUVForPlace;
+    /// The same of a position on the map showing, wherever the player is.
+    std::function<bool(float, float, float, float&, float&)> mapUVForShownPos;
+    /// The same of a wire (server) position on a map, moved by
+    /// WorldMapTransforms first as the client does - the quest POI areas.
+    std::function<bool(uint32_t, float, float, float&, float&)> mapUVForWirePos;
+    /// The shown map's row as the quest POI icon list needs it: whether there
+    /// is one, whether it is a zone or floor rather than a continent, whether
+    /// it is a dungeon floor, its WorldMapArea id, map, floor and left and
+    /// right edges.
+    struct MapPoiFrame {
+        bool valid = false;
+        bool zoneLevel = false;
+        bool dungeon = false;
+        uint32_t worldMapAreaId = 0;
+        uint32_t mapId = 0;
+        uint32_t dungeonFloor = 0;
+        float locLeft = 0.0f;
+        float locRight = 0.0f;
+    };
+    std::function<MapPoiFrame()> getMapPoiFrame;
     std::function<uint32_t()> getMapWorldAreaId;
     std::function<void(uint32_t)> setMapWorldAreaId;
+    /// The floors of the map being shown: how many levels it answers with,
+    /// which of them is showing (zero for none), and choosing one. The world
+    /// map's level dropdown, its arrows, the minimap's floor indicator and the
+    /// quest log's "open this map" all read these.
+    std::function<int()> getMapDungeonLevelCount;
+    std::function<int()> getMapDungeonLevel;
+    std::function<bool(int)> setMapDungeonLevel;
+    /// Whether the map's floors sit below a surface level, which is what the
+    /// level dropdown counts its floor names against.
+    std::function<bool()> mapDungeonUsesTerrainMap;
 
     /// The zone the player is standing in, worked out from the terrain under
     /// them and refreshed every frame.
@@ -192,6 +246,23 @@ struct LuaServices {
     /// client works this out locally for exactly that reason.
     std::function<uint32_t()> getLiveZoneId;
 
+    /// The four texts the client keeps of where the player is: GetZoneText,
+    /// GetRealZoneText, GetSubZoneText and GetMinimapZoneText, worked out as
+    /// the client does (game::zone_area). `known` is false until there is a
+    /// place to name - before the first chunk, or in an instance with no ground
+    /// - and the callers fall back to the zone id.
+    struct ZoneTexts {
+        bool known = false;
+        /// The zone and subzone ids the texts are for.
+        uint32_t zoneId = 0;
+        uint32_t subzoneId = 0;
+        std::string zone;
+        std::string realZone;
+        std::string subzone;
+        std::string minimap;
+    };
+    std::function<ZoneTexts()> getZoneTexts;
+
     /// Whether the player is standing on a world PvP objective.
     ///
     /// The *area* rather than the zone, which is why it is not derived from
@@ -202,12 +273,11 @@ struct LuaServices {
 
     /// Whether looking up drags the view down, for mouseInvertPitch.
     ///
-    /// There is deliberately no counterpart for mouseSpeed, which sits beside
-    /// it on the same panel: FrameXML never declares that slider's range -
-    /// neither the control nor OptionsSliderTemplate sets minValue or maxValue
-    /// - so the number it writes has no scale to convert from, and the camera's
-    /// own sensitivity runs 0.05 to 1. Mapping one onto the other would be a
-    /// guess about both ends.
+    /// mouseSpeed, beside it on the same panel, is the pointer's speed while
+    /// the game has the focus: core/pointer_speed, set by SetCVar directly.
+    /// The look slider next to it is cameraYawMoveSpeed, bound to the mouse
+    /// sensitivity setting in kClientCVars on the client's own 0.00125 between
+    /// its degrees and the camera's.
     /// mouseInvertPitch and gxVSync had a pair each here. Both are rows in
     /// kClientCVars now - the client has settings keys for them, which it did
     /// not when they were written, and a row costs nothing where a pair costs
@@ -239,9 +309,13 @@ struct LuaServices {
     /// to be built inside this client's own barber window, so with the panel
     /// handed over nothing had built it - these reach a version that does not
     /// depend on who is drawing.
-    std::function<bool(int selector, std::string& name, bool& isCurrent)> getBarberStyleInfo;
+    /// A barber selector's name, description (both empty for none), price
+    /// and whether it is what the player came in with.
+    std::function<bool(int selector, std::string& name, std::string& description, uint32_t& cost,
+                       bool& isCurrent)> getBarberStyleInfo;
     std::function<void(int selector, int direction)> setNextBarberStyle;
     std::function<uint32_t()> getBarberTotalCost;
+    std::function<bool()> barberCanAlterSkin;
     std::function<void()> barberReset;
     /// The Okay button. blizzard_barbershopui.xml names ApplyBarberShopStyle
     /// as an OnClick handler attribute, which is why nothing noticed it was
@@ -255,6 +329,14 @@ struct LuaServices {
     /// stubbed, answering a flat false and a flat true. Two paths to the same
     /// question, and only one of them was ever improved.
     std::function<bool()> isPlayerIndoors;
+    /// The minimap's level in use, and setting it (V458). GetZoom answers the
+    /// engine's level of the map in use - the outdoor or the indoor one - and
+    /// SetZoom sets that one and its CVar. When these are there the frame keeps
+    /// no level of its own;
+    /// minimapZoom answers -1 while there is no map.
+    std::function<int()> minimapZoom;
+    std::function<bool()> minimapIndoors;
+    std::function<void(int)> setMinimapZoom;
 
     /// Load a load-on-demand addon by name, as LoadAddOn() does.
     ///
@@ -266,8 +348,12 @@ struct LuaServices {
     /// Returns WoW's pair: loaded, and a reason when it did not. Reasons are
     /// WoW's own tokens - MISSING, DISABLED, LOAD_ON_DEMAND_ERROR.
     std::function<bool(const std::string& name, std::string& reason)> loadAddOn;
-    /// Whether a named addon has been loaded, for IsAddOnLoaded.
+    /// Whether a named addon has been loaded, and whether its files have all
+    /// run, for IsAddOnLoaded.
     std::function<bool(const std::string& name)> isAddOnLoaded;
+    std::function<bool(const std::string& name)> isAddOnFinished;
+    /// Why it would not be loaded, "" where it would, for GetAddOnInfo.
+    std::function<std::string(const std::string& name)> addOnRefusal;
 
     /// Write every loaded addon's SavedVariables out now.
     ///
@@ -288,13 +374,21 @@ struct LuaServices {
     /// addon already loaded has its functions in the Lua state and its frames
     /// on screen, and neither can be taken back out.
     std::function<void(const std::string& name, bool enabled)> setAddOnEnabled;
+    /// Whether an addon is on for this character, as GetAddOnInfo's fourth
+    /// value reads it.
+    std::function<bool(const std::string& name)> isAddOnEnabled;
 
-    /// Every icon this install carries, as paths SetTexture accepts.
+    /// Discard enable changes made since the state was last saved, as
+    /// ResetDisabledAddOns does.
+    std::function<void()> resetAddOnsEnabled;
+
+    /// Every file under Interface\Icons\ this install carries: its name with
+    /// its extension, without the folder.
     ///
-    /// The macro and guild bank pickers are grids over this list: they ask how
-    /// many there are and then for one at a time by index. Built from the asset
-    /// manifest rather than a fixed list, so an install carrying different art
-    /// offers what it actually has.
+    /// The macro and item icon lists the pickers are grids over are built from
+    /// it as the client builds them (addons/macro_icon_lists.hpp). From the
+    /// asset manifest rather than a fixed list, so an install carrying
+    /// different art offers what it actually has.
     std::function<const std::vector<std::string>&()> listIconTextures;
 
     /// Save a screenshot, as the client's own binding and /screenshot do.
@@ -302,6 +396,29 @@ struct LuaServices {
     /// Routed through the same call rather than reimplemented, so both put the
     /// file in the same place under the same name.
     std::function<void()> takeScreenshot;
+
+    /// The movement bindings ToggleAutoRun and TurnLeft/TurnRight Start/Stop.
+    ///
+    /// Held turns are kept on the camera controller beside the keys, so a
+    /// macro or a scripted walk moves the character as the keyboard does.
+    std::function<void()> toggleAutoRun;
+    std::function<void(int direction, bool held)> setBindingTurn;
+    /// JumpOrAscendStart: a press of the jump key.
+    std::function<void()> pressJump;
+    /// MoveForwardStart and the other held movement controls, by the client's
+    /// input-control bit (CameraController::kControl*).
+    std::function<void(uint32_t bit, bool held)> setBindingControl;
+    /// CameraZoomIn(yards) and CameraZoomOut(yards), as the wheel's bindings.
+    std::function<void(float yards)> cameraZoom;
+    /// The camera, for the saved views (SetView, SaveView, ResetView,
+    /// NextView, PrevView) and FlipCameraYaw; none before there is one.
+    std::function<rendering::CameraController*()> getCameraController;
+    /// The camera the world is drawn through, for what is asked of the screen.
+    std::function<const rendering::Camera*()> getCamera;
+    /// ToggleSheath: the toggle the key makes.
+    std::function<void()> toggleSheath;
+    /// InteractUnit: what right-clicking the target does.
+    std::function<void()> interactWithTarget;
 };
 
 } // namespace wowee::addons

@@ -2,18 +2,17 @@
 #include "audio/audio_engine.hpp"
 #include "audio/music_manager.hpp"
 #include "audio/footstep_manager.hpp"
-#include "audio/activity_sound_manager.hpp"
-#include "audio/mount_sound_manager.hpp"
 #include "audio/npc_voice_manager.hpp"
 #include "audio/player_voice_manager.hpp"
 #include "audio/ambient_sound_manager.hpp"
 #include "audio/ui_sound_manager.hpp"
 #include "audio/combat_sound_manager.hpp"
-#include "audio/spell_sound_manager.hpp"
-#include "audio/movement_sound_manager.hpp"
+#include "audio/screen_effect_audio.hpp"
 #include "pipeline/asset_manager.hpp"
-#include "game/zone_manager.hpp"
 #include "core/logger.hpp"
+#include "pipeline/dbc_loader.hpp"
+#include "pipeline/dbc_layout.hpp"
+#include <chrono>
 
 namespace wowee {
 namespace audio {
@@ -36,30 +35,22 @@ bool AudioCoordinator::initialize() {
     // Create all audio managers (initialized later with asset manager)
     musicManager_ = std::make_unique<MusicManager>();
     footstepManager_ = std::make_unique<FootstepManager>();
-    activitySoundManager_ = std::make_unique<ActivitySoundManager>();
-    mountSoundManager_ = std::make_unique<MountSoundManager>();
     npcVoiceManager_ = std::make_unique<NpcVoiceManager>();
     playerVoiceManager_ = std::make_unique<PlayerVoiceManager>();
     ambientSoundManager_ = std::make_unique<AmbientSoundManager>();
     uiSoundManager_ = std::make_unique<UiSoundManager>();
     combatSoundManager_ = std::make_unique<CombatSoundManager>();
-    spellSoundManager_ = std::make_unique<SpellSoundManager>();
-    movementSoundManager_ = std::make_unique<MovementSoundManager>();
 
-    LOG_INFO("AudioCoordinator initialized with ", 11, " audio managers");
+    LOG_INFO("AudioCoordinator initialized with ", 7, " audio managers");
     return true;
 }
 void AudioCoordinator::shutdown() {
     // Reset all managers first (they may reference AudioEngine)
-    movementSoundManager_.reset();
-    spellSoundManager_.reset();
     combatSoundManager_.reset();
     uiSoundManager_.reset();
     ambientSoundManager_.reset();
     playerVoiceManager_.reset();
     npcVoiceManager_.reset();
-    mountSoundManager_.reset();
-    activitySoundManager_.reset();
     footstepManager_.reset();
     musicManager_.reset();
 
@@ -72,199 +63,292 @@ void AudioCoordinator::shutdown() {
     LOG_INFO("AudioCoordinator shutdown complete");
 }
 
-void AudioCoordinator::playZoneMusic(const std::string& music) {
-    if (music.empty() || !musicManager_) return;
-    if (music.rfind("file:", 0) == 0) {
-        musicManager_->crossfadeToFile(music.substr(5));
-    } else {
-        musicManager_->crossfadeTo(music);
-    }
+void AudioCoordinator::leaveWorld() {
+    // The music channel's two tracks at once - SMSG_PLAY_MUSIC's among them,
+    // its slot (3) emptied - the script's PlayMusic over half a second, and the
+    // silence between tracks over.
+    stopMusicChannel();
+    // The ambience's channels.
+    if (ambientSoundManager_) ambientSoundManager_->stopAll();
+    // The slots the next world fills again, from its place and its screen
+    // effect.
+    musicSlots_ = {};
+    ambiencePlace_.reset();
+    worldStateRow_.reset();
+    screenEffectAmbienceId_ = 0;
+    screenEffectZoneMusicId_ = 0;
+    LOG_INFO("World unloaded: music and ambience stopped");
 }
 
-void AudioCoordinator::setZoneMusicLooping(bool loop) {
-    if (musicManager_) musicManager_->setLooping(loop);
+void AudioCoordinator::stopMusicChannel() {
+    if (musicManager_) musicManager_->stopZoneMusic(true);
+    stopScriptMusic();
+    silenceUntil_ = 0;
 }
 
-void AudioCoordinator::onOriginalSoundtrackDisabled(game::ZoneManager* zm) {
-    if (!zm || !musicManager_) return;
-    if (!musicManager_->isCurrentTrackFile()) return;
-    if (!musicManager_->isPlaying() && !musicManager_->isLoading()) return;
-    // Only act in-world with a known zone; the login screen intentionally
-    // plays a file track and is not part of the zone rotation this setting
-    // controls.
-    if (currentZoneId_ == 0) return;
+void AudioCoordinator::forgetIntroMusic() {
+    introDue_.clear();
+}
 
-    std::string music = zm->getRandomMusic(currentZoneId_);
-    if (!music.empty() && music.rfind("file:", 0) != 0) {
-        playZoneMusic(music);
-        musicSwitchCooldown_ = 6.0f;
-    } else {
-        musicManager_->stopMusic();
+void AudioCoordinator::playServerMusic(uint32_t soundId) {
+    zone_music::fillServer(musicSlots_[zone_music::kSlotServer], static_cast<int32_t>(soundId));
+}
+
+void AudioCoordinator::playScriptMusic(const std::string& path) {
+    // Nothing with Sound_EnableMusic off (10); otherwise the file replaces what
+    // the track held, looping.
+    if (!musicEnabled_ || !musicManager_) return;
+    musicManager_->stopMusic(0.0f);
+    musicManager_->playMusic(path, true, 0.0f);
+    // Only once it plays: the hold, and the zone music's two tracks falling
+    // over their own falls.
+    scriptMusic_.played(musicEnabled_, musicManager_->isPlaying());
+    if (scriptMusic_.held) musicManager_->stopZoneMusic(false);
+}
+
+void AudioCoordinator::stopScriptMusic() {
+    // The music stopped and the hold lifted.
+    if (musicManager_) musicManager_->stopMusic(500.0f);
+    scriptMusic_.stopped();
+}
+
+void AudioCoordinator::setMusicEnabled(bool enabled) {
+    if (enabled == musicEnabled_) return;
+    musicEnabled_ = enabled;
+    if (enabled) return;
+    // Off, the music stops as at the unload, SMSG_PLAY_MUSIC's slot is emptied
+    // and the script's music stops.
+    if (musicManager_) musicManager_->stopZoneMusic(true);
+    stopScriptMusic();
+    musicSlots_[zone_music::kSlotServer] = {};
+    silenceUntil_ = 0;
+}
+
+uint64_t AudioCoordinator::nowMs() const {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
+}
+
+zone_music::Context AudioCoordinator::musicContext() const {
+    zone_music::Context c;
+    c.enabled = musicEnabled_;
+    c.noDelay = musicNoDelay_;
+    c.time = musicTime_;
+    c.now = nowMs();
+    c.silenceUntil = silenceUntil_;
+    c.introDue = &introDue_;
+    return c;
+}
+
+void AudioCoordinator::setMusicSlotZoneMusic(int slot, int64_t zoneMusicId) {
+    namespace zm = zone_music;
+    if (slot < 0 || slot >= zm::kSlotCount) return;
+    // ZoneMusic.dbc: 0 ID, 2..3 SilenceIntervalMin, 4..5 SilenceIntervalMax,
+    // 6..7 Sounds - each day then night.
+    std::optional<zm::ZoneMusicRow> row;
+    if (zoneMusicId > 0 && cachedAssets_) {
+        auto dbc = cachedAssets_->loadDBCOptional("ZoneMusic.dbc");
+        const int32_t idx = dbc && dbc->isLoaded() && dbc->getFieldCount() >= 8
+                                ? dbc->findRecordById(static_cast<uint32_t>(zoneMusicId))
+                                : -1;
+        if (idx >= 0) {
+            const auto r = static_cast<uint32_t>(idx);
+            row = zm::ZoneMusicRow{{dbc->getUInt32(r, 2), dbc->getUInt32(r, 3)},
+                                   {dbc->getUInt32(r, 4), dbc->getUInt32(r, 5)},
+                                   {dbc->getInt32(r, 6), dbc->getInt32(r, 7)}};
+        }
     }
+    zm::fillZoneMusic(musicSlots_[static_cast<size_t>(slot)], row ? &*row : nullptr);
+    const zm::Channel ch = musicManager_ ? musicManager_->zoneChannel() : zm::Channel{};
+    const zm::Pick now = zm::pick(musicSlots_, ch, musicContext());
+    if (zm::zoneMusicEndsSilence(slot, zoneMusicId, row.has_value(), now, ch)) silenceUntil_ = 0;
+}
+
+void AudioCoordinator::setMusicSlotIntro(int slot, int64_t introId) {
+    namespace zm = zone_music;
+    if (slot < 0 || slot >= zm::kSlotCount) return;
+    // ZoneIntroMusicTable.dbc: 0 ID, 2 SoundID, 3 Priority, 4 MinDelayMinutes.
+    std::optional<zm::IntroRow> row;
+    if (introId > 0 && cachedAssets_) {
+        auto dbc = cachedAssets_->loadDBCOptional("ZoneIntroMusicTable.dbc");
+        const int32_t idx = dbc && dbc->isLoaded() && dbc->getFieldCount() >= 5
+                                ? dbc->findRecordById(static_cast<uint32_t>(introId))
+                                : -1;
+        if (idx >= 0) {
+            const auto r = static_cast<uint32_t>(idx);
+            row = zm::IntroRow{dbc->getInt32(r, 2), dbc->getUInt32(r, 4)};
+        }
+    }
+    zm::fillIntro(musicSlots_[static_cast<size_t>(slot)], row ? &*row : nullptr);
+}
+
+void AudioCoordinator::updateAmbience(const ZoneAudioContext& ctx) {
+    namespace za = zone_ambience;
+    namespace zm = zone_music;
+    auto* ambience = ambientSoundManager_.get();
+    auto* assets = ctx.assetManager;
+
+    // Slot 0, the place: its AreaTable rows' SoundAmbience (+0x1c) and its
+    // building's; and the music's slots 0 and 5, its ZoneMusic (+0x20) and
+    // intro (+0x24) by the same chain.
+    if (ctx.place && assets && ctx.place != ambiencePlace_) {
+        ambiencePlace_ = ctx.place;
+        const za::Place& at = *ctx.place;
+        const auto* layout = pipeline::getActiveDBCLayout() ? pipeline::getActiveDBCLayout()->getLayout("AreaTable")
+                                                            : nullptr;
+        auto areas = assets->loadDBCOptional("AreaTable.dbc");
+        const auto column = [&](const char* name) { return layout ? layout->tryField(name) : 0xFFFFFFFFu; };
+        const auto rowValue = [&](uint32_t id, uint32_t col) -> uint32_t {
+            if (id == 0 || !areas || !areas->isLoaded() || col >= areas->getFieldCount()) return 0;
+            const int32_t idx = areas->findRecordById(id);
+            return idx >= 0 ? areas->getUInt32(static_cast<uint32_t>(idx), col) : 0;
+        };
+        const auto chain = [&](uint32_t col, uint32_t building, uint32_t group) {
+            return za::placeAmbience(rowValue(at.zone, col), rowValue(at.area, col), building, group, at.indoors);
+        };
+        if (ambience) {
+            ambience->setSlotAmbience(za::kSlotPlace,
+                                      chain(column("SoundAmbience"), at.buildingAmbience, at.groupAmbience));
+        }
+        // The client fills the intro before the music.
+        setMusicSlotIntro(zm::kSlotPlaceIntro, chain(column("IntroSound"), at.buildingIntro, at.groupIntro));
+        setMusicSlotZoneMusic(zm::kSlotPlace, chain(column("ZoneMusic"), at.buildingMusic, at.groupMusic));
+        placeReverb_ = chain(column("SoundProviderPref"), at.buildingReverb, at.groupReverb);
+        placeReverbUnderwater_ =
+            chain(column("SoundProviderPrefUnderwater"), at.buildingReverbUnderwater, at.groupReverbUnderwater);
+    }
+
+    // Slot 1, the world states': WorldStateZoneSounds.dbc, 0 the world state, 1
+    // the value, 2 the area, 3 the WMOAreaTable row, 4 the intro, 5 the
+    // ZoneMusic, 6 the SoundAmbience. Its intro goes to the music's slot 6 and
+    // its ZoneMusic to its slot 1.
+    if (!worldStateSoundsLoaded_ && assets) {
+        worldStateSoundsLoaded_ = true;
+        auto dbc = assets->loadDBCOptional("WorldStateZoneSounds.dbc");
+        if (dbc && dbc->isLoaded() && dbc->getFieldCount() >= 8) {
+            for (uint32_t i = 0; i < dbc->getRecordCount(); ++i) {
+                za::WorldStateSound row;
+                row.worldState = dbc->getUInt32(i, 0);
+                row.value = dbc->getUInt32(i, 1);
+                row.area = dbc->getUInt32(i, 2);
+                row.wmoArea = dbc->getUInt32(i, 3);
+                row.intro = dbc->getUInt32(i, 4);
+                row.music = dbc->getUInt32(i, 5);
+                row.ambience = dbc->getUInt32(i, 6);
+                row.reverb = dbc->getUInt32(i, 7);
+                worldStateSounds_.push_back(row);
+            }
+        }
+    }
+    if (ambiencePlace_) {
+        const auto value = [&](uint32_t state) -> uint32_t {
+            if (!ctx.worldStates) return 0;
+            const auto it = ctx.worldStates->find(state);
+            return it != ctx.worldStates->end() ? it->second : 0;
+        };
+        const std::optional<za::WorldStateSound> row = za::worldStateRow(worldStateSounds_, *ambiencePlace_, value);
+        if (row != worldStateRow_) {
+            worldStateRow_ = row;
+            if (ambience) ambience->setSlotAmbience(za::kSlotWorldState, row ? row->ambience : 0);
+            setMusicSlotIntro(zm::kSlotWorldStateIntro, row ? int64_t{row->intro} : -1);
+            setMusicSlotZoneMusic(zm::kSlotWorldState, row ? int64_t{row->music} : -1);
+        }
+    }
+
+    // Slot 8, the weather's: the Weather.dbc row's AmbienceID (+4), where it
+    // has one, when SMSG_WEATHER names it.
+    if (ctx.weatherSerial != weatherSerialSeen_ && assets && ambience) {
+        weatherSerialSeen_ = ctx.weatherSerial;
+        int32_t sound = -1;
+        auto dbc = assets->loadDBCOptional("Weather.dbc");
+        const int32_t idx = dbc && dbc->isLoaded() && dbc->getFieldCount() > 1 ? dbc->findRecordById(ctx.weatherId)
+                                                                                : -1;
+        if (idx >= 0) sound = dbc->getInt32(static_cast<uint32_t>(idx), 1);
+        ambience->setSlotSound(za::kSlotWeather, sound > 0 ? sound : -1);
+    }
+
+    // The reverb: under liquid the place's underwater preset, else the world
+    // state's, else the place's; a row of 0 is the OFF preset.
+    if (assets) {
+        if (!soundProviderPrefsLoaded_) {
+            soundProviderPrefsLoaded_ = true;
+            soundProviderPrefs_ = assets->loadDBCOptional("SoundProviderPreferences.dbc");
+        }
+        const uint32_t reverbId = ctx.cameraLiquidType != 0 ? placeReverbUnderwater_
+                                  : worldStateRow_         ? worldStateRow_->reverb
+                                                           : placeReverb_;
+        AudioEngine::instance().setReverbPreset(
+            soundProviderPrefs_ ? soundProviderPreset(*soundProviderPrefs_, reverbId) : std::nullopt);
+    }
+
+    // Slot 9, under liquid, and slot 10, the screen effect's ambience and
+    // music.
+    if (ambience) ambience->setCameraLiquid(ctx.cameraLiquidType);
+    if (ctx.screenEffectAmbienceId != screenEffectAmbienceId_) {
+        screenEffectAmbienceId_ = ctx.screenEffectAmbienceId;
+        if (ambience) ambience->setSlotAmbience(za::kSlotScreenEffect, screenEffectAmbienceId_);
+    }
+    if (ctx.screenEffectZoneMusicId != screenEffectZoneMusicId_) {
+        screenEffectZoneMusicId_ = ctx.screenEffectZoneMusicId;
+        setMusicSlotZoneMusic(zm::kSlotScreenEffect, screenEffectZoneMusicId_);
+    }
+
+    if (!ambience) return;
+    const bool indoors = ambiencePlace_ && ambiencePlace_->indoors;
+    ambience->update(screen_effect_audio::isSoundDaytime(ctx.gameTimeHours), indoors);
+    ambience->updateLiquid(ctx.deltaTime, ctx.playerPosition, indoors, ctx.liquidQuery);
+}
+
+void AudioCoordinator::updateMusic(const ZoneAudioContext& ctx) {
+    namespace zm = zone_music;
+    if (!musicManager_) return;
+    auto& music = *musicManager_;
+    music.update(ctx.deltaTime);
+
+    // What each track's end does.
+    for (const auto& end : music.takeEndedZoneTracks()) {
+        switch (zm::onEnd(end.slot)) {
+        case zm::OnEnd::Silence: {
+            // The silence, if the slots still pick the sound.
+            const zm::Pick now = zm::pick(musicSlots_, music.zoneChannel(), musicContext());
+            silenceUntil_ = zm::silenceAfter(end.sound, end.silenceMin, end.silenceMax, now.sound, nowMs(),
+                                             static_cast<uint32_t>(musicRng_()));
+            break;
+        }
+        case zm::OnEnd::EmptyServerSlot:
+            musicSlots_[zm::kSlotServer] = {};
+            break;
+        case zm::OnEnd::IntroDelay:
+            introDue_[end.sound] = zm::introDueAfter(end.silenceMin, nowMs());
+            break;
+        case zm::OnEnd::None:
+            break;
+        }
+    }
+
+    // The channel given what the slots pick, unless it plays it.
+    const zm::Channel ch = music.zoneChannel();
+    const zm::Pick want = zm::pick(musicSlots_, ch, musicContext());
+    if (!zm::shouldStart(want, ch, scriptMusic_.held, cinematicHoldsMusic_)) return;
+    if (want.slot >= zm::kSlotCount) {
+        music.releaseZoneTrack(want.slot);
+        return;
+    }
+    music.playZoneTrack(want.sound, want.slot, zm::fadeInSeconds(ch), zm::kFadeSeconds,
+                        {want.slot, want.sound, want.silenceMin, want.silenceMax});
 }
 
 void AudioCoordinator::updateZoneAudio(const ZoneAudioContext& ctx) {
-    float deltaTime = ctx.deltaTime;
-    if (musicSwitchCooldown_ > 0.0f) {
-        musicSwitchCooldown_ = std::max(0.0f, musicSwitchCooldown_ - deltaTime);
-    }
-
-    // Resolve the spatial zone before updating ambience. Zone ambience used to
-    // run first, leaving it one zone behind and permanently on its noon default.
-    auto* zm = ctx.zoneManager;
-    const uint32_t tileZoneId = (zm && ctx.hasTile)
-        ? zm->getZoneId(ctx.tileX, ctx.tileY)
-        : 0;
-    const uint32_t serverZoneId = (zm && ctx.serverZoneId != 0)
-        ? zm->resolveAreaZoneId(ctx.serverZoneId)
-        : ctx.serverZoneId;
-    uint32_t zoneId = serverZoneId != 0 ? serverZoneId : tileZoneId;
-
-    // ── Ambient weather audio sync ──
-    if (ambientSoundManager_) {
-        bool isBlacksmith = (ctx.insideWmoId == 96048);
-
-        if (zoneId != 0) {
-            ambientSoundManager_->setZoneId(zoneId);
-        }
-        ambientSoundManager_->setGameTime(ctx.gameTimeHours);
-
-        // Map visual weather type to ambient sound weather type
-        AmbientSoundManager::WeatherType audioWeatherType = AmbientSoundManager::WeatherType::NONE;
-        if (ctx.weatherType == 1) { // RAIN
-            if (ctx.weatherIntensity < 0.33f)      audioWeatherType = AmbientSoundManager::WeatherType::RAIN_LIGHT;
-            else if (ctx.weatherIntensity < 0.66f)  audioWeatherType = AmbientSoundManager::WeatherType::RAIN_MEDIUM;
-            else                                     audioWeatherType = AmbientSoundManager::WeatherType::RAIN_HEAVY;
-        } else if (ctx.weatherType == 2) { // SNOW
-            if (ctx.weatherIntensity < 0.33f)      audioWeatherType = AmbientSoundManager::WeatherType::SNOW_LIGHT;
-            else if (ctx.weatherIntensity < 0.66f)  audioWeatherType = AmbientSoundManager::WeatherType::SNOW_MEDIUM;
-            else                                     audioWeatherType = AmbientSoundManager::WeatherType::SNOW_HEAVY;
-        }
-        ambientSoundManager_->setWeather(audioWeatherType);
-        ambientSoundManager_->update(deltaTime, ctx.cameraPosition, ctx.insideWmo, ctx.isSwimming, isBlacksmith);
-    }
-
-    // ── Zone detection and music transitions ──
-    if (!zm || !musicManager_ || !ctx.hasTile) return;
-
-    bool insideTavern = false;
-    bool insideBlacksmith = false;
-    std::string tavernMusic;
-
-    // WMO-based location overrides (taverns, blacksmiths, city zones)
-    if (ctx.insideWmo) {
-        uint32_t wmoModelId = ctx.insideWmoId;
-
-        // Stormwind WMO → force Stormwind City zone
-        if (wmoModelId == 10047) zoneId = 1519;
-
-        // Log WMO transitions
-        static uint32_t lastLoggedWmoId = 0;
-        if (wmoModelId != lastLoggedWmoId) {
-            LOG_INFO("Inside WMO model ID: ", wmoModelId);
-            lastLoggedWmoId = wmoModelId;
-        }
-
-        // Blacksmith detection (ambient forge sounds)
-        if (wmoModelId == 96048) {
-            insideBlacksmith = true;
-            LOG_INFO("Detected blacksmith WMO ", wmoModelId);
-        }
-
-        // Tavern / inn detection
-        if (wmoModelId == 191 || wmoModelId == 71414 || wmoModelId == 190 ||
-            wmoModelId == 220 || wmoModelId == 221 ||
-            wmoModelId == 5392 || wmoModelId == 5393) {
-            insideTavern = true;
-            // The first slot is our own tavern track. It falls back to the
-            // Blizzard one it replaces when the file is missing, and the
-            // original-soundtrack setting drops it the same way zone music does.
-            static const std::string tavernRemix =
-                game::ZoneManager::resolveOriginalMusicFile("TavernAllianceREMIX.mp3");
-            const bool useRemix = !tavernRemix.empty() &&
-                (!ctx.zoneManager || ctx.zoneManager->getUseOriginalSoundtrack());
-            const std::vector<std::string> tavernTracks = {
-                useRemix ? tavernRemix
-                         : std::string("Sound\\Music\\ZoneMusic\\TavernAlliance\\TavernAlliance01.mp3"),
-                "Sound\\Music\\ZoneMusic\\TavernAlliance\\TavernAlliance02.mp3",
-                "Sound\\Music\\ZoneMusic\\TavernHuman\\RA_HumanTavern1A.mp3",
-                "Sound\\Music\\ZoneMusic\\TavernHuman\\RA_HumanTavern2A.mp3",
-            };
-            static int tavernTrackIndex = 0;
-            tavernMusic = tavernTracks[tavernTrackIndex++ % tavernTracks.size()];
-            LOG_INFO("Detected tavern WMO ", wmoModelId, ", playing: ", tavernMusic);
-        }
-    }
-
-    // Tavern music transitions
-    if (insideTavern) {
-        if (!inTavern_ && !tavernMusic.empty()) {
-            inTavern_ = true;
-            LOG_INFO("Entered tavern");
-            musicManager_->playMusic(tavernMusic, true);
-            musicSwitchCooldown_ = 6.0f;
-        }
-    } else if (inTavern_) {
-        inTavern_ = false;
-        LOG_INFO("Exited tavern");
-        auto* info = zm->getZoneInfo(currentZoneId_);
-        if (info) {
-            std::string music = zm->getRandomMusic(currentZoneId_);
-            if (!music.empty()) {
-                playZoneMusic(music);
-                musicSwitchCooldown_ = 6.0f;
-            }
-        }
-    }
-
-    // Blacksmith transitions (stop music, let ambience play)
-    if (insideBlacksmith) {
-        if (!inBlacksmith_) {
-            inBlacksmith_ = true;
-            LOG_INFO("Entered blacksmith - stopping music");
-            musicManager_->stopMusic();
-        }
-    } else if (inBlacksmith_) {
-        inBlacksmith_ = false;
-        LOG_INFO("Exited blacksmith - restoring music");
-        auto* info = zm->getZoneInfo(currentZoneId_);
-        if (info) {
-            std::string music = zm->getRandomMusic(currentZoneId_);
-            if (!music.empty()) {
-                playZoneMusic(music);
-                musicSwitchCooldown_ = 6.0f;
-            }
-        }
-    }
-
-    // Normal zone transitions
-    if (!insideTavern && !insideBlacksmith && zoneId != currentZoneId_ && zoneId != 0) {
-        currentZoneId_ = zoneId;
-        auto* info = zm->getZoneInfo(zoneId);
-        if (info) {
-            currentZoneName_ = info->name;
-            LOG_INFO("Entered zone: ", info->name);
-            if (musicSwitchCooldown_ <= 0.0f) {
-                std::string music = zm->getRandomMusic(zoneId);
-                if (!music.empty()) {
-                    playZoneMusic(music);
-                    musicSwitchCooldown_ = 6.0f;
-                }
-            }
-        }
-    }
-
-    musicManager_->update(deltaTime);
-
-    // When a track finishes, pick a new random track from the current zone
-    if (!musicManager_->isPlaying() && !inTavern_ && !inBlacksmith_ &&
-        currentZoneId_ != 0 && musicSwitchCooldown_ <= 0.0f) {
-        std::string music = zm->getRandomMusic(currentZoneId_);
-        if (!music.empty()) {
-            playZoneMusic(music);
-            musicSwitchCooldown_ = 2.0f;
-        }
-    }
+    cachedAssets_ = ctx.assetManager;
+    // Behind a loading screen the client does not step the world, so its zone's
+    // music and ambience are not asked for and what the last world played goes
+    // on until the screen's end stops it.
+    if (AudioEngine::instance().isWorldSoundHeld()) return;
+    if (npcVoiceManager_) npcVoiceManager_->update();
+    musicTime_ = zone_music::timeIndex(screen_effect_audio::isSoundDaytime(ctx.gameTimeHours));
+    updateAmbience(ctx);
+    updateMusic(ctx);
 }
 
 } // namespace audio

@@ -12,7 +12,7 @@ namespace rendering {
 
 class M2Renderer;
 
-/// The glitter over a corpse that has loot for the player, as the original
+/// The glitter over a corpse that has loot for the player, as the
 /// client draws it: Particles\LootFX.m2 set on the body for as long as the
 /// server marks it lootable (UNIT_DYNFLAG_LOOTABLE, which it only sends to a
 /// player allowed to loot it) and taken off once it is emptied or gone.

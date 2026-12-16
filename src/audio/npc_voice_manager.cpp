@@ -1,12 +1,27 @@
+#include "audio/sound_names.hpp"
 #include "audio/npc_voice_manager.hpp"
 #include "audio/audio_engine.hpp"
+#include "audio/sound_distance.hpp"
+#include "audio/sound_entry.hpp"
+#include "audio/zone_music.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/dbc_loader.hpp"
 #include "core/logger.hpp"
 #include <glm/glm.hpp>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <optional>
+
 namespace wowee {
 namespace audio {
+
+namespace {
+
+using sound_entry::leafLower;
+
+}  // namespace
 
 NpcVoiceManager::NpcVoiceManager() : rng_(std::random_device{}()) {}
 
@@ -21,376 +36,163 @@ bool NpcVoiceManager::initialize(pipeline::AssetManager* assets) {
         return false;
     }
 
-    // Files are .WAV not .OGG in WotLK 3.3.5a!
-    LOG_INFO("=== Probing for NPC voice files (.wav format) ===");
-    std::vector<std::string> testPaths = {
-        "Sound\\Creature\\HumanMaleStandardNPC\\HumanMaleStandardNPCGreetings01.wav",
-        "Sound\\Creature\\HumanFemaleStandardNPC\\HumanFemaleStandardNPCGreeting01.wav",
-        "Sound\\Creature\\DwarfMaleStandardNPC\\DwarfMaleStandardNPCGreeting01.wav",
-        "Sound\\Creature\\OrcMaleStandardNPC\\OrcMaleStandardNPCGreeting01.wav",
-    };
-    for (const auto& path : testPaths) {
-        bool exists = assetManager_->fileExists(path);
-        LOG_INFO("  ", path, ": ", (exists ? "EXISTS" : "NOT FOUND"));
-    }
-    LOG_INFO("===================================");
-
-    loadVoiceSounds();
-    loadCreatureAggroSounds();
-
-    int totalSamples = 0;
-    for (const auto& [type, samples] : greetingLibrary_) totalSamples += samples.size();
-    for (const auto& [type, samples] : farewellLibrary_) totalSamples += samples.size();
-    for (const auto& [type, samples] : vendorLibrary_) totalSamples += samples.size();
-    for (const auto& [type, samples] : pissedLibrary_) totalSamples += samples.size();
-    for (const auto& [type, samples] : aggroLibrary_) totalSamples += samples.size();
-    for (const auto& [type, samples] : fleeLibrary_) totalSamples += samples.size();
-    LOG_INFO("NPC voice manager initialized (", totalSamples, " voice clips)");
+    indexSoundEntriesReach();
+    indexVoiceKits();
+    LOG_INFO("NPC voice manager initialized (", kitRows_.size(), " kits)");
     return true;
 }
 
 void NpcVoiceManager::shutdown() {
-    greetingLibrary_.clear();
-    farewellLibrary_.clear();
-    vendorLibrary_.clear();
-    pissedLibrary_.clear();
-    aggroLibrary_.clear();
-    fleeLibrary_.clear();
-    creatureAggroSoundByDisplay_.clear();
-    creatureAttackSoundByDisplay_.clear();
-    lastPlayTime_.clear();
-    lastAggroTime_.clear();
-    lastCombatVocalTime_.clear();
-    clickCount_.clear();
+    lineHandle_.clear();
+    reachByName_.clear();
+    kitIdByDisplay_.clear();
+    kitRows_.clear();
+    soundEntryRowById_.clear();
+    kitSamples_.clear();
+    kitLastFile_.clear();
     assetManager_ = nullptr;
 }
 
-void NpcVoiceManager::loadVoiceSounds() {
+// What a voice clip's own SoundEntries row asks of a 3D play. The rows name the
+// files by name, so the reach is looked up by the file the library loaded - and
+// every row NPCSounds points at names one: of the 525 rows behind its 301
+// entries, all 525 name files, 504 ask a full-volume core of 8 yards, and none
+// carries further than 45.
+void NpcVoiceManager::indexSoundEntriesReach() {
     if (!assetManager_) return;
-
-    // Helper to load voice category for a race/gender
-    auto loadCategory = [this](
-        std::unordered_map<VoiceType, std::vector<VoiceSample>>& library,
-        VoiceType type,
-        const std::string& npcType,
-        const std::string& soundType,
-        int count) {
-
-        auto& samples = library[type];
-        for (int i = 1; i <= count; ++i) {
-            std::string num = (i < 10) ? ("0" + std::to_string(i)) : std::to_string(i);
-            std::string path = "Sound\\Creature\\" + npcType + "\\" + npcType + soundType + num + ".wav";
-            VoiceSample sample;
-            if (loadSound(path, sample)) samples.push_back(std::move(sample));
+    auto dbc = assetManager_->loadDBCOptional("SoundEntries.dbc");
+    if (!dbc || !dbc->isLoaded() || dbc->getFieldCount() <= 27) return;
+    for (uint32_t i = 0; i < dbc->getRecordCount(); ++i) {
+        const float minDistance = dbc->getFloat(i, 26);
+        const float cutoff = dbc->getFloat(i, 27);
+        const float volume = dbc->getFloat(i, 24);
+        const uint32_t flags = dbc->getUInt32(i, 25);
+        for (uint32_t f = 0; f < 10; ++f) {
+            const std::string file = dbc->getString(i, 3 + f);
+            if (file.empty()) continue;
+            reachByName_.try_emplace(leafLower(file), EntryAsk{minDistance, cutoff, volume, flags});
         }
-    };
-
-    // Generic fallback voices (male only)
-    auto& genericGreet = greetingLibrary_[VoiceType::GENERIC];
-    for (const auto& path : {
-        "Sound\\Creature\\DwarfMaleStandardNPC\\DwarfMaleStandardNPCGreeting01.wav",
-        "Sound\\Creature\\GnomeMaleStandardNPC\\GnomeMaleStandardNPCGreeting01.wav",
-        "Sound\\Creature\\NightElfMaleStandardNPC\\NightElfMaleStandardNPCGreeting01.wav",
-        "Sound\\Creature\\OrcMaleStandardNPC\\OrcMaleStandardNPCGreeting01.wav",
-    }) {
-        VoiceSample sample;
-        if (loadSound(path, sample)) genericGreet.push_back(std::move(sample));
     }
-
-    // Load all race/gender combinations
-    // Human Male uses "Greetings" (plural), others use "Greeting" (singular)
-    loadCategory(greetingLibrary_, VoiceType::HUMAN_MALE, "HumanMaleStandardNPC", "Greetings", 6);
-    loadCategory(farewellLibrary_, VoiceType::HUMAN_MALE, "HumanMaleStandardNPC", "Farewell", 5);
-    loadCategory(vendorLibrary_, VoiceType::HUMAN_MALE, "HumanMaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::HUMAN_MALE, "HumanMaleStandardNPC", "Pissed", 4);
-
-    loadCategory(greetingLibrary_, VoiceType::HUMAN_FEMALE, "HumanFemaleStandardNPC", "Greeting", 5);
-    loadCategory(farewellLibrary_, VoiceType::HUMAN_FEMALE, "HumanFemaleStandardNPC", "Farewell", 5);
-    loadCategory(vendorLibrary_, VoiceType::HUMAN_FEMALE, "HumanFemaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::HUMAN_FEMALE, "HumanFemaleStandardNPC", "Pissed", 4);
-
-    loadCategory(greetingLibrary_, VoiceType::DWARF_MALE, "DwarfMaleStandardNPC", "Greeting", 6);
-    loadCategory(farewellLibrary_, VoiceType::DWARF_MALE, "DwarfMaleStandardNPC", "Farewell", 4);
-    loadCategory(vendorLibrary_, VoiceType::DWARF_MALE, "DwarfMaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::DWARF_MALE, "DwarfMaleStandardNPC", "Pissed", 4);
-
-    loadCategory(greetingLibrary_, VoiceType::GNOME_MALE, "GnomeMaleStandardNPC", "Greeting", 6);
-    loadCategory(farewellLibrary_, VoiceType::GNOME_MALE, "GnomeMaleStandardNPC", "Farewell", 5);
-    loadCategory(vendorLibrary_, VoiceType::GNOME_MALE, "GnomeMaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::GNOME_MALE, "GnomeMaleStandardNPC", "Pissed", 4);
-
-    loadCategory(greetingLibrary_, VoiceType::GNOME_FEMALE, "GnomeFemaleStandardNPC", "Greeting", 6);
-    loadCategory(farewellLibrary_, VoiceType::GNOME_FEMALE, "GnomeFemaleStandardNPC", "Farewell", 5);
-    loadCategory(vendorLibrary_, VoiceType::GNOME_FEMALE, "GnomeFemaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::GNOME_FEMALE, "GnomeFemaleStandardNPC", "Pissed", 4);
-
-    // Goblin Male
-    loadCategory(greetingLibrary_, VoiceType::GOBLIN_MALE, "GoblinMaleStandardNPC", "Greeting", 5);
-    loadCategory(farewellLibrary_, VoiceType::GOBLIN_MALE, "GoblinMaleStandardNPC", "Farewell", 5);
-    loadCategory(vendorLibrary_, VoiceType::GOBLIN_MALE, "GoblinMaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::GOBLIN_MALE, "GoblinMaleStandardNPC", "Pissed", 4);
-
-    // Goblin Female
-    loadCategory(greetingLibrary_, VoiceType::GOBLIN_FEMALE, "GoblinFemaleStandardNPC", "Greeting", 5);
-    loadCategory(farewellLibrary_, VoiceType::GOBLIN_FEMALE, "GoblinFemaleStandardNPC", "Farewell", 5);
-    loadCategory(vendorLibrary_, VoiceType::GOBLIN_FEMALE, "GoblinFemaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::GOBLIN_FEMALE, "GoblinFemaleStandardNPC", "Pissed", 4);
-
-    loadCategory(greetingLibrary_, VoiceType::NIGHTELF_MALE, "NightElfMaleStandardNPC", "Greeting", 8);
-    loadCategory(farewellLibrary_, VoiceType::NIGHTELF_MALE, "NightElfMaleStandardNPC", "Farewell", 7);
-    loadCategory(vendorLibrary_, VoiceType::NIGHTELF_MALE, "NightElfMaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::NIGHTELF_MALE, "NightElfMaleStandardNPC", "Pissed", 6);
-
-    loadCategory(greetingLibrary_, VoiceType::NIGHTELF_FEMALE, "NightElfFemaleStandardNPC", "Greeting", 6);
-    loadCategory(farewellLibrary_, VoiceType::NIGHTELF_FEMALE, "NightElfFemaleStandardNPC", "Farewell", 6);
-    loadCategory(vendorLibrary_, VoiceType::NIGHTELF_FEMALE, "NightElfFemaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::NIGHTELF_FEMALE, "NightElfFemaleStandardNPC", "Pissed", 6);
-
-    loadCategory(greetingLibrary_, VoiceType::ORC_MALE, "OrcMaleStandardNPC", "Greeting", 5);
-    loadCategory(farewellLibrary_, VoiceType::ORC_MALE, "OrcMaleStandardNPC", "Farewell", 5);
-    loadCategory(vendorLibrary_, VoiceType::ORC_MALE, "OrcMaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::ORC_MALE, "OrcMaleStandardNPC", "Pissed", 4);
-
-    loadCategory(greetingLibrary_, VoiceType::ORC_FEMALE, "OrcFemaleStandardNPC", "Greeting", 6);
-    loadCategory(farewellLibrary_, VoiceType::ORC_FEMALE, "OrcFemaleStandardNPC", "Farewell", 6);
-    loadCategory(vendorLibrary_, VoiceType::ORC_FEMALE, "OrcFemaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::ORC_FEMALE, "OrcFemaleStandardNPC", "Pissed", 6);
-
-    loadCategory(greetingLibrary_, VoiceType::TAUREN_MALE, "TaurenMaleStandardNPC", "Greeting", 5);
-    loadCategory(farewellLibrary_, VoiceType::TAUREN_MALE, "TaurenMaleStandardNPC", "Farewell", 5);
-    // Tauren Male has no Vendor/Pissed sounds in manifest
-
-    loadCategory(greetingLibrary_, VoiceType::TAUREN_FEMALE, "TaurenFemaleStandardNPC", "Greeting", 5);
-    loadCategory(farewellLibrary_, VoiceType::TAUREN_FEMALE, "TaurenFemaleStandardNPC", "Farewell", 5);
-    // Tauren Female has no Vendor/Pissed sounds in manifest
-
-    loadCategory(greetingLibrary_, VoiceType::TROLL_MALE, "TrollMaleStandardNPC", "Greeting", 6);
-    loadCategory(farewellLibrary_, VoiceType::TROLL_MALE, "TrollMaleStandardNPC", "Farewell", 6);
-    loadCategory(vendorLibrary_, VoiceType::TROLL_MALE, "TrollMaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::TROLL_MALE, "TrollMaleStandardNPC", "Pissed", 6);
-
-    loadCategory(greetingLibrary_, VoiceType::TROLL_FEMALE, "TrollFemaleStandardNPC", "Greeting", 5);
-    loadCategory(farewellLibrary_, VoiceType::TROLL_FEMALE, "TrollFemaleStandardNPC", "Farewell", 6);
-    loadCategory(vendorLibrary_, VoiceType::TROLL_FEMALE, "TrollFemaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::TROLL_FEMALE, "TrollFemaleStandardNPC", "Pissed", 5);
-
-    loadCategory(greetingLibrary_, VoiceType::UNDEAD_MALE, "UndeadMaleStandardNPC", "Greeting", 6);
-    loadCategory(farewellLibrary_, VoiceType::UNDEAD_MALE, "UndeadMaleStandardNPC", "Farewell", 6);
-    loadCategory(vendorLibrary_, VoiceType::UNDEAD_MALE, "UndeadMaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::UNDEAD_MALE, "UndeadMaleStandardNPC", "Pissed", 6);
-
-    loadCategory(greetingLibrary_, VoiceType::UNDEAD_FEMALE, "UndeadFemaleStandardNPC", "Greeting", 6);
-    loadCategory(farewellLibrary_, VoiceType::UNDEAD_FEMALE, "UndeadFemaleStandardNPC", "Farewell", 6);
-    loadCategory(vendorLibrary_, VoiceType::UNDEAD_FEMALE, "UndeadFemaleStandardNPC", "Vendor", 2);
-    loadCategory(pissedLibrary_, VoiceType::UNDEAD_FEMALE, "UndeadFemaleStandardNPC", "Pissed", 6);
-
-    // Blood Elf Male (TBC+ NPCBloodElfMaleStandard, sparse numbering up to 12)
-    loadCategory(greetingLibrary_, VoiceType::BLOODELF_MALE, "NPCBloodElfMaleStandard", "Greeting", 12);
-    loadCategory(farewellLibrary_, VoiceType::BLOODELF_MALE, "NPCBloodElfMaleStandard", "Farewell", 12);
-    loadCategory(vendorLibrary_, VoiceType::BLOODELF_MALE, "NPCBloodElfMaleStandard", "Vendor", 6);
-    loadCategory(pissedLibrary_, VoiceType::BLOODELF_MALE, "NPCBloodElfMaleStandard", "Pissed", 10);
-
-    // Blood Elf Female
-    loadCategory(greetingLibrary_, VoiceType::BLOODELF_FEMALE, "NPCBloodElfFemaleStandard", "Greeting", 12);
-    loadCategory(farewellLibrary_, VoiceType::BLOODELF_FEMALE, "NPCBloodElfFemaleStandard", "Farewell", 12);
-    loadCategory(vendorLibrary_, VoiceType::BLOODELF_FEMALE, "NPCBloodElfFemaleStandard", "Vendor", 6);
-    loadCategory(pissedLibrary_, VoiceType::BLOODELF_FEMALE, "NPCBloodElfFemaleStandard", "Pissed", 10);
-
-    // Draenei Male
-    loadCategory(greetingLibrary_, VoiceType::DRAENEI_MALE, "NPCDraeneiMaleStandard", "Greeting", 12);
-    loadCategory(farewellLibrary_, VoiceType::DRAENEI_MALE, "NPCDraeneiMaleStandard", "Farewell", 12);
-    loadCategory(vendorLibrary_, VoiceType::DRAENEI_MALE, "NPCDraeneiMaleStandard", "Vendor", 6);
-    loadCategory(pissedLibrary_, VoiceType::DRAENEI_MALE, "NPCDraeneiMaleStandard", "Pissed", 10);
-
-    // Draenei Female
-    loadCategory(greetingLibrary_, VoiceType::DRAENEI_FEMALE, "NPCDraeneiFemaleStandard", "Greeting", 12);
-    loadCategory(farewellLibrary_, VoiceType::DRAENEI_FEMALE, "NPCDraeneiFemaleStandard", "Farewell", 12);
-    loadCategory(vendorLibrary_, VoiceType::DRAENEI_FEMALE, "NPCDraeneiFemaleStandard", "Vendor", 6);
-    loadCategory(pissedLibrary_, VoiceType::DRAENEI_FEMALE, "NPCDraeneiFemaleStandard", "Pissed", 10);
-
-    // Load combat sounds from Character vocal files
-    // These use a different path structure: Sound\Character\{Race}\{Race}Vocal{Gender}\{Race}{Gender}{Sound}.wav
-    auto loadCombatCategory = [this](
-        std::unordered_map<VoiceType, std::vector<VoiceSample>>& library,
-        VoiceType type,
-        const std::string& raceFolder,
-        const std::string& raceGender,
-        const std::string& soundType,
-        int count) {
-
-        auto& samples = library[type];
-        for (int i = 1; i <= count; ++i) {
-            std::string num = (i < 10) ? ("0" + std::to_string(i)) : std::to_string(i);
-            std::string path = "Sound\\Character\\" + raceFolder + "\\" + raceFolder + "Vocal" +
-                               (raceGender.find("Male") != std::string::npos ? "Male" : "Female") +
-                               "\\" + raceGender + soundType + num + ".wav";
-            VoiceSample sample;
-            if (loadSound(path, sample)) samples.push_back(std::move(sample));
-        }
-    };
-
-    // Human combat sounds
-    loadCombatCategory(aggroLibrary_, VoiceType::HUMAN_MALE, "Human", "HumanMale", "AttackMyTarget", 2);
-    loadCombatCategory(fleeLibrary_, VoiceType::HUMAN_MALE, "Human", "HumanMale", "Flee", 2);
-
-    loadCombatCategory(aggroLibrary_, VoiceType::HUMAN_FEMALE, "Human", "HumanFemale", "AttackMyTarget", 2);
-    loadCombatCategory(fleeLibrary_, VoiceType::HUMAN_FEMALE, "Human", "HumanFemale", "Flee", 2);
-
-    // Dwarf combat sounds
-    loadCombatCategory(aggroLibrary_, VoiceType::DWARF_MALE, "Dwarf", "DwarfMale", "AttackMyTarget", 3);
-    loadCombatCategory(fleeLibrary_, VoiceType::DWARF_MALE, "Dwarf", "DwarfMale", "Flee", 2);
-
-    // Gnome combat sounds
-    loadCombatCategory(aggroLibrary_, VoiceType::GNOME_MALE, "Gnome", "GnomeMale", "AttackMyTarget", 2);
-    loadCombatCategory(fleeLibrary_, VoiceType::GNOME_MALE, "Gnome", "GnomeMale", "Flee", 2);
-
-    loadCombatCategory(aggroLibrary_, VoiceType::GNOME_FEMALE, "Gnome", "GnomeFemale", "AttackMyTarget", 2);
-    loadCombatCategory(fleeLibrary_, VoiceType::GNOME_FEMALE, "Gnome", "GnomeFemale", "Flee", 2);
-
-    // Night Elf combat sounds
-    loadCombatCategory(aggroLibrary_, VoiceType::NIGHTELF_MALE, "NightElf", "NightElfMale", "AttackMyTarget", 2);
-    loadCombatCategory(fleeLibrary_, VoiceType::NIGHTELF_MALE, "NightElf", "NightElfMale", "Flee", 2);
-
-    loadCombatCategory(aggroLibrary_, VoiceType::NIGHTELF_FEMALE, "NightElf", "NightElfFemale", "AttackMyTarget", 3);
-    loadCombatCategory(fleeLibrary_, VoiceType::NIGHTELF_FEMALE, "NightElf", "NightElfFemale", "Flee", 2);
-
-    // Orc combat sounds
-    loadCombatCategory(aggroLibrary_, VoiceType::ORC_MALE, "Orc", "OrcMale", "AttackMyTarget", 3);
-    loadCombatCategory(fleeLibrary_, VoiceType::ORC_MALE, "Orc", "OrcMale", "Flee", 2);
-
-    loadCombatCategory(aggroLibrary_, VoiceType::ORC_FEMALE, "Orc", "OrcFemale", "AttackMyTarget", 3);
-    loadCombatCategory(fleeLibrary_, VoiceType::ORC_FEMALE, "Orc", "OrcFemale", "Flee", 2);
-
-    // Undead combat sounds (Scourge folder)
-    loadCombatCategory(aggroLibrary_, VoiceType::UNDEAD_MALE, "Scourge", "UndeadMale", "AttackMyTarget", 2);
-    loadCombatCategory(fleeLibrary_, VoiceType::UNDEAD_MALE, "Scourge", "UndeadMale", "Flee", 2);
-
-    loadCombatCategory(aggroLibrary_, VoiceType::UNDEAD_FEMALE, "Scourge", "UndeadFemale", "AttackMyTarget", 2);
-    loadCombatCategory(fleeLibrary_, VoiceType::UNDEAD_FEMALE, "Scourge", "UndeadFemale", "Flee", 2);
-
-    // Tauren combat sounds
-    loadCombatCategory(aggroLibrary_, VoiceType::TAUREN_MALE, "Tauren", "TaurenMale", "AttackMyTarget", 3);
-    loadCombatCategory(fleeLibrary_, VoiceType::TAUREN_MALE, "Tauren", "TaurenMale", "Flee", 2);
-
-    loadCombatCategory(aggroLibrary_, VoiceType::TAUREN_FEMALE, "Tauren", "TaurenFemale", "AttackMyTarget", 3);
-    loadCombatCategory(fleeLibrary_, VoiceType::TAUREN_FEMALE, "Tauren", "TaurenFemale", "Flee", 2);
-
-    // Troll combat sounds
-    loadCombatCategory(aggroLibrary_, VoiceType::TROLL_MALE, "Troll", "TrollMale", "AttackMyTarget", 3);
-    loadCombatCategory(fleeLibrary_, VoiceType::TROLL_MALE, "Troll", "TrollMale", "Flee", 2);
-
-    loadCombatCategory(aggroLibrary_, VoiceType::TROLL_FEMALE, "Troll", "TrollFemale", "AttackMyTarget", 3);
-    loadCombatCategory(fleeLibrary_, VoiceType::TROLL_FEMALE, "Troll", "TrollFemale", "Flee", 2);
-
-    // Blood Elf and Draenei combat sounds (flat folder structure, no VocalMale/Female subfolder)
-    auto loadCombatFlat = [this](
-        std::unordered_map<VoiceType, std::vector<VoiceSample>>& library,
-        VoiceType type,
-        const std::string& raceFolder,
-        const std::string& raceGender,
-        const std::string& soundType,
-        int count) {
-
-        auto& samples = library[type];
-        for (int i = 1; i <= count; ++i) {
-            std::string num = (i < 10) ? ("0" + std::to_string(i)) : std::to_string(i);
-            std::string path = "Sound\\Character\\" + raceFolder + "\\" + raceGender + soundType + num + ".wav";
-            VoiceSample sample;
-            if (loadSound(path, sample)) samples.push_back(std::move(sample));
-        }
-    };
-
-    // Blood Elf combat sounds
-    loadCombatFlat(aggroLibrary_, VoiceType::BLOODELF_MALE, "BloodElf", "BloodElfMale", "AttackMyTarget", 3);
-    loadCombatFlat(fleeLibrary_, VoiceType::BLOODELF_MALE, "BloodElf", "BloodElfMale", "Flee", 3);
-
-    loadCombatFlat(aggroLibrary_, VoiceType::BLOODELF_FEMALE, "BloodElf", "BloodElfFemale", "AttackMyTarget", 3);
-    loadCombatFlat(fleeLibrary_, VoiceType::BLOODELF_FEMALE, "BloodElf", "BloodElfFemale", "Flee", 3);
-
-    // Draenei combat sounds
-    loadCombatFlat(aggroLibrary_, VoiceType::DRAENEI_MALE, "Draenei", "DraeneiMale", "AttackMyTarget", 3);
-    loadCombatFlat(fleeLibrary_, VoiceType::DRAENEI_MALE, "Draenei", "DraeneiMale", "Flee", 3);
-
-    loadCombatFlat(aggroLibrary_, VoiceType::DRAENEI_FEMALE, "Draenei", "DraeneiFemale", "AttackMyTarget", 3);
-    loadCombatFlat(fleeLibrary_, VoiceType::DRAENEI_FEMALE, "Draenei", "DraeneiFemale", "Flee", 3);
 }
 
-void NpcVoiceManager::loadCreatureAggroSounds() {
+// Which voice kit a unit's display names.
+//
+// CreatureDisplayInfo.dbc column 12 (stride 0x40, 16 columns) names an NPCSounds
+// row: 10508 of its 24262 rows carry a value there, every one of them inside the
+// id range NPCSounds keys by (33..336, exact), and no other table in the client's
+// own data takes that id space. NPCSounds' row is five dwords - the id, three
+// SoundEntries rows, and a fifth column that is 0 in all 301 rows. Read against
+// CreatureDisplayInfoExtra's DisplayRaceID and DisplaySexID, the kit agrees with
+// what the model looks like 7913 times and differs 2033: a gnome model asks the
+// Dwarf kit, a blood elf model the NightElf kit, a troll model the Tauren kit.
+// So the kit follows the voice the unit is given, not the body it has, and a
+// race/sex guess picks a different line than the row does for one display in five.
+//
+// The three columns are, by what the kits they name go on to play: 1 the line on
+// the interaction (a greeting for most kits, a vendor's own for the 87 rows whose
+// kit is a vendor's, an attack cry for a few), 2 the farewell, 3 the irritated
+// answer. Established from the file names those SoundEntries rows carry, not from
+// client code - the routine that reads column 12 was not found, and the loader of
+// NPCSounds (asserting 5 columns and a 0x14 row size, which is this table's
+// shape) is reached only through a table of function pointers that does not
+// say which. What is read here is the data's own agreement, twice over.
+void NpcVoiceManager::indexVoiceKits() {
     if (!assetManager_) return;
 
-    auto displayDbc = assetManager_->loadDBC("CreatureDisplayInfo.dbc");
-    auto modelDbc = assetManager_->loadDBC("CreatureModelData.dbc");
-    auto soundDbc = assetManager_->loadDBC("CreatureSoundData.dbc");
-    if (!displayDbc || !displayDbc->isLoaded() ||
-        !modelDbc || !modelDbc->isLoaded() ||
-        !soundDbc || !soundDbc->isLoaded()) {
-        LOG_WARNING("NPC voice: creature aggro DBC data unavailable");
-        return;
-    }
-
-    // Fixed-skin creature models (including the Defias HumanThief model) keep
-    // their sound set on CreatureModelData, while customizable displays can
-    // override it directly in CreatureDisplayInfo. These fields are stable in
-    // Classic, TBC, and WotLK.
-    std::unordered_map<uint32_t, uint32_t> soundSetByModel;
-    for (uint32_t row = 0; row < modelDbc->getRecordCount(); ++row) {
-        const uint32_t modelId = modelDbc->getUInt32(row, 0);
-        const uint32_t creatureSoundId = modelDbc->getUInt32(row, 13);
-        if (modelId != 0 && creatureSoundId != 0)
-            soundSetByModel[modelId] = creatureSoundId;
-    }
-
-    for (uint32_t row = 0; row < displayDbc->getRecordCount(); ++row) {
-        const uint32_t displayId = displayDbc->getUInt32(row, 0);
-        const uint32_t modelId = displayDbc->getUInt32(row, 1);
-        uint32_t creatureSoundId = displayDbc->getUInt32(row, 2);
-        if (creatureSoundId == 0) {
-            auto modelSound = soundSetByModel.find(modelId);
-            if (modelSound != soundSetByModel.end())
-                creatureSoundId = modelSound->second;
+    // Older expansions' CreatureDisplayInfo has no column 12 at all, which is
+    // why the field count is asked before the column is.
+    if (auto cd = assetManager_->loadDBCOptional("CreatureDisplayInfo.dbc");
+        cd && cd->isLoaded() && cd->getFieldCount() > 12) {
+        for (uint32_t i = 0; i < cd->getRecordCount(); ++i) {
+            if (const uint32_t kitId = cd->getUInt32(i, 12); kitId != 0)
+                kitIdByDisplay_.try_emplace(cd->getUInt32(i, 0), kitId);
         }
-        if (displayId == 0 || creatureSoundId == 0) continue;
-
-        const int32_t soundRow = soundDbc->findRecordById(creatureSoundId);
-        if (soundRow < 0) continue;
-        const uint32_t soundDataRow = static_cast<uint32_t>(soundRow);
-        const uint32_t attackSoundId = soundDbc->getUInt32(soundDataRow, 1);
-        const uint32_t aggroSoundId = soundDbc->getUInt32(soundDataRow, 10);
-        if (attackSoundId != 0)
-            creatureAttackSoundByDisplay_[displayId] = attackSoundId;
-        if (aggroSoundId != 0)
-            creatureAggroSoundByDisplay_[displayId] = aggroSoundId;
     }
 
-    LOG_INFO("NPC voice: loaded ", creatureAggroSoundByDisplay_.size(),
-             " model-specific aggro sounds and ",
-             creatureAttackSoundByDisplay_.size(), " combat vocal banks");
+    if (auto ns = assetManager_->loadDBCOptional("NPCSounds.dbc");
+        ns && ns->isLoaded() && ns->getFieldCount() >= 4) {
+        for (uint32_t i = 0; i < ns->getRecordCount(); ++i) {
+            kitRows_.try_emplace(ns->getUInt32(i, 0),
+                                 std::array<uint32_t, 3>{ns->getUInt32(i, 1), ns->getUInt32(i, 2),
+                                                         ns->getUInt32(i, 3)});
+        }
+    }
+
+    // Kit rows are asked by id, and SoundEntries is keyed by an id that is not
+    // its row number - 12941 rows, so a scan per click is not the answer.
+    if (auto se = assetManager_->loadDBCOptional("SoundEntries.dbc"); se && se->isLoaded()) {
+        for (uint32_t i = 0; i < se->getRecordCount(); ++i)
+            soundEntryRowById_.try_emplace(se->getUInt32(i, 0), i);
+    }
 }
 
-bool NpcVoiceManager::playSoundEntry(uint32_t soundId, const glm::vec3& position) {
-    if (!assetManager_ || !AudioEngine::instance().isInitialized() || soundId == 0)
-        return false;
+std::pair<const std::vector<VoiceSample>*, int32_t*> NpcVoiceManager::kitSlot(uint32_t displayId, size_t slot) {
+    if (!assetManager_ || slot >= 3) return {};
 
-    auto dbc = assetManager_->loadDBC("SoundEntries.dbc");
-    if (!dbc || !dbc->isLoaded()) return false;
-    const int32_t rowIndex = dbc->findRecordById(soundId);
-    if (rowIndex < 0) return false;
+    const auto display = kitIdByDisplay_.find(displayId);
+    if (display == kitIdByDisplay_.end()) return {};
+    const uint32_t kitId = display->second;
 
-    const uint32_t row = static_cast<uint32_t>(rowIndex);
-    const std::string directory = dbc->getString(row, 23);
-    std::vector<std::string> paths;
-    for (uint32_t field = 3; field <= 12; ++field) {
-        const std::string filename = dbc->getString(row, field);
-        if (filename.empty()) continue;
-        std::string path = directory.empty() ? filename : directory + "\\" + filename;
-        if (assetManager_->fileExists(path)) paths.push_back(std::move(path));
+    // Read once per kit, however many units share the display - all three of
+    // its slots at once, so the greeting asked first does not leave the
+    // farewell and the irritated line cached empty. A slot with no clip in it
+    // stays empty, so it is not gone looking for again per click.
+    auto loaded = kitSamples_.find(kitId);
+    if (loaded == kitSamples_.end()) {
+        const auto row = kitRows_.find(kitId);
+        auto se = assetManager_->loadDBCOptional("SoundEntries.dbc");
+        const bool rowsHere = row != kitRows_.end() && se && se->isLoaded() && se->getFieldCount() > 23;
+        // Streaming mode: a kit whose clips are still on the server is not
+        // waited for (a frozen frame at a click); this line is not spoken and
+        // the next ask reads on (pipeline/no_wait_reads.hpp).
+        if (rowsHere) {
+            std::vector<std::string> paths;
+            for (size_t k = 0; k < 3; ++k) {
+                if (row->second[k] == 0) continue;
+                const auto entry = soundEntryRowById_.find(row->second[k]);
+                if (entry == soundEntryRowById_.end()) continue;
+                const std::string directory = se->getString(entry->second, 23);
+                for (uint32_t f = 0; f < 10; ++f) {
+                    const std::string file = se->getString(entry->second, 3 + f);
+                    if (file.empty()) continue;
+                    const std::string path = sound_entry::filePath(directory, file);
+                    if (assetManager_->fileExists(path)) paths.push_back(path);
+                }
+            }
+            if (!reads_.ready(paths, [this](const std::string& p) { return assetManager_->readFile(p); }))
+                return {};
+        }
+        loaded = kitSamples_.try_emplace(kitId).first;
+        kitLastFile_[kitId].fill(-1);
+        if (rowsHere) {
+            for (size_t k = 0; k < 3; ++k) {
+                if (row->second[k] == 0) continue;
+                const auto entry = soundEntryRowById_.find(row->second[k]);
+                if (entry == soundEntryRowById_.end()) continue;
+                // Columns 3..12 name the files, column 23 their folder
+                // (sound_entry::filePath).
+                const std::string directory = se->getString(entry->second, 23);
+                for (uint32_t f = 0; f < 10; ++f) {
+                    const std::string file = se->getString(entry->second, 3 + f);
+                    if (file.empty()) continue;
+                    const std::string path = sound_entry::filePath(directory, file);
+                    VoiceSample sample;
+                    if (!loadSound(path, sample)) {
+                        LOG_DEBUG("NPC voice kit ", kitId, " slot ", k, ": no file ", path);
+                        continue;
+                    }
+                    LOG_DEBUG("NPC voice kit ", kitId, " slot ", k, ": ", path);
+                    sample.frequency = se->getUInt32(entry->second, 13 + f);
+                    loaded->second[k].push_back(std::move(sample));
+                }
+            }
+        }
+        LOG_INFO("NPC voice kit ", kitId, ": ", loaded->second[0].size(), " greeting, ",
+                 loaded->second[1].size(), " farewell, ", loaded->second[2].size(), " irritated clips");
     }
-    if (paths.empty()) return false;
-
-    std::uniform_int_distribution<size_t> choice(0, paths.size() - 1);
-    std::uniform_real_distribution<float> pitch(0.98f, 1.02f);
-    return AudioEngine::instance().playSound3D(
-        paths[choice(rng_)], position, volumeScale_, pitch(rng_), 60.0f);
+    auto& samples = loaded->second[slot];
+    if (samples.empty()) return {};
+    return {&samples, &kitLastFile_[kitId][slot]};
 }
 
 bool NpcVoiceManager::loadSound(const std::string& path, VoiceSample& sample) {
@@ -399,9 +201,21 @@ bool NpcVoiceManager::loadSound(const std::string& path, VoiceSample& sample) {
     if (!assetManager_->fileExists(path)) {
         return false;
     }
+    // Read by kitSlot's ready() (held there; a path asked twice in a kit is
+    // read again).
+    sample.data = reads_.take(path);
+    if (sample.data.empty()) sample.data = assetManager_->readFile(path);
 
     sample.path = path;
-    sample.data = assetManager_->readFile(path);
+    // The reach the SoundEntries row naming this file asks for, when a row
+    // names it. One that no row names keeps the reach these plays had anyway.
+    if (const auto it = reachByName_.find(leafLower(path)); it != reachByName_.end()) {
+        sample.minDistance = it->second.minDistance;
+        sample.cutoff = it->second.cutoff;
+        sample.volume = it->second.volume;
+        sample.flags = it->second.flags;
+    }
+    sound_names::note(sample.data, path);
 
     if (sample.data.empty()) {
         LOG_WARNING("NPC voice: Failed to load sound data from ", path);
@@ -411,135 +225,152 @@ bool NpcVoiceManager::loadSound(const std::string& path, VoiceSample& sample) {
     return true;
 }
 
-void NpcVoiceManager::playSound(uint64_t npcGuid, VoiceType voiceType, SoundCategory category, const glm::vec3& position) {
-    if (!AudioEngine::instance().isInitialized()) {
-        return;
+bool NpcVoiceManager::playSound(uint64_t npcGuid, uint32_t displayId, size_t slot, int32_t variant,
+                                const glm::vec3& position) {
+    if (!AudioEngine::instance().isInitialized()) return false;
+    // Most displays name no kit (13754 of CreatureDisplayInfo's 24262 rows), and
+    // those units say nothing: the client answers -1 where the row or its first
+    // line is missing, the client refuses where the row is.
+    const auto kit = kitSlot(displayId, slot);
+    if (kit.first == nullptr) {
+        // A kit the display names that is not read yet (its clips still on
+        // the streaming server): the line waits for it a moment (update())
+        // instead of the first click on a new NPC saying nothing (T456).
+        if (const auto d = kitIdByDisplay_.find(displayId);
+            d != kitIdByDisplay_.end() && kitSamples_.find(d->second) == kitSamples_.end() && variant < 0) {
+            pending_ = PendingLine{npcGuid, displayId, slot, position,
+                                   std::chrono::steady_clock::now() + kPendingWindow, true};
+            return false;
+        }
+        static int toldNone = 0;
+        if (toldNone < 20) {
+            ++toldNone;
+            LOG_INFO("NPC voice: nothing for display ", displayId, " slot ", slot,
+                     kitIdByDisplay_.count(displayId) ? " (kit without a clip here, or still read)" : " (no kit)");
+        }
+        return false;
     }
-
-    // Check cooldown (except for pissed and combat sounds which override cooldown)
-    auto now = std::chrono::steady_clock::now();
-    if (category != SoundCategory::PISSED && category != SoundCategory::AGGRO && category != SoundCategory::FLEE) {
-        auto it = lastPlayTime_.find(npcGuid);
-        if (it != lastPlayTime_.end()) {
-            float elapsed = std::chrono::duration<float>(now - it->second).count();
-            if (elapsed < GREETING_COOLDOWN) {
-                return;
-            }
+    const auto& clips = *kit.first;
+    size_t chosen = 0;
+    if (variant >= 0) {
+        if (static_cast<size_t>(variant) >= clips.size()) return false;
+        chosen = static_cast<size_t>(variant);
+    } else {
+        // By the rows' weights, not the file given last while another has
+        // weight (the SoundEntries record's +0x44).
+        std::vector<uint32_t> frequency;
+        frequency.reserve(clips.size());
+        for (const auto& candidate : clips) frequency.push_back(candidate.frequency);
+        std::optional<size_t> lastFile;
+        if (kit.second != nullptr && *kit.second >= 0) lastFile = static_cast<size_t>(*kit.second);
+        const uint32_t roll = std::uniform_int_distribution<uint32_t>(0, UINT32_MAX)(rng_);
+        if (const auto picked = zone_music::pickFile(frequency, lastFile, roll); picked.has_value()) {
+            chosen = *picked;
+            if (kit.second != nullptr) *kit.second = static_cast<int32_t>(chosen);
+        } else {
+            chosen = std::uniform_int_distribution<size_t>(0, clips.size() - 1)(rng_);
         }
     }
+    const VoiceSample* sample = &clips[chosen];
 
-    // Select library based on category
-    std::unordered_map<VoiceType, std::vector<VoiceSample>>* library = nullptr;
-    switch (category) {
-        case SoundCategory::GREETING: library = &greetingLibrary_; break;
-        case SoundCategory::FAREWELL: library = &farewellLibrary_; break;
-        case SoundCategory::VENDOR: library = &vendorLibrary_; break;
-        case SoundCategory::PISSED: library = &pissedLibrary_; break;
-        case SoundCategory::AGGRO: library = &aggroLibrary_; break;
-        case SoundCategory::FLEE: library = &fleeLibrary_; break;
-    }
+    // Play sound at the reach the clip's own row asks for. A voice line is a
+    // sound of the few yards round the unit saying it: 8 yards at full volume
+    // inside a 45-yard carry for every row behind NPCSounds, where this asked
+    // for 60 and never named a core at all. A clip no row names keeps the 60,
+    // rather than the wider reach the helper assumes of a row that named none.
+    float minDistance = 1.0f, maxDistance = 60.0f;
+    if (sample->cutoff > 0.0f)
+        sound_distance::entryDistance(sample->minDistance, sample->cutoff, minDistance, maxDistance);
+    // Whether the line swings in pitch or in volume at all is the row's to say,
+    // not ours, and what a swing costs is the same for every play of a row
+    // (audio/sound_entry.hpp). Of the 12941 rows 126 ask for a pitch and 7 of
+    // those also for a volume, and of the 527 these kits reach **none asks
+    // either** - which is why the pitch jitter this used to put on every line,
+    // 0.98-1.02, was its own invention and not the client's: it made the same clip
+    // sound different from one click to the next. A voice line plays at the pitch
+    // it was recorded at.
+    std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+    const float pitch = sound_entry::pitchForFlags(sample->flags, unit(rng_));
+    const float volume = sound_entry::volumeForFlags(sample->flags, sample->volume * volumeScale_, unit(rng_));
 
-    // Find voice samples for this type
-    auto libIt = library->find(voiceType);
-    if (libIt == library->end() || libIt->second.empty()) {
-        // Fallback to GENERIC
-        libIt = library->find(VoiceType::GENERIC);
-        if (libIt == library->end() || libIt->second.empty()) {
-            return;
-        }
-    }
-
-    const auto& samples = libIt->second;
-    std::uniform_int_distribution<size_t> dist(0, samples.size() - 1);
-    const auto& sample = samples[dist(rng_)];
-
-    // Play sound
-    std::uniform_real_distribution<float> pitchDist(0.98f, 1.02f);
-    bool success = AudioEngine::instance().playSound3D(
-        sample.data,
+    // The handle the play went into is kept per unit, because that is the slot the
+    // client asks about before asking for the next line - the unit's own sound
+    // handle, unit + 0x8f4, tested before each line.
+    uint32_t handle = 0;
+    const bool success = AudioEngine::instance().playSound3D(
+        sample->data,
         position,
-        1.0f * volumeScale_,
-        pitchDist(rng_),
-        60.0f
+        volume,
+        pitch,
+        maxDistance,
+        minDistance,
+        Channel::Own,
+        PlayLimit::None,
+        voice_priority::kDefault,
+        &handle
     );
 
-    if (success) {
-        lastPlayTime_[npcGuid] = now;
+    if (success)
+        lineHandle_[npcGuid] = handle;
+    // Said for the first plays of a session: whether a line went out, and if
+    // the engine refused it, what it had to go on (T456: lines not seen).
+    static int told = 0;
+    if (told < 40) {
+        ++told;
+        const auto& engine = AudioEngine::instance();
+        const glm::vec3 d = position - engine.getListenerPosition();
+        LOG_INFO("NPC voice: ", sample->path, success ? " played" : " NOT played", " (slot ", slot,
+                 ", display ", displayId, ", distance ", glm::length(d), " of reach ", maxDistance,
+                 ", volume ", volume, ", master ", engine.getMasterVolume(),
+                 ", world sound held ", engine.isWorldSoundHeld() ? 1 : 0, ")");
     }
+    return success;
 }
 
-void NpcVoiceManager::playGreeting(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position) {
-    // Check if on cooldown - if so, increment pissed counter instead
-    auto now = std::chrono::steady_clock::now();
-    auto it = lastPlayTime_.find(npcGuid);
-    if (it != lastPlayTime_.end()) {
-        float elapsed = std::chrono::duration<float>(now - it->second).count();
-        if (elapsed < GREETING_COOLDOWN) {
-            // On cooldown - increment click count and maybe play pissed sound
-            playPissed(npcGuid, voiceType, position);
-            return;
-        }
-    }
-
-    // Reset click count on successful greeting
-    clickCount_[npcGuid] = 0;
-    playSound(npcGuid, voiceType, SoundCategory::GREETING, position);
+bool NpcVoiceManager::linePlaying(uint64_t npcGuid) const {
+    const auto it = lineHandle_.find(npcGuid);
+    return it != lineHandle_.end() && it->second != 0 &&
+           AudioEngine::instance().isSoundPlaying(it->second);
 }
 
-void NpcVoiceManager::playFarewell(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position) {
-    playSound(npcGuid, voiceType, SoundCategory::FAREWELL, position);
+void NpcVoiceManager::playClick(uint64_t npcGuid, uint32_t displayId, const glm::vec3& position) {
+    // Nothing while the unit's line is still going, and its counter then does
+    // not move.
+    if (linePlaying(npcGuid)) return;
+    const auto irritated = kitSlot(displayId, 2);
+    const auto ask = counter_.ask(npcGuid, irritated.first ? irritated.first->size() : 0);
+    if (playSound(npcGuid, displayId, ask.irritated ? 2 : 0, ask.irritated ? static_cast<int32_t>(ask.line) : -1, position))
+        counter_.started(ask);
 }
 
-void NpcVoiceManager::playVendor(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position) {
-    playSound(npcGuid, voiceType, SoundCategory::VENDOR, position);
-}
-
-void NpcVoiceManager::playPissed(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position) {
-    // Increment click count
-    clickCount_[npcGuid]++;
-
-    // Only play pissed sound after threshold
-    if (clickCount_[npcGuid] >= PISSED_CLICK_THRESHOLD) {
-        playSound(npcGuid, voiceType, SoundCategory::PISSED, position);
-        clickCount_[npcGuid] = 0;  // Reset after playing
-    }
-}
-
-void NpcVoiceManager::playAggro(uint64_t npcGuid, uint32_t displayId,
-                                VoiceType voiceType, const glm::vec3& position) {
-    const auto now = std::chrono::steady_clock::now();
-    auto recent = lastAggroTime_.find(npcGuid);
-    if (recent != lastAggroTime_.end() &&
-        std::chrono::duration<float>(now - recent->second).count() < AGGRO_COOLDOWN) {
+void NpcVoiceManager::update() {
+    if (!pending_.active) return;
+    if (std::chrono::steady_clock::now() > pending_.until || linePlaying(pending_.guid)) {
+        pending_.active = false;
         return;
     }
-
-    auto specific = creatureAggroSoundByDisplay_.find(displayId);
-    if (specific != creatureAggroSoundByDisplay_.end() &&
-        playSoundEntry(specific->second, position)) {
-        lastAggroTime_[npcGuid] = now;
-        lastPlayTime_[npcGuid] = now;
+    const auto d = kitIdByDisplay_.find(pending_.displayId);
+    if (d == kitIdByDisplay_.end()) {
+        pending_.active = false;
         return;
     }
-
-    lastAggroTime_[npcGuid] = now;
-    playSound(npcGuid, voiceType, SoundCategory::AGGRO, position);
+    const PendingLine line = pending_;
+    pending_.active = false;
+    // Asks for the kit's reads again; still not in, and playSound keeps it
+    // pending with a fresh deadline - so the deadline of the first ask holds.
+    playSound(line.guid, line.displayId, line.slot, -1, line.position);
+    if (pending_.active) pending_.until = line.until;
 }
 
-void NpcVoiceManager::playCombatAttack(uint64_t npcGuid, uint32_t displayId,
-                                       const glm::vec3& position) {
-    const auto sound = creatureAttackSoundByDisplay_.find(displayId);
-    if (sound == creatureAttackSoundByDisplay_.end()) return;
-
-    const auto now = std::chrono::steady_clock::now();
-    auto recent = lastCombatVocalTime_.find(npcGuid);
-    if (recent != lastCombatVocalTime_.end() &&
-        std::chrono::duration<float>(now - recent->second).count() < COMBAT_VOCAL_COOLDOWN) {
-        return;
-    }
-
-    if (playSoundEntry(sound->second, position))
-        lastCombatVocalTime_[npcGuid] = now;
+void NpcVoiceManager::playHello(uint64_t npcGuid, uint32_t displayId, const glm::vec3& position) {
+    counter_.forget();
+    if (!linePlaying(npcGuid)) playSound(npcGuid, displayId, 0, -1, position);
 }
+
+void NpcVoiceManager::playFarewell(uint64_t npcGuid, uint32_t displayId, const glm::vec3& position) {
+    counter_.forget();
+    if (!linePlaying(npcGuid)) playSound(npcGuid, displayId, 1, -1, position);
+}
+
 } // namespace audio
 } // namespace wowee

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "network/packet.hpp"
+#include "game/melee_landing.hpp"
 #include "game/item_text.hpp"
 #include "game/opcodes.hpp"
 #include "game/character.hpp"
@@ -8,7 +9,12 @@
 #include "game/spell_defines.hpp"
 #include "game/group_defines.hpp"
 #include "game/flat_field_map.hpp"
+#include "game/handler_types.hpp"
+#include "game/who_filter.hpp"
+#include "game/dialog_emotes.hpp"
 #include <array>
+#include <functional>
+#include <optional>
 #include <vector>
 #include <cstdint>
 #include <cstdlib>
@@ -54,12 +60,20 @@ public:
      * @param serverSeed 4-byte seed from SMSG_AUTH_CHALLENGE
      * @return Packet ready to send
      */
+    /// One addon as CMSG_AUTH_SESSION's addon block carries it.
+    struct Addon {
+        std::string name;
+        bool signedByBlizzard = false;   ///< its key's CRC 0x4C1C776D is sent
+        uint32_t urlCrc = 0;             ///< CRC of its .url, 0 for none
+    };
     static network::Packet build(uint32_t build,
                                   const std::string& accountName,
                                   uint32_t clientSeed,
                                   const std::vector<uint8_t>& sessionKey,
                                   uint32_t serverSeed,
-                                  uint32_t realmId = 1);
+                                  uint32_t realmId = 1,
+                                  const std::vector<Addon>& addons = {},
+                                  uint32_t addonListTime = 0);
 
 private:
     /**
@@ -119,10 +133,32 @@ enum class AuthResult : uint8_t {
 };
 
 /**
+ * The account block SMSG_AUTH_RESPONSE sends with the two codes that carry it.
+ *
+ * The client's own handler for this message - reads the response byte and then,
+ * only for 0x0C and 0x1B and only with the bytes there to read, a dword, a
+ * byte, a dword and a byte more, into the connection object's +0x2f24, +0x2f2c,
+ * +0x2f28 and +0x2f2d in that read order. Nothing else in the client writes
+ * those four, which is what makes them the source for GetBillingTimeRemaining,
+ * GetBillingPlan, GetBillingTimeRested and GetAccountExpansionLevel.
+ *
+ * Kept rather than decoded: the gates belong to the bindings, so the plan's
+ * bits and the remaining time's zeroing are applied where they are asked for.
+ */
+struct AccountState {
+    bool present = false;              ///< the response carried the block
+    uint32_t billingTimeRemaining = 0; ///< +0x2f24
+    uint32_t billingTimeRested = 0;    ///< +0x2f28
+    uint8_t billingPlan = 0;           ///< +0x2f2c
+    uint8_t accountExpansion = 0;      ///< +0x2f2d
+};
+
+/**
  * SMSG_AUTH_RESPONSE data (from server)
  */
 struct AuthResponseData {
     AuthResult result;
+    AccountState account;
 
     [[nodiscard]] bool isSuccess() const { return result == AuthResult::OK; }
 };
@@ -311,7 +347,8 @@ public:
 struct AccountDataTimesData {
     uint32_t serverTime;                // Current server time (Unix timestamp)
     uint8_t unknown;                    // Unknown (always 1?)
-    uint32_t accountDataTimes[8];       // Timestamps for 8 account data slots
+    uint32_t mask = 0;                  // Which of the 8 slots carry a time
+    uint32_t accountDataTimes[8];       // Timestamps for 8 account data slots, 0 where not sent
 
     [[nodiscard]] bool isValid() const { return true; }
 };
@@ -404,6 +441,8 @@ enum class MovementFlags : uint32_t {
     // fall sat on those two, so a client under either told the server in every
     // packet that it was in a pending stop, and never saw the state it had
     // actually been put into.
+    /// A root that came while the mover falls, held from its landing on.
+    PENDING_ROOT        = 0x00100000,
     SWIMMING            = 0x00200000,
     ASCENDING           = 0x00400000,
     DESCENDING          = 0x00800000,
@@ -414,32 +453,13 @@ enum class MovementFlags : uint32_t {
     HOVER               = 0x40000000,
 };
 
-/// The flags that mean the player is under way, as opposed to standing in a
-/// state.
-///
-/// Two sites decide whether the player is moving - the heartbeat throttle in
-/// movement_handler and the send cadence in game_handler - and each wrote out
-/// its own list with a comment saying the two had to match. They did not:
-/// ASCENDING was in both and DESCENDING in only one, so swimming or flying
-/// downwards counted as motion for one and as standing still for the other,
-/// and the heartbeats a descending player owed were throttled away.
-///
-/// Vertical motion is motion in both directions or in neither, which is the
-/// property that broke here. Nothing that describes a state the player is in
-/// rather than a way they are moving belongs in this - WALKING says how they
-/// move, not that they do, and ONTRANSPORT moves the floor rather than them.
-inline constexpr uint32_t kLocomotionFlags =
-    static_cast<uint32_t>(MovementFlags::FORWARD) |
-    static_cast<uint32_t>(MovementFlags::BACKWARD) |
-    static_cast<uint32_t>(MovementFlags::STRAFE_LEFT) |
-    static_cast<uint32_t>(MovementFlags::STRAFE_RIGHT) |
-    static_cast<uint32_t>(MovementFlags::TURN_LEFT) |
-    static_cast<uint32_t>(MovementFlags::TURN_RIGHT) |
-    static_cast<uint32_t>(MovementFlags::ASCENDING) |
-    static_cast<uint32_t>(MovementFlags::DESCENDING) |
-    static_cast<uint32_t>(MovementFlags::SWIMMING) |
-    static_cast<uint32_t>(MovementFlags::FALLING) |
-    static_cast<uint32_t>(MovementFlags::FALLINGFAR);
+/// IsFalling: the mover falling (0x1000) and not rooted (0x800). Not FALLINGFAR
+/// (0x2000), which the server sets only once a fall has gone on - a jump or a
+/// step off a ledge reads as falling at once.
+[[nodiscard]] inline constexpr bool isFallingForInterface(uint32_t flags) {
+    return (flags & static_cast<uint32_t>(MovementFlags::FALLING)) != 0 &&
+           (flags & static_cast<uint32_t>(MovementFlags::ROOT)) == 0;
+}
 
 /**
  * Movement info structure
@@ -458,10 +478,13 @@ struct MovementInfo {
     // Optional fields (based on flags)
     float pitch = 0.0f;             // Pitch angle (swimming/flying)
     uint32_t fallTime = 0;          // Time falling (milliseconds)
-    float jumpVelocity = 0.0f;      // Jump vertical velocity
-    float jumpSinAngle = 0.0f;      // Jump horizontal sin
-    float jumpCosAngle = 0.0f;      // Jump horizontal cos
+    float jumpVelocity = 0.0f;      // Jump vertical speed, downward-positive (-7.955547 on a jump)
+    // The jump direction in wire order. Despite the names, the first is its x
+    // (cos) and the second its y (sin) - see outgoingJumpBlock.
+    float jumpSinAngle = 0.0f;
+    float jumpCosAngle = 0.0f;
     float jumpXYSpeed = 0.0f;       // Jump horizontal speed
+    float splineElevation = 0.0f;   // MOVEMENTFLAG_SPLINE_ELEVATION's height
 
     // Transport fields (when ONTRANSPORT flag is set)
     uint64_t transportGuid = 0;     // GUID of transport (boat/zeppelin/etc)
@@ -516,6 +539,19 @@ public:
      * @return Packet ready to send
      */
     static network::Packet build(Opcode opcode, const MovementInfo& info, uint64_t playerGuid = 0);
+
+    /**
+     * Read what follows the transport block of a 3.3.5a movement block: the
+     * pitch while swimming or flying (0x2200000) or always allowed to pitch
+     * (flags2 0x20), the fall time, the jump block while falling (0x1000) and
+     * the spline elevation (0x4000000) - as the client's reader of a movement
+     * status does. The jump block's first angle is the x of the jump's
+     * direction and its second the y (the client's +0x70 and +0x74);
+     * MovementInfo calls them sin and cos.
+     *
+     * @return false if the packet ends first
+     */
+    static bool readPitchAndFall(network::Packet& packet, MovementInfo& info);
 };
 
 // Forward declare Entity types
@@ -527,6 +563,7 @@ enum class UpdateType : uint8_t;
 /**
  * Update block for a single object in SMSG_UPDATE_OBJECT
  */
+struct SplineBlockData;
 struct UpdateBlock {
     UpdateType updateType;
     uint64_t guid = 0;
@@ -551,11 +588,35 @@ struct UpdateBlock {
     // Raw movement flags from LIVING block (SWIMMING=0x200000, WALKING=0x100, CAN_FLY=0x800000, FLYING=0x1000000)
     // Used to initialise swim/walk/fly state on entity spawn (cold-join).
     uint32_t moveFlags = 0;
+    uint16_t moveFlags2 = 0;  ///< WotLK's LIVING block
+    float pitch = 0.0f;       ///< swimming, flying or flags2 0x20
+    uint32_t fallTime = 0;            ///< WotLK's LIVING block, in ms
+    float fallVerticalSpeed = 0.0f;   ///< with FALLING
+
+    // UPDATEFLAG_TRANSPORT: the server's clock in ms when it built the block
+    // (getMSTime), which the client keeps a transport's path time by.
+    bool hasTransportTime = false;
+    uint32_t transportTime = 0;
 
     // Transport data from LIVING movement block (MOVEMENTFLAG_ONTRANSPORT)
     bool onTransport = false;
     uint64_t transportGuid = 0;
     float transportX = 0.0f, transportY = 0.0f, transportZ = 0.0f, transportO = 0.0f;
+    /// The seat byte after the transport time: which seat of a vehicle the unit
+    /// is in, -1 off one.
+    int8_t transportSeat = -1;
+
+    /// UPDATEFLAG_VEHICLE: the unit's Vehicle.dbc row, 0 for none.
+    uint32_t vehicleId = 0;
+
+    /// UPDATEFLAG_ROTATION: a game object's packed rotation as the reader keeps
+    /// it - game_object_rotation::unpack.
+    bool hasRotation = false;
+    uint64_t packedRotation = 0;
+
+    /// MOVEMENTFLAG_SPLINE_ENABLED: the spline the unit is on, WotLK's block
+    /// only.
+    std::shared_ptr<const SplineBlockData> spline;
 
     // Field data (for VALUES and CREATE updates) - sorted flat vector instead of
     // std::map to drop the per-field heap allocation on every UPDATE_OBJECT block.
@@ -573,6 +634,9 @@ struct UpdateObjectData {
 
     // Out-of-range GUIDs (for OUT_OF_RANGE_OBJECTS)
     std::vector<uint64_t> outOfRangeGuids;
+
+    // When its packet was read (network::Packet::receivedMs), 0 unknown.
+    int64_t receivedMs = 0;
 };
 
 /**
@@ -698,18 +762,21 @@ enum class ChatType : uint8_t {
     BATTLEGROUND = 0x2C,
     BATTLEGROUND_LEADER = 0x2D,
     RESTRICTED = 0x2E,
+    // Read as a creature-spoken line (sender name, target); the client's table
+    // the client names it BATTLENET.
+    BATTLENET = 0x2F,
     ACHIEVEMENT = 0x30,
     GUILD_ACHIEVEMENT = 0x31,
-    // 0x32 is CHAT_MSG_ARENA_POINTS, and is deliberately absent rather than
-    // overlooked: AzerothCore declares it in SharedDefines.h and never sends
-    // it - the only other mentions are the generated enum reflection. Naming
-    // it here would add a type nothing can arrive as.
-    //
-    // Checked while chasing CHAT_MSG_TARGETICONS, which FrameXML registers for
-    // and which looks like the gap at 0x32. It is not a wire type at all in
-    // 3.3.5a; the client generates that message itself when a raid marker is
-    // set, so nothing on the wire is missing for it either.
+    // No server sends it; the client prints its own quest-reward arena point
+    // line in it (COMBATLOG_ARENAPOINTSAWARD).
+    ARENA_POINTS = 0x32,
     PARTY_LEADER = 0x33,
+    // Also never sent: this is the type the client's own C code posts a raid
+    // mark notice as (TARGET_ICON_SET with 0x34), and FrameXML's
+    // ChatTypeGroup["TARGETICONS"] turns it into
+    // CHAT_MSG_TARGETICONS. The line names its own player in a |Hplayer:|h
+    // link, which is why the chat frame prints it with no sender argument.
+    TARGETICONS = 0x34,
 };
 
 /**
@@ -764,12 +831,18 @@ struct MessageChatData {
     ChatType type;
     ChatLanguage language;
     uint64_t senderGuid = 0;
+    /// The dword after the sender's guid, kept with the line for a spam report.
+    uint32_t senderFlags = 0;
     std::string senderName;
     uint64_t receiverGuid = 0;
     std::string receiverName;
     std::string message;
     std::string channelName;  // For channel messages
     uint8_t chatTag = 0;      // Player flags (AFK, DND, GM, etc.)
+    /// Read as WHISPER_FOREIGN (0x08) and made a whisper: its own branch tests
+    /// only the ignore list, says nothing to the realm and keeps no whisper
+    /// list.
+    bool foreignWhisper = false;
     uint32_t achievementId = 0; // Trailing field for ACHIEVEMENT/GUILD_ACHIEVEMENT
     std::chrono::system_clock::time_point timestamp = std::chrono::system_clock::now();
     // Monotonic id assigned by ChatHandler when the message enters history.
@@ -784,16 +857,26 @@ struct MessageChatData {
  */
 class MessageChatParser {
 public:
-    static bool parse(network::Packet& packet, MessageChatData& data);
+    /// `tbcLayout`: the 2.4.3 reading of the BG system and foreign whisper
+    /// bodies, kept as it was; the default is 3.3.5's.
+    static bool parse(network::Packet& packet, MessageChatData& data, bool tbcLayout = false);
 };
 
-// Returns true when a chat packet is addon traffic and extracts the standard
-// prefix<TAB>payload envelope when present. Some legacy clients send the
-// envelope with a spoken language instead of LANG_ADDON, so the envelope itself
-// is also authoritative.
+/// Whether SMSG_GM_MESSAGECHAT carries the GM's name after the header for this
+/// chat type: the client reads it in its general branch only, so not for the
+/// creature-spoken types, the foreign whisper, the battleground announcements
+/// or the achievements.
+bool gmChatCarriesSenderName(uint8_t type);
+
+// Returns true when a chat packet is addon traffic - LANG_ADDON only - and
+// splits it at its first tab into prefix and payload (no tab: the whole text is
+// the prefix, the payload empty).
 bool decodeAddonChatPayload(const MessageChatData& data,
                             std::string& prefix,
                             std::string& payload);
+// CHAT_MSG_ADDON's distribution for a chat type: PARTY, RAID, GUILD, WHISPER
+// (whisper, foreign whisper, Battle.net), BATTLEGROUND, else UNKNOWN.
+const char* addonChatDistribution(ChatType type);
 
 /**
  * Get human-readable string for chat type
@@ -844,7 +927,20 @@ public:
  */
 class JoinChannelPacket {
 public:
-    static network::Packet build(const std::string& channelName, const std::string& password = "");
+    /// The row's id (zero for a channel of the player's own), two bytes, then
+    /// the name and the password.
+    ///
+    /// The two bytes are the pair the client's own join worker is handed and
+    /// keeps with the channel row: 1 and 0 for every join the client starts by
+    /// itself, and 0 plus what the interface's own fourth argument said for a
+    /// join somebody asked for - which every call site in the installed tree
+    /// spells as 1. The first of them has one use the client makes of them: with
+    /// all ten slots taken it complains only when it is zero (game error 0x1ba
+    /// ERR_TOO_MANY_CHAT_CHANNELS). What the realm answers to the second is not
+    /// readable here - the client sends it, saves it with the row at +0x29 and
+    /// hands the saved value back on the next login, and reads it nowhere.
+    static network::Packet build(const std::string& channelName, const std::string& password = "",
+                                 uint32_t channelId = 0, uint8_t byClient = 0, uint8_t byPlayer = 1);
 };
 
 /**
@@ -852,7 +948,8 @@ public:
  */
 class LeaveChannelPacket {
 public:
-    static network::Packet build(const std::string& channelName);
+    /// The slot's zone channel id, then its name.
+    static network::Packet build(const std::string& channelName, uint32_t channelId = 0);
 };
 
 /**
@@ -901,7 +998,25 @@ enum class ChannelNotifyType : uint8_t {
 struct ChannelNotifyData {
     ChannelNotifyType notifyType = ChannelNotifyType::YOU_JOINED;
     std::string channelName;
+    /// The player the notice is about, or who did it: the new owner,
+    /// who changed the password, who kicked.
     uint64_t senderGuid = 0;
+    /// The second player, who was kicked or banned.
+    uint64_t targetGuid = 0;
+    /// A player named rather than given by guid: PLAYER_NOT_FOUND,
+    /// CHANNEL_OWNER, PLAYER_NOT_BANNED, PLAYER_INVITED, PLAYER_INVITE_BANNED.
+    std::string playerName;
+    /// YOU_JOINED: the channel's flags, its ChatChannels.dbc id and the
+    /// instance the interface puts after its name (arg10).
+    uint8_t channelFlags = 0;
+    uint32_t zoneChannelId = 0;
+    uint32_t instanceId = 0;
+    /// YOU_LEFT: the channel's id and whether it is a constant one, which the
+    /// server leaves for the player when the zone no longer has it.
+    bool constant = false;
+    /// MODE_CHANGE: the member's flags before and after.
+    uint8_t oldMemberFlags = 0;
+    uint8_t newMemberFlags = 0;
 
     [[nodiscard]] bool isValid() const { return !channelName.empty(); }
 };
@@ -955,15 +1070,22 @@ public:
     static bool parse(network::Packet& packet, PlayedTimeData& data);
 };
 
-/** CMSG_WHO packet builder */
+/// CMSG_WHO: the levels, the name and guild, the race and class masks, the
+/// zones counted and the words counted - what who_filter::parse reads out of a
+/// /who.
 class WhoPacket {
 public:
-    static network::Packet build(uint32_t minLevel = 0, uint32_t maxLevel = 100,
-                                 const std::string& playerName = "",
-                                 const std::string& guildName = "",
-                                 uint32_t raceMask = 0xFFFFFFFF,
-                                 uint32_t classMask = 0xFFFFFFFF,
-                                 uint32_t zones = 0);
+    static network::Packet build(const who_filter::Request& request);
+};
+
+/// SMSG_WHO: how many rows and how many matched, then per row the name, the
+/// guild, level, class and race, a gender byte from WotLK on, and the zone. The
+/// client keeps at most 50 rows.
+class WhoResultParser {
+public:
+    static constexpr uint32_t kMaxRows = 50;
+    static bool parse(network::Packet& packet, bool hasGender, std::vector<WhoEntry>& rows,
+                      uint32_t& displayCount, uint32_t& onlineCount);
 };
 
 // ============================================================
@@ -1024,10 +1146,30 @@ public:
     static network::Packet build(uint64_t ignoreGuid);
 };
 
+/**
+ * CMSG_ADD_VOICE_IGNORE / CMSG_DEL_VOICE_IGNORE - the two ends of the voice
+ * mute list, which is what the interface's AddMute and DelMute drive. The pair
+ * is deliberately asymmetric: the client asks to add by NAME and to remove by
+ * GUID, because the row it already has is the only place the GUID came from.
+ */
+class AddVoiceIgnorePacket {
+public:
+    static network::Packet build(const std::string& playerName);
+};
+
+class DelVoiceIgnorePacket {
+public:
+    static network::Packet build(uint64_t muteGuid);
+};
+
 /** CMSG_COMPLAIN packet builder (player report) */
 class ComplainPacket {
 public:
-    static network::Packet build(uint64_t targetGuid, const std::string& reason);
+    /// A chat line reported as spam: type 1, the sender, the line record's
+    /// +0x08, its chat type, its channel's zone channel id, its age in seconds
+    /// and its description.
+    static network::Packet build(uint64_t targetGuid, uint32_t senderFlags, uint32_t chatType,
+                                 uint32_t zoneChannelId, uint32_t ageSeconds, const std::string& description);
 };
 
 // ============================================================
@@ -1068,6 +1210,13 @@ public:
     static network::Packet build(uint8_t state);
 };
 
+/** CMSG_SET_SHEATHED: the sheath state the player asks for, a uint32
+ * */
+class SetSheathedPacket {
+public:
+    static network::Packet build(uint32_t sheathState);
+};
+
 // ============================================================
 // Action Bar
 // ============================================================
@@ -1106,7 +1255,9 @@ public:
 /** CMSG_TOGGLE_PVP packet builder */
 class TogglePvpPacket {
 public:
-    static network::Packet build();
+    /// With no state the server toggles the flag; with one it sets it (SetPVP,
+    /// always sends the byte).
+    static network::Packet build(std::optional<uint8_t> state = std::nullopt);
 };
 
 // ============================================================
@@ -1381,6 +1532,8 @@ public:
 struct GuildRosterMember {
     uint64_t guid = 0;
     bool online = false;
+    /// The roster's status byte: 0x01 online, 0x02 away, 0x04 busy (+0x50).
+    uint8_t statusFlags = 0;
     std::string name;
     uint32_t rankIndex = 0;
     uint8_t level = 0;
@@ -1518,12 +1671,29 @@ public:
 
 /** CMSG_GROUP_UNINVITE packet builder - the name-addressed kick.
  *
- * Not CMSG_GROUP_UNINVITE_GUID, which this used to send: that one is read as
- * an eight-byte guid followed by a reason, so a name went across as a guid.
+ * Not the verb the client uses for a kick: see GroupUninviteGuidPacket.
+ * This one is what is sent when the name is one this client cannot turn into a
+ * guid, so that a name typed at the chat line is still kickable.
  */
 class GroupUninvitePacket {
 public:
     static network::Packet build(const std::string& playerName);
+};
+
+/** CMSG_GROUP_UNINVITE_GUID - the kick the client's UninviteUnit sends.
+ * The client opens the packet (0x76), writes the member's guid as two dwords,
+ * then the reason as a string. UninviteUnit resolves the name before it gets
+ * there, so a name that is not a unit token and not in the group's own roster
+ * never reaches this packet.
+ *
+ * The reason arrives from UninviteUnit's second argument, filled in as the
+ * client fills it - see groupKickReason in world_packets_social.cpp. A kick
+ * with no reason sends the field empty, which is what that binding's zeroed
+ * buffer leaves it.
+ */
+class GroupUninviteGuidPacket {
+public:
+    static network::Packet build(uint64_t guid, const std::string& reason);
 };
 
 /** CMSG_SET_GUILD_BANK_TEXT packet builder
@@ -1600,6 +1770,11 @@ struct RaidTargetUpdateData {
     /// True for the full list, which is authoritative: icons missing from it
     /// are unmarked. False for a single mark being set or cleared.
     bool fullList = false;
+    /// The player who placed the mark, for the single-set form only, and only
+    /// on a WotLK wire - classic/TBC/Turtle omit it, and it is 0 then. The
+    /// client needs it for the "X marks Y with [icon]" chat line (see
+    /// ChatType::TARGETICONS), which a full list never says.
+    uint64_t whoGuid = 0;
     /// icon index (0-7) -> marked GUID, 0 meaning the icon was cleared
     std::vector<std::pair<uint8_t, uint64_t>> marks;
 };
@@ -1654,10 +1829,11 @@ public:
     static network::Packet build();
 };
 
-/** CMSG_ACCEPT_TRADE packet builder (no payload - lock in current offer) */
+/** CMSG_ACCEPT_TRADE packet builder: one uint32, the trade's
+ *  state index the trader's side last reported.*/
 class AcceptTradePacket {
 public:
-    static network::Packet build();
+    static network::Packet build(uint32_t traderStateIndex);
 };
 
 /** CMSG_SET_TRADE_ITEM packet builder (tradeSlot, bag, bagSlot) */
@@ -1699,10 +1875,13 @@ public:
     static network::Packet build();
 };
 
-/** CMSG_CANCEL_CAST packet builder */
+/** CMSG_CANCEL_CAST packet builder.
+ * The client writes the pending cast's count as one byte (+0x24) and then the
+ * spell id; the server skips the byte and reads the id. Before WotLK
+ * there is no count byte, and the old layout is kept there. */
 class CancelCastPacket {
 public:
-    static network::Packet build(uint32_t spellId);
+    static network::Packet build(uint32_t spellId, uint8_t castCount, bool wotlkLayout = true);
 };
 
 // ============================================================
@@ -1744,6 +1923,33 @@ public:
 class SetActiveMoverPacket {
 public:
     static network::Packet build(uint64_t guid);
+};
+
+/// The vehicle interface's requests.
+class VehiclePackets {
+public:
+    /// CMSG_REQUEST_VEHICLE_EXIT: no payload.
+    static network::Packet requestExit();
+    /// CMSG_REQUEST_VEHICLE_PREV_SEAT / NEXT_SEAT: no payload.
+    static network::Packet requestPrevSeat();
+    static network::Packet requestNextSeat();
+    /// CMSG_REQUEST_VEHICLE_SWITCH_SEAT: the vehicle's packed guid and the
+    /// seat.
+    static network::Packet requestSwitchSeat(uint64_t vehicleGuid, uint8_t seat);
+    /// CMSG_EJECT_PASSENGER: the passenger's guid, whole.
+    static network::Packet ejectPassenger(uint64_t passengerGuid);
+    /// CMSG_CHANGE_SEATS_ON_CONTROLLED_VEHICLE (move event 0x37): the driven
+    /// vehicle's packed guid and movement, then the vehicle the seat is on,
+    /// packed - 0 for the vehicle's own next (seat 1) or previous (seat 0xff) -
+    /// and the seat. `wire` is in server coordinates.
+    static network::Packet changeSeatsOnControlledVehicle(uint64_t moverGuid, const MovementInfo& wire,
+                                                          uint64_t vehicleGuid, uint8_t seat);
+    /// CMSG_DISMISS_CONTROLLED_VEHICLE (move event 0x34): the driven vehicle's
+    /// packed guid and movement.
+    static network::Packet dismissControlledVehicle(uint64_t moverGuid, const MovementInfo& wire);
+    /// CMSG_FAR_SIGHT: 1 as the player starts looking through its farsight
+    /// object, 0 as it stops.
+    static network::Packet farSight(bool on);
 };
 
 /** CMSG_INSPECT packet builder */
@@ -1800,8 +2006,30 @@ struct CreatureQueryResponseData {
     uint32_t family = 0;
     uint32_t rank = 0;         // 0=Normal, 1=Elite, 2=Rare Elite, 3=Boss, 4=Rare
     uint32_t displayId[4] = {};  // Up to 4 random display models (0 = unused)
+    /// The kill credits (+0x1c) and quest items (+0x40) the unit tooltip's
+    /// quest lines look for; RacialLeader (+0x3c), the tooltip's
+    /// PVP_RANK_LEADER.
+    uint32_t killCredit[2] = {};
+    bool racialLeader = false;
+    /// What it makes of a unit's health and power (+0x34, +0x38).
+    float healthModifier = 0.0f;
+    float powerModifier = 0.0f;
+    uint32_t questItems[6] = {};
+    uint32_t movementId = 0;  // CreatureMovementInfo row: how fast its model turns
 
     [[nodiscard]] bool isValid() const { return entry != 0 && !name.empty(); }
+};
+
+/// SMSG_SPELL_UPDATE_CHAIN_TARGETS as the client reads it: the caster's guid,
+/// the spell, the count and each target's guid, none packed.
+struct SpellUpdateChainTargetsData {
+    uint64_t casterGuid = 0;
+    uint32_t spellId = 0;
+    std::vector<uint64_t> targets;
+};
+class SpellUpdateChainTargetsParser {
+public:
+    static bool parse(network::Packet& packet, SpellUpdateChainTargetsData& data);
 };
 
 /** SMSG_CREATURE_QUERY_RESPONSE parser */
@@ -1826,8 +2054,21 @@ struct GameObjectQueryResponseData {
     std::string name;
     uint32_t type = 0;       // GameObjectType (e.g. 3=chest, 2=questgiver, 15=MO_TRANSPORT)
     uint32_t displayId = 0;
+    /// The template's IconName (+8 of the client's cache record): the cursor
+    /// the object wears. Empty on vanilla, which has none.
+    std::string iconName;
+    /// The two strings after it: what a cast bar opening the object reads,
+    /// chosen by the lock slot's Action. Empty before TBC.
+    std::string castBarCaption;
+    std::string castBarCaption2;
     uint32_t data[24] = {};  // Type-specific data fields (e.g. data[0]=taxiPathId for MO_TRANSPORT)
     bool hasData = false;    // Whether data[] was parsed
+    /// The template's size, after the data fields (+0x74 in the client's
+    /// cache record): the model's scale.
+    float size = 1.0f;
+    /// The quest items that follow the size on WotLK (+0x78, six): the
+    /// object's tooltip names a quest objective for any of them.
+    std::array<uint32_t, 6> questItems{};
 
     [[nodiscard]] bool isValid() const { return entry != 0 && !name.empty(); }
 };
@@ -1893,8 +2134,22 @@ struct ItemQueryResponseData {
     uint32_t itemClass = 0;
     uint32_t subClass = 0;
     uint32_t displayInfoId = 0;
+    /// +0x14 on the client's entry record - the number it colours an item name
+    /// with and fills "ITEM_QUALITY%d_DESC" from, and the one a disenchant roll
+    /// is confirmed against.
     uint32_t quality = 0;
     uint32_t itemFlags = 0;     // Item flag bitmask (Heroic=0x8, Unique-Equipped=0x1000000)
+    /// Flags2 (+0x1c): 0x100 is "no need roll".
+    uint32_t itemFlags2 = 0;
+    /// RequiredDisenchantSkill (+0x1e0), -1 for an item that cannot be
+    /// disenchanted.
+    int32_t requiredDisenchantSkill = -1;
+    /// The template's Sheath: where the weapon hangs put away (1 two-hand,
+    /// 2 staff, 3 one-hand, 4 shield, ...); see core::weaponAttachmentPoint.
+    uint32_t sheath = 0;
+    /// The template's Material (Material.dbc): its sheathe and unsheathe
+    /// sounds.
+    uint32_t material = 0;
     uint32_t inventoryType = 0;
     int32_t maxCount = 0;       // Max that can be carried (1 = Unique, 0 = unlimited)
     int32_t maxStack = 1;
@@ -1915,6 +2170,11 @@ struct ItemQueryResponseData {
     int32_t intellect = 0;
     int32_t spirit = 0;
     uint32_t sellPrice = 0;
+    /// What a vendor asks for it, in copper. Read off the wire beside sellPrice
+    /// and thrown away until the mail frame's paper-style popup needed it: the
+    /// original client's stationery row prices a paper the player is not
+    /// carrying with this number.
+    uint32_t buyPrice = 0;
     uint32_t itemLevel = 0;
     uint32_t requiredLevel = 0;
     std::string subclassName;
@@ -1922,19 +2182,68 @@ struct ItemQueryResponseData {
     struct ItemSpell {
         uint32_t spellId = 0;
         uint32_t spellTrigger = 0; // 0=Use, 1=Equip, 2=ChanceOnHit, 5=Learn
+        /// The template's own cooldown, its category and the category's
+        /// cooldown (+0x13c, +0x150, +0x164); under zero (under one for the
+        /// category), the spell's.
+        int32_t cooldown = -1;
+        uint32_t category = 0;
+        int32_t categoryCooldown = -1;
+        /// SpellCharges (+0x128): under zero, spent with the item.
+        int32_t charges = 0;
     };
     std::array<ItemSpell, 5> spells{};
+    /// +0x178 on the client's entry record: the same word a need/greed roll is
+    /// confirmed against and the word a trade of a rare enough bind-on-equip
+    /// item is confirmed against.
     uint32_t bindType = 0;      // 0=none, 1=BoP, 2=BoE, 3=BoU, 4=BoQ
     std::string description;    // Flavor/lore text
     uint32_t pageTextId = 0;     // Non-zero: item can be read via CMSG_READ_ITEM + page query
+    /// LockID: a lock that must be opened before the item is.
+    uint32_t lockId = 0;
+    /// Duration: how long the item lasts once had, in seconds; 0 for ever
+    /// (ITEM_DURATION).
+    uint32_t itemDuration = 0;
+    /// RandomProperty or RandomSuffix named: the item rolls its stats when it
+    /// drops, so the template alone says ITEM_RANDOM_ENCHANT.
+    bool randomEnchant = false;
+    /// Area and Map: the zone and the instance the item works in alone, 0 for
+    /// none.
+    uint32_t limitArea = 0;
+    uint32_t limitMap = 0;
     /// Which of PageTextMaterial.dbc's seven backings the page is drawn on -
     /// Parchment, Stone, Marble, Silver, Bronze, Valentine, Illidan. Read off
     /// the same four post-description words as pageTextId and thrown away
     /// until 2026-08-06, so every letter and book opened on parchment.
     uint32_t pageMaterial = 0;
+    /// The language its pages are written in, 0 for none.
+    uint32_t languageId = 0;
     // Generic stat pairs for non-primary stats (hit, crit, haste, AP, SP, etc.)
     struct ExtraStat { uint32_t statType = 0; int32_t statValue = 0; };
     std::vector<ExtraStat> extraStats;
+    /// Every (type, value) pair as it was sent, StatsCount of them, the
+    /// primaries among them: what the stat summary adds.
+    std::vector<ExtraStat> statPairs;
+    /// ScalingStatDistribution (+0xb8) and ScalingStatValue (+0xbc): an
+    /// heirloom's stats, armour and damage by the level.
+    uint32_t scalingStatDistribution = 0;
+    uint32_t scalingStatValue = 0;
+    /// Both damage entries as sent (+0xc0 minimums, +0xc8 maximums, +0xd0
+    /// types) - the summary's damage per second takes both.
+    struct Damage { float min = 0.0f; float max = 0.0f; uint32_t type = 0; };
+    std::array<Damage, 2> damages{};
+    uint32_t ammoType = 0;          ///< +0xf8
+    /// RangedModRange (+0xfc): a ranged spell's reach with this weapon in the
+    /// ranged slot, as a percentage.
+    float rangedModRange = 100.0f;
+    int32_t block = 0;              ///< +0x1a4
+    uint32_t totemCategory = 0;     ///< +0x1bc
+    uint32_t itemLimitCategory = 0; ///< +0x1ec (ItemLimitCategory.dbc)
+    /// ArmorDamageModifier (+0x1e4): above zero, the armour line is green -
+    /// armour the item adds beyond its base.
+    float armorDamageModifier = 0.0f;
+    /// HolidayId (+0x1f0): the holiday it works in, named as a requirement
+    /// (Holidays.dbc, HolidayNames.dbc).
+    uint32_t holidayId = 0;
 
     /// File one (type, value) pair from an item query into this item.
     ///
@@ -1999,6 +2308,9 @@ struct ItemQueryResponseData {
     uint32_t requiredSkillRank = 0;   // Minimum skill value
     uint32_t allowableClass = 0;      // Class bitmask (0 = all classes)
     uint32_t allowableRace  = 0;      // Race bitmask (0 = all races)
+    uint32_t requiredSpell  = 0;      // a spell the player must know (0 = none)
+    uint32_t requiredHonorRank = 0;   // record +0x48: the highest PvP rank asked (0 = none)
+    uint32_t requiredCityRank  = 0;   // record +0x4c: a PvP medal, bit rank-1 (0 = none)
     uint32_t requiredReputationFaction = 0;  // Faction.dbc ID (0 = none)
     uint32_t requiredReputationRank    = 0;  // 0=Hated..8=Exalted
     bool valid = false;
@@ -2021,11 +2333,17 @@ struct MonsterMoveData {
     uint8_t moveType = 0;  // 0=Normal, 1=Stop, 2=FacingSpot, 3=FacingTarget, 4=FacingAngle
     float facingAngle = 0;
     uint64_t facingTarget = 0;
+    float facingSpotX = 0, facingSpotY = 0;  // FacingSpot, server coords; its height is not needed
     uint32_t splineFlags = 0;
     uint32_t duration = 0;
+    /// The move's spline id (WotLK), which CMSG_MOVE_SPLINE_DONE hands back.
+    uint32_t splineId = 0;
     // Destination (final point of the spline, server coords)
     float destX = 0, destY = 0, destZ = 0;
     bool hasDest = false;
+    /// Parabolic (WotLK): the arc's acceleration and when it starts.
+    float verticalAcceleration = 0.0f;
+    uint32_t parabolicStartTime = 0;
     // Intermediate waypoints along the path (server coords, excludes start & final dest)
     struct Point { float x, y, z; };
     std::vector<Point> waypoints;
@@ -2091,23 +2409,170 @@ struct AttackerStateUpdateData {
     int32_t totalDamage = 0;
     uint8_t subDamageCount = 0;
     std::vector<SubDamage> subDamages;
-    // VictimState: 0 unaffected (a miss), 1 hit, 2 dodge, 3 parry,
-    // 4 interrupt, 5 full block, 6 evade, 7 immune, 8 deflect.
+    /// 1 hit, 2 dodge, 3 parry, 4 interrupt, 5 blocks, 6 evades, 7 immune, 8
+    /// deflects.
     uint32_t victimState = 0;
+    /// The melee spell the swing is (+0x5c): the combat log keeps only a hit of
+    /// one.
+    uint32_t meleeSpellId = 0;
     int32_t overkill = -1;
     uint32_t blocked = 0;
+    /// HITINFO_RAGE_GAIN (0x800000): the attacker's rage, in tenths, that the
+    /// client adds to its prediction (+0x64).
+    int32_t rageGained = 0;
 
     [[nodiscard]] bool isValid() const { return attackerGuid != 0; }
-    // WotLK's HitInfo bits; classic and TBC number these differently.
-    [[nodiscard]] bool isCrit() const     { return (hitInfo & 0x00000200) != 0; }
-    [[nodiscard]] bool isMiss() const     { return (hitInfo & 0x00000010) != 0; }
-    [[nodiscard]] bool isGlancing() const { return (hitInfo & 0x00010000) != 0; }
-    [[nodiscard]] bool isCrushing() const { return (hitInfo & 0x00020000) != 0; }
+    [[nodiscard]] bool isCrit() const     { return (hitInfo & 0x0200) != 0; }
+    [[nodiscard]] bool isMiss() const     { return (hitInfo & 0x0010) != 0; }
+    /// The client's bits 0x10000 and 0x20000.
+    [[nodiscard]] bool isGlancing() const { return (hitInfo & 0x10000) != 0; }
+    [[nodiscard]] bool isCrushing() const { return (hitInfo & 0x20000) != 0; }
+    [[nodiscard]] melee_landing::Blow blow() const {
+        return {.attacker = attackerGuid,
+                .target = targetGuid,
+                .hitInfo = hitInfo,
+                .damage = totalDamage,
+                .victimState = victimState,
+                .meleeSpellId = meleeSpellId,
+                .blocked = blocked,
+                .school = subDamages.empty() ? 0 : static_cast<int32_t>(subDamages.front().schoolMask)};
+    }
 };
 
 class AttackerStateUpdateParser {
 public:
     static bool parse(network::Packet& packet, AttackerStateUpdateData& data);
+};
+
+/// SMSG_PROCRESIST, SMSG_SPELLORDAMAGE_IMMUNE and SMSG_SPELLINSTAKILLLOG: two
+/// full eight-byte guids - not packed - and a spell; the first two with a debug
+/// byte after it.
+struct SpellLogGuidsData {
+    uint64_t casterGuid = 0;
+    uint64_t victimGuid = 0;
+    uint32_t spellId = 0;
+    uint8_t debug = 0;
+};
+
+class SpellLogGuidsParser {
+public:
+    /// `debugByte`: whether the packet ends in the debug byte.
+    static bool parse(network::Packet& packet, SpellLogGuidsData& data, bool debugByte);
+};
+
+/// SMSG_SPELLDAMAGESHIELD: the one the shield struck and its owner as full
+/// guids, then four uint32s.
+struct SpellDamageShieldData {
+    uint64_t victimGuid = 0;
+    uint64_t casterGuid = 0;
+    uint32_t spellId = 0;
+    uint32_t damage = 0;
+    uint32_t overkill = 0;
+    uint32_t schoolMask = 0;
+};
+
+class SpellDamageShieldParser {
+public:
+    static bool parse(network::Packet& packet, SpellDamageShieldData& data);
+};
+
+/// SMSG_SPELLLOGMISS: full guids, and two floats after each miss where the
+/// debug byte is set - a miss the client then does not log.
+struct SpellLogMissData {
+    struct Miss {
+        uint64_t victimGuid = 0;
+        uint8_t missInfo = 0;
+    };
+    uint32_t spellId = 0;
+    uint64_t casterGuid = 0;
+    bool debug = false;
+    std::vector<Miss> misses;
+};
+
+class SpellLogMissParser {
+public:
+    static bool parse(network::Packet& packet, SpellLogMissData& data);
+};
+
+/// SMSG_DISPEL_FAILED: full guids, the spell, then the auras that held to the
+/// end of the packet - logged by the client, passed over here.
+struct DispelFailedData {
+    uint64_t casterGuid = 0;
+    uint64_t victimGuid = 0;
+    uint32_t spellId = 0;
+    std::vector<uint32_t> failedSpells;
+};
+
+class DispelFailedParser {
+public:
+    static bool parse(network::Packet& packet, DispelFailedData& data);
+};
+
+/// SMSG_SPELLDISPELLOG, SMSG_SPELLSTEALLOG and SMSG_SPELLBREAKLOG: the victim
+/// then the caster, packed; the spell, a byte the client reads and drops, and
+/// the auras with a byte each.
+struct SpellDispelLogData {
+    struct Aura {
+        uint32_t spellId = 0;
+        uint8_t flag = 0;
+    };
+    uint64_t victimGuid = 0;
+    uint64_t casterGuid = 0;
+    uint32_t spellId = 0;
+    std::vector<Aura> auras;
+};
+
+class SpellDispelLogParser {
+public:
+    static bool parse(network::Packet& packet, SpellDispelLogData& data);
+};
+
+/// SMSG_SPELLLOGEXECUTE: what each effect logs, by the client's table - nothing
+/// at all for an effect it does not name.
+struct SpellLogExecuteEntry {
+    uint32_t effect = 0;
+    uint64_t targetGuid = 0;  ///< the effects that name one
+    uint32_t value1 = 0;      ///< amount, item, interrupted spell, attacks, item id
+    uint32_t value2 = 0;      ///< power type, slot
+    float multiplier = 0.0f;  ///< drain and burn
+};
+
+struct SpellLogExecuteData {
+    uint64_t casterGuid = 0;
+    uint32_t spellId = 0;
+    std::vector<SpellLogExecuteEntry> entries;
+};
+
+class SpellLogExecuteParser {
+public:
+    /// `fullGuids`: TBC's eight-byte guids in place of packed ones.
+    static bool parse(network::Packet& packet, SpellLogExecuteData& data, bool fullGuids);
+};
+
+/// SMSG_SEND_ALL_COMBAT_LOG: a count, the server's time, and that many log
+/// packets, each its time, its opcode and its body inline. The bodies have no
+/// length, so each is measured by reading it as its own handler does.
+struct CombatLogReplay {
+    /// The opcodes it replays, by what their bodies are.
+    enum class Kind : uint8_t { None, SpellLogMiss, HealLog, EnergizeLog, Execute, PeriodicAuraLog, NonMeleeDamage, DispelLog };
+    struct Entry {
+        uint32_t opcode = 0;   ///< as sent
+        uint32_t delayMs = 0;  ///< the server's time less the entry's
+        std::vector<uint8_t> body;
+    };
+    std::vector<Entry> entries;
+};
+
+class SendAllCombatLogParser {
+public:
+    /// `kind` names what an opcode is; `spellKnown` and `unitKnown` are the
+    /// two questions the execute and periodic handlers ask before reading on,
+    /// which end the whole packet when answered no (they set its read
+    /// position to its end).
+    static void parse(network::Packet& packet, CombatLogReplay& out,
+                      const std::function<CombatLogReplay::Kind(uint32_t)>& kind,
+                      const std::function<bool(uint32_t)>& spellKnown,
+                      const std::function<bool(uint64_t)>& unitKnown);
 };
 
 /** SMSG_SPELLNONMELEEDAMAGELOG data (simplified) */
@@ -2120,6 +2585,12 @@ struct SpellDamageLogData {
     uint8_t schoolMask = 0;
     uint32_t absorbed = 0;
     uint32_t resisted = 0;
+    /// The byte after the resist, which the combat log takes for a periodic
+    /// tick, the blocked amount and the hit flags: 2 critical, 8 split damage,
+    /// 0x10 the target its own source.
+    uint8_t periodicLog = 0;
+    uint32_t blocked = 0;
+    uint32_t hitFlags = 0;
     bool isCrit = false;
 
     [[nodiscard]] bool isValid() const { return spellId != 0; }
@@ -2157,7 +2628,9 @@ struct XpGainData {
     uint64_t victimGuid = 0;    // 0 for non-kill XP (quest, exploration)
     uint32_t totalXp = 0;
     uint8_t type = 0;           // 0 = kill, 1 = non-kill
-    uint32_t groupBonus = 0;
+    uint32_t restlessXp = 0;    // a kill's experience before the rested bonus
+    float groupRate = 1.0f;     // a kill's group rate; 1 for anything else
+    bool referAFriend = false;  // the Recruit-a-Friend byte
 
     [[nodiscard]] bool isValid() const { return totalXp > 0; }
 };
@@ -2195,6 +2668,46 @@ public:
     static network::Packet buildGameObjectTarget(uint32_t spellId, uint64_t targetGuid, uint8_t castCount);
     /// Cast at an item - Disenchant, Prospecting, Milling, enchant formulas.
     static network::Packet buildItemTarget(uint32_t spellId, uint64_t itemGuid, uint8_t castCount);
+    /// A cast at the trade window's untraded slot: TARGET_FLAG_TRADE_ITEM
+    /// (0x1000) and the slot number, 6, packed where an item's guid would be.
+    static network::Packet buildTradeItemTarget(uint32_t spellId, uint8_t castCount);
+    /// Cast at a place on the ground: SpellCastTargets with only
+    /// TARGET_FLAG_DEST_LOCATION, written as the client writes it. x, y, z in
+    /// the transport's frame when transportGuid is set.
+    static network::Packet buildDestination(uint32_t spellId, float x, float y, float z, uint8_t castCount,
+                                            uint64_t transportGuid = 0);
+    /// An aimed trajectory cast: the cast's targets - the unit, if any - with
+    /// the shot's launch (0x20) and impact (0x40) points added, then the pitch
+    /// and speed it leaves with, then the mover's movement as MSG_MOVE_STOP
+    /// carries it. Points in wire coordinates, on no transport. `withMovement`
+    /// false: the byte 0 and no movement, where a server spline carries the
+    /// mover.
+    static network::Packet buildTrajectory(uint32_t spellId, uint8_t castCount, uint64_t targetGuid,
+                                           const glm::vec3& launch, const glm::vec3& impact, float pitch,
+                                           float speed, uint64_t moverGuid, const MovementInfo& moverWire,
+                                           bool withMovement = true);
+    /// The same cast by the player's pet - a vehicle it drives among them:
+    /// CMSG_PET_CAST_SPELL, the caster's guid ahead of the body.
+    static network::Packet asPetCast(uint64_t casterGuid, const network::Packet& cast);
+};
+
+/// CMSG_UPDATE_MISSILE_TRAJECTORY: an aimed cast's shot worked out again as its
+/// cast time ends - the mover's guid, the spell, the pitch and speed, the
+/// launch and impact points - then the mover's movement as MSG_MOVE_STOP
+/// carries it. Wire coordinates.
+class UpdateMissileTrajectoryPacket {
+public:
+    static network::Packet build(uint64_t casterGuid, uint32_t spellId, float pitch, float speed,
+                                 const glm::vec3& launch, const glm::vec3& impact, uint64_t moverGuid,
+                                 const MovementInfo& moverWire, bool withMovement = true);
+};
+
+/// CMSG_UPDATE_PROJECTILE_POSITION: where a missile of a cast the client
+/// controls met a unit - the caster's guid, the spell, the cast count and the
+/// point. Wire coordinates.
+class UpdateProjectilePositionPacket {
+public:
+    static network::Packet build(uint64_t casterGuid, uint32_t spellId, uint8_t castCount, const glm::vec3& point);
 };
 
 /** CMSG_CANCEL_AURA packet builder */
@@ -2226,6 +2739,8 @@ public:
 inline constexpr uint8_t kCastResultRequiresSpellFocus = 102;
 inline constexpr uint8_t kCastResultTotemCategory = 130;
 inline constexpr uint8_t kCastResultTotems = 131;
+/// SPELL_FAILED_CUSTOM_ERROR: one id, worded as SPELL_FAILED_CUSTOM_ERROR_<id>.
+inline constexpr uint8_t kCastResultCustomError = 172;
 
 /// Read the optional trailing ids of a cast failure payload (see above).
 inline void readCastResultArgs(network::Packet& packet, uint8_t result,
@@ -2234,6 +2749,7 @@ inline void readCastResultArgs(network::Packet& packet, uint8_t result,
     arg2 = 0;
     switch (result) {
         case kCastResultRequiresSpellFocus:
+        case kCastResultCustomError:
             if (packet.hasRemaining(4)) arg1 = packet.readUInt32();
             break;
         case kCastResultTotems:
@@ -2252,6 +2768,7 @@ struct CastFailedData {
     uint8_t result = 0;
     uint32_t miscArg = 0;   // first trailing id (see readCastResultArgs)
     uint32_t miscArg2 = 0;  // second trailing id (totem failures only)
+    bool miscArgSent = false;  // the first came
 
     [[nodiscard]] bool isValid() const { return spellId != 0; }
 };
@@ -2270,6 +2787,24 @@ struct SpellStartData {
     uint32_t castFlags = 0;
     uint32_t castTime = 0;
     uint64_t targetGuid = 0;
+    /// SpellCastTargets' flags, where the parser read them: 0x2 a unit.
+    std::optional<uint32_t> targetFlags;
+    /// Cast flag 0x800: the caster's power of the spell's type.
+    bool hasPower = false;
+    uint32_t power = 0;
+    /// Cast flag 0x200000: the runes ready before and after, and how far
+    /// along its cooldown each one that went is, out of 255.
+    bool hasRuneList = false;
+    uint8_t runesBefore = 0;
+    uint8_t runesAfter = 0;
+    std::array<uint8_t, 8> runeProgress{};
+    /// Cast flag 0x20: the ammunition's ItemDisplayInfo id, 0 without.
+    uint32_t ammoDisplayId = 0;
+    /// Cast flag 0x4000000: the caster's school and mechanic immunities, which
+    /// the client keeps on the unit (+0xa64, +0xa68).
+    bool hasImmunities = false;
+    uint32_t schoolImmunity = 0;
+    uint32_t mechanicImmunity = 0;
 
     [[nodiscard]] bool isValid() const { return spellId != 0; }
 };
@@ -2279,23 +2814,94 @@ public:
     static bool parse(network::Packet& packet, SpellStartData& data);
 };
 
+/// SpellCastTargets as the 3.3.5a client reads them in SMSG_SPELL_START and
+/// SMSG_SPELL_GO: the flags; an object GUID for 0x18a02 (unit, enemy and ally
+/// corpse, game object, minipet); an item GUID for 0x1010 (item, trade item);
+/// for 0x20 the source and for 0x40 the destination, each a packed transport
+/// GUID and three floats; a string for 0x2000.
+struct SpellCastTargetsData {
+    uint32_t flags = 0;
+    uint64_t objectGuid = 0;
+    std::optional<std::array<float, 3>> source;  ///< 0x20, when it was read whole
+    std::optional<std::array<float, 3>> dest;    ///< 0x40, when it was read whole
+    /// The object each point is in the frame of, 0 for the world's: the client
+    /// keeps both with their points.
+    uint64_t sourceTransportGuid = 0;
+    uint64_t destTransportGuid = 0;
+};
+
+/// Read one SpellCastTargets. False when the packet ends before what the
+/// flags promise; what was read by then is kept.
+bool readSpellCastTargets(network::Packet& packet, SpellCastTargetsData& out);
+
 /** SMSG_SPELL_GO data (simplified) */
 struct SpellGoMissEntry {
     uint64_t targetGuid = 0;
-    uint8_t  missType   = 0;  // SpellMissInfo (spell_defines.hpp)
+    uint8_t  missType   = 0;  // SpellMissInfo: 1 miss, 2 resist, 3 dodge, ... 10 absorb, 11 reflect
+    /// REFLECT's byte: how the spell fared against its caster on the way back.
+    uint8_t  reflectResult = 0;
+};
+
+/// SMSG_SPELL_GO target flag 0x80000: a further place the cast goes to, in
+/// server coordinates - in the frame of the object transportGuid names, or the
+/// world's where that is 0.
+struct SpellGoExtraTarget {
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    uint64_t transportGuid = 0;
 };
 
 struct SpellGoData {
+    /// Cast flag 0x800: the caster's power of the spell's type after the cast.
+    bool hasPower = false;
+    uint32_t power = 0;
+    /// Flag 0x200000: the runes ready before and after the cast, and how far
+    /// along its cooldown each one it used is, out of 255.
+    bool hasRuneList = false;
+    uint8_t runesBefore = 0;
+    uint8_t runesAfter = 0;
+    std::array<uint8_t, 8> runeProgress{};
     uint64_t casterGuid = 0;
     uint64_t casterUnit = 0;
     uint8_t castCount = 0;
     uint32_t spellId = 0;
     uint32_t castFlags = 0;
+    /// The server's time of the cast, the u32 after the cast flags; a dynamic
+    /// object of the cast carries it as DYNAMICOBJECT_CASTTIME. WotLK only; the
+    /// older parsers leave it 0.
+    uint32_t castTime = 0;
     uint8_t hitCount = 0;
     std::vector<uint64_t>       hitTargets;
     uint8_t missCount = 0;
     std::vector<SpellGoMissEntry> missTargets;
     uint64_t targetGuid = 0;  ///< Primary target GUID from SpellCastTargets (0 = none/AoE)
+    /// SpellCastTargets flags and the two points they may carry, as the wire
+    /// has them: server coordinates, in the frame of the object the matching
+    /// transport guid names, or the world's where that is 0 - see
+    /// spell_target_point::worldPoint. The client aims a spell's missile with
+    /// them: at each target for a unit cast, at the destination for a ground
+    /// one. Read for WotLK only; the older parsers leave them 0.
+    uint32_t targetFlags = 0;
+    bool hasSourceLocation = false;
+    float sourceX = 0.0f, sourceY = 0.0f, sourceZ = 0.0f;
+    uint64_t sourceTransportGuid = 0;
+    bool hasDestLocation = false;
+    float destX = 0.0f, destY = 0.0f, destZ = 0.0f;
+    uint64_t destTransportGuid = 0;
+    /// Cast flag 0x20000 (ADJUST_MISSILE): the missile's elevation, radians,
+    /// and how long after SMSG_SPELL_GO it lands, milliseconds. The client
+    /// flies it on an arc between the two. Cast flag 0x20: the ammunition's
+    /// ItemDisplayInfo id and inventory type.
+    uint32_t ammoDisplayId = 0;
+    uint32_t ammoInventoryType = 0;
+    bool hasMissileTrajectory = false;
+    float missileElevation = 0.0f;
+    uint32_t missileDelayMs = 0;
+    /// Target flag 0x80000's places, as read (WotLK only).
+    std::vector<SpellGoExtraTarget> extraTargets;
+    /// Target flag 0x40's byte: where it is not 0, the caster's count of casts
+    /// at a place, which SMSG_NOTIFY_DEST_LOC_SPELL_CAST is then not played
+    /// again for.
+    uint8_t destLocationCounter = 0;
 
     [[nodiscard]] bool isValid() const { return spellId != 0; }
 };
@@ -2304,6 +2910,32 @@ class SpellGoParser {
 public:
     static bool parse(network::Packet& packet, SpellGoData& data);
 };
+
+/// SMSG_NOTIFY_DEST_LOC_SPELL_CAST: a cast at a place, 0x40 bytes the client
+/// copies as they are and plays as the client does. Points are server
+/// coordinates.
+struct NotifyDestLocSpellCastData {
+    uint64_t caster = 0;        ///< +0x00: the missile's caster, and the key of its count
+    uint64_t casterObject = 0;  ///< +0x08: handed to the area kits
+    uint32_t spellId = 0;       ///< +0x10
+    float source[3] = {};       ///< +0x14: where the missile leaves from
+    float dest[3] = {};         ///< +0x20: where it lands, and the area kits play
+    float elevation = 0.0f;     ///< +0x2c
+    float speed = 0.0f;         ///< +0x30: above 0, the missile flies an arc at this speed
+    uint32_t delayMs = 0;       ///< +0x34: when that arc lands, or the ImpactAreaKit plays, from now
+    uint8_t counter = 0;        ///< +0x38: the caster's count of such casts
+    uint8_t castCount = 0;      ///< +0x39: the missile's cast count
+};
+bool parseNotifyDestLocSpellCast(network::Packet& packet, NotifyDestLocSpellCastData& data);
+
+/// SMSG_SET_PROJECTILE_POSITION: the caster's full guid, the cast count, and
+/// the point its missiles stop at, server coordinates.
+struct ProjectilePositionData {
+    uint64_t caster = 0;
+    uint8_t castCount = 0;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+};
+bool parseProjectilePosition(network::Packet& packet, ProjectilePositionData& data);
 
 /** SMSG_AURA_UPDATE / SMSG_AURA_UPDATE_ALL data */
 struct AuraUpdateData {
@@ -2339,7 +2971,8 @@ public:
 /** CMSG_GROUP_INVITE packet builder */
 class GroupInvitePacket {
 public:
-    static network::Packet build(const std::string& playerName);
+    /// `roles`: 2 tank, 4 healer, 8 damage, as InviteUnit reads them.
+    static network::Packet build(const std::string& playerName, uint32_t roles = 0);
 };
 
 /** SMSG_GROUP_INVITE data */
@@ -2359,7 +2992,8 @@ public:
 /** CMSG_GROUP_ACCEPT packet builder */
 class GroupAcceptPacket {
 public:
-    static network::Packet build();
+    /// `roles` as AcceptGroup reads them.
+    static network::Packet build(uint32_t roles = 0);
 };
 
 /** CMSG_GROUP_DECLINE packet builder */
@@ -2392,6 +3026,24 @@ public:
     static bool parse(network::Packet& packet, PartyCommandResultData& data);
 };
 
+/** One SMSG_RAID_INSTANCE_INFO save, as 3.3.5 sends it.*/
+struct RaidInstanceSave {
+    uint32_t mapId = 0;
+    uint32_t difficulty = 0;
+    uint64_t instanceId = 0;
+    bool locked = false;
+    bool extended = false;
+    uint32_t resetSeconds = 0;  ///< seconds from now until the save resets
+};
+
+class RaidInstanceInfoParser {
+public:
+    /// WotLK: a u32 count, each save its map, difficulty, u64 instance id,
+    /// the locked and extended bytes and the u32 seconds left. False when a
+    /// save is cut short; the ones before it are kept.
+    static bool parse(network::Packet& packet, std::vector<RaidInstanceSave>& saves);
+};
+
 /** SMSG_GROUP_DECLINE data */
 struct GroupDeclineData {
     std::string playerName;
@@ -2401,6 +3053,19 @@ struct GroupDeclineData {
 class GroupDeclineResponseParser {
 public:
     static bool parse(network::Packet& packet, GroupDeclineData& data);
+};
+
+/** SMSG_TOTEM_CREATED, as the client reads it.*/
+struct TotemCreatedData {
+    uint8_t  slot = 0;
+    uint64_t guid = 0;
+    uint32_t durationMs = 0;
+    uint32_t spellId = 0;
+};
+
+class TotemCreatedParser {
+public:
+    static bool parse(network::Packet& packet, TotemCreatedData& data);
 };
 
 // ============================================================
@@ -2416,7 +3081,6 @@ struct LootItem {
     uint32_t randomSuffix = 0;
     uint32_t randomPropertyId = 0;
     uint8_t lootSlotType = 0;
-    bool isQuestItem = false;
     bool looted = false;
 };
 
@@ -2464,13 +3128,18 @@ public:
     /// zero. The server reads it out of every use - it sits between the item
     /// guid and the cast flags - and refuses the whole request when it is past
     /// MAX_GLYPH_SLOT_INDEX, so it is a field rather than an extra opcode.
+    /// noTargetFlags is the target mask written when no unit, item or object is
+    /// named: 0x20000 for a glyph socket.
     static network::Packet build(uint8_t bagIndex, uint8_t slotIndex,
                                  uint64_t itemGuid, uint32_t spellId = 0,
                                  uint64_t targetGuid = 0, uint64_t itemTargetGuid = 0,
-                                 uint64_t gameObjectGuid = 0, uint32_t glyphIndex = 0);
-    /// The SpellCastTargets that end a use, with TBC and WotLK's 32-bit flags.
-    static void writeTargets(network::Packet& packet, uint64_t targetGuid,
-                             uint64_t itemTargetGuid, uint64_t gameObjectGuid);
+                                 uint64_t gameObjectGuid = 0, uint32_t glyphIndex = 0,
+                                 uint32_t noTargetFlags = 0, uint8_t castCount = 0);
+    /// The use of an item whose spell wants a place on the ground: the targets
+    /// are TARGET_FLAG_DEST_LOCATION as CMSG_CAST_SPELL writes them.
+    static network::Packet buildDestination(uint8_t bagIndex, uint8_t slotIndex, uint64_t itemGuid,
+                                            uint32_t spellId, float x, float y, float z, uint8_t castCount,
+                                            uint64_t transportGuid = 0);
 };
 
 /** CMSG_OPEN_ITEM packet builder (for locked containers / lockboxes) */
@@ -2496,21 +3165,26 @@ class SwapItemPacket {
 public:
     // Order matches AzerothCore handler: destBag, destSlot, srcBag, srcSlot.
     static network::Packet build(uint8_t dstBag, uint8_t dstSlot, uint8_t srcBag, uint8_t srcSlot);
+    /// The verb the client picks: both sides the player's own slots (bag 0xff
+    /// on both) -> CMSG_SWAP_INV_ITEM, else CMSG_SWAP_ITEM.
+    static network::Packet buildFor(uint8_t dstBag, uint8_t dstSlot, uint8_t srcBag, uint8_t srcSlot);
 };
 
 /** CMSG_SPLIT_ITEM packet builder */
 class SplitItemPacket {
 public:
+    /// The count four bytes wide, one before 3.x.
     static network::Packet build(uint8_t srcBag, uint8_t srcSlot,
-                                 uint8_t dstBag, uint8_t dstSlot, uint8_t count);
+                                 uint8_t dstBag, uint8_t dstSlot, uint32_t count, bool wideCount);
 };
 
 /** CMSG_SWAP_INV_ITEM packet builder */
 class SwapInvItemPacket {
 public:
     // WoW inventory: slots are in the "inventory" range (equipment 0-18, bags 19-22, backpack 23-38).
-    // This swaps two inventory slots directly.
-    static network::Packet build(uint8_t srcSlot, uint8_t dstSlot);
+    // This swaps two inventory slots directly: the destination's slot first, then the source's, as
+    // the client writes them.
+    static network::Packet build(uint8_t dstSlot, uint8_t srcSlot);
 };
 
 /** CMSG_LOOT_MONEY packet builder (empty body) */
@@ -2528,10 +3202,8 @@ public:
 /** SMSG_LOOT_RESPONSE parser */
 class LootResponseParser {
 public:
-    // isWotlkFormat: true for WotLK (has trailing quest item section),
-    //                false for Classic/TBC (no quest item section).
-    //                Per-item size is 22 bytes across all expansions.
-    static bool parse(network::Packet& packet, LootResponseData& data, bool isWotlkFormat = true);
+    // guid, type, then gold, count and 22-byte items; no list after.
+    static bool parse(network::Packet& packet, LootResponseData& data);
 };
 
 // ============================================================
@@ -2617,6 +3289,73 @@ public:
     static bool parse(network::Packet& packet, BindPointUpdateData& data);
 };
 
+/// SMSG_GOSSIP_POI as the client reads it: flags, the place (two floats, the
+/// wire's x then y), icon, importance, name. The place is kept here in
+/// canonical coordinates, as every reader of the gossip points takes it.
+struct GossipPoiData {
+    uint32_t flags = 0;
+    float canonicalX = 0.0f;
+    float canonicalY = 0.0f;
+    uint32_t icon = 0;
+    uint32_t importance = 0;
+    std::string name;
+};
+
+class GossipPoiParser {
+public:
+    static bool parse(network::Packet& packet, GossipPoiData& data);
+};
+
+/// MSG_MINIMAP_PING from the server (case 0x1d5) reads it: the sender's full
+/// guid - not a packed one - then the place, the wire's x and y. The place is
+/// kept here in canonical coordinates.
+struct MinimapPingData {
+    uint64_t senderGuid = 0;
+    float canonicalX = 0.0f;
+    float canonicalY = 0.0f;
+};
+
+class MinimapPingParser {
+public:
+    static bool parse(network::Packet& packet, MinimapPingData& data);
+};
+
+/// MSG_BATTLEGROUND_PLAYER_POSITIONS as the client reads it: two lists, each a
+/// u32 count then a guid and the wire's x and y for each. Kept here in
+/// canonical coordinates; group is the list (0 the team, 1 the carriers).
+struct BattlegroundPlayerPositionData {
+    uint64_t guid = 0;
+    float canonicalX = 0.0f;
+    float canonicalY = 0.0f;
+    int group = 0;
+};
+
+class BattlegroundPlayerPositionsParser {
+public:
+    static std::vector<BattlegroundPlayerPositionData> parse(network::Packet& packet);
+};
+
+/// CMSG_GMTICKET_CREATE: the map and the player's place - on the wire, so
+/// the canonical place is turned back - then the text and the fields after.
+///
+/// The word after the text is not a boolean. The client writes `1 +
+/// (needResponse ? 0x10: 0)`, so it is a set of bits with the low one always
+/// on: asking for a reply sets bit 0x10 rather than turning the word from 0 to
+/// 1. Writing 1 for "yes" - which is what these writes did - is therefore the
+/// same ticket as asking for no reply at all, and the help frame's checkbox
+/// never reached the realm.
+///
+/// The byte after it is the "I need more help" variant of the same request: the
+/// client sends the ticket text again with that byte set, which is how the
+/// panel under a GM's answer reopens the ticket instead of opening a second
+/// one. Both go out through opcode 0x205; the byte is the only thing that tells
+/// them apart.
+class GmTicketCreatePacket {
+public:
+    static network::Packet build(uint32_t mapId, float canonicalX, float canonicalY, float canonicalZ,
+                                 const std::string& text, bool needResponse, bool needMoreHelp);
+};
+
 /** CMSG_QUESTGIVER_QUERY_QUEST packet builder */
 class QuestgiverQueryQuestPacket {
 public:
@@ -2637,9 +3376,69 @@ struct QuestRewardItem {
     uint32_t choiceSlot = 0;  // Original reward slot index from server payload
 };
 
+/// The quest window's texts as GetTitleText/GetQuestText/GetObjectiveText/
+/// GetProgressText/GetRewardText read them: static buffers each packet writes
+/// its own of - the title by the details, progress and reward packets alike (an
+/// empty one as " "), the texts (an empty one as " ") and the objective (an
+/// empty one clears it). Closing the window leaves them; a giver's greeting
+/// list clears them all, as does leaving the world.
+struct QuestFrameTexts {
+    std::string title, quest, objective, progress, reward;
+    /// GetGreetingText: the giver's list's text, written by the quest frame's
+    /// text setter for kind 0 (an empty one as " ").
+    std::string greeting;
+    /// The giver's list as GetNumAvailableQuests / GetNumActiveQuests and the
+    /// titles, levels and flags beside them read it: the client puts each quest
+    /// of SMSG_QUESTGIVER_QUEST_LIST into one of two 0x214-byte tables - icon 3
+    /// or 4 the active one, any other the available one - after the client's
+    /// code kind 0 emptied both with the texts. The window's close and a gossip
+    /// after it leave them.
+    std::vector<GossipQuestItem> greetingQuests;
+    /// The window's subject: written by every the client call - the list and
+    /// the details, progress and reward packets - and cleared only by leaving
+    /// the world. GetQuestBackgroundMaterial asks it for an item's or a game
+    /// object's page material.
+    uint64_t giver = 0;
+};
+
+/// The quest window's item slots and numbers, as GetNumQuestRewards /
+/// GetNumQuestChoices / GetNumQuestItems, GetQuestItemInfo/Link,
+/// GetRewardMoney, GetRewardXP and GetQuestMoneyToGet read them: static buffers
+/// that outlive the window. The details and reward packets clear all slots and
+/// write rewards, choices, the money word (a negative one is money to get, the
+/// reward then 0) and the experience (0 at the level cap); the progress packet
+/// writes the required items and the money to get. Leaving the world clears the
+/// slots and the money to get; nothing else clears them.
+struct QuestFrameRewards {
+    std::vector<QuestRewardItem> rewards, choices, required;  // filled slots only
+    uint32_t rewardMoney = 0;
+    uint32_t moneyToGet = 0;
+    uint32_t xp = 0;
+    /// GetRewardHonor, GetRewardTalents, GetRewardArenaPoints: written by the
+    /// client only, never cleared.
+    uint32_t honor = 0;
+    uint32_t talents = 0;
+    uint32_t arenaPoints = 0;
+    /// GetRewardSpell, GetQuestSpellLink, SetQuestRewardSpell and
+    /// GetRewardTitle: written by the client only, never cleared - they outlive
+    /// the window too.
+    uint32_t spell = 0;
+    uint32_t spellCast = 0;
+    uint32_t title = 0;
+};
+
 /** SMSG_QUESTGIVER_QUEST_DETAILS data (simplified) */
 struct QuestDetailsData {
     uint64_t npcGuid = 0;
+    /// The giver's (delay, emote) pairs, 3.x.
+    std::vector<DialogEmote> emotes;
+    /// Who shared the quest, 0 for none - 3.x only. The quest window's answer
+    /// to a player goes to it.
+    uint64_t informUnit = 0;
+    /// The byte after the objectives (3.x; the cores' activateAccept /
+    /// autoLaunched). The client keeps it, and a declined page then closes rather
+    /// than greeting a non-gossip giver again.
+    uint8_t autoLaunched = 0;
     uint32_t questId = 0;
     std::string title;
     std::string details;      // Quest description text
@@ -2649,17 +3448,27 @@ struct QuestDetailsData {
     /// TBC and Classic offers have no flags field at all, so it stays zero
     /// there rather than being guessed at.
     uint32_t questFlags = 0;
-    uint32_t rewardMoney = 0;
+    /// Signed, as in QuestOfferRewardData: the word is one field for a payout or a
+    /// cost and the client splits it by sign.
+    int32_t  rewardMoney = 0;
     uint32_t rewardXp = 0;
     std::vector<QuestRewardItem> rewardChoiceItems;  // Player picks one of these
     std::vector<QuestRewardItem> rewardItems;         // These are always given
-    /// The spell shown under "You will learn:" on the offer. Sent three fields
-    /// past the XP - honor, an unused float, then this.
-    ///
-    /// The cast id and the title id follow it on the wire and are deliberately
-    /// not kept: nothing reads them, and a field stored for nobody is a claim
-    /// that something uses it.
+    /// Past the XP: the honor (the packet's x10 unscaled), the spell shown and
+    /// the one cast, the title, talents and arena points.
+    uint32_t rewardHonor = 0;
     uint32_t rewardSpellId = 0;
+    uint32_t rewardSpellCastId = 0;
+    uint32_t rewardTitleId = 0;
+    uint32_t rewardTalents = 0;
+    uint32_t rewardArenaPoints = 0;
+    /// The word before the reputation arrays: the slots whose reward does not
+    /// spill over to related factions.
+    uint32_t reputationMask = 0;
+    /// The five reputation slots: faction, QuestFactionReward value index and
+    /// override, 3.x only.
+    struct FactionReward { uint32_t factionId = 0; int32_t valueId = 0; int32_t override = 0; };
+    std::array<FactionReward, 5> factionRewards{};
 };
 
 /** SMSG_QUESTGIVER_QUEST_DETAILS parser */
@@ -2671,11 +3480,16 @@ public:
 /** SMSG_QUESTGIVER_REQUEST_ITEMS data (turn-in progress check) */
 struct QuestRequestItemsData {
     uint64_t npcGuid = 0;
+    /// The giver's (delay, emote) pair, 3.x.
+    std::vector<DialogEmote> emotes;
     uint32_t questId = 0;
     std::string title;
     std::string completionText;
     uint32_t requiredMoney = 0;
     uint32_t completableFlags = 0;  // 0x03 = completable
+    uint32_t questFlags = 0;        // QUEST_FLAGS_*, 3.x only
+    /// The word after the emote (3.x; closeOnCancel): the page's own close byte.
+    uint32_t closeOnCancel = 0;
     std::vector<QuestRewardItem> requiredItems;
 
     [[nodiscard]] bool isCompletable() const { return (completableFlags & 0x03) != 0; }
@@ -2684,21 +3498,38 @@ struct QuestRequestItemsData {
 /** SMSG_QUESTGIVER_REQUEST_ITEMS parser */
 class QuestRequestItemsParser {
 public:
+    /** Layout resolved from the active expansion profile. */
     static bool parse(network::Packet& packet, QuestRequestItemsData& data);
+    /** wotlkLayout: 3.3.5's fixed reading.*/
+    static bool parse(network::Packet& packet, QuestRequestItemsData& data, bool wotlkLayout);
 };
 
 /** SMSG_QUESTGIVER_OFFER_REWARD data (choose reward) */
 struct QuestOfferRewardData {
     uint64_t npcGuid = 0;
+    /// The giver's (delay, emote) pairs, 3.x.
+    std::vector<DialogEmote> emotes;
     uint32_t questId = 0;
     std::string title;
     std::string rewardText;
-    uint32_t rewardMoney = 0;
+    uint32_t questFlags = 0;    // QUEST_FLAGS_*, 3.x only
+    /// The byte after the reward text (3.x; autoFinish / enableNext): the page's
+    /// own close byte.
+    uint8_t autoFinish = 0;
+    /// Signed: the offer packet writes one word for both "pays" and "charges", and
+    /// the client splits it by its sign - a negative amount is the cost, and the
+    /// reward answer is zero. Read unsigned, a charging quest paid out four
+    /// billion copper.
+    int32_t  rewardMoney = 0;
     uint32_t rewardXp = 0;
     uint32_t rewardHonor = 0;   // honor points (the packet's ×10 value, unscaled)
     uint32_t rewardTalents = 0;
     uint32_t rewardArenaPoints = 0;
     uint32_t rewardTitleId = 0;  // CharTitles.dbc id of an awarded title, 0 = none
+    uint32_t rewardSpellId = 0;      // the spell shown
+    uint32_t rewardSpellCastId = 0;  // and the one cast at completion
+    /// The word before the reputation arrays, as in QuestDetailsData.
+    uint32_t reputationMask = 0;
     struct FactionReward { uint32_t factionId = 0; int32_t valueId = 0; int32_t override = 0; };
     std::array<FactionReward, 5> factionRewards{};
     std::vector<QuestRewardItem> choiceRewards;  // Pick one
@@ -2719,6 +3550,13 @@ public:
 /** Reward block extracted from SMSG_QUEST_QUERY_RESPONSE (quest log rewards). */
 struct QuestQueryRewardsData {
     int32_t  rewardMoney = 0;
+    /// The same quest's money at the level cap - the word immediately after the
+    /// reward amount in the WotLK quest query block. The client substitutes it
+    /// for the reward amount at the cap whenever it is at least as large, which
+    /// is how a quest that pays nothing still pays a max-level character
+    /// something. Zero on the layouts whose field order beside the money was
+    /// never counted off a serializer (classic, TBC).
+    int32_t  rewardMoneyMaxLevel = 0;
     std::array<uint32_t, 4> itemId{};
     std::array<uint32_t, 4> itemCount{};
     std::array<uint32_t, 6> choiceItemId{};
@@ -2730,6 +3568,9 @@ struct QuestQueryRewardsData {
     /// Same caveat as the start item: WotLK only, because that is the layout
     /// counted off a serializer here.
     uint32_t rewardSpellId = 0;
+    /// RewSpellCast, the word after it (+0x40 of the client's record): the
+    /// spell actually cast on completion.
+    uint32_t rewardSpellCastId = 0;
     /// The quest's XP-difficulty index (GetXPId), which selects a column of
     /// QuestXP.dbc; the reward experience is that column read at the quest's
     /// level. Zero on the layouts not counted off a serializer here (classic,
@@ -2741,16 +3582,33 @@ struct QuestQueryRewardsData {
     /// the flat addition, which is what most quests set (the multiplier path is
     /// not derived here).
     uint32_t rewardHonor = 0;
+    /// The honour multiplier beside the flat addition (RewHonorMultiplier, a
+    /// float). The client folds it into the honour answer as
+    /// round(multiplier * 0.1) - see game/quest_rewards.hpp. WotLK only, same
+    /// caveat as the fields above.
+    float rewardHonorMultiplier = 0.0f;
     uint32_t bonusTalents = 0;
     uint32_t arenaPoints = 0;
     /// CharTitles.dbc id of a title the quest awards (few quests do). WotLK only.
     uint32_t rewardTitleId = 0;
+    /// The quest's Flags word, the PlayersSlain count and the two reputation
+    /// objectives' factions (the cache's +0x50, +0x2098, +0x1c and +0x24),
+    /// which the quest POI list reads. WotLK only.
+    uint32_t questFlags = 0;
+    uint32_t playersSlain = 0;
+    uint32_t repObjectiveFaction = 0;
+    uint32_t repObjectiveFaction2 = 0;
+    int32_t repObjectiveValue = 0;  ///< RequiredMinRepValue, the word after the first faction
     /// Up to five reputation rewards: the faction id, the QuestFactionReward.dbc
     /// value index, and a direct override (hundredths). The reputation shown is
     /// override/100 when set, else the dbc column at |valueId|. WotLK only.
     std::array<uint32_t, 5> factionId{};
     std::array<int32_t, 5>  factionValueId{};
     std::array<int32_t, 5>  factionValueOverride{};
+    /// RewardReputationMask, the word after the arena points (the client's
+    /// quest record +0x28e0): bit i set keeps reward i's reputation off the
+    /// factions it would spill over to. WotLK only.
+    uint32_t reputationMask = 0;
     bool valid = false;
 };
 
@@ -2832,7 +3690,10 @@ public:
 /** SMSG_LIST_INVENTORY parser */
 class ListInventoryParser {
 public:
+    /** Item size resolved from the active expansion profile. */
     static bool parse(network::Packet& packet, ListInventoryData& data);
+    /** hasExtendedCost: 3.3.5's 32-byte item; 1.12 has none.*/
+    static bool parse(network::Packet& packet, ListInventoryData& data, bool hasExtendedCost);
 };
 
 // ============================================================
@@ -2858,6 +3719,9 @@ struct TrainerListData {
     uint32_t trainerType = 0;  // 0=class, 1=mounts, 2=tradeskills, 3=pets
     std::vector<TrainerSpell> spells;
     std::string greeting;
+    /// Not on the wire: which list this is, counted by the receiver, so what
+    /// is built from a list can tell a new one arrived. 0 for none.
+    uint64_t serial = 0;
     [[nodiscard]] bool isValid() const { return true; }
 };
 
@@ -2877,6 +3741,13 @@ public:
 // Talents
 // ============================================================
 
+/** CMSG_LEARN_PREVIEW_TALENTS: the count, then each talent and
+ *  the rank it is to have, counted from one here and from zero on the wire. */
+class LearnPreviewTalentsPacket {
+public:
+    static network::Packet build(const std::vector<std::pair<uint32_t, uint32_t>>& talentRanks);
+};
+
 /** CMSG_LEARN_TALENT packet builder */
 class LearnTalentPacket {
 public:
@@ -2889,6 +3760,11 @@ public:
 /** One queue slot's worth of SMSG_BATTLEFIELD_STATUS. */
 struct BattlefieldStatusData {
     uint32_t queueSlot = 0;
+    /// The eight bytes after the slot as they came (arena type, arena byte,
+    /// type id, 0x1F90): the client keeps them whole at the slot's record and
+    /// every answer about that slot - AcceptBattlefieldPort, LeaveBattlefield -
+    /// writes them back as one uint64. Zero for the empty record and pre-WotLK.
+    uint64_t header = 0;
     uint8_t  arenaType = 0;
     uint32_t bgTypeId = 0;
     uint8_t  minLevel = 0;
@@ -2902,6 +3778,16 @@ struct BattlefieldStatusData {
     uint32_t timeInQueueMs = 0;    ///< status 1
     uint32_t mapId = 0;            ///< status 2 and 3
     uint32_t inviteTimeoutMs = 0;  ///< status 2 - how long the invitation lasts
+    // Status 3's own tail, in the order the client reads it: two dwords and a
+    // byte. Which dword is which is settled by what the client makes of each -
+    // it turns the first into `clock + it` and the second into `clock - it`,
+    // which can only mean "time left" and "time already run". Reading one dword
+    // and calling it the elapsed one put the remaining time in that field, left
+    // the real elapsed dword unread, and so fed GetBattlefieldArenaFaction the
+    // *low byte of a dword* rather than the byte behind it.
+    uint32_t instanceRemainingMs = 0;
+    uint32_t elapsedMs = 0;
+    uint8_t  arenaFaction = 0;   ///< the side of an arena
 };
 
 /**
@@ -2917,6 +3803,42 @@ public:
     /// classicFormat selects the pre-TBC shape, which has no arena fields.
     static bool parse(network::Packet& packet, BattlefieldStatusData& data,
                       bool classicFormat = false, bool wotlkFormat = true);
+};
+
+/** MSG_PVP_LOG_DATA, as the client reads it, into the scoreboard.*/
+class PvpLogDataParser {
+public:
+    static bool parse(network::Packet& packet, BgScoreboardData& data);
+};
+
+/** SMSG_BATTLEFIELD_LIST, as the client reads it.*/
+struct BattlefieldListData {
+    uint64_t battlemasterGuid = 0;
+    uint8_t  fromWhere = 0;
+    uint32_t bgTypeId = 0;
+    uint8_t  minLevel = 0;
+    uint8_t  maxLevel = 0;
+    /// A reward block: whether today's first win is still to be had, and the
+    /// honor and arena points for a win and the honor for a loss.
+    struct Rewards {
+        bool     hasWin = false;
+        uint32_t winHonor = 0;
+        uint32_t winArena = 0;
+        uint32_t lossHonor = 0;
+    };
+    /// The battleground's own rewards, and the random battleground's, zero when
+    /// the packet carries none.
+    Rewards holiday;
+    Rewards random;
+    std::vector<uint32_t> instanceIds;
+};
+
+class BattlefieldListParser {
+public:
+    /// The battlemaster's guid, where it was asked from, the type, two level
+    /// bytes, the reward block (and a second for the random battleground),
+    /// then the running instances.
+    static bool parse(network::Packet& packet, BattlefieldListData& data);
 };
 
 /** CMSG_LFG_JOIN packet builder */
@@ -3042,6 +3964,8 @@ struct MailAttachment {
     uint32_t itemGuidLow = 0;
     uint32_t itemId = 0;
     uint32_t enchantId = 0;
+    /// The sockets' enchantments, the third to the fifth of the seven.
+    std::array<uint32_t, 3> gems{};
     uint32_t randomPropertyId = 0;
     uint32_t randomSuffix = 0;
     uint32_t stackCount = 1;
@@ -3077,16 +4001,22 @@ struct AuctionMailSubject {
 // Decoded auction-house mail body ("invoice"). The wire body is a colon-
 // separated string the retail client never prints verbatim.
 struct AuctionMailInvoice {
-    uint32_t ownerGuidLow = 0;  // seller/buyer low GUID (hex field)
+    uint64_t ownerGuid = 0;     // the other party's ("%16I64X")
     uint32_t bid = 0;           // copper
     uint32_t buyout = 0;        // copper
     uint32_t deposit = 0;       // copper (successful-sale mail only)
     uint32_t consignment = 0;   // copper - auction house cut (successful sale)
+    uint32_t moneyDelay = 0;    // a pending sale's (response 6)
+    uint32_t eta = 0;           // the same's packed time
 };
 
 bool parseAuctionMailSubject(const std::string& subject, AuctionMailSubject& result);
-std::string formatAuctionMailSubject(const AuctionMailSubject& subject,
-                                     const std::string& itemName);
+/// The subject as the inbox shows it: the interface's AUCTION_*_MAIL_SUBJECT
+/// string for the response with the item's name put in. `text(key, enUS)`
+/// answers a global string; without one the English strings are used.
+std::string formatAuctionMailSubject(
+    const AuctionMailSubject& subject, const std::string& itemName,
+    const std::function<std::string(const char* key, const char* enUS)>& text = {});
 bool parseAuctionMailBody(const std::string& body, AuctionMailInvoice& result);
 
 /** CMSG_GET_MAIL_LIST packet builder */
@@ -3095,13 +4025,20 @@ public:
     static network::Packet build(uint64_t mailboxGuid);
 };
 
-/** CMSG_SEND_MAIL packet builder */
+/** CMSG_SEND_MAIL packet builder.
+ * `stationeryId` is the Stationery.dbc row the letter is written on - the one
+ * picked in the compose frame's paper-style popup. The client writes the id it
+ * is holding and zero when nothing was picked; the realm keeps it and hands it
+ * back as the received letter's stationeryIcon, so a letter sent on picked
+ * paper arrives on that paper rather than on the plain one.
+ */
 class SendMailPacket {
 public:
     static network::Packet build(uint64_t mailboxGuid, const std::string& recipient,
                                  const std::string& subject, const std::string& body,
-                                 uint64_t money, uint64_t cod,
-                                 const std::vector<uint64_t>& itemGuids = {});
+                                 uint64_t money, uint64_t cod, uint32_t stationeryId = 0,
+                                 const std::vector<uint64_t>& itemGuids = {},
+                                 uint32_t packageId = 0);
 };
 
 /** CMSG_MAIL_TAKE_MONEY packet builder */
@@ -3125,7 +4062,10 @@ public:
 /** CMSG_MAIL_RETURN_TO_SENDER packet builder */
 class MailReturnToSenderPacket {
 public:
-    static network::Packet build(uint64_t mailboxGuid, uint32_t mailId);
+    /// WotLK carries the letter's sender after the id; the earlier layouts end
+    /// at the id.
+    static network::Packet build(uint64_t mailboxGuid, uint32_t mailId, uint64_t senderGuid = 0,
+                                 bool withSender = false);
 };
 
 /** CMSG_MAIL_MARK_AS_READ packet builder */
@@ -3186,16 +4126,32 @@ struct GuildBankData {
     int32_t withdrawAmount = -1;  // -1 = unlimited
     std::vector<GuildBankTab> tabs;  // Only populated on fullUpdate
     std::vector<GuildBankItemSlot> tabItems;  // Current tab items
+    /// The item in a tab's slot (both from zero) - the open tab's from
+    /// tabItems, another's from what its tab kept - as the client answers it:
+    /// null for an empty slot or one out of range.
+    [[nodiscard]] const GuildBankItemSlot* slotAt(uint32_t tab, uint32_t slot) const {
+        const std::vector<GuildBankItemSlot>* items =
+            tab == tabId ? &tabItems : (tab < tabs.size() ? &tabs[tab].items : nullptr);
+        if (!items || tab >= 6 || slot >= 98) return nullptr;
+        for (const auto& s : *items)
+            if (s.slotId == slot) return s.itemEntry != 0 ? &s : nullptr;
+        return nullptr;
+    }
     /// Whether the list just parsed carried the tab names, which is what the
     /// panel's GUILDBANK_UPDATE_TABS means. A slots-only update leaves `tabs`
     /// as it found them, so their contents cannot answer this.
     bool tabsIncluded = false;
+    /// The slots the list just parsed named, in its order: what it releases
+    /// from the cursor and waits on.
+    std::vector<GuildBankItemSlot> listed;
 };
 
 /** CMSG_GUILD_BANKER_ACTIVATE packet builder */
 class GuildBankerActivatePacket {
 public:
-    static network::Packet build(uint64_t guid);
+    /// `full` is the client's flag for tab 1: set until a list of it arrived, set
+    /// again.
+    static network::Packet build(uint64_t guid, bool full = true);
 };
 
 /** CMSG_GUILD_BANK_QUERY_TAB packet builder */
@@ -3225,18 +4181,55 @@ public:
 /** CMSG_GUILD_BANK_SWAP_ITEMS packet builder */
 class GuildBankSwapItemsPacket {
 public:
-    // Bank to inventory
-    static network::Packet buildBankToInventory(uint64_t guid, uint8_t tabId, uint8_t bankSlot,
-                                                 uint8_t destBag, uint8_t destSlot, uint32_t splitCount = 0);
+    /// A bank item put into a bag slot: bankToBank 0, the tab, the slot and its
+    /// item's entry, autoStore 0, the bag and slot, toChar 1 and the amount -
+    /// the backpack's bag 255 as any other.
+    static network::Packet buildBankToInventory(uint64_t guid, uint8_t tabId, uint8_t bankSlot, uint32_t itemEntry,
+                                                 uint8_t destBag, uint8_t destSlot, uint32_t amount);
     // Inventory to bank
     static network::Packet buildInventoryToBank(uint64_t guid, uint8_t tabId, uint8_t bankSlot,
-                                                 uint8_t srcBag, uint8_t srcSlot, uint32_t splitCount = 0);
+                                                 uint8_t srcBag, uint8_t srcSlot, uint32_t splitCount = 0,
+                                                 uint32_t destEntry = 0);
+    /// AutoStoreGuildBankItem's: bankToBank 0, the tab and slot, the item's
+    /// entry, autoStore 1, the slot's stack count, toChar 1, 0.
+    static network::Packet buildAutoStore(uint64_t guid, uint8_t tabId, uint8_t bankSlot,
+                                          uint32_t itemEntry, uint32_t count);
+    /// A move inside the bank: bankToBank 1, the destination tab, slot and the
+    /// entry lying there, the source tab, slot and entry, a zero byte and the
+    /// amount (0 for the whole stack or a swap).
+    static network::Packet buildBankToBank(uint64_t guid, uint8_t destTab, uint8_t destSlot,
+                                           uint32_t destEntry, uint8_t srcTab, uint8_t srcSlot,
+                                           uint32_t srcEntry, uint32_t amount);
 };
 
 /** SMSG_GUILD_BANK_LIST parser */
 class GuildBankListParser {
 public:
     static bool parse(network::Packet& packet, GuildBankData& data);
+};
+
+/** MSG_GUILD_PERMISSIONS's answer, as the client reads it: the rank, its
+ *  rights and gold per day (copper), the bank tabs the guild has bought (a
+ *  byte), then per tab of six its flags (view 0x01, deposit 0x02, update
+ *  text 0x04) and items per day - 61 bytes. */
+struct GuildPermissionsData {
+    uint32_t rankId = 0;
+    GuildRankInfo rank;
+    uint8_t purchasedTabs = 0;
+};
+
+/** False when it is cut short, with `data` untouched. */
+class GuildPermissionsParser {
+public:
+    static bool parse(network::Packet& packet, GuildPermissionsData& data);
+};
+
+/** MSG_GUILD_BANK_MONEY_WITHDRAWN's answer: the money the player may still
+ * take today, an int32, -1 for no limit. False when it is cut
+ *  short, with `remaining` untouched. */
+class GuildBankMoneyWithdrawnParser {
+public:
+    static bool parse(network::Packet& packet, int32_t& remaining);
 };
 
 // ============================================================
@@ -3248,6 +4241,8 @@ struct AuctionEntry {
     uint32_t itemEntry = 0;
     uint32_t stackCount = 1;
     uint32_t enchantId = 0;
+    /// The three socket enchants (enchant slots 2..4), which the link carries.
+    std::array<uint32_t, 3> gems{};
     uint32_t randomPropertyId = 0;
     uint32_t suffixFactor = 0;
     uint64_t ownerGuid = 0;
@@ -3255,8 +4250,14 @@ struct AuctionEntry {
     uint32_t minBidIncrement = 0;
     uint32_t buyoutPrice = 0;
     uint32_t timeLeftMs = 0;
+    /// When timeLeftMs was given, on the client's steady clock in ms (the
+    /// row's expiry +0x8c is that plus timeLeftMs); 0 for not yet stamped.
+    uint64_t timeLeftGivenMs = 0;
     uint64_t bidderGuid = 0;
     uint32_t currentBid = 0;
+    /// A sale waiting to pay out, from SMSG_AUCTION_LIST_PENDING_SALES
+    /// (+0x9c): GetAuctionItemInfo's saleStatus 1.
+    bool pendingSale = false;
 };
 
 struct AuctionListResult {
@@ -3274,13 +4275,14 @@ struct AuctionCommandResult {
 
 struct AuctionHelloData {
     uint64_t auctioneerGuid = 0;
+    /// The house's row in AuctionHouse.dbc.
+    uint32_t auctionHouseId = 0;
+    /// The house's answer, and the last byte of the packet. The client opens the
+    /// window only when it is non-zero: a zero raises AUCTION_HOUSE_DISABLED
+    /// (670) and reaches neither the client nor the interaction object behind it,
+    /// so no id is kept and no AUCTION_HOUSE_SHOW is raised. Classic and TBC end
+    /// the packet before this byte, which is why the default is the open answer.
     uint8_t enabled = 1;
-};
-
-/** MSG_AUCTION_HELLO packet builder */
-class AuctionHelloPacket {
-public:
-    static network::Packet build(uint64_t guid);
 };
 
 /** MSG_AUCTION_HELLO parser (server response) */
@@ -3338,7 +4340,7 @@ public:
                                   uint8_t levelMin, uint8_t levelMax,
                                   uint32_t invTypeMask, uint32_t itemClass,
                                   uint32_t itemSubClass, uint32_t quality,
-                                  uint8_t usableOnly, uint8_t exactMatch,
+                                  uint8_t usableOnly, uint8_t getAll,
                                   const std::vector<AuctionSortKey>& sort = {});
 };
 
@@ -3349,6 +4351,11 @@ public:
                                   uint32_t stackCount, uint32_t bid,
                                   uint32_t buyout, uint32_t duration,
                                   bool preWotlk = false);
+    /// WotLK: one auction drawn from several items - each (guid, count) a bag
+    /// object and how many of it go in, as the client writes them.
+    static network::Packet build(uint64_t auctioneerGuid,
+                                  const std::vector<std::pair<uint64_t, uint32_t>>& sources,
+                                  uint32_t bid, uint32_t buyout, uint32_t duration);
 };
 
 /** CMSG_AUCTION_PLACE_BID packet builder */
@@ -3400,13 +4407,22 @@ public:
 
 class StablePetPacket {
 public:
-    /** CMSG_STABLE_PET: store active pet in the given stable slot (1-based) */
-    static network::Packet build(uint64_t stableMasterGuid, uint8_t slot);
+    /** CMSG_STABLE_PET: put the active pet in the first free stable slot. The
+     * stable master's guid is all of it; the server picks the
+     *  slot. */
+    static network::Packet build(uint64_t stableMasterGuid);
 };
 
 class UnstablePetPacket {
 public:
     /** CMSG_UNSTABLE_PET: retrieve a stabled pet by its server-side petNumber */
+    static network::Packet build(uint64_t stableMasterGuid, uint32_t petNumber);
+};
+
+class StableSwapPetPacket {
+public:
+    /** CMSG_STABLE_SWAP_PET: the stable master and the number of
+     *  the stabled pet that changes places with the one that is out. */
     static network::Packet build(uint64_t stableMasterGuid, uint32_t petNumber);
 };
 
@@ -3435,6 +4451,20 @@ public:
     static network::Packet build(uint32_t hairStyleEntry, uint32_t hairColor,
                                  uint32_t facialHairEntry, uint32_t skinColorEntry);
 };
+
+/// SMSG_INSPECT_TALENT's gear, after the talents: a mask of the nineteen
+/// equipment slots filled, then per slot the item, a mask of its enchantment
+/// blocks and an id per set bit, the random property (u16), the creator's
+/// packed guid and the suffix factor. True when any slot was read.
+///
+/// `gear` is what the client puts in the same record positions it reads the
+/// visible-item fields into - see visible_item_fields.hpp - so a link for an
+/// inspected unit's gear and a link for gear the fields already named come out
+/// of the same numbers.  The block the mask's bit 1 marks, the temporary
+/// enchant, is read and dropped: an item link has no place for it.
+bool readInspectEnchantments(network::Packet& packet, std::array<uint32_t, 19>& items,
+                             std::array<ItemLinkInstance, 19>& gear);
+
 
 } // namespace game
 } // namespace wowee

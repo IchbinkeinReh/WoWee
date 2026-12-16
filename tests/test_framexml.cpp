@@ -1,7 +1,18 @@
 #include <catch_amalgamated.hpp>
+#include "test_support.hpp"
+
+extern "C" {
+#include <lauxlib.h>
+#include <lua.h>
+#include <lualib.h>
+}
 
 #include "ui/xml_parser.hpp"
 #include "ui/framexml_emitter.hpp"
+#include "addons/widget_types.hpp"
+#include <cctype>
+#include <set>
+#include <sstream>
 
 #include <fstream>
 #include <iterator>
@@ -78,6 +89,16 @@ TEST_CASE("Malformed input is reported, not thrown", "[framexml][xml]") {
 }
 
 // ── Emitter ─────────────────────────────────────────────────────────────────
+
+// The dropdown lists were UIParent's children, so under the full-screen map,
+// which hides UIParent, its menus opened unseen.
+TEST_CASE("a top-level frame with no parent has none", "[framexml][emit]") {
+    XmlNode root = parseOrFail("<Ui><Button name=\"DropDownList1\"><Frames><Frame name=\"Inner\"/></Frames></Button></Ui>");
+    const EmitResult r = emitFrameXml(root);
+    CHECK(has(r.lua, "CreateFrame(\"Button\", \"DropDownList1\", nil)"));
+    CHECK_FALSE(has(r.lua, "UIParent"));
+    CHECK_FALSE(has(r.lua, "\"Inner\", nil)"));
+}
 
 TEST_CASE("A frame emits CreateFrame with its type and parent", "[framexml][emit]") {
     XmlNode root = parseOrFail("<Ui><Button name=\"MyButton\" parent=\"UIParent\"/></Ui>");
@@ -161,7 +182,7 @@ TEST_CASE("a texture may animate itself", "[framexml][emit]") {
     const std::string lua = emitFrameXml(root).lua;
     INFO(lua);
     // The group is created on the texture, not on the frame that holds it.
-    CHECK(has(lua, ":CreateAnimationGroup(\"AlertGlowAnimIn\")"));
+    CHECK(has(lua, ":CreateAnimationGroup(\"$parentAnimIn\")"));
     CHECK(has(lua, ".animIn = "));
     CHECK(has(lua, ":SetDuration(0.2)"));
 }
@@ -336,8 +357,31 @@ TEST_CASE("A binding becomes a listed command and a callable body",
     REQUIRE(has(r.lua, "\"HEADER_MOVEMENT\""));
     REQUIRE(has(r.lua, "\"JUMP\""));
     REQUIRE(r.lua.find("HEADER_MOVEMENT") < r.lua.find("+1] = \"JUMP\""));
-    REQUIRE(has(r.lua, "__WoweeBindingScripts[\"JUMP\"] = function(keystate)"));
+    REQUIRE(has(r.lua, "__WoweeBindingScripts[\"JUMP\"] = function(keystate, pressure, angle, precision)"));
     REQUIRE(has(r.lua, "DoJump();"));
+}
+
+TEST_CASE("A binding there is already is no second one", "[framexml][emit][bindings]") {
+    XmlNode root = parseOrFail(
+        "<Bindings><Binding name=\"A\" header=\"TST\" default=\"SHIFT-F8\">a()</Binding>"
+        "<Binding name=\"A\" header=\"TST\">b()</Binding>"
+        "<Binding name=\"C\" header=\"TST\"/>"
+        "<Binding name=\"HID\" hidden=\"true\">h()</Binding>"
+        "<Binding name=\"DBG\" debug=\"true\">d()</Binding></Bindings>");
+    const std::string lua = emitFrameXml(root).lua;
+    const std::string twice = lua + "\n" + lua;
+    lua_State* L = luaL_newstate();
+    lua_pushcfunction(L, luaopen_base);
+    lua_call(L, 0, 0);
+    REQUIRE(luaL_dostring(L, "bound = '' function __WoweeBindDefault(c, k) bound = bound .. c .. '=' .. k .. ';' end "
+                             "said = '' function a() said = said .. 'a' end function b() said = said .. 'b' end "
+                             "function h() said = said .. 'h' end") == 0);
+    REQUIRE(luaL_dostring(L, twice.c_str()) == 0);
+    REQUIRE(luaL_dostring(L, "local list = '' for _, n in ipairs(__WoweeBindings) do list = list .. n .. ' ' end "
+                             "__WoweeBindingScripts.A() __WoweeBindingScripts.HID() "
+                             "return list .. said .. ' ' .. bound .. tostring(__WoweeBindingScripts.DBG)") == 0);
+    CHECK(std::string(lua_tostring(L, -1)) == "HEADER_TST A C ah A=SHIFT-F8;nil");
+    lua_close(L);
 }
 
 TEST_CASE("A binding without a header adds no row of its own",
@@ -361,6 +405,21 @@ TEST_CASE("runOnUp is carried, because a release means something to some",
     REQUIRE_FALSE(has(r.lua, "__WoweeBindingRunOnUp[\"SCREENSHOT\"]"));
 }
 
+TEST_CASE("Modified clicks keep the order Bindings.xml declares them in",
+          "[framexml][emit][bindings]") {
+    // GetModifiedClickAction(i) is the i-th of them, so the emitter keeps a
+    // list beside the map.
+    XmlNode root = parseOrFail(
+        "<Bindings><ModifiedClick action=\"SELFCAST\" default=\"ALT\"/>"
+        "<ModifiedClick action=\"FOCUSCAST\" default=\"NONE\"/></Bindings>");
+    const EmitResult r = emitFrameXml(root);
+    const size_t self = r.lua.find("__WoweeModifiedClickOrder[#__WoweeModifiedClickOrder+1] = \"SELFCAST\"");
+    const size_t focus = r.lua.find("__WoweeModifiedClickOrder[#__WoweeModifiedClickOrder+1] = \"FOCUSCAST\"");
+    REQUIRE(self != std::string::npos);
+    REQUIRE(focus != std::string::npos);
+    REQUIRE(self < focus);
+}
+
 TEST_CASE("A bindings file is not reported as the wrong kind of document",
           "[framexml][emit][bindings]") {
     // <Bindings> is a root in its own right. Warning about it would say the
@@ -380,7 +439,8 @@ TEST_CASE("Size and anchors become the same calls a script would make",
         "</Frame></Ui>");
     const EmitResult r = emitFrameXml(root);
     REQUIRE(has(r.lua, ":SetSize(128"));
-    REQUIRE(has(r.lua, ":SetPoint(\"TOPLEFT\""));
+    REQUIRE(has(r.lua, "__WoweeXmlSetPoint("));
+    REQUIRE(has(r.lua, ", \"TOPLEFT\", "));
     REQUIRE(has(r.lua, "\"BOTTOMRIGHT\""));
     REQUIRE(has(r.lua, "5.000000, -7.000000"));
 }
@@ -398,9 +458,40 @@ TEST_CASE("$parent expands against the frame that owns the region",
         "<Texture name=\"$parentBg\" file=\"Interface\\Foo\" setAllPoints=\"true\"/>"
         "</Layer></Layers></Frame></Ui>");
     const EmitResult r = emitFrameXml(root);
-    REQUIRE(has(r.lua, "CreateTexture(\"FooFrameBg\", \"BACKGROUND\")"));
-    REQUIRE(has(r.lua, "SetTexture(\"Interface\\\\Foo\")"));
-    REQUIRE(has(r.lua, ":SetAllPoints("));
+    REQUIRE(has(r.lua, "CreateTexture(\"FooFrameBg\", \"BACKGROUND\", true)"));
+    REQUIRE(has(r.lua, "SetTexture(\"Interface\\\\Foo\""));
+    REQUIRE(has(r.lua, "__WoweeXmlSetAllPoints("));
+}
+
+TEST_CASE("A colour element reads as the client's colour reader reads it", "[framexml][emit]") {
+    // R, g, b default to 0 and a to 1; each is held to 0..1.
+    XmlNode root = parseOrFail(
+        "<Ui><Frame name=\"ColFrame\"><Layers><Layer level=\"BACKGROUND\">"
+        "<Texture name=\"$parentA\"><Color g=\"0.5\"/></Texture>"
+        "<Texture name=\"$parentB\"><Color r=\"2\" g=\"-1\" b=\"0.25\" a=\"-3\"/></Texture>"
+        "</Layer></Layers></Frame></Ui>");
+    const EmitResult r = emitFrameXml(root);
+    CHECK(has(r.lua, ":SetTexture(0.000000, 0.500000, 0.000000, 1.000000)"));
+    CHECK(has(r.lua, ":SetTexture(1.000000, 0.000000, 0.250000, 0.000000)"));
+    CHECK_FALSE(has(r.lua, ":SetTexture(1.000000, 0.500000"));
+}
+
+TEST_CASE("a texture's colour is its image, or the tint of its file", "[framexml][emit]") {
+    // The world map's blackout has a colour and no file; tinted only, it had
+    // nothing to draw.
+    XmlNode root = parseOrFail(
+        "<Ui><Frame name=\"ColFrame\"><Layers><Layer level=\"BACKGROUND\">"
+        "<Texture name=\"$parentA\"><Color r=\"0\" g=\"0\" b=\"0\"/></Texture>"
+        "<Texture name=\"$parentB\" file=\"Interface\\Foo\"><Color r=\"1\" g=\"0\" b=\"0\"/></Texture>"
+        "<Texture name=\"$parentC\" file=\"Interface\\Bar\"><Color a=\"0\"/></Texture>"
+        "<FontString name=\"$parentD\" inherits=\"GameFontNormal\"><Color r=\"0\" g=\"1\" b=\"0\"/></FontString>"
+        "</Layer></Layers></Frame></Ui>");
+    const EmitResult r = emitFrameXml(root);
+    CHECK(has(r.lua, ":SetTexture(0.000000, 0.000000, 0.000000, 1.000000)"));
+    CHECK(has(r.lua, ":SetTexture(\"Interface\\\\Foo\""));
+    CHECK(has(r.lua, ":SetVertexColor(1.000000, 0.000000, 0.000000, 1.000000)"));
+    CHECK_FALSE(has(r.lua, ":SetVertexColor(0.000000, 0.000000, 0.000000"));
+    CHECK(has(r.lua, ":SetTextColor(0.000000, 1.000000, 0.000000, 1.000000)"));
 }
 
 TEST_CASE("alphaMode reaches the texture as a blend mode", "[framexml][emit]") {
@@ -451,7 +542,16 @@ TEST_CASE("Scripts bind both inline bodies and named functions",
     const EmitResult r = emitFrameXml(root);
     REQUIRE(has(r.lua, ":SetScript(\"OnLoad\", function(self, ...)"));
     REQUIRE(has(r.lua, "self:SetAlpha(0.5)"));
-    REQUIRE(has(r.lua, ":SetScript(\"OnClick\", MyHandler)"));
+    // A named handler is looked up raw and bound only when it is a function,
+    // as the client's loader does ("Unknown function %s in element %s" and the
+    // frame goes on). A bare global read reaches the missing-API fallback,
+    // whose no-op object SetScript refuses - which lost Blizzard_Calendar.xml
+    // to CalendarViewEventFrame_OnUpdate, a name 3.3.5 never defines.
+    REQUIRE(has(r.lua, "rawget(_G, \"MyHandler\")"));
+    REQUIRE(has(r.lua, "type(__fn) == \"function\""));
+    REQUIRE(has(r.lua, ":SetScript(\"OnClick\", __fn)"));
+    REQUIRE_FALSE(has(r.lua, ":SetScript(\"OnClick\", MyHandler)"));
+    REQUIRE(has(r.lua, "Unknown function MyHandler in element OnClick"));
     // OnLoad is expected to run once the frame is built, which is what every
     // handler in FrameXML assumes about itself. Through the engine, which is
     // what puts `this` in scope for an interface written before 3.0.
@@ -466,6 +566,37 @@ TEST_CASE("Referenced files are reported rather than loaded", "[framexml][emit]"
     REQUIRE(r.scriptFiles[0] == "Foo.lua");
     REQUIRE(r.includeFiles.size() == 1);
     REQUIRE(r.includeFiles[0] == "Bar.xml");
+}
+
+TEST_CASE("A script runs after the templates declared above it", "[framexml][emit]") {
+    // SecureTemplates.xml, cut down: the template, then the two scripts that
+    // build their manager frames from it at load.
+    XmlNode root = parseOrFail(
+        "<Ui><Frame name=\"SecureFrameTemplate\" protected=\"true\" virtual=\"true\"/>"
+        "<Script file=\"SecureStateDriver.lua\"/><Script file=\"SecureHoverDriver.lua\"/>"
+        "<Frame name=\"After\"/></Ui>");
+    const EmitResult r = emitFrameXml(root);
+    REQUIRE(r.filesInOrder.size() == 2);
+    CHECK(r.filesInOrder[0].file == "SecureStateDriver.lua");
+    CHECK_FALSE(r.filesInOrder[0].include);
+    CHECK(r.filesInOrder[1].file == "SecureHoverDriver.lua");
+    // The template is in the Lua before the first script's place in it, and
+    // the frame declared after the scripts is not.
+    const std::string before = r.lua.substr(0, r.filesInOrder[0].luaOffset);
+    CHECK(has(before, "__WoweeTemplates[\"SecureFrameTemplate\"] = function(self)"));
+    CHECK_FALSE(has(before, "\"After\""));
+    CHECK(has(r.lua.substr(r.filesInOrder[1].luaOffset), "\"After\""));
+}
+
+TEST_CASE("QuestPOIFrame is a frame type, not a template", "[framexml][emit]") {
+    // WorldMapFrame.xml's quest blob frame.
+    XmlNode root = parseOrFail(
+        "<Ui><Frame name=\"WorldMapButton\"><Frames>"
+        "<QuestPOIFrame name=\"WorldMapBlobFrame\"/>"
+        "</Frames></Frame></Ui>");
+    const EmitResult r = emitFrameXml(root);
+    CHECK(has(r.lua, "CreateFrame(\"QuestPOIFrame\""));
+    CHECK_FALSE(has(r.lua, "__WoweeMissingTemplate(\"QuestPOIFrame\")"));
 }
 
 TEST_CASE("Nested frames are parented to the frame containing them",
@@ -503,8 +634,7 @@ TEST_CASE("$parent inside a template resolves to the frame that inherits it",
         "</Layer></Layers></Frame></Ui>");
     const EmitResult r = emitFrameXml(root);
 
-    REQUIRE(has(r.lua, "GetName()"));
-    REQUIRE(has(r.lua, "\"Bg\""));
+    REQUIRE(has(r.lua, ":CreateTexture(\"$parentBg\""));
     REQUIRE_FALSE(has(r.lua, "\"MyTemplateBg\""));
 }
 
@@ -529,6 +659,32 @@ TEST_CASE("A template installs OnLoad but does not run it", "[framexml][emit]") 
     REQUIRE(has(r.lua, "SetScript(\"OnLoad\""));
 }
 
+TEST_CASE("The elements of a file and the scripts in it are told apart", "[framexml][emit]") {
+    XmlNode root = parseOrFail(
+        "<Ui><Frame name=\"A\"><Scripts><OnLoad>x = 1</OnLoad><OnShow>oops(</OnShow></Scripts></Frame>"
+        "<Script file=\"Foo.lua\"/><Script>y = 2</Script><Frame name=\"B\"/></Ui>");
+    const EmitResult r = emitFrameXml(root);
+    REQUIRE(r.elements.size() == 4);
+    CHECK(r.elements[0].name == "A");
+    CHECK(r.elements[1].name == "Script");
+    CHECK(r.elements[3].name == "B");
+    REQUIRE(r.filesInOrder.size() == 1);
+    CHECK(r.filesInOrder[0].element == 1);
+    CHECK(r.elements[1].luaOffset == r.elements[2].luaOffset);
+    CHECK(r.lua.substr(r.elements[2].luaOffset, r.elements[3].luaOffset - r.elements[2].luaOffset) == "y = 2\n");
+    REQUIRE(r.scripts.size() == 2);
+    CHECK(r.scripts[1].name == "OnShow");
+    const std::string statement = r.lua.substr(r.scripts[1].luaOffset, r.scripts[1].length);
+    CHECK(statement.find(r.scripts[1].function) != std::string::npos);
+    CHECK(statement.find("x = 1") == std::string::npos);
+    CHECK(statement.back() == '\n');
+    // A template's, which are written apart.
+    XmlNode templates = parseOrFail("<Ui><Frame name=\"T\" virtual=\"true\"><Scripts><OnHide>bad(</OnHide></Scripts></Frame></Ui>");
+    const EmitResult t = emitFrameXml(templates);
+    REQUIRE(t.scripts.size() == 1);
+    CHECK(t.lua.substr(t.scripts[0].luaOffset, t.scripts[0].length).find(t.scripts[0].function) != std::string::npos);
+}
+
 TEST_CASE("$parent skips unnamed frames to the nearest named one",
           "[framexml][emit]") {
     // An unnamed frame has no name to lend, so $parent means the nearest
@@ -544,10 +700,8 @@ TEST_CASE("$parent skips unnamed frames to the nearest named one",
         "</Frames></Frame></Ui>");
     const EmitResult r = emitFrameXml(root);
 
-    // Named from the template root, which is the only thing with a name -
-    // and only if it has one, since an owner with no name lends none.
-    REQUIRE(has(r.lua, "self:GetName() .. \"Name\""));
-    REQUIRE(has(r.lua, "self:GetName() and"));
+    // Named as it is made, after the first above it that has a name.
+    REQUIRE(has(r.lua, ":CreateFontString(\"$parentName\""));
 }
 
 TEST_CASE("A frame can fill its parent instead of anchoring", "[framexml][emit]") {
@@ -561,7 +715,8 @@ TEST_CASE("A frame can fill its parent instead of anchoring", "[framexml][emit]"
         "<Frame name=\"$parentInner\" setAllPoints=\"true\"/>"
         "</Frames></Frame></Ui>");
     const EmitResult r = emitFrameXml(root);
-    REQUIRE(has(r.lua, ":SetAllPoints(__w[1])"));
+    REQUIRE(has(r.lua, ", __w[1])"));
+    REQUIRE(has(r.lua, "__WoweeXmlSetAllPoints("));
 }
 
 TEST_CASE("A Font element becomes a font object", "[framexml][emit]") {
@@ -582,9 +737,11 @@ TEST_CASE("A Font element becomes a font object", "[framexml][emit]") {
 
     REQUIRE(has(r.lua, "Base.height = 10"));
     REQUIRE(has(r.lua, "Base.r = 1"));
-    // Copied first, so the height stated here wins over the inherited one.
-    REQUIRE(has(r.lua, "for k, v in pairs(base) do Derived[k] = v end"));
-    REQUIRE(r.lua.find("pairs(base) do Derived") < r.lua.find("Derived.height = 16"));
+    // It follows the other, and the height stated here is its own.
+    REQUIRE(has(r.lua, "Derived:SetFontObject(base)"));
+    REQUIRE(r.lua.find("Derived:SetFontObject(base)") < r.lua.find("Derived.height = 16"));
+    REQUIRE(has(r.lua, "Derived.__own = {[1] = true}"));
+    REQUIRE(has(r.lua, "Base.__own = {[1] = true, [4] = true}"));
     // A font object is not a frame.
     REQUIRE_FALSE(has(r.lua, "CreateFrame(\"Font\""));
 }
@@ -605,6 +762,33 @@ TEST_CASE("A slider carries its range, step and grip", "[framexml][emit]") {
     REQUIRE(has(r.lua, ":SetOrientation(\"VERTICAL\")"));
     REQUIRE(has(r.lua, ":SetThumbTexture("));
     REQUIRE(r.lua.find(":SetMinMaxValues(") < r.lua.find(":SetValue("));
+}
+
+TEST_CASE("A slider that names no step gets 0.001", "[framexml][emit]") {
+    // ValueStep defaults to 0.001 for every <Slider> read.
+    XmlNode root = parseOrFail("<Ui><Slider name=\"S\"/></Ui>");
+    const EmitResult r = emitFrameXml(root);
+    REQUIRE(has(r.lua, ":SetValueStep(0.001)"));
+}
+
+TEST_CASE("A bar's range is read only when both ends are given", "[framexml][emit]") {
+    // StatusBar and Slider read minValue only
+    // together with maxValue, and defaultValue only inside that.
+    XmlNode root = parseOrFail(
+        "<Ui><StatusBar name=\"B\" minValue=\"0\" defaultValue=\"5\"/></Ui>");
+    const EmitResult r = emitFrameXml(root);
+    REQUIRE_FALSE(has(r.lua, ":SetMinMaxValues("));
+    REQUIRE_FALSE(has(r.lua, ":SetValue("));
+}
+
+TEST_CASE("An edit box's byte limit comes from its font string", "[framexml][emit]") {
+    // The client reads bytes= off the <FontString> inside an <EditBox>.
+    XmlNode root = parseOrFail(
+        "<Ui><EditBox name=\"E\" letters=\"10\"><FontString inherits=\"ChatFontNormal\" bytes=\"64\"/>"
+        "</EditBox></Ui>");
+    const EmitResult r = emitFrameXml(root);
+    REQUIRE(has(r.lua, ":SetMaxLetters(10)"));
+    REQUIRE(has(r.lua, ":SetMaxBytes(64)"));
 }
 
 TEST_CASE("A frame's id becomes SetID", "[framexml][emit]") {
@@ -715,8 +899,7 @@ TEST_CASE("A nested frame in a template also resolves $parent at replay time",
         "</Frames></Frame></Ui>");
     const EmitResult r = emitFrameXml(root);
 
-    REQUIRE(has(r.lua, "GetName()"));
-    REQUIRE(has(r.lua, "\"ScrollBar\""));
+    REQUIRE(has(r.lua, "\"$parentScrollBar\""));
     REQUIRE_FALSE(has(r.lua, "\"MyTemplateScrollBar\""));
 }
 
@@ -729,7 +912,7 @@ TEST_CASE("Outside a template $parent is resolved when emitted",
         "<Texture name=\"$parentBg\"/></Layer></Layers></Frame></Ui>");
     const EmitResult r = emitFrameXml(root);
     REQUIRE(has(r.lua, "\"FooFrameBg\""));
-    REQUIRE_FALSE(has(r.lua, "GetName()"));
+    REQUIRE_FALSE(has(r.lua, "$parent"));
 }
 
 TEST_CASE("A nested frame anchors to its container, not the screen",
@@ -746,8 +929,8 @@ TEST_CASE("A nested frame anchors to its container, not the screen",
         "</Frames></Frame></Ui>");
     const EmitResult r = emitFrameXml(root);
     REQUIRE(has(r.lua, "CreateFrame(\"StatusBar\", \"OuterBar\", __w[1])"));
-    REQUIRE(has(r.lua, ":SetPoint(\"BOTTOMLEFT\", __w[1],"));
-    REQUIRE_FALSE(has(r.lua, ":SetPoint(\"BOTTOMLEFT\", UIParent,"));
+    REQUIRE(has(r.lua, ", \"BOTTOMLEFT\", __w[1],"));
+    REQUIRE_FALSE(has(r.lua, ", \"BOTTOMLEFT\", UIParent,"));
 }
 
 TEST_CASE("An anchor inside a template resolves its parent at replay time",
@@ -794,7 +977,7 @@ TEST_CASE("A virtual Texture becomes a template a region can inherit",
         "</Layer></Layers></Frame></Ui>");
     const EmitResult r = emitFrameXml(root);
     REQUIRE(has(r.lua, "__WoweeTemplates[\"DialogButtonNormalTexture\"] = function(self)"));
-    REQUIRE(has(r.lua, "self:SetTexture(\"Interface\\\\Up\")"));
+    REQUIRE(has(r.lua, "self:SetTexture(\"Interface\\\\Up\""));
     REQUIRE(has(r.lua, "__WoweeTemplates[\"DialogButtonNormalTexture\"](__w[2])"));
 }
 
@@ -827,6 +1010,41 @@ TEST_CASE("Handler bodies get their arguments by name", "[framexml][emit]") {
     REQUIRE(has(r.lua, "function(self, event,"));
     REQUIRE(has(r.lua, "function(self, value, ...)"));
     REQUIRE_FALSE(has(r.lua, "local arg1, arg2, arg3, arg4 = ..."));
+}
+
+// The names are the client's: a body saying any other reads a global, which is
+// nil - ScrollingEdit's caret height was, in every multi-line box, and
+// OnTextChanged never knew who typed.
+TEST_CASE("Handler bodies get the client's argument names", "[framexml][emit]") {
+    const std::pair<const char*, const char*> kNames[] = {
+        {"OnCursorChanged", "self, x, y, w, h"},
+        {"OnTextChanged", "self, userInput"},
+        {"OnSizeChanged", "self, w, h"},
+        {"PreClick", "self, button, down"},
+        {"PostClick", "self, button, down"},
+        {"OnDragStart", "self, button"},
+        {"OnChar", "self, text"},
+        {"OnCharComposition", "self, text"},
+        {"OnInputLanguageChanged", "self, language"},
+        {"OnAttributeChanged", "self, name, value"},
+        {"OnHyperlinkClick", "self, link, text, button"},
+        {"OnHyperlinkEnter", "self, link, text"},
+        {"OnHyperlinkLeave", "self, link, text"},
+        {"OnTooltipAddMoney", "self, cost, maxcost"},
+        {"OnMinMaxChanged", "self, min, max"},
+        {"OnScrollRangeChanged", "self, xrange, yrange"},
+        {"OnStop", "self, requested"},
+        {"OnFinished", "self, requested"},
+        {"OnLoop", "self, loopState"},
+        {"OnMouseWheel", "self, delta"},
+    };
+    for (const auto& [script, names] : kNames) {
+        XmlNode root = parseOrFail(std::string("<Ui><EditBox name=\"F\"><Scripts><") + script +
+                                   ">Foo(self)</" + script + "></Scripts></EditBox></Ui>");
+        const EmitResult r = emitFrameXml(root);
+        INFO(script);
+        CHECK(has(r.lua, (std::string("function(") + names + ", ...)").c_str()));
+    }
 }
 
 TEST_CASE("A handler with no named arguments still takes self",
@@ -905,7 +1123,8 @@ TEST_CASE("An empty function attribute is not emitted as a handler name",
         "</Scripts></Frame></Ui>");
     const EmitResult r = emitFrameXml(root);
     REQUIRE_FALSE(has(r.lua, "SetScript(\"OnMouseWheel\", )"));
-    REQUIRE(has(r.lua, "SetScript(\"OnShow\", RealHandler)"));
+    REQUIRE(has(r.lua, "rawget(_G, \"RealHandler\")"));
+    REQUIRE(has(r.lua, "SetScript(\"OnShow\", __fn)"));
 }
 
 TEST_CASE("$parent follows the parent attribute, not the file structure",
@@ -926,26 +1145,29 @@ TEST_CASE("$parent follows the parent attribute, not the file structure",
         "</Button></Ui>");
     const EmitResult r = emitFrameXml(root);
     REQUIRE(has(r.lua, "CreateTexture(\"PanelEdge\""));
-    REQUIRE(has(r.lua, ":SetPoint(\"TOPLEFT\", \"PanelEdge\""));
+    REQUIRE(has(r.lua, ", \"TOPLEFT\", \"PanelEdge\""));
     REQUIRE_FALSE(has(r.lua, "\"Edge\""));
 }
 
-TEST_CASE("A $parent name on an unnamed owner is no name at all",
+TEST_CASE("What an unnamed owner's $parent is, is known as it is made",
           "[framexml][emit]") {
-    // Inside a template the owner is not known until replay, so the name is
-    // built then. If the frame inheriting the template has no name there is
-    // nothing to build from, and WoW gives the region no name - where falling
-    // back to an empty string publishes the bare suffix as a global.
-    // ContainerFrameTemplate replayed onto an unnamed frame created a texture
-    // called "Portrait", and the next frame to do the same overwrote it.
+    // Inside a template the owner is not known until replay. If the frame inheriting
+    // it has no name, the next one above that has lends its own - never the bare
+    // suffix, which published ContainerFrameTemplate's portrait as "Portrait".
     XmlNode root = parseOrFail(
         "<Ui><Frame name=\"T\" virtual=\"true\"><Layers><Layer>"
-        "<Texture name=\"$parentPortrait\"/>"
-        "</Layer></Layers></Frame></Ui>");
+        "<Texture name=\"$parentPortrait\"><Anchors><Anchor point=\"LEFT\" relativeTo=\"$ParentBg\"/></Anchors></Texture>"
+        "</Layer></Layers></Frame>"
+        "<Frame><Layers><Layer><Texture name=\"$PARENTArt\"/></Layer></Layers>"
+        "<Frames><Frame name=\"$parentKid\"><Frames><Frame name=\"$parentOwn\"/></Frames></Frame></Frames></Frame></Ui>");
     const EmitResult r = emitFrameXml(root);
-    REQUIRE(has(r.lua, "self:GetName() and"));
-    REQUIRE(has(r.lua, "or nil)"));
-    REQUIRE_FALSE(has(r.lua, "or \"\") .. \"Portrait\""));
+    REQUIRE(has(r.lua, "\"$parentPortrait\""));
+    REQUIRE(has(r.lua, "\"$ParentBg\""));
+    REQUIRE(has(r.lua, "\"$PARENTArt\""));
+    REQUIRE(has(r.lua, "\"$parentKid\""));
+    REQUIRE(has(r.lua, "\"$parentOwn\""));
+    REQUIRE_FALSE(has(r.lua, "\"Portrait\""));
+    REQUIRE_FALSE(has(r.lua, "\"Kid"));
 }
 
 TEST_CASE("A frame with hover handlers takes the mouse without saying so",
@@ -1043,10 +1265,49 @@ TEST_CASE("A Backdrop with only an edge file still emits", "[framexml][emit]") {
     REQUIRE_FALSE(has(r.lua, "bgFile="));
 }
 
+TEST_CASE("A Backdrop's Color and BorderColor follow its SetBackdrop", "[framexml][emit]") {
+    // The client reads both children; SetBackdrop resets the colours to white,
+    // so the setters have to come after it.
+    XmlNode root = parseOrFail(
+        "<Ui><Frame name=\"Tinted\">"
+        "<Backdrop edgeFile=\"edge.blp\">"
+        "<Color r=\"0\" g=\"0\" b=\"0\" a=\"0.5\"/>"
+        "<BorderColor r=\"0.4\" g=\"0.4\" b=\"0.4\"/>"
+        "</Backdrop></Frame></Ui>");
+    const EmitResult r = emitFrameXml(root);
+    const size_t backdrop = r.lua.find("SetBackdrop(");
+    const size_t colour = r.lua.find("SetBackdropColor(0.000000, 0.000000, 0.000000, 0.500000)");
+    const size_t border = r.lua.find("SetBackdropBorderColor(0.400000, 0.400000, 0.400000, 1.000000)");
+    REQUIRE(backdrop != std::string::npos);
+    REQUIRE(colour != std::string::npos);
+    REQUIRE(border != std::string::npos);
+    CHECK(colour > backdrop);
+    CHECK(border > backdrop);
+}
+
 TEST_CASE("A frame with no Backdrop emits no SetBackdrop", "[framexml][emit]") {
     XmlNode root = parseOrFail("<Ui><Frame name=\"Bare\"/></Ui>");
     const EmitResult r = emitFrameXml(root);
     REQUIRE_FALSE(has(r.lua, "SetBackdrop"));
+}
+
+// A texture's alpha comes after all else; A string's before its colour.
+TEST_CASE("a region's alpha is set in its place", "[framexml][emit]") {
+    XmlNode root = parseOrFail(
+        "<Ui><Frame name=\"Dim\"><Layers><Layer>"
+        "<Texture name=\"A\" file=\"x\" alpha=\"0.25\" inherits=\"T\"><Color r=\"1\" g=\"0\" b=\"0\"/></Texture>"
+        "<FontString name=\"B\" alpha=\"0.75\" inherits=\"F\"><Color r=\"0\" g=\"1\" b=\"0\"/></FontString>"
+        "</Layer></Layers></Frame></Ui>");
+    const EmitResult r = emitFrameXml(root);
+    const auto at = [&](const char* what) {
+        const size_t i = r.lua.find(what);
+        REQUIRE(i != std::string::npos);
+        return i;
+    };
+    CHECK(at(":SetVertexColor(") < at(":SetAlpha(0.25)"));
+    CHECK(at("__WoweeTemplates[\"T\"](") < at(":SetAlpha(0.25)"));
+    CHECK(at("SetFontObject(\"F\")") < at(":SetAlpha(0.75)"));
+    CHECK(at(":SetAlpha(0.75)") < at(":SetTextColor("));
 }
 
 TEST_CASE("A declared alpha reaches SetAlpha", "[framexml][emit]") {
@@ -1118,7 +1379,7 @@ TEST_CASE("An Animations block becomes group and animation calls",
         "<Translation offsetX=\"10\" offsetY=\"-5\" duration=\"1\"/>"
         "</AnimationGroup></Animations></Frame></Ui>");
     const EmitResult r = emitFrameXml(root);
-    REQUIRE(has(r.lua, "CreateAnimationGroup(\"PulseGroup\")"));
+    REQUIRE(has(r.lua, "CreateAnimationGroup(\"$parentGroup\")"));
     REQUIRE(has(r.lua, "SetLooping(\"BOUNCE\")"));
     REQUIRE(has(r.lua, "CreateAnimation(\"Alpha\")"));
     REQUIRE(has(r.lua, "SetChange(-0.7)"));
@@ -1129,25 +1390,86 @@ TEST_CASE("An Animations block becomes group and animation calls",
     REQUIRE_FALSE(has(r.lua, "local __w["));
 }
 
-TEST_CASE("A TitleRegion makes a frame draggable", "[framexml][emit]") {
+TEST_CASE("An animation's delays, rotation and path are carried", "[framexml][emit]") {
     XmlNode root = parseOrFail(
-        "<Ui><Frame name=\"Loot\"><TitleRegion setAllPoints=\"true\"/></Frame></Ui>");
-    const EmitResult r = emitFrameXml(root);
-    REQUIRE(has(r.lua, "SetMovable(true)"));
-    REQUIRE(has(r.lua, "RegisterForDrag(\"LeftButton\")"));
-    REQUIRE(has(r.lua, "StartMoving()"));
+        "<Ui><Frame name=\"F\"><Animations><AnimationGroup initialOffsetX=\"3\">"
+        "<Rotation degrees=\"90\" endDelay=\"0.5\"><Origin point=\"TOP\"/></Rotation>"
+        "<Path curve=\"SMOOTH\"><ControlPoints><ControlPoint offsetX=\"10\" order=\"1\"/></ControlPoints></Path>"
+        "</AnimationGroup></Animations></Frame></Ui>");
+    const std::string lua = emitFrameXml(root).lua;
+    REQUIRE(has(lua, ":SetInitialOffset(3, 0)"));
+    REQUIRE(has(lua, ":SetEndDelay(0.5)"));
+    REQUIRE(has(lua, ":SetDegrees(90)"));
+    REQUIRE(has(lua, ":SetOrigin(\"TOP\""));
+    REQUIRE(has(lua, ":CreateAnimation(\"Path\")"));
+    REQUIRE(has(lua, ":SetCurve(\"SMOOTH\")"));
+    REQUIRE(has(lua, ":CreateControlPoint(nil, nil, 1)"));
+    REQUIRE(has(lua, ":SetOffset(10, 0)"));
 }
 
-TEST_CASE("A frame with its own drag scripts keeps them", "[framexml][emit]") {
-    // The chat frame has a title region and five OnDragStart handlers; the
-    // generic pair must not replace behaviour that is deliberately specific.
+TEST_CASE("horizTile= and vertTile= tile a texture", "[framexml][emit]") {
     XmlNode root = parseOrFail(
-        "<Ui><Frame name=\"Chat\">"
-        "<TitleRegion setAllPoints=\"true\"/>"
-        "<Scripts><OnDragStart>Special(self)</OnDragStart></Scripts>"
-        "</Frame></Ui>");
+        "<Ui><Frame name=\"F\"><Layers><Layer><Texture name=\"T\" file=\"x\" horizTile=\"true\" vertTile=\"false\"/>"
+        "</Layer></Layers></Frame></Ui>");
+    const std::string lua = emitFrameXml(root).lua;
+    REQUIRE(has(lua, ":SetHorizTile(true)"));
+    REQUIRE(has(lua, ":SetVertTile(false)"));
+}
+
+TEST_CASE("indented= sets a font string's wrapped lines in", "[framexml][emit]") {
+    XmlNode root = parseOrFail(
+        "<Ui><Frame name=\"F\"><Layers><Layer><FontString name=\"T\" indented=\"true\"/>"
+        "</Layer></Layers></Frame></Ui>");
+    REQUIRE(has(emitFrameXml(root).lua, ":SetIndentedWordWrap(true)"));
+}
+
+TEST_CASE("a message frame's own font takes nonspacewrap and indented (T372)", "[framexml][emit]") {
+    // ChatFrameTemplate: <FontString inherits="ChatFontNormal" justifyH="LEFT"
+    // indented="true" nonspacewrap="true"/> straight inside the frame - its
+    // font instance, which keeps both flags.
+    XmlNode root = parseOrFail(
+        "<Ui><ScrollingMessageFrame name=\"C\">"
+        "<FontString inherits=\"ChatFontNormal\" justifyH=\"LEFT\" indented=\"true\" nonspacewrap=\"true\"/>"
+        "</ScrollingMessageFrame></Ui>");
+    const std::string lua = emitFrameXml(root).lua;
+    // nonspacewrap through the loader's own setter: a ScrollingMessageFrame has
+    // no SetNonSpaceWrap method, and calling one left every chat frame unbuilt
+    // (T378).
+    CHECK(has(lua, "__WoweeXmlSetNonSpaceWrap("));
+    CHECK_FALSE(has(lua, ":SetNonSpaceWrap("));
+    CHECK(has(lua, ":SetIndentedWordWrap(true)"));
+    // Every method the emitted code calls is one a ScrollingMessageFrame has
+    // (its type's, Frame's, Region's, Object's - widget_types.hpp).
+    std::set<std::string> methods;
+    for (const char* type : {"ScrollingMessageFrame", "Frame", "Region", "Object"}) {
+        for (const auto& t : wowee::addons::kWidgetTypes) {
+            if (std::string(t.name) != type) continue;
+            std::istringstream words(t.methods);
+            for (std::string w; words >> w;) methods.insert(w);
+        }
+    }
+    for (size_t at = lua.find(':'); at != std::string::npos; at = lua.find(':', at + 1)) {
+        size_t end = at + 1;
+        while (end < lua.size() && (std::isalnum(static_cast<unsigned char>(lua[end])) || lua[end] == '_')) ++end;
+        if (end == at + 1 || end >= lua.size() || lua[end] != '(') continue;
+        const std::string name = lua.substr(at + 1, end - at - 1);
+        INFO(name);
+        CHECK(methods.count(name) == 1);
+    }
+}
+
+TEST_CASE("A TitleRegion is the frame's own title region", "[framexml][emit]") {
+    // The client builds a region and lays it out; a press in it moves the
+    // frame. No drag scripts are written for it, and a window that is merely
+    // toplevel and movable is not given a body drag.
+    XmlNode root = parseOrFail(
+        "<Ui><Frame name=\"Loot\" toplevel=\"true\" movable=\"true\">"
+        "<TitleRegion setAllPoints=\"true\"/></Frame>"
+        "<Frame name=\"Sheet\" toplevel=\"true\" movable=\"true\"/></Ui>");
     const EmitResult r = emitFrameXml(root);
-    REQUIRE(has(r.lua, "SetMovable(true)"));
+    REQUIRE(has(r.lua, ":CreateTitleRegion()"));
+    REQUIRE(has(r.lua, "__WoweeXmlSetAllPoints(__w[1]:GetTitleRegion(), "));
+    REQUIRE_FALSE(has(r.lua, "RegisterForDrag(\"LeftButton\")"));
     REQUIRE_FALSE(has(r.lua, "StartMoving()"));
 }
 
@@ -1227,6 +1549,21 @@ TEST_CASE("An edit box is built as it was declared", "[framexml][emit]") {
     const std::string lua = emitFrameXml(root).lua;
     REQUIRE(has(lua, ":SetMaxLetters(500)"));
     REQUIRE(has(lua, ":SetMultiLine(true)"));
+}
+
+TEST_CASE("A password box, its caret's blink and a message frame's fade are carried",
+          "[framexml][emit]") {
+    // the edit box reads password="" and blinkSpeed="" (never below zero),
+    // the scrolling message frame reads fade="", and a maxLines that is not
+    // a positive number is left out, as the client skips it.
+    XmlNode root = parseOrFail(
+        "<Ui><EditBox name=\"P\" password=\"true\" blinkSpeed=\"-2\"/>"
+        "<ScrollingMessageFrame name=\"M\" fade=\"false\" maxLines=\"0\"/></Ui>");
+    const std::string lua = emitFrameXml(root).lua;
+    REQUIRE(has(lua, ":SetPassword(true)"));
+    REQUIRE(has(lua, ":SetBlinkSpeed(0.0"));
+    REQUIRE(has(lua, ":SetFading(false)"));
+    REQUIRE_FALSE(has(lua, ":SetMaxLines"));
 }
 
 TEST_CASE("An edit box that says nothing about itself is left alone",
@@ -1340,4 +1677,107 @@ TEST_CASE("every other handler keeps its named arguments", "[framexml][emit]") {
     const EmitResult r = emitFrameXml(root);
     REQUIRE(has(r.lua, ":SetScript(\"OnUpdate\", function(self, elapsed, ...)"));
     REQUIRE_FALSE(has(r.lua, "local arg1"));
+}
+
+TEST_CASE("A virtual AnimationGroup becomes a template a group can inherit", "[framexml][emit]") {
+    // CreateAnimationGroup(name, "X") copies the virtual group X; an XML group
+    // with inherits="X" does the same, and only asks for it when it is there,
+    // as the loader warns and goes on.
+    XmlNode root = parseOrFail(
+        "<Ui><AnimationGroup name=\"PulseTemplate\" virtual=\"true\" looping=\"BOUNCE\">"
+        "<Alpha change=\"-1\" duration=\"0.5\"/></AnimationGroup>"
+        "<Frame name=\"Pulser\"><Animations>"
+        "<AnimationGroup name=\"$parentPulse\" inherits=\"PulseTemplate\"/>"
+        "</Animations></Frame></Ui>");
+    const EmitResult r = emitFrameXml(root);
+    REQUIRE(has(r.lua, "__WoweeAnimGroupTemplates[\"PulseTemplate\"] = function(__g)"));
+    REQUIRE(has(r.lua, "__g:SetLooping(\"BOUNCE\")"));
+    REQUIRE(has(r.lua, "__g:CreateAnimation(\"Alpha\")"));
+    REQUIRE(has(r.lua, "CreateAnimationGroup(\"$parentPulse\", (__WoweeAnimGroupTemplates and "
+                       "__WoweeAnimGroupTemplates[\"PulseTemplate\"] and \"PulseTemplate\" or nil))"));
+}
+
+// The send mail box raised an error at every change: its caret's height came
+// under a name of our own.
+TEST_CASE("a handler's arguments have the client's names", "[framexml][emit]") {
+    const auto emitted = [](const std::string& script) {
+        XmlNode root = parseOrFail("<Ui><EditBox name=\"E\"><Scripts><" + script + ">f()</" + script +
+                                   "></Scripts></EditBox></Ui>");
+        return emitFrameXml(root).lua;
+    };
+    CHECK(has(emitted("OnCursorChanged"), "function(self, x, y, w, h, ...)"));
+    CHECK(has(emitted("OnTextChanged"), "function(self, userInput, ...)"));
+    CHECK(has(emitted("OnSizeChanged"), "function(self, w, h, ...)"));
+    CHECK(has(emitted("OnEnter"), "function(self, motion, ...)"));
+}
+
+TEST_CASE("scale= is a model's and no frame's", "[framexml][emit]") {
+    // the model is the only reader of the attribute, into the model's scale;
+    // the frame's does not know it. dressupframe.xml 185 and
+    // worldmapframe.xml 796 are the two that write it.
+    const EmitResult model = emitFrameXml(
+        parseOrFail("<Ui><DressUpModel name=\"DressUpModel\" scale=\"2.0\"/></Ui>"));
+    CHECK(has(model.lua, ":SetModelScale(2.0)"));
+    CHECK_FALSE(has(model.lua, ":SetScale("));
+    const EmitResult frame = emitFrameXml(parseOrFail("<Ui><Frame name=\"A\" scale=\"2.0\"/></Ui>"));
+    CHECK_FALSE(has(frame.lua, "Scale("));
+    // "Invalid model scale", and it is left.
+    const EmitResult none = emitFrameXml(parseOrFail("<Ui><Model name=\"B\" scale=\"0\"/></Ui>"));
+    CHECK_FALSE(has(none.lua, "Scale("));
+}
+
+TEST_CASE("a font string's element says how its text is drawn and broken", "[framexml][emit]") {
+    XmlNode root = parseOrFail(
+        "<Ui><Frame name=\"F\"><Layers><Layer>"
+        "<FontString name=\"A\" inherits=\"GameFontNormal\" nonspacewrap=\"true\" wordwrap=\"false\" spacing=\"3\">"
+        "<Shadow><Offset><AbsDimension x=\"2\" y=\"-2\"/></Offset><Color r=\"0\" g=\"0\" b=\"0\"/></Shadow></FontString>"
+        "<FontString name=\"B\" font=\"GameFontHighlight\"/>"
+        "<FontString name=\"C\" font=\"Fonts/ARIALN.TTF\" outline=\"NORMAL\"><FontHeight><AbsValue val=\"18\"/></FontHeight></FontString>"
+        "<Texture name=\"D\" nonspacewrap=\"true\"/>"
+        "</Layer></Layers></Frame></Ui>");
+    const std::string lua = emitFrameXml(root).lua;
+    CHECK(has(lua, ":SetNonSpaceWrap(true)"));
+    CHECK(has(lua, ":SetWordWrap(false)"));
+    CHECK(has(lua, ":SetSpacing(3.0"));
+    CHECK(has(lua, ":SetShadowOffset(2.0"));
+    CHECK(has(lua, ":SetShadowColor("));
+    CHECK(has(lua, ":SetFontObject(\"GameFontHighlight\")"));
+    CHECK(has(lua, ":SetFont(\"Fonts/ARIALN.TTF\", 18.0"));
+    CHECK(has(lua, "\"OUTLINE\""));
+    // Once: the texture has no text.
+    CHECK(lua.find(":SetNonSpaceWrap(") == lua.rfind(":SetNonSpaceWrap("));
+}
+
+// "scale" is a model's, whose frame keeps its own.
+TEST_CASE("a model's scale is none of its frame's", "[framexml]") {
+    XmlNode root = parseOrFail("<Ui><DressUpModel name=\"Dress\" scale=\"2.0\"/><Frame name=\"Plain\" scale=\"3.0\"/></Ui>");
+    const EmitResult r = emitFrameXml(root);
+    REQUIRE(has(r.lua, ":SetModelScale(2.0)"));
+    REQUIRE_FALSE(has(r.lua, ":SetScale("));
+}
+
+TEST_CASE("What a frame's XML says besides", "[framexml][emit]") {
+    XmlNode root = parseOrFail(
+        "<Ui>"
+        "<Frame name=\"A\"><ResizeBounds><minResize><AbsDimension x=\"296\" y=\"120\"/></minResize>"
+        "<maxResize><AbsDimension x=\"608\" y=\"400\"/></maxResize></ResizeBounds>"
+        "<Attributes><Attribute name=\"n\" type=\"nil\"/></Attributes></Frame>"
+        "<EditBox name=\"B\"><TextInsets><AbsInset left=\"5\" right=\"6\" top=\"1\" bottom=\"2\"/></TextInsets></EditBox>"
+        "<StatusBar name=\"C\" drawLayer=\"OVERLAY\"><BarTexture file=\"x\"/></StatusBar>"
+        "<CheckButton name=\"D\" checked=\"true\"/>"
+        "<Button name=\"E\" text=\"Los\"><ButtonText name=\"$parentText\"/></Button>"
+        "<Frame name=\"F\"><Animations><AnimationGroup><Scripts><OnLoad>G = self</OnLoad></Scripts>"
+        "<Alpha change=\"1\" duration=\"1\"/></AnimationGroup></Animations></Frame>"
+        "</Ui>");
+    const EmitResult r = emitFrameXml(root);
+    CHECK(has(r.lua, ":SetMinResize(296"));
+    CHECK(has(r.lua, ":SetMaxResize(608"));
+    CHECK(has(r.lua, ":SetAttribute(\"n\", nil)"));
+    CHECK(has(r.lua, ":SetTextInsets(5, 6, 1, 2)"));
+    CHECK(has(r.lua, ":SetStatusBarTexture(\"x\", \"OVERLAY\")"));
+    CHECK(has(r.lua, ":SetChecked(true)"));
+    // The text goes to the label, and an animation group is told once it is there.
+    CHECK(r.lua.find(":SetFontString(") < r.lua.find(":SetText(\"Los\")"));
+    CHECK(has(r.lua, "__WoweeRunScriptSlot("));
+    CHECK(r.lua.find(":CreateAnimation(") < r.lua.find(":GetScript(\"OnLoad\") if load"));
 }

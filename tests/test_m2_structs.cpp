@@ -7,53 +7,6 @@
 
 using namespace wowee::pipeline;
 
-TEST_CASE("an M2 batch without an authored material is not assumed one-sided", "[m2]") {
-    const wowee::rendering::M2ModelGPU::BatchGPU batch;
-    CHECK_FALSE(batch.hasAuthoredMaterial);
-}
-
-TEST_CASE("Animated glow centers follow their skinned bones", "[m2][lights]") {
-    wowee::rendering::M2Instance instance;
-    instance.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(10.0f, 0.0f, 0.0f));
-    instance.boneMatrices = {
-        glm::mat4(1.0f),
-        glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, 2.0f))
-    };
-
-    wowee::rendering::M2ModelGPU::BatchGPU batch;
-    // Average of two rigid vertices: (0,0,0) on bone 0 and (2,0,0)
-    // on bone 1. Moving bone 1 upward by two moves their center upward by one.
-    batch.lightBoneAnchors.push_back({0, glm::vec4(0.0f, 0.0f, 0.0f, 0.5f)});
-    batch.lightBoneAnchors.push_back({1, glm::vec4(1.0f, 0.0f, 0.0f, 0.5f)});
-
-    const glm::vec3 center = wowee::rendering::animatedBatchWorldCenter(instance, batch);
-    CHECK(center.x == Catch::Approx(11.0f));
-    CHECK(center.y == Catch::Approx(0.0f));
-    CHECK(center.z == Catch::Approx(1.0f));
-}
-
-TEST_CASE("Hanging lantern light pools project from suspension to animated tip", "[m2][lights]") {
-    wowee::rendering::M2Instance instance;
-    instance.modelMatrix = glm::mat4(1.0f);
-    instance.scale = 1.0f;
-    instance.boneMatrices = {
-        glm::mat4(1.0f),
-        glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 0.0f, 1.0f))
-    };
-
-    wowee::rendering::M2ModelGPU::BatchGPU batch;
-    batch.lightBoneAnchors.push_back({1, glm::vec4(0.0f, 0.0f, 0.0f, 1.0f)});
-    batch.lightSuspensionBone = 0;
-    batch.lightSuspensionPoint = glm::vec3(0.0f, 0.0f, 2.0f);
-
-    CHECK(wowee::rendering::animatedBatchWorldCenter(instance, batch).x ==
-          Catch::Approx(1.0f));
-    const glm::vec3 pool = wowee::rendering::animatedBatchLightWorldCenter(instance, batch);
-    CHECK(pool.x == Catch::Approx(4.0f));
-    CHECK(pool.y == Catch::Approx(0.0f));
-    CHECK(pool.z == Catch::Approx(1.0f));
-}
-
 TEST_CASE("Foliage asset paths never block player movement", "[m2][collision]") {
     const auto grass = wowee::rendering::classifyM2Model(
         "World\\NoDXT\\Detail\\ElwynnGrass01.m2",
@@ -71,7 +24,6 @@ TEST_CASE("Lighthouse beams are classified for distant bone updates", "[m2][anim
         "World\\Generic\\Human\\Passive Doodads\\Stormwind\\Stormwind_LighthouseBeam_01.m2",
         glm::vec3(-1.0f), glm::vec3(1.0f), 100, 0);
     REQUIRE(beam.isLightBeam);
-    REQUIRE_FALSE(beam.disableAnimation);
 }
 
 TEST_CASE("Ship machinery is classified for distant bone updates", "[m2][animation][transport]") {
@@ -262,4 +214,44 @@ TEST_CASE("M2Model collections", "[m2]") {
     REQUIRE(model.sequences.size() == 1);
     REQUIRE(model.textures.size() == 1);
     REQUIRE(model.sequences[0].duration == 1000);
+}
+
+TEST_CASE("a doodad's collision bounds take in all of its collision mesh", "[m2][collision]") {
+    // elwynntreecanopy04.m2: render bounds and the collision mesh's box. The
+    // trunk guess is a box about the crown's middle, 2.6 either side and 7
+    // tall; the roots and trunk reach 6 to 7.5 out and 27 up. Culled by the
+    // guess, the faces outside it were never asked and the tree was walked
+    // through from those sides.
+    wowee::rendering::M2ModelGPU model;
+    model.boundMin = glm::vec3(-27.8f, -24.7f, -5.4f);
+    model.boundMax = glm::vec3(24.9f, 26.3f, 77.5f);
+    model.collisionTreeTrunk = true;
+    model.collision.triCount = 52;
+    model.collision.boundsMin = glm::vec3(-6.1f, -5.7f, -5.4f);
+    model.collision.boundsMax = glm::vec3(5.2f, 7.5f, 26.9f);
+
+    glm::vec3 tightMin, tightMax;
+    wowee::rendering::getTightCollisionBounds(model, tightMin, tightMax);
+    CHECK(tightMin.x > model.collision.boundsMin.x);   // the guess misses the roots
+    CHECK(tightMax.z < model.collision.boundsMax.z);   // and the trunk above them
+
+    glm::vec3 qMin, qMax;
+    wowee::rendering::getCollisionQueryBounds(model, qMin, qMax);
+    CHECK(glm::all(glm::lessThanEqual(qMin, model.collision.boundsMin)));
+    CHECK(glm::all(glm::greaterThanEqual(qMax, model.collision.boundsMax)));
+    // Never smaller than the guess, which the AABB floor still uses.
+    CHECK(glm::all(glm::lessThanEqual(qMin, tightMin)));
+    CHECK(glm::all(glm::greaterThanEqual(qMax, tightMax)));
+
+    // A model without collision triangles keeps the guess alone.
+    wowee::rendering::M2ModelGPU bare;
+    bare.boundMin = model.boundMin;
+    bare.boundMax = model.boundMax;
+    bare.collisionTreeTrunk = true;
+    bare.collision.boundsMin = model.collision.boundsMin;
+    bare.collision.boundsMax = model.collision.boundsMax;
+    glm::vec3 bMin, bMax;
+    wowee::rendering::getCollisionQueryBounds(bare, bMin, bMax);
+    CHECK(bMin == tightMin);
+    CHECK(bMax == tightMax);
 }

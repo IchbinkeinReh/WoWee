@@ -10,11 +10,10 @@
  * until the copies were found to disagree.
  */
 
-#include <cstddef>
+#include <array>
 #include <cstdint>
-#include <iterator>
 #include <string>
-#include <utility>
+#include <string_view>
 
 #include "game/protocol_constants.hpp"
 
@@ -147,37 +146,17 @@ inline const char* itemModStatName(uint32_t statType) {
 }
 
 
-/// The names in a class or race bitmask, joined with commas, for the
-/// "Classes:" and "Races:" lines of an item. Empty when the mask does not
-/// restrict anything: zero, all bits, or every playable one set.
-inline std::string maskNames(uint32_t mask, const std::pair<uint32_t, const char*>* table,
-                             size_t count) {
-    uint32_t all = 0;
-    for (size_t i = 0; i < count; ++i) all |= table[i].first;
-    if (mask == 0 || (mask & all) == all) return {};
-    std::string out;
-    for (size_t i = 0; i < count; ++i) {
-        if ((mask & table[i].first) == 0) continue;
-        if (!out.empty()) out += ", ";
-        out += table[i].second;
-    }
-    return out;
-}
-
-inline std::string classNamesFromMask(uint32_t mask) {
-    static const std::pair<uint32_t, const char*> kClasses[] = {
-        {1, "Warrior"}, {2, "Paladin"}, {4, "Hunter"}, {8, "Rogue"}, {16, "Priest"},
-        {32, "Death Knight"}, {64, "Shaman"}, {128, "Mage"}, {256, "Warlock"}, {1024, "Druid"},
+/// What resistance school `index` is, 0..5, as an item line reads it.
+///
+/// Holy first and Arcane last, which is the order the six resistance values
+/// arrive in and not the order the spell schools are numbered. Written out in
+/// the bag tooltip and the chat tooltip both.
+inline const char* resistanceSchoolName(uint32_t index) {
+    static constexpr const char* kBySchool[] = {
+        "Holy Resistance", "Fire Resistance", "Nature Resistance",
+        "Frost Resistance", "Shadow Resistance", "Arcane Resistance",
     };
-    return maskNames(mask, kClasses, std::size(kClasses));
-}
-
-inline std::string raceNamesFromMask(uint32_t mask) {
-    static const std::pair<uint32_t, const char*> kRaces[] = {
-        {1, "Human"}, {2, "Orc"}, {4, "Dwarf"}, {8, "Night Elf"}, {16, "Undead"},
-        {32, "Tauren"}, {64, "Gnome"}, {128, "Troll"}, {512, "Blood Elf"}, {1024, "Draenei"},
-    };
-    return maskNames(mask, kRaces, std::size(kRaces));
+    return index < 6 ? kBySchool[index] : "Resistance";
 }
 
 /// An item's quality colour as an eight-digit hex string, alpha first.
@@ -213,8 +192,8 @@ inline const char* itemQualityColorHexRGB(uint32_t quality) {
 
 /// A chat hyperlink for an item, as 3.3.5a writes one.
 ///
-/// Nine fields after "item:": the id, then enchant, four gems, suffix, unique
-/// id and level. Six places built this by hand and they did not agree - the
+/// Nine numbers after "item:", each named below by the item field the client
+/// reads it from. Six places built this by hand and they did not agree - the
 /// three on the Lua side wrote eight, one short, so a link handed to an addon
 /// by GetContainerItemLink had a different shape from one produced by
 /// shift-clicking a quest reward.
@@ -222,21 +201,93 @@ inline const char* itemQualityColorHexRGB(uint32_t quality) {
 /// Nothing visibly breaks today: this client's own two parsers read the id and
 /// stop at the first colon, and FrameXML hands the whole link back to
 /// SetHyperlink rather than splitting it. It is a difference waiting for the
-/// first thing that does split it.
-/// `enchantId` and `randomPropertyId` are the second and seventh fields. They
-/// default to none, which is what every caller but the guild bank wants: a
-/// link written with an enchant is what a bank slot's contents actually are,
-/// and dropping it would show an enchanted weapon as a plain one.
+/// first thing that does split it - which is also why the zeros this used to
+/// write for the gems, the seed and the viewer's level were not noticed: they
+/// are only read by something that splits.
+
+/// The numbers a link carries for one **instance** of an item, in the order the
+/// client writes them.
+///
+/// The link builder reads them off the item object's own field block and
+/// hands them to the link formatter, which formats
+///
+///     "%s|Hitem:%d:%d:%d:%d:%d:%d:%d:%d:%d|h[%s]|h%s"
+///
+/// Reading the pushes back from that call settles the order: colour, entry,
+/// enchant, gem, gem, gem, a hard zero, property, seed, **the viewer's level**,
+/// then the name and the colour reset.
+///
+/// The block it reads is the item's field block, so the offsets in it are the
+/// item-field offsets, and the field descriptors identify each one:
+///
+///     +0x40  blob 16  ITEM_FIELD_ENCHANTMENT_1_1   the enchant
+///     +0x58  blob 22  ITEM_FIELD_ENCHANTMENT_3_1   the first gem
+///     +0x64  blob 25  ITEM_FIELD_ENCHANTMENT_4_1   the second
+///     +0x70  blob 28  ITEM_FIELD_ENCHANTMENT_5_1   the third
+///     +0xd4  blob 53  ITEM_FIELD_RANDOM_PROPERTIES_ID
+///     +0xd0  blob 52  ITEM_FIELD_PROPERTY_SEED
+///
+/// Those blobs are the same fields WoWee already reads for an item it has seen,
+/// just numbered from the head of the object rather than of the item block: the
+/// same walk puts ITEM_FIELD_STACK_COUNT at blob 8 where this client's table
+/// says 14, so six object dwords come before the item's own - which is exactly
+/// where `entity_controller.cpp` lands when it derives `itemEnchBase =
+/// STACK_COUNT + 8` (flat 22 = blob 16, the enchant) and reads the sockets at
+/// +6, +9 and +12 from it (flat 28/31/34 = blobs 22/25/28, the gems).  So the
+/// three numbers this client used to hard-code as zero are three numbers it was
+/// already storing and not writing.
+///
+/// Two of the client's tests can put zeros in these slots, and only one of them
+/// is visible here.  Bit 3 of the item's flags (blob 15, WoWee's flat 21) makes
+/// every one of the six numbers zero - `GameHandler::itemLinkInstance` applies
+/// that test.  The other is a virtual call, `(**(int **)(item+0xd0))(0)`, whose
+/// result suppresses the enchant and the gems while its bit 0xd is set; that
+/// mask is not something WoWee reads, and it governs the enchant this client has
+/// always written ungated, so nothing here waits on it.
+struct ItemLinkInstance {
+    uint32_t enchantId = 0;
+    std::array<uint32_t, 3> gems{};
+    int32_t  randomPropertyId = 0;
+    uint32_t seed = 0;
+};
+
+/// The last number is not the item's at all. The formatter asks for **its own**
+/// player object and takes UNIT_FIELD_LEVEL (blob dword 48) from it - and it
+/// does that for every link
+/// it formats, whoever is wearing the item, writing 0 only while there is no
+/// player object to read. `GameHandler::getPlayerLevel` is WoWee's copy of that
+/// same field: `entity_controller.cpp:1675` writes it from the
+/// `UNIT_FIELD_LEVEL` watcher.
 inline std::string itemChatLink(uint32_t itemId, uint32_t quality,
                                 const std::string& name,
-                                uint32_t enchantId = 0,
-                                int32_t randomPropertyId = 0) {
+                                const ItemLinkInstance& instance = {},
+                                uint32_t viewerLevel = 0) {
     return std::string("|c") + itemQualityColorHex(quality) + "|Hitem:" +
-           std::to_string(itemId) + ":" + std::to_string(enchantId) +
-           ":0:0:0:0:" + std::to_string(randomPropertyId) + ":0:0|h[" + name +
-           "]|h|r";
+           std::to_string(itemId) + ":" + std::to_string(instance.enchantId) +
+           ":" + std::to_string(instance.gems[0]) +
+           ":" + std::to_string(instance.gems[1]) +
+           ":" + std::to_string(instance.gems[2]) +
+           ":0:" + std::to_string(instance.randomPropertyId) +
+           ":" + std::to_string(instance.seed) +
+           ":" + std::to_string(viewerLevel) + "|h[" + name + "]|h|r";
 }
 
+
+/// The enchants an item's link names: the item's own and its four gems'.
+inline std::array<uint32_t, 5> itemLinkEnchants(std::string_view link) {
+    std::array<uint32_t, 5> out{};
+    size_t at = link.find("item:");
+    if (at == std::string_view::npos) return out;
+    at += 5;
+    for (uint32_t& enchant : out) {
+        at = link.find(':', at);
+        if (at == std::string_view::npos) break;
+        ++at;
+        for (; at < link.size() && link[at] >= '0' && link[at] <= '9'; ++at)
+            enchant = enchant * 10 + static_cast<uint32_t>(link[at] - '0');
+    }
+    return out;
+}
 
 /// A chat hyperlink for a spell.
 ///

@@ -1,19 +1,29 @@
 #include "ui/auth_screen.hpp"
+#include "ui/safe_area.hpp"
+#include "core/platform.hpp"
+#include "rendering/rt_memory_guard.hpp"
+#include "core/rt_session_marker.hpp"
+#include "addons/lua_api_registrations.hpp"
 #include <future>
 #include <chrono>
-#include "rendering/pom_quality.hpp"
-#include "ui/graphics_presets.hpp"
+#include "ui/settings_i18n.hpp"
+#include "ui/settings_schema.hpp"
+#include "game/interface_text.hpp"
 #include "ui/settings_panel.hpp"
+#include "ui/data_folder_picker.hpp"
 #include "auth/crypto.hpp"
 #include "core/application.hpp"
 #include "pipeline/asset_inventory.hpp"
 #include "core/config_paths.hpp"
+#include "core/original_client_login.hpp"
+#include "core/env_flag.hpp"
 #include "core/logger.hpp"
 #include "core/open_url.hpp"
 #include "core/version.hpp"
 #include "core/window.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/vk_context.hpp"
+#include "rendering/imgui_texture.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "audio/audio_coordinator.hpp"
 #include "audio/music_manager.hpp"
@@ -29,7 +39,9 @@
 #include <cstring>
 #include <cstdio>
 #include <algorithm>
+#include <cctype>
 #include <iomanip>
+#include <optional>
 #include <unordered_map>
 
 namespace wowee { namespace ui {
@@ -72,12 +84,30 @@ AuthScreen::~AuthScreen() {
     // the device on every run. bgSampler is the context's, cached and shared,
     // and bgDescriptorSet belongs to the ImGui backend, which frees its own
     // pool -- neither is this class's to destroy.
+    destroyBackgroundImage();
+}
+
+void AuthScreen::destroyBackgroundImage() {
     if (!bgVkCtx) return;
     VkDevice device = bgVkCtx->getDevice();
     if (device == VK_NULL_HANDLE) return;
     if (bgImageView) { vkDestroyImageView(device, bgImageView, nullptr); bgImageView = VK_NULL_HANDLE; }
     if (bgImage)     { vkDestroyImage(device, bgImage, nullptr);         bgImage = VK_NULL_HANDLE; }
     if (bgMemory)    { vkFreeMemory(device, bgMemory, nullptr);          bgMemory = VK_NULL_HANDLE; }
+}
+
+void AuthScreen::releaseGpu() {
+    // The set goes back to the backend that is about to go itself; the
+    // sampler is the context's cache's, gone with the context.
+    rendering::removeImGuiTexture(bgDescriptorSet);
+    bgSampler = VK_NULL_HANDLE;
+    destroyBackgroundImage();
+    // Decoded and uploaded again the next time the screen is drawn. One still
+    // decoding is left to land: it uploads to whatever device is there then.
+    if (bgInitAttempted) {
+        bgInitAttempted = false;
+        bgDecodeStarted = false;
+    }
 }
 
 std::string AuthScreen::makeServerKey(const std::string& host, int port) {
@@ -137,6 +167,52 @@ void AuthScreen::seedKnownServers() {
         s.label = k.label;
         servers_.push_back(std::move(s));
     }
+}
+
+void AuthScreen::prefillFromOriginalClient(bool haveOwnLogin) {
+    // Only beside an original client, which drop-in mode names
+    // (core::enterDropInRoot). Its files are read and never written; the
+    // password is in none of them and nothing here asks for one.
+    const char* clientRoot = std::getenv("WOWEE_CLIENT_ROOT");
+    if (clientRoot == nullptr || *clientRoot == '\0') return;
+
+    const core::OriginalClientLogin original = core::readOriginalClientLogin(clientRoot);
+    const std::optional<core::RealmAddress> realm = core::splitRealmList(original.realmList);
+    LOG_WARNING("Original client's login (locale ", original.locale, "): server ",
+                realm ? makeServerKey(realm->host, realm->port) + " from " + original.realmListFrom
+                      : std::string("not set"),
+                ", account name ", original.accountName.empty() ? "not saved" : "saved",
+                haveOwnLogin ? "; this client's own saved login comes first" : "");
+    // With no server to hang it on, the account name goes to the field only on
+    // a first run: an empty account in a saved login was left empty here.
+    if (!haveOwnLogin) originalAccountName_ = original.accountName;
+    if (!realm) return;
+
+    // This client's own saved servers win: one chosen here was chosen on
+    // purpose, and may well not be the original's. The original's server is
+    // still put in the list, and selected only when there was nothing saved.
+    auto lower = [](std::string text) {
+        std::transform(text.begin(), text.end(), text.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return text;
+    };
+    int index = -1;
+    for (int i = 0; i < static_cast<int>(servers_.size()); ++i) {
+        if (lower(servers_[i].hostname) == lower(realm->host) && servers_[i].port == realm->port) {
+            index = i;
+            break;
+        }
+    }
+    if (index < 0) {
+        ServerProfile s;
+        s.hostname = realm->host;
+        s.port = realm->port;
+        s.expansionId = "wotlk";  // a 3.3.5a client's realm list is a Wrath server
+        servers_.push_back(std::move(s));
+        index = static_cast<int>(servers_.size()) - 1;
+    }
+    if (servers_[index].username.empty()) servers_[index].username = original.accountName;
+    if (!haveOwnLogin) selectServerProfile(index);
 }
 
 void AuthScreen::selectServerProfile(int index) {
@@ -269,9 +345,15 @@ void AuthScreen::setPort(int value) {
 }
 
 void AuthScreen::render(auth::AuthHandler& authHandler) {
+    // The folder dialog's answer, if it has given one, on this thread.
+    dataFolderPicker().poll();
+
     // Load saved login info on first render
     if (!loginInfoLoaded) {
         loadLoginInfo();
+        // Before the known servers go in, so on a first run the original
+        // client's server is the one selected rather than the first of those.
+        prefillFromOriginalClient(!servers_.empty());
         // After the load, so it covers every way out of it - a config that
         // was read, one that was migrated, and the first run where there is
         // no file at all and the list would otherwise be empty.
@@ -283,6 +365,9 @@ void AuthScreen::render(auth::AuthHandler& authHandler) {
         // unconditionally, so a first run opened aimed at a server the person
         // running it does not have.
         if (hostname_.empty()) hostname_.setText("localhost");
+        // The installed client's saved account name, only where this client's
+        // own saved login has none for the server it opened on.
+        if (username_.empty() && !originalAccountName_.empty()) username_.setText(originalAccountName_);
         auto* registry = core::Application::getInstance().getExpansionRegistry();
         if (registry && registry->getActive()) {
             const auto& profiles = registry->getAllProfiles();
@@ -292,6 +377,18 @@ void AuthScreen::render(auth::AuthHandler& authHandler) {
                     break;
                 }
             }
+        }
+    }
+
+    if (!rtMarkerChecked_) {
+        rtMarkerChecked_ = true;
+        const std::string markerFile = core::getConfigRoot() + "/rt_session.marker";
+        if (auto last = core::rt_session::read(markerFile)) {
+            rtMarkerShown_ = true;
+            rtMarkerAvailableMB_ = last->availableMB;
+            rtMarkerTracingMB_ = last->tracingMB;
+            LOG_WARNING("The last session ended while ray tracing (", last->availableMB, " MB of RAM available, ",
+                        last->tracingMB, " MB held by the tracing, ", last->privateMB, " MB private)");
         }
     }
 
@@ -372,46 +469,81 @@ void AuthScreen::render(auth::AuthHandler& authHandler) {
         }
     }
 
-    renderProminentStatus(screen.x, screen.y);
+    // What follows keeps to the display's safe area - clear of a phone's
+    // notch and home indicator; the backdrop above fills the whole screen.
+    const safe_area::Rect safe = safe_area::rect();
+    safeOrigin_ = safe.min;
+    renderProminentStatus(safe.size.x, safe.size.y);
 
     // Whether a dropdown was down when the frame began. Escape closes one
     // from inside the control, so asking afterwards would find it already
-    // shut and go on to close the settings sheet behind it - two things
-    // dismissed by one press.
+    // shut and go on to clear the keyboard behind it - two things dismissed
+    // by one press.
     const bool popupWasOpen = ui_.popupOpen();
 
-    // The card hears nothing while the settings sheet is over it, but it is
-    // still drawn - a modal that blanks what it covers loses the player's
-    // place.
+    // The card hears nothing while the game's settings window is over it
+    // (the gear opens it; UIManager draws it after this screen, with every
+    // tab and row the world has - user 2026-12-05), but it is still drawn -
+    // a modal that blanks what it covers loses the player's place.
     //
-    // Asked once. The gear is on the card, so rendering it can turn the sheet
-    // on halfway through, and asking again afterwards popped an inertness
-    // that had never been pushed.
-    const bool sheetWasOpen = settingsOpen_;
+    // Asked once. The gear is on the card, so rendering it can turn the
+    // window on halfway through, and asking again afterwards popped an
+    // inertness that had never been pushed.
+    const bool sheetWasOpen = settingsShown();
     if (sheetWasOpen) ui_.pushInert();
-    renderCard(authHandler, screen.x, screen.y);
+    renderCard(authHandler, safe.size.x, safe.size.y);
     if (sheetWasOpen) ui_.popInert();
 
-    if (settingsOpen_) renderLoginSettingsSheet(screen.x, screen.y);
+    if (rtMarkerShown_) renderRtCrashDialog(safe.size.x, safe.size.y);
 
     // Escape backs out of one thing per press: the open dropdown, then the
-    // settings sheet, then the keyboard.
-    if (!popupWasOpen && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-        if (settingsOpen_) {
-            settingsOpen_ = false;
-        } else {
-            ui_.clearFocus();
-        }
+    // keyboard. The settings window closes itself on Escape
+    // (GameScreen::renderPreWorldSettings).
+    if (!popupWasOpen && !sheetWasOpen && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        ui_.clearFocus();
     }
 
     // Enter with the keyboard in none of the boxes still means log in. The
     // screen opens with nothing focused - deliberately, so a phone does not
     // meet it with the on-screen keyboard already up over the card - and
     // pressing Enter there should do the obvious thing rather than nothing.
-    if (!settingsOpen_ && !authenticating && !ui_.wantsTextInput() &&
+    if (!settingsShown() && !authenticating && !ui_.wantsTextInput() &&
         (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
          ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false))) {
         attemptAuth(authHandler);
+    }
+
+    // WOWEE_AUTO_LOGIN=1 (or 2, which also enters the world) presses Login
+    // for unattended test runs that have to reach character select.
+    // Only with an account this screen already remembers: it takes the same
+    // path as the button, with the stored hash, and never sees a password.
+    // A few tries, five seconds apart, then it waits for a person: a client
+    // relaunched straight after the last one is now and then refused by the
+    // server ("Account not found") and let in on the next try.
+    {
+        static const bool autoLogin = core::envIntClamped("WOWEE_AUTO_LOGIN", 0, 0, 2) > 0;
+        static int autoLoginTries = 0;
+        static double lastAutoLogin = -1e9;
+        const double now = ImGui::GetTime();
+        // Never once the account is in: the screen is still drawn for the
+        // frame the login succeeds in, and a second try there - five seconds
+        // after the first - started a new logon over the one that had just
+        // succeeded; the server refused it, the handler went to FAILED, and
+        // the realm list was asked of a failed session every ten seconds for
+        // as long as the client ran (two hung test runs, 2026-11-11).
+        const auto st = authHandler.getState();
+        const bool loggedIn = st == auth::AuthState::AUTHENTICATED ||
+                              st == auth::AuthState::REALM_LIST_REQUESTED ||
+                              st == auth::AuthState::REALM_LIST_RECEIVED;
+        if (autoLogin && !loggedIn && autoLoginTries < 5 && now - lastAutoLogin > 5.0 && loginInfoLoaded &&
+            !authenticating && !settingsShown() && usingStoredHash &&
+            password_.text() == PASSWORD_PLACEHOLDER) {
+            ++autoLoginTries;
+            lastAutoLogin = now;
+            LOG_WARNING("WOWEE_AUTO_LOGIN: logging in with the remembered account (try ",
+                        autoLoginTries, ")");
+            attemptAuth(authHandler);
+        }
     }
 
     // Build version, bottom-left over the login art, as the retail client
@@ -420,7 +552,7 @@ void AuthScreen::render(auth::AuthHandler& authHandler) {
     {
         ui_.setLayer(PaperLayer::Overlay);
         const float size = ui_.px(kSmallSize);
-        const ImVec2 at(ui_.px(14), screen.y - ui_.lineHeight(size) - ui_.px(8));
+        const ImVec2 at(safe.min.x + ui_.px(14), safe.max().y - ui_.lineHeight(size) - ui_.px(8));
         ui_.text(ImVec2(at.x + 1.0f, at.y + 1.0f), core::kVersionString, size,
                  IM_COL32(0, 0, 0, 150));
         ui_.text(at, core::kVersionString, size, IM_COL32(0xEC, 0xE2, 0xCC, 0xC8));
@@ -466,8 +598,8 @@ void AuthScreen::renderProminentStatus(float screenW, float screenH) {
                                  ui_.textWidth(statusMessage.c_str(), size) + pad * 2.0f);
     const float textW = width - pad * 2.0f;
     const float textH = ui_.wrappedHeight(textW, statusMessage.c_str(), size);
-    const float x0 = (screenW - width) * 0.5f;
-    const float y0 = screenH * 0.10f;
+    const float x0 = safeOrigin_.x + (screenW - width) * 0.5f;
+    const float y0 = safeOrigin_.y + screenH * 0.10f;
     const ImVec2 a(x0, y0);
     const ImVec2 b(x0 + width, y0 + textH + pad);
 
@@ -631,8 +763,8 @@ void AuthScreen::renderCard(auth::AuthHandler& authHandler, float screenW, float
 
     const float cardW = px(kCardWidth);
     const float cardH = px(kCardPadTop) + contentH + px(kCardPadBottom);
-    const ImVec2 cardA((screenW - cardW) * 0.5f,
-                       std::max(px(12), (screenH - cardH) * 0.48f));
+    const ImVec2 cardA(safeOrigin_.x + (screenW - cardW) * 0.5f,
+                       safeOrigin_.y + std::max(px(12), (screenH - cardH) * 0.48f));
     const ImVec2 cardB(cardA.x + cardW, cardA.y + cardH);
 
     ui_.sheet(cardA, cardB);
@@ -927,6 +1059,45 @@ void AuthScreen::renderCard(auth::AuthHandler& authHandler, float screenW, float
             col.gap(px(kRowGap));
         }
 
+#if !defined(__ANDROID__)
+        // Where the game data is read from, and a way to choose. The heading
+        // and the link share a row, and the path wraps under them: the card is
+        // already the tallest thing on the screen with this section open.
+        // Not on Android, which has no folder picker (its data goes into the
+        // app's own folder; the "Game data" screen says so). iOS chooses here
+        // (the system's document picker, data_folder_picker_ios.mm).
+        {
+            auto& picker = dataFolderPicker();
+            ui_.text(col.at(), "Game data", labelSize, theme.inkSoft);
+            const char* chooseLabel = picker.isOpen() ? "choosing..." : "choose folder...";
+            const float chooseW = ui_.textWidth(chooseLabel, smallSize);
+            if (ui_.link("datafolder",
+                         ImVec2(col.x1 - chooseW, col.y + (labelSize - smallSize) * 0.5f),
+                         chooseLabel, smallSize) &&
+                !picker.isOpen()) {
+                auto* window = core::Application::getInstance().getWindow();
+                picker.open(window ? window->getSDLWindow() : nullptr);
+            }
+            col.gap(labelRow);
+
+            const std::string folder = DataFolderPicker::currentFolder();
+            col.gap(ui_.wrapped(col.at(), contentW, folder.c_str(), smallSize, theme.pencil));
+            if (DataFolderPicker::hasCustomFolder()) {
+                const char* label = "use the default folder";
+                if (ui_.link("datafolderdefault", col.at(), label, smallSize)) {
+                    picker.useDefault();
+                }
+                col.gap(smallRow);
+            }
+            if (!picker.message().empty()) {
+                col.gap(px(4));
+                col.gap(ui_.wrapped(col.at(), contentW, picker.message().c_str(), smallSize,
+                                    theme.inkSoft));
+            }
+            col.gap(px(kRowGap));
+        }
+#endif
+
 #ifdef WOWEE_HAVE_ASSET_PANEL
         // The way back to the asset builder once there is already something
         // installed. It is the screen a first run opens on, and without a
@@ -969,12 +1140,10 @@ void AuthScreen::renderCard(auth::AuthHandler& authHandler, float screenW, float
         }
         if (ui_.glyphButton("settings", ImVec2(col.x1 - r * 3.4f, cy), r,
                             PaperUI::Glyph::Gear)) {
-            settingsOpen_ = true;
-            loginGfxLoaded_ = false;  // reload from disk each time it opens
-            // The sheet lands under the pointer, and one of its controls is
-            // wherever this gear is. Without this the press carries into it:
-            // at 1280x760 the gear sits on the ground-clutter slider, which
-            // takes the value it was dropped on and drags while held.
+            // The game's own settings window, every tab and row the world
+            // has (user 2026-12-05), drawn over the card by UIManager.
+            if (settingsAccess_.open) settingsAccess_.open();
+            // The window lands under the pointer; the press is spent here.
             ui_.swallowPress();
         }
     }
@@ -1554,8 +1723,15 @@ bool AuthScreen::uploadBackgroundImage(const unsigned char* data) {
         rendering::cmdPipelineBarrier2(cmd, toReadDep);
     });
 
-    vkDestroyBuffer(device, stagingBuffer, nullptr);
-    vkFreeMemory(device, stagingMemory, nullptr);
+    // Inside an upload batch immediateSubmit only recorded the copy, so the
+    // batch frees the staging once the copy has run; otherwise the submit has
+    // already waited and it goes now.
+    if (bgVkCtx->isInUploadBatch()) {
+        bgVkCtx->deferRawStagingCleanup(stagingBuffer, stagingMemory);
+    } else {
+        vkDestroyBuffer(device, stagingBuffer, nullptr);
+        vkFreeMemory(device, stagingMemory, nullptr);
+    }
 
     // Image view
     {
@@ -1587,326 +1763,93 @@ bool AuthScreen::uploadBackgroundImage(const unsigned char* data) {
     return true;
 }
 // ---------------------------------------------------------------------------
-// Login-screen graphics settings popup
+// The ray tracing crash dialog. The settings are the game's own window
+// (GameScreen::renderPreWorldSettings); this screen has no sheet of its own.
 // ---------------------------------------------------------------------------
 
-void AuthScreen::applyPresetToState(LoginGraphicsState& s, int preset) {
-    // The numbers come from the one table both screens read. They were written
-    // out here as well until they disagreed with it in four of ten columns, so
-    // that choosing High here and High in game gave two different pictures.
-    //
-    // Custom is preset 0 and is not a set of values, so it is left alone.
-    const int index = preset - 1;
-    if (index < 0 || index >= kGraphicsPresetCount) return;
-    const GraphicsPresetValues& p = kGraphicsPresets[index];
+namespace {
 
-    s.viewDistance   = p.viewDistance;
-    s.shadows        = p.shadows;
-    s.shadowDistance = p.shadowDistance;
-    s.antiAliasing   = p.antiAliasing;
-    s.fxaa           = p.fxaa;
-    s.normalMapping  = p.normalMapping;
-    s.pom            = p.parallax;
-    s.pomQuality     = p.parallaxQuality;
-    s.groundClutter  = p.groundClutter;
-    s.grass          = p.grass;
-    s.grassDensity   = p.grassDensity;
-    s.grassHeight    = p.grassHeight;
-    s.grassDistance  = p.grassDistance;
-
-    // Not in the table because the in-game preset has no opinion about them
-    // either: upscaling and water refraction are the player's, and brightness,
-    // vsync and fullscreen are not quality settings. A preset that reset them
-    // would undo a display choice every time one was picked.
+/// Whether the client's words are German: the expansion profile's locale, the
+/// same test the options pages make (WoweeSettingList).
+bool clientSpeaksGerman() {
+    if (auto* registry = core::Application::getInstance().getExpansionRegistry();
+        registry && registry->getActive()) {
+        return settingsLocaleGerman(registry->getActive()->locale);
+    }
+    return false;
 }
 
-void AuthScreen::loadLoginGraphicsState() {
-    std::ifstream file(SettingsPanel::getSettingsPath());
-    if (!file.is_open()) {
-        // File doesn't exist yet - keep struct defaults (Medium equivalent)
-        return;
-    }
+}  // namespace
 
-    std::string line;
-    while (std::getline(file, line)) {
-        auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        std::string key = line.substr(0, eq);
-        std::string val = line.substr(eq + 1);
-
-        // Clamped to the same ranges GameScreen::loadSettings uses.
-        //
-        // Four of these had no clamp at all until 2026-08-15 - the preset
-        // index, the parallax quality, the upscaling mode and the brightness -
-        // so a value the file held outside its range was kept here, shown
-        // against a control that could not represent it, and written back on
-        // Apply. The shadow distance had one, but it started at 50 where the
-        // schema and the game both start at 40, so a saved 40 came back as 50.
-        //
-        // Without this a value the file holds outside the range is kept, shown
-        // against a slider that cannot represent it, and written straight back
-        // on Apply - while the game clamps the same value on the way in. A
-        // config carrying view_distance=0 showed the slider pinned at the far
-        // left reading 0 and stayed there for good, with the world drawing at
-        // 400 regardless. Reported as settings "always saved as low".
-        const auto clampF = [](float v, float lo, float hi) {
-            return v < lo ? lo : (v > hi ? hi : v);
-        };
-        const auto clampI = [](int v, int lo, int hi) {
-            return v < lo ? lo : (v > hi ? hi : v);
-        };
-        if (key == "graphics_preset")       loginGfx_.preset        = clampI(std::stoi(val), 0, kGraphicsPresetCount);
-        else if (key == "shadows")          loginGfx_.shadows        = (val == "1");
-        else if (key == "shadow_distance")  loginGfx_.shadowDistance = clampF(std::stof(val), 40.0f, 500.0f);
-        else if (key == "view_distance")    loginGfx_.viewDistance   = clampF(std::stof(val), 400.0f, 2400.0f);
-        else if (key == "fog_sky_blend")    loginGfx_.fogSkyBlend    = clampF(std::stof(val), 0.0f, 1.0f);
-        else if (key == "fog_strength")     loginGfx_.fogStrength    = clampF(std::stof(val), 0.0f, 2.0f);
-        else if (key == "sharp_stars")      loginGfx_.sharpStars     = (val == "1");
-        else if (key == "antialiasing")     loginGfx_.antiAliasing   = clampI(std::stoi(val), 0, 3);
-        else if (key == "fxaa")             loginGfx_.fxaa           = (val == "1");
-        else if (key == "normal_mapping")   loginGfx_.normalMapping  = (val == "1");
-        else if (key == "pom")              loginGfx_.pom            = (val == "1");
-        else if (key == "pom_quality")      loginGfx_.pomQuality     = clampI(std::stoi(val), 0, rendering::kPomQualityCount - 1);
-        else if (key == "upscaling_mode")   loginGfx_.upscalingMode  = clampI(std::stoi(val), 0, 2);
-        else if (key == "water_refraction") loginGfx_.waterRefraction = (val == "1");
-        else if (key == "ground_clutter_density") loginGfx_.groundClutter = clampI(std::stoi(val), 0, 150);
-        else if (key == "grass_enabled")    loginGfx_.grass          = (val == "1");
-        else if (key == "grass_density")    loginGfx_.grassDensity   = clampI(std::stoi(val), 0, 300);
-        else if (key == "grass_height")     loginGfx_.grassHeight    = clampI(std::stoi(val), 50, 300);
-        else if (key == "grass_distance")   loginGfx_.grassDistance  = clampI(std::stoi(val), 30, 800);
-        else if (key == "brightness")       loginGfx_.brightness     = clampI(std::stoi(val), 0, 100);
-        else if (key == "vsync")            loginGfx_.vsync          = (val == "1");
-        else if (key == "fullscreen")       loginGfx_.fullscreen     = (val == "1");
-    }
-}
-
-void AuthScreen::saveLoginGraphicsState() {
-    // Read the full settings file into a map to preserve non-graphics keys.
-    std::map<std::string, std::string> cfg;
-    std::ifstream in(SettingsPanel::getSettingsPath());
-    if (in.is_open()) {
-        std::string line;
-        while (std::getline(in, line)) {
-            auto eq = line.find('=');
-            if (eq != std::string::npos)
-                cfg[line.substr(0, eq)] = line.substr(eq + 1);
-        }
-        in.close();
-    }
-
-    // Overwrite graphics keys.
-    cfg["graphics_preset"]       = std::to_string(loginGfx_.preset);
-    cfg["shadows"]               = loginGfx_.shadows        ? "1" : "0";
-    cfg["shadow_distance"]       = std::to_string(static_cast<int>(loginGfx_.shadowDistance));
-    cfg["view_distance"]         = std::to_string(static_cast<int>(loginGfx_.viewDistance));
-    cfg["fog_sky_blend"]         = std::to_string(loginGfx_.fogSkyBlend);
-    cfg["fog_strength"]          = std::to_string(loginGfx_.fogStrength);
-    cfg["sharp_stars"]           = loginGfx_.sharpStars      ? "1" : "0";
-    cfg["antialiasing"]          = std::to_string(loginGfx_.antiAliasing);
-    cfg["fxaa"]                  = loginGfx_.fxaa           ? "1" : "0";
-    cfg["normal_mapping"]        = loginGfx_.normalMapping  ? "1" : "0";
-    cfg["pom"]                   = loginGfx_.pom            ? "1" : "0";
-    cfg["pom_quality"]           = std::to_string(loginGfx_.pomQuality);
-    cfg["upscaling_mode"]        = std::to_string(loginGfx_.upscalingMode);
-    cfg["water_refraction"]      = loginGfx_.waterRefraction ? "1" : "0";
-    cfg["ground_clutter_density"]= std::to_string(loginGfx_.groundClutter);
-    cfg["grass_enabled"]         = loginGfx_.grass ? "1" : "0";
-    cfg["grass_density"]         = std::to_string(loginGfx_.grassDensity);
-    cfg["grass_height"]          = std::to_string(loginGfx_.grassHeight);
-    cfg["grass_distance"]        = std::to_string(loginGfx_.grassDistance);
-    cfg["brightness"]            = std::to_string(loginGfx_.brightness);
-    cfg["vsync"]                 = loginGfx_.vsync           ? "1" : "0";
-    cfg["fullscreen"]            = loginGfx_.fullscreen      ? "1" : "0";
-
-    // Write everything back.
-    std::ofstream out(SettingsPanel::getSettingsPath());
-    if (!out.is_open()) return;
-    for (const auto& [k, v] : cfg)
-        out << k << "=" << v << "\n";
-}
-
-void AuthScreen::renderLoginSettingsSheet(float screenW, float screenH) {
-    if (!loginGfxLoaded_) {
-        loadLoginGraphicsState();
-        loginGfxLoaded_ = true;
-    }
+void AuthScreen::renderRtCrashDialog(float screenW, float screenH) {
+    namespace rtm = rendering::rt_memory;
+    const bool german = clientSpeaksGerman();
+    rtm::Refusal r;
+    r.reason = rtm::Reason::PreviousSession;
+    r.needed = rtMarkerTracingMB_ * rtm::kMiB;
+    r.available = rtMarkerAvailableMB_ * rtm::kMiB;
+    r.switchedOff = false;
+    const std::string text = rtm::message(r, german);
 
     const PaperTheme& theme = ui_.theme();
     const auto px = [this](float units) { return ui_.px(units); };
-
     constexpr float kPad = 30.0f;
-    constexpr float kTitle = 30.0f;
     constexpr float kLabel = 13.5f;
-    constexpr float kSmall = 12.5f;
-    constexpr float kControl = 34.0f;
-    constexpr float kCheckBox = 19.0f;
-    constexpr float kCheckStep = 30.0f;
     constexpr float kButton = 42.0f;
-
-    const float labelRow = ui_.lineHeight(px(kLabel)) + px(3);
-    const float controlRow = labelRow + px(kControl);
-    const float smallRow = ui_.lineHeight(px(kSmall));
-
-    // Seven switches on the left, six things with a range on the right. The
-    // taller of the two columns is what the sheet has to be tall enough for.
-    const float leftH = 7.0f * px(kCheckStep);
-    const float rightH = 6.0f * (controlRow + px(8));
-    const float contentH = px(kTitle) * 1.05f + smallRow + px(16)   // title block
-                         + controlRow + px(20)                       // preset
-                         + std::max(leftH, rightH) + px(22)
-                         + px(kButton);
-    const float w = px(560);
-    const float h = px(kPad) * 2.0f + contentH;
+    const float w = px(600);
+    // The text wrapped to the dialog's width: lines of it, and the buttons.
+    const float wrapW = w - px(kPad) * 2.0f;
+    const float textH = ui_.wrappedHeight(wrapW, text.c_str(), px(kLabel));
+    const float h = px(kPad) * 2.0f + textH + px(24) + px(kButton);
 
     ui_.setLayer(PaperLayer::Overlay);
     ui_.scrim(0.45f);
-
-    const ImVec2 a((screenW - w) * 0.5f, std::max(px(10), (screenH - h) * 0.5f));
+    const ImVec2 a(safeOrigin_.x + (screenW - w) * 0.5f, safeOrigin_.y + (screenH - h) * 0.5f);
     const ImVec2 b(a.x + w, a.y + h);
     ui_.sheet(a, b, /*taped=*/false);
-    // The sheet eats every click that lands on it, including the ones that
-    // land on none of its controls.
     ui_.claimMouse(a, b);
+    ui_.wrapped(ImVec2(a.x + px(kPad), a.y + px(kPad)), wrapW, text.c_str(), px(kLabel), theme.ink);
 
-    Column col{a.x + px(kPad), b.x - px(kPad), a.y + px(kPad)};
-
-    ui_.text(col.at(), "Graphics", px(kTitle), theme.ink, /*titleFace=*/true);
-    {
-        const float r = px(kSmall) * 0.95f;
-        if (ui_.glyphButton("gfx.close", ImVec2(col.x1 - r, col.y + r), r,
-                            PaperUI::Glyph::Cross)) {
-            settingsOpen_ = false;
-        }
+    const std::string markerFile = core::getConfigRoot() + "/rt_session.marker";
+    const float y = b.y - px(kPad) - px(kButton);
+    // Each button as wide as its words and some, the German ones being longer.
+    const char* keepLabel = german ? "Eingeschaltet lassen" : "Keep it on";
+    const char* offLabel = german ? "Raytracing ausschalten" : "Turn ray tracing off";
+    const float bw = std::max({px(170), ui_.textWidth(keepLabel, px(16)) + px(40),
+                               ui_.textWidth(offLabel, px(16)) + px(40)});
+    const float x1 = b.x - px(kPad);
+    if (ui_.button("rtcrash.keep", ImVec2(x1 - bw * 2.0f - px(12), y), ImVec2(x1 - bw - px(12), y + px(kButton)),
+                   keepLabel)) {
+        rtMarkerShown_ = false;
+        core::rt_session::clear(markerFile);
     }
-    col.gap(px(kTitle) * 1.05f);
-    ui_.text(col.at(), "These take effect the next time you log in.", px(kSmall), theme.pencil);
-    col.gap(smallRow + px(8));
-    ui_.rule(ImVec2(col.x0, col.y), ImVec2(col.x1, col.y), paperFade(theme.pencil, 0.6f),
-             px(1.0f), 0x9A17u);
-    col.gap(px(8));
-
-    // ---- preset -----------------------------------------------------------
-    {
-        ui_.text(col.at(), "Preset", px(kLabel), theme.inkSoft);
-        col.gap(labelRow);
-        const std::vector<std::string> names = {"Custom", "Low", "Medium", "High", "Ultra"};
-        int preset = std::clamp(loginGfx_.preset, 0, static_cast<int>(names.size()) - 1);
-        const auto [pa, pb] = col.cell(0.0f, px(220), px(kControl));
-        if (ui_.dropdown("gfx.preset", pa, pb, names[static_cast<size_t>(preset)], names,
-                         &preset)) {
-            loginGfx_.preset = preset;
-            // Custom is not a set of values, it is the absence of one; picking
-            // it leaves everything where the player put it.
-            if (preset != 0) applyPresetToState(loginGfx_, preset);
+    if (ui_.button("rtcrash.off", ImVec2(x1 - bw, y), ImVec2(x1, y + px(kButton)), offLabel,
+                   PaperUI::ButtonKind::Primary)) {
+        rtMarkerShown_ = false;
+        core::rt_session::clear(markerFile);
+        // Through the game's settings, which then save: they are what the
+        // file is written from, and a value put into the file behind them was
+        // written back over by the next save.
+        if (settingsAccess_.set && settingsAccess_.save) {
+            settingsAccess_.set("raytracedlighting", "0");
+            settingsAccess_.save();
+            ui_.setLayer(PaperLayer::Page);
+            return;
         }
-        col.gap(px(20));
-    }
-
-    const float columnGap = px(30);
-    const float columnW = (col.width() - columnGap) * 0.5f;
-    const float columnTop = col.y;
-
-    // ---- the switches -----------------------------------------------------
-    {
-        Column left{col.x0, col.x0 + columnW, columnTop};
-        const auto toggle = [&](const char* id, const char* label, bool* value) {
-            ui_.checkbox(id, ImVec2(left.x0, left.y), px(kCheckBox), label, value);
-            left.gap(px(kCheckStep));
-        };
-        toggle("gfx.shadows", "Shadows", &loginGfx_.shadows);
-        toggle("gfx.fxaa", "FXAA", &loginGfx_.fxaa);
-        toggle("gfx.normals", "Normal mapping", &loginGfx_.normalMapping);
-        toggle("gfx.pom", "Parallax occlusion", &loginGfx_.pom);
-        toggle("gfx.water", "Water refraction", &loginGfx_.waterRefraction);
-        toggle("gfx.vsync", "V-Sync", &loginGfx_.vsync);
-        toggle("gfx.fullscreen", "Fullscreen", &loginGfx_.fullscreen);
-    }
-
-    // ---- the ranges -------------------------------------------------------
-    {
-        Column right{col.x1 - columnW, col.x1, columnTop};
-        const auto labelled = [&](const char* label) {
-            ui_.text(right.at(), label, px(kLabel), theme.inkSoft);
-            right.gap(labelRow);
-            return right.row(px(kControl));
-        };
-
+        // Into the settings file, which the game reads on the way in.
+        std::map<std::string, std::string> cfg;
         {
-            const auto [ra, rb] = labelled("Anti-aliasing");
-            // The same four the settings schema offers. This list once had
-            // three, so 8x could be set in the game, never shown here, and
-            // silently rewritten by anything picked here instead.
-            const std::vector<std::string> names = {"Off", "2x MSAA", "4x MSAA", "8x MSAA"};
-            int aa = std::clamp(loginGfx_.antiAliasing, 0, 3);
-            if (ui_.dropdown("gfx.aa", ra, rb, names[static_cast<size_t>(aa)], names, &aa))
-                loginGfx_.antiAliasing = aa;
-            right.gap(px(8));
-        }
-        {
-            const auto [ra, rb] = labelled("Parallax quality");
-            // The names and the count both come from the one scale, so this
-            // cannot go back to offering two entries of a three-entry setting
-            // and writing the wrong index for the ones it did offer.
-            std::vector<std::string> names;
-            for (int i = 0; i < rendering::kPomQualityCount; ++i)
-                names.emplace_back(rendering::kPomQualityLabels[i]);
-            int quality = std::clamp(loginGfx_.pomQuality, 0, rendering::kPomQualityCount - 1);
-            if (ui_.dropdown("gfx.pomq", ra, rb, names[static_cast<size_t>(quality)], names,
-                             &quality))
-                loginGfx_.pomQuality = quality;
-            right.gap(px(8));
-        }
-        {
-            const auto [ra, rb] = labelled("Shadow distance");
-            ui_.sliderFloat("gfx.shadowdist", ra, rb, &loginGfx_.shadowDistance, 50.0f, 600.0f);
-            right.gap(px(8));
-        }
-        {
-            const auto [ra, rb] = labelled("View distance");
-            ui_.sliderFloat("gfx.viewdist", ra, rb, &loginGfx_.viewDistance, 400.0f, 2400.0f);
-            right.gap(px(8));
-        }
-        {
-            // 150, not 200: GameScreen::loadSettings clamps there, so the last
-            // fifty units of this slider were silently discarded at login.
-            const auto [ra, rb] = labelled("Ground clutter");
-            ui_.sliderInt("gfx.clutter", ra, rb, &loginGfx_.groundClutter, 0, 150);
-            right.gap(px(8));
-        }
-        {
-            const auto [ra, rb] = labelled("Brightness");
-            ui_.sliderInt("gfx.brightness", ra, rb, &loginGfx_.brightness, 0, 100);
-            right.gap(px(8));
-        }
-    }
-
-    col.y = columnTop + std::max(leftH, rightH) + px(22);
-
-    // ---- the way out ------------------------------------------------------
-    {
-        const float y = col.y;
-        const float bh = px(kButton);
-        if (ui_.button("gfx.reset", ImVec2(col.x0, y), ImVec2(col.x0 + px(170), y + bh),
-                       "Reset to Medium")) {
-            applyPresetToState(loginGfx_, 2);
-            loginGfx_.preset = 2;
-        }
-        const float applyW = px(130);
-        const float cancelW = px(110);
-        if (ui_.button("gfx.cancel", ImVec2(col.x1 - applyW - px(12) - cancelW, y),
-                       ImVec2(col.x1 - applyW - px(12), y + bh), "Cancel")) {
-            settingsOpen_ = false;
-        }
-        if (ui_.button("gfx.apply", ImVec2(col.x1 - applyW, y), ImVec2(col.x1, y + bh), "Apply",
-                       PaperUI::ButtonKind::Primary)) {
-            saveLoginGraphicsState();
-            if (services_.window && services_.window->isVsyncEnabled() != loginGfx_.vsync) {
-                services_.window->setVsync(loginGfx_.vsync);
+            std::ifstream in(SettingsPanel::getSettingsPath());
+            std::string line;
+            while (std::getline(in, line)) {
+                const auto eq = line.find('=');
+                if (eq != std::string::npos) cfg[line.substr(0, eq)] = line.substr(eq + 1);
             }
-            settingsOpen_ = false;
         }
+        cfg["ray_traced_lighting"] = "0";
+        std::ofstream out(SettingsPanel::getSettingsPath());
+        for (const auto& [k, v] : cfg) out << k << "=" << v << "\n";
     }
-
     ui_.setLayer(PaperLayer::Page);
 }
 

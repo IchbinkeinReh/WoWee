@@ -2,10 +2,12 @@
 #include "core/logger.hpp"
 #include "ui/ui_colors.hpp"
 #include "rendering/character_preview.hpp"
+#include "rendering/glue_scene.hpp"
 #include "rendering/renderer.hpp"
 #include "core/application.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/dbc_layout.hpp"
+#include "game/chr_names.hpp"
 #include <imgui.h>
 #include <algorithm>
 
@@ -167,6 +169,7 @@ void CharacterCreateScreen::reset() {
     prevHairStyle_ = -1;
     prevHairColor_ = -1;
     prevFacialHair_ = -1;
+    prevClass_ = -1;
     prevRangeRace_ = -1;
     prevRangeGender_ = -1;
     prevRangeBodyType_ = -1;
@@ -178,18 +181,49 @@ void CharacterCreateScreen::initializePreview(pipeline::AssetManager* am) {
     assetManager_ = am;
     if (!preview_) {
         preview_ = std::make_unique<rendering::CharacterPreview>();
-        if (preview_->initialize(am)) {
-            auto* renderer = core::Application::getInstance().getRenderer();
-            if (renderer) renderer->registerPreview(preview_.get());
-        }
+        // Its renderer made beside the frames (CharacterPreview::
+        // beginInitialize); registered once it is there (previewReady).
+        if (!preview_->beginInitialize(am)) preview_.reset();
+        previewRegistered_ = false;
+    } else if (previewRegistered_) {
+        preview_->resetView();
     }
-    if (preview_) preview_->resetView();
     // Force model reload
     prevRaceIndex_ = -1;
 }
 
+bool CharacterCreateScreen::previewReady() {
+    if (!preview_) return false;
+    if (previewRegistered_) return true;
+    if (!preview_->initializeDone()) {
+        if (preview_->initializeFailed()) preview_.reset();
+        return false;
+    }
+    if (auto* renderer = core::Application::getInstance().getRenderer()) renderer->registerPreview(preview_.get());
+    previewRegistered_ = true;
+    preview_->resetView();
+    prevRaceIndex_ = -1;
+    return true;
+}
+
+void CharacterCreateScreen::releasePreview() {
+    if (!preview_) return;
+    // Unregisters itself from the renderer on the way out.
+    preview_.reset();
+    previewRegistered_ = false;
+    previewReleased_ = true;
+}
+
+void CharacterCreateScreen::restorePreview() {
+    if (!previewReleased_) return;
+    previewReleased_ = false;
+    // The same as entering the screen: built, and the model loaded again on
+    // the next draw from the choices still on the sliders.
+    if (assetManager_) initializePreview(assetManager_);
+}
+
 void CharacterCreateScreen::update(float deltaTime) {
-    if (preview_) {
+    if (previewReady()) {
         preview_->update(deltaTime);
     }
     // Timeout waiting for server response
@@ -230,7 +264,7 @@ void CharacterCreateScreen::updateAvailableClasses() {
 }
 
 void CharacterCreateScreen::updatePreviewIfNeeded() {
-    if (!preview_) return;
+    if (!previewReady()) return;
 
     bool changed = (raceIndex != prevRaceIndex_ ||
                     genderIndex != prevGenderIndex_ ||
@@ -240,10 +274,17 @@ void CharacterCreateScreen::updatePreviewIfNeeded() {
                     hairStyle != prevHairStyle_ ||
                     hairColor != prevHairColor_ ||
                     facialHair != prevFacialHair_);
+    // The chosen class: a death knight's eyes glow.
+    const int cls = availableClasses.empty()
+        ? 0 : static_cast<int>(availableClasses[static_cast<size_t>(classIndex)]);
+    changed = changed || cls != prevClass_;
 
     if (changed) {
+        if (raceIndex != prevRaceIndex_) preview_->setFacing(rendering::glue_scene::kCreateFacing);
+        preview_->setCharacterClass(static_cast<uint8_t>(cls));
         bool useFemaleModel = (genderIndex == 2 && bodyTypeIndex == 1);  // Nonbinary + Feminine
-        preview_->loadCharacter(
+        // Dressed in the start outfit, as the client's create screen is.
+        if (preview_->loadCharacter(
             availableRaces_[raceIndex],
             static_cast<game::Gender>(genderIndex),
             selectedAppearanceId(skinIds_, skin),
@@ -251,7 +292,9 @@ void CharacterCreateScreen::updatePreviewIfNeeded() {
             selectedAppearanceId(hairStyleIds_, hairStyle),
             selectedAppearanceId(hairColorIds_, hairColor),
             selectedAppearanceId(facialHairIds_, facialHair),
-            useFemaleModel);
+            useFemaleModel)) {
+            preview_->applyStartOutfit();
+        }
 
         prevRaceIndex_ = raceIndex;
         prevGenderIndex_ = genderIndex;
@@ -261,6 +304,7 @@ void CharacterCreateScreen::updatePreviewIfNeeded() {
         prevHairStyle_ = hairStyle;
         prevHairColor_ = hairColor;
         prevFacialHair_ = facialHair;
+        prevClass_ = cls;
     }
 }
 
@@ -408,12 +452,12 @@ void CharacterCreateScreen::render(game::GameHandler& /*gameHandler*/) {
     updateAppearanceRanges();
 
     // Render the preview to FBO before the ImGui frame
-    if (preview_) {
+    if (previewReady()) {
         updatePreviewIfNeeded();
         preview_->render();
         preview_->requestComposite();
     }
-    const bool hasPreview = (preview_ && preview_->getTextureId() != nullptr &&
+    const bool hasPreview = (previewReady() && preview_->getTextureId() != nullptr &&
                              preview_->getWidth() > 0 && preview_->getHeight() > 0);
 
     const ImVec2 screen = ImGui::GetIO().DisplaySize;
@@ -501,7 +545,7 @@ void CharacterCreateScreen::render(game::GameHandler& /*gameHandler*/) {
         // Mouse drag rotation and hover-only wheel zoom on the preview image.
         if (ui_.hover(imgA, imgB)) {
             if (ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
-                preview_->rotate(ImGui::GetIO().MouseDelta.x * 0.2f);
+                preview_->rotate(ImGui::GetIO().MouseDelta.x * rendering::glue_scene::kDegreesPerPixel);
             }
             if (ImGui::GetIO().MouseWheel != 0.0f) {
                 preview_->zoom(ImGui::GetIO().MouseWheel);
@@ -553,6 +597,18 @@ void CharacterCreateScreen::render(game::GameHandler& /*gameHandler*/) {
     }
 
     const int raceCount = static_cast<int>(availableRaces_.size());
+    // The races' and classes' names as ChrRaces / ChrClasses give them in the
+    // client's locale, for the chosen gender - the selection screen's words
+    // (T515); the English table only where the DBC has none.
+    const int nameGender = static_cast<int>(genderIndex == 0 ? game::Gender::MALE : game::Gender::FEMALE);
+    const auto raceLabel = [&](game::Race race) {
+        std::string n = game::chrRaceName(assetManager_, static_cast<uint32_t>(race), nameGender).name;
+        return n.empty() ? std::string(game::getRaceName(race)) : n;
+    };
+    const auto classLabel = [&](game::Class cls) {
+        std::string n = game::chrClassName(assetManager_, static_cast<uint32_t>(cls), nameGender).name;
+        return n.empty() ? std::string(game::getClassName(cls)) : n;
+    };
     const auto pickRace = [&](int i) {
         if (raceIndex == i) return;
         raceIndex = i;
@@ -566,7 +622,7 @@ void CharacterCreateScreen::render(game::GameHandler& /*gameHandler*/) {
         who.gap(labelRow);
         beginFlow();
         for (int i = 0; i < allianceRaceCount_; ++i) {
-            if (pill(game::getRaceName(availableRaces_[static_cast<size_t>(i)]), raceIndex == i,
+            if (pill(raceLabel(availableRaces_[static_cast<size_t>(i)]).c_str(), raceIndex == i,
                      kAllianceColour)) {
                 pickRace(i);
             }
@@ -578,7 +634,7 @@ void CharacterCreateScreen::render(game::GameHandler& /*gameHandler*/) {
         who.gap(labelRow);
         beginFlow();
         for (int i = allianceRaceCount_; i < raceCount; ++i) {
-            if (pill(game::getRaceName(availableRaces_[static_cast<size_t>(i)]), raceIndex == i,
+            if (pill(raceLabel(availableRaces_[static_cast<size_t>(i)]).c_str(), raceIndex == i,
                      kHordeColour)) {
                 pickRace(i);
             }
@@ -595,7 +651,7 @@ void CharacterCreateScreen::render(game::GameHandler& /*gameHandler*/) {
         beginFlow();
         for (int i = 0; i < static_cast<int>(availableClasses.size()); ++i) {
             const auto cls = availableClasses[static_cast<size_t>(i)];
-            if (pill(game::getClassName(cls), classIndex == i,
+            if (pill(classLabel(cls).c_str(), classIndex == i,
                      ui::getClassColor(static_cast<uint8_t>(cls)))) {
                 classIndex = i;
             }

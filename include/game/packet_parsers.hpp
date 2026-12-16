@@ -91,21 +91,27 @@ public:
         return CastSpellPacket::buildGameObjectTarget(spellId, targetGuid, castCount);
     }
 
+    /** Build CMSG_CAST_SPELL aimed at a place on the ground (TARGET_FLAG_DEST_LOCATION),
+     *  the position in the server's (canonical) coordinates. */
+    virtual network::Packet buildCastSpellAtLocation(uint32_t spellId, float x, float y, float z,
+                                                     uint8_t castCount, uint64_t transportGuid = 0) {
+        return CastSpellPacket::buildDestination(spellId, x, y, z, castCount, transportGuid);
+    }
+
     /** Build CMSG_CAST_SPELL with SpellCastTargets targeting an item - Disenchant,
      *  Prospecting, Milling and the enchant formulas. */
-    virtual network::Packet buildCastSpellOnItem(uint32_t spellId, uint64_t itemGuid) {
-        return CastSpellPacket::buildItemTarget(spellId, itemGuid, 0);
+    virtual network::Packet buildCastSpellOnItem(uint32_t spellId, uint64_t itemGuid, uint8_t castCount) {
+        return CastSpellPacket::buildItemTarget(spellId, itemGuid, castCount);
     }
 
     /** Build CMSG_USE_ITEM (WotLK default: bag + slot + castCount + spellId + itemGuid + glyphIndex + castFlags + targets)
-     *  itemTargetGuid selects TARGET_FLAG_ITEM for spells that enchant another item;
-     *  gameObjectGuid selects TARGET_FLAG_GAMEOBJECT (a key used on a locked object). */
+     *  itemTargetGuid selects TARGET_FLAG_ITEM for spells that enchant another item. */
     virtual network::Packet buildUseItem(uint8_t bagIndex, uint8_t slotIndex,
                                          uint64_t itemGuid, uint32_t spellId = 0,
                                          uint64_t targetGuid = 0, uint64_t itemTargetGuid = 0,
-                                         uint64_t gameObjectGuid = 0) {
+                                         uint8_t castCount = 0) {
         return UseItemPacket::build(bagIndex, slotIndex, itemGuid, spellId, targetGuid, itemTargetGuid,
-                                    gameObjectGuid);
+                                    0, 0, 0, castCount);
     }
 
     // --- Character Enumeration ---
@@ -304,14 +310,15 @@ public:
 
     // --- Channels ---
 
-    /** Build CMSG_JOIN_CHANNEL */
-    virtual network::Packet buildJoinChannel(const std::string& channelName, const std::string& password) {
-        return JoinChannelPacket::build(channelName, password);
+    /** Build CMSG_JOIN_CHANNEL; the last two are the pair the client keeps with
+     *  the channel row - see JoinChannelPacket::build. */
+    virtual network::Packet buildJoinChannel(const std::string& channelName, const std::string& password, uint32_t channelId = 0, uint8_t byClient = 0, uint8_t byPlayer = 1) {
+        return JoinChannelPacket::build(channelName, password, channelId, byClient, byPlayer);
     }
 
     /** Build CMSG_LEAVE_CHANNEL */
-    virtual network::Packet buildLeaveChannel(const std::string& channelName) {
-        return LeaveChannelPacket::build(channelName);
+    virtual network::Packet buildLeaveChannel(const std::string& channelName, uint32_t channelId = 0) {
+        return LeaveChannelPacket::build(channelName, channelId);
     }
 
     // --- Mail ---
@@ -319,13 +326,22 @@ public:
     /** Build CMSG_SEND_MAIL */
     virtual network::Packet buildSendMail(uint64_t mailboxGuid, const std::string& recipient,
                                            const std::string& subject, const std::string& body,
-                                           uint64_t money, uint64_t cod,
-                                           const std::vector<uint64_t>& itemGuids = {}) {
-        return SendMailPacket::build(mailboxGuid, recipient, subject, body, money, cod, itemGuids);
+                                           uint64_t money, uint64_t cod, uint32_t stationeryId = 0,
+                                           const std::vector<uint64_t>& itemGuids = {},
+                                           uint32_t packageId = 0) {
+        return SendMailPacket::build(mailboxGuid, recipient, subject, body, money, cod,
+                                     stationeryId, itemGuids, packageId);
     }
 
     /** Parse SMSG_MAIL_LIST_RESULT into a vector of MailMessage */
     virtual bool parseMailList(network::Packet& packet, std::vector<MailMessage>& inbox);
+    /** How many letters the last list said the mailbox holds, shown or not
+     *  (GetInboxNumItems' second value; the shown count where the format
+     *  carries no total). */
+    [[nodiscard]] uint32_t mailListTotal() const { return mailListTotal_; }
+protected:
+    uint32_t mailListTotal_ = 0;
+public:
 
     /** Build CMSG_MAIL_TAKE_ITEM */
     virtual network::Packet buildMailTakeItem(uint64_t mailboxGuid, uint32_t mailId, uint32_t itemGuidLow) {
@@ -359,7 +375,15 @@ public:
  */
 class WotlkPacketParsers : public PacketParsers {
     // All methods use the defaults from PacketParsers base class,
-    // which delegate to the existing WotLK static parsers.
+    // which delegate to the existing WotLK static parsers - except:
+public:
+    /// CMSG_ITEM_QUERY_SINGLE is the entry alone: the client's item cache is built
+    /// without the guid flag, so its query writer puts no guid after the id.
+    network::Packet buildItemQuery(uint32_t entry, uint64_t /*guid*/) override {
+        network::Packet packet(wireOpcode(Opcode::CMSG_ITEM_QUERY_SINGLE));
+        packet.writeUInt32(entry);
+        return packet;
+    }
 };
 
 /**
@@ -391,12 +415,15 @@ public:
     network::Packet buildAcceptQuestPacket(uint64_t npcGuid, uint32_t questId) override;
     // TBC 2.4.3 CMSG_CAST_SPELL has no castFlags byte (WotLK added it)
     network::Packet buildCastSpell(uint32_t spellId, uint64_t targetGuid, uint8_t castCount) override;
+    // No transport before WotLK: x, y, z are the world's.
+    network::Packet buildCastSpellAtLocation(uint32_t spellId, float x, float y, float z,
+                                             uint8_t castCount, uint64_t transportGuid = 0) override;
     network::Packet buildCastGameObjectSpell(uint32_t spellId, uint64_t targetGuid, uint8_t castCount) override;
     // TBC 2.4.3 CMSG_USE_ITEM uses spellIndex + castCount + itemGuid + targets.
     network::Packet buildUseItem(uint8_t bagIndex, uint8_t slotIndex,
                                  uint64_t itemGuid, uint32_t spellId = 0,
                                  uint64_t targetGuid = 0, uint64_t itemTargetGuid = 0,
-                                 uint64_t gameObjectGuid = 0) override;
+                                 uint8_t castCount = 0) override;
     // TBC 2.4.3 SMSG_MONSTER_MOVE has no unk byte after packed GUID (WotLK added it)
     bool parseMonsterMove(network::Packet& packet, MonsterMoveData& data) override;
     // TBC 2.4.3 SMSG_GOSSIP_MESSAGE quests lack questFlags(u32)+isRepeatable(u8) (WotLK added them)
@@ -453,10 +480,10 @@ public:
     // TBC 2.4.3 SMSG_GAMEOBJECT_QUERY_RESPONSE: 2 extra strings after names
     // (iconName + castBarCaption); WotLK has 3 (adds unk1)
     bool parseGameObjectQueryResponse(network::Packet& packet, GameObjectQueryResponseData& data) override;
-    // TBC 2.4.3 CMSG_JOIN_CHANNEL: name+password only (WotLK prepends channelId+hasVoice+joinedByZone)
-    network::Packet buildJoinChannel(const std::string& channelName, const std::string& password) override;
+    // TBC 2.4.3 CMSG_JOIN_CHANNEL: name+password only (WotLK prepends channelId and the two bytes)
+    network::Packet buildJoinChannel(const std::string& channelName, const std::string& password, uint32_t channelId = 0, uint8_t byClient = 0, uint8_t byPlayer = 1) override;
     // TBC 2.4.3 CMSG_LEAVE_CHANNEL: name only (WotLK prepends channelId)
-    network::Packet buildLeaveChannel(const std::string& channelName) override;
+    network::Packet buildLeaveChannel(const std::string& channelName, uint32_t channelId = 0) override;
 };
 
 /**
@@ -485,10 +512,13 @@ public:
                                          uint64_t playerGuid = 0) override;
     network::Packet buildCastSpell(uint32_t spellId, uint64_t targetGuid, uint8_t castCount) override;
     network::Packet buildCastGameObjectSpell(uint32_t spellId, uint64_t targetGuid, uint8_t castCount) override;
+    // No transport before WotLK: x, y, z are the world's.
+    network::Packet buildCastSpellAtLocation(uint32_t spellId, float x, float y, float z,
+                                             uint8_t castCount, uint64_t transportGuid = 0) override;
     network::Packet buildUseItem(uint8_t bagIndex, uint8_t slotIndex,
                                  uint64_t itemGuid, uint32_t spellId = 0,
                                  uint64_t targetGuid = 0, uint64_t itemTargetGuid = 0,
-                                 uint64_t gameObjectGuid = 0) override;
+                                 uint8_t castCount = 0) override;
     bool parseCastFailed(network::Packet& packet, CastFailedData& data) override;
     bool parseCastResult(network::Packet& packet, uint32_t& spellId, uint8_t& result,
                          uint32_t& miscArg, uint32_t& miscArg2) override;
@@ -500,12 +530,13 @@ public:
     bool parseGossipMessage(network::Packet& packet, GossipMessageData& data) override;
     bool parseGuildRoster(network::Packet& packet, GuildRosterData& data) override;
     bool parseGuildQueryResponse(network::Packet& packet, GuildQueryResponseData& data) override;
-    network::Packet buildJoinChannel(const std::string& channelName, const std::string& password) override;
-    network::Packet buildLeaveChannel(const std::string& channelName) override;
+    network::Packet buildJoinChannel(const std::string& channelName, const std::string& password, uint32_t channelId = 0, uint8_t byClient = 0, uint8_t byPlayer = 1) override;
+    network::Packet buildLeaveChannel(const std::string& channelName, uint32_t channelId = 0) override;
     network::Packet buildSendMail(uint64_t mailboxGuid, const std::string& recipient,
                                    const std::string& subject, const std::string& body,
-                                   uint64_t money, uint64_t cod,
-                                   const std::vector<uint64_t>& itemGuids = {}) override;
+                                   uint64_t money, uint64_t cod, uint32_t stationeryId = 0,
+                                   const std::vector<uint64_t>& itemGuids = {},
+                                   uint32_t packageId = 0) override;
     bool parseMailList(network::Packet& packet, std::vector<MailMessage>& inbox) override;
     network::Packet buildMailTakeItem(uint64_t mailboxGuid, uint32_t mailId, uint32_t itemGuidLow) override;
     network::Packet buildMailDelete(uint64_t mailboxGuid, uint32_t mailId, uint32_t mailTemplateId) override;

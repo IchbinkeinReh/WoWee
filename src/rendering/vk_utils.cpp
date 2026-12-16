@@ -1,16 +1,163 @@
 #include "rendering/vk_utils.hpp"
+#include <atomic>
+#include <mutex>
 
 #include <cstdio>
 #include "rendering/vk_context.hpp"
 #include "core/logger.hpp"
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace wowee {
 namespace rendering {
 
+namespace {
+std::mutex gFailureMutex;
+AllocationFailure gFailure;
+void noteFailure(VkResult r, uint64_t bytes) {
+    if (r != VK_ERROR_OUT_OF_DEVICE_MEMORY && r != VK_ERROR_OUT_OF_HOST_MEMORY) return;
+    std::lock_guard<std::mutex> lock(gFailureMutex);
+    gFailure.result = r;
+    gFailure.bytes = bytes;
+    ++gFailure.serial;
+}
+}  // namespace
+
+AllocationFailure lastAllocationFailure() {
+    std::lock_guard<std::mutex> lock(gFailureMutex);
+    return gFailure;
+}
+
+namespace {
+AllocationFailure gUploadFailure;
+}  // namespace
+
+AllocationFailure lastUploadFailure() {
+    std::lock_guard<std::mutex> lock(gFailureMutex);
+    return gUploadFailure;
+}
+
+void noteUploadFailure(uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(gFailureMutex);
+    gUploadFailure.result = gFailure.result != VK_SUCCESS ? gFailure.result : VK_ERROR_OUT_OF_HOST_MEMORY;
+    gUploadFailure.bytes = bytes;
+    ++gUploadFailure.serial;
+}
+
+namespace {
+// Written while no renderer allocates (allocator creation / teardown); read
+// under the lock, which costs nothing beside a vmaCreateBuffer.
+std::mutex gHostWritePoolMutex;
+HostWritePool gHostWritePool;
+// Set once a buffer found the pool full and no new block came (the driver
+// refused it, or the cap): the following ones look only in the blocks there
+// are, so none pays a failed vkAllocateMemory on its way to the default path.
+// After kPoolGrowRetry such fallbacks one try may make a block again.
+constexpr uint32_t kPoolGrowRetry = 256;
+std::atomic<bool> gPoolNoGrow{false};
+std::atomic<uint32_t> gPoolFallbacks{0};
+std::atomic<uint32_t> gPoolGrowRefusals{0};
+std::atomic<bool> gPoolRefusalProbed{false};
+
+// Once per run, at the pool's first refused growth: which sizes the driver
+// still gives on that memory type (one dedicated try each, freed at once),
+// and the heap's budget then. Measurement only - it decides the block size.
+void logPoolRefusal(VmaAllocator allocator, const HostWritePool& p, VkResult result) {
+    if (gPoolRefusalProbed.exchange(true, std::memory_order_relaxed)) return;
+    std::string sizes;
+    for (VkDeviceSize size = p.blockSize; size >= (256ull << 10); size /= 2) {
+        VkMemoryRequirements req{};
+        req.size = size;
+        req.alignment = 65536;
+        req.memoryTypeBits = 1u << p.memoryType;
+        VmaAllocationCreateInfo ci{};
+        ci.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        ci.memoryTypeBits = 1u << p.memoryType;
+        VmaAllocation a = VK_NULL_HANDLE;
+        const VkResult r = vmaAllocateMemory(allocator, &req, &ci, &a, nullptr);
+        if (r == VK_SUCCESS) vmaFreeMemory(allocator, a);
+        char part[48];
+        std::snprintf(part, sizeof(part), "%s%llu KB %s", sizes.empty() ? "" : ", ",
+                      static_cast<unsigned long long>(size >> 10), r == VK_SUCCESS ? "ok" : "refused");
+        sizes += part;
+    }
+    const VkPhysicalDeviceMemoryProperties* mp = nullptr;
+    vmaGetMemoryProperties(allocator, &mp);
+    unsigned long long usage = 0, budget = 0, ours = 0;
+    if (mp && p.memoryType < mp->memoryTypeCount) {
+        std::vector<VmaBudget> budgets(mp->memoryHeapCount);
+        vmaGetHeapBudgets(allocator, budgets.data());
+        const VmaBudget& b = budgets[mp->memoryTypes[p.memoryType].heapIndex];
+        usage = b.usage >> 20;
+        budget = b.budget >> 20;
+        ours = b.statistics.blockBytes >> 20;
+    }
+    LOG_INFO("Host-write pool: first refused block (VkResult ", static_cast<int>(result),
+             "); heap ours ", ours, " MB, process uses ", usage, " of ", budget,
+             " MB budget; dedicated tries on memory type ", p.memoryType, ": ", sizes);
+}
+}  // namespace
+
+void setHostWritePool(const HostWritePool& pool) {
+    std::lock_guard<std::mutex> lock(gHostWritePoolMutex);
+    gHostWritePool = pool;
+    gPoolNoGrow.store(false, std::memory_order_relaxed);
+    gPoolFallbacks.store(0, std::memory_order_relaxed);
+    gPoolGrowRefusals.store(0, std::memory_order_relaxed);
+}
+
+uint32_t hostWritePoolGrowthRefusals() {
+    return gPoolGrowRefusals.load(std::memory_order_relaxed);
+}
+
+HostWritePool hostWritePool() {
+    std::lock_guard<std::mutex> lock(gHostWritePoolMutex);
+    return gHostWritePool;
+}
+
+VkResult createVmaBuffer(VmaAllocator allocator, const VkBufferCreateInfo* bufferInfo,
+                         const VmaAllocationCreateInfo* allocInfo, ::VkBuffer* buffer,
+                         VmaAllocation* allocation, VmaAllocationInfo* info) {
+    if (bufferInfo && allocInfo && allocInfo->usage == VMA_MEMORY_USAGE_CPU_TO_GPU &&
+        allocInfo->pool == VK_NULL_HANDLE &&
+        (allocInfo->flags & (VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT |
+                             VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT |
+                             VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT)) == 0) {
+        const HostWritePool p = hostWritePool();
+        // Only what the default path would have put on the same memory type:
+        // a usage the pool's type was checked for (a buffer of fewer usage
+        // bits accepts at least the same types), no create flags, and no
+        // flags asked for that the type lacks. Half a block at most, so a
+        // big buffer does not take a block for itself.
+        if (p.pool != VK_NULL_HANDLE && p.allocator == allocator && bufferInfo->flags == 0 &&
+            (bufferInfo->usage & ~p.usage) == 0 && bufferInfo->size <= p.blockSize / 2 &&
+            (allocInfo->requiredFlags & ~p.flags) == 0 && (allocInfo->preferredFlags & ~p.flags) == 0 &&
+            (allocInfo->memoryTypeBits == 0 || (allocInfo->memoryTypeBits & (1u << p.memoryType)) != 0)) {
+            VmaAllocationCreateInfo pooled = *allocInfo;
+            pooled.pool = p.pool;
+            const bool noGrow = gPoolNoGrow.load(std::memory_order_relaxed);
+            if (noGrow) pooled.flags |= VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
+            const VkResult pooledResult = vmaCreateBuffer(allocator, bufferInfo, &pooled, buffer, allocation, info);
+            if (pooledResult == VK_SUCCESS)
+                return VK_SUCCESS;
+            // The pool's blocks are full and no new one came (the driver
+            // refused it, or the cap): the default path, as before the pool.
+            if (!noGrow) {
+                gPoolNoGrow.store(true, std::memory_order_relaxed);
+                gPoolGrowRefusals.fetch_add(1, std::memory_order_relaxed);
+                logPoolRefusal(allocator, p, pooledResult);
+            } else if (gPoolFallbacks.fetch_add(1, std::memory_order_relaxed) + 1 >= kPoolGrowRetry) {
+                gPoolFallbacks.store(0, std::memory_order_relaxed);
+                gPoolNoGrow.store(false, std::memory_order_relaxed);
+            }
+        }
+    }
+    return vmaCreateBuffer(allocator, bufferInfo, allocInfo, buffer, allocation, info);
+}
+
 AllocatedBuffer createBuffer(VmaAllocator allocator, VkDeviceSize size,
-    VkBufferUsageFlags usage, VmaMemoryUsage memoryUsage)
+    VkBufferUsageFlags usage, VmaMemoryUsage memoryUsage, VmaPool pool)
 {
     AllocatedBuffer result{};
 
@@ -25,10 +172,19 @@ AllocatedBuffer createBuffer(VmaAllocator allocator, VkDeviceSize size,
     if (memoryUsage == VMA_MEMORY_USAGE_CPU_TO_GPU || memoryUsage == VMA_MEMORY_USAGE_CPU_ONLY) {
         allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
     }
+    allocInfo.pool = pool;
+    // A readback buffer (GPU_TO_CPU) lives for one read - the grass cull
+    // report, the M2 geometry read when the ray tracing comes on - so it has
+    // memory of its own, given back with it: in a shared block VMA keeps the
+    // emptied block (32 MB, the first one in the host heap) for good.
+    if (pool == VK_NULL_HANDLE && (size >= kDedicatedBytes || memoryUsage == VMA_MEMORY_USAGE_GPU_TO_CPU)) {
+        allocInfo.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    }
 
-    if (vmaCreateBuffer(allocator, &bufInfo, &allocInfo,
-            &result.buffer, &result.allocation, &result.info) != VK_SUCCESS) {
-        LOG_ERROR("Failed to create VMA buffer (size=", size, ")");
+    if (const VkResult r = createVmaBuffer(allocator, &bufInfo, &allocInfo,
+            &result.buffer, &result.allocation, &result.info); r != VK_SUCCESS) {
+        LOG_ERROR("Failed to create VMA buffer (size=", size, "): ", static_cast<int>(r));
+        noteFailure(r, size);
     }
 
     return result;
@@ -61,12 +217,21 @@ AllocatedImage createImage(VkDevice device, VmaAllocator allocator,
 
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+    // A render target of a screen's size has memory of its own, for the same
+    // reason as a large buffer (createBuffer): freed, it is given back.
+    const bool target = (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+    if (target && uint64_t(width) * height * uint32_t(samples) >= (1u << 21)) {
+        allocInfo.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    }
 
-    if (VkResult res = vmaCreateImage(allocator, &imgInfo, &allocInfo,
-            &result.image, &result.allocation, nullptr); res != VK_SUCCESS) {
+    if (const VkResult r = vmaCreateImage(allocator, &imgInfo, &allocInfo,
+            &result.image, &result.allocation, nullptr); r != VK_SUCCESS) {
         LOG_ERROR("Failed to create VMA image (", width, "x", height, " fmt=",
-                  static_cast<int>(format), " usage=", usage,
-                  "): ", static_cast<int>(res));
+                  static_cast<int>(format), " usage=", usage, "): ", static_cast<int>(r));
+        // The size is not known without the image; its texels at 8 bytes
+        // a sample are near enough for the dialog.
+        noteFailure(r, uint64_t(width) * height * uint32_t(samples) * 8);
         return result;
     }
 
@@ -317,19 +482,34 @@ void transitionImageLayout(VkCommandBuffer cmd, VkImage image,
 AllocatedBuffer uploadBuffer(VkContext& ctx, const void* data, VkDeviceSize size,
     VkBufferUsageFlags usage)
 {
-    // Create staging buffer
+    // Create staging buffer. Out of memory it is not there to write into:
+    // mapping a buffer that was never made was an access violation - the
+    // client gone, where an empty buffer is something its callers handle.
     AllocatedBuffer staging = createBuffer(ctx.getAllocator(), size,
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_ONLY);
+    if (staging.buffer == VK_NULL_HANDLE) {
+        noteUploadFailure(size);
+        return {};
+    }
 
     // Copy data to staging
-    void* mapped;
-    vmaMapMemory(ctx.getAllocator(), staging.allocation, &mapped);
+    void* mapped = nullptr;
+    if (vmaMapMemory(ctx.getAllocator(), staging.allocation, &mapped) != VK_SUCCESS) {
+        destroyBuffer(ctx.getAllocator(), staging);
+        noteUploadFailure(size);
+        return {};
+    }
     std::memcpy(mapped, data, size);
     vmaUnmapMemory(ctx.getAllocator(), staging.allocation);
 
     // Create GPU buffer
     AllocatedBuffer gpuBuffer = createBuffer(ctx.getAllocator(), size,
         usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
+    if (gpuBuffer.buffer == VK_NULL_HANDLE) {
+        destroyBuffer(ctx.getAllocator(), staging);
+        noteUploadFailure(size);
+        return {};
+    }
 
     // Copy staging -> GPU
     ctx.immediateSubmit([&](VkCommandBuffer cmd) {
@@ -349,16 +529,20 @@ AllocatedBuffer uploadBuffer(VkContext& ctx, const void* data, VkDeviceSize size
 }
 
 bool uploadIntoBuffer(VkContext& ctx, const void* data, VkDeviceSize size,
-                      VkBuffer target) {
+                      VkBuffer target, VkDeviceSize targetOffset) {
     if (target == VK_NULL_HANDLE || size == 0) return false;
 
     AllocatedBuffer staging = createBuffer(ctx.getAllocator(), size,
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_ONLY);
-    if (staging.buffer == VK_NULL_HANDLE) return false;
+    if (staging.buffer == VK_NULL_HANDLE) {
+        noteUploadFailure(size);
+        return false;
+    }
 
     void* mapped = nullptr;
     if (vmaMapMemory(ctx.getAllocator(), staging.allocation, &mapped) != VK_SUCCESS) {
         destroyBuffer(ctx.getAllocator(), staging);
+        noteUploadFailure(size);
         return false;
     }
     std::memcpy(mapped, data, size);
@@ -366,17 +550,19 @@ bool uploadIntoBuffer(VkContext& ctx, const void* data, VkDeviceSize size,
 
     ctx.immediateSubmit([&](VkCommandBuffer cmd) {
         VkBufferCopy region{};
+        region.dstOffset = targetOffset;
         region.size = size;
         vkCmdCopyBuffer(cmd, staging.buffer, target, 1, &region);
     });
 
-    // See the header: the copy may not have been submitted yet, so the staging
-    // buffer goes when the frame it was recorded in is done with it.
-    const VmaAllocator allocator = ctx.getAllocator();
-    AllocatedBuffer pending = staging;
-    ctx.deferAfterFrameFence([allocator, pending]() mutable {
-        destroyBuffer(allocator, pending);
-    });
+    // See the header: in a batch the copy is not submitted yet, so the staging
+    // buffer goes with the batch, once its fence has passed. Otherwise the
+    // immediate submit above has already been waited on.
+    if (ctx.isInUploadBatch()) {
+        ctx.deferStagingCleanup(staging);
+    } else {
+        destroyBuffer(ctx.getAllocator(), staging);
+    }
     return true;
 }
 

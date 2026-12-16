@@ -1,3 +1,5 @@
+#include "game/client_text_copy.hpp"
+#include "game/mail_text.hpp"
 #include "game/world_packets.hpp"
 #include "game/packet_parsers.hpp"
 #include "game/opcodes.hpp"
@@ -44,28 +46,37 @@ bool parseAuctionMailSubject(const std::string& subject, AuctionMailSubject& res
     return true;
 }
 
-std::string formatAuctionMailSubject(const AuctionMailSubject& subject,
-                                     const std::string& itemName) {
-    static constexpr std::array<const char*, 7> kPrefixes = {
-        "Outbid on ",
-        "Auction won: ",
-        "Auction successful: ",
-        "Auction expired: ",
-        "Auction cancelled: ",
-        "Auction cancelled: ",
-        "Sale Pending: ",
-    };
-    if (subject.response >= kPrefixes.size()) return itemName;
-    return std::string(kPrefixes[subject.response]) + itemName;
+std::string formatAuctionMailSubject(
+    const AuctionMailSubject& subject, const std::string& itemName,
+    const std::function<std::string(const char* key, const char* enUS)>& text) {
+    // The response picks the global string, 4 and 5 sharing one; the English is
+    // enUS GlobalStrings' wording of each.
+    struct Line { const char* key; const char* enUS; };
+    static constexpr std::array<Line, 7> kLines = {{
+        {"AUCTION_OUTBID_MAIL_SUBJECT",  "Outbid on %s"},
+        {"AUCTION_WON_MAIL_SUBJECT",     "Auction won: %s"},
+        {"AUCTION_SOLD_MAIL_SUBJECT",    "Auction successful: %s"},
+        {"AUCTION_EXPIRED_MAIL_SUBJECT", "Auction expired: %s"},
+        {"AUCTION_REMOVED_MAIL_SUBJECT", "Auction cancelled: %s"},
+        {"AUCTION_REMOVED_MAIL_SUBJECT", "Auction cancelled: %s"},
+        {"AUCTION_INVOICE_MAIL_SUBJECT", "Sale Pending: %s"},
+    }};
+    if (subject.response >= kLines.size()) return itemName;
+    const Line& line = kLines[subject.response];
+    std::string format = text ? text(line.key, line.enUS) : std::string(line.enUS);
+    if (format.empty()) format = line.enUS;
+    const size_t at = format.find("%s");
+    if (at == std::string::npos) return format;
+    return format.replace(at, 2, itemName);
 }
 
 // Auction-house mail carries a machine-readable invoice as its body:
-//   "<hex ownerGuidLow>:<bid>:<buyout>[:<deposit>:<consignment>...]"
+//   "<hex owner guid>:<bid>:<buyout>[:<deposit>:<consignment>...]"
 // The leading GUID field is right-justified to width 16, so it can arrive with
 // leading spaces (e.g. "           88a79:6000:6000:0:0:0:0"). The retail client
 // parses this into a formatted invoice rather than printing it verbatim.
 bool parseAuctionMailBody(const std::string& body, AuctionMailInvoice& result) {
-    std::array<uint32_t, 5> fields{};
+    std::array<uint64_t, 7> fields{};
     size_t fieldCount = 0;
     size_t start = 0;
     while (start <= body.size() && fieldCount < fields.size()) {
@@ -89,27 +100,37 @@ bool parseAuctionMailBody(const std::string& body, AuctionMailInvoice& result) {
     }
 
     // Minimum invoice is ownerGuid:bid:buyout (auction-won mail); a successful
-    // sale adds deposit and consignment. Any trailing fields (moneyDelay/eta on
-    // some cores) are ignored.
+    // sale adds deposit and consignment, a pending one moneyDelay and eta.
     if (fieldCount < 3) return false;
-    result.ownerGuidLow = fields[0];
-    result.bid = fields[1];
-    result.buyout = fields[2];
-    result.deposit = fieldCount > 3 ? fields[3] : 0;
-    result.consignment = fieldCount > 4 ? fields[4] : 0;
+    const auto copper = [&](size_t i) { return i < fieldCount ? static_cast<uint32_t>(fields[i]) : 0u; };
+    result.ownerGuid = fields[0];
+    result.bid = copper(1);
+    result.buyout = copper(2);
+    result.deposit = copper(3);
+    result.consignment = copper(4);
+    result.moneyDelay = copper(5);
+    result.eta = copper(6);
     return true;
 }
 
 bool ShowTaxiNodesParser::parse(network::Packet& packet, ShowTaxiNodesData& data) {
-    // Minimum: windowInfo(4) + npcGuid(8) + nearestNode(4) + at least 1 mask uint32(4)
+    // Minimum: windowInfo(4) + at least 1 mask uint32(4); a window to show adds
+    // npcGuid(8) + nearestNode(4) before the mask - the client reads the two
+    // only when the first word is not 0.
     size_t remaining = packet.getRemainingSize();
-    if (remaining < 4 + 8 + 4 + 4) {
+    if (remaining < 4 + 4) {
         LOG_ERROR("ShowTaxiNodesParser: packet too short (", remaining, " bytes)");
         return false;
     }
     data.windowInfo = packet.readUInt32();
-    data.npcGuid = packet.readUInt64();
-    data.nearestNode = packet.readUInt32();
+    if (data.windowInfo != 0) {
+        if (!packet.hasRemaining(8 + 4 + 4)) {
+            LOG_ERROR("ShowTaxiNodesParser: packet too short (", remaining, " bytes)");
+            return false;
+        }
+        data.npcGuid = packet.readUInt64();
+        data.nearestNode = packet.readUInt32();
+    }
     // Read as many mask uint32s as available (Classic/Vanilla=4, WotLK=12)
     size_t maskBytes = packet.getRemainingSize();
     uint32_t maskCount = static_cast<uint32_t>(maskBytes / 4);
@@ -188,16 +209,22 @@ network::Packet GetMailListPacket::build(uint64_t mailboxGuid) {
 
 network::Packet SendMailPacket::build(uint64_t mailboxGuid, const std::string& recipient,
                                       const std::string& subject, const std::string& body,
-                                      uint64_t money, uint64_t cod,
-                                      const std::vector<uint64_t>& itemGuids) {
+                                      uint64_t money, uint64_t cod, uint32_t stationeryId,
+                                      const std::vector<uint64_t>& itemGuids, uint32_t packageId) {
     // WotLK 3.3.5a format
     network::Packet packet(wireOpcode(Opcode::CMSG_SEND_MAIL));
     packet.writeUInt64(mailboxGuid);
     packet.writeString(recipient);
     packet.writeString(subject);
     packet.writeString(body);
-    packet.writeUInt32(0);       // stationery
-    packet.writeUInt32(0);       // unknown
+    // The paper the letter is written on. The client writes the Stationery.dbc
+    // id the popup picked here, and the realm keeps it: it comes back as the
+    // received letter's stationeryIcon and its paper behind the body. Zero is
+    // also what the client writes when nothing was chosen, so a letter written
+    // on the plain parchment is sent this way too.
+    packet.writeUInt32(stationeryId);
+    // The Package.dbc row chosen (SelectPackage), sent only with attachments.
+    packet.writeUInt32(itemGuids.empty() ? 0u : packageId);
     uint8_t attachCount = static_cast<uint8_t>(itemGuids.size());
     packet.writeUInt8(attachCount);
     for (uint8_t i = 0; i < attachCount; ++i) {
@@ -238,10 +265,12 @@ network::Packet MailDeletePacket::build(uint64_t mailboxGuid, uint32_t mailId, u
     return packet;
 }
 
-network::Packet MailReturnToSenderPacket::build(uint64_t mailboxGuid, uint32_t mailId) {
+network::Packet MailReturnToSenderPacket::build(uint64_t mailboxGuid, uint32_t mailId,
+                                                uint64_t senderGuid, bool withSender) {
     network::Packet packet(wireOpcode(Opcode::CMSG_MAIL_RETURN_TO_SENDER));
     packet.writeUInt64(mailboxGuid);
     packet.writeUInt32(mailId);
+    if (withSender) packet.writeUInt64(senderGuid);
     return packet;
 }
 
@@ -262,7 +291,7 @@ bool PacketParsers::parseMailList(network::Packet& packet, std::vector<MailMessa
     const size_t payloadSizeTotal = packet.getSize();
     uint32_t totalCount = packet.readUInt32();
     uint8_t shownCount = packet.readUInt8();
-    (void)totalCount;
+    mailListTotal_ = totalCount;
 
     LOG_INFO("SMSG_MAIL_LIST_RESULT (WotLK): total=", totalCount, " shown=", static_cast<int>(shownCount),
              " payloadBytes=", payloadSizeTotal);
@@ -317,6 +346,7 @@ bool PacketParsers::parseMailList(network::Packet& packet, std::vector<MailMessa
 
         uint8_t attachCount = packet.readUInt8();
         msg.attachments.reserve(attachCount);
+        uint32_t placesTaken = 0;
         bool truncatedAttachment = false;
         for (uint8_t j = 0; j < attachCount; ++j) {
             if (!packet.hasRemaining(kAttachmentBytes)) {
@@ -338,6 +368,7 @@ bool PacketParsers::parseMailList(network::Packet& packet, std::vector<MailMessa
                 packet.readUInt32(); // duration
                 packet.readUInt32(); // charges
                 if (e == 0) att.enchantId = enchId;
+                if (e >= 2 && e <= 4) att.gems[static_cast<size_t>(e - 2)] = enchId;
             }
             att.randomPropertyId = packet.readUInt32();
             att.randomSuffix = packet.readUInt32();
@@ -346,7 +377,8 @@ bool PacketParsers::parseMailList(network::Packet& packet, std::vector<MailMessa
             att.maxDurability = packet.readUInt32();
             packet.readUInt32(); // durability/current durability
             packet.readUInt8();  // unknown WotLK trailing byte per attachment
-            msg.attachments.push_back(att);
+            att.slot = mail_text::attachmentPlace(att.slot, placesTaken);
+            if (att.slot < mail_text::kAttachments) msg.attachments.push_back(att);
         }
 
         msg.read = (msg.flags & 0x01) != 0;
@@ -395,14 +427,17 @@ network::Packet AutoStoreBankItemPacket::build(uint8_t srcBag, uint8_t srcSlot) 
 // Guild Bank System
 // ============================================================
 
-network::Packet GuildBankerActivatePacket::build(uint64_t guid) {
+network::Packet GuildBankerActivatePacket::build(uint64_t guid, bool full) {
     network::Packet p(wireOpcode(Opcode::CMSG_GUILD_BANKER_ACTIVATE));
     p.writeUInt64(guid);
     // sendAllSlots, and it has to be one. The server passes this straight to
     // SendBankList as "with content": a zero asks for the tab names and no
     // items at all. This said zero while its comment said "full slots update",
-    // so opening the vault fetched a list of tabs with nothing in them.
-    p.writeUInt8(1);
+    // so opening the vault fetched a list of tabs with nothing in them. The client
+    // sends its tab-1 flag: one until that tab's list has come, which is the
+    // first opening; after it the kept slots stand and the realm sends the tabs
+    // alone.
+    p.writeUInt8(full ? 1 : 0);
     return p;
 }
 
@@ -445,42 +480,37 @@ network::Packet GuildBankWithdrawMoneyPacket::build(uint64_t guid, uint32_t amou
 // toChar: 1 = bank→character (withdraw), 0 = character→bank (deposit).
 // The old builder omitted toChar, wrote splitCount as a mid-packet u8, and the
 // deposit variant set bankToBank=1 - so item transfers were silently dropped.
+// The client writes the bank item's entry and never autoStore: bag 255 is
+// the backpack, not "anywhere" (a drop on a backpack slot went out as an
+// auto-store with the amount as its count).
 network::Packet GuildBankSwapItemsPacket::buildBankToInventory(
-    uint64_t guid, uint8_t tabId, uint8_t bankSlot,
-    uint8_t destBag, uint8_t destSlot, uint32_t splitCount)
+    uint64_t guid, uint8_t tabId, uint8_t bankSlot, uint32_t itemEntry,
+    uint8_t destBag, uint8_t destSlot, uint32_t amount)
 {
     network::Packet p(wireOpcode(Opcode::CMSG_GUILD_BANK_SWAP_ITEMS));
     p.writeUInt64(guid);
     p.writeUInt8(0);          // bankToBank = 0 (involves player inventory)
     p.writeUInt8(tabId);
     p.writeUInt8(bankSlot);
-    p.writeUInt32(0);         // itemEntry (server ignores)
-    if (destBag == 0xFF) {
-        // Let the server drop the item into the first free inventory slot.
-        p.writeUInt8(1);      // autoStore = 1
-        p.writeUInt32(splitCount); // count (0 = whole stack)
-        p.writeUInt8(1);      // toChar = 1 (bank → character)
-        p.writeUInt32(0);     // trailing, always 0
-    } else {
-        p.writeUInt8(0);      // autoStore = 0
-        p.writeUInt8(destBag);   // playerBag
-        p.writeUInt8(destSlot);  // playerSlot
-        p.writeUInt8(1);      // toChar = 1 (withdraw)
-        p.writeUInt32(splitCount); // splitedAmount
-    }
+    p.writeUInt32(itemEntry);
+    p.writeUInt8(0);          // autoStore = 0
+    p.writeUInt8(destBag);    // playerBag
+    p.writeUInt8(destSlot);   // playerSlot
+    p.writeUInt8(1);          // toChar = 1 (withdraw)
+    p.writeUInt32(amount);    // splitedAmount
     return p;
 }
 
 network::Packet GuildBankSwapItemsPacket::buildInventoryToBank(
     uint64_t guid, uint8_t tabId, uint8_t bankSlot,
-    uint8_t srcBag, uint8_t srcSlot, uint32_t splitCount)
+    uint8_t srcBag, uint8_t srcSlot, uint32_t splitCount, uint32_t destEntry)
 {
     network::Packet p(wireOpcode(Opcode::CMSG_GUILD_BANK_SWAP_ITEMS));
     p.writeUInt64(guid);
     p.writeUInt8(0);          // bankToBank = 0 (involves player inventory)
     p.writeUInt8(tabId);
     p.writeUInt8(bankSlot);   // destination slot within the tab
-    p.writeUInt32(0);         // itemEntry
+    p.writeUInt32(destEntry); // the bank slot's item, 0 when empty
     p.writeUInt8(0);          // autoStore = 0
     p.writeUInt8(srcBag);     // playerBag
     p.writeUInt8(srcSlot);    // playerSlot
@@ -489,25 +519,84 @@ network::Packet GuildBankSwapItemsPacket::buildInventoryToBank(
     return p;
 }
 
+network::Packet GuildBankSwapItemsPacket::buildAutoStore(uint64_t guid, uint8_t tabId, uint8_t bankSlot,
+                                                         uint32_t itemEntry, uint32_t count) {
+    network::Packet p(wireOpcode(Opcode::CMSG_GUILD_BANK_SWAP_ITEMS));
+    p.writeUInt64(guid);
+    p.writeUInt8(0);          // bankToBank = 0
+    p.writeUInt8(tabId);
+    p.writeUInt8(bankSlot);
+    p.writeUInt32(itemEntry);
+    p.writeUInt8(1);          // autoStore = 1
+    p.writeUInt32(count);     // the slot's stack
+    p.writeUInt8(1);          // toChar = 1
+    p.writeUInt32(0);
+    return p;
+}
+
+network::Packet GuildBankSwapItemsPacket::buildBankToBank(uint64_t guid, uint8_t destTab, uint8_t destSlot,
+                                                          uint32_t destEntry, uint8_t srcTab, uint8_t srcSlot,
+                                                          uint32_t srcEntry, uint32_t amount) {
+    network::Packet p(wireOpcode(Opcode::CMSG_GUILD_BANK_SWAP_ITEMS));
+    p.writeUInt64(guid);
+    p.writeUInt8(1);          // bankToBank = 1
+    p.writeUInt8(destTab);
+    p.writeUInt8(destSlot);
+    p.writeUInt32(destEntry);
+    p.writeUInt8(srcTab);
+    p.writeUInt8(srcSlot);
+    p.writeUInt32(srcEntry);
+    p.writeUInt8(0);
+    p.writeUInt32(amount);
+    return p;
+}
+
+bool GuildPermissionsParser::parse(network::Packet& packet, GuildPermissionsData& data) {
+    if (!packet.hasRemaining(4 + 4 + 4 + 1 + 6 * 8)) return false;
+    GuildPermissionsData out;
+    out.rankId = packet.readUInt32();
+    out.rank.rights = packet.readUInt32();
+    out.rank.goldLimit = packet.readUInt32();
+    out.purchasedTabs = packet.readUInt8();
+    for (size_t t = 0; t < 6; ++t) {
+        out.rank.bankTabRights[t] = packet.readUInt32();
+        out.rank.bankTabSlotsPerDay[t] = packet.readUInt32();
+    }
+    data = out;
+    return true;
+}
+
+bool GuildBankMoneyWithdrawnParser::parse(network::Packet& packet, int32_t& remaining) {
+    if (!packet.hasRemaining(4)) return false;
+    remaining = static_cast<int32_t>(packet.readUInt32());
+    return true;
+}
+
 bool GuildBankListParser::parse(network::Packet& packet, GuildBankData& data) {
     if (!packet.hasRemaining(14)) return false;
 
     data.money = packet.readUInt64();
+    // The client holds the money at 0x7ffff ffffffff at most.
+    data.money = std::min<uint64_t>(data.money, 0x0007ffffffffffffull);
+    data.listed.clear();
+    // The client keeps every tab's 98 slots and writes only the slots a list
+    // names - the realms send a changed slot alone to whoever looks at the tab.
+    // The open tab's slots go back to their tab before another is read.
+    const uint8_t previousTab = data.tabId;
+    if (previousTab < data.tabs.size()) data.tabs[previousTab].items = data.tabItems;
     data.tabId = packet.readUInt8();
+    if (data.tabId != previousTab)
+        data.tabItems = data.tabId < data.tabs.size() ? data.tabs[data.tabId].items
+                                                      : std::vector<GuildBankItemSlot>{};
     data.withdrawAmount = static_cast<int32_t>(packet.readUInt32());
     uint8_t fullUpdate = packet.readUInt8();
-    data.tabsIncluded = (fullUpdate != 0);
 
-    // The flag alone decides it. GuildBankQueryResults::Write - which does gate
-    // the tab list on `!Tab && FullUpdate` - is Cataclysm's packet; 3.3.5 and
-    // 2.4.3 send it from Guild::SendBankList under `withTabInfo` and nothing
-    // else, whichever tab the list describes.
-    //
-    // The extra test cost the tabs on any server that answers a tab query with
-    // the names attached: the block is on the wire, this skipped it, and every
-    // field after it was then read one block early - the item count out of the
-    // tab count, the items out of the names.
-    if (fullUpdate) {
+    // The client reads the tab names only for a full update of the first tab,
+    // as TrinityCore and AzerothCore send them (Guild::_SendBankList,
+    // `sendAllSlots && !tabId`). A full update of any other tab carries none,
+    // and reading the item count as a tab count there lost every item.
+    data.tabsIncluded = fullUpdate != 0 && data.tabId == 0;
+    if (data.tabsIncluded) {
         if (!packet.hasRemaining(1)) {
             LOG_WARNING("GuildBankListParser: truncated before tabCount");
             data.tabs.clear();
@@ -525,7 +614,9 @@ bool GuildBankListParser::parse(network::Packet& packet, GuildBankData& data) {
                     LOG_WARNING("GuildBankListParser: truncated tab at index ", static_cast<int>(i));
                     break;
                 }
-                data.tabs[i].tabName = packet.readString();
+                // The client keeps it as the client does (16 characters,
+                // one line, no '|').
+                data.tabs[i].tabName = clientTextCopy(packet.readString(), 0x10, 0x40, true);
                 if (!packet.hasData()) {
                     data.tabs[i].tabIcon.clear();
                 } else {
@@ -537,12 +628,16 @@ bool GuildBankListParser::parse(network::Packet& packet, GuildBankData& data) {
 
     if (!packet.hasRemaining(1)) {
         LOG_WARNING("GuildBankListParser: truncated before numSlots");
-        data.tabItems.clear();
         return true;
     }
 
     uint8_t numSlots = packet.readUInt8();
-    data.tabItems.clear();
+    // A slot written replaces what that slot held (an empty one as entry 0).
+    const auto store = [&data](const GuildBankItemSlot& slot) {
+        std::erase_if(data.tabItems, [&slot](const GuildBankItemSlot& s) { return s.slotId == slot.slotId; });
+        data.tabItems.push_back(slot);
+        data.listed.push_back(slot);
+    };
     for (uint8_t i = 0; i < numSlots; ++i) {
         // Validate minimum bytes before reading slot (slotId(1) + itemEntry(4) = 5)
         if (!packet.hasRemaining(5)) {
@@ -593,7 +688,7 @@ bool GuildBankListParser::parse(network::Packet& packet, GuildBankData& data) {
                 packet.readUInt32();  // socket enchantment
             }
         }
-        data.tabItems.push_back(slot);
+        store(slot);
     }
     return true;
 }
@@ -602,12 +697,6 @@ bool GuildBankListParser::parse(network::Packet& packet, GuildBankData& data) {
 // Auction House System
 // ============================================================
 
-network::Packet AuctionHelloPacket::build(uint64_t guid) {
-    network::Packet p(wireOpcode(Opcode::MSG_AUCTION_HELLO));
-    p.writeUInt64(guid);
-    return p;
-}
-
 bool AuctionHelloParser::parse(network::Packet& packet, AuctionHelloData& data) {
     size_t remaining = packet.getRemainingSize();
     if (remaining < 12) {
@@ -615,10 +704,9 @@ bool AuctionHelloParser::parse(network::Packet& packet, AuctionHelloData& data) 
         return false;
     }
     data.auctioneerGuid = packet.readUInt64();
-    // The auction house's own id, which nothing asks for: the window is opened
-    // by the auctioneer's guid and the server keys everything else off that.
-    // Read rather than skipped, so the enabled byte below still lands.
-    /*uint32_t auctionHouseId =*/ packet.readUInt32();
+    // The auction house's own id: its AuctionHouse.dbc row, whose deposit
+    // rate GetAuctionHouseDepositRate answers.
+    data.auctionHouseId = packet.readUInt32();
     // WotLK has an extra uint8 enabled field; Vanilla does not
     if (packet.hasData()) {
         data.enabled = packet.readUInt8();
@@ -634,7 +722,7 @@ network::Packet AuctionListItemsPacket::build(
     uint8_t levelMin, uint8_t levelMax,
     uint32_t invTypeMask, uint32_t itemClass,
     uint32_t itemSubClass, uint32_t quality,
-    uint8_t usableOnly, uint8_t exactMatch,
+    uint8_t usableOnly, uint8_t getAll,
     const std::vector<AuctionSortKey>& sort)
 {
     network::Packet p(wireOpcode(Opcode::CMSG_AUCTION_LIST_ITEMS));
@@ -648,10 +736,9 @@ network::Packet AuctionListItemsPacket::build(
     p.writeUInt32(itemSubClass);
     p.writeUInt32(quality);
     p.writeUInt8(usableOnly);
-    p.writeUInt8(0);  // getAll (0 = normal search)
-    // WotLK has no exact-match field here; the next byte is the sort count.
-    // Keep the API argument for callers shared with older server profiles.
-    (void)exactMatch;
+    // getAll: every auction at once (QueryAuctionItems' tenth argument). WotLK
+    // has no exact-match field here; the next byte is the sort count.
+    p.writeUInt8(getAll);
 
     // The ordering, which used to be a hardcoded zero - no columns, no sort.
     // That is not a small loss: the browse tab does not sort what it already
@@ -681,6 +768,23 @@ network::Packet AuctionSellItemPacket::build(
     } else {
         // Classic/TBC: just itemGuid, no count fields
         p.writeUInt64(itemGuid);
+    }
+    p.writeUInt32(bid);
+    p.writeUInt32(buyout);
+    p.writeUInt32(duration);
+    return p;
+}
+
+network::Packet AuctionSellItemPacket::build(
+    uint64_t auctioneerGuid, const std::vector<std::pair<uint64_t, uint32_t>>& sources,
+    uint32_t bid, uint32_t buyout, uint32_t duration)
+{
+    network::Packet p(wireOpcode(Opcode::CMSG_AUCTION_SELL_ITEM));
+    p.writeUInt64(auctioneerGuid);
+    p.writeUInt32(static_cast<uint32_t>(sources.size()));
+    for (const auto& [guid, count] : sources) {
+        p.writeUInt64(guid);
+        p.writeUInt32(count);
     }
     p.writeUInt32(bid);
     p.writeUInt32(buyout);
@@ -763,7 +867,8 @@ bool AuctionListResultParser::parse(network::Packet& packet, AuctionListResult& 
             packet.readUInt32(); // enchant1 duration
             packet.readUInt32(); // enchant1 charges
             for (int s = 1; s < numEnchantSlots; ++s) {
-                packet.readUInt32(); // enchant N id
+                const uint32_t id = packet.readUInt32(); // enchant N id
+                if (s >= 2 && s <= 4) e.gems[static_cast<size_t>(s - 2)] = id;
                 packet.readUInt32(); // enchant N duration
                 packet.readUInt32(); // enchant N charges
             }
@@ -817,15 +922,21 @@ network::Packet ListStabledPetsPacket::build(uint64_t stableMasterGuid) {
     return p;
 }
 
-network::Packet StablePetPacket::build(uint64_t stableMasterGuid, uint8_t slot) {
+network::Packet StablePetPacket::build(uint64_t stableMasterGuid) {
     network::Packet p(wireOpcode(Opcode::CMSG_STABLE_PET));
     p.writeUInt64(stableMasterGuid);
-    p.writeUInt8(slot);
     return p;
 }
 
 network::Packet UnstablePetPacket::build(uint64_t stableMasterGuid, uint32_t petNumber) {
     network::Packet p(wireOpcode(Opcode::CMSG_UNSTABLE_PET));
+    p.writeUInt64(stableMasterGuid);
+    p.writeUInt32(petNumber);
+    return p;
+}
+
+network::Packet StableSwapPetPacket::build(uint64_t stableMasterGuid, uint32_t petNumber) {
+    network::Packet p(wireOpcode(Opcode::CMSG_STABLE_SWAP_PET));
     p.writeUInt64(stableMasterGuid);
     p.writeUInt32(petNumber);
     return p;

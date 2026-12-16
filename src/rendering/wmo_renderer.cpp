@@ -1,13 +1,25 @@
+#include "core/frame_profiler.hpp"
+#include "rendering/depth_convention.hpp"
+#include "rendering/light_space_cull.hpp"
 #include "rendering/collision_geometry.hpp"
-#include "rendering/pom_quality.hpp"
+#include "rendering/collision_facets.hpp"
+#include "rendering/pointer_pick.hpp"
+#include "rendering/blob_shadow.hpp"
 #include "rendering/placement_transform.hpp"
 #include "rendering/spatial_grid.hpp"
 #include "rendering/wmo_vertex.hpp"
 #include "rendering/shadow_params.hpp"
 #include "rendering/wmo_renderer.hpp"
+#include "game/outdoors.hpp"
+#include "rendering/frame_gpu_ledger.hpp"
+#include "rendering/model_memory.hpp"
+#include <cstdio>
+#include "pipeline/wmo_open_air_room.hpp"
+#include "pipeline/wmo_doodad_light.hpp"
+#include "rendering/day_night.hpp"
 #include "rendering/rt_bvh.hpp"
+#include "rendering/rt_point_lights.hpp"
 #include "rendering/rt_scene.hpp"
-#include "rendering/wmo_material_class.hpp"
 #include "rendering/normal_map.hpp"
 #include "rendering/m2_renderer.hpp"
 #include "rendering/vk_context.hpp"
@@ -21,6 +33,7 @@
 #include "rendering/frustum.hpp"
 #include "pipeline/wmo_loader.hpp"
 #include "pipeline/asset_manager.hpp"
+#include "core/cache_root.hpp"
 #include "core/logger.hpp"
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -32,6 +45,8 @@
 #include <fstream>
 #include <future>
 #include <limits>
+#include <sstream>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 
@@ -59,6 +74,17 @@ constexpr float kWallMaxAbsNormalZ = 0.65f;
 // Thread-local scratch buffers for collision queries (allows concurrent getFloorHeight/checkWallCollision calls)
 static thread_local std::vector<size_t> tl_candidateScratch;
 static thread_local std::vector<uint32_t> tl_triScratch;
+
+namespace {
+/// The groups the client passes over: 0x80, 0x10000 and 0x400000.
+constexpr uint32_t kFloorGroupSkip = 0x410080u;
+/// The faces the client takes: not 0x02, and colliding (0x08, 0x20) or drawn
+/// (0x20, the detail 0x04).
+constexpr bool floorFaceTaken(uint8_t mopy) {
+    return (mopy & 0x02u) == 0 && (mopy & 0x2Cu) != 0;
+}
+}  // namespace
+
 static thread_local std::unordered_set<uint32_t> tl_candidateIdScratch;
 
 static void transformAABB(const glm::mat4& modelMatrix,
@@ -99,7 +125,7 @@ bool WMORenderer::buildMainPassPipelines(VkDevice device,
         .setVertexInput({ vertexBinding }, vertexAttribs)
         .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
         .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
-        .setDepthTest(true, true, VK_COMPARE_OP_LESS_OR_EQUAL)
+        .setDepthTest(true, true, depth::kNearerOrEqual)
         .setColorBlendAttachment(PipelineBuilder::blendDisabled())
         .setMultisample(vkCtx_->getMsaaSamples())
         .setLayout(pipelineLayout_)
@@ -120,7 +146,7 @@ bool WMORenderer::buildMainPassPipelines(VkDevice device,
         .setVertexInput({ vertexBinding }, vertexAttribs)
         .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
         .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
-        .setDepthTest(true, false, VK_COMPARE_OP_LESS_OR_EQUAL)
+        .setDepthTest(true, false, depth::kNearerOrEqual)
         .setColorBlendAttachment(PipelineBuilder::blendAlpha())
         .setMultisample(vkCtx_->getMsaaSamples())
         .setLayout(pipelineLayout_)
@@ -134,23 +160,6 @@ bool WMORenderer::buildMainPassPipelines(VkDevice device,
         core::Logger::getInstance().warning("WMORenderer: transparent pipeline not available");
     }
 
-    // --- Build glass pipeline (derivative - alpha blend WITH depth write for windows) ---
-    glassPipeline_ = PipelineBuilder()
-        .setShaders(vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
-                    fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
-        .setVertexInput({ vertexBinding }, vertexAttribs)
-        .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
-        .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
-        .setDepthTest(true, true, VK_COMPARE_OP_LESS_OR_EQUAL)
-        .setColorBlendAttachment(PipelineBuilder::blendAlpha())
-        .setMultisample(vkCtx_->getMsaaSamples())
-        .setLayout(pipelineLayout_)
-        .setRenderPass(mainPass)
-        .setDynamicStates(viewportAndScissorDynamic())
-        .setFlags(VK_PIPELINE_CREATE_DERIVATIVE_BIT)
-        .setBasePipeline(opaquePipeline_)
-        .build(device, vkCtx_->getPipelineCache());
-
     // --- Build wireframe pipeline (derivative of opaque) ---
     wireframePipeline_ = PipelineBuilder()
         .setShaders(vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
@@ -158,7 +167,7 @@ bool WMORenderer::buildMainPassPipelines(VkDevice device,
         .setVertexInput({ vertexBinding }, vertexAttribs)
         .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
         .setRasterization(VK_POLYGON_MODE_LINE, VK_CULL_MODE_NONE)
-        .setDepthTest(true, true, VK_COMPARE_OP_LESS_OR_EQUAL)
+        .setDepthTest(true, true, depth::kNearerOrEqual)
         .setColorBlendAttachment(PipelineBuilder::blendDisabled())
         .setMultisample(vkCtx_->getMsaaSamples())
         .setLayout(pipelineLayout_)
@@ -170,6 +179,55 @@ bool WMORenderer::buildMainPassPipelines(VkDevice device,
 
     if (!wireframePipeline_) {
         core::Logger::getInstance().warning("WMORenderer: wireframe pipeline not available");
+    }
+
+    // The opaque and the blended pipeline with back faces culled: a batch whose
+    // material lacks MOMT's two-sided flag 0x4 is drawn so. Front is counter-
+    // clockwise in the model's right-handed space, as for the M2s: a window's
+    // outside and inside pane lie back to back in one plane (Stratholme's two
+    // storey house), and drawn both ways they fought over every pixel.
+    const auto buildCulled = [&](VkRenderPass pass, bool blended, bool gbufferOut) {
+        PipelineBuilder b;
+        b.setShaders(vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
+                     fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
+            .setVertexInput({ vertexBinding }, vertexAttribs)
+            .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+            .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_BACK_BIT, VK_FRONT_FACE_COUNTER_CLOCKWISE)
+            .setDepthTest(true, !blended, depth::kNearerOrEqual)
+            .setColorBlendAttachment(blended ? PipelineBuilder::blendAlpha() : PipelineBuilder::blendDisabled())
+            .setMultisample(vkCtx_->getMsaaSamples())
+            .setLayout(pipelineLayout_)
+            .setRenderPass(pass)
+            .setDynamicStates(viewportAndScissorDynamic());
+        if (gbufferOut) b.setGbufferOutputs();
+        return b.build(device, vkCtx_->getPipelineCache());
+    };
+    opaqueCulledPipeline_ = buildCulled(mainPass, false, false);
+    transparentCulledPipeline_ = buildCulled(mainPass, true, false);
+
+    // The opaque and the wireframe pipeline once more for the ray traced
+    // lighting's G-buffer pass. The blended batches draw after its trace, in
+    // the scene pass, with the transparent pipeline above.
+    if (VkRenderPass gbufferPass = vkCtx_->getGbufferRenderPass()) {
+        const auto buildGbuffer = [&](VkPolygonMode mode) {
+            return PipelineBuilder()
+                .setShaders(vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
+                            fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
+                .setVertexInput({ vertexBinding }, vertexAttribs)
+                .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+                .setRasterization(mode, VK_CULL_MODE_NONE)
+                .setDepthTest(true, true, depth::kNearerOrEqual)
+                .setColorBlendAttachment(PipelineBuilder::blendDisabled())
+                .setGbufferOutputs()
+                .setMultisample(vkCtx_->getMsaaSamples())
+                .setLayout(pipelineLayout_)
+                .setRenderPass(gbufferPass)
+                .setDynamicStates(viewportAndScissorDynamic())
+                .build(device, vkCtx_->getPipelineCache());
+        };
+        gbufferOpaquePipeline_ = buildGbuffer(VK_POLYGON_MODE_FILL);
+        gbufferWireframePipeline_ = buildGbuffer(VK_POLYGON_MODE_LINE);
+        gbufferOpaqueCulledPipeline_ = buildCulled(gbufferPass, false, true);
     }
 
     return opaquePipeline_ != VK_NULL_HANDLE;
@@ -202,14 +260,20 @@ bool WMORenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayou
         cullingEnabled_ = true;
         core::Logger::getInstance().info("WMO culling enabled by WOWEE_WMO_CULL");
     }
+    // The frustum test is on unless asked off, for comparing against.
+    if (const char* v = std::getenv("WOWEE_WMO_FRUSTUM_CULL"); v && *v == '0') {
+        frustumCullGroups_ = false;
+        core::Logger::getInstance().info("WMO group frustum culling off by WOWEE_WMO_FRUSTUM_CULL=0");
+    }
 
     VkDevice device = vkCtx_->getDevice();
 
     // --- Create material descriptor set layout (set 1) ---
     // binding 0: sampler2D (diffuse texture)
     // binding 1: uniform buffer (WMOMaterial)
-    // binding 2: sampler2D (normal+height map)
-    std::vector<VkDescriptorSetLayoutBinding> materialBindings(3);
+    // binding 2: sampler2D (normal map)
+    // binding 3: sampler2D (MOMT texture_2, MapObjEnv's reflection)
+    std::vector<VkDescriptorSetLayoutBinding> materialBindings(4);
     materialBindings[0] = {};
     materialBindings[0].binding = 0;
     materialBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -225,6 +289,11 @@ bool WMORenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayou
     materialBindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     materialBindings[2].descriptorCount = 1;
     materialBindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    materialBindings[3] = {};
+    materialBindings[3].binding = 3;
+    materialBindings[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    materialBindings[3].descriptorCount = 1;
+    materialBindings[3].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
     materialSetLayout_ = createDescriptorSetLayout(device, materialBindings);
     if (!materialSetLayout_) {
@@ -234,7 +303,7 @@ bool WMORenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayou
 
     // --- Create descriptor pool ---
     VkDescriptorPoolSize poolSizes[] = {
-        { .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = MAX_MATERIAL_SETS * 2 },  // diffuse + normal/height
+        { .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = MAX_MATERIAL_SETS * 3 },  // diffuse, normal, env
         { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = MAX_MATERIAL_SETS },
     };
 
@@ -254,10 +323,16 @@ bool WMORenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayou
     VkPushConstantRange pushRange{};
     pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     pushRange.offset = 0;
-    pushRange.size = sizeof(WMOPushConstants);
+    pushRange.size = sizeof(WMOInstancePush);
+    // The group's draw: whether it is in the camera's interior pass, which
+    // picks its fog colour (WMOGroupPush).
+    VkPushConstantRange groupRange{};
+    groupRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    groupRange.offset = sizeof(WMOInstancePush);
+    groupRange.size = sizeof(WMOGroupPush);
 
     std::vector<VkDescriptorSetLayout> setLayouts = { perFrameLayout, materialSetLayout_ };
-    pipelineLayout_ = createPipelineLayout(device, setLayouts, { pushRange });
+    pipelineLayout_ = createPipelineLayout(device, setLayouts, { pushRange, groupRange });
     if (!pipelineLayout_) {
         core::Logger::getInstance().error("WMORenderer: failed to create pipeline layout");
         return false;
@@ -311,6 +386,9 @@ bool WMORenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayou
 
 void WMORenderer::shutdown() {
     core::Logger::getInstance().info("Shutting down WMO renderer...");
+    // Waits for any normal map still being made; they read the asset manager.
+    normalMapJobs_.clear();
+    ++textureCacheEpoch_;
 
     // Without a context there is nothing to free on the GPU and nothing to drain
     // - and nothing to call it on either, which is what this used to try.
@@ -326,7 +404,7 @@ void WMORenderer::shutdown() {
     VkDevice device = vkCtx_->getDevice();
     VmaAllocator allocator = vkCtx_->getAllocator();
 
-    vkDeviceWaitIdle(device);
+    ::wowee::rendering::deviceWaitIdle(device);
 
     // Free all GPU resources for loaded models
     for (auto& [id, model] : loadedModels) {
@@ -334,6 +412,9 @@ void WMORenderer::shutdown() {
         for (auto& group : model.groups) {
             destroyGroupGPU(group);
         }
+    }
+    for (auto& [id, model] : loadingModels_) {
+        for (auto& group : model.groups) destroyGroupGPU(group);
     }
 
     // Free cached textures
@@ -355,6 +436,7 @@ void WMORenderer::shutdown() {
     if (flatNormalTexture_) { flatNormalTexture_->destroy(device, allocator); flatNormalTexture_.reset(); }
 
     loadedModels.clear();
+    loadingModels_.clear();
     instances.clear();
     spatialGrid.clear();
     instanceIndexById.clear();
@@ -369,14 +451,21 @@ void WMORenderer::shutdown() {
     // Destroy pipelines
     destroy(device, opaquePipeline_);
     destroy(device, transparentPipeline_);
-    destroy(device, glassPipeline_);
     destroy(device, wireframePipeline_);
+    destroy(device, gbufferOpaquePipeline_);
+    destroy(device, gbufferWireframePipeline_);
+    destroy(device, opaqueCulledPipeline_);
+    destroy(device, transparentCulledPipeline_);
+    destroy(device, gbufferOpaqueCulledPipeline_);
     destroy(device, pipelineLayout_);
     destroy(device, materialDescPool_);
     destroy(device, materialSetLayout_);
 
     // Destroy shadow resources
     destroy(device, shadowPipeline_);
+    destroy(device, shadowAlphaPipeline_);
+    for (auto& pool : shadowTexPool_) destroy(device, pool);
+    shadowTexSetCache_.clear();
     destroy(device, shadowPipelineLayout_);
     destroyShadowParamsSet(device, allocator, shadowParams_);
 
@@ -461,12 +550,8 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
     modelData.boundingBoxMin = model.boundingBoxMin;
     modelData.boundingBoxMax = model.boundingBoxMax;
     modelData.wmoAmbientColor = model.ambientColor;
-    std::string lowerSourcePath = model.sourcePath;
-    std::replace(lowerSourcePath.begin(), lowerSourcePath.end(), '/', '\\');
-    std::transform(lowerSourcePath.begin(), lowerSourcePath.end(), lowerSourcePath.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    const bool isStormwindCityWmo =
-        lowerSourcePath.find("\\buildings\\stormwind\\stormwind.wmo") != std::string::npos;
+    modelData.lights = model.lights;
+    modelData.mohdFlags = model.flags;
     {
         glm::vec3 ext = model.boundingBoxMax - model.boundingBoxMin;
         float horiz = std::max(ext.x, ext.y);
@@ -516,52 +601,44 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
     // IMPORTANT: mat.texture1 is a byte offset into MOTX, not an array index!
     // We need to convert it using the textureOffsetToIndex map
     core::Logger::getInstance().debug("  textureOffsetToIndex map has ", model.textureOffsetToIndex.size(), " entries");
-    static int matLogCount = 0;
-    auto resolveTextureIndex = [&](uint32_t textureField) -> uint32_t {
-        auto it = model.textureOffsetToIndex.find(textureField);
-        if (it != model.textureOffsetToIndex.end()) {
-            return it->second;
-        }
-        // Some files may store direct index instead of MOTX byte offset.
-        if (textureField < model.textures.size()) {
-            return textureField;
-        }
-        return std::numeric_limits<uint32_t>::max();
-    };
-
+    // A material's texture is texture_1's name, MOTX plus its offset, as it is
+    // - or "createcrappygreentexture.blp" when that name is empty. Nothing
+    // falls back to texture_2 or texture_3. MOTX's empty entries are not in
+    // textureOffsetToIndex, so an offset missing from it names nothing.
+    uint32_t emptyNameTexture = std::numeric_limits<uint32_t>::max();
     for (size_t i = 0; i < model.materials.size(); i++) {
         const auto& mat = model.materials[i];
-        uint32_t texIndex = 0;  // Default to first texture
-        const uint32_t t1 = resolveTextureIndex(mat.texture1);
-        const uint32_t t2 = resolveTextureIndex(mat.texture2);
-        const uint32_t t3 = resolveTextureIndex(mat.texture3);
-
-        // Prefer first valid non-empty texture among texture1/2/3.
-        auto pickValid = [&](uint32_t idx) -> bool {
-            if (idx == std::numeric_limits<uint32_t>::max()) return false;
-            if (idx >= model.textures.size()) return false;
-            if (model.textures[idx].empty()) return false;
-            texIndex = idx;
-            return true;
-        };
-        if (!pickValid(t1)) {
-            if (!pickValid(t2)) {
-                pickValid(t3);
-            }
+        if (!model.textureOffsetToIndex.count(mat.texture1) &&
+            emptyNameTexture == std::numeric_limits<uint32_t>::max()) {
+            emptyNameTexture = static_cast<uint32_t>(modelData.textures.size());
+            modelData.textures.push_back(loadTexture(pipeline::wmo_doodad_light::kEmptyTextureName));
+            modelData.textureNames.push_back(pipeline::wmo_doodad_light::kEmptyTextureName);
         }
-
-        if (matLogCount < 20) {
-            core::Logger::getInstance().debug("  Material ", i,
-                ": tex1=", mat.texture1, "->", t1,
-                " tex2=", mat.texture2, "->", t2,
-                " tex3=", mat.texture3, "->", t3,
-                " chosen=", texIndex);
-            matLogCount++;
-        }
+        const uint32_t texIndex = pipeline::wmo_doodad_light::materialTextureIndex(
+            model.textureOffsetToIndex, mat.texture1, emptyNameTexture);
+        const auto t2It = model.textureOffsetToIndex.find(mat.texture2);
+        const uint32_t t2 = t2It != model.textureOffsetToIndex.end()
+                                ? t2It->second : std::numeric_limits<uint32_t>::max();
 
         modelData.materialTextureIndices.push_back(texIndex);
         modelData.materialBlendModes.push_back(mat.blendMode);
         modelData.materialFlags.push_back(mat.flags);
+        modelData.materialGroundTypes.push_back(mat.groundType);
+        // Making the material's textures: shaders 3, 5 and 6 (Env, EnvMetal,
+        // Composite) with no texture_2 name are rewritten to 4, Opaque -
+        // unified or not. A non-unified group's table has no entry 6 at all, so
+        // a shader-6 material that keeps its texture_2 exists only in unified
+        // WMOs.
+        const uint32_t shader = pipeline::wmo_doodad_light::materialShader(
+            mat.shader, model.textureOffsetToIndex.count(mat.texture2) != 0);
+        modelData.materialShaders.push_back(shader);
+        modelData.materialSidn.push_back((mat.flags & 0x10u) != 0 ? mat.color1 : 0u);
+        // MapObjEnv and MapObjEnvMetal sample texture_2 as their reflection,
+        // MapObjComposite as its second layer.
+        const bool envProgram = shader == 3 || shader == 5 || shader == 6;
+        modelData.materialEnvTextureIndices.push_back(
+            envProgram && t2 < model.textures.size() && !model.textures[t2].empty()
+                ? t2 : std::numeric_limits<uint32_t>::max());
 
     }
 
@@ -573,17 +650,6 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
     // Reads only the model, so it is rebuilt cheaply on every resumed call
     // rather than kept alive across them.
     // Helper: look up group name from MOGN raw data via MOGI nameOffset
-    auto getGroupName = [&](uint32_t groupIdx) -> std::string {
-        if (groupIdx < model.groupInfo.size()) {
-            int32_t nameOff = model.groupInfo[groupIdx].nameOffset;
-            if (nameOff >= 0 && static_cast<size_t>(nameOff) < model.groupNameRaw.size()) {
-                const char* str = reinterpret_cast<const char*>(model.groupNameRaw.data() + nameOff);
-                size_t maxLen = model.groupNameRaw.size() - nameOff;
-                return std::string(str, strnlen(str, maxLen));
-            }
-        }
-        return {};
-    };
 
     // Create GPU resources for each group, a bounded number per call. A model
     // with hundreds of groups would otherwise upload them all in one step: the
@@ -612,37 +678,12 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
         }
 
         GroupResources resources;
-        if (createGroupResources(wmoGroup, resources, wmoGroup.flags)) {
-            // Detect distance-only LOD/exterior shell groups:
-            // 1. Very low vertex count (<100) - portal connectors, tiny shells
-            // 2. ALWAYS_DRAW (0x10000) with low verts - distant LOD stand-ins
-            // 3. Pure OUTDOOR groups (0x8 set, 0x2000 not set) in large WMOs -
-            //    exterior cityscape shells (e.g. "city01" in Stormwind)
-            bool alwaysDraw = (wmoGroup.flags & 0x10000) != 0;
-            size_t nVerts = wmoGroup.vertices.size();
-            bool isLargeWmo = model.nGroups > 50;
-            // Detect facade groups by name (exterior face of buildings)
-            std::string gname = getGroupName(static_cast<uint32_t>(gi));
-            bool isFacade = false;
-            bool isCityShell = false;
-            if (!gname.empty()) {
-                std::string lower = gname;
-                std::transform(lower.begin(), lower.end(), lower.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                isFacade = lower.find("facade") != std::string::npos;
-                // "city01" etc are exterior cityscape shells in large WMOs
-                isCityShell = (lower.find("city") == 0 && lower.size() <= 8);
-            }
-            bool isIndoor = (wmoGroup.flags & 0x2000) != 0;
-            const bool isStormwindCathedralShell = isStormwindCityWmo && isLargeWmo &&
-                                                   isIndoor && (wmoGroup.flags & 0x80) != 0;
-            if ((nVerts < 100 && isLargeWmo && !isIndoor) ||
-                (alwaysDraw && nVerts < 5000 && isLargeWmo && !isIndoor) ||
-                (isFacade && isLargeWmo && !isIndoor) ||
-                (isCityShell && !isIndoor && isLargeWmo) ||
-                isStormwindCathedralShell) {
-                resources.isLOD = true;
-            }
+        resources.groupIndex = static_cast<uint32_t>(gi);
+        if (createGroupResources(wmoGroup, resources, wmoGroup.flags, model.flags)) {
+            resources.neverReached = pipeline::wmoGroupNeverReached(wmoGroup.flags, wmoGroup.portalCount);
+            const bool streets = std::any_of(model.groupInfo.begin(), model.groupInfo.end(),
+                                             [](const auto& info) { return (info.flags & 0x2040u) == 0x2040u; });
+            resources.farShell = pipeline::wmoGroupFarShell(wmoGroup.flags, wmoGroup.portalCount, streets);
             modelData.groups.push_back(resources);
             modelData.loadedGroups++;
         }
@@ -655,38 +696,36 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
         return ModelLoadResult::Failed;
     }
 
+    gatherGlows(modelData);
+
     // Build pre-merged batches for each group (texture-sorted for efficient rendering)
-    size_t mergeGroupIndex = 0;
     for (auto& groupRes : modelData.groups) {
-        // The group this one was uploaded from, for the vertices a batch draws.
-        // Only used to measure cloth; a mismatch leaves banners still rather
-        // than swaying the wrong triangles.
-        const pipeline::WMOGroup* srcGroup = nullptr;
-        if (mergeGroupIndex < model.groups.size() &&
-            model.groups[mergeGroupIndex].batches.size() == groupRes.batches.size()) {
-            srcGroup = &model.groups[mergeGroupIndex];
-        }
-        ++mergeGroupIndex;
         // Use pointer value as key for batching
         struct BatchKey {
             uintptr_t texPtr;
+            uintptr_t envPtr;
             bool alphaTest;
-            bool unlit;
-            bool isWindow;
-            uint8_t emissiveLevel;
+            bool transparent;
+            bool transition;
+            uint32_t surface;
+            uint32_t sidn;
+            bool culled;
             bool operator==(const BatchKey& o) const {
-                return texPtr == o.texPtr && alphaTest == o.alphaTest &&
-                       unlit == o.unlit && isWindow == o.isWindow &&
-                       emissiveLevel == o.emissiveLevel;
+                return texPtr == o.texPtr && envPtr == o.envPtr && alphaTest == o.alphaTest &&
+                       transparent == o.transparent && transition == o.transition &&
+                       surface == o.surface && sidn == o.sidn && culled == o.culled;
             }
         };
         struct BatchKeyHash {
             size_t operator()(const BatchKey& k) const {
                 return std::hash<uintptr_t>()(k.texPtr) ^
-                       (std::hash<bool>()(k.alphaTest) << 1) ^
-                       (std::hash<bool>()(k.unlit) << 2) ^
-                       (std::hash<bool>()(k.isWindow) << 3) ^
-                       (std::hash<uint8_t>()(k.emissiveLevel) << 4);
+                       (std::hash<uintptr_t>()(k.envPtr) << 1) ^
+                       (std::hash<bool>()(k.alphaTest) << 2) ^
+                       (std::hash<bool>()(k.transparent) << 3) ^
+                       (std::hash<bool>()(k.transition) << 4) ^
+                       (std::hash<uint32_t>()(k.surface) << 5) ^
+                       (std::hash<uint32_t>()(k.sidn) << 7) ^
+                       (std::hash<bool>()(k.culled) << 9);
             }
         };
         std::unordered_map<BatchKey, GroupResources::MergedBatch, BatchKeyHash> batchMap;
@@ -719,103 +758,81 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
                 alphaTest = (blendMode == 1);
             }
 
-            bool unlit = false;
-            uint32_t matFlags = 0;
+            uint32_t materialFlags = 0;
             if (batch.materialId < modelData.materialFlags.size()) {
-                matFlags = modelData.materialFlags[batch.materialId];
-                unlit = (matFlags & 0x01) != 0;
+                materialFlags = modelData.materialFlags[batch.materialId];
             }
+            const bool unlit = (materialFlags & 0x01) != 0;
+            const uint32_t shader = batch.materialId < modelData.materialShaders.size()
+                ? modelData.materialShaders[batch.materialId] : 0;
 
-            // Glass comes from the flags the artist set on the material, not
-            // from the texture's file name: most textures named for a window
-            // are walls with window openings painted into them. See
-            // rendering/wmo_material_class.hpp.
-            bool isWindow = false;
-            bool isLava = false;
-            bool isCloth = false;
-            uint8_t emissiveLevel = 0;
-            if (batch.materialId < modelData.materialTextureIndices.size()) {
-                uint32_t ti = modelData.materialTextureIndices[batch.materialId];
-                if (ti < modelData.textureNames.size()) {
-                    const auto& texName = modelData.textureNames[ti];
-                    // Case-insensitive search for material types
-                    std::string texNameLower = texName;
-                    std::transform(texNameLower.begin(), texNameLower.end(), texNameLower.begin(), ::tolower);
-                    if (texNameLower.find("stormwindlampglass.blp") != std::string::npos) {
-                        emissiveLevel = 1;  // authored lamp glass: bright
-                    } else if (texNameLower.find("mm_clockface") != std::string::npos) {
-                        // Darkshire's town hall clock, and any building sharing the
-                        // face: backlit by a flickering fire in the tower.
-                        emissiveLevel = 2;
-                    }
-                    isWindow = emissiveLevel == 0 &&
-                               wmoMaterialIsGlass(matFlags, texName);
-                    isLava = (texNameLower.find("lava") != std::string::npos ||
-                              texNameLower.find("molten") != std::string::npos ||
-                              texNameLower.find("magma") != std::string::npos);
-                    // Cloth painted into the building: the gate banners of
-                    // Stormwind are geometry in the city's own WMO, textured
-                    // STORMWINDBANNER01, not doodads with models of their own.
-                    // A flagstone is a floor, as ever.
-                    isCloth = texNameLower.find("banner") != std::string::npos ||
-                              texNameLower.find("tapestry") != std::string::npos ||
-                              texNameLower.find("pennant") != std::string::npos ||
-                              (texNameLower.find("flag") != std::string::npos &&
-                               texNameLower.find("flagstone") == std::string::npos);
+            // The group's draw, the batch's place in MOBA, and from those its
+            // passes' lights, fogs and shadows; the pixel program by MOMT's
+            // shader.
+            namespace wl = pipeline::wmo_doodad_light;
+            const wl::GroupDraw draw{ .unified = (modelData.mohdFlags & 0x2u) != 0,
+                                      .vertexColors = (groupRes.groupFlags & 0x4u) != 0,
+                                      .groupFlags = groupRes.groupFlags };
+            const wl::BatchKind kind = batch.transition ? wl::BatchKind::Transition
+                                     : batch.interior ? wl::BatchKind::Interior
+                                     : wl::BatchKind::Exterior;
+            const auto lights = wl::batchLights(draw, kind, materialFlags);
+            // Camera here stands for "the group's inside fog": the camera's in
+            // the camera's interior pass, the zone's otherwise (gp.interiorPass).
+            const auto fogs = wl::batchFogs(draw, kind, materialFlags, true);
+            bool texAlpha = false;
+            if (hasTexture) {
+                for (const auto& [cacheKey, cacheEntry] : textureCache) {
+                    if (cacheEntry.texture.get() == tex) { texAlpha = cacheEntry.alphaChannel; break; }
                 }
             }
-
-            // Where that cloth hangs, from the vertices this batch draws:
-            // the top edge it is held at, how far it falls, and its middle -
-            // which is what makes two banners on one gate swing out of step.
-            float clothTop = 0.0f, clothDrop = 0.0f;
-            float clothCx = 0.0f, clothCy = 0.0f;
-            if (isCloth && srcGroup) {
-                float minZ = std::numeric_limits<float>::max();
-                float maxZ = -std::numeric_limits<float>::max();
-                float minX = minZ, maxX = maxZ, minY = minZ, maxY = maxZ;
-                for (uint32_t i = 0; i < batch.indexCount; ++i) {
-                    const uint32_t at = batch.startIndex + i;
-                    if (at >= srcGroup->indices.size()) break;
-                    const uint16_t vi = srcGroup->indices[at];
-                    if (vi >= srcGroup->vertices.size()) continue;
-                    const auto& v = srcGroup->vertices[vi].position;
-                    minZ = std::min(minZ, v.z); maxZ = std::max(maxZ, v.z);
-                    minX = std::min(minX, v.x); maxX = std::max(maxX, v.x);
-                    minY = std::min(minY, v.y); maxY = std::max(maxY, v.y);
-                }
-                if (maxZ > minZ) {
-                    clothTop = maxZ;
-                    clothDrop = maxZ - minZ;
-                    clothCx = (minX + maxX) * 0.5f;
-                    clothCy = (minY + maxY) * 0.5f;
-                } else {
-                    isCloth = false;
-                }
+            const wl::SurfaceProgram program = wl::surfaceProgram(shader, blendMode, texAlpha);
+            const bool averaged = lights.outsidePass == wl::BatchLight::Averaged ||
+                                  lights.insidePass == wl::BatchLight::Averaged;
+            const uint32_t surfaceKey =
+                static_cast<uint32_t>(lights.outsidePass) | (static_cast<uint32_t>(lights.insidePass) << 2) |
+                (static_cast<uint32_t>(fogs.outsidePass) << 4) | (static_cast<uint32_t>(fogs.insidePass) << 6) |
+                (lights.outsideShadowed ? 0x100u : 0u) | (lights.insideShadowed ? 0x200u : 0u) |
+                (static_cast<uint32_t>(program) << 12) | (blendMode << 16);
+            VkTexture* envTex = nullptr;
+            if (program == wl::SurfaceProgram::Env || program == wl::SurfaceProgram::EnvMetal ||
+                program == wl::SurfaceProgram::Composite) {
+                const uint32_t ei = batch.materialId < modelData.materialEnvTextureIndices.size()
+                    ? modelData.materialEnvTextureIndices[batch.materialId]
+                    : std::numeric_limits<uint32_t>::max();
+                if (ei < modelData.textures.size()) envTex = modelData.textures[ei];
             }
 
-            BatchKey key{ .texPtr = reinterpret_cast<uintptr_t>(tex), .alphaTest = alphaTest, .unlit = unlit,
-                          .isWindow = isWindow, .emissiveLevel = emissiveLevel };
+            // Windows, lamp glass, clock faces and lava get no treatment of
+            // their own: the client draws every batch from its MOMT material,
+            // by blend mode and flags, whatever its texture is called.
+
+            BatchKey key{ .texPtr = reinterpret_cast<uintptr_t>(tex),
+                          .envPtr = reinterpret_cast<uintptr_t>(envTex),
+                          .alphaTest = alphaTest, .transparent = blendMode >= 2,
+                          .transition = batch.transition, .surface = surfaceKey,
+                          .sidn = batch.materialId < modelData.materialSidn.size()
+                                ? modelData.materialSidn[batch.materialId] : 0u,
+                          .culled = (materialFlags & 0x04) == 0 };
             auto& mb = batchMap[key];
             if (mb.draws.empty()) {
                 mb.texture = tex;
+                mb.envTexture = envTex;
+                mb.surfaceKey = surfaceKey;
+                mb.sidn = key.sidn;
                 mb.hasTexture = hasTexture;
                 mb.alphaTest = alphaTest;
                 mb.unlit = unlit;
+                mb.transition = batch.transition;
+                mb.unfogged = (materialFlags & 0x02) != 0;
+                mb.averaged = averaged;
+                mb.culled = key.culled;
                 mb.isTransparent = (blendMode >= 2);
-                mb.isWindow = isWindow;
-                mb.isLava = isLava;
-                mb.emissiveLevel = emissiveLevel;
-                mb.clothTop = clothTop;
-                mb.clothDrop = clothDrop;
-                mb.clothCentreX = clothCx;
-                mb.clothCentreY = clothCy;
-                // Look up normal/height map from texture cache
+                // Look up the normal map from texture cache
                 if (hasTexture && tex != whiteTexture_.get()) {
                     for (const auto& [cacheKey, cacheEntry] : textureCache) {
                         if (cacheEntry.texture.get() == tex) {
                             mb.normalHeightMap = cacheEntry.normalHeightMap.get();
-                            mb.heightMapVariance = cacheEntry.heightMapVariance;
                             break;
                         }
                     }
@@ -830,7 +847,6 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
         // Allocate descriptor sets and UBOs for each merged batch
         groupRes.mergedBatches.reserve(batchMap.size());
         bool anyTextured = false;
-        bool isInterior = (groupRes.groupFlags & 0x2000) != 0;
         for (auto& [key, mb] : batchMap) {
             if (mb.hasTexture) anyTextured = true;
 
@@ -846,106 +862,43 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
             WMOMaterialUBO matData{};
             matData.hasTexture = mb.hasTexture ? 1 : 0;
             matData.alphaTest = mb.alphaTest ? 1 : 0;
-            matData.unlit = mb.unlit ? 1 : 0;
-            matData.isInterior = isInterior ? 1 : 0;
-            matData.hasVertexColors = (groupRes.groupFlags & 0x4) != 0 ? 1 : 0;
+            // The passes' lights, fogs and shadows and the pixel program, as
+            // packed into the key above.
+            matData.outsideLight = static_cast<int32_t>(mb.surfaceKey & 3u);
+            matData.insideLight = static_cast<int32_t>((mb.surfaceKey >> 2) & 3u);
+            matData.fogs = static_cast<int32_t>((mb.surfaceKey >> 4) & 0xFu);
+            matData.shadowed = static_cast<int32_t>((mb.surfaceKey >> 8) & 3u);
+            matData.program = static_cast<int32_t>((mb.surfaceKey >> 12) & 0xFu);
+            matData.alphaRef = pipeline::wmo_doodad_light::alphaReference(mb.surfaceKey >> 16);
+            matData.unifiedPath = (modelData.mohdFlags & 0x2u) ? 1 : 0;
+            matData.transition = mb.transition ? 1 : 0;
+            // 2 when the colours are as the client left them, 1 as the MOCV has
+            // them (MOHD flag 0x8).
+            matData.hasVertexColors = (groupRes.groupFlags & 0x4) == 0 ? 0
+                                    : (modelData.mohdFlags & 0x8u) ? 1 : 2;
             matData.specularIntensity = 0.5f;
-            matData.isWindow = mb.isWindow ? (wmoOnlyMap_ ? 2 : 1) : 0;
             matData.enableNormalMap = normalMappingEnabled_ ? 1 : 0;
-            matData.enablePOM = pomEnabled_ ? 1 : 0;
-            matData.pomScale = 0.012f;
-            matData.pomMaxSamples = pomSamplesFor(pomQuality_);
-            matData.heightMapVariance = mb.heightMapVariance;
             matData.normalMapStrength = normalMapStrength_;
-            matData.isLava = mb.isLava ? 1 : 0;
             matData.wmoAmbientR = modelData.wmoAmbientColor.r;
             matData.wmoAmbientG = modelData.wmoAmbientColor.g;
             matData.wmoAmbientB = modelData.wmoAmbientColor.b;
-            matData.emissive = static_cast<int32_t>(mb.emissiveLevel);
+            // D3DCOLOR: the window light the shader scales by the level.
+            matData.sidnR = static_cast<float>((mb.sidn >> 16) & 0xffu) / 255.0f;
+            matData.sidnG = static_cast<float>((mb.sidn >> 8) & 0xffu) / 255.0f;
+            matData.sidnB = static_cast<float>(mb.sidn & 0xffu) / 255.0f;
             if (matBuf.info.pMappedData) {
                 memcpy(matBuf.info.pMappedData, &matData, sizeof(matData));
             }
 
-            // Allocate and write descriptor set
+            // Allocate and write descriptor set (writeMaterialSet).
             mb.materialSet = allocateMaterialSet();
-            // Valid, not merely non-null. descriptorInfo() returns the
-            // texture's handles as they are, so one whose upload or view
-            // creation failed writes VK_NULL_HANDLE into a live descriptor and
-            // declares SHADER_READ_ONLY_OPTIMAL over it - undefined behaviour
-            // that reaches an NVIDIA driver as a lost device. See #123.
-            //
             // The set is dropped rather than written when even the fallback is
             // unsampleable, and the render pass already skips a batch with no
             // set: an unlit wall costs a wall, a null view costs the device.
-            const auto pick = [](VkTexture* wanted, VkTexture* fallback) -> VkTexture* {
-                if (wanted && wanted->isValid()) return wanted;
-                return (fallback && fallback->isValid()) ? fallback : nullptr;
-            };
-            VkTexture* texToUse = pick(mb.texture, whiteTexture_.get());
-            VkTexture* nhMap = pick(mb.normalHeightMap, flatNormalTexture_.get());
-            if ((!texToUse || !nhMap) && mb.materialSet) {
+            if (mb.materialSet && !writeMaterialSet(mb.materialSet, mb)) {
                 vkFreeDescriptorSets(vkCtx_->getDevice(), materialDescPool_, 1,
                                      &mb.materialSet);
                 mb.materialSet = VK_NULL_HANDLE;
-            }
-            if (mb.materialSet) {
-                VkDescriptorImageInfo imgInfo = texToUse->descriptorInfo();
-
-                VkDescriptorBufferInfo bufInfo{};
-                bufInfo.buffer = mb.materialUBO;
-                bufInfo.offset = 0;
-                bufInfo.range = sizeof(WMOMaterialUBO);
-
-                VkDescriptorImageInfo nhImgInfo = nhMap->descriptorInfo();
-
-                VkWriteDescriptorSet writes[3] = {};
-                writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[0].dstSet = mb.materialSet;
-                writes[0].dstBinding = 0;
-                writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                writes[0].descriptorCount = 1;
-                writes[0].pImageInfo = &imgInfo;
-
-                writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[1].dstSet = mb.materialSet;
-                writes[1].dstBinding = 1;
-                writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-                writes[1].descriptorCount = 1;
-                writes[1].pBufferInfo = &bufInfo;
-
-                writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[2].dstSet = mb.materialSet;
-                writes[2].dstBinding = 2;
-                writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                writes[2].descriptorCount = 1;
-                writes[2].pImageInfo = &nhImgInfo;
-
-                vkUpdateDescriptorSets(vkCtx_->getDevice(), 3, writes, 0, nullptr);
-            }
-
-            if (mb.isLava) {
-                for (const auto& draw : mb.draws) {
-                    glm::vec3 lavaMin(std::numeric_limits<float>::max());
-                    glm::vec3 lavaMax(std::numeric_limits<float>::lowest());
-                    bool foundVertex = false;
-                    const uint32_t indexEnd = std::min<uint32_t>(
-                        draw.firstIndex + draw.indexCount,
-                        static_cast<uint32_t>(groupRes.collisionIndices.size()));
-                    for (uint32_t ii = draw.firstIndex; ii < indexEnd; ++ii) {
-                        const uint16_t vertexIndex = groupRes.collisionIndices[ii];
-                        if (vertexIndex >= groupRes.collisionVertices.size()) continue;
-                        const glm::vec3& vertex = groupRes.collisionVertices[vertexIndex];
-                        lavaMin = glm::min(lavaMin, vertex);
-                        lavaMax = glm::max(lavaMax, vertex);
-                        foundVertex = true;
-                    }
-                    if (foundVertex) {
-                        const glm::vec3 center = (lavaMin + lavaMax) * 0.5f;
-                        const float radius = std::clamp(
-                            glm::length(lavaMax - lavaMin) * 0.35f, 8.0f, 28.0f);
-                        groupRes.lavaLights.emplace_back(center, radius);
-                    }
-                }
             }
 
             groupRes.mergedBatches.push_back(std::move(mb));
@@ -961,27 +914,8 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
         PortalData pd;
         pd.startVertex = portal.startVertex;
         pd.vertexCount = portal.vertexCount;
-        // Compute portal plane from vertices if we have them
-        if (portal.vertexCount >= 3 && portal.startVertex + portal.vertexCount <= model.portalVertices.size()) {
-            glm::vec3 v0 = model.portalVertices[portal.startVertex];
-            glm::vec3 v1 = model.portalVertices[portal.startVertex + 1];
-            glm::vec3 v2 = model.portalVertices[portal.startVertex + 2];
-            // Degenerate portal (collinear or coincident verts) → cross is
-            // zero → normalize returns NaN. Fall back to up-axis instead of
-            // poisoning the portal-frustum cull.
-            glm::vec3 cross = glm::cross(v1 - v0, v2 - v0);
-            float crossLen = glm::length(cross);
-            if (crossLen > 1e-6f) {
-                pd.normal = cross / crossLen;
-                pd.distance = glm::dot(pd.normal, v0);
-            } else {
-                pd.normal = glm::vec3(0.0f, 0.0f, 1.0f);
-                pd.distance = 0.0f;
-            }
-        } else {
-            pd.normal = glm::vec3(0.0f, 0.0f, 1.0f);
-            pd.distance = 0.0f;
-        }
+        pd.normal = portal.normal;
+        pd.distance = portal.distance;
         modelData.portals.push_back(pd);
     }
     for (const auto& ref : model.portalRefs) {
@@ -996,6 +930,79 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
     for (size_t gi = 0; gi < model.groups.size(); gi++) {
         modelData.groupPortalRefs[gi] = {model.groups[gi].portalStart, model.groups[gi].portalCount};
     }
+    // The indoor minimap's view of the model. MOGI's flags and boxes, which are
+    // what the client read, and the group's own header where a model came
+    // without them.
+    modelData.minimapBase = model.sourcePath.empty()
+        ? std::string() : minimap_indoor::wmoBaseName(model.sourcePath);
+    {
+        const size_t count = std::max(model.groupInfo.size(), model.groups.size());
+        modelData.minimapGroups.assign(count, {});
+        modelData.minimapLinks.assign(count, {});
+        modelData.liquidWalk.assign(count, {});
+        modelData.filledLiquid.assign(count, 0);
+        modelData.wmoId = model.wmoId;
+        modelData.convexVolumePlanes = model.convexVolumePlanes;
+        for (size_t gi = 0; gi < count; ++gi) {
+            auto& info = modelData.minimapGroups[gi];
+            if (gi < model.groupInfo.size()) {
+                info.flags = model.groupInfo[gi].flags;
+                info.min = model.groupInfo[gi].boundingBoxMin;
+                info.max = model.groupInfo[gi].boundingBoxMax;
+            } else {
+                info.flags = model.groups[gi].flags;
+                info.min = model.groups[gi].boundingBoxMin;
+                info.max = model.groups[gi].boundingBoxMax;
+            }
+            auto& walk = modelData.liquidWalk[gi];
+            walk.min = info.min;
+            walk.max = info.max;
+            if (gi >= model.groups.size()) continue;
+            info.areaGroupId = model.groups[gi].areaGroupId;
+            walk.flags = model.groups[gi].flags;
+            walk.loaded = true;
+            const auto& g = model.groups[gi];
+            const uint32_t liquid = pipeline::wmoGroupLiquidType(g.liquidType, g.flags, model.flags);
+            if (!g.vertices.empty() && liquid_place::groupFilled(liquid, g.liquid.xTiles, g.liquid.yTiles)) {
+                modelData.filledLiquid[gi] = liquid;
+                filledGroupsLoaded_ = true;
+            }
+            const uint32_t first = model.groups[gi].portalStart;
+            const uint32_t end = first + model.groups[gi].portalCount;
+            for (uint32_t r = first; r < end && r < model.portalRefs.size(); ++r) {
+                modelData.minimapLinks[gi].push_back({model.portalRefs[r].groupIndex, model.portalRefs[r].portalIndex});
+                walk.past.push_back(model.portalRefs[r].groupIndex);
+            }
+        }
+        // Each portal's corners, which the client tests against the area.
+        modelData.minimapPortals.assign(model.portals.size(), {});
+        for (size_t pi = 0; pi < model.portals.size(); ++pi) {
+            const auto& portal = model.portals[pi];
+            for (uint32_t v = 0; v < portal.vertexCount; ++v) {
+                const size_t at = static_cast<size_t>(portal.startVertex) + v;
+                if (at < model.portalVertices.size()) modelData.minimapPortals[pi].push_back(model.portalVertices[at]);
+            }
+        }
+    }
+    // Which groups list each doodad (MODR), by the group's own number.
+    modelData.doodadGroups.assign(model.doodads.size(), {});
+    for (size_t gi = 0; gi < model.groups.size(); ++gi) {
+        for (uint16_t ref : model.groups[gi].doodadRefs) {
+            if (ref < modelData.doodadGroups.size()) modelData.doodadGroups[ref].push_back(static_cast<uint32_t>(gi));
+        }
+    }
+    modelData.portalWalkFlags.resize(model.groups.size());
+    for (size_t gi = 0; gi < model.groups.size(); ++gi) {
+        modelData.portalWalkFlags[gi] = modelData.minimapGroups[gi].flags |
+                                        (model.groups[gi].flags & wmo_portal_walk::kAlways);
+    }
+    modelData.fogs = model.fogs;
+    modelData.groupFogIndices.resize(model.groups.size());
+    for (size_t gi = 0; gi < model.groups.size(); gi++) {
+        for (int k = 0; k < 4; ++k) {
+            modelData.groupFogIndices[gi][k] = static_cast<uint8_t>(model.groups[gi].fogIndices[k]);
+        }
+    }
 
     if (!modelData.portals.empty()) {
         core::Logger::getInstance().debug("WMO portals: ", modelData.portals.size(),
@@ -1005,6 +1012,7 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
     // Store doodad templates (M2 models placed in WMO) for instancing later
     if (!model.doodadSets.empty() && !model.doodads.empty()) {
         const auto& doodadSet = model.doodadSets[0];  // Use first doodad set
+        const std::vector<uint8_t> interiorDoodads = pipeline::wmo_doodad_light::interiorDoodads(model);
         for (uint32_t di = 0; di < doodadSet.count; di++) {
             uint32_t doodadIdx = doodadSet.startIndex + di;
             if (doodadIdx >= model.doodads.size()) break;
@@ -1030,6 +1038,12 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
             DoodadTemplate doodadTemplate;
             doodadTemplate.m2Path = m2Path;
             doodadTemplate.localTransform = localTransform;
+            if (doodadIdx < interiorDoodads.size() && interiorDoodads[doodadIdx]) {
+                const auto light = pipeline::wmo_doodad_light::doodadLight(doodad.color);
+                doodadTemplate.interiorLit = true;
+                doodadTemplate.interiorAmbient = light.ambient;
+                doodadTemplate.interiorDirect = light.direct;
+            }
             modelData.doodadTemplates.push_back(doodadTemplate);
 
         }
@@ -1156,6 +1170,8 @@ uint32_t WMORenderer::createInstance(uint32_t modelId, const glm::vec3& position
     size_t idx = instances.size() - 1;
     instanceIndexById[instance.id] = idx;
     insertBounds(spatialGrid, instance.worldBoundsMin, instance.worldBoundsMax, instance.id);
+    noteChangedBounds(instance.worldBoundsMin, instance.worldBoundsMax);
+    ++instanceGeneration_;
     core::Logger::getInstance().debug("Created WMO instance ", instance.id, " (model ", modelId, ")");
     return instance.id;
 }
@@ -1194,8 +1210,12 @@ void WMORenderer::setInstancePosition(uint32_t instanceId, const glm::vec3& posi
     auto& inst = instances[idxIt->second];
     inst.position = position;
     inst.updateModelMatrix();
+    const glm::vec3 oldBoundsMin = inst.worldBoundsMin;
+    const glm::vec3 oldBoundsMax = inst.worldBoundsMax;
     refreshInstanceBounds(inst);
-    rebuildSpatialIndex();
+    // This instance alone, as setInstanceTransform does.
+    refileBounds(spatialGrid, oldBoundsMin, oldBoundsMax,
+                 inst.worldBoundsMin, inst.worldBoundsMax, instanceId);
 }
 
 void WMORenderer::setInstanceIsTransport(uint32_t instanceId, bool isTransport) {
@@ -1204,10 +1224,67 @@ void WMORenderer::setInstanceIsTransport(uint32_t instanceId, bool isTransport) 
     instances[idxIt->second].isTransport = isTransport;
 }
 
+bool WMORenderer::instanceHasFace(uint32_t instanceId, uint32_t owner, const glm::vec3& at) const {
+    const auto found = std::find_if(instances.begin(), instances.end(),
+                                    [&](const auto& instance) { return instance.id == instanceId; });
+    if (found == instances.end()) return false;
+    const auto model = loadedModels.find(found->modelId);
+    // As gatherCollisionFacets makes it: the file's number over the group's.
+    if (model == loadedModels.end() || ((model->second.wmoId << 12) & ~0xfffu) != (owner & ~0xfffu)) return false;
+    constexpr float kEdge = 0.1f;
+    return glm::all(glm::greaterThanEqual(at, found->worldBoundsMin - kEdge)) &&
+           glm::all(glm::lessThanEqual(at, found->worldBoundsMax + kEdge));
+}
+
+std::optional<glm::mat4> WMORenderer::getInstanceModelMatrix(uint32_t instanceId) const {
+    auto idxIt = instanceIndexById.find(instanceId);
+    if (idxIt == instanceIndexById.end()) return std::nullopt;
+    return instances[idxIt->second].modelMatrix;
+}
+
+bool WMORenderer::getInstanceWorldBounds(uint32_t instanceId, glm::vec3& outMin, glm::vec3& outMax) const {
+    const auto idxIt = instanceIndexById.find(instanceId);
+    if (idxIt == instanceIndexById.end() || idxIt->second >= instances.size()) return false;
+    outMin = instances[idxIt->second].worldBoundsMin;
+    outMax = instances[idxIt->second].worldBoundsMax;
+    return true;
+}
+
 void WMORenderer::setInstanceHidden(uint32_t instanceId, bool hidden) {
     auto idxIt = instanceIndexById.find(instanceId);
     if (idxIt == instanceIndexById.end()) return;
     instances[idxIt->second].hidden = hidden;
+}
+
+void WMORenderer::setInstanceHighlight(uint32_t instanceId, bool on) {
+    auto idxIt = instanceIndexById.find(instanceId);
+    if (idxIt == instanceIndexById.end()) return;
+    instances[idxIt->second].highlighted = on;
+}
+
+void WMORenderer::clearInstanceHighlights() {
+    for (auto& inst : instances) inst.highlighted = false;
+}
+
+void WMORenderer::setInstanceVisualDelta(uint32_t instanceId, const glm::mat4& delta) {
+    auto idxIt = instanceIndexById.find(instanceId);
+    if (idxIt == instanceIndexById.end()) return;
+    for (int c = 0; c < 4; c++)
+        for (int r = 0; r < 4; r++)
+            if (!std::isfinite(delta[c][r])) return;
+    auto& inst = instances[idxIt->second];
+    const bool any = delta != glm::mat4(1.0f);
+    if (inst.hasVisualDelta == any && (!any || inst.visualDelta == delta)) return;
+    inst.hasVisualDelta = any;
+    inst.visualDelta = any ? delta : glm::mat4(1.0f);
+    // Its doodads ride with it, drawn only: their own transforms, which
+    // their collision reads, stay the hull's.
+    if (m2Renderer_) {
+        for (const auto& doodad : inst.doodads) {
+            if (any) m2Renderer_->setInstanceVisualDelta(doodad.m2InstanceId, delta);
+            else m2Renderer_->clearInstanceVisualDelta(doodad.m2InstanceId);
+        }
+    }
 }
 
 void WMORenderer::setInstanceTransform(uint32_t instanceId, const glm::mat4& transform) {
@@ -1235,6 +1312,8 @@ void WMORenderer::setInstanceTransform(uint32_t instanceId, const glm::mat4& tra
     inst.modelMatrix = transform;
     inst.invModelMatrix = glm::inverse(transform);
 
+    const glm::vec3 oldBoundsMin = inst.worldBoundsMin;
+    const glm::vec3 oldBoundsMax = inst.worldBoundsMax;
     refreshInstanceBounds(inst);
 
     // Propagate transform to child M2 doodads (chairs, furniture on transports)
@@ -1245,7 +1324,12 @@ void WMORenderer::setInstanceTransform(uint32_t instanceId, const glm::mat4& tra
         }
     }
 
-    rebuildSpatialIndex();
+    // Only this instance moves in the grid, as the M2 renderer does it. Every
+    // transport calls this every frame, and rebuilding the whole index for
+    // each - every WMO instance filed again into every cell it covers - was
+    // 70 ms a frame in Dalaran, a city of large WMOs on a continent of them.
+    refileBounds(spatialGrid, oldBoundsMin, oldBoundsMax,
+                 inst.worldBoundsMin, inst.worldBoundsMax, instanceId);
 }
 
 void WMORenderer::addDoodadToInstance(uint32_t instanceId, uint32_t m2InstanceId, const glm::mat4& localTransform) {
@@ -1270,21 +1354,163 @@ void WMORenderer::addDoodadToInstance(uint32_t instanceId, uint32_t m2InstanceId
     // indefinitely if the parent is static.
     if (m2Renderer_) {
         m2Renderer_->setInstanceTransform(m2InstanceId, it->modelMatrix * localTransform);
+        // And riding with its hull, if the hull rides the waves.
+        if (it->hasVisualDelta) m2Renderer_->setInstanceVisualDelta(m2InstanceId, it->visualDelta);
     }
 }
 
-size_t WMORenderer::setInstanceDoodadAnimation(uint32_t instanceId, uint32_t animationId,
-                                               bool loop) {
+void WMORenderer::addRoomDoodad(uint32_t instanceId, uint32_t m2InstanceId, uint32_t doodadIndex) {
+    const auto idx = instanceIndexById.find(instanceId);
+    if (idx == instanceIndexById.end() || idx->second >= instances.size()) return;
+    WMOInstance& inst = instances[idx->second];
+    const auto mdl = loadedModels.find(inst.modelId);
+    if (mdl == loadedModels.end() || doodadIndex >= mdl->second.doodadGroups.size()) return;
+    // Only a doodad of rooms alone: the outside's are drawn with the outside.
+    const auto& groups = mdl->second.doodadGroups[doodadIndex];
+    if (groups.empty()) return;
+    const auto& flags = mdl->second.portalWalkFlags;
+    for (uint32_t g : groups) {
+        if (g >= flags.size() || (flags[g] & wmo_portal_walk::kShowsOutside) != 0) return;
+    }
+    inst.roomDoodads.push_back({m2InstanceId, doodadIndex, false});
+}
+
+void WMORenderer::updateRoomDoodads(const Camera& camera) {
+    if (!m2Renderer_) return;
+    WOWEE_PROFILE_SCOPE("wmo: room doodads", Cpu);
+    const glm::mat4 viewProj = camera.getProjectionMatrix() * camera.getViewMatrix();
+    const glm::vec3 camPos = camera.getPosition();
+    Frustum frustum;
+    frustum.extractFromMatrix(viewProj);
+    std::vector<CameraRoom> rooms;
+    bool roomsKnown = false;
+    // Whether any building's face or the ground is under the camera
+    // (wmo_portal_walk::insideUnwalkable), asked once when first needed.
+    bool belowKnown = false, anythingBelow = false;
+    std::vector<uint32_t> starts;
+    for (size_t ii = 0; ii < instances.size(); ++ii) {
+        WMOInstance& inst = instances[ii];
+        if (inst.roomDoodads.empty()) continue;
+        const auto mdl = loadedModels.find(inst.modelId);
+        const ModelData* model = mdl != loadedModels.end() ? &mdl->second : nullptr;
+        std::vector<std::optional<wmo_portal_walk::Rect>> seen;
+        // One without portals has no way in to walk: drawn as before.
+        bool cull = model && !model->portals.empty();
+        // A building out of view has none of its groups drawn.
+        if (cull && !inst.hidden && frustum.intersectsAABB(inst.worldBoundsMin, inst.worldBoundsMax)) {
+            if (!roomsKnown) {
+                rooms = cameraRooms(camPos, viewProj);
+                roomsKnown = true;
+            }
+            starts.clear();
+            const CameraRoom* room = nullptr;
+            for (const CameraRoom& r : rooms) {
+                if (r.instance == ii) room = &r;
+            }
+            const glm::vec3 localEye = glm::vec3(inst.invModelMatrix * glm::vec4(camPos, 1.0f));
+            if (room) {
+                // From the camera's rooms.
+                starts = room->groups;
+            } else {
+                // A camera in a room's box and in no box of the outside, with
+                // nothing at all under it - no building's face, no ground - is
+                // taken for inside somewhere the walk cannot start from: its
+                // doodads all drawn, as before, rather than a room emptied
+                // around the camera. Over another floor it is outside (V457).
+                bool inRoomBox = false, inOutsideBox = false;
+                for (const auto& g : model->groups) {
+                    if (localEye.x < g.boundingBoxMin.x || localEye.x > g.boundingBoxMax.x ||
+                        localEye.y < g.boundingBoxMin.y || localEye.y > g.boundingBoxMax.y ||
+                        localEye.z < g.boundingBoxMin.z || localEye.z > g.boundingBoxMax.z)
+                        continue;
+                    const uint32_t f = g.groupIndex < model->portalWalkFlags.size()
+                                           ? model->portalWalkFlags[g.groupIndex] : 0u;
+                    ((f & wmo_portal_walk::kExterior) != 0 ? inOutsideBox : inRoomBox) = true;
+                }
+                if (!belowKnown) {
+                    belowKnown = true;
+                    anythingBelow = cameraGround_ && *cameraGround_ < camPos.z;
+                    for (const FaceBelow& f : facesBelowCamera(camPos, cameraGround_)) {
+                        if (f.instance) anythingBelow = true;
+                    }
+                }
+                if (wmo_portal_walk::insideUnwalkable(inRoomBox, inOutsideBox, anythingBelow)) cull = false;
+                // From outside: in from each of its outside's groups in view.
+                for (size_t gi = 0; gi < model->groups.size(); ++gi) {
+                    const uint32_t number = model->groups[gi].groupIndex;
+                    if (number >= model->portalWalkFlags.size() ||
+                        (model->portalWalkFlags[number] & wmo_portal_walk::kExterior) == 0)
+                        continue;
+                    if (gi < inst.worldGroupBounds.size() &&
+                        !frustum.intersectsAABB(inst.worldGroupBounds[gi].first, inst.worldGroupBounds[gi].second))
+                        continue;
+                    starts.push_back(number);
+                }
+            }
+            if (cull) seen = wmo_portal_walk::groupsSeen(model->portalWalk(), starts, localEye,
+                                               viewProj * inst.modelMatrix);
+        }
+        // Each room's part of the screen as a frustum, made as first asked.
+        std::vector<std::optional<Frustum>> through(seen.size());
+        for (auto& rd : inst.roomDoodads) {
+            bool shown = !cull;
+            if (cull && model && !seen.empty() && rd.doodadIndex < model->doodadGroups.size()) {
+                glm::vec3 center(0.0f);
+                float radius = 0.0f;
+                const bool known = m2Renderer_->instanceCullSphere(rd.m2InstanceId, center, radius);
+                shown = wmo_portal_walk::doodadSeen(
+                    model->doodadGroups[rd.doodadIndex], model->portalWalkFlags, seen,
+                    [&](uint32_t g, const wmo_portal_walk::Rect& r) {
+                        if (!known || radius <= 0.0f) return true;
+                        auto& f = through[g];
+                        if (!f) {
+                            f.emplace();
+                            f->extractFromMatrix(wmo_portal_walk::throughRect(r, viewProj));
+                        }
+                        return f->intersectsSphere(center, radius);
+                    });
+            }
+            if (rd.hidden != !shown) {
+                rd.hidden = !shown;
+                m2Renderer_->setInstanceRoomHidden(rd.m2InstanceId, rd.hidden);
+            }
+        }
+    }
+}
+
+size_t WMORenderer::instanceDoodadCount(uint32_t instanceId) const {
+    const auto it = instanceIndexById.find(instanceId);
+    return it != instanceIndexById.end() && it->second < instances.size() ? instances[it->second].doodads.size() : 0;
+}
+
+size_t WMORenderer::setInstanceShipDoodadAnimation(uint32_t instanceId, uint32_t onlyWith,
+                                                   uint32_t animationId, int thenAnimationId, size_t from) {
+    if (!m2Renderer_) return 0;
+    auto it = std::find_if(instances.begin(), instances.end(),
+                           [instanceId](const WMOInstance& inst) { return inst.id == instanceId; });
+    if (it == instances.end()) return 0;
+    for (size_t i = from; i < it->doodads.size(); ++i) {
+        const auto& doodad = it->doodads[i];
+        if (!m2Renderer_->hasAnimation(doodad.m2InstanceId, onlyWith)) continue;
+        if (thenAnimationId >= 0) {
+            m2Renderer_->setInstanceAnimationThen(doodad.m2InstanceId, animationId,
+                                                  static_cast<uint32_t>(thenAnimationId));
+        } else {
+            m2Renderer_->setInstanceAnimation(doodad.m2InstanceId, animationId, true);
+        }
+    }
+    return it->doodads.size();
+}
+
+uint32_t WMORenderer::firstDoodadWithAnimation(uint32_t instanceId, uint32_t animationId) const {
     if (!m2Renderer_) return 0;
     auto it = std::find_if(instances.begin(), instances.end(),
                            [instanceId](const WMOInstance& inst) { return inst.id == instanceId; });
     if (it == instances.end()) return 0;
     for (const auto& doodad : it->doodads) {
-        // A no-op for a doodad without that sequence, so the barrels and
-        // lanterns sharing the deck are left alone.
-        m2Renderer_->setInstanceAnimation(doodad.m2InstanceId, animationId, loop);
+        if (m2Renderer_->hasAnimation(doodad.m2InstanceId, animationId)) return doodad.m2InstanceId;
     }
-    return it->doodads.size();
+    return 0;
 }
 
 const std::vector<WMORenderer::DoodadTemplate>* WMORenderer::getDoodadTemplates(uint32_t modelId) const {
@@ -1302,18 +1528,7 @@ bool WMORenderer::hasInstance(uint32_t instanceId) const {
 }
 
 void WMORenderer::removeInstance(uint32_t instanceId) {
-    auto it = std::find_if(instances.begin(), instances.end(),
-                          [instanceId](const WMOInstance& inst) { return inst.id == instanceId; });
-    if (it != instances.end()) {
-        if (m2Renderer_) {
-            for (const auto& doodad : it->doodads) {
-                m2Renderer_->removeInstance(doodad.m2InstanceId);
-            }
-        }
-        instances.erase(it);
-        rebuildSpatialIndex();
-        core::Logger::getInstance().debug("Removed WMO instance ", instanceId);
-    }
+    removeInstances(std::vector<uint32_t>{instanceId});
 }
 
 void WMORenderer::removeInstances(const std::vector<uint32_t>& instanceIds) {
@@ -1322,15 +1537,30 @@ void WMORenderer::removeInstances(const std::vector<uint32_t>& instanceIds) {
     }
 
     std::unordered_set<uint32_t> toRemove(instanceIds.begin(), instanceIds.end());
-    if (m2Renderer_) {
-        for (const auto& inst : instances) {
-            if (toRemove.find(inst.id) == toRemove.end()) {
-                continue;
-            }
-            for (const auto& doodad : inst.doodads) {
-                m2Renderer_->removeInstance(doodad.m2InstanceId);
+    // The removed instances leave the grid and take their doodads with them,
+    // both in one batch. Refiling all that remain instead cost 12-25 ms a tile:
+    // a city WMO reaches into thousands of cells. Removing doodads one at a
+    // time re-walked every M2 instance for each.
+    std::vector<uint32_t> doodadIds;
+    for (const auto& inst : instances) {
+        if (toRemove.find(inst.id) == toRemove.end()) {
+            continue;
+        }
+        eraseBounds(spatialGrid, inst.worldBoundsMin, inst.worldBoundsMax, inst.id);
+        noteChangedBounds(inst.worldBoundsMin, inst.worldBoundsMax);
+        for (const auto& doodad : inst.doodads) {
+            doodadIds.push_back(doodad.m2InstanceId);
+        }
+        // Its room doodads are its tile's M2s; should one outlive it, it is
+        // drawn as before rather than left hidden.
+        if (m2Renderer_) {
+            for (const auto& rd : inst.roomDoodads) {
+                if (rd.hidden) m2Renderer_->setInstanceRoomHidden(rd.m2InstanceId, false);
             }
         }
+    }
+    if (m2Renderer_) {
+        m2Renderer_->removeInstances(doodadIds);
     }
 
     const size_t oldSize = instances.size();
@@ -1341,7 +1571,11 @@ void WMORenderer::removeInstances(const std::vector<uint32_t>& instanceIds) {
                    instances.end());
 
     if (instances.size() != oldSize) {
-        rebuildSpatialIndex();
+        ++instanceGeneration_;
+        instanceIndexById.clear();
+        for (size_t i = 0; i < instances.size(); i++) {
+            instanceIndexById[instances[i].id] = i;
+        }
         core::Logger::getInstance().debug("Removed ", (oldSize - instances.size()),
                                           " WMO instances (batched)");
     }
@@ -1355,20 +1589,23 @@ void WMORenderer::clearInstances() {
             }
         }
     }
+    for (const auto& inst : instances) noteChangedBounds(inst.worldBoundsMin, inst.worldBoundsMax);
     instances.clear();
     spatialGrid.clear();
     instanceIndexById.clear();
-    precomputedFloorGrid.clear();  // Invalidate floor cache when instances change
+    ++instanceGeneration_;
     core::Logger::getInstance().info("Cleared all WMO instances");
 }
 
 void WMORenderer::clearAll() {
     clearInstances();
+    // A normal map still being made is for a texture about to go.
+    ++textureCacheEpoch_;
 
     if (vkCtx_) {
         VkDevice device = vkCtx_->getDevice();
         VmaAllocator allocator = vkCtx_->getAllocator();
-        vkDeviceWaitIdle(device);
+        ::wowee::rendering::deviceWaitIdle(device);
 
         // Free GPU resources for loaded models
         for (auto& [id, model] : loadedModels) {
@@ -1377,6 +1614,15 @@ void WMORenderer::clearAll() {
                 destroyGroupGPU(group);
             }
         }
+        // And a model a tile was still loading across frames (loadModelIncremental
+        // keeps it in loadingModels_): its texture pointers name the cache freed
+        // below and its batches' sets come from the pool reset below. Kept, the
+        // same model's next load resumed it - after a logout and re-entry the
+        // first batch written wrote a destroyed texture into a set the pool no
+        // longer had, and the driver faulted (T457).
+        for (auto& [id, model] : loadingModels_) {
+            for (auto& group : model.groups) destroyGroupGPU(group);
+        }
 
         // Free cached textures
         for (auto& [path, entry] : textureCache) {
@@ -1384,13 +1630,21 @@ void WMORenderer::clearAll() {
             if (entry.normalHeightMap) entry.normalHeightMap->destroy(device, allocator);
         }
 
-        // Reset descriptor pool so new allocations succeed after reload
+        // Reset descriptor pool so new allocations succeed after reload -
+        // once what is still queued to free sets from it has run. A group
+        // unloaded with its tile, or a batch's set retired for one with a
+        // normal map, waits for the frame fences to free its set; reset
+        // under it, that free named a set the pool no longer had (ten
+        // "Invalid VkDescriptorSet" from vkFreeDescriptorSets on every
+        // far teleport within a map).
+        vkCtx_->flushDeferredCleanup();
         if (materialDescPool_) {
             vkResetDescriptorPool(device, materialDescPool_, 0);
         }
     }
 
     loadedModels.clear();
+    loadingModels_.clear();
     textureCache.clear();
     textureCacheBytes_ = 0;
     textureCacheCounter_ = 0;
@@ -1399,7 +1653,6 @@ void WMORenderer::clearAll() {
     loggedTextureLoadFails_.clear();
     textureLookupSerial_ = 0;
     textureBudgetRejectWarnings_ = 0;
-    precomputedFloorGrid.clear();
 
     LOG_INFO("Cleared all WMO models, instances, and texture cache");
 }
@@ -1413,151 +1666,6 @@ void WMORenderer::resetQueryStats() {
     queryTimeMs = 0.0;
     queryCallCount = 0;
     currentFrameId++;
-    // Note: precomputedFloorGrid is persistent and not cleared per-frame
-}
-
-bool WMORenderer::saveFloorCache() const {
-    if (mapName_.empty()) {
-        core::Logger::getInstance().warning("Cannot save floor cache: no map name set");
-        return false;
-    }
-
-    std::string filepath = "cache/wmo_floor_" + mapName_ + ".bin";
-
-    // Create directory if needed
-    std::filesystem::path path(filepath);
-    std::filesystem::path absPath = std::filesystem::absolute(path);
-    core::Logger::getInstance().info("Saving floor cache to: ", absPath.string());
-
-    if (path.has_parent_path()) {
-        std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-        if (ec) {
-            core::Logger::getInstance().error("Failed to create cache directory: ", ec.message());
-        }
-    }
-
-    std::ofstream file(filepath, std::ios::binary);
-    if (!file) {
-        core::Logger::getInstance().error("Failed to open floor cache file for writing: ", filepath);
-        return false;
-    }
-
-    // Write header: magic + version + count
-    const uint32_t magic = 0x574D4F46;  // "WMOF"
-    const uint32_t version = 1;
-    const uint64_t count = precomputedFloorGrid.size();
-
-    file.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
-    file.write(reinterpret_cast<const char*>(&version), sizeof(version));
-    file.write(reinterpret_cast<const char*>(&count), sizeof(count));
-
-    // Write each entry: key (uint64) + height (float)
-    for (const auto& [key, height] : precomputedFloorGrid) {
-        file.write(reinterpret_cast<const char*>(&key), sizeof(key));
-        file.write(reinterpret_cast<const char*>(&height), sizeof(height));
-    }
-
-    core::Logger::getInstance().info("Saved WMO floor cache (", mapName_, "): ", count, " entries");
-    return true;
-}
-
-bool WMORenderer::loadFloorCache() {
-    if (mapName_.empty()) {
-        core::Logger::getInstance().warning("Cannot load floor cache: no map name set");
-        return false;
-    }
-
-    std::string filepath = "cache/wmo_floor_" + mapName_ + ".bin";
-
-    std::ifstream file(filepath, std::ios::binary);
-    if (!file) {
-        core::Logger::getInstance().info("No existing floor cache for map: ", mapName_);
-        return false;
-    }
-
-    // Read and validate header
-    uint32_t magic = 0, version = 0;
-    uint64_t count = 0;
-
-    file.read(reinterpret_cast<char*>(&magic), sizeof(magic));
-    file.read(reinterpret_cast<char*>(&version), sizeof(version));
-    file.read(reinterpret_cast<char*>(&count), sizeof(count));
-
-    if (magic != 0x574D4F46 || version != 1) {
-        core::Logger::getInstance().warning("Invalid floor cache file format: ", filepath);
-        return false;
-    }
-
-    // Read entries
-    precomputedFloorGrid.clear();
-    precomputedFloorGrid.reserve(count);
-
-    for (uint64_t i = 0; i < count; i++) {
-        uint64_t key;
-        float height;
-        file.read(reinterpret_cast<char*>(&key), sizeof(key));
-        file.read(reinterpret_cast<char*>(&height), sizeof(height));
-        precomputedFloorGrid[key] = height;
-    }
-
-    core::Logger::getInstance().info("Loaded WMO floor cache (", mapName_, "): ", precomputedFloorGrid.size(), " entries");
-    return true;
-}
-
-void WMORenderer::precomputeFloorCache() {
-    if (instances.empty()) {
-        core::Logger::getInstance().info("precomputeFloorCache: no instances to precompute");
-        return;
-    }
-
-    size_t startSize = precomputedFloorGrid.size();
-    size_t samplesChecked = 0;
-
-    core::Logger::getInstance().info("Pre-computing floor cache for ", instances.size(), " WMO instances...");
-
-    for (const auto& instance : instances) {
-        // Get world bounds for this instance
-        const glm::vec3& boundsMin = instance.worldBoundsMin;
-        const glm::vec3& boundsMax = instance.worldBoundsMax;
-
-        // Sample reference Z is above the structure
-        float refZ = boundsMax.z + 10.0f;
-
-        // Iterate over grid points within the bounds
-        float startX = std::floor(boundsMin.x / FLOOR_GRID_CELL_SIZE) * FLOOR_GRID_CELL_SIZE;
-        float startY = std::floor(boundsMin.y / FLOOR_GRID_CELL_SIZE) * FLOOR_GRID_CELL_SIZE;
-
-        int stepsX = static_cast<int>((boundsMax.x - startX) / FLOOR_GRID_CELL_SIZE) + 1;
-        int stepsY = static_cast<int>((boundsMax.y - startY) / FLOOR_GRID_CELL_SIZE) + 1;
-        for (int ix = 0; ix < stepsX; ++ix) {
-            float x = startX + ix * FLOOR_GRID_CELL_SIZE;
-            for (int iy = 0; iy < stepsY; ++iy) {
-                float y = startY + iy * FLOOR_GRID_CELL_SIZE;
-                // Sample at grid cell center
-                float sampleX = x + FLOOR_GRID_CELL_SIZE * 0.5f;
-                float sampleY = y + FLOOR_GRID_CELL_SIZE * 0.5f;
-
-                // Check if already cached
-                uint64_t key = floorGridKey(sampleX, sampleY);
-                if (precomputedFloorGrid.find(key) != precomputedFloorGrid.end()) {
-                    continue;  // Already computed
-                }
-
-                samplesChecked++;
-
-                // Query floor height and store result in the precomputed grid
-                auto h = getFloorHeight(sampleX, sampleY, refZ);
-                if (h) {
-                    precomputedFloorGrid[key] = *h;
-                }
-            }
-        }
-    }
-
-    size_t newEntries = precomputedFloorGrid.size() - startSize;
-    core::Logger::getInstance().info("Floor cache precompute complete: ", samplesChecked, " samples checked, ",
-                                     newEntries, " new entries, total ", precomputedFloorGrid.size());
 }
 
 void WMORenderer::rebuildSpatialIndex() {
@@ -1605,7 +1713,6 @@ void WMORenderer::prepareRender() {
     // Update material UBOs if settings changed (mapped memory writes - main thread only)
     if (materialSettingsDirty_) {
         materialSettingsDirty_ = false;
-        int maxSamples = pomSamplesFor(pomQuality_);
         for (auto& [modelId, model] : loadedModels) {
             for (auto& group : model.groups) {
                 for (auto& mb : group.mergedBatches) {
@@ -1615,10 +1722,6 @@ void WMORenderer::prepareRender() {
                     if (allocInfo.pMappedData) {
                         auto* ubo = reinterpret_cast<WMOMaterialUBO*>(allocInfo.pMappedData);
                         ubo->enableNormalMap = normalMappingEnabled_ ? 1 : 0;
-                        ubo->enablePOM = pomEnabled_ ? 1 : 0;
-                        ubo->pomScale = 0.012f;
-                        ubo->pomMaxSamples = maxSamples;
-                        ubo->heightMapVariance = mb.heightMapVariance;
                         ubo->normalMapStrength = normalMapStrength_;
                     }
                 }
@@ -1628,8 +1731,9 @@ void WMORenderer::prepareRender() {
 }
 
 void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
-                         const glm::vec3* viewerPos) {
-    if (!opaquePipeline_ || instances.empty()) {
+                         const glm::vec3* viewerPos, bool gbuffer) {
+    deferredBlends_.clear();
+    if (!opaquePipeline_ || instances.empty() || (gbuffer && !gbufferOpaquePipeline_)) {
         lastDrawCalls = 0;
         return;
     }
@@ -1643,6 +1747,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
 
     lastPortalCulledGroups = 0;
     lastDistanceCulledGroups = 0;
+    lastFrustumCulledGroups = 0;
 
     // ── Phase 1: Visibility culling ──────────────────────────
     // Was loadedModels.count(modelId) per instance - but cullInstance below
@@ -1656,6 +1761,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
     }
 
     glm::vec3 camPos = camera.getPosition();
+    const glm::vec3 camForward = camera.getForward();
     // Portal culling seeds from both the camera and the character. Either one
     // alone has a way to be wrong - a third-person camera can end up inside a
     // wall or a broom cupboard, and a character can sit in a loose interior AABB
@@ -1663,6 +1769,9 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
     // little too much, it means the building vanishes. Seeding from both is a
     // superset of either, so it can only ever add groups.
     const glm::vec3 portalViewerPos = viewerPos ? *viewerPos : camPos;
+    const std::vector<CameraRoom> rooms =
+        testExteriorRule ? cameraRooms(camPos, viewProj) : std::vector<CameraRoom>{};
+    lastExteriorCull_.clear();
     bool doPortalCull = portalCulling && cullingEnabled_;
     bool doDistanceCull = distanceCulling && cullingEnabled_;
 
@@ -1676,6 +1785,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
         result.visibleGroups.clear();
         result.portalCulled = 0;
         result.distanceCulled = 0;
+        result.frustumCulled = 0;
         result.instanceIndex = instIdx;
 
         if (instIdx >= instances.size()) return;
@@ -1754,11 +1864,70 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
             // per group and skips the per-instance copy + sort.
         }
 
+        // In a room, the exterior groups only through the exits in sight -
+        // with or without the culling above, which is off by default. The
+        // client draws the outside from inside a building through them alone
+        // (wmo_portal_walk.hpp); drawn whole, an exterior shell's faces showed
+        // on an interior wall: a roof's planks, lit by the night's blue
+        // ambient, beside a shelf in the Goldshire inn's south bedroom.
+        const CameraRoom* room = nullptr;
+        for (const CameraRoom& r : rooms) {
+            if (r.instance == instIdx) room = &r;
+        }
+        std::string dropped;
+
         for (size_t gi = 0; gi < model.groups.size(); ++gi) {
             if (usePortalCulling &&
                 portalVisibleGroupSet_.find(static_cast<uint32_t>(gi)) == portalVisibleGroupSet_.end()) {
                 result.portalCulled++;
                 continue;
+            }
+            if (room && gi < instance.worldGroupBounds.size()) {
+                const uint32_t number = model.groups[gi].groupIndex;
+                const uint32_t flags = number < model.portalWalkFlags.size() ? model.portalWalkFlags[number] : 0u;
+                if ((flags & wmo_portal_walk::kExterior) != 0 && (flags & wmo_portal_walk::kAlways) == 0) {
+                    const auto& [gMin, gMax] = instance.worldGroupBounds[gi];
+                    if (!room->outside || !room->outsideFrustum.intersectsAABB(gMin, gMax)) {
+                        result.portalCulled++;
+                        if (testExteriorTrace && frustum.intersectsAABB(gMin, gMax)) dropped += " " + std::to_string(number);
+                        continue;
+                    }
+                }
+            }
+
+            // Off screen: a group whose box is wholly outside the camera's
+            // frustum draws no pixel. On by default where portal and distance
+            // culling are not (cullingEnabled_), because it is the one test
+            // with nothing to get wrong: the box is the group's own vertices'
+            // (createGroupResources), padded half a yard, and the frustum is
+            // the one this pass draws with - the reflection pass's camera for
+            // the reflection. Every group of every loaded building used to be
+            // recorded and drawn, behind the camera included, which a phone
+            // paid for at 12 to 24 ms a frame with few buildings in view.
+            // WOWEE_WMO_FRUSTUM_CULL=0 turns it off.
+            if (frustumCullGroups_ && gi < instance.worldGroupBounds.size()) {
+                const auto& [gMin, gMax] = instance.worldGroupBounds[gi];
+                if (!frustum.intersectsAABB(gMin, gMax)) {
+                    result.frustumCulled++;
+                    continue;
+                }
+            }
+
+            // Past the far clip: the client's camera has the far clip as its
+            // far plane, so nothing of a building lies past it, as nothing of
+            // the ground does. A group wholly beyond that plane is not drawn.
+            // Drawn regardless, Thunder Bluff's lodges, lift and bridges hung
+            // over the horizon from Stonebull Lake, 1200 yards off, with the
+            // mesas under them cut at the far clip.
+            if (gi < instance.worldGroupBounds.size()) {
+                const auto& [gMin, gMax] = instance.worldGroupBounds[gi];
+                const glm::vec3 c = (gMin + gMax) * 0.5f - camPos;
+                const glm::vec3 h = (gMax - gMin) * 0.5f;
+                const float nearestDepth = glm::dot(c, camForward) - glm::dot(h, glm::abs(camForward));
+                if (nearestDepth > viewDistance_) {
+                    result.distanceCulled++;
+                    continue;
+                }
             }
 
             // The distance test used to run whether distanceCulling was set or
@@ -1781,6 +1950,16 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
 
             result.visibleGroups.push_back(static_cast<uint32_t>(gi));
         }
+        if (room && testExteriorTrace) {
+            std::ostringstream line;
+            line << "[" << model.minimapBase << " #" << instance.id << " at " << localRealCam.x << " "
+                 << localRealCam.y << " " << localRealCam.z << " in";
+            for (uint32_t g : room->groups) line << " " << g;
+            line << " outside";
+            if (const auto& r = room->outside) line << " " << r->x << " " << r->y << " " << r->z << " " << r->w;
+            line << " dropped" << dropped << "]";
+            lastExteriorCull_ += line.str();
+        }
     };
 
     // Resize drawLists to match (reuses previous capacity)
@@ -1794,13 +1973,23 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
     // ── Phase 2: Vulkan draw ────────────────────────────────
     // Select pipeline based on wireframe mode
     VkPipeline activePipeline = (wireframeMode && wireframePipeline_) ? wireframePipeline_ : opaquePipeline_;
+    if (gbuffer) {
+        activePipeline = (wireframeMode && gbufferWireframePipeline_) ? gbufferWireframePipeline_
+                                                                      : gbufferOpaquePipeline_;
+    }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipeline);
 
     // Bind per-frame descriptor set (set 0)
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                              0, 1, &perFrameSet, 0, nullptr);
 
-    // Track which pipeline is currently bound: 0=opaque, 1=transparent, 2=glass
+    // The opaque pipeline with back faces culled, for this pass (none in
+    // wireframe, which shows every face).
+    VkPipeline culledPipeline = VK_NULL_HANDLE;
+    if (!wireframeMode) culledPipeline = gbuffer ? gbufferOpaqueCulledPipeline_ : opaqueCulledPipeline_;
+
+    // Track which pipeline is currently bound: 0=opaque, 1=transparent, +2
+    // with back faces culled.
     int currentPipelineKind = 0;
 
     for (const auto& dl : drawLists_) {
@@ -1809,36 +1998,35 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
         const ModelData& model = *dl.model;
 
 
-        // Push model matrix. The cloth half is written per batch below; this
-        // sets the instance's matrix and clears the cloth for everything that
-        // is not one.
-        WMOPushConstants push{};
-        push.model = instance.modelMatrix;
-        push.cloth = glm::vec4(0.0f);
+        // Push model matrix
+        WMOInstancePush push{};
+        push.model = instance.drawMatrix();
         vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
-                            0, sizeof(WMOPushConstants), &push);
-        glm::vec4 pushedCloth(0.0f);
+                            0, sizeof(WMOInstancePush), &push);
 
-        // LOD shell groups render only beyond this distance squared (190 units)
-        static constexpr float LOD_SHELL_DIST_SQ = 196.0f * 196.0f;
+        // Which of its groups are in the camera's interior pass.
+        const auto passIt = interiorPass_.find(instance.id);
+        const std::vector<uint8_t>* passGroups = passIt != interiorPass_.end() ? &passIt->second : nullptr;
 
         // Render visible groups
         for (uint32_t gi : dl.visibleGroups) {
             const auto& group = model.groups[gi];
 
             // Only skip antiportal geometry
-            if (group.groupFlags & 0x4000000) continue;
-
-            // Skip distance-only LOD shell groups when camera is close to the group
-            if (group.isLOD) {
-                glm::vec3 groupCenter = instance.modelMatrix * glm::vec4(
-                    (group.boundingBoxMin + group.boundingBoxMax) * 0.5f, 1.0f);
-                float groupDistSq = glm::dot(camPos - groupCenter, camPos - groupCenter);
-                if (groupDistSq < LOD_SHELL_DIST_SQ) continue;
-            }
+            if ((group.groupFlags & 0x4000000) || group.neverReached) continue;
 
             // Skip groups with invalid GPU resources
             if (group.vertexBuffer == VK_NULL_HANDLE || group.indexBuffer == VK_NULL_HANDLE) continue;
+
+            // The group's fog colour: the camera's in its interior pass, the
+            // zone's otherwise.
+            WMOGroupPush groupPush{};
+            groupPush.interiorPass = (passGroups && gi < passGroups->size() && (*passGroups)[gi]) ? 1 : 0;
+            groupPush.highlight = instance.highlighted ? 1 : 0;
+            groupPush.interiorGroup =
+                pipeline::wmo_doodad_light::isInteriorGroup(group.groupFlags) ? 1 : 0;
+            vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_FRAGMENT_BIT,
+                               sizeof(WMOInstancePush), sizeof(WMOGroupPush), &groupPush);
 
             // Bind vertex + index buffers
             VkDeviceSize offset = 0;
@@ -1851,10 +2039,19 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
 
                 // Determine which pipeline this batch needs
                 int neededPipeline = 0; // opaque
-                if (mb.isWindow && glassPipeline_) {
-                    neededPipeline = 2; // glass (alpha blend + depth write)
-                } else if (mb.isTransparent && transparentPipeline_) {
+                if (mb.isTransparent && transparentPipeline_) {
                     neededPipeline = 1; // transparent (alpha blend, no depth write)
+                    if (gbuffer) {
+                        deferredBlends_.push_back({.group = &group, .batch = &mb,
+                                                   .instanceIndex = dl.instanceIndex, .push = groupPush});
+                        continue;
+                    }
+                }
+
+                // Culled unless the material is two-sided (MOMT 0x4).
+                if (mb.culled && !wireframeMode &&
+                    (neededPipeline == 1 ? transparentCulledPipeline_ : culledPipeline) != VK_NULL_HANDLE) {
+                    neededPipeline += 2;
                 }
 
                 // Switch pipeline if needed (descriptor sets and push constants
@@ -1862,7 +2059,8 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
                 if (neededPipeline != currentPipelineKind) {
                     VkPipeline targetPipeline = activePipeline;
                     if (neededPipeline == 1) targetPipeline = transparentPipeline_;
-                    else if (neededPipeline == 2) targetPipeline = glassPipeline_;
+                    if (neededPipeline == 2) targetPipeline = culledPipeline;
+                    if (neededPipeline == 3) targetPipeline = transparentCulledPipeline_;
                     if (targetPipeline == VK_NULL_HANDLE) continue;
 
                     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipeline);
@@ -1872,18 +2070,6 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
                 // Bind material descriptor set (set 1)
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                                          1, 1, &mb.materialSet, 0, nullptr);
-
-                // Where this batch's cloth hangs, when it is cloth. Written
-                // only when it changes: most batches are walls and share the
-                // zero that says "not cloth".
-                const glm::vec4 wantCloth(mb.clothTop, mb.clothDrop,
-                                          mb.clothCentreX, mb.clothCentreY);
-                if (wantCloth != pushedCloth) {
-                    pushedCloth = wantCloth;
-                    vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
-                                       offsetof(WMOPushConstants, cloth),
-                                       sizeof(glm::vec4), &pushedCloth);
-                }
 
                 // Issue draw calls for each range in this merged batch
                 for (const auto& dr : mb.draws) {
@@ -1896,6 +2082,50 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
 
         lastPortalCulledGroups += dl.portalCulled;
         lastDistanceCulledGroups += dl.distanceCulled;
+        lastFrustumCulledGroups += dl.frustumCulled;
+    }
+}
+
+void WMORenderer::renderBlended(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
+    if (deferredBlends_.empty() || !transparentPipeline_) return;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, transparentPipeline_);
+    bool boundCulled = false;
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+                            0, 1, &perFrameSet, 0, nullptr);
+    size_t boundInstance = SIZE_MAX;
+    const GroupResources* boundGroup = nullptr;
+    for (const DeferredBlend& d : deferredBlends_) {
+        if (d.instanceIndex >= instances.size()) continue;
+        if (d.instanceIndex != boundInstance) {
+            const auto& instance = instances[d.instanceIndex];
+            WMOInstancePush push{};
+            push.model = instance.drawMatrix();
+            vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
+                               0, sizeof(WMOInstancePush), &push);
+            boundInstance = d.instanceIndex;
+        }
+        vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_FRAGMENT_BIT,
+                           sizeof(WMOInstancePush), sizeof(WMOGroupPush), &d.push);
+        if (d.group != boundGroup) {
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &d.group->vertexBuffer, &offset);
+            vkCmdBindIndexBuffer(cmd, d.group->indexBuffer, 0, VK_INDEX_TYPE_UINT16);
+            boundGroup = d.group;
+        }
+        // Culled unless the material is two-sided (MOMT 0x4).
+        const bool culled = d.batch->culled && transparentCulledPipeline_ != VK_NULL_HANDLE;
+        if (culled != boundCulled) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              culled ? transparentCulledPipeline_ : transparentPipeline_);
+            boundCulled = culled;
+        }
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+                                1, 1, &d.batch->materialSet, 0, nullptr);
+        for (const auto& dr : d.batch->draws) {
+            if (dr.indexCount == 0) continue;
+            vkCmdDrawIndexed(cmd, dr.indexCount, 1, dr.firstIndex, 0, 0);
+            lastDrawCalls++;
+        }
     }
 }
 
@@ -1913,9 +2143,9 @@ bool WMORenderer::initializeShadow(VkRenderPass shadowRenderPass) {
     // Create shadow pipeline layout: set 1 = shadowParams_.layout, push constants = 128 bytes
     VkPushConstantRange pc{};
     // The fragment stage reads the alpha-test flags out of the same block.
-    pc.stageFlags = kSharedShadowPushStages;
+    pc.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     pc.offset = 0;
-    pc.size = sizeof(ShadowPush);  // one combined matrix, plus the sway slot
+    pc.size = sizeof(ShadowPush);  // one combined matrix, plus unused slots
     shadowPipelineLayout_ = createPipelineLayout(device, {shadowParams_.layout}, {pc});
     if (!shadowPipelineLayout_) {
         core::Logger::getInstance().error("WMORenderer: failed to create shadow pipeline layout");
@@ -1943,9 +2173,34 @@ bool WMORenderer::initializeShadow(VkRenderPass shadowRenderPass) {
     shadowPipeline_ = buildShadowPipeline(
         device, vkCtx_->getPipelineCache(),
         vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
+        noFragmentStage(),  // the solid batches: depth only
+        vertBind, vertAttrs, shadowPipelineLayout_, shadowRenderPass,
+        vkCtx_->useDynamicRendering());
+    // The alpha-keyed batches through shadow.frag's alpha test.
+    shadowAlphaPipeline_ = buildShadowPipeline(
+        device, vkCtx_->getPipelineCache(),
+        vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
         fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT),
         vertBind, vertAttrs, shadowPipelineLayout_, shadowRenderPass,
         vkCtx_->useDynamicRendering());
+    // One texture-set pool per frame in flight, reset in beginShadowFrame.
+    {
+        VkDescriptorPoolSize sizes[2]{};
+        sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        sizes[0].descriptorCount = 256;
+        sizes[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        sizes[1].descriptorCount = 256;
+        VkDescriptorPoolCreateInfo ci{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        ci.maxSets = 256;
+        ci.poolSizeCount = 2;
+        ci.pPoolSizes = sizes;
+        for (uint32_t f = 0; f < kShadowTexPoolFrames; ++f) {
+            if (vkCreateDescriptorPool(device, &ci, nullptr, &shadowTexPool_[f]) != VK_SUCCESS) {
+                core::Logger::getInstance().error("WMORenderer: failed to create shadow texture pool");
+                shadowTexPool_[f] = VK_NULL_HANDLE;
+            }
+        }
+    }
 
     vertShader.destroy();
     fragShader.destroy();
@@ -1958,6 +2213,54 @@ bool WMORenderer::initializeShadow(VkRenderPass shadowRenderPass) {
     return true;
 }
 
+void WMORenderer::beginShadowFrame(uint32_t frameIndex) {
+    shadowFrame_ = frameIndex;
+    if (vkCtx_ && frameIndex < kShadowTexPoolFrames && shadowTexPool_[frameIndex]) {
+        vkResetDescriptorPool(vkCtx_->getDevice(), shadowTexPool_[frameIndex], 0);
+    }
+    shadowTexSetCache_.clear();
+}
+
+VkDescriptorSet WMORenderer::shadowTexSet(VkTexture* tex) {
+    if (!tex || !vkCtx_ || shadowFrame_ >= kShadowTexPoolFrames) return VK_NULL_HANDLE;
+    VkDescriptorPool pool = shadowTexPool_[shadowFrame_];
+    const VkImageView view = tex->getImageView();
+    // Not uploaded yet: no set, and the batch waits (a null view is a read of
+    // nothing on the GPU; the white set would cast the whole quad).
+    if (!pool || view == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    if (auto it = shadowTexSetCache_.find(view); it != shadowTexSetCache_.end()) return it->second;
+    VkDescriptorSetAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &shadowParams_.layout;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(vkCtx_->getDevice(), &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VkDescriptorImageInfo imgInfo{};
+    imgInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    imgInfo.imageView = view;
+    imgInfo.sampler = tex->getSampler();
+    VkDescriptorBufferInfo bufInfo{};
+    bufInfo.buffer = shadowParams_.ubo;
+    bufInfo.offset = 0;
+    bufInfo.range = sizeof(ShadowParamsUBO);
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = set;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &imgInfo;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = set;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[1].pBufferInfo = &bufInfo;
+    vkUpdateDescriptorSets(vkCtx_->getDevice(), 2, writes, 0, nullptr);
+    shadowTexSetCache_[view] = set;
+    return set;
+}
+
 void WMORenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMatrix,
                                const glm::vec3& shadowCenter, float shadowRadius) {
     if (!shadowPipeline_ || !shadowParams_.set) return;
@@ -1966,6 +2269,9 @@ void WMORenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceM
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
         0, 1, &shadowParams_.set, 0, nullptr);
+    // The alpha-keyed batches are drawn after the solid ones of a group,
+    // through the alpha-tested pipeline, and the depth-only one bound again.
+    VkPipeline bound = shadowPipeline_;
 
     // WMO shadow cull uses the ortho half-extent (shadow map coverage) rather than
     // the proximity radius so that distant buildings whose shadows reach the player
@@ -1974,6 +2280,8 @@ void WMORenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceM
     const float wmoCullRadiusSq = wmoCullRadius * wmoCullRadius;
 
     for (const auto& instance : instances) {
+        // A hidden one (a transport off this map) is not drawn, nor shadowed.
+        if (instance.hidden) continue;
         // Distance cull using world bounding box - WMO origins can be far from
         // their geometry, so point-based culling misses large buildings.
         glm::vec3 closest = glm::clamp(shadowCenter, instance.worldBoundsMin, instance.worldBoundsMax);
@@ -1983,20 +2291,21 @@ void WMORenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceM
         if (modelIt == loadedModels.end()) continue;
         const ModelData& model = modelIt->second;
 
-        // A building does not sway, so the sway slot stays zero.
-        ShadowPush push{.lightSpaceModel = lightSpaceMatrix * instance.modelMatrix};
-        vkCmdPushConstants(cmd, shadowPipelineLayout_, kSharedShadowPushStages,
+        // A building does not move, so the unused slots stay zero; flags x/y
+        // (sample, alpha-test) are set for the alpha-keyed batches only.
+        ShadowPush push{.lightSpaceModel = lightSpaceMatrix * instance.drawMatrix()};
+        vkCmdPushConstants(cmd, shadowPipelineLayout_,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,  // as the layout declares
                            0, sizeof(ShadowPush), &push);
+        ShadowPush cutPush = push;
+        cutPush.flags = glm::ivec4(1, 1, 0, 0);
 
         for (size_t gi = 0; gi < model.groups.size(); ++gi) {
             const auto& group = model.groups[gi];
             if (group.vertexBuffer == VK_NULL_HANDLE || group.indexBuffer == VK_NULL_HANDLE) continue;
 
             // Skip antiportal geometry
-            if (group.groupFlags & 0x4000000) continue;
-
-            // Skip LOD groups in shadow pass (they overlap real geometry)
-            if (group.isLOD) continue;
+            if ((group.groupFlags & 0x4000000) || group.neverReached || group.farShell) continue;
 
             // Per-group AABB cull against shadow frustum
             if (gi < instance.worldGroupBounds.size()) {
@@ -2004,16 +2313,67 @@ void WMORenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceM
                 glm::vec3 gClosest = glm::clamp(shadowCenter, gMin, gMax);
                 glm::vec3 gDiff = gClosest - shadowCenter;
                 if (glm::dot(gDiff, gDiff) > wmoCullRadiusSq) continue;
+                // And on the cascade's tile at all (light_space_cull.hpp):
+                // the distance above has a 180-yard floor, so without this
+                // the near cascade drew every building group within 180
+                // yards, all but the closest off its few dozen yards of tile.
+                // By the group's own box, which is its vertices'; the model's
+                // root box is the file's and not trusted for this.
+                if (!boxInLightTile(lightSpaceMatrix, gMin, gMax)) continue;
             }
 
             VkDeviceSize offset = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &group.vertexBuffer, &offset);
             vkCmdBindIndexBuffer(cmd, group.indexBuffer, 0, VK_INDEX_TYPE_UINT16);
 
+            bool anyCut = false;
             for (const auto& mb : group.mergedBatches) {
+                // A blended layer - glass, a light card, a water sheet - is
+                // not opaque and casts nothing, as the M2 shadow pass and the
+                // ray-traced scene (registerRtModel, blend >= 2) have it. Drawn
+                // here, a window or a pane of light threw a solid shadow.
+                if (mb.isTransparent) continue;
+                if (mb.alphaTest && mb.texture && shadowAlphaPipeline_) {
+                    anyCut = true;
+                    continue;
+                }
+                if (bound != shadowPipeline_) {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
+                    bound = shadowPipeline_;
+                }
                 for (const auto& dr : mb.draws) {
                     vkCmdDrawIndexed(cmd, dr.indexCount, 1, dr.firstIndex, 0, 0);
                 }
+            }
+            // An alpha-keyed batch (MOMT blend 1) casts its cut-out, not its
+            // quad, as the M2 pass's foliage and the ray-traced scene's
+            // cutouts do: alpha-tested against its own texture in shadow.frag.
+            if (anyCut) {
+                for (const auto& mb : group.mergedBatches) {
+                    if (mb.isTransparent || !mb.alphaTest || !mb.texture) continue;
+                    // Its texture not there yet: no shadow for now, rather
+                    // than the solid quad.
+                    VkDescriptorSet texSet = shadowTexSet(mb.texture);
+                    if (texSet == VK_NULL_HANDLE) continue;
+                    if (bound != shadowAlphaPipeline_) {
+                        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowAlphaPipeline_);
+                        bound = shadowAlphaPipeline_;
+                    }
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
+                        0, 1, &texSet, 0, nullptr);
+                    vkCmdPushConstants(cmd, shadowPipelineLayout_,
+                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       0, sizeof(ShadowPush), &cutPush);
+                    for (const auto& dr : mb.draws) {
+                        vkCmdDrawIndexed(cmd, dr.indexCount, 1, dr.firstIndex, 0, 0);
+                    }
+                }
+                // Back to the shadow set and the plain push for what follows.
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
+                    0, 1, &shadowParams_.set, 0, nullptr);
+                vkCmdPushConstants(cmd, shadowPipelineLayout_,
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                   0, sizeof(ShadowPush), &push);
             }
         }
     }
@@ -2030,7 +2390,8 @@ uint32_t WMORenderer::getTotalTriangleCount() const {
     return total;
 }
 
-bool WMORenderer::createGroupResources(const pipeline::WMOGroup& group, GroupResources& resources, uint32_t groupFlags) {
+bool WMORenderer::createGroupResources(const pipeline::WMOGroup& group, GroupResources& resources, uint32_t groupFlags,
+                                       uint32_t mohdFlags) {
     if (group.vertices.empty() || group.indices.empty()) {
         return false;
     }
@@ -2045,13 +2406,22 @@ bool WMORenderer::createGroupResources(const pipeline::WMOGroup& group, GroupRes
     std::vector<WMOVertex> vertices;
     vertices.reserve(group.vertices.size());
 
-    for (const auto& v : group.vertices) {
+    // The vertex colours as the client uploads them: the client runs the
+    // client's code over a group's MOCV unless MOHD flag 0x8 is set - the
+    // transition batches' vertices halved with their alpha kept, which blends
+    // those batches' two passes, the rest brightened by their alpha, halved and
+    // made opaque.
+    const std::vector<glm::vec4> colors = pipeline::wmo_doodad_light::loadedVertexColors(group, mohdFlags);
+    for (size_t i = 0; i < group.vertices.size(); ++i) {
+        const auto& v = group.vertices[i];
         WMOVertex vd;
         vd.position = v.position;
         vd.normal = v.normal;
         vd.texCoord = v.texCoord;
-        vd.color = v.color;
+        vd.color = colors[i];
         vd.tangent = glm::vec4(0.0f);
+        vd.texCoord2 = v.texCoord2;
+        vd.color2 = v.color2;
         vertices.push_back(vd);
     }
 
@@ -2132,16 +2502,31 @@ bool WMORenderer::createGroupResources(const pipeline::WMOGroup& group, GroupRes
     // Use MOPY per-triangle flags to exclude detail/decorative geometry (flag 0x04)
     // from collision - these are things like gears, railings, etc.
     resources.collisionVertices.reserve(group.vertices.size());
+    resources.collisionNormals.reserve(group.vertices.size());
+    resources.collisionUVs.reserve(group.vertices.size());
     for (const auto& v : group.vertices) {
         resources.collisionVertices.push_back(v.position);
+        resources.collisionNormals.push_back(v.normal);
+        resources.collisionUVs.push_back(v.texCoord);
+    }
+    // An interior group with vertex colours (MOGP 0x4) keeps them for the light
+    // of whoever stands on it, as the client has them once loaded - the same
+    // colours it draws.
+    if (!(groupFlags & pipeline::wmo_doodad_light::kOutsideGroupFlags) && (groupFlags & 0x4u)) {
+        resources.collisionColors.reserve(colors.size());
+        for (const glm::vec4& c : colors) {
+            resources.collisionColors.push_back(glm::u8vec4(glm::round(c * 255.0f)));
+        }
     }
     if (!group.triFlags.empty()) {
         // Store all triangles but tag each with MOPY flags for collision filtering
         resources.collisionIndices = group.indices;
         size_t numTris = group.indices.size() / 3;
         resources.triMopyFlags.resize(numTris, 0);
+        resources.triMaterials.resize(numTris, 0xFF);
         for (size_t t = 0; t < numTris; t++) {
             resources.triMopyFlags[t] = (t < group.triFlags.size()) ? group.triFlags[t] : 0;
+            if (t < group.triMaterials.size()) resources.triMaterials[t] = group.triMaterials[t];
         }
     } else {
         resources.collisionIndices = group.indices;
@@ -2197,26 +2582,140 @@ bool WMORenderer::createGroupResources(const pipeline::WMOGroup& group, GroupRes
 
     // Create batches
     if (!group.batches.empty()) {
-        for (const auto& batch : group.batches) {
+        for (size_t bi = 0; bi < group.batches.size(); ++bi) {
+            const auto& batch = group.batches[bi];
             GroupResources::Batch resBatch;
             resBatch.startIndex = batch.startIndex;
             resBatch.indexCount = batch.indexCount;
             resBatch.materialId = batch.materialId;
+            // The client draws batch i as a transition batch while i is below
+            // MOGP's first count.
+            resBatch.transition = bi < group.transBatchCount;
+            resBatch.interior = !resBatch.transition &&
+                                bi < static_cast<size_t>(group.transBatchCount) + group.intBatchCount;
             resources.batches.push_back(resBatch);
         }
-    } else {
-        // No batches defined - render entire group as one batch
-        GroupResources::Batch batch;
-        batch.startIndex = 0;
-        batch.indexCount = resources.indexCount;
-        batch.materialId = 0;
-        resources.batches.push_back(batch);
     }
 
     return true;
 }
 
 // renderGroup removed - draw calls are inlined in render()
+
+void WMORenderer::processNormalMapBackfill() {
+    if (!vkCtx_ || !assetManager) return;
+    using namespace std::chrono_literals;
+
+    // Finished maps: an upload each, two a frame at most.
+    std::unordered_map<VkTexture*, const TextureCacheEntry*> filled;
+    int uploads = 0;
+    for (auto it = normalMapJobs_.begin(); it != normalMapJobs_.end();) {
+        if (uploads >= 2 || frameGpuLedger().overUploadCap() ||
+            it->result.wait_for(0s) != std::future_status::ready) {
+            ++it;
+            continue;
+        }
+        NormalMapJobResult res = it->result.get();
+        const std::string key = std::move(it->key);
+        const uint64_t epoch = it->epoch;
+        it = normalMapJobs_.erase(it);
+        if (epoch != textureCacheEpoch_) continue;
+        auto ce = textureCache.find(key);
+        if (ce == textureCache.end() || !ce->second.texture || ce->second.normalHeightMap) continue;
+        if (!res.pixels.isValid()) continue;
+        auto tex = std::make_unique<VkTexture>();
+        vkCtx_->beginUploadBatch();
+        const bool uploaded = tex->upload(*vkCtx_, res.pixels.data.data(),
+                                          static_cast<uint32_t>(res.pixels.width),
+                                          static_cast<uint32_t>(res.pixels.height),
+                                          VK_FORMAT_R8G8B8A8_UNORM, true);
+        vkCtx_->endUploadBatch();
+        if (!uploaded) continue;
+        tex->createSampler(vkCtx_->getDevice(), VK_FILTER_LINEAR, VK_FILTER_LINEAR,
+                           VK_SAMPLER_ADDRESS_MODE_REPEAT);
+        ++uploads;
+        auto& entry = ce->second;
+        textureCacheBytes_ += entry.approxBytes;  // the map doubles it, as at load
+        entry.approxBytes *= 2;
+        entry.normalHeightMap = std::move(tex);
+        filled[entry.texture.get()] = &entry;
+        ++normalMapBackfilled_;
+    }
+    if (normalMapBackfilled_ != 0 && normalMapJobs_.empty() && !normalMapBackfillScan_) {
+        core::Logger::getInstance().warning("WMO normal maps: made ", normalMapBackfilled_,
+                                            " for textures cached without one");
+        normalMapBackfilled_ = 0;
+    }
+
+    // Every batch drawn with those textures takes its map: a new set, as the
+    // old one may still be bound by a frame in flight.
+    if (!filled.empty()) {
+        VkDevice device = vkCtx_->getDevice();
+        std::vector<VkDescriptorSet> retired;
+        // The models still being built as well: a batch made before its
+        // texture's map arrived is in one of them.
+        std::vector<ModelData*> models;
+        for (auto& [modelId, model] : loadedModels) models.push_back(&model);
+        for (auto& [modelId, model] : loadingModels_) models.push_back(&model);
+        for (ModelData* model : models) {
+            for (auto& group : model->groups) {
+                for (auto& mb : group.mergedBatches) {
+                    if (mb.normalHeightMap || !mb.hasTexture) continue;
+                    auto f = filled.find(mb.texture);
+                    if (f == filled.end()) continue;
+                    mb.normalHeightMap = f->second->normalHeightMap.get();
+                    VkDescriptorSet fresh = allocateMaterialSet();
+                    if (!fresh) continue;
+                    if (!writeMaterialSet(fresh, mb)) {
+                        vkFreeDescriptorSets(device, materialDescPool_, 1, &fresh);
+                        continue;
+                    }
+                    if (mb.materialSet) retired.push_back(mb.materialSet);
+                    mb.materialSet = fresh;
+                }
+            }
+        }
+        if (!retired.empty()) {
+            VkDescriptorPool pool = materialDescPool_;
+            vkCtx_->deferAfterAllFrameFences([device, pool, retired = std::move(retired)]() {
+                vkFreeDescriptorSets(device, pool, static_cast<uint32_t>(retired.size()),
+                                     retired.data());
+            });
+        }
+    }
+
+    // New work, while the setting wants maps. Two at a time on their own
+    // threads: the decode and the Sobel pass are what the render thread
+    // could not afford, and the terrain workers do the same for the textures
+    // they prepare.
+    if (!normalMappingEnabled_ || !normalMapBackfillScan_) return;
+    constexpr size_t kMaxJobs = 2;
+    if (normalMapJobs_.size() >= kMaxJobs) return;
+    bool more = false;
+    for (auto& [key, entry] : textureCache) {
+        if (entry.normalMapTried || entry.normalHeightMap || !entry.texture) continue;
+        if (normalMapJobs_.size() >= kMaxJobs) { more = true; break; }
+        entry.normalMapTried = true;
+        pipeline::AssetManager* am = assetManager;
+        NormalMapJob job;
+        job.key = key;
+        job.epoch = textureCacheEpoch_;
+        job.result = std::async(std::launch::async, [am, key]() {
+            NormalMapJobResult r;
+            pipeline::BLPImage blp = am->loadTexture(key, true);
+            if (!blp.isValid()) return r;
+            const std::vector<uint8_t> decoded =
+                blp.isBlockCompressed() ? pipeline::BLPLoader::decodeBaseLevel(blp) : blp.data;
+            if (decoded.empty()) return r;
+            r.pixels = generateNormalMapPixels(decoded.data(),
+                                               static_cast<uint32_t>(blp.width),
+                                               static_cast<uint32_t>(blp.height));
+            return r;
+        });
+        normalMapJobs_.push_back(std::move(job));
+    }
+    normalMapBackfillScan_ = more;
+}
 
 void WMORenderer::destroyGroupGPU(GroupResources& group, bool defer) {
     if (!vkCtx_) return;
@@ -2268,6 +2767,65 @@ void WMORenderer::destroyGroupGPU(GroupResources& group, bool defer) {
             }
         });
     }
+}
+
+// The four material bindings of a batch: its texture, its UBO, its normal and
+// height map (the flat one while it has none) and its second texture.
+//
+// Valid, not merely non-null. descriptorInfo() returns the texture's handles as
+// they are, so one whose upload or view creation failed writes VK_NULL_HANDLE
+// into a live descriptor and declares SHADER_READ_ONLY_OPTIMAL over it -
+// undefined behaviour that reaches an NVIDIA driver as a lost device. See #123.
+bool WMORenderer::writeMaterialSet(VkDescriptorSet set, const GroupResources::MergedBatch& mb) {
+    const auto pick = [](VkTexture* wanted, VkTexture* fallback) -> VkTexture* {
+        if (wanted && wanted->isValid()) return wanted;
+        return (fallback && fallback->isValid()) ? fallback : nullptr;
+    };
+    VkTexture* texToUse = pick(mb.texture, whiteTexture_.get());
+    VkTexture* nhMap = pick(mb.normalHeightMap, flatNormalTexture_.get());
+    VkTexture* envMap = pick(mb.envTexture, whiteTexture_.get());
+    if (!set || !texToUse || !nhMap || !envMap) return false;
+    VkDescriptorImageInfo imgInfo = texToUse->descriptorInfo();
+
+    VkDescriptorBufferInfo bufInfo{};
+    bufInfo.buffer = mb.materialUBO;
+    bufInfo.offset = 0;
+    bufInfo.range = sizeof(WMOMaterialUBO);
+
+    VkDescriptorImageInfo nhImgInfo = nhMap->descriptorInfo();
+    VkDescriptorImageInfo envImgInfo = envMap->descriptorInfo();
+
+    VkWriteDescriptorSet writes[4] = {};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = set;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].descriptorCount = 1;
+    writes[0].pImageInfo = &imgInfo;
+
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = set;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[1].descriptorCount = 1;
+    writes[1].pBufferInfo = &bufInfo;
+
+    writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[2].dstSet = set;
+    writes[2].dstBinding = 2;
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[2].descriptorCount = 1;
+    writes[2].pImageInfo = &nhImgInfo;
+
+    writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[3].dstSet = set;
+    writes[3].dstBinding = 3;
+    writes[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[3].descriptorCount = 1;
+    writes[3].pImageInfo = &envImgInfo;
+
+    vkUpdateDescriptorSets(vkCtx_->getDevice(), 4, writes, 0, nullptr);
+    return true;
 }
 
 VkDescriptorSet WMORenderer::allocateMaterialSet() {
@@ -2449,10 +3007,12 @@ void WMORenderer::getVisibleGroupsViaPortals(const ModelData& model,
     // start then hides the whole city. Portal traversal below only decides
     // interior-only groups; streets and facades always draw (distance culling
     // still bounds them).
-    for (size_t gi = 0; gi < model.groups.size(); ++gi) {
+    const auto isExterior = [&](size_t gi) {
         const uint32_t f = model.groups[gi].groupFlags;
-        if (!(f & WMO_GROUP_FLAG_INDOOR) || (f & WMO_GROUP_FLAG_OUTDOOR))
-            outVisibleGroups.insert(static_cast<uint32_t>(gi));
+        return !(f & WMO_GROUP_FLAG_INDOOR) || (f & WMO_GROUP_FLAG_OUTDOOR);
+    };
+    for (size_t gi = 0; gi < model.groups.size(); ++gi) {
+        if (isExterior(gi)) outVisibleGroups.insert(static_cast<uint32_t>(gi));
     }
 
     // BFS through portals from both viewpoints' groups plus every always-visible
@@ -2528,13 +3088,13 @@ void WMORenderer::WMOInstance::updateModelMatrix() {
     invModelMatrix = glm::inverse(modelMatrix);
 }
 
-pipeline::BLPImage WMORenderer::generateNormalHeightMapPixels(
-        const uint8_t* pixels, uint32_t width, uint32_t height, float& outVariance) {
+pipeline::BLPImage WMORenderer::generateNormalMapPixels(
+        const uint8_t* pixels, uint32_t width, uint32_t height) {
     pipeline::BLPImage result;
     // Two, where the character renderer asks for five: stone and wood at the
     // distance a wall is seen from, which a stronger gradient only roughens.
-    std::vector<uint8_t> output = rendering::generateNormalHeightMap(
-        pixels, width, height, /*strength=*/2.0f, outVariance);
+    std::vector<uint8_t> output = rendering::generateNormalMap(
+        pixels, width, height, /*strength=*/2.0f);
     if (output.empty()) return result;
     result.width = static_cast<int>(width);
     result.height = static_cast<int>(height);
@@ -2543,10 +3103,10 @@ pipeline::BLPImage WMORenderer::generateNormalHeightMapPixels(
     return result;
 }
 
-std::unique_ptr<VkTexture> WMORenderer::generateNormalHeightMap(
-        const uint8_t* pixels, uint32_t width, uint32_t height, float& outVariance) {
+std::unique_ptr<VkTexture> WMORenderer::generateNormalMap(
+        const uint8_t* pixels, uint32_t width, uint32_t height) {
     if (!vkCtx_) return nullptr;
-    auto normalPixels = generateNormalHeightMapPixels(pixels, width, height, outVariance);
+    auto normalPixels = generateNormalMapPixels(pixels, width, height);
     if (!normalPixels.isValid()) return nullptr;
 
     // Upload the CPU-generated pixels to the GPU with mipmaps.
@@ -2718,12 +3278,11 @@ VkTexture* WMORenderer::loadTexture(const std::string& path) {
     texture->createSampler(vkCtx_->getDevice(), VK_FILTER_LINEAR, VK_FILTER_LINEAR,
                             VK_SAMPLER_ADDRESS_MODE_REPEAT);
 
-    // Prefer normal/height pixels generated by terrain workers. This preserves
-    // advanced materials without running the Sobel/blur pass on the render
+    // Prefer normal map pixels generated by terrain workers. This preserves
+    // advanced materials without running the Sobel pass on the render
     // thread. Non-streamed loads retain the synchronous fallback.
-    float nhVariance = 0.0f;
     std::unique_ptr<VkTexture> nhMap;
-    if (normalMappingEnabled_ || pomEnabled_) {
+    if (normalMappingEnabled_) {
         if (predecodedNormalMapCache_ && !resolvedKey.empty()) {
             auto normalIt = predecodedNormalMapCache_->find(resolvedKey);
             if (normalIt != predecodedNormalMapCache_->end()) {
@@ -2737,13 +3296,6 @@ VkTexture* WMORenderer::loadTexture(const std::string& path) {
                     uploaded->createSampler(vkCtx_->getDevice(), VK_FILTER_LINEAR, VK_FILTER_LINEAR,
                                             VK_SAMPLER_ADDRESS_MODE_REPEAT);
                     nhMap = std::move(uploaded);
-                    if (predecodedNormalMapVariances_) {
-                        auto varianceIt = predecodedNormalMapVariances_->find(resolvedKey);
-                        if (varianceIt != predecodedNormalMapVariances_->end()) {
-                            nhVariance = varianceIt->second;
-                            predecodedNormalMapVariances_->erase(varianceIt);
-                        }
-                    }
                 }
                 predecodedNormalMapCache_->erase(normalIt);
             }
@@ -2756,8 +3308,7 @@ VkTexture* WMORenderer::loadTexture(const std::string& path) {
                 blp.isBlockCompressed() ? pipeline::BLPLoader::decodeBaseLevel(blp)
                                         : blp.data;
             if (!decoded.empty()) {
-                nhMap = generateNormalHeightMap(decoded.data(), blp.width, blp.height,
-                                                nhVariance);
+                nhMap = generateNormalMap(decoded.data(), blp.width, blp.height);
             }
         }
         if (nhMap) {
@@ -2772,7 +3323,11 @@ VkTexture* WMORenderer::loadTexture(const std::string& path) {
     e.lastUse = ++textureCacheCounter_;
     e.texture = std::move(texture);
     e.normalHeightMap = std::move(nhMap);
-    e.heightMapVariance = nhVariance;
+    // None made here - the setting was off, or streaming deferred it and the
+    // worker had not prepared this one: processNormalMapBackfill makes it.
+    e.normalMapTried = e.normalHeightMap != nullptr;
+    if (!e.normalMapTried) normalMapBackfillScan_ = true;
+    e.alphaChannel = blp.alphaDepth != 0;
     textureCacheBytes_ += e.approxBytes;
     if (!resolvedKey.empty()) {
         textureCache[resolvedKey] = std::move(e);
@@ -2843,6 +3398,61 @@ static bool trianglesAlongRay(const Group& group, const glm::vec3& localOrigin,
     return true;
 }
 
+std::array<WMORenderer::FaceBelow, 2>
+WMORenderer::facesBelowCamera(const glm::vec3& cameraPos, const std::optional<float>& ground) const {
+    // A mile down, or to the ground if that comes first.
+    float reach = 1760.0f;
+    if (ground && *ground < cameraPos.z) reach = std::min(reach, cameraPos.z - *ground);
+    std::array<FaceBelow, 2> below;  // the building, the transport
+    walkTrianglesAlong(cameraPos, cameraPos.z - reach, kFloorGroupSkip, [](uint8_t) { return true; },
+                       [&](const WMOInstance& instance, const ModelData& model, const GroupResources& group, uint32_t,
+                           uint8_t, float dist, const glm::vec3&) {
+                           if (instance.hidden) return;
+                           FaceBelow& b = below[instance.isTransport ? 1 : 0];
+                           if (!b.instance || dist < b.distance) b = {&instance, &model, group.groupIndex, dist};
+                       });
+    return below;
+}
+
+std::optional<WMORenderer::GroupRef> WMORenderer::cameraGroupAt(const glm::vec3& cameraPos,
+                                                                const std::optional<float>& ground) const {
+    for (const FaceBelow& b : facesBelowCamera(cameraPos, ground)) {
+        if (!b.instance) continue;
+        const glm::vec3 eye(b.instance->invModelMatrix * glm::vec4(cameraPos, 1.0f));
+        const auto groups = wmo_portal_walk::cameraGroups(b.model->portalWalk(), eye, b.group, b.distance);
+        if (!groups.empty()) return GroupRef{b.instance->id, groups.front()};
+    }
+    return std::nullopt;
+}
+
+uint32_t WMORenderer::filledLiquidType(const GroupRef& ref) const {
+    const auto at = instanceIndexById.find(ref.instanceId);
+    if (at == instanceIndexById.end() || at->second >= instances.size()) return 0;
+    const auto it = loadedModels.find(instances[at->second].modelId);
+    if (it == loadedModels.end() || ref.group >= it->second.filledLiquid.size()) return 0;
+    return it->second.filledLiquid[ref.group];
+}
+
+std::vector<WMORenderer::CameraRoom> WMORenderer::cameraRooms(const glm::vec3& cameraPos,
+                                                             const glm::mat4& viewProj) const {
+    std::vector<CameraRoom> out;
+    for (const FaceBelow& b : facesBelowCamera(cameraPos, cameraGround_)) {
+        if (!b.instance || b.model->portalRefs.empty()) continue;
+        const wmo_portal_walk::Building building = b.model->portalWalk();
+        const glm::vec3 eye(b.instance->invModelMatrix * glm::vec4(cameraPos, 1.0f));
+        CameraRoom room;
+        room.groups = wmo_portal_walk::cameraGroups(building, eye, b.group, b.distance);
+        if (room.groups.empty()) continue;
+        room.instance = static_cast<size_t>(b.instance - instances.data());
+        room.outside = wmo_portal_walk::outsideRect(building, room.groups, eye, viewProj * b.instance->modelMatrix);
+        if (room.outside) {
+            room.outsideFrustum.extractFromMatrix(wmo_portal_walk::throughRect(*room.outside, viewProj));
+        }
+        out.push_back(std::move(room));
+    }
+    return out;
+}
+
 static bool rayIntersectsAABB(const glm::vec3& origin, const glm::vec3& dir,
                                const glm::vec3& bmin, const glm::vec3& bmax) {
     float tmin = -1e30f, tmax = 1e30f;
@@ -2888,49 +3498,8 @@ static void transformAABB(const glm::mat4& modelMatrix,
     }
 }
 
-// Closest point on triangle (from Real-Time Collision Detection).
-static glm::vec3 closestPointOnTriangle(const glm::vec3& p, const glm::vec3& a,
-                                        const glm::vec3& b, const glm::vec3& c) {
-    glm::vec3 ab = b - a;
-    glm::vec3 ac = c - a;
-    glm::vec3 ap = p - a;
-    float d1 = glm::dot(ab, ap);
-    float d2 = glm::dot(ac, ap);
-    if (d1 <= 0.0f && d2 <= 0.0f) return a;
-
-    glm::vec3 bp = p - b;
-    float d3 = glm::dot(ab, bp);
-    float d4 = glm::dot(ac, bp);
-    if (d3 >= 0.0f && d4 <= d3) return b;
-
-    float vc = d1 * d4 - d3 * d2;
-    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
-        float v = d1 / (d1 - d3);
-        return a + v * ab;
-    }
-
-    glm::vec3 cp = p - c;
-    float d5 = glm::dot(ab, cp);
-    float d6 = glm::dot(ac, cp);
-    if (d6 >= 0.0f && d5 <= d6) return c;
-
-    float vb = d5 * d2 - d1 * d6;
-    if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
-        float w = d2 / (d2 - d6);
-        return a + w * ac;
-    }
-
-    float va = d3 * d6 - d5 * d4;
-    if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
-        float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return b + w * (c - b);
-    }
-
-    float denom = 1.0f / (va + vb + vc);
-    float v = vb * denom;
-    float w = vc * denom;
-    return a + ab * v + ac * w;
-}
+// closestPointOnTriangle: rendering/collision_geometry.hpp, shared with the
+// doodad renderer.
 
 // ---- Per-group 2D collision grid ----
 
@@ -2938,6 +3507,8 @@ void WMORenderer::GroupResources::buildCollisionGrid() {
     if (collisionVertices.empty() || collisionIndices.size() < 3) {
         gridCellsX = 0;
         gridCellsY = 0;
+        cellFloorTriangles.clear();
+        cellWallTriangles.clear();
         return;
     }
 
@@ -2953,9 +3524,8 @@ void WMORenderer::GroupResources::buildCollisionGrid() {
     if (gridCellsY > 64) gridCellsY = 64;
 
     size_t totalCells = static_cast<size_t>(gridCellsX) * static_cast<size_t>(gridCellsY);
-    cellTriangles.resize(totalCells);
-    cellFloorTriangles.resize(totalCells);
-    cellWallTriangles.resize(totalCells);
+    cellFloorTriangles.begin(totalCells);
+    cellWallTriangles.begin(totalCells);
 
     size_t numTriangles = collisionIndices.size() / 3;
     triBounds.resize(numTriangles);
@@ -2965,7 +3535,20 @@ void WMORenderer::GroupResources::buildCollisionGrid() {
     float invCellW = gridCellsX / std::max(0.01f, extentX);
     float invCellH = gridCellsY / std::max(0.01f, extentY);
 
-    for (size_t i = 0; i + 2 < collisionIndices.size(); i += 3) {
+    // Two passes: each triangle's bounds, normal and cell rectangle first,
+    // with how many triangles each cell gets, then the cells filled at their
+    // final size. Filled by push_back alone, the three arrays of up to 4096
+    // cells grew a reallocation at a time, and that was most of what
+    // finalizing a building cost the loading screen - half a second of
+    // Dalaran's entry. The cells hold the same triangles in the same order,
+    // now in one array per kind (CollisionCellLists).
+    struct TriCells {
+        int x0, y0, x1, y1;
+        bool floor;
+    };
+    std::vector<TriCells> triCells(numTriangles);
+    for (size_t t = 0; t < numTriangles; ++t) {
+        const size_t i = t * 3;
         const glm::vec3& v0 = collisionVertices[collisionIndices[i]];
         const glm::vec3& v1 = collisionVertices[collisionIndices[i + 1]];
         const glm::vec3& v2 = collisionVertices[collisionIndices[i + 2]];
@@ -2979,7 +3562,7 @@ void WMORenderer::GroupResources::buildCollisionGrid() {
         // Per-triangle Z bounds
         float triMinZ = std::min({v0.z, v1.z, v2.z});
         float triMaxZ = std::max({v0.z, v1.z, v2.z});
-        triBounds[i / 3] = { .minZ = triMinZ, .maxZ = triMaxZ };
+        triBounds[t] = { .minZ = triMinZ, .maxZ = triMaxZ };
 
         // Precompute and store unit normal
         glm::vec3 edge1 = v1 - v0;
@@ -2991,28 +3574,36 @@ void WMORenderer::GroupResources::buildCollisionGrid() {
         } else {
             normal = glm::vec3(0.0f, 0.0f, 1.0f);
         }
-        triNormals[i / 3] = normal;
+        triNormals[t] = normal;
 
         // Classify floor vs wall by normal; see kWallMaxAbsNormalZ.
-        float absNz = std::abs(normal.z);
-        bool isFloor = (absNz >= kWallMaxAbsNormalZ);
-        bool isWall = (absNz < kWallMaxAbsNormalZ);
-
-        int cellMinX = std::max(0, static_cast<int>((triMinX - gridOrigin.x) * invCellW));
-        int cellMinY = std::max(0, static_cast<int>((triMinY - gridOrigin.y) * invCellH));
-        int cellMaxX = std::min(gridCellsX - 1, static_cast<int>((triMaxX - gridOrigin.x) * invCellW));
-        int cellMaxY = std::min(gridCellsY - 1, static_cast<int>((triMaxY - gridOrigin.y) * invCellH));
-
-        uint32_t triIdx = static_cast<uint32_t>(i);
-        for (int cy = cellMinY; cy <= cellMaxY; ++cy) {
-            for (int cx = cellMinX; cx <= cellMaxX; ++cx) {
-                int cellIdx = cy * gridCellsX + cx;
-                cellTriangles[cellIdx].push_back(triIdx);
-                if (isFloor) cellFloorTriangles[cellIdx].push_back(triIdx);
-                if (isWall) cellWallTriangles[cellIdx].push_back(triIdx);
+        TriCells& c = triCells[t];
+        c.floor = std::abs(normal.z) >= kWallMaxAbsNormalZ;
+        c.x0 = std::max(0, static_cast<int>((triMinX - gridOrigin.x) * invCellW));
+        c.y0 = std::max(0, static_cast<int>((triMinY - gridOrigin.y) * invCellH));
+        c.x1 = std::min(gridCellsX - 1, static_cast<int>((triMaxX - gridOrigin.x) * invCellW));
+        c.y1 = std::min(gridCellsY - 1, static_cast<int>((triMaxY - gridOrigin.y) * invCellH));
+        CollisionCellLists& lists = c.floor ? cellFloorTriangles : cellWallTriangles;
+        for (int cy = c.y0; cy <= c.y1; ++cy) {
+            for (int cx = c.x0; cx <= c.x1; ++cx) {
+                lists.count(static_cast<size_t>(cy * gridCellsX + cx));
             }
         }
     }
+    cellFloorTriangles.allocate();
+    cellWallTriangles.allocate();
+    for (size_t t = 0; t < numTriangles; ++t) {
+        const TriCells& c = triCells[t];
+        const uint32_t triIdx = static_cast<uint32_t>(t * 3);
+        CollisionCellLists& lists = c.floor ? cellFloorTriangles : cellWallTriangles;
+        for (int cy = c.y0; cy <= c.y1; ++cy) {
+            for (int cx = c.x0; cx <= c.x1; ++cx) {
+                lists.add(static_cast<size_t>(cy * gridCellsX + cx), triIdx);
+            }
+        }
+    }
+    cellFloorTriangles.end();
+    cellWallTriangles.end();
 }
 /// The triangles of one cell array that a query box reaches.
 ///
@@ -3027,11 +3618,22 @@ void WMORenderer::GroupResources::buildCollisionGrid() {
 /// then reports an even number of crossings where there was one surface, which
 /// is how a solid wall reads as empty air.
 void WMORenderer::GroupResources::gatherCellTriangles(
-        const std::vector<std::vector<uint32_t>>& cells,
+        CellKind kind,
         float minX, float minY, float maxX, float maxY,
         std::vector<uint32_t>& out) const {
     out.clear();
-    if (gridCellsX == 0 || gridCellsY == 0 || cells.empty()) return;
+    if (gridCellsX == 0 || gridCellsY == 0 || cellFloorTriangles.cellCount() == 0) return;
+    // One cell's list of the kind asked for, in triangle order: both kinds
+    // merged for All, which is the one list a cell used to keep.
+    const auto visitCell = [&](size_t cell, auto&& visit) {
+        if (kind == CellKind::Floor) {
+            for (uint32_t tri : cellFloorTriangles.cell(cell)) visit(tri);
+        } else if (kind == CellKind::Wall) {
+            for (uint32_t tri : cellWallTriangles.cell(cell)) visit(tri);
+        } else {
+            forEachMerged(cellFloorTriangles.cell(cell), cellWallTriangles.cell(cell), visit);
+        }
+    };
 
     const auto range = cellRangeCovering(
         gridCellsX, gridCellsY,
@@ -3048,21 +3650,20 @@ void WMORenderer::GroupResources::gatherCellTriangles(
     if (multiCell && !triVisited.empty()) {
         for (int cy = range->minY; cy <= range->maxY; ++cy) {
             for (int cx = range->minX; cx <= range->maxX; ++cx) {
-                for (uint32_t tri : cells[cy * gridCellsX + cx]) {
+                visitCell(static_cast<size_t>(cy * gridCellsX + cx), [&](uint32_t tri) {
                     const uint32_t index = tri / 3;
                     if (!triVisited[index]) {
                         triVisited[index] = 1;
                         out.push_back(tri);
                     }
-                }
+                });
             }
         }
         for (uint32_t tri : out) triVisited[tri / 3] = 0;
     } else {
         for (int cy = range->minY; cy <= range->maxY; ++cy) {
             for (int cx = range->minX; cx <= range->maxX; ++cx) {
-                const auto& cell = cells[cy * gridCellsX + cx];
-                out.insert(out.end(), cell.begin(), cell.end());
+                visitCell(static_cast<size_t>(cy * gridCellsX + cx), [&](uint32_t tri) { out.push_back(tri); });
             }
         }
     }
@@ -3071,22 +3672,155 @@ void WMORenderer::GroupResources::gatherCellTriangles(
 void WMORenderer::GroupResources::getTrianglesInRange(
         float minX, float minY, float maxX, float maxY,
         std::vector<uint32_t>& out) const {
-    gatherCellTriangles(cellTriangles, minX, minY, maxX, maxY, out);
+    gatherCellTriangles(CellKind::All, minX, minY, maxX, maxY, out);
 }
 
 void WMORenderer::GroupResources::getFloorTrianglesInRange(
         float minX, float minY, float maxX, float maxY,
         std::vector<uint32_t>& out) const {
-    gatherCellTriangles(cellFloorTriangles, minX, minY, maxX, maxY, out);
+    gatherCellTriangles(CellKind::Floor, minX, minY, maxX, maxY, out);
 }
 
 void WMORenderer::GroupResources::getWallTrianglesInRange(
         float minX, float minY, float maxX, float maxY,
         std::vector<uint32_t>& out) const {
-    gatherCellTriangles(cellWallTriangles, minX, minY, maxX, maxY, out);
+    gatherCellTriangles(CellKind::Wall, minX, minY, maxX, maxY, out);
 }
 
-std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ, float* outNormalZ, float referenceZ) const {
+void WMORenderer::gatherBlobShadowGround(const glm::vec3& boxMin, const glm::vec3& boxMax,
+                                         std::vector<glm::vec3>& out) const {
+    std::vector<size_t> candidates;
+    gatherCandidates(boxMin, boxMax, candidates);
+    std::vector<uint32_t> tris;
+    for (size_t idx : candidates) {
+        const auto& instance = instances[idx];
+        // Every map object the client walks: the map's buildings and a game
+        // object's WMO alike - doors and transports are map objects too, shown
+        // and hidden by the game object. Only a hidden one (+0xc 0x20) is
+        // passed over.
+        if (instance.hidden) continue;
+        if (boxMax.x < instance.worldBoundsMin.x || boxMin.x > instance.worldBoundsMax.x ||
+            boxMax.y < instance.worldBoundsMin.y || boxMin.y > instance.worldBoundsMax.y ||
+            boxMax.z < instance.worldBoundsMin.z || boxMin.z > instance.worldBoundsMax.z) {
+            continue;
+        }
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end()) continue;
+        const ModelData& model = it->second;
+
+        glm::vec2 lo(std::numeric_limits<float>::max()), hi(std::numeric_limits<float>::lowest());
+        for (int c = 0; c < 8; ++c) {
+            const glm::vec3 corner((c & 1) ? boxMax.x : boxMin.x, (c & 2) ? boxMax.y : boxMin.y,
+                                   (c & 4) ? boxMax.z : boxMin.z);
+            const glm::vec3 local(instance.invModelMatrix * glm::vec4(corner, 1.0f));
+            lo = glm::min(lo, glm::vec2(local));
+            hi = glm::max(hi, glm::vec2(local));
+        }
+        for (size_t gi = 0; gi < model.groups.size(); ++gi) {
+            // A group whose box meets the query's.
+            if (gi < instance.worldGroupBounds.size()) {
+                const auto& [gMin, gMax] = instance.worldGroupBounds[gi];
+                if (boxMax.x < gMin.x || boxMin.x > gMax.x || boxMax.y < gMin.y ||
+                    boxMin.y > gMax.y || boxMax.z < gMin.z || boxMin.z > gMax.z) {
+                    continue;
+                }
+            }
+            const auto& group = model.groups[gi];
+            const auto& verts = group.collisionVertices;
+            const auto& indices = group.collisionIndices;
+            group.getTrianglesInRange(lo.x, lo.y, hi.x, hi.y, tris);
+            for (uint32_t triStart : tris) {
+                if (triStart + 2 >= indices.size()) continue;
+                // The mask the client makes for these flags is 0x88, and the
+                // client keeps a triangle none of whose MOPY flags it shares:
+                // 0x80 marks one already taken, 0x08 is left out.
+                const uint32_t tri = triStart / 3;
+                if (tri < group.triMopyFlags.size() && (group.triMopyFlags[tri] & 0x08) != 0) continue;
+                const glm::vec3& a = verts[indices[triStart]];
+                const glm::vec3& b = verts[indices[triStart + 1]];
+                const glm::vec3& c = verts[indices[triStart + 2]];
+                if (!blob_shadow::facesUp(instance.modelMatrix, a, b, c)) continue;
+                const glm::vec3 wa(instance.modelMatrix * glm::vec4(a, 1.0f));
+                const glm::vec3 wb(instance.modelMatrix * glm::vec4(b, 1.0f));
+                const glm::vec3 wc(instance.modelMatrix * glm::vec4(c, 1.0f));
+                const glm::vec3 tMin = glm::min(wa, glm::min(wb, wc));
+                const glm::vec3 tMax = glm::max(wa, glm::max(wb, wc));
+                if (glm::any(glm::lessThan(tMax, boxMin)) || glm::any(glm::greaterThan(tMin, boxMax))) continue;
+                out.push_back(wa);
+                out.push_back(wb);
+                out.push_back(wc);
+            }
+        }
+    }
+}
+
+void WMORenderer::gatherCollisionFacets(const glm::vec3& boxMin, const glm::vec3& boxMax,
+                                        std::vector<collision::Facet>& out) const {
+    // The client stops taking faces at 0x2000 a query.
+    constexpr size_t kMaxFaces = 0x2000;
+    const size_t first = out.size();
+    std::vector<size_t> candidates;
+    gatherCandidates(boxMin, boxMax, candidates);
+    std::vector<uint32_t> tris;
+    for (size_t idx : candidates) {
+        const auto& instance = instances[idx];
+        // A hidden map object (a game object's, +0xc 0x20) is not there.
+        if (instance.hidden) continue;
+        if (boxMax.x < instance.worldBoundsMin.x || boxMin.x > instance.worldBoundsMax.x ||
+            boxMax.y < instance.worldBoundsMin.y || boxMin.y > instance.worldBoundsMax.y ||
+            boxMax.z < instance.worldBoundsMin.z || boxMin.z > instance.worldBoundsMax.z) {
+            continue;
+        }
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end()) continue;
+        const ModelData& model = it->second;
+
+        glm::vec2 lo(std::numeric_limits<float>::max()), hi(std::numeric_limits<float>::lowest());
+        for (int c = 0; c < 8; ++c) {
+            const glm::vec3 corner((c & 1) ? boxMax.x : boxMin.x, (c & 2) ? boxMax.y : boxMin.y,
+                                   (c & 4) ? boxMax.z : boxMin.z);
+            const glm::vec3 local(instance.invModelMatrix * glm::vec4(corner, 1.0f));
+            lo = glm::min(lo, glm::vec2(local));
+            hi = glm::max(hi, glm::vec2(local));
+        }
+        for (size_t gi = 0; gi < model.groups.size(); ++gi) {
+            if (gi < instance.worldGroupBounds.size()) {
+                const auto& [gMin, gMax] = instance.worldGroupBounds[gi];
+                if (boxMax.x < gMin.x || boxMin.x > gMax.x || boxMax.y < gMin.y ||
+                    boxMin.y > gMax.y || boxMax.z < gMin.z || boxMin.z > gMax.z) {
+                    continue;
+                }
+            }
+            const auto& group = model.groups[gi];
+            if (!collision::groupCollides(group.groupFlags)) continue;
+            const auto& verts = group.collisionVertices;
+            const auto& indices = group.collisionIndices;
+            group.getTrianglesInRange(lo.x, lo.y, hi.x, hi.y, tris);
+            for (uint32_t triStart : tris) {
+                if (triStart + 2 >= indices.size()) continue;
+                const uint32_t tri = triStart / 3;
+                if (tri < group.triMopyFlags.size() &&
+                    !collision::buildingFaceCollides(group.triMopyFlags[tri])) {
+                    continue;
+                }
+                const glm::vec3 wa(instance.modelMatrix * glm::vec4(verts[indices[triStart]], 1.0f));
+                const glm::vec3 wb(instance.modelMatrix * glm::vec4(verts[indices[triStart + 1]], 1.0f));
+                const glm::vec3 wc(instance.modelMatrix * glm::vec4(verts[indices[triStart + 2]], 1.0f));
+                const size_t before = out.size();
+                collision::appendBuildingTriangle(wa, wb, wc, boxMin, boxMax, out);
+                if (out.size() > before) {
+                    out.back().kind = collision::Facet::Kind::Building;
+                    out.back().owner = (model.wmoId << 12) | (group.groupIndex & 0xfffu);
+                    out.back().mopy = tri < group.triMopyFlags.size() ? group.triMopyFlags[tri] : 0;
+                }
+                if (out.size() - first >= kMaxFaces) return;
+            }
+        }
+    }
+}
+
+std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ, float* outNormalZ, float referenceZ,
+                                                 int32_t* outGroundType, bool reportMiss) const {
     const bool byReference = std::isfinite(referenceZ);
     // Per-frame cache disabled: camera and player query the same (x,y) at
     // different Z within a single frame. The allowAbove filter depends on glZ,
@@ -3095,6 +3829,7 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
     QueryTimer timer(&queryTimeMs, &queryCallCount);
     std::optional<float> bestFloor;
     float bestNormalZ = 1.0f;
+    int32_t bestGroundType = -1;
     bool bestFromLowPlatform = false;
     // For the "no floor where there plainly is one" report at the end.
     bool overlappedInXY = false;
@@ -3178,6 +3913,13 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
                     if (better) {
                         bestFloor = hitWorld.z;
                         bestFromLowPlatform = model.isLowPlatform;
+                        // The triangle's material's ground type.
+                        bestGroundType = -1;
+                        const size_t tri = triStart / 3;
+                        if (tri < group.triMaterials.size() &&
+                            group.triMaterials[tri] < model.materialGroundTypes.size()) {
+                            bestGroundType = static_cast<int32_t>(model.materialGroundTypes[group.triMaterials[tri]]);
+                        }
 
                         // Use precomputed normal, ensure upward, transform to world
                         glm::vec3 localNormal = group.triNormals[triStart / 3];
@@ -3264,8 +4006,6 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
             }
             continue;
         }
-        if (insideXY) overlappedInXY = true;
-
         // World-space pre-pass: check which groups' world XY bounds contain
         // the query point. For a vertical ray this eliminates most groups
         // before any local-space math.
@@ -3276,7 +4016,15 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
                 glY >= gMin.y && glY <= gMax.y &&
                 glZ - 4.0f <= gMax.z) {
                 anyGroupOverlaps = true;
-                break;
+                // For the report below: a group reaching down under the probe
+                // is one whose floor the ray should have met. Inside the
+                // building's box alone is not - Orgrimmar's box takes in most
+                // of the city's open ground, where the floor is the terrain's
+                // and finding no building floor is the right answer.
+                if (gMin.z <= glZ) {
+                    overlappedInXY = true;
+                    break;
+                }
             }
         }
         if (!anyGroupOverlaps) continue;
@@ -3305,8 +4053,6 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
         }
     }
 
-    // Persistent grid cache disabled (see above comment about stairs fall-through)
-
     // Standing over a building and told there is no floor.
     //
     // Falling through something looks the same whether the building was never
@@ -3320,7 +4066,7 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
     // not. A place is a couple of units across, and after enough of them the
     // report says so and stops: a run that is finding hundreds has one
     // problem, not hundreds.
-    if (!bestFloor && overlappedInXY) {
+    if (!bestFloor && overlappedInXY && reportMiss) {
         struct ReportedPlace { float x, y, z; };
         static std::vector<ReportedPlace> reported;
         static bool reportedCap = false;
@@ -3356,7 +4102,18 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
         *outNormalZ = bestNormalZ;
     }
 
+    if (outGroundType) *outGroundType = bestFloor ? bestGroundType : -1;
     return bestFloor;
+}
+
+bool WMORenderer::getInstanceConvexVolume(uint32_t instanceId, std::vector<glm::vec4>& outPlanes) const {
+    outPlanes.clear();
+    const auto idxIt = instanceIndexById.find(instanceId);
+    if (idxIt == instanceIndexById.end() || idxIt->second >= instances.size()) return false;
+    const auto modelIt = loadedModels.find(instances[idxIt->second].modelId);
+    if (modelIt == loadedModels.end()) return false;
+    outPlanes = modelIt->second.convexVolumePlanes;
+    return true;
 }
 
 std::optional<float> WMORenderer::getInstanceFloorHeight(uint32_t instanceId,
@@ -3431,161 +4188,6 @@ std::optional<float> WMORenderer::getInstanceFloorHeight(uint32_t instanceId,
     return bestFloor;
 }
 
-void WMORenderer::debugDumpGroupsAtPosition(float glX, float glY, float glZ) const {
-    LOG_WARNING("=== WMO Floor Debug at render(", glX, ", ", glY, ", ", glZ, ") ===");
-
-    glm::vec3 worldOrigin(glX, glY, glZ + 500.0f);
-    glm::vec3 worldDir(0.0f, 0.0f, -1.0f);
-
-    int totalInstancesChecked = 0;
-    int totalGroupsOverlapping = 0;
-    int totalFloorHits = 0;
-
-    for (const auto& instance : instances) {
-        auto it = loadedModels.find(instance.modelId);
-        if (it == loadedModels.end()) continue;
-        const ModelData& model = it->second;
-
-        // Check instance world bounds
-        if (!withinWorldBounds(instance, glX, glY, glZ, 20.0f, 20.0f)) {
-            continue;
-        }
-        totalInstancesChecked++;
-        LOG_WARNING("  Instance modelId=", instance.modelId,
-                    " isTransport=", instance.isTransport ? 1 : 0,
-                    " worldBounds=(", instance.worldBoundsMin.x, ",", instance.worldBoundsMin.y, ",", instance.worldBoundsMin.z,
-                    ")-(", instance.worldBoundsMax.x, ",", instance.worldBoundsMax.y, ",", instance.worldBoundsMax.z,
-                    ") groups=", model.groups.size());
-
-        glm::vec3 localOrigin = glm::vec3(instance.invModelMatrix * glm::vec4(worldOrigin, 1.0f));
-        glm::vec3 localDir = glm::normalize(glm::vec3(instance.invModelMatrix * glm::vec4(worldDir, 0.0f)));
-        // If the model is rotated, localDir is not straight down, so the vertical
-        // world ray drifts in local XY as it descends - the reason the grid query
-        // (a box at the ray ORIGIN's local xy) can miss a floor the full scan hits.
-        LOG_WARNING("    localDir=(", localDir.x, ",", localDir.y, ",", localDir.z, ")");
-
-        for (size_t gi = 0; gi < model.groups.size(); ++gi) {
-            // Check world-space group bounds
-            if (gi < instance.worldGroupBounds.size()) {
-                const auto& [gMin, gMax] = instance.worldGroupBounds[gi];
-                if (glX < gMin.x || glX > gMax.x ||
-                    glY < gMin.y || glY > gMax.y) {
-                    continue;
-                }
-            }
-            totalGroupsOverlapping++;
-            const auto& group = model.groups[gi];
-
-            // Count floor triangles in this group under the player, and - this
-            // is what the fall-through needs - the hit CLOSEST to the query Z,
-            // which is the floor the by-reference player pick would want. If a
-            // group has a floorHit near the feet but the pick still dropped, the
-            // grid query (getTrianglesInRange) missed it; if the closest hit is
-            // the low one it dropped to, the floor at the feet is genuinely
-            // absent here.
-            int floorTris = 0;
-            float bestHitZ = -999999.0f;
-            float lowestHitZ = 999999.0f;
-            float closestHitZ = 0.0f;
-            float closestDist = 1e30f;
-            const auto& verts = group.collisionVertices;
-            const auto& indices = group.collisionIndices;
-            for (size_t ti = 0; ti + 2 < indices.size(); ti += 3) {
-                const glm::vec3& v0 = verts[indices[ti]];
-                const glm::vec3& v1 = verts[indices[ti + 1]];
-                const glm::vec3& v2 = verts[indices[ti + 2]];
-                const float t = rayTriangleIntersect(localOrigin, localDir, v0, v1, v2);
-                if (t > 0.0f) {
-                    glm::vec3 hitLocal = localOrigin + localDir * t;
-                    glm::vec3 hitWorld = glm::vec3(instance.modelMatrix * glm::vec4(hitLocal, 1.0f));
-                    floorTris++;
-                    totalFloorHits++;
-                    if (hitWorld.z > bestHitZ) bestHitZ = hitWorld.z;
-                    if (hitWorld.z < lowestHitZ) lowestHitZ = hitWorld.z;
-                    const float d = std::abs(hitWorld.z - glZ);
-                    if (d < closestDist) { closestDist = d; closestHitZ = hitWorld.z; }
-                }
-            }
-
-            // The grid path getFloorHeight uses. This was written to catch
-            // exactly the fault it names, and it named it correctly: a box at
-            // the ray origin's local xy misses everything a slanted local ray
-            // crosses. That is fixed - both queries now search between where
-            // the ray enters the group and where it leaves - and this stays as
-            // the check that they agree.
-            std::vector<uint32_t> gridTris;
-            trianglesAlongRay(group, localOrigin, localDir, gridTris);
-            int gridFloorTris = 0;
-            float gridClosestZ = 0.0f, gridClosestDist = 1e30f;
-            for (uint32_t triStart : gridTris) {
-                if (triStart + 2 >= indices.size()) continue;
-                const glm::vec3& g0 = verts[indices[triStart]];
-                const glm::vec3& g1 = verts[indices[triStart + 1]];
-                const glm::vec3& g2 = verts[indices[triStart + 2]];
-                const float gt = rayTriangleIntersect(localOrigin, localDir, g0, g1, g2);
-                if (gt > 0.0f) {
-                    glm::vec3 gHitLocal = localOrigin + localDir * gt;
-                    float gz = (instance.modelMatrix * glm::vec4(gHitLocal, 1.0f)).z;
-                    gridFloorTris++;
-                    const float gd = std::abs(gz - glZ);
-                    if (gd < gridClosestDist) { gridClosestDist = gz; gridClosestZ = gz; gridClosestDist = gd; }
-                }
-            }
-
-            glm::vec3 gWorldMin(0), gWorldMax(0);
-            if (gi < instance.worldGroupBounds.size()) {
-                gWorldMin = instance.worldGroupBounds[gi].first;
-                gWorldMax = instance.worldGroupBounds[gi].second;
-            }
-            LOG_WARNING("    Group[", gi, "] flags=0x", std::hex, group.groupFlags, std::dec,
-                        " verts=", group.collisionVertices.size(),
-                        " tris=", group.collisionIndices.size()/3,
-                        " batches=", group.mergedBatches.size(),
-                        " isLOD=", group.isLOD,
-                        " floorHits=", floorTris,
-                        " bestHitZ=", bestHitZ,
-                        " lowestHitZ=", (floorTris ? lowestHitZ : -999999.0f),
-                        " closestToFeetZ=", (floorTris ? closestHitZ : -999999.0f),
-                        " GRIDhits=", gridFloorTris,
-                        " GRIDclosestZ=", (gridFloorTris ? gridClosestZ : -999999.0f),
-                        " wBounds=(", gWorldMin.x, ",", gWorldMin.y, ",", gWorldMin.z,
-                        ")-(", gWorldMax.x, ",", gWorldMax.y, ",", gWorldMax.z, ")");
-        }
-    }
-
-    // Is there a floor at the feet a step to either side?
-    //
-    // Every dump so far shows the pick taking the nearest surface at or below
-    // the probe with nothing nearer losing, so the selection is not the
-    // problem: there is simply no floor at the feet. Two things look identical
-    // from here - a gap in the mesh the player is straddling, and a real ledge
-    // they walked off - and a floor found a third of a yard away at the height
-    // they were standing separates them. If the neighbours have it and the
-    // centre does not, the mesh is missing a floor; if none of them do, the
-    // player stepped off something real.
-    {
-        const float probeZ = glZ;
-        constexpr float kStep = 0.35f;
-        const std::pair<float, float> offsets[] = {
-            {0.0f, 0.0f}, {kStep, 0.0f}, {-kStep, 0.0f}, {0.0f, kStep}, {0.0f, -kStep},
-        };
-        const char* names[] = {"centre", "+x", "-x", "+y", "-y"};
-        std::string line;
-        for (size_t i = 0; i < 5; ++i) {
-            const auto h = getFloorHeight(glX + offsets[i].first,
-                                          glY + offsets[i].second, probeZ);
-            line += names[i];
-            line += h ? ("=" + std::to_string(*h)) : std::string("=none");
-            line += "  ";
-        }
-        LOG_WARNING("    floor a step aside: ", line);
-    }
-
-    LOG_WARNING("=== Total: ", totalInstancesChecked, " instances, ",
-                totalGroupsOverlapping, " overlapping groups, ",
-                totalFloorHits, " floor hits ===");
-}
-
 /// Whether solid WMO geometry stands between two points.
 ///
 /// A line of sight test, and deliberately not checkWallCollision: that one
@@ -3657,6 +4259,67 @@ bool WMORenderer::segmentBlocked(const glm::vec3& from, const glm::vec3& to) con
         }
     }
     return false;
+}
+
+std::optional<float> WMORenderer::segmentHit(const glm::vec3& from, const glm::vec3& to,
+                                             uint32_t skipFaces, uint32_t* hitInstanceId) const {
+    QueryTimer timer(&queryTimeMs, &queryCallCount);
+    const glm::vec3 delta = to - from;
+    const float dist = glm::length(delta);
+    if (dist < 1e-4f) return std::nullopt;
+    const glm::vec3 dir = delta / dist;
+    gatherCandidates(glm::min(from, to) - glm::vec3(1.0f), glm::max(from, to) + glm::vec3(1.0f),
+                     tl_candidateScratch);
+    float best = 1.0f;
+    bool hit = false;
+    for (size_t idx : tl_candidateScratch) {
+        const auto& instance = instances[idx];
+        if (instance.hidden) continue;
+        if (!rayIntersectsAABB(from, dir, instance.worldBoundsMin, instance.worldBoundsMax)) continue;
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end()) continue;
+        const ModelData& model = it->second;
+        // The fraction is the same in the instance's own space, where its
+        // mesh is: the placement is affine.
+        const glm::vec3 localFrom = glm::vec3(instance.invModelMatrix * glm::vec4(from, 1.0f));
+        const glm::vec3 localDelta = glm::vec3(instance.invModelMatrix * glm::vec4(to, 1.0f)) - localFrom;
+        const float localDist = glm::length(localDelta);
+        if (localDist < 1e-4f) continue;
+        const glm::vec3 localDir = localDelta / localDist;
+        for (size_t gi = 0; gi < model.groups.size(); ++gi) {
+            if (gi < instance.worldGroupBounds.size()) {
+                const auto& [gMin, gMax] = instance.worldGroupBounds[gi];
+                if (!rayIntersectsAABB(from, dir, gMin, gMax)) continue;
+            }
+            const auto& group = model.groups[gi];
+            if (!trianglesAlongRay(group, localFrom, localDir, tl_triScratch)) continue;
+            const auto& verts = group.collisionVertices;
+            const auto& indices = group.collisionIndices;
+            for (uint32_t triStart : tl_triScratch) {
+                if (triStart + 2 >= indices.size()) continue;
+                // The client makes 0x120111's mask 0x84: a detail face (MOPY
+                // 0x04) is not there for it; the weather's 0x220122 makes 0x88,
+                // a collision-only face (0x08); the pointer's 0x1000124 0x188,
+                // that and a face whose material blends.
+                const size_t tri = triStart / 3;
+                if (tri < group.triMopyFlags.size()) {
+                    const uint8_t material = tri < group.triMaterials.size() ? group.triMaterials[tri] : 0xff;
+                    const bool blends = material != 0xff && material < model.materialBlendModes.size() &&
+                                        model.materialBlendModes[material] != 0;
+                    if (!pointer_pick::buildingFaceHit(skipFaces, group.triMopyFlags[tri], blends)) continue;
+                }
+                const float t = rayTriangleIntersect(localFrom, localDir, verts[indices[triStart]],
+                                                     verts[indices[triStart + 1]], verts[indices[triStart + 2]]);
+                if (t > 0.0f && t < best * localDist) {
+                    best = t / localDist;
+                    hit = true;
+                    if (hitInstanceId) *hitInstanceId = instance.id;
+                }
+            }
+        }
+    }
+    if (!hit) return std::nullopt;
+    return best;
 }
 
 bool WMORenderer::checkWallCollision(const glm::vec3& from, const glm::vec3& to, glm::vec3& adjustedPos, bool insideWMO) const {
@@ -4003,46 +4666,6 @@ bool WMORenderer::withinWorldBounds(const WMOInstance& instance,
            glZ <= instance.worldBoundsMax.z + zMarginUp;
 }
 
-uint32_t WMORenderer::gatherLavaLights(const glm::vec3& cameraPos,
-                                       glm::vec4* outPosRadius,
-                                       glm::vec4* outColorIntensity,
-                                       uint32_t maxLights) const {
-    if (!outPosRadius || !outColorIntensity || maxLights == 0) return 0;
-
-    struct Candidate {
-        float distSq;
-        glm::vec4 posRadius;
-    };
-    std::vector<Candidate> candidates;
-    for (const auto& instance : instances) {
-        auto modelIt = loadedModels.find(instance.modelId);
-        if (modelIt == loadedModels.end()) continue;
-        for (const auto& group : modelIt->second.groups) {
-            for (const glm::vec4& localLight : group.lavaLights) {
-                const glm::vec3 worldPos = glm::vec3(
-                    instance.modelMatrix * glm::vec4(glm::vec3(localLight), 1.0f));
-                const glm::vec3 delta = worldPos - cameraPos;
-                const float distSq = glm::dot(delta, delta);
-                if (distSq > 300.0f * 300.0f) continue;
-                const float worldRadius = std::clamp(localLight.w * instance.scale,
-                                                     8.0f, 35.0f);
-                candidates.push_back({.distSq = distSq, .posRadius = glm::vec4(worldPos, worldRadius)});
-            }
-        }
-    }
-
-    const uint32_t count = std::min<uint32_t>(maxLights,
-        static_cast<uint32_t>(candidates.size()));
-    if (count == 0) return 0;
-    std::partial_sort(candidates.begin(), candidates.begin() + count, candidates.end(),
-        [](const Candidate& a, const Candidate& b) { return a.distSq < b.distSq; });
-    for (uint32_t i = 0; i < count; ++i) {
-        outPosRadius[i] = candidates[i].posRadius;
-        outColorIntensity[i] = glm::vec4(1.0f, 0.28f, 0.035f, 1.75f);
-    }
-    return count;
-}
-
 /// Whether a point is inside any of a WMO's groups.
 ///
 /// Asked two ways: of every group, which is what tells the client it is under
@@ -4097,6 +4720,205 @@ bool WMORenderer::isInsideWMOGroups(float glX, float glY, float glZ,
     return false;
 }
 
+WMORenderer::Links WMORenderer::linksAlong(const glm::vec3& start, float endZ) const {
+    // floorAlong's faces and groups, the group each nearest one belongs to kept
+    // rather than its light.
+    Links out;
+    walkTrianglesAlong(start, endZ, kFloorGroupSkip, [](uint8_t mopy) { return floorFaceTaken(mopy); },
+                       [&](const WMOInstance& instance, const ModelData&, const GroupResources& group,
+                           uint32_t, uint8_t mopy, float dist, const glm::vec3&) {
+                           if (instance.hidden) return;
+                           const GroupAlong hit{{instance.id, group.groupIndex}, dist};
+                           if ((mopy & 0x28u) != 0 && (!out.collides || dist < out.collides->dist))
+                               out.collides = hit;
+                           if ((mopy & 0x24u) != 0 && (!out.drawn || dist < out.drawn->dist))
+                               out.drawn = hit;
+                       }, /*startInBox=*/true);
+    return out;
+}
+
+std::string WMORenderer::describeFacesAlong(const glm::vec3& start, float endZ) const {
+    struct Hit { float dist; uint32_t wmoId, group, flags; uint8_t mopy; };
+    std::vector<Hit> hits;
+    walkTrianglesAlong(start, endZ, 0u, [](uint8_t) { return true; },
+                       [&](const WMOInstance& instance, const ModelData& model, const GroupResources& group,
+                           uint32_t, uint8_t mopy, float dist, const glm::vec3&) {
+                           if (instance.hidden) return;
+                           hits.push_back({dist, model.wmoId, group.groupIndex, group.groupFlags, mopy});
+                       });
+    std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.dist < b.dist; });
+    std::ostringstream s;
+    for (size_t i = 0; i < hits.size() && i < 4; ++i) {
+        if (i) s << ",";
+        s << hits[i].wmoId << "/" << hits[i].group << "/0x" << std::hex << hits[i].flags << "/0x"
+          << static_cast<unsigned>(hits[i].mopy) << std::dec << "@" << (endZ < start.z ? start.z - hits[i].dist : start.z + hits[i].dist);
+    }
+    return hits.empty() ? std::string("-") : s.str();
+}
+
+std::optional<WMORenderer::GroupAlong> WMORenderer::areaGroupAlong(const glm::vec3& start, float endZ) const {
+    std::optional<GroupAlong> out;
+    walkTrianglesAlong(start, endZ, 0u, [](uint8_t mopy) { return (mopy & 0x04u) == 0; },
+                       [&](const WMOInstance& instance, const ModelData&, const GroupResources& group,
+                           uint32_t, uint8_t, float dist, const glm::vec3&) {
+                           if (instance.hidden || instance.isTransport) return;
+                           if (!out || dist < out->dist) out = GroupAlong{{instance.id, group.groupIndex}, dist};
+                       });
+    return out;
+}
+
+std::optional<WMORenderer::GroupArea> WMORenderer::groupArea(const GroupRef& ref) const {
+    const auto at = instanceIndexById.find(ref.instanceId);
+    if (at == instanceIndexById.end() || at->second >= instances.size()) return std::nullopt;
+    const WMOInstance& instance = instances[at->second];
+    const auto it = loadedModels.find(instance.modelId);
+    if (it == loadedModels.end() || ref.group >= it->second.minimapGroups.size()) return std::nullopt;
+    const auto& info = it->second.minimapGroups[ref.group];
+    GroupArea area;
+    area.wmoId = it->second.wmoId;
+    area.nameSet = instance.nameSet;
+    area.areaGroupId = info.areaGroupId;
+    area.flags = info.flags;
+    area.dynamic = instance.isTransport;
+    return area;
+}
+
+WMORenderer::LiquidSources WMORenderer::liquidSourcesAt(const glm::vec3& pos,
+                                                        const std::vector<GroupRef>& links) const {
+    namespace za = audio::zone_ambience;
+    LiquidSources out;
+    uint32_t openDepth = za::kNoOpenDepth;
+    // From each group the player is linked to, in the player's place in its
+    // building.
+    for (const GroupRef& link : links) {
+        const auto at = instanceIndexById.find(link.instanceId);
+        if (at == instanceIndexById.end() || at->second >= instances.size()) continue;
+        const WMOInstance& instance = instances[at->second];
+        const auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end()) continue;
+        const glm::vec3 local(instance.invModelMatrix * glm::vec4(pos, 1.0f));
+        za::walkLiquidGroups(it->second.liquidWalk, link.group, link.group, 0, local, openDepth,
+                             [&](uint32_t group) {
+                                 // Each time it is met, in order: each is
+                                 // searched then.
+                                 out.groups.push_back(GroupRef{instance.id, group});
+                             });
+    }
+    out.ground = za::groundLiquidAsked(!links.empty(), openDepth);
+    return out;
+}
+
+std::optional<minimap_indoor::Scene>
+WMORenderer::indoorMinimapAt(const glm::vec3& pos, float radius, const std::vector<GroupRef>& links) const {
+    namespace mi = minimap_indoor;
+    // The player's group is the first of the groups the player is linked to
+    // that is not a moving building's open to the sky: the group of the floor
+    // under the feet, not the smallest box about them. Dalaran's streets are
+    // inside the boxes of a dozen shops, and taking the smallest drew a shop's
+    // pictures, or none, in the middle of the city.
+    const WMOInstance* bestInstance = nullptr;
+    const ModelData* bestModel = nullptr;
+    uint32_t bestGroup = 0;
+    for (const GroupRef& link : links) {
+        const auto at = instanceIndexById.find(link.instanceId);
+        if (at == instanceIndexById.end() || at->second >= instances.size()) continue;
+        const WMOInstance& instance = instances[at->second];
+        const auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end() || link.group >= it->second.minimapGroups.size()) continue;
+        if (instance.isTransport && !mi::isInteriorGroup(it->second.minimapGroups[link.group].flags)) continue;
+        bestInstance = &instance;
+        bestModel = &it->second;
+        bestGroup = link.group;
+        break;
+    }
+    if (!bestInstance || bestModel->minimapBase.empty()) return std::nullopt;
+    const glm::vec3 bestLocal = glm::vec3(bestInstance->invModelMatrix * glm::vec4(pos, 1.0f));
+
+    // Indoors as the client asks its area tables.
+    const mi::GroupInfo& playerGroup = bestModel->minimapGroups[bestGroup];
+    const mi::AreaRow* groupRow = mi::areaRow(areaRows_, bestModel->wmoId, bestInstance->nameSet,
+                                              playerGroup.areaGroupId);
+    const mi::AreaRow* rootRow = mi::areaRow(areaRows_, bestModel->wmoId, bestInstance->nameSet, -1);
+    const uint32_t* groupFlags = groupRow ? &groupRow->flags : nullptr;
+    const uint32_t* rootFlags = rootRow ? &rootRow->flags : nullptr;
+    if (!mi::isIndoors(playerGroup.flags, groupFlags, rootFlags)) return std::nullopt;
+
+    mi::Scene scene;
+    scene.wmoBase = bestModel->minimapBase;
+    scene.modelMatrix = bestInstance->modelMatrix;
+    scene.instanceId = bestInstance->id;
+    scene.playerGroup = bestGroup;
+    scene.playerLocalZ = bestLocal.z;
+    scene.area = mi::area(glm::vec2(pos), radius);
+
+    // The area into the WMO's coordinates, as the box of its corners, its
+    // height from half the radius under the player to the player.
+    glm::vec3 lo(std::numeric_limits<float>::max());
+    glm::vec3 hi(-std::numeric_limits<float>::max());
+    for (int c = 0; c < 8; ++c) {
+        const glm::vec3 corner((c & 1) ? scene.area.max.x : scene.area.min.x,
+                               (c & 2) ? scene.area.max.y : scene.area.min.y,
+                               (c & 4) ? pos.z : pos.z - radius * 0.5f);
+        const glm::vec3 local(bestInstance->invModelMatrix * glm::vec4(corner, 1.0f));
+        lo = glm::min(lo, local);
+        hi = glm::max(hi, local);
+    }
+    scene.localMin = glm::vec2(lo);
+    scene.localMax = glm::vec2(hi);
+
+    if (mi::buildingPictures(playerGroup.flags, rootFlags)) {
+        // The building's own pictures over its whole box.
+        scene.groups.push_back({mi::buildingPictureGroup(bestModel->minimapGroups.size()),
+                                bestModel->boundingBoxMin, bestModel->boundingBoxMax});
+        return scene;
+    }
+    const mi::WalkModel walk{&bestModel->minimapGroups, &bestModel->minimapLinks,
+                             &bestModel->minimapPortals};
+    for (uint32_t gi : mi::connectedGroups(walk, bestGroup, lo, hi, mi::isInteriorGroup(playerGroup.flags))) {
+        const auto& g = bestModel->minimapGroups[gi];
+        scene.groups.push_back({gi, g.min, g.max});
+    }
+    return scene;
+}
+
+std::optional<WMORenderer::IndoorArea> WMORenderer::indoorAreaAt(const glm::vec3& pos) const {
+    std::vector<size_t> candidates;
+    gatherCandidates(pos - glm::vec3(0.5f), pos + glm::vec3(0.5f), candidates);
+    std::optional<IndoorArea> best;
+    float bestVolume = std::numeric_limits<float>::max();
+    bool bestInterior = false;
+    for (size_t idx : candidates) {
+        const auto& instance = instances[idx];
+        if (instance.hidden || instance.isTransport) continue;
+        if (!withinWorldBounds(instance, pos.x, pos.y, pos.z)) continue;
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end()) continue;
+        const glm::vec3 local = glm::vec3(instance.invModelMatrix * glm::vec4(pos, 1.0f));
+        const auto& groups = it->second.minimapGroups;
+        for (uint32_t gi = 0; gi < groups.size(); ++gi) {
+            const auto& g = groups[gi];
+            if (local.x < g.min.x || local.y < g.min.y || local.z < g.min.z ||
+                local.x > g.max.x || local.y > g.max.y || local.z > g.max.z) {
+                continue;
+            }
+            const glm::vec3 e = g.max - g.min;
+            const float volume = e.x * e.y * e.z;
+            if (volume < bestVolume) {
+                bestVolume = volume;
+                best = IndoorArea{instance.id, gi};
+                bestInterior = minimap_indoor::isInteriorGroup(g.flags);
+            }
+        }
+    }
+    if (!best || !bestInterior) return std::nullopt;
+    return best;
+}
+
+void WMORenderer::setInstanceNameSet(uint32_t instanceId, uint32_t nameSet) {
+    auto it = instanceIndexById.find(instanceId);
+    if (it != instanceIndexById.end() && it->second < instances.size()) instances[it->second].nameSet = nameSet;
+}
+
 bool WMORenderer::isInsideWMO(float glX, float glY, float glZ, uint32_t* outModelId) const {
     QueryTimer timer(&queryTimeMs, &queryCallCount);
     return isInsideWMOGroups(glX, glY, glZ, /*interiorOnly=*/false, outModelId);
@@ -4106,7 +4928,355 @@ bool WMORenderer::isInsideInteriorWMO(float glX, float glY, float glZ) const {
     return isInsideWMOGroups(glX, glY, glZ, /*interiorOnly=*/true, nullptr);
 }
 
-float WMORenderer::raycastBoundingBoxes(const glm::vec3& origin, const glm::vec3& direction, float maxDistance) const {
+template <typename FaceFilter, typename OnHit>
+void WMORenderer::walkTrianglesAlong(const glm::vec3& start, float endZ, uint32_t groupSkip,
+                                     FaceFilter&& takesFace, OnHit&& onHit, bool startInBox) const {
+    // The triangles met going straight from `start` to `endZ`, across every WMO
+    // there, each with how far along the line it was met. Groups with any of
+    // `groupSkip` are passed over, and faces `takesFace` turns down are not
+    // tested. With `startInBox`, the client's own choice of groups as well: an
+    // interior group, or any of a moving building, only while `start` lies in
+    // its MOGI box (game::outdoors::groupAskedAlong).
+    const float reach = std::abs(start.z - endZ);
+    if (reach <= 0.0f) return;
+    const float sign = endZ < start.z ? -1.0f : 1.0f;
+    std::vector<size_t> candidates;
+    gatherCandidates(glm::vec3(start.x - 0.5f, start.y - 0.5f, std::min(start.z, endZ)),
+                     glm::vec3(start.x + 0.5f, start.y + 0.5f, std::max(start.z, endZ)), candidates);
+    std::vector<uint32_t> tris;
+    for (size_t idx : candidates) {
+        const auto& instance = instances[idx];
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end()) continue;
+        const ModelData& model = it->second;
+        const glm::vec3 localOrigin = glm::vec3(instance.invModelMatrix * glm::vec4(start, 1.0f));
+        const glm::vec3 localDir =
+            glm::normalize(glm::vec3(instance.invModelMatrix * glm::vec4(0.0f, 0.0f, sign, 0.0f)));
+        for (const auto& group : model.groups) {
+            if (group.groupFlags & groupSkip) continue;
+            if (startInBox) {
+                const bool info = group.groupIndex < model.minimapGroups.size();
+                const uint32_t flags = info ? model.minimapGroups[group.groupIndex].flags : group.groupFlags;
+                const glm::vec3 lo = info ? model.minimapGroups[group.groupIndex].min : group.boundingBoxMin;
+                const glm::vec3 hi = info ? model.minimapGroups[group.groupIndex].max : group.boundingBoxMax;
+                const bool inBox = glm::all(glm::greaterThanEqual(localOrigin, lo)) &&
+                                   glm::all(glm::lessThanEqual(localOrigin, hi));
+                if (!game::outdoors::groupAskedAlong(flags, instance.isTransport, inBox)) continue;
+            }
+            if (!trianglesAlongRay(group, localOrigin, localDir, tris)) continue;
+            const auto& verts = group.collisionVertices;
+            const auto& indices = group.collisionIndices;
+            for (uint32_t triStart : tris) {
+                const size_t tri = triStart / 3;
+                const uint8_t mopy = tri < group.triMopyFlags.size() ? group.triMopyFlags[tri] : 0x20u;
+                if (!takesFace(mopy)) continue;
+                const glm::vec3& v0 = verts[indices[triStart]];
+                const glm::vec3& v1 = verts[indices[triStart + 1]];
+                const glm::vec3& v2 = verts[indices[triStart + 2]];
+                const float t = rayTriangleIntersect(localOrigin, localDir, v0, v1, v2);
+                if (t <= 0.0f) continue;
+                const glm::vec3 hitLocal = localOrigin + localDir * t;
+                const glm::vec3 hitWorld = glm::vec3(instance.modelMatrix * glm::vec4(hitLocal, 1.0f));
+                const float dist = (hitWorld.z - start.z) * sign;
+                if (dist < 0.0f || dist >= reach) continue;
+                onHit(instance, model, group, triStart, mopy, dist, hitLocal);
+            }
+        }
+    }
+}
+
+void WMORenderer::exteriorGroupsHolding(const glm::vec3& world, std::vector<GroupRef>& out) const {
+    std::vector<size_t> candidates;
+    gatherCandidates(world, world, candidates);
+    for (size_t idx : candidates) {
+        const auto& instance = instances[idx];
+        if (instance.hidden) continue;
+        if (glm::any(glm::lessThan(world, instance.worldBoundsMin)) ||
+            glm::any(glm::greaterThan(world, instance.worldBoundsMax))) {
+            continue;
+        }
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end()) continue;
+        const glm::vec3 local(instance.invModelMatrix * glm::vec4(world, 1.0f));
+        for (const auto& group : it->second.groups) {
+            if ((group.groupFlags & 0x2000u) != 0) continue;
+            if (glm::any(glm::lessThan(local, group.boundingBoxMin)) ||
+                glm::any(glm::greaterThan(local, group.boundingBoxMax))) {
+                continue;
+            }
+            out.push_back(GroupRef{instance.id, group.groupIndex});
+        }
+    }
+}
+
+std::optional<WMORenderer::ObjectFloor> WMORenderer::floorAlong(const glm::vec3& start, float endZ) const {
+    // The first WMO triangles met going straight from `start` to `endZ`, across
+    // every WMO there.
+    const float reach = std::abs(start.z - endZ);
+    if (reach <= 0.0f) return std::nullopt;
+    const float sign = endZ < start.z ? -1.0f : 1.0f;
+    // Two answers, as the client keeps them: the nearest triangle that collides
+    // (MOPY 0x20 or 0x08), which says there is a floor and where, and the
+    // nearest one that is drawn (0x20, or the detail 0x04), which the light
+    // comes from. A collision-only face is never drawn and its vertex colours
+    // are no light: the Undercity lift shafts carry invisible collision faces
+    // of flat grey (127 once loaded, doubled to white), and lighting a platform
+    // from them flashed it white each time its ray met one mid-ride. Neither
+    // takes a face flagged 0x02. A group without MOPY counts as drawn. The
+    // client passes over groups with 0x80, 0x10000 or 0x400000.
+    struct Hit {
+        float dist;
+        const ModelData* model = nullptr;
+        const GroupResources* group = nullptr;
+        uint32_t tri = 0;
+        glm::vec3 local{0.0f};
+    };
+    Hit collides{reach};
+    Hit drawn{reach};
+    walkTrianglesAlong(start, endZ, kFloorGroupSkip, [](uint8_t mopy) { return floorFaceTaken(mopy); },
+                       [&](const WMOInstance&, const ModelData& model, const GroupResources& group,
+                           uint32_t triStart, uint8_t mopy, float dist, const glm::vec3& hitLocal) {
+                           const Hit hit{dist, &model, &group, triStart, hitLocal};
+                           if ((mopy & 0x28u) != 0 && dist < collides.dist) collides = hit;
+                           if ((mopy & 0x24u) != 0 && dist < drawn.dist) drawn = hit;
+                       }, /*startInBox=*/true);
+    if (!collides.group && !drawn.group) return std::nullopt;
+    ObjectFloor found;
+    found.z = start.z + (collides.group ? collides.dist : drawn.dist) * sign;
+    // An object whose floor is an exterior group's takes the zone's light, as
+    // does one on a group with no vertex colours.
+    if (collides.group && (collides.group->groupFlags & 0x8u)) return found;
+    // With no drawn face along the way the colliding one stands in, as no face:
+    // the client then gives the WMO's ambient colour.
+    const Hit& lit = drawn.group ? drawn : collides;
+    if (lit.group->collisionColors.empty()) return found;
+    pipeline::wmo_doodad_light::FloorLight out;
+    if (!drawn.group) {
+        out.light = pipeline::wmo_doodad_light::unitLight(
+            glm::ivec3(glm::round(glm::clamp(lit.model->wmoAmbientColor, 0.0f, 1.0f) * 255.0f)));
+        found.light = out;
+        return found;
+    }
+
+    // The vertex colours at the feet, by barycentric weight.
+    const auto& indices = lit.group->collisionIndices;
+    const uint16_t i0 = indices[lit.tri];
+    const uint16_t i1 = indices[lit.tri + 1];
+    const uint16_t i2 = indices[lit.tri + 2];
+    const glm::vec3& a = lit.group->collisionVertices[i0];
+    const glm::vec3& b = lit.group->collisionVertices[i1];
+    const glm::vec3& c = lit.group->collisionVertices[i2];
+    const glm::vec2 ab(b - a), ac(c - a), ap(lit.local - a);
+    const float den = ab.x * ac.y - ab.y * ac.x;
+    float wb = 0.0f, wc = 0.0f;
+    if (std::abs(den) > 1e-8f) {
+        wb = glm::clamp((ap.x * ac.y - ap.y * ac.x) / den, 0.0f, 1.0f);
+        wc = glm::clamp((ab.x * ap.y - ab.y * ap.x) / den, 0.0f, 1.0f - wb);
+    }
+    const float wa = 1.0f - wb - wc;
+    const auto& cols = lit.group->collisionColors;
+    const glm::vec4 mocv = glm::vec4(cols[i0]) * wa + glm::vec4(cols[i1]) * wb + glm::vec4(cols[i2]) * wc;
+    const glm::ivec3 floor = pipeline::wmo_doodad_light::unitFloorColor(
+        glm::vec3(mocv), lit.model->mohdFlags, glm::vec4(lit.model->wmoAmbientColor, 1.0f));
+    out.light = pipeline::wmo_doodad_light::unitLight(floor);
+    // On a transition face (MOPY 0x1) the alpha there takes the light toward
+    // the outside's.
+    const size_t tri = lit.tri / 3;
+    if (tri < lit.group->triMopyFlags.size() && (lit.group->triMopyFlags[tri] & 0x1u)) {
+        out.towardOutside = static_cast<int>(mocv.a);
+    }
+    found.light = out;
+    return found;
+}
+
+void WMORenderer::updateInteriorPass(const glm::vec3& cameraPos, const Frustum* frustum) {
+    std::unordered_map<uint32_t, std::vector<uint8_t>> pass;
+    std::vector<std::pair<glm::vec3, glm::vec3>> bounds;
+    std::vector<size_t> candidates;
+    gatherCandidates(cameraPos - glm::vec3(0.5f), cameraPos + glm::vec3(0.5f), candidates);
+    for (size_t idx : candidates) {
+        const auto& instance = instances[idx];
+        if (!withinWorldBounds(instance, cameraPos.x, cameraPos.y, cameraPos.z)) continue;
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end()) continue;
+        const ModelData& model = it->second;
+
+        // The groups the camera is in, as interiorFogAt finds them.
+        const glm::vec3 local = glm::vec3(instance.invModelMatrix * glm::vec4(cameraPos, 1.0f));
+        std::vector<uint32_t> cameraGroups;
+        std::vector<uint32_t> flags(model.groups.size());
+        for (size_t gi = 0; gi < model.groups.size(); ++gi) {
+            const auto& g = model.groups[gi];
+            flags[gi] = g.groupFlags;
+            if (glm::all(glm::greaterThanEqual(local, g.boundingBoxMin)) &&
+                glm::all(glm::lessThanEqual(local, g.boundingBoxMax))) {
+                cameraGroups.push_back(static_cast<uint32_t>(gi));
+            }
+        }
+        if (cameraGroups.empty()) continue;
+
+        // Through a portal only when the camera can see it.
+        std::vector<std::vector<uint32_t>> neighbours(model.groups.size());
+        for (size_t gi = 0; gi < model.groups.size() && gi < model.groupPortalRefs.size(); ++gi) {
+            const auto [start, count] = model.groupPortalRefs[gi];
+            for (uint32_t r = start; r < static_cast<uint32_t>(start) + count && r < model.portalRefs.size(); ++r) {
+                const PortalRef& ref = model.portalRefs[r];
+                if (frustum && !isPortalVisible(model, ref.portalIndex, local, *frustum, instance.modelMatrix)) {
+                    continue;
+                }
+                neighbours[gi].push_back(ref.groupIndex);
+            }
+        }
+        auto groups = pipeline::wmo_doodad_light::interiorPassGroups(flags, neighbours, cameraGroups);
+        bool any = false;
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            if (!groups[gi]) continue;
+            any = true;
+            if (gi < instance.worldGroupBounds.size()) bounds.push_back(instance.worldGroupBounds[gi]);
+        }
+        if (any) pass[instance.id] = std::move(groups);
+    }
+    if (pass != interiorPass_) {
+        interiorPass_ = std::move(pass);
+        ++interiorPassGeneration_;
+    }
+    interiorPassBounds_ = std::move(bounds);
+    interiorPassUnionMin_ = glm::vec3(std::numeric_limits<float>::max());
+    interiorPassUnionMax_ = glm::vec3(-std::numeric_limits<float>::max());
+    for (const auto& [lo, hi] : interiorPassBounds_) {
+        interiorPassUnionMin_ = glm::min(interiorPassUnionMin_, lo);
+        interiorPassUnionMax_ = glm::max(interiorPassUnionMax_, hi);
+    }
+}
+
+bool WMORenderer::inInteriorPass(const glm::vec3& pos) const {
+    if (glm::any(glm::lessThan(pos, interiorPassUnionMin_)) ||
+        glm::any(glm::greaterThan(pos, interiorPassUnionMax_))) return false;
+    for (const auto& [lo, hi] : interiorPassBounds_) {
+        if (glm::all(glm::greaterThanEqual(pos, lo)) && glm::all(glm::lessThanEqual(pos, hi))) return true;
+    }
+    return false;
+}
+
+bool WMORenderer::groupInInteriorPass(uint32_t instanceId, uint32_t group) const {
+    const auto it = interiorPass_.find(instanceId);
+    return it != interiorPass_.end() && group < it->second.size() && it->second[group] != 0;
+}
+
+std::optional<WMORenderer::InteriorFog> WMORenderer::interiorFogAt(const glm::vec3& pos) const {
+    // Group flags the client treats as outside: 0x8 exterior, 0x40
+    // exterior-lit.
+    constexpr uint32_t kOutsideFlags = 0x8 | 0x40;
+    constexpr uint32_t kExteriorFlag = 0x8;
+
+    std::vector<size_t> candidates;
+    gatherCandidates(pos - glm::vec3(0.5f), pos + glm::vec3(0.5f), candidates);
+    for (size_t idx : candidates) {
+        const auto& instance = instances[idx];
+        if (!withinWorldBounds(instance, pos.x, pos.y, pos.z)) continue;
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end()) continue;
+        const ModelData& model = it->second;
+        // A building whose MFOG holds only the default fog has no fog of its
+        // own: the client returns at once when the model's fog count (+0x194,
+        // beside the fog array at +0x158) is one, and the zone's light keeps
+        // the fog. The Alterac foothills' yeti caves (md_mountaincave_medium_e)
+        // carry a lone cream default fog, and taken as theirs it filled the
+        // dark teal cave with a bright haze.
+        if (model.fogs.size() <= 1) continue;
+
+        const glm::vec3 local = glm::vec3(instance.invModelMatrix * glm::vec4(pos, 1.0f));
+        int groupIndex = -1;
+        for (size_t gi = 0; gi < model.groups.size(); ++gi) {
+            const auto& g = model.groups[gi];
+            if (g.groupFlags & kOutsideFlags) continue;
+            if (glm::all(glm::greaterThanEqual(local, g.boundingBoxMin)) &&
+                glm::all(glm::lessThanEqual(local, g.boundingBoxMax))) {
+                groupIndex = static_cast<int>(gi);
+                break;
+            }
+        }
+        if (groupIndex < 0) continue;
+
+        // Fog 0, then the group's spheres around the camera, farthest first.
+        // Both of a record's fogs, air and liquid, go through the same blend.
+        // The flags are fog 0's, or the nearest sphere's once one is applied -
+        // it is applied last.
+        InteriorFog out;
+        const pipeline::WMOFog& base = model.fogs[0];
+        out.end = base.endDist;
+        out.startScalar = base.startFactor;
+        out.color = glm::vec3(base.color1);
+        out.liquidEnd = base.endDist2;
+        out.liquidStartScalar = base.startFactor2;
+        out.liquidColor = glm::vec3(base.color2);
+        out.flags = base.flags;
+        if (static_cast<size_t>(groupIndex) < model.groupFogIndices.size()) {
+            struct Near { const pipeline::WMOFog* fog; float dist; };
+            std::vector<Near> nearFogs;
+            for (uint8_t fi : model.groupFogIndices[groupIndex]) {
+                if (fi == 0 || fi >= model.fogs.size()) continue;
+                const pipeline::WMOFog& f = model.fogs[fi];
+                if (f.flags & 0x1) continue;
+                const float d = glm::length(f.position - local);
+                if (d < f.largeRadius) nearFogs.push_back({&f, d});
+            }
+            std::sort(nearFogs.begin(), nearFogs.end(), [](const Near& a, const Near& b) { return a.dist > b.dist; });
+            for (const Near& n : nearFogs) {
+                const float w = daynight::wmoFogSphereWeight(n.dist, n.fog->smallRadius, n.fog->largeRadius);
+                out.end = glm::mix(out.end, n.fog->endDist, w);
+                out.startScalar = glm::mix(out.startScalar, n.fog->startFactor, w);
+                out.color = glm::mix(out.color, glm::vec3(n.fog->color1), w);
+                out.liquidEnd = glm::mix(out.liquidEnd, n.fog->endDist2, w);
+                out.liquidStartScalar = glm::mix(out.liquidStartScalar, n.fog->startFactor2, w);
+                out.liquidColor = glm::mix(out.liquidColor, glm::vec3(n.fog->color2), w);
+                out.flags = n.fog->flags;
+            }
+        }
+
+        // How far in: through the portals, centre to centre, to the nearest
+        // exterior group.
+        const auto portalCentre = [&](uint16_t portalIndex) {
+            glm::vec3 c(0.0f);
+            if (portalIndex >= model.portals.size()) return c;
+            const PortalData& p = model.portals[portalIndex];
+            uint32_t n = 0;
+            for (uint32_t v = p.startVertex; v < static_cast<uint32_t>(p.startVertex) + p.vertexCount &&
+                                             v < model.portalVertices.size(); ++v, ++n) {
+                c += model.portalVertices[v];
+            }
+            return n ? c / static_cast<float>(n) : c;
+        };
+        struct Step { int group; glm::vec3 at; float dist; int depth; };
+        std::vector<Step> open{{groupIndex, local, 0.0f, 0}};
+        float best = std::numeric_limits<float>::max();
+        while (!open.empty()) {
+            const Step s = open.back();
+            open.pop_back();
+            if (s.dist >= best || s.depth > 6 ||
+                static_cast<size_t>(s.group) >= model.groupPortalRefs.size()) continue;
+            const auto [start, count] = model.groupPortalRefs[s.group];
+            for (uint32_t r = start; r < static_cast<uint32_t>(start) + count && r < model.portalRefs.size(); ++r) {
+                const PortalRef& ref = model.portalRefs[r];
+                const glm::vec3 c = portalCentre(ref.portalIndex);
+                const float d = s.dist + glm::length(c - s.at);
+                if (ref.groupIndex >= model.groups.size()) continue;
+                if (model.groups[ref.groupIndex].groupFlags & kExteriorFlag) {
+                    best = std::min(best, d);
+                } else if (ref.groupIndex != s.group) {
+                    open.push_back({ref.groupIndex, c, d, s.depth + 1});
+                }
+            }
+        }
+        // No way out found: as far in as the blend goes.
+        out.distanceInside = best == std::numeric_limits<float>::max() ? 25.0f : best;
+        return out;
+    }
+    return std::nullopt;
+}
+
+float WMORenderer::raycastBoundingBoxes(const glm::vec3& origin, const glm::vec3& direction,
+                                        float maxDistance) const {
     QueryTimer timer(&queryTimeMs, &queryCallCount);
     float closestHit = maxDistance;
     // The camera is a solid sphere and every solid surface stops it: floors and
@@ -4138,6 +5308,7 @@ float WMORenderer::raycastBoundingBoxes(const glm::vec3& origin, const glm::vec3
 
     for (size_t idx : tl_candidateScratch) {
         const auto& instance = instances[idx];
+        if (instance.hidden) continue;
         if (outsideCollisionFocus(instance)) continue;
 
         glm::vec3 center = (instance.worldBoundsMin + instance.worldBoundsMax) * 0.5f;
@@ -4194,10 +5365,16 @@ float WMORenderer::raycastBoundingBoxes(const glm::vec3& origin, const glm::vec3
             group.getTrianglesInRange(rMinX, rMinY, rMaxX, rMaxY, tl_triScratch);
 
             for (uint32_t triStart : tl_triScratch) {
+                // The camera's trace flags make the mask 0x82: a face flagged
+                // MOPY 0x02, no camera collision, is not there for it - arches,
+                // awnings and foliage cards the designers opened to the camera,
+                // which stopped the zoom with nothing to see in the way.
+                const uint32_t tri = triStart / 3;
+                if (tri < group.triMopyFlags.size() && (group.triMopyFlags[tri] & 0x02) != 0) continue;
                 const glm::vec3& v0 = verts[indices[triStart]];
                 const glm::vec3& v1 = verts[indices[triStart + 1]];
                 const glm::vec3& v2 = verts[indices[triStart + 2]];
-                glm::vec3 triNormal = group.triNormals[triStart / 3];
+                glm::vec3 triNormal = group.triNormals[tri];
                 if (glm::dot(triNormal, triNormal) < 0.5f) continue;  // degenerate
                 // Ignore near-grazing intersections that tend to come from ramps/arches
                 // and cause camera pull-in even when no meaningful wall is behind the player.
@@ -4237,6 +5414,120 @@ float WMORenderer::raycastBoundingBoxes(const glm::vec3& origin, const glm::vec3
     return closestHit;
 }
 
+void WMORenderer::gatherCameraTriangles(const glm::vec3& boxMin, const glm::vec3& boxMax,
+                                        std::vector<glm::vec3>& out) const {
+    gatherCandidates(boxMin, boxMax, tl_candidateScratch);
+    for (size_t idx : tl_candidateScratch) {
+        const auto& instance = instances[idx];
+        if (instance.hidden) continue;
+        if (outsideCollisionFocus(instance)) continue;
+        if (boxMax.x < instance.worldBoundsMin.x || boxMin.x > instance.worldBoundsMax.x ||
+            boxMax.y < instance.worldBoundsMin.y || boxMin.y > instance.worldBoundsMax.y ||
+            boxMax.z < instance.worldBoundsMin.z || boxMin.z > instance.worldBoundsMax.z) {
+            continue;
+        }
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end()) continue;
+        const ModelData& model = it->second;
+
+        glm::vec3 lo(std::numeric_limits<float>::max()), hi(std::numeric_limits<float>::lowest());
+        for (int c = 0; c < 8; ++c) {
+            const glm::vec3 corner((c & 1) ? boxMax.x : boxMin.x, (c & 2) ? boxMax.y : boxMin.y,
+                                   (c & 4) ? boxMax.z : boxMin.z);
+            const glm::vec3 local(instance.invModelMatrix * glm::vec4(corner, 1.0f));
+            lo = glm::min(lo, local);
+            hi = glm::max(hi, local);
+        }
+        for (size_t gi = 0; gi < model.groups.size(); ++gi) {
+            if (gi < instance.worldGroupBounds.size()) {
+                const auto& [gMin, gMax] = instance.worldGroupBounds[gi];
+                if (boxMax.x < gMin.x || boxMin.x > gMax.x || boxMax.y < gMin.y ||
+                    boxMin.y > gMax.y || boxMax.z < gMin.z || boxMin.z > gMax.z) {
+                    continue;
+                }
+            }
+            const auto& group = model.groups[gi];
+            // The client passes over a group flagged 0x80 (its +0x30), as the
+            // floor walk does (kFloorGroupSkip).
+            if (group.groupFlags & 0x80u) continue;
+            const auto& verts = group.collisionVertices;
+            const auto& indices = group.collisionIndices;
+            group.getTrianglesInRange(lo.x, lo.y, hi.x, hi.y, tl_triScratch);
+            for (uint32_t triStart : tl_triScratch) {
+                if (triStart + 2 >= indices.size()) continue;
+                const uint32_t tri = triStart / 3;
+                // The camera's mask 0x82, as raycastBoundingBoxes.
+                if (tri < group.triMopyFlags.size() && (group.triMopyFlags[tri] & 0x02) != 0) continue;
+                if (tri < group.triNormals.size()) {
+                    const glm::vec3& n = group.triNormals[tri];
+                    if (glm::dot(n, n) < 0.5f) continue;  // degenerate
+                }
+                const glm::vec3& a = verts[indices[triStart]];
+                const glm::vec3& b = verts[indices[triStart + 1]];
+                const glm::vec3& c = verts[indices[triStart + 2]];
+                if (std::max({a.z, b.z, c.z}) < lo.z || std::min({a.z, b.z, c.z}) > hi.z) continue;
+                out.emplace_back(instance.modelMatrix * glm::vec4(a, 1.0f));
+                out.emplace_back(instance.modelMatrix * glm::vec4(b, 1.0f));
+                out.emplace_back(instance.modelMatrix * glm::vec4(c, 1.0f));
+            }
+        }
+    }
+}
+
+std::string WMORenderer::describeRay(const glm::vec3& origin, const glm::vec3& direction, float maxDistance) const {
+    struct Hit { float dist; uint32_t wmoId, group, mopy, mat; std::string tex; float align; };
+    std::vector<Hit> hits;
+    const glm::vec3 rayEnd = origin + direction * maxDistance;
+    std::vector<size_t> cands;
+    gatherCandidates(glm::min(origin, rayEnd) - glm::vec3(1.0f), glm::max(origin, rayEnd) + glm::vec3(1.0f), cands);
+    for (size_t idx : cands) {
+        const auto& instance = instances[idx];
+        if (instance.hidden) continue;
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end()) continue;
+        const ModelData& model = it->second;
+        const glm::vec3 lo(instance.invModelMatrix * glm::vec4(origin, 1.0f));
+        const glm::vec3 le(instance.invModelMatrix * glm::vec4(rayEnd, 1.0f));
+        const float llen = glm::length(le - lo);
+        if (llen < 1e-5f) continue;
+        const glm::vec3 ld = (le - lo) / llen;
+        for (const auto& group : model.groups) {
+            const auto& verts = group.collisionVertices;
+            const auto& indices = group.collisionIndices;
+            for (size_t ts = 0; ts + 2 < indices.size(); ts += 3) {
+                const glm::vec3& v0 = verts[indices[ts]];
+                const glm::vec3& v1 = verts[indices[ts + 1]];
+                const glm::vec3& v2 = verts[indices[ts + 2]];
+                float t = rayTriangleIntersect(lo, ld, v0, v1, v2);
+                if (t <= 0.0f) t = rayTriangleIntersect(lo, ld, v0, v2, v1);
+                if (t <= 0.0f || t > llen) continue;
+                const size_t tri = ts / 3;
+                Hit h;
+                h.dist = t * maxDistance / llen;
+                h.wmoId = model.wmoId;
+                h.group = group.groupIndex;
+                h.mopy = tri < group.triMopyFlags.size() ? group.triMopyFlags[tri] : 0xffff;
+                h.mat = tri < group.triMaterials.size() ? group.triMaterials[tri] : 0xffff;
+                if (h.mat < model.materialTextureIndices.size()) {
+                    const uint32_t ti = model.materialTextureIndices[h.mat];
+                    if (ti < model.textureNames.size()) h.tex = model.textureNames[ti];
+                }
+                const glm::vec3 n = tri < group.triNormals.size() ? group.triNormals[tri] : glm::vec3(0.0f);
+                h.align = glm::dot(n, ld);
+                hits.push_back(std::move(h));
+            }
+        }
+    }
+    std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.dist < b.dist; });
+    std::ostringstream s;
+    for (size_t i = 0; i < hits.size() && i < 6; ++i) {
+        if (i) s << " | ";
+        s << hits[i].dist << ":" << hits[i].wmoId << "/" << hits[i].group << "/0x" << std::hex << hits[i].mopy
+          << std::dec << "/m" << hits[i].mat << "/" << hits[i].tex << "/a" << hits[i].align;
+    }
+    return hits.empty() ? std::string("-") : s.str();
+}
+
 // Occlusion queries stubbed out in Vulkan (were disabled by default anyway)
 
 void WMORenderer::recreatePipelines() {
@@ -4246,8 +5537,12 @@ void WMORenderer::recreatePipelines() {
     // Destroy old main-pass pipelines (NOT shadow, NOT pipeline layout)
     destroy(device, opaquePipeline_);
     destroy(device, transparentPipeline_);
-    destroy(device, glassPipeline_);
     destroy(device, wireframePipeline_);
+    destroy(device, gbufferOpaquePipeline_);
+    destroy(device, gbufferWireframePipeline_);
+    destroy(device, opaqueCulledPipeline_);
+    destroy(device, transparentCulledPipeline_);
+    destroy(device, gbufferOpaqueCulledPipeline_);
 
     // --- Load shaders ---
     VkShaderModule vertShader, fragShader;
@@ -4303,42 +5598,212 @@ void WMORenderer::collectGrassClearings(float minX, float minY, float maxX, floa
 namespace wowee {
 namespace rendering {
 
+void WMORenderer::gatherGlows(ModelData& modelData) {
+    modelData.glows.clear();
+    modelData.bakedGlows.clear();
+    modelData.windowGlows.clear();
+    for (const auto& group : modelData.groups) {
+        if (group.allUntextured || group.neverReached || group.farShell || group.collisionVertices.empty()) continue;
+        // An interior group's glow is in its baked colours already: its
+        // lights only cast their shadows there (PointLight::baked), as an
+        // interior doodad's do. Nothing is left out for being inside.
+        const bool interior = (group.groupFlags & pipeline::wmo_doodad_light::kOutsideGroupFlags) == 0;
+        rt_lights::GlowBuilder glows;
+        rt_lights::GlowBuilder windows;
+        for (const auto& batch : group.batches) {
+            const uint32_t mat = batch.materialId;
+            const uint32_t blend = mat < modelData.materialBlendModes.size() ? modelData.materialBlendModes[mat] : 0;
+            const bool unlit = mat < modelData.materialFlags.size() && (modelData.materialFlags[mat] & 0x01u) != 0;
+            const uint32_t sidn = mat < modelData.materialSidn.size() ? modelData.materialSidn[mat] : 0u;
+            glm::vec3 texel(1.0f);
+            float coverage = 1.0f;
+            if (mat < modelData.materialTextureIndices.size()) {
+                const uint32_t ti = modelData.materialTextureIndices[mat];
+                if (ti < modelData.textures.size() && modelData.textures[ti]) {
+                    texel = modelData.textures[ti]->averageColor();
+                    coverage = modelData.textures[ti]->alphaCoverage();
+                }
+            }
+            // A window (MOMT 0x10) glows by its sidnColor times the light's
+            // window level - at night, not at noon (collectRtLights scales it,
+            // wmo_sidn.hpp). Any other batch by its material alone
+            // (rt_lights::batchGlowColor): an added one, or an unlit one
+            // bright enough to read as a source - a lit sign, a glowing trim.
+            std::optional<glm::vec3> color;
+            if (sidn != 0) {
+                const glm::vec3 sidnColor(((sidn >> 16) & 0xff) / 255.0f, ((sidn >> 8) & 0xff) / 255.0f,
+                                          (sidn & 0xff) / 255.0f);
+                color = sidnColor * texel;
+            } else {
+                // MOMT's blend 3 is the add; 4 and up modulate.
+                const uint16_t asM2 = blend == 3 ? 3 : (blend >= 4 ? 5 : static_cast<uint16_t>(blend));
+                color = rt_lights::batchGlowColor(asM2, unlit, false, 1.0f, texel, coverage, glm::vec3(1.0f));
+            }
+            if (!color) continue;
+            rt_lights::GlowBuilder& into = sidn != 0 ? windows : glows;
+            const uint32_t end = std::min<uint32_t>(batch.startIndex + batch.indexCount,
+                                                    static_cast<uint32_t>(group.collisionIndices.size()));
+            for (uint32_t i = batch.startIndex; i + 2 < end; i += 3) {
+                const uint16_t a = group.collisionIndices[i], b = group.collisionIndices[i + 1],
+                               c = group.collisionIndices[i + 2];
+                if (a >= group.collisionVertices.size() || b >= group.collisionVertices.size() ||
+                    c >= group.collisionVertices.size()) {
+                    continue;
+                }
+                // Wound so its face normal is the side it shows (its vertex
+                // normals'), which the light stands off toward (glowStandOff).
+                const glm::vec3& pa = group.collisionVertices[a];
+                const glm::vec3& pb = group.collisionVertices[b];
+                const glm::vec3& pc = group.collisionVertices[c];
+                glm::vec3 shown(0.0f);
+                if (a < group.collisionNormals.size() && b < group.collisionNormals.size() &&
+                    c < group.collisionNormals.size()) {
+                    shown = group.collisionNormals[a] + group.collisionNormals[b] + group.collisionNormals[c];
+                }
+                if (glm::dot(glm::cross(pb - pa, pc - pa), shown) < 0.0f) {
+                    into.addTriangle(pa, pc, pb, *color, 0, false);
+                } else {
+                    into.addTriangle(pa, pb, pc, *color, 0, false);
+                }
+            }
+        }
+        for (const auto& patch : glows.finish()) {
+            // Where the building carries a light of its own (MOLT) beside the
+            // glow, that light is the glow's: a second would light it twice.
+            bool lit = false;
+            for (const auto& l : modelData.lights) {
+                if (l.type == 0 && glm::length(l.position - patch.centre) < 3.0f + std::sqrt(patch.area)) {
+                    lit = true;
+                    break;
+                }
+            }
+            if (lit) continue;
+            (interior ? modelData.bakedGlows : modelData.glows).push_back(patch);
+        }
+        for (auto patch : windows.finish()) {
+            // An interior group's window is shadows only, as its other glows.
+            if (interior) patch.animatedBatch = 1u;
+            modelData.windowGlows.push_back(patch);
+        }
+    }
+}
+
+void WMORenderer::onRtActive(bool on) {
+    if (!rtScene_) return;
+    if (!on) {
+        std::vector<uint32_t> ids;
+        for (const auto& [id, mesh] : rtModelMeshes_) ids.push_back(id);
+        for (uint32_t id : ids) releaseRtModel(id);
+        for (auto& [id, rec] : rtInstances_) rtScene_->removeInstance(rec.rtId);
+        rtInstances_.clear();
+        return;
+    }
+    for (const auto& [id, model] : loadedModels) registerRtModel(id, model);
+}
+
 void WMORenderer::registerRtModel(uint32_t modelId, const ModelData& model) {
-    if (!rtScene_ || rtModelMeshes_.count(modelId)) return;
+    // Only while tracing; switched on, every loaded model is registered then.
+    if (!rtScene_ || !rtScene_->isActive() || rtModelMeshes_.count(modelId)) return;
     RtScene::MeshSource src;
+    // Its floors and walls divide one space from another: a point light they
+    // stop gives nothing beyond them (RtScene::kRayStructure).
+    src.flags = RtScene::kMeshBuilding;
     for (const auto& group : model.groups) {
-        // Distance shells and groups the renderer never draws would cast
-        // shadows the player cannot see the source of.
-        if (group.isLOD || group.allUntextured || (group.groupFlags & 0x4000000u)) continue;
+        // Groups the renderer never draws would cast shadows the player cannot
+        // see the source of.
+        if (group.allUntextured || group.neverReached || group.farShell || (group.groupFlags & 0x4000000u)) continue;
         if (group.collisionVertices.empty()) continue;
         const uint32_t base = static_cast<uint32_t>(src.positions.size());
         src.positions.insert(src.positions.end(), group.collisionVertices.begin(),
                              group.collisionVertices.end());
+        // Faces for the probes' inside test; a group without its normals
+        // gets zero ones, which give its triangles no front.
+        if (group.collisionNormals.size() == group.collisionVertices.size()) {
+            src.normals.insert(src.normals.end(), group.collisionNormals.begin(),
+                               group.collisionNormals.end());
+        } else {
+            src.normals.resize(src.positions.size(), glm::vec3(0.0f));
+        }
+        if (group.collisionUVs.size() == group.collisionVertices.size()) {
+            src.uvs.insert(src.uvs.end(), group.collisionUVs.begin(), group.collisionUVs.end());
+        } else {
+            src.uvs.resize(src.positions.size(), glm::vec2(0.0f));
+        }
+        std::optional<pipeline::RoofColumns> openAirRoom;
+        if (pipeline::isOpenAirRoom(group.groupFlags))
+            openAirRoom.emplace(group.collisionVertices, group.collisionIndices);
         for (const auto& batch : group.batches) {
             const uint32_t mat = batch.materialId;
             const uint32_t blend = mat < model.materialBlendModes.size() ? model.materialBlendModes[mat] : 0;
             if (blend >= 2) continue;  // blended: glass, light cards, water sheets
-            const uint32_t flags = mat < model.materialFlags.size() ? model.materialFlags[mat] : 0;
             glm::vec3 albedo(0.5f);
             float opacity = 1.0f;
+            uint32_t mask = RtScene::kInvalid;
+            uint32_t detail = RtScene::kInvalid;
             if (mat < model.materialTextureIndices.size()) {
                 const uint32_t ti = model.materialTextureIndices[mat];
-                if (ti < model.textureNames.size() && wmoMaterialIsGlass(flags, model.textureNames[ti])) {
-                    continue;
-                }
                 if (ti < model.textures.size() && model.textures[ti]) {
                     albedo = model.textures[ti]->averageColor();
-                    if (blend == 1) opacity = model.textures[ti]->alphaCoverage();
+                    if (model.textures[ti]->rtDetail()) detail = rtScene_->addDetail(*model.textures[ti]->rtDetail());
+                    if (blend == 1) {
+                        // An alpha key - a railing, a lattice, ivy: cut out as
+                        // it is drawn.
+                        opacity = model.textures[ti]->alphaCoverage();
+                        if (opacity < 1.0f && model.textures[ti]->alphaMask()) {
+                            mask = rtScene_->addAlphaMask(*model.textures[ti]->alphaMask());
+                        }
+                    }
                 }
             }
             const float surface = packRtSurface(albedo, opacity);
+            // MOMT 0x4: unculled, two-sided - no front to be behind.
+            const uint32_t matFlags = mat < model.materialFlags.size() ? model.materialFlags[mat] : 0;
+            const uint8_t oneSided = (matFlags & 0x4u) ? 0 : 1;
             const uint32_t end = std::min<uint32_t>(batch.startIndex + batch.indexCount,
                                                     static_cast<uint32_t>(group.collisionIndices.size()));
+            // A room's painted light goes with its faces: nothing traced
+            // holds it - most of a room's colour is no lamp's - and without
+            // it the probes found a closed room black, and a unit in it,
+            // which the tracing lights by the probes, with it.
+            namespace wl = pipeline::wmo_doodad_light;
+            const wl::GroupDraw draw{ .unified = (model.mohdFlags & 0x2u) != 0,
+                                      .vertexColors = (group.groupFlags & 0x4u) != 0,
+                                      .groupFlags = group.groupFlags };
+            const wl::BatchKind kind = batch.transition ? wl::BatchKind::Transition
+                                     : batch.interior ? wl::BatchKind::Interior
+                                     : wl::BatchKind::Exterior;
+            const bool painted = group.collisionColors.size() == group.collisionVertices.size();
             for (uint32_t i = batch.startIndex; i + 2 < end; i += 3) {
+                uint32_t room = 0;
+                if (painted) {
+                    std::array<glm::vec3, 3> mocv;
+                    for (uint32_t k = 0; k < 3; ++k) {
+                        mocv[k] = glm::vec3(group.collisionColors[group.collisionIndices[i + k]]);
+                    }
+                    if (const auto c = wl::roomLight(draw, kind, matFlags, mocv, model.mohdFlags,
+                                                     glm::vec4(model.wmoAmbientColor, 1.0f))) {
+                        room = packRtRoomLight(static_cast<uint32_t>(c->r), static_cast<uint32_t>(c->g),
+                                               static_cast<uint32_t>(c->b));
+                    }
+                }
+                if (room == 0 && openAirRoom) {
+                    const uint32_t i0 = group.collisionIndices[i], i1 = group.collisionIndices[i + 1],
+                                   i2 = group.collisionIndices[i + 2];
+                    const glm::vec3 normal = group.collisionNormals.size() == group.collisionVertices.size()
+                                                 ? group.collisionNormals[i0]
+                                                 : glm::vec3(0.0f);
+                    if (openAirRoom->inside(group.collisionVertices[i0], group.collisionVertices[i1],
+                                            group.collisionVertices[i2], normal))
+                        room = kRtFaceOpenAir;
+                }
+                src.roomLight.push_back(room);
                 src.indices.push_back(base + group.collisionIndices[i]);
                 src.indices.push_back(base + group.collisionIndices[i + 1]);
                 src.indices.push_back(base + group.collisionIndices[i + 2]);
                 src.surfaces.push_back(surface);
+                src.oneSided.push_back(oneSided);
+                src.masks.push_back(mask);
+                src.details.push_back(detail);
             }
         }
     }
@@ -4370,16 +5835,32 @@ void WMORenderer::syncRtScene() {
         auto mesh = rtModelMeshes_.find(inst.modelId);
         if (mesh == rtModelMeshes_.end()) continue;
         auto rec = rtInstances_.find(inst.id);
+        // As it is drawn: a ship riding the waves (setInstanceVisualDelta).
+        const glm::mat4 drawn = inst.drawMatrix();
         if (rec == rtInstances_.end()) {
-            const uint32_t rtId = rtScene_->addInstance(mesh->second, inst.modelMatrix);
+            // A ship or a lift moves every frame: the dynamic top level's,
+            // so the static one is not rebuilt for it.
+            const uint32_t rtId = inst.isTransport ? rtScene_->addDynamicInstance(mesh->second, drawn)
+                                                   : rtScene_->addInstance(mesh->second, drawn);
             if (rtId != RtScene::kInvalid) {
-                rtInstances_.emplace(inst.id, RtInstanceRecord{rtId, inst.modelId, inst.modelMatrix, gen});
+                rtInstances_.emplace(inst.id, RtInstanceRecord{rtId, inst.modelId, drawn, gen});
             }
             continue;
         }
-        if (rec->second.matrix != inst.modelMatrix) {
-            rtScene_->setInstanceTransform(rec->second.rtId, inst.modelMatrix);
-            rec->second.matrix = inst.modelMatrix;
+        if (rec->second.matrix != drawn) {
+            if (RtScene::isDynamic(rec->second.rtId)) {
+                rtScene_->setInstanceTransform(rec->second.rtId, drawn);
+            } else {
+                // Moved without being a transport; from now on it is one.
+                const uint32_t rtId = rtScene_->addDynamicInstance(mesh->second, drawn);
+                if (rtId != RtScene::kInvalid) {
+                    rtScene_->removeInstance(rec->second.rtId);
+                    rec->second.rtId = rtId;
+                } else {
+                    rtScene_->setInstanceTransform(rec->second.rtId, drawn);
+                }
+            }
+            rec->second.matrix = drawn;
         }
         rec->second.seen = gen;
     }
@@ -4393,5 +5874,133 @@ void WMORenderer::syncRtScene() {
     }
 }
 
+std::optional<rt_light_storey::Storey> WMORenderer::lightStorey(const glm::vec3& world) const {
+    std::optional<rt_light_storey::Storey> out;
+    std::vector<rt_light_storey::GroupMesh> meshes;
+    for (const auto& inst : instances) {
+        if (inst.hidden) continue;
+        if (glm::any(glm::lessThan(world, inst.worldBoundsMin)) ||
+            glm::any(glm::greaterThan(world, inst.worldBoundsMax))) {
+            continue;
+        }
+        auto model = loadedModels.find(inst.modelId);
+        if (model == loadedModels.end()) continue;
+        meshes.clear();
+        for (const auto& group : model->second.groups) {
+            if (group.collisionVertices.empty()) continue;
+            rt_light_storey::GroupMesh mesh;
+            mesh.vertices = &group.collisionVertices;
+            mesh.indices = &group.collisionIndices;
+            // The box from the vertices (createGroupResources).
+            mesh.hasBounds = true;
+            mesh.boundsMin = group.boundingBoxMin;
+            mesh.boundsMax = group.boundingBoxMax;
+            meshes.push_back(mesh);
+        }
+        const glm::vec3 local = glm::vec3(inst.invModelMatrix * glm::vec4(world, 1.0f));
+        const auto storey = rt_light_storey::storeyAt(local, meshes);
+        if (!storey) continue;
+        const auto worldZ = [&](float z) {
+            return (inst.modelMatrix * glm::vec4(local.x, local.y, z, 1.0f)).z;
+        };
+        rt_light_storey::Storey s{worldZ(storey->floorZ), std::isfinite(storey->ceilingZ)
+                                                              ? worldZ(storey->ceilingZ)
+                                                              : std::numeric_limits<float>::infinity()};
+        if (!out) {
+            out = s;
+        } else {
+            out->floorZ = std::max(out->floorZ, s.floorZ);
+            out->ceilingZ = std::min(out->ceilingZ, s.ceilingZ);
+        }
+    }
+    return out;
+}
+
+void WMORenderer::collectRtLights(const glm::vec3& eye, float range,
+                                  std::vector<rt_lights::PointLight>& out) const {
+    for (const auto& inst : instances) {
+        if (inst.hidden) continue;
+        // Nearest point of the instance's box: a city is one instance and
+        // the camera is usually inside it.
+        const glm::vec3 nearest = glm::clamp(eye, inst.worldBoundsMin, inst.worldBoundsMax);
+        if (glm::dot(nearest - eye, nearest - eye) > range * range) continue;
+        auto model = loadedModels.find(inst.modelId);
+        if (model == loadedModels.end()) continue;
+        for (const auto& light : model->second.lights) {
+            auto l = rt_lights::placeWmoLight(light.position, glm::vec3(light.color), light.intensity,
+                                              light.attenuationStart, light.attenuationEnd, light.type,
+                                              inst.modelMatrix);
+            if (l) out.push_back(*l);
+        }
+        const float scale2 = glm::dot(glm::vec3(inst.modelMatrix[0]), glm::vec3(inst.modelMatrix[0]));
+        auto place = [&](const rt_lights::GlowPatch& patch, const glm::vec3& color, bool baked) {
+            const glm::vec3 position = glm::vec3(inst.modelMatrix * glm::vec4(rt_lights::glowStandOff(patch), 1.0f));
+            const float scale = std::sqrt(scale2);
+            if (glm::length(position - eye) - rt_lights::kGlowMaxReach * std::sqrt(std::max(scale, 1.0f)) > range) return;
+            rt_lights::PointLight l =
+                rt_lights::glowLight(position, color, patch.area * scale2, rt_lights::Source::Emissive, scale);
+            l.baked = baked;
+            out.push_back(l);
+        };
+        for (const auto& patch : model->second.glows) place(patch, patch.color, false);
+        for (const auto& patch : model->second.bakedGlows) place(patch, patch.color, true);
+        // The windows by the light's window level (wmo_sidn.hpp): dark by day.
+        if (rtWindowLevel_ > 0.0f) {
+            for (const auto& patch : model->second.windowGlows) {
+                place(patch, patch.color * rtWindowLevel_, patch.animatedBatch == 1u);
+            }
+        }
+    }
+}
+
 } // namespace rendering
 } // namespace wowee
+
+namespace wowee {
+namespace rendering {
+
+void WMORenderer::memoryReport(std::vector<MemoryEntry>& out) const {
+    VmaAllocator alloc = vkCtx_ ? vkCtx_->getAllocator() : VK_NULL_HANDLE;
+    uint64_t gpu = 0, collision = 0, other = 0, ubo = 0;
+    size_t groups = 0, ubos = 0;
+    for (const auto& [id, m] : loadedModels) {
+        (void)id;
+        groups += m.groups.size();
+        other += vectorBytes(m.groups) + vectorBytes(m.lights) + vectorBytes(m.glows) +
+                 vectorBytes(m.bakedGlows) + vectorBytes(m.windowGlows) + vectorBytes(m.doodadTemplates) +
+                 vectorBytes(m.textures) + vectorBytes(m.textureNames) + vectorBytes(m.portals) +
+                 vectorBytes(m.portalVertices) + vectorBytes(m.portalRefs) + vectorBytes(m.fogs);
+        for (const auto& g : m.groups) {
+            gpu += allocationBytes(alloc, g.vertexAlloc) + allocationBytes(alloc, g.indexAlloc);
+            other += vectorBytes(g.batches) + vectorBytes(g.mergedBatches);
+            for (const auto& mb : g.mergedBatches) {
+                if (mb.materialUBOAlloc) {
+                    ubo += allocationBytes(alloc, mb.materialUBOAlloc);
+                    ++ubos;
+                }
+            }
+            collision += vectorBytes(g.collisionVertices) + vectorBytes(g.collisionNormals) +
+                         vectorBytes(g.collisionUVs) + vectorBytes(g.collisionIndices) +
+                         vectorBytes(g.collisionColors) + vectorBytes(g.triBounds) +
+                         vectorBytes(g.triNormals) + vectorBytes(g.triMopyFlags) +
+                         vectorBytes(g.triMaterials) + vectorBytes(g.triVisited) +
+                         g.cellFloorTriangles.bytes() + g.cellWallTriangles.bytes();
+        }
+    }
+    uint64_t inst = vectorBytes(instances);
+    for (const auto& i : instances) inst += vectorBytes(i.worldGroupBounds) + vectorBytes(i.doodads);
+    char name[192];
+    std::snprintf(name, sizeof(name), "Building models (%zu, %zu groups): geometry", loadedModels.size(), groups);
+    out.push_back({name, gpu, 0});
+    std::snprintf(name, sizeof(name), "Building material buffers (%zu, host-visible)", ubos);
+    out.push_back({name, ubo, 0});
+    out.push_back({"Building models: collision", 0, collision});
+    out.push_back({"Building models: batches and the rest", 0, other});
+    std::snprintf(name, sizeof(name), "Building instances (%zu)", instances.size());
+    out.push_back({name, 0, inst});
+    std::snprintf(name, sizeof(name), "Building textures (%zu)", textureCache.size());
+    out.push_back({name, static_cast<uint64_t>(textureCacheBytes_), 0});
+}
+
+}  // namespace rendering
+}  // namespace wowee

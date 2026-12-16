@@ -28,7 +28,11 @@ enum class EscapeAction {
     None,
     /// Put a picked-up item back where it came from.
     ReturnHeldItem,
+    CloseSettingsWindow,
     CancelCast,
+    /// Put down a spell waiting for a place on the ground (ToggleGameMenu's
+    /// SpellStopTargeting, after SpellStopCasting).
+    StopTargeting,
     CloseLoot,
     CloseGossip,
     CloseVendor,
@@ -73,10 +77,27 @@ struct EscapeState {
     /// An item is on the cursor, picked up from a bag or a vendor.
     bool holdingItem = false;
 
+    /// This client's own settings window, which is drawn over everything.
+    /// The only window of its own it has left: the game menu beside it was
+    /// handed to the interface.
+    bool settingsWindowShown = false;
+
+    /// The interface (FrameXML) is loaded and draws the windows. Then the
+    /// rest of the order is its ToggleGameMenu's, as in the client, where
+    /// Escape is a key binding and nothing more: popups, the game menu
+    /// itself, the option frames, dropdowns, SpellStopCasting,
+    /// SpellStopTargeting, CloseAllWindows (whose frames' OnHide send the
+    /// closing packets), ClearTarget, and only then the game menu. Taking
+    /// casts and windows here first put them ahead of a popup or the open
+    /// game menu. Without the interface the chain below stands in for it.
+    bool interfaceOwnsWindows = false;
+
     // Things the server knows about. Each of these has to be closed through
     // the client so the closing packet is sent - hiding the frame instead
     // would leave the server believing the window is still open.
     bool casting = false;
+    /// A spell is on the cursor waiting for a place.
+    bool spellTargeting = false;
     bool lootOpen = false;
     bool gossipOpen = false;
     bool vendorOpen = false;

@@ -1,24 +1,75 @@
 // lua_quest_api.cpp - Quest log, skills, talents, glyphs, and achievements Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
+#include "addons/lua_api_registrations.hpp"
+#include "addons/row_selection.hpp"
 #include "core/local_time.hpp"
+#include "addons/lua_api_registrations.hpp"
+#include "game/inventory_handler.hpp"
+#include "game/achievement_list.hpp"
+#include "game/achievement_progress.hpp"
+#include "game/quest_log_rows.hpp"
+#include "game/spell_handler.hpp"
+#include "game/trade_skill_verb.hpp"
+#include "game/quest_link.hpp"
 #include "game/item_text.hpp"
+#include "game/item_stat_text.hpp"
+#include "pipeline/dbc_layout.hpp"
+#include "pipeline/dbc_loader.hpp"
+#include "pipeline/asset_manager.hpp"
 #include "addons/lua_api_helpers.hpp"
+#include "addons/tooltip_setter_rules.hpp"
+#include "game/spell_description_eval.hpp"
+#include "addons/lua_taint.hpp"
 #include "addons/lua_engine.hpp"
 #include "game/auction_filters.hpp"
 #include "game/game_utils.hpp"
 #include "game/packed_time.hpp"
 #include "game/quest_progress.hpp"
 #include "game/quest_objectives.hpp"
+#include "game/quest_poi_icons.hpp"
+#include "game/quest_poi_blobs.hpp"
+#include "game/quest_handler.hpp"
+#include "game/quest_rewards.hpp"
+#include "game/quest_text.hpp"
+#include "game/glyph_socket.hpp"
+#include "game/interface_text.hpp"
+#include "game/spell_mods.hpp"
+#include "game/trainer_service_list.hpp"
+#include "game/spell_description_eval.hpp"
 #include "ui/chat/chat_utils.hpp"
+#include "ui/cursor_art.hpp"
+#include "ui/framexml_takeover.hpp"
 #include "core/logger.hpp"
 
+#include <ctime>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
 #include <algorithm>
+#include <tuple>
 #include <cctype>
 #include <map>
 #include <set>
 #include <vector>
+#include <unordered_map>
+#include <optional>
 
 namespace wowee::addons {
+
+/// The flags of the quest on the quest frame, which the details, progress and
+/// reward packets each set.
+static uint32_t questFrameFlags(game::GameHandler* gh) {
+    auto* qh = gh ? gh->getQuestHandler() : nullptr;
+    return qh ? qh->getQuestFrameFlags() : 0;
+}
+
+/// What the realm said beside the auth response, or an empty block before one
+/// has ever arrived. The billing bindings below answer from this.
+static const game::AccountState& accountStateOf(game::GameHandler* gh) {
+    static const game::AccountState none;
+    return gh ? gh->accountState() : none;
+}
 
 // ── The quest log is a list of headers with quests under them ───────────────
 //
@@ -39,85 +90,31 @@ namespace wowee::addons {
 // no longer the same number: quest 3 of the log can be row 5 of the display.
 namespace {
 
-struct QuestRow {
-    bool isHeader = false;
-    int32_t group = 0;                              ///< zoneOrSort of the group
-    std::string headerTitle;                        ///< headers only
-    const game::GameHandler::QuestLogEntry* quest = nullptr;     ///< quests only
-};
+using QuestRow = game::QuestLogRows<game::GameHandler::QuestLogEntry>::Row;
 
-/// Headers the player has collapsed, by group key. Interface state, so it lives
-/// here rather than in the model - and it is deliberately not persisted, which
-/// is what WoW does with a fresh session too.
-std::set<int32_t>& collapsedQuestGroups() {
-    static std::set<int32_t> collapsed;
-    return collapsed;
+/// Headers the player has collapsed, by group key.
+std::set<int32_t>& collapsedQuestGroups(game::GameHandler* gh) {
+    static std::set<int32_t> none;
+    auto* qh = gh ? gh->getQuestHandler() : nullptr;
+    return qh ? qh->collapsedQuestGroups() : none;
 }
 
-/// What a group's header row is called.
-std::string questGroupTitle(game::GameHandler* gh, int32_t group) {
-    if (!gh) return "Miscellaneous";
-    if (group > 0) {
-        std::string name = gh->getAreaName(static_cast<uint32_t>(group));
-        if (!name.empty()) return name;
-    } else if (group < 0) {
-        std::string name = gh->getQuestSortName(static_cast<uint32_t>(-group));
-        if (!name.empty()) return name;
-    }
-    // A quest whose query response has not landed has no zone yet, and one
-    // whose zone is not in the file still has to sit somewhere nameable.
-    return "Miscellaneous";
-}
-
-/// The display list: one row per header, then the rows of its quests unless the
-/// header is collapsed. Rebuilt per call - the log holds tens of entries, and a
-/// cache here would have to be invalidated by every quest update, every query
-/// response and every collapse.
+/// Every row of the log, those under a collapsed header last. Rebuilt per call
+/// - the log holds tens of entries, and a cache here would have to be
+/// invalidated by every quest update, every query response and every collapse.
 std::vector<QuestRow> questRows(game::GameHandler* gh) {
-    std::vector<QuestRow> rows;
-    if (!gh) return rows;
-    const auto& ql = gh->getQuestLog();
-
-    // Group, keeping each group's quests in the order the log holds them.
-    std::map<int32_t, std::vector<const game::GameHandler::QuestLogEntry*>> groups;
-    for (const auto& q : ql) {
-        if (q.questId == 0) continue;
-        groups[q.zoneOrSort].push_back(&q);
-    }
-
-    // Zones first and in name order, then the QuestSort groups (Epic, class,
-    // profession), then the not-yet-known ones - which is the order the real
-    // log reads in, and stable so the list does not reshuffle under the cursor
-    // as query responses land.
-    struct Group { int32_t key; std::string title; int rank; };
-    std::vector<Group> ordered;
-    ordered.reserve(groups.size());
-    for (const auto& [key, _] : groups) {
-        const int rank = (key > 0) ? 0 : (key < 0 ? 1 : 2);
-        ordered.push_back({key, questGroupTitle(gh, key), rank});
-    }
-    std::sort(ordered.begin(), ordered.end(), [](const Group& a, const Group& b) {
-        if (a.rank != b.rank) return a.rank < b.rank;
-        if (a.title != b.title) return a.title < b.title;
-        return a.key < b.key;
-    });
-
-    for (const Group& g : ordered) {
-        QuestRow header;
-        header.isHeader = true;
-        header.group = g.key;
-        header.headerTitle = g.title;
-        rows.push_back(std::move(header));
-        if (collapsedQuestGroups().count(g.key)) continue;
-        for (const auto* q : groups[g.key]) {
-            QuestRow row;
-            row.group = g.key;
-            row.quest = q;
-            rows.push_back(std::move(row));
-        }
-    }
-    return rows;
+    auto* qh = gh ? gh->getQuestHandler() : nullptr;
+    return qh ? qh->questLogRows().rows : std::vector<QuestRow>{};
 }
+
+}  // namespace
+
+const game::GameHandler::QuestLogEntry* questOfLogRow(game::GameHandler* gh, int index) {
+    const auto rows = questRows(gh);
+    return index >= 1 && index <= static_cast<int>(rows.size()) ? rows[static_cast<size_t>(index) - 1].quest : nullptr;
+}
+
+namespace {
 
 /// Server text as the player should read it.
 ///
@@ -138,14 +135,8 @@ std::string forPlayer(lua_State* L, const std::string& text) {
 // Declared in lua_api_helpers.hpp; defined here because questRows above is the
 // one list every quest log index is counted against.
 int questLogRowForQuest(game::GameHandler* gh, uint32_t questId) {
-    if (!gh || questId == 0) return 0;
-    const auto rows = questRows(gh);
-    for (size_t i = 0; i < rows.size(); ++i) {
-        if (!rows[i].isHeader && rows[i].quest && rows[i].quest->questId == questId) {
-            return static_cast<int>(i) + 1;  // the interface counts from one
-        }
-    }
-    return 0;
+    auto* qh = gh && questId != 0 ? gh->getQuestHandler() : nullptr;
+    return qh ? qh->questLogIndexOf(questId) : 0;
 }
 
 void openInterfaceQuestLog(game::GameHandler& gh, uint32_t questId) {
@@ -156,6 +147,117 @@ void openInterfaceQuestLog(game::GameHandler& gh, uint32_t questId) {
         gh.runInterfaceCommand("ToggleFrame(QuestLogFrame)");
     }
 }
+
+namespace {
+
+/// The achievement's category exists and is neither the Statistics root
+/// (category 1) nor under it.
+bool achievementOutsideStatistics(game::GameHandler* gh, uint32_t achievementId) {
+    int32_t c = static_cast<int32_t>(gh->getAchievementCategory(achievementId));
+    const auto* info = gh->getAchievementCategoryInfo(static_cast<uint32_t>(c));
+    if (!info) return false;
+    for (int guard = 0; info && guard < 16; ++guard) {
+        if (c == 1) return false;
+        c = info->parentId;
+        if (c < 0) return true;
+        info = gh->getAchievementCategoryInfo(static_cast<uint32_t>(c));
+    }
+    return true;
+}
+
+/// What the achievements window lists, as it stands.
+game::AchievementList achievementList(game::GameHandler* gh) {
+    gh->ensureAchievementNamesLoaded();
+    gh->ensureAchievementCategoriesLoaded();
+    std::vector<game::EarnedAchievement> mine, theirs;
+    for (const uint32_t id : gh->getEarnedAchievements())
+        mine.push_back({id, gh->getAchievementDate(id), gh->getAchievementUiOrder(id)});
+    if (const uint64_t other = gh->getAchievementComparisonGuid(); other != 0) {
+        if (const auto* set = gh->getInspectedPlayerAchievements(other))
+            for (const auto& [id, time] : *set) theirs.push_back({id, time, gh->getAchievementUiOrder(id)});
+    }
+    return {gh->getAchievementRows(), game::newestFirst(std::move(mine)), game::newestFirst(std::move(theirs)),
+            gh->getPlayerRace() == 0 ? std::nullopt : std::optional<int32_t>(gh->isPlayerAlliance() ? 1 : 0)};
+}
+
+/// An achievement's criteria and their progress, those of the achievement it shares
+/// them with where it has none of its own.
+struct CriteriaOf {
+    std::vector<game::achievement_progress::Criterion> list;
+    std::vector<const game::GameHandler::AchievementCriterion*> rows;
+    std::unordered_map<uint32_t, game::achievement_progress::Progress> progress;
+    [[nodiscard]] const game::achievement_progress::Progress* find(uint32_t id) const {
+        const auto it = progress.find(id);
+        return it != progress.end() ? &it->second : nullptr;
+    }
+};
+CriteriaOf criteriaOf(game::GameHandler* gh, uint32_t id) {
+    CriteriaOf out;
+    const uint32_t shared = gh->getAchievementShared(id);
+    for (const auto& c : gh->getAchievementCriteria(shared != 0 ? shared : id)) {
+        out.list.push_back({.id = c.id, .quantity = c.quantity, .flags = c.flags, .description = c.description});
+        out.rows.push_back(&c);
+        const auto at = gh->getCriteriaProgress().find(c.id);
+        if (at == gh->getCriteriaProgress().end()) continue;
+        const auto since = gh->getCriteriaTimes().find(c.id);
+        out.progress[c.id] = {.counter = at->second,
+                              .since = since != gh->getCriteriaTimes().end() ? since->second : 0u};
+    }
+    return out;
+}
+
+/// The interface's words for money and for a day.
+game::achievement_progress::Words progressWords(lua_State* L) {
+    const auto money = [L](uint64_t copper) {
+        const bool plain = storedCVarValue("colorblindMode", "0") != "0";
+        lua_getglobal(L, plain ? "GetCoinText" : "GetCoinTextureString");
+        lua_pushnumber(L, static_cast<double>(copper));
+        if (plain) lua_pushstring(L, " ");
+        else lua_pushnumber(L, 0);
+        if (lua_pcall(L, 2, 1, 0) != 0) {
+            lua_pop(L, 1);
+            return std::to_string(copper);
+        }
+        std::string out = lua_isstring(L, -1) ? lua_tostring(L, -1) : "";
+        lua_pop(L, 1);
+        return out;
+    };
+    const auto date = [](uint64_t time) {
+        const std::tm tm = core::localTime(static_cast<std::time_t>(time));
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%02d/%02d/%d", tm.tm_mon + 1, tm.tm_mday, tm.tm_year + 1900);
+        return std::string(buf);
+    };
+    return {.money = money, .date = date, .now = static_cast<uint32_t>(std::time(nullptr))};
+}
+
+/// GetStatistic's text: the counter of the last of the criteria that counts, and
+/// the day of the first.
+std::string statisticText(lua_State* L, game::GameHandler* gh, uint32_t id) {
+    namespace ap = game::achievement_progress;
+    const CriteriaOf of = criteriaOf(gh, id);
+    const uint32_t flags = gh->getAchievementFlags(id), shared = gh->getAchievementShared(id);
+    uint64_t counter = 0;
+    uint32_t criterionFlags = 0;
+    const ap::Progress* oldest = nullptr;
+    const ap::Criterion* oldestOf = nullptr;
+    for (const auto& c : of.list) {
+        const auto* p = of.find(c.id);
+        if (!p) continue;
+        counter = p->counter;
+        criterionFlags = c.flags;
+        if (oldest && p->since >= oldest->since) continue;
+        oldest = p;
+        oldestOf = &c;
+    }
+    const auto totals = ap::totals(flags, gh->getAchievementFlags(shared != 0 ? shared : id), of.list,
+                                   [&](uint32_t criterion) { return of.find(criterion); });
+    return ap::show(flags, gh->getAchievementMinimum(id), totals, counter, oldest ? oldest->since : 0u, oldestOf,
+                    criterionFlags, false, 0, progressWords(L))
+        .text;
+}
+
+}  // namespace
 
 namespace {
 
@@ -183,16 +285,15 @@ static int lua_GetNumQuestLogEntries(lua_State* L) {
     if (!gh) { lua_pushnumber(L, 0); lua_pushnumber(L, 0); return 2; }
     // numEntries counts the rows the log displays - headers included, and the
     // quests under a collapsed header excluded, because that is what the frame
-    // walks with GetQuestLogTitle.
-    lua_pushnumber(L, questRows(gh).size());
-    // numQuests is every quest held, whatever is collapsed: it is what
-    // QuestLog_UpdateQuestCount prints against MAX_QUESTLOG_QUESTS, and
-    // QuestLogFrame only picks a first selection when it is above zero.
-    size_t quests = 0;
-    for (const auto& q : gh->getQuestLog()) {
-        if (q.questId != 0) ++quests;
-    }
-    lua_pushnumber(L, quests);
+    // walks with GetQuestLogTitle. numQuests is every quest listed, whatever is
+    // collapsed: it is what QuestLog_UpdateQuestCount prints against
+    // MAX_QUESTLOG_QUESTS, and QuestLogFrame only picks a first selection when
+    // it is above zero. A quest whose record has not come is not listed yet.
+    const auto* qh = gh->getQuestHandler();
+    if (!qh) { lua_pushnumber(L, 0); lua_pushnumber(L, 0); return 2; }
+    const auto rows = qh->questLogRows();
+    lua_pushnumber(L, static_cast<double>(rows.visible));
+    lua_pushnumber(L, static_cast<double>(rows.quests));
     return 2;
 }
 
@@ -203,19 +304,20 @@ static int lua_GetNumQuestLogEntries(lua_State* L) {
 // None of these appeared in a scan of either frame's own file, because the
 // panel that draws the rewards is a third file they both pull in.
 
-// GetQuestLogTimeLeft() → seconds left on the selected quest, or nil.
-// Backed by the same PLAYER_QUEST_LOG expiry the tracker's timers read.
+// GetQuestLogTimeLeft → seconds left on the selected quest, or nil: the quest
+// log slot of the selected row, slot 0 with none selected; its timer less the
+// time now, less one, never under zero; nil for a slot with no timer or one
+// whose state says failed.
 static int lua_GetQuestLogTimeLeft(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) return luaReturnNil(L);
-    const int sel = gh->getSelectedQuestLogIndex();
-    const auto& ql = gh->getQuestLog();
-    if (sel < 1 || sel > static_cast<int>(ql.size())) return luaReturnNil(L);
-    const uint32_t questId = ql[static_cast<size_t>(sel) - 1].questId;
-    for (const auto& t : gh->getQuestTimers()) {
-        if (t.first == questId) { lua_pushnumber(L, t.second); return 1; }
-    }
-    return luaReturnNil(L);   // not a timed quest
+    auto* quests = gh ? gh->getQuestHandler() : nullptr;
+    if (!quests) return luaReturnNil(L);
+    const auto* q = gh->getSelectedQuest();
+    const int slot = q ? quests->findQuestLogSlotIndexFromServer(q->questId) : 0;
+    const auto left = quests->questSlotTimeLeft(slot);
+    if (!left) return luaReturnNil(L);
+    lua_pushnumber(L, *left);
+    return 1;
 }
 
 // Defined further down, with the other quest-log readers.
@@ -223,13 +325,14 @@ static const game::GameHandler::QuestLogEntry* selectedLogEntry(game::GameHandle
 
 // Whether the quest being looked at has been failed.
 //
-// The quest slot's state field carries it beside completion - the server names
-// the two bits QUEST_STATE_COMPLETE and QUEST_STATE_FAIL - and the field was
-// already being read for the first of them.
+// The selected row's slot state bit 2 (QUEST_STATE_FAIL), or else the row's own
+// mark that a run-out timer or SMSG_QUESTUPDATE_FAILEDTIMER
+// sets - only the bit was read, so a quest whose timer ran out read as not
+// failed until the server's field came.
 static int lua_IsCurrentQuestFailed(lua_State* L) {
     auto* gh = getGameHandler(L);
     const auto* q = selectedLogEntry(gh);
-    lua_pushboolean(L, (q && q->failed) ? 1 : 0);
+    luaPushOneOrNil(L, (q && q->failedInLog()) ? 1 : 0);
     return 1;
 }
 
@@ -237,57 +340,6 @@ static int lua_IsCurrentQuestFailed(lua_State* L) {
 // this client parses parses none of them, and each is asked behind `if ( ... )`
 // before its block is drawn - so nil leaves the block out rather than drawing
 // an empty one.
-// GetRewardSpell() - the quest *giver's* reward spell.
-//
-// The offer's own, not the log's: the panel asking this is showing a quest
-// being offered, which is usually not the one selected in the log, so the log
-// form cannot stand in for it.
-//
-// It answered nil because the details packet was not read this far. It is now
-// - four fields past the XP - so a quest that teaches a recipe shows what it
-// teaches. Same four values and same three flags as the log form beside it.
-static int lua_GetQuestRewardSpell(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    if (!gh) return luaReturnNil(L);
-    const uint32_t spellId = gh->getQuestDetails().rewardSpellId;
-    if (spellId == 0) return luaReturnNil(L);
-    const std::string name = gh->getSpellName(spellId);
-    if (name.empty()) return luaReturnNil(L);
-    const std::string icon = gh->getSpellIconPath(spellId);
-    lua_pushstring(L, icon.empty() ? "Interface\\Icons\\INV_Misc_QuestionMark"
-                                   : icon.c_str());
-    lua_pushstring(L, name.c_str());
-    lua_pushboolean(L, gh->isProfessionSpell(spellId) ? 1 : 0);
-    lua_pushboolean(L, gh->getKnownSpells().count(spellId) > 0 ? 1 : 0);
-    return 4;
-}
-// GetQuestLogRewardTitle() → the title a quest awards, formatted with the
-// player's name, or nil for the many quests that award none. The CharTitleId is
-// in the query response (field 19) and the name in CharTitles.dbc, both of
-// which this now reads; the old answer was a flat nil.
-static int lua_GetQuestRewardTitle(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    if (!gh) { return luaReturnNil(L); }
-    // The offer panel (GetRewardTitle) and the log panel (GetQuestLogRewardTitle)
-    // share this; read whichever is open, the offer's own title id when it is,
-    // else the selected log quest's - the log selection is not the offer's.
-    uint32_t titleId = 0;
-    if (gh->isQuestOfferRewardOpen()) {
-        titleId = gh->getQuestOfferReward().rewardTitleId;
-    } else {
-        const int index = gh->getSelectedQuestLogIndex();
-        const auto& log = gh->getQuestLog();
-        if (index >= 1 && index <= static_cast<int>(log.size()))
-            titleId = log[static_cast<size_t>(index - 1)].rewardTitleId;
-    }
-    if (titleId == 0) { return luaReturnNil(L); }
-    const std::string name = gh->getFormattedTitleById(titleId);
-    if (name.empty()) { return luaReturnNil(L); }
-    lua_pushstring(L, name.c_str());
-    return 1;
-}
-static int lua_ProcessQuestLogRewardFactions(lua_State* L) { (void)L; return 0; }
-
 // The selected quest's five reputation reward slots, packed to the front (the
 // panel walks 1..GetNumQuestLogRewardFactions expecting no gaps). Inlined
 // selection because selectedQuest is defined further down.
@@ -297,65 +349,77 @@ static int lua_ProcessQuestLogRewardFactions(lua_State* L) { (void)L; return 0; 
 /// twice in this file under two names, identically - one for the reward
 /// panels and one for everything else - which is one function.
 static const game::QuestHandler::QuestLogEntry* selectedQuest(game::GameHandler* gh) {
+    return gh ? gh->getSelectedQuest() : nullptr;
+}
+
+/// The quest a call is about: the row's whose number it was given, else the
+/// selected one. The client's bindings ask the same way - a number names a row,
+/// whose quest there may be none of, and anything else means.
+static const game::QuestHandler::QuestLogEntry* questAtRowOrSelected(lua_State* L, game::GameHandler* gh, int arg) {
     if (!gh) return nullptr;
-    const int index = gh->getSelectedQuestLogIndex();
-    const auto& log = gh->getQuestLog();
-    if (index < 1 || index > static_cast<int>(log.size())) return nullptr;
-    return &log[static_cast<size_t>(index - 1)];
+    if (!lua_isnumber(L, arg)) return selectedQuest(gh);
+    return questAtRow(gh, static_cast<int>(std::lround(lua_tonumber(L, arg))));
 }
-// The reputation reward slots for whichever panel is open - the offer's own
-// when it is up, the selected log quest's otherwise (same reason as the title:
-// the log selection is not the offered quest). Copied into a common shape so
-// the two source structs, identical in fields, are read the same way.
-struct RewardFaction { uint32_t factionId; int32_t valueId; int32_t override; };
-static std::vector<RewardFaction> currentFactionRewards(game::GameHandler* gh) {
-    std::vector<RewardFaction> out;
-    if (!gh) return out;
-    if (gh->isQuestOfferRewardOpen()) {
-        for (const auto& fr : gh->getQuestOfferReward().factionRewards)
-            if (fr.factionId != 0) out.push_back({fr.factionId, fr.valueId, fr.override});
-    } else if (const auto* q = selectedQuest(gh)) {
-        for (const auto& fr : q->factionRewards)
-            if (fr.factionId != 0) out.push_back({fr.factionId, fr.valueId, fr.override});
-    }
-    return out;
+// The reputation lines of the reward panel are one shared set, worked
+// out (QuestHandler::processRewardFactions) when a details
+// or reward page arrives - from that packet's slots and mask - and when
+// ProcessQuestLogRewardFactions asks for the selected quest's.
+// GetNumQuestLogRewardFactions and GetQuestLogRewardFactionInfo only read the
+// set back, whichever filled it last.
+namespace {
+const std::vector<std::pair<uint32_t, int32_t>>& rewardReputationLines(game::GameHandler* gh) {
+    static const std::vector<std::pair<uint32_t, int32_t>> none;
+    auto* qh = gh ? gh->getQuestHandler() : nullptr;
+    return qh ? qh->rewardFactionLines() : none;
 }
-// GetNumQuestLogRewardFactions() → how many faction rewards the quest carries.
+}  // namespace
+
+// ProcessQuestLogRewardFactions: the selected quest's cached record (its slots
+// at +0x28a4, its mask at +0x28e0). No selected quest, or none cached: the
+// lines stay as they are.
+static int lua_ProcessQuestLogRewardFactions(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    auto* qh = gh ? gh->getQuestHandler() : nullptr;
+    const auto* q = selectedQuest(gh);
+    if (!qh || !q) return 0;
+    std::array<game::QuestHandler::RewardFactionSlot, 5> slots{};
+    for (size_t i = 0; i < slots.size(); ++i)
+        slots[i] = {q->factionRewards[i].factionId, q->factionRewards[i].valueId, q->factionRewards[i].override};
+    qh->processRewardFactions(slots, q->reputationMask);
+    return 0;
+}
+
+// GetNumQuestLogRewardFactions() → how many reputation lines there are.
 static int lua_GetNumQuestLogRewardFactions(lua_State* L) {
-    lua_pushnumber(L, static_cast<double>(currentFactionRewards(getGameHandler(L)).size()));
+    lua_pushnumber(L, static_cast<double>(rewardReputationLines(getGameHandler(L)).size()));
     return 1;
 }
-// GetQuestLogRewardFactionInfo(i) → factionId, amount(in hundredths). The panel
-// pairs the id with GetFactionInfoByID and divides the amount by 100 itself.
+// GetQuestLogRewardFactionInfo(i) → factionId, amount (hundredths); 0, 0 past
+// the tenth line or before the first. The panel pairs the id with
+// GetFactionInfoByID and divides the amount by 100 itself.
 static int lua_GetQuestLogRewardFactionInfo(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    const int want = static_cast<int>(luaL_optnumber(L, 1, 0));
-    const auto list = currentFactionRewards(gh);
-    if (want < 1 || want > static_cast<int>(list.size())) { return luaReturnNil(L); }
-    const auto& fr = list[static_cast<size_t>(want - 1)];
-    auto* qh = gh->getQuestHandler();
-    const int32_t amount = qh ? qh->getQuestRewardReputation(fr.valueId, fr.override) : 0;
-    lua_pushnumber(L, fr.factionId);
-    lua_pushnumber(L, amount);
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetQuestLogRewardFactionInfo(index)");
+    const auto index = std::llround(lua_tonumber(L, 1) - 1.0);
+    const auto lines = rewardReputationLines(getGameHandler(L));
+    const bool have = index >= 0 && index < static_cast<long long>(lines.size());
+    lua_pushnumber(L, have ? lines[static_cast<size_t>(index)].first : 0);
+    lua_pushnumber(L, have ? lines[static_cast<size_t>(index)].second : 0);
     return 2;
 }
 
 // GetFactionInfoByID(id) - the same thirteen values GetFactionInfo gives by
-// position, found by faction id instead. The reputation list carries the id
-// already.
+// position, for any faction of Faction.dbc by its id (pushFactionById).
 //
 // This used to answer a name and five nils. The quest reward panel reads the
 // ninth and eleventh - isHeader and hasRep - to decide whether to print a
 // reputation line, and got nil for both; it survived only because `not nil` is
 // true and the test happens to fall the right way.
 static int lua_GetFactionInfoByID(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-    if (!gh || id == 0) return luaReturnNil(L);
-    for (const auto& r : gh->getReputationList()) {
-        if (r.factionId == id) return pushFactionInfo(L, gh, r);
-    }
-    return luaReturnNil(L);
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetFactionInfoByID(id)");
+    // Truncated, its low 32 bits as EBX.
+    const auto id = static_cast<int32_t>(static_cast<uint32_t>(luaTruncated(lua_tonumber(L, 1))));
+    return pushFactionById(L, getGameHandler(L), id);
 }
 
 // ---- Quest watch ordering ----
@@ -365,46 +429,158 @@ static int lua_GetFactionInfoByID(lua_State* L) {
 
 // GetQuestWatchIndex(questLogIndex) → where that quest sits in the watch list.
 static int lua_GetQuestWatchIndex(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetQuestWatchIndex(index)");
     auto* gh = getGameHandler(L);
-    const int idx = static_cast<int>(luaL_optnumber(L, 1, 0));
-    if (!gh || idx < 1) return luaReturnNil(L);
-    const auto& ql = gh->getQuestLog();
-    if (idx > static_cast<int>(ql.size())) return luaReturnNil(L);
-    const uint32_t wanted = ql[static_cast<size_t>(idx) - 1].questId;
-    int position = 0;
-    for (const auto& q : ql) {
-        if (!gh->isQuestTracked(q.questId)) continue;
-        ++position;
-        if (q.questId == wanted) { lua_pushnumber(L, position); return 1; }
+    // The argument is a displayed row (a header answers nothing); the answer
+    // is the quest's place in the watch list's own order.
+    const auto* q = gh ? questAtLogRow(gh, static_cast<int>(std::lround(lua_tonumber(L, 1)))) : nullptr;
+    if (!q) return 0;
+    const auto& order = gh->getQuestWatchOrder();
+    for (size_t i = 0; i < order.size(); ++i) {
+        if (order[i] == q->questId) { lua_pushnumber(L, static_cast<double>(i + 1)); return 1; }
     }
-    return luaReturnNil(L);   // not watched
+    return 0;   // not watched
 }
 
-// SortQuestWatches() → whether the order changed.
-//
-// False, and that is the truthful answer rather than a shrug: the watch order
-// follows the quest log, so there is never a separate order to sort. The
-// caller reads it as "did anything move" and rebuilds the tracker when it did.
-static int lua_SortQuestWatches(lua_State* L) { lua_pushboolean(L, 0); return 1; }
+// Defined with the POI list further down: the proximity order weighs each
+// watch by its areas there.
+static bool sortQuestWatches(lua_State* L);
 
-// ShiftQuestWatches(from, to) - reorder the list by hand. Nothing is stored to
-// reorder, so dragging a tracker entry leaves it where the log puts it.
-static int lua_ShiftQuestWatches(lua_State* L) { (void)L; return 0; }
+// SortQuestWatches → whether the order was sorted.
+static int lua_SortQuestWatches(lua_State* L) {
+    lua_pushboolean(L, sortQuestWatches(L) ? 1 : 0);
+    return 1;
+}
 
-// GetQuestSortIndex(questLogIndex) → the header the quest sits under.
+// ShiftQuestWatches(indexFrom, indexTo) - the tracker dragging one watch to
+// another place; the ones between close up behind it.
+static int lua_ShiftQuestWatches(lua_State* L) {
+    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2)) {
+        return luaL_error(L, "Usage: ShiftQuestWatches(indexFrom, indexTo)");
+    }
+    const auto from = static_cast<long long>(lua_tonumber(L, 1)) - 1;
+    const auto to = static_cast<long long>(lua_tonumber(L, 2)) - 1;
+    auto* gh = getGameHandler(L);
+    if (gh && from >= 0 && to >= 0) {
+        gh->shiftQuestWatch(static_cast<size_t>(from), static_cast<size_t>(to));
+    }
+    return 0;
+}
+
+// GetQuestSortIndex(questIndex) → which header the row sits under, counted
+// among the headers from one.
 //
-// Nil: this quest log has no headers - GetQuestLogTitle answers false for
-// isHeader on every row - so there is no header index to give and nothing for
-// the caller to expand.
-static int lua_GetQuestSortIndex(lua_State* L) { (void)L; return luaReturnNil(L); }
+// The row's group key (a header's own, a quest's zoneOrSort from the quest
+// cache) is looked up in the list of the log's group keys; a row
+// past the end or a quest the cache does not hold yet finds none and answers
+// 0. A quest still waiting on its query is grouped under key 0 here, and that
+// is the "not cached" case, so it answers 0 as well.
+// GetTradeSkillListLink → the open profession
+// as a chat link, or nil.
+//
+// "|cffffd000|Htrade:<spell>:<rank>:<max>:<guid>:" - the spell that opened the
+// window, the player's rank and maximum in its skill line (each with the
+// permanent bonus added), and the player's guid in
+// hex - then one character of "A..Z a..z 0..9 + /" per six recipes, a bit per
+// recipe of the line in SkillLineAbility order: set when the player knows it
+// and it is open to the player's race and class. "|h[<spell name>]|h|r" closes
+// it. The recipes are the line's first run of rows in the file (the
+// lists a run per line), and only a line SkillLine marks linkable has one.
+// Nil when the window's spell is not a trade skill's, or its line cannot be
+// linked.
+std::string tradeSkillLink(game::GameHandler* gh, uint32_t spellId) {
+    auto* am = gh ? gh->services().assetManager : nullptr;
+    if (!am || !am->isInitialized() || spellId == 0) return {};
+    const auto abilities = am->loadDBC("SkillLineAbility.dbc");
+    const auto lines = am->loadDBC("SkillLine.dbc");
+    const auto* layouts = pipeline::getActiveDBCLayout();
+    const auto* slaLayout = layouts ? layouts->getLayout("SkillLineAbility") : nullptr;
+    const auto* lineLayout = layouts ? layouts->getLayout("SkillLine") : nullptr;
+    std::string link;
+    if (abilities && abilities->isLoaded() && lines && lines->isLoaded() && slaLayout && lineLayout) {
+        const uint32_t lineCol = (*slaLayout)["SkillLineID"];
+        const uint32_t spellCol = (*slaLayout)["SpellID"];
+        const uint32_t raceCol = slaLayout->tryField("RaceMask");
+        const uint32_t classCol = slaLayout->tryField("ClassMask");
+        const uint32_t linkCol = lineLayout->tryField("CanLink");
+        const uint32_t race = gh->getPlayerRace(), cls = gh->getPlayerClass();
+        // The window's skill line, off the spell's own row.
+        uint32_t line = 0;
+        for (uint32_t i = 0; i < abilities->getRecordCount() && line == 0; ++i) {
+            if (abilities->getUInt32(i, spellCol) == spellId) line = abilities->getUInt32(i, lineCol);
+        }
+        const int32_t lineRow = line ? lines->findRecordById(line) : -1;
+        if (lineRow >= 0 && linkCol != 0xFFFFFFFFu && raceCol != 0xFFFFFFFFu &&
+            classCol != 0xFFFFFFFFu && lines->getUInt32(static_cast<uint32_t>(lineRow), linkCol) != 0) {
+            uint32_t rank = 0, maxRank = 0;
+            if (auto it = gh->getPlayerSkills().find(line); it != gh->getPlayerSkills().end()) {
+                const auto& sk = it->second;
+                rank = sk.value ? sk.value + sk.bonusPerm : 0;
+                maxRank = sk.maxValue ? sk.maxValue + sk.bonusPerm : 0;
+            }
+            char head[96];
+            std::snprintf(head, sizeof(head), "|cffffd000|Htrade:%u:%u:%u:%llX:", spellId, rank,
+                          maxRank, static_cast<unsigned long long>(gh->getPlayerGuid()));
+            link = head;
+            static const char* kAlphabet =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            const auto& known = gh->getKnownSpells();
+            const auto allowed = [](uint32_t mask, uint32_t which) {
+                return mask == 0 || (which >= 1 && (mask & (1u << ((which - 1) & 31))) != 0);
+            };
+            uint32_t bits = 0, count = 0;
+            bool inRun = false;
+            for (uint32_t i = 0; i < abilities->getRecordCount(); ++i) {
+                if (abilities->getUInt32(i, lineCol) != line) {
+                    if (inRun) break;
+                    continue;
+                }
+                inRun = true;
+                const uint32_t spell = abilities->getUInt32(i, spellCol);
+                if (known.count(spell) && allowed(abilities->getUInt32(i, raceCol), race) &&
+                    allowed(abilities->getUInt32(i, classCol), cls)) {
+                    bits |= 1u << count;
+                }
+                if (++count == 6) {
+                    link += kAlphabet[bits];
+                    bits = count = 0;
+                }
+            }
+            if (count != 0) link += kAlphabet[bits];
+            link += "|h[" + gh->getSpellName(spellId) + "]|h|r";
+        }
+    }
+    return link;
+}
+
+static int lua_GetTradeSkillListLink(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const std::string link = tradeSkillLink(gh, gh ? gh->getCraftingSpellId() : 0);
+    if (link.empty()) return luaReturnNil(L);
+    lua_pushstring(L, link.c_str());
+    return 1;
+}
+
+static int lua_GetQuestSortIndex(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetQuestSortIndex(questIndex)");
+    const auto rows = questRows(getGameHandler(L));
+    const auto index = static_cast<long long>(lua_tonumber(L, 1)) - 1;
+    int sortIndex = 0;
+    if (index >= 0 && index < static_cast<long long>(rows.size()) &&
+        (rows[index].isHeader || rows[index].group != 0)) {
+        int headers = 0;
+        for (const auto& row : rows) {
+            if (!row.isHeader) continue;
+            ++headers;
+            if (row.group == rows[index].group) { sortIndex = headers; break; }
+        }
+    }
+    lua_pushnumber(L, sortIndex);
+    return 1;
+}
 
 // ---- Quest log special items ----
-//
-// Whether the quest item's target is close enough to use it on. Nothing here
-// knows an item's range, and nil is the answer that hides the range indicator
-// rather than colouring it wrongly - WatchFrameItem_OnUpdate takes the third
-// branch and hides the count text.
-static int lua_IsQuestLogSpecialItemInRange(lua_State* L) { (void)L; return luaReturnNil(L); }
 
 // UseQuestLogSpecialItem(questLogIndex) - clicking that button.
 //
@@ -422,20 +598,14 @@ static int lua_UseQuestLogSpecialItem(lua_State* L);
 // ready again - and WatchFrameItem_UpdateCooldown runs on every
 // BAG_UPDATE_COOLDOWN, so it had something to ask and nothing to hear.
 static int lua_GetQuestLogSpecialItemCooldown(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetQuestLogSpecialItemCooldown(index)");
     auto* gh = getGameHandler(L);
     const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
     const auto item = questSpecialItemAt(gh, index);
-    double start = 0.0, duration = 0.0;
-    if (item.itemId && itemUseCooldown(gh, item.itemId, start, duration)) {
-        lua_pushnumber(L, start);
-        lua_pushnumber(L, duration);
-        lua_pushnumber(L, 1);
-        return 3;
-    }
-    lua_pushnumber(L, 0);
-    lua_pushnumber(L, 0);
-    lua_pushnumber(L, 1);
-    return 3;
+    // Its use spell's, cast from it.
+    if (item.itemId) return pushHistoryCooldown(L, gh->itemCooldown(item.itemId));
+    return 0;   // none: nothing
 }
 
 // GetQuestTimers() - the seconds left on each timed quest, as separate values.
@@ -448,6 +618,9 @@ static int lua_GetQuestLogSpecialItemCooldown(lua_State* L) {
 static int lua_GetQuestTimers(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
+    // The client marks each timer that has run out failed before it lists the
+    // rest.
+    if (auto* quests = gh->getQuestHandler()) quests->expireQuestTimers();
     const auto timers = gh->getQuestTimers();
     // One per timed quest, against Lua's twenty guaranteed slots. A log holds
     // twenty-five.
@@ -461,6 +634,8 @@ static int lua_GetQuestTimers(lua_State* L) {
 // GetQuestIndexForTimer(i) - the quest log index the i-th timer belongs to,
 // so clicking a timer row selects its quest.
 static int lua_GetQuestIndexForTimer(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetQuestIndexForTimer(index)");
     auto* gh = getGameHandler(L);
     const int idx = static_cast<int>(luaL_optnumber(L, 1, 0));
     if (!gh || idx < 1) return luaReturnNil(L);
@@ -478,23 +653,17 @@ static int lua_GetQuestIndexForTimer(lua_State* L) {
     return luaReturnNil(L);
 }
 
-/// Which page of an open book is being read, zero-based.
-///
-/// The reader's own state, not the client's: every page is already in hand by
-/// the time the frame draws one, so turning a page moves this and nothing else.
-/// Reset when a book is closed, which is the only moment it can be stale.
-static int& bookPage() { static int page = 0; return page; }
-
-/// Tell the frame to redraw from whatever the page bindings now answer.
-static void fireItemTextReady(lua_State* L) {
-    if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("ITEM_TEXT_READY", {});
-}
+/// GetQuestLogTitle's tail: a tenth value only where a CVar displayQuestID
+/// exists and is on - the client finds none, since the client never registers
+/// it - so nine values.
+static int pushDisplayQuestId(lua_State*) { return 9; }
 
 static int lua_GetQuestLogTitle(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetQuestLogTitle(index)");
     auto* gh = getGameHandler(L);
-    // optnumber, not checknumber: FrameXML walks the quest log with an index
-    // that can be nil before anything has been selected, and raising there
-    // loses whatever asked rather than answering that there is no such quest.
+    // A nil index raises above, as the client's does; past that the number
+    // is read as given.
     const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
     if (!gh) { return luaReturnNil(L); }
     const auto rows = questRows(gh);
@@ -507,13 +676,12 @@ static int lua_GetQuestLogTitle(lua_State* L) {
         lua_pushnumber(L, 0);                                              // 2: level
         lua_pushnil(L);                                                    // 3: questTag
         lua_pushnumber(L, 0);                                              // 4: suggestedGroup
-        lua_pushboolean(L, 1);                                             // 5: isHeader
-        lua_pushboolean(L, collapsedQuestGroups().count(row.group) ? 1 : 0); // 6: isCollapsed
+        luaPushOneOrNil(L, 1);                                             // 5: isHeader
+        luaPushOneOrNil(L, collapsedQuestGroups(gh).count(row.group) ? 1 : 0); // 6: isCollapsed
         lua_pushnil(L);                                                    // 7: isComplete
-        lua_pushboolean(L, 0);                                             // 8: isDaily
+        luaPushOneOrNil(L, 0);                                             // 8: isDaily
         lua_pushnumber(L, 0);                                              // 9: questID
-        lua_pushboolean(L, 0);                                             // 10: displayQuestID
-        return 10;
+        return pushDisplayQuestId(L);                                      // 10: displayQuestID
     }
     // An index off either end gets an empty row, not a bare nil.
     //
@@ -539,13 +707,12 @@ static int lua_GetQuestLogTitle(lua_State* L) {
         lua_pushnumber(L, 0);    // 2: level
         lua_pushnil(L);          // 3: questTag
         lua_pushnumber(L, 0);    // 4: suggestedGroup
-        lua_pushboolean(L, 0);   // 5: isHeader
-        lua_pushboolean(L, 0);   // 6: isCollapsed
+        luaPushOneOrNil(L, 0);   // 5: isHeader
+        luaPushOneOrNil(L, 0);   // 6: isCollapsed
         lua_pushnil(L);          // 7: isComplete
-        lua_pushboolean(L, 0);   // 8: isDaily
+        luaPushOneOrNil(L, 0);   // 8: isDaily
         lua_pushnumber(L, 0);    // 9: questID
-        lua_pushboolean(L, 0);   // 10: displayQuestID
-        return 10;
+        return pushDisplayQuestId(L);
     }
     const auto& q = *qp;
     // The client's ten, in its order:
@@ -560,12 +727,15 @@ static int lua_GetQuestLogTitle(lua_State* L) {
     // every quest in the log was marked daily; and questID arrived nil.
     lua_pushstring(L, forPlayer(L, q.title).c_str());  // 1: title
     // The level is tracked - the query response carries it - and was being
-    // answered as a flat zero beside a comment saying it was not.
-    lua_pushnumber(L, q.level);          // 2: level
-    lua_pushnil(L);                      // 3: questTag ("Elite", "PvP", …)
-    lua_pushnumber(L, 0);                // 4: suggestedGroup
-    lua_pushboolean(L, 0);               // 5: isHeader
-    lua_pushboolean(L, 0);               // 6: isCollapsed
+    // answered as a flat zero beside a comment saying it was not. A quest of
+    // level -1 is the player's level, as the quest log colours and sorts it.
+    lua_pushnumber(L, q.level == -1 ? static_cast<double>(gh->getPlayerLevel()) : q.level);  // 2: level
+    // 3: questTag, the quest's QuestInfo name; 4: its suggested group.
+    if (const std::string& tag = gh->questTagName(q.questId); !tag.empty()) lua_pushstring(L, tag.c_str());
+    else lua_pushnil(L);
+    lua_pushnumber(L, gh->questSuggestedPlayers(q.questId));
+    luaPushOneOrNil(L, 0);               // 5: isHeader
+    luaPushOneOrNil(L, 0);               // 6: isCollapsed
     // A number, not a boolean: 1 for complete, -1 for failed, nil otherwise.
     // watchframe.lua writes `if ( isComplete and isComplete < 0 )` to tell a
     // failed quest from a finished one, and comparing a boolean with a number
@@ -573,37 +743,27 @@ static int lua_GetQuestLogTitle(lua_State* L) {
     // type turned a quiet wrong answer into an error on the quest tracker.
     //
     // Failed is tested first: the server can set both bits, and a quest whose
-    // timer ran out is failed whatever else is true of it.
-    if (q.failed)        lua_pushnumber(L, -1);
+    // timer ran out is failed whatever else is true of it - by the slot's bit
+    // or the row's own mark.
+    if (q.failedInLog()) lua_pushnumber(L, -1);
     else if (q.complete) lua_pushnumber(L, 1);
     else                 lua_pushnil(L);                        // 7: isComplete
-    lua_pushboolean(L, 0);               // 8: isDaily
+    luaPushOneOrNil(L, (q.questFlags & 0x1000) != 0);   // 8: isDaily
     lua_pushnumber(L, q.questId);        // 9: questID
     // Not the id again: this is the developer switch that asks for the id to
     // be *shown*, and the quest log writes "26102 - Wolves Across the Border"
     // when it is set. An id is a large number and therefore true, so every
-    // quest in the log wore its own number. Off is what the real client
-    // ships.
-    lua_pushboolean(L, 0);               // 10: displayQuestID
-    return 10;
+    // quest in the log wore its own number.
+    return pushDisplayQuestId(L);
 }
 
-// GetQuestLogQuestText(index) → description, objectives
-/// The quest log index an argument-less call means: the one the log has
-/// selected. WoW's quest log functions take the index only when asking about
-/// some other entry, and demanding it raised a Lua error on every bare call.
-static int questLogIndexOrSelected(lua_State* L, int arg) {
-    if (!lua_isnoneornil(L, arg)) return static_cast<int>(luaL_checknumber(L, arg));
-    auto* gh = getGameHandler(L);
-    return gh ? gh->getSelectedQuestLogIndex() : 0;
-}
-
+// GetQuestLogQuestText → description, objectives: the SELECTED quest's record,
+// both texts formatted for the player; it reads no argument. Without the record
+// nil, nil. Took an index and answered a single nil.
 static int lua_GetQuestLogQuestText(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const int index = questLogIndexOrSelected(L, 1);
-    if (!gh || index < 1) { return luaReturnNil(L); }
-    const auto* qp = questAtRow(gh, index);
-    if (!qp) { return luaReturnNil(L); }
+    const auto* qp = selectedLogEntry(gh);
+    if (!qp) { lua_pushnil(L); lua_pushnil(L); return 2; }
     const auto& q = *qp;
     // The quest giver's own text. It is the third string in the query
     // response and the parser already walked over it to reach the fifth, so
@@ -615,27 +775,14 @@ static int lua_GetQuestLogQuestText(lua_State* L) {
     return 2;
 }
 
-// IsQuestComplete(questID) → boolean
-static int lua_IsQuestComplete(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    uint32_t questId = static_cast<uint32_t>(luaL_checknumber(L, 1));
-    if (!gh) { return luaReturnFalse(L); }
-    for (const auto& q : gh->getQuestLog()) {
-        if (q.questId == questId) {
-            lua_pushboolean(L, q.complete);
-            return 1;
-        }
-    }
-    lua_pushboolean(L, 0);
-    return 1;
-}
-
 // SelectQuestLogEntry(index) - select a quest in the quest log
 static int lua_SelectQuestLogEntry(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: SelectQuestLogEntry(index)");
     auto* gh = getGameHandler(L);
     int index = static_cast<int>(luaL_checknumber(L, 1));
     if (!gh) return 0;
-    gh->setSelectedQuestLogIndex(index);
+    gh->selectQuestLogRow(index);
     // Fetch the full text if this quest arrived without it.
     //
     // A quest accepted this session carries its description from the offer
@@ -660,7 +807,14 @@ static int lua_GetQuestLogSelection(lua_State* L) {
     return 1;
 }
 
-/// The quest the log has selected, or null if none is.
+/// The quest GetQuestLogPushable and QuestLogPushQuest are about: they read
+/// their argument as a number whatever it is, and 0 is the selected quest.
+static const game::QuestHandler::QuestLogEntry* sharedQuestArg(lua_State* L, game::GameHandler* gh) {
+    if (!gh) return nullptr;
+    const int index = static_cast<int>(std::lround(lua_tonumber(L, 1)));
+    return index != 0 ? questAtRow(gh, index) : selectedQuest(gh);
+}
+
 // GetQuestLogPushable() → whether the selected quest may be offered to the party.
 //
 // Yes for any real selection. Which quests the server will actually share is a
@@ -669,20 +823,72 @@ static int lua_GetQuestLogSelection(lua_State* L) {
 // never offering it at all. The button is disabled without this, and sharing
 // works, so silence would be the more misleading answer of the two.
 static int lua_GetQuestLogPushable(lua_State* L) {
-    lua_pushboolean(L, selectedQuest(getGameHandler(L)) != nullptr ? 1 : 0);
+    // The row named, else - 0 counts as none - the selected one; 1 for a
+    // sharable quest (flag 0x8), nothing otherwise.
+    auto* gh = getGameHandler(L);
+    const auto* q = sharedQuestArg(L, gh);
+    if (!q || !(q->questFlags & 0x8)) return 0;
+    lua_pushnumber(L, 1);
     return 1;
 }
 
-// GetQuestLogRewardXP() → the experience the reward panel shows for the
-// selected quest. It is in no packet - the client derives it from QuestXP.dbc
-// at the quest's level and the XP-difficulty index the query carried, which is
-// what this now does. Zero (the old hard-coded answer) hid the reward line on
-// every quest; a real value restores "You will receive N experience."
+// GetQuestLogRewardXP → the experience the reward panel shows for the selected
+// quest. It is in no packet: the client reads QuestXP.dbc itself, at the row a
+// level gives and the difficulty column the query carried, and then shapes that
+// number before answering. Zero - the old hard-coded answer - hid the reward line
+// on every quest, since questinfo.lua:420 only shows the frame when the value is
+// nonzero; but the raw table value was wrong in three other ways, all of them
+// visible.
+//
+// The row is the quest's own level, or the character's when the quest says it
+// scales to the player (-1) - so a scaling quest used to answer nothing at all. The
+// damping is the WotLK rule: 20 + 2*(questLevel - playerLevel) tenths, clamped to
+// [1,10], which costs a fifth per level more than five above the quest instead of
+// paying full for every quest in the book. The rounding is the client's (5/10/
+// 25/50 by size), and the whole answer is zero once the character is at
+// PLAYER_FIELD_MAX_LEVEL - the same gate the client applies to the panel's XP line
+// and to the money, and what it sends the realm as "no more XP". A layout that
+// names no such field keeps the ungated answer.
+//
+// Then the client party loop (recruit-a-friend partners within 100 yards triple
+// it below level 60) and the client quest-experience aura factor (aura 291,
+// e.g. the heirloom shoulders' and chests'); game::questLogXpShaped (T509).
 static int lua_GetQuestLogRewardXP(lua_State* L) {
     auto* gh = getGameHandler(L);
     const auto* q = gh ? selectedQuest(gh) : nullptr;
     auto* qh = gh ? gh->getQuestHandler() : nullptr;
-    lua_pushnumber(L, (q && qh) ? qh->getQuestRewardXP(q->level, q->rewardXPId) : 0.0);
+    if (!q || !qh) {
+        lua_pushnumber(L, 0.0);
+        return 1;
+    }
+    const uint32_t level = gh->getPlayerLevel();
+    const int32_t rowLevel = game::questXpRowLevel(q->level, level);
+    const uint32_t base = qh->getQuestRewardXP(rowLevel, q->rewardXPId);
+    const uint32_t xp = game::questRewardXp(base, rowLevel, level, gh->getPlayerMaxLevel());
+    std::vector<game::QuestXpPartner> partners;
+    auto& em = gh->getEntityManager();
+    const auto me = em.getEntity(gh->getPlayerGuid());
+    for (int slot = 1; slot <= 4 && me; ++slot) {
+        const uint64_t guid = game::partySlotGuid(gh->getPartyData(), gh->getPlayerGuid(), slot);
+        const auto other = guid ? std::dynamic_pointer_cast<game::Player>(em.getEntity(guid)) : nullptr;
+        if (!other) continue;
+        const float dx = other->getX() - me->getX(), dy = other->getY() - me->getY(),
+                    dz = other->getZ() - me->getZ();
+        game::QuestXpPartner p;
+        p.level = other->getLevel();
+        p.linkedInReach = (other->getDynamicFlags() & game::UNIT_DYNFLAG_REFER_A_FRIEND) != 0 &&
+                          dx * dx + dy * dy + dz * dz < 10000.0f;
+        partners.push_back(p);
+    }
+    std::vector<int32_t> auraPoints;
+    for (const auto& aura : gh->getPlayerAuras()) {
+        if (aura.spellId == 0) continue;
+        const int32_t* points = gh->getSpellEffectBasePoints(aura.spellId);
+        for (int k = 0; k < 3 && points; ++k)
+            if (gh->spellEffectAuraType(aura.spellId, k) == 291) auraPoints.push_back(points[k]);
+    }
+    lua_pushnumber(L, game::questLogXpShaped(xp, q->level, q->minLevel, level, partners,
+                                             game::questXpAuraFactor(auraPoints)));
     return 1;
 }
 
@@ -690,9 +896,27 @@ static int lua_GetQuestLogRewardXP(lua_State* L) {
 // query response carries, and hard zeros before, on a stale "not in any quest
 // packet" comment. WotLK-only, so classic/TBC keep zero until their layout is
 // read off a serializer.
+//
+// Honor is not quite the packet's number: the client answers the flat addition
+// plus the quest's multiplier times the player's level's row of
+// TeamContributionPoints.dbc and a tenth (game::questRewardHonor).
+static float teamContributionPointsFor(game::GameHandler* gh) {
+    auto* am = gh ? gh->services().assetManager : nullptr;
+    if (!am || !am->isInitialized()) return 0.0f;
+    auto table = am->loadDBCOptional("TeamContributionPoints.dbc");
+    const uint32_t level = gh->getPlayerLevel();
+    // The row the level less one is, not a row by id.
+    if (!table || !table->isLoaded() || table->getFieldCount() < 2 || level == 0 ||
+        level - 1 >= table->getRecordCount())
+        return 0.0f;
+    return table->getFloat(level - 1, 1);
+}
 static int lua_GetQuestLogRewardHonor(lua_State* L) {
-    const auto* q = selectedQuest(getGameHandler(L));
-    lua_pushnumber(L, q ? q->rewardHonor : 0.0);
+    auto* gh = getGameHandler(L);
+    const auto* q = selectedQuest(gh);
+    lua_pushnumber(L, q ? game::questRewardHonor(static_cast<int32_t>(q->rewardHonor),
+                                                 q->rewardHonorMultiplier, teamContributionPointsFor(gh))
+                        : 0.0);
     return 1;
 }
 static int lua_GetQuestLogRewardTalents(lua_State* L) {
@@ -706,10 +930,10 @@ static int lua_GetQuestLogRewardArenaPoints(lua_State* L) {
     return 1;
 }
 
-// QuestLogPushQuest() - offer the selected quest to the party.
+// QuestLogPushQuest([index]) - offer the row's or the selected quest to the party.
 static int lua_QuestLogPushQuest(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (const auto* quest = selectedQuest(gh)) {
+    if (const auto* quest = sharedQuestArg(L, gh)) {
         gh->shareQuestWithParty(quest->questId);
     }
     return 0;
@@ -722,87 +946,91 @@ static int lua_GetNumQuestWatches(lua_State* L) {
     return 1;
 }
 
-// GetQuestIndexForWatch(watchIndex) → questLogIndex
-// Maps the Nth watched quest to its quest log index (1-based)
+// GetQuestIndexForWatch(index) → the quest log row of the index-th watch,
+// counted in the watch list's own order: that watch's quest is looked for among
+// the display rows, and one under a collapsed header has no row and answers
+// nothing.
 static int lua_GetQuestIndexForWatch(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetQuestIndexForWatch(index)");
     auto* gh = getGameHandler(L);
-    int watchIdx = static_cast<int>(luaL_checknumber(L, 1));
-    if (!gh || watchIdx < 1) { return luaReturnNil(L); }
-    // The index this answers is a quest log index, and a quest log index now
-    // counts header rows - so it has to be found in the display list rather
-    // than by counting through getQuestLog(). Answering the raw log position
-    // pointed the watch frame at whatever row happened to hold that number,
-    // which after grouping is usually a different quest or a header.
-    const auto rows = questRows(gh);
-    const auto& tracked = gh->getTrackedQuestIds();
-    int found = 0;
-    for (size_t i = 0; i < rows.size(); ++i) {
-        if (!rows[i].quest) continue;
-        if (tracked.count(rows[i].quest->questId)) {
-            found++;
-            if (found == watchIdx) {
-                lua_pushnumber(L, static_cast<int>(i) + 1); // 1-based
+    const auto watchIdx = static_cast<long long>(lua_tonumber(L, 1));
+    const auto* order = gh ? &gh->getQuestWatchOrder() : nullptr;
+    if (order && watchIdx >= 1 && watchIdx <= static_cast<long long>(order->size())) {
+        const uint32_t questId = (*order)[static_cast<size_t>(watchIdx - 1)];
+        const auto rows = questRows(gh);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].quest && rows[i].quest->questId == questId) {
+                lua_pushnumber(L, static_cast<double>(i + 1));
                 return 1;
             }
         }
     }
-    lua_pushnil(L);
-    return 1;
+    return 0;
 }
 
-// AddQuestWatch(questLogIndex) - add a quest to the watch list
+// AddQuestWatch(questLogIndex, durationSeconds) - add a quest to the watch
+// list. The second argument is optional and only QuestLogFrame passes one
+// (MAX_QUEST_WATCH_TIME, 300, on the AUTO_QUEST_PROGRESS path): the client
+// reads it when there is a number there and hands 0 otherwise, which watches
+// the quest until that many seconds from now, or for as long as it stays in the
+// log when the call left it out.
 static int lua_AddQuestWatch(lua_State* L) {
+    // Without a number it is the selected quest.
     auto* gh = getGameHandler(L);
-    int index = static_cast<int>(luaL_checknumber(L, 1));
-    if (!gh || index < 1) return 0;
-    if (const auto* q = questAtRow(gh, index)) {
-        gh->setQuestTracked(q->questId, true);
+    if (!gh) return 0;
+    int duration = 0;
+    if (lua_isnumber(L, 2)) duration = static_cast<int>(lua_tonumber(L, 2));
+    if (const auto* q = questAtRowOrSelected(L, gh, 1)) {
+        const bool added = !gh->isQuestTracked(q->questId);
+        gh->addQuestWatch(q->questId, duration);
+        // The client sorts after appending, and only then.
+        if (added && gh->isQuestTracked(q->questId)) sortQuestWatches(L);
     }
     return 0;
 }
 
 // RemoveQuestWatch(questLogIndex) - remove a quest from the watch list
 static int lua_RemoveQuestWatch(lua_State* L) {
+    // A row, or the selected quest when the argument is not a number.
     auto* gh = getGameHandler(L);
-    int index = static_cast<int>(luaL_checknumber(L, 1));
-    if (!gh || index < 1) return 0;
-    if (const auto* q = questAtRow(gh, index)) {
-        gh->setQuestTracked(q->questId, false);
-    }
+    if (!gh) return 0;
+    if (const auto* q = questAtRowOrSelected(L, gh, 1)) gh->setQuestTracked(q->questId, false);
     return 0;
 }
 
 // IsQuestWatched(questLogIndex) → boolean
 static int lua_IsQuestWatched(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: IsQuestWatched(index)");
     auto* gh = getGameHandler(L);
     int index = static_cast<int>(luaL_checknumber(L, 1));
-    if (!gh || index < 1) { return luaReturnFalse(L); }
+    if (!gh || index < 1) { return luaReturnNil(L); }
     const auto* q = questAtRow(gh, index);
-    lua_pushboolean(L, (q && gh->isQuestTracked(q->questId)) ? 1 : 0);
+    luaPushOneOrNil(L, (q && gh->isQuestTracked(q->questId)) ? 1 : 0);
     return 1;
 }
 
 // GetQuestLink(questLogIndex) → "|cff...|Hquest:id:level|h[title]|h|r"
 static int lua_GetQuestLink(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetQuestLink(questID)");
     auto* gh = getGameHandler(L);
     int index = static_cast<int>(luaL_checknumber(L, 1));
     if (!gh || index < 1) { return luaReturnNil(L); }
     const auto* qp = questAtRow(gh, index);
     if (!qp) { return luaReturnNil(L); }
-    const auto& q = *qp;
-    // Yellow quest link format matching WoW
-    std::string link = "|cff808000|Hquest:" + std::to_string(q.questId) +
-                       ":0|h[" + q.title + "]|h|r";
-    lua_pushstring(L, link.c_str());
+    // The client takes the level, as GetQuestLogTitle does: the player's for a
+    // quest of level -1 (T449).
+    const int playerLevel = static_cast<int>(gh->getPlayerLevel());
+    const int level = qp->level == -1 ? playerLevel : qp->level;
+    lua_pushstring(L, game::questChatLink(qp->questId, level, qp->title, playerLevel).c_str());
     return 1;
 }
 
 // GetNumQuestLeaderBoards(questLogIndex) → count of objectives
 static int lua_GetNumQuestLeaderBoards(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const int index = questLogIndexOrSelected(L, 1);
-    if (!gh || index < 1) { return luaReturnZero(L); }
-    const auto* qp = questAtRow(gh, index);
+    const auto* qp = questAtRowOrSelected(L, gh, 1);
     if (!qp) { return luaReturnZero(L); }
     lua_pushnumber(L, game::questObjectiveCount(*qp));
     return 1;
@@ -815,207 +1043,665 @@ static int lua_GetQuestLogLeaderBoard(lua_State* L);
 
 // ── Quest points of interest ───────────────────────────────────────────────
 //
-// The map's quest markers. The server sends these as SMSG_QUEST_POI and this
-// client already keeps them - it draws its own markers from the same list - so
-// FrameXML's world map can read the real thing rather than an empty one.
-//
-// WoW numbers them by "visible index", which is a position in the list of
-// quests that have a POI on the map now, not a quest log index. The two differ
-// as soon as one quest in the log has no marker.
+// The client's POI icon list (game/quest_poi_icons): the areas
+// SMSG_QUEST_POI_QUERY_RESPONSE sent for up to 25 quests, the one area of each
+// the map marks, and where that mark goes once the marks are pushed apart.
+// QuestMapUpdateAllQuests counts the quests with an area on the shown map,
+// QuestPOIUpdateIcons places the marks, and the rest read the list.
 
-/// The quest ids that have a marker, completed ones first, each appearing once.
-/// Built on demand: the list is short and changes whenever the server sends a
-/// new one.
-///
-/// The order is not decoration. WorldMapFrame numbers its POI buttons from
-/// this list: a completed quest at visible index i takes button i of the
-/// completed set, and an incomplete one takes button `i - completedSoFar` of
-/// the numeric set. Both are only contiguous from 1 if every completed quest
-/// comes first, which is how the real client orders them - and where it does
-/// not, QuestPOI_HideButtons walks from 1 to the highest button made and
-/// indexes a name nothing created:
-///
-///     QuestPOI.lua:200: attempt to index local 'poiButton' (a nil value)
-///
-/// which fired on every map update, took the rest of the update with it, and
-/// left the map with no quest list and no objectives on it.
-static std::vector<uint32_t> questsWithPois(game::GameHandler* gh) {
-    std::vector<uint32_t> out;
-    if (!gh) return out;
-    for (const auto& poi : gh->getGossipPois()) {
-        // -2 is an ordinary gossip marker rather than a quest one.
-        if (poi.questObjectiveIndex == -2 || poi.data == 0) continue;
-        if (std::find(out.begin(), out.end(), poi.data) == out.end()) out.push_back(poi.data);
+/// The CVar questPOI, which turns the whole system off.
+static bool questPoiEnabled(lua_State* L) {
+    lua_getglobal(L, "GetCVar");
+    if (!lua_isfunction(L, -1)) {
+        lua_pop(L, 1);
+        return true;
     }
-    const auto isComplete = [gh](uint32_t questId) {
-        for (const auto& quest : gh->getQuestLog()) {
-            if (quest.questId == questId) return quest.complete;
-        }
-        return false;
+    lua_pushstring(L, "questPOI");
+    lua_call(L, 1, 1);
+    const char* v = lua_tostring(L, -1);
+    const bool on = !v || std::atof(v) != 0.0;
+    lua_pop(L, 1);
+    return on;
+}
+
+/// POIShiftComplete.
+static float questPoiShiftComplete(lua_State* L) {
+    lua_getglobal(L, "GetCVar");
+    if (!lua_isfunction(L, -1)) {
+        lua_pop(L, 1);
+        return 0.6f;
+    }
+    lua_pushstring(L, "POIShiftComplete");
+    lua_call(L, 1, 1);
+    const char* v = lua_tostring(L, -1);
+    const float shift = v ? static_cast<float>(std::atof(v)) : 0.6f;
+    lua_pop(L, 1);
+    return shift;
+}
+
+static game::QuestPoiIconList* questPoiList(game::GameHandler* gh) {
+    auto* quests = gh ? gh->getQuestHandler() : nullptr;
+    return quests ? &quests->questPoiIcons() : nullptr;
+}
+
+/// The shown map, as the list lays its marks out on it.
+static game::QuestPoiMapView questPoiMapView(lua_State* L) {
+    game::QuestPoiMapView view;
+    auto* svc = getLuaServices(L);
+    if (!svc || !svc->getMapPoiFrame || !svc->mapUVForShownPos) return view;
+    const auto frame = svc->getMapPoiFrame();
+    if (!frame.valid) return view;
+    view.valid = true;
+    view.zoneOrFloor = frame.zoneLevel;
+    view.dungeon = frame.dungeon;
+    view.worldMapAreaId = frame.worldMapAreaId;
+    view.mapId = frame.mapId;
+    view.dungeonFloor = frame.dungeonFloor;
+    view.locLeft = frame.locLeft;
+    view.locRight = frame.locRight;
+    // POI points are server coordinates on the shown row's map (every caller
+    // tests the area's map first). The client moves them by WorldMapTransforms
+    // before projecting - Eversong's and the Ghostlands' map-530 points onto
+    // the Eastern Kingdoms (T558). Without that service: the map projects
+    // canonical ones, which are the same two axes the other way round.
+    const uint32_t mapId = frame.mapId;
+    view.project = [svc, mapId](float x, float y, float& u, float& v) {
+        if (svc->mapUVForWirePos) return svc->mapUVForWirePos(mapId, x, y, u, v);
+        return svc->mapUVForShownPos(y, x, 0.0f, u, v);
     };
-    // Stable, so the server's order still decides within each group.
-    std::stable_partition(out.begin(), out.end(), isComplete);
-    return out;
+    return view;
 }
 
-/// QuestMapUpdateAllQuests() → how many quests have a marker on the map.
+/// A quest as the list asks about it: where it is in the log, whether it is
+/// done, and which of its objectives are still open.
 ///
-/// Both a verb and a question in the real client: it refreshes the POI set and
-/// answers how many there are. There is nothing to refresh here - the list is
-/// whatever the server last sent - so this is the answer alone.
-///
-/// It was not bound at all, and WatchFrame_GetCurrentMapQuests reads it
-/// straight into `for i = 1, numQuests`. A nil limit there is not an empty
-/// loop but an error, so the tracker's map-quest table was never built and the
-/// handler around it died on the way. The count it needs was already sitting
-/// in the same list QuestPOIGetQuestIDByVisibleIndex indexes.
-static int lua_QuestMapUpdateAllQuests(lua_State* L) {
-    lua_pushnumber(L, static_cast<lua_Number>(questsWithPois(getGameHandler(L)).size()));
-    return 1;
-}
-
-/// QuestPOIGetQuestIDByVisibleIndex(i) → questId, questLogIndex.
-///
-/// Both, because the world map uses the second to reach everything else about
-/// the quest: `if ( questLogIndex and questLogIndex > 0 )` gates the whole
-/// block that builds the map's quest list, and with only one value returned
-/// that gate never opened - so the list was always empty, quietly, with no
-/// error to say why.
-static int lua_QuestPOIGetQuestIDByVisibleIndex(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    const int index = static_cast<int>(luaL_checknumber(L, 1));
-    const auto ids = questsWithPois(gh);
-    if (index < 1 || index > static_cast<int>(ids.size())) {
-        lua_pushnumber(L, 0);
-        lua_pushnumber(L, 0);
-        return 2;
+/// The client mask: 0xffffffff once complete; otherwise a bit per kill (0-3)
+/// and item (4-9) objective not yet met, per source item (10-13) the player
+/// holds none of, and 0x10000 for an exploration or event quest not yet done.
+/// The client evaluates "complete" itself from the counts; this reads the log's
+/// complete bit, which the server sets from the same counts.
+static game::QuestPoiQuestState questPoiState(game::GameHandler* gh,
+                                              const std::vector<QuestRow>& rows,
+                                              int32_t questId) {
+    game::QuestPoiQuestState st;
+    if (!gh || questId <= 0) return st;
+    const game::GameHandler::QuestLogEntry* q = nullptr;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].quest && rows[i].quest->questId == static_cast<uint32_t>(questId)) {
+            q = rows[i].quest;
+            st.logIndex = static_cast<int>(i) + 1;
+            break;
+        }
     }
-    const uint32_t questId = ids[static_cast<size_t>(index - 1)];
-    lua_pushnumber(L, questId);
-    // Where that quest sits in the log, counted as Lua counts. A marker can
-    // outlive the log entry - the server sends POIs separately - so a quest
-    // that is no longer held answers zero rather than a stale position.
-    int logIndex = 0;
-    if (gh) {
+    if (!q) {
+        // In the log under a collapsed header: still the quest's state, but
+        // with no row to name.
+        for (const auto& entry : gh->getQuestLog()) {
+            if (entry.questId == static_cast<uint32_t>(questId)) { q = &entry; break; }
+        }
+        if (!q) return st;
+    }
+    if (q->failed) return st;
+
+    // Nothing to do but hand it in.
+    st.noObjectives = game::questHasNoObjectives(*q);
+    // A quest with no requirement at all is never "complete" here, however the
+    // log has it.
+    st.complete = q->complete && !game::questRequiresNothing(*q);
+
+    if (q->complete) {
+        st.objectiveMask = 0xffffffffu;
+        return st;
+    }
+    uint32_t mask = 0;
+    for (size_t i = 0; i < q->killObjectives.size(); ++i) {
+        const auto& kill = q->killObjectives[i];
+        if (kill.npcOrGoId == 0) continue;
+        uint32_t have = 0;
+        const uint32_t key = static_cast<uint32_t>(std::abs(kill.npcOrGoId));
+        if (auto it = q->killCounts.find(key); it != q->killCounts.end()) have = it->second.first;
+        if (have < kill.required) mask |= 1u << i;
+    }
+    for (size_t i = 0; i < q->itemObjectives.size(); ++i) {
+        const auto& item = q->itemObjectives[i];
+        if (item.itemId == 0) continue;
+        if (gh->countItemInBags(item.itemId) < item.required) mask |= 1u << (i + 4);
+    }
+    for (size_t i = 0; i < q->objectiveSourceItems.size(); ++i) {
+        const uint32_t source = q->objectiveSourceItems[i];
+        if (source == 0 || source == q->sourceItemId) continue;
+        if (gh->countItemInBags(source) == 0) mask |= 1u << (i + 10);
+    }
+    if ((q->questFlags & 6u) != 0) mask |= 0x10000u;
+    st.objectiveMask = mask;
+    return st;
+}
+
+static game::QuestPoiIconList::QuestState questPoiStateFn(game::GameHandler* gh) {
+    auto rows = std::make_shared<std::vector<QuestRow>>(questRows(gh));
+    return [gh, rows](int32_t questId) { return questPoiState(gh, *rows, questId); };
+}
+
+/// The map a WorldMapArea row is drawn over (its second column), or none.
+static std::optional<uint32_t> worldMapAreaMapId(game::GameHandler* gh, uint32_t areaId) {
+    static std::unordered_map<uint32_t, uint32_t> maps;
+    static bool loaded = false;
+    if (!loaded) {
+        auto* am = gh ? gh->services().assetManager : nullptr;
+        if (!am || !am->isInitialized()) return std::nullopt;
+        loaded = true;
+        if (auto dbc = am->loadDBC("WorldMapArea.dbc"); dbc && dbc->isLoaded()) {
+            const auto* layout = pipeline::getActiveDBCLayout()
+                ? pipeline::getActiveDBCLayout()->getLayout("WorldMapArea") : nullptr;
+            const uint32_t idField = layout ? (*layout)["ID"] : 0;
+            const uint32_t mapField = layout ? (*layout)["MapID"] : 1;
+            for (uint32_t i = 0; i < dbc->getRecordCount(); ++i) {
+                maps[dbc->getUInt32(i, idField)] = dbc->getUInt32(i, mapField);
+            }
+        }
+    }
+    const auto it = maps.find(areaId);
+    if (it == maps.end()) return std::nullopt;
+    return it->second;
+}
+
+/// How near the player is to a watched quest, as the square of the distance to
+/// the nearest of its areas still worth going to - the hand-in area once the
+/// quest is complete, else those of objectives still open - on the map the
+/// player is on. The area on the floor nearest the one the world map has
+/// selected wins first, the distance only between equal floors. A quest with no
+/// areas listed is as far as a float goes.
+static float questWatchDistance(game::GameHandler* gh, const game::QuestPoiIconList& list,
+                                const std::vector<QuestRow>& rows,
+                                const game::QuestPoiMapView& view, uint32_t questId) {
+    constexpr float kFar = 3.4028235e+38f;
+    const auto* icon = list.iconFor(static_cast<int32_t>(questId));
+    if (!icon) return kFar;
+    const uint32_t mask = questPoiState(gh, rows, static_cast<int32_t>(questId)).objectiveMask;
+    const int32_t floor = view.dungeon ? static_cast<int32_t>(view.dungeonFloor) : 0;
+    const auto& mi = gh->getMovementInfo();
+    // Server coordinates, the axes the area centres use.
+    const float px = mi.y, py = mi.x;
+    float best = kFar;
+    int32_t bestFloorGap = 0x7fffffff;
+    for (const auto& area : icon->areas) {
+        const bool wanted = mask == 0xffffffffu
+            ? area.objectiveIndex == -1
+            : area.objectiveIndex != -1 && (mask & (1u << (area.objectiveIndex & 31))) != 0;
+        if (!wanted) continue;
+        const auto map = worldMapAreaMapId(gh, area.worldMapAreaId);
+        if (!map || *map != gh->getCurrentMapId()) continue;
+        const float dx = px - static_cast<float>(area.centerX);
+        const float dy = py - static_cast<float>(area.centerY);
+        const float d = dy * dy + dx * dx;
+        const int32_t gap = std::abs(floor - static_cast<int32_t>(area.floor));
+        if (gap < bestFloorGap || (gap == bestFloorGap && d < best)) {
+            bestFloorGap = gap;
+            best = d;
+        }
+    }
+    return best;
+}
+
+/// Which SortQuestWatches answers and every new watch runs. The order is the
+/// CVar trackerSorting's: 0 leaves the watches where the player put them; 1 is
+/// nearest first, and sorts only when the list is not already in that order; 2
+/// is highest quest level first and 3 lowest first (a quest that scales takes
+/// the player's level, one not yet queried counts as 0). Ties go by quest id.
+/// True when it sorted.
+static bool sortQuestWatches(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (!gh || gh->getQuestWatchOrder().size() < 2) return false;
+    lua_getglobal(L, "GetCVar");
+    int mode = 0;
+    if (lua_isfunction(L, -1)) {
+        lua_pushstring(L, "trackerSorting");
+        lua_call(L, 1, 1);
+        if (const char* v = lua_tostring(L, -1)) mode = std::atoi(v);
+    }
+    lua_pop(L, 1);
+    if (mode == 0) return false;
+
+    struct Watch { uint32_t questId; float distance; int32_t level; };
+    std::vector<Watch> watches;
+    for (uint32_t questId : gh->getQuestWatchOrder()) watches.push_back({questId, 0.0f, 0});
+
+    if (mode == 1) {
+        auto* list = questPoiList(gh);
+        if (!list) return false;
         const auto rows = questRows(gh);
-        for (size_t i = 0; i < rows.size(); ++i) {
-            if (rows[i].quest && rows[i].quest->questId == questId) {
-                logIndex = static_cast<int>(i) + 1;
+        const auto view = questPoiMapView(L);
+        bool ascending = true;
+        float last = 0.0f;
+        for (auto& w : watches) {
+            w.distance = questWatchDistance(gh, *list, rows, view, w.questId);
+            if (ascending) {
+                if (w.distance < last) ascending = false;
+                else last = w.distance;
+            }
+        }
+        if (ascending) return false;
+    } else {
+        for (auto& w : watches) {
+            for (const auto& q : gh->getQuestLog()) {
+                if (q.questId != w.questId) continue;
+                w.level = q.level == -1 ? static_cast<int32_t>(gh->getPlayerLevel()) : q.level;
                 break;
             }
         }
     }
-    lua_pushnumber(L, logIndex);
-    return 2;
+    std::sort(watches.begin(), watches.end(), [mode](const Watch& a, const Watch& b) {
+        if (mode == 1) return a.distance < b.distance;
+        if ((mode == 2 || mode == 3) && a.level != b.level) {
+            return mode == 3 ? a.level < b.level : a.level > b.level;
+        }
+        return a.questId < b.questId;
+    });
+    std::vector<uint32_t> order;
+    for (const auto& w : watches) order.push_back(w.questId);
+    gh->reorderQuestWatches(std::move(order));
+    return true;
 }
 
-/// QuestPOIGetIconInfo(questId) → completed, x, y, objectiveIndex.
-///
-/// Where the map marks a quest: on the work while there is work to do, and on
-/// the hand-in once there is not. This reported the hand-in either way - it
-/// took the marker with objective index -1 whenever there was one - so every
-/// quest in the log was marked at whichever NPC it is returned to, and a zone
-/// full of objectives had all its numbers piled on the town it is quested from.
-///
-/// The position is a fraction across the map now showing, not a place in the
-/// world: worldmapframe.lua multiplies what it gets by WorldMapDetailFrame's
-/// width. World coordinates there are tens of thousands of pixels off the
-/// parchment, which is the same fault GetPlayerMapPosition had. A quest whose
-/// marker is on another map answers no position at all, and the caller's
-/// `if ( posX and posY )` leaves its button where it was.
-static int lua_QuestPOIGetIconInfo(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    auto* svc = getLuaServices(L);
-    const uint32_t questId = static_cast<uint32_t>(luaL_checknumber(L, 1));
-    if (!gh || questId == 0) { return luaReturnNil(L); }
+// Which map a quest wants shown, and on which floor. Declared in
+// lua_api_helpers.hpp because the reader is the world map's own binding, while
+// the answer comes off this list and the map this is laid out on.
+//
+// The questPOI switch is not consulted: the client does not consult it either,
+// and with the switch off the areas were never asked for, so the list answers
+// zeroes on its own.
+// ---- The world map's quest blobs, as the hover test sees them ----
+//
+// WorldMapBlobFrame is a QuestPOIFrame. DrawQuestBlob gives a quest one of four
+// slots, and each of its POI areas becomes a blob: the area's points, run
+// through a closed Catmull-Rom spline when smoothing is on, then put on the
+// shown map. A point off the map, or within a thousandth of its top or left
+// edge, leaves the blob unshown. With merging on, two shown blobs of a quest
+// still in progress whose objectives are both open and whose bounding boxes
+// overlap are weighed: when more than the merge threshold of the smaller one's
+// points fall inside the larger, the smaller is hidden and its objectives join
+// the larger's, up to four.
+//
+// UpdateMouseOverTooltip(x, y) then asks which blob is under the cursor - 0..1
+// across the map both ways - among a quest's shown blobs whose objective is
+// open and whose area is on the map, the last of a slot that has one and the
+// first slot that does, and answers the quest's log index and how many
+// objectives that blob carries. GetNumTooltips and GetTooltipIndex read that
+// answer back. The map is the same affine frame for cursor and points, so the
+// test is made in map space.
+namespace {
+namespace qb = game::quest_blobs;
 
-    bool complete = false;
-    for (const auto& q : gh->getQuestLog()) {
-        if (q.questId == questId) { complete = q.complete; break; }
+struct BlobHover { uint32_t questId = 0; std::vector<int32_t> objectives; };
+BlobHover& blobHover() { static BlobHover h; return h; }
+
+/// The quest's blobs on the shown map, one per POI area in the icon's order.
+std::vector<qb::Blob> buildQuestBlobs(const game::QuestPoiIcon& icon, const game::QuestPoiMapView& view,
+                                      uint32_t mask) {
+    const qb::Settings& set = qb::settings();
+    std::vector<qb::Blob> blobs;
+    for (const auto& area : icon.areas) {
+        qb::Blob b;
+        b.objectiveIndex = area.objectiveIndex;
+        b.objectives.push_back(area.objectiveIndex);
+        if (area.points.size() >= 3 && view.valid && view.project) {
+            const auto ring = set.smoothing ? qb::smoothArea(area.points, set.splinePoints) : area.points;
+            bool off = false;
+            for (const auto& p : ring) {
+                float u = 0.0f, v = 0.0f;
+                if (!view.project(static_cast<float>(p.first), static_cast<float>(p.second), u, v) ||
+                    std::fabs(u * v) < 0.001f) {
+                    off = true;
+                    break;
+                }
+                b.pts.emplace_back(u, v);
+            }
+            b.shown = !off && !b.pts.empty();
+            if (b.shown) b.bound();
+        }
+        blobs.push_back(std::move(b));
     }
-
-    // The kind that suits the quest's state, and whatever there is when the
-    // server sent only the other kind.
-    const game::GossipPoi* best = nullptr;
-    for (const auto& poi : gh->getGossipPois()) {
-        if (poi.data != questId || poi.questObjectiveIndex == -2) continue;
-        const bool endpoint = (poi.questObjectiveIndex == -1);
-        if (endpoint == complete) { best = &poi; break; }
-        if (!best) best = &poi;
-    }
-    if (!best) { return luaReturnNil(L); }
-
-    float u = 0.0f, v = 0.0f;
-    const bool onThisMap = svc && svc->mapUVForWorldPos &&
-                           svc->mapUVForWorldPos(best->x, best->y, 0.0f, u, v);
-
-    lua_pushboolean(L, complete);
-    if (!onThisMap) {
-        lua_pushnil(L);
-        lua_pushnil(L);
-        lua_pushnil(L);
-        return 4;
-    }
-    lua_pushnumber(L, u);
-    lua_pushnumber(L, v);
-    // The fourth value the API names: which objective this marker belongs to.
-    // The client has carried it all along as questObjectiveIndex, where -1
-    // means the quest itself rather than one of its lines - which is nil here,
-    // because that is what "not an objective" is in Lua and a zero would be a
-    // real objective number.
-    if (best->questObjectiveIndex < 0) lua_pushnil(L);
-    else lua_pushnumber(L, best->questObjectiveIndex + 1);
-    return 4;
+    qb::merge(blobs, mask);
+    return blobs;
 }
+}  // namespace
 
-/// The markers arrive with the server's own updates, so there is nothing to
-/// refresh on demand - but the map asks before drawing and expects the call to
-/// exist.
-static int lua_QuestPOIUpdateIcons(lua_State* L) { (void)L; return 0; }
-
-/// GetQuestPOILeaderBoard(objectiveIndex, questId) → the objective's text and
-/// counts, the same as the quest log's version - except that this one is given
-/// a quest id where that one takes a log index. Aliasing the two would look
-/// right and read the wrong quest, so the id is turned into an index here.
-static int lua_GetQuestPOILeaderBoard(lua_State* L) {
+int lua_QuestBlob_EnableSmoothing(lua_State* L) {
+    qb::settings().smoothing = lua_toboolean(L, 2) != 0;
+    return 0;
+}
+int lua_QuestBlob_EnableMerging(lua_State* L) {
+    qb::settings().merging = lua_toboolean(L, 2) != 0;
+    return 0;
+}
+int lua_QuestBlob_SetMergeThreshold(lua_State* L) {
+    // Lua_tonumber, so nothing or a word is 0; below 0.1 (NaN among it) is 0.1,
+    // above 0.5 is 0.5.
+    const float v = static_cast<float>(lua_tonumber(L, 2));
+    qb::settings().mergeThreshold = !(v >= 0.1f) ? 0.1f : v > 0.5f ? 0.5f : v;
+    return 0;
+}
+int lua_QuestBlob_SetNumSplinePoints(lua_State* L) {
+    // Lua_tointeger (nothing is 0), held to 8 - 30.
+    qb::settings().splinePoints = std::clamp(static_cast<int>(luaToClientInt(L, 2)), 8, 30);
+    return 0;
+}
+int lua_QuestBlob_UpdateMouseOverTooltip(lua_State* L) {
+    BlobHover& hover = blobHover();
+    hover = {};
     auto* gh = getGameHandler(L);
-    const uint32_t questId = static_cast<uint32_t>(luaL_optnumber(L, 2, 0));
-    if (!gh || questId == 0) { return luaReturnNil(L); }
+    auto* list = questPoiList(gh);
+    const float x = static_cast<float>(luaL_optnumber(L, 2, -1.0));
+    const float y = static_cast<float>(luaL_optnumber(L, 3, -1.0));
+    if (!list || x < 0.0f || y < 0.0f || x > 1.0f || y > 1.0f) return 0;
+    const auto view = questPoiMapView(L);
+    if (!view.valid) return 0;
     const auto rows = questRows(gh);
-    int index = 0;
-    for (size_t i = 0; i < rows.size(); ++i) {
-        if (rows[i].quest && rows[i].quest->questId == questId) {
-            index = static_cast<int>(i) + 1;
+    int slots = 0;
+    for (const auto& icon : list->icons()) {
+        if (icon.questId <= 0 || !gh->isQuestBlobShown(static_cast<uint32_t>(icon.questId))) continue;
+        if (++slots > 4) break;
+        const uint32_t mask = questPoiState(gh, rows, icon.questId).objectiveMask;
+        if (mask == 0xffffffffu) continue;
+        const auto blobs = buildQuestBlobs(icon, view, mask);
+        const std::vector<int32_t>* found = nullptr;
+        for (size_t i = 0; i < blobs.size(); ++i) {
+            const auto& b = blobs[i];
+            const auto& area = icon.areas[i];
+            if (!b.shown || b.pts.size() < 2 || !qb::objectiveOpen(mask, area.objectiveIndex)) continue;
+            // The area's map is the one shown and its centre is on it.
+            float u = 0.0f, v = 0.0f;
+            if (area.mapId != view.mapId ||
+                !view.project(static_cast<float>(area.centerX), static_cast<float>(area.centerY), u, v) ||
+                std::fabs(u * v) < 0.001f) {
+                continue;
+            }
+            if (qb::pointInPolygon(x, y, b.pts)) found = &b.objectives;
+        }
+        if (found) {
+            hover.questId = static_cast<uint32_t>(icon.questId);
+            hover.objectives = *found;
             break;
         }
     }
-    if (index == 0) { return luaReturnNil(L); }
-    lua_pushvalue(L, 1);            // objective index, unchanged
-    lua_pushnumber(L, index);       // the log index the other one wants
-    lua_replace(L, 2);
-    lua_replace(L, 1);
-    return lua_GetQuestLogLeaderBoard(L);
+    if (hover.questId == 0) return 0;
+    lua_pushnumber(L, questPoiState(gh, rows, static_cast<int32_t>(hover.questId)).logIndex);
+    lua_pushnumber(L, static_cast<double>(hover.objectives.size()));
+    return 2;
+}
+int lua_QuestBlob_GetNumTooltips(lua_State* L) {
+    lua_pushnumber(L, static_cast<double>(blobHover().objectives.size()));
+    return 1;
+}
+int lua_QuestBlob_GetTooltipIndex(lua_State* L) {
+    // Lua_tointeger, 0 for none or a word.
+    const auto i = static_cast<long long>(luaToClientInt(L, 2)) - 1;
+    const auto& objectives = blobHover().objectives;
+    lua_pushnumber(L, i >= 0 && i < static_cast<long long>(objectives.size())
+                          ? objectives[static_cast<size_t>(i)] : 0);
+    return 1;
+}
+
+uint32_t questObjectiveMask(game::GameHandler* gh, uint32_t questId) {
+    if (!gh) return 0;
+    return questPoiState(gh, questRows(gh), static_cast<int32_t>(questId)).objectiveMask;
+}
+
+std::pair<uint32_t, uint32_t> questPoiOpenTarget(lua_State* L, int32_t questId) {
+    auto* gh = getGameHandler(L);
+    auto* list = questPoiList(gh);
+    if (!list) return {};
+    // The player's position in server coordinates, the axes the points use -
+    // the same pair QuestPOIUpdateIcons weighs its marks with.
+    const auto& mi = gh->getMovementInfo();
+    return list->openTargetFor(questId, questPoiMapView(L), questPoiStateFn(gh), mi.y, mi.x);
+}
+
+/// QuestMapUpdateAllQuests → how many quests have an area on the map shown.
+/// Zero at a continent: only a zone or a dungeon floor counts.
+static int lua_QuestMapUpdateAllQuests(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    auto* list = questPoiList(gh);
+    int count = 0;
+    if (list && questPoiEnabled(L)) {
+        const auto view = questPoiMapView(L);
+        if (view.valid && view.zoneOrFloor) count = list->updateVisible(view, questPoiStateFn(gh));
+    }
+    lua_pushnumber(L, count);
+    return 1;
+}
+
+/// QuestPOIUpdateIcons: every mark placed.
+static int lua_QuestPOIUpdateIcons(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    auto* list = questPoiList(gh);
+    if (!list || !questPoiEnabled(L)) return 0;
+    const auto view = questPoiMapView(L);
+    // The player's position in server coordinates, the axes the points use.
+    const auto& mi = gh->getMovementInfo();
+    list->updateIcons(view, questPoiStateFn(gh), mi.y, mi.x, questPoiShiftComplete(L));
+    return 0;
+}
+
+/// QuestPOIGetQuestIDByVisibleIndex(i) → questId, questLogIndex. Completed
+/// quests and those with nothing to do first, then the watched ones in
+/// progress, then the rest; nothing past the end.
+static int lua_QuestPOIGetQuestIDByVisibleIndex(lua_State* L) {
+    if (!lua_isnumber(L, 1)) {
+        return luaL_error(L, "Usage: Script_QuestPOIGetQuestIDByVisibleIndex(index)");
+    }
+    auto* gh = getGameHandler(L);
+    auto* list = questPoiList(gh);
+    if (!list) return 0;
+    const int index = static_cast<int>(lua_tonumber(L, 1));
+    const auto rows = questRows(gh);
+    // The watch list in its own order.
+    std::vector<int32_t> watched;
+    for (uint32_t questId : gh->getQuestWatchOrder()) watched.push_back(static_cast<int32_t>(questId));
+    const int32_t questId = list->questIdByVisibleIndex(index - 1, questPoiStateFn(gh), watched);
+    if (questId < 0) return 0;
+    lua_pushnumber(L, questId);
+    lua_pushnumber(L, questPoiState(gh, rows, questId).logIndex);
+    return 2;
+}
+
+/// QuestPOIGetQuestIDByIndex(index) → the quest id in that slot of the list,
+/// zero for an empty one; nothing outside the 25.
+static int lua_QuestPOIGetQuestIDByIndex(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: QuestPOIGetQuestIDByIndex(index)");
+    auto* list = questPoiList(getGameHandler(L));
+    if (!list) return 0;
+    const int32_t questId = list->questIdAtSlot(static_cast<int>(lua_tonumber(L, 1)) - 1);
+    if (questId < 0) return 0;
+    lua_pushnumber(L, questId);
+    return 1;
+}
+
+/// QuestPOIGetIconInfo(questId) → completed, x, y, objectiveIndex: where
+/// QuestPOIUpdateIcons put the quest's mark, 0..1 across the map shown. Nothing
+/// for a quest with no mark there.
+static int lua_QuestPOIGetIconInfo(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: QuestPOIGetIconInfo(questID)");
+    auto* list = questPoiList(getGameHandler(L));
+    if (!list) return 0;
+    const auto* icon = list->iconFor(static_cast<int32_t>(lua_tonumber(L, 1)));
+    if (!icon) return 0;
+    const auto view = questPoiMapView(L);
+    if (!view.valid || icon->mapId != view.mapId) return 0;
+    float u = 0.0f, v = 0.0f;
+    if (!view.project(static_cast<float>(icon->x), static_cast<float>(icon->y), u, v)) return 0;
+    if (std::fabs(u * v) < 0.001f) return 0;
+    lua_pushboolean(L, icon->objectiveMask == 0xffffffffu);
+    lua_pushnumber(L, u);
+    lua_pushnumber(L, v);
+    lua_pushinteger(L, icon->objectiveIndex);
+    return 4;
+}
+
+/// SetPOIIconOverlapDistance(d) and SetPOIIconOverlapPushDistance(d) (kept only
+/// when not below the overlap distance).
+static int lua_SetPOIIconOverlapDistance(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetPOIIconOverlapDistance(index)");
+    if (auto* list = questPoiList(getGameHandler(L))) {
+        list->setOverlapDistance(static_cast<float>(lua_tonumber(L, 1)));
+    }
+    return 0;
+}
+static int lua_SetPOIIconOverlapPushDistance(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetPOIIconOverlapPushDistance(index)");
+    if (auto* list = questPoiList(getGameHandler(L))) {
+        list->setOverlapPushDistance(static_cast<float>(lua_tonumber(L, 1)));
+    }
+    return 0;
+}
+
+/// GetQuestPOILeaderBoard(objectiveIndex, questId) → the line for one of the
+/// quest's objective *slots*, which is what a map pin's objective index names.
+/// This is not the log's reader with a quest id in place of a log index, and
+/// aliasing the two reads the wrong line: the client gives this one its own
+/// walker, which addresses the quest's arrays by slot and never counts the lines
+/// the log shows (game::questObjectiveSlotLine). The quest is named by its id
+/// here, where every other log reader is handed an index.
+static int lua_GetQuestPOILeaderBoard(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    // The client's own usage line for this one names the other binding: its
+    // argument check and its message were copied over and never corrected.
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetQuestLogLeaderBoard(index)");
+    const uint32_t questId = static_cast<uint32_t>(luaL_optnumber(L, 2, 0));
+    if (!gh) {
+        lua_pushnil(L); lua_pushnil(L); lua_pushnil(L);
+        return 3;
+    }
+    const game::GameHandler::QuestLogEntry* q = nullptr;
+    for (const auto& entry : gh->getQuestLog()) {
+        if (entry.questId == questId) { q = &entry; break; }
+    }
+    // An id the log does not hold - zero included - is not a miss there. The walk
+    // takes the quest the log has selected instead, the way every other reader
+    // takes a zero index to mean the same thing.
+    if (!q) q = selectedLogEntry(gh);
+    if (!q) {
+        lua_pushnil(L); lua_pushnil(L); lua_pushnil(L);
+        return 3;
+    }
+    game::QuestObjective line;
+    if (!game::questObjectiveSlotLine(*gh, *q, static_cast<int>(lua_tointeger(L, 1)), line)) {
+        lua_pushnil(L); lua_pushnil(L); lua_pushnil(L);
+        return 3;
+    }
+    lua_pushstring(L, line.text.c_str());
+    lua_pushstring(L, line.type);
+    luaPushOneOrNil(L, line.finished ? 1 : 0);
+    return 3;
 }
 
 /// The objective's line, its kind and whether it is done - through the one
 /// builder the map window's quest list uses too (game/quest_objectives.hpp).
 static int lua_GetQuestLogLeaderBoard(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetQuestLogLeaderBoard(index)");
     auto* gh = getGameHandler(L);
     int objIdx = static_cast<int>(luaL_checknumber(L, 1));
-    int questIdx = static_cast<int>(luaL_optnumber(L, 2,
-        gh ? gh->getSelectedQuestLogIndex() : 0));
-    if (!gh || questIdx < 1 || objIdx < 1) { return luaReturnNil(L); }
-    const auto* qp = questAtRow(gh, questIdx);
-    if (!qp) { return luaReturnNil(L); }
+    // Out of range: three nils; finished is 1 or nil.
+    const auto none = [L]() { lua_pushnil(L); lua_pushnil(L); lua_pushnil(L); return 3; };
+    if (!gh || objIdx < 1) { return none(); }
+    const auto* qp = questAtRowOrSelected(L, gh, 2);
+    if (!qp) { return none(); }
     const std::vector<game::QuestObjective> lines = game::questObjectives(*gh, *qp);
-    if (objIdx > static_cast<int>(lines.size())) {
-        lua_pushnil(L);
-        return 1;
-    }
+    if (objIdx > static_cast<int>(lines.size())) return none();
     const game::QuestObjective& line = lines[objIdx - 1];
     lua_pushstring(L, line.text.c_str());
     lua_pushstring(L, line.type);
-    lua_pushboolean(L, line.finished ? 1 : 0);
+    luaPushOneOrNil(L, line.finished);
+    return 3;
+}
+
+// GetNumQuestItemDrops(questLogIndex) → how many of the quest's items the player
+// is still short of, and GetQuestLogItemDrop(dropIndex, questLogIndex) → one of
+// them: its line, its kind and whether it is met.
+//
+// Both read the quest's *source items* - the four the kill records name, what a
+// quest hands over for an objective (WoWee's objectiveSourceItems, with the
+// counts it now also keeps in objectiveSourceCounts). The client holds them as
+// two parallel four-entry arrays, and reads them straight
+// off the inventory: the special-item finder falls back to them when
+// the quest's own item - kept here as sourceItemId - is not
+// being carried; the leaderboard gives a slot of its own to each one the quest is
+// not complete for, worded QUEST_INTERMEDIATE_ITEMS_NEEDED; and
+// GetAbandonQuestItems lists them for the "you will lose these" confirm. That is
+// a different family from the six *required* items the wire carries alongside
+// them (+0x1c44 and +0x1c5c there, itemObjectives here), which are the objectives
+// the leaderboard counts "x/y" for.
+//
+// The two halves of this pair disagree with each other, and that is worth spelling
+// out because it is what reproducing them means. The count takes a slot only
+// when it names an item, when that item is not the quest's own unless more than
+// one of it is wanted, and when the player is carrying none of it (the inventory
+// count). The line getter then walks the same four slots with neither test,
+// skipping only the empty ones. So a quest with three of these items, one of them
+// carried, answers two for the count and still hands out the first two slots as
+// its lines. The interface loops to the count, so tidying the walk to match would
+// change which line gets read.
+//
+// The line is QUEST_ITEMS_NEEDED in the interface's own wording - the item's
+// name, the carried count clamped to the wanted one, and the wanted count; the
+// second answer is the client's fixed string "item" (in that block beside
+// "monster", "player" and "reputation"), and the third is whether carried
+// reached wanted. The other wording the routine holds,
+// QUEST_ITEMS_NEEDED_NOPROGRESS, is only used when the caller's context clears a
+// flag the binding always sets, so it is never the one on screen.
+
+static int lua_GetNumQuestItemDrops(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const auto* q = questAtRowOrSelected(L, gh, 1);
+    if (!q) return luaReturnZero(L);
+    int count = 0;
+    for (size_t i = 0; i < q->objectiveSourceItems.size(); ++i) {
+        const uint32_t item = q->objectiveSourceItems[i];
+        if (item < 1) continue;
+        // The quest's own item with one of it wanted is the item the quest hands
+        // over, not one that has to be found; and one already carried is not
+        // missing.
+        if (item == q->sourceItemId && q->objectiveSourceCounts[i] <= 1) continue;
+        if (gh->countItemInBags(item) != 0) continue;
+        ++count;
+    }
+    lua_pushnumber(L, count);
+    return 1;
+}
+
+static int lua_GetQuestLogItemDrop(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const int dropIdx = static_cast<int>(luaL_optnumber(L, 1, 0));
+    if (!gh || dropIdx < 1) {
+        lua_pushnil(L); lua_pushnil(L); lua_pushnil(L);
+        return 3;
+    }
+    const auto* q = questAtRowOrSelected(L, gh, 2);
+    if (!q) { lua_pushnil(L); lua_pushnil(L); lua_pushnil(L); return 3; }
+    int seen = 0;
+    for (size_t i = 0; i < q->objectiveSourceItems.size(); ++i) {
+        const uint32_t item = q->objectiveSourceItems[i];
+        if (item < 1) continue;             // an empty slot is not one of the drops
+        if (++seen != dropIdx) continue;
+        const uint32_t wanted = q->objectiveSourceCounts[i];
+        const uint32_t have = gh->countItemInBags(item);
+        const uint32_t shown = have > wanted ? wanted : have;
+        // A name still out on its query is the empty string the client
+        // formats with; it is asked for again here, so the next pass of the
+        // list has the word instead.
+        std::string name;
+        const auto* info = gh->getItemInfo(item);
+        if (info && !info->name.empty()) name = info->name;
+        else gh->queryItemInfo(item, 0);
+        lua_pushstring(L, game::interfaceFormat(
+            "QUEST_ITEMS_NEEDED", "%s (%d/%d)",
+            {name, std::to_string(shown), std::to_string(wanted)}).c_str());
+        lua_pushstring(L, "item");                        // 2: type
+        luaPushOneOrNil(L, wanted <= have ? 1 : 0);       // 3: finished
+        return 3;
+    }
+    lua_pushnil(L); lua_pushnil(L); lua_pushnil(L);
     return 3;
 }
 
@@ -1030,43 +1716,53 @@ static int setQuestHeaderCollapsed(lua_State* L, bool collapse) {
     const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
     const auto rows = questRows(gh);
     if (index == 0) {
-        collapsedQuestGroups().clear();
+        collapsedQuestGroups(gh).clear();
         if (collapse) {
             for (const auto& row : rows) {
-                if (row.isHeader) collapsedQuestGroups().insert(row.group);
+                if (row.isHeader) collapsedQuestGroups(gh).insert(row.group);
             }
         }
     } else if (index >= 1 && index <= static_cast<int>(rows.size()) &&
                rows[index - 1].isHeader) {
-        if (collapse) collapsedQuestGroups().insert(rows[index - 1].group);
-        else          collapsedQuestGroups().erase(rows[index - 1].group);
+        if (collapse) collapsedQuestGroups(gh).insert(rows[index - 1].group);
+        else          collapsedQuestGroups(gh).erase(rows[index - 1].group);
     }
     // The list the frame is walking just changed length underneath it, so it
     // has to be told to walk it again - nothing else fires for this.
     gh->fireAddonEvent("QUEST_LOG_UPDATE", {});
     return 0;
 }
-static int lua_ExpandQuestHeader(lua_State* L) { return setQuestHeaderCollapsed(L, false); }
-static int lua_CollapseQuestHeader(lua_State* L) { return setQuestHeaderCollapsed(L, true); }
+static int lua_ExpandQuestHeader(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: ExpandQuestHeader(index)");
+    return setQuestHeaderCollapsed(L, false);
+}
+static int lua_CollapseQuestHeader(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: CollapseQuestHeader(index)");
+    return setQuestHeaderCollapsed(L, true);
+}
 
 // GetQuestLogSpecialItemInfo(questLogIndex) -> link, texture, charges
 //
 // Answering nil meant no button was ever built, so a quest that gives you
 // something to use looked like one that does not.
 static int lua_GetQuestLogSpecialItemInfo(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetQuestLogSpecialItemInfo(index)");
     auto* gh = getGameHandler(L);
     const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
     const QuestSpecialItem item = questSpecialItemAt(gh, index);
-    if (!item.itemId) { return luaReturnNil(L); }
+    if (!item.itemId) { return 0; }   // none: nothing
 
     const auto* info = gh->getItemInfo(item.itemId);
     // The name is what goes in the link, and without it there is no link to
     // return. The query was sent when the quest was read; until it answers,
     // there is honestly nothing to draw.
-    if (!info || info->name.empty()) { return luaReturnNil(L); }
+    if (!info || info->name.empty()) { return 0; }
 
     const uint32_t quality = info->quality < 8 ? info->quality : 1u;
-    const std::string link = game::itemChatLink(item.itemId, quality, info->name);
+    const std::string link = game::itemChatLink(item.itemId, quality, info->name, {}, gh->getPlayerLevel());
     lua_pushstring(L, link.c_str());                                        // 1: link
 
     // A nil texture is an empty slot to the interface, and the button draws
@@ -1082,12 +1778,15 @@ static int lua_GetQuestLogSpecialItemInfo(lua_State* L) {
 }
 
 static int lua_UseQuestLogSpecialItem(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: UseQuestLogSpecialItem(index)");
     auto* gh = getGameHandler(L);
     const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
     const QuestSpecialItem item = questSpecialItemAt(gh, index);
     if (!item.itemId) return 0;
-    if (item.bag == 0) gh->useItemBySlot(item.slot - 1);
-    else               gh->useItemInBag(item.bag - 1, item.slot - 1);
+    if (item.bag < 0)       gh->useItemById(item.itemId);
+    else if (item.bag == 0) gh->useItemBySlot(item.slot - 1);
+    else                    gh->useItemInBag(item.bag - 1, item.slot - 1);
     return 0;
 }
 
@@ -1135,18 +1834,31 @@ struct SkillRow {
     bool isHeader = false;
 };
 
+/// The selected line of the skills tab, as its skill. A heading has a key of
+/// its own; which one the client gives it is not known.
+static RowSelection<int64_t>& selectedSkill() {
+    static RowSelection<int64_t> selected;
+    return selected;
+}
+static int64_t skillRowKey(const SkillRow& row) {
+    return row.isHeader ? -1 - static_cast<int64_t>(row.categoryId) : static_cast<int64_t>(row.skillId);
+}
+
 static std::vector<SkillRow> skillRows(game::GameHandler* gh) {
     std::vector<SkillRow> rows;
     if (!gh) return rows;
 
-    // Category 12 is "Not Displayed", and it means it. A skill the file does
-    // not categorise at all is kept rather than dropped: it is something the
-    // player has, and losing it silently is worse than filing it last.
+    // Which skills are listed is SkillRaceClassInfo's to say: the companions,
+    // the mounts and a race's own are not. Category 12 is "Not Displayed", and
+    // every row of it in 3.3.5 is hidden there; where the table cannot be read
+    // it stands in. A skill the file does not categorise at all is kept rather
+    // than dropped: it is something the player has, and losing it silently is
+    // worse than filing it last.
     constexpr uint32_t kNotDisplayed = 12;
     std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> grouped;
     for (uint32_t id : skillOrder(gh)) {
         const uint32_t cat = gh->getSkillCategory(id);
-        if (cat == kNotDisplayed) continue;
+        if (cat == kNotDisplayed || !gh->skillListed(id)) continue;
         grouped[{gh->getSkillCategorySortIndex(cat), cat}].push_back(id);
     }
 
@@ -1214,48 +1926,139 @@ const game::GameHandler::StabledPet* activePet(game::GameHandler* gh) {
     return nullptr;
 }
 
-/// Which slot the player has clicked. Held here because it is a fact about the
-/// window rather than about the character, and the server is never told.
-int& selectedStableSlot() {
-    static int slot = 0;
-    return slot;
+/// The pet a stable index names, as the client counts them: -1 the one that is
+/// out, then the stable slots from 0.
+const game::GameHandler::StabledPet* stablePetAt(game::GameHandler* gh, int index) {
+    if (index == -1) return activePet(gh);
+    const auto stabled = stabledOnly(gh);
+    if (index < 0 || index >= static_cast<int>(stabled.size())) return nullptr;
+    return stabled[static_cast<size_t>(index)];
+}
+
+/// Select the pet at an index (-1 the one that is out). The selection is held by
+/// the game handler, which clears it with every stable list. Window state, which
+/// the server is never told.
+void selectStableIndex(game::GameHandler* gh, int index) {
+    if (!gh) return;
+    if (index == -1) { gh->stableSelectionRef() = -1; return; }
+    const auto* pet = stablePetAt(gh, index);
+    gh->stableSelectionRef() = pet ? static_cast<int32_t>(pet->petNumber) : 0;
+}
+
+/// The selected pet's index (-1 the one that is out), -2 when nothing is
+/// selected or the pet is no longer listed.
+int selectedStableIndex(game::GameHandler* gh) {
+    if (!gh) return -2;
+    const int32_t sel = gh->stableSelectionRef();
+    if (sel == -1) return -1;
+    if (sel == 0) return -2;
+    const auto stabled = stabledOnly(gh);
+    for (size_t i = 0; i < stabled.size(); ++i)
+        if (static_cast<int32_t>(stabled[i]->petNumber) == sel) return static_cast<int>(i);
+    return -2;
 }
 
 } // namespace
 
-// GetStablePetInfo(slot) → icon, name, level, family, talent
-//
-// The icon is what says a slot is occupied: the frame tests it before deciding
-// whether the slot reads as a pet or as an empty box, so an occupied slot must
-// answer something and an empty one must answer nil.
-//
-// Family and talent tree are blank. They come from the creature's family, and
-// the stable packet carries the creature entry without it - this client's own
-// stable window shows a name and a level for the same reason.
-static int lua_GetStablePetInfo(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    const int slot = static_cast<int>(luaL_optnumber(L, 1, -1));
-    if (!gh || slot < 0) { return luaReturnNil(L); }
+/// The CreatureFamily row of a creature entry the creature cache holds, or -1:
+/// for a stabled pet, whose template entry is all MSG_LIST_STABLED_PETS gives.
+static int32_t familyRowForEntry(game::GameHandler* gh, uint32_t entry,
+                                 std::shared_ptr<pipeline::DBCFile>& families,
+                                 const pipeline::DBCFieldMap*& layout) {
+    if (!gh || entry == 0) return -1;
+    const auto& cache = gh->getCreatureInfoCache();
+    const auto it = cache.find(entry);
+    if (it == cache.end() || it->second.family == 0) return -1;
+    auto* am = gh->services().assetManager;
+    const auto* layouts = pipeline::getActiveDBCLayout();
+    layout = layouts ? layouts->getLayout("CreatureFamily") : nullptr;
+    families = am && am->isInitialized() ? am->loadDBCOptional("CreatureFamily.dbc") : nullptr;
+    if (!families || !families->isLoaded() || !layout) return -1;
+    return families->findRecordById(it->second.family);
+}
 
-    const game::GameHandler::StabledPet* pet = nullptr;
-    if (slot == 0) {
-        pet = activePet(gh);
-    } else {
-        const auto stabled = stabledOnly(gh);
-        if (slot <= static_cast<int>(stabled.size())) {
-            pet = stabled[static_cast<size_t>(slot - 1)];
+/// The pet talent tree a family trains into: the first TalentTab whose pet
+/// mask holds the family's talent type. Empty when it has none.
+static std::string familyTalentTree(game::GameHandler* gh, const pipeline::DBCFile& families,
+                                    const pipeline::DBCFieldMap& layout, int32_t row) {
+    const uint32_t typeF = layout.tryField("PetTalentType");
+    if (row < 0 || typeF >= families.getFieldCount()) return {};
+    const auto type = static_cast<int32_t>(families.getUInt32(static_cast<uint32_t>(row), typeF));
+    if (type < 0 || type > 31) return {};
+    auto* am = gh->services().assetManager;
+    const auto* tabL = pipeline::getActiveDBCLayout() ? pipeline::getActiveDBCLayout()->getLayout("TalentTab") : nullptr;
+    auto tabs = am ? am->loadDBCOptional("TalentTab.dbc") : nullptr;
+    const uint32_t maskF = tabL ? tabL->tryField("PetTalentMask") : 0xFFFFFFFFu;
+    const uint32_t nameF = tabL ? tabL->tryField("Name") : 0xFFFFFFFFu;
+    if (!tabs || !tabs->isLoaded() || maskF >= tabs->getFieldCount() || nameF >= tabs->getFieldCount())
+        return {};
+    for (uint32_t r = 0; r < tabs->getRecordCount(); ++r) {
+        const uint32_t mask = tabs->getUInt32(r, maskF);
+        if (mask != 0 && (mask & (1u << type)) != 0) return tabs->getString(r, nameF);
+    }
+    return {};
+}
+
+/// The foods a family eats, pushed one value each (ItemPetFood by the
+/// family's PetFoodMask); how many were pushed.
+static int pushFamilyFoods(lua_State* L, game::GameHandler* gh, const pipeline::DBCFile& families,
+                           const pipeline::DBCFieldMap& layout, int32_t row) {
+    const uint32_t maskF = layout.tryField("PetFoodMask");
+    if (row < 0 || maskF >= families.getFieldCount()) return 0;
+    const uint32_t mask = families.getUInt32(static_cast<uint32_t>(row), maskF);
+    auto foods = gh->services().assetManager->loadDBCOptional("ItemPetFood.dbc");
+    if (!foods || !foods->isLoaded() || foods->getFieldCount() < 2) return 0;
+    int pushed = 0;
+    for (uint32_t r = 0; r < foods->getRecordCount(); ++r) {
+        const uint32_t id = foods->getUInt32(r, 0);
+        if (id == 0 || id > 32 || (mask & (1u << (id - 1))) == 0) continue;
+        if (!lua_checkstack(L, 1)) break;
+        lua_pushstring(L, foods->getString(r, 1).c_str());
+        ++pushed;
+    }
+    return pushed;
+}
+
+// GetStablePetInfo(index) → icon, name, level, family[, talent]
+//
+// Index 0 is the pet that is out, then the stable slots. The pet's creature
+// template, from the creature cache, names its family: the family's icon, the
+// pet's own name and level, the family's name, and the talent tree it trains
+// into when it has one. A pet whose template the cache does not hold yet
+// answers nil, nil, 0, and is asked for; the answer that found it raises
+// PET_STABLE_UPDATE.
+static int lua_GetStablePetInfo(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetStablePetInfo(index)");
+    auto* gh = getGameHandler(L);
+    const int index = static_cast<int>(std::lround(lua_tonumber(L, 1))) - 1;
+    if (const auto* pet = stablePetAt(gh, index)) {
+        std::shared_ptr<pipeline::DBCFile> families;
+        const pipeline::DBCFieldMap* layout = nullptr;
+        const int32_t row = familyRowForEntry(gh, pet->entry, families, layout);
+        if (row >= 0) {
+            const uint32_t iconF = layout->tryField("IconFile");
+            const uint32_t nameF = layout->tryField("Name");
+            lua_pushstring(L, iconF < families->getFieldCount()
+                                  ? families->getString(static_cast<uint32_t>(row), iconF).c_str() : "");
+            lua_pushstring(L, pet->name.c_str());
+            lua_pushnumber(L, pet->level);
+            lua_pushstring(L, nameF < families->getFieldCount()
+                                  ? families->getString(static_cast<uint32_t>(row), nameF).c_str() : "");
+            const std::string tree = familyTalentTree(gh, *families, *layout, row);
+            if (tree.empty()) return 4;
+            lua_pushstring(L, tree.c_str());
+            return 5;
+        }
+        if (!gh->getCreatureInfoCache().count(pet->entry)) {
+            gh->askEntryThen(false, pet->entry, "stable info", [gh](bool found) {
+                if (found) gh->fireAddonEvent("PET_STABLE_UPDATE", {});
+            });
         }
     }
-    if (!pet) { return luaReturnNil(L); }
-
-    lua_pushstring(L, "Interface\\Icons\\Ability_Hunter_BeastTaming");
-    lua_pushstring(L, pet->name.empty()
-                          ? ("Pet #" + std::to_string(pet->petNumber)).c_str()
-                          : pet->name.c_str());
-    lua_pushnumber(L, pet->level);
-    lua_pushstring(L, "");   // family
-    lua_pushstring(L, "");   // pet talent tree
-    return 5;
+    lua_pushnil(L);
+    lua_pushnil(L);
+    lua_pushnumber(L, 0);
+    return 3;
 }
 
 static int lua_GetNumStablePets(lua_State* L) {
@@ -1269,21 +2072,46 @@ static int lua_GetNumStableSlots(lua_State* L) {
     return 1;
 }
 
+// GetSelectedStablePet → the selected index + 1: 0 for the pet that is out, -1
+// for none.
 static int lua_GetSelectedStablePet(lua_State* L) {
-    lua_pushnumber(L, selectedStableSlot());
+    lua_pushnumber(L, selectedStableIndex(getGameHandler(L)) + 1);
     return 1;
 }
 
+// ClickStablePet(index). With no pet held it selects the index and answers 1.
+// With one held (PickupStablePet) the pet is put down there and it answers nil:
+// back on its own index, nothing; the pet that is out onto a stable slot
+// holding a pet, CMSG_STABLE_SWAP_PET with that pet, or onto an empty bought
+// slot, CMSG_STABLE_PET; a stabled pet onto the pet that is out, the swap with
+// it while a pet is out and CMSG_UNSTABLE_PET while none is. A stabled pet onto
+// another stable slot sends nothing.
 static int lua_ClickStablePet(lua_State* L) {
-    selectedStableSlot() = static_cast<int>(luaL_optnumber(L, 1, 0));
-    // The model preview shows whichever pet is selected, so selecting a
-    // different one is exactly when it has to be redrawn. Nothing else changes
-    // it, and the frame will not redraw on its own.
-    lua_getfield(L, LUA_REGISTRYINDEX, "wowee_lua_engine");
-    auto* engine = static_cast<LuaEngine*>(lua_touserdata(L, -1));
-    lua_pop(L, 1);
-    if (engine) engine->fireEvent("PET_STABLE_UPDATE_PAPERDOLL", {});
-    return 0;
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: ClickStablePet(index)");
+    const int index = static_cast<int>(std::lround(lua_tonumber(L, 1))) - 1;
+    if (const auto held = cursorStablePet()) {
+        auto* gh = getGameHandler(L);
+        if (gh && *held != index) {
+            if (*held == -1) {
+                const auto* there = stablePetAt(gh, index);
+                if (there && there->petNumber != 0) gh->swapStablePet(there->petNumber);
+                else if (index >= 0 && index < gh->getStableSlots()) gh->stablePet();
+            } else if (index == -1) {
+                const auto* pet = stablePetAt(gh, *held);
+                if (pet && pet->petNumber != 0) {
+                    if (gh->getPetGuid() != 0) gh->swapStablePet(pet->petNumber);
+                    else gh->unstablePet(pet->petNumber);
+                }
+            }
+        }
+        clearCursor(L);
+        return luaReturnNil(L);
+    }
+    // Selected, and answered 1, which is what the slot's click reads as
+    // "redraw"; the client raises nothing here.
+    selectStableIndex(getGameHandler(L), index);
+    lua_pushnumber(L, 1);
+    return 1;
 }
 
 // ---- What a pet eats, and what it trains into ----
@@ -1297,14 +2125,65 @@ static int lua_ClickStablePet(lua_State* L) {
 // So these answer absent, and the frame is built for that: GetPetIcon and
 // GetPetFoodTypes are both tested before use, and the talent tree is taken as
 // `GetPetTalentTree() or ""`.
+/// The CreatureFamily row of the player's pet when it is a hunter's, else -1.
+static int32_t hunterPetFamilyRow(game::GameHandler* gh, std::shared_ptr<pipeline::DBCFile>& families,
+                                  const pipeline::DBCFieldMap*& layout) {
+    if (!gh || gh->getPetGuid() == 0) return -1;
+    auto pet = std::dynamic_pointer_cast<game::Unit>(gh->getEntityManager().getEntity(gh->getPetGuid()));
+    if (!pet || pet->getField(game::fieldIndex(game::UF::UNIT_FIELD_PETNUMBER)) == 0) return -1;
+    const uint16_t creatorF = game::fieldIndex(game::UF::UNIT_FIELD_CREATEDBY);
+    const uint64_t creator = creatorF == 0xFFFF ? 0
+        : pet->getField(creatorF) | (static_cast<uint64_t>(pet->getField(static_cast<uint16_t>(creatorF + 1))) << 32);
+    auto owner = gh->getEntityManager().getEntity(creator);
+    if (!owner || ((owner->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0)) >> 8) & 0xFFu) != 3) return -1;
+    const uint32_t family = gh->getCreatureFamily(pet->getEntry());
+    auto* am = gh->services().assetManager;
+    const auto* layouts = pipeline::getActiveDBCLayout();
+    layout = layouts ? layouts->getLayout("CreatureFamily") : nullptr;
+    families = am && am->isInitialized() && family != 0 ? am->loadDBCOptional("CreatureFamily.dbc") : nullptr;
+    if (!families || !families->isLoaded() || !layout) return -1;
+    return families->findRecordById(family);
+}
+
+/// GetPetIcon: the hunter pet's family's IconFile, nil for any other pet or
+/// none.
 static int lua_GetPetIcon(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh || !activePet(gh)) { return luaReturnNil(L); }
-    lua_pushstring(L, "Interface\\Icons\\Ability_Hunter_BeastTaming");
+    std::shared_ptr<pipeline::DBCFile> families;
+    const pipeline::DBCFieldMap* layout = nullptr;
+    const int32_t row = hunterPetFamilyRow(gh, families, layout);
+    const uint32_t iconF = layout ? layout->tryField("IconFile") : 0xFFFFFFFFu;
+    if (row < 0 || iconF >= families->getFieldCount()) return luaReturnNil(L);
+    const std::string icon = families->getString(static_cast<uint32_t>(row), iconF);
+    if (icon.empty()) return luaReturnNil(L);
+    lua_pushstring(L, icon.c_str());
     return 1;
 }
-static int lua_GetPetTalentTree(lua_State* L) { return luaReturnNil(L); }
-static int lua_GetPetFoodTypes(lua_State* L)  { return luaReturnNil(L); }
+
+/// GetPetTalentTree: the name of the first TalentTab whose PetTalentMask holds
+/// the hunter pet's family's PetTalentType bit, nil without one.
+static int lua_GetPetTalentTree(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    std::shared_ptr<pipeline::DBCFile> families;
+    const pipeline::DBCFieldMap* layout = nullptr;
+    const int32_t row = hunterPetFamilyRow(gh, families, layout);
+    if (row < 0) return luaReturnNil(L);
+    const std::string tree = familyTalentTree(gh, *families, *layout, row);
+    if (tree.empty()) return luaReturnNil(L);
+    lua_pushstring(L, tree.c_str());
+    return 1;
+}
+
+/// GetPetFoodTypes → one ItemPetFood name per bit of the hunter pet's family's
+/// PetFoodMask, in the file's order (bit id - 1).
+static int lua_GetPetFoodTypes(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    std::shared_ptr<pipeline::DBCFile> families;
+    const pipeline::DBCFieldMap* layout = nullptr;
+    const int32_t row = hunterPetFamilyRow(gh, families, layout);
+    if (row < 0) return 0;
+    return pushFamilyFoods(L, gh, *families, *layout, row);
+}
 
 /// SetPetStablePaperdoll(model) - put the selected pet in the preview frame.
 ///
@@ -1328,46 +2207,74 @@ static int lua_SetPetStablePaperdoll(lua_State* L) {
     lua_getfield(L, 1, "__wid");
     const uint32_t id = static_cast<uint32_t>(lua_tointeger(L, -1));
     lua_pop(L, 1);
-    auto* w = tree->get(id);
-    if (!w) return 0;
+    if (!tree->get(id)) return 0;
 
-    // Slots count from one and the active pet is slot zero, which the stable
-    // list carries as its own entry rather than as a slot.
-    const int slot = selectedStableSlot();
-    const auto& pets = gh->getStabledPets();
-    w->modelDisplayId = 0;
-    if (slot >= 1 && slot <= static_cast<int>(pets.size())) {
-        w->modelDisplayId = gh->getCreatureDisplayIdForEntry(
-            pets[static_cast<size_t>(slot) - 1].entry);
+    // The selected index, counted as ClickStablePet counts it: 0 the pet that
+    // is out, then the stable slots. Its model is its creature template's; one
+    // the creature cache does not hold yet is asked for, and the found answer
+    // raises PET_STABLE_UPDATE_PAPERDOLL.
+    tree->showModelCreature(id, 0);
+    if (const auto* pet = stablePetAt(gh, selectedStableIndex(gh))) {
+        if (gh->getCreatureInfoCache().count(pet->entry)) {
+            tree->showModelCreature(id, pet->entry);
+        } else {
+            gh->askEntryThen(false, pet->entry, "stable paperdoll", [gh](bool found) {
+                if (found) gh->fireAddonEvent("PET_STABLE_UPDATE_PAPERDOLL", {});
+            });
+        }
     }
     return 0;
 }
 
-/// PickupStablePet(slot) - start dragging a pet between stable slots.
-///
-/// Also a deliberate no-op. Moving a pet by dragging needs a cursor that can
-/// hold one, and this client's cursor holds items and spells; the buttons the
-/// stable frame offers for the same moves go through stablePet and
-/// unstablePet, which do work. So the frame loses the drag and keeps the
-/// operation.
-static int lua_PickupStablePet(lua_State* L) { (void)L; return 0; }
+/// PickupStablePet(index) - start dragging a pet: 0 the one that is out, 1 on
+/// the stable slots. An empty index picks nothing up; a pet goes onto the
+/// cursor, to be put down by ClickStablePet.
+static int lua_PickupStablePet(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: PickupStablePet(index)");
+    const int index = static_cast<int>(std::lround(lua_tonumber(L, 1))) - 1;
+    auto* gh = getGameHandler(L);
+    // Only with the family's icon to put on the cursor.
+    if (const auto* pet = stablePetAt(gh, index); pet && pet->petNumber != 0) {
+        std::shared_ptr<pipeline::DBCFile> families;
+        const pipeline::DBCFieldMap* layout = nullptr;
+        const int32_t row = familyRowForEntry(gh, pet->entry, families, layout);
+        const uint32_t iconF = layout ? layout->tryField("IconFile") : 0xFFFFFFFFu;
+        const std::string icon = row >= 0 && iconF < families->getFieldCount()
+            ? families->getString(static_cast<uint32_t>(row), iconF) : std::string();
+        if (!icon.empty()) pickupStablePetCursor(L, index, icon);
+    }
+    return 0;
+}
 
-/// GetStablePetFoodTypes(slot) - and the one that cannot answer nil.
-///
-/// Its result goes straight into format(PET_DIET_TEMPLATE,
-/// BuildListString(...)) with no test in between. BuildListString hands nil
-/// back for nil, and string.format raises on a nil where it wants a string, so
-/// answering honestly there takes the stable window down as it opens. An empty
-/// string is the one value that says "not known" without doing that: the diet
-/// line comes out blank instead of wrong.
+// GetStablePetFoodTypes(index) → the foods that pet eats, one value each, from
+// its family as GetStablePetInfo finds it; nothing for a pet whose template the
+// creature cache does not hold yet, which is asked for as there.
 static int lua_GetStablePetFoodTypes(lua_State* L) {
-    (void)L;
-    lua_pushstring(L, "");
-    return 1;
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetStablePetInfo(index)");
+    auto* gh = getGameHandler(L);
+    const int index = static_cast<int>(std::lround(lua_tonumber(L, 1))) - 1;
+    const auto* pet = stablePetAt(gh, index);
+    if (!pet) return 0;
+    std::shared_ptr<pipeline::DBCFile> families;
+    const pipeline::DBCFieldMap* layout = nullptr;
+    const int32_t row = familyRowForEntry(gh, pet->entry, families, layout);
+    if (row < 0) {
+        if (!gh->getCreatureInfoCache().count(pet->entry)) {
+            gh->askEntryThen(false, pet->entry, "stable info", [gh](bool found) {
+                if (found) gh->fireAddonEvent("PET_STABLE_UPDATE", {});
+            });
+        }
+        return 0;
+    }
+    return pushFamilyFoods(L, gh, *families, *layout, row);
 }
 
 static int lua_ClosePetStables(lua_State* L) {
-    if (auto* gh = getGameHandler(L)) gh->closeStableWindow();
+    // The player's open-stable auras cancelled, then the stable closed.
+    if (auto* gh = getGameHandler(L)) {
+        gh->cancelOpenStableAuras();
+        gh->closeStableWindow();
+    }
     return 0;
 }
 
@@ -1377,14 +2284,24 @@ static int lua_IsAtStableMaster(lua_State* L) {
     return 1;
 }
 
-// GetNextStableSlotCost() → what the next slot costs, in copper.
-//
-// Zero, because the server never says. It reaches a money frame, which divides
-// it into gold and silver the moment the window opens, so it has to be a number
-// - and a made-up price shown as though the server had quoted it is worse than
-// a visible nothing.
+// GetNextStableSlotCost → what the next slot costs, in copper:
+// StableSlotPrices.dbc's Cost for the row one past the slots the stable list
+// says are bought, 0 past the table's end.
 static int lua_GetNextStableSlotCost(lua_State* L) {
-    lua_pushnumber(L, 0);
+    auto* gh = getGameHandler(L);
+    static std::unordered_map<uint32_t, uint32_t> prices;
+    static bool loaded = false;
+    if (!loaded && gh) {
+        if (auto* am = gh->services().assetManager; am && am->isInitialized()) {
+            loaded = true;
+            if (auto dbc = am->loadDBC("StableSlotPrices.dbc"); dbc && dbc->isLoaded() && dbc->getFieldCount() >= 2)
+                for (uint32_t i = 0; i < dbc->getRecordCount(); ++i)
+                    prices[dbc->getUInt32(i, 0)] = dbc->getUInt32(i, 1);
+        }
+    }
+    const uint32_t next = gh ? gh->getStableSlots() + 1u : 1u;
+    const auto it = prices.find(next);
+    lua_pushnumber(L, it != prices.end() ? static_cast<double>(it->second) : 0.0);
     return 1;
 }
 
@@ -1401,103 +2318,102 @@ static int lua_GetNumSkillLines(lua_State* L) {
 /// which differ only in the boolean and must resolve the index the same way.
 static int skillHeaderSetCollapsed(lua_State* L, bool collapsed) {
     auto* gh = getGameHandler(L);
-    const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
-    if (!gh || index < 1) return 0;
+    if (!gh) return 0;
+    const long index = std::lround(lua_tonumber(L, 1));
     const auto rows = skillRows(gh);
-    if (index > static_cast<int>(rows.size())) return 0;
-    const auto& row = rows[static_cast<size_t>(index) - 1];
-    if (row.isHeader) gh->setSkillCategoryCollapsed(row.categoryId, collapsed);
+    switch (skillFold(rows.size(), index)) {
+        case FoldReach::None:
+            return 0;
+        case FoldReach::One:
+            gh->setSkillCategoryCollapsed(rows[static_cast<size_t>(index) - 1].categoryId, collapsed);
+            break;
+        case FoldReach::All:
+            for (const auto& row : rows)
+                if (row.isHeader) gh->setSkillCategoryCollapsed(row.categoryId, collapsed);
+            break;
+    }
+    gh->fireAddonEvent("SKILL_LINES_CHANGED", {});
     return 0;
 }
 
 // GetSkillLineInfo(index) → skillName, isHeader, isExpanded, skillRank, numTempPoints, skillModifier, skillMaxRank, isAbandonable, stepCost, rankCost, minLevel, skillCostType
 static int lua_GetSkillLineInfo(lua_State* L) {
     auto* gh = getGameHandler(L);
-    // optnumber, not checknumber: a nil index is a question this can answer
-    // with nil, and raising instead takes down whatever file asked. SkillFrame
-    // calls SkillDetailFrame_SetStatusBar with no selection during its own
-    // load, which is exactly that question.
-    const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
-    // An index with no skill behind it answers as an empty skill rather than a
-    // single nil. SkillFrame_UpdateSkills passes GetSelectedSkill() straight in
-    // and adds two of the results together on the next line, and before the
-    // server has sent any skills there is nothing selected - so a bare nil
-    // there is arithmetic on nothing and the file is lost. An empty row is the
-    // truthful answer and it costs no more than a blank line in the list.
+    // A non-number is the usage line; the index truncated as the client's
+    // fistp.
+    const long long index = luaTruncated(lua_tonumber(L, 1));
+    // No skill at that row (or no skill line record for it): nil, nil, nil, 0,
+    // 0, 0, 0, nil, nil, nil, 0, 0, nil - thirteen values. The rank and the
+    // modifier are numbers, so SkillFrame_UpdateSkills adding them for no
+    // selection still adds zeros.
+    const auto none = [L] {
+        for (int i = 0; i < 3; ++i) lua_pushnil(L);
+        for (int i = 0; i < 4; ++i) lua_pushnumber(L, 0);
+        for (int i = 0; i < 3; ++i) lua_pushnil(L);
+        lua_pushnumber(L, 0);
+        lua_pushnumber(L, 0);
+        lua_pushnil(L);
+        return 13;
+    };
     // Short-circuit rather than a ternary: binding a reference across both arms
     // would copy the whole skill map on every call.
     const auto rows = gh ? skillRows(gh) : std::vector<SkillRow>{};
-    if (!gh || index < 1 || index > static_cast<int>(rows.size())) {
-        lua_pushstring(L, "");                          // 1: skillName
-        lua_pushboolean(L, 0);                          // 2: isHeader
-        lua_pushboolean(L, 1);                          // 3: isExpanded
-        for (int i = 4; i <= 7; ++i) lua_pushnumber(L, 0);   // rank, temp, mod, max
-        lua_pushboolean(L, 0);                          // 8: isAbandonable
-        // stepCost and rankCost nil for the same reason they are nil below:
-        // zero is true in Lua, so a zero here sends the empty row down the
-        // "Learn <skill>" branch. The fix went in on the real path and this
-        // fallback kept its zeros, which is how a fix half-lands.
-        lua_pushnil(L);                                 // 9: stepCost
-        lua_pushnil(L);                                 // 10: rankCost
-        lua_pushnumber(L, 0);                           // 11: minLevel
-        lua_pushnumber(L, 0);                           // 12: skillCostType
-        lua_pushstring(L, "");                          // 13: skillDescription
-        return 13;
-    }
+    if (!gh || index < 1 || index > static_cast<long long>(rows.size())) return none();
     const auto& row = rows[static_cast<size_t>(index) - 1];
     if (row.isHeader) {
         // A heading carries its name and its open/closed state and nothing
-        // else. The costs stay nil for the same reason they are nil below -
-        // zero is true in Lua and would send the heading down the
-        // "Learn <skill>" branch.
+        // else: name, 1, isExpanded, 0, 0, 0, 0, nil, nil, nil, 0, 0 - twelve,
+        // no description. The costs stay nil - zero is true in Lua and would
+        // send the heading down the "Learn <skill>" branch.
         lua_pushstring(L, gh->getSkillCategoryName(row.categoryId).c_str());
-        lua_pushboolean(L, 1);                          // 2: isHeader
-        lua_pushboolean(L, gh->isSkillCategoryCollapsed(row.categoryId) ? 0 : 1);
+        luaPushOneOrNil(L, 1);                          // 2: isHeader
+        luaPushOneOrNil(L, gh->isSkillCategoryCollapsed(row.categoryId) ? 0 : 1);
         for (int i = 4; i <= 7; ++i) lua_pushnumber(L, 0);
-        lua_pushboolean(L, 0);                          // 8: isAbandonable
+        lua_pushnil(L);                                 // 8: isAbandonable
         lua_pushnil(L);                                 // 9: stepCost
         lua_pushnil(L);                                 // 10: rankCost
         lua_pushnumber(L, 0);                           // 11: minLevel
         lua_pushnumber(L, 0);                           // 12: skillCostType
-        lua_pushstring(L, "");                          // 13: skillDescription
-        return 13;
+        return 12;
     }
     const auto& skills = gh->getPlayerSkills();
     const auto found = skills.find(row.skillId);
-    if (found == skills.end()) { return luaReturnNil(L); }
+    if (found == skills.end()) return none();
     const auto& skill = found->second;
     std::string name = gh->getSkillName(skill.skillId);
     if (name.empty()) name = "Skill " + std::to_string(skill.skillId);
 
+    // The rest as the client answers them: the rank and its maximum with the
+    // permanent bonus, the pending skill-ups as numTempPoints and the temporary
+    // bonus as the modifier. A skill whose race/class row has 0x400 is held at
+    // one.
+    const auto purchase = gh->getSkillPurchaseInfo(skill.skillId);
+    uint32_t rank = skill.value ? skill.value + skill.bonusPerm : 0u;
+    uint32_t maxRank = skill.maxValue ? skill.maxValue + skill.bonusPerm : 0u;
+    if (purchase.heldAtOne) {
+        maxRank = 1;
+        if (rank > 1) rank = 1;
+    }
     lua_pushstring(L, name.c_str());                    // 1: skillName
-    lua_pushboolean(L, 0);                              // 2: isHeader
-    lua_pushboolean(L, 1);                              // 3: isExpanded
-    lua_pushnumber(L, skill.effectiveValue());           // 4: skillRank
-    lua_pushnumber(L, skill.bonusTemp);                  // 5: numTempPoints
-    lua_pushnumber(L, skill.bonusPerm);                  // 6: skillModifier
-    lua_pushnumber(L, skill.maxValue);                   // 7: skillMaxRank
-    lua_pushboolean(L, 0);                              // 8: isAbandonable
-    // Nil, not zero, and this is the whole of the "Learn Mounts" mystery.
-    //
-    // SkillFrame_SetStatusBar branches on these three in order:
-    //
-    //     if ( stepCost ) then          -- a skill that must be bought
-    //         statusBarName:SetFormattedText(LEARN_SKILL_TEMPLATE, skillName)
-    //     elseif ( rankCost or numTempPoints > 0 ) then   -- trainable
-    //     else                                            -- an ordinary skill
-    //
-    // Zero is *true* in Lua, so the first branch always won and every row in
-    // the skills window was titled "Learn <skill>" - First Aid, Axes, Cooking,
-    // everything - as though none of them were known.
-    //
-    // No purchase cost is tracked here, and nil is how the client says a skill
-    // has none. With both nil and no temporary points, the third branch runs
-    // and the row is simply the skill's name, which is what it should have
-    // been reading all along.
-    lua_pushnil(L);                                     // 9: stepCost
-    lua_pushnil(L);                                     // 10: rankCost
-    lua_pushnumber(L, 0);                               // 11: minLevel
-    lua_pushnumber(L, 0);                               // 12: skillCostType
+    lua_pushnil(L);                                     // 2: isHeader
+    lua_pushnil(L);                                     // 3: isExpanded
+    lua_pushnumber(L, rank);                            // 4: skillRank
+    lua_pushnumber(L, purchase.pending);                // 5: numTempPoints
+    lua_pushnumber(L, skill.bonusTemp);                 // 6: skillModifier
+    lua_pushnumber(L, maxRank);                         // 7: skillMaxRank
+    // 8: isAbandonable - 1 where a step is taken and the race/class row has
+    // 0x20, else nil.
+    if (purchase.abandonable) lua_pushnumber(L, 1);
+    else lua_pushnil(L);
+    // stepCost and rankCost nil where there is none to pay: SkillFrame
+    // branches on them as truths, and zero is true in Lua. A cost is the
+    // skill-point purchase's (SkillTiers / SkillCostsData).
+    if (purchase.stepCost) lua_pushnumber(L, purchase.stepCost);  // 9: stepCost
+    else lua_pushnil(L);
+    if (purchase.rankCost) lua_pushnumber(L, purchase.rankCost);  // 10: rankCost
+    else lua_pushnil(L);
+    lua_pushnumber(L, purchase.minLevel);               // 11: minLevel
+    lua_pushnumber(L, purchase.costType);               // 12: skillCostType
     // The sentence the detail panel prints under the selected skill.
     //
     // Returning twelve values left it nil, and SkillDetailFrame_SetStatusBar
@@ -1507,6 +2423,23 @@ static int lua_GetSkillLineInfo(lua_State* L) {
     // window showed "%s %s" where the description belongs.
     lua_pushstring(L, gh->getSkillDescription(skill.skillId).c_str());  // 13
     return 13;
+}
+
+/// The skill-point purchase's verbs, by row in the skills window (an index as
+/// the client's skill list numbers it); a heading or a row past the end does
+/// nothing. AddSkillUp, RemoveSkillUp and BuySkillTier each raise their usage
+/// error without a number.
+template <void (game::GameHandler::*Verb)(uint32_t)>
+static int lua_SkillRowVerb(lua_State* L, const char* usage) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "%s", usage);
+    auto* gh = getGameHandler(L);
+    if (!gh) return 0;
+    const auto rows = skillRows(gh);
+    const auto index = static_cast<long long>(std::llround(lua_tonumber(L, 1)));
+    if (index < 1 || index > static_cast<long long>(rows.size())) return 0;
+    const auto& row = rows[static_cast<size_t>(index) - 1];
+    if (!row.isHeader) (gh->*Verb)(row.skillId);
+    return 0;
 }
 
 // --- Friends/Ignore API ---
@@ -1520,10 +2453,11 @@ static int lua_GetSkillLineInfo(lua_State* L) {
 /// empty one. Zero means the inspect result has no class yet, in which case
 /// falling back to the player's is the only thing left to do.
 static uint8_t talentClassId(game::GameHandler* gh, bool inspect) {
-    if (inspect && gh) {
-        if (const auto* r = gh->getInspectResult()) {
-            if (r->classId) return r->classId;
-        }
+    // The inspect side has its own tabs: with none known there are none, never
+    // the viewer's own (T551).
+    if (inspect) {
+        const auto* r = gh ? gh->getInspectResult() : nullptr;
+        return r ? r->classId : 0;
     }
     return gh ? gh->getPlayerClass() : 0;
 }
@@ -1540,7 +2474,7 @@ static std::vector<const game::GameHandler::TalentTabEntry*> classTalentTabs(
         game::GameHandler* gh, uint8_t classId) {
     std::vector<const game::GameHandler::TalentTabEntry*> tabs;
     if (!gh || classId == 0) return tabs;
-    const uint32_t classMask = 1u << (classId - 1);
+    const uint32_t classMask = game::raceClassBit(classId);
     for (const auto& [tabId, tab] : gh->getAllTalentTabs()) {
         if (tab.classMask & classMask) tabs.push_back(&tab);
     }
@@ -1549,37 +2483,109 @@ static std::vector<const game::GameHandler::TalentTabEntry*> classTalentTabs(
     return tabs;
 }
 
-/// The rank a talent is at, for whoever is being asked about.
-static int talentRankFor(game::GameHandler* gh, bool inspect, uint32_t talentId) {
-    if (!gh) return 0;
-    if (inspect) {
-        if (const auto* r = gh->getInspectResult()) {
-            auto it = r->talentRanks.find(talentId);
-            return (it != r->talentRanks.end()) ? it->second : 0;
-        }
-        return 0;
-    }
-    return gh->getTalentRank(talentId);
+/// Which talent group a binding was asked about.
+///
+/// One-based in Lua, zero-based here, and optional: left off - or given as
+/// anything that is not a number - it is the group the player is standing in.
+/// GetTalentPrereqs inlines the same three lines instead of calling the
+/// helper, which is how the two stay in step.
+///
+/// Values out of range are not clamped, and that is what the client does
+/// too: the group is a record index, and a record that does not exist answers
+/// no points and no ranks rather than the nearest one that does.
+static int talentGroupArg(lua_State* L, int index, game::GameHandler* gh) {
+    if (lua_isnumber(L, index)) return luaToClientInt(L, index) - 1;
+    return gh ? static_cast<int>(gh->getActiveTalentSpec()) : 0;
 }
 
-/// The fourth argument asks for the *pet's* tree.
+/// The learned list of one group, for whoever is being asked about.
 ///
-/// Nothing here tracks pet talents - no packet fills them and no table holds
-/// them - and ignoring the argument answered out of the player's trees
-/// instead, so a hunter's pet tab drew the hunter's own talents. Ten nils is
-/// the honest answer and leaves the tab empty; talentframebase treats a nil
-/// name as "no talent here", which is what it is.
+/// Both sides carry two, and two is the number the client has room for: the
+/// player's records sit in a block of 0xa8 bytes of 0x15-dword records, and the
+/// inspected player's the same way. Asking for a group outside that answers the
+/// empty list, which is what a null record answers - GetTalentTabInfo pushes 0 for the
+/// points and GetTalentInfo pushes rank 0 and preview rank 0 (its -1 and
+/// 0xffffffff, each pushed one-based).
+static const std::unordered_map<uint32_t, uint8_t>& talentListFor(
+        game::GameHandler* gh, bool inspect, int group) {
+    static const std::unordered_map<uint32_t, uint8_t> kNoTalents;
+    if (!gh || group < 0 || group >= 2) return kNoTalents;
+    if (inspect) {
+        const auto* r = gh->getInspectResult();
+        if (!r) return kNoTalents;
+        return r->talentRanksByGroup[static_cast<size_t>(group)];
+    }
+    return gh->getLearnedTalents(static_cast<uint8_t>(group));
+}
+
+/// The rank a talent is at in one group, for whoever is being asked about.
+static int talentRankFor(game::GameHandler* gh, bool inspect, uint32_t talentId, int group) {
+    const auto& learned = talentListFor(gh, inspect, group);
+    const auto it = learned.find(talentId);
+    return (it != learned.end()) ? it->second : 0;
+}
+
+/// Whether points staged in the preview count for a group being read.
+///
+/// They are the viewer's own, staged for the group they are standing in - the
+/// panel itself only stages there (blizzard_talentui.lua:443 gates the click on
+/// `activeSpec == selectedSpec`) - so neither another player's tree nor the
+/// viewer's other tree has any.
+static bool previewApplies(game::GameHandler* gh, bool inspect, int group) {
+    return !inspect && gh && group == static_cast<int>(gh->getActiveTalentSpec());
+}
+
+/// The argument that asks for the *pet's* tree rather than the player's: the
+/// pet's one tab from its family, and its ranks and points from its own
+/// SMSG_TALENTS_INFO (SpellHandler). Ignoring it once answered out of the
+/// player's trees, so a hunter's pet tab drew the hunter's own talents.
 static bool wantsPetTalents(lua_State* L, int index) {
-    return lua_toboolean(L, index) != 0;
+    return luaClientSwitchArg(L, index, false);
+}
+
+/// The pet's staged points and their total, defined below with the player's.
+static std::unordered_map<uint32_t, int>& petPreviewPoints();
+static int petPreviewTotal();
+
+/// The pet's tree, its one tab: none without a pet, for a family with no tree,
+/// or when the inspect side is asked (an inspect has no pet).
+static const game::TalentTabEntry* petTalentTab(game::GameHandler* gh, bool inspect) {
+    return (gh && !inspect) ? gh->getPetTalentTab() : nullptr;
+}
+
+/// The talents of the pet's tree, by row and then column, as talentAt orders
+/// a class's.
+static std::vector<const game::GameHandler::TalentEntry*> petTreeTalents(game::GameHandler* gh,
+                                                                         const game::TalentTabEntry* tab) {
+    std::vector<const game::GameHandler::TalentEntry*> out;
+    if (!gh || !tab) return out;
+    for (const auto& [talentId, entry] : gh->getAllTalents()) {
+        if (entry.tabId == tab->tabId) out.push_back(&entry);
+    }
+    std::sort(out.begin(), out.end(), [](const auto* a, const auto* b) {
+        return (a->row != b->row) ? a->row < b->row : a->column < b->column;
+    });
+    return out;
+}
+
+/// The pet's talent at tab 1 and `index`, else none.
+static const game::GameHandler::TalentEntry* petTalentAt(game::GameHandler* gh, bool inspect,
+                                                         int tabIndex, int index) {
+    if (tabIndex != 1 || index < 1) return nullptr;
+    const auto talents = petTreeTalents(gh, petTalentTab(gh, inspect));
+    return index <= static_cast<int>(talents.size()) ? talents[static_cast<size_t>(index - 1)] : nullptr;
 }
 
 static int lua_GetNumTalentTabs(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (wantsPetTalents(L, 2)) { return luaReturnZero(L); }
+    if (wantsPetTalents(L, 2)) {
+        lua_pushnumber(L, petTalentTab(gh, luaClientSwitchArg(L, 1, false)) ? 1 : 0);
+        return 1;
+    }
     if (!gh) { return luaReturnZero(L); }
     // Count tabs matching the class in question
-    uint8_t classId = talentClassId(gh, lua_toboolean(L, 1) != 0);
-    uint32_t classMask = (classId > 0) ? (1u << (classId - 1)) : 0;
+    uint8_t classId = talentClassId(gh, luaClientSwitchArg(L, 1, false));
+    uint32_t classMask = game::raceClassBit(classId);
     int count = 0;
     for (const auto& [tabId, tab] : gh->getAllTalentTabs()) {
         if (tab.classMask & classMask) count++;
@@ -1592,28 +2598,57 @@ static int lua_GetNumTalentTabs(lua_State* L) {
 /// the functions that change it.
 static std::unordered_map<uint32_t, int>& previewPoints();
 
-// GetTalentTabInfo(tabIndex) → name, iconTexture, pointsSpent, background
+// GetTalentTabInfo(tabIndex[, isInspect[, isPet[, groupIndex]])
+//   → name, iconTexture, pointsSpent, background, previewPointsSpent
+//
+// The fourth argument says which talent group's tree this tab belongs to, and
+// all four of the interface's call sites pass it - talentframebase.lua:118 and
+// :573, blizzard_talentui.lua:604 and inspecttalentframe.lua:36, each of them
+// `PlayerTalentFrame.talentGroup` (or the inspect frame's) - so reading only
+// the first three answered the points of the group the player is standing in
+// however many the frame asked for: a dual-spec character browsing their second
+// spec saw the first spec's points counted under the second spec's tab names,
+// and the inspect tab could not show a target's other tree at all.
 static int lua_GetTalentTabInfo(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetTalentTabInfo(tabIndex[, isInspect[, isPet[, groupIndex]]])");
     auto* gh = getGameHandler(L);
-    int tabIndex = static_cast<int>(luaL_checknumber(L, 1)); // 1-indexed
-    if (!gh || tabIndex < 1) {
-        return luaReturnNil(L);
+    int tabIndex = static_cast<int>(std::lround(lua_tonumber(L, 1))); // 1-indexed
+    // No such tab: nil, nil, 0, nil, 0.
+    const auto none = [L]() {
+        lua_pushnil(L); lua_pushnil(L); lua_pushinteger(L, 0); lua_pushnil(L); lua_pushinteger(L, 0);
+        return 5;
+    };
+    const auto pushIcon = [L, gh](const game::TalentTabEntry& t) {
+        const std::string icon = t.spellIconId ? gh->getIconPath(t.spellIconId) : std::string();
+        if (icon.empty()) lua_pushnil(L);
+        else lua_pushstring(L, icon.c_str());
+    };
+    if (!gh || tabIndex < 1) return none();
+    if (wantsPetTalents(L, 3)) {
+        const auto* tab = tabIndex == 1 ? petTalentTab(gh, luaClientSwitchArg(L, 2, false)) : nullptr;
+        if (!tab) return none();
+        int spent = 0;
+        for (const auto& [talentId, rank] : gh->getPetTalents()) {
+            const auto* entry = gh->getTalentEntry(talentId);
+            if (entry && entry->tabId == tab->tabId) spent += rank;
+        }
+        lua_pushstring(L, tab->name.c_str());
+        pushIcon(*tab);
+        lua_pushnumber(L, spent);
+        lua_pushstring(L, tab->backgroundFile.c_str());
+        lua_pushnumber(L, petPreviewTotal());
+        return 5;
     }
-    if (wantsPetTalents(L, 3)) return luaReturnNil(L);
-    const bool inspect = lua_toboolean(L, 2) != 0;
+    const bool inspect = luaClientSwitchArg(L, 2, false);
+    const int group = talentGroupArg(L, 4, gh);
     uint8_t classId = talentClassId(gh, inspect);
     const auto classTabs = classTalentTabs(gh, classId);
-    if (tabIndex > static_cast<int>(classTabs.size())) {
-        return luaReturnNil(L);
-    }
+    if (tabIndex > static_cast<int>(classTabs.size())) return none();
     const auto* tab = classTabs[tabIndex - 1];
-    // Count points spent in this tab
+    // Count points spent in this tab, out of the asked-for group's list
     int pointsSpent = 0;
-    static const std::unordered_map<uint32_t, uint8_t> kNoTalents;
-    const auto* inspectResult = inspect ? gh->getInspectResult() : nullptr;
-    const auto& learned = inspect
-        ? (inspectResult ? inspectResult->talentRanks : kNoTalents)
-        : gh->getLearnedTalents();
+    const auto& learned = talentListFor(gh, inspect, group);
     for (const auto& [talentId, rank] : learned) {
         const auto* entry = gh->getTalentEntry(talentId);
         if (entry && entry->tabId == tab->tabId) pointsSpent += rank;
@@ -1624,9 +2659,10 @@ static int lua_GetTalentTabInfo(lua_State* L) {
     // - in a loop over every tab, so leaving it out took the whole frame down
     // as it opened rather than merely showing the wrong total.
     // Staged points are the viewer part-way through spending their own; they
-    // have no meaning on someone else's tree.
+    // have no meaning on someone else's tree, and none in the viewer's other
+    // group either - see previewApplies.
     int previewSpent = 0;
-    if (!inspect) {
+    if (previewApplies(gh, inspect, group)) {
         for (const auto& [talentId, staged] : previewPoints()) {
             const auto* entry = gh->getTalentEntry(talentId);
             if (entry && entry->tabId == tab->tabId) previewSpent += staged;
@@ -1634,7 +2670,7 @@ static int lua_GetTalentTabInfo(lua_State* L) {
     }
 
     lua_pushstring(L, tab->name.c_str());              // 1: name
-    lua_pushnil(L);                                     // 2: iconTexture (not resolved)
+    pushIcon(*tab);                                     // 2: iconTexture
     lua_pushnumber(L, pointsSpent);                     // 3: pointsSpent
     lua_pushstring(L, tab->backgroundFile.c_str());     // 4: background
     lua_pushnumber(L, previewSpent);                    // 5: previewPointsSpent
@@ -1643,14 +2679,20 @@ static int lua_GetTalentTabInfo(lua_State* L) {
 
 // GetNumTalents(tabIndex) → count
 static int lua_GetNumTalents(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetNumTalents(tabIndex[, isInspect[, isPet]])");
     auto* gh = getGameHandler(L);
     int tabIndex = static_cast<int>(luaL_checknumber(L, 1));
     // The counts belong to the same family as the readers below and were
     // missed with them: a pet tab whose talents all answer nil still asked how
     // many to lay out, and got the player's tree's count.
-    if (wantsPetTalents(L, 3)) { return luaReturnZero(L); }
+    if (wantsPetTalents(L, 3)) {
+        const auto* tab = tabIndex == 1 ? petTalentTab(gh, luaClientSwitchArg(L, 2, false)) : nullptr;
+        lua_pushnumber(L, static_cast<lua_Number>(petTreeTalents(gh, tab).size()));
+        return 1;
+    }
     if (!gh || tabIndex < 1) { return luaReturnZero(L); }
-    uint8_t classId = talentClassId(gh, lua_toboolean(L, 2) != 0);
+    uint8_t classId = talentClassId(gh, luaClientSwitchArg(L, 2, false));
     const auto classTabs = classTalentTabs(gh, classId);
     if (tabIndex > static_cast<int>(classTabs.size())) {
         return luaReturnZero(L);
@@ -1707,51 +2749,219 @@ const game::TalentEntry* talentAt(game::GameHandler* gh,
     return tabTalents[talentIndex - 1];
 }
 
+/// The talent at a tab and index of the player's tree or the inspected one's;
+/// none on the inspect side while no inspected class is known (T551).
+static const game::TalentEntry* sideTalentAt(game::GameHandler* gh, int tabIndex, int talentIndex, bool inspect) {
+    const uint8_t classId = talentClassId(gh, inspect);
+    if (classId == 0) return nullptr;
+    return talentAt(gh, tabIndex, talentIndex, classId);
+}
 
-/// Whether every prerequisite of a talent is satisfied, optionally counting
-/// points staged in the preview but not yet learned.
-static bool talentPrereqsMet(game::GameHandler* gh,
-                             const game::GameHandler::TalentEntry* talent,
-                             bool withPreview) {
-    if (!gh || !talent) return false;
+
+TalentTooltipFacts talentLinkFacts(game::GameHandler* gh, uint32_t talentId, int rank) {
+    TalentTooltipFacts f;
+    const auto* t = gh ? gh->getTalentEntry(talentId) : nullptr;
+    if (!t) return f;
+    f.talent = t;
+    f.maxIdx = static_cast<int>(t->maxRank) - 1;
+    f.shownIdx = f.learnedIdx = rank >= 0 && rank <= f.maxIdx ? rank : -1;
+    // The client without a record: what it asks for, none of it there.
     for (int p = 0; p < 3; ++p) {
-        const uint32_t prereqId = talent->prereqTalent[p];
-        if (prereqId == 0) continue;
-        // Counted from zero in the DBC, so the rank asked for is one more.
-        const int needed = static_cast<int>(talent->prereqRank[p]) + 1;
-        int have = gh->getTalentRank(prereqId);
-        if (withPreview) {
-            const auto staged = previewPoints().find(prereqId);
-            if (staged != previewPoints().end()) have += staged->second;
-        }
-        if (have < needed) return false;
+        const uint32_t pre = t->prereqTalent[p];
+        const auto* row = pre ? gh->getTalentEntry(pre) : nullptr;
+        uint32_t named = 0;
+        for (int r = t->prereqRank[p]; row && r < 5 && named == 0; ++r) named = row->rankSpells[r];
+        if (named == 0) continue;
+        f.prereqs.emplace_back(t->prereqRank[p] + 1, named);
+        f.learnable = false;
     }
-    return true;
+    if (t->requiredSpell != 0 && !gh->getKnownSpells().count(t->requiredSpell)) {
+        f.requiredSpell = t->requiredSpell;
+        f.learnable = false;
+    }
+    return f;
+}
+
+TalentTooltipFacts talentTooltipFacts(game::GameHandler* gh, int tabIndex, int talentIndex, bool inspect,
+                                      bool pet, int group, bool preview, int askDelta) {
+    TalentTooltipFacts f;
+    if (!gh) return f;
+    const auto* t = pet ? petTalentAt(gh, inspect, tabIndex, talentIndex)
+                        : sideTalentAt(gh, tabIndex, talentIndex, inspect);
+    if (!t) return f;
+    f.talent = t;
+    f.maxIdx = static_cast<int>(t->maxRank) - 1;
+    // The group record: the pet's own, or one of the two the player and the
+    // inspected player each have.
+    const bool hasRecord = pet ? petTalentTab(gh, inspect) != nullptr
+                               : group >= 0 && group < 2 && (!inspect || gh->getInspectResult());
+    const bool staging = pet ? !inspect : previewApplies(gh, inspect, group);
+    const auto learned = [&](uint32_t id) {
+        return pet ? static_cast<int>(gh->getPetTalentRank(id)) : talentRankFor(gh, inspect, id, group);
+    };
+    const auto staged = [&](uint32_t id) {
+        if (!staging) return 0;
+        const auto& pts = pet ? petPreviewPoints() : previewPoints();
+        const auto it = pts.find(id);
+        return it != pts.end() ? it->second : 0;
+    };
+    const auto withPreview = [&](uint32_t id) { return learned(id) + staged(id); };
+    f.learnedIdx = hasRecord ? learned(t->talentId) - 1 : -1;
+    const int previewIdx = hasRecord ? withPreview(t->talentId) - 1 : -1;
+    f.shownIdx = preview ? previewIdx : f.learnedIdx;
+    const int perTier = pet ? 3 : 5;
+    // A tab's points, learned and staged, by tier.
+    std::array<int, 16> tierSum{};
+    for (const auto& [id, e] : gh->getAllTalents()) {
+        if (e.tabId == t->tabId && e.row < tierSum.size()) tierSum[e.row] += withPreview(id);
+    }
+    int tabPoints = 0;
+    for (const int n : tierSum) tabPoints += n;
+
+    // Counting the preview's ranks when previewing.
+    for (int p = 0; p < 3; ++p) {
+        const uint32_t pre = t->prereqTalent[p];
+        const auto* row = pre ? gh->getTalentEntry(pre) : nullptr;
+        if (!row) continue;
+        const int need = t->prereqRank[p];
+        if (hasRecord && (preview ? withPreview(pre) : learned(pre)) - 1 >= need) continue;
+        uint32_t named = 0;
+        for (int r = need; r < 5 && named == 0; ++r) named = row->rankSpells[r];
+        if (named == 0) continue;
+        f.prereqs.emplace_back(need + 1, named);
+        f.learnable = false;
+    }
+    if (hasRecord && t->row > 0) {
+        const int need = perTier * t->row;
+        const auto* tab = pet ? petTalentTab(gh, inspect) : gh->getTalentTabEntry(t->tabId);
+        if (tab && tabPoints < need) {
+            f.tierPoints = need;
+            f.tierTab = tab->name;
+            f.learnable = false;
+        }
+    }
+    // An inspected player's tree asks nothing of it; otherwise the player has
+    // to know the spell.
+    if (t->requiredSpell != 0 && (pet || !inspect) && !gh->getKnownSpells().count(t->requiredSpell)) {
+        f.requiredSpell = t->requiredSpell;
+        f.learnable = false;
+    }
+
+    // Only in the group the player stands in, never another's.
+    const bool activeRecord = pet ? (!inspect && hasRecord)
+                                  : (!inspect && group == static_cast<int>(gh->getActiveTalentSpec()));
+    int stagedTotal = 0;
+    for (const auto& [id, n] : pet ? petPreviewPoints() : previewPoints()) { (void)id; stagedTotal += n; }
+    const int unspent = pet ? static_cast<int>(gh->getPetUnspentTalentPoints())
+                            : static_cast<int>(gh->getUnspentTalentPoints(gh->getActiveTalentSpec()));
+    // The tier reached and every prerequisite at its rank, staged ranks
+    // counted; adding wants a point not yet staged and a rank left, taking back
+    // a staged rank that nothing staged above it leans on.
+    const auto stepAllowed = [&](int delta) {
+        if (delta > 0 && unspent - stagedTotal <= 0) return false;
+        if (perTier * t->row > tabPoints) return false;
+        for (int p = 0; p < 3; ++p) {
+            const uint32_t pre = t->prereqTalent[p];
+            if (pre && gh->getTalentEntry(pre) && withPreview(pre) - 1 < t->prereqRank[p]) return false;
+        }
+        const int now = withPreview(t->talentId) - 1;
+        const int next = std::clamp(now + delta, f.learnedIdx, f.maxIdx);
+        if (next == now) return false;
+        if (delta > 0) return true;
+        for (const auto& [id, e] : gh->getAllTalents()) {
+            if (withPreview(id) <= 0) continue;
+            for (int p = 0; p < 3; ++p) {
+                if (e.prereqTalent[p] == t->talentId && next < e.prereqRank[p]) return false;
+            }
+        }
+        // Each tier above this one with points keeps the points below it.
+        int below = 0;
+        for (size_t tier = 0; tier < tierSum.size(); ++tier) {
+            if (tier > t->row && tierSum[tier] > 0 && below < perTier * static_cast<int>(tier)) return false;
+            below += tierSum[tier] + (tier == t->row ? next - now : 0);
+        }
+        return true;
+    };
+    // AddPreviewTalentPoints: the active record's preview only.
+    if (askDelta != 0 && activeRecord && preview && hasRecord) f.askAllowed = stepAllowed(askDelta);
+    // Learnable as the tooltip has it: a talent with a rank shown always is.
+    if (!activeRecord || (f.shownIdx < 0 && !f.learnable)) return f;
+    if (!preview) {
+        f.learnHint = unspent != 0 && f.learnedIdx != f.maxIdx;
+        return f;
+    }
+    f.addHint = stepAllowed(1);
+    f.removeHint = stepAllowed(-1);
+    return f;
+}
+
+// GetTalentInfo(tabIndex, talentIndex[, isInspect[, isPet[, groupIndex]]])
+//
+// The fifth argument names the group, and the client hands it to the client's
+// code and then reads the rank and the preview rank out of that group's
+// record (+0x1c and +0x20). A group with no record answers 0 and 0 - the -1 and
+// 0xffffffff it starts each of them at, pushed one-based - which is what the
+// client itself says for a spec that has no list. No such talent: nil, nil, 1,
+// 1, 0, 0, 0, nil, 0, nil - not ten nils.
+static int pushNoTalent(lua_State* L) {
+    lua_pushnil(L);
+    lua_pushnil(L);
+    lua_pushnumber(L, 1);
+    lua_pushnumber(L, 1);
+    lua_pushnumber(L, 0);
+    lua_pushnumber(L, 0);
+    lua_pushnumber(L, 0);
+    lua_pushnil(L);
+    lua_pushnumber(L, 0);
+    lua_pushnil(L);
+    return 10;
 }
 
 static int lua_GetTalentInfo(lua_State* L) {
+    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+        return luaL_error(L, "Usage: GetTalentInfo(tabIndex, talentIndex[, isInspect[, isPet[, groupIndex]]])");
     auto* gh = getGameHandler(L);
     const int tabIndex = static_cast<int>(luaL_checknumber(L, 1));
     const int talentIndex = static_cast<int>(luaL_checknumber(L, 2));
-    const bool inspect = lua_toboolean(L, 3) != 0;
+    const bool inspect = luaClientSwitchArg(L, 3, false);
     if (wantsPetTalents(L, 4)) {
-        for (int i = 0; i < 10; i++) lua_pushnil(L);
+        const auto* talent = petTalentAt(gh, inspect, tabIndex, talentIndex);
+        if (!talent) return pushNoTalent(L);
+        const int rank = gh->getPetTalentRank(talent->talentId);
+        const auto stagedIt = petPreviewPoints().find(talent->talentId);
+        const int previewRank = rank + (stagedIt != petPreviewPoints().end() ? stagedIt->second : 0);
+        std::string name = gh->getSpellName(talent->rankSpells[0]);
+        if (name.empty()) name = "Talent " + std::to_string(talent->talentId);
+        const std::string icon = gh->getSpellIconPath(talent->rankSpells[0]);
+        // A pet's talent is 'available' (8th and 10th) whatever its
+        // prerequisites - those are GetTalentPrereqs' - and an inspected pet's
+        // never is.
+        const bool met = !inspect;
+        lua_pushstring(L, name.c_str());
+        if (icon.empty()) lua_pushnil(L);
+        else lua_pushstring(L, icon.c_str());
+        lua_pushnumber(L, talent->row + 1);
+        lua_pushnumber(L, talent->column + 1);
+        lua_pushnumber(L, rank);
+        lua_pushnumber(L, talent->maxRank);
+        luaPushOneOrNil(L, (talent->flags & 0x1) != 0);
+        luaPushOneOrNil(L, met ? 1 : 0);
+        lua_pushnumber(L, previewRank);
+        luaPushOneOrNil(L, met ? 1 : 0);
         return 10;
     }
-    const auto* talent = talentAt(gh, tabIndex, talentIndex, talentClassId(gh, inspect));
+    const int group = talentGroupArg(L, 5, gh);
+    const auto* talent = sideTalentAt(gh, tabIndex, talentIndex, inspect);
     // Ten values, not eight. The frame reads previewRank into the rank it
     // displays and then compares it against maxRank - as nil that is an error
     // rather than a blank, and it happens the moment points are staged, which
     // is how talents are spent at all.
-    if (!talent) {
-        for (int i = 0; i < 10; i++) lua_pushnil(L);
-        return 10;
-    }
-    const int rank = talentRankFor(gh, inspect, talent->talentId);
+    if (!talent) return pushNoTalent(L);
+    const int rank = talentRankFor(gh, inspect, talent->talentId, group);
     const auto staged = previewPoints().find(talent->talentId);
-    const int previewRank = inspect
-        ? rank
-        : rank + (staged == previewPoints().end() ? 0 : staged->second);
+    const int previewRank = rank
+        + (previewApplies(gh, inspect, group) && staged != previewPoints().end()
+           ? staged->second : 0);
 
     std::string name = gh->getSpellName(talent->rankSpells[0]);
     if (name.empty()) name = "Talent " + std::to_string(talent->talentId);
@@ -1766,46 +2976,59 @@ static int lua_GetTalentInfo(lua_State* L) {
     lua_pushnumber(L, talent->column + 1);     // 4: column (1-indexed)
     lua_pushnumber(L, rank);                   // 5: rank
     lua_pushnumber(L, talent->maxRank);        // 6: maxRank
-    lua_pushboolean(L, 0);                     // 7: isExceptional
-    // Was hardcoded true, which drew every talent as learnable however deep in
-    // a chain it sat.
-    lua_pushboolean(L, talentPrereqsMet(gh, talent, /*withPreview=*/false) ? 1 : 0);
+    luaPushOneOrNil(L, (talent->flags & 0x1) != 0);  // 7: isExceptional
+    // 8 and 10, meetsPrereq and meetsPreviewPrereq, are not the talent's
+    // prerequisites - FrameXML asks GetTalentPrereqs for those - but: the own
+    // tree's talent is available unless it names a spell (Talent.dbc
+    // RequiredSpellId, +0x50) the player does not know; an inspected player's
+    // only where the talent is learned (8th) or has a preview rank (10th).
+    // Answered by the prerequisites, an inspected player's unlearned talents
+    // drew green.
+    bool available = true;
+    if (inspect) available = rank > 0;
+    else if (talent->requiredSpell != 0) available = gh->getKnownSpells().count(talent->requiredSpell) != 0;
+    luaPushOneOrNil(L, available ? 1 : 0);
     lua_pushnumber(L, previewRank);            // 9: previewRank
-    lua_pushboolean(L, talentPrereqsMet(gh, talent, /*withPreview=*/true) ? 1 : 0);
+    luaPushOneOrNil(L, (inspect ? previewRank > 0 : available) ? 1 : 0);
     return 10;
 }
 
-/// The trainer panel's own selection and filters. The client has no opinion
-/// about either - they are what the player last clicked - so they live here
-/// rather than being invented on every read.
-static int& tradeSkillSelection() {
-    static int selected = 0;
-    return selected;
+/// The profession window: its list, the filters and the recipe
+/// picked, which the client keeps while the skill line stays the same.
+struct TradeSkillWindow {
+    game::trade_skill::List list;
+    game::trade_skill::List::Filters filters;
+    std::string search;                         ///< As it is searched for
+    int minLevel = 0, maxLevel = 0;
+    uint32_t selected = 0;                      ///< The recipe's spell
+    uint32_t line = 0;
+    uint64_t who = 0;
+    std::set<uint32_t> waiting;                 ///< items asked for
+    std::set<uint32_t> unknown;                 ///< those there are none of
+    uint64_t generation = 1, built = 0;
+    /// The closed window's rebuilds (SpellHandler::closedTradeSkillRebuilds)
+    /// the rows were last let go for, and whose.
+    uint32_t dropped = 0;
+    const void* droppedFor = nullptr;
+};
+static TradeSkillWindow& tradeSkillWindow() {
+    static TradeSkillWindow window;
+    return window;
 }
 
-/// The trade skill list's two filters, and the view every binding reads.
-///
-/// The panel's search box and its "Have Materials" checkbox were no-ops, so
-/// typing in one or ticking the other changed nothing. Filtering has to happen
-/// in one place: the panel asks GetNumTradeSkills for a count and then indexes
-/// everything else by position in that same list, so a count filtered anywhere
-/// but here would have the rows describing different recipes than the ones
-/// counted.
-static std::string& tradeSkillNameFilter() {
-    static std::string filter;
-    return filter;
-}
-static bool& tradeSkillOnlyMakeable() {
-    static bool only = false;
-    return only;
-}
-
-/// The recipes the panel should show, in its order.
-///
-/// Returned by value, as getCraftingRecipes already was at every one of these
-/// call sites - the copy is the list, not an extra one.
 /// The item a recipe makes, or null while its details are still being asked
 /// for. The spell cache carries createdItemId; the item query fills the rest.
+/// Whether a recipe's first effect makes an item (24, 157, 59) - what the
+/// client test.
+static bool tradeSkillMakesItem(game::GameHandler* gh, uint32_t spellId) {
+    if (!gh || spellId == 0) return false;
+    gh->getSpellName(spellId);
+    const auto it = gh->spellNameCacheRef().find(spellId);
+    if (it == gh->spellNameCacheRef().end()) return false;
+    const uint32_t e = it->second.effectIds[0];
+    return e == 24 || e == 157 || e == 59;
+}
+
 static const game::ItemQueryResponseData* craftedItem(game::GameHandler* gh,
                                                       uint32_t spellId) {
     if (!gh || spellId == 0) return nullptr;
@@ -1818,302 +3041,227 @@ static const game::ItemQueryResponseData* craftedItem(game::GameHandler* gh,
     return (info && info->valid) ? info : nullptr;
 }
 
-/// Which entry of each dropdown is picked. Both are single-select - the click
-/// handler calls Set…Filter(id - 1, 1, 1) and nothing ever unchecks - so this
-/// is an index rather than a set, and zero is the "all" row the list opens
-/// with.
-static int& tradeSkillSubClassPick() { static int pick = 0; return pick; }
-static int& tradeSkillInvSlotPick()  { static int pick = 0; return pick; }
-
-/// The item level range typed into the search box. The box does double duty:
-/// a number, a range "20-30" or an approximate "~25" filters by the level of
-/// what a recipe makes, and anything else filters by name - the panel decides
-/// which and calls one of the two, clearing the other. Both zero means no
-/// range, which is how it clears this one.
-static std::pair<int, int>& tradeSkillLevelRange() {
-    static std::pair<int, int> range{0, 0};
-    return range;
-}
-
-/// The two dropdown lists, built from every known recipe rather than from the
-/// filtered ones - a list that shrank as it was filtered would renumber itself
-/// under the selection, and the selection is an index into it.
-static std::vector<std::string> tradeSkillSubClasses(game::GameHandler* gh) {
-    std::vector<std::string> out;
-    if (!gh) return out;
-    for (const auto& r : gh->getCraftingRecipes()) {
-        const auto* info = craftedItem(gh, r.spellId);
-        if (!info || info->subclassName.empty()) continue;
-        if (std::find(out.begin(), out.end(), info->subclassName) == out.end())
-            out.push_back(info->subclassName);
+/// The search box against one recipe: the level the item it makes asks for, in
+/// the range where one is given, and the word - not only in its name but every
+/// line the recipe and the item it makes would show. Each candidate is put in the
+/// locale's search form first and the word looked for inside it. In the client's
+/// order: the made item's stat lines, its resistances, its spells with their
+/// "Use:" / "Equip:" / "Chance on hit:" lead, its empty sockets, the gem it is,
+/// its description; then the spell's own name, its reagents, its tools, its tool
+/// categories, the object it needs nearby and its description. The word is in its
+/// search form already.
+static bool tradeSkillSearchMatches(game::GameHandler* gh, const game::trade_skill::Recipe& r) {
+    const auto& window = tradeSkillWindow();
+    const std::string& needle = window.search;
+    const auto hit = [&needle](std::string text) {
+        toLowerInPlace(text);
+        return text.find(needle) != std::string::npos;
+    };
+    const auto text = [](const char* key, const char* enUS) { return game::interfaceString(key, enUS); };
+    const auto spellIt = gh->spellNameCacheRef().find(r.spellId);
+    const auto* spell = spellIt != gh->spellNameCacheRef().end() ? &spellIt->second : nullptr;
+    // EffectItemType[0], the item the client asks the cache for.
+    const game::ItemQueryResponseData* item = nullptr;
+    if (spell && spell->effectItemType0 != 0) {
+        gh->ensureItemInfo(spell->effectItemType0);
+        const auto* info = gh->getItemInfo(spell->effectItemType0);
+        if (info && info->valid) item = info;
     }
-    std::sort(out.begin(), out.end());
-    return out;
-}
-
-/// The equipment slots the recipes make something for, by the same labels the
-/// auction house filters by - one table for both rather than a second list of
-/// slot names that could drift from it.
-static std::vector<std::string> tradeSkillInvSlots(game::GameHandler* gh) {
-    std::vector<std::string> out;
-    if (!gh) return out;
-    for (const auto& r : gh->getCraftingRecipes()) {
-        const auto* info = craftedItem(gh, r.spellId);
-        if (!info || info->inventoryType == 0) continue;
-        for (int i = 1; i < game::kNumAuctionSlots; ++i) {
-            if (game::kAuctionSlots[i].invType != info->inventoryType) continue;
-            const std::string label = game::kAuctionSlots[i].label;
-            if (std::find(out.begin(), out.end(), label) == out.end())
-                out.push_back(label);
-            break;
-        }
-    }
-    std::sort(out.begin(), out.end());
-    return out;
-}
-
-static std::vector<game::GameHandler::CraftRecipe> visibleCraftingRecipes(
-        game::GameHandler* gh) {
-    std::vector<game::GameHandler::CraftRecipe> out;
-    if (!gh) return out;
-    std::string needle = tradeSkillNameFilter();
-    toLowerInPlace(needle);
-    const auto subs  = (tradeSkillSubClassPick() > 0) ? tradeSkillSubClasses(gh)
-                                                      : std::vector<std::string>{};
-    const auto slots = (tradeSkillInvSlotPick() > 0)  ? tradeSkillInvSlots(gh)
-                                                      : std::vector<std::string>{};
-    const auto level = tradeSkillLevelRange();
-    for (const auto& r : gh->getCraftingRecipes()) {
-        if (tradeSkillOnlyMakeable() && r.canMake <= 0) continue;
-        if (!needle.empty()) {
-            std::string name = r.name;
-            toLowerInPlace(name);
-            if (name.find(needle) == std::string::npos) continue;
-        }
-        if (level.second > 0) {
-            const auto* made = craftedItem(gh, r.spellId);
-            // Shown while unknown, for the same reason as the two filters
-            // below: the details arrive on demand.
-            if (made && (static_cast<int>(made->itemLevel) < level.first ||
-                         static_cast<int>(made->itemLevel) > level.second)) {
-                continue;
-            }
-        }
-        // A recipe whose item has not arrived yet is shown rather than hidden.
-        // The details are asked for on demand, so filtering on what is not back
-        // would empty the list and refill it as the replies landed.
-        if (!subs.empty() || !slots.empty()) {
-            const auto* info = craftedItem(gh, r.spellId);
-            if (info) {
-                const int si = tradeSkillSubClassPick();
-                if (si > 0 && si <= static_cast<int>(subs.size()) &&
-                    info->subclassName != subs[static_cast<size_t>(si) - 1]) {
-                    continue;
-                }
-                const int vi = tradeSkillInvSlotPick();
-                if (vi > 0 && vi <= static_cast<int>(slots.size())) {
-                    std::string label;
-                    for (int i = 1; i < game::kNumAuctionSlots; ++i) {
-                        if (game::kAuctionSlots[i].invType == info->inventoryType) {
-                            label = game::kAuctionSlots[i].label;
-                            break;
-                        }
-                    }
-                    if (label != slots[static_cast<size_t>(vi) - 1]) continue;
+    const int level = item ? static_cast<int>(item->requiredLevel) : 0;
+    if (item && ((window.minLevel != 0 && level < window.minLevel) || (window.maxLevel != 0 && window.maxLevel < level)))
+        return false;
+    if (needle.empty()) return true;
+    if (item) {
+        // Each stat above zero through the ITEM_MOD table, printed with the
+        // sign as a character and then the size - so a wording whose first
+        // conversion is %d prints the sign's code, as the client's does.
+        for (const auto& s : item->statPairs) {
+            if (s.statValue <= 0) continue;
+            const game::ItemModKey k = game::itemModKey(s.statType);
+            if (!k.key) continue;
+            const std::string fmt = text(k.key, k.enUS);
+            const int args[2] = {'+', s.statValue};
+            int next = 0;
+            std::string line;
+            for (size_t i = 0; i < fmt.size(); ++i) {
+                if (fmt[i] == '%' && i + 1 < fmt.size() && (fmt[i + 1] == 'c' || fmt[i + 1] == 'd')) {
+                    const int v = next < 2 ? args[next] : 0;
+                    ++next;
+                    if (fmt[i + 1] == 'c') line += static_cast<char>(v);
+                    else line += std::to_string(v);
+                    ++i;
+                } else {
+                    line += fmt[i];
                 }
             }
+            if (hit(line)) return true;
         }
-        out.push_back(r);
+        const int32_t res[6] = {item->holyRes, item->fireRes, item->natureRes,
+                                item->frostRes, item->shadowRes, item->arcaneRes};
+        for (const auto& line : game::itemResistLines(res, text))
+            if (hit(line)) return true;
+        // The item's spells, described, behind the word for how they go off.
+        for (const auto& s : item->spells) {
+            if (s.spellId == 0) continue;
+            gh->getSpellName(s.spellId);
+            if (gh->spellNameCacheRef().find(s.spellId) == gh->spellNameCacheRef().end()) continue;
+            const std::string desc = gh->formatSpellDescription(s.spellId, gh->getSpellDescription(s.spellId));
+            const char* lead = s.spellTrigger == 0 ? "ITEM_SPELL_TRIGGER_ONUSE"
+                             : s.spellTrigger == 1 ? "ITEM_SPELL_TRIGGER_ONEQUIP"
+                             : s.spellTrigger == 2 ? "ITEM_SPELL_TRIGGER_ONPROC" : nullptr;
+            const char* leadEnUS = s.spellTrigger == 0 ? "Use:" : s.spellTrigger == 1 ? "Equip:" : "Chance on hit:";
+            if (hit(lead ? text(lead, leadEnUS) + " " + desc : desc)) return true;
+        }
+        // EMPTY_SOCKET_<colour> for each colour bit of each socket.
+        static const char* const kSocket[4][2] = {{"EMPTY_SOCKET_META", "Meta Socket"},
+                                                  {"EMPTY_SOCKET_RED", "Red Socket"},
+                                                  {"EMPTY_SOCKET_YELLOW", "Yellow Socket"},
+                                                  {"EMPTY_SOCKET_BLUE", "Blue Socket"}};
+        for (const uint32_t mask : item->socketColor)
+            for (int b = 0; b < 4; ++b)
+                if ((mask & (1u << b)) && hit(text(kSocket[b][0], kSocket[b][1]))) return true;
+        // A gem: its GemProperties row's enchantment, by name.
+        if (item->gemProperties != 0) {
+            auto* am = gh->services().assetManager;
+            auto dbc = am && am->isInitialized() ? am->loadDBC("GemProperties.dbc") : nullptr;
+            const int32_t row = dbc && dbc->isLoaded() ? dbc->findRecordById(item->gemProperties) : -1;
+            if (row >= 0) {
+                const uint32_t enchant = dbc->getUInt32(static_cast<uint32_t>(row), 1);
+                if (enchant != 0 && hit(gh->getEnchantName(enchant))) return true;
+            }
+        }
+        if (!item->description.empty() && hit(item->description)) return true;
     }
-    return out;
-}
-
-/// One drawn line of the crafting list: a subclass heading, or a recipe.
-///
-/// Blizzard's own name for the verb says what the headings are -
-/// CollapseTradeSkillSubClass - and the subclass is the crafted item's, which
-/// is the same source the subclass filter dropdown beside the list is built
-/// from. One rule for both, so the headings and the filter cannot disagree.
-///
-/// A recipe whose item has not arrived yet has no subclass to file it under.
-/// Those go last, under no heading, rather than being hidden: the details are
-/// asked for on demand, and hiding them would empty the list and refill it as
-/// the replies landed. They move under their heading once the reply arrives,
-/// which is the same churn the dropdown already has.
-struct TradeSkillRow {
-    game::GameHandler::CraftRecipe recipe;
-    std::string subclass;
-    bool isHeader = false;
-};
-
-/// Headings the player has closed, by subclass name. Not saved: the crafting
-/// window is opened against one profession at a time and the original client
-/// does not carry the state between openings either.
-static std::set<std::string>& collapsedTradeSkillSubClasses() {
-    static std::set<std::string> closed;
-    return closed;
-}
-
-/// Bumped whenever the list is allowed to change shape. See tradeSkillRows.
-static uint64_t& tradeSkillRowsGeneration() {
-    static uint64_t gen = 1;
-    return gen;
-}
-
-static std::vector<TradeSkillRow> buildTradeSkillRows(game::GameHandler* gh) {
-    std::vector<TradeSkillRow> rows;
-    if (!gh) return rows;
-    std::map<std::string, std::vector<game::GameHandler::CraftRecipe>> grouped;
-    std::vector<game::GameHandler::CraftRecipe> ungrouped;
-    for (const auto& r : visibleCraftingRecipes(gh)) {
-        const auto* info = craftedItem(gh, r.spellId);
-        if (info && !info->subclassName.empty()) grouped[info->subclassName].push_back(r);
-        else                                     ungrouped.push_back(r);
+    if (hit(r.name)) return true;
+    if (!spell) return false;
+    for (const auto& g : spell->reagents) {
+        if (g.itemId == 0 || g.count == 0) continue;
+        gh->ensureItemInfo(g.itemId);
+        const auto* info = gh->getItemInfo(g.itemId);
+        if (info && info->valid && hit(info->name)) return true;
     }
-    for (const auto& [subclass, recipes] : grouped) {
-        TradeSkillRow header;
-        header.subclass = subclass;
-        header.isHeader = true;
-        header.recipe.name = subclass;
-        rows.push_back(std::move(header));
-        // A closed heading takes its recipes out of the list rather than
-        // hiding them in place: GetNumTradeSkills is what the scroll frame
-        // counts and every other binding indexes into.
-        if (collapsedTradeSkillSubClasses().count(subclass)) continue;
-        for (const auto& r : recipes) rows.push_back({r, subclass, false});
+    for (const uint32_t tool : spell->totems) {
+        if (tool == 0) continue;
+        gh->ensureItemInfo(tool);
+        const auto* info = gh->getItemInfo(tool);
+        if (info && info->valid && hit(info->name)) return true;
     }
-    for (const auto& r : ungrouped) rows.push_back({r, {}, false});
-    return rows;
+    for (const uint32_t cat : spell->totemCategories)
+        if (cat != 0 && hit(gh->getTotemCategoryName(cat))) return true;
+    if (spell->requiresSpellFocus != 0 && hit(gh->getSpellFocusName(spell->requiresSpellFocus)))
+        return true;
+    if (!spell->description.empty() &&
+        hit(gh->formatSpellDescription(r.spellId, spell->description)))
+        return true;
+    return false;
 }
 
-/// The drawn rows, held still between the events that may change them.
-///
-/// Every trade skill binding indexes into this list, and the frame reads it
-/// many times to draw one selection - GetNumTradeSkills for the count,
-/// GetTradeSkillInfo for the row, GetTradeSkillReagentInfo for each reagent.
-/// Rebuilding it per call let it change shape *between* those reads, because
-/// its shape depends on data that arrives while they run: the headings come
-/// from the subclass of the item each recipe makes, craftedItem() asks for that
-/// item the first time it is missed, and the answer lands some frames later.
-/// So the list starts flat, and grows a heading - and one row - for each reply.
-///
-/// The frame has no way to survive that. An index means a different recipe on
-/// either side of a reply, so the selection's own row read back as a heading:
-/// `creatable` was cleared, both Create buttons stayed disabled, the detail
-/// pane described one recipe while the highlight sat on another, and a recipe
-/// row was drawn with a heading's expand box beside it.
-///
-/// So the list is built once and held until something the player did is meant
-/// to change it - a filter, a heading opened or closed - or the game says the
-/// trade skill data itself moved. Late item info then lands at the next
-/// TRADE_SKILL_UPDATE rather than in the middle of a redraw.
-/// The cached row list, by reference.
-///
-/// This returned by value, and every caller does
-///
-///     const auto* rec = tradeSkillRecipeAt(tradeSkillRows(gh), i);
-///
-/// which takes a pointer into the temporary the call just made and reads it on
-/// the next line, after the temporary is gone. Reported as crafting doing
-/// nothing: DoTradeSkill said `row 4 '' spell=0` and then
-/// `row 1 '' spell=2661056113` for the same window - an empty name and a spell
-/// id out of freed memory, which is what a press of Create was sending.
-///
-/// Safe as a reference because the list is deliberately held still between
-/// TRADE_SKILL_UPDATE and TRADE_SKILL_SHOW - see fireEvent, which invalidates
-/// it only there, precisely because the frame reads it many times to draw one
-/// selection. Nothing can rebuild it underneath a caller mid-read.
-static const std::vector<TradeSkillRow>& tradeSkillRows(game::GameHandler* gh) {
-    static std::vector<TradeSkillRow> cached;
-    static uint64_t cachedGen = 0;
-    static const game::GameHandler* cachedFor = nullptr;
-    if (cachedGen == tradeSkillRowsGeneration() && cachedFor == gh) return cached;
-    cached = buildTradeSkillRows(gh);
-    cachedGen = tradeSkillRowsGeneration();
-    cachedFor = gh;
-    return cached;
+static game::trade_skill::List::Filters tradeSkillFilters(game::GameHandler* gh) {
+    const auto& window = tradeSkillWindow();
+    auto filters = window.filters;
+    if (!window.search.empty() || window.minLevel != 0 || window.maxLevel != 0)
+        filters.passes = [gh](const game::trade_skill::Recipe& r) { return tradeSkillSearchMatches(gh, r); };
+    return filters;
 }
 
-void invalidateTradeSkillRows() { ++tradeSkillRowsGeneration(); }
-
-/// The recipe at a drawn-row index, or null for a heading or no such row.
-/// Every binding taking a trade skill index goes through this, because an
-/// index that lands on a heading must not be treated as the recipe that used
-/// to sit at that offset - DoTradeSkill would craft it.
-/// Refuses a temporary outright, because the pointer it answers with would
-/// outlive it. That is the fault above, and a compiler error is a better guard
-/// than remembering.
-static const game::GameHandler::CraftRecipe* tradeSkillRecipeAt(
-        std::vector<TradeSkillRow>&&, int) = delete;
-
-static const game::GameHandler::CraftRecipe* tradeSkillRecipeAt(
-        const std::vector<TradeSkillRow>& rows, int index) {
-    if (index < 1 || index > static_cast<int>(rows.size())) return nullptr;
-    const auto& row = rows[static_cast<size_t>(index) - 1];
-    return row.isHeader ? nullptr : &row.recipe;
+/// The list as it stands, built where TRADE_SKILL_SHOW or TRADE_SKILL_UPDATE has come
+/// since: held still between them, as a drawn selection reads it many times over. While
+/// an item is not known yet that a recipe makes it stays what it was, and the last of
+/// those answered is a TRADE_SKILL_UPDATE.
+static game::trade_skill::List& tradeSkillList(game::GameHandler* gh) {
+    auto& window = tradeSkillWindow();
+    const uint32_t line = gh ? gh->getCraftingSkillLine() : 0;
+    const auto* spells = gh ? gh->getSpellHandler() : nullptr;
+    if (line == 0) {
+        // Closed: a rebuild since lets the rows go and builds none; the count
+        // stays.
+        if (spells && window.droppedFor == spells && window.dropped != spells->closedTradeSkillRebuilds()) {
+            window.list.dropRows();
+            window.dropped = spells->closedTradeSkillRebuilds();
+        }
+        return window.list;
+    }
+    window.droppedFor = spells;
+    window.dropped = spells ? spells->closedTradeSkillRebuilds() : 0;
+    if (window.built == window.generation) return window.list;
+    window.built = window.generation;
+    if (line != window.line || gh->getPlayerGuid() != window.who) {
+        window.line = line;
+        window.who = gh->getPlayerGuid();
+        window.list.newLine();
+        window.filters.slots = ~0u;
+        window.filters.onlyMakeable = false;
+        window.search.clear();
+        window.minLevel = window.maxLevel = 0;
+        window.selected = 0;
+    }
+    std::vector<uint32_t> missing;
+    auto recipes = gh->getCraftingRecipes(&missing);
+    window.waiting.clear();
+    for (const uint32_t item : missing)
+        if (window.unknown.count(item) == 0) window.waiting.insert(item);
+    const std::set<uint32_t> ask = window.waiting;
+    for (const uint32_t item : ask) {
+        gh->askItemThen(item, "trade skill list", [gh, item](bool found) {
+            auto& w = tradeSkillWindow();
+            if (!found) w.unknown.insert(item);
+            if (w.waiting.erase(item) != 0 && w.waiting.empty()) gh->fireAddonEvent("TRADE_SKILL_UPDATE", {});
+        });
+    }
+    if (!window.waiting.empty()) return window.list;
+    window.list.build(std::move(recipes), [gh, line](int32_t itemClass, int32_t itemSubClass) {
+        if (itemClass >= 0)
+            return itemSubclassVerboseName(gh, static_cast<uint32_t>(itemClass), static_cast<uint32_t>(itemSubClass));
+        const auto* spells = gh->getSpellHandler();
+        return spells ? spells->getSkillLineVerb(line) : std::string();
+    }, tradeSkillFilters(gh));
+    return window.list;
 }
 
-/// The same translation, for the one binding that lives in another file: the
-/// tooltip is a widget method and sits on the widget metatable in lua_engine.
-const game::GameHandler::CraftRecipe* recipeAtTradeSkillRow(game::GameHandler* gh,
-                                                            int index) {
-    if (!gh) return nullptr;
-    return tradeSkillRecipeAt(tradeSkillRows(gh), index);
-}
+void invalidateTradeSkillRows() { ++tradeSkillWindow().generation; }
 
-/// Open or close the heading at a drawn-row index. A click on a recipe row is
-/// ignored rather than refused: the panel calls these from the row template
-/// whatever the row turns out to be.
-static int tradeSkillHeaderSetCollapsed(lua_State* L, bool collapsed) {
-    auto* gh = getGameHandler(L);
-    const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
-    if (!gh || index < 1) return 0;
-    const auto rows = tradeSkillRows(gh);
-    if (index > static_cast<int>(rows.size())) return 0;
-    const auto& row = rows[static_cast<size_t>(index) - 1];
-    if (!row.isHeader) return 0;
-    if (collapsed) collapsedTradeSkillSubClasses().insert(row.subclass);
-    else           collapsedTradeSkillSubClasses().erase(row.subclass);
-    ++tradeSkillRowsGeneration();
+/// The filters or the headings changed: the list again, and the event that says so.
+static int tradeSkillRefiltered(game::GameHandler* gh, const char* event = "TRADE_SKILL_UPDATE") {
+    if (!gh) return 0;
+    tradeSkillList(gh).refilter(tradeSkillFilters(gh));
+    gh->fireAddonEvent(event, {});
     return 0;
 }
 
-static int& trainerSelection() {
-    static int selected = 0;
-    return selected;
+/// The recipe at a row, or null for a heading or no such row.
+static const game::trade_skill::Recipe* tradeSkillRecipeAt(game::GameHandler* gh, int index) {
+    const auto* row = gh ? tradeSkillList(gh).row(index) : nullptr;
+    return row && !row->header() ? &row->recipe : nullptr;
 }
-/// The three type filters, seeded rather than empty.
-///
-/// A trainer is walked up to to see what can be learned now, and the list that
-/// answers that is the available one: a hundred-row tradeskill trainer opened
-/// on everything is mostly rows the player cannot act on. So available shows
-/// and the two that cannot be acted on do not - which is the panel's filter
-/// doing what it is for, not a fourth control.
-///
-/// Seeded rather than left unset because three readers consult this map and all
-/// three have to agree what an absent entry means: the list, the dropdown's
-/// ticks, and the setter deciding whether a call is a change. With the three
-/// names always present there is no absent entry to disagree about, and an
-/// unknown name still reads as showing.
-///
-/// The player's own changes outlive it - this is where the session's filter
-/// lives, so a tick turned on stays on until the client restarts.
-static std::unordered_map<std::string, bool>& trainerFilters() {
-    static std::unordered_map<std::string, bool> filters{
-        {"available", true},
-        {"unavailable", false},
-        {"used", false},
-    };
-    return filters;
+
+/// The same for the tooltip, which is a widget method and sits in lua_engine.
+const game::trade_skill::Recipe* recipeAtTradeSkillRow(game::GameHandler* gh, int index) {
+    return tradeSkillRecipeAt(gh, index);
+}
+
+/// CollapseTradeSkillSubClass and ExpandTradeSkillSubClass: the heading at an index, all
+/// of them below one; any other row is the second error.
+static int tradeSkillHeaderSetCollapsed(lua_State* L, bool collapsed, const char* usage, const char* badRow) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "%s", usage);
+    auto* gh = getGameHandler(L);
+    if (!gh) return 0;
+    auto& list = tradeSkillList(gh);
+    const int index = luaToClientInt(L, 1);
+    int group = -1;
+    if (index >= 1) {
+        const auto* row = list.row(index);
+        if (!row || !row->header()) return luaL_error(L, "%s", badRow);
+        group = static_cast<int>(row->group);
+    }
+    list.close(group, collapsed);
+    return tradeSkillRefiltered(gh);
 }
 
 /// What the trainer panel's search box holds, folded to lower case.
 ///
-/// Beside the type filter rather than inside it because it is the same kind of
-/// thing - a rule the panel applies to the list the trainer sent, kept here
-/// because every binding that takes a service index has to agree about which
-/// service index 3 is. 3.3.5's trainer has no search box; this client's has
-/// one, and shownTrainerServices is where the two filters meet.
+/// 3.3.5's trainer has no search box; this client's has one. It hides the
+/// services whose names do not match, beside the client's own filters (see
+/// TrainerServiceList::Lookups::searchHides).
 static std::string& trainerSearch() {
     static std::string search;
     return search;
@@ -2126,58 +3274,320 @@ static std::string foldedForSearch(std::string v) {
     return v;
 }
 
-/// The word the trainer panel colours a service by, and the name of the filter
-/// that hides it.
-///
-/// "used" wins the moment the spell is known rather than only when the packet
-/// said so: the list is a snapshot from when the trainer was opened, and
-/// learning something fires TRAINER_UPDATE without a fresh one arriving.
-static const char* trainerServiceCategory(game::GameHandler* gh,
-                                          const game::TrainerSpell& sp) {
-    if (gh && gh->getSpellHandler() && gh->getSpellHandler()->hasKnownSpell(sp.spellId))
-        return "used";
-    return sp.state == 0 ? "available" : sp.state == 2 ? "used" : "unavailable";
+/// The service type filter, CVar serviceTypeFilter: one bit per state the list
+/// shows. Read through GetCVar, as it is stored.
+static uint32_t trainerTypeMask(lua_State* L) {
+    lua_getglobal(L, "GetCVar");
+    if (!lua_isfunction(L, -1)) {
+        lua_pop(L, 1);
+        return 3;
+    }
+    lua_pushstring(L, "serviceTypeFilter");
+    lua_call(L, 1, 1);
+    const uint32_t mask = lua_isnumber(L, -1) ? static_cast<uint32_t>(lua_tonumber(L, -1)) : 0u;
+    lua_pop(L, 1);
+    return mask;
 }
 
-/// Whether the filter dropdown is currently letting this category through.
-/// The three the panel names are always in the map; anything else shows.
-static bool trainerCategoryShowing(const char* category) {
-    const auto& filters = trainerFilters();
-    auto it = filters.find(category);
-    return it == filters.end() || it->second;
+static void setTrainerTypeMask(lua_State* L, uint32_t mask) {
+    lua_getglobal(L, "SetCVar");
+    if (!lua_isfunction(L, -1)) {
+        lua_pop(L, 1);
+        return;
+    }
+    lua_pushstring(L, "serviceTypeFilter");
+    lua_pushstring(L, std::to_string(mask).c_str());
+    lua_call(L, 2, 0);
 }
 
-/// The trainer's list as the panel sees it - the services the filters leave.
+/// One Spell.dbc column of a spell, for the few the spell cache does not keep.
+static bool trainerSpellColumn(game::GameHandler* gh, uint32_t spellId, const char* name,
+                               uint32_t offset, uint32_t& out) {
+    auto* am = gh ? gh->services().assetManager : nullptr;
+    if (!am || !am->isInitialized()) return false;
+    const auto* layout = pipeline::getActiveDBCLayout()
+        ? pipeline::getActiveDBCLayout()->getLayout("Spell") : nullptr;
+    const uint32_t base = layout ? layout->field(name) : 0xFFFFFFFFu;
+    auto spells = am->loadDBC("Spell.dbc");
+    if (!spells || !spells->isLoaded() || base == 0xFFFFFFFFu ||
+        base + offset >= spells->getFieldCount())
+        return false;
+    const int32_t row = spells->findRecordById(spellId);
+    if (row < 0) return false;
+    out = spells->getUInt32(static_cast<uint32_t>(row), base + offset);
+    return true;
+}
+
+/// A service's state worked out by the client, which it does again whenever the
+/// player's spells, skills, level or money change. The state the list arrived
+/// with stands until then, and for a service whose spell has no Spell row.
 ///
-/// The filter was stored and read back and consulted by nothing, so ticking a
-/// box in the dropdown changed the tick and not the list. It has to be applied
-/// here rather than at each reader, because every one of the nine bindings that
-/// takes a service index has to agree about which service index 3 is: filtering
-/// in one of them and not the rest would train a different spell than the row
-/// that was clicked.
-static std::vector<const game::TrainerSpell*> shownTrainerServices(game::GameHandler* gh) {
-    std::vector<const game::TrainerSpell*> shown;
-    if (!gh) return shown;
-    const std::string& search = trainerSearch();
-    for (const auto& sp : gh->getTrainerSpells().spells) {
-        if (!trainerCategoryShowing(trainerServiceCategory(gh, sp))) continue;
-        // The name only when there is something to match, so the common case
-        // costs no lookups at all.
-        if (!search.empty() &&
-            foldedForSearch(gh->getSpellName(sp.spellId)).find(search) ==
-                std::string::npos) {
+/// Used (2) when everything the spell teaches is known: each SKILL_STEP (44)
+/// at or past its step, each LEARN_SPELL (36) not aimed at the pet known (or
+/// a later rank), or the spell itself for a spell with neither. Otherwise
+/// unavailable (1) when the required skill is short of its value, a required
+/// spell is unknown, or the player is under the required level; else
+/// available (0).
+static uint8_t clientServiceState(game::GameHandler* gh, const game::TrainerSpell& sp,
+                                  uint8_t current) {
+    if (!gh) return current;
+    const auto& cache = gh->spellNameCacheRef();
+    const auto it = cache.find(sp.spellId);
+    if (it == cache.end()) return current;
+    const auto& e = it->second;
+    const auto* spells = gh->getSpellHandler();
+    const auto knows = [spells](uint32_t id) { return spells && spells->knowsSpellOrSuccessor(id); };
+    const auto& skills = gh->getPlayerSkills();
+
+    uint8_t state = 0;
+    int needed = 0, known = 0;
+    bool learnSeen = false;
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t effect = e.effectIds[i];
+        if (effect == 0) continue;
+        if (effect == 44) {
+            ++needed;
+            // The client upper value: base points and die sides.
+            uint32_t dieSides = 1;
+            trainerSpellColumn(gh, sp.spellId, "Effect0", 3 + static_cast<uint32_t>(i), dieSides);
+            const int32_t step = e.effectBasePoints[i] + static_cast<int32_t>(dieSides);
+            if (auto sk = skills.find(e.effectMiscValues[i]); sk != skills.end() &&
+                                                             static_cast<int32_t>(sk->second.step) >= step) {
+                ++known;
+            }
             continue;
         }
-        shown.push_back(&sp);
+        uint32_t taught = sp.spellId;
+        if (effect == 36 && e.implicitTargetsA[i] != 5) {
+            learnSeen = true;
+            taught = e.effectTriggerSpell[i];
+        } else if (learnSeen) {
+            continue;
+        }
+        ++needed;
+        if (knows(taught)) ++known;
+        if (taught == sp.spellId) break;
     }
-    return shown;
+    if (needed > 0 && known == needed) return 2;
+
+    if (sp.reqSkill != 0) {
+        if (auto sk = skills.find(sp.reqSkill); sk != skills.end()) {
+            const uint32_t value = sk->second.value == 0
+                ? 0u : static_cast<uint32_t>(sk->second.value) + sk->second.bonusPerm;
+            if (value < sp.reqSkillValue) state = 1;
+        }
+    }
+    if (state == 0) {
+        bool haveRequired = true;
+        for (const uint32_t req : {sp.chainNode1, sp.chainNode2, sp.chainNode3}) {
+            if (req != 0 && !knows(req)) { haveRequired = false; break; }
+        }
+        // Used where SMSG_SEND_UNLEARN_SPELLS named the spell; a spell merely
+        // known is not asked here - the effects above are.
+        if (spells && spells->inUnlearnList(sp.spellId)) {
+            state = 2;
+        } else if (!haveRequired) {
+            state = 1;
+        } else if (sp.reqLevel > 1 && gh->getPlayerLevel() < sp.reqLevel) {
+            state = 1;
+        }
+    }
+    return state;
 }
 
-/// The nth shown service, counting from one, or null.
-static const game::TrainerSpell* shownTrainerService(game::GameHandler* gh, int index) {
-    const auto shown = shownTrainerServices(gh);
-    if (index < 1 || index > static_cast<int>(shown.size())) return nullptr;
-    return shown[index - 1];
+/// What the trainer list is built again on: the player's spells, skills, level
+/// and money. A change in any of them since the list last looked is the cue.
+static uint64_t trainerStateCue(game::GameHandler* gh) {
+    if (!gh) return 0;
+    uint64_t h = 1469598103934665603ull;
+    const auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    mix(gh->getMoneyCopper());
+    mix(gh->getPlayerLevel());
+    uint64_t spellSum = 0;
+    for (const uint32_t id : gh->getKnownSpells()) spellSum += id * 2654435761ull;
+    mix(gh->getKnownSpells().size());
+    mix(spellSum);
+    uint64_t skillSum = 0;
+    for (const auto& [id, sk] : gh->getPlayerSkills()) {
+        skillSum += (static_cast<uint64_t>(id) << 32) ^
+                    (static_cast<uint64_t>(sk.value) << 16) ^ sk.step ^
+                    (static_cast<uint64_t>(sk.bonusPerm) << 40);
+    }
+    mix(skillSum);
+    return h;
+}
+
+/// What the trainer list needs from the client (TrainerServiceList::Lookups).
+static game::TrainerServiceList::Lookups trainerLookups(game::GameHandler* gh, bool tradeskill) {
+    game::TrainerServiceList::Lookups lk;
+    const auto entryOf = [gh](uint32_t spellId) -> const game::GameHandler::SpellNameEntry* {
+        const auto it = gh->spellNameCacheRef().find(spellId);
+        return it == gh->spellNameCacheRef().end() ? nullptr : &it->second;
+    };
+    if (tradeskill) {
+        // 3 a passive spell, 1 one that steps a skill up (SKILL_STEP, 44), 2
+        // any other - and 2 for a spell with no Spell row.
+        lk.groupOf = [entryOf](const game::TrainerSpell& s) -> uint32_t {
+            const auto* e = entryOf(s.spellId);
+            if (!e) return 2;
+            if ((e->attr & 0x40u) != 0) return 3;
+            for (uint32_t effect : e->effectIds)
+                if (effect == 44) return 1;
+            return 2;
+        };
+    } else {
+        // The skill line of what the spell teaches - the spell of its first
+        // LEARN_SPELL (36) effect not aimed at the pet (target 5), else the
+        // spell itself.
+        lk.groupOf = [gh, entryOf](const game::TrainerSpell& s) -> uint32_t {
+            const auto* e = entryOf(s.spellId);
+            if (!e || gh->getPlayerGuid() == 0) return 0;
+            uint32_t taught = s.spellId;
+            for (int i = 0; i < 3; ++i) {
+                if (e->effectIds[i] == 36 && e->implicitTargetsA[i] != 5) {
+                    taught = e->effectTriggerSpell[i];
+                    break;
+                }
+            }
+            return gh->spellSkillLine(taught);
+        };
+    }
+    lk.lineName = [gh](uint32_t line) { return gh->getSkillLineName(line); };
+    lk.spellText = [entryOf](uint32_t spellId, std::string& name, std::string& rank) {
+        const auto* e = entryOf(spellId);
+        if (!e) return false;
+        name = e->name;
+        rank = e->rank;
+        return true;
+    };
+    if (!trainerSearch().empty()) {
+        lk.searchHides = [gh](const game::TrainerServiceList::Row& r) {
+            return foldedForSearch(gh->getSpellName(static_cast<uint32_t>(r.spellId))).find(trainerSearch()) ==
+                   std::string::npos;
+        };
+    }
+    return lk;
+}
+
+/// The trainer list as the client keeps it, built from the list the trainer
+/// sent the first time it is asked for after one arrives. The shown count each
+/// rebuild writes, kept by the inventory handler so it outlives CloseTrainer
+/// (T471).
+static void noteTrainerShown(game::GameHandler* gh, const game::TrainerServiceList& list) {
+    if (auto* inv = gh ? gh->getInventoryHandler() : nullptr) inv->noteTrainerShown(list.visibleCount());
+}
+
+static game::TrainerServiceList& trainerList(lua_State* L) {
+    static game::TrainerServiceList list;
+    static uint64_t lastCue = 0;
+    auto* gh = getGameHandler(L);
+    if (!gh) {
+        list.clear();
+        list.serial = 0;
+        return list;
+    }
+    const auto& data = gh->getTrainerSpells();
+    const bool tradeskill = data.trainerType == 2;
+    if (list.serial != data.serial) {
+        list.serial = data.serial;
+        if (data.serial == 0) {
+            list.clear();
+            return list;
+        }
+        // As the trainer sent them.
+        std::vector<uint8_t> states;
+        states.reserve(data.spells.size());
+        for (const auto& sp : data.spells) states.push_back(sp.state);
+        list.build(data.spells, states, tradeskill, trainerTypeMask(L), trainerLookups(gh, tradeskill));
+        lastCue = trainerStateCue(gh);
+        noteTrainerShown(gh, list);
+    } else if (data.serial != 0) {
+        // Worked out again only once something it reads has changed.
+        if (const uint64_t cue = trainerStateCue(gh); cue != lastCue) {
+            lastCue = cue;
+            list.restate([gh](const game::TrainerServiceList::Row& r) {
+                             return clientServiceState(gh, r.service, r.state);
+                         },
+                         trainerTypeMask(L), trainerLookups(gh, tradeskill));
+            noteTrainerShown(gh, list);
+        }
+    }
+    return list;
+}
+
+/// Filter the list again and tell the panel (then TRAINER_UPDATE).
+static void trainerRefilter(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    auto& list = trainerList(L);
+    list.refilter(trainerTypeMask(L), trainerLookups(gh, list.tradeskill()));
+    noteTrainerShown(gh, list);
+    if (gh) gh->fireAddonEvent("TRAINER_UPDATE", {});
+}
+
+/// The row a Lua service index names, shown or not (index - 1 below the
+/// count of every row); null past the end.
+static const game::TrainerServiceList::Row* trainerRow(lua_State* L, int index) {
+    if (index < 1) return nullptr;
+    return trainerList(L).row(static_cast<uint32_t>(index - 1));
+}
+
+/// A service's Spell row through the spell cache; null for a header.
+static const game::GameHandler::SpellNameEntry* trainerRowSpell(game::GameHandler* gh,
+                                                                const game::TrainerServiceList::Row* r) {
+    if (!gh || !r || r->header()) return nullptr;
+    const auto it = gh->spellNameCacheRef().find(static_cast<uint32_t>(r->spellId));
+    return it == gh->spellNameCacheRef().end() ? nullptr : &it->second;
+}
+
+/// The item a tradeskill trainer's service makes: effect 0 creating one
+/// (CREATE_ITEM 24, 157 or CREATE_RANDOM_ITEM 59) and its EffectItemType. 0 for
+/// none.
+static uint32_t trainerServiceItem(lua_State* L, game::GameHandler* gh,
+                                   const game::TrainerServiceList::Row* r) {
+    const auto* e = trainerRowSpell(gh, r);
+    if (!e || !trainerList(L).tradeskill()) return 0;
+    const uint32_t effect = e->effectIds[0];
+    if (effect != 24 && effect != 157 && effect != 59) return 0;
+    uint32_t item = 0;
+    return trainerSpellColumn(gh, static_cast<uint32_t>(r->spellId), "EffectItemType0", 0, item) ? item : 0;
+}
+
+/// Collapse/ExpandTrainerSkillLine.
+static int trainerFold(lua_State* L, bool expand) {
+    const char* which = expand ? "Expand" : "Collapse";
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: %sTrainerSkillLine(index)", which);
+    auto& list = trainerList(L);
+    const int index = luaToClientInt(L, 1) - 1;
+    if (index < 0) {
+        list.setExpandedMask(expand ? ~0u : 0u);
+    } else {
+        const int pos = list.headerOfRow(static_cast<uint32_t>(index));
+        if (pos < 0) return luaL_error(L, "Bad skill line in %sTrainerSkillLine", which);
+        const uint32_t bit = 1u << (pos & 31);
+        list.setExpandedMask(expand ? list.expandedMask() | bit : list.expandedMask() & ~bit);
+    }
+    trainerRefilter(L);
+    return 0;
+}
+
+/// The comparison unit's side as the client gives it - 0 Horde, 1 Alliance, -1
+/// neither - or 2 when the unit is not in view, which skips the test.
+static int comparisonFaction(game::GameHandler* gh) {
+    const auto e = gh->getEntityManager().getEntity(gh->getAchievementComparisonGuid());
+    if (!e) return 2;
+    const uint32_t race = e->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0)) & 0xFFu;
+    switch (race) {
+        case 2: case 5: case 6: case 8: case 10: return 0;
+        case 1: case 3: case 4: case 7: case 11: return 1;
+        default: return -1;
+    }
+}
+
+/// An achievement rather than a statistic: its category is outside the
+/// Statistics tree.
+static bool isAchievementNotStatistic(game::GameHandler* gh, uint32_t id) {
+    const auto* info = gh->getAchievementCategoryInfo(gh->getAchievementCategory(id));
+    return info && !info->isStatistic;
 }
 
 /// (tabIndex, talentIndex) → talent id, or 0.
@@ -2215,23 +3625,92 @@ static std::unordered_map<uint32_t, int>& previewPoints() {
     return points;
 }
 
+/// The same for the pet's tree, a record of its own in the client: nothing
+/// staged there is ever spent on the player.
+static std::unordered_map<uint32_t, int>& petPreviewPoints() {
+    static std::unordered_map<uint32_t, int> points;
+    return points;
+}
+
+static int petPreviewTotal() {
+    int total = 0;
+    for (const auto& [id, n] : petPreviewPoints()) { (void)id; total += n; }
+    return total;
+}
+
+/// PREVIEW_TALENT_POINTS_CHANGED, or the pet's, with the talent, the tree, the
+/// group (from one) and how far the staged total moved - and only when it
+/// moved.
+static void firePreviewChanged(game::GameHandler* gh, bool pet, int talent, int tab, int group, int moved) {
+    if (!gh || moved == 0) return;
+    gh->fireAddonEvent(pet ? "PREVIEW_PET_TALENT_POINTS_CHANGED" : "PREVIEW_TALENT_POINTS_CHANGED",
+                       {std::to_string(talent), std::to_string(tab), std::to_string(group), std::to_string(moved)});
+}
+
 // AddPreviewTalentPoints(tabIndex, talentIndex, delta, pet, group)
 static int lua_AddPreviewTalentPoints(lua_State* L) {
+    // Three numbers or the usage line, each truncated.
+    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2) || !lua_isnumber(L, 3))
+        return luaL_error(L, "Usage: AddPreviewTalentPoints(tabIndex, talentIndex, points[, isPet[, groupIndex]])");
     auto* gh = getGameHandler(L);
-    const int tab   = static_cast<int>(luaL_optnumber(L, 1, 0));
-    const int index = static_cast<int>(luaL_optnumber(L, 2, 0));
-    const int delta = static_cast<int>(luaL_optnumber(L, 3, 1));
-    // The pet tree again: staging a preview point there resolved against the
-    // player's trees, and LearnPreviewTalents would then have spent it.
-    if (wantsPetTalents(L, 4)) return 0;
+    const int tab   = static_cast<int>(lua_tonumber(L, 1));
+    const int index = static_cast<int>(lua_tonumber(L, 2));
+    const int delta = static_cast<int>(lua_tonumber(L, 3));
+    if (!gh || delta == 0) return 0;
+    // The pet's tree stages in its own record, bounded by its talent's cap and
+    // the pet's own unspent points; PREVIEW_PET_TALENT_POINTS_CHANGED (0x275).
+    if (wantsPetTalents(L, 4)) {
+        // The pet has one record, group 0: the client take a pet's group only
+        // below 1, the group being the fifth argument or the player's active
+        // one. Any other stages nothing and says nothing.
+        if (talentGroupArg(L, 5, gh) != 0) return 0;
+        const auto* talent = petTalentAt(gh, false, tab, index);
+        if (!talent) return 0;
+        // The tier open, the prerequisites met, nothing above leaning on what
+        // is taken back.
+        if (!talentTooltipFacts(gh, tab, index, false, true, 0, true, delta).askAllowed) return 0;
+        const int before = petPreviewTotal();
+        int& staged = petPreviewPoints()[talent->talentId];
+        int upper = static_cast<int>(talent->maxRank) - gh->getPetTalentRank(talent->talentId);
+        if (delta > 0) {
+            const int unspent = static_cast<int>(gh->getPetUnspentTalentPoints()) - before;
+            upper = std::min(upper, staged + std::max(0, unspent));
+        }
+        staged = std::clamp(staged + delta, 0, std::max(0, upper));
+        if (staged == 0) petPreviewPoints().erase(talent->talentId);
+        firePreviewChanged(gh, true, index, tab, 1, petPreviewTotal() - before);
+        return 0;
+    }
+    // The fifth argument names the group to stage in, and the client does have
+    // one preview total per group - every group record carries its own per-tab
+    // preview figures, and the client reads the before and after totals out of
+    // the record this argument picks. There is one staging store here and it
+    // belongs to the group the player is standing in, which is the only place
+    // the panel ever stages (blizzard_talentui.lua:443 gates the click on the
+    // active spec), the only list LearnPreviewTalents commits and the only one
+    // ResetPreviewTalentPoints takes back. Another group's tree is drawn
+    // read-only, so staging there is refused rather than spent next door.
+    if (!previewApplies(gh, false, talentGroupArg(L, 5, gh))) {
+        LOG_WARNING("AddPreviewTalentPoints: nothing is staged for another talent group");
+        return 0;
+    }
     const uint32_t id = resolveTalentId(gh, tab, index);
-    if (!gh || id == 0) return 0;
+    if (id == 0) return 0;
+    // 5 points a tier spent or staged in the tab, every prerequisite at its
+    // rank (learned or staged), and a step back refused while a talent or a
+    // tier above still needs it. Only the ranks and the pool were bounded, so a
+    // locked tier took points (T455).
+    if (!talentTooltipFacts(gh, tab, index, false, false, static_cast<int>(gh->getActiveTalentSpec()), true, delta)
+             .askAllowed)
+        return 0;
 
     const uint8_t have = gh->getTalentRank(id);
     uint8_t maxRank = 0;
     for (const auto& [talentId, entry] : gh->getAllTalents()) {
         if (talentId == id) { maxRank = entry.maxRank; break; }
     }
+    int before = 0;
+    for (const auto& [tid, n] : previewPoints()) { (void)tid; before += n; }
     int& staged = previewPoints()[id];
     // Bounded by what is already learned and the talent's own cap: a preview
     // that goes past either is one the server will refuse, and the frame draws
@@ -2248,33 +3727,121 @@ static int lua_AddPreviewTalentPoints(lua_State* L) {
     // pool is shared across all three trees, and only when adding: taking a
     // staged point back is always allowed however far past the pool it went.
     if (delta > 0) {
-        int stagedTotal = 0;
-        for (const auto& [tid, n] : previewPoints()) { (void)tid; stagedTotal += n; }
         const int unspent =
-            gh->getUnspentTalentPoints(gh->getActiveTalentSpec()) - stagedTotal;
+            gh->getUnspentTalentPoints(gh->getActiveTalentSpec()) - before;
         upper = std::min(upper, staged + std::max(0, unspent));
     }
     const int wanted = std::clamp(staged + delta, 0, std::max(0, upper));
+    const int moved = wanted - staged;
     staged = wanted;
     if (staged == 0) previewPoints().erase(id);
     // What makes a staged point appear: the talent frame refreshes on this
     // event, and reads the rank back through GetTalentInfo's preview value.
-    gh->fireAddonEvent("PREVIEW_TALENT_POINTS_CHANGED", {});
+    firePreviewChanged(gh, false, index, tab, static_cast<int>(gh->getActiveTalentSpec()) + 1, moved);
     return 0;
 }
 
-// GetTalentPrereqs(tab, index) → tier, column, isLearnable, isPreviewLearnable
-//                                 repeated once per prerequisite
+// GetPreviewTalentPointsSpent(tabIndex [, isPet [, groupIndex]]): the client
+// reads its arguments and answers 0, whatever is staged.
+static int lua_GetPreviewTalentPointsSpent(lua_State* L) {
+    if (!lua_isnumber(L, 1)) {
+        return luaL_error(L, "Usage: GetPreviewTalentPointsSpent(tabIndex[, isPet[, groupIndex]])");
+    }
+    lua_pushnumber(L, 0);
+    return 1;
+}
+
+// ResetPreviewTalentPoints(tabIndex [, isPet [, groupIndex]]): every point
+// staged in that tree taken back, and when the staged total moved,
+// PREVIEW_TALENT_POINTS_CHANGED with 0, the tree, the group (from one) and by
+// how much. The player's points are staged for the active group alone, so
+// another group has none to take back; the pet's tree has its own record and
+// event (0x275).
+static int lua_ResetPreviewTalentPoints(lua_State* L) {
+    if (!lua_isnumber(L, 1)) {
+        return luaL_error(L, "Usage: ResetPreviewTalentPoints(tabIndex[, isPet[, groupIndex]])");
+    }
+    auto* gh = getGameHandler(L);
+    if (!gh) return 0;
+    const int tab = luaToClientInt(L, 1);
+    const bool pet = luaClientSwitchArg(L, 2, false);
+    const int group = lua_isnumber(L, 3) ? luaToClientInt(L, 3) - 1
+                                         : static_cast<int>(gh->getActiveTalentSpec());
+    if (pet) {
+        // The pet's one tree, in its one record: a group other than 0 reaches
+        // none.
+        if (group != 0) return 0;
+        const int before = petPreviewTotal();
+        if (tab == 1) petPreviewPoints().clear();
+        if (tab == 1) firePreviewChanged(gh, true, 0, tab, 1, -before);
+        return 0;
+    }
+    if (group != static_cast<int>(gh->getActiveTalentSpec())) {
+        LOG_WARNING("ResetPreviewTalentPoints: nothing is staged for another talent group");
+        return 0;
+    }
+    const auto tabs = classTalentTabs(gh, gh->getPlayerClass());
+    if (tab < 1 || tab > static_cast<int>(tabs.size())) {
+        LOG_WARNING("ResetPreviewTalentPoints: no talent tree ", tab);
+        return 0;
+    }
+    const uint32_t tabId = tabs[static_cast<size_t>(tab) - 1]->tabId;
+    int before = 0, after = 0;
+    for (auto it = previewPoints().begin(); it != previewPoints().end();) {
+        before += it->second;
+        const auto* entry = gh->getTalentEntry(it->first);
+        if (entry && entry->tabId == tabId) {
+            it = previewPoints().erase(it);
+        } else {
+            after += it->second;
+            ++it;
+        }
+    }
+    firePreviewChanged(gh, false, 0, tab, group + 1, after - before);
+    return 0;
+}
+
+// GetTalentPrereqs(tabIndex, talentIndex[, isInspect[, isPet[, groupIndex]]])
+//   → tier, column, isLearnable, isPreviewLearnable
+//     repeated once per prerequisite
 //
 // The frame draws a line from each prerequisite to the talent that needs it, so
 // the positions here have to be the same ones GetTalentInfo reports - 1-indexed
 // row and column, from the same ordering.
+//
+// Which tree that is belongs to the arguments too. The client reads the third
+// as isInspect and the fifth as the group, and asks the talent records for the
+// prerequisite's record *in that group* before comparing its rank (+0x1c) and
+// its preview rank (+0x20) against the rank required. Reading neither meant
+// inspecting a target of another class drew lines to positions in the viewer's
+// own class's layout, and every prerequisite was scored against the ranks of
+// the spec the viewer happens to be standing in.
 static int lua_GetTalentPrereqs(lua_State* L) {
     auto* gh = getGameHandler(L);
     const int tabIndex = static_cast<int>(luaL_checknumber(L, 1));
     const int talentIndex = static_cast<int>(luaL_checknumber(L, 2));
-    if (wantsPetTalents(L, 4)) return 0;
-    const auto* talent = talentAt(gh, tabIndex, talentIndex);
+    const bool inspect = luaClientSwitchArg(L, 3, false);
+    if (wantsPetTalents(L, 4)) {
+        const auto* talent = petTalentAt(gh, inspect, tabIndex, talentIndex);
+        if (!talent) return 0;
+        int pushed = 0;
+        for (int p = 0; p < 3; ++p) {
+            const auto* prereq = talent->prereqTalent[p] ? gh->getTalentEntry(talent->prereqTalent[p]) : nullptr;
+            if (!prereq) continue;
+            const int needed = static_cast<int>(talent->prereqRank[p]) + 1;
+            const int have = gh->getPetTalentRank(prereq->talentId);
+            const auto it = petPreviewPoints().find(prereq->talentId);
+            const int previewHave = have + (it != petPreviewPoints().end() ? it->second : 0);
+            lua_pushnumber(L, prereq->row + 1);
+            lua_pushnumber(L, prereq->column + 1);
+            luaPushOneOrNil(L, have >= needed ? 1 : 0);
+            luaPushOneOrNil(L, previewHave >= needed ? 1 : 0);
+            pushed += 4;
+        }
+        return pushed;
+    }
+    const int group = talentGroupArg(L, 5, gh);
+    const auto* talent = sideTalentAt(gh, tabIndex, talentIndex, inspect);
     if (!talent) return 0;
 
     int pushed = 0;
@@ -2287,35 +3854,69 @@ static int lua_GetTalentPrereqs(lua_State* L) {
         // The DBC counts ranks from zero, so the rank a prerequisite asks for
         // is one more than the number stored beside it.
         const int needed = static_cast<int>(talent->prereqRank[p]) + 1;
-        const int have = gh->getTalentRank(prereqId);
+        const int have = talentRankFor(gh, inspect, prereqId, group);
         const auto staged = previewPoints().find(prereqId);
-        const int previewHave = have + (staged == previewPoints().end() ? 0 : staged->second);
+        const int previewHave = have
+            + (previewApplies(gh, inspect, group) && staged != previewPoints().end()
+               ? staged->second : 0);
 
         lua_pushnumber(L, prereq->row + 1);
         lua_pushnumber(L, prereq->column + 1);
-        lua_pushboolean(L, have >= needed ? 1 : 0);
-        lua_pushboolean(L, previewHave >= needed ? 1 : 0);
+        luaPushOneOrNil(L, have >= needed ? 1 : 0);
+        luaPushOneOrNil(L, previewHave >= needed ? 1 : 0);
         pushed += 4;
     }
     return pushed;
 }
 
 // GetGroupPreviewTalentPointsSpent(pet, group) → points staged
+//
+// The pair picks which group's record to total (which sums the per-tab preview
+// figures of the record one of the two arguments names). The player's staging
+// store belongs to the group the player is standing in, so the viewer's other
+// group answers no points staged - which is what the client answers for a
+// record with nothing in it, and what talentframebase.lua:526 subtracts from
+// that group's points. The pet's tree answers out of its own store.
 static int lua_GetGroupPreviewTalentPointsSpent(lua_State* L) {
+    auto* gh = getGameHandler(L);
     int total = 0;
-    for (const auto& [id, n] : previewPoints()) { (void)id; total += n; }
+    if (luaClientSwitchArg(L, 1, false)) {
+        total = petPreviewTotal();
+    } else if (previewApplies(gh, false, talentGroupArg(L, 2, gh))) {
+        for (const auto& [id, n] : previewPoints()) { (void)id; total += n; }
+    }
     lua_pushnumber(L, total);
     return 1;
 }
 
 // ResetGroupPreviewTalentPoints(pet, group)
+//
+// Same pair, and the client totals that record before and after clearing it,
+// firing PREVIEW_TALENT_POINTS_CHANGED only when the total actually moved. The
+// player's points are staged in the group the player is standing in, so the
+// other group has nothing to take back - and saying so without touching the
+// store is what keeps a reset asked for over there from spending itself here.
+// The pet's tree empties its own store.
 static int lua_ResetGroupPreviewTalentPoints(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (luaClientSwitchArg(L, 1, false)) {
+        // The pet's one record, group 0 only.
+        if (talentGroupArg(L, 2, gh) != 0) return 0;
+        const int before = petPreviewTotal();
+        petPreviewPoints().clear();
+        firePreviewChanged(gh, true, 0, 0, 1, -before);
+        return 0;
+    }
+    if (!previewApplies(gh, false, talentGroupArg(L, 2, gh))) {
+        LOG_WARNING("ResetGroupPreviewTalentPoints: nothing is staged for another group");
+        return 0;
+    }
+    int before = 0;
+    for (const auto& [tid, n] : previewPoints()) { (void)tid; before += n; }
     previewPoints().clear();
     // The frame redraws on this and on nothing else, so clearing the staged
     // points without it leaves them on screen after they are gone.
-    if (auto* gh = getGameHandler(L)) {
-        gh->fireAddonEvent("PREVIEW_TALENT_POINTS_CHANGED", {});
-    }
+    if (gh) firePreviewChanged(gh, false, 0, 0, static_cast<int>(gh->getActiveTalentSpec()) + 1, -before);
     return 0;
 }
 
@@ -2323,29 +3924,100 @@ static int lua_ResetGroupPreviewTalentPoints(lua_State* L) {
 static int lua_LearnPreviewTalents(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
-    // A copy, because learnTalent goes to the server and what comes back
-    // clears this map - iterating it while that happens is not safe.
-    const auto staged = previewPoints();
-    for (const auto& [id, n] : staged) {
-        const uint8_t have = gh->getTalentRank(id);
-        // One request per rank: the server counts them, and asking for the
-        // final rank in one call is not how the protocol reads it.
-        for (int r = 1; r <= n; ++r) gh->learnTalent(id, have + r);
+    if (luaClientSwitchArg(L, 1, false)) {
+        // The pet's: its staged talents in row and column order, each at the
+        // rank it is to have.
+        std::vector<const game::GameHandler::TalentEntry*> order;
+        for (const auto& [id, n] : petPreviewPoints()) {
+            if (n <= 0) continue;
+            if (const auto* t = gh->getTalentEntry(id)) order.push_back(t);
+        }
+        std::sort(order.begin(), order.end(), [](const auto* a, const auto* b) {
+            return std::tie(a->row, a->column, a->talentId) < std::tie(b->row, b->column, b->talentId);
+        });
+        std::vector<std::pair<uint32_t, uint32_t>> ranks;
+        for (const auto* t : order) {
+            ranks.emplace_back(t->talentId, static_cast<uint32_t>(gh->getPetTalentRank(t->talentId) +
+                                                                  petPreviewPoints()[t->talentId]));
+        }
+        petPreviewPoints().clear();
+        gh->learnPreviewPetTalents(ranks);
+        return 0;
     }
+    // One CMSG_LEARN_PREVIEW_TALENTS: each talent with points staged, at the
+    // rank it is to have, tree by tree and in each tree in its order - a
+    // talent's tier and prerequisites are spent before it, as the server learns
+    // them in the order they come.
+    struct Staged {
+        uint32_t id;
+        uint32_t rank;
+        uint32_t tabOrder, row, column;
+    };
+    std::vector<Staged> staged;
+    for (const auto& [id, n] : previewPoints()) {
+        if (n <= 0) continue;
+        const auto* t = gh->getTalentEntry(id);
+        const auto* tab = t ? gh->getTalentTabEntry(t->tabId) : nullptr;
+        staged.push_back({id, static_cast<uint32_t>(gh->getTalentRank(id) + n), tab ? tab->orderIndex : 0u,
+                          t ? t->row : 0u, t ? t->column : 0u});
+    }
+    std::sort(staged.begin(), staged.end(), [](const Staged& a, const Staged& b) {
+        return std::tie(a.tabOrder, a.row, a.column, a.id) < std::tie(b.tabOrder, b.row, b.column, b.id);
+    });
+    std::vector<std::pair<uint32_t, uint32_t>> ranks;
+    ranks.reserve(staged.size());
+    for (const Staged& s : staged) ranks.emplace_back(s.id, s.rank);
     previewPoints().clear();
+    gh->learnPreviewTalents(ranks);
     return 0;
 }
 
 // LearnTalent(tabIndex, talentIndex, pet, group) - spend one point directly
+//
+// The fourth value is read by nobody - not here and not in the client, which
+// registers this one as "Usage: LearnTalent(tabIndex, talentIndex[, isPet])" and
+// whose the client reads arguments 1, 2 and 3 and no further. Unlike its
+// neighbours in the family it has no groupIndex, because which spec is meant
+// comes from which list the tab and index were resolved against: the player's
+// own in the non-pet branch, the pet's in the pet branch. So the panel passing a
+// group here is the interface being uniform, not an argument with a reader, and
+// the same goes for the point being spent on the active spec alone.
+/// The highest rank a talent has - the last of its rank spells that is set,
+/// counted from zero, -1 for none.
+static int talentTopRankIndex(const game::GameHandler::TalentEntry& t) {
+    for (int i = static_cast<int>(std::size(t.rankSpells)) - 1; i >= 0; --i)
+        if (t.rankSpells[i] != 0) return i;
+    return -1;
+}
+
 static int lua_LearnTalent(lua_State* L) {
+    // Both numbers or the usage line, rounded; a rank is asked for only below
+    // the talent's last (the record's +0x1c against the highest rank spell set)
+    // - at the top nothing is sent.
+    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+        return luaL_error(L, "Usage: LearnTalent(tabIndex, talentIndex[, isPet])");
     auto* gh = getGameHandler(L);
+    const int tab = static_cast<int>(std::lround(lua_tonumber(L, 1)));
+    const int index = static_cast<int>(std::lround(lua_tonumber(L, 2)));
     // Pet talents are not modelled, and this is the argument that made that
     // dangerous rather than merely blank: clicking in a pet tree resolved the
     // same tab and index against the *player's* trees and spent a point there.
-    if (wantsPetTalents(L, 3)) return 0;
-    const uint32_t id = resolveTalentId(gh, static_cast<int>(luaL_optnumber(L, 1, 0)),
-                                            static_cast<int>(luaL_optnumber(L, 2, 0)));
-    if (gh && id != 0) gh->learnTalent(id, gh->getTalentRank(id) + 1);
+    if (wantsPetTalents(L, 3)) {
+        // The client pet branch: the pet's list, CMSG_PET_LEARN_TALENT.
+        const auto* talent = petTalentAt(gh, false, tab, index);
+        if (!gh || !talent) return 0;
+        const int have = static_cast<int>(gh->getPetTalentRank(talent->talentId)) - 1;
+        if (have < talentTopRankIndex(*talent))
+            gh->learnPetTalent(talent->talentId, static_cast<uint32_t>(have + 2));
+        return 0;
+    }
+    const uint32_t id = resolveTalentId(gh, tab, index);
+    if (!gh || id == 0) return 0;
+    const auto& all = gh->getAllTalents();
+    const auto it = all.find(id);
+    const int have = static_cast<int>(gh->getTalentRank(id)) - 1;
+    if (it != all.end() && have >= talentTopRankIndex(it->second)) return 0;
+    gh->learnTalent(id, static_cast<uint32_t>(have + 2));
     return 0;
 }
 
@@ -2353,9 +4025,23 @@ static int lua_LearnTalent(lua_State* L) {
 static int lua_GetUnspentTalentPoints(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) { lua_pushnumber(L, 0); return 1; }
+    if (luaClientSwitchArg(L, 2, false)) {
+        // The pet's, from its SMSG_TALENTS_INFO; an inspect has no pet.
+        lua_pushnumber(L, luaClientSwitchArg(L, 1, false) ? 0 : gh->getPetUnspentTalentPoints());
+        return 1;
+    }
     const int group = static_cast<int>(luaL_optnumber(L, 3, 0));
     const uint8_t spec = (group >= 1 && group <= 2) ? static_cast<uint8_t>(group - 1)
                                                    : gh->getActiveTalentSpec();
+    if (luaClientSwitchArg(L, 1, false)) {
+        // The inspected player's (the inspect record of the group
+        // - the own active one unless named - and 0 past its group count).
+        // This answered the viewer's own points on the inspect tab.
+        const auto* inspected = gh->getInspectResult();
+        const int g = lua_isnumber(L, 3) ? group - 1 : static_cast<int>(gh->getActiveTalentSpec());
+        lua_pushnumber(L, inspected && g >= 0 && g < inspected->talentGroups ? inspected->unspentTalents : 0);
+        return 1;
+    }
     // The raw unspent total, before any staged preview points.
     //
     // The frame subtracts the preview itself: TalentFrame_UpdateTalentPoints is
@@ -2374,65 +4060,122 @@ static int lua_GetUnspentTalentPoints(lua_State* L) {
 }
 
 // GetNumTalentGroups(inspect, pet) → how many specs the player has
+//
+// The client reads both arguments and answers a count it was told, never one it
+// works out: the inspected player's count arrives with their talents, the
+// player's own is the byte the talents packet carried, and the pet's answers 1
+// only when the pet has a talent list at all *and* that list reports groups
+// (which LearnTalent's pet branch indexes against). Zero is therefore a real
+// answer - it is what the client answers before the packet arrives, and the
+// only honest one for a pet, whose talents no packet fills here.
+//
+// This used to infer two from the second list having anything in it, which gets
+// a spec that was bought and never used wrong: a spec with no points spent is
+// still a spec, and the panel draws a tab for it.
 static int lua_GetNumTalentGroups(lua_State* L) {
     auto* gh = getGameHandler(L);
-    // Two only once the second is actually bought: the frame draws a spec tab
-    // per group, and reporting two unconditionally offers one that is not there.
-    int groups = 1;
-    if (gh && lua_toboolean(L, 1)) {
-        // The inspected player's spec count comes with their talents; the
-        // viewer's own says nothing about how many specs the target bought.
-        if (const auto* r = gh->getInspectResult()) {
-            if (r->talentGroups > 0) groups = r->talentGroups;
+    const bool inspect = luaClientSwitchArg(L, 1, false);
+    const bool pet = luaClientSwitchArg(L, 2, false);
+    int groups = 0;
+    if (gh) {
+        if (inspect) {
+            // The target's own count, whatever the viewer's says.
+            if (const auto* r = gh->getInspectResult()) groups = r->talentGroups;
+        } else if (!pet) {
+            groups = gh->getTalentGroupCount();
+        } else if (gh->getPetTalentTab()) {
+            groups = 1;  // a pet has one, when it has a tree at all
         }
-        lua_pushnumber(L, groups);
-        return 1;
     }
-    if (gh && gh->getUnspentTalentPoints(1) > 0) groups = 2;
-    if (gh && !gh->getLearnedTalents(1).empty()) groups = 2;
     lua_pushnumber(L, groups);
     return 1;
 }
 
 // SetActiveTalentGroup(group)
+//
+// The client raises its Usage literal for anything but a number, then casts the
+// spec's spell only when three things hold: the group is not the one already
+// active, its index is below the realm's count of specs, and that index is below
+// two. The count test is the one nothing here did, so a character who never
+// bought the second spec could still cast its spell - and this client casts a
+// real spell (SPELL_EFFECT_TALENT_SPEC_SELECT through Spell.dbc names 63645 and
+// 63644), so the ask went to the realm rather than staying local. The client
+// looks the spell up by name hash and casts that, which is the same verb.
 static int lua_SetActiveTalentGroup(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: SetActiveTalentGroup(groupIndex)");
     auto* gh = getGameHandler(L);
-    const int group = static_cast<int>(luaL_optnumber(L, 1, 1));
-    if (gh && group >= 1 && group <= 2) {
-        gh->switchTalentSpec(static_cast<uint8_t>(group - 1));
-    }
+    if (!gh) return 0;
+    const int group = luaToClientInt(L, 1) - 1;
+    if (group < 0 || group > 1) return 0;
+    if (group >= static_cast<int>(gh->getTalentGroupCount())) return 0;
+    gh->switchTalentSpec(static_cast<uint8_t>(group));
     return 0;
 }
 
-// GetTalentLink(tabIndex, talentIndex, inspect, group) → hyperlink
+// GetTalentLink(tabIndex, talentIndex[, isInspect[, isPet[, groupIndex[, isPreview]]]])
+//   → hyperlink
+//
+// The client resolves the talent out of the tree the two switch arguments pick:
+// The client answers the player's tab list, the pet's, or the inspect target's
+// - and nothing at all for inspect with pet, which is the combination the
+// inspect talent frame is in. Nothing here resolves a pet's trees, so a pet
+// talent answers no link rather than the hunter's talent in the same slot, and
+// an inspect target of another class is resolved out of that class's layout
+// instead of the viewer's.
+//
+// The rank comes from the record of the group the fifth argument names. The
+// same slot is then read a second time, as the switch that chooses
+// between that record's learned rank (+0x1c) and its preview rank (+0x20) -
+// although the Usage line puts isPreview in the sixth slot, and the panel
+// passes both, GetCVarBool("previewTalents") as the sixth. So from the stock
+// panel, which names a group on every call, a copied link carries the preview
+// figure. Read as it is rather than as the Usage line says it should be: the
+// number is what the receiving side shows as the talent's rank, and the figure
+// the sender had on screen is the one that was meant.
 static int lua_GetTalentLink(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const uint32_t id = resolveTalentId(gh, static_cast<int>(luaL_optnumber(L, 1, 0)),
-                                            static_cast<int>(luaL_optnumber(L, 2, 0)));
-    if (!gh || id == 0) { lua_pushnil(L); return 1; }
-    uint32_t rank1 = 0;
-    for (const auto& [talentId, entry] : gh->getAllTalents()) {
-        if (talentId == id) { rank1 = entry.rankSpells[0]; break; }
+    const bool inspect = luaClientSwitchArg(L, 3, false);
+    if (wantsPetTalents(L, 4)) { lua_pushnil(L); return 1; }
+    const int group = talentGroupArg(L, 5, gh);
+    const auto* talent = sideTalentAt(gh, static_cast<int>(luaL_optnumber(L, 1, 0)),
+                                      static_cast<int>(luaL_optnumber(L, 2, 0)), inspect);
+    if (!gh || !talent) { lua_pushnil(L); return 1; }
+    const uint32_t id = talent->talentId;
+    int rank = talentRankFor(gh, inspect, id, group);
+    if (luaClientSwitchArg(L, 5, false) && previewApplies(gh, inspect, group)) {
+        const auto staged = previewPoints().find(id);
+        if (staged != previewPoints().end()) rank += staged->second;
     }
-    std::string name = gh->getSpellName(rank1);
+    std::string name = gh->getSpellName(talent->rankSpells[0]);
     if (name.empty()) name = "Talent";
+    // The index of the rank's spell (the record's +0x1c), -1 without points.
     const std::string link = "|cff4e96f7|Htalent:" + std::to_string(id) + ":" +
-                             std::to_string(gh->getTalentRank(id)) + "|h[" + name +
-                             "]|h|r";
+                             std::to_string(rank - 1) + "|h[" + name + "]|h|r";
     lua_pushstring(L, link.c_str());
     return 1;
 }
 
+// GetActiveTalentGroup(inspect, pet) → the group whose talents are being read
+//
+// The client reads both arguments and answers one of three stored values, all
+// of them pushed one-based: the inspected player's active group, or - for a
+// call that is not inspecting - the pet's, which the expression turns
+// into a plain zero because a pet has one group by definition, or the player's
+// own stored active index. The second argument was dropped here, so a hunter's
+// pet frame asked the player which of *their* specs was live and used that as
+// the pet's talent group.
 static int lua_GetActiveTalentGroup(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (gh && lua_toboolean(L, 1)) {
-        // Which of the target's specs the talents just read belong to. The
-        // inspect frame keeps this as its talentGroup and passes it back into
-        // every other talent call.
+    // Which of the target's specs the talents just read belong to. The
+    // inspect frame keeps this as its talentGroup and passes it back into
+    // every other talent call.
+    if (gh && luaClientSwitchArg(L, 1, false)) {
         const auto* r = gh->getInspectResult();
         lua_pushnumber(L, r ? (r->activeTalentGroup + 1) : 1);
         return 1;
     }
+    if (luaClientSwitchArg(L, 2, false)) { lua_pushnumber(L, 1); return 1; }
     lua_pushnumber(L, gh ? (gh->getActiveTalentSpec() + 1) : 1);
     return 1;
 }
@@ -2458,62 +4201,106 @@ int countRewards(const Container* v) {
 
 /// The quest log entry the panel is showing, or null.
 static const game::GameHandler::QuestLogEntry* selectedLogEntry(game::GameHandler* gh) {
-    if (!gh) return nullptr;
-    // The selected index is a display index - the log is grouped under zone
-    // headers and those are rows too - so it is resolved through the row list
-    // rather than subscripting getQuestLog(). Every reward binding reads the
-    // selected quest through here, so getting it wrong shows one quest's
-    // rewards beside another's text.
-    return questAtRow(gh, gh->getSelectedQuestLogIndex());
+    return gh ? gh->getSelectedQuest() : nullptr;
 }
 
-// GetQuestLogRewardSpell() → texture, name, isTradeskillSpell, isSpellLearned
-//
-// Nil for every quest, and questinfo.lua gates the whole reward-spell row on
-// `if ( GetQuestLogRewardSpell() )` - so a quest that teaches a recipe or hands
-// out a buff showed no sign of it, and the tooltip setter beside it had nothing
-// to describe. The spell is in SMSG_QUEST_QUERY_RESPONSE at the field between
-// two the reward parser already reads.
-//
-// The three flags decide only which line is printed under the icon:
-// REWARD_TRADESKILL_SPELL for a recipe, REWARD_AURA for something not yet
-// known, REWARD_SPELL otherwise.
-static int lua_GetQuestLogRewardSpell(lua_State* L) {
-    auto* gh = getGameHandler(L);
-    if (!gh) return luaReturnNil(L);
-    const auto* q = selectedLogEntry(gh);
-    const uint32_t spellId = q ? q->rewardSpellId : 0u;
-    if (spellId == 0) return luaReturnNil(L);
-    const std::string name = gh->getSpellName(spellId);
-    if (name.empty()) return luaReturnNil(L);
-    std::string icon = gh->getSpellIconPath(spellId);
-    lua_pushstring(L, icon.empty() ? "Interface\\Icons\\INV_Misc_QuestionMark"
-                                   : icon.c_str());
+/// A quest's reward spell, for its log page and its giver's: icon (nil when
+/// none), name, 1 for a trade spell (Attributes 0x20), and 1 when the spell
+/// cast on completion teaches one (effect 36 or 57); four nils with none.
+/// questinfo.lua picks the line over it by the flags.
+static int pushRewardSpell(lua_State* L, game::GameHandler* gh, uint32_t spellId, uint32_t castId) {
+    const std::string name = gh && spellId != 0 ? gh->getSpellName(spellId) : std::string();
+    if (name.empty()) {
+        for (int i = 0; i < 4; ++i) lua_pushnil(L);
+        return 4;
+    }
+    const std::string icon = gh->getSpellIconPath(spellId);
+    if (icon.empty()) lua_pushnil(L); else lua_pushstring(L, icon.c_str());
     lua_pushstring(L, name.c_str());
-    lua_pushboolean(L, gh->isProfessionSpell(spellId) ? 1 : 0);
-    lua_pushboolean(L, gh->getKnownSpells().count(spellId) > 0 ? 1 : 0);
+    const auto& cache = gh->spellNameCacheRef();
+    const auto it = cache.find(spellId);
+    luaPushOneOrNil(L, it != cache.end() && (it->second.attr & 0x20u));
+    bool teaches = false;
+    if (castId) {
+        gh->getSpellName(castId);
+        if (const auto cast = cache.find(castId); cast != cache.end())
+            for (uint32_t e : cast->second.effectIds) teaches = teaches || e == 36 || e == 57;
+    }
+    luaPushOneOrNil(L, teaches);
     return 4;
 }
 
-/// One reward, described the way every reward button reads it.
-template <typename Container>
-static int pushRewardAt(lua_State* L, game::GameHandler* gh,
-                        const Container& list, int index) {
-    if (!gh || index < 1) { return luaReturnNil(L); }
-    int seen = 0;
-    for (const auto& r : list) {
-        if (r.itemId == 0) continue;
-        if (++seen != index) continue;
-        const auto* info = gh->getItemInfo(r.itemId);
-        lua_pushstring(L, info ? info->name.c_str() : "");
-        lua_pushstring(L, gh->getItemIconPath(
-            info && info->displayInfoId ? info->displayInfoId : r.displayInfoId).c_str());
-        lua_pushnumber(L, r.count);
-        lua_pushnumber(L, info ? info->quality : 1);
-        lua_pushboolean(L, 1);
+// GetQuestLogRewardSpell, of the selected quest.
+static int lua_GetQuestLogRewardSpell(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const auto* q = gh ? selectedLogEntry(gh) : nullptr;
+    return pushRewardSpell(L, gh, q ? q->rewardSpellId : 0u, q ? q->rewardSpellCastId : 0u);
+}
+
+/// A title's name for the player, nil for none.
+static int pushRewardTitle(lua_State* L, game::GameHandler* gh, uint32_t titleId) {
+    const std::string name = gh && titleId != 0 ? gh->getFormattedTitleById(titleId) : std::string();
+    if (name.empty()) return luaReturnNil(L);
+    lua_pushstring(L, name.c_str());
+    return 1;
+}
+
+// GetQuestLogRewardTitle, of the selected quest.
+static int lua_GetQuestLogRewardTitle(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const auto* q = gh ? selectedLogEntry(gh) : nullptr;
+    return pushRewardTitle(L, gh, q ? q->rewardTitleId : 0u);
+}
+
+// isUsable, the fifth answer of GetQuestItemInfo, GetQuestLogRewardInfo and
+// GetQuestLogChoiceInfo: whether the player may use the item - level, class,
+// race, the armour or weapon type, skill, spell, reputation. The quest frames
+// tint the icon red where it is false. Usable while the item is not known yet:
+// the client keeps its default of 1 when it has no record of the entry.
+static bool rewardUsable(const game::GameHandler& gh, const game::ItemQueryResponseData* info) {
+    return !info || gh.judgeItemRequirements(*info).usable();
+}
+
+/// GetQuestLogRewardInfo / GetQuestLogChoiceInfo: the selected quest's slot by
+/// its raw place - the index less one, below 4 (rewards, quest record +0x54) or
+/// 6 (choices, +0x74), empty slots counted as places too. An item in the cache:
+/// its name, its icon, the slot's count, its quality (-1 where it is no
+/// equipment, InventoryType +0x28 being 0) and usable as 1 or nil. Anything
+/// else - no quest, a place out of range, an empty slot, an item not in the
+/// cache yet - is nil, nil, 1, 0, nil; the cache's answer for that item raises
+/// QUEST_LOG_UPDATE.
+template <size_t N>
+static int pushLogRewardSlot(lua_State* L, game::GameHandler* gh,
+                             const std::array<game::QuestRewardItem, N>* list) {
+    const long long place = static_cast<long long>(lua_tonumber(L, 1)) - 1;  // The client truncates
+    const game::QuestRewardItem* slot =
+        list && place >= 0 && place < static_cast<long long>(N) ? &(*list)[static_cast<size_t>(place)] : nullptr;
+    const game::ItemQueryResponseData* info = nullptr;
+    if (gh && slot && slot->itemId != 0) {
+        info = gh->getItemInfo(slot->itemId);
+        if (info && !info->valid) info = nullptr;
+        if (!info) {
+            gh->queryItemInfo(slot->itemId, 0);
+            if (auto* quests = gh->getQuestHandler()) quests->awaitLogRewardItem(slot->itemId);
+        }
+    }
+    if (!info) {
+        lua_pushnil(L);
+        lua_pushnil(L);
+        lua_pushnumber(L, 1);
+        lua_pushnumber(L, 0);
+        lua_pushnil(L);
         return 5;
     }
-    return luaReturnNil(L);
+    std::string icon = info->displayInfoId != 0 ? gh->getItemIconPath(info->displayInfoId) : std::string();
+    if (icon.empty() && slot->displayInfoId != 0) icon = gh->getItemIconPath(slot->displayInfoId);
+    if (icon.empty()) icon = "Interface\\Icons\\INV_Misc_QuestionMark";
+    lua_pushstring(L, info->name.c_str());
+    lua_pushstring(L, icon.c_str());
+    lua_pushnumber(L, static_cast<double>(slot->count));
+    lua_pushnumber(L, info->inventoryType == 0 ? -1.0 : static_cast<double>(info->quality));
+    luaPushOneOrNil(L, rewardUsable(*gh, info));
+    return 5;
 }
 
 // GetSuggestedGroupNum() / GetQuestLogGroupNum() → how many players a quest
@@ -2524,22 +4311,17 @@ static int pushRewardAt(lua_State* L, game::GameHandler* gh,
 // draws for the quest giver and the quest log both.
 //
 // The giver's packet carries the number. The log's does not, and zero is what
-// stops the line being drawn at all.
-// GetDailyQuestsCompleted() / GetMaxDailyQuests() → the daily allowance
-//
-// The quest log tests the first against zero before drawing the line at all, so
-// an absent answer is an error rather than a hidden line. Nothing here counts
-// dailies, and zero completed is what keeps the line hidden - which is the same
-// thing the count would do if it were counting and found none.
+// stops the line being drawn at all. GetDailyQuestsCompleted /
+// GetMaxDailyQuests: the quests done today and how many there may be.
 static int lua_GetDailyQuestsCompleted(lua_State* L) {
-    lua_pushnumber(L, 0);
+    auto* gh = getGameHandler(L);
+    const auto* quests = gh ? gh->getQuestHandler() : nullptr;
+    lua_pushnumber(L, quests ? quests->dailyQuestsDone() : 0);
     return 1;
 }
 
-// Twenty-five is the allowance in this era. Only ever shown beside the count
-// above, which stays at zero, so it is a label rather than a limit here.
 static int lua_GetMaxDailyQuests(lua_State* L) {
-    lua_pushnumber(L, 25);
+    lua_pushnumber(L, game::kDailyQuests);
     return 1;
 }
 
@@ -2551,36 +4333,45 @@ static int lua_GetSuggestedGroupNum(lua_State* L) {
 }
 
 static int lua_GetQuestLogGroupNum(lua_State* L) {
-    lua_pushnumber(L, 0);
+    // The selected quest's suggested group.
+    auto* gh = getGameHandler(L);
+    const auto* q = gh ? selectedLogEntry(gh) : nullptr;
+    lua_pushnumber(L, q ? gh->questSuggestedPlayers(q->questId) : 0);
     return 1;
 }
 
+// GetNumQuestLogRewards / GetNumQuestLogChoices: the filled slots before the
+// first empty one, as the Info calls above index them; the choices' six count
+// up to 6. WoWee departure (user decision 2026-11-28): a quest with all four
+// reward slots filled answers 4. The client's rewards loop sets its answer only on
+// reaching an empty slot, so there it answers 0 and the log shows none of the
+// four rewards.
 static int lua_GetNumQuestLogRewards(lua_State* L) {
     const auto* q = selectedLogEntry(getGameHandler(L));
-    lua_pushnumber(L, q ? countRewards(&q->rewardItems) : 0);
+    size_t i = 0;
+    if (q) while (i < q->rewardItems.size() && q->rewardItems[i].itemId != 0) ++i;
+    lua_pushnumber(L, static_cast<double>(i));
     return 1;
 }
 
 static int lua_GetNumQuestLogChoices(lua_State* L) {
     const auto* q = selectedLogEntry(getGameHandler(L));
-    lua_pushnumber(L, q ? countRewards(&q->rewardChoiceItems) : 0);
+    size_t i = 0;
+    if (q) while (i < q->rewardChoiceItems.size() && q->rewardChoiceItems[i].itemId != 0) ++i;
+    lua_pushnumber(L, static_cast<double>(i));
     return 1;
 }
 
 static int lua_GetQuestLogRewardInfo(lua_State* L) {
     auto* gh = getGameHandler(L);
     const auto* q = selectedLogEntry(gh);
-    if (!q) { return luaReturnNil(L); }
-    return pushRewardAt(L, gh, q->rewardItems,
-                        static_cast<int>(luaL_optnumber(L, 1, 0)));
+    return pushLogRewardSlot(L, gh, q ? &q->rewardItems : nullptr);
 }
 
 static int lua_GetQuestLogChoiceInfo(lua_State* L) {
     auto* gh = getGameHandler(L);
     const auto* q = selectedLogEntry(gh);
-    if (!q) { return luaReturnNil(L); }
-    return pushRewardAt(L, gh, q->rewardChoiceItems,
-                        static_cast<int>(luaL_optnumber(L, 1, 0)));
+    return pushLogRewardSlot(L, gh, q ? &q->rewardChoiceItems : nullptr);
 }
 
 // GetQuestLogItemLink(type, index) → a reward of the selected quest, as a link.
@@ -2589,37 +4380,39 @@ static int lua_GetQuestLogChoiceInfo(lua_State* L) {
 // GetQuestLogRewardInfo and GetQuestLogChoiceInfo read. Shift-clicking a
 // reward in the log put nothing in chat before.
 static int lua_GetQuestLogItemLink(lua_State* L) {
+    if (!lua_isstring(L, 1) || !lua_isnumber(L, 2))
+        return luaL_error(L, "Usage: GetQuestLogItemLink(\"type\", index)");
     auto* gh = getGameHandler(L);
     const auto* q = selectedLogEntry(gh);
-    const char* type = luaL_optstring(L, 1, "reward");
-    const int index = static_cast<int>(luaL_optnumber(L, 2, 0));
-    if (!gh || !q || index < 1) { return luaReturnNil(L); }
-
-    // The two lists are fixed arrays of different lengths, so they are walked
-    // by a template rather than bound to one reference.
-    const auto linkAt = [&](const auto& list) -> int {
-        int seen = 0;
-        for (const auto& r : list) {
-            if (r.itemId == 0) continue;
-            if (++seen != index) continue;
-            const auto* info = gh->getItemInfo(r.itemId);
-            const std::string name = info ? info->name : "";
-            if (name.empty()) break;
-            lua_pushstring(L, game::buildItemLink(r.itemId,
-                                                  info ? info->quality : 1u,
-                                                  name).c_str());
-            return 1;
-        }
-        return luaReturnNil(L);
-    };
-    return (std::string(type) == "choice") ? linkAt(q->rewardChoiceItems)
-                                           : linkAt(q->rewardItems);
+    // The type without case ("choice" below 6, "reward" below 4, anything else
+    // nil) and the slot by its raw place, as
+    // GetQuestLogRewardInfo/GetQuestLogChoiceInfo; only an item in the cache
+    // has a link.
+    std::string type = lua_tostring(L, 1);
+    toLowerInPlace(type);
+    const long long place = static_cast<long long>(lua_tonumber(L, 2)) - 1;  // The client truncates
+    if (!gh || !q || type.empty() || place < 0) return luaReturnNil(L);
+    const game::QuestRewardItem* slot = nullptr;
+    if (type == "choice" && place < 6) slot = &q->rewardChoiceItems[static_cast<size_t>(place)];
+    else if (type == "reward" && place < 4) slot = &q->rewardItems[static_cast<size_t>(place)];
+    if (!slot || slot->itemId == 0) return luaReturnNil(L);
+    const auto* info = gh->getItemInfo(slot->itemId);
+    if (!info || !info->valid || info->name.empty()) return luaReturnNil(L);
+    lua_pushstring(L, game::buildItemLink(slot->itemId, info->quality, info->name, gh->getPlayerLevel()).c_str());
+    return 1;
 }
 
 // Nil for the same reason GetQuestSpellLink is: nothing this client parses
 // says a quest gives a spell, so there is no spell to name.
 static int lua_GetQuestLogSpellLink(lua_State* L) {
-    return luaReturnNil(L);
+    // The selected quest's reward spell as a link, nil without one.
+    auto* gh = getGameHandler(L);
+    const auto* q = gh ? selectedLogEntry(gh) : nullptr;
+    if (!q || q->rewardSpellId == 0) return luaReturnNil(L);
+    const std::string& name = gh->getSpellName(q->rewardSpellId);
+    if (name.empty()) return luaReturnNil(L);
+    lua_pushstring(L, game::spellChatLink(q->rewardSpellId, name).c_str());
+    return 1;
 }
 
 // The server sends one field for both, and its sign says which: AzerothCore's
@@ -2627,10 +4420,21 @@ static int lua_GetQuestLogSpellLink(lua_State* L) {
 // it is negative, and the quest query serializer writes that single int32. So a
 // quest that charges the player was answering this with a negative reward, and
 // the reward panel drew a money frame with a negative amount in it.
+//
+// The level cap then raises that amount rather than cutting it, which is the
+// other half of the client's answer: the quest carries a second money amount in
+// the word beside the first, and a player whose level is not below
+// PLAYER_FIELD_MAX_LEVEL is paid that one whenever it is at least as large. A
+// quest that already pays well keeps its amount; one that pays nothing - a grey
+// quest, at the cap - pays the max-level figure. The rule itself is in
+// game/quest_rewards.hpp, beside the XP rule that keys on the same field.
 static int lua_GetQuestLogRewardMoney(lua_State* L) {
-    const auto* q = selectedLogEntry(getGameHandler(L));
-    const int32_t money = q ? q->rewardMoney : 0;
-    lua_pushnumber(L, money > 0 ? money : 0);
+    auto* gh = getGameHandler(L);
+    const auto* q = selectedLogEntry(gh);
+    lua_pushnumber(L, game::questRewardMoney(q ? q->rewardMoney : 0,
+                                             q ? q->rewardMoneyMaxLevel : 0,
+                                             gh ? gh->getPlayerLevel() : 0u,
+                                             gh ? gh->getPlayerMaxLevel() : 0u));
     return 1;
 }
 
@@ -2654,41 +4458,11 @@ static int lua_GetQuestLogRequiredMoney(lua_State* L) {
 
 // --- The quest giver's own dialog ---
 //
-// WoW's quest-giver functions do not name which quest they mean: GetTitleText
-// and the reward accessors serve the dialog and the quest log both, and answer
-// for whichever is in front. A dialog is in front while it is open - the
-// reward panel over the progress panel over the offer, in the order the server
-// walks a player through them - and the log's selection answers otherwise.
+// The quest giver's functions read the quest frame's own buffers, which the
+// packets write and the window's close leaves alone (QuestFrameTexts,
+// QuestFrameRewards); none of them asks which dialog is in front.
 
 namespace {
-
-struct QuestSource {
-    const std::string* title = nullptr;
-    const std::vector<game::QuestRewardItem>* rewards = nullptr;
-    const std::vector<game::QuestRewardItem>* choices = nullptr;
-    uint32_t money = 0;
-    uint32_t xp = 0;
-    uint32_t honor = 0;
-    uint32_t talents = 0;
-    uint32_t arenaPoints = 0;
-};
-
-QuestSource currentQuestSource(game::GameHandler* gh) {
-    QuestSource s;
-    if (!gh) return s;
-    if (gh->isQuestOfferRewardOpen()) {
-        const auto& d = gh->getQuestOfferReward();
-        s = {&d.title, &d.fixedRewards, &d.choiceRewards, d.rewardMoney, d.rewardXp,
-             d.rewardHonor, d.rewardTalents, d.rewardArenaPoints};
-    } else if (gh->isQuestRequestItemsOpen()) {
-        const auto& d = gh->getQuestRequestItems();
-        s.title = &d.title;
-    } else if (gh->isQuestDetailsOpen()) {
-        const auto& d = gh->getQuestDetails();
-        s = {&d.title, &d.rewardItems, &d.rewardChoiceItems, d.rewardMoney, d.rewardXp};
-    }
-    return s;
-}
 
 /// Counts only the filled slots: the server pads a reward list to a fixed
 /// width, and a row drawn for an empty one is a blank button the player can
@@ -2704,70 +4478,87 @@ int pushQuestText(lua_State* L, const std::string* s) {
 
 }  // namespace
 
-// GetTitleText() → the quest's name, whichever panel is showing it
-static int lua_GetTitleText(lua_State* L) {
-    return pushQuestText(L, currentQuestSource(getGameHandler(L)).title);
+// The client builds, the spell shown - the buffer the client wrote, open window
+// or not (QuestFrameRewards).
+uint32_t questFrameRewardSpell(game::GameHandler* gh) {
+    return gh ? gh->questFrameRewards().spell : 0u;
 }
 
-// GetQuestText() → what the quest giver says when offering it
+// GetTitleText/GetQuestText/GetObjectiveText/GetProgressText/GetRewardText: the
+// texts the last quest packets left, whether or not the window is still open
+// (QuestFrameTexts). They answered '' once it closed.
+static int lua_GetTitleText(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    return pushQuestText(L, gh ? &gh->questFrameTexts().title : nullptr);
+}
 static int lua_GetQuestText(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh || !gh->isQuestDetailsOpen()) { lua_pushstring(L, ""); return 1; }
-    return pushQuestText(L, &gh->getQuestDetails().details);
+    return pushQuestText(L, gh ? &gh->questFrameTexts().quest : nullptr);
 }
-
-// GetObjectiveText() → what the quest asks for
 static int lua_GetObjectiveText(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh || !gh->isQuestDetailsOpen()) { lua_pushstring(L, ""); return 1; }
-    return pushQuestText(L, &gh->getQuestDetails().objectives);
+    return pushQuestText(L, gh ? &gh->questFrameTexts().objective : nullptr);
 }
-
-// GetProgressText() → what is said while the quest is still unfinished
 static int lua_GetProgressText(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh || !gh->isQuestRequestItemsOpen()) { lua_pushstring(L, ""); return 1; }
-    return pushQuestText(L, &gh->getQuestRequestItems().completionText);
+    return pushQuestText(L, gh ? &gh->questFrameTexts().progress : nullptr);
 }
-
-// GetRewardText() → what is said on handing it in
 static int lua_GetRewardText(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh || !gh->isQuestOfferRewardOpen()) { lua_pushstring(L, ""); return 1; }
-    return pushQuestText(L, &gh->getQuestOfferReward().rewardText);
+    return pushQuestText(L, gh ? &gh->questFrameTexts().reward : nullptr);
 }
 
-// GetGossipText() → the body of the gossip window
+// GetGossipText → the body of the gossip window. Pushed as it is: its tokens
+// and language were applied when it was written.
 static int lua_GetGossipText(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh || !gh->isGossipWindowOpen()) { lua_pushstring(L, ""); return 1; }
-    return pushQuestText(L, &gh->getNpcText(gh->getCurrentGossip().titleTextId));
-}
-
-// GetRewardMoney() → coin the quest pays out
-static int lua_GetRewardMoney(lua_State* L) {
-    lua_pushnumber(L, currentQuestSource(getGameHandler(L)).money);
+    lua_pushstring(L, gh ? gh->gossipText().c_str() : "");
     return 1;
 }
 
-// GetRewardXP() → experience the quest pays out
+// GetRewardMoney() → coin the quest pays out.
+//
+// Read off the offer packet as one word, and the client's handler splits it by
+// sign: a negative amount is the quest charging the player, and the reward answer
+// is zero (writing the global GetRewardMoney reads back). Unsigned, a quest that
+// charges answered four billion copper.
+static int lua_GetRewardMoney(lua_State* L) {
+    // The global, which outlives the window (QuestFrameRewards).
+    auto* gh = getGameHandler(L);
+    lua_pushnumber(L, gh ? gh->questFrameRewards().rewardMoney : 0u);
+    return 1;
+}
+
+// GetRewardXP() → experience the quest pays out.
+//
+// The packet sends the number the panel shows - none of the quest-log work of
+// looking a row up, damping it and rounding it happens here - but the same level
+// cap still shuts the line off: the client writes its XP global only for a player
+// below PLAYER_FIELD_MAX_LEVEL, and at the cap the global stays zero. The client
+// reads that global (QuestFrameRewards), written with the packet and kept after
+// the window closes.
 static int lua_GetRewardXP(lua_State* L) {
-    lua_pushnumber(L, currentQuestSource(getGameHandler(L)).xp);
+    auto* gh = getGameHandler(L);
+    lua_pushnumber(L, gh ? gh->questFrameRewards().xp : 0u);
     return 1;
 }
 // The offer panel's honour, talents and arena points - the quest-giver twins of
 // GetQuestLogReward*, read from the offer packet (which carries all three after
-// the money and XP) rather than the query. Were hard zero.
+// the money and XP) rather than the query. Were hard zero. The client read
+// globals of the frame that outlive the window (QuestFrameRewards).
 static int lua_GetRewardHonor(lua_State* L) {
-    lua_pushnumber(L, currentQuestSource(getGameHandler(L)).honor);
+    auto* gh = getGameHandler(L);
+    lua_pushnumber(L, gh ? gh->questFrameRewards().honor : 0u);
     return 1;
 }
 static int lua_GetRewardTalents(lua_State* L) {
-    lua_pushnumber(L, currentQuestSource(getGameHandler(L)).talents);
+    auto* gh = getGameHandler(L);
+    lua_pushnumber(L, gh ? gh->questFrameRewards().talents : 0u);
     return 1;
 }
 static int lua_GetRewardArenaPoints(lua_State* L) {
-    lua_pushnumber(L, currentQuestSource(getGameHandler(L)).arenaPoints);
+    auto* gh = getGameHandler(L);
+    lua_pushnumber(L, gh ? gh->questFrameRewards().arenaPoints : 0u);
     return 1;
 }
 
@@ -2775,19 +4566,34 @@ static int lua_GetRewardArenaPoints(lua_State* L) {
 // opposite of the reward and a different field entirely. Some quests ask for
 // money; showing the reward here would tell the player they are being paid
 // when they are being charged.
+//
+// A global the progress packet writes and the details/reward packets write from
+// a negative money word; it outlives the window (QuestFrameRewards). Answered 0
+// unless the progress page was open.
 static int lua_GetQuestMoneyToGet(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh || !gh->isQuestRequestItemsOpen()) { lua_pushnumber(L, 0); return 1; }
-    lua_pushnumber(L, gh->getQuestRequestItems().requiredMoney);
+    lua_pushnumber(L, gh ? gh->questFrameRewards().moneyToGet : 0u);
     return 1;
 }
 
 // IsQuestCompletable() → whether the turn-in button should work
 static int lua_IsQuestCompletable(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const bool ok = gh && gh->isQuestRequestItemsOpen() &&
-                    gh->getQuestRequestItems().isCompletable();
-    lua_pushboolean(L, ok ? 1 : 0);
+    bool ok = gh && gh->isQuestRequestItemsOpen() &&
+              gh->getQuestRequestItems().isCompletable();
+    // And every item asked for is carried in the number asked - an item put in
+    // the bank after the page opened greys the button again.
+    if (ok) {
+        for (const auto& want : gh->getQuestRequestItems().requiredItems) {
+            if (want.itemId == 0) break;
+            uint32_t have = 0;
+            gh->getInventory().forEachCarried([&](const game::ItemDef& d) {
+                if (d.itemId == want.itemId) have += d.stackCount > 0 ? d.stackCount : 1;
+            });
+            if (have < want.count) { ok = false; break; }
+        }
+    }
+    luaPushOneOrNil(L, ok ? 1 : 0);
     return 1;
 }
 
@@ -2795,6 +4601,15 @@ static int lua_IsQuestCompletable(lua_State* L) {
 static int lua_GetQuestReward(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
+    // On the reward page of a quest that offers a choice, the choice
+    // (zero-based; a non-number counts as -1) has to be one of them. A quest
+    // without choices takes any value.
+    if (gh->isQuestOfferRewardOpen()) {
+        const int numChoices = static_cast<int>(countRewards(&gh->getQuestOfferReward().choiceRewards));
+        const int pick = lua_isnumber(L, 1) ? static_cast<int>(lua_tonumber(L, 1)) - 1 : -1;
+        if (numChoices > 0 && (pick < 0 || pick >= numChoices))
+            return luaL_error(L, "Invalid reward choice in GetQuestReward([choice])");
+    }
     // One-based, and zero means the quest offered nothing to choose between.
     const int choice = static_cast<int>(luaL_optnumber(L, 1, 0));
     gh->chooseQuestReward(choice > 0 ? static_cast<uint32_t>(choice - 1) : 0);
@@ -2805,13 +4620,19 @@ static int lua_GetQuestReward(lua_State* L) {
 static int lua_CloseQuest(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
-    // Without announcing. This is QuestFrame telling the client it has closed
-    // - it runs from QuestFrame_OnHide - and answering with QUEST_FINISHED,
-    // which is the event that hides QuestFrame, closes it a second time from
-    // inside its own closing.
-    if (gh->isQuestOfferRewardOpen())       gh->closeQuestOfferReward(false);
-    else if (gh->isQuestRequestItemsOpen()) gh->closeQuestRequestItems(false);
-    else                                    gh->declineQuest(false);
+    // The same as closing the quest page with the quest given: a player's quest page closed
+    // tells the one who shared it (MSG_QUEST_PUSH_RESULT, 3).
+    if (auto* quests = gh->getQuestHandler()) quests->tellQuestSharerDeclined();
+    // T383: the client clears the giver and fires QUEST_FINISHED (event 0x121)
+    // whenever a page was open - which hides QuestFrame; its OnHide calls
+    // CloseQuest again, finds nothing open and does nothing. Called by an addon
+    // or macro, the frame stayed up over a closed page.
+    if (gh->isQuestOfferRewardOpen())       gh->closeQuestOfferReward(true);
+    else if (gh->isQuestRequestItemsOpen()) gh->closeQuestRequestItems(true);
+    else if (gh->isQuestDetailsOpen())      gh->declineQuest(true);
+    // The giver's quest list too (T463): the client stores its giver as every
+    // quest page does.
+    else gh->closeQuestGreeting();
     return 0;
 }
 
@@ -2820,36 +4641,59 @@ static int lua_CloseQuest(lua_State* L) {
 // type is "choice" for the rewards a player picks between and "reward" for the
 // ones always given.
 static int lua_GetQuestItemInfo(lua_State* L) {
+    // The type, compared without case ("reward", "choice", "required"), and a
+    // 1-based index into the frame's seven slots of each list. Any other type,
+    // or an index outside 1..7, is the Lua error. A slot in range always
+    // answers five values: an empty slot (or an item not in the cache) its name
+    // "", the icon of the slot's display (INV_Misc_QuestionMark for none), its
+    // count, quality 0 and usable 1; a cached item its name, quality -1 where
+    // it is no equipment (InventoryType 0, +0x28) and usable by CanUseItem.
+    constexpr const char* kInvalid = "Invalid quest item in GetQuestItemInfo(\"type\", index)";
+    if (!lua_isstring(L, 1) || !lua_isnumber(L, 2)) return luaL_error(L, kInvalid);
     auto* gh = getGameHandler(L);
-    const char* type = luaL_optstring(L, 1, "reward");
-    const int index = static_cast<int>(luaL_optnumber(L, 2, 0));
-    const QuestSource s = currentQuestSource(gh);
-
+    std::string want = lua_tostring(L, 1);
+    toLowerInPlace(want);
+    const double number = lua_tonumber(L, 2);
+    const long long index = std::llround(number) - 1;
+    if (index < 0 || index > 6 || (want != "reward" && want != "choice" && want != "required"))
+        return luaL_error(L, kInvalid);
     // Three lists, not two. "required" is what the *progress* page asks for -
-    // the items a quest wants handed in - and it was falling through to the
-    // reward list, so turning in a quest showed what it would pay rather than
-    // what it wanted.
-    const std::string want(type);
+    // the items a quest wants handed in. All three are the frame's slots,
+    // which outlive the window (QuestFrameRewards).
     const std::vector<game::QuestRewardItem>* list = nullptr;
-    if (want == "choice")        list = s.choices;
-    else if (want == "required") list = gh ? &gh->getQuestRequestItems().requiredItems : nullptr;
-    else                         list = s.rewards;
-    if (!gh || !list || index < 1) { return luaReturnNil(L); }
-
-    int seen = 0;
-    for (const auto& r : *list) {
-        if (r.itemId == 0) continue;
-        if (++seen != index) continue;
-        const auto* info = gh->getItemInfo(r.itemId);
-        lua_pushstring(L, info ? info->name.c_str() : "");
-        lua_pushstring(L, gh->getItemIconPath(
-            info && info->displayInfoId ? info->displayInfoId : r.displayInfoId).c_str());
-        lua_pushnumber(L, r.count);
-        lua_pushnumber(L, info ? info->quality : 1);
-        lua_pushboolean(L, 1);
-        return 5;
+    if (gh) {
+        const auto& f = gh->questFrameRewards();
+        if (want == "choice")        list = &f.choices;
+        else if (want == "required") list = &f.required;
+        else                         list = &f.rewards;
     }
-    return luaReturnNil(L);
+
+    const game::QuestRewardItem* slot = nullptr;
+    if (list) {
+        long long seen = 0;
+        for (const auto& r : *list) {
+            if (r.itemId == 0) continue;
+            if (seen++ == index) { slot = &r; break; }
+        }
+    }
+    const game::ItemQueryResponseData* info = nullptr;
+    if (gh && slot) {
+        info = gh->getItemInfo(slot->itemId);
+        if (info && !info->valid) info = nullptr;
+        if (!info) {
+            gh->queryItemInfo(slot->itemId, 0);
+            if (auto* quests = gh->getQuestHandler()) quests->awaitQuestItem(slot->itemId);
+        }
+    }
+    std::string icon = gh && slot && slot->displayInfoId != 0 ? gh->getItemIconPath(slot->displayInfoId)
+                                                              : std::string();
+    if (icon.empty()) icon = "Interface\\Icons\\INV_Misc_QuestionMark";
+    lua_pushstring(L, info ? info->name.c_str() : "");
+    lua_pushstring(L, icon.c_str());
+    lua_pushnumber(L, slot ? static_cast<double>(slot->count) : 0.0);
+    lua_pushnumber(L, info ? (info->inventoryType == 0 ? -1.0 : static_cast<double>(info->quality)) : 0.0);
+    luaPushOneOrNil(L, !info || !gh || rewardUsable(*gh, info));
+    return 5;
 }
 
 // GetQuestItemLink(type, index) → the reward as a link, for shift-clicking it
@@ -2859,12 +4703,20 @@ static int lua_GetQuestItemInfo(lua_State* L) {
 // pieces. Nil when there is no such reward, which is what the click handler
 // checks before doing anything with it.
 static int lua_GetQuestItemLink(lua_State* L) {
+    if (!lua_isstring(L, 1) || !lua_isnumber(L, 2)) return luaL_error(L, "Usage: GetQuestItemLink(\"type\", index)");
     auto* gh = getGameHandler(L);
     const char* type = luaL_optstring(L, 1, "reward");
     const int index = static_cast<int>(luaL_optnumber(L, 2, 0));
-    const QuestSource s = currentQuestSource(gh);
-
-    const auto* list = (std::string(type) == "choice") ? s.choices : s.rewards;
+    // The same three lists GetQuestItemInfo reads: "required" is the progress
+    // page's - shift-clicking a required item linked nothing.
+    const std::string want(type);
+    const std::vector<game::QuestRewardItem>* list = nullptr;
+    if (gh) {
+        const auto& f = gh->questFrameRewards();
+        if (want == "choice")        list = &f.choices;
+        else if (want == "required") list = &f.required;
+        else                         list = &f.rewards;
+    }
     if (!gh || !list || index < 1) { return luaReturnNil(L); }
 
     int seen = 0;
@@ -2876,21 +4728,35 @@ static int lua_GetQuestItemLink(lua_State* L) {
         if (name.empty()) { return luaReturnNil(L); }
         lua_pushstring(L, game::buildItemLink(r.itemId,
                                               info ? info->quality : 1u,
-                                              name).c_str());
+                                              name, gh->getPlayerLevel()).c_str());
         return 1;
     }
     return luaReturnNil(L);
 }
 
-// GetQuestSpellLink(...) - the spell a quest gives, as a link.
-//
-// Nil, and deliberately: no quest packet this client parses carries a reward
-// spell, so there is nothing to name. The click handler passes whatever it
-// gets to HandleModifiedItemClick, which does nothing with nil - where a
-// made-up link would put a spell in someone's chat that the quest does not
-// give.
+// GetRewardSpell and GetRewardTitle: what the last details or reward packet
+// left, the window open or not (QuestFrameRewards). They answered nil once it
+// closed.
+static int lua_GetQuestRewardSpell(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (!gh) return pushRewardSpell(L, gh, 0, 0);
+    const auto& f = gh->questFrameRewards();
+    return pushRewardSpell(L, gh, f.spell, f.spellCast);
+}
+
+static int lua_GetQuestRewardTitle(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    return pushRewardTitle(L, gh, gh ? gh->questFrameRewards().title : 0u);
+}
+
+// GetQuestSpellLink: that spell as a link, nil without one.
 static int lua_GetQuestSpellLink(lua_State* L) {
-    return luaReturnNil(L);
+    auto* gh = getGameHandler(L);
+    const uint32_t spell = gh ? gh->questFrameRewards().spell : 0u;
+    const std::string name = gh && spell != 0 ? gh->getSpellName(spell) : std::string();
+    if (name.empty()) return luaReturnNil(L);
+    lua_pushstring(L, game::spellChatLink(spell, name).c_str());
+    return 1;
 }
 
 void registerQuestLuaAPI(lua_State* L) {
@@ -2898,22 +4764,16 @@ void registerQuestLuaAPI(lua_State* L) {
                 {"GetNumQuestLogEntries",   lua_GetNumQuestLogEntries},
                 // Whether a quest has been finished, ever.
                 //
-                // The client asks the server for this list on entering the
-                // world - CMSG_QUERY_QUESTS_COMPLETED - parses the reply into
-                // completedQuests_ and keeps it there. Nothing could read it:
-                // the two names that ask, which every quest addon uses and
-                // which is how a quest giver knows to grey an offer out, were
-                // not bound at all.
-                {"IsQuestFlaggedCompleted", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            lua_pushboolean(L, (gh && id && gh->isQuestCompleted(id)) ? 1 : 0);
-            return 1;
-        }},
+                // QueryQuestsCompleted asks the server; the answer replaces the
+                // list and says QUEST_QUERY_COMPLETE. Nothing else asks, so
+                // until then the list is empty.
+                //
                 // GetQuestsCompleted([table]) - the whole set at once, keyed by
-                // quest id, which is the shape the caller indexes. Fills the
-                // table it is given, as WoW does, so a caller reusing one does
-                // not allocate per call.
+                // quest id. Fills the table it is given, else a new one.
+                {"QueryQuestsCompleted", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->queryQuestsCompleted();
+            return 0;
+        }},
                 {"GetQuestsCompleted", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!lua_istable(L, 1)) lua_newtable(L);
@@ -2935,7 +4795,7 @@ void registerQuestLuaAPI(lua_State* L) {
                 {"GetQuestLogRewardSpell",  lua_GetQuestLogRewardSpell},
                 {"GetRewardSpell",          lua_GetQuestRewardSpell},
                 {"GetRewardTitle",          lua_GetQuestRewardTitle},
-                {"GetQuestLogRewardTitle",  lua_GetQuestRewardTitle},
+                {"GetQuestLogRewardTitle",  lua_GetQuestLogRewardTitle},
                 {"ProcessQuestLogRewardFactions", lua_ProcessQuestLogRewardFactions},
                 {"GetNumQuestLogRewardFactions",  lua_GetNumQuestLogRewardFactions},
                 {"GetQuestLogRewardFactionInfo",  lua_GetQuestLogRewardFactionInfo},
@@ -2944,7 +4804,6 @@ void registerQuestLuaAPI(lua_State* L) {
                 {"SortQuestWatches",        lua_SortQuestWatches},
                 {"ShiftQuestWatches",       lua_ShiftQuestWatches},
                 {"GetQuestSortIndex",       lua_GetQuestSortIndex},
-                {"IsQuestLogSpecialItemInRange", lua_IsQuestLogSpecialItemInRange},
                 {"UseQuestLogSpecialItem",  lua_UseQuestLogSpecialItem},
                 {"GetQuestLogSpecialItemCooldown", lua_GetQuestLogSpecialItemCooldown},
                 {"GetQuestTimers",          lua_GetQuestTimers},
@@ -2960,45 +4819,32 @@ void registerQuestLuaAPI(lua_State* L) {
                 // answer and is what leaves the counter hidden, rather than
                 // claiming a number nobody can stand behind.
                 {"IsUnitOnQuest", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1) || !lua_isstring(L, 2))
+                return luaL_error(L, "Usage: IsUnitOnQuest(index, \"unit\")");
+            // The row's quest, looked for in the unit's own 25 quest log
+            // slots (PLAYER_QUEST_LOG, five words each) - the player's, or a
+            // party member's, whose slots the server sends to the group.
             auto* gh = getGameHandler(L);
-            const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const char* uid = luaL_optstring(L, 2, "player");
-            std::string u(uid);
+            const int index = static_cast<int>(std::lround(lua_tonumber(L, 1)));
+            std::string u(lua_tostring(L, 2));
             for (char& c : u) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (!gh || u != "player" || index < 1) { lua_pushboolean(L, 0); return 1; }
-            lua_pushboolean(L, questAtRow(gh, index) != nullptr ? 1 : 0);
+            const auto* q = gh ? questAtRow(gh, index) : nullptr;
+            const uint64_t guid = (gh && q) ? resolveUnitGuid(gh, u) : 0;
+            const auto unit = guid ? gh->getEntityManager().getEntity(guid) : nullptr;
+            const uint16_t base = game::fieldIndex(game::UF::PLAYER_QUEST_LOG_START);
+            bool on = false;
+            if (unit && unit->getType() == game::ObjectType::PLAYER && base != 0xFFFF) {
+                for (uint16_t slot = 0; slot < 25 && !on; ++slot)
+                    on = unit->getField(static_cast<uint16_t>(base + slot * 5)) == q->questId;
+            }
+            luaPushOneOrNil(L, on);
             return 1;
         }},
                 {"GetQuestLogQuestText",    lua_GetQuestLogQuestText},
-                // GetQuestLogCompletionText(index) → what to do now it is done.
-                //
-                // An empty string rather than nothing when there is none,
-                // because the world map hovers a finished quest's pin and
-                // writes AddLine("- "..GetQuestLogCompletionText(i)) without
-                // checking. Concatenating nil raises, so the pin would have
-                // taken the map down; an empty string draws a bare dash.
-                //
-                // The world map's quest list puts this straight into the row's
-                // objectives line for any quest that is complete, so answering
-                // "" left the row blank where "Return to Marshal Dughan"
-                // belongs. It is the fifth string in SMSG_QUEST_QUERY_RESPONSE
-                // and was being walked past.
-                //
-                // A quest whose server sent no such line falls back to its own
-                // objectives sentence rather than to nothing. Both callers put
-                // this string on screen unconditionally - the tracker as the
-                // one line under a completed quest's title, the world map in
-                // the pin's tooltip - so an empty answer is a bare dash where a
-                // sentence belongs, which is what completed quests in the
-                // tracker looked like.
-                //
-                // The objectives sentence and not a phrase of this client's
-                // own: "Bring Mor'Ladim's Skull to Sven Yorgen." says where to
-                // take it, which is what this line is for, and it is the
-                // server's own words. A stand-in reading "Quest completed" was
-                // tried and is wrong - the tracker draws this line for any
-                // quest with nothing countable in it, complete or not, so that
-                // phrase announced completion on quests that were still open.
+                // GetQuestLogCompletionText(index) → what to do now it is done
+                // (quest_text.hpp): nothing without the quest, else always a
+                // string - the world map hovers a finished quest's pin and
+                // concatenates it unchecked.
                 {"GetQuestLogCompletionText", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const game::GameHandler::QuestLogEntry* q = nullptr;
@@ -3007,33 +4853,9 @@ void registerQuestLuaAPI(lua_State* L) {
             } else {
                 q = selectedLogEntry(gh);
             }
-            if (!q) { lua_pushstring(L, ""); return 1; }
-            if (!q->completionText.empty()) {
-                lua_pushstring(L, q->completionText.c_str());
-                return 1;
-            }
-            // Only where the interface actually draws this line: a quest the
-            // server has called complete, or one with nothing countable in it,
-            // which the tracker treats as complete itself. Anything else keeps
-            // the empty answer the API promises.
-            const int objectives = game::questObjectiveCount(*q);
-            const bool drawnAsComplete = q->complete || objectives == 0;
-            if (!drawnAsComplete) { lua_pushstring(L, ""); return 1; }
-
-            // Said once per quest that lands here, because two different
-            // things put a quest in this branch and only the log can tell them
-            // apart: the server calling it complete, or this client having no
-            // countable objective for it - which the tracker then reads as
-            // complete on its own, marker and all, whether or not it is.
-            static std::set<uint32_t> announced;
-            if (announced.insert(q->questId).second) {
-                LOG_WARNING("Quest ", q->questId, " (", q->title, ") is drawn as "
-                            "complete with no completed line of its own: complete=",
-                            q->complete, " objectives=", objectives,
-                            " - falling back to its objectives text, '",
-                            q->objectives, "'");
-            }
-            lua_pushstring(L, q->objectives.c_str());
+            if (!q) return 0;   // No quest, nothing
+            lua_pushstring(L, forPlayer(L, game::questCompletionText(
+                q->questFlags, q->completionText, q->objectives)).c_str());
             return 1;
         }},
                 // The words on a book or a plaque, which this client parses out
@@ -3050,15 +4872,11 @@ void registerQuestLuaAPI(lua_State* L) {
             auto* gh = getGameHandler(L);
             if (!gh) { lua_pushstring(L, ""); return 1; }
             // Two things arrive on this frame and they come by different
-            // opcodes: a letter's body, which is one page, and a book, which
-            // chains through nextPageId and is collected whole before anyone
-            // reads it. A book wins while one is open, because a letter cannot
-            // be open at the same time.
-            const auto& pages = gh->getBookPages();
-            if (!pages.empty()) {
-                const size_t page = static_cast<size_t>(bookPage());
-                lua_pushstring(L, page < pages.size() ? pages[page].text.c_str()
-                                                      : pages.back().text.c_str());
+            // opcodes: a letter's body, which is one page, and a book, whose
+            // pages are asked for as they are turned to. A book wins while one
+            // is open, because a letter cannot be open at the same time.
+            if (gh->book().isOpen()) {
+                lua_pushstring(L, gh->bookPageShown().c_str());
                 return 1;
             }
             lua_pushstring(L, gh->getItemText().c_str());
@@ -3078,11 +4896,69 @@ void registerQuestLuaAPI(lua_State* L) {
             lua_pushstring(L, title.c_str());
             return 1;
         }},
-                // A page really has no author on this wire -
-                // SMSG_ITEM_TEXT_QUERY_RESPONSE is an id and the words - and
-                // the frame drops the "from" line on a nil, which is honest
-                // where an invented name would not be.
-                {"ItemTextGetCreator",  [](lua_State* L) -> int { return luaReturnNil(L); }},
+                // Nil is still the answer for a page this client cannot name an
+                // author for, and the frame drops the "from" line on a nil - which
+                // is honest where an invented name would not be. What *was* not
+                // honest is the reason this used to carry ("a page has no author on
+                // this wire, SMSG_ITEM_TEXT_QUERY_RESPONSE is an id and the words").
+                // True of that response, wrong as an answer: the client never reads
+                // the page-text reply here. It starts from the same pair of globals
+                // the material binding reads - the guid of whatever the page was
+                // opened from - and asks the object manager for it *as a different
+                // type* than that one does (2 against 1). It then
+                // reads a record hanging off the object at +0xd4, refuses when that
+                // record's +0x10/+0x14 are both zero, and hands the pair to the
+                // name cache with a callback - which answers the record's payload
+                // at +0x20, and the binding pushes that as a string.
+                //
+                // That cache is not the item query cache the material path goes
+                // through: these records keep their loaded flag at +0x178 and their
+                // key pair at +0x170/+0x174, and a miss queues a query that is an
+                // opcode plus that pair - plus a second pair when the cache's +0x44
+                // byte is set. So the author is looked up *by guid*, in a cache
+                // whose payload is a name. The callback only repaints: it compares
+                // the guid it was queued with against the page still on screen and
+                // refreshes it, and the unit-record callback is the same repaint
+                // from the other side, fired when a unit's record lands. Which
+                // value feeds that key pair is the open half - +0x10 may be the
+                // cache and +0x14 the id, or the two may be the guid pair itself.
+                //
+                // The piece that was missing is upstream of the binding: nothing
+                // read ITEM_FIELD_CREATOR, the guid an item's own update block
+                // carries (10 and 11 in the WotLK layout, low dword first), and the
+                // only creator guids kept anywhere were the trade window's rows.
+                // That field is read now and kept beside the entry, and the page's
+                // subject has been kept as a guid all along - setBookObject is this
+                // window's pair of globals.
+                //
+                // What that guid *names* is the half that cannot be settled here,
+                // and the client has its own packet for it: its cache queries a
+                // guid pair, so the author is looked up by the realm, which has the
+                // name in its own tables long after the creature that wrote the
+                // letter went away. The only names in this client's opcode table
+                // that fit that shape are CMSG_ITEM_NAME_QUERY and its response
+                // (0x2C4/0x2C5), which nothing here sends - an inference, not a
+                // read, since the client carries no opcode names to compare against.
+                //
+                // So this answers from what is already known: the name held for that
+                // guid, a cached player name or a unit standing in view, and for a
+                // player guid still unknown it asks the name query it already sends
+                // for an unresolved chat sender. A creature out of sight stays nil,
+                // and the frame drops the "from" line - which is the same answer a
+                // page with no creator at all gets.
+                {"ItemTextGetCreator", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (!gh) return luaReturnNil(L);
+            const uint64_t creator = gh->getItemCreatorByGuid(gh->getBookObject());
+            if (creator == 0) return luaReturnNil(L);
+            const std::string& name = gh->lookupName(creator);
+            if (name.empty()) {
+                if (game::vehicle::isPlayerGuid(creator)) gh->queryPlayerName(creator);
+                return luaReturnNil(L);
+            }
+            lua_pushstring(L, name.c_str());
+            return 1;
+        }},
                 // The material is carried, and the claim that it was not stood
                 // beside the line discarding it: the item query's four
                 // post-description words are PageText, LanguageID,
@@ -3104,48 +4980,32 @@ void registerQuestLuaAPI(lua_State* L) {
             lua_pushstring(L, name.c_str());
             return 1;
         }},
-                // A letter is one page and its buttons stay hidden. A book is
-                // as many as its chain has, all of them already fetched, so
-                // turning one is a move through what is in hand rather than a
-                // request - and the frame redraws on ITEM_TEXT_READY, which is
-                // what makes the move visible.
+                // A letter is one page and its buttons stay hidden.
                 {"ItemTextGetPage", [](lua_State* L) -> int {
-            lua_pushnumber(L, bookPage() + 1);
+            auto* gh = getGameHandler(L);
+            lua_pushnumber(L, gh ? static_cast<double>(gh->book().page() + 1) : 1.0);
             return 1;
         }},
                 {"ItemTextHasNextPage", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const size_t pages = gh ? gh->getBookPages().size() : 0;
-            lua_pushboolean(L, static_cast<size_t>(bookPage() + 1) < pages ? 1 : 0);
+            luaPushOneOrNil(L, gh && gh->book().hasNext() ? 1 : 0);
             return 1;
         }},
                 {"ItemTextPrevPage", [](lua_State* L) -> int {
-            if (bookPage() > 0) { --bookPage(); fireItemTextReady(L); }
+            if (auto* gh = getGameHandler(L)) gh->turnBookPage(false);
             return 0;
         }},
                 {"ItemTextNextPage", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const size_t pages = gh ? gh->getBookPages().size() : 0;
-            if (static_cast<size_t>(bookPage() + 1) < pages) {
-                ++bookPage();
-                fireItemTextReady(L);
-            }
+            if (auto* gh = getGameHandler(L)) gh->turnBookPage(true);
             return 0;
         }},
                 // Closing is a state change this client owns, and the frame
                 // calls it on hide as well as from its close button.
                 {"CloseItemText", [](lua_State* L) -> int {
-            if (auto* gh = getGameHandler(L)) {
-                gh->closeItemText();
-                // The pages go with the book, and so does the place in it -
-                // left behind, the next book opens at whatever page the last
-                // one was left on and shows nothing until it is paged back.
-                gh->clearBook();
-            }
-            bookPage() = 0;
+            // GameHandler::closeItemText closes the page.
+            if (auto* gh = getGameHandler(L)) gh->closeItemText();
             return 0;
         }},
-                {"IsQuestComplete",         lua_IsQuestComplete},
                 {"SelectQuestLogEntry",     lua_SelectQuestLogEntry},
                 {"GetQuestLogSelection",    lua_GetQuestLogSelection},
                 {"GetQuestLogPushable",     lua_GetQuestLogPushable},
@@ -3162,7 +5022,12 @@ void registerQuestLuaAPI(lua_State* L) {
                 {"QuestPOIGetQuestIDByVisibleIndex", lua_QuestPOIGetQuestIDByVisibleIndex},
                 {"QuestPOIGetIconInfo",     lua_QuestPOIGetIconInfo},
                 {"QuestPOIUpdateIcons",     lua_QuestPOIUpdateIcons},
+                {"QuestPOIGetQuestIDByIndex", lua_QuestPOIGetQuestIDByIndex},
+                {"SetPOIIconOverlapDistance", lua_SetPOIIconOverlapDistance},
+                {"SetPOIIconOverlapPushDistance", lua_SetPOIIconOverlapPushDistance},
                 {"GetQuestPOILeaderBoard",  lua_GetQuestPOILeaderBoard},
+                {"GetNumQuestItemDrops",    lua_GetNumQuestItemDrops},
+                {"GetQuestLogItemDrop",     lua_GetQuestLogItemDrop},
                 {"ExpandQuestHeader",       lua_ExpandQuestHeader},
                 {"CollapseQuestHeader",     lua_CollapseQuestHeader},
                 {"GetQuestLogSpecialItemInfo", lua_GetQuestLogSpecialItemInfo},
@@ -3172,6 +5037,27 @@ void registerQuestLuaAPI(lua_State* L) {
                 {"GetNumStableSlots",      lua_GetNumStableSlots},
                 {"GetSelectedStablePet",   lua_GetSelectedStablePet},
                 {"ClickStablePet",         lua_ClickStablePet},
+                // StablePet: the pet that is out into the stable master's first
+                // free slot.
+                {"StablePet", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->stablePet();
+            return 0;
+        }},
+                // UnstablePet(index): the index-th pet of the stable list out,
+                // while no pet is - CMSG_UNSTABLE_PET with the stable master
+                // and that pet's number.
+                {"UnstablePet", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: UnstablePet(index)");
+            auto* gh = getGameHandler(L);
+            // The player's UNIT_FIELD_CHARM, else its SUMMON, empty.
+            if (!gh || !gh->getEntityManager().getEntity(gh->getPlayerGuid()) || gh->petUnitGuid() != 0)
+                return 0;
+            const auto& pets = gh->getStabledPets();
+            const int64_t index = std::llround(lua_tonumber(L, 1)) - 1;
+            if (index < 0 || index >= static_cast<int64_t>(pets.size())) return 0;
+            gh->unstablePet(pets[static_cast<size_t>(index)].petNumber);
+            return 0;
+        }},
                 {"GetPetIcon",             lua_GetPetIcon},
                 {"GetPetTalentTree",       lua_GetPetTalentTree},
                 {"GetPetFoodTypes",        lua_GetPetFoodTypes},
@@ -3182,14 +5068,61 @@ void registerQuestLuaAPI(lua_State* L) {
                 {"IsAtStableMaster",       lua_IsAtStableMaster},
                 {"GetNextStableSlotCost",  lua_GetNextStableSlotCost},
                 {"GetSkillLineInfo",        lua_GetSkillLineInfo},
-                // Opening and closing a heading. The index is a position in
-                // the drawn rows, and a click on a skill row rather than a
-                // heading is ignored rather than refused - the tab calls these
-                // from the row label template whatever the row turns out to be.
+                // AbandonSkill(index): CMSG_UNLEARN_SKILL for the skill on that
+                // row of the skills window - the row index UNLEARN_SKILL's
+                // popup carries, as GetSkillLineInfo numbers it.
+                {"GetSelectedSkill", [](lua_State* L) -> int {
+            lua_pushnumber(L, selectedSkill().index(skillRows(getGameHandler(L)), skillRowKey));
+            return 1;
+        }},
+                {"SetSelectedSkill", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetSelectedSkill(index)");
+            selectedSkill().select(skillRows(getGameHandler(L)), luaToClientInt(L, 1), skillRowKey);
+            return 0;
+        }},
+                {"AbandonSkill", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: AbandonSkill(index)");
+            auto* gh = getGameHandler(L);
+            const int index = static_cast<int>(std::lround(lua_tonumber(L, 1)));
+            const auto rows = gh ? skillRows(gh) : std::vector<SkillRow>{};
+            if (index >= 1 && index <= static_cast<int>(rows.size()))
+                gh->unlearnSkill(rows[static_cast<size_t>(index) - 1].skillId);
+            return 0;
+        }},
+                {"AddSkillUp", [](lua_State* L) -> int {
+            return lua_SkillRowVerb<&game::GameHandler::addSkillUp>(L, "Usage: AddSkillUp(index)");
+        }},
+                {"RemoveSkillUp", [](lua_State* L) -> int {
+            return lua_SkillRowVerb<&game::GameHandler::removeSkillUp>(L, "Usage: RemoveSkillUp(index)");
+        }},
+                {"BuySkillTier", [](lua_State* L) -> int {
+            return lua_SkillRowVerb<&game::GameHandler::buySkillTier>(L, "Usage: BuySkillTier(index)");
+        }},
+                // AcceptSkillUps and CancelSkillUps.
+                {"AcceptSkillUps", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->acceptSkillUps();
+            return 0;
+        }},
+                {"CancelSkillUps", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->cancelSkillUps();
+            return 0;
+        }},
+                // GetAdjustedSkillPoints: the points less those the pending
+                // skill-ups spend.
+                {"GetAdjustedSkillPoints", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            lua_pushnumber(L, gh ? gh->getAdjustedSkillPoints() : 0);
+            return 1;
+        }},
+                // Opening and closing a heading (header_fold.hpp).
                 {"ExpandSkillHeader",   [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: ExpandSkillHeader(index)");
             return skillHeaderSetCollapsed(L, false);
         }},
                 {"CollapseSkillHeader", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: CollapseSkillHeader(index)");
             return skillHeaderSetCollapsed(L, true);
         }},
                 {"GetNumTalentTabs",        lua_GetNumTalentTabs},
@@ -3198,6 +5131,8 @@ void registerQuestLuaAPI(lua_State* L) {
                 {"GetTalentInfo",           lua_GetTalentInfo},
                 {"GetTalentPrereqs",        lua_GetTalentPrereqs},
                 {"AddPreviewTalentPoints",  lua_AddPreviewTalentPoints},
+                {"GetPreviewTalentPointsSpent", lua_GetPreviewTalentPointsSpent},
+                {"ResetPreviewTalentPoints", lua_ResetPreviewTalentPoints},
                 {"GetGroupPreviewTalentPointsSpent", lua_GetGroupPreviewTalentPointsSpent},
                 {"ResetGroupPreviewTalentPoints",    lua_ResetGroupPreviewTalentPoints},
                 {"LearnPreviewTalents",     lua_LearnPreviewTalents},
@@ -3214,9 +5149,9 @@ void registerQuestLuaAPI(lua_State* L) {
         }},
                 {"DeclineQuest", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            // Announcing: the button was pressed, and the frame has not hidden
-            // itself yet. QUEST_FINISHED is what hides it.
-            if (gh) gh->declineQuest(true);
+            // Back to the giver's list: QUEST_FINISHED, which hides the frame,
+            // comes with that, or at once where there is none.
+            if (gh) gh->leaveQuestPage();
             return 0;
         }},
                 // The other party member's quest, not the one on the table.
@@ -3247,18 +5182,17 @@ void registerQuestLuaAPI(lua_State* L) {
             return 0;
         }},
                 {"GetAbandonQuestName", [](lua_State* L) -> int {
+            // The quest cache's record of the quest set to
+            // abandon, its title (+0xb4) as it is
+            // - so it still answers once the quest has left the log. No
+            // record (none set, or never answered): nil.
             auto* gh = getGameHandler(L);
             const uint32_t id = pendingAbandonQuest();
-            if (gh && id != 0) {
-                for (const auto& q : gh->getQuestLog()) {
-                    if (q.questId == id) {
-                        lua_pushstring(L, forPlayer(L, q.title).c_str());
-                        return 1;
-                    }
-                }
+            if (const auto* record = gh && id != 0 ? gh->questCacheRecord(id) : nullptr) {
+                lua_pushstring(L, record->title.c_str());
+                return 1;
             }
-            lua_pushstring(L, "");
-            return 1;
+            return luaReturnNil(L);
         }},
                 // What is destroyed along with the quest. Nothing here knows
                 // which items a quest would take back, and an invented list
@@ -3294,42 +5228,23 @@ void registerQuestLuaAPI(lua_State* L) {
                 {"AbandonQuest", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
-            const uint32_t questId = lua_isnoneornil(L, 1)
-                ? pendingAbandonQuest()
-                : static_cast<uint32_t>(luaL_checknumber(L, 1));
+            // The quest SetAbandonQuest set and no argument; it stays set.
+            const uint32_t questId = pendingAbandonQuest();
             if (questId != 0) gh->abandonQuest(questId);
-            pendingAbandonQuest() = 0;
             return 0;
         }},
-                // Both of these answer for the quest giver's dialog while one
-                // is open and for the log's selection otherwise, which is the
-                // same rule the text accessors follow.
+                // The quest frame's slots, counted to the first empty one of
+                // six (QuestFrameRewards) - kept after the window closes, never
+                // the quest log's (that is GetNumQuestLogRewards). Answered the
+                // log's selection once no quest page was open.
                 {"GetNumQuestRewards", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (!gh) { return luaReturnZero(L); }
-            if (const auto* v = currentQuestSource(gh).rewards) {
-                lua_pushnumber(L, countRewards(v));
-                return 1;
-            }
-            int idx = gh->getSelectedQuestLogIndex();
-            if (idx < 1) { return luaReturnZero(L); }
-            const auto& ql = gh->getQuestLog();
-            if (idx > static_cast<int>(ql.size())) { return luaReturnZero(L); }
-            lua_pushnumber(L, countRewards(&ql[idx-1].rewardItems));
+            lua_pushnumber(L, gh ? static_cast<double>(gh->questFrameRewards().rewards.size()) : 0.0);
             return 1;
         }},
                 {"GetNumQuestChoices", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (!gh) { return luaReturnZero(L); }
-            if (const auto* v = currentQuestSource(gh).choices) {
-                lua_pushnumber(L, countRewards(v));
-                return 1;
-            }
-            int idx = gh->getSelectedQuestLogIndex();
-            if (idx < 1) { return luaReturnZero(L); }
-            const auto& ql = gh->getQuestLog();
-            if (idx > static_cast<int>(ql.size())) { return luaReturnZero(L); }
-            lua_pushnumber(L, countRewards(&ql[idx-1].rewardChoiceItems));
+            lua_pushnumber(L, gh ? static_cast<double>(gh->questFrameRewards().choices.size()) : 0.0);
             return 1;
         }},
                 {"GetSuggestedGroupNum", lua_GetSuggestedGroupNum},
@@ -3354,15 +5269,12 @@ void registerQuestLuaAPI(lua_State* L) {
                 // How many items a quest wants handed in.
                 // QuestFrameProgressItems_Update reads it straight into
                 // `numRequiredItems > 0`, and comparing nil against a number
-                // raises - so opening the progress page of any quest that
-                // takes items took the page down.
+                // raises - so opening the progress page of any quest that takes
+                // items took the page down. the frame's required slots
+                // (QuestFrameRewards).
                 {"GetNumQuestItems", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (!gh) { lua_pushnumber(L, 0); return 1; }
-            const auto& req = gh->getQuestRequestItems().requiredItems;
-            int n = 0;
-            for (const auto& r : req) if (r.itemId != 0) ++n;
-            lua_pushnumber(L, n);
+            lua_pushnumber(L, gh ? static_cast<double>(gh->questFrameRewards().required.size()) : 0.0);
             return 1;
         }},
                 // The parchment behind the quest text, and nil is right for a
@@ -3376,13 +5288,94 @@ void registerQuestLuaAPI(lua_State* L) {
                 // files because it is the frame's own art. The same set backs
                 // ItemTextGetMaterial, which does answer.
                 //
-                // What is missing is a source, not a texture. A book's material
-                // is on the item or the game object that opened it;
-                // SMSG_QUESTGIVER_QUEST_DETAILS carries no such field, and the
-                // quest giver's own is not the quest's. Answering from the
-                // giver would be a guess dressed as data, and the caller's
-                // substitution of Parchment is what nearly every quest wants.
-                {"GetQuestBackgroundMaterial", [](lua_State* L) -> int { return luaReturnNil(L); }},
+                // What is missing is a source, not a texture - and the source is
+                // not on the quest at all. The client's binding and
+                // ItemTextGetMaterial's (confirmed by its entry in the binding
+                // table) are the same twenty-odd lines in the quest frame and
+                // the item text frame, and they start
+                // from a guid: each window keeps its subject as a pair of globals
+                // naming *whatever opened it*, and the client turns that guid into
+                // an object of the type its third argument names - which is why the
+                // same globals get cast as two different types in two different
+                // bindings. Two outside readers say the pair is a guid and not a
+                // pointer: the client compares the page window's against a unit's
+                // guid to decide whether the page on screen should be redrawn, and
+                // the client writes the quest window's from the guid a packet
+                // starts with, through the record-cache machinery that re-enters
+                // when the record lands.
+                //
+                // So the "flag word" at record +8 is OBJECT_FIELD_TYPE and the id
+                // at record +0xc is OBJECT_FIELD_ENTRY, and the two bits tested are
+                // the client's own object-kind bits: 0x2 for an item, 0x20 for a
+                // game object.
+                //
+                // Bit 1 is the item path, and it is the one ItemTextGetMaterial
+                // answers with: the entry is resolved through the item query cache
+                // and one word of the record's payload (+0x188) is the page
+                // material - the same word this file already reads off the item
+                // query and keeps.
+                //
+                // Bit 5 is a game object, and it reads no item: the client answers a
+                // material id off the object itself - a byte at *(obj + 0xd0) + 0x2d
+                // picks one of 36 lists and asks where the number 17 sits in it, and
+                // the answer is **(obj + 0x1a4) + 0x14 + index*4. A page opened from
+                // a tablet or a board asks the object it came from what it is
+                // written on; which word of that object's own record holds it is
+                // still open.
+                //
+                // Either id then goes through one lookup, and the shape of it
+                // says what the table is: 0 < v, min <= v <= max, then a *row
+                // pointer* and the name at row + 4. PageTextMaterial.dbc - seven
+                // rows of two fields, id and
+                // name, ids 1..7 - reached through an array of row pointers
+                // rather than by record stride, with the bounds written in as
+                // the load ran.
+                //
+                // The window's subject guid is the one every quest frame
+                // packet writes and only leaving the world clears
+                // (QuestFrameTexts::giver) - so a reward page opened straight
+                // from a board names the board, not the last details' giver. The
+                // client's bit test says it expects that guid to be able to name
+                // an item or a game object, which is the shape a quest opened
+                // from one has: a bounty hunt posted on a board, a quest started
+                // by a letter. The kind test is reproduced off what is known here
+                // rather than off the field word - the guid naming one of the
+                // client's own items, or naming a game object entity - and each
+                // branch then answers from a record already kept: the item
+                // query's page material, or the two words of a game object
+                // template that the reading window already reads off the same
+                // tablet. Reproducing the client's own object arithmetic - that
+                // list-indexed word at **(obj + 0x1a4) + 0x14 - would risk the
+                // two windows naming different backings for one board, which is
+                // the disagreement the interface would show.
+                //
+                // An id outside PageTextMaterial.dbc's seven rows answers nothing,
+                // as the client's bounds test answers nothing: the caller
+                // substitutes row 1, Parchment, and QuestFrame_GetMaterial draws
+                // the frame's own art for it.
+                {"GetQuestBackgroundMaterial", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (!gh) return luaReturnNil(L);
+            const uint64_t subject = gh->questFrameTexts().giver;
+            uint32_t material = 0;
+            if (const uint32_t entry = gh->getItemIdByGuid(subject); entry != 0) {
+                const auto* info = gh->getItemInfo(entry);
+                material = info ? info->pageMaterial : 0u;
+            } else if (auto entity = gh->getEntityManager().getEntity(subject);
+                       entity && entity->getType() == game::ObjectType::GAMEOBJECT) {
+                const auto* go = gh->getCachedGameObjectInfo(
+                    std::static_pointer_cast<game::GameObject>(entity)->getEntry());
+                // The template word the client names as field 0x11 for the type
+                // - a quest giver's (type 2, a bounty board) data[2], a text's
+                // (9) data[2], a goober's (10) data[9]; no other type has one.
+                if (go && (go->type == 2 || go->type == 9)) material = go->data[2];
+                else if (go && go->type == 10) material = go->data[9];
+            }
+            const std::string& name = gh->getPageTextMaterialName(material);
+            if (name.empty()) return luaReturnNil(L);
+            lua_pushstring(L, name.c_str());
+            return 1;
+        }},
                 // Whether the quest is flagged PvP, and whether the giver
                 // opened it without being asked. Neither is parsed from the
                 // quest packets here, and false is what the interface does
@@ -3398,20 +5391,67 @@ void registerQuestLuaAPI(lua_State* L) {
                 {"QuestFlagsPVP", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             constexpr uint32_t kQuestFlagsPvp = 0x00002000u;
-            lua_pushboolean(L, gh && (gh->getQuestDetails().questFlags & kQuestFlagsPvp) ? 1 : 0);
+            // Never on a realm whose type allows player killing (set at the
+            // realm's choice from Cfg_Configs: the row of that realm type, its
+            // PlayerKillingAllowed) - there the whole world is PvP and a quest
+            // flagging the player says nothing.
+            bool pvpRealm = false;
+            if (auto* am = gh ? gh->services().assetManager : nullptr; am && am->isInitialized()) {
+                if (auto cfg = am->loadDBCOptional("Cfg_Configs.dbc"); cfg && cfg->isLoaded() &&
+                                                                       cfg->getFieldCount() >= 3) {
+                    for (uint32_t i = 0; i < cfg->getRecordCount(); ++i) {
+                        if (cfg->getUInt32(i, 1) != gh->getRealmType()) continue;
+                        pvpRealm = cfg->getUInt32(i, 2) != 0;
+                        break;
+                    }
+                }
+            }
+            luaPushOneOrNil(L, gh && !pvpRealm && (questFrameFlags(gh) & kQuestFlagsPvp) ? 1 : 0);
             return 1;
         }},
-                // QuestGetAutoAccept() stays false, and that is the answer
-                // rather than a gap: QUEST_FLAGS_AUTO_ACCEPT is 0x80000 and
-                // AzerothCore's own note beside it says no 3.3.5a quest
-                // carries it. The flag is parsed now, so if one ever does this
-                // can read it from the same place.
-                {"QuestGetAutoAccept", [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
-                // Shown when a reward is confirmed without one being picked.
-                // The message belongs to the server in the real client; there
-                // is nothing to say here, and the call is made for its effect
-                // rather than its answer.
-                {"QuestChooseRewardError", [](lua_State* L) -> int { (void)L; return 0; }},
+                // QuestIsDaily / QuestIsWeekly: QUEST_FLAGS_DAILY 0x1000 /
+                // _WEEKLY 0x8000 of the quest the frame shows. 1 or nil.
+                {"QuestIsDaily", [](lua_State* L) -> int {
+            if (questFrameFlags(getGameHandler(L)) & 0x1000u) lua_pushnumber(L, 1); else lua_pushnil(L);
+            return 1;
+        }},
+                {"QuestIsWeekly", [](lua_State* L) -> int {
+            if (questFrameFlags(getGameHandler(L)) & 0x8000u) lua_pushnumber(L, 1); else lua_pushnil(L);
+            return 1;
+        }},
+                // QuestGetAutoAccept reads bit 0x80000 of the flags word the
+                // frame is showing and answers 1 or nil - the same shape as
+                // QuestIsDaily and QuestIsWeekly beside it, and the same word.
+                // In practice the answer is still nil for every 3.3.5a quest:
+                // AzerothCore's own note beside its QUEST_FLAGS_AUTO_ACCEPT
+                // says no quest in the 3.3.5a data carries the bit. What
+                // changes is where the answer comes from: it used to be a
+                // literal, so a core that does flag a quest (a cata-ish quest
+                // table, or a custom one) would still have shown its Accept
+                // button and its full frame border, while the caller hides
+                // QuestFrameDeclineButton and sets QuestFrame.autoQuest on the
+                // strength of this one bit.
+                {"QuestGetAutoAccept", [](lua_State* L) -> int {
+            if (questFrameFlags(getGameHandler(L)) & 0x80000u) lua_pushnumber(L, 1); else lua_pushnil(L);
+            return 1;
+        }},
+                // Shown when a reward is confirmed without one being picked
+                // (questframe.lua's QuestRewardCompleteButton_OnClick asks when
+                // itemChoice is 0 and the quest offers a choice). Nothing was
+                // said, so the button looked simply dead. The client's is not a
+                // server message after all: it is the game error 0xa5, read out
+                // of the game error table (key, kind, sound, vocal, chat type).
+                // Row 0xa5 says ERR_QUEST_MUST_CHOOSE through UI_ERROR_MESSAGE,
+                // no spoken line, and the sound it names (see
+                // audio/vocal_error.hpp, which already knows which sound that
+                // is).
+                {"QuestChooseRewardError", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) {
+                gh->addUIError(game::interfaceString("ERR_QUEST_MUST_CHOOSE", "You must select a reward."));
+                gh->playGameErrorSound("ERR_QUEST_MUST_CHOOSE");
+            }
+            return 0;
+        }},
                 {"GetQuestItemLink",        lua_GetQuestItemLink},
                 {"GetQuestSpellLink",       lua_GetQuestSpellLink},
                 {"GetQuestMoneyToGet",   lua_GetQuestMoneyToGet},
@@ -3434,124 +5474,151 @@ void registerQuestLuaAPI(lua_State* L) {
                 //
                 // FrameXML counts sockets from one and the server from zero.
                 {"RemoveGlyphFromSocket", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: RemoveGlyphFromSocket(index)");
             auto* gh = getGameHandler(L);
-            const int socket = static_cast<int>(luaL_optnumber(L, 1, 0));
-            if (gh && socket >= 1 && socket <= game::GameHandler::MAX_GLYPH_SLOTS)
+            // Rounded; sent only for a socket of the six holding a glyph -
+            // PLAYER_FIELD_GLYPHS (+0x1230) of the player object - else
+            // nothing (CMSG_REMOVE_GLYPH went for an empty socket too).
+            const int socket = static_cast<int>(std::lround(lua_tonumber(L, 1)));
+            std::array<uint32_t, 6> slotIds{}, inFields{};
+            uint32_t enabled = 0;
+            if (gh && socket >= 1 && socket <= game::GameHandler::MAX_GLYPH_SLOTS &&
+                gh->getGlyphSocketFields(slotIds, inFields, enabled) &&
+                inFields[static_cast<size_t>(socket - 1)] != 0)
                 gh->removeGlyphFromSocket(static_cast<uint32_t>(socket - 1));
             return 0;
         }},
+                // A bare literal, which reads like a stub and is not one: the
+                // client's binding is a bare literal too: one number pushed, the
+                // double 6.0. So the count is not something the client works out
+                // of the GlyphSlot table; six is the answer for every class, and
+                // GetMultiCastBarOffset answers the same constant. See the note
+                // there.
+                //
+                // And this interface never asks. The glyph frame's six slots are
+                // XML-declared buttons, and its only glyph calls are
+                // GetGlyphSocketInfo, so no Lua reaches this name - which is why
+                // the live-stubs sweep does not list it either. Written down so
+                // the literal is not triaged again.
                 {"GetNumGlyphSockets", [](lua_State* L) -> int {
             lua_pushnumber(L, game::GameHandler::MAX_GLYPH_SLOTS);
             return 1;
         }},
+                // GetGlyphSocketInfo(index [, talentGroup]) → enabled,
+                // glyphType, glyphSpellID, icon. Enabled is the socket's bit of
+                // PLAYER_GLYPHS_ENABLED, the type its GlyphSlot row's (+1: 1
+                // major, 2 minor); the spell and the icon are the
+                // GlyphProperties row of what the talent group holds there -
+                // its SpellIconID, which is the glyph's own art rather than the
+                // spell's. Nothing for an index outside the six.
                 {"GetGlyphSocketInfo", [](lua_State* L) -> int {
-            // GetGlyphSocketInfo(index [, talentGroup]) → enabled, glyphType, glyphSpellID, icon
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetGlyphSocketInfo(index[, talentGroup])");
             auto* gh = getGameHandler(L);
-            int index = static_cast<int>(luaL_checknumber(L, 1));
-            int spec = static_cast<int>(luaL_optnumber(L, 2, 0));
-            if (!gh || index < 1 || index > game::GameHandler::MAX_GLYPH_SLOTS) {
-                lua_pushboolean(L, 0); lua_pushnumber(L, 0); lua_pushnil(L); lua_pushnil(L);
+            const int index = static_cast<int>(std::lround(lua_tonumber(L, 1)));
+            const int spec = static_cast<int>(luaL_optnumber(L, 2, 0));
+            if (!gh || index < 1 || index > game::GameHandler::MAX_GLYPH_SLOTS) return 0;
+            if (spec != 0 && (spec < 1 || spec > 2)) return 0;
+            std::array<uint32_t, 6> slotIds{}, inFields{};
+            uint32_t enabled = 0;
+            if (!gh->getGlyphSocketFields(slotIds, inFields, enabled)) return 0;
+            gh->ensureGlyphPropertiesLoaded();
+            const size_t i = static_cast<size_t>(index - 1);
+            if ((enabled & (1u << i)) != 0) lua_pushnumber(L, 1);
+            else lua_pushnil(L);
+            uint32_t slotType = 0;
+            if (gh->getGlyphSlotType(slotIds[i], slotType)) lua_pushnumber(L, slotType + 1);
+            else lua_pushnil(L);
+            const auto& glyphs = spec != 0 ? gh->getGlyphs(static_cast<uint8_t>(spec - 1))
+                                           : gh->getGlyphs();
+            const uint32_t glyphId = glyphs[i];
+            uint32_t glyphType = 0;
+            if (glyphId == 0 || !gh->getGlyphPropertiesType(glyphId, glyphType)) {
+                lua_pushnil(L);
+                lua_pushnil(L);
                 return 4;
             }
-            const auto& glyphs = (spec >= 1 && spec <= 2)
-                ? gh->getGlyphs(static_cast<uint8_t>(spec - 1)) : gh->getGlyphs();
-            uint16_t glyphId = glyphs[index - 1];
-            // Glyph type: slots 1,2,3 = major (1), slots 4,5,6 = minor (2)
-            int glyphType = (index <= 3) ? 1 : 2;
-            lua_pushboolean(L, 1);              // enabled
-            lua_pushnumber(L, glyphType);       // glyphType (1=major, 2=minor)
-            if (glyphId != 0) {
-                // The *spell*, not the properties id the server sent. Every
-                // caller treats this as a spell - the glyph panel builds its
-                // link from it and the tooltip describes it - and pushing the
-                // properties id gave them a number that means something else.
-                // GlyphProperties.dbc field 1 is the spell; checked by
-                // resolving it for all 362 rows, which come out named "Glyph
-                // of Moonfire" and the like.
-                gh->ensureGlyphPropertiesLoaded();
-                const uint32_t spellId = gh->getGlyphSpellId(glyphId);
-                lua_pushnumber(L, spellId ? spellId : glyphId);   // glyphSpellID
-                // ...and its own icon rather than a warrior glyph for everyone.
-                std::string icon = spellId ? gh->getSpellIconPath(spellId) : std::string();
-                lua_pushstring(L, icon.empty()
-                    ? "Interface\\Icons\\INV_Misc_QuestionMark" : icon.c_str());
-            } else {
-                lua_pushnil(L);
-                lua_pushnil(L);
-            }
+            lua_pushnumber(L, gh->getGlyphSpellId(glyphId));
+            const std::string icon = gh->getIconPath(gh->getGlyphPropertiesIconId(glyphId));
+            if (icon.empty()) lua_pushnil(L);
+            else lua_pushstring(L, icon.c_str());
             return 4;
         }},
                 // ---- Trade skills ---------------------------------------
                 //
-                // The recipe list comes from GameHandler so this panel and the
-                // client's own crafting window agree on every number.
+                // The list is trade_skill_list.hpp's.
                 {"GetNumTradeSkills", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            lua_pushnumber(L, gh ? static_cast<double>(
-                tradeSkillRows(gh).size()) : 0.0);
+            lua_pushnumber(L, static_cast<double>(tradeSkillList(getGameHandler(L)).visibleCount()));
             return 1;
         }},
-                // GetTradeSkillInfo(i) → name, type, numAvailable, isExpanded,
-                //                        altVerb, numSkillUps
+                // GetTradeSkillInfo(index) -> name, kind, how many, open, verb
                 {"GetTradeSkillInfo", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetTradeSkillInfo(index)");
             auto* gh = getGameHandler(L);
-            const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            if (!gh) return luaReturnNil(L);
-            const auto rows = tradeSkillRows(gh);
-            // The scroll frame asks past the end on every redraw - it walks a
-            // fixed number of buttons and hides the ones that answer nil - so
-            // this is routine and says nothing about anything being wrong.
-            if (i < 1 || i > static_cast<int>(rows.size())) return luaReturnNil(L);
-            const auto& row = rows[static_cast<size_t>(i) - 1];
-            if (row.isHeader) {
-                // "header" is what the panel branches on; the count and the
-                // verb belong to a recipe and a heading has neither.
-                lua_pushstring(L, row.subclass.c_str());
+            const auto& list = tradeSkillList(gh);
+            const auto* row = list.row(luaToClientInt(L, 1));
+            if (!gh || !row) {
+                lua_pushnil(L);
+                lua_pushnil(L);
+                lua_pushnumber(L, 0);
+                lua_pushnil(L);
+                lua_pushnil(L);
+                return 5;
+            }
+            if (row->header()) {
+                const std::string& name = list.groups()[row->group].name;
+                if (name.empty()) lua_pushnil(L);
+                else lua_pushstring(L, name.c_str());
                 lua_pushstring(L, "header");
                 lua_pushnumber(L, 0);
-                lua_pushboolean(L,
-                    collapsedTradeSkillSubClasses().count(row.subclass) ? 0 : 1);
-                lua_pushnil(L);         // altVerb
-                lua_pushnumber(L, 0);   // numSkillUps
-                return 6;
+                luaPushOneOrNil(L, list.open(row->group));
+                lua_pushnil(L);
+                return 5;
             }
-            const auto& r = row.recipe;
-            static const char* kBands[4] = {"optimal", "medium", "easy", "trivial"};
+            const auto& r = row->recipe;
+            static const char* const kBands[4] = {"optimal", "medium", "easy", "trivial"};
             lua_pushstring(L, r.name.c_str());
-            lua_pushstring(L, kBands[r.difficulty < 0 || r.difficulty > 3
-                                         ? 0 : r.difficulty]);
+            lua_pushstring(L, kBands[r.difficulty & 3]);
             lua_pushnumber(L, r.canMake);
-            lua_pushboolean(L, 1);      // a recipe row is never folded
-            lua_pushnil(L);             // altVerb
-            lua_pushnumber(L, 1);       // numSkillUps
-            return 6;
+            lua_pushnil(L);
+            // The skill's own verb, of a recipe that makes no item.
+            const auto spell = gh->spellNameCacheRef().find(r.spellId);
+            const auto* spells = gh->getSpellHandler();
+            const std::string verb =
+                spells && spell != gh->spellNameCacheRef().end() && game::recipeHasSkillVerb(spell->second.effectIds[0])
+                    ? spells->getSkillLineVerb(gh->getCraftingSkillLine())
+                    : std::string();
+            if (verb.empty()) lua_pushnil(L);
+            else lua_pushstring(L, verb.c_str());
+            return 5;
         }},
                 {"GetTradeSkillIcon", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetTradeSkillIcon(index)");
             auto* gh = getGameHandler(L);
             const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
             if (!gh) return luaReturnNil(L);
-            const auto* rec = tradeSkillRecipeAt(tradeSkillRows(gh), i);
+            const auto* rec = tradeSkillRecipeAt(gh, i);
             if (!rec) return luaReturnNil(L);
-            // What the recipe makes, which is what this returns in WoW. A
-            // recipe spell carries its profession's icon rather than its
-            // product's - every tailoring spell in the shipped Spell.dbc is
-            // Ability_Ensnare - so the pane showed the same picture beside
-            // every recipe. The spell's icon is the fallback for a recipe
-            // whose item has not been answered for yet.
+            // A recipe that makes an item shows the item's icon; any other its
+            // spell's. Nothing known yet: nil.
             std::string icon;
             if (const auto* made = craftedItem(gh, rec->spellId)) {
                 if (made->displayInfoId) icon = gh->getItemIconPath(made->displayInfoId);
+            } else if (!tradeSkillMakesItem(gh, rec->spellId)) {
+                icon = gh->getSpellIconPath(rec->spellId);
             }
-            if (icon.empty()) icon = gh->getSpellIconPath(rec->spellId);
-            lua_pushstring(L, icon.empty()
-                ? "Interface\\Icons\\INV_Misc_QuestionMark" : icon.c_str());
+            if (icon.empty()) return luaReturnNil(L);
+            lua_pushstring(L, icon.c_str());
             return 1;
         }},
                 {"GetTradeSkillDescription", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetTradeSkillDescription(index)");
             auto* gh = getGameHandler(L);
             const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
             if (!gh) return luaReturnNil(L);
-            const auto* rec = tradeSkillRecipeAt(tradeSkillRows(gh), i);
+            const auto* rec = tradeSkillRecipeAt(gh, i);
             if (!rec) return luaReturnNil(L);
             const uint32_t id = rec->spellId;
             lua_pushstring(L, gh->formatSpellDescription(
@@ -3559,11 +5626,13 @@ void registerQuestLuaAPI(lua_State* L) {
             return 1;
         }},
                 {"GetTradeSkillNumReagents", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetTradeSkillNumReagents(index)");
             auto* gh = getGameHandler(L);
             const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
             int n = 0;
             if (gh) {
-                const auto* rec = tradeSkillRecipeAt(tradeSkillRows(gh), i);
+                const auto* rec = tradeSkillRecipeAt(gh, i);
                 if (rec) {
                     auto it = gh->spellNameCacheRef().find(rec->spellId);
                     if (it != gh->spellNameCacheRef().end()) {
@@ -3582,7 +5651,7 @@ void registerQuestLuaAPI(lua_State* L) {
             const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
             const int n = static_cast<int>(luaL_optnumber(L, 2, 1));
             if (!gh) return luaReturnNil(L);
-            const auto* rec = tradeSkillRecipeAt(tradeSkillRows(gh), i);
+            const auto* rec = tradeSkillRecipeAt(gh, i);
             if (!rec) return luaReturnNil(L);
             auto it = gh->spellNameCacheRef().find(rec->spellId);
             if (it == gh->spellNameCacheRef().end()) return luaReturnNil(L);
@@ -3590,13 +5659,21 @@ void registerQuestLuaAPI(lua_State* L) {
             for (const auto& r : it->second.reagents) {
                 if (r.itemId == 0) continue;
                 if (++seen != n) continue;
-                gh->ensureItemInfo(r.itemId);
                 const auto* info = gh->getItemInfo(r.itemId);
-                lua_pushstring(L, info ? info->name.c_str() : "Reagent");
-                const std::string ricon =
-                    info ? gh->getItemIconPath(info->displayInfoId) : std::string();
-                lua_pushstring(L, ricon.empty()
-                    ? "Interface\\Icons\\INV_Misc_QuestionMark" : ricon.c_str());
+                if (!info || !info->valid) {
+                    // Not known yet: no name and no icon, and the item cache is
+                    // handed a callback that rebuilds the list -
+                    // TRADE_SKILL_UPDATE. This answered the English "Reagent"
+                    // against a question mark, for good.
+                    askItemForEvent(gh, r.itemId, "TRADE_SKILL_UPDATE");
+                    lua_pushnil(L);
+                    lua_pushnil(L);
+                } else {
+                    lua_pushstring(L, info->name.c_str());
+                    const std::string ricon = gh->getItemIconPath(info->displayInfoId);
+                    lua_pushstring(L, ricon.empty()
+                        ? "Interface\\Icons\\INV_Misc_QuestionMark" : ricon.c_str());
+                }
                 lua_pushnumber(L, r.count);
                 lua_pushnumber(L, gh->countItemInBags(r.itemId));
                 return 4;
@@ -3604,19 +5681,20 @@ void registerQuestLuaAPI(lua_State* L) {
             return luaReturnNil(L);
         }},
                 {"GetTradeSkillNumMade", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetTradeSkillNumMade(index)");
             auto* gh = getGameHandler(L);
             const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
+            // The first effect's least and most, each at least one.
             int lo = 1, hi = 1;
             if (gh) {
-                const auto* rec = tradeSkillRecipeAt(tradeSkillRows(gh), i);
-                if (rec) {
-                    auto it = gh->spellNameCacheRef().find(rec->spellId);
-                    if (it != gh->spellNameCacheRef().end()) {
-                        // The count is not in what this client parses; one is
-                        // right for the great majority of recipes and wrong
-                        // only in the amount, never in the item.
-                        (void)it;
-                    }
+                const auto* rec = tradeSkillRecipeAt(gh, i);
+                float made[2] = {};
+                // The first effect's least and most, each at least one - the
+                // counts SetTradeSkillItem prices the made item for.
+                if (rec && gh->playerSpellEffectRange(rec->spellId, 0, made[0], made[1])) {
+                    lo = std::max(1, tooltip_rules::craftedCount(made[0]));
+                    hi = std::max(1, tooltip_rules::craftedCount(made[1]));
                 }
             }
             lua_pushnumber(L, lo);
@@ -3632,20 +5710,17 @@ void registerQuestLuaAPI(lua_State* L) {
                 // there raises and takes the rest of the update with it -
                 // including the re-selection that is the only thing which
                 // re-enables the Create buttons after the Disable at the top.
-                lua_pushstring(L, "Trade Skill");
+                lua_pushstring(L, "UNKNOWN");
                 lua_pushnumber(L, 0);
                 lua_pushnumber(L, 0);
                 return 3;
             }
+            // The player's rank, or the link's.
             const uint32_t line = gh->getCraftingSkillLine();
-            std::string name = gh->getSkillLineName(line);
-            if (name.empty()) name = "Trade Skill";
-            uint32_t rank = 0, maxRank = 0;
-            auto it = gh->getPlayerSkills().find(line);
-            if (it != gh->getPlayerSkills().end()) {
-                rank    = it->second.effectiveValue();
-                maxRank = it->second.maxValue;
-            }
+            std::string name = line != 0 ? gh->getSkillLineName(line) : std::string();
+            int rank = 0, maxRank = 0;
+            if (name.empty()) name = "UNKNOWN";
+            else gh->getCraftingRank(rank, maxRank);
             lua_pushstring(L, name.c_str());
             lua_pushnumber(L, rank);
             lua_pushnumber(L, maxRank);
@@ -3661,11 +5736,14 @@ void registerQuestLuaAPI(lua_State* L) {
                 // using it - one press per craft is not the same as a queue,
                 // because each craft has to wait for the last to finish.
                 {"DoTradeSkill", [](lua_State* L) -> int {
+            // A number or the usage line; the count rounded, one when not
+            // given.
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: DoTradeSkill(index [, repeat])");
             auto* gh = getGameHandler(L);
             const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            int count = static_cast<int>(luaL_optnumber(L, 2, 1));
+            int count = lua_isnumber(L, 2) ? static_cast<int>(std::lround(lua_tonumber(L, 2))) : 1;
             if (!gh) return 0;
-            const auto* rec = tradeSkillRecipeAt(tradeSkillRows(gh), i);
+            const auto* rec = tradeSkillRecipeAt(gh, i);
             // Says what a press of Create resolved to, once per press. A craft
             // that does nothing is indistinguishable from a button that was
             // never wired: the row may be a heading, the index may be off the
@@ -3680,14 +5758,30 @@ void registerQuestLuaAPI(lua_State* L) {
             // press at all. The same mistake the Escape chain made.
             if (!rec) {
                 LOG_WARNING("DoTradeSkill: no recipe at row ", i,
-                            " of ", tradeSkillRows(gh).size(),
+                            " of ", tradeSkillList(gh).rows().size(),
                             " - the row is a heading or the index is past the end");
                 return 0;
             }
+            // No more than there are reagents for.
+            if (rec->canMake >= 0) count = std::min(count, rec->canMake);
             if (count < 1) count = 1;
+            // The recipe already repeating: its count left is set and
+            // UPDATE_TRADESKILL_RECAST raised - no new cast, which would have
+            // been refused mid-cast and ended the run.
+            if (auto* spells = gh->getSpellHandler();
+                spells && spells->getCraftQueueSpellId() == rec->spellId && spells->getCraftQueueRemaining() > 0) {
+                spells->setCraftQueueRemaining(count);
+                gh->fireAddonEvent("UPDATE_TRADESKILL_RECAST", {});
+                return 0;
+            }
+            // The craft's cast asks the taint check
+            // - kind 6, a trade skill, so a hardware event is enough.
+            if (!spellCastAllowed(L, gh, rec->spellId)) return 0;
             LOG_WARNING("DoTradeSkill: row ", i, " '", rec->name,
                         "' spell=", rec->spellId, " count=", count);
             gh->startCraftQueue(rec->spellId, count);
+            // The client raises it for a new recipe too.
+            gh->fireAddonEvent("UPDATE_TRADESKILL_RECAST", {});
             return 0;
         }},
                 {"CloseTradeSkill", [](lua_State* L) -> int {
@@ -3695,23 +5789,18 @@ void registerQuestLuaAPI(lua_State* L) {
             return 0;
         }},
                 {"SelectTradeSkill", [](lua_State* L) -> int {
-            tradeSkillSelection() = static_cast<int>(luaL_optnumber(L, 1, 0));
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: SelectTradeSkill(index)");
+            const auto* rec = tradeSkillRecipeAt(getGameHandler(L), luaToClientInt(L, 1));
+            tradeSkillWindow().selected = rec ? rec->spellId : 0;
             return 0;
         }},
                 {"GetTradeSkillSelectionIndex", [](lua_State* L) -> int {
-            lua_pushnumber(L, tradeSkillSelection());
+            lua_pushnumber(L, tradeSkillList(getGameHandler(L)).indexOf(tradeSkillWindow().selected));
             return 1;
         }},
                 {"GetFirstTradeSkill", [](lua_State* L) -> int {
-            // The first row that is a recipe rather than a heading, which is
-            // what the panel selects when it opens. One now that the list has
-            // headings: row one is "Armor" or "Weapon", not something to make.
-            auto* gh = getGameHandler(L);
-            const auto rows = gh ? tradeSkillRows(gh) : std::vector<TradeSkillRow>{};
-            for (size_t n = 0; n < rows.size(); ++n) {
-                if (!rows[n].isHeader) { lua_pushnumber(L, static_cast<double>(n + 1)); return 1; }
-            }
-            lua_pushnumber(L, 1);
+            lua_pushnumber(L, tradeSkillList(getGameHandler(L)).firstRecipe());
             return 1;
         }},
                 // GetTradeSkillCooldown(index) → seconds left, or nil.
@@ -3724,35 +5813,66 @@ void registerQuestLuaAPI(lua_State* L) {
             auto* gh = getGameHandler(L);
             const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
             if (!gh || i < 1) return luaReturnNil(L);
-            const auto* rec = tradeSkillRecipeAt(tradeSkillRows(gh), i);
+            const auto* rec = tradeSkillRecipeAt(gh, i);
             if (!rec) return luaReturnNil(L);
-            const float left = gh->getSpellCooldown(rec->spellId);
-            if (left <= 0.0f) return luaReturnNil(L);
-            lua_pushnumber(L, left);
+            // The history's, what is left of it.
+            const auto cd = gh->playerSpellCooldown(rec->spellId);
+            if (!cd.running) return luaReturnNil(L);
+            lua_pushnumber(L, static_cast<double>(cd.start + cd.duration) * 0.001 - luaGetTimeNow());
             return 1;
         }},
                 {"GetTradeSkillTools", [](lua_State* L) -> int {
-            // NOTHING, not a nil. The tool requirement is not in what this
-            // client parses, and claiming a tool is missing would grey out
-            // recipes that work - but answering one nil is not the same as
-            // answering none, and the difference is the whole bug.
+            // GetTradeSkillTools(index): what the recipe needs at hand, as
+            // pairs of a name and 1 when it is there, nil when not - the spell
+            // focus (named, and always 1: it is a place to stand at, judged
+            // when the cast goes out), the area group's first area (likewise),
+            // each tool item (1 when carried, one the item cache does not have
+            // yet is asked for, its answer firing TRADE_SKILL_UPDATE, and left
+            // out until then) and each tool category (1 when what is carried
+            // covers it).
             //
-            // The only caller is
-            //   local spellFocus = BuildColoredListString(GetTradeSkillTools(id));
-            // and BuildColoredListString gives up only on an empty argument
-            // list: `if ( select("#", ...) == 0 ) then return nil end`. One nil
-            // is a list of one, so it walked past that, took `text` as nil, and
-            // raised concatenating it.
-            //
-            // That line sits in TradeSkillFrame_SetSelection ABOVE
-            // `if ( creatable ) then TradeSkillCreateButton:Enable()`, so the
-            // raise took the selection down before either Create button was
-            // enabled again - they are disabled at the top of every trade skill
-            // update and re-enabled only there. Both stayed greyed with the
-            // reagents in the bag and the recipe drawn, because everything the
-            // panel had already filled in happened before the raise.
-            (void)L;
-            return 0;
+            // Nothing at all for a recipe needing nothing - never one nil:
+            // BuildColoredListString gives up only on an empty argument list,
+            // and a lone nil raised inside TradeSkillFrame_SetSelection above
+            // the line that enables the Create buttons.
+            auto* gh = getGameHandler(L);
+            const int i = static_cast<int>(luaL_checknumber(L, 1));
+            if (!gh) return 0;
+            const auto* rec = tradeSkillRecipeAt(gh, i);
+            if (!rec) return 0;
+            auto it = gh->spellNameCacheRef().find(rec->spellId);
+            if (it == gh->spellNameCacheRef().end()) return 0;
+            const auto& spell = it->second;
+            const auto* sh = gh->getSpellHandler();
+            int pairs = 0;
+            const auto pair = [&](const std::string& name, bool there) {
+                lua_pushstring(L, name.c_str());
+                if (there) lua_pushnumber(L, 1); else lua_pushnil(L);
+                ++pairs;
+            };
+            if (spell.requiresSpellFocus != 0) {
+                const std::string& focus = gh->getSpellFocusName(spell.requiresSpellFocus);
+                if (!focus.empty()) pair(focus, true);
+            }
+            if (spell.areaGroupId > 0 && sh) {
+                const std::string area = gh->getAreaName(sh->firstAreaOfGroup(spell.areaGroupId));
+                if (!area.empty()) pair(area, true);
+            }
+            for (const uint32_t tool : spell.totems) {
+                if (tool == 0) continue;
+                const auto* info = gh->getItemInfo(tool);
+                if (!info || !info->valid) {
+                    askItemForEvent(gh, tool, "TRADE_SKILL_UPDATE");
+                    continue;
+                }
+                pair(info->name, gh->getInventory().countCarried(tool) > 0);
+            }
+            for (const uint32_t cat : spell.totemCategories) {
+                if (cat == 0) continue;
+                const std::string& name = gh->getTotemCategoryName(cat);
+                if (!name.empty()) pair(name, sh && sh->carriesTotemCategory(cat));
+            }
+            return pairs * 2;
         }},
                 // Links, which need an item this client does not resolve for a
                 // recipe, and the play-time limits that only Chinese realms set.
@@ -3763,31 +5883,62 @@ void registerQuestLuaAPI(lua_State* L) {
                 // and count them while answering nil to anyone asking for a
                 // link to the same thing.
                 {"GetTradeSkillItemLink", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetTradeSkillItemLink(index)");
             auto* gh = getGameHandler(L);
+            // The made item's link; a recipe that makes no item (or one not yet
+            // known) links as an enchant; no row, nothing.
             const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            if (!gh || i < 1) return luaReturnNil(L);
-            const auto* rec = tradeSkillRecipeAt(tradeSkillRows(gh), i);
-            if (!rec) return luaReturnNil(L);
-            auto it = gh->spellNameCacheRef().find(rec->spellId);
-            if (it == gh->spellNameCacheRef().end()) return luaReturnNil(L);
-            const uint32_t made = it->second.createdItemId;
-            if (made == 0) return luaReturnNil(L);
-            gh->ensureItemInfo(made);
-            const auto* info = gh->getItemInfo(made);
-            if (!info || !info->valid) return luaReturnNil(L);
-            lua_pushstring(L, game::buildItemLink(made, info->quality, info->name).c_str());
+            if (!gh || i < 1) return 0;
+            const auto* rec = tradeSkillRecipeAt(gh, i);
+            if (!rec) return 0;
+            const std::string& spellName = gh->getSpellName(rec->spellId);
+            if (const auto* info = craftedItem(gh, rec->spellId)) {
+                const auto it = gh->spellNameCacheRef().find(rec->spellId);
+                const uint32_t made = it != gh->spellNameCacheRef().end() ? it->second.createdItemId : 0;
+                lua_pushstring(L, game::buildItemLink(made, info->quality, info->name, gh->getPlayerLevel()).c_str());
+                return 1;
+            }
+            char buf[512];
+            std::snprintf(buf, sizeof(buf), "|cffffd000|Henchant:%u|h[%s]|h|r", rec->spellId, spellName.c_str());
+            lua_pushstring(L, buf);
             return 1;
         }},
-                // A recipe link is an |Htrade: hyperlink carrying the whole
-                // skill list, which this client has no reader for - a link it
-                // cannot resolve on the way back in would be worse than none.
-                {"GetTradeSkillRecipeLink",   [](lua_State* L) -> int { return luaReturnNil(L); }},
+                // GetTradeSkillRecipeLink(index): a recipe whose
+                // spell is a trade spell (Attributes 0x20) links as
+                // "|cffffd000|Henchant:<spell>|h[<skill>: <name>]|h|r", the
+                // recipe's skill line named first where the player's race and
+                // class have one for it, "[<name>]" where not;
+                // any other row, nothing. A recipe link is not the |Htrade:
+                // list link two rows below.
+                {"GetTradeSkillRecipeLink", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetTradeSkillRecipeLink(index)");
+            auto* gh = getGameHandler(L);
+            const int i = static_cast<int>(lua_tonumber(L, 1));
+            const auto* rec = gh ? tradeSkillRecipeAt(gh, i) : nullptr;
+            if (!rec) return 0;
+            const auto it = gh->spellNameCacheRef().find(rec->spellId);
+            if (it == gh->spellNameCacheRef().end() || (it->second.attr & 0x20u) == 0) return 0;
+            const std::string& name = it->second.name;
+            const uint32_t skillLine = gh->spellSkillLine(rec->spellId);
+            const std::string skill = skillLine != 0 ? gh->getSkillLineName(skillLine) : std::string();
+            char link[1024];
+            if (skill.empty())
+                std::snprintf(link, sizeof(link), "|cffffd000|Henchant:%u|h[%s]|h|r", rec->spellId, name.c_str());
+            else
+                std::snprintf(link, sizeof(link), "|cffffd000|Henchant:%u|h[%s: %s]|h|r", rec->spellId,
+                              skill.c_str(), name.c_str());
+            lua_pushstring(L, link);
+            return 1;
+        }},
                 {"GetTradeSkillReagentItemLink", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+                return luaL_error(L, "Usage: GetTradeReagentSkillItemLink(index, reagentIndex)");
             auto* gh = getGameHandler(L);
             const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
             const int n = static_cast<int>(luaL_optnumber(L, 2, 1));
             if (!gh || i < 1 || n < 1) return luaReturnNil(L);
-            const auto* rec = tradeSkillRecipeAt(tradeSkillRows(gh), i);
+            const auto* rec = tradeSkillRecipeAt(gh, i);
             if (!rec) return luaReturnNil(L);
             auto it = gh->spellNameCacheRef().find(rec->spellId);
             if (it == gh->spellNameCacheRef().end()) return luaReturnNil(L);
@@ -3799,117 +5950,249 @@ void registerQuestLuaAPI(lua_State* L) {
                 const auto* info = gh->getItemInfo(r.itemId);
                 if (!info || !info->valid) return luaReturnNil(L);
                 lua_pushstring(L,
-                    game::buildItemLink(r.itemId, info->quality, info->name).c_str());
+                    game::buildItemLink(r.itemId, info->quality, info->name, gh->getPlayerLevel()).c_str());
                 return 1;
             }
             return luaReturnNil(L);
         }},
-                {"GetTradeSkillListLink",     [](lua_State* L) -> int { return luaReturnNil(L); }},
-                {"IsTradeSkillLinked",        [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
-                {"NoPlayTime",                [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
-                {"PartialPlayTime",           [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
-                {"GetBillingTimeRested",      [](lua_State* L) -> int { lua_pushnumber(L, 0); return 1; }},
-                // Filters and sub-classes: panel state, kept so it reads back.
-                // The trade skill window's two filter dropdowns. Both answered
-                // nothing and both are spread straight into a vararg call -
-                // TradeSkillFilterFrame_LoadSubClasses(GetTradeSkillSubClasses())
-                // - so each dropdown built its "All" row and stopped, and
-                // picking anything was impossible rather than merely inert.
+                // The list link (GetTradeSkillListLink, below) is the sending
+                // half of the |Htrade: link.
                 //
-                // Single-select, not a set of ticks: the click handler calls
-                // Set…Filter(id - 1, 1, 1) and nothing ever unticks, so the
-                // state is one index and zero is the "All" row.
+                // IsTradeSkillLinked is the other half of the same feature, and it
+                // takes no argument either. It answers **two** values: with a
+                // linked window open it pushes the double 1.0 and then a name -
+                // the one the guid-keyed name cache (the same one the item creator
+                // page walks, and which queues a realm query for a guid it has
+                // never heard of) answers for the guid pair the link stored,
+                // pushed by the C-string pusher, so a name the cache cannot fill
+                // comes back nil. Not a skill id: whose profession the window
+                // shows is the second value. Which guid the consumer recovers from
+                // a link is not proven beyond the header above
+                // carrying a player guid as %I64X; the state and the pair it reads
+                // are.
+                //
+                // With no linked window it pushes two nils.
+                {"GetTradeSkillListLink",     lua_GetTradeSkillListLink},
+                {"IsTradeSkillLinked",        [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            const uint64_t guid = gh ? gh->getCraftingLinkGuid() : 0;
+            if (guid == 0) {
+                lua_pushnil(L);
+                lua_pushnil(L);
+                return 2;
+            }
+            lua_pushnumber(L, 1);
+            const auto* own = guid == gh->getPlayerGuid() ? gh->getActiveCharacter() : nullptr;
+            const std::string name = own ? own->name : gh->lookupName(guid);
+            if (name.empty()) lua_pushnil(L);
+            else lua_pushstring(L, name.c_str());
+            return 2;
+        }},
+                // The play-time limits, which are the realm's, not this client's
+                // to decide: PartialPlayTime answers
+                // PLAYER_FLAGS 0x1000 and NoPlayTime answers
+                // 0x2000, each of them as the number 1 or as nothing - the
+                // client pushes nil both for a clear bit and for no local
+                // player. Both are one test deep in PlayerFrame_UpdatePlaytime,
+                // which puts up the tired or the unhealthy icon accordingly, and
+                // the tooltip either one builds asks GetBillingTimeRested how
+                // many hours have already been rested.
+                {"NoPlayTime",                [](lua_State* L) -> int { return pushPlayerFlagBit(L, 0x2000); }},
+                {"PartialPlayTime",           [](lua_State* L) -> int { return pushPlayerFlagBit(L, 0x1000); }},
+                // That tooltip's hours, and the two figures beside it that only
+                // the login interface asks for here. All three answer the block
+                // the realm sent with the auth response (see AccountState), and
+                // the client renders them straight out of it:
+                //
+                //   GetBillingTimeRested - the dword, unsigned.
+                //   GetBillingTimeRemaining - the dword before it,
+                //     unsigned, and *zeroed* when the plan byte carries bit 1
+                //   GetBillingPlan - not the byte: the byte masked
+                //     with 0x16, and that mapping turned into one of five
+                //     numbers, with 3 for "none of those bits".
+                //
+                // Each answers a number even with nothing to answer from, which
+                // is what the client does when its connection has never seen
+                // the block - it reads zeroed memory.
+                {"GetBillingTimeRested", [](lua_State* L) -> int {
+            lua_pushnumber(L, static_cast<double>(accountStateOf(getGameHandler(L)).billingTimeRested));
+            return 1;
+        }},
+                {"GetBillingTimeRemaining", [](lua_State* L) -> int {
+            const auto& a = accountStateOf(getGameHandler(L));
+            const uint32_t remaining = (a.billingPlan & 0x02) ? 0u : a.billingTimeRemaining;
+            lua_pushnumber(L, static_cast<double>(remaining));
+            return 1;
+        }},
+                {"GetBillingPlan", [](lua_State* L) -> int {
+            const uint8_t plan = accountStateOf(getGameHandler(L)).billingPlan;
+            int answer = 0;
+            switch (plan & 0x16) {
+                case 0x00: answer = 3; break;
+                case 0x02: answer = 1; break;
+                case 0x04: answer = 2; break;
+                case 0x10: answer = 4; break;
+                default: break;   // a combination of them, which answers 0
+            }
+            lua_pushnumber(L, answer);
+            return 1;
+        }},
+                // The two dropdowns of the profession window: its headings and the slots
+                // of what is made, of the subclass picked last where one is.
                 {"GetTradeSkillSubClasses", [](lua_State* L) -> int {
-            const auto subs = tradeSkillSubClasses(getGameHandler(L));
-            for (const auto& s : subs) lua_pushstring(L, s.c_str());
-            return static_cast<int>(subs.size());
+            const auto& groups = tradeSkillList(getGameHandler(L)).groups();
+            lua_checkstack(L, static_cast<int>(groups.size()) + 1);
+            for (const auto& g : groups) {
+                if (g.name.empty()) lua_pushnil(L);
+                else lua_pushstring(L, g.name.c_str());
+            }
+            return static_cast<int>(groups.size());
         }},
                 {"GetTradeSkillInvSlots", [](lua_State* L) -> int {
-            const auto slots = tradeSkillInvSlots(getGameHandler(L));
-            for (const auto& s : slots) lua_pushstring(L, s.c_str());
-            return static_cast<int>(slots.size());
-        }},
-                {"GetTradeSkillSubClassFilter", [](lua_State* L) -> int {
-            const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            lua_pushboolean(L, i == tradeSkillSubClassPick() ? 1 : 0);
-            return 1;
-        }},
-                {"GetTradeSkillInvSlotFilter", [](lua_State* L) -> int {
-            const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            lua_pushboolean(L, i == tradeSkillInvSlotPick() ? 1 : 0);
-            return 1;
-        }},
-                {"SetTradeSkillSubClassFilter", [](lua_State* L) -> int {
-            tradeSkillSubClassPick() = static_cast<int>(luaL_optnumber(L, 1, 0));
-            ++tradeSkillRowsGeneration();
-            return 0;
-        }},
-                {"SetTradeSkillInvSlotFilter", [](lua_State* L) -> int {
-            tradeSkillInvSlotPick() = static_cast<int>(luaL_optnumber(L, 1, 0));
-            ++tradeSkillRowsGeneration();
-            return 0;
-        }},
-                // The search box above the recipe list. It matched nothing
-                // because nothing read it; the panel calls TradeSkillFrame_Update
-                // straight after, so the list redraws against the new view.
-                {"SetTradeSkillItemNameFilter", [](lua_State* L) -> int {
-            tradeSkillNameFilter() = luaL_optstring(L, 1, "");
-            ++tradeSkillRowsGeneration();
-            return 0;
-        }},
-                // A number in the search box filters by the level of what the
-                // recipe makes rather than by its name - "25", "20-30" and
-                // "~25" all reach here, and the panel clears the name filter
-                // when they do. Both zero clears this one, which is what it
-                // sends when the text is not a number.
-                //
-                // The arguments arrive as the strings strmatch produced;
-                // luaL_optnumber reads those.
-                {"SetTradeSkillItemLevelFilter", [](lua_State* L) -> int {
-            const int lo = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const int hi = static_cast<int>(luaL_optnumber(L, 2, 0));
-            tradeSkillLevelRange() = {lo, hi};
-            ++tradeSkillRowsGeneration();
-            return 0;
-        }},
-                // The "Have Materials" checkbox, which had nothing behind it.
-                // canMake is the count this client already works out for the
-                // reagent lines, so the filter is the same number read twice.
-                {"TradeSkillOnlyShowMakeable",  [](lua_State* L) -> int {
-            const bool only = lua_toboolean(L, 1) != 0;
-            // Only on a change, because TradeSkillFrame_Show calls this with
-            // the box's current state on the way up - after it has restored the
-            // selection and before its own redraw. Raising the event there
-            // would reselect the first recipe every time the window opened and
-            // throw that restored selection away.
-            if (only == tradeSkillOnlyMakeable()) return 0;
-            tradeSkillOnlyMakeable() = only;
-            ++tradeSkillRowsGeneration();
-
-            // The panel is told, because the checkbox does not tell it.
-            //
-            // Both filter dropdowns call TradeSkillFrame_Update themselves
-            // after setting their filter; this box's OnClick is one line - this
-            // call - and then nothing. So the rows were rebuilt behind a window
-            // still drawing the old ones and the tick did nothing visible until
-            // something else redrew the list.
-            //
-            // TRADE_SKILL_FILTER_UPDATE rather than TRADE_SKILL_UPDATE:
-            // TradeSkillFrame_OnLoad registers both and TradeSkillFrame_OnEvent
-            // handles them together, except that a filter update reselects the
-            // first recipe rather than keeping the selected index - which is
-            // what a list that has just changed length needs, since the index
-            // no longer names the row it did.
-            if (auto* gh = getGameHandler(L)) {
-                gh->fireAddonEvent("TRADE_SKILL_FILTER_UPDATE", {});
+            const auto& list = tradeSkillList(getGameHandler(L));
+            lua_checkstack(L, static_cast<int>(game::trade_skill::kSlotNames.size()) + 1);
+            int n = 0;
+            for (int bit = list.slotBit(0); bit >= 0; bit = list.slotBit(n)) {
+                const char* key = game::trade_skill::kSlotNames[static_cast<size_t>(bit)];
+                lua_pushstring(L, game::interfaceString(key, key).c_str());
+                ++n;
             }
-            return 0;
+            return n;
+        }},
+                // GetTradeSkillSubClassFilter(index): 1 where that subclass is ticked,
+                // below one where every one is, else nil.
+                {"GetTradeSkillSubClassFilter", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetTradeSkillSubClassFilter(index)");
+            const auto& list = tradeSkillList(getGameHandler(L));
+            const int index = luaToClientInt(L, 1) - 1;
+            if (index >= static_cast<int>(list.groups().size()))
+                return luaL_error(L, "Bad sub class in GetTradeSkillSubClassFilter");
+            luaPushOneOrNil(L, index < 0 ? list.allGroupsShown() : list.groupShown(index));
+            return 1;
+        }},
+                // GetTradeSkillInvSlotFilter(index): with every bit on 1 below one and nil
+                // for any entry, else the entry's bit, and nil below one.
+                {"GetTradeSkillInvSlotFilter", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetTradeSkillInvSlotFilter(index)");
+            const auto& list = tradeSkillList(getGameHandler(L));
+            const uint32_t mask = tradeSkillWindow().filters.slots;
+            const int index = luaToClientInt(L, 1) - 1;
+            if (index < 0 || mask == ~0u) {
+                luaPushOneOrNil(L, index < 0 && mask == ~0u);
+                return 1;
+            }
+            const int bit = list.slotBit(index);
+            if (bit < 0) return luaL_error(L, "Bad inv type in GetTradeSkillInvSlotFilter");
+            luaPushOneOrNil(L, (mask & (1u << bit)) != 0);
+            return 1;
+        }},
+                // SetTradeSkillSubClassFilter(index [, on/off, exclusive]): below one
+                // every tick on again; the one picked narrows the slots.
+                {"SetTradeSkillSubClassFilter", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: SetTradeSkillSubClassFilter(index [, on\\off, exclusive])");
+            auto* gh = getGameHandler(L);
+            auto& list = tradeSkillList(gh);
+            const int index = luaToClientInt(L, 1) - 1;
+            if (index < 0) {
+                list.showAllGroups();
+                return tradeSkillRefiltered(gh);
+            }
+            if (index >= static_cast<int>(list.groups().size()))
+                return luaL_error(L, "Bad sub class in SetTradeSkillSubClassFilter");
+            if (!lua_isnumber(L, 2))
+                return luaL_error(L, "Missing on//off parameter in SetTradeSkillSubClassFilter");
+            list.showGroup(index, luaToClientInt(L, 2) != 0, lua_isnumber(L, 3) && luaToClientInt(L, 3) != 0);
+            return tradeSkillRefiltered(gh);
+        }},
+                // SetTradeSkillInvSlotFilter(index [, on/off, exclusive]): the index
+                // counts the entries of the dropdown.
+                {"SetTradeSkillInvSlotFilter", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: SetTradeSkillInvSlotFilter(index [, on\\off, exclusive])");
+            auto* gh = getGameHandler(L);
+            auto& list = tradeSkillList(gh);
+            uint32_t& mask = tradeSkillWindow().filters.slots;
+            const int index = luaToClientInt(L, 1) - 1;
+            if (index < 0) {
+                mask = ~0u;
+                return tradeSkillRefiltered(gh);
+            }
+            const int bit = list.slotBit(index);
+            if (bit < 0) return luaL_error(L, "Bad inv slot in SetTradeSkillInvSlotFilter");
+            if (!lua_isnumber(L, 2))
+                return luaL_error(L, "Missing on//off parameter in SetTradeSkillInvSlotFilter");
+            if (luaToClientInt(L, 2) == 0) mask &= ~(1u << bit);
+            else if (lua_isnumber(L, 3) && luaToClientInt(L, 3) != 0) mask = 1u << bit;
+            else mask |= 1u << bit;
+            return tradeSkillRefiltered(gh);
+        }},
+                // The search box: a word or the levels of what is made, neither of
+                // them again while it stays the same.
+                {"SetTradeSkillItemNameFilter", [](lua_State* L) -> int {
+            const char* given = lua_tostring(L, 1);
+            std::string word = given ? given : "";
+            auto& window = tradeSkillWindow();
+            // The client keeps the word folded to lower case and compares the
+            // next one with it case-blind: 'Erz' after 'erz' is the same word,
+            // no new list and no event.
+            toLowerInPlace(word);
+            if (word == window.search) return 0;
+            auto* gh = getGameHandler(L);
+            (void)tradeSkillList(gh);   // another line's has none
+            window.search = std::move(word);
+            return tradeSkillRefiltered(gh, "TRADE_SKILL_FILTER_UPDATE");
+        }},
+                {"SetTradeSkillItemLevelFilter", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+                return luaL_error(L, "Usage: SetTradeSkillItemLevelFilter(minLevel, maxLevel)");
+            auto* gh = getGameHandler(L);
+            (void)tradeSkillList(gh);
+            auto& window = tradeSkillWindow();
+            const int lo = luaToClientInt(L, 1), hi = luaToClientInt(L, 2);
+            if (lo == window.minLevel && hi == window.maxLevel) return 0;
+            window.minLevel = lo;
+            window.maxLevel = hi;
+            return tradeSkillRefiltered(gh);
+        }},
+                // TradeSkillOnlyShowMakeable([on]) and TradeSkillOnlyShowSkillUps([on]):
+                // on unless told otherwise, and only a change.
+                {"TradeSkillOnlyShowMakeable",  [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            (void)tradeSkillList(gh);
+            const bool only = luaClientSwitchArg(L, 1, true);
+            if (only == tradeSkillWindow().filters.onlyMakeable) return 0;
+            tradeSkillWindow().filters.onlyMakeable = only;
+            return tradeSkillRefiltered(gh);
+        }},
+                {"TradeSkillOnlyShowSkillUps",  [](lua_State* L) -> int {
+            const bool only = luaClientSwitchArg(L, 1, true);
+            if (only == tradeSkillWindow().filters.onlySkillUps) return 0;
+            tradeSkillWindow().filters.onlySkillUps = only;
+            return tradeSkillRefiltered(getGameHandler(L));
+        }},
+                // The search box's two filters as they stand.
+                {"GetTradeSkillItemNameFilter", [](lua_State* L) -> int {
+            if (tradeSkillWindow().search.empty()) return luaReturnNil(L);
+            lua_pushstring(L, tradeSkillWindow().search.c_str());
+            return 1;
+        }},
+                {"GetTradeSkillItemLevelFilter", [](lua_State* L) -> int {
+            lua_pushnumber(L, tradeSkillWindow().minLevel);
+            lua_pushnumber(L, tradeSkillWindow().maxLevel);
+            return 2;
         }},
                 {"CollapseTradeSkillSubClass",  [](lua_State* L) -> int {
-            return tradeSkillHeaderSetCollapsed(L, true);
+            return tradeSkillHeaderSetCollapsed(L, true,
+                "Usage: CollapseTradeSkillSubClass(index)",
+                "Bad sub class in CollapseTradeSkillSubClass");
         }},
                 {"ExpandTradeSkillSubClass",    [](lua_State* L) -> int {
-            return tradeSkillHeaderSetCollapsed(L, false);
+            return tradeSkillHeaderSetCollapsed(L, false,
+                "Usage: ExpandTradeSkillSubClass(index)",
+                "Bad skill line in ExpandTradeSkillSubClass");
         }},
                 // GetTradeskillRepeatCount() → how many are still to be made.
                 //
@@ -3920,8 +6203,12 @@ void registerQuestLuaAPI(lua_State* L) {
                 // asked for none however many the player typed. One when no
                 // queue is running, which is what a fresh selection should show.
                 {"GetTradeskillRepeatCount", [](lua_State* L) -> int {
+            // The count left only for the selected recipe - the one repeating
+            // or the one about to - else 1.
             auto* gh = getGameHandler(L);
-            const int left = gh ? gh->getCraftQueueRemaining() : 0;
+            const bool selected = gh && gh->getCraftQueueSpellId() != 0 &&
+                                  gh->getCraftQueueSpellId() == tradeSkillWindow().selected;
+            const int left = selected ? gh->getCraftQueueRemaining() : 0;
             lua_pushnumber(L, left > 1 ? left : 1);
             return 1;
         }},
@@ -3931,203 +6218,356 @@ void registerQuestLuaAPI(lua_State* L) {
         }},
                 // ---- Trainer -------------------------------------------
                 //
-                // The client has parsed the trainer list all along - spell,
-                // cost, required level and skill, and whether it is already
-                // known - and fires TRAINER_SHOW when it arrives. None of it
-                // had a way into the interface, so the panel opened blank at
-                // every trainer in the game.
+                // The list the trainer sent, kept the way the client keeps it:
+                // grouped under a header row per skill line, the shown rows first. Every index
+                // counts in that order, and reaches past the shown rows to the
+                // hidden ones, as the client's does.
                 {"GetNumTrainerServices", [](lua_State* L) -> int {
-            // What the filters leave, not what the trainer sent.
-            lua_pushnumber(L, static_cast<double>(
-                shownTrainerServices(getGameHandler(L)).size()));
+            // The rows that show as the last rebuild wrote them; the close
+            // leaves them until the world is left (T471).
+            auto* gh = getGameHandler(L);
+            auto* inv = gh ? gh->getInventoryHandler() : nullptr;
+            (void)trainerList(L);   // a list come since is built (and counted) first
+            const uint32_t shown = inv ? inv->trainerShownKept() : 0u;
+            lua_pushnumber(L, shown);
             return 1;
         }},
-                // GetTrainerServiceInfo(i) → name, rank, category, expanded
+                // GetTrainerServiceInfo(index) → name, rank, category,
+                // expanded. A header is named for its skill line - a tradeskill
+                // trainer's for its kind, by the global strings
+                // TRADESKILL_SERVICE_STEP/LEARN/PASSIVE - has an empty rank and
+                // is "header"; expanded is nil only for a collapsed header.
                 {"GetTrainerServiceInfo", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetTrainerServiceInfo(index)");
             auto* gh = getGameHandler(L);
-            const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            if (!gh) return luaReturnNil(L);
-            const auto* svc = shownTrainerService(gh, i);
-            if (!svc) return luaReturnNil(L);
-            const auto& sp = *svc;
-            std::string name = gh->getSpellName(sp.spellId);
-            if (name.empty()) name = "Spell " + std::to_string(sp.spellId);
-            lua_pushstring(L, name.c_str());
-            // The rank, from the same place the name came from. The trainer
-            // list on the wire carries neither - both are looked up by spell id
-            // - so "this list does not carry it" was true of the packet and
-            // not of the client, which has had getSpellRank all along.
-            //
-            // It is what tells two rows apart. The panel writes it in
-            // parentheses after the name, so a trainer offering Fireball at
-            // three ranks listed Fireball three times, identically. An empty
-            // string still hides the line, which is right for a spell that has
-            // no rank.
-            lua_pushstring(L, gh->getSpellRank(sp.spellId).c_str());   // rank
-            // The three words the panel colours by: green, grey, and already
-            // trained.
-            //
-            // "used" wins the moment the spell is known, not only when the
-            // trainer packet said so. The packet is a snapshot from when the
-            // list was opened; learning a service adds it to the known set and
-            // fires TRAINER_UPDATE, but the cached state stayed at 0. So the
-            // panel redrew the just-learned skill as still available - green,
-            // trainable, its cost still shown - and only a close and reopen,
-            // which fetches a fresh list, corrected it. Asking the known set
-            // makes the live redraw right.
-            lua_pushstring(L, trainerServiceCategory(gh, sp));
-            lua_pushboolean(L, 1);   // expanded: the list here is flat
+            const int index = luaToClientInt(L, 1);
+            const auto* r = trainerRow(L, index);
+            if (!r || !gh) {
+                lua_pushnil(L);
+                lua_pushnil(L);
+                lua_pushnil(L);
+                lua_pushnumber(L, 1);
+                return 4;
+            }
+            if (r->header()) {
+                if (trainerList(L).tradeskill()) {
+                    static const char* const kKinds[] = {"", "TRADESKILL_SERVICE_STEP",
+                                                         "TRADESKILL_SERVICE_LEARN",
+                                                         "TRADESKILL_SERVICE_PASSIVE"};
+                    const char* key = r->line < 4 ? kKinds[r->line] : "";
+                    lua_getglobal(L, key);
+                    if (!lua_isstring(L, -1)) {
+                        lua_pop(L, 1);
+                        lua_pushstring(L, key);
+                    }
+                } else {
+                    const std::string& line = gh->getSkillLineName(r->line);
+                    if (line.empty()) lua_pushnil(L); else lua_pushstring(L, line.c_str());
+                }
+                lua_pushstring(L, "");
+            } else if (const auto* e = trainerRowSpell(gh, r)) {
+                lua_pushstring(L, e->name.c_str());
+                lua_pushstring(L, e->rank.c_str());
+            } else {
+                lua_pushnil(L);
+                lua_pushnil(L);
+            }
+            lua_pushstring(L, game::trainerServiceTypeName(*r));
+            if (trainerList(L).rowCollapsed(static_cast<uint32_t>(index - 1))) lua_pushnil(L);
+            else lua_pushnumber(L, 1);
             return 4;
         }},
-                // Three costs: coin, talent points, and a profession slot.
-                // The trainer reads the third bare - `if ( cpCost2 > 0 )` - so
-                // one value made selecting anything a trainer offers an error.
-                //
-                // The second and third were zero on the reasoning that nothing
-                // in the trainer list says which service is a profession. The
-                // list says exactly that and has all along: profDialog and
-                // profButton are the packet's two point costs, and AzerothCore
-                // fills the second with `primaryProfessionFirstRank ? 1 : 0`
-                // - the one thing it is for. Parsed since the parser was
-                // written, stored, and read by nothing.
-                //
-                // What it buys: learning a first profession rank now raises
-                // CONFIRM_PROFESSION, and the Train button greys when both
-                // slots are already spent. Both come free from the frame once
-                // the number is real, because UnitCharacterPoints already
-                // answers the free-slot count it is compared against.
+                // GetTrainerServiceCost(index) → money, and the trainer's two
+                // profession-slot costs.
                 {"GetTrainerServiceCost", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const auto* svc = shownTrainerService(gh, i);
-            lua_pushnumber(L, svc ? svc->spellCost  : 0);
-            lua_pushnumber(L, svc ? svc->profDialog : 0);
-            lua_pushnumber(L, svc ? svc->profButton : 0);
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetTrainerServiceCost(index)");
+            const auto* r = trainerRow(L, luaToClientInt(L, 1));
+            lua_pushnumber(L, r ? r->service.spellCost : 0);
+            lua_pushnumber(L, r ? r->service.profDialog : 0);
+            lua_pushnumber(L, r ? r->service.profButton : 0);
             return 3;
         }},
                 {"GetTrainerServiceLevelReq", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const auto* svc = shownTrainerService(gh, i);
-            if (!svc) {
-                lua_pushnumber(L, 0);
-                return 1;
-            }
-            lua_pushnumber(L, svc->reqLevel);
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetTrainerServiceLevelReq(index)");
+            const auto* r = trainerRow(L, luaToClientInt(L, 1));
+            lua_pushnumber(L, r ? r->service.reqLevel : 0);
             return 1;
         }},
-                // GetTrainerServiceSkillReq(i) → skill name, required value
+                // GetTrainerServiceSkillReq(index) → skill name, value, met.
+                // Met is nil only when the player's skill was looked for and is
+                // missing or too low.
                 {"GetTrainerServiceSkillReq", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetTrainerServiceSkillReq(index)");
             auto* gh = getGameHandler(L);
-            const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const auto* svc = shownTrainerService(gh, i);
-            if (!svc) {
-                return luaReturnNil(L);
+            const auto* r = trainerRow(L, luaToClientInt(L, 1));
+            bool met = true;
+            const std::string* name = nullptr;
+            if (gh && r && r->service.reqSkill != 0 && r->service.reqSkillValue != 0) {
+                const std::string& line = gh->getSkillLineName(r->service.reqSkill);
+                if (!line.empty()) {
+                    const auto& skills = gh->getPlayerSkills();
+                    const auto it = skills.find(r->service.reqSkill);
+                    met = it != skills.end() && it->second.effectiveValue() >= r->service.reqSkillValue;
+                    name = &line;
+                }
             }
-            const auto& sp = *svc;
-            if (sp.reqSkill == 0) return luaReturnNil(L);
-            const std::string skill = gh->getSkillLineName(sp.reqSkill);
-            lua_pushstring(L, skill.empty() ? "Skill" : skill.c_str());
-            lua_pushnumber(L, sp.reqSkillValue);
-            // Whether the player already meets it. The trainer window picks
-            // between TRAINER_REQ_SKILL_RANK and its _RED twin on this, so
-            // leaving it nil painted every requirement red - including the
-            // ones already satisfied, next to a spell the player could train.
-            const auto& skills = gh->getPlayerSkills();
-            const auto it = skills.find(sp.reqSkill);
-            const bool met = it != skills.end() &&
-                             it->second.effectiveValue() >= sp.reqSkillValue;
-            lua_pushboolean(L, met ? 1 : 0);
+            if (name) {
+                lua_pushstring(L, name->c_str());
+                lua_pushnumber(L, r->service.reqSkillValue);
+            } else {
+                lua_pushnil(L);
+                lua_pushnumber(L, 0);
+            }
+            if (met) lua_pushnumber(L, 1); else lua_pushnil(L);
             return 3;
         }},
+                // GetTrainerServiceIcon(index): at a tradeskill trainer the
+                // icon of the item the service makes, else the spell's.
                 {"GetTrainerServiceIcon", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetTrainerServiceIcon(index)");
             auto* gh = getGameHandler(L);
-            const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const auto* svc = shownTrainerService(gh, i);
-            if (!svc) {
-                return luaReturnNil(L);
+            const auto* r = trainerRow(L, luaToClientInt(L, 1));
+            if (!trainerRowSpell(gh, r)) return luaReturnNil(L);
+            if (const uint32_t item = trainerServiceItem(L, gh, r)) {
+                auto* am = gh->services().assetManager;
+                auto items = am && am->isInitialized() ? am->loadDBCOptional("Item.dbc") : nullptr;
+                const int32_t row = items && items->isLoaded() && items->getFieldCount() >= 6
+                                        ? items->findRecordById(item) : -1;
+                if (row >= 0) {
+                    const std::string path = gh->getItemIconPath(items->getUInt32(static_cast<uint32_t>(row), 5));
+                    if (!path.empty()) {
+                        lua_pushstring(L, path.c_str());
+                        return 1;
+                    }
+                }
             }
-            const std::string icon = gh->getSpellIconPath(svc->spellId);
-            lua_pushstring(L, icon.empty()
-                ? "Interface\\Icons\\INV_Misc_QuestionMark" : icon.c_str());
+            const std::string icon = gh->getSpellIconPath(static_cast<uint32_t>(r->spellId));
+            if (icon.empty()) return luaReturnNil(L);
+            lua_pushstring(L, icon.c_str());
             return 1;
         }},
                 {"GetTrainerServiceDescription", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetTrainerServiceDescription(index)");
             auto* gh = getGameHandler(L);
-            const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const auto* svc = shownTrainerService(gh, i);
-            if (!svc) {
-                return luaReturnNil(L);
-            }
-            const uint32_t id = svc->spellId;
-            const std::string desc =
-                gh->formatSpellDescription(id, gh->getSpellDescription(id));
-            lua_pushstring(L, desc.c_str());
-            return 1;
-        }},
-                {"GetTrainerServiceSkillLine", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const auto* svc = shownTrainerService(gh, i);
-            if (!svc) {
-                return luaReturnNil(L);
-            }
-            const std::string skill = gh->getSkillLineName(svc->reqSkill);
-            lua_pushstring(L, skill.empty() ? "" : skill.c_str());
-            return 1;
-        }},
-                // The prerequisite chain, which this list carries as up to
-                // three spell ids.
-                {"GetTrainerServiceNumAbilityReq", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const auto* svc = shownTrainerService(gh, i);
-            if (!svc) {
-                lua_pushnumber(L, 0);
+            const auto* r = trainerRow(L, luaToClientInt(L, 1));
+            if (!trainerRowSpell(gh, r)) return luaReturnNil(L);
+            const auto id = static_cast<uint32_t>(r->spellId);
+            const std::string desc = gh->formatSpellDescription(id, gh->getSpellDescription(id));
+            if (!desc.empty()) {
+                lua_pushstring(L, desc.c_str());
                 return 1;
             }
-            const auto& sp = *svc;
+            // A trade spell with no words of its own that makes an item (effect
+            // 0 CREATE_ITEM 24, 157 or CREATE_RANDOM_ITEM 59) is described by
+            // the item - asked for when it is not known yet, with
+            // TRAINER_DESCRIPTION_UPDATE when it comes.
+            const auto* e = trainerRowSpell(gh, r);
+            const uint32_t effect = e ? e->effectIds[0] : 0;
+            uint32_t item = 0;
+            if (e && (e->attr & 0x20u) != 0 && (effect == 24 || effect == 157 || effect == 59) &&
+                trainerSpellColumn(gh, id, "EffectItemType0", 0, item) && item != 0) {
+                if (const auto* info = gh->getItemInfo(item)) {
+                    if (!info->description.empty()) {
+                        lua_pushstring(L, info->description.c_str());
+                        return 1;
+                    }
+                } else {
+                    gh->awaitTrainerDescriptionItem(item);
+                }
+            }
+            return luaReturnNil(L);
+        }},
+                // GetTrainerServiceSkillLine(index): the skill line the first
+                // effect that names one belongs to - a SKILL_STEP's skill, else
+                // the skill line of what the effect teaches (or of the spell
+                // itself).
+                {"GetTrainerServiceSkillLine", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetTrainerServiceSkillLine(index)");
+            auto* gh = getGameHandler(L);
+            const auto* r = trainerRow(L, luaToClientInt(L, 1));
+            const auto* e = trainerRowSpell(gh, r);
+            if (!e || gh->getPlayerGuid() == 0) return luaReturnNil(L);
+            for (int i = 0; i < 3; ++i) {
+                const uint32_t effect = e->effectIds[i];
+                if (effect == 0) continue;
+                uint32_t line = 0;
+                if (effect == 44) {
+                    line = e->effectMiscValues[i];
+                } else {
+                    const uint32_t taught = effect == 36 && e->implicitTargetsA[i] != 5
+                        ? e->effectTriggerSpell[i] : static_cast<uint32_t>(r->spellId);
+                    line = gh->spellSkillLine(taught);
+                }
+                const std::string& name = line ? gh->getSkillLineName(line) : std::string();
+                if (!name.empty()) {
+                    lua_pushstring(L, name.c_str());
+                    return 1;
+                }
+                if (effect == 44 && line != 0) continue;
+            }
+            return luaReturnNil(L);
+        }},
+                // GetTrainerServiceNumAbilityReq(index): the required abilities
+                // the trainer named, of three.
+                {"GetTrainerServiceNumAbilityReq", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetTrainerServiceAbilityReq(index)");
+            const auto* r = trainerRow(L, luaToClientInt(L, 1));
             int n = 0;
-            if (sp.chainNode1) ++n;
-            if (sp.chainNode2) ++n;
-            if (sp.chainNode3) ++n;
+            if (r) {
+                for (uint32_t req : {r->service.chainNode1, r->service.chainNode2, r->service.chainNode3})
+                    if (static_cast<int32_t>(req) > 0) ++n;
+            }
             lua_pushnumber(L, n);
             return 1;
         }},
-                // GetTrainerServiceAbilityReq(i, n) → name, hasIt
+                // GetTrainerServiceAbilityReq(index, n) → "name" or "name
+                // (rank)", and whether the player has it or a spell that
+                // supersedes it. Has it unless the spell was found and neither
+                // is known.
                 {"GetTrainerServiceAbilityReq", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+                return luaL_error(L, "Usage: GetTrainerServiceAbilityReq(index)");
             auto* gh = getGameHandler(L);
-            const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const int n = static_cast<int>(luaL_optnumber(L, 2, 1));
-            const auto* svc = shownTrainerService(gh, i);
-            if (!svc) {
-                return luaReturnNil(L);
+            const auto* r = trainerRow(L, luaToClientInt(L, 1));
+            const int n = luaToClientInt(L, 2);
+            std::string text;
+            bool has = true;
+            if (gh && gh->getPlayerGuid() != 0 && r && n >= 1 && n <= 3) {
+                const uint32_t chain[3] = {r->service.chainNode1, r->service.chainNode2, r->service.chainNode3};
+                const uint32_t req = chain[n - 1];
+                const auto it = gh->spellNameCacheRef().find(req);
+                if (it != gh->spellNameCacheRef().end()) {
+                    text = it->second.rank.empty() ? it->second.name
+                                                   : it->second.name + " (" + it->second.rank + ")";
+                    const auto* sh = gh->getSpellHandler();
+                    has = sh && sh->knowsSpellOrSuccessor(req);
+                }
             }
-            const auto& sp = *svc;
-            const uint32_t chain[3] = {sp.chainNode1, sp.chainNode2, sp.chainNode3};
-            if (n < 1 || n > 3 || chain[n - 1] == 0) return luaReturnNil(L);
-            const uint32_t req = chain[n - 1];
-            std::string name = gh->getSpellName(req);
-            if (name.empty()) name = "Ability";
-            lua_pushstring(L, name.c_str());
-            lua_pushboolean(L, gh->getKnownSpells().count(req) ? 1 : 0);
+            if (text.empty()) lua_pushnil(L); else lua_pushstring(L, text.c_str());
+            if (has) lua_pushnumber(L, 1); else lua_pushnil(L);
             return 2;
         }},
-                // GetTrainerServiceStepReq(i) → step, met.
+                // GetTrainerServiceStepReq(index) → nil, 1.
                 //
-                // Nil, not zero. The trainer window does `if ( step ) then`
-                // and zero is truthy in Lua, so answering 0 claimed every
-                // service had a step requirement - and with `met` missing it
-                // took the red branch, printing a bogus unmet requirement of
-                // "0" beside every spell on the list.
-                //
-                // No step requirement is tracked here, and saying so is both
-                // true and what removes the line.
+                // It reads a step spell from +0x20 of the service, which the
+                // list handler sets to zero for every service rather than
+                // reading from the packet - so there is never a step
+                // requirement, and it is reported met.
                 {"GetTrainerServiceStepReq", [](lua_State* L) -> int {
-            return luaReturnNil(L);
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetTrainerServiceStepReq(index)");
+            lua_pushnil(L);
+            lua_pushnumber(L, 1);
+            return 2;
+        }},
+                // GetTrainerServiceStepIncrease(index): for a service not yet
+                // used whose spell steps a skill up, the INCREASE_POTENTIAL
+                // line - the skill's name, and five times how far the step's
+                // value rises over the step spell at +0x20. That spell is
+                // always 0 (see GetTrainerServiceStepReq), so the rise is the
+                // step's whole value.
+                {"GetTrainerServiceStepIncrease", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetTrainerServiceStepIncrease(index)");
+            auto* gh = getGameHandler(L);
+            const auto* r = trainerRow(L, luaToClientInt(L, 1));
+            const auto* e = trainerRowSpell(gh, r);
+            if (!e) return luaReturnNil(L);
+            int step = -1;
+            for (int i = 0; i < 3 && step < 0; ++i)
+                if (e->effectIds[i] == 44) step = i;
+            if (step < 0 || r->state == 2) return luaReturnNil(L);
+            // The client maximum over the whole: base points and die sides,
+            // then the player's modifiers and the rounding
+            // (finishSpellEffectPoints). The value per level is not added:
+            // every SKILL_STEP effect in 3.3.5's Spell.dbc has none (and no
+            // SpellFamilyName, so no modifier reaches one either).
+            uint32_t dieSides = 0;
+            if (!trainerSpellColumn(gh, static_cast<uint32_t>(r->spellId), "Effect0",
+                                    3 + static_cast<uint32_t>(step), dieSides))
+                return luaReturnNil(L);
+            game::SpellEffectPoints points;
+            points.min = static_cast<float>(e->effectBasePoints[step] + 1);
+            points.max = static_cast<float>(e->effectBasePoints[step] + static_cast<int32_t>(dieSides));
+            const auto spellId = static_cast<uint32_t>(r->spellId);
+            points = game::finishSpellEffectPoints(
+                points, step, e->effectIds[step], e->effectAuraIds[step],
+                [gh, spellId](uint8_t op) {
+                    return gh->getSpellModifiers(spellId, static_cast<game::GameHandler::SpellModOp>(op));
+                });
+            const int32_t rise = game::spell_mods::wholeEffectPoints(points.max);
+            const std::string& skill = gh->getSkillLineName(e->effectMiscValues[step]);
+            if (rise == 0 || skill.empty()) return luaReturnNil(L);
+            lua_getglobal(L, "string");
+            lua_getfield(L, -1, "format");
+            lua_remove(L, -2);
+            lua_getglobal(L, "INCREASE_POTENTIAL");
+            if (!lua_isstring(L, -1)) {
+                lua_pop(L, 1);
+                lua_pushstring(L, "INCREASE_POTENTIAL");
+            }
+            lua_pushstring(L, skill.c_str());
+            lua_pushnumber(L, rise * 5);
+            if (lua_pcall(L, 3, 1, 0) != 0) {
+                lua_pop(L, 1);
+                return luaReturnNil(L);
+            }
+            return 1;
+        }},
+                // IsTrainerServiceSkillStep(index): 1 for a service whose spell
+                // steps a skill up - one of its three effects is SKILL_STEP
+                // (44) - nil for any other.
+                {"IsTrainerServiceSkillStep", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: IsTrainerServiceSkillStep(index)");
+            const auto* e = trainerRowSpell(getGameHandler(L), trainerRow(L, luaToClientInt(L, 1)));
+            bool step = false;
+            for (int i = 0; e && i < 3; ++i) step = step || e->effectIds[i] == 44;
+            if (step) lua_pushnumber(L, 1); else lua_pushnil(L);
+            return 1;
+        }},
+                // GetTrainerServiceItemLink(index): the link of the item a
+                // tradeskill trainer's service makes, once the item is known.
+                // __WoweeTrainerServiceTooltip(index) for SetTrainerService:
+                // "spell", the spell a LEARN_SPELL (36) or LEARN_PET_SPELL (57)
+                // effect teaches and true for the pet's; "item" and what it
+                // makes where that spell is a recipe (Attributes 0x20, first
+                // effect 24, 157 or 59, an EffectItemType[0]); else "spell" and
+                // the service's own.
+                {"__WoweeTrainerServiceTooltip", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            const auto* r = gh && lua_isnumber(L, 1) ? trainerRow(L, luaToClientInt(L, 1)) : nullptr;
+            const auto* e = trainerRowSpell(gh, r);
+            if (!e) return 0;
+            for (int k = 0; k < 3; ++k) {
+                if (e->effectIds[k] != 36 && e->effectIds[k] != 57) continue;
+                const auto lt = gh->spellNameCacheRef().find(e->effectTriggerSpell[k]);
+                if (lt == gh->spellNameCacheRef().end()) continue;
+                const auto& learned = lt->second;
+                const uint32_t first = learned.effectIds[0];
+                if ((learned.attr & 0x20u) != 0 && (first == 24 || first == 157 || first == 59) &&
+                    learned.effectItemType0 != 0) {
+                    gh->ensureItemInfo(learned.effectItemType0);
+                    lua_pushstring(L, "item");
+                    lua_pushnumber(L, learned.effectItemType0);
+                    return 2;
+                }
+                lua_pushstring(L, "spell");
+                lua_pushnumber(L, lt->first);
+                lua_pushboolean(L, e->effectIds[k] == 57);
+                return 3;
+            }
+            lua_pushstring(L, "spell");
+            lua_pushnumber(L, static_cast<uint32_t>(r->spellId));
+            return 2;
         }},
                 {"GetTrainerServiceItemLink", [](lua_State* L) -> int {
-            return luaReturnNil(L);
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetTrainerServiceItemLink(index)");
+            auto* gh = getGameHandler(L);
+            const uint32_t item = trainerServiceItem(L, gh, trainerRow(L, luaToClientInt(L, 1)));
+            if (item == 0) return luaReturnNil(L);
+            gh->ensureItemInfo(item);
+            const auto* info = gh->getItemInfo(item);
+            if (!info || !info->valid) return luaReturnNil(L);
+            lua_pushstring(L, game::buildItemLink(item, info->quality, info->name, gh->getPlayerLevel()).c_str());
+            return 1;
         }},
                 {"GetTrainerGreetingText", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
@@ -4138,144 +6578,278 @@ void registerQuestLuaAPI(lua_State* L) {
         }},
                 {"IsTradeskillTrainer", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushboolean(L, gh && gh->getTrainerSpells().trainerType == 2);
+            luaPushOneOrNil(L, gh && gh->getTrainerSpells().trainerType == 2);
             return 1;
         }},
+                // BuyTrainerService(index): CMSG_TRAINER_BUY_SPELL for the
+                // row's service when it is available; an index below one buys
+                // every available row that shows. A header row is never sent.
                 {"BuyTrainerService", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: BuyTrainerService(index)");
             auto* gh = getGameHandler(L);
-            const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
-            // Through the filtered list like every other index, and this is
-            // the one where getting it wrong buys a different spell than the
-            // row that was clicked.
-            const auto* svc = shownTrainerService(gh, i);
-            if (svc) gh->trainSpell(svc->spellId);
+            const int index = luaToClientInt(L, 1);
+            auto& list = trainerList(L);
+            const auto buy = [gh](const game::TrainerServiceList::Row* r) {
+                if (gh && r && !r->header() && r->state == 0) gh->trainSpell(static_cast<uint32_t>(r->spellId));
+            };
+            if (index < 1) {
+                for (uint32_t i = 0; i < list.visibleCount(); ++i) buy(list.row(i));
+            } else {
+                buy(list.row(static_cast<uint32_t>(index - 1)));
+            }
             return 0;
         }},
                 {"CloseTrainer", [](lua_State* L) -> int {
             if (auto* gh = getGameHandler(L)) gh->closeTrainer();
             return 0;
         }},
-                // Selection and the type filter are the panel's own state; the
-                // client has no opinion about either, so they are kept here
-                // rather than pretended away - the panel reads back what it set.
+                // SelectTrainerService(index) remembers the row's spell;
+                // GetTrainerSelectionIndex finds it again, wherever the list
+                // has since moved it.
                 {"SelectTrainerService", [](lua_State* L) -> int {
-            trainerSelection() = static_cast<int>(luaL_optnumber(L, 1, 0));
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SelectTrainerService(index)");
+            trainerList(L).select(static_cast<uint32_t>(luaToClientInt(L, 1) - 1));
             return 0;
         }},
                 {"GetTrainerSelectionIndex", [](lua_State* L) -> int {
-            lua_pushnumber(L, trainerSelection());
+            const int row = trainerList(L).selectedRow();
+            if (row < 0) return luaReturnNil(L);
+            lua_pushnumber(L, row + 1);
             return 1;
         }},
+                // SetTrainerServiceTypeFilter("type", on [, exclusive]): the
+                // type's bit of serviceTypeFilter set or cleared, or only it
+                // set; "all" sets the three. The list is filtered again and
+                // TRAINER_UPDATE raised.
                 {"SetTrainerServiceTypeFilter", [](lua_State* L) -> int {
-            const char* which = luaL_optstring(L, 1, "");
-            // A number is read as a number. The dropdown clears a category
-            // with SetTrainerServiceTypeFilter(value, 0), and lua_toboolean
-            // answers true for 0 - only nil and false are false in Lua - so
-            // every attempt to hide one set it instead, and no filter on this
-            // panel had ever turned anything off.
-            const bool show = lua_isnumber(L, 2) ? (lua_tonumber(L, 2) != 0)
-                                                 : (lua_toboolean(L, 2) != 0);
-            auto& filters = trainerFilters();
-            const auto it = filters.find(which);
-            // Read back the same way GetTrainerServiceTypeFilter answers, so
-            // "no change" here means the dropdown's tick would not move either.
-            const bool was = (it == filters.end()) || it->second;
-            filters[which] = show;
-            if (was == show) return 0;
-
-            // Changing the filter has to redraw the list, and nothing was
-            // asking it to.
-            //
-            // The filter dropdown's OnClick sets the filter and then resets
-            // the scroll bar to zero, which reaches ClassTrainerFrame_Update
-            // through the scroll frame's OnVerticalScroll - but only when the
-            // value moves. Ticking a category while the list is already at the
-            // top moves nothing, so the rows the tick had just excluded stayed
-            // on screen until something else redrew them, which is the state a
-            // freshly opened trainer is always in.
-            //
-            // Raised as TRAINER_UPDATE rather than by calling the panel:
-            // ClassTrainerFrame_OnLoad registers for it and answers by
-            // reselecting and updating, so this is the redraw path the panel
-            // already has, and it works for whichever interface is drawing.
-            if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("TRAINER_UPDATE", {});
+            if (!lua_isstring(L, 1))
+                return luaL_error(L, "Usage: SetTrainerServiceTypeFilter(\"type\", on/off [, exclusive])");
+            const char* name = lua_tostring(L, 1);
+            uint32_t mask = 7;
+            // A case-blind compare.
+            const bool all = foldedForSearch(name) == "all";
+            if (!all) {
+                const int type = game::trainerServiceType(name);
+                if (type == 6) return luaL_error(L, "Bad service type in SetTrainerServiceTypeFilter");
+                if (!lua_isnumber(L, 2))
+                    return luaL_error(L, "Missing on/off parameter in SetTrainerServiceTypeFilter");
+                const uint32_t bit = 1u << type;
+                mask = trainerTypeMask(L);
+                if (luaToClientInt(L, 2) == 0) mask &= ~bit;
+                else if (lua_isnumber(L, 3) && luaToClientInt(L, 3) != 0) mask = bit;
+                else mask |= bit;
+            }
+            setTrainerTypeMask(L, mask);
+            trainerRefilter(L);
             return 0;
         }},
+                // GetTrainerServiceTypeFilter("type") → 1 when the type shows,
+                // else nil.
+                {"GetTrainerServiceTypeFilter", [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetTrainerServiceTypeFilter(\"type\")");
+            const int type = game::trainerServiceType(lua_tostring(L, 1));
+            if (type == 6) return luaL_error(L, "Bad service type in GetTrainerServiceTypeFilter");
+            if ((trainerTypeMask(L) & (1u << type)) != 0) lua_pushnumber(L, 1);
+            else lua_pushnil(L);
+            return 1;
+        }},
                 // The search box this client's trainer panel has and 3.3.5's
-                // does not. Named alongside the type filter it works with, and
-                // it redraws the same way - see SetTrainerServiceTypeFilter for
-                // why the panel has to be told rather than left to notice.
-                {"SetTrainerServiceSearch", [](lua_State* L) -> int {
+                // does not; it redraws the way the type filter does.
+                {"WoweeSetTrainerSearch", [](lua_State* L) -> int {
             std::string text = foldedForSearch(luaL_optstring(L, 1, ""));
             if (text == trainerSearch()) return 0;
             trainerSearch() = text;
-            if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("TRAINER_UPDATE", {});
+            trainerRefilter(L);
             return 0;
         }},
-                {"GetTrainerServiceSearch", [](lua_State* L) -> int {
-            lua_pushstring(L, trainerSearch().c_str());
+                // GetTrainerSkillLines: every header's skill line name in the
+                // list's order - nil for one SkillLine.dbc has no row for,
+                // which is each of a tradeskill trainer's.
+                {"GetTrainerSkillLines", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            const auto& headers = trainerList(L).headers();
+            if (!lua_checkstack(L, static_cast<int>(headers.size()))) return 0;
+            for (const auto& h : headers) {
+                const std::string& name = gh ? gh->getSkillLineName(h.line) : std::string();
+                if (name.empty()) lua_pushnil(L); else lua_pushstring(L, name.c_str());
+            }
+            return static_cast<int>(headers.size());
+        }},
+                // GetTrainerSkillLineFilter(index): 1 when the index'th skill
+                // line shows; with an index below one, when every one does.
+                {"GetTrainerSkillLineFilter", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetTrainerSkillLineFilter(index)");
+            const auto& list = trainerList(L);
+            const int index = luaToClientInt(L, 1) - 1;
+            const auto count = static_cast<int>(list.headers().size());
+            bool on = true;
+            if (index < 0) {
+                for (int i = 0; i < count && on; ++i) on = (list.lineFilter() & (1u << (i & 31))) != 0;
+            } else {
+                if (index >= count) return luaL_error(L, "Bad skill line in GetTrainerSkillLineFilter");
+                on = (list.lineFilter() & (1u << (index & 31))) != 0;
+            }
+            if (on) lua_pushnumber(L, 1); else lua_pushnil(L);
             return 1;
         }},
-                {"GetTrainerServiceTypeFilter", [](lua_State* L) -> int {
-            const char* which = luaL_optstring(L, 1, "");
-            auto it = trainerFilters().find(which);
-            // The three the panel asks about are always set; a name it does
-            // not use reads as showing rather than as hidden.
-            lua_pushboolean(L, it == trainerFilters().end() ? 1 : (it->second ? 1 : 0));
-            return 1;
+                // SetTrainerSkillLineFilter(index [, on, exclusive]): the
+                // index'th skill line shown or hidden, or alone shown; an index
+                // below one shows all.
+                {"SetTrainerSkillLineFilter", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: SetTrainerSkillLineFilter(index [, on\\off, exclusive])");
+            auto& list = trainerList(L);
+            const int index = luaToClientInt(L, 1) - 1;
+            if (index < 0) {
+                list.setLineFilter(~0u);
+            } else {
+                if (index >= static_cast<int>(list.headers().size()))
+                    return luaL_error(L, "Bad skill line in SetTrainerSkillLineFilter");
+                if (!lua_isnumber(L, 2))
+                    return luaL_error(L, "Missing on//off parameter in SetTrainerSkillLineFilter");
+                const uint32_t bit = 1u << (index & 31);
+                if (luaToClientInt(L, 2) == 0) list.setLineFilter(list.lineFilter() & ~bit);
+                else if (lua_isnumber(L, 3) && luaToClientInt(L, 3) != 0) list.setLineFilter(bit);
+                else list.setLineFilter(list.lineFilter() | bit);
+            }
+            trainerRefilter(L);
+            return 0;
         }},
-                // Inert, and this one really is - unlike the three other
-                // Collapse/Expand pairs, which all turned out to have their
-                // grouping sitting in data the client already held.
-                //
-                // Blizzard's name says the heading is a skill line, and the
-                // only skill line in the packet is ReqSkillLine. Across
-                // AzerothCore's whole npc_trainer table - 880 trainers, 4934
-                // rows - not one trainer has more than a single distinct
-                // non-zero value, and 816 have none at all. So grouping by it
-                // yields one heading over the entire list, or none, which is
-                // strictly worse than the flat list it would replace.
-                //
-                // Checked against the table rather than argued from the packet,
-                // because the packet plainly *could* carry several and the
-                // question is whether any server sends them.
-                {"CollapseTrainerSkillLine", [](lua_State* L) -> int { (void)L; return 0; }},
-                {"ExpandTrainerSkillLine",   [](lua_State* L) -> int { (void)L; return 0; }},
+                // Collapse/ExpandTrainerSkillLine(index): the header row's
+                // group folded or opened; an index below one does every group.
+                {"CollapseTrainerSkillLine", [](lua_State* L) -> int {
+            return trainerFold(L, false);
+        }},
+                {"ExpandTrainerSkillLine", [](lua_State* L) -> int {
+            return trainerFold(L, true);
+        }},
                 // GetGlyphLink(socket [, talentGroup]) → hyperlink, or nil
+                //
+                // What travels in the link is not the socket's number nor the
+                // glyph's spell. The client's binding takes the
+                // socket's *GlyphSlot.dbc* id out of PLAYER_FIELD_GLYPH_SLOTS_1
+                // (+0x122c of the player's fields, +4 per one-based socket) and
+                // the glyph's *GlyphProperties.dbc* id out of the per-socket
+                // cache the client keeps for both specs, and hands
+                // the pair, which looks both rows up - by those
+                // two ids - and writes them into
+                // "%s|Hglyph:%d:%d|h[%s]|h%s" unchanged, colour and all
+                // ("|cff66bbff" leading, "|r" trailing, exactly as here). The
+                // name inside the brackets is the GlyphProperties row's *spell*
+                // name: the row's SpellID (+4) fetched out of the Spell table,
+                // because the properties id and the spell id are different
+                // numbers and only one of them names anything. A glyph with
+                // no spell row answers an empty string rather than a link
+                // called "Glyph" (see BG below); and the pair is read back in the
+                // same order by SetHyperlink - see the glyph branch there.
+                //
+                // BG: the index rounded; the talent group the second argument's
+                // number less one, else the active one, and one the player has
+                // - out of range, no player or no such group: nothing at all.
+                // With either row missing the client answers "", not nil - an
+                // empty socket included.
                 {"GetGlyphLink", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const int spec  = static_cast<int>(luaL_optnumber(L, 2, 0));
-            if (!gh || index < 1 || index > game::GameHandler::MAX_GLYPH_SLOTS) {
-                lua_pushnil(L);
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetGlyphLink(index[, talentGroup])");
+            const long index = std::lround(lua_tonumber(L, 1));
+            if (!gh || index < 1 || index > game::GameHandler::MAX_GLYPH_SLOTS) return 0;
+            const int group = lua_isnumber(L, 2) ? static_cast<int>(lua_tointeger(L, 2)) - 1
+                                                 : static_cast<int>(gh->getActiveTalentSpec());
+            if (group < 0 || group >= static_cast<int>(gh->getTalentGroupCount())) return 0;
+            std::array<uint32_t, 6> slotIds{}, inFields{};
+            uint32_t enabled = 0;
+            if (!gh->getGlyphSocketFields(slotIds, inFields, enabled)) return 0;
+            const auto& glyphs = gh->getGlyphs(static_cast<uint8_t>(group));
+            const size_t i = static_cast<size_t>(index - 1);
+            const uint32_t propertiesId = glyphs[i];
+            gh->ensureGlyphPropertiesLoaded();
+            uint32_t slotType = 0;
+            const uint32_t glyphSpell = propertiesId != 0 ? gh->getGlyphSpellId(propertiesId) : 0u;
+            (void)gh->getSpellName(glyphSpell);  // the Spell rows, loaded on first ask
+            const auto spellRow = gh->spellNameCacheRef().find(glyphSpell);
+            if (glyphSpell == 0 || spellRow == gh->spellNameCacheRef().end() ||
+                !gh->getGlyphSlotType(slotIds[i], slotType)) {
+                lua_pushstring(L, "");
                 return 1;
             }
-            const auto& glyphs = (spec >= 1 && spec <= 2)
-                ? gh->getGlyphs(static_cast<uint8_t>(spec - 1)) : gh->getGlyphs();
-            const uint16_t glyphId = glyphs[index - 1];
-            if (glyphId == 0) { lua_pushnil(L); return 1; }
-            std::string name = gh->getSpellName(glyphId);
-            if (name.empty()) name = "Glyph";
-            const std::string link = "|cff66bbff|Hglyph:" + std::to_string(index) +
-                                     ":" + std::to_string(glyphId) + "|h[" + name +
+            const std::string& name = spellRow->second.name;
+            const std::string link = "|cff66bbff|Hglyph:" + std::to_string(slotIds[i]) +
+                                     ":" + std::to_string(propertiesId) + "|h[" + name +
                                      "]|h|r";
             lua_pushstring(L, link.c_str());
             return 1;
         }},
-                // GlyphMatchesSocket(socket) → whether what is on the cursor
-                // fits. Still false, and now for a narrower reason: the cursor
-                // does carry the item, but nothing here reads a glyph's own
-                // socket type - major glyphs go in three sockets and minor ones
-                // in the other three, and lighting all six would offer a drop
-                // the server then refuses.
+                // GlyphMatchesSocket(socket) → 1 when the glyph the pending
+                // spell applies is of the socket's kind, else nothing; nil with
+                // no player.
                 {"GlyphMatchesSocket", [](lua_State* L) -> int {
-            lua_pushboolean(L, 0);
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GlyphMatchesSocket(socketIndex)");
+            auto* gh = getGameHandler(L);
+            const int index = static_cast<int>(std::lround(lua_tonumber(L, 1)));
+            std::array<uint32_t, 6> slotIds{}, glyphs{};
+            uint32_t enabled = 0;
+            if (!gh || !gh->getGlyphSocketFields(slotIds, glyphs, enabled)) {
+                lua_pushnil(L);
+                return 1;
+            }
+            const uint32_t spellId = gh->getPendingGlyphSpellId();
+            if (spellId == 0 || index < 1 || index > game::GameHandler::MAX_GLYPH_SLOTS) return 0;
+            const auto& cache = gh->spellNameCacheRef();
+            const auto it = cache.find(spellId);
+            if (it == cache.end()) return 0;
+            gh->ensureGlyphPropertiesLoaded();
+            if (!game::glyph_socket::matches(
+                    it->second.effectIds, it->second.effectMiscValues,
+                    slotIds[static_cast<size_t>(index - 1)],
+                    [gh](uint32_t id, uint32_t& type) { return gh->getGlyphPropertiesType(id, type); },
+                    [gh](uint32_t id, uint32_t& type) { return gh->getGlyphSlotType(id, type); })) {
+                return 0;
+            }
+            lua_pushnumber(L, 1);
             return 1;
         }},
-                
-                // SetCursor(art) - the pointer's own image, which this client
-                // does not change.
-                {"SetCursor", [](lua_State* L) -> int { (void)L; return 0; }},
+                // SpellCanTargetGlyph → 1 while a pending spell waits on a glyph
+                // socket (target flag 0x20000), else nil.
+                {"SpellCanTargetGlyph", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (gh && gh->isAwaitingGlyphTarget()) lua_pushnumber(L, 1);
+            else lua_pushnil(L);
+            return 1;
+        }},
+                // SetCursor(art) - the pointer's own picture, from either one of
+                // the client's named cursors or a texture path: the client
+                // strcmp's the argument against its fifty-two names, and only if
+                // none of them matches does it hand the string to the path
+                // setter. That test is case-sensitive, so the same name in lower
+                // case is a path by then, and a path is what the vehicle bar
+                // passes anyway (`Interface\CURSOR\vehichleCursor`, extension
+                // left off because the client's own texture opener adds it - see
+                // cursorPathForCustom).
+                //
+                // nil hands the pointer back, which is the same call
+                // ResetCursor() makes.
+                //
+                // What the client does with a path it cannot open is raise a
+                // Lua error and leave a blank picture in the cursor's slot, which
+                // is what this interface's only such call gets:
+                // floatingchatframe.xml's SetCursor("UI-Cursor-Size"), a texture
+                // name out of a newer client's texture set, with no file for it
+                // in this one. Here the pointer is simply left alone.
+                {"SetCursor", [](lua_State* L) -> int {
+                    if (!lua_isstring(L, 1)) {
+                        ui::frameXmlSetScriptCursor(ui::kCursorKindNone);
+                        return 0;
+                    }
+                    const char* art = lua_tostring(L, 1);
+                    const int kind = ui::cursorKindForName(art);
+                    if (kind != ui::kCursorKindNone) {
+                        ui::frameXmlSetScriptCursor(kind);
+                    } else {
+                        ui::frameXmlSetScriptCursor(ui::kCursorKindCustom,
+                                                   ui::cursorPathForCustom(art));
+                    }
+                    return 0;
+                }},
                 // How long until the daily quests reset, which the quest log
                 // prints in a tooltip through SecondsToTime. A nil there is
                 // arithmetic on nothing rather than a blank line.
@@ -4288,39 +6862,52 @@ void registerQuestLuaAPI(lua_State* L) {
                 // reply to a packet this client already knew how to ask for,
                 // and it was parsed and dropped.
                 //
-                // Midnight remains the answer until the reply lands, and for
-                // any realm that does not send one. Zero would be wrong in a
-                // way a wrong number is not: SecondsToTime renders it as "the
-                // reset is now", every time the tooltip is opened.
+                // The client answers the reset time the server sent - nothing
+                // else: no local midnight before the reply and no clamp past
+                // the reset.
                 {"GetQuestResetTime", [](lua_State* L) -> int {
-            if (auto* gh = getGameHandler(L)) {
-                if (const uint32_t left = gh->getSecondsUntilDailyReset(); left > 0) {
-                    lua_pushnumber(L, left);
-                    return 1;
-                }
+            auto* gh = getGameHandler(L);
+            if (!gh) {
+                lua_pushnumber(L, -static_cast<double>(time(nullptr)));
+                return 1;
             }
-            const time_t now = time(nullptr);
-            const std::tm t = core::localTime(now);
-            const int secondsIntoDay = t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
-            lua_pushnumber(L, 86400 - secondsIntoDay);
+            // With the re-ask due, the quest log rebuild first - it
+            // sends CMSG_QUERY_TIME at its end, and nothing while quest records
+            // are awaited.
+            gh->runQuestLogRebuildIfClockDue();
+            lua_pushnumber(L, gh->questResetTimeLeft());
             return 1;
         }},
                 // The cursor changes at a vendor: the hand that sells, and the
-                // hammer that repairs. This client draws its own cursor and
-                // has no art switched by name, so these do nothing - which is
-                // what they did before, silently, as unknown globals.
+                // hammer that repairs.
                 //
-                // Bound rather than left to the fallback because the fallback
-                // is what makes a typo look like a working call, and because a
-                // window that calls nothing undefined is the measure of
-                // whether it can be handed over.
-                {"ShowMerchantSellCursor", [](lua_State* L) -> int { (void)L; return 0; }},
+                // The sell cursor is not here any more - it answers from the
+                // money, the extended-cost row and the reputation the client
+                // tests, all of which the merchant bindings already read, so it
+                // lives beside them in lua_inventory_api.cpp. What stayed here
+                // is the repair pair, which is state rather than art: the flag
+                // it sets is the base cursor (17) that the client's own click
+                // paths test before treating a click in the bags as a repair,
+                // and the same one all three sell cursors refuse to overwrite.
                 // The merchant's repair-an-item button toggles between these
                 // two and reads the state back through InRepairMode. All three
                 // were stubs, so the button never latched and the per-item
                 // repair the bags and the paperdoll gate on it was dead.
                 {"ShowRepairCursor",       [](lua_State* L) -> int {
-            (void)L; repairCursorUp() = true; return 0; }},
+            // Not while a spell waits for its target, and only at a merchant
+            // whose UNIT_NPC_FLAGS carry 0x1000, the repairer; then the cursor
+            // is put down first.
+            auto* gh = getGameHandler(L);
+            if (!gh || gh->isGroundTargeting() || gh->isUnitTargeting() || gh->isAwaitingItemTarget() ||
+                gh->isAwaitingGlyphTarget())
+                return 0;
+            const uint64_t vendor = gh->getVendorGuid();
+            const auto npc = vendor ? gh->getEntityManager().getEntity(vendor) : nullptr;
+            const uint16_t flags = game::fieldIndex(game::UF::UNIT_NPC_FLAGS);
+            if (!npc || flags == 0xFFFF || (npc->getField(flags) & 0x1000u) == 0) return 0;
+            clearCursor(L);
+            repairCursorUp() = true;
+            return 0; }},
                 {"HideRepairCursor",       [](lua_State* L) -> int {
             (void)L; repairCursorUp() = false; return 0; }},
                 // GetNumCompletedAchievements() → total, completed.
@@ -4335,14 +6922,30 @@ void registerQuestLuaAPI(lua_State* L) {
             auto* gh = getGameHandler(L);
             if (!gh) { lua_pushnumber(L, 0); lua_pushnumber(L, 0); return 2; }
             // The name cache is one entry per achievement in the DBC, which is
-            // the only count of "all of them" this client has. Asking for it
-            // is what loads it.
+            // the only count of "all of them" this client has. Asking for it is
+            // what loads it. rows in a category that is not under Statistics,
+            // not statistics themselves (flag 0x2), for either side or the
+            // player's, and not Feats of Strength (category 81); a row with
+            // flag 0x800 counts only once earned.
             gh->ensureAchievementNamesLoaded();
-            const size_t total = gh->achievementNameCacheRef().size();
-            const size_t earned = gh->getEarnedAchievements().size();
-            // Never fewer total than earned: if the DBC did not load, saying
-            // "3 of 0" is worse than saying the total is what we have seen.
-            lua_pushnumber(L, static_cast<lua_Number>(total ? total : earned));
+            gh->ensureAchievementCategoriesLoaded();
+            const int32_t side = gh->isPlayerAlliance() ? 1 : 0;
+            const auto& earnedSet = gh->getEarnedAchievements();
+            uint32_t total = 0, earned = 0;
+            for (const auto& [id, name] : gh->achievementNameCacheRef()) {
+                (void)name;
+                if (!achievementOutsideStatistics(gh, id)) continue;
+                const uint32_t flags = gh->getAchievementFlags(id);
+                if (flags & 0x2) continue;
+                const int32_t faction = gh->getAchievementFaction(id);
+                if (faction != -1 && faction != side) continue;
+                if (gh->getAchievementCategory(id) == 81) continue;
+                const bool done = earnedSet.count(id) > 0;
+                if (!done && (flags & 0x800)) continue;
+                ++total;
+                if (done) ++earned;
+            }
+            lua_pushnumber(L, static_cast<lua_Number>(total));
             lua_pushnumber(L, static_cast<lua_Number>(earned));
             return 2;
         }},
@@ -4376,6 +6979,9 @@ void registerQuestLuaAPI(lua_State* L) {
             gh->ensureAchievementCategoriesLoaded();
             int n = 0;
             for (uint32_t id : gh->getStatisticCategoryOrder()) {
+                // What descends from the Statistics root, category 1: not the
+                // root itself.
+                if (id == 1) continue;
                 lua_pushnumber(L, ++n);
                 lua_pushnumber(L, id);
                 lua_settable(L, -3);
@@ -4384,46 +6990,85 @@ void registerQuestLuaAPI(lua_State* L) {
         }},
                 // GetCategoryInfo(id) → name, parentCategoryID, flags
                 {"GetCategoryInfo", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetCategoryInfo(categoryID)");
             auto* gh = getGameHandler(L);
             const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            if (!gh) return luaReturnNil(L);
+            // An unknown id answers nothing; a parent of 1, the Statistics
+            // root, reads as -1.
+            if (!gh) return 0;
             gh->ensureAchievementCategoriesLoaded();
             const auto* info = gh->getAchievementCategoryInfo(id);
-            if (!info) return luaReturnNil(L);
+            if (!info) return 0;
             lua_pushstring(L, info->name.c_str());
-            lua_pushnumber(L, info->parentId);
+            lua_pushnumber(L, static_cast<int32_t>(info->parentId) == 1 ? -1.0 : static_cast<double>(static_cast<int32_t>(info->parentId)));
             lua_pushnumber(L, 0);
             return 3;
         }},
-                // GetCategoryNumAchievements(id) → total, completed, incomplete
+                // GetCategoryNumAchievements(id [, all]) → total, completed.
                 {"GetCategoryNumAchievements", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetCategoryNumAchievements(categoryID)");
             auto* gh = getGameHandler(L);
-            const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            if (!gh) { lua_pushnumber(L, 0); lua_pushnumber(L, 0); lua_pushnumber(L, 0); return 3; }
-            gh->ensureAchievementCategoriesLoaded();
-            const auto& ids = gh->getCategoryAchievements(id);
-            const auto& earned = gh->getEarnedAchievements();
-            uint32_t done = 0;
-            for (uint32_t a : ids) if (earned.count(a)) ++done;
-            lua_pushnumber(L, static_cast<lua_Number>(ids.size()));
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetCategoryNumAchievements(categoryID)");
+            if (!gh) { lua_pushnumber(L, 0); lua_pushnumber(L, 0); return 2; }
+            const auto [total, done] = achievementList(gh).count(luaToClientInt(L, 1),
+                                                                 lua_isboolean(L, 2) && lua_toboolean(L, 2));
+            lua_pushnumber(L, total);
             lua_pushnumber(L, done);
-            lua_pushnumber(L, static_cast<lua_Number>(ids.size() - done));
-            return 3;
+            return 2;
+        }},
+                // GetComparisonCategoryNumAchievements(id) → the compared player's.
+                {"GetComparisonCategoryNumAchievements", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetComparisonCategoryNumAchievements(categoryID)");
+            auto* gh = getGameHandler(L);
+            const auto* set = gh ? gh->getInspectedPlayerAchievements(gh->getAchievementComparisonGuid()) : nullptr;
+            uint32_t n = 0;
+            if (set) {
+                // Neither side's of one without one.
+                const int side = comparisonFaction(gh);
+                n = achievementList(gh).comparedCount(
+                    luaToClientInt(L, 1), side == 2 ? std::nullopt : std::optional<int32_t>(side == -1 ? -2 : side));
+            }
+            lua_pushnumber(L, n);
+            return 1;
         }},
                 {"GetAchievementCategory", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetAchievementCategory(achievementID)");
             auto* gh = getGameHandler(L);
             const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            if (!gh) return luaReturnNil(L);
+            // Nothing for an unknown achievement, category 0, or a statistic
+            // (flag 0x2).
+            if (!gh) return 0;
             gh->ensureAchievementCategoriesLoaded();
-            lua_pushnumber(L, gh->getAchievementCategory(id));
+            const uint32_t category = gh->getAchievementCategory(id);
+            if (category == 0 || (gh->getAchievementFlags(id) & 0x2)) return 0;
+            lua_pushnumber(L, category);
             return 1;
         }},
                 {"GetAchievementNumCriteria", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetAchievementNumCriteria(achievementID)");
             auto* gh = getGameHandler(L);
             const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            if (!gh) { lua_pushnumber(L, 0); return 1; }
+            // Nothing for an unknown achievement, 0 for a statistic (flag 0x2),
+            // else the criteria without flag 0x2 plus one when the achievement
+            // has any of 0xb0.
+            if (!gh) return 0;
             gh->ensureAchievementCriteriaLoaded();
-            lua_pushnumber(L, static_cast<lua_Number>(gh->getAchievementCriteria(id).size()));
+            gh->ensureAchievementNamesLoaded();
+            if (gh->getAchievementName(id).empty()) return 0;
+            const uint32_t aflags = gh->getAchievementFlags(id);
+            uint32_t count = 0;
+            if (!(aflags & 0x2)) {
+                count = (aflags & 0xb0) ? 1u : 0u;
+                const uint32_t shared = gh->getAchievementShared(id);
+                for (const auto& c : gh->getAchievementCriteria(shared != 0 ? shared : id))
+                    if (!(c.flags & 0x2)) ++count;
+            }
+            lua_pushnumber(L, count);
             return 1;
         }},
                 // GetAchievementCriteriaInfo(achievementID, index) →
@@ -4431,71 +7076,99 @@ void registerQuestLuaAPI(lua_State* L) {
                 //   reqQuantity, charName, flags, assetID, quantityString,
                 //   criteriaID
                 {"GetAchievementCriteriaInfo", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetAchievementCrieriaInfo(achievementID, criteriaIndex)");
             auto* gh = getGameHandler(L);
-            const auto id  = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            const int  idx = static_cast<int>(luaL_optnumber(L, 2, 0));
-            if (!gh || idx < 1) return luaReturnNil(L);
+            if (!gh) return 0;
             gh->ensureAchievementCriteriaLoaded();
-            const auto& list = gh->getAchievementCriteria(id);
-            if (idx > static_cast<int>(list.size())) return luaReturnNil(L);
-            const auto& c = list[static_cast<size_t>(idx) - 1];
-            // Per-criterion progress is tracked after all: SMSG_ALL_ACHIEVEMENT_DATA
-            // carries a counter per criterion id, and this reported all-or-none
-            // from the achievement's earned flag while that sat unread beside
-            // it. A half-finished achievement now shows which of its criteria
-            // are done and how far the rest have got.
-            const auto& progress = gh->getCriteriaProgress();
-            const auto pit = progress.find(c.id);
-            const uint32_t have = (pit != progress.end())
-                ? static_cast<uint32_t>(pit->second) : 0u;
+            // Without a number second, the first is a criteria id; anything not
+            // found answers nothing.
+            uint32_t id = static_cast<uint32_t>(luaToClientInt(L, 1));
+            const game::GameHandler::AchievementCriterion* found = nullptr;
+            namespace ap = game::achievement_progress;
+            gh->ensureAchievementNamesLoaded();
+            CriteriaOf of;
+            if (lua_isnumber(L, 2)) {
+                const int idx = luaToClientInt(L, 2);
+                of = criteriaOf(gh, id);
+                const auto shown = ap::shownCriteria(gh->getAchievementFlags(id), of.list);
+                if (idx < 1 || idx > static_cast<int>(shown.size())) return 0;
+                found = of.rows[shown[static_cast<size_t>(idx) - 1]];
+            } else {
+                const uint32_t criteriaId = id;
+                id = 0;
+                for (const auto& [achId, list] : gh->getAchievementCriteriaMap()) {
+                    for (const auto& c : list)
+                        if (c.id == criteriaId) { found = &c; id = achId; break; }
+                    if (found) break;
+                }
+                if (!found) return 0;
+                of = criteriaOf(gh, id);
+            }
+            const auto& c = *found;
+            const uint32_t aflags = gh->getAchievementFlags(id), minimum = gh->getAchievementMinimum(id);
+            if (aflags & ap::kHidden) return 0;
             const bool earned = gh->getEarnedAchievements().count(id) > 0;
-            // Earned wins over the counter: the server stops counting once an
-            // achievement is complete, so a finished one can carry a criterion
-            // still short of its quantity.
-            const bool done = earned || (c.quantity > 0 && have >= c.quantity);
-            const uint32_t shown = earned ? c.quantity : have;
+            const auto* progress = of.find(c.id);
+            const uint32_t sharedId = gh->getAchievementShared(id);
+            auto totals = ap::totals(aflags, gh->getAchievementFlags(sharedId != 0 ? sharedId : id), of.list,
+                                     [&](uint32_t criterion) { return of.find(criterion); });
+            uint32_t criterionFlags = c.flags, required = 0;
+            if (aflags & ap::kBar) {
+                criterionFlags |= ap::kCriterionBar;
+                if (earned && (aflags & ap::kSum)) totals.sum = c.quantity;
+                if (aflags & ap::kReached) required = minimum;
+            }
+            const ap::Criterion row{.id = c.id, .quantity = c.quantity, .flags = c.flags, .description = c.description};
+            const auto shown = ap::show(aflags, minimum, totals, progress ? progress->counter : 0,
+                                        progress ? progress->since : 0, &row, criterionFlags, earned, required,
+                                        progressWords(L));
+            const uint32_t wanted = required != 0 ? required : c.quantity;
+            const bool counts = progress != nullptr && (aflags & ap::kOneLine) == 0;
+            const bool whole = earned && minimum == 0;
+            const bool done = whole || (counts && progress->counter >= c.quantity);
             lua_pushstring(L, c.description.c_str());          // 1: description
             lua_pushnumber(L, c.type);                         // 2: criteriaType
             lua_pushboolean(L, done ? 1 : 0);                  // 3: completed
-            lua_pushnumber(L, shown);                          // 4: quantity
-            lua_pushnumber(L, c.quantity);                     // 5: reqQuantity
-            lua_pushnil(L);                                    // 6: charName
-            // The panel reads bit one of this to decide between a progress
-            // bar and a tick, so zero drew every counted criterion as a tick.
-            lua_pushnumber(L, c.flags);                        // 7: flags
+            lua_pushnumber(L, static_cast<double>(!counts && whole ? wanted : shown.quantity));  // 4: quantity
+            lua_pushnumber(L, wanted);                         // 5: reqQuantity
+            // The name of who did it: the player's own (+0x40).
+            const std::string who = counts ? gh->lookupName(gh->getPlayerGuid()) : std::string();
+            if (who.empty()) lua_pushnil(L);                   // 6: charName
+            else lua_pushstring(L, who.c_str());
+            lua_pushnumber(L, criterionFlags);                 // 7: flags
             lua_pushnumber(L, c.assetId);                      // 8: assetID
-            lua_pushstring(L, std::to_string(shown).c_str());  // 9: quantityString
+            lua_pushstring(L, shown.text.c_str());             // 9: quantityString
             lua_pushnumber(L, c.id);                           // 10: criteriaID
             return 10;
         }},
-                // GetLatestCompletedAchievements() → the most recent earned
-                // ids, newest first. The summary page fills its top rows from
-                // these. The earn date is a WoW PackedTime - year in the low
-                // sixteen bits, then day, then month - so it does not sort as
-                // a plain integer and has to be unpacked first.
+                // GetLatestCompletedAchievements → up to five of the player's
+                // earned achievements outside the Statistics, in the order the
+                // client keeps its earned list: the latest first by the whole
+                // packed time, minute and hour too, and of one time the larger
+                // UI order first - as GetLatestCompletedComparisonAchievements.
+                // By the day alone, with the id breaking ties, five earned on
+                // one day came out by their ids (T349).
                 {"GetLatestCompletedAchievements", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
-            std::vector<std::pair<uint32_t, uint32_t>> byDate;  // sortKey, id
-            for (uint32_t id : gh->getEarnedAchievements()) {
-                const game::WowDate d =
-                    game::unpackWowPackedTime(gh->getAchievementDate(id));
-                byDate.emplace_back(
-                    (static_cast<uint32_t>(d.yearSince2000) << 9) |
-                    (static_cast<uint32_t>(d.month) << 5) |
-                    static_cast<uint32_t>(d.day), id);
+            gh->ensureAchievementNamesLoaded();
+            gh->ensureAchievementCategoriesLoaded();
+            std::vector<game::EarnedAchievement> earned;
+            for (const uint32_t id : gh->getEarnedAchievements())
+                earned.push_back({id, gh->getAchievementDate(id), gh->getAchievementUiOrder(id)});
+            if (!lua_checkstack(L, 5)) return 0;
+            int n = 0;
+            for (const uint32_t id : game::newestFirst(std::move(earned))) {
+                if (n == 5) break;
+                if (!isAchievementNotStatistic(gh, id)) continue;
+                lua_pushnumber(L, id);
+                ++n;
             }
-            std::sort(byDate.begin(), byDate.end(),
-                      [](const auto& a, const auto& b) {
-                          if (a.first != b.first) return a.first > b.first;
-                          return a.second > b.second;  // stable, and a total order
-                      });
-            const size_t n = std::min<size_t>(byDate.size(), 5);
-            for (size_t i = 0; i < n; ++i) lua_pushnumber(L, byDate[i].second);
-            return static_cast<int>(n);
+            return n;
         }},
                 // GetAchievementInfoFromCriteria(criteriaID) → the achievement
-                // that criterion belongs to, in GetAchievementInfo's shape.
+                // that criterion belongs to.
                 {"GetAchievementInfoFromCriteria", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const auto critId = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
@@ -4507,30 +7180,17 @@ void registerQuestLuaAPI(lua_State* L) {
             for (const auto& [achId, list] : gh->getAchievementCriteriaMap()) {
                 for (const auto& c : list) {
                     if (c.id != critId) continue;
-                    // Ten, the same shape as GetAchievementInfo: the panel
-                    // unpacks it into the same ten names and puts the last one
-                    // on a button as its texture.
-                    const bool done = gh->getEarnedAchievements().count(achId) > 0;
-                    const uint32_t date = gh->getAchievementDate(achId);
-                    lua_pushnumber(L, achId);                                    // 1: id
-                    lua_pushstring(L, gh->getAchievementName(achId).c_str());    // 2: name
-                    lua_pushnumber(L, gh->getAchievementPoints(achId));          // 3: points
-                    lua_pushboolean(L, done ? 1 : 0);                            // 4: completed
-                    const game::WowDate on = game::unpackWowPackedTime(date);
-                    lua_pushnumber(L, done ? on.month : 0);                      // 5: month
-                    lua_pushnumber(L, done ? on.day : 0);                        // 6: day
-                    // SHORTDATE formats the year "%02d", so it wants the short
-                    // form rather than a four-digit one.
-                    lua_pushnumber(L, done ? on.yearSince2000 : 0);              // 7: year
-                    lua_pushstring(L, gh->getAchievementDescription(achId).c_str()); // 8
-                    lua_pushnumber(L, gh->getAchievementFlags(achId));            // 9: flags
-                    // A path, not the id. The panel puts this straight on a
-                    // button as its texture, and a number is not a texture in
-                    // 3.3.5 - the icon id was already cached, and the resolver
-                    // that turns one into a path was already here for the
-                    // spellbook's tabs.
-                    lua_pushstring(L, achievementIconPath(gh, achId).c_str());   // 10: icon
-                    return 10;
+                    // Seven: id, name, points, description, flags, icon and
+                    // reward text - not GetAchievementInfo's shape, there is no
+                    // earned state or date here.
+                    lua_pushnumber(L, achId);
+                    lua_pushstring(L, gh->getAchievementName(achId).c_str());
+                    lua_pushnumber(L, gh->getAchievementPoints(achId));
+                    lua_pushstring(L, gh->getAchievementDescription(achId).c_str());
+                    lua_pushnumber(L, gh->getAchievementFlags(achId));
+                    lua_pushstring(L, achievementIconPath(gh, achId).c_str());
+                    lua_pushstring(L, gh->getAchievementRewardText(achId).c_str());
+                    return 7;
                 }
             }
             return luaReturnNil(L);
@@ -4545,12 +7205,15 @@ void registerQuestLuaAPI(lua_State* L) {
                 // it, and neither did any cooking, fishing or battleground
                 // series.
                 {"GetPreviousAchievement", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetPreviousAchievement(achievementID)");
             auto* gh = getGameHandler(L);
             const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            if (!gh || id == 0) return luaReturnNil(L);
+            // None: nothing.
+            if (!gh || id == 0) return 0;
             gh->ensureAchievementCategoriesLoaded();
             const uint32_t prev = gh->getAchievementSupercedes(id);
-            if (prev == 0) return luaReturnNil(L);
+            if (prev == 0) return 0;
             lua_pushnumber(L, prev);
             return 1;
         }},
@@ -4559,14 +7222,25 @@ void registerQuestLuaAPI(lua_State* L) {
                 // `newID, completed = GetNextAchievement(nextID)` to find the
                 // furthest one earned, so the second value is what stops it.
                 {"GetNextAchievement", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetNextAchievement(achievementID)");
             auto* gh = getGameHandler(L);
-            const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            if (!gh || id == 0) return luaReturnNil(L);
+            // The id truncated; the next is the FIRST row in the file's order
+            // whose Supercedes is that id - so 0 answers the first row that
+            // follows nothing, and of two rows following one id the earlier.
+            // With true after it when it is earned; nothing for none.
+            const double d = lua_tonumber(L, 1);
+            const uint32_t id = (d > -2147483649.0 && d < 2147483648.0)
+                                    ? static_cast<uint32_t>(static_cast<int32_t>(d)) : 0x80000000u;
+            if (!gh) return 0;
             gh->ensureAchievementCategoriesLoaded();
-            const uint32_t next = gh->getAchievementSupercededBy(id);
-            if (next == 0) return luaReturnNil(L);
+            uint32_t next = 0;
+            for (const auto& row : gh->getAchievementRows())
+                if (row.previous == id) { next = row.id; break; }
+            if (next == 0) return 0;
             lua_pushnumber(L, next);
-            lua_pushboolean(L, gh->getEarnedAchievements().count(next) > 0 ? 1 : 0);
+            if (gh->getEarnedAchievements().count(next) == 0) return 1;
+            lua_pushboolean(L, 1);
             return 2;
         }},
                 // GetStatistic(id) → the statistic's value, as a string.
@@ -4583,39 +7257,62 @@ void registerQuestLuaAPI(lua_State* L) {
                 // answer when nothing has been counted, because that is what
                 // the real client shows for a statistic never triggered.
                 {"GetStatistic", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetStatistic(achievementID)");
             auto* gh = getGameHandler(L);
             const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            if (!gh || id == 0) { lua_pushstring(L, "--"); return 1; }
+            // An unknown achievement answers nothing.
+            if (!gh || id == 0) return 0;
             gh->ensureAchievementCriteriaLoaded();
-            const auto& list = gh->getAchievementCriteria(id);
-            if (list.empty()) { lua_pushstring(L, "--"); return 1; }
-            const auto& progress = gh->getCriteriaProgress();
-            const auto pit = progress.find(list[0].id);
-            if (pit == progress.end()) { lua_pushstring(L, "--"); return 1; }
-            lua_pushstring(L, std::to_string(
-                static_cast<uint64_t>(pit->second)).c_str());
+            gh->ensureAchievementNamesLoaded();
+            if (gh->getAchievementName(id).empty()) return 0;
+            lua_pushstring(L, statisticText(L, gh, id).c_str());
             return 1;
         }},
-                // The comparison tab, which used to say the server is never
-                // asked for another player's achievements. It is: inspecting a
-                // player on Wrath sends CMSG_QUERY_INSPECT_ACHIEVEMENTS beside
-                // the inspect itself, and the reply has been parsed into a set
-                // per guid the whole time. What was missing was naming whose
-                // set to read.
+                // The comparison tab: naming the unit asks the server for its
+                // achievements (CMSG_QUERY_INSPECT_ACHIEVEMENTS, packed guid) -
+                // the one place the client asks; an inspect does not. The reply is
+                // kept as a set per guid.
                 {"SetAchievementComparisonUnit", [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1))
+                return luaL_error(L, "Usage: AddAchievementComparisonUnit(unitToken)");
+            // A unit that resolves becomes the comparison, its achievements
+            // are asked for, and the answer is 1; otherwise nothing.
             auto* gh = getGameHandler(L);
-            const char* uid = luaL_optstring(L, 1, "");
-            if (!gh || !uid || !*uid) return 0;
-            std::string unit(uid);
+            std::string unit(lua_tostring(L, 1));
             toLowerInPlace(unit);
-            gh->setAchievementComparisonGuid(resolveUnitGuid(gh, unit));
-            return 0;
+            const uint64_t guid = gh ? resolveUnitGuid(gh, unit) : 0;
+            if (guid == 0) return 0;
+            gh->setAchievementComparisonGuid(guid);
+            gh->queryInspectAchievements(guid);
+            lua_pushnumber(L, 1);
+            return 1;
         }},
                 {"ClearAchievementComparisonUnit", [](lua_State* L) -> int {
-            if (auto* gh = getGameHandler(L)) gh->setAchievementComparisonGuid(0);
+            if (auto* gh = getGameHandler(L)) {
+                gh->setAchievementComparisonGuid(0);
+                gh->clearAchievementComparisonLists();
+            }
             return 0;
         }},
-                // GetAchievementComparisonInfo(id) → completed, month, day, year.
+                // GetLatestUpdatedStats and GetLatestUpdatedComparisonStats →
+                // up to five criteria ids, the statistics most recently updated
+                // first.
+                {"GetLatestUpdatedStats", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (!gh) return 0;
+            const auto ids = gh->getLatestUpdatedStats().latest();
+            for (const uint32_t id : ids) lua_pushnumber(L, id);
+            return static_cast<int>(ids.size());
+        }},
+                {"GetLatestUpdatedComparisonStats", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (!gh) return 0;
+            const auto ids = gh->getLatestUpdatedComparisonStats().latest();
+            for (const uint32_t id : ids) lua_pushnumber(L, id);
+            return static_cast<int>(ids.size());
+        }},
+                // GetAchievementComparisonInfo(id) → completed, month, day, year, flags.
                 //
                 // Nil when nobody is being compared, which is what the tab reads
                 // as "no data yet" - distinct from a false that would claim the
@@ -4627,24 +7324,74 @@ void registerQuestLuaAPI(lua_State* L) {
             const auto* set = gh->getInspectedPlayerAchievements(
                 gh->getAchievementComparisonGuid());
             if (!set) return luaReturnNil(L);
+            // Earned: true, the date and the achievement's flags; not earned,
+            // nothing.
             const auto it = set->find(id);
-            if (it == set->end()) {
-                lua_pushboolean(L, 0);
-                lua_pushnumber(L, 0); lua_pushnumber(L, 0); lua_pushnumber(L, 0);
-                return 4;
-            }
+            if (it == set->end()) return 0;
             const game::WowDate on = game::unpackWowPackedTime(it->second);
             lua_pushboolean(L, 1);
             lua_pushnumber(L, on.month);
             lua_pushnumber(L, on.day);
             lua_pushnumber(L, on.yearSince2000);
-            return 4;
+            lua_pushnumber(L, gh->getAchievementFlags(id));
+            return 5;
         }},
-                // Their statistics, which the reply does carry counters for and
-                // this client walks past to reach the end of the packet. Left
-                // as the dash until those are kept: a zero would read as a
-                // player who has never done the thing.
-                {"GetComparisonStatistic",         [](lua_State* L) -> int { lua_pushstring(L, "--"); return 1; }},
+                // GetComparisonStatistic(achievementID) → one string.
+                //
+                // The number is the other player's, and it was already on the wire:
+                // the second half of SMSG_RESPOND_INSPECT_ACHIEVEMENTS carries a
+                // counter per criteria, which the reply handler used to parse and
+                // drop on the floor while it walked the list to stay in step. Those
+                // counters are kept now (getComparisonCriteriaProgress and its
+                // store guard, which is the client's own), so the panel's friend
+                // column reads the same criterion the player column does - the
+                // reference walks the achievement's criteria chain and hands the
+                // result to the shared formatter, and for the single-criterion
+                // statistic this panel draws, sum, largest and "how many met their
+                // threshold" - the three aggregations it picks between off a flag
+                // dword this note does not pin down - all answer with that one
+                // counter.
+                //
+                // The formatter is the part still missing, and it is not a
+                // number-to-string: it renders the same counter as money or as the
+                // date it last moved depending on those same flag bits, so a money
+                // or date statistic gets the bare number here. What the client
+                // never does is answer with a dash: a statistic nobody has done is a
+                // zero, and no value at all comes back only when the id names no
+                // achievement row - the one case FrameXML turns into "--" itself
+                // (blizzard_achievementui.lua:2658-2660). So a missing record
+                // answers "0" below rather than a dash. The dash stays for the one
+                // case the client does answer with no value - an id the criteria
+                // table has no rows for - with the caveat that an achievement which
+                // has no criteria of its own looks the same from here and gets a
+                // zero from the client. The local half above (GetStatistic) makes
+                // the same choices, which keeps the two columns of one row in step.
+                {"GetComparisonStatistic", [](lua_State* L) -> int {
+            // A number, else its usage line; an id naming no achievement
+            // answers nothing, as GetStatistic (T450).
+            if (!lua_isnumber(L, 1))
+                return luaL_error(L, "Usage: GetComparisonStatistic(achievementID)");
+            auto* gh = getGameHandler(L);
+            const auto id = static_cast<uint32_t>(lua_tonumber(L, 1));
+            if (!gh || id == 0) return 0;
+            gh->ensureAchievementCriteriaLoaded();
+            gh->ensureAchievementNamesLoaded();
+            if (gh->getAchievementName(id).empty()) return 0;
+            const auto& list = gh->getAchievementCriteria(id);
+            if (list.empty()) { lua_pushstring(L, "--"); return 1; }
+            const auto* progress = gh->getComparisonCriteriaProgress(
+                gh->getAchievementComparisonGuid());
+            uint64_t value = 0;
+            if (progress) {
+                const auto pit = progress->find(list[0].id);
+                if (pit != progress->end()) value = pit->second;
+            }
+            // One string, which is what the client pushes, and an empty store is a
+            // zero rather than a gap: that is what the client's walk over an
+            // empty list hands to its formatter.
+            lua_pushstring(L, std::to_string(value).c_str());
+            return 1;
+        }},
                 {"GetComparisonAchievementPoints", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) { lua_pushnumber(L, 0); return 1; }
@@ -4660,20 +7407,148 @@ void registerQuestLuaAPI(lua_State* L) {
             lua_pushnumber(L, total);
             return 1;
         }},
+                // GetNumComparisonCompletedAchievements → total, completed: the
+                // achievements - not statistics, not flagged 0x2, of the
+                // compared unit's side - outside Feats of Strength (81), a
+                // hidden one (0x800) counted only when the compared player has
+                // it.
+                {"GetNumComparisonCompletedAchievements", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            uint32_t total = 0, done = 0;
+            if (gh) {
+                gh->ensureAchievementNamesLoaded();
+                gh->ensureAchievementCategoriesLoaded();
+                const auto* set = gh->getInspectedPlayerAchievements(gh->getAchievementComparisonGuid());
+                const int side = comparisonFaction(gh);
+                for (const auto& [id, name] : gh->achievementNameCacheRef()) {
+                    (void)name;
+                    if (!isAchievementNotStatistic(gh, id)) continue;
+                    const uint32_t flags = gh->getAchievementFlags(id);
+                    if ((flags & 0x2u) != 0) continue;
+                    const int32_t faction = gh->getAchievementFaction(id);
+                    if (side != 2 && faction != -1 && faction != side) continue;
+                    if (gh->getAchievementCategory(id) == 81) continue;
+                    const bool earned = set && set->count(id) != 0;
+                    if (!earned && (flags & 0x800u) != 0) continue;
+                    ++total;
+                    if (earned) ++done;
+                }
+            }
+            lua_pushnumber(L, total);
+            lua_pushnumber(L, done);
+            return 2;
+        }},
+                // GetLatestCompletedComparisonAchievements → up to five of the
+                // compared player's achievements, newest first - the order the
+                // client keeps them in: by date, then by UI order, highest
+                // first.
+                {"GetLatestCompletedComparisonAchievements", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            const auto* set = gh ? gh->getInspectedPlayerAchievements(gh->getAchievementComparisonGuid()) : nullptr;
+            if (!set) return 0;
+            gh->ensureAchievementNamesLoaded();
+            gh->ensureAchievementCategoriesLoaded();
+            std::vector<game::EarnedAchievement> earned;
+            for (const auto& [id, time] : *set) earned.push_back({id, time, gh->getAchievementUiOrder(id)});
+            if (!lua_checkstack(L, 5)) return 0;
+            int n = 0;
+            for (const uint32_t id : game::newestFirst(std::move(earned))) {
+                if (n == 5) break;
+                if (!isAchievementNotStatistic(gh, id)) continue;
+                lua_pushnumber(L, id);
+                ++n;
+            }
+            return n;
+        }},
                 {"GetTotalAchievementPoints", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             lua_pushnumber(L, gh ? gh->getTotalAchievementPoints() : 0);
             return 1;
         }},
+                // GetAchievementLink(achievementID), which the achievement
+                // panel's shift-click puts in chat
+                // (blizzard_achievementui.lua:952) and the watch frame's own
+                // button writes (watchframe.lua:97).
+                //
+                // The writer's format is "%s|Hachievement:%d:%016I64X:%d:%d:
+                // %d:%d:%u:%u:%u:%u|h[%s]|h%s": "|cffffff00", the id, the
+                // earner's guid as sixteen hex digits - the local player's own,
+                // since the binding reads it out of the client's Player object
+                //  and nobody else's -
+                // whether that player has it, the month and the day it was
+                // earned on, the year since 2000, then four unsigned numbers,
+                // then the title and "|r". The order of that pair is not a
+                // coin flip: the parser on the other end puts the
+                // first of them where the tooltip's string asks for the month,
+                // and the enUS wording of that string is the American
+                // "%2$d/%3$d" month-before-day.
+                //
+                // The client's own record holds the month and the day one lower
+                // than it writes them, which is why its writer can tell "not
+                // earned" from "1 January" at all; the unpacker this file reads
+                // the date through hands them over already raised, so they go
+                // in as they come. An achievement nobody has earned unpacks to
+                // 1 January 2000 either way, and the tooltip never reads a date
+                // from a link whose completed flag is clear.
+                //
+                // Those four are one bitmask over a hundred and twenty-eight
+                // criteria: bit i of the first says criterion i is done, the
+                // second takes 32..63, and so on. The binding builds it by
+                // walking the achievement's criteria against
+                // the player's own progress records, a criterion counting as
+                // done once its counter has reached its quantity; and an
+                // achievement with no criteria at all gets 0xffffffff in every
+                // one, which is what tells the tooltip reading the link back
+                // that the link carries no criteria state at all - it lists
+                // none, rather than listing them all as done.
                 {"GetAchievementLink", [](lua_State* L) -> int {
+            // A number or the usage line.
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetAchievementLink(achievementID)");
             auto* gh = getGameHandler(L);
             const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
             if (!gh || id == 0) return luaReturnNil(L);
             gh->ensureAchievementNamesLoaded();
             const std::string& name = gh->getAchievementName(id);
             if (name.empty()) return luaReturnNil(L);
-            std::string link = "|cffffff00|Hachievement:" + std::to_string(id) +
-                               ":0:0:0:0:0:0:0:0:0|h[" + name + "]|h|r";
+
+            const bool earned = gh->getEarnedAchievements().count(id) != 0;
+            // Month, day, year as the comment above says they go: the unpacker
+            // hands the pair over already one-based, so nothing raises them here.
+            const game::WowDate on =
+                game::unpackWowPackedTime(gh->getAchievementDate(id));
+
+            gh->ensureAchievementCriteriaLoaded();
+            const auto& criteria = gh->getAchievementCriteria(id);
+            const auto& progress = gh->getCriteriaProgress();
+            uint32_t mask[4] = {0u, 0u, 0u, 0u};
+            if (criteria.empty()) {
+                mask[0] = mask[1] = mask[2] = mask[3] = 0xFFFFFFFFu;
+            } else {
+                // Bit n is the n-th criterion without the progress-bar flag
+                // (Achievement_Criteria flags 0x2): the client walks past those
+                // without counting them, and the reader the client skips them
+                // the same way.
+                size_t bit = 0;
+                for (size_t i = 0; i < criteria.size() && bit < 128; ++i) {
+                    if (criteria[i].flags & 0x2u) continue;
+                    const size_t n = bit++;
+                    const auto it = progress.find(criteria[i].id);
+                    if (it == progress.end() || it->second < criteria[i].quantity) continue;
+                    mask[n / 32] |= 1u << (n % 32);
+                }
+            }
+
+            char guid[24];
+            std::snprintf(guid, sizeof(guid), "%016llX",
+                          static_cast<unsigned long long>(gh->getPlayerGuid()));
+            std::string link = "|cffffff00|Hachievement:" + std::to_string(id) + ":" + guid +
+                               ":" + (earned ? "1" : "0") +
+                               ":" + std::to_string(on.month) +
+                               ":" + std::to_string(on.day) +
+                               ":" + std::to_string(on.yearSince2000) +
+                               ":" + std::to_string(mask[0]) + ":" + std::to_string(mask[1]) +
+                               ":" + std::to_string(mask[2]) + ":" + std::to_string(mask[3]) +
+                               "|h[" + name + "]|h|r";
             lua_pushstring(L, link.c_str());
             return 1;
         }},
@@ -4681,19 +7556,35 @@ void registerQuestLuaAPI(lua_State* L) {
                 {"IsTrackedAchievement", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            lua_pushboolean(L, gh && gh->getTrackedAchievements().count(id) ? 1 : 0);
+            lua_pushboolean(L, gh && gh->isAchievementTracked(id) ? 1 : 0);
             return 1;
         }},
                 {"AddTrackedAchievement", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
+            // An id Achievement.dbc has a row for, else the usage error - zero
+            // and unknown ids alike.
+            {
+                const int32_t wanted = luaToClientInt(L, 1);
+                bool known = wanted != 0;
+                if (known && gh) {
+                    gh->ensureAchievementNamesLoaded();
+                    known = gh->achievementNameCacheRef().count(static_cast<uint32_t>(wanted)) > 0;
+                }
+                if (!known) return luaL_error(L, "Usage: AddTrackedAchievement(achievementID)");
+            }
             const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            if (gh && id) { gh->setAchievementTracked(id, true); gh->fireAddonEvent("TRACKED_ACHIEVEMENT_UPDATE", {std::to_string(id)}); }
+            // The event goes out for an id already tracked as well, and not
+            // when ten are tracked already.
+            if (gh && id && gh->trackAchievement(id)) gh->fireAddonEvent("TRACKED_ACHIEVEMENT_UPDATE", {std::to_string(id)});
             return 0;
         }},
                 {"RemoveTrackedAchievement", [](lua_State* L) -> int {
+            if (luaToClientInt(L, 1) == 0)
+                return luaL_error(L, "Usage: RemoveTrackedAchievement(achievementID)");
             auto* gh = getGameHandler(L);
             const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            if (gh && id) { gh->setAchievementTracked(id, false); gh->fireAddonEvent("TRACKED_ACHIEVEMENT_UPDATE", {std::to_string(id)}); }
+            // The event only when it was tracked.
+            if (gh && id && gh->untrackAchievement(id)) gh->fireAddonEvent("TRACKED_ACHIEVEMENT_UPDATE", {std::to_string(id)});
             return 0;
         }},
                 {"GetNumTrackedAchievements", [](lua_State* L) -> int {
@@ -4702,22 +7593,23 @@ void registerQuestLuaAPI(lua_State* L) {
             return 1;
         }},
                 {"GetAchievementInfo", [](lua_State* L) -> int {
-            // GetAchievementInfo(id) → id, name, points, completed, month, day, year, description, flags, icon, rewardText, isGuildAch
+            // GetAchievementInfo(id) → id, name, points, completed, month, day,
+            //   year, description, flags, icon, rewardText.
             auto* gh = getGameHandler(L);
-            uint32_t id = static_cast<uint32_t>(luaL_checknumber(L, 1));
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetAchievementInfo(achievementID)");
+            uint32_t id = static_cast<uint32_t>(luaToClientInt(L, 1));
             if (!gh) { return luaReturnNil(L); }
             // The other form the panel uses: GetAchievementInfo(category,
             // index) walks a category's achievements by position. Only the
             // by-id form existed, so every row the achievements panel asked
             // for was read as an achievement id and answered with the wrong
             // achievement, or with nothing.
-            if (!lua_isnoneornil(L, 2)) {
-                const int idx = static_cast<int>(luaL_optnumber(L, 2, 0));
-                gh->ensureAchievementCategoriesLoaded();
-                const auto& ids = gh->getCategoryAchievements(id);
-                if (idx < 1 || idx > static_cast<int>(ids.size())) return luaReturnNil(L);
-                id = ids[static_cast<size_t>(idx) - 1];
+            // What it lists, and in which order, is AchievementList's.
+            if (lua_isnumber(L, 2)) {
+                id = achievementList(gh).at(luaToClientInt(L, 1), luaToClientInt(L, 2));
+                if (id == 0) return 0;
             }
+            if (!game::achievementTold(gh->getAchievementFlags(id), gh->getEarnedAchievements().count(id) > 0)) return 0;
             const std::string& name = gh->getAchievementName(id);
             if (name.empty()) { return luaReturnNil(L); }
             bool completed = gh->getEarnedAchievements().count(id) > 0;
@@ -4725,23 +7617,31 @@ void registerQuestLuaAPI(lua_State* L) {
             uint32_t points = gh->getAchievementPoints(id);
             const std::string& desc = gh->getAchievementDescription(id);
             const game::WowDate earned = game::unpackWowPackedTime(date);
-            int month = completed ? earned.month : 0;
-            int day   = completed ? earned.day : 0;
-            // Short form: SHORTDATE is "%2$d/%1$02d/%3$02d".
-            int year  = completed ? earned.yearSince2000 : 0;
+            // An achievement with flag 0x800 is nothing until it is earned.
+            constexpr uint32_t kHiddenUntilEarned = 0x800;
+            const uint32_t flags = gh->getAchievementFlags(id);
+            if ((flags & 0x2) || ((flags & kHiddenUntilEarned) && !completed)) return 0;
             lua_pushnumber(L, id);                 // 1: id
             lua_pushstring(L, name.c_str());       // 2: name
             lua_pushnumber(L, points);             // 3: points
-            lua_pushboolean(L, completed ? 1 : 0); // 4: completed
-            lua_pushnumber(L, month);              // 5: month
-            lua_pushnumber(L, day);                // 6: day
-            lua_pushnumber(L, year);               // 7: year
+            // 4: completed, a true boolean here - and 5-7 the date it was
+            // earned, nil, nil and nil when it was not.
+            lua_pushboolean(L, completed ? 1 : 0);
+            if (completed) {
+                lua_pushnumber(L, earned.month);
+                lua_pushnumber(L, earned.day);
+                // Short form: SHORTDATE is "%2$d/%1$02d/%3$02d".
+                lua_pushnumber(L, earned.yearSince2000);
+            } else {
+                lua_pushnil(L);
+                lua_pushnil(L);
+                lua_pushnil(L);
+            }
             lua_pushstring(L, desc.c_str());       // 8: description
-            lua_pushnumber(L, gh->getAchievementFlags(id)); // 9: flags
+            lua_pushnumber(L, flags);              // 9: flags
             lua_pushstring(L, achievementIconPath(gh, id).c_str()); // 10: icon
-            lua_pushstring(L, "");                 // 11: rewardText
-            lua_pushboolean(L, 0);                 // 12: isGuildAchievement
-            return 12;
+            lua_pushstring(L, gh->getAchievementRewardText(id).c_str()); // 11: rewardText
+            return 11;
         }},
     };
     for (const auto& [name, func] : api) {

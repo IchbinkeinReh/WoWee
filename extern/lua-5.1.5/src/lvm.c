@@ -105,6 +105,13 @@ static void callTM (lua_State *L, const TValue *f, const TValue *p1,
 }
 
 
+static lua_TaintLogFn luai_taintlog = NULL;
+
+LUA_API void lua_settaintlog (lua_TaintLogFn fn) {
+  luai_taintlog = fn;
+}
+
+
 void luaV_gettable (lua_State *L, const TValue *t, TValue *key, StkId val) {
   int loop;
   for (loop = 0; loop < MAXTAGLOOP; loop++) {
@@ -114,6 +121,10 @@ void luaV_gettable (lua_State *L, const TValue *t, TValue *key, StkId val) {
       const TValue *res = luaH_get(h, key); /* do a primitive get */
       if (!ttisnil(res) ||  /* result is no nil? */
           (tm = fasttm(L, h->metatable, TM_INDEX)) == NULL) { /* or no TM? */
+        /* WoW: a tainted global read, for the taint log (0x00857250). */
+        if (luai_taintlog != NULL && h == hvalue(gt(L)) && ttisstring(key) &&
+            res->taint != 0 && luai_ts.hold == 0)
+          luai_taintlog(L, 2, svalue(key), res->taint);
         setobj2s(L, val, res);
         return;
       }
@@ -141,6 +152,10 @@ void luaV_settable (lua_State *L, const TValue *t, TValue *key, StkId val) {
       TValue *oldval = luaH_set(L, h, key); /* do a primitive set */
       if (!ttisnil(oldval) ||  /* result is no nil? */
           (tm = fasttm(L, h->metatable, TM_NEWINDEX)) == NULL) { /* or no TM? */
+        /* WoW: a global newly tainted, for the taint log (0x008573c0). */
+        if (luai_taintlog != NULL && h == hvalue(gt(L)) && ttisstring(key) &&
+            val->taint != 0 && (ttisnil(oldval) || oldval->taint != val->taint))
+          luai_taintlog(L, 1, svalue(key), val->taint);
         setobj2t(L, oldval, val);
         h->flags = 0;
         luaC_barriert(L, h, val);
@@ -385,6 +400,13 @@ void luaV_execute (lua_State *L, int nexeccalls) {
   cl = &clvalue(L->ci->func)->l;
   base = L->base;
   k = cl->p->k;
+  /* WoW: a closure made by insecure code taints whatever runs it, and holds
+     that taint while it runs (0x00857ca0). */
+  luai_ts.hold = 0;
+  if (cl->taint != 0) {
+    if (luai_ts.scope != 0) luai_ts.taint = cl->taint;
+    luai_ts.hold = 1;
+  }
   /* main loop of interpreter */
   for (;;) {
     const Instruction i = *pc++;
@@ -394,6 +416,7 @@ void luaV_execute (lua_State *L, int nexeccalls) {
       traceexec(L, pc);
       if (L->status == LUA_YIELD) {  /* did hook yield? */
         L->savedpc = pc - 1;
+        luai_ts.hold = 0;
         return;
       }
       base = L->base;
@@ -586,6 +609,10 @@ void luaV_execute (lua_State *L, int nexeccalls) {
       case OP_CALL: {
         int b = GETARG_B(i);
         int nresults = GETARG_C(i) - 1;
+        /* WoW: an insecure closure's taint is let go across the call and
+           taken back once a C function returns (0x00857ca0, OP_CALL). */
+        int heldtaint = luai_ts.hold ? luai_ts.taint : 0;
+        luai_ts.hold = 0;
         if (b != 0) L->top = ra+b;  /* else previous instruction set top */
         L->savedpc = pc;
         switch (luaD_precall(L, ra, nresults)) {
@@ -597,6 +624,11 @@ void luaV_execute (lua_State *L, int nexeccalls) {
             /* it was a C function (`precall' called it); adjust results */
             if (nresults >= 0) L->top = L->ci->top;
             base = L->base;
+            if (heldtaint != 0) {
+              if (luai_ts.scope != 0) luai_ts.taint = heldtaint;
+              luai_ts.hold = 1;
+            }
+            else luai_ts.hold = 0;
             continue;
           }
           default: {
@@ -606,6 +638,8 @@ void luaV_execute (lua_State *L, int nexeccalls) {
       }
       case OP_TAILCALL: {
         int b = GETARG_B(i);
+        int heldtaint = luai_ts.hold ? luai_ts.taint : 0;  /* as OP_CALL */
+        luai_ts.hold = 0;
         if (b != 0) L->top = ra+b;  /* else previous instruction set top */
         L->savedpc = pc;
         lua_assert(GETARG_C(i) - 1 == LUA_MULTRET);
@@ -629,6 +663,11 @@ void luaV_execute (lua_State *L, int nexeccalls) {
           }
           case PCRC: {  /* it was a C function (`precall' called it) */
             base = L->base;
+            if (heldtaint != 0) {
+              if (luai_ts.scope != 0) luai_ts.taint = heldtaint;
+              luai_ts.hold = 1;
+            }
+            else luai_ts.hold = 0;
             continue;
           }
           default: {
@@ -638,6 +677,7 @@ void luaV_execute (lua_State *L, int nexeccalls) {
       }
       case OP_RETURN: {
         int b = GETARG_B(i);
+        luai_ts.hold = 0;  /* WoW: 0x00857ca0 */
         if (b != 0) L->top = ra+b-1;
         if (L->openupval) luaF_close(L, base);
         L->savedpc = pc;

@@ -299,6 +299,36 @@ LUA_API void lua_setlevel	(lua_State *from, lua_State *to);
 
 
 /*
+** WoW's taint (wow.exe 12340): what the running code is tainted by
+** (DAT_00d4139c, 0 for secure), how many of the C entries that track it are
+** open (DAT_00d413a0 - outside them reading a tainted value taints nothing),
+** whether the running closure was made by insecure code (DAT_00d413a4), and
+** what new objects are tainted by while the running code is
+** (DAT_00d413ac). A taint is a number the host gives meaning to.
+*/
+typedef struct lua_TaintState {
+  int taint;
+  int scope;
+  int hold;
+  int objtaint;
+} lua_TaintState;
+
+LUA_API lua_TaintState *(lua_taintstate) (void);
+/*
+** WoW's taint log hook (DAT_00d413b0, set while the taintLog CVar is on):
+** kind 1 when a tainted value is written to a global the value differs in
+** taint from (0x008573c0), kind 2 when a tainted global is read
+** (0x00857250); `name` is the global's. Null for none.
+*/
+typedef void (*lua_TaintLogFn) (lua_State *L, int kind, const char *name, int taint);
+LUA_API void (lua_settaintlog) (lua_TaintLogFn fn);
+/* A value's own taint, and setting it (0x0084f0d0). */
+LUA_API int   (lua_gettaintof) (lua_State *L, int idx);
+LUA_API void  (lua_settaintof) (lua_State *L, int idx, int taint);
+
+
+
+/*
 ** {======================================================================
 ** Debug API
 ** =======================================================================
@@ -341,6 +371,15 @@ LUA_API int lua_sethook (lua_State *L, lua_Hook func, int mask, int count);
 LUA_API lua_Hook lua_gethook (lua_State *L);
 LUA_API int lua_gethookmask (lua_State *L);
 LUA_API int lua_gethookcount (lua_State *L);
+
+/*
+** WoW (wow.exe 12340, 0x0085b4e0): every collectable object - the list of
+** all objects and each bucket of the string table - handed to `f` with the
+** taint it was created under and the bytes it occupies (0x0085b030). How
+** UpdateAddOnMemoryUsage charges each addon for what its code made.
+*/
+typedef void (*lua_TaintSizeFn) (void *ud, int taint, size_t bytes);
+LUA_API void lua_taintedsizes (lua_State *L, lua_TaintSizeFn f, void *ud);
 
 
 struct lua_Debug {

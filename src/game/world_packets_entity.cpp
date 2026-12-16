@@ -31,9 +31,12 @@ network::Packet AttackStopPacket::build() {
     return packet;
 }
 
-network::Packet CancelCastPacket::build(uint32_t spellId) {
+network::Packet CancelCastPacket::build(uint32_t spellId, uint8_t castCount, bool wotlkLayout) {
     network::Packet packet(wireOpcode(Opcode::CMSG_CANCEL_CAST));
-    packet.writeUInt32(0); // cast count/sequence
+    // Uint8 cast count, then uint32 spell id. Four bytes of count put the id
+    // three bytes late, so the server read another spell and the cast went on.
+    if (wotlkLayout) packet.writeUInt8(castCount);
+    else packet.writeUInt32(0);
     packet.writeUInt32(spellId);
     LOG_DEBUG("Built CMSG_CANCEL_CAST for spell: ", spellId);
     return packet;
@@ -183,14 +186,23 @@ bool CreatureQueryResponseParser::parse(network::Packet& packet, CreatureQueryRe
         return true;
     }
 
-    packet.readUInt32();  // killCredit[0]
-    packet.readUInt32();  // killCredit[1]
+    data.killCredit[0] = packet.readUInt32();
+    data.killCredit[1] = packet.readUInt32();
     data.displayId[0] = packet.readUInt32();
     data.displayId[1] = packet.readUInt32();
     data.displayId[2] = packet.readUInt32();
     data.displayId[3] = packet.readUInt32();
 
-    // Skip remaining fields (healthMultiplier, powerMultiplier, racialLeader, questItems, movementId)
+    // healthMultiplier, powerMultiplier, racialLeader (byte), questItems[6],
+    // then movementId (the cache record's +0x58), the CreatureMovementInfo row
+    // the model turns by.
+    if (packet.hasRemaining(4 + 4 + 1 + 6 * 4)) {
+        data.healthModifier = packet.readFloat();
+        data.powerModifier = packet.readFloat();
+        data.racialLeader = packet.readUInt8() != 0;
+        for (uint32_t& q : data.questItems) q = packet.readUInt32();
+        if (packet.hasRemaining(4)) data.movementId = packet.readUInt32();
+    }
 
     LOG_DEBUG("Creature query response: ", data.name, " (type=", data.creatureType,
              " rank=", data.rank, " displayIds=[", data.displayId[0], ",",
@@ -257,7 +269,12 @@ bool parseGameObjectQueryBody(network::Packet& packet,
     // whichever way it is settled, the change is one number and a failing
     // test rather than an archaeology exercise. The alignment check after the
     // data fields below is what asks the server, so one TBC session answers it.
-    for (int i = 0; i < extraStrings; ++i) packet.readString();
+    for (int i = 0; i < extraStrings; ++i) {
+        std::string s = packet.readString();
+        if (i == 0) data.iconName = std::move(s);
+        else if (i == 1) data.castBarCaption = std::move(s);
+        else if (i == 2) data.castBarCaption2 = std::move(s);
+    }
 
     // Read 24 type-specific data fields
     size_t remaining = packet.getRemainingSize();
@@ -296,6 +313,9 @@ bool parseGameObjectQueryBody(network::Packet& packet,
                         " strings read before them is one too few (entry=",
                         data.entry, ")");
         }
+        if (packet.hasRemaining(4)) data.size = packet.readFloat();
+        for (uint32_t& item : data.questItems)
+            if (packet.hasRemaining(4)) item = packet.readUInt32();
     } else if (remaining > 0) {
         // Partial data field; read what we can
         uint32_t fieldsToRead = remaining / 4;
@@ -441,93 +461,19 @@ bool ItemQueryResponseParser::parse(network::Packet& packet, ItemQueryResponseDa
     data.displayInfoId = packet.readUInt32();
     data.quality = packet.readUInt32();
 
-    // WotLK 3.3.5a (TrinityCore/AzerothCore): Flags, Flags2, BuyCount, BuyPrice,
-    // SellPrice. Some server variants omit BuyCount, which shifts everything
-    // after it by one field.
-    //
-    // Telling them apart from InventoryType alone does not work. On a server
-    // without BuyCount, reading five fields lands on AllowableClass - and a
-    // class-restricted item's mask is a small number, so it passes any range
-    // check InventoryType would. Priest-only is 16, which is a plausible enough
-    // "Back" that Friar's Robes of the Light claimed to be a cloak while the
-    // server equipped it to the chest.
-    //
-    // Score both readings across several fields instead. A wrong guess shifts
-    // all of them at once, so the right one is the one where every field is
-    // credible, not just the first.
-    const size_t postQualityPos = packet.getReadPos();
-    if (!packet.hasRemaining(24)) {
+    // Flags, Flags2, BuyPrice, SellPrice, InventoryType - the client reads the
+    // record so, with no BuyCount, and so do TrinityCore and AzerothCore write
+    // it. This used to guess whether a BuyCount was there by scoring both
+    // readings; a class-restricted item cheap enough to tie the scores (bought
+    // for a silver, sold for a quarter of it) was read with one, and every
+    // field from the price on came out one place over.
+    if (!packet.hasRemaining(20)) {
         LOG_ERROR("SMSG_ITEM_QUERY_SINGLE_RESPONSE: truncated before flags (entry=", data.entry, ")");
         return false;
     }
-
-    struct PriceLayout {
-        uint32_t flags = 0;
-        uint32_t sellPrice = 0;
-        uint32_t inventoryType = 0;
-        int32_t score = -1;
-    };
-
-    auto scoreLayout = [&](bool withBuyCount) -> PriceLayout {
-        PriceLayout out;
-        packet.setReadPos(postQualityPos);
-        const size_t need = withBuyCount ? 36u : 32u;
-        if (!packet.hasRemaining(need)) return out;
-
-        out.flags = packet.readUInt32();          // Flags
-        packet.readUInt32();                      // Flags2
-        const uint32_t buyCount = withBuyCount ? packet.readUInt32() : 1u;
-        const uint32_t buyPrice = packet.readUInt32();
-        out.sellPrice = packet.readUInt32();      // SellPrice
-        out.inventoryType = packet.readUInt32();
-
-        const uint32_t allowableClass = packet.readUInt32();
-        const uint32_t allowableRace  = packet.readUInt32();
-        const uint32_t itemLevel      = packet.readUInt32();
-        const uint32_t requiredLevel  = packet.readUInt32();
-
-        // Every field is bounded by the game's own rules, so an off-by-one-field
-        // read shows up as at least one of them being nonsense.
-        constexpr uint32_t kMaxInventoryType = 28;   // INVTYPE_RELIC
-        constexpr uint32_t kAllClasses = 0xFFFFFFFFu;
-        constexpr uint32_t kClassMask  = 0x7FFu;     // 11 classes
-        constexpr uint32_t kRaceMask   = 0x7FFu;     // and 11 playable races
-        constexpr uint32_t kMaxItemLevel = 1000;
-        constexpr uint32_t kMaxRequiredLevel = 255;
-
-        out.score = 0;
-        if (out.inventoryType <= kMaxInventoryType) out.score++;
-        if (allowableClass == kAllClasses || (allowableClass & ~kClassMask) == 0) out.score++;
-        if (allowableRace == kAllClasses || (allowableRace & ~kRaceMask) == 0) out.score++;
-        if (itemLevel <= kMaxItemLevel) out.score++;
-        if (requiredLevel <= kMaxRequiredLevel) out.score++;
-        // A vendor never sells an item for more than it buys it back for.
-        if (out.sellPrice <= buyPrice) out.score++;
-        // The decisive one when everything else looks plausible either way:
-        // BuyCount is how many the vendor sells at once - 1 for almost
-        // everything, a stack at most. Reading a layout that has no BuyCount as
-        // though it did lands a price there, and prices are not small.
-        constexpr uint32_t kMaxBuyCount = 100;
-        if (withBuyCount && buyCount > kMaxBuyCount) out.score -= 2;
-        return out;
-    };
-
-    const PriceLayout withCount = scoreLayout(true);
-    const PriceLayout noCount   = scoreLayout(false);
-    const bool useBuyCount = withCount.score >= noCount.score;
-    const PriceLayout& chosen = useBuyCount ? withCount : noCount;
-
-    if (chosen.score < 0) {
-        LOG_ERROR("SMSG_ITEM_QUERY_SINGLE_RESPONSE: truncated before flags (entry=", data.entry, ")");
-        return false;
-    }
-
-    // Re-read the chosen layout so the stream is positioned for the fields below.
-    packet.setReadPos(postQualityPos);
     data.itemFlags = packet.readUInt32(); // Flags
-    packet.readUInt32();                  // Flags2
-    if (useBuyCount) packet.readUInt32(); // BuyCount
-    packet.readUInt32();                  // BuyPrice
+    data.itemFlags2 = packet.readUInt32(); // Flags2
+    data.buyPrice = packet.readUInt32();  // BuyPrice
     data.sellPrice = packet.readUInt32(); // SellPrice
     data.inventoryType = packet.readUInt32();
 
@@ -565,6 +511,7 @@ bool ItemQueryResponseParser::parse(network::Packet& packet, ItemQueryResponseDa
         uint32_t statType = packet.readUInt32();
         int32_t statValue = static_cast<int32_t>(packet.readUInt32());
         data.applyStat(statType, statValue);
+        data.statPairs.push_back({.statType = statType, .statValue = statValue});
     }
 
     // ScalingStatDistribution and ScalingStatValue
@@ -572,8 +519,8 @@ bool ItemQueryResponseParser::parse(network::Packet& packet, ItemQueryResponseDa
         LOG_WARNING("SMSG_ITEM_QUERY_SINGLE_RESPONSE: truncated before scaling stats (entry=", data.entry, ")");
         return true;  // Have core fields; scaling is optional
     }
-    packet.readUInt32(); // ScalingStatDistribution
-    packet.readUInt32(); // ScalingStatValue
+    data.scalingStatDistribution = packet.readUInt32();
+    data.scalingStatValue = packet.readUInt32();
 
     // WotLK 3.3.5a: 2 damage entries (12 bytes each) + armor + 6 resists + delay + ammoType + rangedModRange
     // = 24 + 36 + 4 = 64 bytes minimum. Guard here because the section above
@@ -589,6 +536,7 @@ bool ItemQueryResponseParser::parse(network::Packet& packet, ItemQueryResponseDa
         float dmgMin = packet.readFloat();
         float dmgMax = packet.readFloat();
         uint32_t damageType = packet.readUInt32();
+        data.damages[static_cast<size_t>(i)] = {dmgMin, dmgMax, damageType};
         if (!haveWeaponDamage && dmgMax > 0.0f) {
             if (damageType == 0 || data.damageMax <= 0.0f) {
                 data.damageMin = dmgMin;
@@ -606,18 +554,18 @@ bool ItemQueryResponseParser::parse(network::Packet& packet, ItemQueryResponseDa
     data.shadowRes = static_cast<int32_t>(packet.readUInt32()); // ShadowRes
     data.arcaneRes = static_cast<int32_t>(packet.readUInt32()); // ArcaneRes
     data.delayMs = packet.readUInt32();
-    packet.readUInt32(); // AmmoType
-    packet.readFloat();  // RangedModRange
+    data.ammoType = packet.readUInt32();
+    data.rangedModRange = packet.readFloat();
 
     // 5 item spells: SpellId, SpellTrigger, SpellCharges, SpellCooldown, SpellCategory, SpellCategoryCooldown
     for (int i = 0; i < 5; i++) {
         if (!packet.hasRemaining(24)) break;
         data.spells[i].spellId = packet.readUInt32();
         data.spells[i].spellTrigger = packet.readUInt32();
-        packet.readUInt32(); // SpellCharges
-        packet.readUInt32(); // SpellCooldown
-        packet.readUInt32(); // SpellCategory
-        packet.readUInt32(); // SpellCategoryCooldown
+        data.spells[i].charges = static_cast<int32_t>(packet.readUInt32());
+        data.spells[i].cooldown = static_cast<int32_t>(packet.readUInt32());
+        data.spells[i].category = packet.readUInt32();
+        data.spells[i].categoryCooldown = static_cast<int32_t>(packet.readUInt32());
     }
 
     // Bonding type (0=none, 1=BoP, 2=BoE, 3=BoU, 4=BoQ)
@@ -631,7 +579,7 @@ bool ItemQueryResponseParser::parse(network::Packet& packet, ItemQueryResponseDa
     // Post-description fields: PageText, LanguageID, PageMaterial, StartQuest
     if (packet.hasRemaining(16)) {
         data.pageTextId = packet.readUInt32(); // PageText
-        packet.readUInt32(); // LanguageID
+        data.languageId = packet.readUInt32(); // LanguageID
         data.pageMaterial = packet.readUInt32(); // PageMaterial
         data.startQuestId = packet.readUInt32(); // StartQuest
     }
@@ -643,14 +591,24 @@ bool ItemQueryResponseParser::parse(network::Packet& packet, ItemQueryResponseDa
     constexpr size_t kPreSocketSkip = 48;
     if (packet.getReadPos() + kPreSocketSkip + 28 <= packet.getSize()) {
         // LockID(0), Material(1), Sheath(2), RandomProperty(3), RandomSuffix(4), Block(5)
-        for (size_t i = 0; i < 6; ++i) packet.readUInt32();
+        data.lockId = packet.readUInt32();
+        data.material = packet.readUInt32();
+        data.sheath = packet.readUInt32();
+        // RandomProperty and RandomSuffix: the link names the one rolled;
+        // that there is one to roll is what a template's tooltip says.
+        const uint32_t randomProperty = packet.readUInt32();
+        const uint32_t randomSuffix = packet.readUInt32();
+        data.randomEnchant = randomProperty != 0 || randomSuffix != 0;
+        data.block = static_cast<int32_t>(packet.readUInt32());
         data.itemSetId = packet.readUInt32(); // ItemSet(6)
         // MaxDurability(7), Area(8), Map(9)
-        for (size_t i = 0; i < 3; ++i) packet.readUInt32();
+        packet.readUInt32();
+        data.limitArea = packet.readUInt32();
+        data.limitMap = packet.readUInt32();
         // BagFamily(10) - kept rather than skipped. GetItemFamily answers from
         // it, and an addon asking what a bag holds gets nil without it.
         data.bagFamily = packet.readUInt32();
-        packet.readUInt32();  // TotemCategory(11)
+        data.totemCategory = packet.readUInt32();  // TotemCategory(11)
         // The three sockets, colour and content together, one socket at a
         // time - `for (s) { << Socket[s].Color; << Socket[s].Content; }`.
         // Read as three colours followed by three contents this took the
@@ -670,6 +628,16 @@ bool ItemQueryResponseParser::parse(network::Packet& packet, ItemQueryResponseDa
         if (packet.hasRemaining(4)) {
             data.gemProperties = packet.readUInt32();
         }
+        // RequiredDisenchantSkill, ArmorDamageModifier, Duration, then
+        // ItemLimitCategory - GetItemUniqueness's.
+        if (packet.hasRemaining(16)) {
+            data.requiredDisenchantSkill = static_cast<int32_t>(packet.readUInt32());
+            data.armorDamageModifier = packet.readFloat();
+            data.itemDuration = packet.readUInt32();
+            data.itemLimitCategory = packet.readUInt32();
+        }
+        // HolidayId, the last word.
+        if (packet.hasRemaining(4)) data.holidayId = packet.readUInt32();
     }
 
     data.valid = !data.name.empty();
@@ -697,7 +665,7 @@ bool MonsterMoveParser::parse(network::Packet& packet, MonsterMoveData& data) {
 
     // uint32 splineId
     if (!packet.hasRemaining(4)) return false;
-    packet.readUInt32();
+    data.splineId = packet.readUInt32();
 
     // uint8 moveType
     {
@@ -719,6 +687,8 @@ bool MonsterMoveParser::parse(network::Packet& packet, MonsterMoveData& data) {
                                         SplineFlagSet::Wotlk)) {
             return false;
         }
+        data.verticalAcceleration = spline.verticalAcceleration;
+        data.parabolicStartTime = spline.parabolicStartTime;
         data.duration = spline.duration;
         if (spline.hasDest) {
             data.destX = spline.destination.x;
@@ -822,88 +792,328 @@ bool AttackStopParser::parse(network::Packet& packet, AttackStopData& data) {
 }
 
 bool AttackerStateUpdateParser::parse(network::Packet& packet, AttackerStateUpdateData& data) {
-    data = AttackerStateUpdateData{};
-    // Upfront validation: hitInfo(4) + packed GUIDs(1-8 each) + totalDamage(4) + overkill(4) + subDamageCount(1) = 17 bytes minimum
-    if (!packet.hasRemaining(17)) return false;
-
-    size_t startPos = packet.getReadPos();
+    // Field by field. A field the flags do not name is not on the wire: absorbs
+    // only under 0x60, resists under 0x180, the blocked amount under 0x2000,
+    // the rage under 0x800000, the debug block under 0x1.
+    const size_t startPos = packet.getReadPos();
+    const auto fail = [&] {
+        packet.setReadPos(startPos);
+        return false;
+    };
+    if (!packet.hasRemaining(4)) return fail();
     data.hitInfo = packet.readUInt32();
-    if (!packet.hasFullPackedGuid()) {
-        packet.setReadPos(startPos);
-        return false;
-    }
+    if (!packet.hasFullPackedGuid()) return fail();
     data.attackerGuid = packet.readPackedGuid();
-    if (!packet.hasFullPackedGuid()) {
-        packet.setReadPos(startPos);
-        return false;
-    }
+    if (!packet.hasFullPackedGuid()) return fail();
     data.targetGuid = packet.readPackedGuid();
-
-    // Validate totalDamage + overkill + subDamageCount can be read (9 bytes)
-    // WotLK (AzerothCore) sends: damage(4) + overkill(4) + subDamageCount(1)
-    if (!packet.hasRemaining(9)) {
-        packet.setReadPos(startPos);
-        return false;
-    }
-
+    if (!packet.hasRemaining(9)) return fail();
     data.totalDamage = static_cast<int32_t>(packet.readUInt32());
     data.overkill = static_cast<int32_t>(packet.readUInt32());
     data.subDamageCount = packet.readUInt8();
 
-    // Unit::SendAttackStateUpdate in AzerothCore and TrinityCore: each
-    // sub-damage is its school and its damage as a float and as an integer;
-    // the absorbs and then the resists follow as runs of their own, each only
-    // when the hit flags say there are any; then the victim state, one byte.
-    // Classic and TBC put the absorb and resist inside each sub-damage and send
-    // the state as four bytes, and this read WotLK that way too - so the state
-    // came out as an absorb, every hit showed one, and a dodge or parry read
-    // as a hit for nothing.
-    constexpr uint32_t HITINFO_FULL_ABSORB = 0x20, HITINFO_PARTIAL_ABSORB = 0x40;
-    constexpr uint32_t HITINFO_FULL_RESIST = 0x80, HITINFO_PARTIAL_RESIST = 0x100;
-    constexpr uint32_t HITINFO_BLOCK = 0x2000, HITINFO_RAGE_GAIN = 0x800000;
-    // A count no packet could hold means a guid was misread.
-    if (data.subDamageCount == 0 ||
-        !packet.hasRemaining(static_cast<size_t>(data.subDamageCount) * 12)) {
-        packet.setReadPos(startPos);
-        return false;
-    }
-    data.subDamages.resize(data.subDamageCount);
-    for (SubDamage& sub : data.subDamages) {
+    // School, damage as a float, damage as an integer.
+    if (!packet.hasRemaining(static_cast<size_t>(data.subDamageCount) * 12)) return fail();
+    data.subDamages.assign(data.subDamageCount, SubDamage{});
+    for (auto& sub : data.subDamages) {
         sub.schoolMask = packet.readUInt32();
         sub.damage = packet.readFloat();
         sub.intDamage = packet.readUInt32();
     }
-    const auto readRun = [&](uint32_t SubDamage::*field) {
-        if (!packet.hasRemaining(static_cast<size_t>(data.subDamageCount) * 4)) return false;
-        for (SubDamage& sub : data.subDamages) sub.*field = packet.readUInt32();
-        return true;
-    };
-    if ((data.hitInfo & (HITINFO_FULL_ABSORB | HITINFO_PARTIAL_ABSORB)) &&
-        !readRun(&SubDamage::absorbed)) {
-        packet.setReadPos(startPos);
-        return false;
+    // HITINFO_FULL_ABSORB | HITINFO_PARTIAL_ABSORB.
+    if ((data.hitInfo & 0x60u) != 0) {
+        if (!packet.hasRemaining(static_cast<size_t>(data.subDamageCount) * 4)) return fail();
+        for (auto& sub : data.subDamages) sub.absorbed = packet.readUInt32();
     }
-    if ((data.hitInfo & (HITINFO_FULL_RESIST | HITINFO_PARTIAL_RESIST)) &&
-        !readRun(&SubDamage::resisted)) {
-        packet.setReadPos(startPos);
-        return false;
+    // HITINFO_FULL_RESIST | HITINFO_PARTIAL_RESIST.
+    if ((data.hitInfo & 0x180u) != 0) {
+        if (!packet.hasRemaining(static_cast<size_t>(data.subDamageCount) * 4)) return fail();
+        for (auto& sub : data.subDamages) sub.resisted = packet.readUInt32();
     }
 
-    // The victim state, then an unknown and the melee spell id, both zero.
-    if (!packet.hasRemaining(9)) {
-        packet.setReadPos(startPos);
-        return false;
-    }
+    // A byte, then the attacker state and the melee spell.
+    if (!packet.hasRemaining(9)) return fail();
     data.victimState = packet.readUInt8();
-    packet.readUInt32();
-    packet.readUInt32();
-    data.blocked = ((data.hitInfo & HITINFO_BLOCK) && packet.hasRemaining(4)) ? packet.readUInt32() : 0;
-    if ((data.hitInfo & HITINFO_RAGE_GAIN) && packet.hasRemaining(4)) packet.readUInt32();
+    packet.readUInt32();  // attacker state (+0x58)
+    data.meleeSpellId = packet.readUInt32();  // melee spell (+0x5c)
+    data.blocked = 0;
+    if ((data.hitInfo & 0x2000u) != 0) {  // HITINFO_BLOCK
+        if (!packet.hasRemaining(4)) return fail();
+        data.blocked = packet.readUInt32();
+    }
+    data.rageGained = 0;
+    if ((data.hitInfo & 0x800000u) != 0) {  // HITINFO_RAGE_GAIN (+0x64)
+        if (!packet.hasRemaining(4)) return fail();
+        data.rageGained = static_cast<int32_t>(packet.readUInt32());
+    }
+    // HITINFO_UNK1: a uint32, eight floats, two pairs of floats, a uint32 -
+    // read and kept by nothing that WoWee shows.
+    if ((data.hitInfo & 0x1u) != 0) {
+        if (!packet.hasRemaining(4 + 8 * 4 + 4 * 4 + 4)) return fail();
+        packet.setReadPos(packet.getReadPos() + 4 + 8 * 4 + 4 * 4 + 4);
+    }
 
     LOG_DEBUG("Melee hit: ", data.totalDamage, " damage",
               data.isCrit() ? " (CRIT)" : "",
               data.isMiss() ? " (MISS)" : "");
     return true;
+}
+
+bool SpellLogGuidsParser::parse(network::Packet& packet, SpellLogGuidsData& data, bool debugByte) {
+    if (!packet.hasRemaining(20u + (debugByte ? 1u : 0u))) return false;
+    data.casterGuid = packet.readUInt64();
+    data.victimGuid = packet.readUInt64();
+    data.spellId = packet.readUInt32();
+    data.debug = debugByte ? packet.readUInt8() : 0;
+    return true;
+}
+
+bool SpellDamageShieldParser::parse(network::Packet& packet, SpellDamageShieldData& data) {
+    if (!packet.hasRemaining(32)) return false;
+    data.victimGuid = packet.readUInt64();
+    data.casterGuid = packet.readUInt64();
+    data.spellId = packet.readUInt32();
+    data.damage = packet.readUInt32();
+    data.overkill = packet.readUInt32();
+    data.schoolMask = packet.readUInt32();
+    return true;
+}
+
+bool SpellLogMissParser::parse(network::Packet& packet, SpellLogMissData& data) {
+    if (!packet.hasRemaining(17)) return false;
+    data.spellId = packet.readUInt32();
+    data.casterGuid = packet.readUInt64();
+    data.debug = packet.readUInt8() != 0;
+    const uint32_t count = packet.readUInt32();
+    const size_t entry = data.debug ? 17u : 9u;
+    if (packet.getRemainingSize() / entry < count) return false;
+    data.misses.clear();
+    data.misses.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        SpellLogMissData::Miss m;
+        m.victimGuid = packet.readUInt64();
+        m.missInfo = packet.readUInt8();
+        if (data.debug) {
+            packet.readFloat();
+            packet.readFloat();
+        }
+        data.misses.push_back(m);
+    }
+    return true;
+}
+
+bool DispelFailedParser::parse(network::Packet& packet, DispelFailedData& data) {
+    if (!packet.hasRemaining(20)) return false;
+    data.casterGuid = packet.readUInt64();
+    data.victimGuid = packet.readUInt64();
+    data.spellId = packet.readUInt32();
+    data.failedSpells.clear();
+    while (packet.hasRemaining(4)) data.failedSpells.push_back(packet.readUInt32());
+    return true;
+}
+
+bool SpellDispelLogParser::parse(network::Packet& packet, SpellDispelLogData& data) {
+    if (!packet.hasFullPackedGuid()) return false;
+    data.victimGuid = packet.readPackedGuid();
+    if (!packet.hasFullPackedGuid()) return false;
+    data.casterGuid = packet.readPackedGuid();
+    if (!packet.hasRemaining(9)) return false;
+    data.spellId = packet.readUInt32();
+    packet.readUInt8();
+    const uint32_t count = packet.readUInt32();
+    if (packet.getRemainingSize() / 5 < count) return false;
+    data.auras.clear();
+    data.auras.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        SpellDispelLogData::Aura a;
+        a.spellId = packet.readUInt32();
+        a.flag = packet.readUInt8();
+        data.auras.push_back(a);
+    }
+    return true;
+}
+
+bool SpellLogExecuteParser::parse(network::Packet& packet, SpellLogExecuteData& data, bool fullGuids) {
+    const auto guid = [&](uint64_t& out) {
+        if (fullGuids) {
+            if (!packet.hasRemaining(8)) return false;
+            out = packet.readUInt64();
+            return true;
+        }
+        if (!packet.hasFullPackedGuid()) return false;
+        out = packet.readPackedGuid();
+        return true;
+    };
+    if (!guid(data.casterGuid) || !packet.hasRemaining(8)) return false;
+    data.spellId = packet.readUInt32();
+    const auto effects = static_cast<int32_t>(packet.readUInt32());
+    data.entries.clear();
+    for (int32_t e = 0; e < effects; ++e) {
+        if (!packet.hasRemaining(8)) return false;
+        const uint32_t effect = packet.readUInt32();
+        const auto count = static_cast<int32_t>(packet.readUInt32());
+        // What the entry carries: a target, then this many uint32s, and the
+        // drain's multiplier.
+        bool target = true;
+        int words = 0;
+        bool multiplier = false;
+        switch (effect) {
+            case 8: case 62: words = 2; multiplier = true; break;      // POWER_DRAIN, POWER_BURN
+            case 18: case 113: break;                                  // RESURRECT, RESURRECT_NEW
+            case 19: case 68: words = 1; break;                        // ADD_EXTRA_ATTACKS, INTERRUPT_CAST
+            case 24: case 59: case 157: case 101:                      // the items, FEED_PET
+                target = false; words = 1; break;
+            case 28: case 33: case 50: case 56: case 76: case 81:      // the summons, OPEN_LOCK
+            case 83: case 102: case 104: case 105: case 106: case 107:
+                break;
+            case 111: words = 2; break;                                // DURABILITY_DAMAGE
+            default: continue;                                         // nothing per entry
+        }
+        for (int32_t i = 0; i < count; ++i) {
+            SpellLogExecuteEntry entry;
+            entry.effect = effect;
+            if (target && !guid(entry.targetGuid)) return false;
+            if (!packet.hasRemaining(static_cast<size_t>(words) * 4 + (multiplier ? 4 : 0))) return false;
+            if (words > 0) entry.value1 = packet.readUInt32();
+            if (words > 1) entry.value2 = packet.readUInt32();
+            if (multiplier) entry.multiplier = packet.readFloat();
+            data.entries.push_back(entry);
+        }
+    }
+    return true;
+}
+
+namespace {
+
+/// One body, read as its handler reads it. False when the handler would have
+/// given up on the whole packet.
+bool readReplayBody(network::Packet& p, CombatLogReplay::Kind kind,
+                    const std::function<bool(uint32_t)>& spellKnown,
+                    const std::function<bool(uint64_t)>& unitKnown) {
+    using K = CombatLogReplay::Kind;
+    const auto u32s = [&](int n) {
+        for (int i = 0; i < n; ++i) p.readUInt32();
+    };
+    switch (kind) {
+        case K::SpellLogMiss: {
+            p.readUInt32();
+            p.readUInt64();
+            const bool debug = p.readUInt8() != 0;
+            for (uint32_t n = p.readUInt32(); n != 0; --n) {
+                p.readUInt64();
+                p.readUInt8();
+                if (debug) u32s(2);
+            }
+            return true;
+        }
+        case K::HealLog:
+            p.readPackedGuid();
+            p.readPackedGuid();
+            u32s(4);
+            p.readUInt8();
+            p.readUInt8();
+            return true;
+        case K::EnergizeLog:
+            p.readPackedGuid();
+            p.readPackedGuid();
+            u32s(3);
+            return true;
+        case K::Execute: {  // By the client's table
+            p.readPackedGuid();
+            if (!spellKnown(p.readUInt32())) return false;
+            for (auto effects = static_cast<int32_t>(p.readUInt32()); effects > 0; --effects) {
+                const uint32_t effect = p.readUInt32();
+                for (auto n = static_cast<int32_t>(p.readUInt32()); n > 0; --n) {
+                    switch (effect) {
+                        case 8: case 62: p.readPackedGuid(); u32s(3); break;
+                        case 18: case 113: case 28: case 33: case 50: case 56: case 76: case 81: case 83:
+                        case 102: case 104: case 105: case 106: case 107:
+                            p.readPackedGuid();
+                            break;
+                        case 19: case 68: p.readPackedGuid(); u32s(1); break;
+                        case 24: case 59: case 101: case 157: u32s(1); break;
+                        case 111: p.readPackedGuid(); u32s(2); break;
+                        default: break;
+                    }
+                }
+            }
+            return true;
+        }
+        case K::PeriodicAuraLog: {
+            const uint64_t victim = p.readPackedGuid();
+            p.readPackedGuid();
+            const uint32_t spellId = p.readUInt32();
+            const auto count = static_cast<int32_t>(p.readUInt32());
+            if (!spellKnown(spellId) || !unitKnown(victim)) return false;
+            for (int32_t i = 0; i < count; ++i) {
+                switch (p.readUInt32()) {
+                    case 3: case 89: u32s(5); p.readUInt8(); break;
+                    case 8: case 20: u32s(3); p.readUInt8(); break;
+                    case 21: case 24: u32s(2); break;
+                    case 64: u32s(3); break;
+                    default: return false;
+                }
+            }
+            return true;
+        }
+        case K::NonMeleeDamage: {
+            p.readPackedGuid();
+            p.readPackedGuid();
+            u32s(3);
+            p.readUInt8();
+            u32s(2);
+            p.readUInt8();
+            p.readUInt8();
+            p.readUInt32();
+            const uint32_t hitFlags = p.readUInt32();
+            if (p.readUInt8() != 0) {
+                if (hitFlags & 1u) u32s(2);
+                if (hitFlags & 4u) u32s(2);
+                if (hitFlags & 0x20u) u32s(6);
+            }
+            return true;
+        }
+        case K::DispelLog:
+            p.readPackedGuid();
+            p.readPackedGuid();
+            p.readUInt32();
+            p.readUInt8();
+            for (uint32_t n = p.readUInt32(); n != 0; --n) {
+                p.readUInt32();
+                p.readUInt8();
+            }
+            return true;
+        case K::None:
+            break;
+    }
+    return true;
+}
+
+}  // namespace
+
+void SendAllCombatLogParser::parse(network::Packet& packet, CombatLogReplay& out,
+                                   const std::function<CombatLogReplay::Kind(uint32_t)>& kind,
+                                   const std::function<bool(uint32_t)>& spellKnown,
+                                   const std::function<bool(uint64_t)>& unitKnown) {
+    out.entries.clear();
+    const auto count = static_cast<int32_t>(packet.readUInt32());
+    const uint32_t now = packet.readUInt32();
+    for (int32_t i = 0; i < count && packet.getRemainingSize() > 0; ++i) {
+        CombatLogReplay::Entry e;
+        e.delayMs = now - packet.readUInt32();
+        e.opcode = packet.readUInt32();
+        const CombatLogReplay::Kind k = kind(e.opcode);
+        // An opcode it has no handler for has nothing read for it: the next
+        // entry is read from where its body begins, as the client does.
+        if (k == CombatLogReplay::Kind::None) continue;
+        const size_t start = packet.getReadPos();
+        const bool goOn = readReplayBody(packet, k, spellKnown, unitKnown);
+        const size_t end = std::min(packet.getReadPos(), packet.getData().size());
+        if (!goOn) break;
+        e.body.assign(packet.getData().begin() + static_cast<std::ptrdiff_t>(start),
+                      packet.getData().begin() + static_cast<std::ptrdiff_t>(std::max(start, end)));
+        out.entries.push_back(std::move(e));
+    }
+    packet.skipAll();
 }
 
 bool SpellDamageLogParser::parse(network::Packet& packet, SpellDamageLogData& data) {
@@ -945,11 +1155,11 @@ bool SpellDamageLogParser::parse(network::Packet& packet, SpellDamageLogData& da
         return false;
     }
 
-    (void)packet.readUInt8(); // periodicLog (not displayed)
+    data.periodicLog = packet.readUInt8();
     packet.readUInt8(); // unused
-    packet.readUInt32(); // blocked
-    uint32_t flags = packet.readUInt32();  // flags IS used - bit 0x02 = crit
-    data.isCrit = (flags & 0x02) != 0;
+    data.blocked = packet.readUInt32();
+    data.hitFlags = packet.readUInt32();  // bit 0x02 = crit
+    data.isCrit = (data.hitFlags & 0x02) != 0;
 
     LOG_DEBUG("Spell damage: spellId=", data.spellId, " dmg=", data.damage,
               data.isCrit ? " CRIT" : "");
@@ -1004,18 +1214,17 @@ bool XpGainParser::parse(network::Packet& packet, XpGainData& data) {
     data.victimGuid = packet.readUInt64();
     data.totalXp = packet.readUInt32();
     data.type = packet.readUInt8();
-    if (data.type == 0) {
-        // Kill XP: float groupRate (1.0 = solo) + uint8 RAF flag
-        // Validate before reading conditional fields
-        if (packet.hasRemaining(5)) {
-            float groupRate = packet.readFloat();
-            packet.readUInt8(); // RAF bonus flag
-            // Group bonus = total - (total / rate); only if grouped (rate > 1)
-            if (groupRate > 1.0f) {
-                data.groupBonus = data.totalXp - static_cast<uint32_t>(data.totalXp / groupRate);
-            }
-        }
+    // A kill goes on with the experience before the rested bonus (uint32) and
+    // the group rate (float), then the Recruit-a-Friend byte (the rate 1 when
+    // not given). The chat line's rested, group and raid forms are chosen from
+    // them (game/xp_gain_line.hpp).
+    data.restlessXp = 0;
+    data.groupRate = 1.0f;
+    if (data.type == 0 && packet.hasRemaining(8)) {
+        data.restlessXp = packet.readUInt32();
+        data.groupRate = packet.readFloat();
     }
+    data.referAFriend = packet.hasRemaining(1) && packet.readUInt8() != 0;
     LOG_DEBUG("XP gain: ", data.totalXp, " xp (type=", static_cast<int>(data.type), ")");
     return data.totalXp > 0;
 }
@@ -1033,17 +1242,10 @@ bool InitialSpellsParser::parse(network::Packet& packet, InitialSpellsData& data
     }
 
     data.talentSpec = packet.readUInt8();
-    uint16_t spellCount = packet.readUInt16();
-
-    // Cap spell count to prevent excessive iteration.
-    // WotLK characters with all ranks, mounts, professions, and racials can
-    // know 400-600 spells; 1024 covers all practical cases with headroom.
-    constexpr uint16_t kMaxSpells = 1024;
-    if (spellCount > kMaxSpells) {
-        LOG_WARNING("SMSG_INITIAL_SPELLS: spellCount=", spellCount, " exceeds max ", kMaxSpells,
-                    ", capping");
-        spellCount = kMaxSpells;
-    }
+    // Every spell the count says, as the client reads them: a cap left the rest of
+    // the list to be read as the cooldowns. A 16-bit count bounds the loop, and
+    // each entry is checked against what the packet holds.
+    const uint16_t spellCount = packet.readUInt16();
 
     LOG_DEBUG("SMSG_INITIAL_SPELLS: spellCount=", spellCount,
               vanillaFormat ? " (uint16 spell format)" : " (uint32 spell format)");
@@ -1078,17 +1280,8 @@ bool InitialSpellsParser::parse(network::Packet& packet, InitialSpellsData& data
         return true;  // Have spells; cooldowns are optional
     }
 
-    uint16_t cooldownCount = packet.readUInt16();
-
-    // Cap cooldown count to prevent excessive iteration.
-    // Some servers include entries for all spells (even with zero remaining time)
-    // to communicate category cooldown data, so the count can be high.
-    constexpr uint16_t kMaxCooldowns = 1024;
-    if (cooldownCount > kMaxCooldowns) {
-        LOG_WARNING("SMSG_INITIAL_SPELLS: cooldownCount=", cooldownCount, " exceeds max ", kMaxCooldowns,
-                    ", capping");
-        cooldownCount = kMaxCooldowns;
-    }
+    // All of them as well.
+    const uint16_t cooldownCount = packet.readUInt16();
 
     data.cooldowns.reserve(cooldownCount);
     for (uint16_t i = 0; i < cooldownCount; ++i) {
@@ -1179,6 +1372,123 @@ network::Packet CastSpellPacket::buildItemTarget(uint32_t spellId, uint64_t item
     return packet;
 }
 
+network::Packet CastSpellPacket::buildTradeItemTarget(uint32_t spellId, uint8_t castCount) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_CAST_SPELL));
+    packet.writeUInt8(castCount);
+    packet.writeUInt32(spellId);
+    packet.writeUInt8(0x00);    // castFlags
+    packet.writeUInt32(0x1000); // TARGET_FLAG_TRADE_ITEM
+    packet.writePackedGuid(6);  // TRADE_SLOT_NONTRADED
+    return packet;
+}
+
+network::Packet CastSpellPacket::buildDestination(uint32_t spellId, float x, float y, float z,
+                                                  uint8_t castCount, uint64_t transportGuid) {
+    // CastCount, spell, cast flags (0: no trajectory), then the targets as the
+    // client writes them - the flags, and for TARGET_FLAG_DEST_LOCATION (0x40)
+    // the transport the place is on as a packed guid (none: one zero mask byte)
+    // and the position, on a transport in its own frame.
+    network::Packet packet(wireOpcode(Opcode::CMSG_CAST_SPELL));
+    packet.writeUInt8(castCount);
+    packet.writeUInt32(spellId);
+    packet.writeUInt8(0x00);
+    packet.writeUInt32(0x40);
+    packet.writePackedGuid(transportGuid);
+    packet.writeFloat(x);
+    packet.writeFloat(y);
+    packet.writeFloat(z);
+    LOG_DEBUG("Built CMSG_CAST_SPELL: spell=", spellId, " at (", x, ", ", y, ", ", z, ")");
+    return packet;
+}
+
+network::Packet CastSpellPacket::buildTrajectory(uint32_t spellId, uint8_t castCount, uint64_t targetGuid,
+                                                 const glm::vec3& launch, const glm::vec3& impact, float pitch,
+                                                 float speed, uint64_t moverGuid, const MovementInfo& moverWire,
+                                                 bool withMovement) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_CAST_SPELL));
+    packet.writeUInt8(castCount);
+    packet.writeUInt32(spellId);
+    packet.writeUInt8(0x02);
+    // The flags, the unit, then the source and destination, each a transport's
+    // packed guid (none here) and the point.
+    packet.writeUInt32(targetGuid != 0 ? 0x62u : 0x60u);
+    if (targetGuid != 0) packet.writePackedGuid(targetGuid);
+    packet.writePackedGuid(0);
+    packet.writeFloat(launch.x);
+    packet.writeFloat(launch.y);
+    packet.writeFloat(launch.z);
+    packet.writePackedGuid(0);
+    packet.writeFloat(impact.x);
+    packet.writeFloat(impact.y);
+    packet.writeFloat(impact.z);
+    packet.writeFloat(pitch);
+    packet.writeFloat(speed);
+    // There is movement, its opcode, the mover and its movement - or, a spline
+    // carrying the mover, the byte 0 alone.
+    if (!withMovement) {
+        packet.writeUInt8(0);
+        return packet;
+    }
+    packet.writeUInt8(1);
+    packet.writeUInt32(wireOpcode(Opcode::MSG_MOVE_STOP));
+    packet.writePackedGuid(moverGuid);
+    MovementPacket::writeMovementPayload(packet, moverWire);
+    return packet;
+}
+
+network::Packet UpdateMissileTrajectoryPacket::build(uint64_t casterGuid, uint32_t spellId, float pitch, float speed,
+                                                     const glm::vec3& launch, const glm::vec3& impact,
+                                                     uint64_t moverGuid, const MovementInfo& moverWire,
+                                                     bool withMovement) {
+    // The guid whole, the spell, the pitch and speed, the launch and impact
+    // points.
+    network::Packet packet(wireOpcode(Opcode::CMSG_UPDATE_MISSILE_TRAJECTORY));
+    packet.writeUInt64(casterGuid);
+    packet.writeUInt32(spellId);
+    packet.writeFloat(pitch);
+    packet.writeFloat(speed);
+    packet.writeFloat(launch.x);
+    packet.writeFloat(launch.y);
+    packet.writeFloat(launch.z);
+    packet.writeFloat(impact.x);
+    packet.writeFloat(impact.y);
+    packet.writeFloat(impact.z);
+    // There is movement, its opcode, the mover and its movement - or, a spline
+    // carrying the mover, the byte 0 alone.
+    if (!withMovement) {
+        packet.writeUInt8(0);
+        return packet;
+    }
+    packet.writeUInt8(1);
+    packet.writeUInt32(wireOpcode(Opcode::MSG_MOVE_STOP));
+    packet.writePackedGuid(moverGuid);
+    MovementPacket::writeMovementPayload(packet, moverWire);
+    return packet;
+}
+
+network::Packet UpdateProjectilePositionPacket::build(uint64_t casterGuid, uint32_t spellId, uint8_t castCount,
+                                                      const glm::vec3& point) {
+    // The missile's caster (+0), spell (+0x1c), cast count (+0x20) and where it
+    // is (+0x2c).
+    network::Packet packet(wireOpcode(Opcode::CMSG_UPDATE_PROJECTILE_POSITION));
+    packet.writeUInt64(casterGuid);
+    packet.writeUInt32(spellId);
+    packet.writeUInt8(castCount);
+    packet.writeFloat(point.x);
+    packet.writeFloat(point.y);
+    packet.writeFloat(point.z);
+    return packet;
+}
+
+network::Packet CastSpellPacket::asPetCast(uint64_t casterGuid, const network::Packet& cast) {
+    // Opcode 0x1f0, the caster, then castCount, spell, cast flags and targets
+    // as CMSG_CAST_SPELL has them.
+    network::Packet packet(wireOpcode(Opcode::CMSG_PET_CAST_SPELL));
+    packet.writeUInt64(casterGuid);
+    packet.writeBytes(cast.getData().data(), cast.getData().size());
+    return packet;
+}
+
 network::Packet CancelAuraPacket::build(uint32_t spellId) {
     network::Packet packet(wireOpcode(Opcode::CMSG_CANCEL_AURA));
     packet.writeUInt32(spellId);
@@ -1208,9 +1518,13 @@ bool CastFailedParser::parse(network::Packet& packet, CastFailedData& data) {
     data.castCount = packet.readUInt8();
     data.spellId = packet.readUInt32();
     data.result = packet.readUInt8();
-    // Spell-focus and totem failures append ids naming the missing
-    // station/tool so the client can surface them.
-    readCastResultArgs(packet, data.result, data.miscArg, data.miscArg2);
+    // The client takes up to two u32s after the result, whatever the result,
+    // while the packet has them: the area, focus, reagent, item class, skill
+    // and rank the client names in the line. Read only for the focus and totem
+    // results, a missing reagent or too low a skill said nothing.
+    data.miscArgSent = packet.hasRemaining(4);
+    data.miscArg = packet.hasRemaining(4) ? packet.readUInt32() : 0;
+    data.miscArg2 = packet.hasRemaining(4) ? packet.readUInt32() : 0;
     LOG_INFO("Cast failed: spell=", data.spellId, " result=", static_cast<int>(data.result));
     return true;
 }
@@ -1251,44 +1565,50 @@ bool SpellStartParser::parse(network::Packet& packet, SpellStartData& data) {
         return false;
     }
 
-    // WotLK 3.3.5a SpellCastTargets - consume ALL target payload bytes so that
-    // subsequent fields (e.g. school mask, cast flags 0x20 extra data) are not
-    // misaligned for ground-targeted or AoE spells.
-    uint32_t targetFlags = packet.readUInt32();
-
-    auto readPackedTarget = [&](uint64_t* out) -> bool {
-        if (!packet.hasFullPackedGuid()) return false;
-        uint64_t g = packet.readPackedGuid();
-        if (out) *out = g;
-        return true;
-    };
-    auto skipPackedAndFloats3 = [&]() -> bool {
-        if (!packet.hasFullPackedGuid()) return false;
-        packet.readPackedGuid(); // transport GUID (may be zero)
-        if (!packet.hasRemaining(12)) return false;
-        packet.readFloat(); packet.readFloat(); packet.readFloat();
-        return true;
-    };
-
-    // UNIT/UNIT_MINIPET/CORPSE_ALLY/GAMEOBJECT share a single object target GUID
-    if (targetFlags & (0x0002u | 0x0004u | 0x0400u | 0x0800u)) {
-        readPackedTarget(&data.targetGuid); // best-effort; ignore failure
+    // SpellCastTargets, as the client reads them here too.
+    SpellCastTargetsData targets;
+    const bool targetsWhole = readSpellCastTargets(packet, targets);  // best effort: a short tail is kept
+    data.targetGuid = targets.objectGuid;
+    data.targetFlags = targets.flags;
+    // 0x800: the caster's power.
+    if (targetsWhole && (data.castFlags & 0x800u) != 0 && packet.hasRemaining(4)) {
+        data.hasPower = true;
+        data.power = packet.readUInt32();
     }
-    // ITEM/TRADE_ITEM share a single item target GUID
-    if (targetFlags & (0x0010u | 0x0100u)) {
-        readPackedTarget(nullptr);
+    // Then, in the client's order: 0x200000 the runes (what was ready, what is
+    // ready now, a byte per rune that went), 0x20 the ammo (two words), and
+    // 0x4000000 the caster's school and mechanic immunities.
+    bool whole = targetsWhole && ((data.castFlags & 0x800u) == 0 || data.hasPower);
+    if (whole && (data.castFlags & 0x200000u) != 0) {
+        whole = packet.hasRemaining(2);
+        if (whole) {
+            const uint8_t had = packet.readUInt8();
+            const uint8_t now = packet.readUInt8();
+            for (int i = 0; i < 6 && whole; ++i) {
+                const uint8_t bit = static_cast<uint8_t>(1u << i);
+                if ((had & bit) != 0 && (now & bit) == 0) {
+                    whole = packet.hasRemaining(1);
+                    if (whole) data.runeProgress[i] = packet.readUInt8();
+                }
+            }
+            if (whole) {
+                data.hasRuneList = true;
+                data.runesBefore = had;
+                data.runesAfter = now;
+            }
+        }
     }
-    // SOURCE_LOCATION: PackedGuid (transport) + float x,y,z
-    if (targetFlags & 0x0020u) {
-        skipPackedAndFloats3();
+    if (whole && (data.castFlags & 0x20u) != 0) {
+        whole = packet.hasRemaining(8);
+        if (whole) {
+            data.ammoDisplayId = packet.readUInt32();
+            (void)packet.readUInt32();  // inventory type
+        }
     }
-    // DEST_LOCATION: PackedGuid (transport) + float x,y,z
-    if (targetFlags & 0x0040u) {
-        skipPackedAndFloats3();
-    }
-    // STRING: null-terminated
-    if (targetFlags & 0x0200u) {
-        while (packet.hasData() && packet.readUInt8() != 0) {}
+    if (whole && (data.castFlags & 0x4000000u) != 0 && packet.hasRemaining(8)) {
+        data.hasImmunities = true;
+        data.schoolImmunity = packet.readUInt32();
+        data.mechanicImmunity = packet.readUInt32();
     }
 
     LOG_DEBUG("Spell start: spell=", data.spellId, " castTime=", data.castTime, "ms");

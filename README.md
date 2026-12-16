@@ -1,4 +1,20 @@
-# WoWee
+# WoWee - World of Warcraft Engine Experiment
+
+<em>This fork of <a href="https://github.com/Kelsidavis/WoWee">Wowee</a> is focused on the Wrath of the Lich King expansion. Every other expansion is for now fully untested and may not work or work very poor!</em>
+
+<p>On top of the original Wowee client is added:</p>
+<ul>
+<li>realistic lights and shadows via raytracing</li>
+<li>volumetric lights</li>
+<li>raytraced and interactive water</li>
+<li>normal mapping</li>
+<li>iOS client</li>
+<li>VR windows client</li>
+</ul>
+<p>All of the features above give the game a much more satisfying look and feel (even with the untouched original client data).</p>
+
+<p>You can download the client here: <a href="https://github.com/IchbinkeinReh/WoWee/releases">download</a></p>
+<p>There is even a drop in replacement wowee.exe that you can download and throw into your Wow 3.3.5a folder and play without installing anything further!</p> 
 
 <p align="center">
   <img src="assets/Wowee.png" alt="WoWee logo" width="240" />
@@ -8,32 +24,18 @@
   A native C++ World of Warcraft client with a custom Vulkan renderer.
 </p>
 
-<p align="center">
-  <a href="https://github.com/sponsors/Kelsidavis"><img src="https://img.shields.io/github/sponsors/Kelsidavis?label=Sponsor&logo=GitHub" alt="Sponsor" /></a>
-  <a href="https://discord.gg/PSdMPS8uje"><img src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white" alt="Join the WoWee Discord" /></a>
-</p>
-
-WoWee is a complete replacement for the World of Warcraft client: a native C++
-program with its own Vulkan renderer, networking and audio, that logs into
-**Vanilla 1.12**, **TBC 2.4.3**, **WotLK 3.3.5a** and **Turtle WoW 1.18** servers
-and plays the game from your own game data. It runs Blizzard's own interface and
-your addons, and it answers the servers' anti-cheat. It is played on
-AzerothCore/ChromieCraft, TrinityCore, CMaNGOS/vmangos and Turtle WoW, on Linux,
-macOS, Windows and Android.
-
-[Watch the latest demonstration](https://youtu.be/1Ax1jeNV_GU) ·
-[Download the latest release](https://github.com/Kelsidavis/WoWee/releases/latest) ·
-[Read the project status](docs/status.md) ·
-[Hear the soundtrack](https://kelsidavis.bandcamp.com/album/wowee-soundtrack)
 
 <p align="center">
-  <img src="assets/hellfire-peninsula.png" alt="WoWee rendering Honor Hold in Hellfire Peninsula" width="100%" />
+  <img src="assets/volumetric-light.png" alt="WoWee volumetric light rendering" width="100%" />
 </p>
 
-> [!NOTE]
-> macOS release DMGs are Developer ID signed, notarized by Apple, and stapled
-> before publication. Gatekeeper should identify them as notarized Developer ID
-> software without requiring an **Open Anyway** exception.
+<p align="center">
+  <img src="assets/realistic-lighting.png" alt="WoWee realistic light rendering" width="100%" />
+</p>
+
+<p align="center">
+  <img src="assets/everything-lighting.png" alt="WoWee everything that glows casts lights and shadows rendering" width="100%" />
+</p>
 
 > [!IMPORTANT]
 > WoWee is an educational and research project. It contains no Blizzard
@@ -41,57 +43,114 @@ macOS, Windows and Android.
 > legally obtained game data and comply with the laws in your jurisdiction.
 > WoWee is not affiliated with or endorsed by Blizzard Entertainment.
 
+## Beyond the 3.3.5a client
+
+WoWee aims to look and behave like the 3.3.5a client. Everything it
+adds on top is optional; most of it is off by default, so the default picture
+is the original one.
+
+**Graphics**
+
+- **Ray traced lighting**: sun and moon shadows,
+  ambient occlusion and bounced light (global illumination through light
+  probes), traced against the whole world. Torches, lamps, fires, spell
+  effects and glowing surfaces become real point lights with their own
+  shadows, and sunlight falls through doors and windows into rooms. It uses
+  the GPU's ray tracing hardware where present and a compute fallback
+  elsewhere.
+- **Ray traced water**: waves, reflections of the world and sky, and the bed
+  seen through the water, darker and bluer with depth.
+- **Interactive water**: bow waves and spreading wakes behind swimmers,
+  waders and boats, waves from a swimmer's strokes, and rain rings on the
+  surface.
+- **Eye adaptation**: the picture brightens slowly in dark places and settles
+  again in daylight.
+- **Volumetric light shafts and mist**: sunbeams through trees and buildings,
+  torches and lava glowing in the haze. Screen-space sun shafts and a lens
+  flare are available too.
+- **Normal mapping** on buildings, plus **grass** that bends in the wind and
+  parts as you walk through it *(experimental)*.
+- **Upscaling and anti-aliasing**: AMD FSR 1 and FSR 3 (temporal), optional
+  FSR 3 frame generation, FXAA, MSAA up to 8x and 16x anisotropic filtering.
+- **Beyond the original's limits**: longer view distance, denser ground
+  clutter, sharp stars, a modern Vulkan 1.3 renderer at any resolution, and
+  optional GPU texture compression to save memory.
+- **Upgraded assets**: models and textures can be taken from a later WoW
+  client you own, such as Cataclysm's re-made trees
+  ([upgraded assets](docs/upgraded-assets.md)).
+
+**Virtual reality**
+
+- **`wowee_vr`**: the whole client in a headset through OpenXR (Meta Quest
+  Link, SteamVR). The world is rendered in stereo, the interface appears as a
+  panel or a large screen, and the controllers aim with a pointer. It is built
+  by default on Windows x64.
+
+**Game data**
+
+- **Reads the original MPQs directly**: point WoWee at a 3.3.5a install and
+  it reads `Data\*.MPQ` in place, in the client's patch order. There
+  is no extraction step.
+- **Drop-in mode**: copy `wowee.exe` into an existing WoW 3.3.5a folder and
+  start it. Everything WoWee writes goes into its own `WoWee\` folder; the
+  original files, `WTF\` and `Interface\` stay untouched. Every release offers
+  `wowee.exe` and `wowee_vr.exe` as single downloads for this: each is one
+  self-contained file that needs no DLLs beside it.
+- **Streaming game data**: instead of a local install, the client can read the
+  MPQs from a server ([tools/data_stream_server](tools/data_stream_server)).
+  It only downloads the 256 KiB chunks the game actually reads, checks each
+  one by SHA-256, and keeps them in a local cache, so a second start downloads
+  almost nothing. Access needs a key. Progress is shown on the loading
+  screens, and the cache can be limited in size or cleared from the settings.
+- **Several expansions in one client**: Vanilla 1.12, TBC 2.4.3 and WotLK
+  3.3.5a, each with its own data set, chosen per server.
+
+**Platforms and input**
+
+- **Android (arm64) and iOS** builds with touch controls. A start screen asks
+  for a data folder, a zip to unpack or a streaming server. Linux, macOS and
+  Windows run on both x86-64 and ARM64.
+- **Game controllers**, with Xbox, PlayStation, Nintendo and Steam Deck button
+  names.
+
+**Interface extras**
+
+- Optional animated portraits, a colourblind mode, an equipment manager and
+  more, all under Interface → WoWee. Blizzard's own FrameXML interface and
+  your addons still load as usual.
+- A built-in update check against this repository's releases.
+
 ## What works
 
-**The game.** Character creation and selection, movement and swimming, flying
-and mounts, combat, spells and auras, talents, pets, quests and their map
-objectives, loot and roll windows, inventory, bags, the bank, vendors, trainers,
-the auction house, mail, trade, gossip, chat and channels, parties and raids,
-guilds, the Dungeon Finder, reputation, equipment sets, achievements, the world
-and flight maps, taxis, boats, zeppelins and lifts, and instances. Each
-expansion is spoken in its own wire format, from expansion profiles and packet
-parsers.
-
-**The interface.** Blizzard's FrameXML, loaded from your game data and drawn by
-the client: the same frames, Lua and events the original client runs, with a
-Lua API wide enough for the stock interface of every expansion. Addons in the
-game's `Interface\AddOns` folder load as they would there. Key bindings are the
-game's own panel, with two keys per command, and the client's settings sit in
-the game's Video, Sound and Interface panels.
-
-**The world.** A Vulkan 1.3 renderer for terrain, buildings, models and
-characters, water, lava and slime, particles and spell effects, shadows,
-weather, the day and night sky, volumetric fog and sun shafts, GPU grass, and
-asynchronous world streaming. FSR 1 and FSR 3 upscaling are built in.
-
-**The sound.** Zone and city music, tavern and weather ambience, footsteps,
-mounts, combat, spell, interface and NPC voice audio, from your game data, and
-[a soundtrack of its own](#soundtrack).
-
-**Logging in.** SRP6 authentication, the realm list and header encryption for
-every expansion, the login hashes servers check, and Warden: the module the
-server sends is verified and run under x86 emulation, and its checks are
-answered as a genuine client answers them. The answers are graded against
-AzerothCore's own check list in the test suite.
-
-**Your game data.** An asset builder, in the client and as the standalone
-`wowee_assets` window, extracts your own installation - several games into one
-folder if you like - and can borrow upgraded art from a later client you own.
-
-**Input.** Keyboard and mouse, mouse buttons 4 and 5, or a game controller on
-every platform, with buttons named as the pad in hand names them (Xbox,
-PlayStation, Nintendo, Steam Deck) and its back paddles on action slots.
-
-**Platforms.** Linux, macOS and Windows on x86-64 and ARM64, and Android on
-arm64 with on-screen controls.
+- Vulkan 1.3 terrain, WMO, M2, water/lava, particles, lighting, shadows,
+  weather, and asynchronous world streaming
+- SRP6 authentication, RC4 header encryption, and protocol handling for all
+  three supported expansions
+- Character creation and selection, movement, transports, combat, spells,
+  talents, inventory, banks, vendors, trainers, quests, loot, mail, auction
+  house, gossip, chat, parties, pets, maps, and taxi travel
+- Blizzard's own FrameXML interface, loaded from your game data and drawn by
+  the client; addons in the game's `Interface\AddOns` folder load too
+- Game data read straight from the original MPQs, from a local install, in
+  drop-in mode or streamed from a server; an extraction made by the asset
+  builder (inside the client or the standalone `wowee_assets` window) works too
+- Keyboard and mouse, or a game controller with Xbox, PlayStation, Nintendo
+  and Steam Deck button names
+- Zone and city music, tavern and weather ambience, footsteps, mounts, combat,
+  spell and NPC voice audio
+- Optional Warden module execution through Unicorn Engine x86 emulation
+- Linux, macOS and Windows on x86-64 and ARM64, and **Android on arm64** with
+  on-screen controls
 
 ### Experimental components
 
-The world editor, ray traced lighting and AMD FSR3 frame generation are early
-developer features; their interfaces, formats and behavior may change. Frame
+The world editor and AMD FSR3 frame generation are early developer features.
+Their interfaces, formats, runtime requirements, and behavior may change. Frame
 generation is only built when `WOWEE_ENABLE_AMD_FSR3_FRAMEGEN` is turned on
-with AMD's SDK under `extern/`. Cataclysm 4.3.4 support is in progress: its
-movement packets are done, and the client does not reach its world yet.
+with AMD's SDK under `extern/`. FSR 1 and FSR 3 upscaling are built in, but
+graphics acceleration features are still under active development and should
+not be treated as release-critical functionality. Grass is marked experimental
+in the settings.
 
 ## Quick start
 
@@ -164,18 +223,7 @@ sudo pacman -S base-devel cmake pkgconf git \
 ```
 
 Install `unicorn` for optional Warden execution. StormLib is not in the official
-repositories, so the asset tools need it built from source. Install it under
-`/usr` so both CMake and the loader find it without extra paths:
-
-```bash
-sudo pacman -S --needed libtomcrypt
-git clone https://github.com/ladislav-zezula/StormLib.git
-cd StormLib && mkdir build && cd build
-cmake .. -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_PREFIX=/usr
-make -j"$(nproc)"
-sudo make install
-sudo ldconfig
-```
+repositories; install `stormlib-git` from the AUR if you need the asset tools.
 
 </details>
 
@@ -200,30 +248,42 @@ For Windows/MSYS2, Visual Studio, and platform-specific notes, see the
 ### 2. Clone and build
 
 ```bash
-git clone --recurse-submodules https://github.com/Kelsidavis/WoWee.git
+git clone --recurse-submodules https://github.com/IchbinkeinReh/WoWee.git
 cd WoWee
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ```
 
-With the default Makefile generator, `--parallel` without a number starts
-every compile job at once, and the larger files need a lot of memory; that has run a
-32 GB machine out of memory. Give it a limit, such as `cmake --build build -j2`,
-or `-j4` with 16 GB or more.
-
 The `build.sh` and `build.ps1` helpers run the same build and also clone AMD's
 FidelityFX SDKs into `extern/`. Those are only used when `WOWEE_ENABLE_AMD_FSR2`
 or `WOWEE_ENABLE_AMD_FSR3_FRAMEGEN` is turned on, and both are off by default;
 the client's own FSR 1 and FSR 3 upscaling need neither.
 
-### 3. Extract game data
+### 3. Game data
 
-WoWee does not read MPQs at runtime. It needs a loose-file tree with a
-generated `manifest.json`, extracted from a legally obtained client.
+WoWee reads a legally obtained 3.3.5a client's data in one of three ways:
 
-The asset builder does this. When the client starts and finds nothing
-extracted, it opens the builder instead of the login screen; later it is under
+- **The original MPQs, in place (recommended).** Set `WOW_DATA_PATH` to the WoW
+  folder, or to its `Data` folder, or choose that folder in the client. You can
+  also copy `wowee.exe` into the WoW folder and start it there (drop-in mode).
+  In drop-in mode WoWee keeps everything it writes in a `WoWee\` subfolder.
+  `WOWEE_DROPIN=0` turns drop-in mode off and `=1` forces it. On its first
+  start the login screen takes the server from the installed client's
+  `realmlist.wtf` and the remembered account name from `WTF\Config.wtf`
+  (read only; once WoWee has saved a login of its own, that comes first).
+- **Streamed from a server.** Run
+  [tools/data_stream_server](tools/data_stream_server) next to a WoW folder. In
+  the client, enter the server's URL and access key: on the Android/iOS data
+  screen, or through `WOWEE_STREAM_URL` and `WOWEE_STREAM_KEY_FILE`. Only the
+  chunks the game reads are downloaded, and they are cached locally.
+- **An extraction**, described below. This is a loose-file tree with a
+  generated `manifest.json`. The MPQ reader covers 3.3.5a installs, so an
+  extraction is needed for Vanilla, TBC and Turtle data,
+  and for [upgraded assets](docs/upgraded-assets.md).
+
+The asset builder makes an extraction. When the client starts and finds nothing
+extracted and no MPQs, it opens the builder instead of the login screen; later it is under
 **more options** → **add or rebuild assets...** on the login screen, and it is
 also the standalone `wowee_assets` window. Point it at your World of Warcraft
 folder and it extracts into the per-user data directory the client reads.
@@ -259,15 +319,20 @@ overridden per saved server profile.
 The client looks for data in this order:
 
 1. `WOW_DATA_PATH`, if set
-2. The per-user data directory, if it holds an extraction:
+2. The folder chosen at the login screen (**more options** → **Game data** →
+   **choose folder...**), or on the first-run screen with **Use an existing
+   folder...**. It is saved in `data_folder.txt` in the config folder and used
+   from the next start; a folder that is missing, such as an unplugged drive,
+   is skipped
+3. The per-user data directory, if it holds an extraction:
    `~/Library/Application Support/Wowee/Data` on macOS,
    `%LOCALAPPDATA%\Wowee\Data` on Windows, and `$XDG_DATA_HOME/wowee/Data`
    (default `~/.local/share/wowee/Data`) on Linux
-3. `Data/` in the working directory, which on Linux and macOS is the
+4. `Data/` in the working directory, which on Linux and macOS is the
    executable's own directory. CMake links `build/bin/Data` to the checkout's
    `Data/` on Linux and macOS; on Windows `build.ps1` makes a junction
 
-To store data elsewhere:
+To store data elsewhere, choose the folder in the client, or:
 
 ```bash
 export WOW_DATA_PATH=/path/to/extracted/Data
@@ -289,6 +354,10 @@ so, shows its tag beside the version on the login screen. Nothing is
 downloaded; **Check for new versions** under Interface → WoWee → Interface
 turns it off.
 
+`wowee --help` lists the command line's options. `--mcp` starts a server on
+127.0.0.1 that lets another program see the game and play it, for playtests
+([MCP server](docs/MCP_SERVER.md)); it is off otherwise.
+
 If a MaNGOS realm advertises a world address that is unreachable from your LAN,
 override only the host; the advertised port is preserved:
 
@@ -309,7 +378,7 @@ The Android client is the same tree built for arm64. It reaches the login
 screen, character selection and the world, and is tested on a Pixel 9a.
 
 Install `wowee-<version>-android-arm64.apk` from
-[the latest release](https://github.com/Kelsidavis/WoWee/releases/latest). It
+[the latest release](https://github.com/IchbinkeinReh/WoWee/releases/latest). It
 needs **Android 13 or newer** on **arm64**: Android's `libvulkan.so` only
 exports the Vulkan 1.2/1.3 entry points the renderer uses from API 33. The APK
 is signed with the debug key, so Android asks you to allow installation from an
@@ -319,28 +388,45 @@ unknown source.
 
 Extract on a desktop exactly as above. There is no need to extract on the
 device. A full extraction is around 18 GB, so cut it down to a profile that
-fits, then copy the result across. Open the app once before pushing, so Android
-creates its folder:
+fits, then copy the result across:
 
 ```bash
 tools/android/make_minimal_data.py --source ~/Data --out ~/Data-phone \
     --profile world --maps all
-adb push ~/Data-phone/. /sdcard/Android/data/com.wowee.client/files/Data/
-adb shell chmod -R a+rwX /sdcard/Android/data/com.wowee.client/files/Data
+adb push ~/Data-phone/. /sdcard/wowee/
 ```
 
-The subset also carries the extracted `WoW.exe` and its DLLs from
-`expansions/*/misc`. Without them a server that runs Warden sees every memory
-check from the phone fail, which some servers treat as a modified client.
+The trailing `/.` matters: push the **contents**, not the directory. The folder
+should hold `manifest.json` or `expansions/<id>/manifest.json` directly; one
+level of `Data/` in between is also found.
 
-The trailing `/.` matters: push the **contents**, not the directory. Nesting it
-one level deeper leaves the client unable to find its `manifest.json`, and it
-starts with no game data at all.
+The app reads the data from `/sdcard/wowee` by default. On first start it asks
+for access to all files, which it needs to read a folder outside its own, and
+shows where it is looking. **Choose folder…** picks another folder; a long
+press on the app icon and **Data folder** brings that screen back later. The
+folder is not deleted with the app, so reinstalling keeps the data.
 
-The `chmod` matters too. Files `adb push` writes into the app's folder belong to
-the shell user, not the app, and their directories are closed to it; without
-the `chmod` the client stops at startup with `Permission denied` on
-`manifest.json`. Run it again after any later push.
+#### Or as one zip
+
+One large file is often easier to get onto a phone than 200,000 small ones.
+Zip the folder and let the app unpack it:
+
+```bash
+cd ~/Data-phone && zip -r -0 ../wowee-data.zip .
+```
+
+On the data screen, **Unpack a zip…** picks the zip with the system file
+picker, wherever it is. A zip named `wowee-data.zip` in `Download/` or in the
+data folder itself is offered without picking. The app unpacks it into the data
+folder with a progress bar, then starts as if the folder had been copied in.
+`manifest.json` may sit at the top of the zip, under `Data/`, or under one more
+folder around that (`wowee/Data/manifest.json`); the app finds it.
+
+The phone needs room for the zip and the unpacked data at once; the zip can be
+deleted afterwards. `-0` stores rather than compresses, which unpacks faster
+and costs little: most of the data is already compressed. Keep the app in front
+while it unpacks - leaving it can get it stopped, and a stopped or cancelled
+unpack removes what it wrote rather than leave half a data set.
 
 | Profile | Size | Reaches |
 |---|---|---|
@@ -357,9 +443,9 @@ for the profiles and how to check one.
 
 | Input | Action |
 |---|---|
-| Left thumb, lower left | Move and strafe |
-| Right thumb, drag | Turn the view; the character faces where it looks |
-| Two fingers | Zoom the camera |
+| Left thumb, left half | Move and strafe |
+| Right thumb, right half | Drag to turn the view one to one; the character faces where it looks |
+| Two fingers in one half | Zoom the camera |
 | Tap | Target, interact, and everything in the interface |
 
 A keyboard and mouse should work when attached, since SDL delivers them the same
@@ -502,6 +588,7 @@ download small.
 - [Architecture](docs/architecture.md)
 - [Authentication](docs/authentication.md) and [SRP Implementation](docs/srp-implementation.md)
 - [Packet Framing](docs/packet-framing.md) and [Realm List](docs/realm-list.md)
+- [MCP Server](docs/MCP_SERVER.md)
 - [Sky System](docs/SKY_SYSTEM.md)
 - [Warden Quick Reference](docs/WARDEN_QUICK_REFERENCE.md) and [Implementation](docs/WARDEN_IMPLEMENTATION.md)
 
@@ -516,51 +603,11 @@ The codebase is split into focused rendering, networking, gameplay, asset, UI,
 audio, and editor modules. Start with the [architecture guide](docs/architecture.md)
 before making broad changes.
 
-## Warden
-
-Servers that run Warden read memory from the client's executable. The asset
-builder caches each expansion's `WoW.exe` with its game data, in
-`Data/expansions/<id>/misc`, and the client reads the one for the server being
-played. Extract from the same client you would otherwise play with: an
-executable of another build answers every memory check wrongly, which servers
-treat as a modified client, and the client says so in its log.
-
-A realm that signs its own Warden module needs its key set as
-`wardenRsaModulus` in the expansion's `expansion.json`. To log in without
-answering Warden at all, start the client with `WOWEE_WARDEN_ANSWER_HASH=0`:
-the server then sends no checks, which most servers tolerate. See the
-[Warden reference](docs/WARDEN_QUICK_REFERENCE.md).
-
 ## Known limitations
 
-- The restored shadows toggle still needs live GPU validation. Turning shadows
-  off disables sampling while retaining the shadow pass.
-- Warden checks are graded against AzerothCore's list and build 5875 memory
-  fixtures from CMaNGOS and vmangos. Set `WOWEE_TEST_CLASSIC_WOW_EXE` to a
-  1.12.1 executable and run `test_warden_check_grader '[classic]'`. The supplied
-  RetroWoW executable passes all 74 CMaNGOS checks and all 80 vmangos checks
-  with the build 5875 runtime defaults initialized. These fixtures do not cover scripted scans
-  or establish live realm compatibility.
-  TBC build 8606 has 61 CMaNGOS memory fixtures: set `WOWEE_TEST_TBC_WOW_EXE`
-  to a 2.4.3 executable and run `test_warden_check_grader '[tbc]'`. All 61 pass
-  against the supplied enGB repack. Executables are not included in the repository.
-  CMaNGOS TBC and WotLK scripted scans that locate system information and
-  EndScene use addresses from CMaNGOS's source and have not been tested on a live realm.
-- Where terrain meets a building, the character can occasionally take the wrong
-  floor or stick. Enter `/unstuck` in chat to recover, press `F8` to write the
-  floor data at your position to the log, and include the location and those
-  log lines in a bug report.
-- On Android the session drops a few seconds after the app goes to the
-  background, because the system closes the socket of an app without a
-  foreground service. The client returns to the login screen as it does on any
-  disconnect.
-- On a phone the interface starts at the largest UI Scale its frames still fit
-  at, and is still small on a small screen. The client's own panels scale with
-  display density, and **Window scale** under Interface → WoWee → Interface
-  reaches 3x.
-
-When reporting a bug, include the relevant client log lines, expansion, server
-core, and reproduction steps.
+- Warden modules are checked against Blizzard's signing key. A realm that
+  signs its own module needs that key set as `wardenRsaModulus` in the
+  expansion's `expansion.json`.
 
 ## License and references
 

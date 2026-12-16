@@ -5,7 +5,9 @@
 #pragma once
 
 #include "math/spline.hpp"
+#include "game/transport_rotation.hpp"
 #include <cstdint>
+#include <optional>
 #include <vector>
 #include <unordered_map>
 #include <glm/glm.hpp>
@@ -63,6 +65,24 @@ constexpr bool isOceanGoingTransportDisplay(uint32_t displayId) {
     }
 }
 
+/// Vehicles that fly - the zeppelins, Naxxramas, and Icecrown's gunships and
+/// airships - as against those that sail; of isVehicleTransportDisplay's
+/// list. A flier never rides the water's waves (Renderer::updateWaveRide),
+/// whatever it passes over.
+constexpr bool isAirTransportDisplay(uint32_t displayId) {
+    switch (displayId) {
+        case 3031:  // zeppelin
+        case 6637:  // Naxxramas
+        case 7546:  // horde zeppelin
+        case 8253: case 8254:   // Orgrim's Hammer / The Skybreaker
+        case 9001: case 9002:   // gunships
+        case 9150: case 9151:   // Icecrown airships
+            return true;
+        default:
+            return false;
+    }
+}
+
 /// Metadata + CatmullRomSpline for a transport path.
 struct PathEntry {
     math::CatmullRomSpline spline;
@@ -70,6 +90,40 @@ struct PathEntry {
     bool zOnly = false;       // Elevator/bobbing - no meaningful XY travel
     bool fromDBC = false;     // Loaded from TransportAnimation.dbc
     bool worldCoords = false; // TaxiPathNode absolute world positions (not local offsets)
+    /// TransportAnimation.dbc keys, which the client runs straight from one to
+    /// the next, over a period that ends at the last key.
+    bool linear = false;
+    /// Each TransportAnimation key's SequenceID (its field 6), by the key's
+    /// time - what the model plays from that key to the next.
+    std::vector<std::pair<uint32_t, uint32_t>> keySequences;
+
+    /// The sequence the model plays at `timeMs`: the one of the key the segment
+    /// starts at, as the client takes it. 0 without any.
+    [[nodiscard]] uint32_t sequenceAt(uint32_t timeMs) const {
+        uint32_t seq = 0;
+        for (const auto& [t, s] : keySequences) {
+            if (t > timeMs) break;
+            seq = s;
+        }
+        return seq;
+    }
+
+    /// Where the path has the transport at a time in [0, duration].
+    [[nodiscard]] glm::vec3 positionAt(uint32_t timeMs) const {
+        if (!linear) return spline.evaluatePosition(timeMs);
+        const auto& keys = spline.keys();
+        if (keys.empty()) return glm::vec3(0.0f);
+        if (keys.size() == 1 || timeMs <= keys.front().timeMs) return keys.front().position;
+        if (timeMs >= keys.back().timeMs) return keys.back().position;
+        size_t i = 1;
+        while (i + 1 < keys.size() && keys[i].timeMs <= timeMs) ++i;
+        const auto& a = keys[i - 1];
+        const auto& b = keys[i];
+        const uint32_t span = b.timeMs - a.timeMs;
+        if (span == 0) return b.position;
+        const float t = static_cast<float>(timeMs - a.timeMs) / static_cast<float>(span);
+        return a.position * (1.0f - t) + b.position * t;
+    }
 
     /// Spans of the route's cycle during which the hull is on this slice's map.
     ///
@@ -100,6 +154,7 @@ struct TaxiRouteNode {
     glm::vec3 position;      ///< canonical world coordinates
     uint32_t mapId = 0;
     uint32_t dwellMs = 0;    ///< authored stop at this node
+    uint32_t flags = 0;      ///< TaxiPathNode flags: 1 teleport after, 2 stop
 };
 
 /// A transport's whole route, across every map it touches.
@@ -128,6 +183,24 @@ public:
 
     // ── DBC loading ─────────────────────────────────────────
     bool loadTransportAnimationDBC(pipeline::AssetManager* assetMgr);
+    /// TransportRotation.dbc: id, the game object's entry, the time, then
+    /// x, y, z, w - each entry's rows in the order the file has them.
+    bool loadTransportRotationDBC(pipeline::AssetManager* assetMgr);
+    void storeRotationKeys(uint32_t entry, std::vector<transport_rotation::Key> keys) {
+        rotations_[entry] = std::move(keys);
+    }
+
+    /// An entry's turn along its path, on its TransportAnimation timeline.
+    struct RotationTrack {
+        const std::vector<transport_rotation::Key>* keys = nullptr;
+        /// The path's first and last node times as the DBC has them. Paths
+        /// here start at 0 (startMs is taken off), the client's at the file's
+        /// own times, and its last segment runs to the last node.
+        uint32_t startMs = 0;
+        uint32_t endMs = 0;
+    };
+    /// None for an entry with fewer than two rows: it does not turn.
+    [[nodiscard]] std::optional<RotationTrack> findRotationTrack(uint32_t entry) const;
     bool loadTaxiPathNodeDBC(pipeline::AssetManager* assetMgr);
 
     // ── Path construction ───────────────────────────────────
@@ -225,6 +298,10 @@ private:
     // can be rebuilt at the hull's real speed once the server publishes its
     // route period.
     std::unordered_map<uint32_t, TaxiRoute> taxiRoutes_;
+    // TransportRotation.dbc rows by game object entry.
+    std::unordered_map<uint32_t, std::vector<transport_rotation::Key>> rotations_;
+    // TransportAnimation.dbc's first and last node times by entry.
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> animationSpans_;
 };
 
 } // namespace wowee::game

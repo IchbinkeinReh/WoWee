@@ -7,7 +7,13 @@ wrong. Neither shows up as an error, a warning, or a log line. The panel simply
 does not appear, which is also what a panel that was never handed over looks
 like.
 
-    tools/handover_check.py
+    tools/handover_check.py ["<the extracted interface>"]
+
+The interface side is read from Data/interface when no directory is named, and
+that is not tracked in the checkout: named there, lua_globals() comes back
+empty and *every* call in a driver line is reported as naming nothing. Run
+against the unpacked interface instead, or it reports itself rather than the
+handover.
 
 TWO THINGS IT CHECKS
 
@@ -47,9 +53,20 @@ import pathlib
 import re
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from framexml_source import loaded_files  # noqa: E402
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
-FRAMEXML = ROOT / "Data/interface"
+# Named on the command line, Data/interface otherwise - and the literal stays,
+# because that is what sweep_guard reads to tell "no interface here" from a
+# sweep that ran and found nothing.
+FRAMEXML = (pathlib.Path(sys.argv[1]) if len(sys.argv) > 1
+            else ROOT / "Data/interface")
+# The name says FrameXML and the value is the interface folder above it, which
+# is what loaded_files() walks; naming either one now means the same tree.
+if FRAMEXML.name.lower() == "framexml":
+    FRAMEXML = FRAMEXML.parent
 
 # A Lua line the client hands to the interface, however it is spelled.
 COMMAND = re.compile(r'(?:runInterfaceCommand|executeString)\s*\(\s*"((?:[^"\\]|\\.)*)"')
@@ -75,10 +92,21 @@ REGISTRY = {"src/ui/keybinding_manager.cpp", "src/addons/lua_action_api.cpp"}
 
 
 def lua_globals():
-    """Every function name the shipped interface defines at global scope."""
+    """Every function name the shipped interface defines at global scope.
+
+    Asked of the files the client loads, both kinds, from the one place that
+    knows which those are. `FRAMEXML.rglob("*.lua")` walked the whole tree:
+    gluexml's 57 files, lcdxml's two, the twelve FrameXML files no .toc Include
+    reaches - a name defined in any of those was credited to an interface that
+    never runs it, so an interface command calling it read as answered - while
+    the XML script bodies, which the loader does install as chunks and which do
+    define globals, were not walked at all. Measured 0 findings before and after
+    on this install; the credit was going to the wrong files either way.
+    """
     names = set()
-    for path in FRAMEXML.rglob("*.lua"):
-        text = path.read_text(errors="ignore")
+    for path in sorted(p for p in loaded_files(FRAMEXML)
+                       if p.suffix.lower() in (".lua", ".xml")):
+        text = path.read_text(encoding="utf-8", errors="ignore")
         names |= set(re.findall(r"^\s*function\s+([A-Za-z_]\w*)\s*\(", text, re.M))
         # Assigned rather than declared: `Foo = function(...)`.
         names |= set(re.findall(r"^\s*([A-Za-z_]\w*)\s*=\s*function\s*\(", text, re.M))
@@ -125,6 +153,13 @@ def cpp_sources():
 
 
 def main():
+    if not FRAMEXML.is_dir():
+        # Half of this sweep would still work without an interface, and
+        # reporting only that half as though it were the whole report is how a
+        # sweep starts looking clean. Both halves need the directory named.
+        print(f"No interface at {FRAMEXML} - name the unpacked interface on "
+              "the command line; without it every driver call reads dead.")
+        return 2
     defined = lua_globals()
     # Names the engine answers itself rather than FrameXML, so absence from the
     # interface says nothing about them.

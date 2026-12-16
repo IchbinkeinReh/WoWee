@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 #include <cstddef>
+#include <vector>
 
 namespace wowee {
 namespace rendering {
@@ -44,26 +45,6 @@ bool assetNameHasToken(const std::string& path, std::string_view token);
 /// `firebeam` still matches `fire`.
 bool assetNameHasWordToken(const std::string& path, std::string_view token);
 
-/// True when the asset's file name names something that burns, and whose dark
-/// pixels are therefore background rather than picture.
-///
-/// One list, because there were two: eleven tokens in M2Renderer::loadTexture
-/// and four in CharacterRenderer::loadTexture, both spelled as a search of the
-/// whole path. Which textures got a colour key depended on which renderer had
-/// asked for them.
-bool assetNameLooksLikeFlame(const std::string& path);
-
-/// Ambient sound emitter type for doodad models (fire, water, etc.).
-enum class AmbientEmitterType : uint8_t {
-    None           = 0,
-    FireplaceSmall = 1, ///< Small fire / campfire
-    FireplaceLarge = 2, ///< Large brazier / bonfire
-    Torch          = 3, ///< Wall torch / standing torch
-    Fountain       = 4, ///< Fountain water loop
-    Waterfall      = 5, ///< Waterfall ambient
-    Forge          = 6, ///< Forge / anvil fire
-};
-
 /**
  * Output of classifyM2Model(): all name/geometry-based flags for an M2 model.
  * Pure data - no Vulkan, GPU, or asset-manager dependencies.
@@ -81,46 +62,25 @@ struct M2ClassificationResult {
     bool collisionTreeTrunk          = false; ///< Tree trunk cylinder
 
     // --- Rendering / effect classification ---
-    bool isFoliageLike      = false; ///< Foliage or tree (wind sway, disabled animation)
+    bool isFoliageLike      = false; ///< Foliage or tree (disabled animation)
     bool isSmallFoliage     = false; ///< Small bush/grass/plant (skip during taxi/flight)
     bool isSpellEffect      = false; ///< Spell effect / particle-dominated visual
-    bool isLavaModel        = false; ///< Lava surface (UV scroll animation)
-    bool isInstancePortal   = false; ///< Instance portal (additive, spin, no collision)
+    bool isInstancePortal   = false; ///< Instance portal (a spell effect)
     bool isWaterVegetation  = false; ///< Aquatic vegetation (cattails, kelp, reeds, etc.)
     bool isFireflyEffect    = false; ///< Ambient creature (exempt from particle dampeners)
-    bool isElvenLike        = false; ///< Night elf / Blood elf themed model
     bool isLanternLike      = false; ///< Lantern/lamp/light model
     bool isKoboldFlame      = false; ///< Kobold candle/torch model
     bool isGroundDetail     = false; ///< Ground-clutter detail doodad (always non-blocking)
     bool isInvisibleTrap    = false; ///< Event-object invisible trap (no render, no collision)
-    bool isSmoke            = false; ///< Smoke model (UV scroll animation)
-    bool isWaterfall        = false; ///< Waterfall model (ambient sound + splash particles)
+    bool isWaterfall        = false; ///< Waterfall model
     bool isBrazierOrFire    = false; ///< Brazier / campfire / bonfire model
-    bool isGroundFire       = false; ///< Ground fire whose halo follows its lowest flame emitter
     bool isTorch            = false; ///< Wall-mounted or standing torch
-    bool isForge            = false; ///< Smithy forge - a contained fire that lights its surroundings
     bool isSkyBird          = false; ///< Flying bird/bat doodad (hide until animation range)
     bool isLightBeam        = false; ///< Distant rotating lighthouse/light-ray beam
-    /// A cone or shaft of light drawn as geometry: a searchlight, a god ray,
-    /// a shaft through a window. Its silhouette is a polygon edge and reads
-    /// as one unless it is faded out where the surface turns away from the
-    /// eye, which is where a real beam thins to nothing.
-    bool isVolumetricBeam   = false;
     bool isTransportDoodad  = false; ///< Ship sail/paddle child whose motion must remain visible
-    bool isBoat             = false; ///< A small boat, which rides the water if it is left on some
-
-    // --- Ambient emitter type (for sound system) ---
-    AmbientEmitterType ambientEmitterType = AmbientEmitterType::None;
 
     // --- Animation flags ---
-    bool disableAnimation   = false; ///< Keep visually stable (foliage, chest lids, etc.)
-    bool shadowWindFoliage  = false; ///< Apply wind sway in shadow pass for foliage/trees
-    /// A banner, a flag, a tapestry: cloth hung from its top edge.
-    ///
-    /// Held at the bar and free at the hem, which is the opposite of a plant -
-    /// so it gets a sway of its own rather than the foliage one, and a small
-    /// one: a banner indoors moves, it does not flap.
-    bool isHangingCloth     = false;
+    bool shadowWindFoliage  = false; ///< Cast shadows in the alpha-tested foliage pass (leaf cutouts)
 };
 
 /**
@@ -142,12 +102,33 @@ M2ClassificationResult classifyM2Model(
     std::size_t        vertexCount,
     std::size_t        emitterCount);
 
+/**
+ * Whether a model the name calls a torch is a lantern: glass on a chain,
+ * nothing burning in it.
+ *
+ * Undercity's hanging lanterns are Undead_Torch01 and Undead_Torch02 (the
+ * barber shop beside Edward Cairn hangs three). They carry no particle
+ * emitter and no flame texture; their light is the glass,
+ * UndercityChandeliers\UndeadLantern01.blp, beside the chain. By name they
+ * were torches, so the ray traced lighting gave them a fire's flickering
+ * light (rt_lights::fireLight) instead of a lamp's (rt_lights::lampLight).
+ *
+ * A torch is a lantern when it has no particle emitter, no texture whose file
+ * name holds a flame word (ember, fire, flame, flamelick: the fire-animation
+ * cards of Northrend's and the vrykul's emitterless torches), and a texture
+ * whose file name holds "lantern" or "lamp".
+ *
+ * @param emitterCount  Number of particle emitters
+ * @param texturePaths  The model's texture file names (any case; empty ones skipped)
+ */
+bool torchIsLantern(std::size_t emitterCount, const std::vector<std::string>& texturePaths);
+
 // ---------------------------------------------------------------------------
 // Batch texture classification
 // ---------------------------------------------------------------------------
 
 /**
- * Per-batch texture key classification - glow / tint token flags.
+ * Per-batch texture key classification - glow token flags.
  * Input must be a lowercased, backslash-normalised texture path (as stored in
  * M2Renderer's textureKeysLower vector).  Pure data - no Vulkan dependencies.
  */
@@ -158,23 +139,18 @@ struct M2BatchTexClassification {
     bool hasGlowCardToken    = false; ///< glow / flamelick / lensflare / t_vfx / lightbeam / glowball / genericglow
     bool likelyFlame         = false; ///< fire / flame / torch
     bool lanternFamily       = false; ///< lantern / lamp / elf / silvermoon / quel / thalas
-    bool softGlowSurface     = false; ///< Lit glass surface that keeps its mesh beneath a soft halo
-    int  glowTint            = 0;     ///< 0 = neutral, 1 = cool (blue/arcane), 2 = warm (red/scarlet)
+    bool softGlowSurface     = false; ///< Lit glass surface (a glow card, kept out of the ray traced scene)
     bool starPointLayer      = false; ///< A sky model's star-point layer, as opposed to its clouds or planets
 };
 
 /**
- * Classify a batch texture by its lowercased path for glow/tint hinting.
+ * Classify a batch texture by its lowercased path for glow hinting.
  *
  * Pure function - no Vulkan, VkContext, or AssetManager dependencies.
  *
  * @param lowerTexKey Lowercased, backslash-normalised texture path (may be empty)
  */
 M2BatchTexClassification classifyBatchTexture(const std::string& lowerTexKey);
-
-// ---------------------------------------------------------------------------
-// Lightweight ambient emitter classification (name-only, no geometry needed)
-// ---------------------------------------------------------------------------
 
 /// Whether a creature model is one of the deliberately invisible helpers that
 /// scripts hang their effects on - triggers, bunnies, and the plain measuring
@@ -188,15 +164,6 @@ M2BatchTexClassification classifyBatchTexture(const std::string& lowerTexKey);
 ///
 /// @param lowerPath Lowercased, backslash-normalised model path
 bool isHelperCreatureModel(const std::string& lowerPath);
-
-/**
- * Classify an M2 model path for ambient sound emitter type.
- * Faster than the full classifyM2Model() when only the emitter type is needed.
- *
- * @param lowerName Lowercased model path/name
- * @return AmbientEmitterType::None if the model is not an ambient emitter source
- */
-AmbientEmitterType classifyAmbientEmitter(const std::string& lowerName);
 
 } // namespace rendering
 } // namespace wowee

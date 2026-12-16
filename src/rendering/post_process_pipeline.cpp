@@ -19,6 +19,29 @@ namespace rendering {
 PostProcessPipeline::PostProcessPipeline() = default;
 PostProcessPipeline::~PostProcessPipeline() { shutdown(); }
 
+PostProcessPipeline::TargetBytes PostProcessPipeline::targetBytes() const {
+    TargetBytes out;
+    if (!vkCtx_ || !vkCtx_->getAllocator()) return out;
+    VmaAllocator allocator = vkCtx_->getAllocator();
+    auto sizeOf = [allocator](const AllocatedImage& img) -> uint64_t {
+        if (!img.allocation) return 0;
+        VmaAllocationInfo info{};
+        vmaGetAllocationInfo(allocator, img.allocation, &info);
+        return info.size;
+    };
+    out.fsr = sizeOf(fsr_.sceneColor) + sizeOf(fsr_.sceneDepth) + sizeOf(fsr_.sceneMsaaColor) +
+              sizeOf(fsr_.sceneDepthResolve);
+    out.fxaa = sizeOf(fxaa_.sceneColor) + sizeOf(fxaa_.sceneDepth) + sizeOf(fxaa_.sceneMsaaColor) +
+               sizeOf(fxaa_.sceneDepthResolve);
+    out.fsr2 = sizeOf(fsr2_.sceneColor) + sizeOf(fsr2_.sceneDepth) + sizeOf(fsr2_.sceneMsaaColor) +
+               sizeOf(fsr2_.sceneDepthResolve) + sizeOf(fsr2_.motionVectors) + sizeOf(fsr2_.history[0]) +
+               sizeOf(fsr2_.history[1]) + sizeOf(fsr2_.framegenOutput);
+#if WOWEE_HAS_AMD_FSR2
+    out.fsr2Scratch = fsr2_.amdScratchBuffer ? fsr2_.amdScratchBufferSize : 0;
+#endif
+    return out;
+}
+
 void PostProcessPipeline::initialize(VkContext* ctx) {
     vkCtx_ = ctx;
 }
@@ -72,7 +95,6 @@ void PostProcessPipeline::manageResources() {
         if (!initFXAAResources()) {
             LOG_ERROR("FXAA: initialization failed, disabling");
             if (fxaa_.enabled) fxaa_.enabled = false;
-            intoxication_ = 0.0f;
         }
     }
 }
@@ -163,6 +185,22 @@ VkImage PostProcessPipeline::getSceneDepthImage() const {
     return VK_NULL_HANDLE;
 }
 
+bool PostProcessPipeline::getSceneAttachments(VkImageView& colour, VkImageView& depth,
+                                              VkImage& depthImage) const {
+    const bool msaa = vkCtx_ && vkCtx_->getMsaaSamples() > VK_SAMPLE_COUNT_1_BIT;
+    const auto take = [&](const AllocatedImage& colour1x, const AllocatedImage& colourMsaa,
+                          const AllocatedImage& sceneDepth) {
+        colour = msaa ? colourMsaa.imageView : colour1x.imageView;
+        depth = sceneDepth.imageView;
+        depthImage = sceneDepth.image;
+        return colour != VK_NULL_HANDLE && depth != VK_NULL_HANDLE;
+    };
+    if (fsr2_.enabled && fsr2_.sceneFramebuffer) return take(fsr2_.sceneColor, fsr2_.sceneMsaaColor, fsr2_.sceneDepth);
+    if (needsFXAAPass() && fxaa_.sceneFramebuffer) return take(fxaa_.sceneColor, fxaa_.sceneMsaaColor, fxaa_.sceneDepth);
+    if (fsr_.enabled && fsr_.sceneFramebuffer) return take(fsr_.sceneColor, fsr_.sceneMsaaColor, fsr_.sceneDepth);
+    return false;
+}
+
 bool PostProcessPipeline::isFsr2BlockingMsaa() const {
     return fsr2_.enabled && vkCtx_ && !vkCtx_->isDepthResolveSupported();
 }
@@ -180,12 +218,13 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
     currentCmd_ = cmd;
     camera_ = camera;
     lastDeltaTime_ = deltaTime;
+    sceneDepthLayout_ = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     bool inlineMode = false;
 
     if (fsr2_.enabled && fsr2_.sceneFramebuffer) {
         // End the off-screen scene render pass
         vkCmdEndRenderPass(currentCmd_);
-        if (sceneClosedHook_) sceneClosedHook_(currentCmd_);
+        vkCtx_->gpuMark(currentCmd_, "scene pass end (store / resolve)");
 
         if (fsr2_.useAmdBackend) {
             // Compute passes: motion vectors -> temporal accumulation
@@ -198,6 +237,7 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
             } else {
                 dispatchAmdFsr2();
             }
+            vkCtx_->gpuMark(currentCmd_, "FSR 2/3 upscale (compute)");
 
             // Transition post-FSR input for sharpen pass.
             if (fsr2_.amdFsr3FramegenRuntimeActive && fsr2_.framegenOutput.image) {
@@ -252,6 +292,7 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
             vkCmdSetScissor(currentCmd_, 0, 1, &sharpenSc);
             renderFSR2Sharpen();
             vkCmdEndRenderPass(currentCmd_);
+            vkCtx_->gpuMark(currentCmd_, "FSR sharpen (before FXAA)");
             // The pass leaves it in PRESENT_SRC; FXAA samples it as read-only.
             transitionImageLayout(currentCmd_, fxaa_.sceneColor.image,
                 VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -308,7 +349,7 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
         inlineMode = true;
         // End the off-screen scene render pass
         vkCmdEndRenderPass(currentCmd_);
-        if (sceneClosedHook_) sceneClosedHook_(currentCmd_);
+        vkCtx_->gpuMark(currentCmd_, "scene pass end (store / resolve)");
 
         // Transition resolved scene color: PRESENT_SRC_KHR → SHADER_READ_ONLY
         transitionImageLayout(currentCmd_, fxaa_.sceneColor.image,
@@ -350,7 +391,7 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
         // FSR1 upscale path - only runs when FXAA is not active.
         // When both FSR1 and FXAA are enabled, FXAA took priority above.
         vkCmdEndRenderPass(currentCmd_);
-        if (sceneClosedHook_) sceneClosedHook_(currentCmd_);
+        vkCtx_->gpuMark(currentCmd_, "scene pass end (store / resolve)");
 
         // Transition scene color (1x resolve/color target): PRESENT_SRC_KHR → SHADER_READ_ONLY
         transitionImageLayout(currentCmd_, fsr_.sceneColor.image,
@@ -754,10 +795,13 @@ bool PostProcessPipeline::initFSRResources() {
 
 void PostProcessPipeline::destroyFSRResources() {
     if (!vkCtx_) return;
+    // Whatever was made over these targets is stale from here, whatever
+    // handles the next ones are given (targetsGeneration).
+    ++targetsGeneration_;
 
     VkDevice device = vkCtx_->getDevice();
     VmaAllocator alloc = vkCtx_->getAllocator();
-    vkDeviceWaitIdle(device);
+    ::wowee::rendering::deviceWaitIdle(device);
 
     destroy(device, fsr_.pipeline);
     destroy(device, fsr_.pipelineLayout);
@@ -899,9 +943,16 @@ bool PostProcessPipeline::initFSR2Resources() {
             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         if (!fsr2_.history[i].image) { LOG_ERROR("FSR2: failed to create history buffer ", i); destroyFSR2Resources(); return false; }
     }
-    fsr2_.framegenOutput = createImage(device, alloc, swapExtent.width, swapExtent.height,
-        VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    if (!fsr2_.framegenOutput.image) { LOG_ERROR("FSR2: failed to create framegen output"); destroyFSR2Resources(); return false; }
+    // The generated frame's target only while frame generation is on (user
+    // decision 2026-12-03, memory item (8)): a display-size RGBA16F image
+    // nothing reads otherwise. Turning it on or off remakes these resources
+    // (setAmdFsr3FramegenEnabled -> needsRecreate), and every use asks
+    // framegenOutput.image first.
+    if (fsr2_.amdFsr3FramegenEnabled) {
+        fsr2_.framegenOutput = createImage(device, alloc, swapExtent.width, swapExtent.height,
+            VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        if (!fsr2_.framegenOutput.image) { LOG_ERROR("FSR2: failed to create framegen output"); destroyFSR2Resources(); return false; }
+    }
 
     // Scene framebuffer, in the scene render pass's own attachment order:
     //   1x:    [color, depth]
@@ -968,7 +1019,8 @@ bool PostProcessPipeline::initFSR2Resources() {
             fsr2_.amdScratchBufferSize = 0;
         } else {
             FfxFsr2ContextDescription ctxDesc{};
-            ctxDesc.flags = FFX_FSR2_ENABLE_AUTO_EXPOSURE | FFX_FSR2_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
+            ctxDesc.flags = FFX_FSR2_ENABLE_AUTO_EXPOSURE | FFX_FSR2_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION |
+                            FFX_FSR2_ENABLE_DEPTH_INVERTED;  // depth_convention.hpp
             ctxDesc.maxRenderSize.width = fsr2_.internalWidth;
             ctxDesc.maxRenderSize.height = fsr2_.internalHeight;
             ctxDesc.displaySize.width = swapExtent.width;
@@ -999,7 +1051,7 @@ bool PostProcessPipeline::initFSR2Resources() {
                     fgInit.displayHeight = swapExtent.height;
                     fgInit.colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
                     fgInit.hdrInput = false;
-                    fgInit.depthInverted = false;
+                    fgInit.depthInverted = true;  // depth_convention.hpp
                     fgInit.enableFrameGeneration = true;
                     fsr2_.amdFsr3FramegenRuntimeReady = fsr2_.amdFsr3Runtime->initialize(fgInit);
                     if (fsr2_.amdFsr3FramegenRuntimeReady) {
@@ -1301,10 +1353,13 @@ bool PostProcessPipeline::initFSR2Resources() {
 
 void PostProcessPipeline::destroyFSR2Resources() {
     if (!vkCtx_) return;
+    // Whatever was made over these targets is stale from here, whatever
+    // handles the next ones are given (targetsGeneration).
+    ++targetsGeneration_;
 
     VkDevice device = vkCtx_->getDevice();
     VmaAllocator alloc = vkCtx_->getAllocator();
-    vkDeviceWaitIdle(device);
+    ::wowee::rendering::deviceWaitIdle(device);
 
 #if WOWEE_HAS_AMD_FSR2
     if (fsr2_.useAmdBackend) {
@@ -1369,6 +1424,7 @@ void PostProcessPipeline::dispatchMotionVectors() {
         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    sceneDepthLayout_ = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 
     // Transition motion vectors: UNDEFINED → GENERAL
     transitionImageLayout(currentCmd_, fsr2_.motionVectors.image,
@@ -1848,9 +1904,12 @@ bool PostProcessPipeline::initFXAAResources() {
 
 void PostProcessPipeline::destroyFXAAResources() {
     if (!vkCtx_) return;
+    // Whatever was made over these targets is stale from here, whatever
+    // handles the next ones are given (targetsGeneration).
+    ++targetsGeneration_;
     VkDevice device = vkCtx_->getDevice();
     VmaAllocator alloc = vkCtx_->getAllocator();
-    vkDeviceWaitIdle(device);
+    ::wowee::rendering::deviceWaitIdle(device);
 
     destroy(device, fxaa_.pipeline);
     destroy(device, fxaa_.pipelineLayout);
@@ -1882,7 +1941,7 @@ void PostProcessPipeline::renderFXAAPass() {
         1.0f / static_cast<float>(ext.width),
         1.0f / static_cast<float>(ext.height),
         sharpness,
-        intoxication_
+        0.0f
     };
     vkCmdPushConstants(currentCmd_, fxaa_.pipelineLayout,
                        VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);

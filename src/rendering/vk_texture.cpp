@@ -1,5 +1,6 @@
 #include "rendering/vk_texture.hpp"
 #include "rendering/vk_context.hpp"
+#include "rendering/rt_detail.hpp"
 #include "core/logger.hpp"
 #include <atomic>
 #include <cmath>
@@ -10,15 +11,38 @@
 namespace wowee {
 namespace rendering {
 
+namespace {
+std::atomic<uint64_t> g_rtDetailBytes{0};
+uint64_t rtDetailSize(const std::unique_ptr<std::vector<uint32_t>>& d) {
+    return d ? uint64_t(d->size()) * sizeof(uint32_t) : 0;
+}
+} // namespace
+
+uint64_t VkTexture::rtDetailBytes() { return g_rtDetailBytes.load(std::memory_order_relaxed); }
+
+namespace {
+std::atomic<uint64_t> g_destroyedSerial{0};
+} // namespace
+
+uint64_t VkTexture::destroyedSerial() { return g_destroyedSerial.load(std::memory_order_acquire); }
+
+void VkTexture::setRtDetail(std::unique_ptr<std::vector<uint32_t>> detail) {
+    g_rtDetailBytes.fetch_sub(rtDetailSize(rtDetail_), std::memory_order_relaxed);
+    rtDetail_ = std::move(detail);
+    g_rtDetailBytes.fetch_add(rtDetailSize(rtDetail_), std::memory_order_relaxed);
+}
+
 VkTexture::~VkTexture() {
     destroy(device_, allocator_);
+    setRtDetail(nullptr);
 }
 
 VkTexture::VkTexture(VkTexture&& other) noexcept
     : image_(other.image_), sampler_(other.sampler_), mipLevels_(other.mipLevels_),
       ownsSampler_(other.ownsSampler_), device_(other.device_),
       allocator_(other.allocator_), averageColor_(other.averageColor_),
-      alphaCoverage_(other.alphaCoverage_) {
+      alphaCoverage_(other.alphaCoverage_), alphaMask_(std::move(other.alphaMask_)),
+      rtDetail_(std::move(other.rtDetail_)) {
     other.image_ = {};
     other.sampler_ = VK_NULL_HANDLE;
     // Source no longer owns the sampler - ownership transferred to this instance
@@ -40,6 +64,9 @@ VkTexture& VkTexture::operator=(VkTexture&& other) noexcept {
         allocator_ = other.allocator_;
         averageColor_ = other.averageColor_;
         alphaCoverage_ = other.alphaCoverage_;
+        alphaMask_ = std::move(other.alphaMask_);
+        setRtDetail(nullptr);
+        rtDetail_ = std::move(other.rtDetail_);  // counted already
         other.image_ = {};
         other.sampler_ = VK_NULL_HANDLE;
         other.ownsSampler_ = false;
@@ -60,7 +87,7 @@ bool VkTexture::upload(VkContext& ctx, const uint8_t* pixels, uint32_t width, ui
     // Determine bytes per pixel from format
     uint32_t bpp = 4; // default RGBA8
     if (format == VK_FORMAT_R8_UNORM) bpp = 1;
-    else if (format == VK_FORMAT_R8G8_UNORM) bpp = 2;
+    else if (format == VK_FORMAT_R8G8_UNORM || format == VK_FORMAT_B4G4R4A4_UNORM_PACK16) bpp = 2;
     else if (format == VK_FORMAT_R8G8B8_UNORM) bpp = 3;
 
     VkDeviceSize imageSize = static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height) * bpp;
@@ -103,9 +130,16 @@ bool VkTexture::upload(VkContext& ctx, const uint8_t* pixels, uint32_t width, ui
     if (!useHostCopy) {
         staging = createBuffer(ctx.getAllocator(), imageSize,
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_ONLY);
-
-        void* mapped;
-        vmaMapMemory(ctx.getAllocator(), staging.allocation, &mapped);
+        // Out of memory: no staging buffer to write into - a texture that
+        // could not be made, not an access violation.
+        void* mapped = nullptr;
+        if (staging.buffer == VK_NULL_HANDLE ||
+            vmaMapMemory(ctx.getAllocator(), staging.allocation, &mapped) != VK_SUCCESS) {
+            destroyBuffer(ctx.getAllocator(), staging);
+            destroy(device_, allocator_);
+            noteUploadFailure(imageSize);
+            return false;
+        }
         std::memcpy(mapped, pixels, imageSize);
         vmaUnmapMemory(ctx.getAllocator(), staging.allocation);
     }
@@ -196,9 +230,13 @@ bool VkTexture::uploadMips(VkContext& ctx, const uint8_t* const* mipData,
 
     AllocatedBuffer staging = createBuffer(ctx.getAllocator(), totalSize,
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_ONLY);
-
-    void* mapped;
-    vmaMapMemory(ctx.getAllocator(), staging.allocation, &mapped);
+    void* mapped = nullptr;
+    if (staging.buffer == VK_NULL_HANDLE ||
+        vmaMapMemory(ctx.getAllocator(), staging.allocation, &mapped) != VK_SUCCESS) {
+        destroyBuffer(ctx.getAllocator(), staging);
+        noteUploadFailure(totalSize);
+        return false;
+    }
     VkDeviceSize offset = 0;
     for (uint32_t i = 0; i < mipCount; i++) {
         std::memcpy(static_cast<uint8_t*>(mapped) + offset, mipData[i], mipSizes[i]);
@@ -271,14 +309,39 @@ VkTexture::BlockUploadTally VkTexture::blockUploadTally() {
             .decodedBytes = g_blockUploadDecodedBytes.load(std::memory_order_relaxed)};
 }
 
+void VkTexture::takePixelSummary(const pipeline::BLPImage& image) {
+    if (!image.isValid()) return;
+    float rgb[3];
+    image.averageColor(rgb, alphaCoverage_);
+    averageColor_ = glm::vec3(rgb[0], rgb[1], rgb[2]);
+    alphaMask_.reset();
+    if (alphaCoverage_ < 1.0f) {
+        auto mask = std::make_unique<std::array<uint64_t, 64>>();
+        if (image.alphaMask(*mask)) alphaMask_ = std::move(mask);
+    }
+    std::unique_ptr<std::vector<uint32_t>> detail;
+    std::array<uint32_t, 64 * 64> thumb;
+    if (image.thumbnail64(thumb)) {
+        detail = std::make_unique<std::vector<uint32_t>>(rt_detail::buildPyramid(thumb, {rgb[0], rgb[1], rgb[2]}));
+    }
+    setRtDetail(std::move(detail));
+}
+
+void VkTexture::takePixelSummary(const uint8_t* rgba, int width, int height) {
+    if (!rgba || width <= 0 || height <= 0) return;
+    // As a BLP's uncompressed pixels are read (BLPImage::averageColor,
+    // thumbnail64, alphaMask): the same steps over the same layout.
+    pipeline::BLPImage image;
+    image.width = width;
+    image.height = height;
+    image.data.assign(rgba, rgba + size_t(width) * size_t(height) * 4);
+    takePixelSummary(image);
+}
+
 bool VkTexture::uploadBLP(VkContext& ctx, const pipeline::BLPImage& image) {
     if (!image.isValid()) return false;
 
-    {
-        float rgb[3];
-        image.averageColor(rgb, alphaCoverage_);
-        averageColor_ = glm::vec3(rgb[0], rgb[1], rgb[2]);
-    }
+    takePixelSummary(image);
 
     if (!image.isBlockCompressed()) {
         return upload(ctx, image.data.data(),
@@ -286,7 +349,11 @@ bool VkTexture::uploadBLP(VkContext& ctx, const pipeline::BLPImage& image) {
                       static_cast<uint32_t>(image.height),
                       VK_FORMAT_R8G8B8A8_UNORM, true);
     }
+    return uploadBlocks(ctx, image);
+}
 
+bool VkTexture::uploadBlocks(VkContext& ctx, const pipeline::BLPImage& image) {
+    if (!image.isValid() || !image.isBlockCompressed()) return false;
     VkFormat format = VK_FORMAT_UNDEFINED;
     switch (image.compression) {
         case pipeline::BLPCompression::DXT1: format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;
@@ -428,6 +495,10 @@ void VkTexture::destroy(VkDevice device, VmaAllocator allocator) {
     // default-constructed texture is destroyed without having been used.
     if (device == VK_NULL_HANDLE) {
         return;
+    }
+    if (image_.image != VK_NULL_HANDLE || image_.imageView != VK_NULL_HANDLE ||
+        (sampler_ != VK_NULL_HANDLE && ownsSampler_)) {
+        g_destroyedSerial.fetch_add(1, std::memory_order_acq_rel);
     }
     if (sampler_ != VK_NULL_HANDLE && ownsSampler_) {
         vkDestroySampler(device, sampler_, nullptr);

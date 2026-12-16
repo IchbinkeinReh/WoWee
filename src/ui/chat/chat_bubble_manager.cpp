@@ -1,140 +1,109 @@
-// ChatBubbleManager - 3D-projected chat bubbles above entities.
-// Moved from ChatPanel::renderBubbles / setupCallbacks (Phase 1.4).
+// ChatBubbleManager - the chat bubbles over the units that speak.
 #include "ui/chat/chat_bubble_manager.hpp"
 #include "game/game_handler.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/camera.hpp"
 #include "core/coordinates.hpp"
 #include "core/window.hpp"
+#include <cmath>
 #include <imgui.h>
 #include "ui/chat/chat_utils.hpp"
-#include "ui/sight_cache.hpp"
+#include "ui/chat/chat_bubble_timing.hpp"
+#include "ui/chat/chat_bubble_view.hpp"
+#include "addons/addon_manager.hpp"
+#include "addons/lua_engine.hpp"
+#include "core/entity_spawner.hpp"
+#include "game/chat_bubble_rule.hpp"
 
 #include <glm/glm.hpp>
+#include <algorithm>
 
 namespace wowee { namespace ui {
 
-void ChatBubbleManager::addBubble(uint64_t senderGuid, const std::string& message, bool isYell) {
-    float duration = 8.0f + static_cast<float>(message.size()) * 0.06f;
-    if (isYell) duration += 2.0f;
-    if (duration > 15.0f) duration = 15.0f;
+void ChatBubbleManager::addBubble(uint64_t senderGuid, const std::string& message, uint8_t chatType, bool own) {
+    // 2000 ms and 750 a word, or 1000 and 500 for the player's own; a yell is
+    // timed as any other line.
+    const float duration = static_cast<float>(chat_bubble::durationMs(message, own)) * 0.001f;
 
-    // Replace existing bubble for same sender
-    for (auto& b : bubbles_) {
-        if (b.senderGuid == senderGuid) {
-            b.message = message;
-            b.timeRemaining = duration;
-            b.totalDuration = duration;
-            b.isYell = isYell;
-            return;
-        }
-    }
+    // The one the unit had is over, and the new one the last made.
+    std::erase_if(bubbles_, [senderGuid](const ChatBubble& b) { return b.senderGuid == senderGuid; });
     // Evict oldest if too many
     if (bubbles_.size() >= kMaxBubbles) {
         bubbles_.erase(bubbles_.begin());
     }
-    bubbles_.push_back({.senderGuid = senderGuid, .message = message, .timeRemaining = duration, .totalDuration = duration, .isYell = isYell});
+    bubbles_.push_back({.senderGuid = senderGuid, .message = chat_bubble::bubbleText(message), .elapsed = 0.0f,
+                        .duration = duration, .alpha = 0.0f, .chatType = chatType, .id = ++lastId_});
 }
 
 void ChatBubbleManager::render(game::GameHandler& gameHandler, const UIServices& services) {
-    // Off means off: the queue is dropped as well, so turning the setting off
-    // clears what is on screen rather than leaving it to fade for five seconds.
-    if (!show_) { bubbles_.clear(); return; }
-    if (bubbles_.empty()) return;
-
+    auto* engine = services.addonManager ? services.addonManager->getLuaEngine() : nullptr;
     auto* renderer = services.renderer;
     auto* camera = renderer ? renderer->getCamera() : nullptr;
-    if (!camera) return;
+    if (!engine) return;
+    if (bubbles_.empty() || !camera) {
+        engine->showChatBubbles(0.0f, {});
+        return;
+    }
 
     auto* window = services.window;
-    float screenW = window ? static_cast<float>(window->getWidth()) : 1280.0f;
-    float screenH = window ? static_cast<float>(window->getHeight()) : 720.0f;
+    const float screenW = window ? static_cast<float>(window->getWidth()) : 1280.0f;
+    const float screenH = window ? static_cast<float>(window->getHeight()) : 720.0f;
+    const float dt = ImGui::GetIO().DeltaTime;
+    const glm::mat4 viewProj = camera->getProjectionMatrix() * camera->getViewMatrix();
 
-    // Get delta time from ImGui
-    float dt = ImGui::GetIO().DeltaTime;
-
-    glm::mat4 viewProj = camera->getProjectionMatrix() * camera->getViewMatrix();
-
-    // Update and render bubbles
-    for (int i = static_cast<int>(bubbles_.size()) - 1; i >= 0; --i) {
+    std::vector<ChatBubbleView> views;
+    for (size_t i = 0; i < bubbles_.size();) {
         auto& bubble = bubbles_[i];
-        bubble.timeRemaining -= dt;
-        if (bubble.timeRemaining <= 0.0f) {
-            bubbles_.erase(bubbles_.begin() + i);
-            continue;
-        }
+        // Up for its duration after a 250 ms fade in, then a 250 ms fade out,
+        // and gone.
+        bubble.elapsed += dt;
+        const bool expiring = bubble.elapsed > bubble.duration + chat_bubble::kFadeSeconds;
 
-        // Get entity position
+        // A speaker no longer there takes its bubble with it, at once.
         auto entity = gameHandler.getEntityManager().getEntity(bubble.senderGuid);
-        if (!entity) continue;
-
-        // Convert canonical → render coordinates, offset up by 2.5 units for bubble above head
-        glm::vec3 canonical(entity->getX(), entity->getY(), entity->getZ() + 2.5f);
-        glm::vec3 renderPos = core::coords::canonicalToRender(canonical);
-
-        // Not through a wall. A bubble carries a name as well as a line, so
-        // one drawn over the building someone is standing behind says they are
-        // in front of it - the same fault the nameplates had, answered by the
-        // same query.
-        static SightCache sight;
-        if (sight.blocked(renderer->getWMORenderer(), bubble.senderGuid,
-                          camera->getPosition(), renderPos)) {
+        if (!entity) {
+            bubbles_.erase(bubbles_.begin() + static_cast<std::ptrdiff_t>(i));
             continue;
         }
-
-        // Project to screen
-        glm::vec4 clipPos = viewProj * glm::vec4(renderPos, 1.0f);
-        if (clipPos.w <= 0.0f) continue;  // Behind camera
-
-        glm::vec2 ndc(clipPos.x / clipPos.w, clipPos.y / clipPos.w);
-        float screenX = (ndc.x * 0.5f + 0.5f) * screenW;
-        // Camera bakes the Vulkan Y-flip into the projection matrix:
-        // NDC y=-1 is top, y=1 is bottom - same convention as nameplate/minimap projection.
-        float screenY = (ndc.y * 0.5f + 0.5f) * screenH;
-
-        // Skip if off-screen
-        if (screenX < -200.0f || screenX > screenW + 200.0f ||
-            screenY < -100.0f || screenY > screenH + 100.0f) continue;
-
-        // Fade alpha over last 2 seconds
-        float alpha = 1.0f;
-        if (bubble.timeRemaining < 2.0f) {
-            alpha = bubble.timeRemaining / 2.0f;
+        // Faded out from 25 yards of the active player - the speaker's own
+        // position against the player's, not the camera's - and back in on
+        // coming nearer. Walls do not hide it: the client asks only whether the
+        // speaker is in range.
+        const auto& me = gameHandler.getMovementInfo();
+        const float dx = entity->getX() - me.x, dy = entity->getY() - me.y, dz = entity->getZ() - me.z;
+        const bool inSight = dx * dx + dy * dy + dz * dz < chat_bubble::kRangeYards * chat_bubble::kRangeYards;
+        bubble.alpha = chat_bubble::stepAlpha(bubble.alpha, !expiring && inSight, dt);
+        if (expiring && bubble.alpha <= 0.0f) {
+            bubbles_.erase(bubbles_.begin() + static_cast<std::ptrdiff_t>(i));
+            continue;
         }
+        ++i;
+        if (!gameHandler.isUiVisible()) continue;
 
-        // Into the background draw list, which is where the interface is
-        // drawn - and drawn into before it, so the interface covers this.
-        //
-        // These were ImGui windows, and an ImGui window is above every draw
-        // list the interface uses, whatever the interface is doing: a bubble
-        // sat on top of the auction house, the bags, the map, anything open.
-        // Nothing about the position was wrong; a window was simply the one
-        // thing that cannot go underneath.
-        ImDrawList* dl = ImGui::GetBackgroundDrawList();
-        ImFont* font = ImGui::GetFont();
-        const float fontSize = ImGui::GetFontSize();
-        constexpr float kWrapWidth = 200.0f;
-        const ImVec2 padding(8.0f, 4.0f);
-
-        const ImVec2 textSize =
-            font->CalcTextSizeA(fontSize, FLT_MAX, kWrapWidth, bubble.message.c_str());
-        const ImVec2 size(textSize.x + padding.x * 2.0f, textSize.y + padding.y * 2.0f);
-        // The point is where the speaker's head is, and the bubble sits above
-        // it, centred - which is what the window's pivot of (0.5, 1) did.
-        const ImVec2 topLeft(screenX - size.x * 0.5f, screenY - size.y);
-
-        ImVec4 background = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
-        background.w = 0.7f * alpha;
-        dl->AddRectFilled(topLeft, ImVec2(topLeft.x + size.x, topLeft.y + size.y),
-                          ImGui::GetColorU32(background), 8.0f);
-
-        const ImVec4 textColor = bubble.isYell
-            ? ImVec4(1.0f, 0.2f, 0.2f, alpha)
-            : ImVec4(1.0f, 1.0f, 1.0f, alpha);
-        dl->AddText(font, fontSize, ImVec2(topLeft.x + padding.x, topLeft.y + padding.y),
-                    ImGui::GetColorU32(textColor), bubble.message.c_str(), nullptr,
-                    kWrapWidth);
+        // Over the unit, as high as its name's point and 0.7.
+        glm::vec3 at = core::coords::canonicalToRender(glm::vec3(entity->getX(), entity->getY(), entity->getZ()));
+        float nameZ = at.z + 2.3f;
+        if (services.entitySpawner) {
+            glm::vec3 base;
+            if (services.entitySpawner->getRenderPositionForGuid(bubble.senderGuid, base)) {
+                at = base;
+                nameZ = at.z + 2.3f;
+            }
+            if (const auto name = services.entitySpawner->unitNamePosition(bubble.senderGuid)) nameZ = name->z;
+        }
+        at.z = nameZ + chat_bubble::kOverName;
+        const glm::vec4 clip = viewProj * glm::vec4(at, 1.0f);
+        if (clip.w <= 0.0f) continue;   // behind the camera
+        // The projection has Vulkan's flip: -1 is the top.
+        const float px = (clip.x / clip.w * 0.5f + 0.5f) * screenW;
+        const float py = (clip.y / clip.w * 0.5f + 0.5f) * screenH;
+        if (px < -400.0f || px > screenW + 400.0f || py < -400.0f || py > screenH + 400.0f) continue;
+        const float unit = screenH / 768.0f;
+        views.push_back({.id = bubble.id, .text = bubble.message, .type = chat_bubble::typeName(bubble.chatType),
+                         .alpha = bubble.alpha, .x = px / unit, .y = (screenH - py) / unit});
     }
+    // The client's units (DDC): the screen's diagonal is 1.
+    engine->showChatBubbles(std::sqrt(screenW * screenW + screenH * screenH) / (screenH / 768.0f), views);
 }
 
 void ChatBubbleManager::setupCallback(game::GameHandler& gameHandler) {
@@ -144,8 +113,13 @@ void ChatBubbleManager::setupCallback(game::GameHandler& gameHandler) {
         // text, which is why an NPC line read correctly in the log and showed
         // its raw $r/$c/$g markers in the bubble over their head.
         gameHandler.setChatBubbleCallback(
-            [this, &gameHandler](uint64_t guid, const std::string& msg, bool isYell) {
-                addBubble(guid, chat_utils::replaceGenderPlaceholders(msg, gameHandler), isYell);
+            [this, &gameHandler](uint64_t guid, const std::string& msg, uint8_t chatType) {
+                // The setting of the line's kind, at the time.
+                const bool party = game::chat_bubble_rule::settingFor(chatType) ==
+                                   game::chat_bubble_rule::Setting::ChatBubblesParty;
+                if (!(party ? partyShown_ : show_)) return;
+                addBubble(guid, chat_utils::replaceGenderPlaceholders(msg, gameHandler), chatType,
+                          guid == gameHandler.getPlayerGuid());
             });
         callbackSet_ = true;
     }

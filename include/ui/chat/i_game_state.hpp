@@ -54,9 +54,15 @@ public:
     [[nodiscard]] virtual bool hasFormAura() const = 0;
 
     // --- Entity queries (flattened, no Entity* exposure) ---
+    /// [exists]: the object is here, else it is the player's or a group
+    /// member's.
     [[nodiscard]] virtual bool entityExists(uint64_t guid) const = 0;
+    /// [dead].
     [[nodiscard]] virtual bool entityIsDead(uint64_t guid) const = 0;
-    [[nodiscard]] virtual bool entityIsHostile(uint64_t guid) const = 0;
+    /// [harm]: the player may attack the unit.
+    [[nodiscard]] virtual bool entityMayAttack(uint64_t guid) const = 0;
+    /// [help]: the player may help the unit.
+    [[nodiscard]] virtual bool entityMayAssist(uint64_t guid) const = 0;
 };
 
 } // namespace ui

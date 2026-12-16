@@ -11,9 +11,11 @@
 // It went unnoticed because the function lived inside widget_renderer.cpp with
 // ImGui, where nothing could reach it.
 #include "catch_amalgamated.hpp"
+#include "ui/edit_lines.hpp"
 #include "ui/text_markup.hpp"
 
 #include <string>
+#include <vector>
 
 using wowee::ui::parseMarkup;
 using wowee::ui::WrapRun;
@@ -207,7 +209,7 @@ TEST_CASE("the caret steps by drawn characters", "[markup]") {
         // step from after 'a' crosses it and 'b' together.
         const std::string coloured = "a|cffff0000b|rc";
         REQUIRE(coloured.substr(11, 1) == "b");
-        REQUIRE(caretStepRight(coloured, 1) == 12);
+        REQUIRE(caretStepRight(coloured, 1) == 14);  // its end with it
     }
 }
 
@@ -386,4 +388,264 @@ TEST_CASE("the plural escape picks its word by the number before it", "[markup]"
     REQUIRE(drawn("2 |4Min:Mins; 5 |4Sec:Sec;") == "2 Mins 5 Sec");
     REQUIRE(drawn("11 |4hour:hours;") == "11 hours");
     REQUIRE(drawn("|4one:many;") == "many");
+}
+
+// Ctrl+Left and Ctrl+Right in an edit box step a word; a link is one word's
+// worth of step, never entered.
+TEST_CASE("the caret steps a word at a time with Ctrl", "[markup][edit]") {
+    using wowee::ui::caretWordLeft;
+    using wowee::ui::caretWordRight;
+    const std::string line = "say hello  there";
+    CHECK(caretWordRight(line, 0) == 4);
+    CHECK(caretWordRight(line, 4) == 11);
+    CHECK(caretWordRight(line, 11) == line.size());
+    CHECK(caretWordRight(line, line.size()) == line.size());
+    CHECK(caretWordLeft(line, line.size()) == 11);
+    CHECK(caretWordLeft(line, 11) == 4);
+    CHECK(caretWordLeft(line, 6) == 4);
+    CHECK(caretWordLeft(line, 4) == 0);
+    CHECK(caretWordLeft(line, 0) == 0);
+
+    const std::string link = "|Hitem:3299|h[Fractured Canine]|h";
+    const std::string withLink = "see " + link + " now";
+    // The space inside the link's name is not a word break: the link is one step.
+    CHECK(caretWordRight(withLink, 4) == 4 + link.size() + 1);
+    CHECK(caretWordLeft(withLink, 4 + link.size()) == 4);
+}
+
+// Shift with a caret key carries the highlight from where it was anchored.
+TEST_CASE("Shift extends the selection from its anchor", "[markup][edit]") {
+    using wowee::ui::EditSelection;
+    using wowee::ui::moveCaret;
+    // Nothing selected: the caret is the anchor.
+    auto m = moveCaret(5, EditSelection{}, 6, true);
+    CHECK(m.caret == 6);
+    CHECK(m.sel.active);
+    CHECK(m.sel.start == 5);
+    CHECK(m.sel.stop == 6);
+    // Further right, the same anchor.
+    m = moveCaret(6, m.sel, 8, true);
+    CHECK(m.sel.start == 5);
+    CHECK(m.sel.stop == 8);
+    // Back across the anchor: the run flips to the other side, still in order.
+    m = moveCaret(8, m.sel, 3, true);
+    CHECK(m.caret == 3);
+    CHECK(m.sel.start == 3);
+    CHECK(m.sel.stop == 5);
+    // Back onto the anchor: nothing left highlighted.
+    m = moveCaret(3, m.sel, 5, true);
+    CHECK_FALSE(m.sel.active);
+    // Without Shift the highlight is let go.
+    m = moveCaret(5, EditSelection{true, 2, 5}, 4, false);
+    CHECK(m.caret == 4);
+    CHECK_FALSE(m.sel.active);
+    // Ctrl+A leaves the caret at the end, anchored at the start: Shift+Left
+    // gives back the last character.
+    m = moveCaret(10, EditSelection{true, 0, 10}, 9, true);
+    CHECK(m.sel.start == 0);
+    CHECK(m.sel.stop == 9);
+}
+
+TEST_CASE("Home and End stop at the caret's own line", "[text_markup][editbox]") {
+    const std::string t = "ab\ncde\nf";
+    CHECK(wowee::ui::caretLineStart(t, 5) == 3);
+    CHECK(wowee::ui::caretLineEnd(t, 4) == 6);
+    CHECK(wowee::ui::caretLineStart(t, 1) == 0);
+    CHECK(wowee::ui::caretLineEnd(t, 7) == 8);
+}
+
+TEST_CASE("Word deletes take the spaces and one word", "[text_markup][editbox]") {
+    // The client back, the client forward.
+    const std::string t = "one two  three";
+    CHECK(wowee::ui::wordDeleteBackFrom(t, 9) == 4);     // "one |two  |three"
+    CHECK(wowee::ui::wordDeleteBackFrom(t, 2) == 0);
+    CHECK(wowee::ui::wordDeleteForwardTo(t, 7) == 14);   // "two|  three|"
+    CHECK(wowee::ui::wordDeleteForwardTo(t, 0) == 3);
+}
+
+// The chat box declares ignoreArrows: the character turns while a line is
+// typed, and the box has the arrows with Alt.
+TEST_CASE("an edit box may leave the arrows to the game", "[text_markup]") {
+    using wowee::ui::isArrowKey;
+    using wowee::ui::leavesArrows;
+    for (const int key : {0x4000004F, 0x40000050, 0x40000051, 0x40000052}) CHECK(isArrowKey(key));
+    for (const int key : {0x4000004A, 0x4000004D, 0x40000053, int('a'), 13, 8}) CHECK_FALSE(isArrowKey(key));
+    CHECK(leavesArrows(true, false));
+    CHECK_FALSE(leavesArrows(true, true));
+    CHECK_FALSE(leavesArrows(false, false));
+}
+
+TEST_CASE("what an edit box cannot hold goes off its end", "[markup][editbox]") {
+    using wowee::ui::codepoints;
+    using wowee::ui::insertIntoEditBox;
+    using wowee::ui::visibleLength;
+    std::string t = "abcde";
+    CHECK(insertIntoEditBox(t, 0, "X", -1, 5, false) == 1);
+    CHECK(t == "Xabcd");
+    t = "abcde";
+    CHECK(insertIntoEditBox(t, 2, "YZ", -1, 5, false) == 4);
+    CHECK(t == "abYZc");
+    CHECK(insertIntoEditBox(t, 5, "Q", -1, 5, false) == 5);
+    CHECK(t == "abYZc");
+    CHECK(insertIntoEditBox(t, 1, "1234567", -1, 5, false) == 5);
+    CHECK(t == "a1234");
+    t = "abc";
+    CHECK(insertIntoEditBox(t, 1, "def", 4, 0, false) == 4);
+    CHECK(t == "adef");
+    CHECK(insertIntoEditBox(t, 4, "g", -1, 0, false) == 5);
+
+    // An umlaut is one letter and two bytes; a link shows its words alone.
+    CHECK(visibleLength("\xC3\xA4" "b") == 2);
+    CHECK(codepoints("\xC3\xA4" "b") == 2);
+    t = "\xC3\xA4\xC3\xB6";
+    CHECK(insertIntoEditBox(t, 0, "\xC3\xBC", -1, 3, false) == 2);
+    CHECK(t == "\xC3\xBC\xC3\xA4\xC3\xB6");
+    CHECK(insertIntoEditBox(t, 0, "x", 5, 0, false) == 1);
+    CHECK(t == "x\xC3\xBC\xC3\xA4");
+    t = "|cffffffff|Hitem:1|h[AB]|h|r";
+    CHECK(insertIntoEditBox(t, 0, "xy", -1, 6, false) == 2);
+    CHECK(visibleLength(t) == 6);
+    CHECK(insertIntoEditBox(t, 0, "z", -1, 6, false) == 1);
+    CHECK(t.substr(0, 3) == "zxy");
+    CHECK(t.find("item") == std::string::npos);
+    t = "|cffffffffab|r";
+    CHECK(insertIntoEditBox(t, 0, "", -1, 13, true) == 0);
+    CHECK(codepoints(t) <= 13);
+}
+
+TEST_CASE("an edit box's steps: whole characters, and the ends of escapes with them", "[markup][editbox]") {
+    const std::string umlauts = "a\xC3\xA4\xE2\x82\xAC" "b";
+    CHECK(caretStepRight(umlauts, 1) == 3);
+    CHECK(caretStepRight(umlauts, 3) == 6);
+    CHECK(caretStepLeft(umlauts, 6) == 3);
+    CHECK(caretStepLeft(umlauts, 3) == 1);
+    // A link is gone with one backspace, its colour too.
+    const std::string link = "x|cff9d9d9d|Hitem:1|h[AB]|h|r";
+    CHECK(caretStepLeft(link, link.size()) == 1);
+    CHECK(caretStepRight(link, 1) == link.size());
+    CHECK(caretStepRight(link + " y", 1) == link.size());
+    const std::string coloured = "|cffffffffab|rc";
+    CHECK(caretStepRight(coloured, 0) == 11);
+    CHECK(caretStepRight(coloured, 11) == 14);
+    CHECK(caretStepLeft(coloured, 15) == 14);
+    CHECK(caretStepLeft(coloured, 14) == 11);
+    CHECK(caretStepLeft(coloured, 11) == 0);
+    // A picture with the character after it, or alone at the end.
+    const std::string picture = "a|Tp:0|tb|Tq:0|t";
+    CHECK(caretStepRight(picture, 1) == 9);
+    CHECK(caretStepLeft(picture, 9) == 1);
+    CHECK(caretStepRight(picture, 9) == picture.size());
+    CHECK(caretStepLeft(picture, picture.size()) == 9);
+    // What is no escape is its characters.
+    CHECK(caretStepRight("|cxyz", 0) == 1);
+    CHECK(caretStepRight("|cgggggggga", 0) == 1);
+    CHECK(caretStepRight("|Hitem", 0) == 1);
+    CHECK(caretStepRight("|Ha|h|h", 0) == 1);
+    CHECK(caretStepRight("||a", 0) == 2);
+    CHECK(caretStepRight("|", 0) == 1);
+    CHECK(caretStepRight("a|r", 0) == 3);
+    CHECK(caretStepLeft("|r", 2) == 0);
+    using wowee::ui::visibleLength;
+    CHECK(visibleLength("a\nb|nc\r\nd") == 7);
+    CHECK(visibleLength("||") == 1);
+    CHECK(visibleLength("a|Tp:0|tb") == 2);
+    CHECK(visibleLength("|cxyz") == 5);
+    using wowee::ui::wordDeleteBackFrom;
+    const std::string words = "ab |cffffffff  |r";
+    CHECK(wordDeleteBackFrom(words, words.size()) == 14);  // the end of the colour is no blank
+    CHECK(wordDeleteBackFrom("ab \xC3\xA4x ", 7) == 3);
+}
+
+TEST_CASE("a text is as wide as what it draws", "[markup]") {
+    using wowee::ui::markupWidth;
+    const auto ten = [](const std::string& s) { return 10.0f * static_cast<float>(s.size()); };
+    const wowee::ui::PictureUnits plain{1.0f, 12.0f, 1.0f};
+    CHECK(markupWidth("abc", plain, ten) == 30.0f);
+    CHECK(markupWidth("|cffff0000abc|r", plain, ten) == 30.0f);
+    CHECK(markupWidth("|cff9d9d9d|Hitem:1:0|h[abc]|h|r", plain, ten) == 50.0f);
+    CHECK(markupWidth("ab|nabcd|na", plain, ten) == 40.0f);
+    CHECK(markupWidth("|Tx:20:30|tabc", plain, ten) == 60.0f);
+    CHECK(markupWidth("|Tx:20|tabc", plain, ten) == 50.0f);
+    CHECK(markupWidth("abc|Tx:0|t", plain, ten) == 42.0f);
+    CHECK(markupWidth("", plain, ten) == 0.0f);
+    CHECK(markupWidth("a||b", plain, ten) == 30.0f);
+}
+
+TEST_CASE("a link's text is its markup out of the line", "[markup]") {
+    const auto textOf = [](const std::string& line) {
+        for (const WrapRun& r : parseMarkup(line))
+            if (!r.link.empty()) return r.linkText;
+        return std::string("none");
+    };
+    CHECK(textOf("a |cff9d9d9d|Hitem:2092:0|h[Dolch]|h|r b") == "|cff9d9d9d|Hitem:2092:0|h[Dolch]|h|r");
+    CHECK(textOf("|Hquest:1:2|h[Zehn Ratten]|h!") == "|Hquest:1:2|h[Zehn Ratten]|h");
+    // The colour ends elsewhere, or was over: without it.
+    CHECK(textOf("|cff9d9d9d|Hitem:1|h[A]|h und|r") == "|Hitem:1|h[A]|h");
+    CHECK(textOf("|cff9d9d9dgrau|r |Hitem:1|h[A]|h|r") == "|Hitem:1|h[A]|h");
+    // The colour need not be just before it.
+    CHECK(textOf("|cff9d9d9dgrau |Hitem:1|h[A]|h|r") == "|cff9d9d9dgrau |Hitem:1|h[A]|h|r");
+    CHECK(textOf("|Hitem:1|h[A]").empty());
+    for (const WrapRun& r : parseMarkup("|Hitem:1|h[A]|h tail"))
+        if (r.link.empty()) CHECK(r.linkText.empty());
+}
+
+TEST_CASE("the size of a picture in a text", "[markup]") {
+    using namespace wowee::ui;
+    const TextScreen before = textScreen();
+    textScreen() = {4.0f / 3.0f, 1.0f};   // the client's scale is 0.8 there
+    const auto sizeOf = [](const std::string& text, float size, float scale) {
+        for (const WrapRun& r : parseMarkup(text, pictureUnits(size, scale)))
+            if (!r.texture.empty()) return std::pair(r.texHeight, r.texWidth);
+        return std::pair(-1.0f, -1.0f);
+    };
+    const auto is = [](std::pair<float, float> p, float h, float w) {
+        return p.first == Catch::Approx(h) && p.second == Catch::Approx(w);
+    };
+    // For letters 14 high.
+    CHECK(is(sizeOf("|Tx:20:30|t", 14.0f, 1.0f), 25.0f, 37.5f));
+    CHECK(is(sizeOf("|Tx:20:30|t", 28.0f, 1.0f), 50.0f, 75.0f));
+    CHECK(is(sizeOf("|Tx:20|t", 14.0f, 1.0f), 25.0f, 25.0f));
+    CHECK(is(sizeOf("|Tx:20:0|t", 14.0f, 1.0f), 25.0f, 14.0f));
+    // None is the line's, and a width without a height so many times that.
+    CHECK(is(sizeOf("|Tx|t", 14.0f, 1.0f), 14.0f, 14.0f));
+    CHECK(is(sizeOf("|Tx:0|t", 12.0f, 1.0f), 12.0f, 12.0f));
+    CHECK(is(sizeOf("|Tx:0:0:2:0|t", 12.0f, 1.0f), 12.0f, 12.0f));
+    CHECK(is(sizeOf("|Tx:0:2|t", 12.0f, 1.0f), 12.0f, 24.0f));
+    // The frame's scale once more, UIParent's among it.
+    CHECK(is(sizeOf("|Tx:20|t", 14.0f, 0.5f), 12.5f, 12.5f));
+    CHECK(is(sizeOf("|Tx:0:2|t", 12.0f, 0.5f), 6.0f, 6.0f));
+    textScreen().uiScale = 0.5f;
+    CHECK(is(sizeOf("|Tx:20|t", 14.0f, 1.0f), 12.5f, 12.5f));
+    CHECK(is(sizeOf("|Tx:0|t", 14.0f, 1.0f), 7.0f, 7.0f));
+    textScreen() = {16.0f / 9.0f, 1.0f};
+    CHECK(is(sizeOf("|Tx:14|t", 14.0f, 1.0f), 16.06286f, 16.06286f));
+    textScreen() = before;
+    // Moved by two, and by nothing where it does not say.
+    for (const WrapRun& r : parseMarkup("|Tx:0:0:2:-1|t", pictureUnits(12.0f, 1.0f))) {
+        CHECK(r.texX == 2.0f);
+        CHECK(r.texY == -1.0f);
+    }
+}
+
+// The pointer dragged step by step selects from where the press was.
+TEST_CASE("dragging selects from the press to the pointer", "[markup][editbox]") {
+    size_t caret = 5;
+    wowee::ui::EditSelection sel{true, 5, 5};
+    const auto drag = [&](size_t to) {
+        sel = wowee::ui::dragSelection(caret, sel, to);
+        caret = to;
+        return std::vector<size_t>{sel.start, sel.stop};
+    };
+    using V = std::vector<size_t>;
+    CHECK(drag(6) == V{5, 6});
+    CHECK(drag(9) == V{5, 9});
+    CHECK(drag(7) == V{5, 7});
+    CHECK(drag(5) == V{5, 5});
+    CHECK_FALSE(sel.active);
+    CHECK(drag(3) == V{3, 5});
+    CHECK(drag(1) == V{1, 5});
+    CHECK(drag(4) == V{4, 5});
+    CHECK(drag(5) == V{5, 5});
+    CHECK(drag(8) == V{5, 8});
+    CHECK(sel.active);
 }

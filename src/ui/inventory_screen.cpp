@@ -2,6 +2,7 @@
 #include "ui/ui_texture_load.hpp"
 #include "ui/ui_upload_budget.hpp"
 #include "ui/inventory_screen.hpp"
+#include "ui/item_tooltip.hpp"
 #include "audio/ui_sound_manager.hpp"
 #include "audio/audio_coordinator.hpp"
 #include "game/inventory_slots.hpp"
@@ -46,6 +47,7 @@ namespace {
 
 
 
+// Socket types from shared ui_colors.hpp (ui::kSocketTypes)
 
 
 
@@ -82,6 +84,29 @@ void InventoryScreen::setBagMoveConfigActive(bool active) {
 
 ImVec4 InventoryScreen::getQualityColor(game::ItemQuality quality) {
     return ui::getQualityColor(quality);
+}
+
+// ============================================================
+// Item Icon Loading
+// ============================================================
+
+void InventoryScreen::renderItemTooltip(const game::ItemDef& item,
+                                       const game::Inventory* inventory,
+                                       uint64_t itemGuid) {
+    ui::renderItemTooltip(item, inventory, itemGuid, gameHandler_, assetManager_);
+}
+
+void InventoryScreen::renderItemTooltip(const game::ItemQueryResponseData& info,
+                                        const game::Inventory* inventory,
+                                        uint64_t itemGuid) {
+    ui::renderItemTooltip(info, inventory, itemGuid, gameHandler_, assetManager_);
+}
+
+VkDescriptorSet InventoryScreen::getItemIcon(uint32_t displayInfoId) {
+    // The shared cache, so an item drawn here and on the action bar is
+    // uploaded once. See itemIconTexture.
+    return itemIconTexture(displayInfoId, assetManager_,
+                           core::Application::getInstance().getWindow());
 }
 
 // ============================================================
@@ -188,6 +213,7 @@ void InventoryScreen::cancelPickup(game::Inventory& inv) {
 /// Nothing in the client used the cursor art at all, so every cursor that
 /// meant something drew whatever the calling code had to hand.
 VkDescriptorSet InventoryScreen::castCursorTexture() {
+    if (uiTexturesReplaced(castCursorGenerationSeen_)) castCursorTexture_ = VK_NULL_HANDLE;
     if (!castCursorTexture_) {
         if (assetManager_ && assetManager_->isInitialized()) {
             castCursorTexture_ = uploadUiTextureFromBlp(
@@ -240,14 +266,6 @@ void InventoryScreen::renderItemTargetCursor() {
         drawList->AddRect(pos, ImVec2(pos.x + size, pos.y + size),
                           IM_COL32(0, 220, 0, 230), 0.0f, 0, 2.0f);
     }
-
-    const char* hint = awaitingUnit ? "Select a target" : "Select an item";
-    ImVec2 hintSize = ImGui::CalcTextSize(hint);
-    ImVec2 hintPos(mousePos.x - hintSize.x * 0.5f, pos.y + size + 4.0f);
-    drawList->AddRectFilled(ImVec2(hintPos.x - 3.0f, hintPos.y - 2.0f),
-                            ImVec2(hintPos.x + hintSize.x + 3.0f, hintPos.y + hintSize.y + 2.0f),
-                            IM_COL32(0, 0, 0, 180));
-    drawList->AddText(hintPos, IM_COL32(0, 255, 0, 255), hint);
 }
 
 

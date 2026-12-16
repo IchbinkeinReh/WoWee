@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <unordered_map>
 
@@ -116,10 +117,12 @@ CharSectionsFields detectCharSectionsFields(const DBCFile* dbc, const DBCFieldMa
 /**
  * Which columns of CharacterFacialHairStyles.dbc hold the geoset numbers.
  *
- * Two shapes ship. The stock 3.3.5a file has nine columns with three unused
- * ones after the variation, so the geosets are at 6, 7, 8. The eight-column
- * file - which is what both installs on this machine carry - puts them at
- * 3, 4, 5 and fills 6 and 7 with zero or 0xCCCCCCCC.
+ * Two shapes are seen. The 3.3.5a (12340) client's own file has eight columns:
+ * race, sex, variation, then the geosets at 3, 4, 5 and the two the client adds
+ * to groups 16 and 17 at 6 and 7 (zero in every row it ships). A nine-column
+ * file keeps three unused columns after the variation instead, so its geosets
+ * are at 6, 7, 8. The layout describes the client's; the nine-column shape is
+ * told apart by its field count.
  *
  * Reading the wrong pair is silent: the geosets come out zero, so a beard, a
  * moustache, a pair of sideburns or a draenei's face tendrils simply are not
@@ -130,9 +133,13 @@ CharSectionsFields detectCharSectionsFields(const DBCFile* dbc, const DBCFieldMa
  * the first column is geoset group 100, the second 300, the third 200.
  */
 struct FacialHairFields {
-    uint32_t geoset100 = 6;
-    uint32_t geoset300 = 7;
-    uint32_t geoset200 = 8;
+    uint32_t geoset100 = 3;
+    uint32_t geoset300 = 4;
+    uint32_t geoset200 = 5;
+    /// The columns the client adds to groups 16 and 17. Past the end - none -
+    /// where the file keeps no such columns.
+    uint32_t geoset1600 = 0xFFFFFFFFu;
+    uint32_t geoset1700 = 0xFFFFFFFFu;
 };
 
 /**
@@ -201,30 +208,26 @@ uint32_t detectEnchantmentItemVisualField(const DBCFile* dbc, const DBCFieldMap*
 uint32_t detectEnchantmentGemItemField(const DBCFile* dbc, const DBCFieldMap* sieL);
 
 /**
- * Model paths for the effect an enchant puts on the item it is applied to - the
- * glint on a freshly sharpened blade.
- *
- * Chain: SpellItemEnchantment.ItemVisual → ItemVisuals.dbc (5 effect slots) →
- * ItemVisualEffects.dbc (M2 path). Slot index is meaningful: it selects which
- * attachment point on the item model the effect hangs from, so gaps are kept.
+ * Model paths for the effects an ItemVisuals row puts on the item - the glint on a freshly
+ * sharpened blade: ItemVisuals.dbc (5 effect slots) -> ItemVisualEffects.dbc (M2 path). Slot
+ * index is meaningful: it selects which attachment point on the item model the effect hangs
+ * from, so gaps are kept.
  *
  * @return Per-slot model paths; empty strings for unused slots.
- */
-std::array<std::string, 5> resolveEnchantItemVisuals(uint32_t enchantId,
-                                                     const DBCFile* spellItemEnchantment,
-                                                     const DBCFile* itemVisuals,
-                                                     const DBCFile* itemVisualEffects,
-                                                     const DBCFieldMap* sieL);
-
-/**
- * The tail of that chain, entered directly with an ItemVisuals.dbc id.
- *
- * SMSG_CHAR_ENUM reports an equipped item's enchant as its ItemVisual id already,
- * so the character-select preview has no SpellItemEnchantment lookup to do.
  */
 std::array<std::string, 5> resolveItemVisualModels(uint32_t itemVisualId,
                                                    const DBCFile* itemVisuals,
                                                    const DBCFile* itemVisualEffects);
+
+/// A display's own ItemVisuals row (ItemDisplayInfo's column 23; 22 where it has one icon).
+uint32_t displayItemVisual(const DBCFile& itemDisplayInfo, uint32_t displayId);
+
+/**
+ * The ItemVisuals.dbc id an item shows: its display's own where ItemVisuals has that row, else
+ * that of the first of its enchants that has one. 0 for none.
+ */
+uint32_t itemVisualOf(uint32_t displayItemVisual, std::span<const uint32_t> enchants,
+                      const DBCFile* spellItemEnchantment, const DBCFile* itemVisuals, const DBCFieldMap* sieL);
 
 } // namespace pipeline
 } // namespace wowee

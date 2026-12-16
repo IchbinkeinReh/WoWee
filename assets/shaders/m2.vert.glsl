@@ -15,14 +15,29 @@ layout(set = 0, binding = 0) uniform PerFrame {
     vec4 playerWake;  // xyz = trailing player position (springback reference)
 };
 
+#include "far_clip.glsli"
+
 // Per-draw push constants (batch-level data only)
 layout(push_constant) uniform Push {
-    int texCoordSet;         // UV set index (0 or 1)
-    int isFoliage;           // -1 sky, 0 none, 1 foliage, 2 clutter, 3 hanging cloth
+    int texCoordSet;         // per stage: 0 UV0, 1 UV1, 2 env map; stage 0 in bits 0-1, stage 1 in 2-3
+    int isFoliage;           // -1 sky, 0 everything else
     int instanceDataOffset;  // Base index into InstanceSSBO for this draw group
-    float swayRefHeight;     // Model height the sway normalises against (model space)
-    float swayAmp;           // Sway amplitude scale; 1.0 = the tree-sized default
-    float plantHeight;       // The model's own height (model space), for the player brush
+    // Ground cover by chunk: where this draw's entries start in ClutterList,
+    // or -1 for an ordinary draw from InstanceSSBO.
+    int clutterList;
+    // The view distance squared, and the model's box centre in its own space:
+    // a chunk's tuft whose centre is past it is not drawn, as the cull did
+    // for one instance at a time.
+    float clutterDistSq;
+    float centerX;
+    float centerY;
+    float centerZ;
+    // The batch's texture matrices for a chunk's draw - the same for every
+    // tuft, as only a model whose texture tracks hold still is drawn this way:
+    // the two stages' linear rows, then their translations (xy, zw).
+    vec4 clutterUvLinear;
+    vec4 clutterUvLinear2;
+    vec4 clutterUvOffsets;
 } push;
 
 layout(set = 2, binding = 0) readonly buffer BoneSSBO {
@@ -38,13 +53,44 @@ struct InstanceData {
     int boneBase;
     int boneCount;
     // 0 for an ordinary instance, 1 while the player is pressing on it. Sits
-    // in what was padding, so the entry is the same 96 bytes it always was.
+    // in what was padding.
     float highlight;
-    // Bit 0: a boat afloat, which rides the water. Also in what was padding.
+    // 1: a WMO interior doodad, lit by the two colours below rather than
+    // the zone's light. 2: in a WMO group of the camera's interior pass, so
+    // fogged in the camera's colour. 4: a game object outside, lit by the
+    // two colours below as the zone's light reaches it. Also in what was
+    // padding.
     int flags;
+    // The texture matrix's linear part, rows (m00, m01) and (m10, m11);
+    // uvOffset is its translation.
+    vec4 uvLinear;
+    // The batch's animated colour and alpha for this instance; alpha below
+    // zero means the material's static values apply.
+    vec4 colorMul;
+    vec4 interiorAmbient;
+    vec4 interiorDirect;
+    // The second texture stage's matrix: linear rows, then the translation.
+    vec4 uvLinear2;
+    vec4 uvOffset2;
 };
 layout(set = 3, binding = 0) readonly buffer InstanceSSBO {
     InstanceData instanceData[];
+};
+// This frame's chunked ground cover: x the entry in ClutterStatic, y the
+// base of its bones this frame.
+layout(set = 3, binding = 1) readonly buffer ClutterListSSBO {
+    ivec2 clutterList[];
+};
+// Every placed tuft's entry, written once when its chunk is placed.
+layout(set = 3, binding = 2) readonly buffer ClutterStaticSSBO {
+    InstanceData clutterData[];
+};
+// Outside the ray traced lighting, the client's M2 point lights
+// (m2_vertex_lights.hpp): the set each instance entry draws with, 0 for
+// none, then the sets - per light its position (w 1 when set) and diffuse.
+layout(set = 3, binding = 3) readonly buffer VertexLightSSBO {
+    int vertexLightSetOf[131072];
+    vec4 vertexLightSets[];
 };
 
 layout(location = 0) in vec3 aPos;
@@ -57,20 +103,47 @@ layout(location = 5) in vec2 aTexCoord2;
 layout(location = 0) out vec3 FragPos;
 layout(location = 1) out vec3 Normal;
 layout(location = 2) out vec2 TexCoord;
-layout(location = 3) flat out vec3 InstanceOrigin;
-layout(location = 4) out float ModelHeight;
+layout(location = 3) out vec2 TexCoord2;
 layout(location = 5) out float vFadeAlpha;
 layout(location = 6) flat out int vSkyMode;
 layout(location = 7) flat out float vHighlight;
+layout(location = 8) flat out vec4 vColorMul;
+layout(location = 9) flat out int vInteriorLit;
+layout(location = 10) flat out vec3 vInteriorAmbient;
+layout(location = 11) flat out vec4 vInteriorDirect;
+layout(location = 12) flat out float vDetailLit;  // ground cover's baked shadow (flags & 8)
+// The client's point lights summed at this vertex (m2_vertex_lights.hpp).
+layout(location = 13) out vec3 vPointLight;
 
 void main() {
     // Fetch per-instance data from SSBO
-    int instIdx = push.instanceDataOffset + gl_InstanceIndex;
-    mat4 model = instanceData[instIdx].model;
-    vec2 uvOff = instanceData[instIdx].uvOffset;
-    float fade = instanceData[instIdx].fadeAlpha;
-    int uBones = instanceData[instIdx].useBones;
-    int bBase  = instanceData[instIdx].boneBase;
+    InstanceData inst;
+    int bBase;
+    if (push.clutterList >= 0) {
+        ivec2 entry = clutterList[push.clutterList + gl_InstanceIndex];
+        inst = clutterData[entry.x];
+        bBase = entry.y;
+        inst.uvLinear = push.clutterUvLinear;
+        inst.uvOffset = push.clutterUvOffsets.xy;
+        inst.uvLinear2 = push.clutterUvLinear2;
+        inst.uvOffset2 = vec4(push.clutterUvOffsets.zw, 0.0, 0.0);
+        vec3 centre = (inst.model * vec4(push.centerX, push.centerY, push.centerZ, 1.0)).xyz;
+        vec3 toCam = centre - viewPos.xyz;
+        if (dot(toCam, toCam) > push.clutterDistSq) {
+            // Every vertex of the instance at one point outside the clip
+            // volume: nothing of it is drawn.
+            gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+            gl_ClipDistance[0] = -1.0;
+            return;
+        }
+    } else {
+        inst = instanceData[push.instanceDataOffset + gl_InstanceIndex];
+        bBase = inst.boneBase;
+    }
+    mat4 model = inst.model;
+    vec2 uvOff = inst.uvOffset;
+    float fade = inst.fadeAlpha;
+    int uBones = inst.useBones;
 
     vec4 pos = vec4(aPos, 1.0);
     vec4 norm = vec4(aNormal, 0.0);
@@ -79,7 +152,7 @@ void main() {
         // Clamp to the range this instance actually owns. A model whose bone
         // count exceeds the ceiling would otherwise index into the next
         // instance's matrices and fling its vertices across the world.
-        int bCount = max(instanceData[instIdx].boneCount, 1);
+        int bCount = max(inst.boneCount, 1);
         ivec4 bi = clamp(ivec4(aBoneIndicesF), ivec4(0), ivec4(bCount - 1));
         mat4 skinMat = bones[bBase + bi.x] * aBoneWeights.x
                      + bones[bBase + bi.y] * aBoneWeights.y
@@ -89,209 +162,72 @@ void main() {
         norm = skinMat * norm;
     }
 
-    // How far up the model this vertex sits, 0 at the base and 1 at the top.
-    // Quadratic so the roots stay planted and the motion collects at the tip.
-    // swayRefHeight is 20 for anything tree-sized, which is the constant this
-    // used to hardcode; ground clutter passes its own height instead, because
-    // normalising a one-yard tuft against twenty moves it by nothing at all.
-    float heightFactor = 0.0;
-    if (push.isFoliage > 0) {
-        heightFactor = clamp(pos.z / max(push.swayRefHeight, 0.01), 0.0, 1.0);
-        heightFactor *= heightFactor; // quadratic - base stays grounded
-    }
-
-    // Wind animation for foliage.
-    //
-    // Ground clutter (mode 2) is left out of this on purpose. Every detail
-    // doodad has its own one-bone sequence and plays it, so a shader wind on
-    // top would be two swings of the same plant at two different rates. The
-    // player brush below still applies to it: that is motion the authored
-    // animation has no way to know about.
-    if (push.isFoliage == 1) {
-        float windTime = fogParams.z;
-        vec3 worldRef = model[3].xyz;
-        float amp = push.swayAmp * heightFactor;
-
-        // Layer 1: Trunk sway - slow, large amplitude
-        float trunkPhase = windTime * 0.8 + dot(worldRef.xy, vec2(0.1, 0.13));
-        float trunkSwayX = sin(trunkPhase) * 0.35 * amp;
-        float trunkSwayY = cos(trunkPhase * 0.7) * 0.25 * amp;
-
-        // Layer 2: Branch sway - medium frequency, per-branch phase
-        float branchPhase = windTime * 1.7 + dot(worldRef.xy, vec2(0.37, 0.71));
-        float branchSwayX = sin(branchPhase + pos.y * 0.4) * 0.15 * amp;
-        float branchSwayY = cos(branchPhase * 1.1 + pos.x * 0.3) * 0.12 * amp;
-
-        // Layer 3: Leaf flutter - fast, small amplitude, per-vertex
-        float leafPhase = windTime * 4.5 + dot(aPos, vec3(1.7, 2.3, 0.9));
-        float leafFlutterX = sin(leafPhase) * 0.06 * amp;
-        float leafFlutterY = cos(leafPhase * 1.3) * 0.05 * amp;
-
-        pos.x += trunkSwayX + branchSwayX + leafFlutterX;
-        pos.y += trunkSwayY + branchSwayY + leafFlutterY;
-    }
-
-    // Cloth: a banner, a flag, a tapestry. Mode 3 hangs, mode 4 stands.
-    //
-    // Which end is held is the whole difference. A tapestry is nailed to its
-    // bar and moves at the hem, so the weight is the drop below the top. A
-    // standard is a pole planted in the ground with the cloth near its head,
-    // so the weight is the height above the base - and getting that backwards
-    // is what swung the foot of the Undercity gate's banner pole hardest of
-    // anything on the model. Neither can be told from the other by bounds:
-    // both reach z=0. The client separates them by how wide the geometry is
-    // down at the ground, a spar against a full hem, and says which this is.
-    //
-    // Two rates: a slow sway of the whole cloth and a smaller ripple across it,
-    // so it breathes rather than swinging like a sign. The amplitude is a
-    // twentieth of the cloth's own drop, set on the client side.
-    if (push.isFoliage == 3 || push.isFoliage == 4) {
-        float windTime = fogParams.z;
-        vec3 worldRef = model[3].xyz;
-        float span = max(push.plantHeight, 0.01);
-        float clothBase = push.swayRefHeight - span;
-        float held = (push.isFoliage == 4)
-                   ? clamp((pos.z - clothBase) / span, 0.0, 1.0)
-                   : clamp((push.swayRefHeight - pos.z) / span, 0.0, 1.0);
-        held *= held;
-        float amp = push.swayAmp * held;
-
-        // Per banner rather than per vertex, so two on the same wall are not
-        // in step - the phase comes from where the instance stands.
-        float phase = windTime * 1.1 + dot(worldRef.xy, vec2(0.21, 0.17));
-        vec3 sway = vec3(
-            (sin(phase) * 0.7 + sin(phase * 2.7 + pos.y * 1.9) * 0.25) * amp,
-            (cos(phase * 0.9) * 0.6 + cos(phase * 3.1 + pos.x * 1.7) * 0.2) * amp,
-            // A little in and out as well, so the cloth is not a flat sheet
-            // sliding sideways.
-            sin(phase * 1.6 + pos.x * 1.3) * 0.12 * amp);
-
-        // Away from the wall, never into it.
-        //
-        // A banner hangs flush against stone, so any motion toward its own
-        // back face goes through the masonry - a quarter of it was still
-        // enough to show. The whole perpendicular component is taken out and a
-        // third of it given back outward only: the cloth billows away from the
-        // wall and slides in its own plane, and the half-cycle that used to
-        // push it backwards now does nothing at all.
-        //
-        // Outward is each face's own normal, so a two-sided banner puffs
-        // slightly rather than parting - which is what a cloth in a draught
-        // does anyway.
-        vec3 clothN = normalize(norm.xyz);
-        float perp = dot(sway, clothN);
-        sway -= clothN * perp;
-        sway += clothN * max(perp, 0.0) * 0.35;
-        pos.xyz += sway;
-    }
-
+    // Nothing here moves the geometry on its own. The client animates a
+    // doodad only through its own bones and texture tracks - a tree that
+    // sways, a banner that ripples or a boat that rocks does so because its
+    // artist keyed it - so the only displacement is the skinning above.
     vec4 worldPos = model * pos;
-
-    // A boat on the water rises and falls with it and rocks a little, pivoting
-    // about where it was placed. Two rates each, so it never settles into a
-    // metronome, and the phase comes from where it is moored so a row of
-    // boats along a canal does not bob in step.
-    if ((instanceData[instIdx].flags & 1) != 0) {
-        vec3 origin = model[3].xyz;
-        float t = fogParams.z;
-        float ph = dot(origin.xy, vec2(0.37, 0.23));
-        float bob   = sin(t * 0.9 + ph) * 0.06 + sin(t * 1.7 + ph * 1.3) * 0.025;
-        float pitch = sin(t * 0.7 + ph * 0.8) * 0.020 + sin(t * 1.9 + ph) * 0.006;
-        float roll  = sin(t * 1.1 + ph * 1.9) * 0.030 + sin(t * 2.3 + ph * 0.6) * 0.008;
-        vec3 rel = worldPos.xyz - origin;
-        worldPos.z += bob + rel.x * pitch + rel.y * roll;
-    }
-
-    // Foliage parts around whoever walks through it, then springs back. Applied
-    // in world space after the model transform: the displacement is a distance
-    // in yards from the player, not something the model's own scale and rotation
-    // should be turning.
-    //
-    // Grass, ferns and bushes all give way; a tree does not, and the taper
-    // between them is on the plant's own height rather than on which of the two
-    // sway modes it happens to use. A shoulder-high bush and a waist-high one
-    // should not behave differently because a bounding box crossed a threshold.
-    if (push.isFoliage > 0 && push.isFoliage != 3 && push.isFoliage != 4 &&
-        push.plantHeight > 0.0) {
-        vec3 base = model[3].xyz;                      // instance origin, on the ground
-        float zScale = length(model[2].xyz);
-        float plantHeight = push.plantHeight * zScale;
-
-        // Full effect up to about head height, nothing from a small tree up.
-        float sizeGate = 1.0 - smoothstep(4.0, 8.0, plantHeight);
-
-        // Only foliage at the player's own level reacts. Flying over a field
-        // must not flatten it, and neither must standing on the roof above it.
-        float levelGate = 1.0 - smoothstep(1.5, 4.0, abs(base.z - playerPos.z));
-        levelGate *= sizeGate;
-
-        // Height along the plant, from its own base rather than from whatever
-        // the wind normalised against: mode 2 does not compute the wind at all.
-        float brushT = clamp(pos.z / max(push.plantHeight, 0.01), 0.0, 1.0);
-        brushT *= brushT;
-
-        if (levelGate > 0.0 && brushT > 0.0) {
-            // Reach grows a little with the plant, so a waist-high fern gives
-            // way sooner than a tuft of grass does.
-            float reach = 1.1 + plantHeight * 0.35;
-
-            // Bend away from the player, and from where the player was a
-            // moment ago. Taking the stronger of the two rather than the sum
-            // keeps a standing player - where the two points coincide - from
-            // bending the clutter twice as far as a walking one.
-            vec2 toNow  = base.xy - playerPos.xy;
-            vec2 toWake = base.xy - playerWake.xy;
-            float dNow  = length(toNow);
-            float dWake = length(toWake);
-            float infNow  = 1.0 - smoothstep(0.0, reach, dNow);
-            float infWake = 1.0 - smoothstep(0.0, reach, dWake);
-
-            vec2 dir;
-            float influence;
-            if (infNow >= infWake) {
-                influence = infNow;
-                dir = toNow / max(dNow, 0.001);
-            } else {
-                influence = infWake;
-                dir = toWake / max(dWake, 0.001);
-            }
-            influence *= levelGate;
-
-            // Bend, capped so tall clutter doesn't lie flat on the ground.
-            float bend = influence * brushT * min(plantHeight * 0.45, 0.75);
-
-            // Rustle: a fast quiver riding on the bend, present only while the
-            // player is actually moving. Phase is per-plant, so a field
-            // shivers rather than pulsing in unison.
-            float speed = clamp(playerPos.w / 7.0, 0.0, 1.0);
-            float rustlePhase = fogParams.z * 17.0 + dot(base.xy, vec2(3.1, 2.7));
-            float rustle = sin(rustlePhase) * influence * brushT
-                         * speed * min(plantHeight * 0.10, 0.15);
-
-            worldPos.xy += dir * bend + vec2(-dir.y, dir.x) * rustle;
-            // Trodden clutter also settles a little, rather than pivoting on
-            // its base and standing just as tall.
-            worldPos.z -= influence * brushT * plantHeight * 0.12;
-        }
-    }
 
     FragPos = worldPos.xyz;
     Normal = mat3(model) * norm.xyz;
 
-    TexCoord = (push.texCoordSet == 1 ? aTexCoord2 : aTexCoord) + uvOff;
+    // Each stage's coordinates: a UV set through that stage's own matrix, or
+    // the sphere map. The client's view space looks down +z (its lookAt), and
+    // Diffuse_Env takes R = -reflect(P, N) there - (-r.x, -r.y, r.z) in this
+    // view - and maps normalize(R + (0, 0, 1)).xy * 0.5 + 0.5.
+    vec3 viewP = (view * worldPos).xyz;
+    vec3 viewN = normalize(mat3(view) * Normal);
+    vec3 r = reflect(normalize(viewP), viewN);
+    vec3 m = vec3(-r.x, -r.y, r.z + 1.0);
+    vec2 envUV = m.xy / max(length(m), 1e-5) * 0.5 + 0.5;
+    int src0 = push.texCoordSet & 3;
+    int src1 = (push.texCoordSet >> 2) & 3;
+    vec2 uv0 = src0 == 1 ? aTexCoord2 : aTexCoord;
+    vec2 uv1 = src1 == 1 ? aTexCoord2 : aTexCoord;
+    vec4 uvLin = inst.uvLinear;
+    TexCoord = src0 == 2 ? envUV : vec2(dot(uvLin.xy, uv0), dot(uvLin.zw, uv0)) + uvOff;
+    vec4 uvLin2 = inst.uvLinear2;
+    // 3: Diffuse_Env_T2's second stage, the first UV set through the identity
+    // the env stage left in its matrix slot.
+    TexCoord2 = src1 == 2 ? envUV
+              : src1 == 3 ? aTexCoord
+              : vec2(dot(uvLin2.xy, uv1), dot(uvLin2.zw, uv1)) + inst.uvOffset2.xy;
 
-    InstanceOrigin = model[3].xyz;
-    // How far up the plant this vertex is, as a fraction of the plant's own
-    // height. The fragment shader shades a canopy with it, and dividing by a
-    // constant there could only be right for one size of plant.
-    ModelHeight = push.plantHeight > 0.0 ? clamp(pos.z / push.plantHeight, 0.0, 1.0) : 1.0;
     vFadeAlpha = fade;
+    vColorMul = inst.colorMul;
     vSkyMode = push.isFoliage < 0 ? 1 : 0;
-    vHighlight = instanceData[instIdx].highlight;
+    vHighlight = inst.highlight;
+    vInteriorLit = inst.flags;
+    vInteriorAmbient = inst.interiorAmbient.rgb;
+    vInteriorDirect = inst.interiorDirect;
+    vDetailLit = inst.interiorAmbient.a;
+
+    // Lights 1-3 of the model's four nearest, by vertex as the vertex programs
+    // light them: diffuse x max(N.L, 0) / (0.7 d + 0.03 d^2).
+    vPointLight = vec3(0.0);
+    if (push.clutterList < 0) {
+        int set = vertexLightSetOf[push.instanceDataOffset + gl_InstanceIndex];
+        if (set > 0) {
+            vec3 n = normalize(Normal);
+            for (int i = 0; i < 3; ++i) {
+                vec4 lp = vertexLightSets[set * 6 + i * 2];
+                if (lp.w < 0.5) continue;
+                vec3 toL = lp.xyz - worldPos.xyz;
+                float d = length(toL);
+                if (d < 1e-5) continue;
+                float atten = 1.0 / (0.7 * d + 0.03 * d * d);
+                vPointLight += vertexLightSets[set * 6 + i * 2 + 1].rgb * (max(dot(n, toL / d), 0.0) * atten);
+            }
+        }
+    }
 
     gl_Position = projection * view * worldPos;
     // A sky model sits on the far plane whatever its radius, so the depth
     // test rejects it wherever terrain has already been drawn. The sky is
     // drawn after the ground now, and this is what makes that free.
-    if (push.isFoliage < 0) gl_Position.z = gl_Position.w;
+    // (Depth is reversed: the far plane is 0.)
+    if (push.isFoliage < 0) gl_Position.z = 0.0;
+    // The sky's models stand on the far plane, not in the world's reach.
+    if (push.isFoliage < 0) gl_ClipDistance[0] = 1.0;
+    else farClip(view * worldPos);
 }

@@ -20,9 +20,6 @@ layout(set = 0, binding = 0) uniform PerFrame {
     vec4 shadowParams;
     vec4 playerPos;
     vec4 playerWake;
-    vec4 localLightPosRadius[64];
-    vec4 localLightColorIntensity[64];
-    ivec4 localLightMeta;
     vec4 volumetricParams;  // x = on, y = near, z = 1 / ln(far / near), w = slices
 };
 
@@ -37,6 +34,12 @@ layout(location = 5) in vec4 vHeadColor;
 layout(location = 6) in vec3 vWorldPos;
 
 layout(location = 0) out vec4 outColor;
+// The ray traced lighting's G-buffer, in a pipeline built for its pass
+// (PipelineBuilder::setGbufferOutputs): a blade is no surface of the
+// tracing's, and reads no traced light with the tracing on or off.
+layout(constant_id = 0) const bool kGbuffer = false;
+layout(location = 1) out vec4 outRtGbuf0;
+layout(location = 2) out vec4 outRtGbuf1;
 
 // The air between the camera and this point, out of the fog volume: rgb is
 // the light it scatters toward the camera, a how much of the point shows
@@ -51,13 +54,14 @@ vec4 fogVolumeAt(vec3 worldPos) {
     return textureLod(uFogVolume, vec3(uv, slice - 0.5 / volumetricParams.w), 0.0);
 }
 
-// The zone's distance fog, then the air in front of it. The distance fog is
-// the far haze the sky is painted to meet, so it goes on first; the volume is
-// everything between the camera and that, sunlit shafts and torch glow
-// included.
-vec3 applyFog(vec3 color, vec3 worldPos, float dist) {
-    float fogFactor = clamp((fogParams.y - dist) / (fogParams.y - fogParams.x), 0.0, 1.0);
-    color = mix(fogColor.rgb, color, fogFactor);
+// The zone's distance fog, then the air in front of it. The distance fog is the
+// far haze the sky is painted to meet, so it goes on first; the volume is
+// everything between the camera and that, sunlit shafts included.
+// `distanceFog`: the zone's fog colour here.
+vec3 applyFog(vec3 color, vec3 worldPos, float dist, vec3 distanceFog) {
+    // Raised to fogColor.w: 1 before map 530, the later fog's exponent after.
+    float fogFactor = pow(clamp((fogParams.y - dist) / (fogParams.y - fogParams.x), 0.0, 1.0), max(fogColor.w, 1.0));
+    color = mix(distanceFog, color, fogFactor);
     if (volumetricParams.x > 0.5) {
         vec4 air = fogVolumeAt(worldPos);
         color = color * air.a + air.rgb;
@@ -101,6 +105,10 @@ void main() {
     vec3 lit = albedo * (ambientColor.rgb + lightColor.rgb * wrapped) * ao;
     // Fogged as the ground under it is, or a field stands out of the haze
     // the terrain it grows from has gone into.
-    lit = applyFog(lit, vWorldPos, length(viewPos.xyz - vWorldPos));
+    lit = applyFog(lit, vWorldPos, length(viewPos.xyz - vWorldPos), fogColor.rgb);
     outColor = vec4(lit, 1.0);
+    if (kGbuffer) {
+        outRtGbuf0 = vec4(0.0);
+        outRtGbuf1 = vec4(0.0);
+    }
 }

@@ -6,10 +6,9 @@
 namespace wowee {
 namespace rendering {
 
-std::vector<uint8_t> generateNormalHeightMap(const uint8_t* pixels,
-                                             uint32_t width, uint32_t height,
-                                             float strength, float& outVariance) {
-    outVariance = 0.0f;
+std::vector<uint8_t> generateNormalMap(const uint8_t* pixels,
+                                       uint32_t width, uint32_t height,
+                                       float strength) {
     if (!pixels || width == 0 || height == 0) return {};
 
     const uint32_t totalPixels = width * height;
@@ -17,46 +16,48 @@ std::vector<uint8_t> generateNormalHeightMap(const uint8_t* pixels,
     // Step 1: Compute height from luminance
     constexpr float kInv255 = 1.0f / 255.0f;
     std::vector<float> heightMap(totalPixels);
-    double sumH = 0.0, sumH2 = 0.0;
     for (uint32_t i = 0; i < totalPixels; i++) {
         float r = pixels[i * 4 + 0] * kInv255;
         float g = pixels[i * 4 + 1] * kInv255;
         float b = pixels[i * 4 + 2] * kInv255;
         float h = 0.299f * r + 0.587f * g + 0.114f * b;
         heightMap[i] = h;
-        sumH += h;
-        sumH2 += static_cast<double>(h) * static_cast<double>(h);
     }
-    double mean = sumH / totalPixels;
-    outVariance = static_cast<float>(sumH2 / totalPixels - mean * mean);
 
-    // Step 1.5: Box blur the height map to reduce noise from diffuse textures
-    auto wrapSample = [&](const std::vector<float>& map, int x, int y) -> float {
-        x = ((x % static_cast<int>(width)) + static_cast<int>(width)) % static_cast<int>(width);
-        y = ((y % static_cast<int>(height)) + static_cast<int>(height)) % static_cast<int>(height);
-        return map[y * width + x];
-    };
+    const int w = static_cast<int>(width);
+    const int h = static_cast<int>(height);
+    auto wrapX = [w](int x) { return ((x % w) + w) % w; };
+    auto wrapY = [h](int y) { return ((y % h) + h) % h; };
 
-    std::vector<float> blurredHeight(totalPixels);
-    for (uint32_t y = 0; y < height; y++) {
-        for (uint32_t x = 0; x < width; x++) {
-            int ix = static_cast<int>(x), iy = static_cast<int>(y);
+    // Step 2: smooth the height before taking its slope. Taken texel by
+    // texel, the luminance of a painted texture is full of single-texel
+    // speckle, and a Sobel over it turns every speckle into a normal that
+    // flips over one texel - hard-edged, grainy bumps that a low light picks
+    // out as sharp patches. A 5-tap binomial (1 4 6 4 1)/16, run across and
+    // then down and wrapping as the texture tiles, keeps the shapes the
+    // painting has and drops the texel noise.
+    constexpr float kTap[5] = {1.0f / 16.0f, 4.0f / 16.0f, 6.0f / 16.0f, 4.0f / 16.0f, 1.0f / 16.0f};
+    std::vector<float> pass(totalPixels);
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
             float sum = 0.0f;
-            for (int dy = -1; dy <= 1; dy++)
-                for (int dx = -1; dx <= 1; dx++)
-                    sum += wrapSample(heightMap, ix + dx, iy + dy);
-            blurredHeight[y * width + x] = sum / 9.0f;
+            for (int k = -2; k <= 2; k++) sum += kTap[k + 2] * heightMap[y * w + wrapX(x + k)];
+            pass[y * w + x] = sum;
+        }
+    }
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            float sum = 0.0f;
+            for (int k = -2; k <= 2; k++) sum += kTap[k + 2] * pass[wrapY(y + k) * w + x];
+            heightMap[y * w + x] = sum;
         }
     }
 
-    // Step 2: Sobel 3x3 -> normal map
-    // Use ORIGINAL height for normals (crisp detail), blurred height for POM alpha only
+    // Step 3: Sobel 3x3 -> normal map
     std::vector<uint8_t> output(totalPixels * 4);
 
     auto sampleH = [&](int x, int y) -> float {
-        x = ((x % static_cast<int>(width)) + static_cast<int>(width)) % static_cast<int>(width);
-        y = ((y % static_cast<int>(height)) + static_cast<int>(height)) % static_cast<int>(height);
-        return heightMap[y * width + x];
+        return heightMap[wrapY(y) * w + wrapX(x)];
     };
 
     for (uint32_t y = 0; y < height; y++) {
@@ -80,7 +81,7 @@ std::vector<uint8_t> generateNormalHeightMap(const uint8_t* pixels,
             output[idx + 0] = static_cast<uint8_t>(std::clamp((nx * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
             output[idx + 1] = static_cast<uint8_t>(std::clamp((ny * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
             output[idx + 2] = static_cast<uint8_t>(std::clamp((nz * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
-            output[idx + 3] = static_cast<uint8_t>(std::clamp(blurredHeight[y * width + x] * 255.0f, 0.0f, 255.0f));
+            output[idx + 3] = 255;
         }
     }
     return output;

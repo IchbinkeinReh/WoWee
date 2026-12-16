@@ -12,7 +12,7 @@ WoWee is a native C++ World of Warcraft client that connects to private servers.
 
 ### Step 1: Build WoWee
 
-Prebuilt releases are on the [releases page](https://github.com/Kelsidavis/WoWee/releases/latest). To build from source, see the [Quick start](README.md#quick-start) in the README and the [complete build guide](BUILD_INSTRUCTIONS.md). The desktop build needs SDL3.
+Prebuilt releases are on the [releases page](https://github.com/IchbinkeinReh/WoWee/releases/latest). To build from source, see the [Quick start](README.md#quick-start) in the README and the [complete build guide](BUILD_INSTRUCTIONS.md). The desktop build needs SDL3.
 
 **Quick start (Linux/macOS)**:
 ```bash
@@ -158,11 +158,12 @@ This client's own settings sit under a **WoWee** heading in the game's Video, So
 ### Data Directory
 Game data is looked for in this order:
 1. `WOW_DATA_PATH`, if set
-2. The per-user data directory, if it holds an extraction (this is where the asset builder writes):
+2. The folder chosen in the client: login screen → **more options** → **Game data** → **choose folder...**, or **Use an existing folder...** on the first-run screen. Saved in `data_folder.txt` in the config folder and used from the next start; skipped if the folder is missing
+3. The per-user data directory, if it holds an extraction (this is where the asset builder writes):
    - macOS: `~/Library/Application Support/Wowee/Data`
    - Windows: `%LOCALAPPDATA%\Wowee\Data`
    - Linux: `$XDG_DATA_HOME/wowee/Data`, or `~/.local/share/wowee/Data`
-3. `Data/` in the working directory. On Linux and macOS the client changes into its own directory at startup. `build/bin/Data` points at the checkout's `Data/`: CMake links it on Linux and macOS, and `build.ps1` makes a junction on Windows
+4. `Data/` in the working directory. On Linux and macOS the client changes into its own directory at startup. `build/bin/Data` points at the checkout's `Data/`: CMake links it on Linux and macOS, and `build.ps1` makes a junction on Windows
 
 ### Settings
 - Settings are saved to `~/.wowee/settings.cfg` (Linux/macOS)
@@ -206,6 +207,7 @@ With more than one expansion's assets installed, an **Assets** row on the login 
 - Comprehensive troubleshooting: See [TROUBLESHOOTING.md](TROUBLESHOOTING.md)
 - Check `logs/wowee.log` in the working directory for errors. If that directory cannot be written (for example an installed macOS app), the log goes to `~/Library/Logs/Wowee` on macOS, `%LOCALAPPDATA%\Wowee\logs` on Windows, or `$XDG_STATE_HOME/wowee/logs` (default `~/.local/state/wowee/logs`) on Linux, and the path is printed to the console
 - `WOWEE_LOG_LEVEL=info` (or `debug`) writes more than the default warnings and errors
+- `wowee --help` lists the command line's options (the [MCP server](docs/MCP_SERVER.md))
 - Verify expansion matches server requirements
 
 ## Server Configuration

@@ -1,11 +1,15 @@
 #include "core/entity_spawner.hpp"
+#include "core/character_component.hpp"
 
 #include <set>
 #include "rendering/m2_model_classifier.hpp"
 #include "game/transport_path_repository.hpp"
 #include "core/coordinates.hpp"
+#include "addons/lua_api_registrations.hpp"
+#include "game/spell_visual_choice.hpp"
 #include "core/logger.hpp"
 #include "rendering/renderer.hpp"
+#include "rendering/spell_visual_system.hpp"
 #include "rendering/camera_controller.hpp"
 #include "rendering/animation_controller.hpp"
 #include "rendering/vk_context.hpp"
@@ -17,6 +21,7 @@
 #include "pipeline/wmo_loader.hpp"
 #include "pipeline/wmo_group_path.hpp"
 #include "rendering/animation/animation_ids.hpp"
+#include "rendering/mount_seat.hpp"
 #include "pipeline/dbc_loader.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/dbc_layout.hpp"
@@ -24,16 +29,21 @@
 #include "pipeline/m2_asset_loader.hpp"
 #include "pipeline/item_textures.hpp"
 #include "game/game_handler.hpp"
+#include "core/go_state_player.hpp"
+#include "game/go_interaction_anim.hpp"
 #include "game/game_services.hpp"
+#include "game/game_object_type.hpp"
 #include "game/game_utils.hpp"
 #include "game/transport_manager.hpp"
 
 #include <cmath>
 #include <algorithm>
+#include <optional>
 #include <cctype>
 #include <sstream>
 #include <cstring>
 #include <limits>
+#include <iterator>
 
 namespace wowee {
 namespace core {
@@ -149,7 +159,11 @@ void EntitySpawner::processAsyncCreatureResults(bool unlimited) {
         // Use pre-decoded BLP cache to skip main-thread texture decode
         auto uploadStart = std::chrono::steady_clock::now();
         charRenderer->setPredecodedBLPCache(&result.predecodedTextures);
-        if (!charRenderer->loadModel(*result.model, result.modelId)) {
+        // One parsed model per file (the worker's parse is the full one: M2,
+        // .skin, every .anim) - another display of the same file keeps it.
+        if (!charRenderer->loadModel(rendering::CharacterRenderer::shareModel(
+                                         getModelPathForDisplayId(result.displayId), std::move(result.model)),
+                                     result.modelId)) {
             charRenderer->setPredecodedBLPCache(nullptr);
             nonRenderableCreatureDisplayIds_.insert(result.displayId);
             creaturePermanentFailureGuids_.insert(result.guid);
@@ -166,11 +180,14 @@ void EntitySpawner::processAsyncCreatureResults(bool unlimited) {
                             " preDecoded=", result.predecodedTextures.size());
             }
         }
-        // Save remaining pre-decoded textures (display skins) for spawnOnlineCreature
-        if (!result.predecodedTextures.empty()) {
+        // Save remaining pre-decoded textures (display skins) for spawnOnlineCreature.
+        // Not once the display's skins are applied: applyCreatureDisplayTextures,
+        // the only reader, runs once per display, so they would wait for ever.
+        if (!result.predecodedTextures.empty() && !displayIdTexturesApplied_.count(result.displayId)) {
             displayIdPredecodedTextures_[result.displayId] = std::move(result.predecodedTextures);
         }
         displayIdModelCache_[result.displayId] = result.modelId;
+        charRenderer->setModelEvictable(result.modelId, true);
         pendingCreatureSpawnGuids_.erase(result.guid);
         creatureSpawnRetryDeadlines_.erase(result.guid);
 
@@ -248,6 +265,7 @@ void EntitySpawner::processAsyncNpcCompositeResults(bool unlimited) {
         if (info.hasComposite) {
             // Composite with face/underwear/equipment regions on top of base skin
             rendering::VkTexture* compositeTex = nullptr;
+            for (const auto& [path, lower] : info.faceLayers) charRenderer->setFaceRegionLayer(path, lower);
             if (!info.regionLayers.empty()) {
                 compositeTex = charRenderer->compositeWithRegions(info.basePath,
                     info.overlayPaths, info.regionLayers);
@@ -295,6 +313,12 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
     // Budget: max 2ms per frame for creature spawning to prevent stutter.
     // In unlimited mode (load screen), process everything without budget cap.
     static constexpr float kSpawnBudgetMs = 2.0f;
+    // Behind the loading screen (dressPrefetchBypass_) a pass may take
+    // longer and spawn more: the warmup calls this back to back, and each
+    // call also runs every other queue of update() around it.
+    const bool loadingScreen = dressPrefetchBypass_;
+    const float spawnBudgetMs = loadingScreen ? 8.0f : kSpawnBudgetMs;
+    const int maxSpawnsThisCall = loadingScreen ? 16 : MAX_SPAWNS_PER_FRAME;
 
     // First, finalize any async model loads that completed on background threads.
     processAsyncCreatureResults(unlimited);
@@ -316,14 +340,14 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
     int asyncLaunched = 0;
     size_t rotationsLeft = pendingCreatureSpawns_.size();
     while (!pendingCreatureSpawns_.empty() &&
-           (unlimited || processed < MAX_SPAWNS_PER_FRAME) &&
+           (unlimited || processed < maxSpawnsThisCall) &&
            rotationsLeft > 0) {
         // Check time budget every iteration (including first - async results may
         // have already consumed the budget via GPU model uploads).
         if (!unlimited) {
             auto now = std::chrono::steady_clock::now();
             float elapsedMs = std::chrono::duration<float, std::milli>(now - startTime).count();
-            if (elapsedMs >= kSpawnBudgetMs) break;
+            if (elapsedMs >= spawnBudgetMs) break;
         }
 
         PendingCreatureSpawn s = pendingCreatureSpawns_.front();
@@ -357,7 +381,8 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
                 continue;
             }
 
-            const int maxAsync = unlimited ? (MAX_ASYNC_CREATURE_LOADS * 4) : MAX_ASYNC_CREATURE_LOADS;
+            const int maxAsync = (unlimited || loadingScreen) ? (MAX_ASYNC_CREATURE_LOADS * 4)
+                                                              : MAX_ASYNC_CREATURE_LOADS;
             if (static_cast<int>(asyncCreatureLoads_.size()) + asyncLaunched >= maxAsync) {
                 // Too many in-flight - defer to next frame
                 pendingCreatureSpawns_.push_back(s);
@@ -397,6 +422,16 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
 
             // Collect display skin texture paths for background pre-decode
             std::vector<std::string> displaySkinPaths;
+            size_t directSkinCount = 0;
+            // With texture compression on, CharacterRenderer::loadTexture
+            // uploads a file's own BC blocks and threw a worker's decoded
+            // pixels away (reading the file again on this thread). The worker
+            // reads the blocks itself for what is uploaded directly - never a
+            // magenta-keyed path or a composite input, which need pixels.
+            const bool workerBlocks = [this] {
+                auto* cr = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+                return cr && cr->textureCompressionActive();
+            }();
             {
                 auto itDD = displayDataMap_.find(s.displayId);
                 if (itDD != displayDataMap_.end()) {
@@ -430,6 +465,9 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
                     resolveForAsync(itDD->second.skin1);
                     resolveForAsync(itDD->second.skin2);
                     resolveForAsync(itDD->second.skin3);
+                    // Those three go up as they are; what follows (the humanoid
+                    // bake, CharSections, equipment regions) is composited.
+                    directSkinCount = displaySkinPaths.size();
 
                     // Pre-decode humanoid NPC textures (bake, skin, face, underwear, hair, equipment)
                     if (itDD->second.extraDisplayId != 0) {
@@ -460,6 +498,7 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
                                 who.faceId = he.faceId;
                                 who.hairStyleId = he.hairStyleId;
                                 who.hairColorId = he.hairColorId;
+                                who.facialHairId = he.facialHairId;
                                 // With the same existence check the spawn uses:
                                 // the underwear rows name art that was never
                                 // shipped - every Broken male torso among it -
@@ -474,39 +513,33 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
                                     am);
                                 for (const std::string* path : {&sections.bodySkin, &sections.skinExtra,
                                                                 &sections.faceLower, &sections.faceUpper,
+                                                                &sections.facialLower, &sections.facialUpper,
+                                                                &sections.scalpLower, &sections.scalpUpper,
                                                                 &sections.hair}) {
-                                    if (!path->empty()) displaySkinPaths.push_back(*path);
+                                    if (path->empty()) continue;
+                                    // The hair row keeps its name whether or
+                                    // not the file exists; every Tauren row
+                                    // names one no 3.3.5a archive has, and the
+                                    // spawn no longer asks for those (see
+                                    // applyHumanoidInstanceOverrides).
+                                    if (path == &sections.hair && !am->fileExists(*path)) continue;
+                                    displaySkinPaths.push_back(*path);
                                 }
                                 for (const auto& uw : sections.underwear) displaySkinPaths.push_back(uw);
                             }
-                            // Equipment region textures
+                            // Equipment region textures: the character
+                            // component's, CreatureDisplayInfoExtra's shirt to
+                            // tabard as its items 2 to 9.
                             auto idiDbc = am->loadDBC("ItemDisplayInfo.dbc");
                             if (idiDbc) {
-                                const auto* idiL = pipeline::getActiveDBCLayout()
-                                    ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
-                                // Through the shared resolver, which reconciles
-                                // the layout against the file's own field count.
-                                // Written out here instead, this path read the
-                                // eight names one column to the left of where
-                                // the 25-field file keeps them - the chest
-                                // texture on the legs, the sleeves on the
-                                // hands, and nothing on the upper arm - while
-                                // the other reader of the same eight columns
-                                // went through the resolver and was right.
-                                uint32_t trf[8];
-                                pipeline::getItemDisplayInfoTextureFields(*idiDbc, idiL, trf);
-                                const bool isFem = (he.sexId == 1);
-                                for (uint32_t did : he.equipDisplayId) {
-                                    if (did == 0) continue;
-                                    int32_t recIdx = idiDbc->findRecordById(did);
-                                    if (recIdx < 0) continue;
-                                    for (int region = 0; region < 8; region++) {
-                                        std::string texName = idiDbc->getString(static_cast<uint32_t>(recIdx), trf[region]);
-                                        if (texName.empty()) continue;
-                                        std::string path = pipeline::resolveItemRegionTexture(
-                                            *am, region, texName, isFem);
-                                        if (!path.empty()) displaySkinPaths.push_back(path);
-                                    }
+                                std::vector<core::ComponentItem> componentItems;
+                                for (int eqSlot = 2; eqSlot <= 9; ++eqSlot) {
+                                    const uint32_t did = he.equipDisplayId[eqSlot];
+                                    if (did != 0) componentItems.push_back({core::componentItemForNpcSlot(eqSlot), did});
+                                }
+                                for (auto& layer : core::characterComponentLayers(*am, *idiDbc, componentItems,
+                                                                                  he.sexId == 1, std::nullopt)) {
+                                    displaySkinPaths.push_back(std::move(layer.second));
                                 }
                             }
                         }
@@ -516,7 +549,8 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
 
             AsyncCreatureLoad load;
             load.future = std::async(std::launch::async,
-                [am, m2Path, modelId, s, skinPaths = std::move(displaySkinPaths)]() -> PreparedCreatureModel {
+                [am, m2Path, modelId, s, skinPaths = std::move(displaySkinPaths), directSkinCount,
+                 workerBlocks]() -> PreparedCreatureModel {
                     PreparedCreatureModel result;
                     result.guid = s.guid;
                     result.displayId = s.displayId;
@@ -535,7 +569,9 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
 
                     auto model = std::make_shared<pipeline::M2Model>(pipeline::M2Loader::load(m2Data));
                     if (model->name.empty()) model->name = m2Path;
-                    if (model->vertices.empty()) {
+                    // Emitters alone are a model (hasDrawableContent): the
+                    // marshes' gas clouds have no vertex.
+                    if (!model->hasContent()) {
                         LOG_WARNING("Creature model parsed to nothing: displayId=",
                                     s.displayId, " ", m2Path, " (", m2Data.size(), " bytes)");
                         result.permanent_failure = true;
@@ -583,20 +619,23 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
                         std::transform(texKey.begin(), texKey.end(), texKey.begin(),
                                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                         if (result.predecodedTextures.find(texKey) != result.predecodedTextures.end()) continue;
-                        auto blp = am->loadTexture(texKey);
+                        auto blp = am->loadTexture(
+                            texKey, workerBlocks && !rendering::CharacterRenderer::takesMagentaKey(texKey));
                         if (blp.isValid()) {
                             result.predecodedTextures[texKey] = std::move(blp);
                         }
                     }
 
                     // Pre-decode display skin textures (skin1/skin2/skin3 from CreatureDisplayInfo)
-                    for (const auto& sp : skinPaths) {
-                        std::string key = sp;
+                    for (size_t i = 0; i < skinPaths.size(); ++i) {
+                        std::string key = skinPaths[i];
                         std::replace(key.begin(), key.end(), '/', '\\');
                         std::transform(key.begin(), key.end(), key.begin(),
                                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                         if (result.predecodedTextures.count(key)) continue;
-                        auto blp = am->loadTexture(key);
+                        const bool blocks = workerBlocks && i < directSkinCount &&
+                                            !rendering::CharacterRenderer::takesMagentaKey(key);
+                        auto blp = am->loadTexture(key, blocks);
                         if (blp.isValid()) {
                             result.predecodedTextures[key] = std::move(blp);
                         }
@@ -619,6 +658,14 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
         // itself, so a cache miss here must go back through the async path rather than
         // silently dropping the creature.
         if (displayIdModelCache_.find(s.displayId) == displayIdModelCache_.end()) {
+            pendingCreatureSpawns_.push_back(s);
+            rotationsLeft--;
+            continue;
+        }
+
+        // What it wears is prepared off the main thread first; until then it
+        // waits its turn again rather than spawning without it.
+        if (!creatureDressPrepared(s.displayId)) {
             pendingCreatureSpawns_.push_back(s);
             rotationsLeft--;
             continue;
@@ -682,19 +729,103 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
     }
 }
 
+void EntitySpawner::processAsyncPlayerModelResults() {
+    for (auto it = asyncPlayerModelLoads_.begin(); it != asyncPlayerModelLoads_.end(); ) {
+        if (!it->second.valid() ||
+            it->second.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+            ++it;
+            continue;
+        }
+        PreparedPlayerModel result = it->second.get();
+        it = asyncPlayerModelLoads_.erase(it);
+
+        auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+        if (!charRenderer) continue;
+        if (!result.valid || !result.model) {
+            LOG_WARNING("Player model failed to load: ", result.m2Path);
+            failedPlayerModelKeys_.insert(result.cacheKey);
+            continue;
+        }
+
+        // The upload is the one part that has to be here. The model is complete
+        // before the renderer sees it, so no animation worker ever samples a
+        // track that is still being filled in.
+        const uint32_t modelId = nextPlayerModelId_++;
+        // The same file as a humanoid NPC's display: one parsed model for both.
+        if (!charRenderer->loadModel(rendering::CharacterRenderer::shareModel(result.m2Path, std::move(result.model)),
+                                     modelId)) {
+            LOG_WARNING("Player model failed to upload: ", result.m2Path);
+            failedPlayerModelKeys_.insert(result.cacheKey);
+            continue;
+        }
+        playerModelCache_[result.cacheKey] = modelId;
+        // One upload a tick: it is the costly half, and the rest can wait for
+        // the next frame.
+        break;
+    }
+}
+
 void EntitySpawner::processPlayerSpawnQueue() {
+    processAsyncPlayerModelResults();
     if (pendingPlayerSpawns_.empty()) return;
     if (!assetManager_ || !assetManager_->isInitialized()) return;
 
     int processed = 0;
-    while (!pendingPlayerSpawns_.empty() && processed < MAX_SPAWNS_PER_FRAME) {
+    // Each queued player is looked at once a tick at most: one still waiting on
+    // its model goes to the back, and must not be met again in the same pass.
+    size_t remaining = pendingPlayerSpawns_.size();
+    while (remaining-- > 0 && !pendingPlayerSpawns_.empty() && processed < MAX_SPAWNS_PER_FRAME) {
         PendingPlayerSpawn s = pendingPlayerSpawns_.front();
-        pendingPlayerSpawns_.erase(pendingPlayerSpawns_.begin());
+        pendingPlayerSpawns_.pop_front();
         pendingPlayerSpawnGuids_.erase(s.guid);
 
         // Skip if already spawned (could have been spawned by a previous update this frame)
         if (playerInstances_.count(s.guid)) {
             processed++;
+            continue;
+        }
+
+        const uint32_t cacheKey = playerModelCacheKey(s.raceId, s.genderId);
+        if (readyPlayerModelId(cacheKey) == 0) {
+            // A model that could not be read will not be read on a second try.
+            if (failedPlayerModelKeys_.count(cacheKey)) {
+                pendingOnlinePlayerEquipment_.erase(s.guid);
+                continue;
+            }
+            if (!asyncPlayerModelLoads_.count(cacheKey)) {
+                const std::string m2Path = game::getPlayerModelPath(
+                    static_cast<game::Race>(s.raceId),
+                    s.genderId == 1 ? game::Gender::FEMALE : game::Gender::MALE);
+                if (m2Path.empty()) {
+                    LOG_WARNING("Unknown race/gender for player guid 0x", std::hex, s.guid, std::dec,
+                                " race=", static_cast<int>(s.raceId),
+                                " gender=", static_cast<int>(s.genderId));
+                    failedPlayerModelKeys_.insert(cacheKey);
+                    pendingOnlinePlayerEquipment_.erase(s.guid);
+                    continue;
+                }
+                if (static_cast<int>(asyncPlayerModelLoads_.size()) < MAX_ASYNC_PLAYER_MODEL_LOADS) {
+                    auto* am = assetManager_;
+                    asyncPlayerModelLoads_.emplace(cacheKey, std::async(std::launch::async,
+                        [am, m2Path, cacheKey]() -> PreparedPlayerModel {
+                            PreparedPlayerModel result;
+                            result.cacheKey = cacheKey;
+                            result.m2Path = m2Path;
+                            auto model = std::make_shared<pipeline::M2Model>();
+                            // Every sequence, not the handful a standing player
+                            // needs: on a character model the attacks, casts,
+                            // emotes and jump all live in .anim files, and a
+                            // sequence without its file plays the bind pose.
+                            if (pipeline::loadM2WithAllAnimations(*am, m2Path, *model)) {
+                                result.model = std::move(model);
+                                result.valid = true;
+                            }
+                            return result;
+                        }));
+                }
+            }
+            pendingPlayerSpawns_.push_back(s);
+            pendingPlayerSpawnGuids_.insert(s.guid);
             continue;
         }
 
@@ -724,29 +855,17 @@ std::vector<std::string> EntitySpawner::resolveEquipmentTexturePaths(uint64_t gu
         if (!up.empty()) paths.push_back(up);
     }
 
-    // Resolve equipment region texture paths (same logic as setOnlinePlayerEquipment)
+    // Resolve equipment region texture paths (as setOnlinePlayerEquipment
+    // layers them).
     auto displayInfoDbc = assetManager_->loadDBC("ItemDisplayInfo.dbc");
     if (!displayInfoDbc) return paths;
-    const auto* idiL = pipeline::getActiveDBCLayout()
-        ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
-
-    uint32_t texRegionFields[8];
-    pipeline::getItemDisplayInfoTextureFields(*displayInfoDbc, idiL, texRegionFields);
-    const bool isFemale = (st.genderId == 1);
-
+    std::vector<core::ComponentItem> componentItems;
     for (int s = 0; s < 19; s++) {
-        uint32_t did = displayInfoIds[s];
-        if (did == 0) continue;
-        int32_t recIdx = displayInfoDbc->findRecordById(did);
-        if (recIdx < 0) continue;
-        for (int region = 0; region < 8; region++) {
-            std::string texName = displayInfoDbc->getString(
-                static_cast<uint32_t>(recIdx), texRegionFields[region]);
-            if (texName.empty()) continue;
-            std::string path = pipeline::resolveItemRegionTexture(
-                *assetManager_, region, texName, isFemale);
-            if (!path.empty()) paths.push_back(path);
-        }
+        if (displayInfoIds[s] != 0) componentItems.push_back({core::componentItemIndex(s), displayInfoIds[s]});
+    }
+    for (auto& layer : core::characterComponentLayers(*assetManager_, *displayInfoDbc, componentItems,
+                                                      st.genderId == 1, std::nullopt)) {
+        paths.push_back(std::move(layer.second));
     }
     return paths;
 }
@@ -870,13 +989,27 @@ void EntitySpawner::finishWmoSpawn(const PreparedGameObjectWMO& result, uint32_t
     auto* wmoRenderer = renderer_ ? renderer_->getWMORenderer() : nullptr;
     if (!wmoRenderer) return;
 
+    // A destructible building's template, or its state, may have come while
+    // its model was read: another look, again; else as the synchronous path.
+    DestructibleLook look;
+    const bool destructible = destructibleLook(result.guid, result.entry, look);
+    if (destructible && look.display != 0 && look.display != result.displayId) {
+        queueGameObjectSpawn(result.guid, result.entry, look.display, result.x, result.y, result.z,
+                             result.orientation, result.scale);
+        return;
+    }
+    if (destructible) noteDestructible(result.guid, look);
+
     glm::vec3 renderPos = core::coords::canonicalToRender(
         glm::vec3(result.x, result.y, result.z));
+    // Drawn by its rotation, as the synchronous path draws it.
     uint32_t instanceId = wmoRenderer->createInstance(
-        modelId, renderPos, glm::vec3(0.0f, 0.0f, result.orientation), result.scale);
+        modelId, renderPos, gameObjectPlacement(result.guid, result.orientation), result.scale);
     if (instanceId == 0) return;
 
-    gameObjectInstances_[result.guid] = {.modelId = modelId, .instanceId = instanceId, .isWmo = true};
+    gameObjectInstances_[result.guid] = {.modelId = modelId, .instanceId = instanceId, .isWmo = true,
+                                         .scale = result.scale};
+    if (destructible) spawnDestructibleDoodads(result.guid, result.modelPath);
 
     // The synchronous WMO path notifies TransportManager after creating the
     // render instance. Do the same here: unique/uncached transport WMOs (notably
@@ -888,25 +1021,33 @@ void EntitySpawner::finishWmoSpawn(const PreparedGameObjectWMO& result, uint32_t
             result.x, result.y, result.z, result.orientation);
     }
 
-    // Queue transport doodad loading if applicable
-    std::string lowerPath = result.modelPath;
+    queueWmoDoodads(result.guid, modelId, instanceId, glm::vec3(result.x, result.y, result.z), result.orientation,
+                    result.modelPath);
+}
+
+// A game object's building has its doodad set 0 as any other: the gunships'
+// lamps and cannons, a tower's furniture. A destructible one's are its look's
+// (spawnDestructibleDoodads).
+void EntitySpawner::queueWmoDoodads(uint64_t guid, uint32_t modelId, uint32_t instanceId, const glm::vec3& at,
+                                    float orientation, const std::string& modelPath) {
+    auto* wmoRenderer = renderer_ ? renderer_->getWMORenderer() : nullptr;
+    const auto* templates = wmoRenderer ? wmoRenderer->getDoodadTemplates(modelId) : nullptr;
+    if (!templates || templates->empty() || destructibleRuns_.count(guid)) return;
+    std::string lowerPath = modelPath;
     std::transform(lowerPath.begin(), lowerPath.end(), lowerPath.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (lowerPath.find("transport") != std::string::npos) {
-        const auto* doodadTemplates = wmoRenderer->getDoodadTemplates(modelId);
-        if (doodadTemplates && !doodadTemplates->empty()) {
-            PendingTransportDoodadBatch batch;
-            batch.guid = result.guid;
-            batch.modelId = modelId;
-            batch.instanceId = instanceId;
-            batch.x = result.x;
-            batch.y = result.y;
-            batch.z = result.z;
-            batch.orientation = result.orientation;
-            batch.doodadBudget = doodadTemplates->size();
-            pendingTransportDoodadBatches_.push_back(batch);
-        }
-    }
+    PendingTransportDoodadBatch batch;
+    batch.guid = guid;
+    batch.modelId = modelId;
+    batch.instanceId = instanceId;
+    batch.x = at.x;
+    batch.y = at.y;
+    batch.z = at.z;
+    batch.orientation = orientation;
+    batch.doodadBudget = templates->size();
+    batch.transport = (gameHandler_ && gameHandler_->isTransportGuid(guid)) ||
+                      lowerPath.find("transport") != std::string::npos;
+    pendingTransportDoodadBatches_.push_back(batch);
 }
 
 // Uploads one pending model per frame under a budget, finishing its spawn when
@@ -917,6 +1058,13 @@ void EntitySpawner::processPendingWmoUploads() {
     if (!wmoRenderer) { pendingWmoUploads_.clear(); return; }
 
     constexpr float kUploadBudgetMs = 6.0f;
+    // The player's own transport before the others.
+    if (gameHandler_ && gameHandler_->hasPendingPlayerTransportWorldTransfer()) {
+        const auto own = std::find_if(pendingWmoUploads_.begin(), pendingWmoUploads_.end(), [this](const auto& p) {
+            return gameHandler_->awaitsTransport(p.result.guid, p.result.entry);
+        });
+        if (own != pendingWmoUploads_.end()) std::rotate(pendingWmoUploads_.begin(), own, std::next(own));
+    }
     auto& pending = pendingWmoUploads_.front();
 
     wmoRenderer->setPredecodedBLPCache(&pending.result.predecodedTextures);
@@ -935,9 +1083,75 @@ void EntitySpawner::processPendingWmoUploads() {
     pendingWmoUploads_.erase(pendingWmoUploads_.begin());
 }
 
+void EntitySpawner::processAsyncGameObjectM2Results() {
+    if (asyncGameObjectM2Loads_.empty()) return;
+    // The GPU half of a prepared model is its upload, a millisecond or two;
+    // at least one a call, then as many as fit in the budget.
+    constexpr float kUploadBudgetMs = 2.0f;
+    const auto start = std::chrono::steady_clock::now();
+    bool uploadedOne = false;
+    for (auto it = asyncGameObjectM2Loads_.begin(); it != asyncGameObjectM2Loads_.end(); ) {
+        if (uploadedOne && std::chrono::duration<float, std::milli>(
+                               std::chrono::steady_clock::now() - start).count() >= kUploadBudgetMs) {
+            break;
+        }
+        if (!it->future.valid() ||
+            it->future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+            ++it;
+            continue;
+        }
+        PreparedGameObjectM2 prepared = it->future.get();
+        asyncGameObjectM2Displays_.erase(it->displayId);
+        it = asyncGameObjectM2Loads_.erase(it);
+        // The spawns that asked for it are still queued; with the model in the
+        // cache they take the synchronous path, which is now only an instance.
+        uploadGameObjectM2(prepared);
+        uploadedOne = true;
+    }
+}
+
+bool EntitySpawner::gameObjectShownByDifficulty(uint32_t entry) const {
+    if (!gameHandler_) return true;
+    const auto* info = gameHandler_->getCachedGameObjectInfo(entry);
+    if (!info || !info->hasData || info->type != 31) return true;
+    return gameHandler_->difficultyObjectShown(info->data[0], info->data[1]);
+}
+
+void EntitySpawner::updateDifficultyGameObjects() {
+    if (!gameHandler_) return;
+    const uint64_t key = gameHandler_->difficultyObjectsKey();
+    if (key == difficultyObjectsKey_ && !difficultyObjectsDirty_) return;
+    difficultyObjectsKey_ = key;
+    difficultyObjectsDirty_ = false;
+    // Shown now: back into the queue.
+    for (auto it = difficultyHeldGameObjects_.begin(); it != difficultyHeldGameObjects_.end();) {
+        if (gameObjectShownByDifficulty(it->second.entry)) {
+            pendingGameObjectSpawns_.push_back(it->second);
+            it = difficultyHeldGameObjects_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    // Hidden now: the model goes, the record stays.
+    std::vector<uint64_t> hide;
+    for (const auto& [guid, rec] : gameObjectSpawnRecords_) {
+        if (gameObjectInstances_.count(guid) && !gameObjectShownByDifficulty(rec.entry)) hide.push_back(guid);
+    }
+    for (uint64_t guid : hide) {
+        const PendingGameObjectSpawn rec = gameObjectSpawnRecords_[guid];
+        despawnGameObject(guid);
+        difficultyHeldGameObjects_[guid] = rec;
+        gameObjectSpawnRecords_[guid] = rec;
+        LOG_INFO("GO ", guid, " (entry ", rec.entry, ") hidden at this difficulty");
+    }
+}
+
 void EntitySpawner::processGameObjectSpawnQueue() {
+    updateDifficultyGameObjects();
     // Finalize any completed async WMO loads first
     processAsyncGameObjectResults();
+    // And the M2s prepared on workers.
+    processAsyncGameObjectM2Results();
     // Then advance one in-progress upload, which may finish a spawn.
     processPendingWmoUploads();
 
@@ -954,6 +1168,21 @@ void EntitySpawner::processGameObjectSpawnQueue() {
     auto startTime = std::chrono::steady_clock::now();
     static constexpr float kBudgetMs = 2.0f;
     static constexpr int kMaxAsyncLoads = 2;
+    // Models prepared at once on workers: more behind the loading screen,
+    // where nothing competes with them.
+    const size_t maxAsyncM2Loads = dressPrefetchBypass_ ? 12 : 4;
+    // The player's own transport before the others: it is the ground it
+    // stands on.
+    if (gameHandler_ && gameHandler_->hasPendingPlayerTransportWorldTransfer()) {
+        const auto own = std::find_if(
+            pendingGameObjectSpawns_.begin(), pendingGameObjectSpawns_.end(),
+            [this](const auto& p) { return gameHandler_->awaitsTransport(p.guid, p.entry); });
+        if (own != pendingGameObjectSpawns_.end())
+            std::rotate(pendingGameObjectSpawns_.begin(), own, std::next(own));
+    }
+    // A spawn waiting for its model goes to the back of the queue, so the
+    // ones behind it are not held up; each may be passed over once a call.
+    size_t rotationsLeft = pendingGameObjectSpawns_.size();
 
     while (!pendingGameObjectSpawns_.empty()) {
         float elapsedMs = std::chrono::duration<float, std::milli>(
@@ -961,6 +1190,16 @@ void EntitySpawner::processGameObjectSpawnQueue() {
         if (elapsedMs >= kBudgetMs) break;
 
         auto& s = pendingGameObjectSpawns_.front();
+        // A destructible building's model is its state's look's.
+        if (DestructibleLook look; destructibleLook(s.guid, s.entry, look) && look.display != 0)
+            s.displayId = look.display;
+        gameObjectSpawnRecords_[s.guid] = s;
+        // A DUNGEON_DIFFICULTY object for another difficulty: held back.
+        if (!gameObjectShownByDifficulty(s.entry)) {
+            difficultyHeldGameObjects_[s.guid] = s;
+            pendingGameObjectSpawns_.pop_front();
+            continue;
+        }
 
         // Check if this is an uncached WMO that needs async loading
         std::string modelPath;
@@ -980,14 +1219,17 @@ void EntitySpawner::processGameObjectSpawnQueue() {
         bool isCached = isWmo && gameObjectDisplayIdWmoCache_.count(s.displayId);
 
         if (isWmo && !isCached && !modelPath.empty() &&
-            static_cast<int>(asyncGameObjectLoads_.size()) < kMaxAsyncLoads) {
+            (static_cast<int>(asyncGameObjectLoads_.size()) < kMaxAsyncLoads ||
+             (gameHandler_ && gameHandler_->awaitsTransport(s.guid, s.entry)))) {
             // Launch async WMO load - file I/O + parse on background thread
             auto* am = assetManager_;
             PendingGameObjectSpawn capture = s;
             std::string capturePath = modelPath;
             AsyncGameObjectLoad load;
+            load.spawn = s;
             load.future = std::async(std::launch::async,
                 [am, capture, capturePath]() -> PreparedGameObjectWMO {
+                    ground_coming::debugDelay();
                     PreparedGameObjectWMO result;
                     result.guid = capture.guid;
                     result.entry = capture.entry;
@@ -1063,6 +1305,30 @@ void EntitySpawner::processGameObjectSpawnQueue() {
             break;  // retry next frame, keeping queue order
         }
 
+        // An M2 not loaded yet: read, parsed and decoded on a worker, the
+        // spawn waiting at the back of the queue until the model is in.
+        if (!isWmo && !modelPath.empty() && !gameObjectDisplayIdModelCache_.count(s.displayId) &&
+            !gameObjectDisplayIdFailedCache_.count(s.displayId) && assetManager_) {
+            if (!asyncGameObjectM2Displays_.count(s.displayId) &&
+                asyncGameObjectM2Loads_.size() < maxAsyncM2Loads) {
+                AsyncGameObjectM2Load load;
+                load.displayId = s.displayId;
+                load.future = std::async(std::launch::async,
+                    [am = assetManager_, displayId = s.displayId, path = modelPath]() {
+                        ground_coming::debugDelay();
+                        return prepareGameObjectM2(*am, displayId, path);
+                    });
+                asyncGameObjectM2Loads_.push_back(std::move(load));
+                asyncGameObjectM2Displays_.insert(s.displayId);
+            }
+            if (rotationsLeft == 0) break;
+            --rotationsLeft;
+            PendingGameObjectSpawn waiting = s;
+            pendingGameObjectSpawns_.pop_front();
+            pendingGameObjectSpawns_.push_back(waiting);
+            continue;
+        }
+
         // Cached WMO or M2 - spawn synchronously (cheap)
         spawnOnlineGameObject(s.guid, s.entry, s.displayId, s.x, s.y, s.z, s.orientation, s.scale);
         pendingGameObjectSpawns_.erase(pendingGameObjectSpawns_.begin());
@@ -1094,15 +1360,19 @@ void EntitySpawner::processPendingTransportRegistrations() {
             // transport registration is queued. Erasing on the first miss
             // silently raced the spawn queue and left transports (Deeprun
             // Tram cars) permanently unregistered. Retry until the instance
-            // exists; give up loudly after ~30s (despawned/failed model).
-            if (++it->retryFrames > 1800) {
-                LOG_WARNING("Transport registration dropped: GO render instance never "
-                            "spawned for GUID 0x", std::hex, pending.guid, std::dec,
-                            " entry=", pending.entry, " displayId=", pending.displayId);
-                it = pendingTransportRegistrations_.erase(it);
-            } else {
-                ++it;
+            // exists. Not given up on: a model that is slow to come is no
+            // reason for the client to drop a transport the server sent -
+            // only the server's removal takes the registration away
+            // (despawnGameObject). Said once, after about thirty seconds.
+            if (it->retryFrames < 1800) {
+                ++it->retryFrames;
+            } else if (it->retryFrames == 1800) {
+                ++it->retryFrames;
+                LOG_WARNING("TRANSPORT KEEP guid=0x", std::hex, pending.guid, std::dec,
+                            " entry=", pending.entry, " displayId=", pending.displayId,
+                            " reason=registration still waiting for its model after ~30s (kept, retrying)");
             }
+            ++it;
             continue;
         }
 
@@ -1222,7 +1492,10 @@ void EntitySpawner::processPendingTransportRegistrations() {
                 uint32_t taxiPathId = goData->data[0];
                 const uint32_t mapId = gameHandler_->getCurrentMapId();
                 if (transportManager->hasTaxiPathForMap(taxiPathId, mapId)) {
-                    transportManager->assignTaxiPathToTransport(pending.entry, taxiPathId, mapId);
+                    // moveSpeed and accelRate, data1 and data2.
+                    transportManager->assignTaxiPathToTransport(pending.entry, taxiPathId, mapId,
+                                                                static_cast<float>(goData->data[1]),
+                                                                static_cast<float>(goData->data[2]));
                     LOG_DEBUG("Assigned cached TaxiPathNode path for MO_TRANSPORT entry=", pending.entry,
                              " taxiPathId=", taxiPathId, " map=", mapId);
                 }
@@ -1259,13 +1532,26 @@ void EntitySpawner::processPendingTransportRegistrations() {
             }
 
             glm::vec3 restoredWorldPosition(0.0f);
+            const float facingBefore = gameHandler_->getMovementInfo().orientation;
             if (gameHandler_->completePlayerTransportWorldTransfer(
                     pending.guid, restoredWorldPosition)) {
                 const glm::vec3 renderPosition =
                     core::coords::canonicalToRender(restoredWorldPosition);
                 renderer_->getCharacterPosition() = renderPosition;
+                // As it faces on the deck, which has turned with the hull.
+                if (const float facing = gameHandler_->getMovementInfo().orientation; facing != facingBefore) {
+                    const float yawDeg = core::coords::canonicalToCharacterYawDeg(facing);
+                    const float turnDeg = glm::degrees(core::coords::normalizeAngleRad(
+                        glm::radians(yawDeg - renderer_->getCharacterYaw())));
+                    if (auto* camera = renderer_->getCameraController()) {
+                        camera->turnWithVehicle(turnDeg);
+                        camera->setFacingYaw(yawDeg);
+                    }
+                    renderer_->setCharacterYaw(yawDeg);
+                    renderer_->snapCharacterBodyYaw();
+                }
                 if (auto* camera = renderer_->getCameraController()) {
-                    camera->teleportTo(renderPosition);
+                    camera->teleportTo(renderPosition, true);
                     camera->clearMovementInputs();
                     camera->suspendGravityFor(2.0f);
                     if (auto* followTarget = camera->getFollowTargetMutable()) {
@@ -1340,34 +1626,36 @@ void EntitySpawner::processPendingTransportDoodads() {
             // resolve leaves isValid() false and drops the piece; that is the
             // one worth naming loudly.
             uint32_t doodadModelId = static_cast<uint32_t>(std::hash<std::string>{}(doodadTemplate.m2Path));
-            auto m2Data = assetManager_->readFile(doodadTemplate.m2Path);
-            if (m2Data.empty()) {
-                LOG_WARNING("Transport doodad missing: ", doodadTemplate.m2Path);
-                continue;
-            }
+            if (!m2Renderer->hasModel(doodadModelId)) {
+                auto m2Data = assetManager_->readFile(doodadTemplate.m2Path);
+                if (m2Data.empty()) {
+                    LOG_WARNING("Transport doodad missing: ", doodadTemplate.m2Path);
+                    continue;
+                }
 
-            pipeline::M2Model m2Model = pipeline::M2Loader::load(m2Data);
-            if (m2Model.name.empty()) m2Model.name = doodadTemplate.m2Path;
-            std::string skinPath = pipeline::skinPathForM2(doodadTemplate.m2Path);
-            std::vector<uint8_t> skinData = assetManager_->readFile(skinPath);
-            if (!skinData.empty() && m2Model.version >= 264) {
-                pipeline::M2Loader::loadSkin(skinData, m2Model);
-            } else if (skinData.empty() && m2Model.version >= 264) {
-                LOG_WARNING("Transport doodad ", doodadTemplate.m2Path, " is version ",
-                            m2Model.version, " and its skin '", skinPath,
-                            "' did not resolve - it has no indices and will be skipped");
-            }
-            if (!m2Model.isValid()) {
-                LOG_WARNING("Transport doodad unusable: ", doodadTemplate.m2Path,
-                            " version=", m2Model.version,
-                            " verts=", m2Model.vertices.size(),
-                            " indices=", m2Model.indices.size());
-                continue;
-            }
+                pipeline::M2Model m2Model = pipeline::M2Loader::load(m2Data);
+                if (m2Model.name.empty()) m2Model.name = doodadTemplate.m2Path;
+                std::string skinPath = pipeline::skinPathForM2(doodadTemplate.m2Path);
+                std::vector<uint8_t> skinData = assetManager_->readFile(skinPath);
+                if (!skinData.empty() && m2Model.version >= 264) {
+                    pipeline::M2Loader::loadSkin(skinData, m2Model);
+                } else if (skinData.empty() && m2Model.version >= 264) {
+                    LOG_WARNING("Transport doodad ", doodadTemplate.m2Path, " is version ",
+                                m2Model.version, " and its skin '", skinPath,
+                                "' did not resolve - it has no indices and will be skipped");
+                }
+                if (!m2Model.hasDrawableContent()) {
+                    LOG_WARNING("Transport doodad unusable: ", doodadTemplate.m2Path,
+                                " version=", m2Model.version,
+                                " verts=", m2Model.vertices.size(),
+                                " indices=", m2Model.indices.size());
+                    continue;
+                }
 
-            if (!m2Renderer->loadModel(m2Model, doodadModelId)) {
-                LOG_WARNING("Transport doodad failed to upload: ", doodadTemplate.m2Path);
-                continue;
+                if (!m2Renderer->loadModel(std::move(m2Model), doodadModelId)) {
+                    LOG_WARNING("Transport doodad failed to upload: ", doodadTemplate.m2Path);
+                    continue;
+                }
             }
             // Created at the origin and moved into place by the parent WMO's
             // transform, so its position here is a placeholder and must not be
@@ -1381,12 +1669,21 @@ void EntitySpawner::processPendingTransportDoodads() {
                 LOG_WARNING("Transport doodad got no instance: ", doodadTemplate.m2Path);
                 continue;
             }
-            m2Renderer->setSkipCollision(m2InstanceId, true);
+            // A moving hull's are not collided with; a building's are.
+            m2Renderer->setSkipCollision(m2InstanceId, it->transport);
+            // The WMO's doodads are map doodads.
+            m2Renderer->setInstanceEventOwner(m2InstanceId, rendering::m2_event::Owner::Doodad, 0);
+            // Its owner, whose ObjectEffect state its $EWT/$EAC/$EMV/$EDC set.
+            doodadOwnerGo_[m2InstanceId] = it->guid;
+            if (doodadTemplate.interiorLit) {
+                m2Renderer->setInstanceInteriorLight(m2InstanceId, doodadTemplate.interiorAmbient,
+                                                     doodadTemplate.interiorDirect);
+            }
             // Ship WMO children use the dedicated transport animation states:
             // 162=ShipStart, 163=ShipMoving, 164=ShipStop. Leaving them on the
             // first sequence freezes the icebreaker paddle (its sequence 0 is
             // static) and can leave the Bravery's sail rig in its furled pose.
-            m2Renderer->setInstanceAnimation(m2InstanceId, rendering::anim::SHIP_MOVING, true);
+            if (it->transport) m2Renderer->setInstanceAnimation(m2InstanceId, rendering::anim::SHIP_MOVING, true);
             std::string doodadPathLower = doodadTemplate.m2Path;
             std::transform(doodadPathLower.begin(), doodadPathLower.end(), doodadPathLower.begin(),
                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -1416,13 +1713,15 @@ void EntitySpawner::processPendingTransportDoodads() {
         }
 
         if (it->nextIndex >= maxIndex) {
-            if (it->spawnedDoodads > 0) {
+            if (it->spawnedDoodads > 0 && it->transport) {
                 LOG_DEBUG("Spawned ", it->spawnedDoodads,
                          " transport doodads for WMO instance ", it->instanceId);
                 glm::vec3 renderPos = core::coords::canonicalToRender(glm::vec3(it->x, it->y, it->z));
                 glm::mat4 wmoTransform(1.0f);
                 wmoTransform = glm::translate(wmoTransform, renderPos);
-                wmoTransform = glm::rotate(wmoTransform, it->orientation, glm::vec3(0, 0, 1));
+                // At its facing, as TransportManager draws the hull.
+                wmoTransform = glm::rotate(wmoTransform, core::coords::canonicalToServerYaw(it->orientation),
+                                           glm::vec3(0, 0, 1));
                 wmoRenderer->setInstanceTransform(it->instanceId, wmoTransform);
             }
             it = pendingTransportDoodadBatches_.erase(it);
@@ -1439,6 +1738,17 @@ void EntitySpawner::processPendingMount() {
     if (pendingMountDisplayId_ == 0) return;
     uint32_t mountDisplayId = pendingMountDisplayId_;
     pendingMountDisplayId_ = 0;
+    // On it already - a mount transition handed the player over before the
+    // server said so - or on another, which goes first.
+    if (mountInstanceId_ != 0) {
+        if (mountDisplayId_ == mountDisplayId) return;
+        // The old mount let go: its sound.
+        playDismountSound(0, true);
+        removeMountParticleTwin(mountInstanceId_);
+        if (renderer_ && renderer_->getCharacterRenderer())
+            renderer_->getCharacterRenderer()->removeInstance(mountInstanceId_);
+        mountInstanceId_ = 0;
+    }
     LOG_INFO("processPendingMount: loading displayId ", mountDisplayId);
 
     if (!renderer_ || !renderer_->getCharacterRenderer() || !assetManager_) return;
@@ -1455,40 +1765,54 @@ void EntitySpawner::processPendingMount() {
     auto cacheIt = displayIdModelCache_.find(mountDisplayId);
     if (cacheIt != displayIdModelCache_.end()) {
         modelId = cacheIt->second;
+        // A mount is loaded on the main thread: kept, not unloaded when idle.
+        if (auto* cr = renderer_ ? renderer_->getCharacterRenderer() : nullptr) cr->setModelEvictable(modelId, false);
     } else {
         modelId = nextCreatureModelId_++;
 
-        auto m2Data = assetManager_->readFile(m2Path);
-        if (m2Data.empty()) {
-            LOG_WARNING("Failed to read mount M2: ", m2Path);
-            return;
-        }
-
-        pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
-        if (model.name.empty()) model.name = m2Path;
-        if (model.vertices.empty()) {
+        // Another display of the same file has it parsed whole already
+        // (CharacterRenderer::shareModel): that one, not a second parse.
+        auto shared = rendering::CharacterRenderer::sharedModel(m2Path);
+        if (shared && !shared->hasContent()) {
             LOG_WARNING("Failed to parse mount M2: ", m2Path);
             return;
         }
-
-        // Load skin file (only for WotLK M2s - vanilla has embedded skin)
-        if (model.version >= 264) {
-            std::string skinPath = pipeline::skinPathForM2(m2Path);
-            auto skinData = assetManager_->readFile(skinPath);
-            if (!skinData.empty()) {
-                pipeline::M2Loader::loadSkin(skinData, model);
-            } else {
-                LOG_WARNING("Missing skin file for WotLK mount M2: ", skinPath);
+        if (!shared) {
+            auto m2Data = assetManager_->readFile(m2Path);
+            if (m2Data.empty()) {
+                LOG_WARNING("Failed to read mount M2: ", m2Path);
+                return;
             }
+
+            pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
+            if (model.name.empty()) model.name = m2Path;
+            if (!model.hasContent()) {
+                LOG_WARNING("Failed to parse mount M2: ", m2Path);
+                return;
+            }
+
+            // Load skin file (only for WotLK M2s - vanilla has embedded skin)
+            if (model.version >= 264) {
+                std::string skinPath = pipeline::skinPathForM2(m2Path);
+                auto skinData = assetManager_->readFile(skinPath);
+                if (!skinData.empty()) {
+                    pipeline::M2Loader::loadSkin(skinData, model);
+                } else {
+                    LOG_WARNING("Missing skin file for WotLK mount M2: ", skinPath);
+                }
+            }
+
+            // Every external .anim, not just Stand/Walk/Run: a mount also
+            // jumps, backs up, swims and rears, and those sequences sampled
+            // the bind pose. A mount model has a few dozen at most, loaded once
+            // per display; and the model is shared with every display of the
+            // file (shareModel), which must not hold a trimmed copy.
+            pipeline::loadExternalAnimations(*assetManager_, m2Path, m2Data, model);
+            shared = rendering::CharacterRenderer::shareModel(
+                m2Path, std::make_shared<const pipeline::M2Model>(std::move(model)));
         }
 
-        // Load external .anim files (only idle + run needed for mounts)
-        // Only what a mount does while standing still; the rest would stall.
-        pipeline::loadExternalAnimations(
-            *assetManager_, m2Path, m2Data, model,
-            {rendering::anim::STAND, rendering::anim::WALK, rendering::anim::RUN});
-
-        if (!charRenderer->loadModel(model, modelId)) {
+        if (!charRenderer->loadModel(std::move(shared), modelId)) {
             LOG_WARNING("Failed to load mount model: ", m2Path);
             return;
         }
@@ -1691,20 +2015,26 @@ void EntitySpawner::processPendingMount() {
 
     mountModelId_ = modelId;
 
-    // Create mount instance at player position
+    // Create mount instance at player position, the player's size times the
+    // mount display's.
     glm::vec3 mountPos = renderer_->getCharacterPosition();
     float yawRad = glm::radians(renderer_->getCharacterYaw());
+    const float mountScale = rendering::mount_seat::mountModelScale(
+        gameHandler_ ? unitModelScale(gameHandler_->getPlayerGuid()) : 1.0f, creatureDisplayScale(mountDisplayId));
     uint32_t instanceId = charRenderer->createInstance(modelId, mountPos,
-        glm::vec3(0.0f, 0.0f, yawRad), 1.0f);
+        glm::vec3(0.0f, 0.0f, yawRad), mountScale);
 
     if (instanceId == 0) {
         LOG_WARNING("Failed to create mount instance");
         return;
     }
 
-    charRenderer->setInstanceCreatureMaterialRules(instanceId, true);
-
     mountInstanceId_ = instanceId;
+    mountDisplayId_ = mountDisplayId;
+    spawnMountParticleTwin(mountDisplayId, modelId, instanceId);
+    // Its own mount drawn now: a mount transition's ends.
+    if (auto* svs = renderer_->getSpellVisualSystem(); svs && gameHandler_)
+        svs->onUnitMounted(gameHandler_->getPlayerGuid());
 
     // Compute height offset - place player above mount's back.
     //
@@ -1715,9 +2045,13 @@ void EntitySpawner::processPendingMount() {
     const auto* modelData = charRenderer->getModelData(modelId);
     float heightOffset = 1.8f;
     bool haveSeatPoint = false;
+    // The seat as the camera measures it: attachment 0 as it stands in the
+    // model, whatever its height; none, no seat.
+    std::optional<float> cameraSeatZ;
     if (modelData) {
         for (const auto& att : modelData->attachments) {
             if (att.id == 0) {
+                cameraSeatZ = att.position.z;
                 heightOffset = att.position.z;
                 haveSeatPoint = (heightOffset > 0.1f);
                 if (haveSeatPoint) {
@@ -1755,7 +2089,10 @@ void EntitySpawner::processPendingMount() {
         }
     }
 
-    if (auto* ac = renderer_->getAnimationController()) ac->setMounted(instanceId, mountDisplayId, heightOffset, m2Path);
+    mountSeatZ_ = heightOffset;
+    mountCameraSeatZ_ = cameraSeatZ;
+    mountModelPath_ = m2Path;
+    scaleOwnMount();
 
     // For taxi mounts, start with flying animation; for ground mounts, start with stand
     bool isTaxi = gameHandler_ && gameHandler_->isOnTaxiFlight();
@@ -1774,7 +2111,147 @@ void EntitySpawner::processPendingMount() {
     }
     charRenderer->playAnimation(instanceId, startAnim, true);
 
-    LOG_INFO("processPendingMount: DONE displayId=", mountDisplayId, " model=", m2Path, " heightOffset=", heightOffset);
+    LOG_INFO("processPendingMount: DONE displayId=", mountDisplayId, " model=", m2Path, " seat=", mountSeatZ_);
+}
+
+void EntitySpawner::scaleOwnMount() {
+    auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    if (!charRenderer || mountInstanceId_ == 0) return;
+    const float mountScale = rendering::mount_seat::mountModelScale(
+        gameHandler_ ? unitModelScale(gameHandler_->getPlayerGuid()) : 1.0f, creatureDisplayScale(mountDisplayId_));
+    charRenderer->setInstanceScale(mountInstanceId_, mountScale);
+    // The seat by the mount's size.
+    const float seat = rendering::mount_seat::seatHeight(mountSeatZ_, mountScale);
+    if (auto* ac = renderer_->getAnimationController())
+        ac->setMounted(mountInstanceId_, mountDisplayId_, seat, mountModelPath_);
+    // The camera's height on it: the seat at the mount's size, under the
+    // player's mounted collision height.
+    if (auto* cc = renderer_->getCameraController()) {
+        rendering::CameraController::MountPivot mp;
+        mp.mountInstance = mountInstanceId_;
+        mp.mountScale = mountScale;
+        mp.seatZ = mountCameraSeatZ_;
+        mp.collisionHeight = playerMountedCollisionHeight(mountDisplayId_);
+        LOG_WARNING("Camera mount: display ", mountDisplayId_, " seat ", mp.seatZ ? *mp.seatZ : -1.0f, " x ", mountScale,
+                    ", mounted collision height ", mp.collisionHeight);
+        cc->setMountPivot(mp);
+    }
+}
+
+uint32_t EntitySpawner::createDisplayInstance(uint32_t displayId, const glm::vec3& renderPos, float renderYaw,
+                                              float scale) {
+    if (!renderer_ || !renderer_->getCharacterRenderer() || !assetManager_) return 0;
+    auto* cr = renderer_->getCharacterRenderer();
+    const std::string modelPath = getModelPathForDisplayId(displayId);
+    if (modelPath.empty()) return 0;
+    uint32_t modelId = 0;
+    if (auto cached = displayIdModelCache_.find(displayId);
+        cached != displayIdModelCache_.end() && cr->getModelData(cached->second)) {
+        modelId = cached->second;
+    } else {
+        // The file parsed whole for another display already (shareModel).
+        auto shared = rendering::CharacterRenderer::sharedModel(modelPath);
+        if (!shared) {
+            auto m2Data = assetManager_->readFile(modelPath);
+            if (m2Data.empty()) return 0;
+            pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
+            if (model.name.empty()) model.name = modelPath;
+            if (!model.hasContent() && !model.hasUnitContent()) return 0;
+            if (model.version >= 264) {
+                auto skinData = assetManager_->readFile(pipeline::skinPathForM2(modelPath));
+                if (!skinData.empty()) pipeline::M2Loader::loadSkin(skinData, model);
+            }
+            if (!model.hasUnitContent()) return 0;
+            pipeline::loadExternalAnimations(*assetManager_, modelPath, m2Data, model);
+            shared = rendering::CharacterRenderer::shareModel(
+                modelPath, std::make_shared<const pipeline::M2Model>(std::move(model)));
+        }
+        modelId = nextCreatureModelId_++;
+        if (!cr->loadModel(std::move(shared), modelId)) return 0;
+        displayIdModelCache_[displayId] = modelId;
+    }
+    // Kept while the player wears it.
+    cr->setModelEvictable(modelId, false);
+    if (!displayIdTexturesApplied_.count(displayId)) {
+        if (auto data = displayDataMap_.find(displayId); data != displayDataMap_.end())
+            applyCreatureDisplayTextures(displayId, modelId, data->second);
+    }
+    const uint32_t instanceId = cr->createInstance(modelId, renderPos, glm::vec3(0.0f, 0.0f, renderYaw),
+                                                   scale * creatureDisplayScale(displayId));
+    if (instanceId == 0) return 0;
+    cr->setInstanceDisplayAlpha(instanceId, displayAlpha(displayId));
+    applyHumanoidInstanceOverrides(instanceId, modelId, displayId);
+    normalizeHumanoidClothingGeosets(instanceId, modelId, displayId);
+    return instanceId;
+}
+
+void EntitySpawner::playBloodSpurt(uint64_t victimGuid, uint64_t attackerGuid, bool crushing,
+                                    uint32_t renderInstanceId) {
+    if (!gameHandler_ || !assetManager_ || !renderer_ || renderInstanceId == 0) return;
+    auto* svs = renderer_->getSpellVisualSystem();
+    if (!svs) return;
+    // CreatureDisplayInfo BloodLevel (column 11), else its CreatureModelData's
+    // BloodID (column 5), else the first UnitBloodLevels row; that row's entry
+    // for violenceLevel names the UnitBlood row.
+    struct Tables {
+        std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> displays;  // display -> {model, level}
+        std::unordered_map<uint32_t, uint32_t> models;                          // model -> level
+        std::unordered_map<uint32_t, std::array<uint32_t, 3>> levels;           // level -> blood per violence
+        uint32_t firstLevel = 0;
+        std::unordered_map<uint32_t, std::array<uint32_t, 4>> bloods;           // blood -> front x2, back x2
+    };
+    static Tables t;
+    static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        if (auto d = assetManager_->loadDBC("CreatureDisplayInfo.dbc"); d && d->isLoaded() && d->getFieldCount() > 11)
+            for (uint32_t i = 0; i < d->getRecordCount(); ++i)
+                t.displays[d->getUInt32(i, 0)] = {d->getUInt32(i, 1), d->getUInt32(i, 11)};
+        if (auto d = assetManager_->loadDBC("CreatureModelData.dbc"); d && d->isLoaded() && d->getFieldCount() > 5)
+            for (uint32_t i = 0; i < d->getRecordCount(); ++i) t.models[d->getUInt32(i, 0)] = d->getUInt32(i, 5);
+        if (auto d = assetManager_->loadDBC("UnitBloodLevels.dbc"); d && d->isLoaded() && d->getFieldCount() >= 4)
+            for (uint32_t i = 0; i < d->getRecordCount(); ++i) {
+                const uint32_t id = d->getUInt32(i, 0);
+                if (i == 0) t.firstLevel = id;
+                t.levels[id] = {d->getUInt32(i, 1), d->getUInt32(i, 2), d->getUInt32(i, 3)};
+            }
+        if (auto d = assetManager_->loadDBC("UnitBlood.dbc"); d && d->isLoaded() && d->getFieldCount() >= 5)
+            for (uint32_t i = 0; i < d->getRecordCount(); ++i)
+                t.bloods[d->getUInt32(i, 0)] = {d->getUInt32(i, 1), d->getUInt32(i, 2), d->getUInt32(i, 3),
+                                                d->getUInt32(i, 4)};
+    }
+    auto victim = gameHandler_->getEntityManager().getEntity(victimGuid);
+    if (!victim || !victim->isUnit()) return;
+    const uint16_t di = game::fieldIndex(game::UF::UNIT_FIELD_DISPLAYID);
+    const uint32_t display = di == 0xFFFF ? 0 : victim->getField(di);
+    uint32_t level = 0;
+    if (const auto it = t.displays.find(display); it != t.displays.end()) {
+        level = it->second.second;
+        if (!t.levels.count(level)) {
+            const auto model = t.models.find(it->second.first);
+            level = model != t.models.end() ? model->second : 0;
+        }
+    }
+    if (!t.levels.count(level)) level = t.firstLevel;
+    const auto row = t.levels.find(level);
+    if (row == t.levels.end()) return;
+    // violenceLevel as the client clamps it.
+    const int violence = std::clamp(game::spell_visual::violenceLevel(addons::storedCVarValue(
+                                        "violenceLevel", std::to_string(game::spell_visual::kViolenceLevelLimit))),
+                                    0, 2);
+    const auto blood = t.bloods.find(row->second[static_cast<size_t>(violence)]);
+    if (blood == t.bloods.end()) return;
+    // ChestBloodFront (15) where the attacker is ahead of the victim's
+    // facing, ChestBloodBack (16) where behind it.
+    int32_t attachment = 15;
+    if (auto attacker = gameHandler_->getEntityManager().getEntity(attackerGuid)) {
+        const glm::vec3 to = core::coords::canonicalToServer(glm::vec3(
+            attacker->getX() - victim->getX(), attacker->getY() - victim->getY(), 0.0f));
+        const float yaw = core::coords::canonicalToServerYaw(victim->getOrientation());
+        if (to.x * std::cos(yaw) + to.y * std::sin(yaw) < 0.0f) attachment = 16;
+    }
+    const size_t slot = (attachment == 15 ? 0u : 2u) + (crushing ? 1u : 0u);
+    svs->playEffectModelOnUnit(blood->second[slot], renderInstanceId, attachment);
 }
 
 bool EntitySpawner::loadRemoteMountModel(uint32_t displayId, uint32_t& modelId,
@@ -1793,27 +2270,34 @@ bool EntitySpawner::loadRemoteMountModel(uint32_t displayId, uint32_t& modelId,
     auto cached = displayIdModelCache_.find(displayId);
     if (cached != displayIdModelCache_.end() && cr->getModelData(cached->second)) {
         modelId = cached->second;
+        cr->setModelEvictable(modelId, false);  // a mount: kept (see above)
     } else {
-        auto m2Data = assetManager_->readFile(modelPath);
-        if (m2Data.empty()) return false;
-        pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
-        if (model.name.empty()) model.name = modelPath;
-        if (model.vertices.empty()) return false;
+        // The file parsed whole for another display already (shareModel).
+        auto shared = rendering::CharacterRenderer::sharedModel(modelPath);
+        if (shared && (!shared->hasContent() || !shared->hasDrawableContent())) return false;
+        if (!shared) {
+            auto m2Data = assetManager_->readFile(modelPath);
+            if (m2Data.empty()) return false;
+            pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
+            if (model.name.empty()) model.name = modelPath;
+            if (!model.hasContent()) return false;
 
-        if (model.version >= 264 && modelPath.size() >= 3) {
-            std::string skinPath = pipeline::skinPathForM2(modelPath);
-            auto skinData = assetManager_->readFile(skinPath);
-            if (!skinData.empty()) pipeline::M2Loader::loadSkin(skinData, model);
+            if (model.version >= 264 && modelPath.size() >= 3) {
+                std::string skinPath = pipeline::skinPathForM2(modelPath);
+                auto skinData = assetManager_->readFile(skinPath);
+                if (!skinData.empty()) pipeline::M2Loader::loadSkin(skinData, model);
+            }
+            if (!model.hasDrawableContent()) return false;
+
+            // Every external .anim, as above: the model is shared with every
+            // display of the file, and a mount does more than stand, run and fly.
+            pipeline::loadExternalAnimations(*assetManager_, modelPath, m2Data, model);
+            shared = rendering::CharacterRenderer::shareModel(
+                modelPath, std::make_shared<const pipeline::M2Model>(std::move(model)));
         }
-        if (!model.isValid()) return false;
-
-        pipeline::loadExternalAnimations(
-            *assetManager_, modelPath, m2Data, model,
-            {rendering::anim::STAND, rendering::anim::WALK, rendering::anim::RUN,
-             rendering::anim::FLY_IDLE, rendering::anim::FLY_FORWARD});
 
         modelId = nextCreatureModelId_++;
-        if (!cr->loadModel(model, modelId)) return false;
+        if (!cr->loadModel(std::move(shared), modelId)) return false;
         displayIdModelCache_[displayId] = modelId;
 
         // CreatureDisplayInfo supplies the replaceable mount skins. Mount model
@@ -1848,6 +2332,16 @@ bool EntitySpawner::loadRemoteMountModel(uint32_t displayId, uint32_t& modelId,
         }
     }
 
+    // The seat the artist placed, attachment 0 ("MountMain"), where the client
+    // hangs the rider; the guess below only for a model that names none.
+    if (const auto* md = cr->getModelData(modelId)) {
+        for (const auto& att : md->attachments) {
+            if (att.id == 0 && att.position.z > 0.1f) {
+                riderHeight = att.position.z;
+                return true;
+            }
+        }
+    }
     if (const auto* md = cr->getModelData(modelId); md && !md->vertices.empty()) {
         float minZ = std::numeric_limits<float>::max();
         float maxZ = -std::numeric_limits<float>::max();
@@ -1867,70 +2361,82 @@ bool EntitySpawner::loadRemoteMountModel(uint32_t displayId, uint32_t& modelId,
 
 void EntitySpawner::processPendingRemotePlayerMounts() {
     if (pendingRemotePlayerMounts_.empty() || !renderer_) return;
-    auto* cr = renderer_->getCharacterRenderer();
-    if (!cr) return;
+    if (!renderer_->getCharacterRenderer()) return;
 
     // Mount model loading can touch disk and upload GPU resources. Process at
-    // most one transition per frame, consistent with the other spawn queues.
-    for (auto it = pendingRemotePlayerMounts_.begin();
-         it != pendingRemotePlayerMounts_.end(); ++it) {
-        const uint64_t guid = it->first;
-        const uint32_t displayId = it->second;
-
-        if (displayId == 0) {
-            removeRemotePlayerMount(guid);
+    // most one transition per frame, consistent with the other spawn queues -
+    // a rider kept out of the world for its mount first (rider_mount_wait).
+    for (const bool heldOnly : {true, false}) {
+        for (auto it = pendingRemotePlayerMounts_.begin();
+             it != pendingRemotePlayerMounts_.end(); ++it) {
+            if (heldOnly && !riderMountWaits_.count(it->first)) continue;
+            if (!applyRemotePlayerMount(it->first, it->second)) continue;  // initial fields can precede rendering
             pendingRemotePlayerMounts_.erase(it);
             return;
         }
-        auto playerIt = playerInstances_.find(guid);
-        if (playerIt == playerInstances_.end()) continue; // initial fields can precede rendering
-
-        auto current = remotePlayerMounts_.find(guid);
-        if (current != remotePlayerMounts_.end() && current->second.displayId == displayId) {
-            pendingRemotePlayerMounts_.erase(it);
-            return;
-        }
-        removeRemotePlayerMount(guid);
-
-        uint32_t modelId = 0;
-        float riderHeight = 0.0f;
-        std::string modelPath;
-        if (!loadRemoteMountModel(displayId, modelId, modelPath, riderHeight)) {
-            LOG_WARNING("Failed to load remote player mount: guid=0x", std::hex, guid,
-                        std::dec, " displayId=", displayId);
-            pendingRemotePlayerMounts_.erase(it);
-            return;
-        }
-
-        glm::vec3 pos(0.0f);
-        cr->getInstancePosition(playerIt->second, pos);
-        uint32_t mountInstance = cr->createInstance(modelId, pos, glm::vec3(0.0f), 1.0f);
-        if (mountInstance != 0) {
-            cr->setInstanceCreatureMaterialRules(mountInstance, true);
-            const bool moving = gameHandler_ && [&] {
-                auto entity = gameHandler_->getEntityManager().getEntity(guid);
-                return entity && entity->isActivelyMoving();
-            }();
-            const bool flying = creatureFlyingState_.count(guid) > 0;
-            const bool walking = creatureWalkingState_.count(guid) > 0;
-            uint32_t mountAnim = moving
-                ? (flying ? rendering::anim::FLY_FORWARD
-                          : (walking ? rendering::anim::WALK : rendering::anim::RUN))
-                : (flying ? rendering::anim::FLY_IDLE : rendering::anim::STAND);
-            if (!cr->hasAnimation(mountInstance, mountAnim)) {
-                mountAnim = moving ? rendering::anim::RUN : rendering::anim::STAND;
-            }
-            cr->playAnimation(mountInstance, mountAnim, true);
-            cr->playAnimation(playerIt->second, rendering::anim::MOUNT, true);
-            remotePlayerMounts_[guid] = {.displayId = displayId, .modelId = modelId,
-                                         .instanceId = mountInstance, .riderHeight = riderHeight};
-            LOG_INFO("Remote player mounted: guid=0x", std::hex, guid, std::dec,
-                     " displayId=", displayId, " riderHeight=", riderHeight,
-                     " model=", modelPath);
-        }
-        pendingRemotePlayerMounts_.erase(it);
-        return;
     }
+}
+
+bool EntitySpawner::applyRemotePlayerMount(uint64_t guid, uint32_t displayId) {
+    auto* cr = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    if (!cr) return true;
+    if (displayId == 0) {
+        // Its mount let go: the sound first.
+        if (remotePlayerMounts_.count(guid) != 0) playDismountSound(guid, false);
+        removeRemotePlayerMount(guid);
+        return true;
+    }
+    // A player's or a creature's: the client mounts every unit the same way.
+    uint32_t riderInstance = 0;
+    if (auto playerIt = playerInstances_.find(guid); playerIt != playerInstances_.end()) {
+        riderInstance = playerIt->second;
+    } else if (auto creatureIt = creatureInstances_.find(guid); creatureIt != creatureInstances_.end()) {
+        riderInstance = creatureIt->second;
+    }
+    if (riderInstance == 0) return false;
+
+    auto current = remotePlayerMounts_.find(guid);
+    if (current != remotePlayerMounts_.end() && current->second.displayId == displayId) return true;
+
+    // The new mount's model first: the old one stays under the rider until
+    // it is there (rider_mount_wait), and where it cannot be, too.
+    uint32_t modelId = 0;
+    float riderHeight = 0.0f;
+    std::string modelPath;
+    if (!loadRemoteMountModel(displayId, modelId, modelPath, riderHeight)) {
+        LOG_WARNING("Failed to load remote player mount: guid=0x", std::hex, guid,
+                    std::dec, " displayId=", displayId);
+        return true;
+    }
+    // Another mount for one it rides: the old one let go, with its sound.
+    if (current != remotePlayerMounts_.end()) playDismountSound(guid, false);
+    removeRemotePlayerMount(guid);
+    glm::vec3 pos(0.0f);
+    cr->getInstancePosition(riderInstance, pos);
+    // The unit's size times the mount display's; the rider keeps its own.
+    float unitScale = 1.0f;
+    if (auto it = creatureAppliedScale_.find(guid); it != creatureAppliedScale_.end()) unitScale = it->second;
+    const float mountScale =
+        rendering::mount_seat::mountModelScale(unitScale, creatureDisplayScale(displayId));
+    const float seatZ = riderHeight;
+    riderHeight = rendering::mount_seat::seatHeight(seatZ, mountScale);
+    uint32_t mountInstance = cr->createInstance(modelId, pos, glm::vec3(0.0f), mountScale);
+    if (mountInstance != 0) {
+        // What it plays is asked as the sync puts it under its rider
+        // (CharacterRenderer::setRiderMount).
+        cr->playAnimation(mountInstance, rendering::anim::STAND, true);
+        cr->playAnimation(riderInstance, riderPose(guid, riderInstance), true);
+        spawnMountParticleTwin(displayId, modelId, mountInstance);
+        remotePlayerMounts_[guid] = {.displayId = displayId, .modelId = modelId,
+                                     .instanceId = mountInstance, .riderHeight = riderHeight,
+                                     .seatZ = seatZ, .scale = mountScale};
+        // Its own mount drawn now: a mount transition's ends.
+        if (auto* svs = renderer_->getSpellVisualSystem()) svs->onUnitMounted(guid);
+        LOG_INFO("Unit mounted: guid=0x", std::hex, guid, std::dec,
+                 " displayId=", displayId, " riderHeight=", riderHeight,
+                 " model=", modelPath);
+    }
+    return true;
 }
 
 void EntitySpawner::erasePendingGuidIfUnqueued(uint64_t guid) {
@@ -1957,6 +2463,9 @@ void EntitySpawner::despawnCreature(uint64_t guid) {
     creatureSpawnRetryWindowsUsed_.erase(guid);
     creaturePermanentFailureGuids_.erase(guid);
     deadCreatureGuids_.erase(guid);
+    pendingRemotePlayerMounts_.erase(guid);
+    riderMountWaits_.erase(guid);
+    removeRemotePlayerMount(guid);
 
     auto it = creatureInstances_.find(guid);
     if (it == creatureInstances_.end()) return;
@@ -1964,71 +2473,67 @@ void EntitySpawner::despawnCreature(uint64_t guid) {
     if (renderer_ && renderer_->getCharacterRenderer()) {
         renderer_->getCharacterRenderer()->removeInstance(it->second);
     }
+    npcHeadItems_.erase(it->second);
 
     creatureInstances_.erase(it);
+    creatureAppliedScale_.erase(guid);
+    removeCreatureParticleTwin(guid);
     creatureModelIds_.erase(guid);
     creatureDisplayIds_.erase(guid);
     creatureRenderPosCache_.erase(guid);
-    creatureWeaponsAttached_.erase(guid);
-    creatureWeaponAttachAttempts_.erase(guid);
+    unitGroundNormals_.erase(guid);
+    unitWeaponsShown_.erase(guid);
     creatureWasMoving_.erase(guid);
+    unitBodies_.erase(guid);
     creatureWasSwimming_.erase(guid);
     creatureWasFlying_.erase(guid);
     creatureWasWalking_.erase(guid);
     creatureSwimmingState_.erase(guid);
     creatureWalkingState_.erase(guid);
     creatureFlyingState_.erase(guid);
-    creatureWasStealthed_.erase(guid);
 
     LOG_DEBUG("Despawned creature: guid=0x", std::hex, guid, std::dec);
 }
 
+
 namespace {
 
-// Game object types whose pose is server state rather than a looping idle: they
-// hold one frame until the server says otherwise (a door stands open or shut, a
-// chest sits closed until it is opened), so playing their sequence on a loop
-// would animate them open over and over. Every other type plays its idle
-// continuously, which is what retail does - fishing pools circle their fish,
-// braziers gutter, banners wave.
-bool gameObjectPoseIsStateDriven(uint32_t goType) {
-    switch (goType) {
-        case 0:   // DOOR
-        case 1:   // BUTTON
-        case 3:   // CHEST
-        case 6:   // TRAP
-        case 10:  // GOOBER
-        case 33:  // DESTRUCTIBLE_BUILDING
-        case 35:  // TRAPDOOR
-            return true;
-        default:
-            return false;
-    }
+// The 3.3.5a client's game object animation, from its game object state
+// handlers. It applies to every type alike.
+//
+// Internal states, indexing the animation table.
+enum GoAnimState : uint8_t {
+    kGoSpawn = 0, kGoClosed = 1, kGoOpen = 2, kGoOpened = 3,
+    kGoClose = 4, kGoDestroy = 5, kGoDestroyed = 6, kGoRebuild = 7,
+};
+
+static_assert(game::go_interaction::stateForChange(0, 1) == kGoClose &&
+              game::go_interaction::stateForChange(1, 0) == kGoOpen);
+
+// A transition that reverses one still playing - Open and Close, Destroy and
+// Rebuild - is to start where that one got to, read before the new one replaces
+// it. Only while GAMEOBJECT_DYNAMIC's high half holds no progress of the
+// server's (0xffff), which wowee does not read.
+std::optional<uint16_t> goReversalProgress(const rendering::M2Renderer& m2, uint32_t instanceId,
+                                           uint8_t from, uint8_t to) {
+    if (!game::go_interaction::reversesTransition(from, to)) return std::nullopt;
+    const auto playback = m2.getInstanceAnimPlayback(instanceId);
+    if (!playback) return std::nullopt;
+    // Counted from the start, also where it plays backwards.
+    const float played = playback->speed < 0.0f ? playback->durationMs - playback->timeMs : playback->timeMs;
+    return game::go_interaction::reversedStartProgress(played, playback->durationMs, playback->speed);
+}
+
+// The new sequence started at that progress of its own length.
+void startGoAnimationPartWay(rendering::M2Renderer& m2, uint32_t instanceId, std::optional<uint16_t> progress) {
+    const auto playback = progress ? m2.getInstanceAnimPlayback(instanceId) : std::nullopt;
+    if (!playback) return;
+    const auto duration = static_cast<uint32_t>(std::max(playback->durationMs, 0.0f));
+    const auto at = static_cast<float>(game::go_interaction::progressStartTime(*progress, duration));
+    m2.setInstanceAnimTime(instanceId, playback->speed < 0.0f ? playback->durationMs - at : at);
 }
 
 } // namespace
-
-void EntitySpawner::applyGameObjectAnimationPolicy(uint64_t guid, uint32_t entry,
-                                                   uint32_t instanceId) {
-    auto* m2Renderer = renderer_ ? renderer_->getM2Renderer() : nullptr;
-    if (!m2Renderer) return;
-
-    const game::GameObjectQueryResponseData* info =
-        (gameHandler_ && entry != 0) ? gameHandler_->getCachedGameObjectInfo(entry) : nullptr;
-    if (!info) {
-        // The type has not arrived yet. Freeze for now - a door caught mid-swing
-        // is worse than a pool of still fish - and revisit in
-        // onGameObjectInfoReceived once the query response lands.
-        m2Renderer->setInstanceAnimationFrozen(instanceId, true);
-        if (entry != 0) gameObjectPendingAnimPolicy_[entry].push_back(instanceId);
-        return;
-    }
-
-    const bool freeze = gameObjectPoseIsStateDriven(info->type);
-    m2Renderer->setInstanceAnimationFrozen(instanceId, freeze);
-    LOG_DEBUG("GO animation policy: guid=0x", std::hex, guid, std::dec,
-              " entry=", entry, " type=", info->type, " frozen=", freeze);
-}
 
 void EntitySpawner::applyGameObjectState(uint64_t guid, uint8_t goState) {
     auto it = gameObjectInstances_.find(guid);
@@ -2038,18 +2543,33 @@ void EntitySpawner::applyGameObjectState(uint64_t guid, uint8_t goState) {
         gameObjectPendingState_[guid] = goState;
         return;
     }
+    // The same field carries the art kit; a change re-dresses the model, and an
+    // unchanged one costs a compare.
+    applyGameObjectArtKit(guid);
     // A WMO has no animation sequences to hold a pose with.
     if (it->second.isWmo) return;
     auto* m2 = renderer_ ? renderer_->getM2Renderer() : nullptr;
     if (!m2) return;
 
     const uint32_t instanceId = it->second.instanceId;
-    // Canonical GOState: 0 ACTIVE (open), 1 READY (closed), 2 ACTIVE_ALTERNATIVE
-    // (destroyed). The animation ids are the game's own: OPEN, CLOSE, DESTROY.
-    const uint32_t anim = goState == 0 ? 148u : (goState == 2 ? 149u : 146u);
-    // Straight to the end when the state arrived before the model: the swing
-    // belongs to the moment a door opens, not to the moment it is first seen.
-    const bool skipToEnd = gameObjectPendingState_.erase(guid) > 0;
+    gameObjectPendingState_.erase(guid);
+    // Ships, zeppelins and lifts move by the transport system's clock, and
+    // the client drives them from their own type classes rather than this.
+    if (gameHandler_ && gameHandler_->isTransportGuid(guid)) return;
+
+    // The first state an object is seen in is taken as a change from that
+    // state to itself, which lands on its resting pose (CLOSED, OPENED,
+    // DESTROYED) - what the client does once a spawn animation ends. On a
+    // model load the client instead starts an open object's OPEN transition
+    // part-way, at a progress value the server sends in GAMEOBJECT_DYNAMIC;
+    // that is not read here, and the end of the transition is where it goes.
+    auto prevIt = gameObjectServerState_.find(guid);
+    // The same state said again is nothing.
+    const bool first = prevIt == gameObjectServerState_.end();
+    if (!first && prevIt->second == goState) return;
+    const uint8_t from = first ? goState : prevIt->second;
+    gameObjectServerState_[guid] = goState;
+    const auto state = static_cast<GoAnimState>(game::go_interaction::stateForChange(from, goState));
 
     // Whether an open pose should also stop blocking.
     //
@@ -2060,20 +2580,22 @@ void EntitySpawner::applyGameObjectState(uint64_t guid, uint8_t goState) {
     // them blocked by UNDEADELEVATORDOOR with nothing else in the way. Only
     // for the types that are actually a way through - a chest with its lid up
     // is still a chest to walk into.
-    uint32_t goType = 0xFFFFFFFFu;
+    //
+    // By its own field's type, not the template's: the template is not there
+    // the first time an entry is met, and the state said again is nothing, so
+    // the open doors of an instance stayed shut for the whole first visit.
+    // And by the state it plays: one that closes is in the way as that has
+    // played (enterGameObjectAnimState), not from its first frame.
+    uint32_t goType = game::kGameObjectTypeUnknown;
     if (gameHandler_) {
-        if (auto entity = gameHandler_->getEntityManager().getEntity(guid)) {
-            if (entity->getType() == game::ObjectType::GAMEOBJECT) {
-                const uint32_t entry =
-                    std::static_pointer_cast<game::GameObject>(entity)->getEntry();
-                if (const auto* info = gameHandler_->getCachedGameObjectInfo(entry)) {
-                    goType = info->type;
-                }
-            }
+        if (auto entity = gameHandler_->getEntityManager().getEntity(guid);
+            entity && entity->getType() == game::ObjectType::GAMEOBJECT) {
+            const uint32_t entry = std::static_pointer_cast<game::GameObject>(entity)->getEntry();
+            goType = game::gameObjectTypeOf(*entity, gameHandler_->getCachedGameObjectInfo(entry));
         }
     }
-    if (goType == 0u || goType == 35u) {   // DOOR, TRAPDOOR
-        m2->setSkipCollision(instanceId, goState == 0);
+    if (const auto collides = game::stateCollides(goType, goState, state)) {
+        m2->setSkipCollision(instanceId, !*collides);
         // Said for the first few, because a door that never opens and a door
         // the server never tells us to open look identical from in front of
         // it. A lift door is meant to cycle at each level; if these lines
@@ -2084,69 +2606,354 @@ void EntitySpawner::applyGameObjectState(uint64_t guid, uint8_t goState) {
             ++saidDoor;
             LOG_WARNING("Door state: guid=0x", std::hex, guid, std::dec,
                         " type=", goType, " state=", static_cast<int>(goState),
-                        (goState == 0 ? " (open)" : " (shut)"));
+                        (*collides ? " (shut)" : " (open)"));
         }
     }
 
-    if (m2->hasAnimation(instanceId, anim)) {
-        m2->setInstanceAnimationHeld(instanceId, anim, skipToEnd);
-        return;
-    }
-    // No OPEN or CLOSE sequence of its own, but one animation that is the
-    // opening: Undercity's lift doors are one bone and one sequence, id 0,
-    // 3333ms. Held at its end the door stands open. Simply letting it run -
-    // which is what this did - swung it open and shut on a loop forever,
-    // and freezing it put it back to shut, so the door never opened at all.
-    if (goState == 0) {
+    const auto animStateIt = gameObjectAnimState_.find(guid);
+    const auto progress = animStateIt != gameObjectAnimState_.end()
+        ? goReversalProgress(*m2, instanceId, animStateIt->second, state) : std::nullopt;
+    gameObjectAnimState_[guid] = state;
+    gameObjectCustomAnimEnd_.erase(guid);
+    gameObjectTransitionEnd_.erase(guid);
+
+    const auto has = [&](uint32_t anim) { return m2->hasAnimation(instanceId, anim); };
+    const uint32_t anim = game::go_interaction::stateAnimation(state, has).anim;
+
+    // Kept from before, and not the client's rule: Undercity's lift doors are
+    // one bone and one sequence, id 0, 3333ms, and that sequence is the
+    // opening. Held at its end the door stands open; letting it loop swung it
+    // open and shut forever, and its first frame is shut.
+    if (goState == 0 && !has(anim)) {
         if (const auto only = m2->soleSequenceId(instanceId)) {
-            m2->setInstanceAnimationHeld(instanceId, *only, skipToEnd);
+            m2->setInstanceAnimationHeld(instanceId, *only, first);
             return;
         }
     }
-    // The closed pose is the bind pose.
-    m2->setInstanceAnimationFrozen(instanceId, goState != 0);
+
+    playGameObjectState(*m2, instanceId, state);
+    startGoAnimationPartWay(*m2, instanceId, progress);
+    noteGameObjectTransitionEnd(guid, instanceId, state, anim);
+}
+
+void EntitySpawner::applyGameObjectInteraction(uint64_t guid, bool open) {
+    namespace gi = game::go_interaction;
+    auto it = gameObjectInstances_.find(guid);
+    const bool modelLoading = it == gameObjectInstances_.end();
+    if ((!modelLoading && it->second.isWmo) || !gameHandler_) return;
+    auto* m2 = renderer_ ? renderer_->getM2Renderer() : nullptr;
+    if (!m2) return;
+    auto entity = gameHandler_->getEntityManager().getEntity(guid);
+    if (!entity || entity->getType() != game::ObjectType::GAMEOBJECT) return;
+    const uint32_t entry = std::static_pointer_cast<game::GameObject>(entity)->getEntry();
+    const auto* info = gameHandler_->getCachedGameObjectInfo(entry);
+    const uint32_t goType = game::gameObjectTypeOf(*entity, info);
+    if (goType == game::kGameObjectTypeUnknown) return;
+    // The template's data fields, none while it is not cached (+0x1a4).
+    const uint32_t* data = info && info->hasData ? info->data : nullptr;
+
+    if (modelLoading) {
+        // The client ask for the model before anything. A custom animation is
+        // noted for it and played as it arrives. Type 9's Open and Close note
+        // their state, but the model's arrival enters the server state's pose
+        // over it, so nothing is kept.
+        if (open) {
+            const gi::Step step = gi::onOpen(goType, data);
+            if (step.action == gi::Action::PlayCustom) gameObjectPendingCustomAnim_[guid] = step.state;
+        }
+        return;
+    }
+
+    const uint32_t instanceId = it->second.instanceId;
+    const auto has = [&](uint32_t anim) { return m2->hasAnimation(instanceId, anim); };
+    auto curIt = gameObjectAnimState_.find(guid);
+    const uint8_t current = curIt != gameObjectAnimState_.end() ? curIt->second : static_cast<uint8_t>(kGoClosed);
+
+    const gi::Step step = open ? gi::onOpen(goType, data) : gi::onClose(goType, data, current);
+    switch (step.action) {
+        case gi::Action::None:
+            return;
+        case gi::Action::Enter:
+            break;
+        case gi::Action::EnterIfModelHas:
+        case gi::Action::PlayCustom:
+            // The state's own animation, from the state table.
+            if (step.state >= std::size(gi::kStateAnimation) || !has(gi::kStateAnimation[step.state])) return;
+            break;
+        case gi::Action::EnterUnlessShowingOpen: {
+            // Open, or AnimationData's fallback for it, against what the model
+            // shows now.
+            if (m2->currentAnimationId(instanceId) == m2->shownAnimationId(instanceId, rendering::anim::OPEN)) return;
+            break;
+        }
+    }
+    enterGameObjectAnimState(guid, instanceId, step.state);
+}
+
+void EntitySpawner::playGameObjectCustomAnim(uint64_t guid, uint8_t state) {
+    namespace gi = game::go_interaction;
+    if (!gameHandler_) return;
+    auto entity = gameHandler_->getEntityManager().getEntity(guid);
+    if (!entity || entity->getType() != game::ObjectType::GAMEOBJECT) return;
+    auto it = gameObjectInstances_.find(guid);
+    if (it == gameObjectInstances_.end()) {
+        // The model still loading, it is noted (+0x208), whatever the type, for
+        // the load to play.
+        gameObjectPendingCustomAnim_[guid] = state;
+        return;
+    }
+    gameObjectPendingCustomAnim_.erase(guid);   // +0x208 = 0
+    auto* m2 = renderer_ ? renderer_->getM2Renderer() : nullptr;
+    if (it->second.isWmo || !m2) return;
+    // Slot 0x4c: the state's animation for most types - if the model has the
+    // state's animation - and nothing for the rest.
+    const uint16_t bytes1 = game::fieldIndex(game::UF::GAMEOBJECT_BYTES_1);
+    if (bytes1 == 0xFFFF) return;
+    const uint32_t goType = (entity->getField(bytes1) >> 8) & 0xFFu;
+    if (!gi::playsCustomAnimation(goType)) return;
+    const uint32_t instanceId = it->second.instanceId;
+    if (state >= std::size(gi::kStateAnimation) || !m2->hasAnimation(instanceId, gi::kStateAnimation[state])) return;
+    enterGameObjectAnimState(guid, instanceId, state);
+}
+
+void EntitySpawner::enterGameObjectAnimState(uint64_t guid, uint32_t instanceId, uint8_t state) {
+    namespace gi = game::go_interaction;
+    auto* m2 = renderer_ ? renderer_->getM2Renderer() : nullptr;
+    if (!m2) return;
+    // A state it is already in is not entered again.
+    auto curIt = gameObjectAnimState_.find(guid);
+    if (curIt != gameObjectAnimState_.end() && curIt->second == state) return;
+    const auto progress = curIt != gameObjectAnimState_.end()
+        ? goReversalProgress(*m2, instanceId, curIt->second, state) : std::nullopt;
+    gameObjectAnimState_[guid] = state;
+    gameObjectCustomAnimEnd_.erase(guid);
+    gameObjectTransitionEnd_.erase(guid);
+    // A door's entry has it collide only in Closed (+0x20c).
+    if (gameHandler_) {
+        const uint16_t bytes1 = game::fieldIndex(game::UF::GAMEOBJECT_BYTES_1);
+        auto entity = gameHandler_->getEntityManager().getEntity(guid);
+        if (entity && bytes1 != 0xFFFF) {
+            const uint32_t goType = (entity->getField(bytes1) >> 8) & 0xFFu;
+            if (const auto collides = gi::collidesAfterEntering(goType, state))
+                m2->setSkipCollision(instanceId, !*collides);
+        }
+    }
+
+    if (state >= gi::kStateCustom0) {
+        const uint32_t anim = gi::kStateAnimation[state];
+        if (state == gi::kStateDespawn) {
+            // Started as any state is, and nothing ends it: the model goes on
+            // as the M2 plays a sequence on - held at its end with flag 0x1,
+            // round again otherwise.
+            if (m2->sequencePlaysOnce(instanceId, anim)) {
+                m2->setInstanceAnimationHeld(instanceId, anim, false);
+            } else {
+                m2->setInstanceAnimation(instanceId, anim, true);
+            }
+        } else {
+            // A custom animation plays once, and the object then takes its
+            // server state's pose again (states 8..0xb).
+            m2->setInstanceAnimation(instanceId, anim, false);
+        }
+        const auto ms = static_cast<int64_t>(m2->getInstanceAnimDuration(instanceId));
+        gameObjectCustomAnimEnd_[guid] =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max<int64_t>(ms, 0));
+        return;
+    }
+    playGameObjectState(*m2, instanceId, state);
+    startGoAnimationPartWay(*m2, instanceId, progress);
+    const auto has = [&](uint32_t anim) { return m2->hasAnimation(instanceId, anim); };
+    noteGameObjectTransitionEnd(guid, instanceId, state, gi::stateAnimation(state, has).anim);
+}
+
+void EntitySpawner::applyPendingGameObjectCustomAnim(uint64_t guid) {
+    auto pending = gameObjectPendingCustomAnim_.find(guid);
+    if (pending == gameObjectPendingCustomAnim_.end()) return;
+    const uint8_t state = pending->second;
+    gameObjectPendingCustomAnim_.erase(pending);
+    auto it = gameObjectInstances_.find(guid);
+    auto* m2 = renderer_ ? renderer_->getM2Renderer() : nullptr;
+    if (it == gameObjectInstances_.end() || it->second.isWmo || !m2) return;
+    // After the server state's pose, the noted animation by slot 0x4c - if the
+    // type's slot plays one and the model has it.
+    auto entity = gameHandler_ ? gameHandler_->getEntityManager().getEntity(guid) : nullptr;
+    const uint16_t bytes1 = game::fieldIndex(game::UF::GAMEOBJECT_BYTES_1);
+    if (!entity || bytes1 == 0xFFFF) return;
+    namespace gi = game::go_interaction;
+    if (!gi::playsCustomAnimation((entity->getField(bytes1) >> 8) & 0xFFu)) return;
+    if (state >= std::size(gi::kStateAnimation) || !m2->hasAnimation(it->second.instanceId, gi::kStateAnimation[state]))
+        return;
+    enterGameObjectAnimState(guid, it->second.instanceId, state);
+}
+
+void EntitySpawner::updateGameObjectCustomAnims() {
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<uint64_t> ended;
+    // A transition that has played leads to its pose.
+    for (const auto& [guid, end] : gameObjectTransitionEnd_) {
+        if (now >= end) ended.push_back(guid);
+    }
+    for (uint64_t guid : ended) {
+        gameObjectTransitionEnd_.erase(guid);
+        const auto inst = gameObjectInstances_.find(guid);
+        const auto state = gameObjectAnimState_.find(guid);
+        if (inst == gameObjectInstances_.end() || inst->second.isWmo || state == gameObjectAnimState_.end()) continue;
+        if (const auto next = game::go_interaction::stateAfter(state->second))
+            enterGameObjectAnimState(guid, inst->second.instanceId, *next);
+    }
+    ended.clear();
+    for (const auto& [guid, end] : gameObjectCustomAnimEnd_) {
+        if (now >= end) ended.push_back(guid);
+    }
+    for (uint64_t guid : ended) {
+        gameObjectCustomAnimEnd_.erase(guid);
+        // Not with +0xbc 0x100000 - it was taken away, and goes as the hold the
+        // animation had is let go.
+        if (gameObjectDestroyPending_.count(guid)) {
+            despawnGameObject(guid, "server destroy or out-of-range (after its animation)");
+            continue;
+        }
+        // Despawn has no case there: the model is left as it is.
+        auto anim = gameObjectAnimState_.find(guid);
+        if (anim == gameObjectAnimState_.end() ||
+            !game::go_interaction::customAnimEndRestoresPose(anim->second)) {
+            continue;
+        }
+        // From the server's state to itself: its resting pose.
+        if (auto st = gameObjectServerState_.find(guid); st != gameObjectServerState_.end()) {
+            const uint8_t state = st->second;
+            gameObjectServerState_.erase(st);
+            applyGameObjectState(guid, state);
+        }
+    }
+}
+
+bool EntitySpawner::gameObjectAnimationHolds(uint64_t guid) const {
+    auto it = gameObjectInstances_.find(guid);
+    auto st = gameObjectAnimState_.find(guid);
+    if (it == gameObjectInstances_.end() || it->second.isWmo || st == gameObjectAnimState_.end()) return false;
+    const uint8_t state = st->second;
+    if (!game::go_interaction::stateHoldsObject(state)) return false;
+    if (state >= game::go_interaction::kStateCustom0) {
+        auto end = gameObjectCustomAnimEnd_.find(guid);
+        return end != gameObjectCustomAnimEnd_.end() && std::chrono::steady_clock::now() < end->second;
+    }
+    // A transition holds until it has played (+0x18).
+    auto end = gameObjectTransitionEnd_.find(guid);
+    return end != gameObjectTransitionEnd_.end() && std::chrono::steady_clock::now() < end->second;
+}
+
+void EntitySpawner::noteGameObjectTransitionEnd(uint64_t guid, uint32_t instanceId, uint8_t state,
+                                                uint32_t anim) {
+    gameObjectTransitionEnd_.erase(guid);
+    if (!game::go_interaction::stateAfter(state)) return;
+    auto* m2 = renderer_ ? renderer_->getM2Renderer() : nullptr;
+    if (!m2) return;
+    // What is left of the sequence from where it starts, at its speed; a speed
+    // of 0 ends it at once.
+    float ms = 0.0f;
+    if (m2->hasAnimation(instanceId, m2->shownAnimationId(instanceId, anim))) {
+        if (const auto playback = m2->getInstanceAnimPlayback(instanceId))
+            ms = sequenceLeftMs(playback->timeMs, playback->durationMs, playback->speed);
+    }
+    gameObjectTransitionEnd_[guid] =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<int64_t>(ms));
+}
+
+void EntitySpawner::destroyGameObject(uint64_t guid) {
+    if (gameObjectAnimationHolds(guid)) {
+        gameObjectDestroyPending_.insert(guid);
+        return;
+    }
+    despawnGameObject(guid, "server destroy or out-of-range");
+}
+
+void EntitySpawner::updateGameObjectDestroyPending() {
+    if (gameObjectDestroyPending_.empty()) return;
+    std::vector<uint64_t> done;
+    for (uint64_t guid : gameObjectDestroyPending_) {
+        if (!gameObjectAnimationHolds(guid)) done.push_back(guid);
+    }
+    for (uint64_t guid : done) despawnGameObject(guid, "server destroy or out-of-range (after its animation)");
 }
 
 void EntitySpawner::onGameObjectInfoReceived(uint32_t entry) {
-    auto it = gameObjectPendingAnimPolicy_.find(entry);
-    if (it == gameObjectPendingAnimPolicy_.end()) return;
-    auto* m2Renderer = renderer_ ? renderer_->getM2Renderer() : nullptr;
-    const game::GameObjectQueryResponseData* info =
-        (gameHandler_ && m2Renderer) ? gameHandler_->getCachedGameObjectInfo(entry) : nullptr;
-    if (info && !gameObjectPoseIsStateDriven(info->type)) {
-        for (uint32_t instanceId : it->second) {
-            // No-op for instances that despawned while the query was in flight.
-            m2Renderer->setInstanceAnimationFrozen(instanceId, false);
-        }
-        LOG_DEBUG("GO animation policy resolved: entry=", entry,
-                  " type=", info->type, " unfroze ", it->second.size(), " instance(s)");
+    // A template arriving can make a spawned type-31 object one to hide.
+    difficultyObjectsDirty_ = true;
+    // The client animates game objects by their state (see
+    // applyGameObjectState) and, as the interaction object, by their type
+    // (applyGameObjectInteraction, which asks for the template then); the
+    // template arriving does not change that. A destructible building drawn
+    // before it came is drawn again in its state's look.
+    if (!gameHandler_) return;
+    const auto* info = gameHandler_->getCachedGameObjectInfo(entry);
+    if (!info || info->type != 33) return;
+    std::vector<uint64_t> redo;
+    for (const auto& [guid, inst] : gameObjectInstances_) {
+        if (destructibleStates_.count(guid)) continue;
+        auto e = gameHandler_->getEntityManager().getEntity(guid);
+        if (e && e->getType() == game::ObjectType::GAMEOBJECT &&
+            static_cast<const game::GameObject&>(*e).getEntry() == entry)
+            redo.push_back(guid);
     }
-    gameObjectPendingAnimPolicy_.erase(it);
+    for (uint64_t guid : redo) {
+        auto e = gameHandler_->getEntityManager().getEntity(guid);
+        const auto& go = static_cast<const game::GameObject&>(*e);
+        const float scale = gameObjectInstances_[guid].scale;
+        despawnGameObject(guid);
+        queueGameObjectSpawn(guid, entry, go.getDisplayId(), go.getX(), go.getY(), go.getZ(), go.getOrientation(),
+                             scale);
+    }
 }
 
-void EntitySpawner::despawnGameObject(uint64_t guid) {
+void EntitySpawner::despawnGameObject(uint64_t guid, const char* serverRemovalReason) {
+    if (serverRemovalReason) {
+        gameObjectSpawnRecords_.erase(guid);
+        difficultyHeldGameObjects_.erase(guid);
+    }
+    gameObjectPendingCustomAnim_.erase(guid);
+    gameObjectDestroyPending_.erase(guid);
     pendingTransportDoodadBatches_.erase(
         std::remove_if(pendingTransportDoodadBatches_.begin(), pendingTransportDoodadBatches_.end(),
                        [guid](const PendingTransportDoodadBatch& b) { return b.guid == guid; }),
         pendingTransportDoodadBatches_.end());
 
-    auto it = gameObjectInstances_.find(guid);
-    if (it == gameObjectInstances_.end()) return;
+    clearGameObjectArtKit(guid);
+    clearDestructible(guid);
 
-    if (gameHandler_ && gameHandler_->isTransportGuid(guid)) {
-        if (auto* transportManager = gameHandler_->getTransportManager()) {
-            if (auto* transport = transportManager->getTransport(guid)) {
-                const bool isDeeprunTram =
-                    game::TransportManager::isDeeprunTramTransport(*transport);
-                if (transport->isM2 && isDeeprunTram && game::isPreWotlk()) {
-                    LOG_DEBUG("Keeping Deeprun tram render instance through server despawn: guid=0x",
-                                std::hex, guid, std::dec,
-                                " entry=", transport->entry,
-                                " displayId=", transport->displayId,
-                                " pathId=", transport->pathId,
-                                " instanceId=", it->second.instanceId);
-                    return;
-                }
+    auto* transportManager = gameHandler_ ? gameHandler_->getTransportManager() : nullptr;
+    // Taken away by the server: a registration still waiting for its model
+    // goes too, and so does the transport, whether or not a model was ever
+    // drawn for it - the server's word is all that removes one. Asked first,
+    // before the model, so a transport whose model never spawned is not left
+    // moving with nothing to say it was taken.
+    if (serverRemovalReason) {
+        pendingTransportRegistrations_.erase(
+            std::remove_if(pendingTransportRegistrations_.begin(), pendingTransportRegistrations_.end(),
+                           [guid](const PendingTransportRegistration& r) { return r.guid == guid; }),
+            pendingTransportRegistrations_.end());
+        pendingTransportMoves_.erase(guid);
+    }
+    auto it = gameObjectInstances_.find(guid);
+    if (it == gameObjectInstances_.end()) {
+        if (serverRemovalReason && transportManager) transportManager->removeTransport(guid, serverRemovalReason);
+        return;
+    }
+
+    // A pre-WotLK server's despawn of a Deeprun tram car is not believed: its
+    // visibility is judged from the car's static spawn point, not where the
+    // car is. Only the server's despawn - a model the client drops for itself
+    // is dropped.
+    if (serverRemovalReason && transportManager && gameHandler_ && gameHandler_->isTransportGuid(guid)) {
+        if (auto* transport = transportManager->getTransport(guid)) {
+            const bool isDeeprunTram =
+                game::TransportManager::isDeeprunTramTransport(*transport);
+            if (transport->isM2 && isDeeprunTram && game::isPreWotlk()) {
+                LOG_INFO("TRANSPORT KEEP guid=0x", std::hex, guid, std::dec,
+                         " entry=", transport->entry,
+                         " reason=pre-WotLK Deeprun tram despawn (", serverRemovalReason, ") ignored",
+                         " instance=", it->second.instanceId);
+                return;
             }
         }
     }
@@ -2163,7 +2970,23 @@ void EntitySpawner::despawnGameObject(uint64_t guid) {
         }
     }
 
+    // A transport the server took goes with its hull: the manager would move
+    // what is left of it - its machinery, its passengers' frame - along a
+    // route it is no longer on. One whose model the client dropped for itself
+    // stays, unbound, moving on the server's clock until a model is spawned
+    // for it again (processPendingTransportRegistrations rebinds it).
+    if (transportManager && transportManager->getTransport(guid)) {
+        if (serverRemovalReason) {
+            transportManager->removeTransport(guid, serverRemovalReason);
+        } else {
+            transportManager->unbindRenderInstance(guid, "client dropped the model (despawnGameObject without a server removal)");
+        }
+    }
     gameObjectInstances_.erase(it);
+    gameObjectServerState_.erase(guid);
+    gameObjectAnimState_.erase(guid);
+    gameObjectCustomAnimEnd_.erase(guid);
+    gameObjectTransitionEnd_.erase(guid);
 
     LOG_DEBUG("Despawned gameobject: guid=0x", std::hex, guid, std::dec);
 }

@@ -9,7 +9,9 @@
 // hand for the ray test - rather than by calling the functions a second way.
 #include <catch_amalgamated.hpp>
 
+#include <array>
 #include <cmath>
+#include <vector>
 #include <limits>
 
 #include <glm/glm.hpp>
@@ -17,6 +19,7 @@
 #include "rendering/collision_geometry.hpp"
 
 using wowee::rendering::CollisionFocus;
+using wowee::rendering::holdCylinderOffWallTriangle;
 using wowee::rendering::pointAABBDistanceSq;
 using wowee::rendering::rayTriangleIntersect;
 
@@ -195,4 +198,184 @@ TEST_CASE("a focus measures to the box, not to its centre", "[collision]") {
         CHECK_FALSE(focus.excludes({10.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f}));
         CHECK(focus.excludes({10.001f, 0.0f, 0.0f}, {10.001f, 0.0f, 0.0f}));
     }
+}
+
+namespace {
+
+/// A plate as the collision mesh has it: an upright quad in the plane x = `x`,
+/// from y -2..2 and z 0..4, once facing each way - a door's two faces, back to
+/// back with nothing between.
+struct Plate {
+    float x;
+    std::vector<std::array<glm::vec3, 3>> tris() const {
+        const glm::vec3 a(x, -2, 0), b(x, 2, 0), c(x, 2, 4), d(x, -2, 4);
+        return {{a, b, c}, {a, c, d}, {a, c, b}, {a, d, c}};
+    }
+};
+
+/// Walk a character in steps the size of a running frame, every face holding
+/// it off as the renderer does, and answer where it ends.
+glm::vec3 walk(const std::vector<std::array<glm::vec3, 3>>& tris, glm::vec3 pos,
+               const glm::vec3& step, int frames) {
+    for (int f = 0; f < frames; ++f) {
+        glm::vec3 to = pos + step;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& t : tris) {
+                holdCylinderOffWallTriangle(pos, to, 0.5f, 2.0f, t[0], t[1], t[2]);
+            }
+        }
+        pos = to;
+    }
+    return pos;
+}
+
+}  // namespace
+
+TEST_CASE("a plate holds a running character on the side it came from", "[collision]") {
+    // Seven yards a second at sixty frames, at a door with nothing behind its
+    // face: the step ends past the middle of the plate, nearest the far face.
+    const auto tris = Plate{0.0f}.tris();
+    const glm::vec3 end = walk(tris, {-3.0f, 0.0f, 0.0f}, {0.117f, 0.0f, 0.0f}, 120);
+    CHECK(end.x < -0.49f);
+    CHECK(end.x > -0.52f);
+
+    SECTION("from the other side as well") {
+        const glm::vec3 back = walk(tris, {3.0f, 0.0f, 0.0f}, {-0.117f, 0.0f, 0.0f}, 120);
+        CHECK(back.x > 0.49f);
+    }
+    SECTION("however long the step") {
+        // A hitch of a quarter second: the whole step is past the plate.
+        const glm::vec3 far = walk(tris, {-1.0f, 0.0f, 0.0f}, {3.0f, 0.0f, 0.0f}, 1);
+        CHECK(far.x < -0.49f);
+    }
+}
+
+TEST_CASE("a character walking into a plate at an angle slides along it", "[collision]") {
+    const auto tris = Plate{0.0f}.tris();
+    const glm::vec3 end = walk(tris, {-1.0f, -1.5f, 0.0f}, {0.08f, 0.08f, 0.0f}, 10);
+    // Held off the face, and the part of each step along it kept.
+    CHECK(end.x < -0.49f);
+    CHECK(end.y == Catch::Approx(-1.5f + 0.8f).margin(1e-3));
+}
+
+TEST_CASE("a plate does not reach past its edge or over its top", "[collision]") {
+    const auto tris = Plate{0.0f}.tris();
+    SECTION("a step that passes a radius beyond the end goes on") {
+        const glm::vec3 end = walk(tris, {-3.0f, 2.6f, 0.0f}, {0.117f, 0.0f, 0.0f}, 60);
+        CHECK(end.x > 3.0f);
+    }
+    SECTION("a plate held up out of the way - an open door - is walked under") {
+        const auto raised = [] {
+            auto t = Plate{0.0f}.tris();
+            for (auto& tri : t) for (auto& v : tri) v.z += 2.5f;
+            return t;
+        }();
+        const glm::vec3 end = walk(raised, {-3.0f, 0.0f, 0.0f}, {0.117f, 0.0f, 0.0f}, 60);
+        CHECK(end.x > 3.0f);
+    }
+    SECTION("a character standing clear is not touched") {
+        glm::vec3 to(-0.6f, 0.0f, 0.0f);
+        const auto t = tris.front();
+        CHECK_FALSE(holdCylinderOffWallTriangle({-0.7f, 0.0f, 0.0f}, to, 0.5f, 2.0f,
+                                                t[0], t[1], t[2]));
+        CHECK(to.x == -0.6f);
+    }
+}
+
+TEST_CASE("a face holds back only what is in front of it", "[collision]") {
+    // The client tests a face only when the step runs into its front. A face
+    // toward +x, walked into from behind, lets the character through.
+    const glm::vec3 a(0, -2, 0), b(0, 2, 0), c(0, 2, 4);   // `front` says which way it faces
+    const glm::vec3 n = glm::cross(b - a, c - a);
+    const float front = n.x > 0.0f ? 1.0f : -1.0f;
+
+    glm::vec3 to(front * 0.2f, 0.0f, 0.0f);
+    CHECK(holdCylinderOffWallTriangle({front * 1.0f, 0.0f, 0.0f}, to, 0.5f, 2.0f, a, b, c));
+    CHECK(to.x * front > 0.5f);
+
+    glm::vec3 behind(-front * 0.2f, 0.0f, 0.0f);
+    CHECK_FALSE(holdCylinderOffWallTriangle({-front * 1.0f, 0.0f, 0.0f}, behind, 0.5f, 2.0f,
+                                            a, b, c));
+    CHECK(behind.x == -front * 0.2f);
+}
+
+TEST_CASE("a collision face takes the file's normal, the winding only without one", "[collision]") {
+    using wowee::rendering::collisionFaceNormal;
+    const glm::vec3 a(0, 0, 0), b(1, 0, 0), c(0, 1, 0);   // winds to +z
+    const std::vector<glm::vec3> fileDown = {glm::vec3(0, 0, -1)};
+    CHECK(collisionFaceNormal(fileDown, 0, a, b, c).z < 0.0f);
+
+    // No normal for this triangle, or a zero one: the winding answers.
+    const std::vector<glm::vec3> none;
+    CHECK(collisionFaceNormal(none, 0, a, b, c).z > 0.0f);
+    const std::vector<glm::vec3> zero = {glm::vec3(0.0f)};
+    CHECK(collisionFaceNormal(zero, 0, a, b, c).z > 0.0f);
+    CHECK(collisionFaceNormal(fileDown, 1, a, b, c).z > 0.0f);
+}
+
+TEST_CASE("only a face that looks up holds a character moving down", "[collision]") {
+    using wowee::rendering::faceHoldsDownwardSweep;
+    CHECK(faceHoldsDownwardSweep(glm::vec3(0, 0, 1)));
+    CHECK(faceHoldsDownwardSweep(glm::normalize(glm::vec3(1, 0, 0.2f))));
+    CHECK_FALSE(faceHoldsDownwardSweep(glm::vec3(0, 0, -1)));
+    CHECK_FALSE(faceHoldsDownwardSweep(glm::normalize(glm::vec3(1, 0, -0.2f))));
+    // A wall, exactly vertical, opposes no fall.
+    CHECK_FALSE(faceHoldsDownwardSweep(glm::vec3(1, 0, 0)));
+}
+
+TEST_CASE("a door rising past the feet is no floor from below", "[collision]") {
+    using wowee::rendering::collisionFaceNormal;
+    using wowee::rendering::faceHoldsDownwardSweep;
+    // A door slab 0.2 thick whose underside has risen to 0.6 over the feet:
+    // the top looks up, the underside down, each with its file normal.
+    const std::array<std::array<glm::vec3, 3>, 2> faces = {{
+        {glm::vec3(-1, -1, 3.0f), glm::vec3(1, -1, 3.0f), glm::vec3(0, 1, 3.0f)},   // top
+        {glm::vec3(-1, -1, 0.6f), glm::vec3(0, 1, 0.6f), glm::vec3(1, -1, 0.6f)},   // underside
+    }};
+    const std::vector<glm::vec3> normals = {glm::vec3(0, 0, 1), glm::vec3(0, 0, -1)};
+
+    // The floor pick: a ray down from above the probe, the highest face hit at
+    // or under the reach of a step.
+    const glm::vec3 origin(0.0f, 0.0f, 6.0f);
+    const glm::vec3 down(0.0f, 0.0f, -1.0f);
+    const float reach = 0.0f + 1.1f;   // the feet at 0, a step and a half over them
+    float best = -1e9f;
+    for (size_t i = 0; i < faces.size(); ++i) {
+        const auto& f = faces[i];
+        const float t = rayTriangleIntersect(origin, down, f[0], f[1], f[2]);
+        if (t < 0.0f) continue;
+        const float z = origin.z - t;
+        const glm::vec3 n = glm::normalize(collisionFaceNormal(normals, uint32_t(i), f[0], f[1], f[2]));
+        if (!faceHoldsDownwardSweep(n)) continue;
+        if (z <= reach) best = std::max(best, z);
+    }
+    // The underside is in reach and was the floor; it is not one any more.
+    CHECK(best == -1e9f);
+}
+
+// The Goldshire inn bed's top: innbed.m2 carries a 0.93-high box whose top is
+// two triangles facing up. A step onto it lands; a sloped rim and empty floor
+// do not.
+TEST_CASE("a step lands only on walkable ground within the step", "[collision]") {
+    using namespace wowee::rendering;
+    const std::vector<glm::vec3> verts = {
+        {-2.33f, -1.49f, 0.93f}, {1.95f, -1.49f, 0.93f}, {1.95f, 1.49f, 0.93f}, {-2.33f, 1.49f, 0.93f},
+        // A rim steeper than 50 degrees beside it.
+        {3.0f, -1.0f, 0.0f}, {3.0f, 1.0f, 0.0f}, {3.4f, 1.0f, 0.9f}, {3.4f, -1.0f, 0.9f},
+    };
+    const std::vector<uint16_t> indices = {0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4};
+    const std::vector<glm::vec3> normals;  // the winding's
+    const std::vector<uint32_t> tris = {0, 1, 2, 3};
+    constexpr float kWalkable = 0.642787635f;
+
+    // From the floor, one yard of step reaches the top.
+    auto top = stepLandingTop({0.0f, 0.0f}, -0.25f, 1.0f, verts, indices, normals, tris, kWalkable);
+    REQUIRE(top.has_value());
+    CHECK(*top == Catch::Approx(0.93f));
+    // The 0.6 the client never used does not.
+    CHECK_FALSE(stepLandingTop({0.0f, 0.0f}, -0.25f, 0.6f, verts, indices, normals, tris, kWalkable));
+    // Past the top's edge there is nothing to land on.
+    CHECK_FALSE(stepLandingTop({2.2f, 0.0f}, -0.25f, 1.0f, verts, indices, normals, tris, kWalkable));
+    // The rim is too steep to stand on.
+    CHECK_FALSE(stepLandingTop({3.2f, 0.0f}, -0.25f, 1.0f, verts, indices, normals, tris, kWalkable));
 }

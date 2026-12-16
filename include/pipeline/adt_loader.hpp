@@ -5,6 +5,7 @@
 #include <string>
 #include <cstdint>
 #include <array>
+#include <optional>
 
 namespace wowee {
 namespace pipeline {
@@ -46,7 +47,6 @@ struct TextureLayer {
  */
 struct MapChunk {
     uint32_t flags = 0;
-    bool bigAlpha = false;   // WDT MPHD: 8-bit alpha; currently also selects independent weights
     uint32_t indexX = 0;
     uint32_t indexY = 0;
     uint32_t areaId = 0;     // AreaTable ID for this precise terrain chunk
@@ -62,9 +62,30 @@ struct MapChunk {
     HeightMap heightMap;
     std::vector<TextureLayer> layers;
     std::vector<uint8_t> alphaMap;  // Alpha blend maps for layers
+    // The map's WDT MPHD flag 0x4, which the client reads and decodes every
+    // alpha map by: 1 = eight bits a texel (raw, or RLE where the layer says
+    // 0x200), 0 = four bits. -1 when the map's WDT was not read, and the
+    // layer's size has to say which.
+    int8_t bigAlpha = -1;
 
     // Normals (compressed)
     std::array<int8_t, 145 * 3> normals;  // X, Y, Z per vertex
+
+    // MCCV: a colour per vertex, BGRA, 0x7F the neutral value. Absent, the
+    // chunk is drawn as its textures are.
+    std::array<uint8_t, 145 * 4> vertexShading{};
+    bool hasVertexShading = false;
+    // MCSH: the baked shadow map, 64x64, kept as the file has it - 64 rows of
+    // 8 bytes, bit x % 8 of byte y * 8 + x / 8 set where texel (x, y) is
+    // shadowed (edges already fixed, see parseMCSH). 512 bytes, not one a
+    // texel. Empty when the chunk has none (MCNK flag 0x1 clear).
+    static constexpr size_t kShadowBitsBytes = 64 * 64 / 8;
+    std::vector<uint8_t> shadowBits;
+    [[nodiscard]] bool hasShadowMap() const { return shadowBits.size() == kShadowBitsBytes; }
+    /// Texel (x, y), 0..63 each, of a chunk that hasShadowMap().
+    [[nodiscard]] bool shadowedAt(int x, int y) const {
+        return ((shadowBits[static_cast<size_t>(y * 8 + x / 8)] >> (x % 8)) & 1u) != 0;
+    }
 
     [[nodiscard]] bool hasHeightMap() const { return heightMap.isLoaded(); }
     [[nodiscard]] bool hasLayers() const { return !layers.empty(); }
@@ -100,6 +121,10 @@ struct MapChunk {
 struct ADTTerrain {
     bool loaded = false;
     uint32_t version = 0;
+
+    /// MFBO, the tile's flight bounds: a 3 x 3 grid of heights over the
+    /// tile, the upper plane then the lower (int16). Absent on most tiles.
+    std::optional<std::array<int16_t, 18>> flightBounds;
 
     ADTCoord coord;          // ADT coordinates (e.g., 32, 49 for Azeroth)
 
@@ -155,6 +180,19 @@ struct ADTTerrain {
         uint8_t height;           // Height in vertices (1-9)
         std::vector<float> heights;  // Height values (width * height)
         std::vector<uint8_t> mask;   // Render mask (which tiles to render)
+        /// The vertex format the data was stored in: MH2O's LVF (0 height and
+        /// depth, 1 height and UV, 2 depth only, 3 all three), or for MCLQ 0
+        /// for water and 1 for magma and slime.
+        uint16_t vertexFormat = 0;
+        /// MCLQ's layers carry the basic type (0 water, 1 ocean, 2 magma, 3
+        /// slime) where MH2O's carry the LiquidType row.
+        bool fromMCLQ = false;
+        /// Per vertex, as `heights`: the depth byte the client turns into its
+        /// depth coordinate, empty when the format has none.
+        std::vector<uint8_t> depths;
+        /// Per vertex, two each: the stored texture coordinate a format-1
+        /// liquid is drawn with, empty when there is none.
+        std::vector<uint16_t> uvs;
     };
 
     struct ChunkWater {
@@ -199,6 +237,7 @@ private:
     static constexpr uint32_t MDDF = 0x4D444446;  // Doodad placement (ASCII "MDDF")
     static constexpr uint32_t MODF = 0x4D4F4446;  // WMO placement (ASCII "MODF")
     static constexpr uint32_t MH2O = 0x4D48324F;  // Water/liquid (ASCII "MH2O")
+    static constexpr uint32_t MFBO = 0x4D46424F;  // Flight bounds (ASCII "MFBO")
     static constexpr uint32_t MCNK = 0x4D434E4B;  // Map chunk (ASCII "MCNK")
 
     // Sub-chunks within MCNK
@@ -207,6 +246,7 @@ private:
     static constexpr uint32_t MCLY = 0x4D434C59;  // Layers (ASCII "MCLY")
     static constexpr uint32_t MCRF = 0x4D435246;  // References (ASCII "MCRF")
     static constexpr uint32_t MCSH = 0x4D435348;  // Shadow map (ASCII "MCSH")
+    static constexpr uint32_t MCCV = 0x4D434356;  // Vertex shading (ASCII "MCCV")
     static constexpr uint32_t MCAL = 0x4D43414C;  // Alpha maps (ASCII "MCAL")
     static constexpr uint32_t MCLQ = 0x4D434C51;  // Liquid (deprecated) (ASCII "MCLQ")
 
@@ -231,6 +271,12 @@ private:
     static void parseMCVT(std::span<const uint8_t> data, MapChunk& chunk);
     static void parseMCNR(std::span<const uint8_t> data, MapChunk& chunk);
     static void parseMCLY(std::span<const uint8_t> data, MapChunk& chunk);
+public:
+    /// MCSH's 64 rows of 8 bytes, bit i of byte j being texel j * 8 + i, kept
+    /// as bits (MapChunk::shadowBits). Without MCNK flag 0x8000 the last row
+    /// and column are the ones before them, as the alpha maps' are.
+    static void parseMCSH(std::span<const uint8_t> data, bool fixEdges, MapChunk& chunk);
+private:
     static void parseMCAL(std::span<const uint8_t> data, MapChunk& chunk);
     static void parseMH2O(std::span<const uint8_t> data, ADTTerrain& terrain);
     static void parseMCLQ(std::span<const uint8_t> data, int chunkIndex,

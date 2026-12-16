@@ -1,5 +1,5 @@
 #include "rendering/sky_system.hpp"
-#include "rendering/sun_direction.hpp"
+#include "rendering/day_night.hpp"
 #include "rendering/skybox.hpp"
 #include "rendering/celestial.hpp"
 #include "rendering/starfield.hpp"
@@ -40,13 +40,13 @@ bool SkySystem::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout)
         return false;
     }
 
-    // Procedural stars - fallback / debug (Vulkan)
+    // Sharp stars: an option in place of the client's stars model
     starField_ = std::make_unique<StarField>();
     if (!starField_->initialize(ctx, perFrameLayout)) {
         LOG_ERROR("Failed to initialize star field");
         return false;
     }
-    starField_->setEnabled(false); // Off by default; skybox is authoritative
+    starField_->setEnabled(false); // Off by default; the stars model is the client's
 
     // Clouds (Vulkan)
     clouds_ = std::make_unique<Clouds>();
@@ -100,96 +100,100 @@ void SkySystem::update(float deltaTime) {
     if (clouds_)    clouds_->update(deltaTime);
 }
 
+namespace {
+Celestial::Frame celestialFrame(const Camera& camera, const SkyParams& params) {
+    Celestial::Frame frame;
+    frame.dayFraction = params.timeOfDay / 24.0f;
+    frame.sunDir = params.sunDir;
+    frame.moonDir = params.moonDir;
+    frame.color = params.sunColor;
+    frame.storm = daynight::stormBlend(params.weatherLight);
+    frame.cameraForward = camera.getForward();
+    frame.sunOcclusion = params.sunOcclusion;
+    frame.moonOcclusion = params.moonOcclusion;
+    frame.skyboxWeight = params.skyboxWeight;
+    return frame;
+}
+}  // namespace
+
 void SkySystem::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
-                        const Camera& camera, const SkyParams& params) {
+                        const Camera& camera, const SkyParams& params,
+                        const std::function<void(VkCommandBuffer)>& drawStarModel) {
     if (!initialized_) {
         return;
     }
 
-    // --- Skybox (authoritative sky gradient, DBC-driven colors) ---
-    if (skybox_) {
-        skybox_->render(cmd, perFrameSet, params);
-    }
-
-    // Original client sky M2s supply their own celestial bodies, clouds, and
-    // nebula layers. The caller draws that model over the gradient underlay.
-
-    // --- Procedural stars ---
-    // Not only a fallback any more: with sharp stars on, the sky model keeps
-    // its clouds and planets while M2Renderer drops its star layer, and these
-    // are drawn in that layer's place. So the original-skybox path continues
-    // here rather than returning, and skyboxHasStars stops meaning "do not".
-    bool renderProceduralStars = false;
-    if (debugSkyMode_) {
-        renderProceduralStars = true;
-    } else if (proceduralStarsEnabled_) {
-        renderProceduralStars = true;
-    } else if (!params.useOriginalSkybox) {
-        renderProceduralStars = !params.skyboxHasStars;
-    }
-
-    if (params.useOriginalSkybox && !renderProceduralStars) {
-        if (starField_) starField_->setEnabled(false);
-        return;
-    }
-
+    // --- Stars ---
+    // The client's are a model of their own, drawn first of the procedural sky,
+    // and only with it; the caller decides that and hands the draw in. Sharp
+    // stars, an option and off by default, are a point field in their place -
+    // and drawn under a sky model too, where M2Renderer drops that model's own
+    // star layer for them.
+    const bool renderProceduralStars = debugSkyMode_ || proceduralStarsEnabled_;
     if (starField_) {
         starField_->setEnabled(renderProceduralStars);
         if (renderProceduralStars) {
-            const float cloudDensity = params.cloudDensity;
-            const float fogDensity   = params.fogDensity;
-            starField_->render(cmd, perFrameSet, params.timeOfDay, cloudDensity, fogDensity);
+            starField_->render(cmd, perFrameSet, params.timeOfDay);
         }
     }
+    if (!renderProceduralStars && drawStarModel) drawStarModel(cmd);
 
-    // --- Celestial bodies (sun + White Lady + Blue Child) ---
+    // Under a sky model up past 0.99 without LightSkybox flag 0x2 - or the
+    // death model - the client draws none of its own sky: not the dome, the
+    // sun, the moons or the clouds. What shows round the model is the frame's
+    // clear colour.
+    if (params.useOriginalSkybox) return;
+
+    // --- The sun, the White Lady and the Blue Child ---
+    // Under the dome, into the cleared sky.
     if (celestial_) {
-        // Gate moon visibility on how dark the DBC sky actually is. The
-        // hardcoded 19:00 night window can precede sky darkening by hours,
-        // and full-brightness moons on a daylight sky read as extra suns.
-        float skyLum = glm::dot(params.skyTopColor, glm::vec3(0.2126f, 0.7152f, 0.0722f));
-        float nightFactor = 1.0f - glm::smoothstep(0.08f, 0.25f, skyLum);
-        celestial_->render(cmd, perFrameSet, params.timeOfDay,
-                           &params.directionalDir, &params.sunColor, params.gameTime,
-                           nightFactor);
+        celestial_->render(cmd, perFrameSet, celestialFrame(camera, params));
     }
 
-    // --- Clouds (DBC-driven colors + sun lighting) ---
+    // --- The dome, added on over the stars and the bodies ---
+    if (skybox_) {
+        // The glow's azimuth runs from the camera's heading.
+        skybox_->render(cmd, perFrameSet, params,
+                        daynight::skyHighlightPhase(core::coords::renderToCanonical(camera.getForward())));
+    }
+
+    // --- Clouds: the light's cloud colours and cover, last ---
     if (clouds_) {
-        // Sync cloud density with weather/DBC-driven cloud coverage.
-        // Active weather (rain/snow/storm) increases cloud density for visual consistency.
-        float effectiveDensity = params.cloudDensity;
-        if (params.weatherIntensity > 0.05f) {
-            float weatherBoost = params.weatherIntensity * 0.4f;  // storms add up to 0.4 density
-            effectiveDensity = glm::min(1.0f, effectiveDensity + weatherBoost);
-        }
-        clouds_->setDensity(effectiveDensity);
         clouds_->render(cmd, perFrameSet, params);
     }
 
-    // --- Lens flare (attenuated by atmosphere) ---
+    // --- Lens flare: not the client's, off unless chosen ---
     if (lensFlare_) {
         glm::vec3 sunPos = getSunPosition(params);
         lensFlare_->render(cmd, camera, sunPos, params.timeOfDay,
-                           params.fogDensity, params.cloudDensity,
+                           0.0f, params.cloudDensity,
                            params.weatherIntensity, params.sunOcclusion);
     }
 }
 
-glm::vec3 SkySystem::getSunPosition(const SkyParams& params) const {
-    // Below the horizon it stays below - see sun_direction.hpp for what the
-    // mirror that used to be here cost.
-    return sunDirectionFromLightDir(params.directionalDir) * 800.0f;
+void SkySystem::updateGlare(const Camera& camera, const SkyParams& params) {
+    if (initialized_ && celestial_) celestial_->updateGlare(celestialFrame(camera, params));
 }
 
-void SkySystem::setMoonPhaseCycling(bool enabled) {
-    if (celestial_) celestial_->setMoonPhaseCycling(enabled);
+void SkySystem::renderGlare(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
+    if (initialized_ && celestial_) celestial_->renderGlare(cmd, perFrameSet);
 }
-void SkySystem::setBlueChildPhase(float phase) {
-    if (celestial_) celestial_->setBlueChildPhase(phase);
+
+float SkySystem::getSunGlareDim() const {
+    return celestial_ ? celestial_->getSunGlareDim() : 0.0f;
 }
-float SkySystem::getBlueChildPhase() const {
-    return celestial_ ? celestial_->getBlueChildPhase() : 0.25f;
+
+glm::vec3 SkySystem::getSunPosition(const SkyParams& params) const {
+    // The client's sun curve, not the light's direction: the two share a side
+    // of the sky but not a height. Below the horizon it stays below - see
+    // sun_direction.hpp for what mirroring it up once cost.
+    const float lenSq = glm::dot(params.sunDir, params.sunDir);
+    if (lenSq < 1e-8f) return glm::vec3(0.0f, 0.0f, 800.0f);
+    return params.sunDir * glm::inversesqrt(lenSq) * 800.0f;
+}
+
+void SkySystem::loadTextures(pipeline::AssetManager* assetManager) {
+    if (celestial_) celestial_->loadTextures(assetManager);
 }
 
 } // namespace rendering

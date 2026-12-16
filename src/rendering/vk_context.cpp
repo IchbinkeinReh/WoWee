@@ -1,12 +1,26 @@
 #define VMA_IMPLEMENTATION
 #include <set>
 #include <thread>
+#include <chrono>
 #include <mutex>
+#include <memory>
 #include "rendering/vk_context.hpp"
+#if defined(__ANDROID__)
+#include "core/android_gpu_driver.hpp"
+#include <SDL3/SDL_properties.h>
+#include <SDL3/SDL_video.h>
+#include <vulkan/vulkan_android.h>
+#endif
+#include "rendering/gpu_park.hpp"
+#include "rendering/frame_gpu_ledger.hpp"
+#include "core/platform.hpp"
 
 #include <fstream>
 #include "rendering/vk_utils.hpp"
+#include "rendering/device_recovery.hpp"
 #include "core/logger.hpp"
+#include "core/env_flag.hpp"
+#include "core/frame_profiler.hpp"
 #include "pipeline/blp_loader.hpp"
 #include <VkBootstrap.h>
 #include <SDL3/SDL_vulkan.h>
@@ -15,12 +29,54 @@
 #include <cstring>
 #include <cstdio>
 #include <filesystem>
+#include <iterator>
+#include <optional>
 #include <string>
+#ifdef WOWEE_VR
+#include "vr/vr_runtime.hpp"
+#endif
 
 namespace wowee {
 namespace rendering {
 
+// Per-thread immediate submit resources (see beginSingleTimeCommands).
+namespace detail {
+
+struct ImmediateSlot {
+    VkDevice device = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    uint64_t generation = 0;
+    bool open = false;
+};
+
+struct ImmediateRegistry {
+    std::mutex mutex;
+    VkDevice device = VK_NULL_HANDLE;
+    uint32_t family = 0;
+    // Bumped when the device's slots are destroyed: a thread whose slot is
+    // from an older generation makes a new one.
+    uint64_t generation = 1;
+    // Every live slot, so the device's teardown can destroy them all. The
+    // slots themselves belong to their threads.
+    std::vector<ImmediateSlot*> slots;
+    std::set<std::thread::id> threads;
+};
+
+}  // namespace detail
+
 VkContext* VkContext::sInstance_ = nullptr;
+
+// classifyGpuResult takes the code as a plain integer so it can be tested
+// without Vulkan; these hold it to the real values.
+static_assert(vk_result_code::kSuccess == VK_SUCCESS);
+static_assert(vk_result_code::kNotReady == VK_NOT_READY);
+static_assert(vk_result_code::kTimeout == VK_TIMEOUT);
+static_assert(vk_result_code::kSuboptimal == VK_SUBOPTIMAL_KHR);
+static_assert(vk_result_code::kDeviceLost == VK_ERROR_DEVICE_LOST);
+static_assert(vk_result_code::kSurfaceLost == VK_ERROR_SURFACE_LOST_KHR);
+static_assert(vk_result_code::kOutOfDate == VK_ERROR_OUT_OF_DATE_KHR);
 
 // Hash a VkSamplerCreateInfo into a 64-bit key for the sampler cache.
 // FNV-1a chosen for speed and low collision rate on small structured data.
@@ -81,12 +137,29 @@ VkContext::~VkContext() {
 
 bool VkContext::initialize(SDL_Window* window) {
     LOG_INFO("Initializing Vulkan context");
+    sdlWindow_ = window;
+    {
+#ifdef WOWEE_MOBILE
+        constexpr bool kMobile = true;
+#else
+        constexpr bool kMobile = false;
+#endif
+        const uint64_t cap = FrameGpuLedger::defaultCapBytes(kMobile, std::getenv("WOWEE_FRAME_UPLOAD_MB"));
+        frameGpuLedger().setCapBytes(cap);
+        if (cap != 0) {
+            LOG_WARNING("Tile uploads in play: at most ", cap >> 20,
+                        " MB started a frame (WOWEE_FRAME_UPLOAD_MB; a started step finishes)");
+        }
+    }
 
     if (!createInstance(window)) return false;
     if (!createSurface(window)) return false;
     if (!selectPhysicalDevice()) return false;
     if (!createLogicalDevice()) return false;
     if (!createAllocator()) return false;
+#ifdef WOWEE_VR
+    if (!vr::Runtime::get().createSession(*this)) return false;
+#endif
 
     // Pipeline cache: try to load from disk, fall back to empty cache.
     // Not fatal - if it fails we just skip caching.
@@ -109,10 +182,12 @@ bool VkContext::initialize(SDL_Window* window) {
 
 void VkContext::shutdown() {
     if (!device && !instance) return;  // Already shut down or never initialized
+    // A loader held by the background park must get out to be joined.
+    gpuPark().unpark();
 
     LOG_DEBUG("VkContext::shutdown - vkDeviceWaitIdle...");
     if (device) {
-        vkDeviceWaitIdle(device);
+        ::wowee::rendering::deviceWaitIdle(device);
     }
 
     // Clear deferred cleanup queues WITHOUT executing them.  By this point the
@@ -136,6 +211,15 @@ void VkContext::shutdown() {
 
     LOG_DEBUG("VkContext::shutdown - destroyImGuiResources...");
     destroyImGuiResources();
+#ifdef WOWEE_VR
+    for (auto fb : swapchainFramebuffers) {
+        if (fb) vkDestroyFramebuffer(device, fb, nullptr);
+    }
+    swapchainFramebuffers.clear();
+    vr::Runtime::get().shutdown();
+    swapchainImageViews.clear();
+    swapchainImages.clear();
+#endif
 
     // Destroy sync objects
     if (frameTimeline_) {
@@ -145,6 +229,7 @@ void VkContext::shutdown() {
     for (auto& frame : frames) {
         if (frame.inFlightFence) vkDestroyFence(device, frame.inFlightFence, nullptr);
         if (frame.commandPool) vkDestroyCommandPool(device, frame.commandPool, nullptr);
+        if (frame.prologuePool) vkDestroyCommandPool(device, frame.prologuePool, nullptr);
         frame = {};
     }
     for (auto& pool : gpuQueryPools_) {
@@ -196,14 +281,15 @@ void VkContext::shutdown() {
     }
     batchStagingBuffers_.clear();
 
-    if (immFence) { vkDestroyFence(device, immFence, nullptr); immFence = VK_NULL_HANDLE; }
-    // Destroying the pool implicitly frees immCmdBuf_; just drop the handle.
-    if (immCommandPool) { vkDestroyCommandPool(device, immCommandPool, nullptr); immCommandPool = VK_NULL_HANDLE; }
-    immCmdBuf_ = VK_NULL_HANDLE;
-    if (transferCommandPool_) { vkDestroyCommandPool(device, transferCommandPool_, nullptr); transferCommandPool_ = VK_NULL_HANDLE; }
+    // A batch left open (its owner never ended it) and every thread's
+    // immediate pool and fence, all made on this device.
+    if (batchPool_) destroyBatchPool();
+    releaseImmediateSlots();
 
-    // Persist pipeline cache to disk before tearing down the device.
-    savePipelineCache();
+    // Persist pipeline cache to disk before tearing down the device - but not
+    // a lost device's. What it would write is whatever the driver had when it
+    // died, and the next start would build every pipeline from it.
+    if (!deviceLost_) savePipelineCache();
     if (pipelineCache_) {
         vkDestroyPipelineCache(device, pipelineCache_, nullptr);
         pipelineCache_ = VK_NULL_HANDLE;
@@ -232,6 +318,15 @@ void VkContext::shutdown() {
     // Paying a few seconds on the way out is worth a usable validation signal,
     // and it also means a genuine leak still shows up rather than hiding in the
     // noise. Players never take this path.
+    // The host-write pool goes with the allocator: forgotten first, so nothing
+    // takes a buffer from it any more, and destroyed where the allocator is.
+    if (const HostWritePool hostPool = hostWritePool(); hostPool.pool != VK_NULL_HANDLE) {
+        setHostWritePool({});
+        if (allocator && validationActive_) {
+            VmaPool pool = hostPool.pool;
+            vmaDestroyPool(allocator, pool);
+        }
+    }
     if (allocator) {
         if (validationActive_) {
             // What the allocator still holds, before it is torn down. Anything
@@ -278,8 +373,72 @@ void VkContext::shutdown() {
     }
 
     if (instance) { vkDestroyInstance(instance, nullptr); instance = VK_NULL_HANDLE; }
+#ifdef WOWEE_VR
+    vr::Runtime::get().destroyInstance();
+#endif
 
     LOG_DEBUG("Vulkan context shutdown complete");
+}
+
+void VkContext::simulateDeviceLoss() {
+    if (deviceLost_ || device == VK_NULL_HANDLE) return;
+    deviceLost_ = true;
+    LOG_WARNING("Device taken for lost on purpose (WOWEE_SIMULATE_DEVICE_LOSS)");
+}
+
+bool VkContext::rebuildAfterDeviceLoss() {
+    SDL_Window* window = sdlWindow_;
+    if (!window) return false;
+    const bool background = lifecycle_.inBackground();
+
+    // Everything made from the old instance goes, the instance with it: a
+    // physical device that came back from a reset is not promised to be the
+    // handle it was, and vkCreateDevice on the old one may answer lost again.
+    shutdown();
+
+    // shutdown() releases handles and leaves the bookkeeping around them as
+    // the last frame left it. initialize() was only ever run on a fresh
+    // object, so that is put back here: no frame half way round the ring, no
+    // upload batch open, nothing waiting to be presented.
+    currentFrame = 0;
+    extraPresents_.clear();
+    currentAcquireSemaphore_ = VK_NULL_HANDLE;
+    uploadBatchDepth_ = 0;
+    inUploadBatch_ = false;
+    batchOwner_.store(std::thread::id{});
+    batchCmd_ = VK_NULL_HANDLE;
+    batchPool_ = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(inFlightMutex_);
+        inFlightBatches_.clear();
+    }
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+        gpuMarkCount_[i] = 0;
+        gpuMarksPending_[i] = false;
+    }
+    gpuTimings_.clear();
+    swapchainDirty = false;
+    // Starting single-sampled, as a first start does: the saved setting is put
+    // back afterwards the way it is then, through the renderer's own rebuild
+    // (GameScreen::reapplySettingsAfterGpuRebuild).
+    msaaSamples_ = VK_SAMPLE_COUNT_1_BIT;
+    // A second window keeps semaphores of its own and remakes them when this
+    // moves; none of them belong to the new device.
+    ++syncResetGeneration_;
+    lifecycle_ = SurfaceLifecycle{};
+    if (background) lifecycle_.enterBackground();
+    deviceLost_ = false;
+
+    if (!initialize(window)) {
+        LOG_ERROR("Rebuilding the Vulkan device failed");
+        // Torn down, not half built: whatever initialize made before it
+        // stopped goes now, and the next attempt starts from nothing again.
+        shutdown();
+        deviceLost_ = true;
+        return false;
+    }
+    LOG_WARNING("Vulkan device rebuilt on ", gpuName_);
+    return true;
 }
 
 void VkContext::deferAfterFrameFence(std::function<void()>&& fn) {
@@ -386,7 +545,26 @@ bool VkContext::createInstance([[maybe_unused]] SDL_Window* window) {
     const char* const* sdlExtNames = SDL_Vulkan_GetInstanceExtensions(&sdlExtCount);
     std::vector<const char*> sdlExts(sdlExtNames, sdlExtNames + sdlExtCount);
 
+#ifdef WOWEE_VR
+    // The headset's runtime creates the instance and the device
+    // (XR_KHR_vulkan_enable2): vk-bootstrap calls both through this.
+    vkb::InstanceBuilder builder{vr::Runtime::get().instanceProcAddr()};
+#elif defined(WOWEE_IOS)
+    // MoltenVK is linked into the app (an iOS app may load no other code), so
+    // there is no libvulkan for vk-bootstrap to open: it is handed MoltenVK's
+    // own entry point. The portability enumeration and subset it enables for
+    // MoltenVK on its own, as on macOS.
+    vkb::InstanceBuilder builder{vkGetInstanceProcAddr};
+#elif defined(__ANDROID__)
+    // A custom driver the player chose (core/android_gpu_driver.hpp): the
+    // instance - and through it the device - comes from that driver's own
+    // libvulkan. The calls made through the system libvulkan afterwards
+    // dispatch through those handles, which carry the driver's tables.
+    const PFN_vkGetInstanceProcAddr customDriver = core::androidCustomVulkanProcAddr();
+    vkb::InstanceBuilder builder = customDriver ? vkb::InstanceBuilder{customDriver} : vkb::InstanceBuilder{};
+#else
     vkb::InstanceBuilder builder;
+#endif
     builder.set_app_name("Wowee")
            .set_app_version(VK_MAKE_VERSION(1, 0, 0))
            // 1.3, which is what synchronization2 and dynamic rendering are
@@ -446,8 +624,20 @@ bool VkContext::createInstance([[maybe_unused]] SDL_Window* window) {
 
     // Query the actual instance API version for gating core 1.2+ calls
     uint32_t instVer = VK_API_VERSION_1_1;
+#if defined(__ANDROID__)
+    // Asked of the custom driver's libvulkan when there is one: the system's
+    // would load the system driver beside it for this one answer.
+    PFN_vkEnumerateInstanceVersion enumerateVersion = vkEnumerateInstanceVersion;
+    if (customDriver) {
+        enumerateVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+            customDriver(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+    }
+    if (!enumerateVersion || enumerateVersion(&instVer) != VK_SUCCESS)
+        instVer = VK_API_VERSION_1_1;
+#else
     if (vkEnumerateInstanceVersion(&instVer) != VK_SUCCESS)
         instVer = VK_API_VERSION_1_1;
+#endif
     instanceApiVersion_ = instVer;
     LOG_INFO("Vulkan instance created (instance API version: ",
              VK_VERSION_MAJOR(instVer), ".", VK_VERSION_MINOR(instVer), ".",
@@ -456,6 +646,24 @@ bool VkContext::createInstance([[maybe_unused]] SDL_Window* window) {
 }
 
 bool VkContext::createSurface(SDL_Window* window) {
+#if defined(__ANDROID__)
+    // With a custom driver the surface is made through its libvulkan too,
+    // not through the system one SDL loaded.
+    if (const PFN_vkGetInstanceProcAddr customDriver = core::androidCustomVulkanProcAddr()) {
+        auto create = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(
+            customDriver(instance, "vkCreateAndroidSurfaceKHR"));
+        auto* nativeWindow = static_cast<ANativeWindow*>(SDL_GetPointerProperty(
+            SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+        VkAndroidSurfaceCreateInfoKHR info{};
+        info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+        info.window = nativeWindow;
+        if (!create || !nativeWindow || create(instance, &info, nullptr, &surface) != VK_SUCCESS) {
+            LOG_ERROR("Failed to create the Vulkan surface through the custom GPU driver");
+            return false;
+        }
+        return true;
+    }
+#endif
     // SDL3 takes a host allocator here; nullptr keeps Vulkan's own.
     if (!SDL_Vulkan_CreateSurface(window, instance, nullptr, &surface)) {
         LOG_ERROR("Failed to create Vulkan surface: ", SDL_GetError());
@@ -518,6 +726,11 @@ bool VkContext::selectPhysicalDevice() {
     selector.set_surface(surface)
             .set_minimum_version(1, 1)
             .prefer_gpu_device_type(vkb::PreferredDeviceType::discrete);
+#ifdef WOWEE_VR
+    if (const std::string xrGpu = vr::Runtime::get().physicalDeviceName(instance); !xrGpu.empty()) {
+        selector.set_name(xrGpu);
+    }
+#endif
 
     auto physRet = selector.select();
     if (!physRet) {
@@ -539,11 +752,27 @@ bool VkContext::selectPhysicalDevice() {
     // terminates and truncates on its own.
     std::snprintf(gpuName_, sizeof(gpuName_), "%s", props.deviceName);
     LOG_INFO("GPU: ", gpuName_, " (vendor 0x", std::hex, gpuVendorId_, std::dec, ")");
+#if defined(__ANDROID__)
+    // Which driver draws: the system's or one the player chose.
+    {
+        VkPhysicalDeviceDriverProperties driver{};
+        driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+        VkPhysicalDeviceProperties2 props2{};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &driver;
+        vkGetPhysicalDeviceProperties2(physicalDevice, &props2);
+        LOG_WARNING("GPU driver: ", driver.driverName, " - ", driver.driverInfo, " (",
+                    core::androidCustomVulkanProcAddr() ? "custom" : "system", ")");
+    }
+#endif
 
     // What a timestamp tick is worth. Whether the queue can actually write one
     // is asked in createGpuQueryPools, which runs after the queue family has
     // been chosen - it is not known here.
     timestampPeriodNs_ = props.limits.timestampPeriod;
+    // How many draws one indirect call may carry. 1 without multiDrawIndirect,
+    // and at least 2^16 with it.
+    maxDrawIndirectCount_ = props.limits.maxDrawIndirectCount;
 
     // Each of these has to be enabled before createLogicalDevice constructs the
     // DeviceBuilder, for the reason spelled out at the top of that function.
@@ -556,6 +785,50 @@ bool VkContext::selectPhysicalDevice() {
     };
     samplerAnisotropySupported_ = enableIfPresent(&VkPhysicalDeviceFeatures::samplerAnisotropy);
     fillModeNonSolidSupported_ = enableIfPresent(&VkPhysicalDeviceFeatures::fillModeNonSolid);
+    // Many draws from one buffer of commands in a single call. The terrain
+    // shadow pass draws every chunk that casts that way; without it each
+    // command is still read from the buffer, one call apiece.
+    multiDrawIndirectSupported_ = enableIfPresent(&VkPhysicalDeviceFeatures::multiDrawIndirect);
+    // Occlusion queries that count samples rather than answer only whether
+    // any passed: how much of the sun's disc is in view (Celestial).
+    occlusionQueryPreciseSupported_ = enableIfPresent(&VkPhysicalDeviceFeatures::occlusionQueryPrecise);
+    // The ray traced lighting's apply pass blends with a second source
+    // (dst * factor + addend), its G-buffer pass writes the G-buffer
+    // unblended beside a blended colour, and under MSAA it applies per sample.
+    dualSrcBlendSupported_ = enableIfPresent(&VkPhysicalDeviceFeatures::dualSrcBlend);
+    independentBlendSupported_ = enableIfPresent(&VkPhysicalDeviceFeatures::independentBlend);
+    sampleRateShadingSupported_ = enableIfPresent(&VkPhysicalDeviceFeatures::sampleRateShading);
+    // The tessellated water (water.tesc, water.tese): the ray traced water's
+    // grid cut finer near the camera. Without it (MoltenVK on some Macs,
+    // mobile parts) the water is drawn from its grid as it is.
+    tessellationShaderSupported_ = enableIfPresent(&VkPhysicalDeviceFeatures::tessellationShader);
+    // The world's vertex programs clip at the far clip (far_clip.glsli).
+    if (!enableIfPresent(&VkPhysicalDeviceFeatures::shaderClipDistance)) {
+        LOG_WARNING("Vulkan: shaderClipDistance not supported; the world is not clipped at the far clip");
+    }
+    // The rest of what the ray traced lighting asks of the device, for
+    // rt_capability::evaluate: the deferred passes' blending, the G-buffer
+    // format at each sample count, and its compute passes' limits.
+    {
+        rt_capability::Input& rt = rtCapabilityInput_;
+        rt.dualSrcBlend = dualSrcBlendSupported_;
+        rt.independentBlend = independentBlendSupported_;
+        rt.sampleRateShading = sampleRateShadingSupported_;
+        rt.maxPerStageStorageBuffers = props.limits.maxPerStageDescriptorStorageBuffers;
+        rt.maxPerStageStorageImages = props.limits.maxPerStageDescriptorStorageImages;
+        rt.maxComputeWorkGroupInvocations = props.limits.maxComputeWorkGroupInvocations;
+        VkImageFormatProperties fp{};
+        rt.gbufferSampleCounts =
+            vkGetPhysicalDeviceImageFormatProperties(
+                physicalDevice, kGbufferFormat, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0, &fp) == VK_SUCCESS
+                ? static_cast<uint32_t>(fp.sampleCounts)
+                : 0u;
+        VkFormatProperties rgba16f{};
+        vkGetPhysicalDeviceFormatProperties(physicalDevice, VK_FORMAT_R16G16B16A16_SFLOAT, &rgba16f);
+        const VkFormatFeatureFlags wanted = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        rt.storageImageRgba16f = (rgba16f.optimalTilingFeatures & wanted) == wanted;
+    }
     fsr2ComputeFeaturesSupported_ =
         enableIfPresent(&VkPhysicalDeviceFeatures::shaderStorageImageWriteWithoutFormat) &&
         enableIfPresent(&VkPhysicalDeviceFeatures::shaderInt16);
@@ -583,6 +856,8 @@ bool VkContext::selectPhysicalDevice() {
                 : (noRobust ? "off (WOWEE_VK_NO_ROBUST_BUFFERS)" : "not offered by this device"));
     LOG_INFO("Sampler anisotropy supported: ", samplerAnisotropySupported_ ? "YES" : "NO");
     LOG_INFO("Wireframe views supported: ", fillModeNonSolidSupported_ ? "YES" : "NO");
+    LOG_INFO("Multi-draw indirect supported: ", multiDrawIndirectSupported_ ? "YES" : "NO");
+    LOG_INFO("Tessellation shaders supported: ", tessellationShaderSupported_ ? "YES" : "NO");
     LOG_INFO("FSR2 compute features supported: ",
              fsr2ComputeFeaturesSupported_ ? "YES" : "NO");
     LOG_INFO("Block compressed textures (BC1/2/3) supported: ",
@@ -603,11 +878,12 @@ bool VkContext::selectPhysicalDevice() {
         if (modes & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) {
             depthResolveMode_ = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
             depthResolveSupported_ = true;
+        } else if (modes & VK_RESOLVE_MODE_MAX_BIT) {
+            // The nearest sample: depth is reversed (depth_convention.hpp).
+            depthResolveMode_ = VK_RESOLVE_MODE_MAX_BIT;
+            depthResolveSupported_ = true;
         } else if (modes & VK_RESOLVE_MODE_MIN_BIT) {
             depthResolveMode_ = VK_RESOLVE_MODE_MIN_BIT;
-            depthResolveSupported_ = true;
-        } else if (modes & VK_RESOLVE_MODE_MAX_BIT) {
-            depthResolveMode_ = VK_RESOLVE_MODE_MAX_BIT;
             depthResolveSupported_ = true;
         } else if (modes & VK_RESOLVE_MODE_AVERAGE_BIT) {
             depthResolveMode_ = VK_RESOLVE_MODE_AVERAGE_BIT;
@@ -724,6 +1000,11 @@ bool VkContext::createLogicalDevice() {
         vkbPhysicalDevice_.enable_extension_if_present(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
     checkpointsSupported_ = vkbPhysicalDevice_.enable_extension_if_present(
         VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+    // How much of each heap this process may use and does: the budget the
+    // ray tracing is measured against before it is switched on, and what
+    // /mem shows. Without it VMA's budget is an estimate from the heap sizes.
+    memoryBudgetSupported_ =
+        vkbPhysicalDevice_.enable_extension_if_present(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 
     // Hardware ray queries for the ray traced lighting. All three extensions
     // and both features, or none: the lighting falls back to its compute
@@ -737,32 +1018,41 @@ bool VkContext::createLogicalDevice() {
     VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeatures{};
     rayQueryFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
     {
-        const bool forceSoftware = std::getenv("WOWEE_RT_FORCE_SOFTWARE") != nullptr;
-        const bool listed =
-            vkbPhysicalDevice_.is_extension_present(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
-            vkbPhysicalDevice_.is_extension_present(VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+        rt_capability::Input& rt = rtCapabilityInput_;
+        rt.forceSoftware = std::getenv("WOWEE_RT_FORCE_SOFTWARE") != nullptr;
+        rt.vulkan12 = instanceApiVersion_ >= VK_API_VERSION_1_2;
+        rt.accelerationStructureExt =
+            vkbPhysicalDevice_.is_extension_present(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+        rt.rayQueryExt = vkbPhysicalDevice_.is_extension_present(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+        rt.deferredHostOpsExt =
             vkbPhysicalDevice_.is_extension_present(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
-        if (listed && !forceSoftware && instanceApiVersion_ >= VK_API_VERSION_1_2) {
+        if (rt.vulkan12) {
+            // The extensions' feature structs only where they are listed: one
+            // the device does not know is not to be chained.
+            const bool listed = rt.accelerationStructureExt && rt.rayQueryExt;
             VkPhysicalDeviceVulkan12Features f12{};
             f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-            asFeatures.pNext = &rayQueryFeatures;
-            f12.pNext = &asFeatures;
+            if (listed) {
+                asFeatures.pNext = &rayQueryFeatures;
+                f12.pNext = &asFeatures;
+            }
             VkPhysicalDeviceFeatures2 f2{};
             f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
             f2.pNext = &f12;
             vkGetPhysicalDeviceFeatures2(physicalDevice, &f2);
-            hardwareRayQuery_ = f12.bufferDeviceAddress && asFeatures.accelerationStructure &&
-                                rayQueryFeatures.rayQuery;
+            rt.bufferDeviceAddress = f12.bufferDeviceAddress;
+            rt.accelerationStructure = listed && asFeatures.accelerationStructure;
+            rt.rayQuery = listed && rayQueryFeatures.rayQuery;
+            asFeatures.pNext = nullptr;
         }
+        hardwareRayQuery_ = rt_capability::hardwareTracerUsable(rt);
         if (hardwareRayQuery_) {
             vkbPhysicalDevice_.enable_extension_if_present(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
             vkbPhysicalDevice_.enable_extension_if_present(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
             vkbPhysicalDevice_.enable_extension_if_present(VK_KHR_RAY_QUERY_EXTENSION_NAME);
         }
-        LOG_INFO("Ray traced lighting: ",
-                 hardwareRayQuery_ ? "hardware ray queries"
-                 : forceSoftware   ? "compute tracer (WOWEE_RT_FORCE_SOFTWARE)"
-                                   : "compute tracer (no hardware ray queries)");
+        // The verdict, with what it rests on, is logged once by the renderer
+        // when the sample count is known (Renderer::createPerFrameResources).
     }
 
     vkb::DeviceBuilder deviceBuilder{vkbPhysicalDevice_};
@@ -794,6 +1084,11 @@ bool VkContext::createLogicalDevice() {
         if (supported12.shaderInt8) {
             enabled12.shaderInt8 = VK_TRUE;
         }
+        // The RT scene's set is rewritten when its buffers grow, by which time
+        // the frame's secondaries have bound it (RtScene::writeDescriptors).
+        rtSetUpdateAfterBind_ = supported12.descriptorBindingStorageBufferUpdateAfterBind &&
+                                (!hardwareRayQuery_ || asFeatures.descriptorBindingAccelerationStructureUpdateAfterBind);
+        if (rtSetUpdateAfterBind_) enabled12.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
         // Core in 1.2 and required of any 1.2 implementation, but the query
         // costs nothing and this block only runs when the instance reached
         // 1.2 at all -- on a 1.1 instance the frame ring stays on fences.
@@ -829,6 +1124,8 @@ bool VkContext::createLogicalDevice() {
     enabledRayQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
     if (hardwareRayQuery_) {
         enabledAs.accelerationStructure = VK_TRUE;
+        enabledAs.descriptorBindingAccelerationStructureUpdateAfterBind =
+            rtSetUpdateAfterBind_ ? VK_TRUE : VK_FALSE;
         enabledRayQuery.rayQuery = VK_TRUE;
         deviceBuilder.add_pNext(&enabledAs);
         deviceBuilder.add_pNext(&enabledRayQuery);
@@ -1084,6 +1381,7 @@ bool VkContext::createAllocator() {
     allocInfo.vulkanApiVersion = std::min(instanceApiVersion_, vmaCeiling);
     // Acceleration structure builds take their inputs by device address.
     if (hardwareRayQuery_) allocInfo.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    if (memoryBudgetSupported_) allocInfo.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
     if (instanceApiVersion_ > vmaCeiling) {
         LOG_INFO("Instance is Vulkan ", VK_VERSION_MAJOR(instanceApiVersion_), ".",
                  VK_VERSION_MINOR(instanceApiVersion_), " but VMA was built for ",
@@ -1097,7 +1395,88 @@ bool VkContext::createAllocator() {
     }
 
     LOG_INFO("VMA allocator created");
+    createHostWritePool();
     return true;
+}
+
+void VkContext::createHostWritePool() {
+    setHostWritePool({});
+    if (!allocator) return;
+    // Every usage the CPU_TO_GPU buffers have. A buffer with fewer usage bits
+    // accepts at least the memory types this one does (Vulkan spec, buffer
+    // memory requirements), so the type checked here suits all of them.
+    VkBufferCreateInfo probe{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    probe.size = 65536;
+    probe.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                  VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                  VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (hardwareRayQuery_) {
+        probe.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                       VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+    }
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+    aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    uint32_t type = 0;
+    if (vmaFindMemoryTypeIndexForBufferInfo(allocator, &probe, &aci, &type) != VK_SUCCESS) return;
+    // The type the default path picks when every type is allowed: if that is
+    // another one, some buffers would have gone elsewhere - leave them be.
+    uint32_t anyType = 0;
+    if (vmaFindMemoryTypeIndex(allocator, UINT32_MAX, &aci, &anyType) != VK_SUCCESS || anyType != type) return;
+
+    const VkPhysicalDeviceMemoryProperties* mp = nullptr;
+    vmaGetMemoryProperties(allocator, &mp);
+    if (!mp || type >= mp->memoryTypeCount) return;
+    const VkMemoryPropertyFlags flags = mp->memoryTypes[type].propertyFlags;
+    const uint32_t heap = mp->memoryTypes[type].heapIndex;
+    const VkDeviceSize heapSize = mp->memoryHeaps[heap].size;
+    // Only a window: device-local and host-visible memory in a device-local
+    // heap smaller than another device-local heap. Not on one shared heap
+    // (phones, Apple, integrated GPUs) nor with resizable BAR (the type then
+    // lies in the whole video memory heap, whose budget the driver reports).
+    bool biggerLocalHeap = false;
+    for (uint32_t h = 0; h < mp->memoryHeapCount; ++h) {
+        if (h != heap && (mp->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+            mp->memoryHeaps[h].size > heapSize)
+            biggerLocalHeap = true;
+    }
+    const bool window = (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                        (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+                        (mp->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && biggerLocalHeap;
+    if (!window) {
+        LOG_INFO("Host-write buffers: memory type ", type, " (heap ", heap, ", ", heapSize >> 20,
+                 " MB) is no small video memory window - default allocation");
+        return;
+    }
+    // Fixed-size blocks: VMA checks no budget for a pool with an explicit
+    // block size, so the blocks are made although the driver reports the heap
+    // full. At most three quarters of the heap in blocks; past that, buffers
+    // go the default way as before (createVmaBuffer).
+    constexpr VkDeviceSize kBlockSize = 4ull << 20;
+    const uint32_t maxBlocks = static_cast<uint32_t>(heapSize * 3 / 4 / kBlockSize);
+    if (maxBlocks < 2) return;
+    VmaPoolCreateInfo pci{};
+    pci.memoryTypeIndex = type;
+    pci.blockSize = kBlockSize;
+    pci.maxBlockCount = maxBlocks;
+    VmaPool pool = VK_NULL_HANDLE;
+    if (vmaCreatePool(allocator, &pci, &pool) != VK_SUCCESS || !pool) {
+        LOG_WARNING("Host-write buffers: no pool on memory type ", type, " - default allocation");
+        return;
+    }
+    vmaSetPoolName(allocator, pool, "host-write (BAR window)");
+    HostWritePool p;
+    p.allocator = allocator;
+    p.pool = pool;
+    p.memoryType = type;
+    p.flags = flags;
+    p.usage = probe.usage;
+    p.blockSize = kBlockSize;
+    p.maxBlocks = maxBlocks;
+    setHostWritePool(p);
+    LOG_INFO("Host-write buffers: pool on memory type ", type, " (heap ", heap, ", ", heapSize >> 20,
+             " MB window), blocks of ", kBlockSize >> 20, " MB, at most ", maxBlocks);
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,7 +1484,12 @@ bool VkContext::createAllocator() {
 // ---------------------------------------------------------------------------
 
 static std::string getPipelineCachePath() {
-#ifdef _WIN32
+#if defined(__ANDROID__)
+    // No HOME there; the activity gives the app's own config folder.
+    if (const char* root = std::getenv("WOWEE_CONFIG_ROOT"); root && *root)
+        return std::string(root) + "/pipeline_cache.bin";
+    return "./pipeline_cache.bin";
+#elif defined(_WIN32)
     if (const char* appdata = std::getenv("APPDATA"))
         return std::string(appdata) + "\\wowee\\pipeline_cache.bin";
     return ".\\pipeline_cache.bin";
@@ -1240,6 +1624,20 @@ static bool requestIdentityTransform(vkb::SwapchainBuilder& builder,
 }
 
 bool VkContext::createSwapchain(int width, int height) {
+#ifdef WOWEE_VR
+    // No swapchain on the window: each eye is rendered into an image of its
+    // own, at the headset's size, and copied into the headset's swapchain at
+    // the end of its frame. The window gets a mirror (vr_runtime.cpp).
+    (void)width;
+    (void)height;
+    if (!vr::Runtime::get().createEyeTargets(*this, MAX_FRAMES_IN_FLIGHT, swapchainImages, swapchainImageViews,
+                                             swapchainExtent, swapchainFormat)) {
+        LOG_ERROR("VR: could not create the eye render targets");
+        return false;
+    }
+    swapchainDirty = false;
+    return true;
+#endif
     vkb::SwapchainBuilder swapchainBuilder{physicalDevice, device, surface};
 
     auto& builder = swapchainBuilder
@@ -1298,6 +1696,9 @@ bool VkContext::createSwapchain(int width, int height) {
 }
 
 void VkContext::destroySwapchain() {
+#ifdef WOWEE_VR
+    swapchainImageViews.clear();  // the runtime's, destroyed with its images
+#endif
     for (auto fb : swapchainFramebuffers) {
         if (fb) vkDestroyFramebuffer(device, fb, nullptr);
     }
@@ -1338,30 +1739,27 @@ bool VkContext::createCommandPools() {
             LOG_ERROR("Failed to allocate command buffer for frame ", i);
             return false;
         }
-    }
 
-    // Immediate submit pool
-    VkCommandPoolCreateInfo immPoolInfo{};
-    immPoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    immPoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    immPoolInfo.queueFamilyIndex = graphicsQueueFamily;
-
-    if (vkCreateCommandPool(device, &immPoolInfo, nullptr, &immCommandPool) != VK_SUCCESS) {
-        LOG_ERROR("Failed to create immediate command pool");
-        return false;
-    }
-
-    // Separate command pool for the transfer queue (same family, different queue)
-    if (hasDedicatedTransfer_) {
-        VkCommandPoolCreateInfo transferPoolInfo{};
-        transferPoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-        transferPoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        transferPoolInfo.queueFamilyIndex = graphicsQueueFamily;
-
-        if (vkCreateCommandPool(device, &transferPoolInfo, nullptr, &transferCommandPool_) != VK_SUCCESS) {
-            LOG_ERROR("Failed to create transfer command pool");
+        // The prologue, from a pool of its own (see FrameData::prologueBuffer).
+        if (vkCreateCommandPool(device, &poolInfo, nullptr, &frames[i].prologuePool) != VK_SUCCESS) {
+            LOG_ERROR("Failed to create prologue command pool for frame ", i);
             return false;
         }
+        allocInfo.commandPool = frames[i].prologuePool;
+        if (vkAllocateCommandBuffers(device, &allocInfo, &frames[i].prologueBuffer) != VK_SUCCESS) {
+            LOG_ERROR("Failed to allocate prologue command buffer for frame ", i);
+            return false;
+        }
+    }
+
+    // Immediate submits make their pools per thread, on first use
+    // (beginSingleTimeCommands); upload batches one per batch. Both from the
+    // graphics family, the only one anything here submits to.
+    if (!immRegistry_) immRegistry_ = std::make_shared<detail::ImmediateRegistry>();
+    {
+        std::lock_guard<std::mutex> lock(immRegistry_->mutex);
+        immRegistry_->device = device;
+        immRegistry_->family = graphicsQueueFamily;
     }
 
     return true;
@@ -1397,8 +1795,9 @@ void VkContext::createGpuQueryPools() {
             return;
         }
     }
-    LOG_INFO("GPU timing enabled: ", timestampPeriodNs_, "ns per tick, ",
-             kMaxGpuMarks, " marks per frame");
+    gpuTimingForStageReport_ = core::envFlagEnabled("WOWEE_FRAME_PROFILE", false);
+    LOG_INFO("GPU timing available: ", timestampPeriodNs_, "ns per tick, ",
+             kMaxGpuMarks, " marks per frame, written while profiling");
 }
 
 void VkContext::checkpoint(VkCommandBuffer cmd, const char* label) {
@@ -1407,7 +1806,7 @@ void VkContext::checkpoint(VkCommandBuffer cmd, const char* label) {
 }
 
 void VkContext::noteDeviceLost(const char* where, VkResult result) {
-    if (result != VK_ERROR_DEVICE_LOST) return;
+    if (classifyGpuResult(result) != GpuResultClass::DeviceLost) return;
     // The first report is the one that matters: every call after it fails
     // the same way, and a log full of them buries the one that was first.
     if (deviceLost_) return;
@@ -1418,7 +1817,7 @@ void VkContext::noteDeviceLost(const char* where, VkResult result) {
 
 VkResult VkContext::waitIdle(const char* where) {
     if (device == VK_NULL_HANDLE) return VK_SUCCESS;
-    const VkResult r = vkDeviceWaitIdle(device);
+    const VkResult r = ::wowee::rendering::deviceWaitIdle(device);
     if (r != VK_SUCCESS) LOG_ERROR("vkDeviceWaitIdle failed in ", where, ": ", static_cast<int>(r));
     noteDeviceLost(where, r);
     return r;
@@ -1507,40 +1906,92 @@ void VkContext::gpuMark(VkCommandBuffer cmd, const char* label) {
     // A mark is also a checkpoint, so the two name the same places and a
     // fault report reads against the same labels as the timing overlay.
     checkpoint(cmd, label);
-    if (!gpuTimingSupported_ || cmd == VK_NULL_HANDLE) return;
+    if (cmd == VK_NULL_HANDLE) return;
+    gpuMarkAt(cmd, gpuReserveMarks(1), label);
+}
+
+uint32_t VkContext::gpuReserveMarks(uint32_t count) {
+    // Pending is set at the top of a frame that records timestamps, which is
+    // the whole of "is anyone profiling" as far as recording is concerned.
+    if (!gpuMarksPending_[currentFrame]) return kNoGpuMark;
     uint32_t& n = gpuMarkCount_[currentFrame];
-    if (n >= kMaxGpuMarks) return;   // the tail of a frame is lost, not the frame
-    gpuMarkLabels_[currentFrame][n] = label;
+    if (count == 0 || n + count > kMaxGpuMarks) return kNoGpuMark;   // the tail of a frame is lost, not the frame
+    const uint32_t base = n;
+    n += count;
+    return base;
+}
+
+void VkContext::gpuMarkAt(VkCommandBuffer cmd, uint32_t index, const char* label) {
+    if (index == kNoGpuMark || index >= kMaxGpuMarks || cmd == VK_NULL_HANDLE) return;
+    // A query that was not reset this frame may not be written.
+    if (!gpuMarksPending_[currentFrame]) return;
+    gpuMarkLabels_[currentFrame][index] = label;
     // Bottom of pipe: the mark is "everything before this has finished", which
     // is what makes the gap to the next mark the cost of the pass between them.
     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                        gpuQueryPools_[currentFrame], n);
-    ++n;
+                        gpuQueryPools_[currentFrame], index);
 }
 
 void VkContext::readGpuTimings(uint32_t slot) {
     const uint32_t n = gpuMarkCount_[slot];
-    if (!gpuTimingSupported_ || !gpuMarksPending_[slot] || n < 2) return;
+    if (!gpuTimingSupported_ || !gpuMarksPending_[slot]) {
+        // Not profiling: say nothing rather than repeat a frame from whenever
+        // profiling last stopped.
+        gpuTimings_.clear();
+        return;
+    }
+    if (n < 2) return;
 
-    uint64_t stamps[kMaxGpuMarks]{};
+    // A value and an availability word per query. A mark reserved for a
+    // secondary that was never recorded this frame - its pass was skipped -
+    // stays unavailable, and is passed over rather than failing the read.
+    uint64_t stamps[kMaxGpuMarks * 2]{};
     // No WAIT bit: this slot's fence has already been waited on by the caller,
     // so the results are there. Asking the driver to wait here would put a
-    // second block in the frame for something already finished.
+    // second block in the frame for something already finished. NOT_READY
+    // only means one of the queries above was never written.
     const VkResult r = vkGetQueryPoolResults(
         device, gpuQueryPools_[slot], 0, n, sizeof(stamps), stamps,
-        sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
-    if (r != VK_SUCCESS) return;   // VK_NOT_READY on a frame that never ran
+        sizeof(uint64_t) * 2, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if (r != VK_SUCCESS && r != VK_NOT_READY) return;
+
+    // Marks are reserved in recording order, which is not the order they run:
+    // the scene pass's marks are reserved as one block, but with the traced
+    // lighting its opaque half runs before the trace and its blended half
+    // after it, and the trace's own marks are reserved after the block. Read
+    // in index order, the first mark after the trace took everything before
+    // it - the G-buffer, the trace, the apply pass - and the marks that ran
+    // earlier but sit later in the pool were dropped as "out of order". So
+    // each pass is measured from the mark that ran just before it, by time.
+    // A stable sort keeps marks with equal stamps (all of one render pass, on
+    // a driver that resolves them at the pass's end) in recording order.
+    struct Stamp { uint64_t value; const char* label; };
+    Stamp ordered[kMaxGpuMarks];
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const bool available = stamps[i * 2 + 1] != 0;
+        if (!available || gpuMarkLabels_[slot][i] == nullptr) continue;
+        ordered[count++] = {stamps[i * 2], gpuMarkLabels_[slot][i]};
+    }
+    std::stable_sort(ordered, ordered + count,
+                     [](const Stamp& a, const Stamp& b) { return a.value < b.value; });
 
     gpuTimings_.clear();
-    for (uint32_t i = 1; i < n; ++i) {
-        // Unsigned subtraction, so a wrapped or out-of-order pair reads as an
-        // enormous positive number rather than a negative one. Drop those
-        // rather than reporting a pass that took four seconds.
-        if (stamps[i] < stamps[i - 1]) continue;
-        const double ms = static_cast<double>(stamps[i] - stamps[i - 1]) *
+    if (count < 2) return;
+    const uint64_t first = ordered[0].value;
+    for (uint32_t i = 1; i < count; ++i) {
+        const double ms = static_cast<double>(ordered[i].value - ordered[i - 1].value) *
                           static_cast<double>(timestampPeriodNs_) / 1.0e6;
-        if (ms > 1000.0) continue;
-        gpuTimings_.emplace_back(gpuMarkLabels_[slot][i], ms);
+        // A stamp from a wrapped counter or another frame: drop the whole
+        // frame's reading rather than report a pass that took four seconds.
+        if (ms > 1000.0) { gpuTimings_.clear(); return; }
+        gpuTimings_.emplace_back(ordered[i].label, ms);
+    }
+    const uint64_t last = ordered[count - 1].value;
+    if (last > first) {
+        const double frameMs = static_cast<double>(last - first) *
+                               static_cast<double>(timestampPeriodNs_) / 1.0e6;
+        if (frameMs < 1000.0) core::FrameProfiler::get().addGpuFrame(gpuTimings_, frameMs);
     }
 }
 
@@ -1604,21 +2055,6 @@ bool VkContext::createSyncObjects() {
         return false;
     }
 
-    // Immediate submit fence (not signaled initially)
-    VkFenceCreateInfo immFenceInfo{};
-    immFenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    // Logged for the same reason as the frame fences: validation reports a
-    // fence by handle, and immFence is shared by endSingleTimeCommands and the
-    // upload batches - which submit on different queues.
-    if (vkCreateFence(device, &immFenceInfo, nullptr, &immFence) == VK_SUCCESS) {
-        LOG_WARNING("immediate fence = 0x", std::hex,
-                    reinterpret_cast<uint64_t>(immFence), std::dec);
-    }
-    if (immFence == VK_NULL_HANDLE) {
-        LOG_ERROR("Failed to create immediate submit fence");
-        return false;
-    }
-
     return true;
 }
 
@@ -1642,6 +2078,7 @@ bool VkContext::createDepthBuffer() {
         LOG_ERROR("Failed to create depth image");
         return false;
     }
+    setObjectName(device, VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(depthImage), "scene depth");
 
     VkImageViewCreateInfo viewInfo{};
     viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -1756,6 +2193,7 @@ bool VkContext::createDepthResolveImage() {
         LOG_ERROR("Failed to create depth resolve image");
         return false;
     }
+    setObjectName(device, VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(depthResolveImage), "scene depth resolve");
 
     VkImageViewCreateInfo viewInfo{};
     viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -1804,18 +2242,20 @@ void VkContext::setMsaaSamples(VkSampleCountFlagBits samples) {
     swapchainDirty = true;
 }
 
-// These framebuffers share their depth, MSAA colour and depth-resolve
-// images across frames. UNDEFINED discards contents, but does not order
-// the new layout transition after the previous frame's writes. Include
-// prior layout transitions as well as attachment writes in availability,
-// and wait for readers (HiZ, water copies and post-processing) to finish.
-// Depth resolves use COLOR_ATTACHMENT_OUTPUT, while depth stores can run
-// in LATE_FRAGMENT_TESTS. The old zero source access mask left both reuse
-// and the resolve at vkCmdEndRenderPass with write-after-write hazards.
-//
-// One definition because render pass compatibility includes the
-// dependencies: every pass the scene pipelines are drawn in, or that is
-// begun on a scene framebuffer, has to carry exactly this one.
+// The multisampled scene pass: the MSAA colour and depth, the single-sampled
+// resolve target, and with depth resolve the resolved depth. loadScene makes
+// the compatible pass that carries on drawing into the same framebuffer after
+// the pass was closed (the ray traced lighting's, between its opaque and its
+// blended halves), loading what the first one stored. keepColour stores the
+// multisampled colour for a pass to load after it: the scene is closed once
+// more under the water, for the copy the water reads (Renderer::cutSceneForWater).
+// The external dependency into the scene pass, shared by every pass that has
+// to stay compatible with it (upstream b8b6242d, 9c399b97). The scene's
+// framebuffers share their depth, MSAA colour and depth-resolve images across
+// frames: UNDEFINED discards the contents but does not order the new layout
+// transition after the previous frame's writes, and depth stores can run in
+// LATE_FRAGMENT_TESTS. The old zero source access mask left reuse and the
+// depth resolve at vkCmdEndRenderPass with write-after-write hazards.
 VkSubpassDependency VkContext::sceneEntryDependency() {
     VkSubpassDependency dependency{};
     dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
@@ -1832,6 +2272,161 @@ VkSubpassDependency VkContext::sceneEntryDependency() {
     return dependency;
 }
 
+bool VkContext::createMsaaScenePass(VkRenderPass& out, bool loadScene, bool keepColour) {
+    const bool useDepthResolve = (depthResolveImageView != VK_NULL_HANDLE);
+    // MSAA render pass: 3 or 4 attachments
+    VkAttachmentDescription attachments[4] = {};
+
+    // Attachment 0: MSAA color target
+    attachments[0].format = swapchainFormat;
+    attachments[0].samples = msaaSamples_;
+    attachments[0].loadOp = loadScene ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachments[0].storeOp = keepColour ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachments[0].initialLayout = loadScene ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    attachments[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    // Attachment 1: Depth (multisampled)
+    attachments[1].format = depthFormat;
+    attachments[1].samples = msaaSamples_;
+    attachments[1].loadOp = loadScene ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachments[1].initialLayout = loadScene ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+    // Attachment 2: Resolve target (swapchain image)
+    attachments[2].format = swapchainFormat;
+    attachments[2].samples = VK_SAMPLE_COUNT_1_BIT;
+    attachments[2].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachments[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachments[2].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachments[2].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachments[2].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachments[2].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+    if (useDepthResolve) {
+        attachments[3].format = depthFormat;
+        attachments[3].samples = VK_SAMPLE_COUNT_1_BIT;
+        attachments[3].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachments[3].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        attachments[3].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachments[3].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        attachments[3].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        attachments[3].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    }
+
+    if (useDepthResolve) {
+        VkAttachmentDescription2 attachments2[4]{};
+        for (int i = 0; i < 4; ++i) {
+            attachments2[i].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+            attachments2[i].format = attachments[i].format;
+            attachments2[i].samples = attachments[i].samples;
+            attachments2[i].loadOp = attachments[i].loadOp;
+            attachments2[i].storeOp = attachments[i].storeOp;
+            attachments2[i].stencilLoadOp = attachments[i].stencilLoadOp;
+            attachments2[i].stencilStoreOp = attachments[i].stencilStoreOp;
+            attachments2[i].initialLayout = attachments[i].initialLayout;
+            attachments2[i].finalLayout = attachments[i].finalLayout;
+        }
+
+        VkAttachmentReference2 colorRef2{};
+        colorRef2.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+        colorRef2.attachment = 0;
+        colorRef2.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference2 depthRef2{};
+        depthRef2.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+        depthRef2.attachment = 1;
+        depthRef2.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference2 resolveRef2{};
+        resolveRef2.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+        resolveRef2.attachment = 2;
+        resolveRef2.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference2 depthResolveRef2{};
+        depthResolveRef2.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+        depthResolveRef2.attachment = 3;
+        depthResolveRef2.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+        VkSubpassDescriptionDepthStencilResolve dsResolve{};
+        dsResolve.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE;
+        dsResolve.depthResolveMode = depthResolveMode_;
+        dsResolve.stencilResolveMode = VK_RESOLVE_MODE_NONE;
+        dsResolve.pDepthStencilResolveAttachment = &depthResolveRef2;
+
+        VkSubpassDescription2 subpass2{};
+        subpass2.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+        subpass2.pNext = &dsResolve;
+        subpass2.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass2.colorAttachmentCount = 1;
+        subpass2.pColorAttachments = &colorRef2;
+        subpass2.pDepthStencilAttachment = &depthRef2;
+        subpass2.pResolveAttachments = &resolveRef2;
+
+        VkSubpassDependency2 dep2{};
+        dep2.sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
+        const VkSubpassDependency entry = sceneEntryDependency();
+        dep2.srcSubpass = entry.srcSubpass;
+        dep2.dstSubpass = entry.dstSubpass;
+        dep2.srcStageMask = entry.srcStageMask;
+        dep2.dstStageMask = entry.dstStageMask;
+        dep2.srcAccessMask = entry.srcAccessMask;
+        dep2.dstAccessMask = entry.dstAccessMask;
+
+        VkRenderPassCreateInfo2 rpInfo2{};
+        rpInfo2.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
+        rpInfo2.attachmentCount = 4;
+        rpInfo2.pAttachments = attachments2;
+        rpInfo2.subpassCount = 1;
+        rpInfo2.pSubpasses = &subpass2;
+        rpInfo2.dependencyCount = 1;
+        rpInfo2.pDependencies = &dep2;
+
+        if (vkCreateRenderPass2(device, &rpInfo2, nullptr, &out) != VK_SUCCESS) {
+            LOG_ERROR("Failed to create the MSAA scene pass (depth resolve)");
+            return false;
+        }
+    } else {
+        VkAttachmentReference colorRef{};
+        colorRef.attachment = 0;
+        colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+        VkAttachmentReference depthRef{};
+        depthRef.attachment = 1;
+        depthRef.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+        VkAttachmentReference resolveRef{};
+        resolveRef.attachment = 2;
+        resolveRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &colorRef;
+        subpass.pDepthStencilAttachment = &depthRef;
+        subpass.pResolveAttachments = &resolveRef;
+
+        const VkSubpassDependency dependency = sceneEntryDependency();
+
+        VkRenderPassCreateInfo rpInfo{};
+        rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpInfo.attachmentCount = 3;
+        rpInfo.pAttachments = attachments;
+        rpInfo.subpassCount = 1;
+        rpInfo.pSubpasses = &subpass;
+        rpInfo.dependencyCount = 1;
+        rpInfo.pDependencies = &dependency;
+
+        if (vkCreateRenderPass(device, &rpInfo, nullptr, &out) != VK_SUCCESS) {
+            LOG_ERROR("Failed to create the MSAA scene pass");
+            return false;
+        }
+    }
+
+    return true;
+}
+
 bool VkContext::createSwapchainRenderTargets(const char* verb) {
     if (!createDepthBuffer()) return false;
 
@@ -1840,157 +2435,20 @@ bool VkContext::createSwapchainRenderTargets(const char* verb) {
     // Create single-sample depth resolve image for MSAA path (if supported)
     if (!createDepthResolveImage()) return false;
 
-    const VkSubpassDependency dependency = sceneEntryDependency();
-
     bool useMsaa = (msaaSamples_ > VK_SAMPLE_COUNT_1_BIT);
 
     if (useMsaa) {
         const bool useDepthResolve = (depthResolveImageView != VK_NULL_HANDLE);
-        // MSAA render pass: 3 or 4 attachments
-        VkAttachmentDescription attachments[4] = {};
-
-        // Attachment 0: MSAA color target
-        attachments[0].format = swapchainFormat;
-        attachments[0].samples = msaaSamples_;
-        attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        attachments[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-        // Attachment 1: Depth (multisampled)
-        attachments[1].format = depthFormat;
-        attachments[1].samples = msaaSamples_;
-        attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-
-        // Attachment 2: Resolve target (swapchain image)
-        attachments[2].format = swapchainFormat;
-        attachments[2].samples = VK_SAMPLE_COUNT_1_BIT;
-        attachments[2].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        attachments[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        attachments[2].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        attachments[2].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        attachments[2].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        attachments[2].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-
-        if (useDepthResolve) {
-            attachments[3].format = depthFormat;
-            attachments[3].samples = VK_SAMPLE_COUNT_1_BIT;
-            attachments[3].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-            attachments[3].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            attachments[3].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-            attachments[3].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-            attachments[3].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            attachments[3].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        if (!createMsaaScenePass(imguiRenderPass, false)) {
+            LOG_ERROR("Failed to ", verb, " MSAA render pass");
+            return false;
         }
-
-        if (useDepthResolve) {
-            VkAttachmentDescription2 attachments2[4]{};
-            for (int i = 0; i < 4; ++i) {
-                attachments2[i].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
-                attachments2[i].format = attachments[i].format;
-                attachments2[i].samples = attachments[i].samples;
-                attachments2[i].loadOp = attachments[i].loadOp;
-                attachments2[i].storeOp = attachments[i].storeOp;
-                attachments2[i].stencilLoadOp = attachments[i].stencilLoadOp;
-                attachments2[i].stencilStoreOp = attachments[i].stencilStoreOp;
-                attachments2[i].initialLayout = attachments[i].initialLayout;
-                attachments2[i].finalLayout = attachments[i].finalLayout;
-            }
-
-            VkAttachmentReference2 colorRef2{};
-            colorRef2.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
-            colorRef2.attachment = 0;
-            colorRef2.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            VkAttachmentReference2 depthRef2{};
-            depthRef2.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
-            depthRef2.attachment = 1;
-            depthRef2.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-            VkAttachmentReference2 resolveRef2{};
-            resolveRef2.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
-            resolveRef2.attachment = 2;
-            resolveRef2.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            VkAttachmentReference2 depthResolveRef2{};
-            depthResolveRef2.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
-            depthResolveRef2.attachment = 3;
-            depthResolveRef2.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-
-            VkSubpassDescriptionDepthStencilResolve dsResolve{};
-            dsResolve.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE;
-            dsResolve.depthResolveMode = depthResolveMode_;
-            dsResolve.stencilResolveMode = VK_RESOLVE_MODE_NONE;
-            dsResolve.pDepthStencilResolveAttachment = &depthResolveRef2;
-
-            VkSubpassDescription2 subpass2{};
-            subpass2.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
-            subpass2.pNext = &dsResolve;
-            subpass2.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-            subpass2.colorAttachmentCount = 1;
-            subpass2.pColorAttachments = &colorRef2;
-            subpass2.pDepthStencilAttachment = &depthRef2;
-            subpass2.pResolveAttachments = &resolveRef2;
-
-            VkSubpassDependency2 dep2{};
-            dep2.sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
-            dep2.srcSubpass = dependency.srcSubpass;
-            dep2.dstSubpass = dependency.dstSubpass;
-            dep2.srcStageMask = dependency.srcStageMask;
-            dep2.dstStageMask = dependency.dstStageMask;
-            dep2.srcAccessMask = dependency.srcAccessMask;
-            dep2.dstAccessMask = dependency.dstAccessMask;
-
-            VkRenderPassCreateInfo2 rpInfo2{};
-            rpInfo2.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
-            rpInfo2.attachmentCount = 4;
-            rpInfo2.pAttachments = attachments2;
-            rpInfo2.subpassCount = 1;
-            rpInfo2.pSubpasses = &subpass2;
-            rpInfo2.dependencyCount = 1;
-            rpInfo2.pDependencies = &dep2;
-
-            if (vkCreateRenderPass2(device, &rpInfo2, nullptr, &imguiRenderPass) != VK_SUCCESS) {
-                LOG_ERROR("Failed to ", verb, " MSAA render pass (depth resolve)");
-                return false;
-            }
-        } else {
-            VkAttachmentReference colorRef{};
-            colorRef.attachment = 0;
-            colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-            VkAttachmentReference depthRef{};
-            depthRef.attachment = 1;
-            depthRef.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-
-            VkAttachmentReference resolveRef{};
-            resolveRef.attachment = 2;
-            resolveRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-            VkSubpassDescription subpass{};
-            subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-            subpass.colorAttachmentCount = 1;
-            subpass.pColorAttachments = &colorRef;
-            subpass.pDepthStencilAttachment = &depthRef;
-            subpass.pResolveAttachments = &resolveRef;
-
-            VkRenderPassCreateInfo rpInfo{};
-            rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-            rpInfo.attachmentCount = 3;
-            rpInfo.pAttachments = attachments;
-            rpInfo.subpassCount = 1;
-            rpInfo.pSubpasses = &subpass;
-            rpInfo.dependencyCount = 1;
-            rpInfo.pDependencies = &dependency;
-
-            if (vkCreateRenderPass(device, &rpInfo, nullptr, &imguiRenderPass) != VK_SUCCESS) {
-                LOG_ERROR("Failed to ", verb, " MSAA render pass");
-                return false;
-            }
+        destroySceneCutPasses();
+        if (!createMsaaScenePass(sceneCutOpenRenderPass_, false, true) ||
+            !createMsaaScenePass(sceneCutResumeRenderPass_, true, true) ||
+            !createMsaaScenePass(sceneCutCloseRenderPass_, true)) {
+            LOG_ERROR("Failed to ", verb, " the passes the scene closes in under the water");
+            return false;
         }
 
         // Framebuffers: [msaaColorView, depthView, swapchainView, depthResolveView?]
@@ -2049,6 +2507,8 @@ bool VkContext::createSwapchainRenderTargets(const char* verb) {
         subpass.colorAttachmentCount = 1;
         subpass.pColorAttachments = &colorRef;
         subpass.pDepthStencilAttachment = &depthRef;
+
+        const VkSubpassDependency dependency = sceneEntryDependency();
 
         VkRenderPassCreateInfo rpInfo{};
         rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -2115,6 +2575,7 @@ bool VkContext::createImGuiResources() {
     // configurations. Recreated from recreateSwapchain the same way.
     if (!createOverlayRenderPass()) return false;
     if (!createSceneContinueRenderPass()) return false;
+    createDeferredScenePasses();
 
     return true;
 }
@@ -2269,6 +2730,99 @@ bool VkContext::createSceneContinueRenderPass() {
     return true;
 }
 
+// The ray traced lighting's scene passes (docs/deferred_rt_design.md). The
+// opaque surfaces draw into the G-buffer pass: the scene's colour and depth
+// and the two G-buffer targets, all at the scene's sample count, colour and
+// depth stored for what follows - there is no resolve here. The blended ones
+// then draw in a pass compatible with the scene pass that loads them: the
+// continuation pass without MSAA, its multisampled twin with it, which
+// resolves as the scene pass does.
+//
+// Left null where the device cannot render the G-buffer at this sample count
+// or blend the way the apply pass does; the ray traced lighting is then
+// unavailable.
+void VkContext::createDeferredScenePasses() {
+    gbufferRenderPass_ = VK_NULL_HANDLE;
+    sceneResumeMsaaRenderPass_ = VK_NULL_HANDLE;
+    // The blending, the per-sample shading under MSAA and the G-buffer format
+    // at this sample count, among the rest (rt_capability::evaluate). The
+    // renderer says why, once; the lighting is held off there too.
+    if (!rtCapability().available) return;
+
+    const bool msaa = msaaSamples_ > VK_SAMPLE_COUNT_1_BIT;
+    VkAttachmentDescription a[4]{};
+    a[0].format = swapchainFormat;
+    a[0].samples = msaaSamples_;
+    a[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    a[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    a[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    a[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    a[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    // As the scene pass leaves it, which is how the passes after it take it.
+    a[0].finalLayout = msaa ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    a[1] = a[0];
+    a[1].format = depthFormat;
+    a[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    for (int i = 2; i < 4; ++i) {
+        a[i] = a[0];
+        a[i].format = kGbufferFormat;
+        a[i].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    const VkAttachmentReference colours[3] = {
+        {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        {2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        {3, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+    };
+    const VkAttachmentReference depth{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 3;
+    subpass.pColorAttachments = colours;
+    subpass.pDepthStencilAttachment = &depth;
+    VkSubpassDependency deps[2]{};
+    // Last frame's trace and apply pass read these images.
+    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    deps[0].dstSubpass = 0;
+    deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+    deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    // The trace and the apply pass read the G-buffer and the depth after it.
+    deps[1].srcSubpass = 0;
+    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    deps[1].dstStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    VkRenderPassCreateInfo rp{};
+    rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rp.attachmentCount = 4;
+    rp.pAttachments = a;
+    rp.subpassCount = 1;
+    rp.pSubpasses = &subpass;
+    rp.dependencyCount = 2;
+    rp.pDependencies = deps;
+    if (vkCreateRenderPass(device, &rp, nullptr, &gbufferRenderPass_) != VK_SUCCESS) {
+        LOG_WARNING("Ray traced lighting: failed to create the G-buffer pass");
+        gbufferRenderPass_ = VK_NULL_HANDLE;
+        return;
+    }
+    if (msaa && !createMsaaScenePass(sceneResumeMsaaRenderPass_, true)) {
+        vkDestroyRenderPass(device, gbufferRenderPass_, nullptr);
+        gbufferRenderPass_ = VK_NULL_HANDLE;
+        sceneResumeMsaaRenderPass_ = VK_NULL_HANDLE;
+    }
+}
+
+void VkContext::destroySceneCutPasses() {
+    for (VkRenderPass* pass : {&sceneCutOpenRenderPass_, &sceneCutResumeRenderPass_, &sceneCutCloseRenderPass_}) {
+        if (*pass) vkDestroyRenderPass(device, *pass, nullptr);
+        *pass = VK_NULL_HANDLE;
+    }
+}
+
 void VkContext::destroyOverlayRenderPass() {
     for (VkFramebuffer fb : overlayFramebuffers) {
         if (fb) vkDestroyFramebuffer(device, fb, nullptr);
@@ -2286,6 +2840,28 @@ void VkContext::destroyOverlayRenderPass() {
         vkDestroyRenderPass(device, sceneContinueRenderPass, nullptr);
         sceneContinueRenderPass = VK_NULL_HANDLE;
     }
+    if (gbufferRenderPass_) {
+        vkDestroyRenderPass(device, gbufferRenderPass_, nullptr);
+        gbufferRenderPass_ = VK_NULL_HANDLE;
+    }
+    if (sceneResumeMsaaRenderPass_) {
+        vkDestroyRenderPass(device, sceneResumeMsaaRenderPass_, nullptr);
+        sceneResumeMsaaRenderPass_ = VK_NULL_HANDLE;
+    }
+}
+
+VkContext::SceneTargetBytes VkContext::sceneTargetBytes() const {
+    SceneTargetBytes out;
+    auto sizeOf = [this](VmaAllocation a) -> VkDeviceSize {
+        if (!allocator || !a) return 0;
+        VmaAllocationInfo info{};
+        vmaGetAllocationInfo(allocator, a, &info);
+        return info.size;
+    };
+    out.depth = sizeOf(depthAllocation);
+    out.msaaColor = sizeOf(msaaColorAllocation_);
+    out.depthResolve = sizeOf(depthResolveAllocation);
+    return out;
 }
 
 void VkContext::destroyImGuiResources() {
@@ -2296,7 +2872,9 @@ void VkContext::destroyImGuiResources() {
         if (tex.memory) vkFreeMemory(device, tex.memory, nullptr);
     }
     uiTextures_.clear();
+    uiTextureBytes_ = 0;
     uiTextureSampler_ = VK_NULL_HANDLE; // Owned by sampler cache
+    for (auto& sampler : uiTileSamplers_) sampler = VK_NULL_HANDLE;
 
     // Said here rather than by whoever decided to destroy them, so that the
     // generation cannot disagree with what actually happened to the sets.
@@ -2314,7 +2892,9 @@ void VkContext::destroyImGuiResources() {
     destroyDepthBuffer();
     // Framebuffers are destroyed in destroySwapchain()
     destroyOverlayRenderPass();
+    destroySceneCutPasses();
     if (imguiRenderPass) {
+        if (beforePassesDestroyed_) beforePassesDestroyed_();
         vkDestroyRenderPass(device, imguiRenderPass, nullptr);
         imguiRenderPass = VK_NULL_HANDLE;
     }
@@ -2371,23 +2951,26 @@ bool VkContext::ensureUiTextureDescriptorPool() {
     return true;
 }
 
-VkDescriptorSet VkContext::uploadImGuiTexture(const uint8_t* rgba, int width, int height) {
+VkDescriptorSet VkContext::uploadImGuiTexture(const uint8_t* rgba, int width, int height, bool repeatU,
+                                              bool repeatV) {
     if (!device || !physicalDevice || width <= 0 || height <= 0 || !rgba)
         return VK_NULL_HANDLE;
 
     VkDeviceSize imageSize = static_cast<VkDeviceSize>(width) * height * 4;
 
     // Create shared sampler on first call (via sampler cache)
-    if (!uiTextureSampler_) {
+    VkSampler& sampler =
+        repeatU || repeatV ? uiTileSamplers_[(repeatU ? 1 : 0) + (repeatV ? 2 : 0) - 1] : uiTextureSampler_;
+    if (!sampler) {
         VkSamplerCreateInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
         si.magFilter = VK_FILTER_LINEAR;
         si.minFilter = VK_FILTER_LINEAR;
-        si.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        si.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.addressModeU = repeatU ? VK_SAMPLER_ADDRESS_MODE_REPEAT : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.addressModeV = repeatV ? VK_SAMPLER_ADDRESS_MODE_REPEAT : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        uiTextureSampler_ = getOrCreateSampler(si);
-        if (!uiTextureSampler_) {
+        sampler = getOrCreateSampler(si);
+        if (!sampler) {
             LOG_ERROR("Failed to create UI texture sampler");
             return VK_NULL_HANDLE;
         }
@@ -2428,6 +3011,7 @@ VkDescriptorSet VkContext::uploadImGuiTexture(const uint8_t* rgba, int width, in
     // Create image
     VkImage image;
     VkDeviceMemory imageMemory;
+    VkDeviceSize imageMemoryBytes = 0;
     {
         VkImageCreateInfo imgInfo{};
         imgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -2461,6 +3045,7 @@ VkDescriptorSet VkContext::uploadImGuiTexture(const uint8_t* rgba, int width, in
             vkFreeMemory(device, stagingMemory, nullptr);
             return VK_NULL_HANDLE;
         }
+        imageMemoryBytes = memReqs.size;
         vkBindImageMemory(device, image, imageMemory, 0);
     }
 
@@ -2506,7 +3091,7 @@ VkDescriptorSet VkContext::uploadImGuiTexture(const uint8_t* rgba, int width, in
     // records and returns without submitting, so destroying the staging here
     // pulls the source out from under a copy that has not happened - the image
     // then contains whatever was left behind, which draws as nothing at all.
-    if (inUploadBatch_) {
+    if (isInUploadBatch()) {
         deferRawStagingCleanup(stagingBuffer, stagingMemory);
     } else {
         vkDestroyBuffer(device, stagingBuffer, nullptr);
@@ -2543,7 +3128,7 @@ VkDescriptorSet VkContext::uploadImGuiTexture(const uint8_t* rgba, int width, in
             ds = VK_NULL_HANDLE;
         } else {
             VkDescriptorImageInfo info{};
-            info.sampler = uiTextureSampler_;
+            info.sampler = sampler;
             info.imageView = imageView;
             info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             VkWriteDescriptorSet write{};
@@ -2566,13 +3151,19 @@ VkDescriptorSet VkContext::uploadImGuiTexture(const uint8_t* rgba, int width, in
     }
 
     // Track for cleanup
-    uiTextures_.push_back({.image = image, .memory = imageMemory, .view = imageView});
+    uiTextures_.push_back({.image = image, .memory = imageMemory, .view = imageView, .bytes = imageMemoryBytes});
+    uiTextureBytes_ += imageMemoryBytes;
 
     return ds;
 }
 
 void VkContext::releaseSurface() {
-    if (device) vkDeviceWaitIdle(device);
+    if (device) {
+        if (const VkResult idle = ::wowee::rendering::deviceWaitIdle(device); idle != VK_SUCCESS) {
+            LOG_ERROR("Surface release: wait-idle failed (", static_cast<int>(idle), ")");
+            noteDeviceLost("releaseSurface", idle);
+        }
+    }
 
     for (auto fb : swapchainFramebuffers) {
         if (fb) vkDestroyFramebuffer(device, fb, nullptr);
@@ -2591,20 +3182,55 @@ void VkContext::releaseSurface() {
         vkDestroySurfaceKHR(instance, surface, nullptr);
         surface = VK_NULL_HANDLE;
     }
-    surfaceLost_ = true;
-    LOG_INFO("Vulkan surface and swapchain released for the background");
+    // A frame cut off by the window going - an image acquired and never
+    // presented - leaves its acquire semaphore signalled, and handing that to
+    // the first acquire on the new swapchain is undefined: drivers answer it
+    // by losing the device. The wait above has emptied the queue, so the
+    // fences and semaphores can all be remade in the state a first frame
+    // expects.
+    if (device && !deviceLost_) resetFrameSyncState();
+    swapchainDirty = true;
+    lifecycle_.surfaceReleased();
+    LOG_WARNING("Vulkan surface and swapchain released (",
+                lifecycle_.inBackground() ? "in the background" : "lost by the driver", ")");
 }
 
-bool VkContext::restoreSurface(SDL_Window* window, int width, int height) {
-    if (!surfaceLost_) {
+bool VkContext::nativeWindowPresent() const {
+    if (!sdlWindow_) return false;
+#ifdef __ANDROID__
+    // Set by SDL's onNativeSurfaceCreated and cleared by onNativeSurfaceDestroyed,
+    // both on the Java UI thread. vkCreateAndroidSurfaceKHR with a null window
+    // is undefined, so a restore waits for this rather than trying.
+    return SDL_GetPointerProperty(SDL_GetWindowProperties(sdlWindow_),
+                                  SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr) != nullptr;
+#else
+    return true;
+#endif
+}
+
+bool VkContext::restoreSurface() {
+    if (lifecycle_.surfaceLive()) {
         LOG_INFO("Resume with a surface that was never released; nothing to rebuild");
         return true;
     }
-    if (!createSurface(window)) {
-        LOG_ERROR("Could not recreate the Vulkan surface on resume");
+    if (!sdlWindow_ || !createSurface(sdlWindow_)) {
+        lifecycle_.restoreFailed();
+        if (lifecycle_.shouldLogFailedRestore()) {
+            LOG_ERROR("Could not recreate the Vulkan surface (attempt ",
+                      lifecycle_.failedRestores(), "); trying again next frame");
+        }
         return false;
     }
-    surfaceLost_ = false;
+    // The present queue was chosen against the first surface. A new one is
+    // the same window on the same display and has always been supported in
+    // practice, but a phone that says otherwise is worth knowing about.
+    VkBool32 presentable = VK_FALSE;
+    if (vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, presentQueueFamily, surface,
+                                             &presentable) != VK_SUCCESS || !presentable) {
+        LOG_WARNING("Rebuilt surface reports no present support on queue family ",
+                    presentQueueFamily);
+    }
+    lifecycle_.surfaceRestored();
 
     // Only the surface is rebuilt here. The swapchain is left to the renderer's
     // own dirty path, which rebuilds the water passes, the post-process chain
@@ -2612,13 +3238,120 @@ bool VkContext::restoreSurface(SDL_Window* window, int width, int height) {
     // swapchain. Building it here instead left those pointing at images that no
     // longer existed, and beginFrame read through one of them.
     swapchainDirty = true;
-    LOG_INFO("Vulkan surface rebuilt after resume; swapchain to follow (",
-             width, "x", height, ")");
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(sdlWindow_, &w, &h);
+    LOG_WARNING("Vulkan surface rebuilt (", w, "x", h, "); swapchain to follow");
     return true;
 }
 
+void VkContext::enterBackground(const char* why) {
+    if (lifecycle_.enterBackground()) {
+        LOG_WARNING("App to the background (", why, "): rendering and uploads stop");
+#ifdef WOWEE_MOBILE
+        // A phone's app is ended in the background rather than shut down,
+        // and shutdown is where the pipeline cache is written otherwise.
+        savePipelineCache();
+#endif
+    }
+    gpuPark().park();
+    (void)syncSurface();
+}
+
+void VkContext::enterForeground(const char* why) {
+    gpuPark().unpark();
+    if (lifecycle_.enterForeground()) {
+        LOG_WARNING("App to the foreground (", why, "): native window ",
+                    nativeWindowPresent() ? "present" : "not there yet");
+    }
+    (void)syncSurface();
+}
+
+bool VkContext::syncSurface() {
+    if (deviceLost_) return false;
+    switch (lifecycle_.next(nativeWindowPresent())) {
+        case SurfaceLifecycle::Action::Release:
+            releaseSurface();
+            // Lost by the driver in the foreground: the window it was built on
+            // may already have a successor, so try at once rather than a frame
+            // late.
+            if (lifecycle_.next(nativeWindowPresent()) == SurfaceLifecycle::Action::Restore) {
+                (void)restoreSurface();
+            }
+            break;
+        case SurfaceLifecycle::Action::Restore:
+            (void)restoreSurface();
+            break;
+        case SurfaceLifecycle::Action::None:
+            break;
+    }
+    return canRender();
+}
+
+bool VkContext::surfaceHasArea() const {
+    if (physicalDevice == VK_NULL_HANDLE || surface == VK_NULL_HANDLE) return false;
+    VkSurfaceCapabilitiesKHR caps{};
+    // A failed query is left to the builder, which reports what went wrong;
+    // this only answers the one question of a surface with no area.
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, &caps) != VK_SUCCESS) {
+        return true;
+    }
+    // UINT32_MAX is a surface that takes its size from the swapchain.
+    if (caps.currentExtent.width == UINT32_MAX) return true;
+    return caps.currentExtent.width > 0 && caps.currentExtent.height > 0;
+}
+
 bool VkContext::recreateSwapchain(int width, int height) {
-    vkDeviceWaitIdle(device);
+#ifdef WOWEE_VR
+    // The window's size has nothing to do with the eyes': the images stay,
+    // and the targets and passes made from them are made again (an MSAA
+    // change comes this way).
+    (void)width;
+    (void)height;
+    ::wowee::rendering::deviceWaitIdle(device);
+    for (auto fb : swapchainFramebuffers) {
+        if (fb) vkDestroyFramebuffer(device, fb, nullptr);
+    }
+    swapchainFramebuffers.clear();
+    destroyMsaaColorImage();
+    destroyDepthResolveImage();
+    destroyDepthBuffer();
+    destroyOverlayRenderPass();
+    destroySceneCutPasses();
+    if (imguiRenderPass) {
+        if (beforePassesDestroyed_) beforePassesDestroyed_();
+        vkDestroyRenderPass(device, imguiRenderPass, nullptr);
+        imguiRenderPass = VK_NULL_HANDLE;
+    }
+    swapchainDirty = true;
+    if (!createSwapchainRenderTargets("recreate")) return false;
+    if (!createOverlayRenderPass()) return false;
+    if (!createSceneContinueRenderPass()) return false;
+    createDeferredScenePasses();
+    swapchainDirty = false;
+    ++swapchainGeneration_;
+    LOG_INFO("VR: eye targets rebuilt at ", swapchainExtent.width, "x", swapchainExtent.height);
+    return true;
+#endif
+    // Before anything is destroyed. Minimising the window on Windows answers
+    // a 0x0 surface, vk-bootstrap builds the swapchain at that size whatever
+    // it is asked for, and then the depth buffer, the MSAA and depth-resolve
+    // images and every framebuffer failed to create. The rebuild returned
+    // with the old ones already gone, the next frame began a render pass with
+    // no render pass and no framebuffer, and the driver faulted - which the
+    // crash handler turns into exit code 3. Kept dirty and left alone, the
+    // first frame with a window again builds it at the real size.
+    if (width <= 0 || height <= 0 || !surfaceHasArea()) {
+        swapchainDirty = true;
+        return false;
+    }
+    // surfaceHasArea answers true for a surface it could not query, and a
+    // released one is not a surface at all.
+    if (surface == VK_NULL_HANDLE || !lifecycle_.surfaceLive()) {
+        swapchainDirty = true;
+        return false;
+    }
+
+    ::wowee::rendering::deviceWaitIdle(device);
 
     // Destroy old framebuffers
     for (auto fb : swapchainFramebuffers) {
@@ -2715,17 +3448,25 @@ bool VkContext::recreateSwapchain(int width, int height) {
 
     // Destroy old render pass (needs recreation if MSAA changed)
     destroyOverlayRenderPass();
+    destroySceneCutPasses();
     if (imguiRenderPass) {
+        if (beforePassesDestroyed_) beforePassesDestroyed_();
         vkDestroyRenderPass(device, imguiRenderPass, nullptr);
         imguiRenderPass = VK_NULL_HANDLE;
     }
 
+    // Dirty on every early return, so whoever called this - not only the
+    // renderer, which marks it first - tries again rather than drawing with
+    // the half that was built.
+    swapchainDirty = true;
     if (!createSwapchainRenderTargets("recreate")) return false;
 
     if (!createOverlayRenderPass()) return false;
     if (!createSceneContinueRenderPass()) return false;
+    createDeferredScenePasses();
 
     swapchainDirty = false;
+    ++swapchainGeneration_;
     LOG_INFO("Swapchain recreated: ", swapchainExtent.width, "x", swapchainExtent.height);
     return true;
 }
@@ -2748,7 +3489,7 @@ void VkContext::resetFrameSyncState() {
     }
     // Checked: if the device is already gone, everything below is theatre and
     // the fence wait in the next frame takes the blame for it.
-    if (const VkResult idle = vkDeviceWaitIdle(device); idle != VK_SUCCESS) {
+    if (const VkResult idle = ::wowee::rendering::deviceWaitIdle(device); idle != VK_SUCCESS) {
         LOG_ERROR("wait-idle before a rebuild failed: ", static_cast<int>(idle),
                   " - the device was already lost before this rebuild, not by it");
     }
@@ -2798,6 +3539,9 @@ void VkContext::resetFrameSyncState() {
         if (frames[i].commandBuffer) {
             vkResetCommandBuffer(frames[i].commandBuffer, 0);
         }
+        if (frames[i].prologueBuffer) {
+            vkResetCommandBuffer(frames[i].prologueBuffer, 0);
+        }
     }
     // The semaphores go the same way, and for the same reason the fences do.
     //
@@ -2840,7 +3584,22 @@ void VkContext::resetFrameSyncState() {
 
 VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
     if (deviceLost_) return VK_NULL_HANDLE;
+    // Nothing is drawn in the background, nor to a surface the driver has
+    // said is gone; syncSurface rebuilds it before the next frame.
+    if (!lifecycle_.canRender()) return VK_NULL_HANDLE;
+#ifndef WOWEE_VR
     if (swapchain == VK_NULL_HANDLE) return VK_NULL_HANDLE;  // Swapchain lost; recreate pending
+#endif
+    // A rebuild that failed partway leaves the swapchain with no render pass
+    // and no framebuffers behind it. Every caller indexes the framebuffers by
+    // the image it is handed, so there is no frame to begin until a rebuild
+    // succeeds; the swapchain is still dirty and the next one is tried then.
+    // The framebuffers are made in order, so a null last one is a set that
+    // stopped short.
+    if (imguiRenderPass == VK_NULL_HANDLE || swapchainFramebuffers.empty() ||
+        swapchainFramebuffers.back() == VK_NULL_HANDLE) {
+        return VK_NULL_HANDLE;
+    }
 
     auto& frame = frames[currentFrame];
 
@@ -2848,15 +3607,22 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
     static int beginFrameCounter = 0;
     beginFrameCounter++;
     VkResult fenceResult;
-    if (frameTimeline_ != VK_NULL_HANDLE) {
-        VkSemaphoreWaitInfo waitInfo{};
-        waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-        waitInfo.semaphoreCount = 1;
-        waitInfo.pSemaphores = &frameTimeline_;
-        waitInfo.pValues = &frame.timelineValue;
-        fenceResult = vkWaitSemaphores(device, &waitInfo, 5000000000ULL); // 5 second timeout
-    } else {
-        fenceResult = vkWaitForFences(device, 1, &frame.inFlightFence, VK_TRUE, 5000000000ULL); // 5 second timeout
+    const auto fenceWaitStart = std::chrono::steady_clock::now();
+    {
+        // The number that tells a GPU-bound frame from a CPU-bound one: the GPU
+        // still has the frame from two frames ago, and the CPU sits here until it
+        // has finished.
+        WOWEE_PROFILE_SCOPE("wait: GPU (frame fence)", Wait);
+        if (frameTimeline_ != VK_NULL_HANDLE) {
+            VkSemaphoreWaitInfo waitInfo{};
+            waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+            waitInfo.semaphoreCount = 1;
+            waitInfo.pSemaphores = &frameTimeline_;
+            waitInfo.pValues = &frame.timelineValue;
+            fenceResult = vkWaitSemaphores(device, &waitInfo, 5000000000ULL); // 5 second timeout
+        } else {
+            fenceResult = vkWaitForFences(device, 1, &frame.inFlightFence, VK_TRUE, 5000000000ULL); // 5 second timeout
+        }
     }
     if (fenceResult == VK_TIMEOUT) {
         LOG_ERROR("beginFrame[", beginFrameCounter, "] FENCE TIMEOUT (5s) on frame slot ", currentFrame,
@@ -2869,6 +3635,9 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
         return VK_NULL_HANDLE;
     }
 
+    const double fenceWaitMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - fenceWaitStart).count();
+
     // Any work queued for this frame slot is now guaranteed to be unused by the GPU.
     runDeferredCleanup(currentFrame);
 
@@ -2879,10 +3648,31 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
     // Acquire next swapchain image using the free semaphore.
     // After acquiring we swap it into the per-image slot so the old per-image
     // semaphore (now released by the presentation engine) becomes the free one.
-    VkResult result = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX,
-        nextAcquireSemaphore_, VK_NULL_HANDLE, &imageIndex);
+#ifdef WOWEE_VR
+    // One eye image per frame slot, free once the slot's fence has passed.
+    imageIndex = currentFrame;
+#else
+    VkResult result;
+    {
+        // Blocks when every image is queued for the display - vsync with
+        // the frames already in flight.
+        WOWEE_PROFILE_SCOPE("wait: swapchain acquire", Wait);
+        result = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX,
+            nextAcquireSemaphore_, VK_NULL_HANDLE, &imageIndex);
+    }
 
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+        swapchainDirty = true;
+        return VK_NULL_HANDLE;
+    }
+    // The native window went out from under the swapchain - Android taking it
+    // from an activity on its way to the background, before the lifecycle
+    // event says so. Rebuilding the swapchain on the same surface can never
+    // work; the surface itself has to go. This was reported as a failed
+    // acquire and nothing else, every frame, for good: the black screen.
+    if (result == VK_ERROR_SURFACE_LOST_KHR) {
+        LOG_WARNING("vkAcquireNextImageKHR: surface lost - releasing it to rebuild");
+        lifecycle_.surfaceLostByDriver();
         swapchainDirty = true;
         return VK_NULL_HANDLE;
     }
@@ -2898,35 +3688,57 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
     currentAcquireSemaphore_ = nextAcquireSemaphore_;
     nextAcquireSemaphore_ = imageAcquiredSemaphores_[imageIndex];
     imageAcquiredSemaphores_[imageIndex] = currentAcquireSemaphore_;
+#endif
 
     // A timeline only ever moves forward, so there is nothing to unsignal.
     if (frameTimeline_ == VK_NULL_HANDLE) {
         vkResetFences(device, 1, &frame.inFlightFence);
     }
     vkResetCommandBuffer(frame.commandBuffer, 0);
+    vkResetCommandBuffer(frame.prologueBuffer, 0);
 
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
     vkBeginCommandBuffer(frame.commandBuffer, &beginInfo);
+    // What the frame opens with goes into the prologue, which executes first:
+    // the shadow pass is recorded into it after this, on another thread, and
+    // its timestamps need the reset below ahead of them and its foliage
+    // textures the upload barrier.
+    vkBeginCommandBuffer(frame.prologueBuffer, &beginInfo);
 
     // Reset outside any render pass, which is where this sits, and before the
     // first mark. A pool that is written without being reset returns stale
     // results for the queries that were not rewritten.
-    if (gpuTimingSupported_) {
-        vkCmdResetQueryPool(frame.commandBuffer, gpuQueryPools_[currentFrame],
+    //
+    // Only while someone is looking. The reset and the writes are cheap, but
+    // not free, and a client nobody is profiling has no reason to make them.
+    gpuMarksPending_[currentFrame] = gpuTimingSupported_ &&
+        (core::FrameProfiler::enabled() || gpuTimingForStageReport_);
+    if (gpuMarksPending_[currentFrame]) {
+        vkCmdResetQueryPool(frame.prologueBuffer, gpuQueryPools_[currentFrame],
                             0, kMaxGpuMarks);
         gpuMarkCount_[currentFrame] = 0;
-        gpuMarksPending_[currentFrame] = true;
-        gpuMark(frame.commandBuffer, "frame start");
+        // Reserved marks that are never written must not keep a label from
+        // an earlier frame, or readback would pair it with a stale index.
+        std::fill(std::begin(gpuMarkLabels_[currentFrame]),
+                  std::end(gpuMarkLabels_[currentFrame]), nullptr);
+        gpuMark(frame.prologueBuffer, "frame start");
     }
 
     // If async upload batches are still in flight (submitted to the transfer queue),
     // wait for their fences and insert a memory barrier so the graphics queue sees
     // the completed layout transitions and transfer writes.
+    double uploadWaitMs = 0.0;
     if (!inFlightBatches_.empty()) {
-        waitAllUploads();
+        {
+            WOWEE_PROFILE_SCOPE("wait: texture/mesh uploads", Wait);
+            const auto uploadWaitStart = std::chrono::steady_clock::now();
+            waitAllUploads();
+            uploadWaitMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - uploadWaitStart).count();
+        }
 
         VkMemoryBarrier2 memBarrier{};
         memBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -2937,22 +3749,84 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
         VkDependencyInfo memDep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         memDep.memoryBarrierCount = 1;
         memDep.pMemoryBarriers = &memBarrier;
-        cmdPipelineBarrier2(frame.commandBuffer, memDep);
+        cmdPipelineBarrier2(frame.prologueBuffer, memDep);
     }
 
+    noteFrameGpuWait(beginFrameCounter, fenceWaitMs, uploadWaitMs);
     return frame.commandBuffer;
+}
+
+// What the frames this beginFrame waited on handed the GPU, said when the wait
+// was long (frame_gpu_ledger.hpp, U25): a GPU frame of most of a second is how
+// the phone's device loss began, and the log could not say what it carried.
+void VkContext::noteFrameGpuWait(int frameNo, double fenceWaitMs, double uploadWaitMs) {
+    FrameGpuLedger& ledger = frameGpuLedger();
+    ledger.closeFrame();
+    static const auto start = std::chrono::steady_clock::now();
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (!ledger.shouldReport(fenceWaitMs + uploadWaitMs, now)) return;
+    LOG_WARNING("Heavy GPU frame: beginFrame[", frameNo, "] waited ", fenceWaitMs,
+                " ms on the frame fence and ", uploadWaitMs, " ms on upload batches (",
+                static_cast<int>(msaaSamples_), "x MSAA, ", swapchainExtent.width, "x",
+                swapchainExtent.height, "). Handed to the GPU by the last frame: ",
+                ledger.lastFrame().describe(), "; by the one before: ",
+                ledger.frameBeforeLast().describe(),
+                " - said again only if worse or after 30 s");
+}
+
+void VkContext::endAbandonedFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
+    if (cmd == VK_NULL_HANDLE) return;
+    auto& frame = frames[currentFrame];
+    // Recording (not pending) both, so a reset is allowed: their pool is made
+    // with RESET_COMMAND_BUFFER_BIT.
+    vkResetCommandBuffer(frame.prologueBuffer, 0);
+    vkResetCommandBuffer(cmd, 0);
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(frame.prologueBuffer, &beginInfo);
+    vkBeginCommandBuffer(cmd, &beginInfo);
+    // No marks were reset for, so none are read back.
+    gpuMarksPending_[currentFrame] = false;
+    gpuMarkCount_[currentFrame] = 0;
+#ifndef WOWEE_VR
+    // The image as the presentation engine takes it, its contents undefined:
+    // one frame of nothing in particular, on the way to the login screen.
+    if (imageIndex < swapchainImages.size()) {
+        VkImageMemoryBarrier toPresent{};
+        toPresent.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toPresent.srcAccessMask = 0;
+        toPresent.dstAccessMask = 0;
+        toPresent.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        toPresent.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toPresent.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toPresent.image = swapchainImages[imageIndex];
+        toPresent.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr,
+                             1, &toPresent);
+    }
+#endif
+    LOG_WARNING("Frame given up part way; an empty one is presented in its place");
+    endFrame(cmd, imageIndex);
 }
 
 void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
     static int endFrameCounter = 0;
     endFrameCounter++;
 
+    auto& frame = frames[currentFrame];
+
+    const VkResult prologueResult = vkEndCommandBuffer(frame.prologueBuffer);
+    if (prologueResult != VK_SUCCESS) {
+        LOG_ERROR("endFrame[", endFrameCounter, "] vkEndCommandBuffer FAILED for the prologue: ",
+                  static_cast<int>(prologueResult));
+    }
     VkResult endResult = vkEndCommandBuffer(cmd);
     if (endResult != VK_SUCCESS) {
         LOG_ERROR("endFrame[", endFrameCounter, "] vkEndCommandBuffer FAILED: ", static_cast<int>(endResult));
     }
-
-    auto& frame = frames[currentFrame];
 
     // Use per-image semaphores: acquire semaphore was swapped into the per-image
     // slot in beginFrame; renderFinished is also indexed by the acquired image.
@@ -2966,6 +3840,11 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
     std::vector<VkSemaphore> waitSemaphores{acquireSem};
     std::vector<VkPipelineStageFlags> waitStages{VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
     std::vector<VkSemaphore> signalSemaphores{renderSem};
+#ifdef WOWEE_VR
+    waitSemaphores.clear();
+    waitStages.clear();
+    signalSemaphores.clear();
+#endif
     for (const ExtraPresent& extra : extras) {
         waitSemaphores.push_back(extra.acquired);
         waitStages.push_back(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
@@ -2977,8 +3856,12 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
     submitInfo.waitSemaphoreCount = static_cast<uint32_t>(waitSemaphores.size());
     submitInfo.pWaitSemaphores = waitSemaphores.data();
     submitInfo.pWaitDstStageMask = waitStages.data();
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &cmd;
+    // The prologue first: within one batch the command buffers execute in
+    // submission order, so its barriers and passes come before everything
+    // the frame's own buffer records.
+    const VkCommandBuffer frameBuffers[2] = {frame.prologueBuffer, cmd};
+    submitInfo.commandBufferCount = 2;
+    submitInfo.pCommandBuffers = frameBuffers;
 
     // Present still needs the binary renderFinished semaphore -- WSI does not
     // take a timeline. So the submit signals both: the binary one for
@@ -3002,9 +3885,40 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
     submitInfo.signalSemaphoreCount = static_cast<uint32_t>(signalSemaphores.size());
     submitInfo.pSignalSemaphores = signalSemaphores.data();
 
-    VkResult submitResult = vkQueueSubmit(graphicsQueue, 1, &submitInfo,
-                                          frameTimeline_ != VK_NULL_HANDLE ? VK_NULL_HANDLE
-                                                                           : frame.inFlightFence);
+    // On a phone the prologue (the frame's start and the shadow cascades) is
+    // a submission of its own. MoltenVK makes one Metal command buffer per
+    // submission, and iOS ends a command buffer that holds the GPU too long
+    // and loses the device (U25: one frame of ~0.8 s, then the loss); two
+    // halves each run shorter. Same queue, same order, nothing else changes:
+    // the prologue does not touch the swapchain image, so the acquire wait
+    // stays on the second half, which signals what the whole did.
+    // WOWEE_SPLIT_FRAME_SUBMIT=0/1 overrides it.
+#ifdef WOWEE_MOBILE
+    static const bool splitSubmit = core::envFlagEnabled("WOWEE_SPLIT_FRAME_SUBMIT", true);
+#else
+    static const bool splitSubmit = core::envFlagEnabled("WOWEE_SPLIT_FRAME_SUBMIT", false);
+#endif
+    VkSubmitInfo submits[2]{};
+    uint32_t submitCount = 1;
+    submits[0] = submitInfo;
+    if (splitSubmit) {
+        submits[0] = VkSubmitInfo{};
+        submits[0].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submits[0].commandBufferCount = 1;
+        submits[0].pCommandBuffers = &frame.prologueBuffer;
+        submits[1] = submitInfo;
+        submits[1].commandBufferCount = 1;
+        submits[1].pCommandBuffers = &cmd;
+        submitCount = 2;
+    }
+
+    VkResult submitResult;
+    {
+        WOWEE_PROFILE_SCOPE("submit", Cpu);
+        submitResult = queueSubmit(graphicsQueue, submitCount, submits,
+                                     frameTimeline_ != VK_NULL_HANDLE ? VK_NULL_HANDLE
+                                                                      : frame.inFlightFence);
+    }
     if (submitResult == VK_SUCCESS && frameTimeline_ != VK_NULL_HANDLE) {
         // Only once the submit is in: on failure the timeline is never
         // signalled, and a slot left waiting on an unreachable value would
@@ -3050,9 +3964,16 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
         for (const ExtraPresent& extra : extras) {
             if (extra.onResult) extra.onResult(VK_NOT_READY);
         }
+#ifdef WOWEE_VR
+        vr::Runtime::get().afterSubmit();
+#endif
         return;
     }
 
+#ifdef WOWEE_VR
+    // The headset's images go back to it now the work on them is submitted.
+    vr::Runtime::get().afterSubmit();
+#else
     VkPresentInfoKHR presentInfo{};
     presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     presentInfo.waitSemaphoreCount = 1;
@@ -3061,7 +3982,19 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
     presentInfo.pSwapchains = &swapchain;
     presentInfo.pImageIndices = &imageIndex;
 
-    VkResult result = vkQueuePresentKHR(presentQueue, &presentInfo);
+    VkResult result;
+    {
+        // A wait, not work: with FIFO the driver may hold the thread here
+        // until a vblank frees an image.
+        WOWEE_PROFILE_SCOPE("wait: present", Wait);
+        // Under the queue lock, so a worker's upload waits out a vblank
+        // here rather than entering the queue alongside the present.
+        result = queuePresent(presentQueue, &presentInfo);
+    }
+#if defined(__ANDROID__)
+    // The first frame on the screen: a custom GPU driver passed its trial.
+    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) core::androidGpuDriverPresented();
+#endif
     // Presenting unrotated onto a rotated surface is suboptimal by definition,
     // and says so on every frame for as long as the swapchain lives. Rebuilding
     // on that answer rebuilds every frame, which is what stopped the client
@@ -3070,7 +4003,14 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
     if (result == VK_ERROR_OUT_OF_DATE_KHR ||
         (result == VK_SUBOPTIMAL_KHR && !suboptimalIsExpected)) {
         swapchainDirty = true;
+    } else if (result == VK_ERROR_SURFACE_LOST_KHR) {
+        LOG_WARNING("vkQueuePresentKHR: surface lost - releasing it to rebuild");
+        lifecycle_.surfaceLostByDriver();
+        swapchainDirty = true;
+    } else if (result == VK_ERROR_DEVICE_LOST) {
+        noteDeviceLost("vkQueuePresentKHR", result);
     }
+#endif
 
     // Each on its own, after the main image: one call for several swapchains
     // answers for each in pResults, but a window that went out of date would
@@ -3083,51 +4023,210 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
         extraInfo.swapchainCount = 1;
         extraInfo.pSwapchains = &extra.swapchain;
         extraInfo.pImageIndices = &extra.imageIndex;
-        const VkResult extraResult = vkQueuePresentKHR(presentQueue, &extraInfo);
+        const VkResult extraResult = queuePresent(presentQueue, &extraInfo);
         if (extra.onResult) extra.onResult(extraResult);
     }
 
     currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
 }
 
-VkCommandBuffer VkContext::beginSingleTimeCommands() {
-    // Lazily allocate once and reuse. The pool was created with
-    // VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT so individual buffers
-    // can be reset without freeing the underlying allocation.
-    if (immCmdBuf_ == VK_NULL_HANDLE) {
-        VkCommandBufferAllocateInfo allocInfo{};
-        allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        allocInfo.commandPool = immCommandPool;
-        allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        allocInfo.commandBufferCount = 1;
-        vkAllocateCommandBuffers(device, &allocInfo, &immCmdBuf_);
-    } else {
-        vkResetCommandBuffer(immCmdBuf_, 0);
+// ---- Queue access ----------------------------------------------------------
+//
+// A VkQueue is externally synchronised: no two threads may be inside
+// vkQueueSubmit, vkQueuePresentKHR or vkQueueWaitIdle on it at once, and
+// vkDeviceWaitIdle counts as access to every queue of the device. The frame
+// submits and presents from the main thread while loaders and frame workers
+// submit uploads of their own, and nothing ordered the two - so every such
+// call goes through this one lock, held around the call alone, with nothing
+// else taken under it.
+std::mutex& queueAccessMutex() {
+    static std::mutex m;
+    return m;
+}
+
+GpuPark& gpuPark() {
+    static GpuPark park;
+    return park;
+}
+
+FrameGpuLedger& frameGpuLedger() {
+    static FrameGpuLedger ledger;
+    return ledger;
+}
+
+VkResult queueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+    // In the background no thread but the main one submits (gpu_park.hpp):
+    // iOS loses the device over a command buffer committed there.
+    gpuPark().waitIfParked();
+    frameGpuLedger().addSubmit();
+    const std::lock_guard<std::mutex> lock{queueAccessMutex()};
+    return vkQueueSubmit(queue, count, submits, fence);
+}
+
+VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
+    const std::lock_guard<std::mutex> lock{queueAccessMutex()};
+    return vkQueuePresentKHR(queue, info);
+}
+
+VkResult deviceWaitIdle(VkDevice device) {
+    const std::lock_guard<std::mutex> lock{queueAccessMutex()};
+    return vkDeviceWaitIdle(device);
+}
+
+void updateImGuiTextures(ImDrawData* drawData) {
+    // ImGui's backend uploads a texture with a submit and a queue wait of its
+    // own, from inside ImGui_ImplVulkan_RenderDrawData, where no lock reaches.
+    // Done here first, each under the queue lock; the render then finds them
+    // done. The lock spans the backend's whole update - its allocation and
+    // recording as well as the submit - as the submit cannot be wrapped alone.
+    if (!drawData || !drawData->Textures) return;
+    for (ImTextureData* tex : *drawData->Textures) {
+        if (!tex || tex->Status == ImTextureStatus_OK) continue;
+        const std::lock_guard<std::mutex> lock{queueAccessMutex()};
+        ImGui_ImplVulkan_UpdateTexture(tex);
     }
+}
+
+// ---- Immediate submits ------------------------------------------------------
+//
+// Each thread its own command pool, command buffer and fence, made on its
+// first immediate submit and on the first after a device rebuild. One set
+// shared between threads let one thread reset the command buffer another was
+// recording and the fence another was waiting on - and threads do submit:
+// loaders, frame workers, the RT scene's upload.
+
+
+namespace {
+
+void destroySlotHandles(detail::ImmediateSlot& slot) {
+    if (slot.fence) vkDestroyFence(slot.device, slot.fence, nullptr);
+    if (slot.pool) vkDestroyCommandPool(slot.device, slot.pool, nullptr);  // frees cmd
+    slot.fence = VK_NULL_HANDLE;
+    slot.pool = VK_NULL_HANDLE;
+    slot.cmd = VK_NULL_HANDLE;
+    slot.open = false;
+}
+
+struct ThreadImmediate {
+    std::weak_ptr<detail::ImmediateRegistry> registry;
+    detail::ImmediateSlot* slot = nullptr;
+    ~ThreadImmediate() {
+        if (!slot) return;
+        if (auto reg = registry.lock()) {
+            std::lock_guard<std::mutex> lock(reg->mutex);
+            auto it = std::find(reg->slots.begin(), reg->slots.end(), slot);
+            if (it != reg->slots.end()) {
+                destroySlotHandles(*slot);
+                reg->slots.erase(it);
+            }
+        }
+        delete slot;
+    }
+};
+
+thread_local ThreadImmediate t_immediate;
+// Begins of upload batches this thread made while another thread's was open,
+// so that their ends are not taken for the owner's.
+thread_local int t_foreignBatchDepth = 0;
+
+}  // namespace
+
+detail::ImmediateSlot* VkContext::immediateSlot() {
+    const std::shared_ptr<detail::ImmediateRegistry> reg = immRegistry_;
+    if (!reg) return nullptr;
+    ThreadImmediate& t = t_immediate;
+    std::lock_guard<std::mutex> lock(reg->mutex);
+    if (reg->device == VK_NULL_HANDLE) return nullptr;
+    if (t.slot && t.registry.lock() == reg && t.slot->generation == reg->generation && t.slot->pool) {
+        return t.slot;
+    }
+    // None yet, or one whose handles went with an earlier device (the
+    // teardown destroyed them and dropped it from the list).
+    if (!t.slot) t.slot = new detail::ImmediateSlot();
+    t.registry = reg;
+    detail::ImmediateSlot& slot = *t.slot;
+    slot = detail::ImmediateSlot{};
+    slot.device = reg->device;
+    slot.generation = reg->generation;
+
+    VkCommandPoolCreateInfo poolInfo{};
+    poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    poolInfo.queueFamilyIndex = reg->family;
+    VkFenceCreateInfo fenceInfo{};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkCommandBufferAllocateInfo allocInfo{};
+    allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocInfo.commandBufferCount = 1;
+    bool ok = vkCreateCommandPool(slot.device, &poolInfo, nullptr, &slot.pool) == VK_SUCCESS;
+    if (ok) {
+        allocInfo.commandPool = slot.pool;
+        ok = vkAllocateCommandBuffers(slot.device, &allocInfo, &slot.cmd) == VK_SUCCESS;
+    }
+    ok = ok && vkCreateFence(slot.device, &fenceInfo, nullptr, &slot.fence) == VK_SUCCESS;
+    if (!ok) {
+        LOG_ERROR("Immediate submit: could not make this thread's command pool, buffer or fence");
+        destroySlotHandles(slot);
+        return nullptr;
+    }
+    if (std::find(reg->slots.begin(), reg->slots.end(), t.slot) == reg->slots.end()) {
+        reg->slots.push_back(t.slot);
+    }
+    // Said as each new thread arrives. It used to warn of a shared fence; now
+    // each has its own, and the count shows how many threads submit at all.
+    if (reg->threads.insert(std::this_thread::get_id()).second && reg->threads.size() > 1) {
+        LOG_WARNING("Immediate submits now come from ", reg->threads.size(),
+                    " threads - each with its own command pool and fence, the queue taken under its lock");
+    }
+    return t.slot;
+}
+
+void VkContext::releaseImmediateSlots() {
+    if (!immRegistry_) return;
+    std::lock_guard<std::mutex> lock(immRegistry_->mutex);
+    for (detail::ImmediateSlot* slot : immRegistry_->slots) destroySlotHandles(*slot);
+    immRegistry_->slots.clear();
+    immRegistry_->device = VK_NULL_HANDLE;
+    ++immRegistry_->generation;
+}
+
+VkCommandBuffer VkContext::beginSingleTimeCommands() {
+    detail::ImmediateSlot* slot = immediateSlot();
+    if (!slot) return VK_NULL_HANDLE;
+    if (slot->open) {
+        // One thread, one immediate buffer: a second begin before the end
+        // resets the first under whoever recorded it.
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            LOG_ERROR("beginSingleTimeCommands: this thread's immediate buffer is already open - the first"
+                      " recording is lost");
+        }
+    }
+    vkResetCommandBuffer(slot->cmd, 0);
 
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(immCmdBuf_, &beginInfo);
-    checkpoint(immCmdBuf_, "immediate commands");
-
-    return immCmdBuf_;
-}
-
-void VkContext::noteImmediateSubmitThread(const char* who) {
-    static std::mutex seenMutex;
-    static std::set<std::thread::id> seen;
-    const std::thread::id self = std::this_thread::get_id();
-    std::lock_guard<std::mutex> lock(seenMutex);
-    if (seen.insert(self).second && seen.size() > 1) {
-        LOG_WARNING("immFence is now being used from ", seen.size(),
-                    " threads (latest via ", who, ") - it is shared and "
-                    "unguarded, so two of them can reset a fence the other "
-                    "is waiting on");
-    }
+    vkBeginCommandBuffer(slot->cmd, &beginInfo);
+    checkpoint(slot->cmd, "immediate commands");
+    slot->open = true;
+    return slot->cmd;
 }
 
 void VkContext::endSingleTimeCommands(VkCommandBuffer cmd) {
+    detail::ImmediateSlot* slot = t_immediate.slot;
+    if (cmd == VK_NULL_HANDLE || !slot || slot->cmd != cmd || !slot->open) {
+        // The assertion that the buffers are not shared again: an end must
+        // come on the thread that began, with the buffer it was given.
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            LOG_ERROR("endSingleTimeCommands: a command buffer this thread did not begin - nothing submitted."
+                      " Immediate submit resources are per thread; one crossed threads.");
+        }
+        return;
+    }
+    slot->open = false;
     vkEndCommandBuffer(cmd);
 
     VkSubmitInfo submitInfo{};
@@ -3135,52 +4234,51 @@ void VkContext::endSingleTimeCommands(VkCommandBuffer cmd) {
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &cmd;
 
-    // immFence and the immediate command pool are shared and unguarded. If two
-    // threads reach here at once, one resets a fence the other is waiting on -
-    // which is what validation reports as VUID-vkResetFences-pFences-01123,
-    // and the driver answers by losing the device. Said once per thread so a
-    // log shows whether that is happening.
-    noteImmediateSubmitThread("endSingleTimeCommands");
-
     // Checked, because this is where the first sign of trouble goes missing.
-    //
-    // A log of a lost device begins with validation complaining that immFence
-    // is being reset while still in use - which is what happens *after* a wait
-    // that returned an error rather than waiting. The submit and the wait were
-    // both unchecked, so whatever actually went wrong left no line at all and
-    // the reset took the blame for it.
-    //
-    // Said once. If the device is gone, every subsequent call fails the same
+    // Said once: if the device is gone, every subsequent call fails the same
     // way and a log full of it buries the first one.
-    static bool reported = false;
-    const VkResult submitted = vkQueueSubmit(graphicsQueue, 1, &submitInfo, immFence);
-    if (submitted != VK_SUCCESS && !reported) {
-        reported = true;
+    static std::atomic<bool> reported{false};
+    // A whole GPU round trip, synchronously. On the main thread it is frame
+    // time spent waiting on the GPU like the frame fence is; anywhere else it
+    // is only that thread's.
+    const bool onMain = core::FrameProfiler::isMainThread();
+    std::optional<core::ProfileScope> immScope;
+    if (core::FrameProfiler::enabled()) {
+        if (onMain) immScope.emplace("wait: immediate submit (sync upload)", core::ProfileKind::Wait);
+        else immScope.emplace("immediate submit (sync upload)", core::ProfileKind::Background);
+    }
+    const VkResult submitted = queueSubmit(graphicsQueue, 1, &submitInfo, slot->fence);
+    if (submitted != VK_SUCCESS && !reported.exchange(true)) {
         LOG_ERROR("immediate submit failed: ", static_cast<int>(submitted),
                   " - this is the first failure, whatever follows is its wake");
     }
-    const VkResult waited = vkWaitForFences(device, 1, &immFence, VK_TRUE, UINT64_MAX);
-    if (waited != VK_SUCCESS && !reported) {
-        reported = true;
+    // Not waited on when the submit did not go in: the fence would never
+    // signal.
+    const VkResult waited = submitted == VK_SUCCESS
+        ? vkWaitForFences(device, 1, &slot->fence, VK_TRUE, UINT64_MAX)
+        : submitted;
+    immScope.reset();
+    if (waited != VK_SUCCESS && submitted == VK_SUCCESS && !reported.exchange(true)) {
         LOG_ERROR("immediate wait failed: ", static_cast<int>(waited),
-                  " (VK_ERROR_DEVICE_LOST is -4) - the fence is not signalled,"
-                  " so the reset below is the symptom rather than the cause");
+                  " (VK_ERROR_DEVICE_LOST is -4)");
     }
     noteDeviceLost("immediate submit", submitted);
     noteDeviceLost("immediate wait", waited);
-    vkResetFences(device, 1, &immFence);
-    // Buffer stays allocated; it will be reset on the next beginSingleTimeCommands.
+    vkResetFences(device, 1, &slot->fence);
+    // The buffer stays allocated; the next beginSingleTimeCommands resets it.
 }
 
 void VkContext::immediateSubmit(std::function<void(VkCommandBuffer cmd)>&& function) {
-    if (inUploadBatch_) {
-        // Record into the batch command buffer - no submit, no fence wait.
-        // Opened on demand, so a batch nothing writes to costs nothing.
+    if (isInUploadBatch()) {
+        // Record into this thread's batch command buffer - no submit, no
+        // fence wait. Opened on demand, so a batch nothing writes to costs
+        // nothing.
         ensureBatchCmd();
         if (batchCmd_ != VK_NULL_HANDLE) function(batchCmd_);
         return;
     }
     VkCommandBuffer cmd = beginSingleTimeCommands();
+    if (cmd == VK_NULL_HANDLE) return;
     function(cmd);
     endSingleTimeCommands(cmd);
 }
@@ -3255,6 +4353,19 @@ void VkContext::beginUploadBatch() {
     }();
     if (noBatch) return;
 
+    // One thread's batch at a time. Another thread that opens one meanwhile
+    // gets none: its uploads go through its own immediate path, and its end
+    // calls are matched off against these begins rather than ending the
+    // owner's batch. Recording into one command buffer from two threads, as
+    // nesting into whoever's batch was open used to, is not allowed.
+    const std::thread::id self = std::this_thread::get_id();
+    if (batchOwner_.load() != self) {
+        std::thread::id none{};
+        if (!batchOwner_.compare_exchange_strong(none, self)) {
+            ++t_foreignBatchDepth;
+            return;
+        }
+    }
     uploadBatchDepth_++;
     if (inUploadBatch_) return; // already in a batch (nested call)
     inUploadBatch_ = true;
@@ -3270,17 +4381,38 @@ void VkContext::beginUploadBatch() {
 
 /// Opens the batch's command buffer if nothing has recorded into one yet.
 void VkContext::ensureBatchCmd() {
+    if (batchOwner_.load() != std::this_thread::get_id()) {
+        // Never by construction (immediateSubmit asks isInUploadBatch); said,
+        // so that a path recording into another thread's batch shows itself.
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            LOG_ERROR("Upload batch: a thread that does not own the open batch tried to record into it"
+                      " - refused, nothing recorded");
+        }
+        return;
+    }
     if (batchCmd_ != VK_NULL_HANDLE) return;
-    // From the transfer pool where there is one, otherwise the immediate pool.
-    VkCommandPool pool = hasDedicatedTransfer_ ? transferCommandPool_ : immCommandPool;
+    // A pool of the batch's own, gone with it. A shared one was recorded into
+    // by the batch's thread while another freed retired batches from it, and
+    // a command pool is externally synchronised like a queue.
+    VkCommandPoolCreateInfo poolInfo{};
+    poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    poolInfo.queueFamilyIndex = graphicsQueueFamily;
+    if (vkCreateCommandPool(device, &poolInfo, nullptr, &batchPool_) != VK_SUCCESS) {
+        batchPool_ = VK_NULL_HANDLE;
+        return;
+    }
 
     VkCommandBufferAllocateInfo allocInfo{};
     allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    allocInfo.commandPool = pool;
+    allocInfo.commandPool = batchPool_;
     allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     allocInfo.commandBufferCount = 1;
     if (vkAllocateCommandBuffers(device, &allocInfo, &batchCmd_) != VK_SUCCESS) {
         batchCmd_ = VK_NULL_HANDLE;
+        vkDestroyCommandPool(device, batchPool_, nullptr);
+        batchPool_ = VK_NULL_HANDLE;
         return;
     }
 
@@ -3292,11 +4424,8 @@ void VkContext::ensureBatchCmd() {
 }
 
 void VkContext::endUploadBatch() {
-    if (uploadBatchDepth_ <= 0) return;
-    uploadBatchDepth_--;
-    if (uploadBatchDepth_ > 0) return; // still inside an outer batch
-
-    inUploadBatch_ = false;
+    if (!endsOwnBatch()) return;
+    BatchRelease release{this};
 
     // Nothing ever recorded, so there is nothing to end, submit or free.
     if (batchCmd_ == VK_NULL_HANDLE) {
@@ -3305,19 +4434,21 @@ void VkContext::endUploadBatch() {
         return;
     }
 
-    VkCommandPool pool = hasDedicatedTransfer_ ? transferCommandPool_ : immCommandPool;
-
-    // Raw staging counts too. Checking only the allocator's list meant a batch
-    // holding nothing but ImGui texture uploads looked empty, so the command
-    // buffer holding every one of those copies was thrown away unsubmitted and
-    // the images stayed blank.
-    if (batchStagingBuffers_.empty() && batchRawStaging_.empty()) {
-        // No GPU copies were recorded - skip the submit entirely.
-        vkEndCommandBuffer(batchCmd_);
-        vkFreeCommandBuffers(device, pool, 1, &batchCmd_);
-        batchCmd_ = VK_NULL_HANDLE;
+    // Nothing is submitted to a lost device: its fence would never signal, so
+    // the batch would sit in inFlightBatches_ until the rebuild with its
+    // staging held. Dropped instead; what it carried is uploaded again by the
+    // world reload after the rebuild.
+    if (deviceLost_) {
+        dropUploadBatch();
         return;
     }
+
+    // Submitted whenever something recorded into it, staging or not. A batch
+    // with no staging on its lists used to count as empty and was thrown away
+    // unsubmitted - twice that dropped real copies (ImGui's raw staging, then
+    // uploadIntoBuffer's), and it still dropped every barrier and layout
+    // transition recorded on its own. The command buffer is opened only by a
+    // recording (ensureBatchCmd), so a batch nothing wrote to never gets here.
 
     // Submit commands with a NEW fence - don't wait, let GPU work in parallel.
     vkEndCommandBuffer(batchCmd_);
@@ -3357,7 +4488,8 @@ void VkContext::endUploadBatch() {
         return v && *v && *v != '0';
     }();
     VkQueue targetQueue = (hasDedicatedTransfer_ && asyncUploadQueue) ? transferQueue_ : graphicsQueue;
-    noteDeviceLost("async upload batch submit", vkQueueSubmit(targetQueue, 1, &submitInfo, fence));
+    frameGpuLedger().addUploadBatch();
+    noteDeviceLost("async upload batch submit", queueSubmit(targetQueue, 1, &submitInfo, fence));
 
     // Said once, with the handle, because these are the only fences created
     // after startup - so a validation message naming a high handle is one of
@@ -3373,22 +4505,23 @@ void VkContext::endUploadBatch() {
     // Stash everything for later cleanup when fence signals
     InFlightBatch batch;
     batch.fence = fence;
-    batch.cmd = batchCmd_;
+    batch.pool = batchPool_;
     batch.stagingBuffers = std::move(batchStagingBuffers_);
     batch.rawStaging = std::move(batchRawStaging_);
-    inFlightBatches_.push_back(std::move(batch));
+    {
+        std::lock_guard<std::mutex> lock(inFlightMutex_);
+        inFlightBatches_.push_back(std::move(batch));
+    }
 
     batchCmd_ = VK_NULL_HANDLE;
+    batchPool_ = VK_NULL_HANDLE;
     batchStagingBuffers_.clear();
     batchRawStaging_.clear();
 }
 
 void VkContext::endUploadBatchSync() {
-    if (uploadBatchDepth_ <= 0) return;
-    uploadBatchDepth_--;
-    if (uploadBatchDepth_ > 0) return;
-
-    inUploadBatch_ = false;
+    if (!endsOwnBatch()) return;
+    BatchRelease release{this};
 
     // Nothing ever recorded, so there is nothing to end, submit or free.
     if (batchCmd_ == VK_NULL_HANDLE) {
@@ -3397,14 +4530,13 @@ void VkContext::endUploadBatchSync() {
         return;
     }
 
-    VkCommandPool pool = hasDedicatedTransfer_ ? transferCommandPool_ : immCommandPool;
-
-    if (batchStagingBuffers_.empty() && batchRawStaging_.empty()) {
-        vkEndCommandBuffer(batchCmd_);
-        vkFreeCommandBuffers(device, pool, 1, &batchCmd_);
-        batchCmd_ = VK_NULL_HANDLE;
+    // As endUploadBatch: nothing goes to a lost device, and nothing waits on it.
+    if (deviceLost_) {
+        dropUploadBatch();
         return;
     }
+
+    // As endUploadBatch: recorded means submitted, staging or not.
 
     // Synchronous path - submit and wait on the target queue.
     //
@@ -3437,39 +4569,29 @@ void VkContext::endUploadBatchSync() {
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &batchCmd_;
 
-    // Its own fence, not the shared immediate one.
-    //
-    // immFence is also used by endSingleTimeCommands, which submits on the
-    // graphics queue while this submits on the transfer queue when there is
-    // one. Validation reports that fence - 0x170000000017, named at creation
-    // - being reset while still in use, repeatedly, just before the device is
-    // lost. Two queues signalling one fence is the fragility whatever the
-    // exact interleaving; a fence per submit has no such question about it.
-    //
-    // FrameXML is what makes this reachable: it uploads hundreds of textures
-    // through here, where this client alone uploads a handful.
+    // A fence of its own. One shared with the immediate submits was reset
+    // by one submitter while another waited on it (validation named it,
+    // repeatedly, just before devices were lost); a fence per submit has no
+    // such question about it.
     VkFenceCreateInfo batchFenceInfo{};
     batchFenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     VkFence batchFence = VK_NULL_HANDLE;
     if (vkCreateFence(device, &batchFenceInfo, nullptr, &batchFence) != VK_SUCCESS) {
-        LOG_ERROR("Could not create an upload fence; falling back to the shared one");
-        batchFence = immFence;
+        LOG_ERROR("Could not create an upload fence; the batch is dropped");
+        dropUploadBatch();
+        return;
     }
 
     // Both checked. These were the only unchecked waits between a world load
     // and the first frame's submit, so a device lost in one of them was first
     // reported by that submit, one stage later and with no name attached.
-    noteDeviceLost("sync upload batch submit", vkQueueSubmit(targetQueue, 1, &submitInfo, batchFence));
+    frameGpuLedger().addUploadBatch();
+    noteDeviceLost("sync upload batch submit", queueSubmit(targetQueue, 1, &submitInfo, batchFence));
     noteDeviceLost("sync upload batch wait",
                    vkWaitForFences(device, 1, &batchFence, VK_TRUE, UINT64_MAX));
-    if (batchFence != immFence) {
-        vkDestroyFence(device, batchFence, nullptr);
-    } else {
-        vkResetFences(device, 1, &immFence);
-    }
+    vkDestroyFence(device, batchFence, nullptr);
 
-    vkFreeCommandBuffers(device, pool, 1, &batchCmd_);
-    batchCmd_ = VK_NULL_HANDLE;
+    destroyBatchPool();
 
     for (auto& staging : batchStagingBuffers_) {
         destroyBuffer(allocator, staging);
@@ -3480,64 +4602,139 @@ void VkContext::endUploadBatchSync() {
 }
 
 void VkContext::pollUploadBatches() {
-    if (inFlightBatches_.empty()) return;
-
-    VkCommandPool pool = hasDedicatedTransfer_ ? transferCommandPool_ : immCommandPool;
-
-    for (auto it = inFlightBatches_.begin(); it != inFlightBatches_.end(); ) {
-        VkResult result = vkGetFenceStatus(device, it->fence);
-        if (result == VK_SUCCESS) {
-            // GPU finished - free resources
-            for (auto& raw : it->rawStaging) {
-                vkDestroyBuffer(device, raw.buffer, nullptr);
-                vkFreeMemory(device, raw.memory, nullptr);
+    // Asked from more than one thread (the renderer's update and the terrain
+    // streamer), while the batches' own threads add to the list.
+    std::vector<InFlightBatch> done;
+    {
+        std::lock_guard<std::mutex> lock(inFlightMutex_);
+        if (inFlightBatches_.empty()) return;
+        for (auto it = inFlightBatches_.begin(); it != inFlightBatches_.end(); ) {
+            VkResult result = vkGetFenceStatus(device, it->fence);
+            if (result == VK_SUCCESS) {
+                done.push_back(std::move(*it));
+                it = inFlightBatches_.erase(it);
+            } else {
+                // VK_NOT_READY is the ordinary answer. Anything else is the device
+                // saying so through a fence nobody was going to wait on.
+                if (result != VK_NOT_READY) noteDeviceLost("upload batch fence status", result);
+                ++it;
             }
-            for (auto& staging : it->stagingBuffers) {
-                destroyBuffer(allocator, staging);
-            }
-            vkFreeCommandBuffers(device, pool, 1, &it->cmd);
-            vkDestroyFence(device, it->fence, nullptr);
-            it = inFlightBatches_.erase(it);
-            ++batchesRetired_;
-        } else {
-            // VK_NOT_READY is the ordinary answer. Anything else is the device
-            // saying so through a fence nobody was going to wait on.
-            if (result != VK_NOT_READY) noteDeviceLost("upload batch fence status", result);
-            ++it;
         }
     }
+    // GPU finished - free resources, outside the lock.
+    for (InFlightBatch& batch : done) retireBatch(batch);
+}
+
+void VkContext::retireBatch(InFlightBatch& batch) {
+    for (auto& raw : batch.rawStaging) {
+        vkDestroyBuffer(device, raw.buffer, nullptr);
+        vkFreeMemory(device, raw.memory, nullptr);
+    }
+    for (auto& staging : batch.stagingBuffers) {
+        destroyBuffer(allocator, staging);
+    }
+    // The batch's command buffer goes with its pool.
+    if (batch.pool) vkDestroyCommandPool(device, batch.pool, nullptr);
+    vkDestroyFence(device, batch.fence, nullptr);
+    batch = InFlightBatch{};
+    ++batchesRetired_;
 }
 
 void VkContext::waitAllUploads() {
-    VkCommandPool pool = hasDedicatedTransfer_ ? transferCommandPool_ : immCommandPool;
-
-    for (auto& batch : inFlightBatches_) {
+    std::vector<InFlightBatch> all;
+    {
+        std::lock_guard<std::mutex> lock(inFlightMutex_);
+        all.swap(inFlightBatches_);
+    }
+    for (auto& batch : all) {
         noteDeviceLost("waitAllUploads",
                        vkWaitForFences(device, 1, &batch.fence, VK_TRUE, UINT64_MAX));
-        for (auto& raw : batch.rawStaging) {
-            vkDestroyBuffer(device, raw.buffer, nullptr);
-            vkFreeMemory(device, raw.memory, nullptr);
-        }
-        for (auto& staging : batch.stagingBuffers) {
-            destroyBuffer(allocator, staging);
-        }
-        vkFreeCommandBuffers(device, pool, 1, &batch.cmd);
-        vkDestroyFence(device, batch.fence, nullptr);
-        // Counted, because the rebuild warning reports submitted against
-        // retired and this path used to clear the list without saying so. It
-        // read as a hundred and thirty-seven batches outstanding while one was,
-        // which is a number that invites exactly the wrong conclusion.
-        ++batchesRetired_;
+        // Counted (retireBatch), because the rebuild warning reports submitted
+        // against retired and this path used to clear the list without saying
+        // so. It read as a hundred and thirty-seven batches outstanding while
+        // one was, which is a number that invites exactly the wrong conclusion.
+        retireBatch(batch);
     }
-    inFlightBatches_.clear();
+}
+
+std::string VkContext::dumpAllocatorJson() const {
+    if (!allocator) return {};
+    char* statsJson = nullptr;
+    vmaBuildStatsString(allocator, &statsJson, VK_TRUE);
+    if (!statsJson) return {};
+    static int counter = 0;
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("wowee-vma-" + std::to_string(++counter) + ".json");
+    std::string written;
+    if (std::ofstream out(path); out) {
+        out << statsJson;
+        written = path.string();
+    }
+    vmaFreeStatsString(allocator, statsJson);
+    return written;
+}
+
+VkContext::UploadStats VkContext::uploadStats() const {
+    UploadStats s;
+    for (const auto& b : batchStagingBuffers_) {
+        s.stagingBytes += b.info.size;
+        ++s.stagingBuffers;
+    }
+    {
+        std::lock_guard<std::mutex> lock(inFlightMutex_);
+        for (const auto& batch : inFlightBatches_) {
+            for (const auto& b : batch.stagingBuffers) {
+                s.stagingBytes += b.info.size;
+                ++s.stagingBuffers;
+            }
+        }
+        s.batchesInFlight = inFlightBatches_.size();
+    }
+    for (const auto& q : deferredCleanup_) s.deferredCleanups += q.size();
+    return s;
 }
 
 void VkContext::deferStagingCleanup(AllocatedBuffer staging) {
+    frameGpuLedger().addUploadBytes(staging.info.size);
     batchStagingBuffers_.push_back(staging);
 }
 
 void VkContext::deferRawStagingCleanup(VkBuffer buffer, VkDeviceMemory memory) {
     batchRawStaging_.push_back({.buffer = buffer, .memory = memory});
+}
+
+void VkContext::dropUploadBatch() {
+    vkEndCommandBuffer(batchCmd_);
+    destroyBatchPool();
+    for (auto& staging : batchStagingBuffers_) {
+        destroyBuffer(allocator, staging);
+    }
+    batchStagingBuffers_.clear();
+    freeRawStaging();
+}
+
+void VkContext::destroyBatchPool() {
+    // Frees the batch's command buffer with it.
+    if (batchPool_) vkDestroyCommandPool(device, batchPool_, nullptr);
+    batchPool_ = VK_NULL_HANDLE;
+    batchCmd_ = VK_NULL_HANDLE;
+}
+
+bool VkContext::endsOwnBatch() {
+    if (batchOwner_.load() != std::this_thread::get_id()) {
+        // The end of a begin that found another thread's batch open.
+        if (t_foreignBatchDepth > 0) --t_foreignBatchDepth;
+        return false;
+    }
+    if (uploadBatchDepth_ <= 0) return false;
+    uploadBatchDepth_--;
+    if (uploadBatchDepth_ > 0) return false;  // still inside an outer batch
+    inUploadBatch_ = false;
+    return true;
+}
+
+bool VkContext::isInUploadBatch() const {
+    return inUploadBatch_ && batchOwner_.load() == std::this_thread::get_id();
 }
 
 void VkContext::freeRawStaging() {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <span>
 #include <vector>
 #include <cstdint>
@@ -40,6 +41,9 @@ struct BLPImage {
     int mipLevels = 1;
     BLPFormat format = BLPFormat::UNKNOWN;
     BLPCompression compression = BLPCompression::NONE;
+    /// The header's alpha bit depth (0, 1, 4 or 8). The client flags a texture
+    /// whose depth is 0 as having no alpha.
+    uint8_t alphaDepth = 0;
     std::vector<uint8_t> data;      // RGBA8 pixel data (decompressed)
     std::vector<std::vector<uint8_t>> mipmaps;  // Mipmap levels
 
@@ -66,6 +70,20 @@ struct BLPImage {
     /// bounce off the surface picks up, and how much light a leaf card lets
     /// through. A texture with no visible texels reports white and zero.
     void averageColor(float rgb[3], float& coverage) const;
+
+    /// Which of a 64x64 grid over the texture is visible (alpha above half,
+    /// as the shadow map's cutout tests it), a row of bits per uint64, x in
+    /// the low bits first. What the ray tracer alpha-tests a leaf card by, so
+    /// its shadow has the leaves' holes in it. False for an image it cannot
+    /// read, with the mask all clear.
+    bool alphaMask(std::array<uint64_t, 64>& mask) const;
+
+    /// The texture at 64x64, RGBA8 a texel (R in the low byte), rows from
+    /// the top, read from the smallest level of at least 64 (the nearest
+    /// texel of it). What a traced hit is textured by (rt_detail.hpp): the
+    /// ray traced water's reflection of a wall, a tree, the ground. False for
+    /// an image it cannot read.
+    bool thumbnail64(std::array<uint32_t, 64 * 64>& rgba) const;
 
     /// Whether this texture's alpha is a silhouette that has to be honoured.
     ///

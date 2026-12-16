@@ -1,12 +1,19 @@
 #include "ui/character_screen.hpp"
+#include "game/chr_names.hpp"
 #include "game/equipment_hash.hpp"
 #include "ui/ui_colors.hpp"
 #include "rendering/character_preview.hpp"
+#include "rendering/glue_scene.hpp"
+#include "rendering/character_preview_warm.hpp"
+#include "pipeline/data_stream.hpp"
+#include <chrono>
 #include "rendering/renderer.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "core/application.hpp"
 #include "core/config_paths.hpp"
+#include "core/env_flag.hpp"
 #include "core/logger.hpp"
+#include "addons/lua_api_registrations.hpp"
 #include "addons/addon_manager.hpp"
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -18,6 +25,17 @@
 namespace wowee { namespace ui {
 
 namespace {
+
+/// The client's own words for them, by the character's gender (ChrRaces, ChrClasses).
+std::string raceName(pipeline::AssetManager* assets, const game::Character& c) {
+    std::string name = game::chrRaceName(assets, static_cast<uint32_t>(c.race), static_cast<int>(c.gender)).name;
+    return name.empty() ? std::string(game::getRaceName(c.race)) : name;
+}
+std::string className(pipeline::AssetManager* assets, const game::Character& c) {
+    std::string name =
+        game::chrClassName(assets, static_cast<uint32_t>(c.characterClass), static_cast<int>(c.gender)).name;
+    return name.empty() ? std::string(game::getClassName(c.characterClass)) : name;
+}
 
 // Written in units and drawn at a scale taken from the window, the same way
 // the login card is. See paper_ui.hpp.
@@ -118,7 +136,10 @@ void CharacterScreen::render(game::GameHandler& gameHandler) {
         restoredLastCharacter = true;
     }
 
-    const bool modalUp = (deleteConfirmStage != 0) || showAddonsWindow_;
+    // The settings window is an ImGui window over this page; the paper
+    // controls under it hear nothing while it is up.
+    const bool settingsUp = settingsShown_ && settingsShown_();
+    const bool modalUp = (deleteConfirmStage != 0) || showAddonsWindow_ || settingsUp;
     if (modalUp) ui_.pushInert();
 
     const float sheetW = std::min(px(kSheetWidth), screen.x - px(40));
@@ -168,10 +189,24 @@ void CharacterScreen::render(game::GameHandler& gameHandler) {
              ImVec2(col.x0 + listW + gap * 0.5f, bodyBottom), paperFade(theme.pencil, 0.55f),
              px(1.0f), 0x6621u);
 
-    const float levelX = col.x0 + listW * 0.40f;
-    const float raceX = col.x0 + listW * 0.50f;
-    const float classX = col.x0 + listW * 0.67f;
-    const float zoneX = col.x0 + listW * 0.83f;
+    // As wide as their words are, the German ones too; the name has the rest.
+    float levelW = ui_.textWidth("Lv", labelSize), raceW = ui_.textWidth("Race", labelSize);
+    float classW = ui_.textWidth("Class", labelSize), zoneW = ui_.textWidth("Where", labelSize);
+    const auto zoneOf = [&](const game::Character& c) {
+        const std::string zone = gameHandler.getWhoAreaName(c.zoneId);
+        return zone.empty() ? std::to_string(c.zoneId) : zone;
+    };
+    for (const auto& c : characters) {
+        levelW = std::max(levelW, ui_.textWidth(std::to_string(c.level).c_str(), smallSize));
+        raceW = std::max(raceW, ui_.textWidth(raceName(assetManager_, c).c_str(), smallSize));
+        classW = std::max(classW, ui_.textWidth(className(assetManager_, c).c_str(), smallSize));
+        zoneW = std::max(zoneW, ui_.textWidth(zoneOf(c).c_str(), smallSize));
+    }
+    const float columnGap = px(12);
+    const float zoneX = std::min(col.x0 + listW * 0.83f, col.x0 + listW - px(8) - zoneW);
+    const float classX = std::min(col.x0 + listW * 0.67f, zoneX - columnGap - classW);
+    const float raceX = std::min(col.x0 + listW * 0.50f, classX - columnGap - raceW);
+    const float levelX = std::min(col.x0 + listW * 0.40f, raceX - columnGap - levelW);
 
     ui_.text(ImVec2(col.x0 + px(10), bodyTop), "Name", labelSize, theme.inkSoft);
     ui_.text(ImVec2(levelX, bodyTop), "Lv", labelSize, theme.inkSoft);
@@ -207,19 +242,13 @@ void CharacterScreen::render(game::GameHandler& gameHandler) {
                 std::snprintf(level, sizeof(level), "%d", character.level);
                 ui_.text(ImVec2(levelX, smallY), level, smallSize,
                          selected ? theme.ink : theme.inkSoft);
-                ui_.text(ImVec2(raceX, smallY), game::getRaceName(character.race), smallSize,
+                ui_.text(ImVec2(raceX, smallY), raceName(assetManager_, character).c_str(), smallSize,
                          theme.inkSoft);
-                ui_.text(ImVec2(classX, smallY), game::getClassName(character.characterClass),
+                ui_.text(ImVec2(classX, smallY), className(assetManager_, character).c_str(),
                          smallSize,
                          ui_.onPaper(classColor(static_cast<uint8_t>(character.characterClass))));
 
-                std::string zone = gameHandler.getWhoAreaName(character.zoneId);
-                if (zone.empty()) {
-                    char fallback[16];
-                    std::snprintf(fallback, sizeof(fallback), "%u", character.zoneId);
-                    zone = fallback;
-                }
-                ui_.text(ImVec2(zoneX, smallY), zone.c_str(), smallSize, theme.pencil);
+                ui_.text(ImVec2(zoneX, smallY), zoneOf(character).c_str(), smallSize, theme.pencil);
             });
 
         if (picked.clicked >= 0) {
@@ -259,6 +288,37 @@ void CharacterScreen::render(game::GameHandler& gameHandler) {
 
     const bool haveSelection = selectedCharacterIndex >= 0 &&
                                selectedCharacterIndex < static_cast<int>(characters.size());
+
+    // WOWEE_AUTO_LOGIN=2 carries an unattended test run on into the world
+    // with the selected character. Not at once: a few seconds on this screen
+    // first, so a run still shows whether character select itself holds up.
+    {
+        static const bool autoEnter = core::envIntClamped("WOWEE_AUTO_LOGIN", 0, 0, 2) >= 2;
+        static bool autoEntered = false;
+        static double firstSeen = -1.0;
+        // A scripted run that logs out (WOWEE_AUTO_LUA with
+        // WOWEE_AUTO_RELOGIN=1) is carried back in once more.
+        static int autoEntriesLeft = (std::getenv("WOWEE_AUTO_LUA") && *std::getenv("WOWEE_AUTO_LUA") &&
+                                      core::envIntClamped("WOWEE_AUTO_RELOGIN", 0, 0, 1) > 0) ? 1 : 0;
+        if (autoEntered && autoEntriesLeft > 0 && gameHandler.getState() != game::WorldState::IN_WORLD &&
+            !characterSelected) {
+            --autoEntriesLeft;
+            autoEntered = false;
+            firstSeen = -1.0;
+        }
+        if (autoEnter && !autoEntered && haveSelection && !modalUp && !characterSelected &&
+            (gameHandler.getState() == game::WorldState::READY ||
+             gameHandler.getState() == game::WorldState::CHAR_LIST_RECEIVED)) {
+            const double now = ImGui::GetTime();
+            if (firstSeen < 0.0) firstSeen = now;
+            if (now - firstSeen >= 5.0) {
+                autoEntered = true;
+                LOG_WARNING("WOWEE_AUTO_LOGIN: entering the world");
+                enterWorld(characters[static_cast<size_t>(selectedCharacterIndex)]);
+            }
+        }
+    }
+
     if (haveSelection) {
         renderDetails(gameHandler, characters[static_cast<size_t>(selectedCharacterIndex)],
                       ImVec2(detailX, bodyTop), ImVec2(col.x1, bodyBottom));
@@ -298,6 +358,11 @@ void CharacterScreen::render(game::GameHandler& gameHandler) {
         }
         if (quiet("addons", "AddOns", px(110))) {
             showAddonsWindow_ = true;
+        }
+        // The same settings window as in the world, every tab and row
+        // (user 2026-12-05); what needs the world takes effect there.
+        if (openSettings_ && quiet("settings", "Settings", px(120))) {
+            openSettings_();
         }
 
         if (haveSelection) {
@@ -392,6 +457,61 @@ void CharacterScreen::renderNotice(game::GameHandler& gameHandler, float screenW
     }
 }
 
+CharacterScreen::~CharacterScreen() {
+    if (previewWarm_.thread.joinable()) previewWarm_.thread.join();
+}
+
+bool CharacterScreen::previewFilesReady(uint64_t key, const game::Character& character,
+                                        const std::optional<game::GuildEmblem>& emblem) {
+    if (previewWarmedKey_ == key) return true;
+    if (previewWarm_.thread.joinable()) {
+        // One read-ahead at a time; a newer character waits for it.
+        if (!previewWarm_.done->load()) return false;
+        previewWarm_.thread.join();
+        if (previewWarm_.key == key) {
+            previewWarmedKey_ = key;
+            return true;
+        }
+    }
+    if (!assetManager_) return true;
+
+    rendering::PreviewWarmCharacter who;
+    who.race = character.race;
+    who.gender = character.gender;
+    who.useFemaleModel = character.useFemaleModel;
+    who.classId = static_cast<uint8_t>(character.characterClass);
+    who.appearanceBytes = character.appearanceBytes;
+    who.facialFeatures = character.facialFeatures;
+    who.flags = character.flags;
+    who.equipment = character.equipment;
+    who.emblem = emblem;
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    previewWarm_.key = key;
+    previewWarm_.done = done;
+    pipeline::AssetManager* assets = assetManager_;
+    previewWarm_.thread = std::thread([assets, who = std::move(who), done]() {
+        const auto start = std::chrono::steady_clock::now();
+        const size_t files = rendering::warmCharacterPreviewFiles(*assets, who);
+        LOG_WARNING("CharacterScreen: preview files read ahead in ",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
+                    " ms (", files, " files)");
+        done->store(true);
+    });
+    return false;
+}
+
+void CharacterScreen::releasePreview() {
+    // Unregisters itself from the renderer on the way out.
+    preview_.reset();
+    previewInitialized_ = false;
+    previewGuid_ = 0;
+    previewAppearanceBytes_ = 0;
+    previewFacialFeatures_ = 0;
+    previewUseFemaleModel_ = false;
+    previewEquipHash_ = 0;
+    previewEmblem_.reset();
+}
+
 void CharacterScreen::renderDetails(game::GameHandler& gameHandler,
                                     const game::Character& character, ImVec2 a, ImVec2 b) {
     const PaperTheme& theme = ui_.theme();
@@ -401,36 +521,58 @@ void CharacterScreen::renderDetails(game::GameHandler& gameHandler,
     if (assetManager_ && assetManager_->isInitialized()) {
         if (!preview_) {
             preview_ = std::make_unique<rendering::CharacterPreview>();
-        }
-        if (!previewInitialized_) {
-            previewInitialized_ = preview_->initialize(assetManager_);
-            if (!previewInitialized_) {
+            // Its renderer is made beside the frames (BuiltBeside): the list
+            // is drawn and takes its keys while the driver compiles - with
+            // its cache empty, for seconds - and the figure comes after.
+            if (!preview_->beginInitialize(assetManager_)) {
                 LOG_WARNING("CharacterScreen: failed to init CharacterPreview");
                 preview_.reset();
-            } else {
-                auto* renderer = core::Application::getInstance().getRenderer();
-                if (renderer) renderer->registerPreview(preview_.get());
             }
         }
-        if (preview_) {
+        if (preview_ && !previewInitialized_) {
+            previewInitialized_ = preview_->initializeDone();
+            if (previewInitialized_) {
+                auto* renderer = core::Application::getInstance().getRenderer();
+                if (renderer) renderer->registerPreview(preview_.get());
+            } else if (preview_->initializeFailed()) {
+                LOG_WARNING("CharacterScreen: failed to init CharacterPreview");
+                preview_.reset();
+            }
+        }
+        if (preview_ && previewInitialized_) {
             const uint64_t equipHash = game::hashEquipmentAppearance(character.equipment);
+            // The guild's tabard design, asked for and dressed again when it
+            // comes.
+            const std::optional<game::GuildEmblem> emblem = gameHandler.lookupGuildEmblem(character.guildId);
             const bool changed =
                 (previewGuid_ != character.guid) ||
+                (previewEmblem_ != emblem) ||
                 (previewAppearanceBytes_ != character.appearanceBytes) ||
                 (previewFacialFeatures_ != character.facialFeatures) ||
                 (previewUseFemaleModel_ != character.useFemaleModel) ||
                 (previewEquipHash_ != equipHash);
 
-            if (changed) {
+            // Streaming: the files first, on a worker; the screen keeps
+            // drawing (the last preview, or none) until they are here.
+            const uint64_t warmKey = character.guid * 1000003ull ^ equipHash ^
+                                     (uint64_t{character.appearanceBytes} << 8) ^ character.facialFeatures ^
+                                     (emblem ? 0x9e3779b97f4a7c15ull : 0ull);
+            const bool filesReady = !changed || !pipeline::DataStream::instance().active() ||
+                                    previewFilesReady(warmKey, character, emblem);
+
+            if (changed && filesReady) {
+                const auto buildStart = std::chrono::steady_clock::now();
                 uint8_t skin = character.appearanceBytes & 0xFF;
                 uint8_t face = (character.appearanceBytes >> 8) & 0xFF;
                 uint8_t hairStyle = (character.appearanceBytes >> 16) & 0xFF;
                 uint8_t hairColor = (character.appearanceBytes >> 24) & 0xFF;
 
+                preview_->setCharacterClass(static_cast<uint8_t>(character.characterClass));
+                preview_->setGuildEmblem(emblem);
                 if (preview_->loadCharacter(character.race, character.gender,
                                             skin, face, hairStyle, hairColor,
                                             character.facialFeatures, character.useFemaleModel)) {
-                    preview_->applyEquipment(character.equipment);
+                    preview_->applyCharacterSelectEquipment(character.equipment, character.flags);
                 }
 
                 previewGuid_ = character.guid;
@@ -438,6 +580,11 @@ void CharacterScreen::renderDetails(game::GameHandler& gameHandler,
                 previewFacialFeatures_ = character.facialFeatures;
                 previewUseFemaleModel_ = character.useFemaleModel;
                 previewEquipHash_ = equipHash;
+                previewEmblem_ = emblem;
+                LOG_INFO("CharacterScreen: preview built in ",
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - buildStart)
+                             .count(),
+                         " ms");
             }
 
             // Drive preview animation and request composite for next beginFrame.
@@ -455,7 +602,7 @@ void CharacterScreen::renderDetails(game::GameHandler& gameHandler,
     const float factsH = px(kNameSize) * 1.1f + px(10) + bodySize * 1.35f * 4.0f +
                          ui_.lineHeight(smallSize) * 2.0f + px(16);
 
-    if (preview_ && preview_->getTextureId() && preview_->getWidth() > 0 &&
+    if (preview_ && previewInitialized_ && preview_->getTextureId() && preview_->getWidth() > 0 &&
         preview_->getHeight() > 0) {
         const float aspect = static_cast<float>(preview_->getHeight()) /
                              static_cast<float>(preview_->getWidth());
@@ -472,7 +619,7 @@ void CharacterScreen::renderDetails(game::GameHandler& gameHandler,
         const ImVec2 imgB(imgX + imgW, col.y + mat + imgH);
         ui_.image(reinterpret_cast<ImTextureID>(preview_->getTextureId()), imgA, imgB);
         if (ui_.hover(imgA, imgB) && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
-            preview_->rotate(ImGui::GetIO().MouseDelta.x * 0.2f);
+            preview_->rotate(ImGui::GetIO().MouseDelta.x * rendering::glue_scene::kDegreesPerPixel);
         }
         col.y = imgB.y + mat + px(14);
     } else if (!assetManager_ || !assetManager_->isInitialized()) {
@@ -493,10 +640,10 @@ void CharacterScreen::renderDetails(game::GameHandler& gameHandler,
     ui_.text(col.at(), level, bodySize, theme.inkSoft);
     col.gap(bodySize * 1.35f);
 
-    ui_.text(col.at(), game::getRaceName(character.race), bodySize, theme.inkSoft);
+    ui_.text(col.at(), raceName(assetManager_, character).c_str(), bodySize, theme.inkSoft);
     col.gap(bodySize * 1.35f);
 
-    ui_.text(col.at(), game::getClassName(character.characterClass), bodySize,
+    ui_.text(col.at(), className(assetManager_, character).c_str(), bodySize,
              ui_.onPaper(classColor(static_cast<uint8_t>(character.characterClass))));
     col.gap(bodySize * 1.35f);
 
@@ -522,10 +669,9 @@ void CharacterScreen::renderDetails(game::GameHandler& gameHandler,
     col.gap(ui_.lineHeight(smallSize));
 
     if (character.hasPet()) {
-        char pet[64];
-        std::snprintf(pet, sizeof(pet), "Pet, level %d (family %d)", character.pet.level,
-                      character.pet.family);
-        ui_.text(col.at(), pet, smallSize, theme.pencil);
+        const std::string family = game::creatureFamilyName(assetManager_, character.pet.family);
+        const std::string pet = "Pet, level " + std::to_string(character.pet.level) + (family.empty() ? "" : " (" + family + ")");
+        ui_.text(col.at(), pet.c_str(), smallSize, theme.pencil);
     }
 }
 
@@ -558,8 +704,8 @@ void CharacterScreen::renderDeleteConfirm(const game::Character& character, floa
         ui_.text(col.at(), "Delete this hero?", px(26), theme.ink, /*titleFace=*/true);
         col.gap(px(30));
         std::snprintf(line, sizeof(line), "%s, level %d %s %s.", character.name.c_str(),
-                      character.level, game::getRaceName(character.race),
-                      game::getClassName(character.characterClass));
+                      character.level, raceName(assetManager_, character).c_str(),
+                      className(assetManager_, character).c_str());
     }
     col.gap(ui_.wrapped(col.at(), col.width(), line, px(kBodySize), theme.inkSoft) + px(10));
 
@@ -626,16 +772,24 @@ void CharacterScreen::renderAddonsSheet(float screenW, float screenH) {
         return;
     }
 
-    const auto& addons = am->getAddons();
+    const auto list = am->listedAddons();
     ui_.text(col.at(), "Enabled addons load when you enter the world, or on /reload.",
              smallSize, theme.pencil);
     col.gap(ui_.lineHeight(smallSize) + px(8));
+    // ADDON_FORCE_LOAD: checkAddonVersion turned round.
+    {
+        const float boxSize = px(17);
+        bool force = addons::storedCVarValue("checkAddonVersion", "1") == "0";
+        if (ui_.checkbox("addons.force", col.at(), boxSize, "Load out of date AddOns", &force))
+            addons::setStoredCVar("checkAddonVersion", force ? "0" : "1");
+        col.gap(boxSize + px(8));
+    }
     ui_.rule(ImVec2(col.x0, col.y), ImVec2(col.x1, col.y), paperFade(theme.ink, 0.45f),
              px(1.2f), 0x7712u);
     col.gap(px(8));
 
     const float listBottom = b.y - px(28);
-    if (addons.empty()) {
+    if (list.empty()) {
         col.gap(ui_.wrapped(col.at(), col.width(),
                             "None installed. Put addon folders under interface/AddOns/ in your "
                             "data path, then restart the client.",
@@ -647,9 +801,9 @@ void CharacterScreen::renderAddonsSheet(float screenW, float screenH) {
     const float rowH = px(38);
     const PaperUI::ListResult picked = ui_.list(
         "addons", ImVec2(col.x0, col.y), ImVec2(col.x1, listBottom),
-        static_cast<int>(addons.size()), rowH, -1,
+        static_cast<int>(list.size()), rowH, -1,
         [&](int index, ImVec2 rowA, ImVec2 rowB, bool, bool) {
-            const auto& addon = addons[static_cast<size_t>(index)];
+            const auto& addon = *list[static_cast<size_t>(index)];
             const bool enabled = am->isAddonEnabled(addon.addonName);
             const float boxSize = px(17);
             const float cy = (rowA.y + rowB.y) * 0.5f;
@@ -661,6 +815,7 @@ void CharacterScreen::renderAddonsSheet(float screenW, float screenH) {
                              ImVec2(rowA.x + px(8), cy - boxSize * 0.5f), boxSize, nullptr,
                              &value)) {
                 am->setAddonEnabled(addon.addonName, value);
+                am->saveAddonEnabledState();
             }
 
             const float textX = rowA.x + px(8) + boxSize + px(12);
@@ -723,7 +878,8 @@ std::string CharacterScreen::getConfigDir() {
 
 void CharacterScreen::saveLastCharacter(uint64_t guid) {
     std::string dir = getConfigDir();
-    std::filesystem::create_directories(dir);
+    std::error_code ec;   // a folder that cannot be made must not end the login
+    std::filesystem::create_directories(dir, ec);
     std::ofstream f(dir + "/last_character.cfg");
     if (f) f << guid;
 }

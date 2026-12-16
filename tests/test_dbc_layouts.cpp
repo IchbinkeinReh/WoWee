@@ -1,4 +1,5 @@
 #include <catch_amalgamated.hpp>
+#include "test_support.hpp"
 
 #include "pipeline/dbc_layout.hpp"
 
@@ -65,9 +66,64 @@ TEST_CASE("Spell layout exposes the fields the spell logic reads", "[dbc][layout
         REQUIRE(spell->field("DurationIndex") != kMissing);
 
         // School is per-expansion: a bitmask on TBC/WotLK, a 0-6 enum on Classic/Turtle.
-        const bool hasSchool = spell->field("SchoolMask") != kMissing ||
-                               spell->field("SchoolEnum") != kMissing;
+        const bool hasSchool = spell->tryField("SchoolMask") != kMissing ||
+                               spell->tryField("SchoolEnum") != kMissing;
         REQUIRE(hasSchool);
+    }
+}
+
+TEST_CASE("WotLK layout declares the 3.3.5a columns read at login", "[dbc][layout]") {
+    // Read at every login, and each one the installed layout lacked was a
+    // DBCLayout warning. Checked against 3.3.5a (12340) data: Spell.dbc has
+    // 234 fields; 225 holds the school bits (1, 2, 4 ... 64) and 232 the
+    // SpellDescriptionVariables.dbc row (Sinister Strike 171, Frostbolt 167,
+    // every non-zero one but two -1s a row of that table). Achievement_Criteria
+    // has 31; 29 is the timer, non-zero on 59 rows ("in under 7 minutes" = 420),
+    // and 26 the flags, bit one on the 160 "Complete N quests" bars.
+    DBCLayout layout;
+    REQUIRE(layout.loadFromJson(layoutPath("wotlk")));
+    const auto* spell = layout.getLayout("Spell");
+    const auto* criteria = layout.getLayout("AchievementCriteria");
+    REQUIRE(spell != nullptr);
+    REQUIRE(criteria != nullptr);
+    CHECK(spell->tryField("SchoolMask") == 225);
+    CHECK(spell->tryField("DescriptionVariables") == 232);
+    CHECK(spell->tryField("SpellDifficultyId") == 233);
+    // WotLK's school is the mask alone; the enum belongs to 1.x.
+    CHECK(spell->tryField("SchoolEnum") == kMissing);
+    CHECK(criteria->tryField("Flags") == 26);
+    CHECK(criteria->tryField("TimeLimit") == 29);
+
+    // Before 3.0 there is no description variable column to declare.
+    for (const char* older : {"classic", "tbc", "turtle"}) {
+        INFO("expansion: " << older);
+        DBCLayout l;
+        REQUIRE(l.loadFromJson(layoutPath(older)));
+        CHECK(l.getLayout("Spell")->tryField("DescriptionVariables") == kMissing);
+    }
+}
+
+TEST_CASE("Every expansion carries the spell modifier columns", "[dbc][layout]") {
+    // A spell takes the modifiers of its SpellFamilyFlags bits when its
+    // SpellFamilyName is the class's ChrClasses SpellClassSet. The flags are a
+    // uint64 before WotLK and three words in it.
+    struct Expect {
+        const char* expansion;
+        uint32_t ex3, family, flags, classSet;
+    };
+    for (const Expect& e : {Expect{"classic", 9, 160, 161, 14}, Expect{"turtle", 9, 160, 161, 14},
+                            Expect{"tbc", 8, 199, 200, 22}, Expect{"wotlk", 7, 208, 209, 56}}) {
+        INFO("expansion: " << e.expansion);
+        DBCLayout layout;
+        REQUIRE(layout.loadFromJson(layoutPath(e.expansion)));
+        const auto* spell = layout.getLayout("Spell");
+        const auto* classes = layout.getLayout("ChrClasses");
+        REQUIRE(spell != nullptr);
+        REQUIRE(classes != nullptr);
+        CHECK(spell->field("AttributesEx3") == e.ex3);
+        CHECK(spell->field("SpellFamilyName") == e.family);
+        CHECK(spell->field("SpellFamilyFlags") == e.flags);
+        CHECK(classes->field("SpellClassSet") == e.classSet);
     }
 }
 
@@ -109,13 +165,48 @@ TEST_CASE("Spell field indices are distinct", "[dbc][layout]") {
     }
 }
 
+// Spell missiles read Spell.dbc Speed and the missile half of SpellVisual.dbc.
+// The columns are 3.3.5a's: the client loads Speed at record offset 0xBC and
+// reads SpellVisual's 32 columns at the offsets pinned here. Only WotLK names
+// them; the others fly no missile.
+TEST_CASE("WotLK layout carries the spell missile columns", "[dbc][layout]") {
+    DBCLayout layout;
+    REQUIRE(layout.loadFromJson(layoutPath("wotlk")));
+    const auto* spell = layout.getLayout("Spell");
+    REQUIRE(spell != nullptr);
+    CHECK(spell->field("Speed") == 47);
+    CHECK(spell->field("SpellVisualID") == 131);
+
+    const auto* visual = layout.getLayout("SpellVisual");
+    REQUIRE(visual != nullptr);
+    CHECK(visual->field("MissileModel") == 8);
+    CHECK(visual->field("MissileDestinationAttachment") == 10);
+    CHECK(visual->field("Flags") == 13);
+    CHECK(visual->field("MissileAttachment") == 16);
+    CHECK(visual->field("MissileCastOffsetX") == 26);
+    CHECK(visual->field("MissileCastOffsetZ") == 28);
+    CHECK(visual->field("MissileImpactOffsetX") == 29);
+    CHECK(visual->field("MissileImpactOffsetZ") == 31);
+
+    const auto* effectName = layout.getLayout("SpellVisualEffectName");
+    REQUIRE(effectName != nullptr);
+    CHECK(effectName->field("Scale") == 4);
+
+    // The client reads a row's model at +4.
+    const auto* areaModel = layout.getLayout("SpellVisualKitAreaModel");
+    REQUIRE(areaModel != nullptr);
+    CHECK(areaModel->field("ModelName") == 1);
+}
+
 // CharacterFacialHairStyles drives the three facial-feature geoset channels: a
-// beard, and for races like the Draenei the face tendrils. The geoset columns
-// are not where the obvious reading of the WotLK definition puts them - in every
-// copy of the DBC shipped here, columns 3-5 hold a constant per race and the
-// variant numbers are at 6-8. Reading 3-5 yields values like 2010429269, which
-// match no geoset in any model, so every character silently lost their facial
-// features. Pin the columns against the real files.
+// beard, and for races like the Draenei the face tendrils. Which columns hold
+// them depends on the file. A nine-column copy keeps a constant per race at 3-5
+// (values like 2010429269, matching no geoset) and the variants at 6-8; the
+// client's own eight-column file has the variants at 3-5 and groups 16 and
+// 17 at 6-7 (33cc4a86; checked against G:\wowee-data's copy: 222 rows of
+// 8 fields, e.g. 1 0 1 | 1 2 1 | 0 0). The run-time detection moves the columns
+// for whichever file is present; the declared layout must at least keep the
+// three channels distinct and clear of the identity columns.
 TEST_CASE("CharacterFacialHairStyles geoset columns hold plausible variants",
           "[dbc][layout]") {
     for (const auto& expansion : expansions()) {
@@ -136,9 +227,9 @@ TEST_CASE("CharacterFacialHairStyles geoset columns hold plausible variants",
         CHECK(g100 != g200);
         CHECK(g100 != g300);
         CHECK(g200 != g300);
-        CHECK(g100 >= 6);
-        CHECK(g200 >= 6);
-        CHECK(g300 >= 6);
+        CHECK(g100 >= 3);
+        CHECK(g200 >= 3);
+        CHECK(g300 >= 3);
 
         // And they must not collide with the identity columns.
         CHECK((*fm)["RaceID"] == 0);
@@ -187,5 +278,94 @@ TEST_CASE("Pre-WotLK expansions publish no companion field", "[update_fields]") 
         in >> j;
         INFO(expansion);
         REQUIRE_FALSE(j.contains("UNIT_FIELD_CRITTER"));
+    }
+}
+
+// PLAYER_FIELD_BYTES2 is the field right before the two the WotLK table already
+// pins it against (WATCHED_FACTION_INDEX, then COMBAT_RATING_1), and
+// PLAYER_FAKE_INEBRIATION the one after PLAYER_CHOSEN_TITLE; the client read
+// them at +0x2b8 and +0x10e4 past UNIT_END.
+TEST_CASE("The screen effect's player fields sit where the client reads them",
+          "[update_fields]") {
+    const std::string path = (std::filesystem::path(WOWEE_SOURCE_DIR) /
+        "Data" / "expansions" / "wotlk" / "update_fields.json").string();
+    std::ifstream in(path);
+    REQUIRE(in.good());
+    nlohmann::json j;
+    in >> j;
+    const uint32_t unitEnd = j["UNIT_END"].get<uint32_t>();
+    CHECK(j["PLAYER_FAKE_INEBRIATION"].get<uint32_t>() == unitEnd + 0x2b8 / 4);
+    CHECK(j["PLAYER_FIELD_BYTES2"].get<uint32_t>() == unitEnd + 0x10e4 / 4);
+    CHECK(j["PLAYER_BYTES_3"].get<uint32_t>() == unitEnd + 0x1c / 4);
+    CHECK(j["PLAYER_FIELD_BYTES2"].get<uint32_t>() + 2 == j["PLAYER_FIELD_COMBAT_RATING_1"].get<uint32_t>());
+}
+
+// A dynamic object's fields follow OBJECT_END (6): CASTER takes two, then
+// BYTES, SPELLID and RADIUS at +8, +0xc and +0x10 of them and the client read
+// them.
+TEST_CASE("A dynamic object's fields sit where the client reads them", "[update_fields]") {
+    const std::string path = (std::filesystem::path(WOWEE_SOURCE_DIR) /
+        "Data" / "expansions" / "wotlk" / "update_fields.json").string();
+    std::ifstream in(path);
+    REQUIRE(in.good());
+    nlohmann::json j;
+    in >> j;
+    constexpr uint32_t kObjectEnd = 6;
+    CHECK(j["DYNAMICOBJECT_BYTES"].get<uint32_t>() == kObjectEnd + 8 / 4);
+    CHECK(j["DYNAMICOBJECT_SPELLID"].get<uint32_t>() == kObjectEnd + 0xc / 4);
+    CHECK(j["DYNAMICOBJECT_RADIUS"].get<uint32_t>() == kObjectEnd + 0x10 / 4);
+    // The client reads the caster at +0 and the cast time at +0x14.
+    CHECK(j["DYNAMICOBJECT_CASTER"].get<uint32_t>() == kObjectEnd);
+    CHECK(j["DYNAMICOBJECT_CASTTIME"].get<uint32_t>() == kObjectEnd + 0x14 / 4);
+}
+
+// The glyph sockets: PlaceGlyphInSocket reads their GlyphSlot ids at +0x1230,
+// the glyphs in them at +0x1248 and the unlocked mask at +0x1260 past UNIT_END
+// - the three right after the three no-reagent words.
+TEST_CASE("The glyph socket fields sit where the client reads them", "[update_fields]") {
+    const std::string path = (std::filesystem::path(WOWEE_SOURCE_DIR) /
+        "Data" / "expansions" / "wotlk" / "update_fields.json").string();
+    std::ifstream in(path);
+    REQUIRE(in.good());
+    nlohmann::json j;
+    in >> j;
+    const uint32_t unitEnd = j["UNIT_END"].get<uint32_t>();
+    CHECK(j["PLAYER_FIELD_GLYPH_SLOTS_1"].get<uint32_t>() == unitEnd + 0x1230 / 4);
+    CHECK(j["PLAYER_FIELD_GLYPHS_1"].get<uint32_t>() == unitEnd + 0x1248 / 4);
+    CHECK(j["PLAYER_GLYPHS_ENABLED"].get<uint32_t>() == unitEnd + 0x1260 / 4);
+    CHECK(j["PLAYER_NO_REAGENT_COST_1"].get<uint32_t>() + 3 ==
+          j["PLAYER_FIELD_GLYPH_SLOTS_1"].get<uint32_t>());
+}
+
+// Field 19, between the eleven NPCItemDisplays and the bake's name: bit 0 is a
+// player's own equipment.
+TEST_CASE("The display extras name their flags", "[dbc][layout]") {
+    DBCLayout layout;
+    REQUIRE(layout.loadFromJson(layoutPath("wotlk")));
+    const auto* extra = layout.getLayout("CreatureDisplayInfoExtra");
+    REQUIRE(extra != nullptr);
+    CHECK(extra->tryField("Flags") == 19);
+    CHECK(extra->tryField("EquipDisplay10") == 18);
+    CHECK(extra->tryField("BakeName") == 20);
+}
+
+TEST_CASE("The enchantments' visual and gem columns are declared", "[dbc][layout]") {
+    // Read for every weapon drawn and every socketed item's tooltip. Where a
+    // layout said neither, the columns were told by the record's width and the
+    // log told of a layout that is behind at every start.
+    struct Columns {
+        const char* expansion;
+        uint32_t visual;
+        uint32_t gem;
+    };
+    for (const Columns& c : {Columns{"classic", 19, kMissing}, Columns{"tbc", 30, 32}, Columns{"wotlk", 31, 33},
+                             Columns{"turtle", 19, kMissing}}) {
+        INFO("expansion: " << c.expansion);
+        DBCLayout layout;
+        REQUIRE(layout.loadFromJson(layoutPath(c.expansion)));
+        const auto* enchant = layout.getLayout("SpellItemEnchantment");
+        REQUIRE(enchant != nullptr);
+        CHECK(enchant->tryField("ItemVisual") == c.visual);
+        CHECK(enchant->tryField("SrcItemID") == c.gem);
     }
 }

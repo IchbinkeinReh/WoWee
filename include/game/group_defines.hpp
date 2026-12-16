@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace wowee {
@@ -30,26 +32,57 @@ struct GroupMember {
     int16_t posY = 0;
     uint16_t onlineStatus = 0;   // GROUP_UPDATE_FLAG_STATUS bitmask
     bool hasPartyStats = false;  // true once we've received stats
+    /// The member's pet as the stats packets last named it. A full stats packet
+    /// starts from an empty block, so one without the flag clears it.
+    uint64_t petGuid = 0;
+    /// The pet's own stats from the same packets (flags 0x800-0x20000, the pet
+    /// record at block +0x160: type +0x58, health +0x5c, maximum +0x60, power
+    /// +0x64, maximum +0x66), which UnitHealth, UnitPower and their maxima
+    /// answer for the pet out of sight.
+    std::string petName;
+    /// Its display id (flag 0x1000, +0x1ba of the block): only compared, a
+    /// change says the pet's portrait and model moved.
+    uint16_t petModelId = 0;
+    uint32_t petCurHealth = 0;
+    uint32_t petMaxHealth = 0;
+    uint8_t petPowerType = 0;
+    uint16_t petCurPower = 0;
+    uint16_t petMaxPower = 0;
+    /// The member's VehicleSeat id (flag 0x80000, +0x308 of the block); a
+    /// full stats packet without the flag clears it.
+    uint32_t vehicleSeatId = 0;
 };
+
+/// A member a new group list names again keeps the stats block it had; only the
+/// roster's own fields - name, online, subgroup, flags, roles - are the list's
+/// (T590).
+inline void keepMemberStats(GroupMember& member, const GroupMember& before) {
+    GroupMember kept = before;
+    kept.name = std::move(member.name);
+    kept.guid = member.guid;
+    kept.isOnline = member.isOnline;
+    kept.subGroup = member.subGroup;
+    kept.flags = member.flags;
+    kept.roles = member.roles;
+    member = std::move(kept);
+}
+
+/// A group member's pet, the way partypetN and raidpetN answer it. When the
+/// member's player object is known, its
+/// UNIT_FIELD_CHARM, else its UNIT_FIELD_SUMMON. Otherwise the pet guid from
+/// the stats packets: a party slot gives it only while the member's status has
+/// the online bit, a raid record always.
+inline uint64_t groupMemberPetGuid(const GroupMember& m, bool raidRecord, bool memberObjectKnown,
+                                   uint64_t objectCharm, uint64_t objectSummon) {
+    if (m.guid == 0) return 0;
+    if (memberObjectKnown) return objectCharm != 0 ? objectCharm : objectSummon;
+    if (!raidRecord && (m.onlineStatus & 0x0001) == 0) return 0;
+    return m.petGuid;
+}
 
 /**
  * Full group/party data from SMSG_GROUP_LIST
  */
-/// What a loot method is called, as it is written to chat.
-///
-/// Five, not the three the field's comment used to name. The party window and
-/// the /loot command each wrote the five out; a parallel table of lowercase
-/// tokens lives in lua_api_helpers.hpp for parsing the command's argument, and
-/// the two are in the same order on purpose - the token's index is the wire
-/// value this names.
-inline const char* lootMethodName(uint8_t method) {
-    static constexpr const char* kByMethod[] = {
-        "Free for All", "Round Robin", "Master Looter",
-        "Group Loot", "Need Before Greed",
-    };
-    return method < 5 ? kByMethod[method] : "Unknown";
-}
-
 /// What an instance difficulty is called, or null for a value that is not one.
 ///
 /// Three places wrote the four words out, and they disagreed about the answer
@@ -89,7 +122,9 @@ inline const char* raidMarkName(uint8_t mark) {
 ///
 /// The field changed meaning between expansions and the client tested it as a
 /// number. 1.12 writes 0 for a party and 1 for a raid; 3.3.5 writes a set of
-/// flags - 0x01 battleground, 0x02 raid, 0x04 and 0x08 for the dungeon finder -
+/// flags - 0x01 battleground, 0x02 raid, and above those two the dungeon
+/// finder's pair, 0x04 for the group's restriction and 0x08 for the five extra
+/// bytes its roster carries (see GroupListData::lfgRestricted) -
 /// so `== 1` read a WotLK raid as no raid at all, and every test for a party
 /// written as `== 0` read a finder group (0x0C) as no party either. A dungeon
 /// group had neither kind of frame.
@@ -105,18 +140,100 @@ struct GroupListData {
     uint8_t subGroup = 0;
     uint8_t flags = 0;
     uint8_t roles = 0;
-    uint8_t lootMethod = 0;      ///< 0..4; see lootMethodName
+    /// 0..4 (Free for All, Round Robin, Master Looter, Group Loot, Need Before
+    /// Greed). Group loot and Uncommon outside a group, as the client starts
+    /// and resets them.
+    uint8_t lootMethod = 3;
     uint64_t looterGuid = 0;
-    uint8_t lootThreshold = 0;
+    uint8_t lootThreshold = 2;
     uint8_t difficultyId = 0;
     uint8_t raidDifficultyId = 0;
+    /// WotLK: the player's difficulty, 0 normal and 1 heroic, the last byte of
+    /// a group that has members.
+    bool hasPlayerDifficulty = false;
+    uint8_t playerDifficulty = 0;
     uint32_t memberCount = 0;
     std::vector<GroupMember> members;
     uint64_t leaderGuid = 0;
+    /// WotLK: the dungeon finder's dungeon of a finder group, the entry its
+    /// roster carries; IsPartyLFG asks whether there is one. 0 for any other
+    /// group, and for none - leaving or losing the group forgets it.
+    uint32_t lfgDungeonEntry = 0;
+    /// WotLK: the byte that five begins with, read only when the type byte's bit 3
+    /// is set. The client keeps it for a group that has members. A group whose
+    /// type byte has no bit 3 stores the nought that slot is set to before the
+    /// read, and the party's
+    /// emptier zeroes the byte along with the entry. What reads it is one test:
+    /// bit 1 has to be **clear** for CanPartyLFGBackfill, so it is the realm's
+    /// word on whether this party's queue can still be filled out with strangers.
+    /// It was read and thrown away.
+    uint8_t lfgState = 0;
+    /// WotLK: bit 2 of the same type byte, and **not** a finder flag — it is the
+    /// group's restriction. The client keeps it and fires PARTY_LFG_RESTRICTED
+    /// whenever the stored state and the incoming bit differ. The roster handler
+    /// empties the party first, which zeroes that byte, so a restricted group's
+    /// every roster re-fires it. What reads the flag: `raidframe.lua:18, :61`
+    /// (its roster refresh), the name-taking group command (which picks between
+    /// errors 0x45/0x46 and 0x47/0x48 on it), and the restriction getter.
+    bool lfgRestricted = false;
+    /// The group's guid and, on WotLK, the server's send counter that follows
+    /// it - what the client tests a roster against the last one it took.
+    uint64_t groupGuid = 0;
+    uint32_t updateCounter = 0;
 
     [[nodiscard]] bool isValid() const { return true; }
-    [[nodiscard]] bool isEmpty() const { return memberCount == 0; }
+    /// No group: no other member, unless it is a raid - the client always puts
+    /// the player itself on a raid's roster, so a raid list naming nobody else
+    /// is a raid of one (T518).
+    [[nodiscard]] bool isEmpty() const { return memberCount == 0 && (groupType & 0x02) == 0; }
 };
+
+/// Whether a worldport forgets the party's finder dungeon: there is one, the
+/// player's party slots are empty - no other member in the player's own
+/// subgroup, which is what the client fills them from - and the map arrived on
+/// is not the dungeon's (LFGDungeons.dbc MapID, +0x1c, of the entry's low 24
+/// bits). An entry with no row is kept. `dungeonMapId` is that row's map, or
+/// nothing.
+[[nodiscard]] inline bool worldportForgetsLfgDungeon(const GroupListData& party, uint64_t playerGuid,
+                                                     std::optional<uint32_t> dungeonMapId,
+                                                     uint32_t mapId) {
+    if (party.lfgDungeonEntry == 0 || !dungeonMapId) return false;
+    for (const GroupMember& m : party.members) {
+        if (m.guid != 0 && m.guid != playerGuid && m.subGroup == party.subGroup) return false;
+    }
+    return *dungeonMapId != mapId;
+}
+
+/// Whether the player leads the group or, in a raid, is an assistant (a roster
+/// rank of 1 or above, kept as the member flag 0x01) - what DoReadyCheck and
+/// the assignment setters ask. A party has no officers, so there it is the
+/// leader alone; no group, nobody.
+inline bool leadsOrAssists(const GroupListData& group, uint64_t playerGuid) {
+    if (group.isEmpty()) return false;
+    if (group.leaderGuid != 0 && group.leaderGuid == playerGuid) return true;
+    if (!groupIsRaid(group.groupType)) return false;
+    for (const auto& m : group.members)
+        if (m.guid == playerGuid) return (m.flags & 0x01) != 0;
+    return false;
+}
+
+/// Who sits in party slot `slot` (1-4), or 0 for nobody.
+///
+/// The client keeps four party guids: "party1".."party4" and GetPartyMember
+/// both read them. They are the other members of the player's own party - in a
+/// raid, of the player's own subgroup, which is what GetNumPartyMembers counts
+/// as well - in roster order.
+inline uint64_t partySlotGuid(const GroupListData& group, uint64_t playerGuid, int slot) {
+    if (slot < 1 || slot > 4) return 0;
+    const bool raid = groupIsRaid(group.groupType);
+    int found = 0;
+    for (const auto& m : group.members) {
+        if (m.guid == 0 || m.guid == playerGuid) continue;
+        if (raid && m.subGroup != group.subGroup) continue;
+        if (++found == slot) return m.guid;
+    }
+    return 0;
+}
 
 /**
  * Party command types

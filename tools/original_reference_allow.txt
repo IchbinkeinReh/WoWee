@@ -1,0 +1,38 @@
+# Hits tools/original_reference_check.py lets through, one rule per line:
+#   <path glob>  <regex the line must match, or * for the whole file>  # reason
+# Keep every rule narrow and give its reason; the check is only as good as this list.
+
+src/game/warden_*  *  # Warden's scan tables: the addresses are the values the scans compare
+include/game/warden_*  *  # Warden's scan tables, as above
+tools/original_reference_check.py  *  # the check's own patterns
+tools/original_reference_allow.txt  *  # this list
+
+# The client's executable as a file WoWee itself handles: the extractor copies it
+# beside the assets, Warden's memory and code checks read their answers from it.
+tools/asset_extract/extractor.cpp  WoW\.exe|Wow\.exe  # the file the extractor caches for Warden
+tools/auth_login_probe/main.cpp  WoW\.exe  # the file the integrity hash is computed over
+tools/android/make_minimal_data.py  WoW\.exe  # the cached file Warden reads
+extract_warden_rsa.py  WoW\.exe  # the file the Warden key is read out of
+docs/WARDEN_*.md  *  # Warden: the file its checks read and the values they compare
+TROUBLESHOOTING.md  WoW\.exe  # the file Warden's checks read
+CHANGELOG.md  WoW\.exe  # the file the extractor caches for Warden
+docs/architecture.md  WardenMemory  # the file Warden's checks read
+
+# Real constants shaped like addresses.
+android/app/src/main/AndroidManifest.xml  glEsVersion|android:version="0x00401000"  # OpenGL ES 3.1
+tools/editor/*  0x004E4942  # the GLB 'BIN\0' chunk magic
+tools/editor/cli_help.cpp  0x9D9D9D|0xA335EE  # item quality colours
+include/game/entity.hpp  0xc0000f|0xc0100f  # movement flag masks
+clean.sh  local_db  # a shell variable, not a decompiler name
+tools/ci/build_windows_dropin.sh  objdump  # checks the built DLL imports, nothing of the client
+src/rendering/animation/mover_event.cpp  0xc0100f  # movement flag mask
+src/auth/auth_handler.cpp  "WoW\.exe"  # the executable names the integrity hash looks for
+src/auth/integrity.cpp  WoW\.exe  # the executable the integrity hash is computed over
+src/ui/keybinding_manager.cpp  ImGuiKey_C  # Dear ImGui's key code, not a class of the client
+src/ui/paper_ui.cpp  ImGuiKey_C  # Dear ImGui's key code
+tests/test_warden_*.cpp  WoW\.exe  # Warden tests: the executable their checks read
+tests/test_log_privacy.cpp  wow\.exe  # a path in a log line, test data
+
+# The game's own Lua error text, which WoWee answers word for word because
+# addons and the interface see it.
+src/addons/*.cpp  "Usage: Script_\w+\(  # a binding's usage line as the game prints it

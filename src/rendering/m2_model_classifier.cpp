@@ -19,11 +19,8 @@ inline bool has(const std::string& lower, std::string_view token) noexcept {
 /// `has`, but the token may not be the tail of a longer word.
 ///
 /// Written for `fire`, which is in `hellfire`. Outland's sky model is
-/// HellfireSkyBox, so it classified as a brazier - and the renderer gives an
-/// additive batch of a brazier a lamp flicker keyed on the instance position.
-/// A sky dome's position is the camera's, rewritten every frame, so the flicker
-/// re-rolled its phase whenever the camera crossed a one-unit cell and the sky
-/// strobed. lampFlicker's own comment says a drifting seed does exactly that.
+/// HellfireSkyBox, so it classified as a brazier, and the fire treatments
+/// meant for braziers made the sky strobe.
 ///
 /// The same shape as the `forge` rule below, which was added when Ironforge
 /// made all 64 doodads of the city into forges.
@@ -80,11 +77,6 @@ inline bool endsWithToken(const std::string& lower, std::string_view token) noex
 
 /// Whether this name is a lit fire: a campfire, a bonfire, a fire pit, or
 /// something named "fire" outright.
-///
-/// Shared by classifyM2Model and classifyAmbientEmitter, which spelled it out
-/// separately and had already drifted - one is what the renderer treats as
-/// flame, the other is what the sound system plays a fire loop over, and a
-/// model can be neither but not one without the other.
 bool isLitFireName(const std::string& lower) noexcept {
     if (endsWithToken(lower, "off") || endsWithToken(lower, "out")) return false;
     return hasStandaloneWord(lower, "fire") || has(lower, "campfire")
@@ -182,21 +174,6 @@ bool assetNameHasWordToken(const std::string& path, std::string_view token) {
     return false;
 }
 
-bool assetNameLooksLikeFlame(const std::string& path) {
-    // The tokens both renderers were matching, merged. Character textures used
-    // to be excluded by hand because Item/TextureComponents/LegLowerTexture
-    // spells "glow" - that exclusion is gone because the directory is gone
-    // from the question: assetTokenName reads the file name alone.
-    static constexpr std::string_view kFlameTokens[] = {
-        "candle", "flame", "fire", "torch", "lamp", "lantern",
-        "glow", "flare", "brazier", "campfire", "bonfire",
-    };
-    for (std::string_view token : kFlameTokens) {
-        if (assetNameHasWordToken(path, token)) return true;
-    }
-    return false;
-}
-
 M2ClassificationResult classifyM2Model(
     const std::string& name,
     const glm::vec3&   boundsMin,
@@ -243,9 +220,6 @@ M2ClassificationResult classifyM2Model(
     // glow begins.
     const bool particleEmitterVfx = has(fullPath, "\\particleemitters\\")
                                  || has(fullPath, "/particleemitters/");
-    r.isSmoke         = has(n, "smoke");
-    r.isLavaModel     = has(n, "forgelava") || has(n, "lavapot") || has(n, "lavaflow")
-                    || has(n, "lavapool");
 
     r.isInstancePortal  = has(n, "instanceportal") || has(n, "instancenewportal")
                         || has(n, "portalfx")       || has(n, "spellportal");
@@ -256,13 +230,11 @@ M2ClassificationResult classifyM2Model(
 
     r.isWaterfall       = has(n, "waterfall");
 
-    r.isElvenLike   = has(n, "elf")     || has(n, "elven") || has(n, "quel");
     // Directional volumetric light effects (lighthouse beam, light rays/shafts) match
     // the broad "light" token but are NOT point lanterns. They are animated additive
     // meshes - e.g. the Stormwind lighthouse beam rotates via a looped single-bone
-    // animation. Classifying them as lanterns routed their batch through the glow-card
-    // path, which skips the mesh and draws a static billboard instead, freezing the
-    // sweep. Exclude beams/rays/shafts so their animated mesh renders normally.
+    // animation, and is no lantern. Exclude beams/rays/shafts; their mesh is
+    // drawn by its material.
     const bool volumetricLightBeam =
         has(n, "beam")     || has(n, "lighthouse") || has(n, "lightray") ||
         has(n, "lightshaft") || has(n, "godray")   || has(n, "sunray");
@@ -288,36 +260,13 @@ M2ClassificationResult classifyM2Model(
     //
     // An explicitly unlit variant is not a fire. These carry the same name
     // with a suffix, and treating one as burning gives a cold fire pit a
-    // flame's colour floor and an ambient fire loop.
+    // flame's colour floor.
     const bool unlitVariant = endsWithToken(n, "off") || endsWithToken(n, "out");
     const bool fireName    = isLitFireName(n);
     const bool brazierName = has(n, "brazier") || has(n, "cauldronfire");
-    // A forge is a forge only when "forge" is what the name ends on. Matched as
-    // a bare substring it also caught Ironforge, so all 64 doodads of the city
-    // - benches, statues, cliffs, elevators, lanterns - were treated as forge
-    // fire and drawn additive, which is to say translucent. Anything after the
-    // token names something else: IronforgeBench is a bench, ForgeArms are
-    // arms, CrystalForgeController is a control panel.
-    const bool forgeName = [&] {
-        if (has(n, "forgelava")) return false;
-        const std::size_t i = n.rfind("forge");
-        if (i == std::string::npos) return false;
-        for (std::size_t k = i + 5; k < n.size(); ++k) {
-            const char c = n[k];
-            const bool qualifier = (c >= '0' && c <= '9') || c == '_' || c == '-'
-                                || c == '.' || c == ' ';
-            if (!qualifier) return false;
-        }
-        return true;
-    }();
     const bool torchName   = has(n, "torch") && !r.isKoboldFlame && !unlitVariant;
     r.isBrazierOrFire = fireName || brazierName;
-    // TaurenLampPost is the small ground-level path fire used around Camp
-    // Narache, despite its misleading model name. Its decorative halo must
-    // follow the lowest flame emitter rather than the mesh/card center.
-    r.isGroundFire    = (fireName && !brazierName) || has(n, "taurenlamppost");
     r.isTorch         = torchName;
-    r.isForge         = forgeName;
 
     // ---------------------------------------------------------------
     // Collision: shape categories (mirrors original logic ordering)
@@ -338,7 +287,6 @@ M2ClassificationResult classifyM2Model(
                               || has(n, "cauldron") || has(n, "cannon")
                               || has(n, "wagon") || has(n, "cart")
                               || has(n, "table") || has(n, "desk");
-    const bool chestName      = has(n, "chest");
 
     r.collisionSteppedFountain    = has(n, "fountain");
     r.collisionSteppedLowPlatform = !r.collisionSteppedFountain
@@ -510,8 +458,7 @@ M2ClassificationResult classifyM2Model(
     // Walk into the arch, walk onto the pad - never around either. Set after the
     // curb override so nothing can put the block back.
     if (teleportStructure) r.collisionNoBlock = true;
-    // isSpellEffect already excludes VFX from every collision path; say it
-    // outright too, so a future path that reads only this flag agrees.
+    // An emitter's holder is no obstacle to what reads this flag.
     if (particleEmitterVfx) r.collisionNoBlock = true;
     // Ground-clutter detail cards are always non-blocking.
     if (r.isGroundDetail) r.collisionNoBlock = true;
@@ -551,24 +498,6 @@ M2ClassificationResult classifyM2Model(
     // therefore freezes the whole lighthouse beam in its bind pose.
     r.isLightBeam = has(n, "lighthousebeam") || has(n, "lightbeam")
                  || has(n, "lightray");
-    // Light drawn as geometry, which wants a soft edge. Named tokens rather
-    // than a bare "beam": burnedbeam and catapultbeam are timber, and a
-    // structural beam faded out at its silhouette would go see-through.
-    r.isVolumetricBeam = has(n, "spotlight")   || has(n, "lighthousebeam")
-                      || has(n, "lightbeam")   || has(n, "lightray")
-                      || has(n, "lightshaft")  || has(n, "godray")
-                      || has(n, "sunray");
-    // Not maintenancelight: that is the zeppelin's deck lanterns, which are
-    // lamps in glass and not cones of light. They were added here while
-    // hunting for the searchlight and the debug colour showed them lighting
-    // up instead of it.
-    // A rowboat, a canoe, a swamp punt: the craft left moored in a canal or on
-    // a lake. A wreck lies where it sank, a sign and a boathouse are buildings,
-    // a battleground gate is named for the boat it guards, and a vehicle is a
-    // creature the server moves.
-    r.isBoat = (has(n, "boat") || has(n, "canoe")) &&
-               !has(n, "wreck") && !has(n, "boathouse") && !has(n, "sign") &&
-               !has(n, "gate") && !has(n, "vehicle");
     r.isTransportDoodad = has(n, "transportship_sails")
                        || has(n, "icebreaker_paddlewheel");
 
@@ -577,43 +506,18 @@ M2ClassificationResult classifyM2Model(
     // ---------------------------------------------------------------
     const bool foliageOrTree = foliageName || treeLike;
     r.isFoliageLike    = foliageOrTree && !ambientCreature;
-    // Deliberately not ground detail, which was tried and reverted. Every
-    // detail doodad ships exactly one bone and one sequence, and that sequence
-    // is not always a sway - a number of them carry a small insect or butterfly
-    // that flits around the plant, and silencing the lot of them to save the
-    // bone took the ambient life of a field with it. The wind in the shader
-    // stands down for clutter instead; see the isFoliage == 2 path in
-    // m2.vert.glsl, which brushes it aside for the player and leaves the
-    // authored motion alone.
-    r.disableAnimation = r.isFoliageLike || chestName;
+    // Which casters go through the alpha-tested foliage shadow pass, so a
+    // leaf card casts its cutout rather than its quad.
+    //
     // Ground clutter is foliage whether or not its name says so: the detail
     // doodads the ground-effect scatterer places are grass, weeds and flowers,
     // and most of them are named for their tileset rather than for a plant
-    // (ElwGra01, 8DE_Detail02). Wind and the player's passage apply to them.
+    // (ElwGra01, 8DE_Detail02).
     //
     // Except the wooden parts of a tree, which are not foliage however much
     // the name says "tree": a stump, a fallen log and a bare trunk are solid
-    // timber, and hardTreePart is already exactly that set. They matched
-    // treeLike on the name and bent in the wind like a sapling.
+    // timber, and hardTreePart is already exactly that set.
     r.shadowWindFoliage = (r.isFoliageLike || r.isGroundDetail) && !hardTreePart;
-    // Cloth: banners, flags, tapestries, pennants.
-    //
-    // The name is all this sees, and it is not enough on its own. It used to
-    // say the pole in the same model barely moves because the sway is applied
-    // from the top down - which is backwards: a standard planted in the ground
-    // has its foot where the weight is greatest, and that is what swung the
-    // Undercity gate's flagpole hardest at its base. The caller settles both
-    // halves from the geometry the classifier never sees - whether the model
-    // is painted as cloth at all, whether its own bones already move it, and
-    // which end it is held by. See m2_renderer.cpp.
-    //
-    // "flag" alone is not enough here either: a flagstone is a floor tile, and
-    // swaying a floor is worse than a still banner.
-    const bool flagCloth = has(n, "flag") && !has(n, "flagstone") &&
-                           !has(n, "flagging");
-    r.isHangingCloth = !r.isFoliageLike &&
-                       (has(n, "banner") || flagCloth || has(n, "tapestry") ||
-                        has(n, "pennant"));
     r.isFireflyEffect   = ambientCreature;
 
     // Small foliage: foliage-like models with a small bounding box.
@@ -657,24 +561,22 @@ M2ClassificationResult classifyM2Model(
     // Instance portals are spell effects too.
     if (r.isInstancePortal) r.isSpellEffect = true;
 
-    // ---------------------------------------------------------------
-    // Ambient emitter type (for sound system integration)
-    // ---------------------------------------------------------------
-    if (r.isBrazierOrFire) {
-        const bool isSmallFire = has(n, "small") || has(n, "campfire");
-        r.ambientEmitterType = isSmallFire ? AmbientEmitterType::FireplaceSmall
-                                           : AmbientEmitterType::FireplaceLarge;
-    } else if (r.isTorch) {
-        r.ambientEmitterType = AmbientEmitterType::Torch;
-    } else if (forgeName) {
-        r.ambientEmitterType = AmbientEmitterType::Forge;
-    } else if (r.collisionSteppedFountain) {
-        r.ambientEmitterType = AmbientEmitterType::Fountain;
-    } else if (r.isWaterfall) {
-        r.ambientEmitterType = AmbientEmitterType::Waterfall;
-    }
-
     return r;
+}
+
+bool torchIsLantern(std::size_t emitterCount, const std::vector<std::string>& texturePaths) {
+    if (emitterCount != 0) return false;
+    static constexpr auto kFlameWords = std::to_array<std::string_view>({
+        "ember", "fire", "flame", "flamelick",
+    });
+    bool glass = false;
+    for (const std::string& path : texturePaths) {
+        if (path.empty()) continue;
+        const std::string name = assetTokenName(path);
+        if (hasAnyWord(name, kFlameWords)) return false;
+        glass = glass || has(name, "lantern") || has(name, "lamp");
+    }
+    return glass;
 }
 
 // ---------------------------------------------------------------------------
@@ -748,12 +650,6 @@ M2BatchTexClassification classifyBatchTexture(const std::string& lowerTexKey)
     static constexpr auto kLanternFamilyTokens = std::to_array<std::string_view>({
         "elf", "lamp", "lantern", "quel", "silvermoon", "thalas",
     });
-    static constexpr auto kCoolTintTokens = std::to_array<std::string_view>({
-        "arcane", "blue", "nightelf",
-    });
-    static constexpr auto kRedTintTokens = std::to_array<std::string_view>({
-        "red", "ruby", "scarlet",
-    });
 
     r.hasGlowToken     = hasAny(lowerTexKey, kGlowTokens);
     r.hasFlameToken    = hasAnyWord(lowerTexKey, kFlameTokens);
@@ -762,37 +658,12 @@ M2BatchTexClassification classifyBatchTexture(const std::string& lowerTexKey)
     r.likelyFlame      = hasAnyWord(lowerTexKey, kLikelyFlameTokens);
     r.lanternFamily    = hasAny(lowerTexKey, kLanternFamilyTokens);
     // Stormwind street lamps use an opaque unlit glass texture rather than a
-    // named glow card or particle emitter. Preserve that glass mesh and layer
-    // a soft halo over it in the renderer.
+    // named glow card or particle emitter. The glass is still a glow surface,
+    // kept out of the ray traced scene; its mesh is drawn by its material.
     r.softGlowSurface  = lowerTexKey ==
         "dungeons\\textures\\doodads\\stormwindlampglass.blp";
-    r.glowTint         = hasAny(lowerTexKey, kCoolTintTokens) ? 1
-                       : hasAny(lowerTexKey, kRedTintTokens)  ? 2
-                       : 0;
 
     return r;
-}
-
-// ---------------------------------------------------------------------------
-// classifyAmbientEmitter - lightweight name-only emitter type detection
-// ---------------------------------------------------------------------------
-
-AmbientEmitterType classifyAmbientEmitter(const std::string& lowerName)
-{
-    const bool fireName    = isLitFireName(lowerName);
-    const bool brazierName = has(lowerName, "brazier") || has(lowerName, "cauldronfire");
-    const bool forgeName   = has(lowerName, "forge") && !has(lowerName, "forgelava");
-
-    if (fireName || brazierName) {
-        const bool isSmall = has(lowerName, "small") || has(lowerName, "campfire");
-        return isSmall ? AmbientEmitterType::FireplaceSmall
-                       : AmbientEmitterType::FireplaceLarge;
-    }
-    if (has(lowerName, "torch"))     return AmbientEmitterType::Torch;
-    if (forgeName)                   return AmbientEmitterType::Forge;
-    if (has(lowerName, "fountain"))  return AmbientEmitterType::Fountain;
-    if (has(lowerName, "waterfall")) return AmbientEmitterType::Waterfall;
-    return AmbientEmitterType::None;
 }
 
 } // namespace rendering

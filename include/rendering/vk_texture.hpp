@@ -6,6 +6,9 @@
 #include "pipeline/blp_loader.hpp"
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
+#include <array>
+#include <memory>
+#include <vector>
 #include <string>
 #include <cstdint>
 #include <glm/glm.hpp>
@@ -48,11 +51,42 @@ public:
     /// block format, so a caller can fall back to loading it decoded.
     bool uploadBLP(VkContext& ctx, const pipeline::BLPImage& image);
 
+    /// The block half of uploadBLP alone: a kept-compressed BLP's levels as
+    /// BC1/BC2/BC3, and nothing taken from its pixels (no average colour,
+    /// mask or ray traced detail). False for an image that is not block
+    /// compressed or a format the device cannot sample.
+    bool uploadBlocks(VkContext& ctx, const pipeline::BLPImage& image);
+
+    /// What uploadBLP takes from a BLP's pixels - the mean colour, the alpha
+    /// mask and the ray traced detail - for a texture uploaded another way:
+    /// a BLP's blocks as they are (uploadBlocks), or pixels made here, a
+    /// unit's composited skin. Without them a traced hit on the unit was its
+    /// triangles' grey, untextured.
+    void takePixelSummary(const pipeline::BLPImage& image);
+    void takePixelSummary(const uint8_t* rgba, int width, int height);
+
     /// Mean colour of the visible texels and the fraction that are visible,
-    /// taken by uploadBLP (BLPImage::averageColor). White and fully covered
-    /// for a texture that came in any other way.
+    /// taken by uploadBLP (BLPImage::averageColor) or takePixelSummary. White
+    /// and fully covered for a texture that came in any other way.
     [[nodiscard]] const glm::vec3& averageColor() const { return averageColor_; }
     [[nodiscard]] float alphaCoverage() const { return alphaCoverage_; }
+    /// Which of a 64x64 grid over it is visible (BLPImage::alphaMask), taken
+    /// by uploadBLP for a texture with any transparency; null otherwise.
+    /// What the ray traced lighting alpha-tests a cutout by.
+    [[nodiscard]] const std::array<uint64_t, 64>* alphaMask() const { return alphaMask_.get(); }
+    /// The texture as a traced hit is textured by (rt_detail::buildPyramid:
+    /// 64x64 down to 1x1, RGB565), taken by uploadBLP; null otherwise - a
+    /// composited skin, a render target. RtScene::addDetail takes it.
+    [[nodiscard]] const std::vector<uint32_t>* rtDetail() const { return rtDetail_.get(); }
+    /// What every texture's rtDetail holds now, in bytes.
+    [[nodiscard]] static uint64_t rtDetailBytes();
+    /// Counts every texture whose image, view or own sampler was destroyed.
+    /// A descriptor set written with a texture's view stays good for as long
+    /// as this has not moved since: a cache of sets keyed by view handles
+    /// (CharacterRenderer's material sets) keeps them across frames while it
+    /// holds still, and starts over when it moves - a handle can be reused by
+    /// the next texture created.
+    [[nodiscard]] static uint64_t destroyedSerial();
 
     /// What every uploadBLP so far actually cost, and what the same textures
     /// would have cost decoded.
@@ -147,6 +181,9 @@ private:
     VmaAllocator allocator_ = VK_NULL_HANDLE;
     glm::vec3 averageColor_{1.0f};
     float alphaCoverage_ = 1.0f;
+    std::unique_ptr<std::array<uint64_t, 64>> alphaMask_;
+    std::unique_ptr<std::vector<uint32_t>> rtDetail_;
+    void setRtDetail(std::unique_ptr<std::vector<uint32_t>> detail);
 };
 
 } // namespace rendering

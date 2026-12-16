@@ -25,6 +25,9 @@
 // every element here: see frameXmlOwns, which answers false for all of them
 // when nothing was loaded.
 
+// The kinds frameXmlSetScriptCursor takes are the ones that header names.
+#include "ui/cursor_art.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -88,16 +91,27 @@ enum class UiElement {
     /// twice. The large one is what retail shows, so this is handed over
     /// rather than suppressed.
     ZoneText,
-    /// Three more found by the unaccounted-frame sweep. Each has a working
-    /// counterpart this client draws, and the first two are live duplicates:
-    /// TRADE_SHOW and READY_CHECK are both fired, so FrameXML raised its
-    /// window beside the client's own every time.
+    /// Three more found by the unaccounted-frame sweep, and back then all three
+    /// were live duplicates: TRADE_SHOW, READY_CHECK and a raid warning line
+    /// each reached FrameXML's window while this client drew its own beside it.
+    /// None of the three counterparts is left - `clientDraws` is false for every
+    /// one of them - so the duplicate is gone because the drawing was deleted,
+    /// not because it is gated, and there is no suppression row for any of them
+    /// to take FrameXML's window away in the same way.
     ///
-    /// RaidWarning is the exception and is named anyway. Its frames cannot
-    /// appear today because CHAT_MSG_RAID_WARNING is never fired - but this
-    /// client draws raid warnings from the chat history rather than from the
-    /// event, so firing it later would put a second banner on screen with
-    /// nothing to say why.
+    /// RaidWarning was named on the strength of being unreachable, and that was
+    /// wrong: CHAT_MSG_RAID_WARNING has been fired the whole time. Every chat
+    /// line that is accepted goes to the interface under "CHAT_MSG_" plus its
+    /// type string (chat_handler.cpp's chatEventNameFor), and "RAID_WARNING" is
+    /// one of those strings (world_packets_social.cpp) - on both paths, the
+    /// server's line and the local row a typed /rw makes, which is the one that
+    /// matters since a warning the player sent comes back with the player's own
+    /// guid on it and is dropped as an echo. FrameXML's RaidWarningFrame
+    /// registers that event and its RaidNotice_* live in raidwarning.lua, which
+    /// framexml.toc loads. What was removed was this client's own centred
+    /// banner, which read the chat history instead of the event; only the
+    /// whisper sound that was played from inside that walk is still here
+    /// (combat_ui.cpp).
     Trade,
     ReadyCheck,
     RaidWarning,
@@ -271,16 +285,34 @@ bool frameXmlWorldEntered();
 void frameXmlNoteMouseOwned(bool owned);
 bool frameXmlOwnsMouse();
 
-/// Whether the interface owns the mouse *at this point*, in window pixels from
-/// the top-left corner.
+/// Whether a frame that takes the mouse is at this point, in window pixels
+/// measured from the top-left corner.
 ///
-/// frameXmlOwnsMouse answers for where the cursor is, which is one frame behind
-/// a finger that has just gone down: the touch controls decide whether a press
-/// is theirs before the renderer has dispatched that position to the tree. This
-/// asks the tree directly, so a thumb on an action button is the button's
-/// business in the same frame it lands.
+/// frameXmlOwnsMouse answers for where the cursor was last dispatched, which is
+/// a frame behind a finger that has only just gone down: the touch controls
+/// decide whether a press is theirs from the event, before the tree has seen
+/// that position. This asks the tree about the point itself, so a thumb on an
+/// action button is the button's and never becomes a stick. The Lua engine
+/// sets the test once its tree is up; without one nothing is there.
 void frameXmlSetPointTest(std::function<bool(float, float)> test);
 bool frameXmlPointOwnsMouse(float x, float y);
+
+/// The touch controls' two questions about a drag, which only the widget tree
+/// can answer.
+///
+/// `takesDrag`: whether a left press at this point (window pixels from the
+/// top-left) would belong to a frame registered for a left drag - the same
+/// walk up the parents the mouse dispatch makes when the press travels.
+/// `armDrag`: the next left press is a drag from the first frame it is held,
+/// however little it has travelled. A finger held still on a spell and then
+/// moved has said it is dragging; the mouse's travel threshold is for telling
+/// a click from a drag, which the hold already did.
+///
+/// The Lua engine sets both once its tree is up; without them nothing takes a
+/// drag and arming does nothing.
+void frameXmlSetDragBridge(std::function<bool(float, float)> takesDrag, std::function<void()> armDrag);
+bool frameXmlPointTakesDrag(float x, float y);
+void frameXmlArmDrag();
 
 /// Hand an element back to this client because FrameXML's version was never
 /// built.
@@ -320,6 +352,11 @@ void frameXmlNoteAddOnLoaded(const std::string& addOnName);
 /// Whether a load-on-demand addon has loaded. Case-insensitive: the interface
 /// asks for "Blizzard_AuctionUI" and the directory is blizzard_auctionui.
 bool frameXmlAddOnLoaded(std::string_view addOnName);
+
+/// The interface has been taken down - a reload, or the character left the
+/// world. No addon of it is loaded any more, and what of it was found unbuilt
+/// says nothing about the next one: that is asked of the next one.
+void frameXmlInterfaceUnloaded();
 bool frameXmlDrawsCombatText();
 
 /// The icon of the item the cursor is carrying, or empty for nothing.
@@ -331,6 +368,29 @@ bool frameXmlDrawsCombatText();
 /// the main thread.
 void frameXmlSetCursorItem(const std::string& iconPath);
 const std::string& frameXmlCursorItem();
+
+/// The cursor a script asked for, in the client's own terms: a kind out of
+/// its named list (ui/cursor_art.hpp), or the custom kind with the texture path
+/// that argument carried. The none kind means no cursor of the script's, and
+/// the pointer is then whatever hovering the world makes it - which is what
+/// `SetCursor(nil)` and `ResetCursor()` ask for.
+///
+/// Kept rather than uploaded. The client builds the picture into the OS
+/// cursor at the moment the kind changes; this client draws the pointer's art
+/// over its own window every frame, which is what its hover cursors already do.
+///
+/// One number, kept differently. The client stores the kind the script asked
+/// for in the same global the hovered-unit code writes, and restores it on a
+/// hover change, so a script cursor there lasts until something is hovered. That
+/// is not reproducible here: this client recomputes what the pointer is over
+/// every frame, so "last writer wins" would drop the script's cursor in the same
+/// frame it was set. The script's cursor is instead kept until the script gives
+/// it back, which is the pairing the interface is written against -
+/// uiparent.lua's CursorUpdate asks for INSPECT_CURSOR while the ctrl key is
+/// held over an item and calls ResetCursor when it is not.
+void frameXmlSetScriptCursor(int kind, std::string path = {});
+int frameXmlScriptCursorKind();
+const std::string& frameXmlScriptCursorPath();
 
 /// Where the item on FrameXML's cursor came from, in the server's flat slot
 /// space, and how to put it down again.

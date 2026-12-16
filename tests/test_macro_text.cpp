@@ -35,10 +35,19 @@ TEST_CASE("comments and blank lines are not commands", "[macrotext]") {
     const std::string macro =
         "#showtooltip\n"
         "\n"
-        "   \n"
+        "\n"
         "# a note to self\n"
         "/cast Frostbolt\n";
     CHECK(macroCommandLines(macro) == std::vector<std::string>{"/cast Frostbolt"});
+}
+
+TEST_CASE("a line starting with a dash is not a command either", "[macrotext]") {
+    // The client hands a macro's line over only when its first character is
+    // neither '#' nor '-'. Nothing the interface writes begins with a dash, so
+    // this is a body a player typed by hand: "-hi" says nothing at all in the
+    // real client, and said "-hi" to everyone nearby here.
+    CHECK(macroCommandLines("-hi\n/cast Frostbolt\n-hello\n") ==
+          std::vector<std::string>{"/cast Frostbolt"});
 }
 
 TEST_CASE("carriage returns are stripped", "[macrotext]") {
@@ -50,13 +59,18 @@ TEST_CASE("carriage returns are stripped", "[macrotext]") {
           std::vector<std::string>{"/cast Frostbolt"});
 }
 
-TEST_CASE("leading whitespace goes and trailing stays", "[macrotext]") {
-    // Trailing space is kept because a slash command's argument may end in
-    // one, and trimming it changes what the command is given.
+TEST_CASE("a line is handed over as written, spaces and all", "[macrotext]") {
+    // The client cuts only on "\r\n": leading and trailing spaces stay, so an
+    // indented command reaches the edit box indented (and FrameXML's
+    // ChatEdit_ParseText takes it for no command), and an indented '#' or '-'
+    // line is run. A run of breaks makes no empty line.
     CHECK(macroCommandLines("   /cast Frostbolt") ==
-          std::vector<std::string>{"/cast Frostbolt"});
+          std::vector<std::string>{"   /cast Frostbolt"});
     CHECK(macroCommandLines("\t/cast Frostbolt ") ==
-          std::vector<std::string>{"/cast Frostbolt "});
+          std::vector<std::string>{"\t/cast Frostbolt "});
+    CHECK(macroCommandLines(" #x\n\r\n -y\n   ") ==
+          std::vector<std::string>{" #x", " -y", "   "});
+    CHECK(macroCommandLines("/a\r/b") == std::vector<std::string>{"/a", "/b"});
 }
 
 TEST_CASE("an empty body has no commands", "[macrotext]") {
@@ -93,4 +107,18 @@ TEST_CASE("showtooltip is found wherever it sits", "[macrotext]") {
     // with the same trimming as any other line.
     CHECK(macroShowtooltipArg("/cast Frostbolt\n  #showtooltip Fireball\r\n") ==
           "Fireball");
+}
+
+TEST_CASE("a macro runs its lines until it is stopped", "[macrotext]") {
+    const std::string macro = "#showtooltip\n/cast A\n-no\n/stopmacro\n/cast B";
+    std::string ran;
+    bool on = true;
+    wowee::ui::runMacroCommands(macro, [&](const std::string& line) {
+        ran += line + ";";
+        if (line == "/stopmacro") on = false;
+    }, [&] { return on; });
+    CHECK(ran == "/cast A;/stopmacro;");
+    ran.clear();
+    wowee::ui::runMacroCommands(macro, [&](const std::string& line) { ran += line + ";"; }, [] { return true; });
+    CHECK(ran == "/cast A;/stopmacro;/cast B;");
 }

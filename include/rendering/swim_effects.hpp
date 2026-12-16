@@ -1,11 +1,18 @@
 #pragma once
 
+#include <unordered_map>
+#include "rendering/vk_texture.hpp"
+#include "rendering/water_ripple.hpp"
+#include "rendering/liquid_query.hpp"
+#include <array>
+#include <optional>
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 #include <glm/glm.hpp>
 #include <vector>
 
 namespace wowee {
+namespace pipeline { class AssetManager; }
 namespace rendering {
 
 class Camera;
@@ -16,6 +23,14 @@ class VkContext;
 
 class SwimEffects {
 public:
+    /// How far from the character another unit's ripples are made (yards).
+    static constexpr float kUnitRippleRange = 150.0f;
+    /// The surface ripples alive at once, the character's and every unit's
+    /// within kUnitRippleRange together. Each lives about two thirds of a
+    /// second and a unit makes one every 0.05-0.45 s (water_ripple::spawn),
+    /// so this holds a hundred-odd units wading at once. Each is drawn with
+    /// its own push constants, so nothing else is sized from it.
+    static constexpr size_t kMaxSurfaceRipples = 2048;
     SwimEffects();
     ~SwimEffects();
 
@@ -48,12 +63,26 @@ public:
         targetSamples_ = samples;
     }
     void update(const Camera& camera, const CameraController& cc,
-                const WaterRenderer& water, float deltaTime);
+                const WaterRenderer& water, const liquid_query::World& world, float deltaTime);
+    /// What the camera was moved by to ride the waves (Renderer::
+    /// updateWaveRide): whether it is under water, for the bubbles, is
+    /// decided without it, on the flat surface.
+    void setCameraRideOffset(const glm::vec3& offset) { cameraRideOffset_ = offset; }
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
     void spawnFootSplash(const glm::vec3& footPos, float waterH);
     void setM2Renderer(M2Renderer* renderer) { m2Renderer = renderer; }
+    /// The client's ripples (water_ripple.hpp): their two textures.
+    void loadRippleTextures(pipeline::AssetManager* assets);
+    /// Whether they show: not on the traced water.
+    void setSurfaceRipplesShown(bool shown) { surfaceRipplesShown_ = shown; }
+    /// Whether a unit's ripples are wanted at all this frame.
+    [[nodiscard]] bool surfaceRipplesShown() const { return surfaceRipplesShown_; }
+    /// A unit other than the player with its feet under `waterZ` this frame.
+    void unitInWater(uint64_t guid, const glm::vec3& feet, float waterZ, bool moving, float speed, float facing,
+                     float scale, float height, float deltaTime);
 
 private:
+    glm::vec3 cameraRideOffset_{0.0f};  ///< setCameraRideOffset
     struct Particle {
         glm::vec3 position;
         glm::vec3 velocity;
@@ -112,6 +141,37 @@ private:
     VmaAllocationInfo insectDynamicVBAllocInfo{};
     VkDeviceSize insectDynamicVBSize = 0;
 
+    // The client's ripples, one flat quad each (water_ripple.hpp).
+    bool createSurfaceRipplePipeline();
+    void updateSurfaceRipples(const CameraController& cc, const glm::vec3& charPos,
+                              std::optional<float> waterH, float deltaTime);
+    void renderSurfaceRipples(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
+    std::vector<water_ripple::Ripple> surfaceRipples_;
+    float surfaceRippleDelay_ = 0.0f;
+    float surfaceRippleLastDepth_ = 0.0f;
+    struct UnitRipple {
+        float delay = 0.0f;
+        float lastDepth = 0.0f;
+        float seen = 0.0f;  // rippleClock_ when last in water
+    };
+    float rippleClock_ = 0.0f;
+    /// WOWEE_RIPPLE_DIAG: ripples refused for a full pool, and the most alive
+    /// at once, since the last report.
+    uint32_t surfaceRipplesDropped_ = 0;
+    size_t surfaceRipplesPeak_ = 0;
+    float surfaceRippleDiagClock_ = 0.0f;
+    std::unordered_map<uint64_t, UnitRipple> unitRipples_;
+    bool surfaceRipplesShown_ = false;
+    VkPipeline surfaceRipplePipeline_ = VK_NULL_HANDLE;
+    VkPipelineLayout surfaceRippleLayout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout surfaceRippleSetLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool surfaceRipplePool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 2> surfaceRippleSets_{};
+    std::array<VkTexture, 2> surfaceRippleTextures_{};
+    ::VkBuffer surfaceRippleQuad_ = VK_NULL_HANDLE;
+    VmaAllocation surfaceRippleQuadAlloc_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout perFrameLayout_ = VK_NULL_HANDLE;
+
     std::vector<float> rippleVertexData;
     std::vector<float> bubbleVertexData;
     std::vector<float> insectVertexData;
@@ -120,11 +180,9 @@ private:
     VkSampleCountFlagBits targetSamples_ = VK_SAMPLE_COUNT_1_BIT;
 
     float wadeSpawnAccum = 0.0f;
-    float rippleSpawnAccum = 0.0f;
     float bubbleSpawnAccum = 0.0f;
     float insectSpawnAccum = 0.0f;
 
-    void spawnRipple(const glm::vec3& pos, const glm::vec3& moveDir, float waterH);
     void spawnBubble(const glm::vec3& pos, float waterH);
     void spawnInsect(const glm::vec3& vegPos);
 };

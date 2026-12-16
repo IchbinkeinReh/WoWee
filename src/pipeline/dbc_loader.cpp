@@ -12,6 +12,11 @@ namespace wowee {
 namespace pipeline {
 
 namespace {
+
+// Every WDBC field is four bytes: a uint32, an int32, a float or a string
+// block offset. uint32 so record arithmetic stays in the header's own width.
+constexpr uint32_t kFieldBytes = sizeof(uint32_t);
+
 std::string trimAscii(std::string s) {
     size_t b = 0;
     while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) {
@@ -74,7 +79,7 @@ bool DBCFile::load(const std::vector<uint8_t>& dbcData) {
     // computation below - the resize would be tiny but the memcpy would
     // read TB of memory.
     if (recordCount > 10'000'000 || fieldCount > 1024 ||
-        recordSize > 1024 * 4 ||
+        recordSize > 1024 * kFieldBytes ||
         stringBlockSize > 256u * 1024 * 1024) {
         LOG_ERROR("DBC header rejected: recordCount=", recordCount,
                   " fieldCount=", fieldCount, " recordSize=", recordSize,
@@ -94,9 +99,9 @@ bool DBCFile::load(const std::vector<uint8_t>& dbcData) {
 
     // DBC fields are fixed-width uint32 (4 bytes each); record size must match.
     // Mismatches indicate a corrupted header or unsupported DBC variant.
-    if (recordSize != fieldCount * 4) {
+    if (recordSize != fieldCount * kFieldBytes) {
         LOG_WARNING("DBC record size mismatch: recordSize=", recordSize,
-                    " but fieldCount*4=", fieldCount * 4);
+                    " but fieldCount*4=", fieldCount * kFieldBytes);
     }
 
     LOG_DEBUG("Loading DBC: ", recordCount, " records, ",
@@ -123,7 +128,121 @@ bool DBCFile::load(const std::vector<uint8_t>& dbcData) {
     idCacheBuilt = false;
     idToIndexCache.clear();
 
+    promoteLocalizedStrings();
+
     return true;
+}
+
+void DBCFile::promoteLocalizedStrings() {
+    if (!loaded || recordCount == 0 || fieldCount < 9 || recordSize < fieldCount * kFieldBytes) return;
+
+    // Per column: every record zero, and every value a string offset (the
+    // start of a string in the block) with at least one non-empty string.
+    std::vector<bool> allZero(fieldCount, true);
+    std::vector<bool> stringCol(fieldCount, true);
+    std::vector<bool> hasText(fieldCount, false);
+    for (uint32_t r = 0; r < recordCount; ++r) {
+        const uint8_t* rec = recordData.data() + static_cast<size_t>(r) * recordSize;
+        for (uint32_t f = 0; f < fieldCount; ++f) {
+            uint32_t v;
+            std::memcpy(&v, rec + f * kFieldBytes, kFieldBytes);
+            if (v == 0) continue;
+            allZero[f] = false;
+            if (!stringCol[f]) continue;
+            if (v >= stringBlockSize || stringBlock[v - 1] != '\0') {
+                stringCol[f] = false;
+            } else if (stringBlock[v] != '\0') {
+                hasText[f] = true;
+            }
+        }
+    }
+
+    auto isText = [&](uint32_t f) { return stringCol[f] && hasText[f]; };
+
+    // A block of `locales` columns whose enUS column is empty and whose one
+    // populated column is text. Returns that column's locale index, or 0.
+    auto blockLocale = [&](uint32_t f, uint32_t locales) -> uint32_t {
+        if (!allZero[f]) return 0;
+        uint32_t found = 0;
+        for (uint32_t l = 1; l < locales; ++l) {
+            if (allZero[f + l]) continue;
+            if (found != 0 || !isText(f + l)) return 0;
+            found = l;
+        }
+        return found;
+    };
+    // The same block as an English client writes it: text, then nothing.
+    auto englishBlock = [&](uint32_t f, uint32_t locales) {
+        if (!isText(f)) return false;
+        for (uint32_t l = 1; l < locales; ++l) {
+            if (!allZero[f + l]) return false;
+        }
+        return true;
+    };
+
+    // Real clients: enUS, koKR, frFR, deDE, zhCN, zhTW, esES, esMX, and ruRU
+    // in the sixteen-wide files. The later columns are never written.
+    for (uint32_t locales : {16u, 8u}) {
+        const uint32_t maxLocale = (locales == 16) ? 8u : 7u;
+
+        // One English block and the file is English, whatever else in it
+        // looks like a block: a column of zeros beside a column of paths is
+        // shaped like one, and copying into it would be a bug of its own.
+        bool english = false;
+        for (uint32_t f = 0; f + locales <= fieldCount && !english; ++f) {
+            english = englishBlock(f, locales);
+        }
+        if (english) return;
+
+        // Each block's locale; the file's is the one most blocks agree on.
+        std::vector<std::pair<uint32_t, uint32_t>> blocks;  // start, locale
+        uint32_t votes[16] = {};
+        for (uint32_t f = 0; f + locales < fieldCount;) {
+            uint32_t l = blockLocale(f, locales);
+            // Columns of zeros just before a block make the same shape that
+            // many columns early, with the locale that much higher: enUS read
+            // as a zero column, the real enUS as koKR or later. What tells them
+            // apart is the flags column after the block - read from an early
+            // start it is one of the block's last locales, which are empty,
+            // and the real flags sit further on. ItemRandomProperties has two
+            // such zero columns (its unused enchant slots) before its name.
+            for (uint32_t k = 1; k < l; ++k) {
+                const uint32_t s = f + k;
+                if (s + locales >= fieldCount || !allZero[s + locales - 1]) break;
+                if (!allZero[s + locales] && blockLocale(s, locales) == l - k) {
+                    f = s;
+                    l -= k;
+                    break;
+                }
+            }
+            if (l != 0 && l <= maxLocale) {
+                blocks.emplace_back(f, l);
+                ++votes[l];
+                f += locales + 1;  // the block and its flags column
+            } else {
+                ++f;
+            }
+        }
+        if (blocks.empty()) continue;
+
+        uint32_t locale = 1;
+        for (uint32_t l = 2; l <= maxLocale; ++l) {
+            if (votes[l] > votes[locale]) locale = l;
+        }
+
+        uint32_t promoted = 0;
+        for (const auto& [start, l] : blocks) {
+            if (l != locale) continue;
+            for (uint32_t r = 0; r < recordCount; ++r) {
+                uint8_t* rec = recordData.data() + static_cast<size_t>(r) * recordSize;
+                std::memcpy(rec + start * kFieldBytes, rec + (start + l) * kFieldBytes, kFieldBytes);
+            }
+            ++promoted;
+        }
+        LOG_DEBUG("DBC: ", promoted, " localized string field(s) read from locale column ",
+                  locale, " of ", locales, " (enUS column empty)");
+        return;
+    }
 }
 
 const uint8_t* DBCFile::getRecord(uint32_t index) const {
@@ -135,7 +254,10 @@ const uint8_t* DBCFile::getRecord(uint32_t index) const {
 }
 
 uint32_t DBCFile::getUInt32(uint32_t recordIndex, uint32_t fieldIndex) const {
-    if (!loaded || recordIndex >= recordCount || fieldIndex >= fieldCount) {
+    // The record bounds too: a file with byte fields (SpellChainEffects,
+    // 177-byte rows of 48 columns) has fewer whole words than columns.
+    if (!loaded || recordIndex >= recordCount || fieldIndex >= fieldCount ||
+        (fieldIndex + 1) * kFieldBytes > recordSize) {
         return 0;
     }
 
@@ -145,7 +267,7 @@ uint32_t DBCFile::getUInt32(uint32_t recordIndex, uint32_t fieldIndex) const {
     }
 
     uint32_t value;
-    std::memcpy(&value, record + (fieldIndex * 4), sizeof(uint32_t));
+    std::memcpy(&value, record + fieldIndex * kFieldBytes, sizeof(uint32_t));
     return value;
 }
 
@@ -154,7 +276,10 @@ int32_t DBCFile::getInt32(uint32_t recordIndex, uint32_t fieldIndex) const {
 }
 
 float DBCFile::getFloat(uint32_t recordIndex, uint32_t fieldIndex) const {
-    if (!loaded || recordIndex >= recordCount || fieldIndex >= fieldCount) {
+    // The record bounds too: a file with byte fields (SpellChainEffects,
+    // 177-byte rows of 48 columns) has fewer whole words than columns.
+    if (!loaded || recordIndex >= recordCount || fieldIndex >= fieldCount ||
+        (fieldIndex + 1) * kFieldBytes > recordSize) {
         return 0.0f;
     }
 
@@ -164,7 +289,7 @@ float DBCFile::getFloat(uint32_t recordIndex, uint32_t fieldIndex) const {
     }
 
     float value;
-    std::memcpy(&value, record + (fieldIndex * 4), sizeof(float));
+    std::memcpy(&value, record + fieldIndex * kFieldBytes, sizeof(float));
     return value;
 }
 
@@ -278,7 +403,7 @@ bool DBCFile::loadCSV(const std::vector<uint8_t>& csvData) {
         LOG_DEBUG("CSV DBC: removed field 0 from string columns (always numeric ID)");
     }
 
-    recordSize = fieldCount * 4;
+    recordSize = fieldCount * kFieldBytes;
 
     // --- Build string block with initial null byte ---
     stringBlock.clear();
@@ -383,13 +508,15 @@ bool DBCFile::loadCSV(const std::vector<uint8_t>& csvData) {
         uint8_t* dst = recordData.data() + static_cast<size_t>(i) * recordSize;
         for (uint32_t f = 0; f < fieldCount; ++f) {
             uint32_t val = rows[i].fields[f];
-            std::memcpy(dst + f * 4, &val, 4);
+            std::memcpy(dst + f * kFieldBytes, &val, kFieldBytes);
         }
     }
 
     loaded = true;
     idCacheBuilt = false;
     idToIndexCache.clear();
+
+    promoteLocalizedStrings();
 
     LOG_DEBUG("Loaded CSV DBC: ", recordCount, " records, ",
               fieldCount, " fields, ", stringCols.size(), " string cols, ",
@@ -425,7 +552,7 @@ bool DBCFile::loadJSON(const std::vector<uint8_t>& jsonData) {
             return false;
         }
 
-        recordSize = fieldCount * 4;
+        recordSize = fieldCount * kFieldBytes;
         recordCount = static_cast<uint32_t>(records.size());
         if (recordCount > 5'000'000 ||
             static_cast<uint64_t>(recordCount) * recordSize > (256ull << 20)) {
@@ -446,8 +573,12 @@ bool DBCFile::loadJSON(const std::vector<uint8_t>& jsonData) {
             // hard load failure for the whole file. Empty record stays
             // zero-initialized from the resize() above.
             if (!row.is_array()) continue;
-            uint32_t* fields = reinterpret_cast<uint32_t*>(
-                recordData.data() + static_cast<size_t>(i) * recordSize);
+            // Written with memcpy: the record is bytes, and a uint32_t*
+            // over it would alias them.
+            uint8_t* record = recordData.data() + static_cast<size_t>(i) * recordSize;
+            const auto setField = [record](uint32_t col, const void* value) {
+                std::memcpy(record + col * kFieldBytes, value, kFieldBytes);
+            };
 
             uint32_t cols = std::min(fieldCount, static_cast<uint32_t>(row.size()));
             for (uint32_t col = 0; col < cols; col++) {
@@ -457,27 +588,26 @@ bool DBCFile::loadJSON(const std::vector<uint8_t>& jsonData) {
                     // Cap individual string at 4KB and total stringBlock at
                     // 64MB to prevent OOM from a malicious JSON DBC stuffing
                     // huge strings into every field.
-                    if (str.empty()) {
-                        fields[col] = 0;
-                    } else if (str.size() > 4096 ||
-                               stringBlock.size() + str.size() > 64ull * 1024 * 1024) {
-                        fields[col] = 0;
-                    } else {
-                        fields[col] = static_cast<uint32_t>(stringBlock.size());
+                    uint32_t offset = 0;  // empty, or over a cap: the empty string
+                    if (!str.empty() && str.size() <= 4096 &&
+                        stringBlock.size() + str.size() <= 64ull * 1024 * 1024) {
+                        offset = static_cast<uint32_t>(stringBlock.size());
                         stringBlock.insert(stringBlock.end(), str.begin(), str.end());
                         stringBlock.push_back(0);
                     }
+                    setField(col, &offset);
                 } else if (val.is_number_float()) {
                     float f = val.get<float>();
                     if (!std::isfinite(f)) f = 0.0f;
-                    std::memcpy(&fields[col], &f, 4);
+                    setField(col, &f);
                 } else if (val.is_number_integer()) {
                     // Range-check: nlohmann throws on out-of-range get<uint32_t>
                     // (negative or > UINT32_MAX). Catching at the field level
                     // keeps a single bad cell from killing the whole DBC load.
                     int64_t raw = val.get<int64_t>();
                     if (raw < 0 || raw > 0xFFFFFFFFll) raw = 0;
-                    fields[col] = static_cast<uint32_t>(raw);
+                    const uint32_t value = static_cast<uint32_t>(raw);
+                    setField(col, &value);
                 }
             }
         }

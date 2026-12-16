@@ -16,35 +16,27 @@
 //     enchantment id, and SpellItemEnchantment names the gem it came out of.
 //   * Whether a gem *matches* its socket is real, out of GemProperties.dbc -
 //     the colour mask of the gem against the colour mask of the socket.
-//   * The refund and bound-tradeable windows are not modelled. Both answer nil,
-//     which is what GetContainerItemPurchaseInfo already answers and for the
-//     same reason: the per-item timer behind them is server state this client
-//     is never sent. Answering yes would promise a refund that does not exist.
+//   * The refund and bound-tradeable windows are what this client knows of
+//     them: a refund record the server answered CMSG_ITEM_REFUND_INFO with,
+//     and ITEM_FIELD_FLAGS 0x100 for an item bound but still tradeable.
 #include "addons/lua_api_helpers.hpp"
+#include "game/item_stat_summary.hpp"
 #include "game/inventory_slots.hpp"
 #include "game/game_utils.hpp"
+#include "game/interface_text.hpp"
 #include "addons/lua_engine.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/dbc_layout.hpp"
 #include "ui/framexml_takeover.hpp"
+#include "game/gem_conditions.hpp"
 
 #include <array>
+#include <cstring>
 #include <string>
 
 namespace wowee::addons {
 
 namespace {
-
-/// The four socket colours FrameXML knows, keyed by the mask an item carries.
-/// GEM_TYPE_INFO in blizzard_itemsocketingui.lua is indexed by exactly these
-/// strings, and an unknown one indexes nothing and takes the panel down.
-const char* socketColorName(uint32_t mask) {
-    if (mask & 0x1) return "Meta";
-    if (mask & 0x2) return "Red";
-    if (mask & 0x4) return "Yellow";
-    if (mask & 0x8) return "Blue";
-    return "";
-}
 
 /// A gem's own colour mask, from GemProperties.dbc.
 ///
@@ -68,6 +60,17 @@ uint32_t gemColorMask(game::GameHandler* gh, uint32_t gemItemId) {
     // shape that has gems at all, so the last one is the colour.
     if (dbc->getFieldCount() < 5) return 0;
     return dbc->getUInt32(static_cast<uint32_t>(row), 4);
+}
+
+/// The enchantment a gem is in a socket (GemProperties.dbc), 0 for none.
+uint32_t gemEnchant(game::GameHandler* gh, uint32_t gemItemId) {
+    const auto* info = gh && gemItemId != 0 ? gh->getItemInfo(gemItemId) : nullptr;
+    auto* am = gh ? gh->services().assetManager : nullptr;
+    if (!info || info->gemProperties == 0 || !am || !am->isInitialized()) return 0;
+    const auto dbc = am->loadDBC("GemProperties.dbc");
+    if (!dbc || !dbc->isLoaded() || dbc->getFieldCount() < 5) return 0;
+    const int32_t row = dbc->findRecordById(info->gemProperties);
+    return row >= 0 ? dbc->getUInt32(static_cast<uint32_t>(row), 1) : 0;
 }
 
 /// The template of the item whose sockets are on screen.
@@ -99,9 +102,10 @@ int pushGemInfo(lua_State* L, game::GameHandler* gh, uint32_t gemItemId, int soc
     if (gemItemId == 0) return pushEmpty();
     const auto* gem = gh->getItemInfo(gemItemId);
     if (!gem || !gem->valid) {
-        // Not queried yet. Ask, and answer nothing this frame - the panel
-        // redraws on the next SOCKET_INFO_UPDATE with the name filled in.
-        gh->ensureItemInfo(gemItemId);
+        // Not queried yet. Ask, and answer nothing this frame - the answer
+        // raises SOCKET_INFO_UPDATE and the panel redraws with the name filled
+        // in.
+        askItemForEvent(gh, gemItemId, "SOCKET_INFO_UPDATE");
         return pushEmpty();
     }
     lua_pushstring(L, gem->name.c_str());
@@ -124,15 +128,17 @@ int pushGemLink(lua_State* L, game::GameHandler* gh, uint32_t gemItemId) {
     if (!gh || gemItemId == 0) return 0;
     const auto* gem = gh->getItemInfo(gemItemId);
     if (!gem || !gem->valid) {
-        gh->ensureItemInfo(gemItemId);
+        askItemForEvent(gh, gemItemId, "SOCKET_INFO_UPDATE");
         return 0;
     }
-    lua_pushstring(L, game::buildItemLink(gemItemId, gem->quality, gem->name).c_str());
+    lua_pushstring(L, game::buildItemLink(gemItemId, gem->quality, gem->name, gh->getPlayerLevel()).c_str());
     return 1;
 }
 
 /// GetExistingSocketLink(index) - the gem already in the socket.
 int lua_GetExistingSocketLink(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetExistingSocketLink(index)");
     auto* gh = getGameHandler(L);
     const int index = static_cast<int>(luaL_optnumber(L, 1, 1)) - 1;
     if (!gh || !gh->isSocketingOpen() || index < 0 || index > 2) return 0;
@@ -142,6 +148,8 @@ int lua_GetExistingSocketLink(lua_State* L) {
 
 /// GetNewSocketLink(index) - the gem waiting to go in.
 int lua_GetNewSocketLink(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetNewSocketLink(index)");
     auto* gh = getGameHandler(L);
     const int index = static_cast<int>(luaL_optnumber(L, 1, 1)) - 1;
     if (!gh || !gh->isSocketingOpen() || index < 0 || index > 2) return 0;
@@ -153,40 +161,70 @@ int lua_SocketInventoryItem(lua_State* L) {
     auto* gh = getGameHandler(L);
     const int slotId = static_cast<int>(luaL_optnumber(L, 1, 0));
     if (!gh || slotId < 1 || slotId > 19) return 0;
-    gh->openSocketing(gh->getEquipSlotGuid(slotId - 1));
+    const uint64_t guid = gh->getEquipSlotGuid(slotId - 1);
+    if (!itemLocked(gh, guid)) gh->openSocketing(guid);
     return 0;
 }
 
 /// SocketContainerItem(bag, slot) - the same entry on a bag item.
 int lua_SocketContainerItem(lua_State* L) {
+    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+        return luaL_error(L, "Usage: SocketContainerItem(index, slot)");
     auto* gh = getGameHandler(L);
     const int bag = static_cast<int>(luaL_optnumber(L, 1, 0));
     const int slot = static_cast<int>(luaL_optnumber(L, 2, 0));
     if (!gh) return 0;
-    gh->openSocketing(containerSlotGuid(gh, bag, slot));
+    const uint64_t guid = containerSlotGuid(gh, bag, slot);
+    if (!itemLocked(gh, guid)) gh->openSocketing(guid);
+    return 0;
+}
+
+/// What the prismatic enchantment on an item adds to its sockets: the amount of
+/// the enchantment's effect of type 8 (prismatic socket), 0 without one.
+/// SpellItemEnchantment's three effect types are its fields 2-4 and their
+/// amounts 5-7, as the client reads the record (+8, +0x14).
+static uint32_t prismaticSockets(game::GameHandler* gh, uint64_t itemGuid) {
+    const uint32_t enchant = gh && itemGuid != 0 ? gh->getItemPrismaticEnchant(itemGuid) : 0;
+    auto* am = gh ? gh->services().assetManager : nullptr;
+    if (enchant == 0 || !am || !am->isInitialized()) return 0;
+    const auto dbc = am->loadDBC("SpellItemEnchantment.dbc");
+    if (!dbc || !dbc->isLoaded() || dbc->getFieldCount() < 8) return 0;
+    const int32_t row = dbc->findRecordById(enchant);
+    if (row < 0) return 0;
+    for (uint32_t k = 0; k < 3; ++k) {
+        if (dbc->getUInt32(static_cast<uint32_t>(row), 2 + k) == 8)
+            return dbc->getUInt32(static_cast<uint32_t>(row), 5 + k);
+    }
     return 0;
 }
 
 int lua_GetNumSockets(lua_State* L) {
+    // The template's set colours, each counted, and the sockets a prismatic
+    // enchantment adds - a belt buckle's (T454).
     auto* gh = getGameHandler(L);
     const auto* info = socketItemInfo(gh);
     int count = 0;
-    if (info) {
-        // Count sockets, not filled ones, and stop at the first empty colour:
-        // the template lists them in order and a gap would mean a socket that
-        // is not there.
-        for (int i = 0; i < 3 && info->socketColor[i] != 0; ++i) ++count;
-    }
+    if (info) count = game::item_stats::socketCount(info->socketColor, prismaticSockets(gh, gh->getSocketItemGuid()));
     lua_pushnumber(L, count);
     return 1;
 }
 
 /// GetSocketTypes(index) → the colour name, which indexes GEM_TYPE_INFO.
 int lua_GetSocketTypes(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetSocketType(index)");
+    // Every colour the socket's mask holds - Meta, Red, Yellow, Blue - or
+    // "Socket" with none; nothing with no socketing open.
     auto* gh = getGameHandler(L);
-    const int index = static_cast<int>(luaL_optnumber(L, 1, 1)) - 1;
-    lua_pushstring(L, socketColorName(socketMaskAt(gh, index)));
-    return 1;
+    if (!gh || !gh->isSocketingOpen()) return 0;
+    const int index = static_cast<int>(std::lround(lua_tonumber(L, 1))) - 1;
+    const uint32_t mask = socketMaskAt(gh, index);
+    int n = 0;
+    for (int bit = 0; bit < 4; ++bit) {
+        if (mask & (1u << bit)) { lua_pushstring(L, game::item_stats::kSocketColours[bit]); ++n; }
+    }
+    if (n == 0) { lua_pushstring(L, "Socket"); n = 1; }
+    return n;
 }
 
 /// GetExistingSocketInfo(index) → the gem already in the socket.
@@ -196,6 +234,8 @@ int lua_GetSocketTypes(lua_State* L) {
 /// enchantment id rather than an item. SpellItemEnchantment.Src_ItemID is the
 /// way back to the gem.
 int lua_GetExistingSocketInfo(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetExistingSocketInfo(index)");
     auto* gh = getGameHandler(L);
     const int index = static_cast<int>(luaL_optnumber(L, 1, 1)) - 1;
     if (!gh || !gh->isSocketingOpen() || index < 0 || index > 2) {
@@ -207,6 +247,8 @@ int lua_GetExistingSocketInfo(lua_State* L) {
 
 /// GetNewSocketInfo(index) → the gem the player has put in but not committed.
 int lua_GetNewSocketInfo(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: GetNewSocketInfo(index)");
     auto* gh = getGameHandler(L);
     const int index = static_cast<int>(luaL_optnumber(L, 1, 1)) - 1;
     if (!gh || !gh->isSocketingOpen() || index < 0 || index > 2) {
@@ -220,7 +262,8 @@ int lua_GetNewSocketInfo(lua_State* L) {
 int lua_GetSocketItemInfo(lua_State* L) {
     auto* gh = getGameHandler(L);
     const auto* info = socketItemInfo(gh);
-    if (!info) { lua_pushnil(L); lua_pushnil(L); lua_pushnil(L); return 3; }
+    // No item: nil, nil, 0.
+    if (!info) { lua_pushnil(L); lua_pushnil(L); lua_pushnumber(L, 0); return 3; }
     lua_pushstring(L, info->name.c_str());
     lua_pushstring(L, gh->getItemIconPath(info->displayInfoId).c_str());
     lua_pushnumber(L, info->quality);
@@ -234,6 +277,8 @@ int lua_GetSocketItemInfo(lua_State* L) {
 /// the server and cannot be removed by clicking it; the panel's own artwork
 /// says so by drawing closed brackets around it.
 int lua_ClickSocketButton(lua_State* L) {
+    if (!lua_isnumber(L, 1))
+        return luaL_error(L, "Usage: ClickSocketButton(index)");
     auto* gh = getGameHandler(L);
     const int index = static_cast<int>(luaL_optnumber(L, 1, 1)) - 1;
     if (!gh || !gh->isSocketingOpen() || index < 0 || index > 2) return 0;
@@ -267,6 +312,27 @@ int lua_ClickSocketButton(lua_State* L) {
     const auto* gem = gh->getItemInfo(gemItemId);
     if (!gem || gem->gemProperties == 0) return 0;
 
+    // A meta socket takes only a meta gem and a meta gem goes only in a meta
+    // socket - the Meta bit (1) of the socket's colour against the
+    // GemProperties row's Type. A gem whose row is not in the file is let in.
+    if (const auto* item = socketItemInfo(gh); item && index >= 0 && index < 3) {
+        auto* am = gh->services().assetManager;
+        auto dbc = am && am->isInitialized() ? am->loadDBC("GemProperties.dbc") : nullptr;
+        if (dbc && dbc->isLoaded() && dbc->findRecordById(gem->gemProperties) >= 0) {
+            const bool metaSocket = (item->socketColor[static_cast<size_t>(index)] & 1u) != 0;
+            const bool metaGem = (gemColorMask(gh, gemItemId) & 1u) != 0;
+            if (metaSocket != metaGem) {
+                const char* key = metaSocket ? "ERR_SOCKETING_REQUIRES_META_GEM"
+                                             : "ERR_SOCKETING_META_GEM_ONLY_IN_METASLOT";
+                gh->playGameErrorSound(key);
+                gh->addUIError(game::interfaceString(
+                    key, metaSocket ? "Only a Meta gem can be placed in this socket."
+                                    : "Meta gems can only be placed in a Meta socket."));
+                return 0;
+            }
+        }
+    }
+
     if (gh->setSocketGem(index, gemGuid, gemItemId)) {
         wowee::ui::frameXmlPutCursorDown();
     }
@@ -283,22 +349,298 @@ int lua_CloseSocketInfo(lua_State* L) {
     return 0;
 }
 
-/// The refund and bound-tradeable windows, which this client is not sent.
-///
-/// Both gate a warning about socketing an item that could still be handed back.
-/// nil means "no window", which is true here - and the honest answer, because
-/// claiming one would have the panel warn about a refund that cannot happen.
+/// GetSocketItemRefundable: 1 while the item on the socketing frame has a
+/// refund record, carries no enchant or gem yet and is inside its two hours of
+/// played time; else nil.
 int lua_GetSocketItemRefundable(lua_State* L) {
-    lua_pushnil(L);
+    auto* gh = getGameHandler(L);
+    const uint64_t guid = gh ? gh->getSocketItemGuid() : 0;
+    const auto* refund = guid ? gh->getItemRefundInfo(guid) : nullptr;
+    bool refundable = false;
+    if (refund) refundable = !gh->itemCarriesEnchant(guid) && gh->itemRefundLeft(guid) > 0;
+    if (refundable) lua_pushnumber(L, 1.0);
+    else lua_pushnil(L);
     return 1;
 }
 
+/// GetSocketItemBoundTradeable: 1 while that item is bound but still tradeable
+/// - ITEM_FIELD_FLAGS 0x1 with 0x100, which the server takes away when the
+/// trade window closes; else nil.
 int lua_GetSocketItemBoundTradeable(lua_State* L) {
-    lua_pushnil(L);
+    auto* gh = getGameHandler(L);
+    const uint64_t guid = gh ? gh->getSocketItemGuid() : 0;
+    const uint32_t flags = guid ? gh->getItemFieldFlags(guid) : 0;
+    if ((flags & 0x1u) && (flags & 0x100u)) lua_pushnumber(L, 1.0);
+    else lua_pushnil(L);
     return 1;
 }
 
 }  // namespace
+
+std::array<uint32_t, 3> socketsAsTheyWouldBe(game::GameHandler* gh) {
+    std::array<uint32_t, 3> sockets{};
+    if (!gh || !gh->isSocketingOpen()) return sockets;
+    const auto there = gh->getItemSocketEnchantIds(gh->getSocketItemGuid());
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t put = gemEnchant(gh, gh->getSocketPendingGemItemId(i));
+        sockets[static_cast<size_t>(i)] = put != 0 ? put : there[static_cast<size_t>(i)];
+    }
+    return sockets;
+}
+
+namespace {
+
+/// The SpellItemEnchantment columns a socketed gem's line reads past its name:
+/// ConditionID (+0x48), RequiredSkillID (+0x4c), RequiredSkillRank (+0x50)
+/// and MinLevel (+0x54). WotLK keeps them straight after Src_ItemID.
+struct GemEnchantRow {
+    uint32_t conditionId = 0;
+    uint32_t skillId = 0;
+    uint32_t skillRank = 0;
+    uint32_t minLevel = 0;
+};
+
+GemEnchantRow gemEnchantRow(game::GameHandler* gh, uint32_t enchantId) {
+    GemEnchantRow out;
+    auto* am = gh ? gh->services().assetManager : nullptr;
+    if (!am || !am->isInitialized() || enchantId == 0) return out;
+    auto dbc = am->loadDBC("SpellItemEnchantment.dbc");
+    if (!dbc || !dbc->isLoaded()) return out;
+    const auto* sieL = pipeline::getActiveDBCLayout()
+        ? pipeline::getActiveDBCLayout()->getLayout("SpellItemEnchantment") : nullptr;
+    const uint32_t gemField = pipeline::detectEnchantmentGemItemField(dbc.get(), sieL);
+    if (gemField == 0 || gemField + 4 >= dbc->getFieldCount()) return out;
+    const int32_t row = dbc->findRecordById(enchantId);
+    if (row < 0) return out;
+    const auto r = static_cast<uint32_t>(row);
+    out.conditionId = dbc->getUInt32(r, gemField + 1);
+    out.skillId     = dbc->getUInt32(r, gemField + 2);
+    out.skillRank   = dbc->getUInt32(r, gemField + 3);
+    out.minLevel    = dbc->getUInt32(r, gemField + 4);
+    return out;
+}
+
+/// Whether the player has the skill and the rank of it the row asks for.
+bool enchantSkillMet(game::GameHandler* gh, const GemEnchantRow& row) {
+    if (row.skillId == 0) return true;
+    const auto& skills = gh->getPlayerSkills();
+    const auto it = skills.find(row.skillId);
+    const int have = it != skills.end() && it->second.value != 0 ? it->second.effectiveValue() : 0;
+    return static_cast<int>(row.skillRank) <= have;
+}
+
+/// SpellItemEnchantmentCondition row `id`, as the file packs it (64 bytes).
+bool conditionRow(game::GameHandler* gh, uint32_t id, game::gem_conditions::Row& row) {
+    auto* am = gh ? gh->services().assetManager : nullptr;
+    if (!am || !am->isInitialized() || id == 0) return false;
+    auto dbc = am->loadDBC("SpellItemEnchantmentCondition.dbc");
+    if (!dbc || !dbc->isLoaded() || dbc->getRecordSize() < 64) return false;
+    const int32_t r = dbc->findRecordById(id);
+    if (r < 0) return false;
+    const uint8_t* rec = dbc->getRecord(static_cast<uint32_t>(r));
+    if (!rec) return false;
+    for (size_t i = 0; i < 5; ++i) {
+        row.color[i] = rec[4 + i];
+        row.comparator[i] = rec[29 + i];
+        row.compareColor[i] = rec[34 + i];
+        int32_t v = 0;
+        std::memcpy(&v, rec + 39 + i * 4, sizeof(v));
+        row.value[i] = v;
+        row.logic[i] = rec[59 + i];
+    }
+    return true;
+}
+
+/// The gems the player wears, per colour: every socket of every equipped item
+/// that is not broken, each colour bit of a gem counted.
+game::gem_conditions::Counts equippedGemCounts(game::GameHandler* gh) {
+    game::gem_conditions::Counts counts{};
+    if (!gh) return counts;
+    const auto& inv = gh->getInventory();
+    for (int slot = 0; slot < 19; ++slot) {
+        const auto& s = inv.getEquipSlot(static_cast<game::EquipSlot>(slot));
+        if (s.empty()) continue;
+        if (s.item.maxDurability > 0 && s.item.curDurability == 0) continue;
+        const auto gems = gh->getItemSocketEnchantIds(gh->getEquipSlotGuid(slot));
+        for (uint32_t ench : gems) {
+            const uint32_t gem = gh->getEnchantGemItem(ench);
+            if (gem) game::gem_conditions::addGem(counts, gemColorMask(gh, gem));
+        }
+    }
+    return counts;
+}
+
+void pushConditionLines(lua_State* L, const game::gem_conditions::Result& res) {
+    lua_newtable(L);
+    int n = 0;
+    auto colorName = [](uint8_t c) {
+        const char* k = game::gem_conditions::colorKey(c);
+        return k ? k : "UNKNOWN";
+    };
+    for (const auto& line : res.lines) {
+        lua_newtable(L);
+        if (line.key) { lua_pushstring(L, line.key); lua_setfield(L, -2, "key"); }
+        lua_pushboolean(L, line.valueForm ? 1 : 0);
+        lua_setfield(L, -2, "valueForm");
+        lua_pushnumber(L, line.number);
+        lua_setfield(L, -2, "number");
+        lua_pushstring(L, colorName(line.colorA));
+        lua_setfield(L, -2, "colorA");
+        lua_pushstring(L, colorName(line.colorB));
+        lua_setfield(L, -2, "colorB");
+        lua_pushboolean(L, line.met ? 1 : 0);
+        lua_setfield(L, -2, "met");
+        lua_rawseti(L, -2, ++n);
+    }
+}
+
+}  // namespace
+
+void pushSocketedGems(lua_State* L, game::GameHandler* gh, uint64_t itemGuid,
+                      uint32_t itemId) {
+    if (!gh || itemGuid == 0) return;
+    pushSocketedGems(L, gh, gh->getItemSocketEnchantIds(itemGuid), itemId);
+    // A socket an enchant added (the prismatic slot): one more after the
+    // template's, of no colour.
+    if (const uint32_t added = gh->getItemPrismaticEnchant(itemGuid); added != 0) {
+        lua_pushboolean(L, 1);
+        lua_setfield(L, -2, "prismatic");
+        // The skill it asks for, and whether that or its level is short.
+        const GemEnchantRow row = gemEnchantRow(gh, added);
+        if (row.skillId != 0) {
+            const bool skillOk = enchantSkillMet(gh, row);
+            lua_pushboolean(L, skillOk && row.minLevel <= gh->getPlayerLevel() ? 0 : 1);
+            lua_setfield(L, -2, "prismaticShort");
+            if (!skillOk) {
+                const std::string& name = gh->getSkillName(row.skillId);
+                lua_pushstring(L, name.empty() ? "UNKNOWN" : name.c_str());
+                lua_setfield(L, -2, "prismaticSkill");
+                lua_pushnumber(L, row.skillRank);
+                lua_setfield(L, -2, "prismaticRank");
+            }
+        }
+        // And the gems of an item with one.
+        lua_getfield(L, -1, "gems");
+        for (int i = 1; lua_istable(L, -1) && i <= 3; ++i) {
+            lua_rawgeti(L, -1, i);
+            if (lua_istable(L, -1)) {
+                lua_pushboolean(L, 1);
+                lua_setfield(L, -2, "added");
+            }
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+    }
+}
+
+void pushSocketedGems(lua_State* L, game::GameHandler* gh,
+                      const std::array<uint32_t, 3>& enchants, uint32_t itemId) {
+    if (!gh) return;
+    const auto* info = gh->getItemInfo(itemId);
+    bool any = false;
+    for (uint32_t e : enchants) any = any || e != 0;
+    bool allMatch = true;
+    if (info) {
+        for (size_t i = 0; i < 3; ++i)
+            if (info->socketColor[i] != 0 && enchants[i] == 0) allMatch = false;
+    }
+    if (any) {
+        const auto counts = equippedGemCounts(gh);
+        const uint32_t level = gh->getPlayerLevel();
+        lua_newtable(L);
+        for (size_t i = 0; i < 3; ++i) {
+            const uint32_t ench = enchants[i];
+            if (ench == 0) continue;
+            const std::string text = gh->getEnchantName(ench);
+            if (text.empty()) continue;
+            lua_newtable(L);
+            lua_pushstring(L, text.c_str());
+            lua_setfield(L, -2, "text");
+            const uint32_t gem = gh->getEnchantGemItem(ench);
+            // The gem's own icon goes in front of its line.
+            if (gem != 0) {
+                gh->ensureItemInfo(gem);
+                if (const auto* gi = gh->getItemInfo(gem); gi && gi->valid) {
+                    const std::string icon = gh->getItemIconPath(gi->displayInfoId);
+                    if (!icon.empty()) {
+                        lua_pushstring(L, icon.c_str());
+                        lua_setfield(L, -2, "icon");
+                    }
+                }
+            }
+            // A gem out of colour leaves the bonus unearned.
+            if (info && info->socketColor[i] != 0 &&
+                (gemColorMask(gh, gem) & info->socketColor[i]) == 0)
+                allMatch = false;
+            const GemEnchantRow row = gemEnchantRow(gh, ench);
+            bool skillOk = true;
+            if (row.skillId != 0) {
+                skillOk = enchantSkillMet(gh, row);
+                const std::string& sn = gh->getSkillName(row.skillId);
+                lua_pushstring(L, sn.empty() ? "UNKNOWN" : sn.c_str());
+                lua_setfield(L, -2, "skillName");
+                lua_pushnumber(L, row.skillRank);
+                lua_setfield(L, -2, "skillRank");
+            }
+            const bool levelOk = row.minLevel <= level;
+            lua_pushboolean(L, skillOk ? 1 : 0);
+            lua_setfield(L, -2, "skillOk");
+            lua_pushboolean(L, levelOk ? 1 : 0);
+            lua_setfield(L, -2, "levelOk");
+            lua_pushnumber(L, row.minLevel);
+            lua_setfield(L, -2, "minLevel");
+            bool condOk = true;
+            game::gem_conditions::Row cond;
+            if (gem != 0 && conditionRow(gh, row.conditionId, cond)) {
+                const auto res = game::gem_conditions::evaluate(cond, counts);
+                condOk = res.allMet;
+                pushConditionLines(L, res);
+                lua_setfield(L, -2, "conditions");
+            }
+            lua_pushboolean(L, condOk ? 1 : 0);
+            lua_setfield(L, -2, "conditionsMet");
+            lua_rawseti(L, -2, static_cast<int>(i) + 1);
+        }
+        lua_setfield(L, -2, "gems");
+    }
+    lua_pushboolean(L, allMatch ? 1 : 0);
+    lua_setfield(L, -2, "socketBonusMatched");
+}
+
+/// A gem's own line (for an item with GemProperties): its GemProperties row's
+/// enchantment (+4) by name, white - red while the player has not the skill and
+/// rank the gem's template asks for - and under it the enchantment's
+/// conditions, each white when met and grey when not.
+void pushGemItemProperty(lua_State* L, game::GameHandler* gh, const game::ItemQueryResponseData& gem) {
+    if (!gh || gem.gemProperties == 0) return;
+    auto* am = gh->services().assetManager;
+    if (!am || !am->isInitialized()) return;
+    auto dbc = am->loadDBC("GemProperties.dbc");
+    if (!dbc || !dbc->isLoaded() || dbc->getFieldCount() < 2) return;
+    const int32_t row = dbc->findRecordById(gem.gemProperties);
+    if (row < 0) return;
+    const uint32_t ench = dbc->getUInt32(static_cast<uint32_t>(row), 1);
+    const std::string text = ench != 0 ? gh->getEnchantName(ench) : std::string();
+    if (text.empty()) return;
+    bool ok = true;
+    if (gem.requiredSkill != 0) {
+        const auto& skills = gh->getPlayerSkills();
+        const auto it = skills.find(gem.requiredSkill);
+        ok = it != skills.end() && it->second.value != 0 &&
+             it->second.effectiveValue() >= static_cast<int>(gem.requiredSkillRank);
+    }
+    lua_newtable(L);
+    lua_pushstring(L, text.c_str());
+    lua_setfield(L, -2, "text");
+    lua_pushboolean(L, ok ? 1 : 0);
+    lua_setfield(L, -2, "ok");
+    game::gem_conditions::Row cond;
+    if (conditionRow(gh, gemEnchantRow(gh, ench).conditionId, cond)) {
+        pushConditionLines(L, game::gem_conditions::evaluate(cond, equippedGemCounts(gh)));
+        lua_setfield(L, -2, "conditions");
+    }
+    lua_setfield(L, -2, "gemProperty");
+}
 
 void registerSocketLuaAPI(lua_State* L) {
     static const luaL_Reg fns[] = {

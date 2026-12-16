@@ -1,11 +1,16 @@
+#include "ui/font_flags.hpp"
 #include "ui/framexml_emitter.hpp"
+#include "addons/widget_types.hpp"
 #include <cctype>
 
 #include "ui/xml_parser.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
 #include <set>
 #include <sstream>
+#include <string_view>
 
 namespace wowee {
 namespace ui {
@@ -20,6 +25,31 @@ inline bool attrIsTrue(const std::string& value) {
     return value == "true" || value == "1";
 }
 
+/// The client's one XML colour reader, used by every colour element it knows
+/// (Color, Shadow/Color, BorderColor, MinColor/MaxColor, FogColor,
+/// BarColor,...): r, g and b default to 0 and a to 1 when the attribute is
+/// missing or empty; one written is read as atof reads it and held to 0..1.
+std::array<float, 4> xmlColor(const XmlNode& c) {
+    const auto read = [&](const char* key, float fallback) {
+        const std::string* v = c.attr(key);
+        if (!v || v->empty()) return fallback;
+        const float f = static_cast<float>(std::strtod(v->c_str(), nullptr));
+        // Its comparisons, in its order: a NaN falls to 0 for r, g, b and to
+        // 1 for a.
+        if (fallback == 0.0f) return f >= 1.0f ? 1.0f : (f > 0.0f ? f : 0.0f);
+        if (f < 1.0f && !(f > 0.0f)) return 0.0f;
+        return f < 1.0f ? f : 1.0f;
+    };
+    return {read("r", 0.0f), read("g", 0.0f), read("b", 0.0f), read("a", 1.0f)};
+}
+
+/// The same colour as "r, g, b, a", for a setter's arguments.
+std::string xmlColorArgs(const XmlNode& c) {
+    const auto rgba = xmlColor(c);
+    return std::to_string(rgba[0]) + ", " + std::to_string(rgba[1]) + ", " +
+           std::to_string(rgba[2]) + ", " + std::to_string(rgba[3]);
+}
+
 /// Element names that produce a frame rather than a region. Everything here is
 /// created through CreateFrame with its own type, so a Button gets a Button's
 /// behaviour even where the widget system does not yet distinguish them.
@@ -29,6 +59,12 @@ bool isFrameElement(const std::string& n) {
         "ScrollFrame", "ScrollingMessageFrame", "MessageFrame", "SimpleHTML",
         "ColorSelect", "Model", "PlayerModel", "DressUpModel", "TabardModel",
         "Cooldown", "GameTooltip", "MovieFrame", "ArchaeologyDigSiteFrame",
+        // A widget type of the client's own, not a template: WorldMapFrame.xml
+        // builds the map's quest blobs as <QuestPOIFrame
+        // name="WorldMapBlobFrame">. Read as a template name, every login
+        // warned "missing XML template: QuestPOIFrame" and the frame came back
+        // typed "Frame".
+        "QuestPOIFrame",
         // Both are ordinary frames as far as this goes - the client draws what
         // is inside them. Leaving Minimap out skipped the whole minimap
         // subtree, which is why every MinimapNorthTag and MiniMapLFGFrame in
@@ -75,45 +111,51 @@ bool readDimension(const XmlNode& node, float& x, float& y) {
 /// The argument names a handler's body expects to find in scope. Blizzard's
 /// inline scripts use them without declaring them, so they have to be the
 /// function's parameters.
+///
+/// The names are the client's own, written where each kind of frame looks its
+/// handler up - "return function(self,x,y,w,h) %s end" - and a body reads any
+/// other name as a global: one list for frames, one for edit boxes and one for
+/// tooltips. A handler that has none takes
+/// self alone.
 std::string scriptParameters(const std::string& script) {
     if (script == "OnUpdate")        return "self, elapsed";
     if (script == "OnEvent")         return "self, event, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9";
-    if (script == "OnClick")         return "self, button, down";
+    if (script == "OnClick" ||
+        script == "PreClick" ||
+        script == "PostClick")       return "self, button, down";
     if (script == "OnDoubleClick")   return "self, button";
     if (script == "OnMouseDown" ||
         script == "OnMouseUp")       return "self, button";
-    if (script == "OnDragStart" ||
-        script == "OnDragStop" ||
-        script == "OnReceiveDrag")   return "self, button";
+    if (script == "OnDragStart")     return "self, button";
     if (script == "OnEnter" ||
         script == "OnLeave")         return "self, motion";
-    if (script == "OnChar")          return "self, text";
+    if (script == "OnChar" ||
+        script == "OnCharComposition") return "self, text";
     if (script == "OnKeyDown" ||
         script == "OnKeyUp")         return "self, key";
     if (script == "OnValueChanged")  return "self, value";
-    if (script == "OnTextChanged")   return "self, isUserInput";
+    if (script == "OnTextChanged")   return "self, userInput";
     if (script == "OnMouseWheel")    return "self, delta";
-    if (script == "OnSizeChanged")   return "self, width, height";
+    if (script == "OnSizeChanged")   return "self, w, h";
     if (script == "OnAttributeChanged") return "self, name, value";
-    if (script == "OnHyperlinkClick" ||
-        script == "OnHyperlinkEnter" ||
-        script == "OnHyperlinkLeave") return "self, link, text, button";
-    if (script == "OnTooltipSetItem" ||
-        script == "OnTooltipSetUnit") return "self";
+    if (script == "OnHyperlinkClick") return "self, link, text, button";
+    if (script == "OnHyperlinkEnter" ||
+        script == "OnHyperlinkLeave") return "self, link, text";
     // Scrolling. UIPanelScrollFrameTemplate's own OnVerticalScroll body opens
     // with scrollbar:SetValue(offset), and without the name that was nil on
     // every scroll frame in the interface.
     if (script == "OnVerticalScroll" ||
         script == "OnHorizontalScroll") return "self, offset";
     if (script == "OnScrollRangeChanged") return "self, xrange, yrange";
-    if (script == "OnCursorChanged")   return "self, x, y, width, height";
+    if (script == "OnCursorChanged")   return "self, x, y, w, h";
     if (script == "OnColorSelect")     return "self, r, g, b";
     if (script == "OnMinMaxChanged")   return "self, min, max";
     if (script == "OnTooltipAddMoney") return "self, cost, maxcost";
-    if (script == "OnTooltipSetDefaultAnchor") return "self, parent";
     if (script == "OnMovieShowSubtitle")       return "self, text";
     if (script == "OnInputLanguageChanged")    return "self, language";
-    if (script == "OnFinished")        return "self, requested";
+    if (script == "OnFinished" ||
+        script == "OnStop")            return "self, requested";
+    if (script == "OnLoop")            return "self, loopState";
     // OnLoad, OnShow, OnHide and the rest take only self.
     return "self";
 }
@@ -173,54 +215,123 @@ struct Emitter {
     std::string nextVar() { return "__w[" + std::to_string(++temp) + "]"; }
 
     /// The Lua expression for a region or frame's name. A literal where the
-    /// owning frame is known, and a concatenation against the real frame's name
-    /// where it is not - which is what makes $parentBackdrop inside a template
-    /// become FooFrameBackdrop on the frame that inherits it, rather than
-    /// naming itself after the template.
-    std::string nameArg(const std::string& rawName, const std::string& parentName,
-                        const std::string& selfVar) {
+    /// owning frame's name is known; where it is not, "$parent" as it stands, for
+    /// whoever makes the object to resolve - which is what makes $parentBackdrop
+    /// inside a template become FooFrameBackdrop on the frame that inherits it,
+    /// rather than naming itself after the template, and what is in an unnamed
+    /// frame be called after the next one above with a name.
+    std::string nameArg(const std::string& rawName, const std::string& parentName) {
         if (rawName.empty()) return "nil";
-        const std::string token = "$parent";
-        const bool isParented = rawName.compare(0, token.size(), token) == 0;
-        if (!isParented) return quote(rawName);
-        const std::string suffix = rawName.substr(token.size());
-        if (runtimeParentName) {
-            // No name on the owner means no name on the region, which is what
-            // $parent means in WoW: a name is built from one, and there is
-            // nothing to build from. Falling back to an empty string instead
-            // published the bare suffix as a global - ContainerFrameTemplate
-            // replayed onto an unnamed frame created a texture called
-            // "Portrait", and every later frame doing the same overwrote it.
-            return "(" + selfVar + ":GetName() and (" + selfVar +
-                   ":GetName() .. " + quote(suffix) + ") or nil)";
-        }
-        return quote(parentName + suffix);
+        if (!namedAfterParent(rawName) || runtimeParentName || parentName.empty()) return quote(rawName);
+        return quote(substituteParent(rawName, parentName));
     }
 
-    void line(const std::string& s) { result.lua += s; result.lua += "\n"; }
+    /// A call of what only some types have is made where it is there: an attribute that is not the
+    /// element's is not read (each type reads its own).
+    void line(const std::string& s) {
+        const std::string called = methodOfSome(s);
+        if (called.empty()) result.lua += s;
+        else result.lua += "if " + called + " then " + s + " end";
+        result.lua += "\n";
+    }
+    /// "var.Method" of a line that is "var:Method(...)" and no more, of a method not every frame,
+    /// texture or string has.
+    static std::string methodOfSome(const std::string& s) {
+        static const std::set<std::string, std::less<>> kSome = [] {
+            std::set<std::string, std::less<>> out;
+            for (const auto& type : addons::kWidgetTypes) {
+                const std::string_view name = type.name;
+                if (name == "Object" || name == "Region" || name == "Frame" || name == "Texture" || name == "FontString")
+                    continue;
+                std::istringstream words(type.methods);
+                for (std::string word; words >> word;) out.insert(std::move(word));
+            }
+            return out;
+        }();
+        const auto word = [&](size_t from, std::string_view more) {
+            size_t at = from;
+            while (at < s.size() && (std::isalnum(static_cast<unsigned char>(s[at])) || more.find(s[at]) != more.npos)) ++at;
+            return at;
+        };
+        const size_t colon = word(0, "_[]");   // a name, or __w[3]
+        if (colon == 0 || colon >= s.size() || s[colon] != ':' || s.back() != ')') return {};
+        const size_t open = word(colon + 1, "");
+        if (open >= s.size() || s[open] != '(') return {};
+        const std::string method = s.substr(colon + 1, open - colon - 1);
+        return kSome.count(method) ? s.substr(0, colon) + "." + method : std::string();
+    }
+    /// What another has written, here.
+    void take(EmitResult& inner) {
+        const std::size_t at = result.lua.size();
+        result.lua += inner.lua;
+        for (auto& script : inner.scripts) {
+            script.luaOffset += at;
+            result.scripts.push_back(std::move(script));
+        }
+        for (auto& w : inner.warnings) result.warnings.push_back(std::move(w));
+    }
 
     void emitScripts(const XmlNode& scripts, const std::string& var) {
+        // A handler the object's type does not have is skipped, not raised:
+        // SetScript would refuse it ("doesn't have a script"), and that would
+        // lose the rest of the file where the client's loader only passes the
+        // element by. HasScript asks the same question without raising.
+        auto guarded = [&](const std::string& name, const std::string& call) {
+            line("if " + var + ".HasScript == nil or " + var + ":HasScript(" + quote(name) +
+                 ") then " + call + " end");
+        };
         for (const XmlNode& s : scripts.children) {
             // <OnClick function="Foo"/> names an existing global; an inline body
             // is a function literal. Both end up as the same SetScript call.
             // Present but empty is not a name. Emitted as one it produces
             // SetScript("X", ) - a syntax error that loses the whole file, not
             // just the handler.
+            //
+            // Looked up raw, and set only when it is a function. The client's
+            // loader does the same: a name that is not a function is "Frame
+            // %s: Unknown function %s in element %s" in its log and the
+            // script is left alone, while the frame goes on being built. Read
+            // through _G, the missing-API fallback answers an unknown name
+            // with its no-op object, SetScript refuses that as "Usage:
+            // SetScript("type", function)", and the error takes the rest of
+            // the file with it. Blizzard_Calendar.xml names
+            // CalendarViewEventFrame_OnUpdate, which 3.3.5's calendar never
+            // defines, so the calendar failed to load ("Beschädigt") on
+            // every open.
             if (const std::string* fn = s.attr("function"); fn && !fn->empty()) {
-                line(var + ":SetScript(" + quote(s.name) + ", " + *fn + ")");
+                line("do local __fn = rawget(_G, " + quote(*fn) + ") if type(__fn) == \"function\" then");
+                guarded(s.name, var + ":SetScript(" + quote(s.name) + ", __fn)");
+                line("else");
+                // ...and the element's handler cleared all the same (the loader
+                // empties the slot after the warning).
+                guarded(s.name, var + ":SetScript(" + quote(s.name) + ", nil)");
+                line("if __WoweeLogWarning then __WoweeLogWarning(\"Frame \" .. tostring(" + var +
+                     ".GetName and " + var + ":GetName()) .. \": Unknown function " + *fn +
+                     " in element " + s.name + "\") end end end");
                 continue;
             }
             std::string body = s.text;
-            if (body.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+            // An element with no text clears the handler, an inherited one too
+            // (T419): the client's script loader lets the old handler go and, with
+            // nothing to compile and no function named, leaves the slot empty;
+            // a body of blanks is compiled like any other (an empty function).
+            // Blizzard_AuctionUI.xml's AuctionProgressBar switches
+            // CastingBarFrameTemplate's OnEvent/OnShow/OnUpdate off this way.
+            if (body.empty()) {
+                guarded(s.name, var + ":SetScript(" + quote(s.name) + ", nil)");
+                continue;
+            }
             // Each handler's arguments have names, and the body uses them
             // directly without declaring them: an OnUpdate says `elapsed`, an
             // OnClick says `button`. Passing them positionally as arg1..argN
             // left those names nil, so every one of these bodies failed the
             // moment it touched its own argument - arithmetic on a nil elapsed
             // being the loudest of them.
-            line(var + ":SetScript(" + quote(s.name) +
-                 ", function(" + scriptSignature(s.name) + ") " +
-                 scriptPrelude(s.name) + body + " end)");
+            const std::string function =
+                "function(" + scriptSignature(s.name) + ") " + scriptPrelude(s.name) + body + " end";
+            const std::size_t at = result.lua.size();
+            guarded(s.name, var + ":SetScript(" + quote(s.name) + ", " + function + ")");
+            result.scripts.push_back({s.name, at, result.lua.size() - at, function});
         }
     }
 
@@ -230,14 +341,14 @@ struct Emitter {
     /// <NormalTexture> is a texture and <ButtonText> a font string.
     std::string emitRegion(const XmlNode& node, const std::string& parentVar,
                            const std::string& parentName, const std::string& layerName,
-                           bool isTexture, const std::string& nameVar = std::string()) {
+                           bool isTexture) {
         const std::string var = nextVar();
         const std::string rawName = node.attrOr("name", "");
 
         line(var + " = " + parentVar +
              (isTexture ? ":CreateTexture(" : ":CreateFontString(") +
-             nameArg(rawName, parentName, nameVar.empty() ? parentVar : nameVar) +
-             ", " + quote(layerName) + ")");
+             nameArg(rawName, parentName) +
+             ", " + quote(layerName) + ", true)");
 
         emitParentKey(node, var, parentVar);
         emitRegionProperties(node, var, parentVar, parentName, isTexture);
@@ -255,7 +366,7 @@ struct Emitter {
     /// button in the interface was ever given its label. The character sheet's
     /// tabs show what that costs twice over: unlabelled, and - because a tab is
     /// sized from the width of its own text - collapsed to slivers as well.
-    void emitTextAttr(const XmlNode& node, const std::string& var) {
+    void emitTextAttr(const XmlNode& node, const std::string& var, bool ofString) {
         const std::string* text = node.attr("text");
         if (!text) return;
         bool looksLikeKey = !text->empty();
@@ -265,11 +376,57 @@ struct Emitter {
                 break;
             }
         }
-        if (looksLikeKey) {
-            line(var + ":SetText(_G[" + quote(*text) + "] or " + quote(*text) + ")");
-        } else {
-            line(var + ":SetText(" + quote(*text) + ")");
+        const std::string said = looksLikeKey ? "_G[" + quote(*text) + "] or " + quote(*text) : quote(*text);
+        // A font string's whether it has its font yet or not.
+        line(ofString ? "__WoweeSetStringText(" + var + ", " + said + ")" : var + ":SetText(" + said + ")");
+    }
+
+    /// What a FontString's element says of its text besides its place: the font
+    /// - an object or a file, with FontHeight and outline -, spacing, Shadow,
+    /// and how its lines are broken. The flags of a font in the XML (outline,
+    /// monochrome), by their names.
+    static std::string fontFlags(const XmlNode& node) {
+        const std::string* outline = node.attr("outline");
+        return font_flags::names(font_flags::ofXml(outline ? *outline : std::string(),
+                                                   node.attr("monochrome") && node.attrBool("monochrome")));
+    }
+
+    void emitFontStringAttributes(const XmlNode& node, const std::string& var) {
+        const auto flag = [&](const char* attr, const char* method) {
+            if (node.attr(attr))
+                line(var + ":" + method + "(" + (node.attrBool(attr) ? "true" : "false") + ")");
+        };
+        if (const std::string* font = node.attr("font"); font && !font->empty()) {
+            const std::string* outline = node.attr("outline");
+            float height = 0.0f;
+            if (const XmlNode* fh = node.child("FontHeight")) {
+                if (const XmlNode* abs = fh->child("AbsValue")) height = abs->attrFloat("val", 0.0f);
+                else                                           height = fh->attrFloat("val", 0.0f);
+            }
+            line("if type(_G[" + quote(*font) + "]) == \"table\" then " + var + ":SetFontObject(" + quote(*font) +
+                 ") else " + var + ":SetFont(" + quote(*font) + ", " +
+                 (height > 0.0f ? std::to_string(height) : std::string("nil")) + ", " +
+                 (outline || node.attr("monochrome") ? quote(fontFlags(node)) : std::string("nil")) + ") end");
         }
+        if (node.attr("spacing")) line(var + ":SetSpacing(" + std::to_string(node.attrFloat("spacing", 0.0f)) + ")");
+        if (const XmlNode* sh = node.child("Shadow")) emitShadow(*sh, var);
+        flag("nonspacewrap", "SetNonSpaceWrap");
+        flag("wordwrap", "SetWordWrap");
+        flag("indented", "SetIndentedWordWrap");
+    }
+
+    /// <Shadow> of a font string or a frame's own font.
+    void emitShadow(const XmlNode& sh, const std::string& var, const std::string& of = std::string()) {
+        float sx = 1.0f, sy = -1.0f;
+        if (const XmlNode* off = sh.child("Offset")) {
+            if (const XmlNode* abs = off->child("AbsDimension")) {
+                sx = abs->attrFloat("x", 1.0f);
+                sy = abs->attrFloat("y", -1.0f);
+            }
+        }
+        line(var + ":SetShadowOffset(" + of + std::to_string(sx) + ", " + std::to_string(sy) + ")");
+        if (const XmlNode* sc = sh.child("Color"))
+            line(var + ":SetShadowColor(" + of + xmlColorArgs(*sc) + ")");
     }
 
     /// Everything a region declares about itself, applied to a region that
@@ -286,12 +443,6 @@ struct Emitter {
         // object, which is where its size and colour come from, but FrameXML
         // also declares virtual FontStrings. Asking which it is at runtime is
         // the only way to tell, and cheaper than deciding here.
-        // Declared opacity. SetAlpha is bound and the renderer multiplies every
-        // colour by it; only the XML attribute went unread, so a texture meant
-        // to sit at half strength drew solid.
-        if (const std::string* a = node.attr("alpha")) {
-            line(var + ":SetAlpha(" + *a + ")");
-        }
         if (const std::string* inh = node.attr("inherits"); inh && !inh->empty()) {
             if (isTexture) {
                 line("if __WoweeTemplates[" + quote(*inh) + "] then __WoweeTemplates[" +
@@ -304,20 +455,51 @@ struct Emitter {
         }
 
         if (const std::string* file = node.attr("file")) {
-            line(var + ":SetTexture(" + quote(*file) + ")");
+            // Given at all, whatever it says.
+            const auto given = [&node](const char* name) {
+                const std::string* v = node.attr(name);
+                return v && !v->empty() ? "true" : "nil";
+            };
+            line(var + ":SetTexture(" + quote(*file) + ", " + given("horizTile") + ", " + given("vertTile") +
+                 ", \"xml\")");
         }
         if (const std::string* mode = node.attr("alphaMode")) {
             if (isTexture) line(var + ":SetBlendMode(" + quote(*mode) + ")");
         }
-        emitTextAttr(node, var);
+        // <Gradient orientation=""><MinColor/><MaxColor/></Gradient> on a texture.
+        if (const XmlNode* grad = isTexture ? node.child("Gradient") : nullptr) {
+            const XmlNode* mn = grad->child("MinColor");
+            const XmlNode* mx = grad->child("MaxColor");
+            auto rgba = [](const XmlNode* c) {
+                if (!c) return std::string("1, 1, 1, 1");
+                return xmlColorArgs(*c);
+            };
+            line(var + ":SetGradientAlpha(" + quote(grad->attrOr("orientation", "HORIZONTAL")) + ", " + rgba(mn) +
+                 ", " + rgba(mx) + ")");
+        }
+        emitTextAttr(node, var, !isTexture);
         if (const std::string* jv = node.attr("justifyV")) {
             line(var + ":SetJustifyV(" + quote(*jv) + ")");
         }
         if (const std::string* j = node.attr("justifyH")) {
             line(var + ":SetJustifyH(" + quote(*j) + ")");
         }
+        if (isTexture && node.attr("horizTile"))
+            line(var + ":SetHorizTile(" + (node.attrBool("horizTile") ? "true" : "false") + ")");
+        if (isTexture && node.attr("vertTile"))
+            line(var + ":SetVertTile(" + (node.attrBool("vertTile") ? "true" : "false") + ")");
+        // A string's alpha before its colour, which has one of its own; a texture's after
+        // everything else.
+        const std::string* alpha = node.attr("alpha");
+        const auto emitAlpha = [&] {
+            if (alpha && !alpha->empty()) line(var + ":SetAlpha(" + *alpha + ")");
+        };
+        if (!isTexture) {
+            emitFontStringAttributes(node, var);
+            emitAlpha();
+        }
         if (node.attrBool("setAllPoints")) {
-            line(var + ":SetAllPoints(" + parentVar + ")");
+            line("__WoweeXmlSetAllPoints(" + var + ", " + parentVar + ")");
         }
         // Either way, for the reason the frame path spells out: a region
         // inheriting a hidden template and declaring itself visible was left
@@ -338,13 +520,20 @@ struct Emitter {
                  std::to_string(tc->attrFloat("bottom", 1.0f)) + ")");
         }
         if (const XmlNode* col = node.child("Color")) {
-            const std::string args =
-                std::to_string(col->attrFloat("r", 1.0f)) + ", " +
-                std::to_string(col->attrFloat("g", 1.0f)) + ", " +
-                std::to_string(col->attrFloat("b", 1.0f)) + ", " +
-                std::to_string(col->attrFloat("a", 1.0f));
-            line(var + (isTexture ? ":SetVertexColor(" : ":SetTextColor(") + args + ")");
+            const std::string args = xmlColorArgs(*col);
+            // A texture's colour is its image, a solid one - unless the same
+            // element names a file, which it then tints, black at no strength
+            // apart.
+            const std::string* file = isTexture ? node.attr("file") : nullptr;
+            if (!isTexture) {
+                line(var + ":SetTextColor(" + args + ")");
+            } else if (!file || file->empty()) {
+                line(var + ":SetTexture(" + args + ")");
+            } else if (args != "0.000000, 0.000000, 0.000000, 0.000000") {
+                line(var + ":SetVertexColor(" + args + ")");
+            }
         }
+        if (isTexture) emitAlpha();
         if (const XmlNode* anchors = node.child("Anchors"))
             emitAnchors(*anchors, var, parentVar, parentName);
         // A texture may animate itself. See emitAnimations: the achievement
@@ -356,7 +545,7 @@ struct Emitter {
         // substitution is made against is the region's own.
         const std::string regionName =
             substituteParent(node.attrOr("name", ""), parentName);
-        emitAnimations(node, var, regionName.empty() ? parentName : regionName);
+        emitAnimations(node, var);
     }
 
     /// A virtual Texture or FontString: recorded, not built, and replayed onto
@@ -373,9 +562,16 @@ struct Emitter {
         inner.runtimeParentName = true;
         inner.emitRegionProperties(node, "self", "self:GetParent()", name, isTexture);
         line("__WoweeTemplates[" + quote(name) + "] = function(self)");
-        result.lua += inner.result.lua;
-        for (auto& w : inner.result.warnings) result.warnings.push_back(w);
+        take(inner.result);
         line("end");
+        wrapTemplate(name);
+    }
+
+    /// Inherited under the taint of the file defining it, whoever inherits it -
+    /// see lua_WoweeTemplate.
+    void wrapTemplate(const std::string& name) {
+        line("__WoweeTemplates[" + quote(name) + "] = __WoweeTemplate(__WoweeTemplates[" +
+             quote(name) + "])");
     }
 
     /// Button art declared as its own element rather than inside a Layer.
@@ -418,8 +614,131 @@ struct Emitter {
             if (!child) continue;
             const std::string regionVar =
                 emitRegion(*child, var, name, slot.layer, slot.isTexture);
-            line(var + ":" + slot.setter + "(" + regionVar + ")");
+            // A highlight keeps its own blend mode.
+            const bool highlight = std::string_view(slot.element) == "HighlightTexture";
+            line(var + ":" + slot.setter + "(" + regionVar +
+                 (highlight ? ", " + regionVar + ":GetBlendMode())" : std::string(")")));
         }
+    }
+
+    /// What an <AnimationGroup> declares, onto the group in `gvar`: its looping and
+    /// initial offset, its scripts and its animations. Shared by a frame's own groups and
+    /// by a virtual group a template is made of. $parent in a name below a group is
+    /// resolved as the object is made: its group, an animation's Path, and what they are
+    /// on.
+    void emitAnimationGroupBody(const XmlNode& group, const std::string& gvar) {
+        if (const std::string* loop = group.attr("looping")) {
+            line(gvar + ":SetLooping(" + quote(*loop) + ")");
+        }
+        // initialOffsetX/Y (the anim group's loader).
+        if (group.attr("initialOffsetX") || group.attr("initialOffsetY")) {
+            line(gvar + ":SetInitialOffset(" + group.attrOr("initialOffsetX", "0") + ", " +
+                 group.attrOr("initialOffsetY", "0") + ")");
+        }
+        for (const XmlNode& gs : group.children) {
+            if (gs.name == "Scripts") emitScripts(gs, gvar);
+        }
+        for (const XmlNode& a : group.children) {
+            if (a.name != "Alpha" && a.name != "Translation" &&
+                a.name != "Scale" && a.name != "Rotation" &&
+                a.name != "Path" && a.name != "Animation") {
+                continue;
+            }
+            const std::string avar = nextVar();
+            const std::string aname = a.attrOr("name", "");
+            line(avar + " = " + gvar + ":CreateAnimation(" +
+                 quote(a.name == "Animation" ? "Alpha" : a.name) +
+                 (aname.empty() ? "" : ", " + quote(aname)) + ")");
+            if (const std::string* d = a.attr("duration"))
+                line(avar + ":SetDuration(" + *d + ")");
+            if (const std::string* o = a.attr("order"))
+                line(avar + ":SetOrder(" + *o + ")");
+            if (const std::string* sd = a.attr("startDelay"))
+                line(avar + ":SetStartDelay(" + *sd + ")");
+            if (const std::string* ed = a.attr("endDelay"))
+                line(avar + ":SetEndDelay(" + *ed + ")");
+            if (const std::string* sm = a.attr("smoothing"))
+                line(avar + ":SetSmoothing(" + quote(*sm) + ")");
+            if (const std::string* fr = a.attr("maxFramerate"))
+                line(avar + ":SetMaxFramerate(" + *fr + ")");
+            if (const std::string* deg = a.attr("degrees"))
+                line(avar + ":SetDegrees(" + *deg + ")");
+            if (const std::string* rad = a.attr("radians"))
+                line(avar + ":SetRadians(" + *rad + ")");
+            if (const XmlNode* origin = a.child("Origin")) {
+                float ox = 0.0f, oy = 0.0f;
+                if (const XmlNode* off = origin->child("Offset")) readDimension(*off, ox, oy);
+                line(avar + ":SetOrigin(" + quote(origin->attrOr("point", "CENTER")) + ", " +
+                     std::to_string(ox) + ", " + std::to_string(oy) + ")");
+            }
+            // A Path's curve and its <ControlPoints>.
+            if (const std::string* cv = a.attr("curve"))
+                line(avar + ":SetCurve(" + quote(*cv) + ")");
+            if (const XmlNode* cps = a.child("ControlPoints")) {
+                for (const XmlNode& cp : cps->children) {
+                    if (cp.name != "ControlPoint") continue;
+                    const std::string cpName = cp.attrOr("name", "");
+                    const std::string cpVar = nextVar();
+                    line(cpVar + " = " + avar + ":CreateControlPoint(" +
+                         (cpName.empty() ? "nil" : quote(cpName)) + ", nil, " +
+                         cp.attrOr("order", "nil") + ")");
+                    if (cp.attr("offsetX") || cp.attr("offsetY"))
+                        line(cpVar + ":SetOffset(" + cp.attrOr("offsetX", "0") + ", " +
+                             cp.attrOr("offsetY", "0") + ")");
+                }
+            }
+            if (const std::string* c = a.attr("change"))
+                line(avar + ":SetChange(" + *c + ")");
+            if (a.attr("offsetX") || a.attr("offsetY")) {
+                line(avar + ":SetOffset(" + a.attrOr("offsetX", "0") +
+                     ", " + a.attrOr("offsetY", "0") + ")");
+            }
+            // On the group, which is the animation's parent. This
+            // wrote it on the frame, so alertframes.xml's
+            // `frame.waitAndAnimOut.animOut:SetStartDelay(4.05)` found
+            // a nil and raised - taking the Play() on the line after it
+            // with it, which is the call that hides the banner.
+            if (const std::string* pk = a.attr("parentKey"))
+                line(gvar + "." + *pk + " = " + avar);
+            // An animation's own <Scripts>. Dropping these cost the
+            // alert banners: alertframes.xml hangs
+            // `self:GetRegionParent():Hide()` off the fade's
+            // OnFinished, so without it an achievement banner faded to
+            // nothing and stayed there.
+            for (const XmlNode& sc : a.children) {
+                if (sc.name == "Scripts") emitScripts(sc, avar);
+            }
+            emitOwnOnLoad(a, avar);
+        }
+        emitOwnOnLoad(group, gvar);
+    }
+
+    /// The OnLoad of an animation or a group of them, which have no template's to run
+    /// with it.
+    void emitOwnOnLoad(const XmlNode& node, const std::string& var) {
+        for (const XmlNode& scripts : node.children) {
+            if (scripts.name != "Scripts" || !scripts.child("OnLoad")) continue;
+            line("__WoweeRunScriptSlot(" + var + ", \"OnLoad\")");
+            return;
+        }
+    }
+
+    /// A virtual <AnimationGroup name="X" virtual="true"> at the top of a file:
+    /// a template CreateAnimationGroup(name, "X") copies, and so does an XML
+    /// group that says inherits="X".
+    void emitAnimationGroupTemplate(const XmlNode& group) {
+        const std::string name = group.attrOr("name", "");
+        if (name.empty()) {
+            result.warnings.emplace_back("virtual AnimationGroup with no name was skipped");
+            return;
+        }
+        line("__WoweeAnimGroupTemplates = __WoweeAnimGroupTemplates or {}");
+        line("__WoweeAnimGroupTemplates[" + quote(name) + "] = function(__g)");
+        // A virtual group can itself inherit one, which is copied first.
+        if (const std::string* inh = group.attr("inherits"); inh && !inh->empty())
+            line("__WoweeApplyAnimGroupTemplate(__g, " + quote(*inh) + ", " + quote(name) + ")");
+        emitAnimationGroupBody(group, "__g");
+        line("end");
     }
 
     /// <Animations> - one or more <AnimationGroup>, each holding <Alpha>,
@@ -432,8 +751,7 @@ struct Emitter {
     /// raised on a nil and everything after it was lost, including the
     /// waitAndAnimOut that hides the banner. It appeared and stayed for the
     /// rest of the session.
-    void emitAnimations(const XmlNode& node, const std::string& var,
-                        const std::string& name) {
+    void emitAnimations(const XmlNode& node, const std::string& var) {
         // <Animations> - one or more <AnimationGroup>, each holding <Alpha>,
         // <Translation> and friends. The group is a Lua object rather than a
         // widget, so this emits the calls a script would make.
@@ -442,59 +760,20 @@ struct Emitter {
             for (const XmlNode& group : anims.children) {
                 if (group.name != "AnimationGroup") continue;
                 const std::string gvar = nextVar();
-                const std::string gname = substituteParent(
-                    group.attrOr("name", ""), name);
-                line(gvar + " = " + var + ":CreateAnimationGroup(" +
-                     (gname.empty() ? "nil" : quote(gname)) + ")");
-                if (const std::string* loop = group.attr("looping")) {
-                    line(gvar + ":SetLooping(" + quote(*loop) + ")");
+                const std::string gname = group.attrOr("name", "");
+                // inherits= copies a virtual group, if there is one by that
+                // name; the loader warns and goes on where there is not.
+                std::string inherits;
+                if (const std::string* inh = group.attr("inherits"); inh && !inh->empty()) {
+                    inherits = ", (__WoweeAnimGroupTemplates and __WoweeAnimGroupTemplates[" +
+                               quote(*inh) + "] and " + quote(*inh) + " or nil)";
                 }
+                line(gvar + " = " + var + ":CreateAnimationGroup(" +
+                     (gname.empty() ? "nil" : quote(gname)) + inherits + ")");
                 if (const std::string* pk = group.attr("parentKey")) {
                     line(var + "." + *pk + " = " + gvar);
                 }
-                for (const XmlNode& gs : group.children) {
-                    if (gs.name == "Scripts") emitScripts(gs, gvar);
-                }
-                for (const XmlNode& a : group.children) {
-                    if (a.name != "Alpha" && a.name != "Translation" &&
-                        a.name != "Scale" && a.name != "Rotation" &&
-                        a.name != "Animation") {
-                        continue;
-                    }
-                    const std::string avar = nextVar();
-                    const std::string aname = substituteParent(
-                        a.attrOr("name", ""), name);
-                    line(avar + " = " + gvar + ":CreateAnimation(" +
-                         quote(a.name == "Animation" ? "Alpha" : a.name) +
-                         (aname.empty() ? "" : ", " + quote(aname)) + ")");
-                    if (const std::string* d = a.attr("duration"))
-                        line(avar + ":SetDuration(" + *d + ")");
-                    if (const std::string* o = a.attr("order"))
-                        line(avar + ":SetOrder(" + *o + ")");
-                    if (const std::string* sd = a.attr("startDelay"))
-                        line(avar + ":SetStartDelay(" + *sd + ")");
-                    if (const std::string* c = a.attr("change"))
-                        line(avar + ":SetChange(" + *c + ")");
-                    if (a.attr("offsetX") || a.attr("offsetY")) {
-                        line(avar + ":SetOffset(" + a.attrOr("offsetX", "0") +
-                             ", " + a.attrOr("offsetY", "0") + ")");
-                    }
-                    // On the group, which is the animation's parent. This
-                    // wrote it on the frame, so alertframes.xml's
-                    // `frame.waitAndAnimOut.animOut:SetStartDelay(4.05)` found
-                    // a nil and raised - taking the Play() on the line after it
-                    // with it, which is the call that hides the banner.
-                    if (const std::string* pk = a.attr("parentKey"))
-                        line(gvar + "." + *pk + " = " + avar);
-                    // An animation's own <Scripts>. Dropping these cost the
-                    // alert banners: alertframes.xml hangs
-                    // `self:GetRegionParent():Hide()` off the fade's
-                    // OnFinished, so without it an achievement banner faded to
-                    // nothing and stayed there.
-                    for (const XmlNode& sc : a.children) {
-                        if (sc.name == "Scripts") emitScripts(sc, avar);
-                    }
-                }
+                emitAnimationGroupBody(group, gvar);
             }
         }
     }
@@ -515,13 +794,19 @@ struct Emitter {
     /// The font instance only. A <Size> or <Anchors> here belongs to a region
     /// this frame does not have, and applying either would resize or move the
     /// frame itself.
-    void emitFontInstance(const XmlNode& node, const std::string& var) {
+    /// Of a SimpleHTML's headings (FontStringHeader1 to 3) with the element's name first.
+    void emitFontInstance(const XmlNode& node, const std::string& var, const char* element = nullptr) {
+        const std::string of = element ? quote(element) + ", " : std::string();
+        const auto got = [&](const char* at) {
+            return "(select(" + std::string(at) + ", " + var + ":GetFont(" + (element ? quote(element) : std::string()) + ")))";
+        };
         if (const std::string* inh = node.attr("inherits"); inh && !inh->empty()) {
             // Ambiguous the same way a region's is: nearly always a font
             // object, occasionally a virtual FontString. Asked at runtime.
-            line("if __WoweeTemplates[" + quote(*inh) + "] then __WoweeTemplates[" +
-                 quote(*inh) + "](" + var + ") else " + var +
-                 ":SetFontObject(" + quote(*inh) + ") end");
+            const std::string set = var + ":SetFontObject(" + of + quote(*inh) + ")";
+            if (element) line(set);
+            else line("if __WoweeTemplates[" + quote(*inh) + "] then __WoweeTemplates[" +
+                 quote(*inh) + "](" + var + ") else " + set + " end");
         }
         float height = 0.0f;
         if (const XmlNode* fh = node.child("FontHeight")) {
@@ -531,43 +816,42 @@ struct Emitter {
         const std::string* face = node.attr("font");
         const std::string* outline = node.attr("outline");
         if (face || outline) {
-            // SetFont takes all three together, so what this node does not
-            // state is left to what it inherited - nil rather than a default.
-            line(var + ":SetFont(" + (face ? quote(*face) : std::string("nil")) + ", " +
-                 (height > 0.0f ? std::to_string(height) : std::string("nil")) + ", " +
-                 (outline ? quote(*outline) : std::string("nil")) + ")");
-        } else if (height > 0.0f) {
+            // SetFont takes all three together: what this node does not state is
+            // what it inherited.
+            line(var + ":SetFont(" + of + (face ? quote(*face) : got("1")) + ", " +
+                 (height > 0.0f ? std::to_string(height) : got("2")) + ", " +
+                 (outline || node.attr("monochrome") ? quote(fontFlags(node)) : got("3")) + ")");
+        } else if (height > 0.0f && !element) {
             line(var + ":SetTextHeight(" + std::to_string(height) + ")");
         }
         if (const XmlNode* col = node.child("Color")) {
-            line(var + ":SetTextColor(" +
-                 std::to_string(col->attrFloat("r", 1.0f)) + ", " +
-                 std::to_string(col->attrFloat("g", 1.0f)) + ", " +
-                 std::to_string(col->attrFloat("b", 1.0f)) + ", " +
-                 std::to_string(col->attrFloat("a", 1.0f)) + ")");
+            line(var + ":SetTextColor(" + of + xmlColorArgs(*col) + ")");
         }
-        if (const XmlNode* sh = node.child("Shadow")) {
-            float sx = 1.0f, sy = -1.0f;
-            if (const XmlNode* off = sh->child("Offset")) {
-                if (const XmlNode* abs = off->child("AbsDimension")) {
-                    sx = abs->attrFloat("x", 1.0f);
-                    sy = abs->attrFloat("y", -1.0f);
-                }
-            }
-            line(var + ":SetShadowOffset(" + std::to_string(sx) + ", " +
-                 std::to_string(sy) + ")");
-            if (const XmlNode* sc = sh->child("Color")) {
-                line(var + ":SetShadowColor(" +
-                     std::to_string(sc->attrFloat("r", 0.0f)) + ", " +
-                     std::to_string(sc->attrFloat("g", 0.0f)) + ", " +
-                     std::to_string(sc->attrFloat("b", 0.0f)) + ", " +
-                     std::to_string(sc->attrFloat("a", 1.0f)) + ")");
-            }
+        if (const XmlNode* sh = node.child("Shadow")) emitShadow(*sh, var, of);
+        if (element) {
+            if (node.attr("spacing"))
+                line(var + ":SetSpacing(" + of + std::to_string(node.attrFloat("spacing", 0.0f)) + ")");
+            if (node.attr("indented"))
+                line(var + ":SetIndentedWordWrap(" + of + (node.attrBool("indented") ? "true" : "false") + ")");
+        } else {
+            // The frame's own font instance takes nonspacewrap and indented as
+            // a font string does. ChatFrameTemplate asks for both, so a chat
+            // line's word too long for the window goes on in the next line
+            // instead of ending the message, and the lines after a message's
+            // first are set in (T372). Through the loader's own setter: the
+            // frame types that have a font instance (ScrollingMessageFrame,
+            // MessageFrame,...) have no SetNonSpaceWrap method in the client, and
+            // calling one built no chat frame at all (T378).
+            if (node.attr("nonspacewrap"))
+                line("__WoweeXmlSetNonSpaceWrap(" + var + ", " +
+                     std::string(node.attrBool("nonspacewrap") ? "true" : "false") + ")");
+            if (node.attr("indented"))
+                line(var + ":SetIndentedWordWrap(" + std::string(node.attrBool("indented") ? "true" : "false") + ")");
         }
         if (const std::string* j = node.attr("justifyH"))
-            line(var + ":SetJustifyH(" + quote(*j) + ")");
+            line(var + ":SetJustifyH(" + of + quote(*j) + ")");
         if (const std::string* jv = node.attr("justifyV"))
-            line(var + ":SetJustifyV(" + quote(*jv) + ")");
+            line(var + ":SetJustifyV(" + of + quote(*jv) + ")");
     }
 
     void emitAnchors(const XmlNode& anchors, const std::string& var,
@@ -584,11 +868,8 @@ struct Emitter {
             // what leaving it out means.
             std::string relative = parentVar;
             if (const std::string* rt = a.attr("relativeTo")) {
-                // Resolved against whatever owns this anchor, which is parentVar
-                // - the containing frame for a region, and the parent frame for
-                // a frame's own anchors. It used to say "self" regardless, which
-                // inside a template asked the wrong frame for its name.
-                relative = nameArg(*rt, parentNameForAnchors, parentVar);
+                // $parent is that of the region anchored, resolved as it is.
+                relative = nameArg(*rt, parentNameForAnchors);
                 if (relative == "nil") relative = parentVar;
             }
             const std::string relPoint = a.attrOr("relativePoint", point);
@@ -599,7 +880,8 @@ struct Emitter {
                 ox = a.attrFloat("x", ox);
                 oy = a.attrFloat("y", oy);
             }
-            line(var + ":SetPoint(" + quote(point) + ", " + relative + ", " +
+            // The loader's own anchor, lenient where SetPoint is strict (D8).
+            line("__WoweeXmlSetPoint(" + var + ", " + quote(point) + ", " + relative + ", " +
                  quote(relPoint) + ", " + std::to_string(ox) + ", " + std::to_string(oy) + ")");
         }
     }
@@ -617,7 +899,7 @@ struct Emitter {
     void emitParentKey(const XmlNode& node, const std::string& var,
                        const std::string& parentVar) {
         const std::string* key = node.attr("parentKey");
-        if (!key || key->empty() || parentVar.empty()) return;
+        if (!key || key->empty() || parentVar.empty() || parentVar == "nil") return;
         line(parentVar + "[" + quote(*key) + "] = " + var);
     }
 
@@ -638,20 +920,18 @@ struct Emitter {
                 height = fh->attrFloat("val", 0.0f);
         }
 
-        // Inheriting copies the settings first, so anything stated here wins -
-        // the same order a frame's template follows.
+        // Inheriting takes the other's settings first and goes on taking them as
+        // they change; what is stated here is its own.
         if (const std::string* inh = node.attr("inherits"); inh && !inh->empty()) {
             line(name + " = {}");
-            line("do local base = rawget(_G, " + quote(*inh) + ")");
-            line("  if type(base) == 'table' then");
-            line("    for k, v in pairs(base) do " + name + "[k] = v end");
-            line("  end");
-            line("end");
-            // pairs() copies fields and not the metatable, and a font object's
-            // methods live in one. Without this the copy answered nothing -
-            // fontObject:GetTextColor(), which every options control calls to
-            // put its label back when it is enabled, indexed a bare table.
+            // A font object's methods live in its metatable: fontObject:GetTextColor(),
+            // which every options control calls to put its label back when it is
+            // enabled, indexed a bare table without it.
             line("if __WoweeFontMT then setmetatable(" + name + ", __WoweeFontMT) end");
+            line("do local base = rawget(_G, " + quote(*inh) + ")");
+            line("  if type(base) == 'table' and getmetatable(base) == __WoweeFontMT then " + name +
+                 ":SetFontObject(base) end");
+            line("end");
         } else {
             // rawget, because reading the name to see whether it is already
             // there is exactly what the missing-API fallback is watching for.
@@ -662,16 +942,27 @@ struct Emitter {
             // ...and one made fresh here has no metatable either.
             line("if __WoweeFontMT then setmetatable(" + name + ", __WoweeFontMT) end");
         }
+        line(name + ".name = " + quote(name));   // what GetName answers
+        std::string own;   // by the bits of font_follow.hpp
+        const auto states = [&own](const char* bit) { own += std::string(own.empty() ? "" : ", ") + "[" + bit + "] = true"; };
+        if (height > 0.0f || node.attr("font") || node.attr("outline") || node.attr("monochrome")) states("1");
+        if (node.attr("justifyH") || node.attr("justifyV")) states("2");
+        if (node.child("Color")) states("4");
+        if (node.child("Shadow")) states("8");
+        if (node.attr("spacing")) states("16");
+        if (!own.empty()) line(name + ".__own = {" + own + "}");
+        if (node.attr("spacing")) line(name + ".spacing = " + std::to_string(node.attrFloat("spacing", 0.0f)));
         if (height > 0.0f) line(name + ".height = " + std::to_string(height));
         if (const std::string* f = node.attr("font"))
             line(name + ".font = " + quote(*f));
-        if (const std::string* o = node.attr("outline"))
-            line(name + ".outline = " + quote(*o));
+        if (node.attr("outline") || node.attr("monochrome"))
+            line(name + ".outline = " + quote(fontFlags(node)));   // The client's font, 6180
         if (const XmlNode* col = node.child("Color")) {
-            line(name + ".r = " + std::to_string(col->attrFloat("r", 1.0f)));
-            line(name + ".g = " + std::to_string(col->attrFloat("g", 1.0f)));
-            line(name + ".b = " + std::to_string(col->attrFloat("b", 1.0f)));
-            line(name + ".a = " + std::to_string(col->attrFloat("a", 1.0f)));
+            const auto rgba = xmlColor(*col);
+            line(name + ".r = " + std::to_string(rgba[0]));
+            line(name + ".g = " + std::to_string(rgba[1]));
+            line(name + ".b = " + std::to_string(rgba[2]));
+            line(name + ".a = " + std::to_string(rgba[3]));
         }
         // <Shadow> - a dark copy of the glyphs one pixel down and across,
         // which is what keeps a label readable over the world and over the
@@ -688,10 +979,15 @@ struct Emitter {
             line(name + ".shadowX = " + std::to_string(sx));
             line(name + ".shadowY = " + std::to_string(sy));
             if (const XmlNode* sc = sh->child("Color")) {
-                line(name + ".shadowR = " + std::to_string(sc->attrFloat("r", 0.0f)));
-                line(name + ".shadowG = " + std::to_string(sc->attrFloat("g", 0.0f)));
-                line(name + ".shadowB = " + std::to_string(sc->attrFloat("b", 0.0f)));
-                line(name + ".shadowA = " + std::to_string(sc->attrFloat("a", 1.0f)));
+                const auto rgba = xmlColor(*sc);
+                line(name + ".shadowR = " + std::to_string(rgba[0]));
+                line(name + ".shadowG = " + std::to_string(rgba[1]));
+                line(name + ".shadowB = " + std::to_string(rgba[2]));
+                line(name + ".shadowA = " + std::to_string(rgba[3]));
+            } else {
+                // Black, which GetShadowColor answers; a font without <Shadow>
+                // has none.
+                line(name + ".shadowR, " + name + ".shadowG, " + name + ".shadowB, " + name + ".shadowA = 0, 0, 0, 1");
             }
         }
         // Which way the text sits in its box, which for a font object is most
@@ -764,10 +1060,11 @@ struct Emitter {
     /// one, so a caller that must hand it on - a scroll frame to its child -
     /// can name it.
     std::string emitFrame(const XmlNode& node, const std::string& parentVar,
-                          const std::string& parentName,
-                          const std::string& nameVar = std::string()) {
+                          const std::string& parentName) {
         const std::string rawName = node.attrOr("name", "");
-        const std::string name = substituteParent(rawName, parentName);
+        // Nothing where it is known only as the frame is made.
+        const std::string name = parentName.empty() && namedAfterParent(rawName) ? std::string()
+                                                                                 : substituteParent(rawName, parentName);
         // A template is declared at the top of a file. virtual= on a frame
         // inside another frame's <Frames> is a mistake, and the real client
         // treats it as one - it builds the frame, because a nested element has
@@ -843,39 +1140,21 @@ struct Emitter {
                 line("if " + *par + " and __noParent then self:SetParent(" +
                      *par + ") end");
             }
-            result.lua += inner.result.lua;
-            for (auto& w : inner.result.warnings) result.warnings.push_back(w);
+            take(inner.result);
             line("end");
+            wrapTemplate(name);
             return {};
         }
 
         const std::string var = nextVar();
-        // The frames the panel system can put full screen, and only those.
-        //
-        // uiparent.lua's fullscreen path is UIParent:Hide() followed by
-        // frame:Show(), so a frame it can do that to must not be a child of
-        // UIParent - the map went down with everything the call was meant to
-        // clear out of its way. In WoW these are parentless because they are
-        // declared at XML top level with no parent of their own.
-        //
-        // Named rather than derived from that rule, which would take in a
-        // hundred more: this list is UIPanelWindows' `area = "full"` entries,
-        // and it is the whole set the mechanism applies to. Detaching the rest
-        // changes what GetParent() answers for them - nil where it used to be
-        // UIParent - and FrameXML asks that of frames it is about to position,
-        // so a wider net blanks panels rather than freeing them.
-        static const char* kFullscreenPanels[] = {
-            "WorldMapFrame", "CinematicFrame",
-        };
-        bool detached = false;
-        if (parentVar.empty() && !node.attr("parent")) {
-            for (const char* n : kFullscreenPanels) {
-                if (rawName == n) { detached = true; break; }
-            }
-        }
-        const std::string parentArg = node.attr("parent")
-            ? *node.attr("parent")
-            : (parentVar.empty() ? (detached ? "nil" : "UIParent") : parentVar);
+        // Declared at the top of a file with no parent of its own, it has none:
+        // UIParent:Hide under a full-screen panel leaves it, as it leaves the
+        // map itself, the movie and the dropdown lists the map opens. A
+        // template's parent= comes as the template is applied.
+        const std::string* named = node.attr("parent");
+        const std::string parentArg = (named && !named->empty()) ? *named
+                                      : parentVar.empty()        ? "nil"
+                                                                 : parentVar;
         // Through nameArg, the same as regions: inside a template a child named
         // $parentScrollBar has to work out its name when the template is
         // replayed, because the frame it belongs to is not known until then.
@@ -883,7 +1162,7 @@ struct Emitter {
         // so the _G[self:GetName().."ScrollBar"] its own handlers look up never
         // existed - which is what took down most of FrameXML.
         line(var + " = CreateFrame(" + frameTypeArg(node) + ", " +
-             nameArg(rawName, parentName, parentArg) + ", " + parentArg + ")");
+             nameArg(rawName, parentName) + ", " + parentArg + ")");
 
         // Identity before anything is built on top of it. FrameXML makes names
         // out of the id - a party member's pet frame opens its OnLoad with
@@ -911,9 +1190,9 @@ struct Emitter {
                  " end");
         }
         emitInherits(node, var);
-        emitFrameBody(node, var, name.empty() ? parentName : name, parentArg,
-                      parentName, /*fireOnLoad=*/true,
-                      rawName.empty() ? nameVar : std::string());
+        // What is in an unnamed frame is called after the one it is in.
+        emitFrameBody(node, var, rawName.empty() ? parentName : name, parentArg,
+                      parentName, /*fireOnLoad=*/true);
         return var;
     }
 
@@ -923,16 +1202,7 @@ struct Emitter {
     void emitFrameBody(const XmlNode& node, const std::string& var,
                        const std::string& name, const std::string& parentVar,
                        const std::string& ownerName = std::string(),
-                       bool fireOnLoad = true,
-                       const std::string& nameVar = std::string()) {
-        // What $parent resolves to for anything declared inside this frame. An
-        // unnamed frame is not the answer - WoW walks up to the nearest named
-        // ancestor, and PartyMemberPetFrameTemplate buries its $parentName two
-        // unnamed frames deep, expecting PartyMemberFrame1PetFrameName. Asking
-        // the unnamed frame for its name gave nil, so the region was called
-        // "Name" and the lookup that wanted it found nothing.
-        const std::string anchor = nameVar.empty() ? var : nameVar;
-
+                       bool fireOnLoad = true) {
         // hidden="true" is the frame's state from the moment it exists, not
         // something done to it once it is built. This ran last - after the
         // children were created, after every OnLoad had fired - so a frame the
@@ -962,6 +1232,13 @@ struct Emitter {
         if (const std::string* hidden = node.attr("hidden")) {
             line(var + (attrIsTrue(*hidden) ? ":Hide()" : ":Show()"));
         }
+        // A protected frame - SecureFrameTemplate and everything built on it
+        // say so - is out of insecure code's reach in combat lockdown. The
+        // client reads it off the XML into the frame's flags; a template that
+        // declares it marks every frame inheriting it.
+        if (node.attrBool("protected")) {
+            line("__WoweeSetProtected(" + var + ")");
+        }
 
         if (const XmlNode* size = node.child("Size")) {
             float w = 0, h = 0;
@@ -971,22 +1248,37 @@ struct Emitter {
         if (const std::string* strata = node.attr("frameStrata")) {
             line(var + ":SetFrameStrata(" + quote(*strata) + ")");
         }
-        // A slider's range, step and orientation, declared as attributes. The
-        // range has to be set before the value, or the value is clamped to a
-        // default range it was never meant to sit in.
-        if (node.attr("minValue") || node.attr("maxValue")) {
+        // A slider's step is set by every <Slider> the loader reads, 0.001 when
+        // it does not say - before the range, as there.
+        if (const std::string* vs = node.attr("valueStep"); vs && !vs->empty()) {
+            line(var + ":SetValueStep(" +
+                 std::to_string(node.attrFloat("valueStep", 0.0f)) + ")");
+        } else if (node.name == "Slider") {
+            line(var + ":SetValueStep(0.001)");
+        }
+        // A bar's or slider's range and orientation, declared as attributes.
+        // The range is read only when both ends are given, and defaultValue
+        // only inside that - a bar with no range ignores a value anyway.
+        const std::string* minAttr = node.attr("minValue");
+        const std::string* maxAttr = node.attr("maxValue");
+        const bool hasRange = minAttr && !minAttr->empty() && maxAttr && !maxAttr->empty();
+        if (hasRange) {
             line(var + ":SetMinMaxValues(" +
                  std::to_string(node.attrFloat("minValue", 0.0f)) + ", " +
                  std::to_string(node.attrFloat("maxValue", 1.0f)) + ")");
         }
-        if (node.attr("valueStep")) {
-            line(var + ":SetValueStep(" +
-                 std::to_string(node.attrFloat("valueStep", 0.0f)) + ")");
-        }
         if (const std::string* o = node.attr("orientation")) {
             line(var + ":SetOrientation(" + quote(*o) + ")");
         }
-        if (node.attr("defaultValue")) {
+        // A non-empty hyperlinkFormat replaces the SimpleHTML's.
+        if (const std::string* f = node.attr("hyperlinkFormat"); f && !f->empty()) {
+            line(var + ":SetHyperlinkFormat(" + quote(*f) + ")");
+        }
+        // A non-empty rotatesTexture is handed to the setter.
+        if (const std::string* r = node.attr("rotatesTexture"); r && !r->empty()) {
+            line(var + ":SetRotatesTexture(" + (node.attrBool("rotatesTexture") ? "true" : "false") + ")");
+        }
+        if (const std::string* dv = node.attr("defaultValue"); hasRange && dv && !dv->empty()) {
             line(var + ":SetValue(" +
                  std::to_string(node.attrFloat("defaultValue", 0.0f)) + ")");
         }
@@ -1060,13 +1352,18 @@ struct Emitter {
         // A message frame holds as many lines as it says it does. Twenty-two
         // of them ask for three; without this each kept a hundred and
         // twenty-eight and drew far past the box drawn for it.
-        if (const std::string* ml = node.attr("maxLines"); ml && !ml->empty()) {
-            line(var + ":SetMaxLines(" + *ml + ")");
+        if (const std::string* ml = node.attr("maxLines");
+            ml && !ml->empty() && node.attrFloat("maxLines", 0.0f) >= 1.0f) {
+            line(var + ":SetMaxLines(" + std::to_string(static_cast<int>(node.attrFloat("maxLines", 0.0f))) + ")");
         }
         // How long a line stays, and which end a new one goes on. UIErrorsFrame
         // declares displayDuration="5" and insertMode="TOP"; both were dropped,
         // so every server refusal stayed on screen for good and they stacked
         // upward from the wrong end.
+        // fade="" on a scrolling message frame: whether its lines fade at all.
+        if (node.attr("fade")) {
+            line(var + ":SetFading(" + (node.attrBool("fade") ? "true" : "false") + ")");
+        }
         if (const std::string* dd = node.attr("displayDuration"); dd && !dd->empty()) {
             line(var + ":SetTimeVisible(" + *dd + ")");
         }
@@ -1097,6 +1394,12 @@ struct Emitter {
         if (node.attr("nonspacewrap")) {
             line(var + ":SetNonSpaceWrap(" +
                  (node.attrBool("nonspacewrap") ? "true" : "false") + ")");
+        }
+        // indented="": wrapped lines after the first set in (the font
+        // instance's loader, beside wordwrap and nonspacewrap).
+        if (node.attr("indented")) {
+            line(var + ":SetIndentedWordWrap(" +
+                 (node.attrBool("indented") ? "true" : "false") + ")");
         }
         // The keyboard, on the same principle as the mouse and the wheel: a
         // frame that declares OnKeyDown or OnKeyUp wants keys. Every one that
@@ -1129,48 +1432,21 @@ struct Emitter {
             }
             break;
         }
-        // <TitleRegion> - the part of a frame you can drag it by. All three in
-        // FrameXML cover the whole frame, and the loot window is one of them:
-        // without this it cannot be moved at all.
-        //
-        // Only wired when the frame declares no drag handling of its own. The
-        // chat frame has a title region and five OnDragStart scripts, and
-        // overwriting those with the generic pair would replace behaviour that
-        // is deliberately more specific.
-        // A window that says it is toplevel and movable counts too, title region
-        // or not. Only three frames in FrameXML declare one, so keying on it
-        // alone left the character sheet and the spellbook - both 384x512
-        // panels declaring toplevel and movable, neither with a title region -
-        // unable to be moved, along with thirty more windows.
-        //
-        // Both attributes, not just movable: forty-nine frames declare movable
-        // and the set includes the unit frames, which declare it so that addons
-        // can reposition them. Giving those a body drag would turn a click that
-        // slipped four units from "target this party member" into "move their
-        // frame". Pairing it with toplevel narrows it to the actual windows.
-        {
-            bool ownDrag = false;
-            bool titleRegion = false;
-            for (const XmlNode& child : node.children) {
-                if (child.name == "TitleRegion") titleRegion = true;
-                if (child.name != "Scripts") continue;
-                for (const XmlNode& sc : child.children) {
-                    if (sc.name == "OnDragStart" || sc.name == "OnDragStop") {
-                        ownDrag = true;
-                    }
-                }
+        // <TitleRegion>: the part of the frame a press moves it by - a region
+        // of its own, laid out like any other (the frame's loader,
+        // CreateTitleRegion).
+        if (const XmlNode* tr = node.child("TitleRegion")) {
+            const std::string trVar = var + ":GetTitleRegion()";
+            line(var + ":CreateTitleRegion()");
+            if (tr->attrBool("setAllPoints")) line("__WoweeXmlSetAllPoints(" + trVar + ", " + var + ")");
+            if (const XmlNode* size = tr->child("Size")) {
+                float w = 0, h = 0;
+                if (readDimension(*size, w, h))
+                    line(trVar + ":SetSize(" + std::to_string(w) + ", " + std::to_string(h) + ")");
             }
-            const bool window = node.attrBool("toplevel") && node.attrBool("movable");
-            if (titleRegion || window) {
-                line(var + ":SetMovable(true)");
-                if (!ownDrag) {
-                    line(var + ":RegisterForDrag(\"LeftButton\")");
-                    line(var + ":SetScript(\"OnDragStart\", function(self) self:StartMoving() end)");
-                    line(var + ":SetScript(\"OnDragStop\", function(self) self:StopMovingOrSizing() end)");
-                }
-            }
+            if (const XmlNode* anchors = tr->child("Anchors")) emitAnchors(*anchors, trVar, var, name);
         }
-        emitAnimations(node, var, name);
+        emitAnimations(node, var);
 
         // <NormalFont style="GameFontNormal"/> - the font a button's label is
         // drawn in. Only the normal one: this renderer does not draw a button's
@@ -1206,8 +1482,38 @@ struct Emitter {
             }
             break;
         }
-        if (const std::string* sc = node.attr("scale")) {
-            line(var + ":SetScale(" + *sc + ")");
+        // <ResizeBounds>: how small and how large it may be.
+        if (const XmlNode* bounds = node.child("ResizeBounds")) {
+            float x = 0.0f, y = 0.0f;
+            if (const XmlNode* least = bounds->child("minResize"); least && readDimension(*least, x, y))
+                line(var + ":SetMinResize(" + std::to_string(x) + ", " + std::to_string(y) + ")");
+            if (const XmlNode* most = bounds->child("maxResize"); most && readDimension(*most, x, y))
+                line(var + ":SetMaxResize(" + std::to_string(x) + ", " + std::to_string(y) + ")");
+        }
+        // <TextInsets> of an edit box or a message frame.
+        if (const XmlNode* insets = node.child("TextInsets")) {
+            if (const XmlNode* abs = insets->child("AbsInset"))
+                line("if " + var + ".SetTextInsets then " + var + ":SetTextInsets(" + abs->attrOr("left", "0") + ", " +
+                     abs->attrOr("right", "0") + ", " + abs->attrOr("top", "0") + ", " + abs->attrOr("bottom", "0") +
+                     ") end");
+        }
+        // A model frame's model and its model scale. "scale" is an attribute of
+        // models alone, and no frame's scale.
+        if (node.name == "Model" || node.name == "PlayerModel" || node.name == "DressUpModel" ||
+            node.name == "TabardModel" || node.name == "CinematicModel") {
+            if (const std::string* file = node.attr("file"); file && !file->empty())
+                line(var + ":SetModel(" + quote(*file) + ")");
+            if (const std::string* sc = node.attr("scale"); sc && std::strtof(sc->c_str(), nullptr) > 0.0f)
+                line(var + ":SetModelScale(" + *sc + ")");
+            // fogNear and fogFar, at least 0, and a FogColor child that turns
+            // the fog on.
+            if (const std::string* fn = node.attr("fogNear"))
+                line(var + ":SetFogNear(math.max(0, " + *fn + "))");
+            if (const std::string* ff = node.attr("fogFar"))
+                line(var + ":SetFogFar(math.max(0, " + *ff + "))");
+            if (const XmlNode* fog = node.child("FogColor")) {
+                line(var + ":SetFogColor(" + xmlColorArgs(*fog) + ")");
+            }
         }
         if (node.attr("toplevel")) {
             line(var + ":SetToplevel(" +
@@ -1259,6 +1565,16 @@ struct Emitter {
             }
             t += "}";
             line(var + ":SetBackdrop(" + t + ")");
+            // The backdrop's own <Color> and <BorderColor>. They were dropped,
+            // so every panel that tints its backdrop in the XML drew it white.
+            // SetBackdrop resets both, so they come after it.
+            for (const XmlNode& sub : child.children) {
+                const char* setter = sub.name == "Color"       ? ":SetBackdropColor("
+                                   : sub.name == "BorderColor" ? ":SetBackdropBorderColor("
+                                                               : nullptr;
+                if (!setter) continue;
+                line(var + setter + xmlColorArgs(sub) + ")");
+            }
             break;  // one backdrop to a frame
         }
         // The wheel, on the same principle and its own switch. No FrameXML file
@@ -1285,7 +1601,6 @@ struct Emitter {
         // windows, the character sheet - so leaving it unread meant StartMoving
         // was asked of a frame that had never been told it was movable, and
         // every one of those windows was nailed down.
-        emitTextAttr(node, var);
         // A frame declares this the same way it declares movable, and it was
         // going nowhere: the chat window says resizable="true" and its size
         // grabber called StartSizing on a frame that had never been told it
@@ -1317,11 +1632,10 @@ struct Emitter {
         // by. StatusBar is the only element that declares it here, and
         // CastingBarFrameTemplate is one of them - so the cast bar's fill was
         // coming out in the default layer rather than the BORDER it asked for.
-        // SetDrawLayer is a region method, so this is emitted for whatever
-        // declares the attribute rather than for status bars alone.
+        // A bar has no method of the kind; what is called is its own.
         if (const std::string* layer = node.attr("drawLayer");
             layer && !layer->empty()) {
-            line(var + ":SetDrawLayer(" + quote(*layer) + ")");
+            line("__WoweeSetDrawLayer(" + var + ", " + quote(*layer) + ")");
         }
         if (node.attr("multiLine")) {
             line(var + ":SetMultiLine(" + (node.attrBool("multiLine") ? "true" : "false") + ")");
@@ -1333,9 +1647,14 @@ struct Emitter {
         // arrow keys. The chat box asks for thirty-two; the money fields, the
         // mail recipient and the knowledge base ask for none, and a box told to
         // keep none should not quietly keep twenty.
+        //
+        // Not through the method: EditBox:SetHistoryLines refuses anything
+        // below one with its usage line, while the XML loader takes
+        // historyLines="0" and anything under one as none, on its own path.
+        // __WoweeXmlSetHistoryLines is the setter without the method's test.
         if (const std::string* hist = node.attr("historyLines"); hist && !hist->empty()) {
-            line(var + ":SetHistoryLines(" +
-                 std::to_string(static_cast<int>(node.attrFloat("historyLines", 0.0f))) + ")");
+            const int lines = static_cast<int>(node.attrFloat("historyLines", 0.0f));
+            line("__WoweeXmlSetHistoryLines(" + var + ", " + std::to_string(lines < 1 ? 0 : lines) + ")");
         }
         // A box that declares this does not take the left and right arrows for
         // its cursor - they reach the game, which is how a player turns while
@@ -1348,14 +1667,18 @@ struct Emitter {
         // Declared false on nearly every box in FrameXML, which is the whole
         // point of it: a box that takes focus when it appears swallows the
         // keyboard from whatever the player was doing.
-        // A font string's line spacing. The only one of the remaining unread
-        // attributes with a method behind it - nonspacewrap, horizTile,
-        // vertTile and reverse have none, and emitting a call to a method that
-        // does not exist is "attempt to call method", which is worse than
-        // ignoring the attribute.
+        // A font string's line spacing.
         if (node.attr("spacing")) {
             line(var + ":SetSpacing(" +
                  std::to_string(static_cast<int>(node.attrFloat("spacing", 0.0f))) + ")");
+        }
+        // password="true" and blinkSpeed="" on an edit box: the latter never
+        // below zero.
+        if (node.attr("password")) {
+            line(var + ":SetPassword(" + (node.attrBool("password") ? "true" : "false") + ")");
+        }
+        if (const std::string* bs = node.attr("blinkSpeed"); bs && !bs->empty()) {
+            line(var + ":SetBlinkSpeed(" + std::to_string(std::max(0.0f, node.attrFloat("blinkSpeed", 0.0f))) + ")");
         }
         if (node.attr("autoFocus")) {
             line(var + ":SetAutoFocus(" + (node.attrBool("autoFocus") ? "true" : "false") + ")");
@@ -1375,6 +1698,7 @@ struct Emitter {
                 std::string literal;
                 if (type == "number")       literal = std::to_string(a.attrFloat("value", 0.0f));
                 else if (type == "boolean") literal = a.attrBool("value") ? "true" : "false";
+                else if (type == "nil")     literal = "nil";
                 else                        literal = quote(val);
                 line(var + ":SetAttribute(" + quote(*an) + ", " + literal + ")");
             }
@@ -1387,7 +1711,7 @@ struct Emitter {
         // in the middle of the world because two frames above it said
         // setAllPoints and were heard by nobody.
         if (node.attrBool("setAllPoints")) {
-            line(var + ":SetAllPoints(" + parentVar + ")");
+            line("__WoweeXmlSetAllPoints(" + var + ", " + parentVar + ")");
         }
         if (const XmlNode* anchors = node.child("Anchors")) {
             // Anchored to the frame that contains it when no relativeTo is
@@ -1419,15 +1743,12 @@ struct Emitter {
         // the health should be.
         if (const XmlNode* bar = node.child("BarTexture")) {
             if (const std::string* file = bar->attr("file")) {
-                line(var + ":SetStatusBarTexture(" + quote(*file) + ")");
+                line(var + ":SetStatusBarTexture(" + quote(*file) +
+                     (node.attr("drawLayer") ? ", " + quote(*node.attr("drawLayer")) : std::string()) + ")");
             }
         }
         if (const XmlNode* col = node.child("BarColor")) {
-            line(var + ":SetStatusBarColor(" +
-                 std::to_string(col->attrFloat("r", 1.0f)) + ", " +
-                 std::to_string(col->attrFloat("g", 1.0f)) + ", " +
-                 std::to_string(col->attrFloat("b", 1.0f)) + ", " +
-                 std::to_string(col->attrFloat("a", 1.0f)) + ")");
+            line(var + ":SetStatusBarColor(" + xmlColorArgs(*col) + ")");
         }
 
         if (const XmlNode* layers = node.child("Layers")) {
@@ -1442,18 +1763,36 @@ struct Emitter {
                     // built despite the typo.
                     if (region.name == "Texture" || region.name == "FontString")
                         emitRegion(region, var, name, level,
-                                   region.name == "Texture", anchor);
+                                   region.name == "Texture");
                 }
             }
         }
         // The frame's own font, which is a <FontString> child of the frame
         // itself rather than one inside a Layer. See emitFontInstance.
         for (const XmlNode& child : node.children) {
-            if (child.name == "FontString") emitFontInstance(child, var);
+            if (node.name == "SimpleHTML") {
+                for (const char* heading : {"1", "2", "3"})
+                    if (child.name == std::string("FontStringHeader") + heading)
+                        emitFontInstance(child, var, (std::string("H") + heading).c_str());
+            }
+            if (child.name != "FontString") continue;
+            emitFontInstance(child, var);
+            // An edit box reads its byte limit off that font string: bytes="n"
+            // holds the text to n-1 bytes, and anything under one is no limit -
+            // which is SetMaxBytes(n).
+            if (const std::string* b = child.attr("bytes"); b && !b->empty() && node.name == "EditBox") {
+                line(var + ":SetMaxBytes(" +
+                     std::to_string(static_cast<int>(child.attrFloat("bytes", 0.0f))) + ")");
+            }
         }
         // Before Frames and Scripts, so a child anchoring to $parentNormalTexture
         // and an OnLoad reading its own label both find something there.
         emitButtonRegions(node, var, name);
+        // To the <ButtonText> it has got now.
+        emitTextAttr(node, var, false);
+        // A check button can come checked.
+        if (node.name == "CheckButton" && node.attr("checked"))
+            line(var + ":SetChecked(" + (node.attrBool("checked") ? "true" : "false") + ")");
         // A scroll frame's content, which is a frame like any other but reached
         // through SetScrollChild rather than sitting in Frames.
         // HybridScrollFrameScrollChild_OnLoad does self:GetParent().scrollChild
@@ -1463,7 +1802,7 @@ struct Emitter {
         if (const XmlNode* scrollChild = node.child("ScrollChild")) {
             for (const XmlNode& child : scrollChild->children) {
                 if (!isFrameElement(child.name)) continue;
-                const std::string childVar = emitFrame(child, var, name, anchor);
+                const std::string childVar = emitFrame(child, var, name);
                 if (!childVar.empty())
                     line(var + ":SetScrollChild(" + childVar + ")");
             }
@@ -1474,7 +1813,7 @@ struct Emitter {
                 // name used as an element - see emitFrame. Unnamed and unknown
                 // is nothing this can build, and is left to the warning below.
                 if (isFrameElement(child.name) || child.attr("name")) {
-                    emitFrame(child, var, name, anchor);
+                    emitFrame(child, var, name);
                 }
             }
         }
@@ -1514,10 +1853,16 @@ struct Emitter {
 
 } // namespace
 
+bool namedAfterParent(const std::string& name) {
+    static constexpr std::string_view kToken = "$parent";
+    if (name.size() < kToken.size()) return false;
+    for (size_t i = 0; i < kToken.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(name[i])) != kToken[i]) return false;
+    return true;
+}
+
 std::string substituteParent(const std::string& name, const std::string& parentName) {
-    const std::string token = "$parent";
-    if (name.compare(0, token.size(), token) != 0) return name;
-    return parentName + name.substr(token.size());
+    return namedAfterParent(name) ? parentName + name.substr(std::string_view("$parent").size()) : name;
 }
 
 namespace {
@@ -1539,6 +1884,7 @@ const char* const kElementNames[] = {
     "ColorValueThumbTexture", "ColorWheelTexture", "ColorWheelThumbTexture",
     "Cooldown", "DisabledCheckedTexture", "DisabledFont", "DisabledTexture",
     "DressUpModel", "EdgeSize", "EditBox", "Font", "FontHeight", "FontString",
+    "FontStringHeader1", "FontStringHeader2", "FontStringHeader3",
     "Frame", "Frames", "GameTooltip", "HighlightFont", "HighlightTexture",
     "HitRectInsets", "Include", "Layer", "Layers", "MessageFrame", "Minimap",
     "Model", "ModifiedClick", "NormalFont", "NormalTexture", "Offset",
@@ -1588,12 +1934,18 @@ void emitBindings(Emitter& e, const XmlNode& root) {
     // here and answered ALT there, and the two flyout actions are declared ALT
     // and fell through to a shift default.
     e.line("__WoweeModifiedClick = __WoweeModifiedClick or {}");
+    // And the order they were declared in, which the client's list keeps:
+    // GetModifiedClickAction(i) is the i-th.
+    e.line("__WoweeModifiedClickOrder = __WoweeModifiedClickOrder or {}");
+    e.line("__WoweeBindingNames = __WoweeBindingNames or {}");
     e.line("__WoweeBindingScripts = __WoweeBindingScripts or {}");
     e.line("__WoweeBindingRunOnUp = __WoweeBindingRunOnUp or {}");
     for (const XmlNode& m : root.children) {
         if (m.name != "ModifiedClick") continue;
         const std::string action = m.attrOr("action", "");
         if (action.empty()) continue;
+        e.line("if __WoweeModifiedClick[" + quote(action) + "] == nil then "
+               "__WoweeModifiedClickOrder[#__WoweeModifiedClickOrder+1] = " + quote(action) + " end");
         e.line("__WoweeModifiedClick[" + quote(action) + "] = " +
                quote(m.attrOr("default", "NONE")));
     }
@@ -1605,7 +1957,7 @@ void emitBindings(Emitter& e, const XmlNode& root) {
                                         "command anything can refer to");
             continue;
         }
-        // A binding the original client only shipped on one platform, where a
+        // A binding the client only shipped on one platform, where a
         // feature of that build stood behind it.
         //
         // Nine of them, all platform="mac": five to drive iTunes and four to
@@ -1624,45 +1976,39 @@ void emitBindings(Emitter& e, const XmlNode& root) {
         if (const std::string* platform = b.attr("platform"); platform && !platform->empty()) {
             continue;
         }
+        // Not for debugging, and not one there is already.
+        if (b.attrBool("debug")) continue;
+        e.line("if not __WoweeBindingNames[" + quote(name) + "] then");
+        e.line("__WoweeBindingNames[" + quote(name) + "] = true");
         // A header attribute does not name the binding's section - it opens
         // one, as a row of its own above the command that carries it. The list
         // shows it through BINDING_HEADER_*, and everything after it belongs to
         // it until the next.
         if (const std::string* h = b.attr("header")) {
             if (!h->empty()) {
-                e.line("__WoweeBindings[#__WoweeBindings+1] = \"HEADER_" + *h + "\"");
+                const std::string header = quote("HEADER_" + *h);
+                e.line("if not __WoweeBindingNames[" + header + "] then");
+                e.line("__WoweeBindingNames[" + header + "] = true");
+                e.line("__WoweeBindings[#__WoweeBindings+1] = " + header);
+                e.line("end");
             }
         }
-        e.line("__WoweeBindings[#__WoweeBindings+1] = \"" + name + "\"");
+        if (!b.attrBool("hidden")) e.line("__WoweeBindings[#__WoweeBindings+1] = " + quote(name));
         if (b.attrBool("runOnUp")) {
-            e.line("__WoweeBindingRunOnUp[\"" + name + "\"] = true");
+            e.line("__WoweeBindingRunOnUp[" + quote(name) + "] = true");
         }
         if (!b.text.empty()) {
             // keystate arrives as a parameter rather than a global. The bodies
             // read it to tell a press from a release, and a global would carry
             // one binding's state into the next.
-            e.result.lua += "__WoweeBindingScripts[\"" + name +
-                            "\"] = function(keystate)\n";
-            e.result.lua += b.text;
-            e.result.lua += "\nend\n";
+            const std::string function = "function(keystate, pressure, angle, precision)\n" + b.text + "\nend";
+            const std::size_t at = e.result.lua.size();
+            e.line("__WoweeBindingScripts[" + quote(name) + "] = " + function);
+            e.result.scripts.push_back({name, at, e.result.lua.size() - at, function});
         }
-        if (name == "CAMERAZOOMOUT") {
-            // Angle-only reset is a native camera command, rebindable beside
-            // zoom. Its R default belongs solely to KeybindingManager.
-            e.line("BINDING_NAME_WOWEERESETCAMERA = \"Reset Camera Angles\"");
-            e.line("__WoweeBindings[#__WoweeBindings+1] = \"WOWEERESETCAMERA\"");
-            e.line("__WoweeBindingScripts[\"WOWEERESETCAMERA\"] = function(keystate) end");
-        }
-        if (name == "SCREENSHOT") {
-            // Native WoWee recording is available on every platform. Keep its
-            // editable row beside Screenshot in Blizzard's actual catalogue,
-            // not in the unsupported Mac MovieRecording_* command family.
-            // Assignments/defaults belong only to KeybindingManager; gameplay
-            // polls this command just as it polls SCREENSHOT.
-            e.line("BINDING_NAME_WOWEETOGGLERECORDING = \"Start/Stop Video Recording\"");
-            e.line("__WoweeBindings[#__WoweeBindings+1] = \"WOWEETOGGLERECORDING\"");
-            e.line("__WoweeBindingScripts[\"WOWEETOGGLERECORDING\"] = function(keystate) end");
-        }
+        if (const std::string* key = b.attr("default"); key && !key->empty())
+            e.line("if __WoweeBindDefault then __WoweeBindDefault(" + quote(name) + ", " + quote(*key) + ") end");
+        e.line("end");
     }
 }
 
@@ -1681,13 +2027,23 @@ EmitResult emitFrameXml(const XmlNode& rootIn) {
         e.result.warnings.push_back("root element is <" + root.name + ">, expected <Ui>");
     }
     for (const XmlNode& node : root.children) {
+        e.result.elements.push_back({node.attrOr("name", node.name), e.result.lua.size()});
         if (node.name == "Script") {
-            if (const std::string* file = node.attr("file")) e.result.scriptFiles.push_back(*file);
-            else if (!node.text.empty()) e.result.lua += node.text + "\n";
+            if (const std::string* file = node.attr("file")) {
+                e.result.scriptFiles.push_back(*file);
+                e.result.filesInOrder.push_back({*file, false, e.result.lua.size(), e.result.elements.size() - 1});
+            } else if (!node.text.empty()) {
+                e.result.lua += node.text + "\n";
+            }
         } else if (node.name == "Include") {
-            if (const std::string* file = node.attr("file")) e.result.includeFiles.push_back(*file);
+            if (const std::string* file = node.attr("file")) {
+                e.result.includeFiles.push_back(*file);
+                e.result.filesInOrder.push_back({*file, true, e.result.lua.size(), e.result.elements.size() - 1});
+            }
         } else if (node.name == "Font") {
             e.emitFont(node);
+        } else if (node.name == "AnimationGroup" && node.attrBool("virtual")) {
+            e.emitAnimationGroupTemplate(node);
         } else if (isFrameElement(node.name)) {
             e.emitFrame(node, "", "");
         } else if (node.name == "Texture" || node.name == "FontString") {

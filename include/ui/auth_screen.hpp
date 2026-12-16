@@ -30,6 +30,10 @@ public:
     /// bgDescriptorSet belongs to the ImGui backend.
     ~AuthScreen();
 
+    /// Lets go of the background image, for a Vulkan device about to be
+    /// replaced. It is decoded and uploaded again the next time it is drawn.
+    void releaseGpu();
+
     /**
      * Render the UI
      * @param authHandler Reference to auth handler
@@ -41,8 +45,22 @@ public:
      */
     void setOnSuccess(std::function<void()> callback) { onSuccess = std::move(callback); }
 
-    /// Set services (dependency injection)
-    void setServices(const UIServices& services) { services_ = services; }
+    /// The game's own settings. The gear opens the game's settings window
+    /// itself (GameScreen::openSettings), drawn over this screen by UIManager
+    /// with every tab and row the world has (user 2026-12-05) - no copy of its
+    /// own. The ray tracing crash dialog writes one setting through the same
+    /// SettingsPanel. Wired by UIManager.
+    struct SettingsAccess {
+        /// Opens the settings window.
+        std::function<void()> open;
+        /// Whether it is up: the card takes no clicks or keys meanwhile.
+        std::function<bool()> shown;
+        /// Writes and applies a setting, as the in-game pages do.
+        std::function<bool(const std::string& key, const std::string& value)> set;
+        /// Writes settings.cfg.
+        std::function<void()> save;
+    };
+    void setSettingsAccess(SettingsAccess access) { settingsAccess_ = std::move(access); }
 
 
     /**
@@ -72,7 +90,9 @@ public:
                    bool prominent = false);
 
 private:
-    UIServices services_;  // Injected service references
+    // The top left of the display's safe area this frame (ui/safe_area.hpp):
+    // the panels are laid out in its size and placed from here.
+    ImVec2 safeOrigin_{0.0f, 0.0f};
 
     struct ServerProfile {
         std::string hostname;
@@ -176,6 +196,9 @@ private:
     void loadLoginInfo();
     static std::string getConfigPath();
     bool loginInfoLoaded = false;
+    /// The account name the installed client saved (drop-in mode), for the
+    /// account field when this client has no saved login of its own.
+    std::string originalAccountName_;
 
     static std::string makeServerKey(const std::string& host, int port);
     /// How one reads in the server list: its name if this client knows one,
@@ -185,6 +208,10 @@ private:
     /// that a first run offers somewhere to actually connect to rather than a
     /// blank address box and a realmlist to go and look up.
     void seedKnownServers();
+    /// Drop-in mode: the account name and realm list the installed client in
+    /// this folder would show (core/original_client_login.hpp). This
+    /// client's own saved login wins; the installed client's fill only what it lacks.
+    void prefillFromOriginalClient(bool haveOwnLogin);
     void selectServerProfile(int index);
     void upsertCurrentServerProfile(bool includePasswordHash);
     [[nodiscard]] std::string currentExpansionId() const;
@@ -202,6 +229,7 @@ private:
     std::future<DecodedBackground> bgDecodeFuture;
     bool bgDecodeStarted = false;
     bool uploadBackgroundImage(const unsigned char* pixels);
+    void destroyBackgroundImage();
     rendering::VkContext* bgVkCtx = nullptr;
     VkImage bgImage = VK_NULL_HANDLE;
     VkDeviceMemory bgMemory = VK_NULL_HANDLE;
@@ -219,74 +247,26 @@ private:
     bool loginMusicVolumeAdjusted_ = false;
     int savedMusicVolume_ = 30;
 
-    // ----- Login-screen graphics settings sheet -----
-    bool settingsOpen_ = false;
-
-    // Local copies of the settings keys we expose in the login popup.
-    // Loaded on first open; saved on Apply.
-    /// The graphics the login screen offers, kept apart from SettingsPanel's
-    /// fields on purpose.
-    ///
-    /// It mirrors eighteen of them, and that mirroring caused four bugs: a
-    /// parallax dropdown offering two entries of a three-entry scale, a preset
-    /// table that had drifted from the panel's in four of ten columns, four
-    /// keys with no clamp and a fifth clamped to a different floor, and a set
-    /// of defaults that disagreed with the schema's. Every one of them is fixed
-    /// by the two sides reading one thing rather than by this struct going
-    /// away: the scale, the preset table, the ranges and the defaults are all
-    /// shared now, and settings_apply_on_load fails if any of them drifts
-    /// again.
-    ///
-    /// What is left is eighteen fields of plain state and a loader that clamps
-    /// them, which is what this screen needs before a SettingsPanel exists to
-    /// hold anything - it runs before the game screen does. Collapsing it means
-    /// reworking the first screen every player sees, for a mirror whose every
-    /// known failure is already held by a check. That is a trade worth
-    /// declining until something here drifts that the checks do not catch.
-    struct LoginGraphicsState {
-        int  preset          = 2;   // 0=Custom 1=Low 2=Medium 3=High 4=Ultra
-        bool shadows         = true;
-        float shadowDistance = 300.0f;
-        float viewDistance   = kDefaultViewDistance;
-        /// How far distance fog takes the sky's colour, 0 to 1. See
-        /// LightingManager::setFogSkyBlend.
-        float fogSkyBlend    = 0.7f;
-        float fogStrength    = 0.4f;
-        bool  sharpStars     = true;
-        int  antiAliasing    = 1;   // 0=Off 1=2x 2=4x 3=8x
-        bool fxaa            = false;
-        bool normalMapping   = true;
-        bool pom             = true;
-        int  pomQuality      = 1;   // 0=Low 1=Medium 2=High
-        int  upscalingMode   = 0;   // 0=Off 1=FSR1 2=FSR3
-        bool waterRefraction = true;
-        int  groundClutter   = kDefaultGroundClutter; // 0-150
-        // Ground cover, so that a preset picked here means what the same
-        // preset means in game. Ultra grows it; the others do not.
-        bool grass           = false;
-        int  grassDensity    = 100; // percent
-        int  grassHeight     = 100; // percent
-        int  grassDistance   = 150; // yards
-        int  brightness      = 50;  // 0-100
-        bool vsync           = true;
-        bool fullscreen      = false;
-    };
-    LoginGraphicsState loginGfx_;
-    bool loginGfxLoaded_ = false;
+    // The last session ended while ray tracing (core/rt_session_marker.hpp):
+    // asked once at the first frame, then a dialog until answered.
+    bool rtMarkerChecked_ = false;
+    bool rtMarkerShown_ = false;
+    uint64_t rtMarkerAvailableMB_ = 0;
+    uint64_t rtMarkerTracingMB_ = 0;
+    void renderRtCrashDialog(float screenW, float screenH);
 
     /// Draws the card and everything on it. Answers the rect it took, so the
     /// caller can hand the pointer over the whole sheet rather than only over
     /// the controls on it.
     void renderCard(auth::AuthHandler& authHandler, float screenW, float screenH);
-    void renderLoginSettingsSheet(float screenW, float screenH);
     /// The paper strip a disconnect is announced on, across the top of the
     /// screen rather than inside the card.
     void renderProminentStatus(float screenW, float screenH);
     /// The login music, which has nothing to do with the controls.
     void updateMusic();
-    void loadLoginGraphicsState();
-    void saveLoginGraphicsState();
-    static void applyPresetToState(LoginGraphicsState& s, int preset);
+    /// Whether the game's settings window is up over the card.
+    [[nodiscard]] bool settingsShown() const { return settingsAccess_.shown && settingsAccess_.shown(); }
+    SettingsAccess settingsAccess_;
 };
 
 }} // namespace wowee::ui

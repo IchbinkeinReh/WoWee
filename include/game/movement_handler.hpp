@@ -1,13 +1,20 @@
 #pragma once
 
+#include "core/app_clock.hpp"
+#include "game/area_trigger_watch.hpp"
 #include "game/world_packets.hpp"
+#include "game/entity.hpp"
 #include "core/coordinates.hpp"
 #include "game/opcode_table.hpp"
+#include "game/vehicle_mover.hpp"
+#include "game/taxi_map.hpp"
+#include "game/teleport_ack_gate.hpp"
 #include "network/packet.hpp"
 #include <glm/glm.hpp>
 #include <chrono>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -30,7 +37,16 @@ public:
 
     // --- Public API (delegated from GameHandler) ---
 
-    void sendMovement(Opcode opcode);
+    /// `trailer`: a uint32 written after the movement block, as
+    /// CMSG_MOVE_SPLINE_DONE's spline id is.
+    void sendMovement(Opcode opcode, std::optional<uint32_t> trailer = std::nullopt);
+    /// The active mover's spline run to its end sends CMSG_MOVE_SPLINE_DONE
+    /// with its spline id, once.
+    void updateMoverSplineDone();
+    /// While the ground under the active mover has not streamed in (its
+    /// movement held), each frame's time goes out as CMSG_MOVE_TIME_SKIPPED and
+    /// is left out of its movement times.
+    void updateMoverTimeSkip(float deltaTime);
     void setPosition(float x, float y, float z);
     void setOrientation(float orientation);
     void setMovementPitch(float radians) { movementInfo.pitch = radians; }
@@ -38,27 +54,111 @@ public:
 
     // Follow target (moved from GameHandler)
     void followTarget();
+    // The same, for a unit that is not the current target - which is what a
+    // typed "/follow Bob" resolves to when Bob is standing somewhere else. The
+    // client hands the resolver's answer straight to the follow state; there is
+    // no "make it the target first" step to borrow.
+    void followGuid(uint64_t guid);
     void cancelFollow();
-    // Per-frame movement toward the followed target's live position, called
-    // from GameHandler::update() alongside the existing followRenderPos_
-    // refresh. A no-op when no follow target is set. Recomputes the target
-    // position fresh every call (from the live entity, not a stored point),
-    // so it doesn't need the long-distance Z-interpolation guard the
-    // headless client's single-shot /movement/goto needs - there's never a
-    // large stale remaining distance to interpolate across.
-    void updateFollowMovement(float deltaTime);
 
     // Area trigger detection
     void loadAreaTriggerDbc();
     void checkAreaTriggers();
 
     // Transport attachment
+    /// Each vehicle's passengers where it carries them (passengerPlace), the
+    /// player too.
+    void carryVehiclePassengers();
+    /// The place on its vehicle a passenger holds, in the world; none for one
+    /// in no vehicle, or whose place in it is not known.
+    [[nodiscard]] std::optional<glm::vec3> seatPlace(uint64_t guid) const;
+    /// The place a create block gives the player on its vehicle.
+    void noteSeatOffset(uint64_t guid, uint64_t vehicle, const glm::vec3& wireOffset);
     void setTransportAttachment(uint64_t childGuid, ObjectType type, uint64_t transportGuid,
                                 const glm::vec3& localOffset, bool hasLocalOrientation,
                                 float localOrientation,
                                 bool offsetNeedsTransportResolution = false);
     void clearTransportAttachment(uint64_t childGuid);
     void updateAttachedTransportChildren(float deltaTime);
+
+    // --- The active mover ---
+    /// The unit the client moves and names in its movement packets: the
+    /// player, a unit the server gave it control of - a vehicle it drives, a
+    /// unit it possesses - or none (0). movementInfo is that unit's movement.
+    [[nodiscard]] uint64_t activeMover() const;
+    /// +0xa30 0x1000 of a unit but the player: set when a control update takes
+    /// control of it while its UNIT_FIELD_CHARMEDBY names a unit, cleared by
+    /// any change of that field. Such a unit is named like the player.
+    [[nodiscard]] bool namedLikePlayer(uint64_t guid) const { return namedLikePlayer_.count(guid) != 0; }
+    /// The unit's UNIT_FIELD_CHARMEDBY changed.
+    void onCharmedByChanged(uint64_t guid) { namedLikePlayer_.erase(guid); }
+    /// The unit the camera looks through (the camera's +0x88): the farsight
+    /// object in view, else the player.
+    [[nodiscard]] uint64_t cameraTarget() const;
+    /// Whether CMSG_FAR_SIGHT has said the player looks through its far
+    /// sight object (+0x1858 0x1).
+    [[nodiscard]] bool farSightAnnounced() const { return farSightAnnounced_; }
+    /// Whether a unit's move spline from its monster move still runs (+0xbc).
+    [[nodiscard]] bool onMoveSpline(uint64_t guid);
+    /// The spline in a unit's create or movement block, or none: the one it was
+    /// on goes either way. `queuedMs`: how long ago the block was read.
+    void takeBlockSpline(const UpdateBlock& block, const std::shared_ptr<Entity>& entity, uint32_t queuedMs);
+    /// The flags of a unit's move spline while it still runs.
+    [[nodiscard]] std::optional<uint32_t> moveSplineFlags(uint64_t guid);
+    /// The flags of the unit's move spline as the client keeps it (+0xbc),
+    /// with 0x400 once it has run out; none when it has no spline kept.
+    [[nodiscard]] std::optional<uint32_t> keptMoveSplineFlags(uint64_t guid) const;
+    /// The player again, and no other unit controlled.
+    void resetActiveMover();
+    /// As the active player's object is made (each world load): control back,
+    /// the player the mover again and CMSG_SET_ACTIVE_MOVER - unless the
+    /// world-entry handler has just said so for this load (T409).
+    void onActivePlayerMade();
+    /// handleLoginVerifyWorld sent CMSG_SET_ACTIVE_MOVER for the load.
+    void noteMoverAnnounced() { moverAnnouncedForLoad_ = true; }
+    /// The old mover's movement stopped - the player's said with
+    /// CMSG_MOVE_NOT_ACTIVE_MOVER - then CMSG_SET_ACTIVE_MOVER for the new one,
+    /// whose movement movementInfo takes over.
+    void setActiveMover(uint64_t guid);
+    /// Whether the active mover is a unit the player possesses rather than
+    /// rides (vehicle::moverIsPossessed, decided as it became the mover):
+    /// the player then stays where it stood.
+    [[nodiscard]] bool moverPossessed() const;
+    /// The player's own movement, wherever another unit moves in its stead.
+    [[nodiscard]] const MovementInfo& playerMovement() const;
+    /// Whether the client controls a unit.
+    [[nodiscard]] bool unitHasClientControl(uint64_t guid) const;
+    /// The player's PLAYER_FARSIGHT changed.
+    void onFarsightChanged(uint64_t farsight);
+    /// SMSG_CLEAR_FAR_SIGHT_IMMEDIATE: while looking through far sight,
+    /// PLAYER_FARSIGHT is gone through again.
+    void clearFarSightImmediate();
+    /// A unit came into view: a control update that waited for it is applied,
+    /// and the farsight object looked through once it is there.
+    void onUnitCreated(uint64_t guid);
+    /// The active mover's speeds: the player's, or the unit's own.
+    [[nodiscard]] MovementSpeeds moverSpeeds() const;
+    /// The mover's pitch asked to `pitch`: at once and sent as
+    /// MSG_MOVE_SET_PITCH, or - movement flags2 0x10 - over time at its pitch
+    /// rate.
+    void requestMoverPitch(float pitch);
+    /// The mover's pitch set at once, held in its vehicle row's limits (Flags
+    /// 0x40), and sent (MSG_MOVE_SET_PITCH).
+    void setMoverPitchNow(float pitch);
+    /// The aim keys (VehicleAimUp/DownStart/Stop): the mover pitches up or down
+    /// at its pitch rate while one is held.
+    void setAimKey(bool up, bool held);
+    /// The driven vehicle's own requests, its movement stopped first (move
+    /// events 0x37 and 0x34): CMSG_CHANGE_SEATS_ON_CONTROLLED_ VEHICLE and
+    /// CMSG_DISMISS_CONTROLLED_VEHICLE.
+    void sendChangeSeatsOnControlledVehicle(uint64_t vehicleGuid, uint8_t seat);
+    void sendDismissControlledVehicle();
+    /// What VehicleAimIncrement steps from: the pitch a pitch over time is on
+    /// its way to, else the mover's.
+    [[nodiscard]] float aimBasePitch() const { return pitchingToTarget_ ? pitchTarget_ : movementInfo.pitch; }
+    /// Each frame: the mover's pitch over time, and a full-speed pitcher's held
+    /// start sent after 100 ms. True where the pitch moved.
+    bool updateMoverPitch(float deltaTime);
 
     // Movement info accessors
     [[nodiscard]] const MovementInfo& getMovementInfo() const { return movementInfo; }
@@ -81,6 +181,13 @@ public:
                                    float swim, float swimBack, float flight,
                                    float flightBack, float turn, float pitch);
 
+    /// The player's collision height as the server last gave it
+    /// (SMSG_MOVE_SET_COLLISION_HGT: mounted, or off its mount again); none
+    /// since the player's object was made, when it is its model's, or its
+    /// mount's where it was made mounted.
+    [[nodiscard]] std::optional<float> collisionHeightGiven() const { return collisionHeightGiven_; }
+    void forgetCollisionHeight() { collisionHeightGiven_.reset(); }
+
     // Movement flag queries
     [[nodiscard]] bool isPlayerRooted() const { return movementInfo.isPlayerRooted(); }
     [[nodiscard]] bool isGravityDisabled() const { return movementInfo.isGravityDisabled(); }
@@ -101,7 +208,7 @@ public:
     /// after the request, and taking that at face value re-mounts them.
     [[nodiscard]] bool isDismountPending() const { return dismountGraceRemaining_ > 0.0f; }
     void clearDismountPending() { dismountGraceRemaining_ = 0.0f; }
-    [[nodiscard]] bool isTaxiMountActive() const { return taxiMountActive_; }
+    [[nodiscard]] bool isTaxiMountActive() const { return taxiMountActive_ || onTaxiFlight_; }
     [[nodiscard]] bool isTaxiActivationPending() const { return taxiActivatePending_; }
     void forceClearTaxiAndMovementState();
     [[nodiscard]] const std::string& getTaxiDestName() const { return taxiDestName_; }
@@ -141,6 +248,11 @@ public:
         taxiNodes_.clear();
         taxiPathEdges_.clear();
         taxiPathNodes_.clear();
+        taxiBounds_.clear();
+        taxiMapExpansion_.clear();
+        worldMapTransforms_.clear();
+        taxiMap_ = {};
+        taxiRoutes_.clear();
         taxiDbcLoaded_ = false;
     }
     // WotLK 3.3.5a TaxiNodes.dbc has 384 entries; the known-taxi bitmask
@@ -152,7 +264,11 @@ public:
         return (knownTaxiMask_[idx / 32] & (1u << (idx % 32))) != 0;
     }
     [[nodiscard]] uint32_t getTaxiCostTo(uint32_t destNodeId) const;
-    /// True when the taxi cost map has a route from the current node to dest.
+    /// The flight map's nodes, in the order the bindings count them.
+    [[nodiscard]] const TaxiMap& getTaxiMap() const { return taxiMap_; }
+    /// Where a node is on the flight map as the end of a leg.
+    [[nodiscard]] std::pair<float, float> taxiLegPosition(uint32_t nodeId) const;
+    /// True when there is a flight from the current node to dest.
     [[nodiscard]] bool hasTaxiRouteTo(uint32_t destNodeId) const;
     /// Node-id hop chain current → dest (inclusive); empty if unreachable.
     [[nodiscard]] std::vector<uint32_t> getTaxiRouteTo(uint32_t destNodeId) const;
@@ -162,6 +278,14 @@ public:
     }
 
     void updateClientTaxi(float deltaTime);
+    /// Off any flight and off any route of one, as a login or another map
+    /// finds the player; the server says again when it has them fly.
+    void forgetTaxi();
+    /// The splines of a world left: their clock and their units are gone.
+    void forgetMoveSplines() { moveSplines_.clear(); }
+    /// Where the server put the player, canonical: what the next packet with a
+    /// place in it is measured by (noteOutgoingPlace).
+    void noteServerPlace(const glm::vec3& canonical) { knownPlace_ = canonical; }
     // Ends the active client-simulated taxi flight. See the definition in
     // movement_handler.cpp for what snapToFinalWaypoint means - callers outside
     // MovementHandler (SMSG_DISMOUNT / UNIT_FIELD_MOUNTDISPLAYID handlers reacting
@@ -176,11 +300,31 @@ public:
     // its final waypoint. Only treat those signals as authoritative near arrival.
     [[nodiscard]] bool isNearTaxiDestination(float maxDistance = 24.0f) const;
     uint32_t nextMovementTimestampMs();
+    /// The movement clock as it reads now, for what only looks at it: never
+    /// moved on past the real time (nextMovementTimestampMs gives each packet
+    /// its own millisecond, and asked every frame it ran ahead).
+    [[nodiscard]] uint32_t movementClockMs() const;
+    /// A fall that starts without a jump: the ground gone from under the
+    /// player's feet. FALLING is set, the fall time (+0x80) counts from \p
+    /// sinceMs ago, and the jump block carries no upward speed (+0xb8 = 0), the
+    /// direction and speed it was moving with. No packet of its own: the next
+    /// one out - a heartbeat while it falls, the landing - carries it. Nothing
+    /// while a fall is already on.
+    void startFall(uint32_t sinceMs);
+    /// The fall gone far, carried by the next packet.
+    void setFallingFar();
+    /// A fall's step landed the mover, having fallen \p droppedYards from its
+    /// highest point. FALLING goes with it; MSG_MOVE_FALL_LAND goes out where
+    /// the server was told of the fall or the drop was one. Nothing without a
+    /// fall on.
+    void landFall(float droppedYards);
+    /// The fall over with nothing said: too short to tell of, held back, or
+    /// the mover carried off by something else.
+    void endFallUnsaid();
     void sanitizeMovementForTaxi();
 
-    // Heartbeat / movement timing (for GameHandler::update())
-    float& timeSinceLastMoveHeartbeatRef() { return timeSinceLastMoveHeartbeat_; }
-    [[nodiscard]] float getMoveHeartbeatInterval() const { return moveHeartbeatInterval_; }
+    /// The mover's heartbeat where one is due.
+    void updateHeartbeat();
     [[nodiscard]] bool isServerMovementAllowed() const { return serverMovementAllowed_; }
     /// Whether the player is in the air on a flying mount, as the movement
     /// code worked it out - which sets and clears FLYING, the flag the server
@@ -200,9 +344,12 @@ public:
     uint32_t& monsterMovePacketsDroppedThisTickRef() { return monsterMovePacketsDroppedThisTick_; }
 
     // Movement clock / fall state setters (formerly accessed via friend)
-    void resetMovementClock() { movementClockStart_ = std::chrono::steady_clock::now(); lastMovementTimestampMs_ = 0; }
-    void setFalling(bool falling) { isFalling_ = falling; }
-    void setFallStartMs(uint32_t ms) { fallStartMs_ = ms; }
+    void resetMovementClock() { movementClockStart_ = core::steadyNow(); lastMovementTimestampMs_ = 0; }
+    void forgetFall() {
+        isFalling_ = false;
+        fallStartMs_ = 0;
+        fallSaid_ = false;
+    }
 
     // Taxi state references for GameHandler update/processing
     bool& onTaxiFlightRef() { return onTaxiFlight_; }
@@ -224,33 +371,133 @@ public:
     // Other-player movement timing (for cleanup on despawn etc.)
     std::unordered_map<uint64_t, uint32_t>& otherPlayerMoveTimeMsRef() { return otherPlayerMoveTimeMs_; }
     std::unordered_map<uint64_t, float>& otherPlayerSmoothedIntervalMsRef() { return otherPlayerSmoothedIntervalMs_; }
+    /// A unit that left the world: its last movement time and smoothed
+    /// packet interval go with it (both are filled for every moving unit).
+    void forgetMover(uint64_t guid) {
+        otherPlayerMoveTimeMs_.erase(guid);
+        otherPlayerSmoothedIntervalMs_.erase(guid);
+    }
 
     // Methods also called from GameHandler's registerOpcodeHandlers
+    void splineMoveFlags(uint64_t guid, Opcode opcode, uint32_t set, uint32_t mask);
     void handleCompressedMoves(network::Packet& packet);
     void handleForceMoveFlagChange(network::Packet& packet, const char* name, Opcode ackOpcode, uint32_t flag, bool set);
     void handleMoveSetCollisionHeight(network::Packet& packet);
     void applyTaxiMountForCurrentNode();
+    /// Plays out a monster move held for a vehicle's animation.
+    void releaseHeldVehicleMove(uint64_t mover);
+    /// A move of the unit's is held for its vehicle's animation (its passenger
+    /// component's +0x10 0x200).
+    [[nodiscard]] bool vehicleMoveHeld(uint64_t unit) const { return heldVehicleMoves_.count(unit) != 0; }
+
+    /// A movement packet for the mover, in server coordinates.
+    [[nodiscard]] MovementInfo moverWireInfo();
+    /// The flags as the wire has them: 0x80000000 never goes, and
+    /// SPLINE_ENABLED (0x8000000) goes while a spline the client has not yet
+    /// marked over (0x400) carries the unit.
+    void splineFlagToWire(MovementInfo& wire, uint64_t guid) const;
+
+    /// MSG_MOVE_TELEPORT_ACK goes out once the place teleported to is in
+    /// (TeleportAckGate): the world-entry callback holds it when it queues
+    /// the area load, and the loader lets it go when the load is done.
+    void holdTeleportAck() { teleportAck_.hold(); }
+    /// Sends the held acknowledgement, if any. Returns whether one went.
+    bool releaseTeleportAck();
+    [[nodiscard]] bool hasPendingTeleportAck() const { return teleportAck_.pending(); }
+    /// A new session's world: a teleport of the last one is not answered.
+    void dropTeleportAck() {
+        teleportAck_.drop();
+        worldportAck_.drop();
+    }
+    /// MSG_MOVE_WORLDPORT_ACK goes out once the new world is in: held and let go
+    /// as the teleport's.
+    void holdWorldportAck() { worldportAck_.hold(); }
+    bool releaseWorldportAck();
 
 private:
+    TeleportAckGate teleportAck_;
+    TeleportAckGate worldportAck_;
+    /// The place in a vehicle each passenger was moved to, as the wire has it.
+    struct SeatOffset {
+        uint64_t vehicle = 0;
+        glm::vec3 offset{0.0f};
+    };
+    std::unordered_map<uint64_t, SeatOffset> seatOffsets_;
+    /// A server's move ends the fall the mover is in.
+    void endFallForServerMove(uint64_t guid, bool hasPath);
+    void sendWorldportAck();
+    void sendTeleportAck(const TeleportAckGate::Ack& pending);
+
+    /// A monster move held for a vehicle's enter or exit animation, kept as it
+    /// came and run again as it is let go.
+    struct HeldVehicleMove {
+        uint16_t opcode = 0;
+        std::vector<uint8_t> data;
+        bool transportForm = false;
+    };
+    std::unordered_map<uint64_t, HeldVehicleMove> heldVehicleMoves_;
+    bool replayingVehicleMove_ = false;
+    /// A move for a unit with one held lets that one go first; then this one is
+    /// held where the vehicle's animation asks.
+    bool holdForVehicle(const network::Packet& packet, uint64_t mover, uint64_t transport, uint8_t seat,
+                        bool transportForm);
     // --- Packet handlers ---
     void handleMonsterMove(network::Packet& packet);
     void handleMonsterMoveTransport(network::Packet& packet);
     void handleOtherPlayerMovement(network::Packet& packet);
     void handleMoveSetSpeed(network::Packet& packet);
     void handleForceRunSpeedChange(network::Packet& packet);
-    network::Packet buildForceAck(Opcode ackOpcode, uint32_t counter);
-    void handleForceSpeedChange(network::Packet& packet, const char* name, Opcode ackOpcode, float* speedStorage);
+    /// `guid` 0 is the player.
+    network::Packet buildForceAck(Opcode ackOpcode, uint32_t counter, uint64_t guid = 0);
+    void handleForceSpeedChange(network::Packet& packet, const char* name, Opcode ackOpcode, float* speedStorage,
+                                float MovementSpeeds::* unitMember);
+    /// The movement a forced change of `guid` lands on: the mover's, or the
+    /// player's held one while another unit moves; none for another unit.
+    [[nodiscard]] MovementInfo* movementFor(uint64_t guid);
+    /// Its movement as it goes out now: while a spline carries the unit, at
+    /// the place the spline has it at this moment.
+    [[nodiscard]] MovementInfo movementNow(uint64_t guid) const;
     void handleForceMoveRootState(network::Packet& packet, bool rooted);
     void handleMoveKnockBack(network::Packet& packet);
+    /// An event of the player's own movement, handed to its animation.
+    void moverEvent(Opcode op, uint32_t flagsBefore, bool launchedBefore);
     void handleTeleportAck(network::Packet& packet);
+    void handleTransferPending(network::Packet& packet);
     void handleNewWorld(network::Packet& packet);
     void handleShowTaxiNodes(network::Packet& packet);
     void handleClientControlUpdate(network::Packet& packet);
+    /// For a unit in view.
+    void applyControlUpdate(uint64_t guid, bool allow);
+    [[nodiscard]] uint64_t playerFarsight() const;
+    /// A unit's move spline from its monster move, and whether it still runs:
+    /// not let go (+0x20 0x400) nor run out. How a transport's axes - the
+    /// wire's - lie in the world now; none where it is not there.
+    [[nodiscard]] std::optional<glm::mat4> transportFrame(uint64_t transportGuid) const;
+    void noteMoveSpline(uint64_t guid, bool hasPath, uint32_t splineFlags, uint32_t durationMs,
+                        uint32_t splineId = 0);
+    /// The movement of `guid` as the client keeps it: movementInfo for the
+    /// mover, the player's held one while another unit moves.
+    [[nodiscard]] const MovementInfo& movementOf(uint64_t guid) const;
+    /// A passenger's offset on `transportGuid` as the wire carries it - the
+    /// inverse of how it came in (TransportManager::serverToTransportLocal).
+    [[nodiscard]] glm::vec3 transportOffsetToWire(uint64_t transportGuid, const glm::vec3& localOffset) const;
+    /// A vehicle passenger's movement as the wire has it carries its vehicle as
+    /// its transport: ONTRANSPORT, the vehicle, its seat, its place in the
+    /// vehicle and its facing there. For the seat a player controls that itself
+    /// rides a vehicle, and for the player sitting in it (T680).
+    void passengerTransportToWire(MovementInfo& wire, uint64_t guid) const;
+    /// Where a passenger sits in its vehicle, as the wire has it: the
+    /// server's move into the seat, else its create block's; none known, 0.
+    [[nodiscard]] glm::vec3 seatWireOffset(uint64_t guid, uint64_t vehicleGuid) const;
+    /// A passenger's facing on `transportGuid` as the wire carries it, for a
+    /// canonical world yaw (transport_local::localFacing); `kept` where the
+    /// transport is not one the manager runs, such as a vehicle.
+    [[nodiscard]] float transportFacingToWire(uint64_t transportGuid, float canonicalYaw, float kept) const;
     void handleActivateTaxiReply(network::Packet& packet);
     void loadTaxiDbc();
 
     // --- Private helpers ---
-    void buildTaxiCostMap();
+    void buildTaxiMap();
     void startClientTaxiPath(const std::vector<uint32_t>& pathNodes);
     // Evaluates the same uniform Catmull-Rom curve used to render/pace taxi
     // flight motion, shared between the per-segment arc-length precomputation
@@ -261,6 +508,21 @@ private:
     // to the path start and sets taxiClientActive_. Only called once
     // SMSG_ACTIVATETAXIREPLY confirms success - see activateTaxi()'s comment.
     void beginTaxiFlightMotion();
+    /// A 3.3.5 flight is the server's: UNIT_FLAG_TAXI_FLIGHT says the player is
+    /// on one, and the splines of SMSG_MONSTER_MOVE carry them along it, each
+    /// reported with CMSG_MOVE_SPLINE_DONE as it ends. A flight to another map
+    /// is two of them: the server moves the player over on the first one's
+    /// report. The route in the tables is never flown.
+    void updateServerTaxi(float deltaTime);
+    void endServerTaxi();
+    /// Whether the unit a forced change names is there to take it and answer
+    /// it. The handler of all of them, looks it up and has nothing to do with
+    /// one that is not: no answer goes out.
+    [[nodiscard]] bool unitForForcedChange(uint64_t guid, const char* name);
+    /// Says so in the log when a place about to be told the server is nowhere
+    /// near the last one it or we named.
+    void noteOutgoingPlace(uint16_t wireOp, const MovementInfo& canonical);
+    [[nodiscard]] bool playerTaxiFlag() const;
     bool restoreWorldTransferFallbackIfNearOrigin(const char* context);
 
     GameHandler& owner_;
@@ -268,27 +530,34 @@ private:
     // --- Movement state ---
     // Reference to GameHandler's movementInfo to avoid desync
     MovementInfo& movementInfo;
-    std::chrono::steady_clock::time_point movementClockStart_ = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point movementClockStart_ = core::steadyNow();
+    float timeSkipCarryMs_ = 0.0f;  ///< a frame's part of a millisecond, carried
     uint32_t lastMovementTimestampMs_ = 0;
+    bool moverAnnouncedForLoad_ = false;
     bool serverMovementAllowed_ = true;
     uint32_t monsterMovePacketsThisTick_ = 0;
     uint32_t monsterMovePacketsDroppedThisTick_ = 0;
 
     // Fall/jump tracking
+    /// The fall's timer stopped: how long it ran, none where it did not.
+    std::optional<uint32_t> endFallTimer();
+    /// The fall time from here, and the fall's jump block.
+    void fallBegan(uint32_t startMs);
     bool isFalling_ = false;
     uint32_t fallStartMs_ = 0;
+    /// The last packet that went out off a transport told of a fall.
+    bool fallSaid_ = false;
+    std::optional<float> collisionHeightGiven_;
 
     // Heartbeat timing
     int heartbeatLogCount_ = 0;  // periodic position audit counter
     uint32_t lastAreaTriggerId_ = 0;
-    uint32_t postTransferReturnAreaTriggerId_ = 0;
-    // Previous checkAreaTriggers() sample for swept-path testing (canonical
-    // coords). Mounted speed covers ~3 yd per 0.25s check, enough to straddle
-    // small portal boxes when only the instantaneous position is tested.
-    glm::vec3 lastAreaTriggerCheckPos_{0.0f};
-    uint32_t lastAreaTriggerCheckMapId_ = 0xFFFFFFFFu;
-    bool lastAreaTriggerCheckValid_ = false;
-    bool postTransferReturnAreaTriggerSawNear_ = false;
+    AreaTriggerWatch areaTriggerWatch_;
+    // The last SMSG_TRANSFER_PENDING named a transport: the player goes to
+    // the next map on it, and SMSG_NEW_WORLD carries their place on its deck.
+    bool transferPendingOnTransport_ = false;
+    uint32_t transferPendingTransportEntry_ = 0;
+    uint32_t transferPendingTransportMapId_ = 0;
     bool pendingAreaTriggerDestinationValid_ = false;
     uint32_t pendingAreaTriggerDestinationMapId_ = 0;
     glm::vec3 pendingAreaTriggerDestinationServerPos_{0.0f};
@@ -298,19 +567,11 @@ private:
     uint32_t worldTransferFallbackTriggerId_ = 0;
     glm::vec3 worldTransferFallbackCanonicalPos_{0.0f};
     float worldTransferFallbackCanonicalO_ = 0.0f;
-    float timeSinceLastMoveHeartbeat_ = 0.0f;
     // Seconds left in which a stale non-zero mount field is not to be believed.
     // Bounded so a dismount the server refuses recovers on its own rather than
     // leaving the player permanently unable to look mounted.
     float dismountGraceRemaining_ = 0.0f;
-    float moveHeartbeatInterval_ = 0.5f;
-    uint32_t lastHeartbeatSendTimeMs_ = 0;
-    float lastHeartbeatX_ = 0.0f;
-    float lastHeartbeatY_ = 0.0f;
-    float lastHeartbeatZ_ = 0.0f;
-    uint32_t lastHeartbeatFlags_ = 0;
-    uint64_t lastHeartbeatTransportGuid_ = 0;
-    uint32_t lastNonHeartbeatMoveSendTimeMs_ = 0;
+    uint32_t lastMoveSendMs_ = 0;  ///< the last movement packet of any kind
     glm::vec3 lastSentPos_{0.0f};
     bool hasSentMovement_ = false;
     /// Why movement is being held back from the server, said once per stretch
@@ -343,9 +604,15 @@ private:
     bool taxiWindowOpen_ = false;
     ShowTaxiNodesData currentTaxiData_;
     uint64_t taxiNpcGuid_ = 0;
-    /// Triggers already reported as a near miss, so the log says it once.
-    std::set<uint32_t> nearMissLogged_;
     bool onTaxiFlight_ = false;
+    /// The flight's UNIT_FLAG_TAXI_FLIGHT has been there (updateServerTaxi);
+    /// until then the accepted request stands for it, for so long.
+    bool taxiFlagSeen_ = false;
+    std::optional<glm::vec3> knownPlace_;
+    /// The player was aboard a transport or on a flight when knownPlace_ was
+    /// noted, or flew since: the next place sent is not measured by it.
+    bool knownPlaceCarried_ = false;
+    float taxiFlagWait_ = 0.0f;
     std::string taxiDestName_;
     // Set in activateTaxi(); used by finishClientTaxiFlight() to snap to the
     // destination TaxiNodes.dbc entry's own registered position rather than
@@ -388,11 +655,52 @@ private:
     glm::vec3 taxiRecoverPos_{0.0f};
     uint32_t knownTaxiMask_[12] = {};
     bool taxiMaskInitialized_ = false;
-    std::unordered_map<uint32_t, uint32_t> taxiCostMap_;
-    // BFS predecessor per node from buildTaxiCostMap; getTaxiRouteTo walks it.
-    std::unordered_map<uint32_t, uint32_t> taxiPrevMap_;
+    TaxiMap taxiMap_;          ///< what the open flight map lists
+    TaxiRoutes taxiRoutes_;    ///< and the flights over it
+    std::unordered_map<uint32_t, TaxiMapBounds> taxiBounds_;       ///< WorldMapContinent, by map
+    std::unordered_map<uint32_t, uint32_t> taxiMapExpansion_;      ///< Map.dbc's ExpansionID
+    std::vector<WorldMapTransform> worldMapTransforms_;
 
-    bool followMoveMoving_ = false;  // whether MSG_MOVE_START_FORWARD has been sent for the current follow
+    // --- The active mover ---
+    std::optional<uint64_t> activeMover_;  ///< None set: the player
+    uint64_t moverInfoOwner_ = 0;          ///< whose movement movementInfo is; 0 the player's
+    bool moverPossessed_ = false;          ///< the mover other than the player is possessed, not ridden
+    std::unordered_map<uint64_t, vehicle::MoveSpline> moveSplines_;
+        MovementInfo heldPlayerMovement_;      ///< the player's while another unit moves
+    std::unordered_map<uint64_t, bool> unitControl_;  ///< +0xa30 0x400 of units but the player
+    std::unordered_set<uint64_t> namedLikePlayer_;  ///< +0xa30 0x1000
+    /// A control update for a unit not in view, kept for its create.
+    std::optional<std::pair<uint64_t, bool>> pendingControl_;
+    bool farSightAnnounced_ = false;       ///< the player's +0x1858 0x1
+    // The mover's pitch over time (event 0x36 -> 0x33) and the aim keys.
+    bool pitchingToTarget_ = false;
+    uint32_t pitchStopMs_ = 0;
+    float pitchTarget_ = 0.0f;
+    int aimKeys_ = 0;                      ///< 1 up (0x400), 2 down (0x800)
+    bool aimKeyPitching_ = false;          ///< the input control's 0x80000
+    // A full-speed pitcher's (flags2 0x10) held START_PITCH (+0x954, +0x94c)
+    // and whether one went out since (+0xa30 0x8000000).
+    std::optional<Opcode> heldPitchStart_;
+    uint32_t heldPitchStartMs_ = 0;
+    bool pitchStartSent_ = false;
+    // A full-speed turner's (flags2 0x8) held START_TURN (+0x950, +0x948)
+    // and whether one went out since (+0xa30 0x4000000).
+    std::optional<Opcode> heldTurnStart_;
+    uint32_t heldTurnStartMs_ = 0;
+    bool turnStartSent_ = false;
+    bool flushingPitchStart_ = false;
+    /// The held START_TURN and START_PITCH out, in that order.
+    void flushHeldStarts();
+    float lastSentFacing_ = 0.0f;           ///< +0x294
+    float lastSentPitch_ = 0.0f;            ///< +0x295
+    [[nodiscard]] float moverPitchRate() const;
+    void startMoverPitch(bool up);
+    /// The mover's event 0x36: the mover pitches toward
+    /// `pitch` at its pitch rate and stops there (event 0x33).
+    void pitchMoverOverTime(float pitch);
+    void stopMoverPitch();
+    /// The mover's turn, pitch and strafe stopped and said, its run let go.
+    void stopMoverForRequest();
 };
 
 } // namespace game

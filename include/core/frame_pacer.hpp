@@ -23,8 +23,59 @@
 
 namespace wowee::core {
 
+/// A limit of nothing, which is what a player who set none leaves behind: the
+/// client turns a 0 into 0xffffffff before comparing the two limits, so an
+/// unset background cap can never be the stricter of the pair.
+constexpr int kNoCap = 0x7fffffff;
+
+/// A frame held to fewer than this is held for over an eighth of a second,
+/// which the client refuses to do: a limit under nine is lifted to eight, both
+/// when the cvar is written and again where the wait is worked out.
+constexpr int kLowestFrameCap = 8;
+
+/// The cap a frame is held to, out of the two the client keeps - a limit for
+/// when the window is the active one and a usually lower one for when it is
+/// not. Each limit of 0 asks for no cap at all, and the background limit is
+/// only taken where the window is not active *and* its limit is at least as
+/// strict; anything under kLowestFrameCap is lifted to it. 0 comes back for
+/// "hold nothing", which is what FramePacer waits for.
+constexpr int capInEffect(int foregroundLimit, int backgroundLimit, bool windowIsActive) {
+    const int foreground = foregroundLimit > 0 ? foregroundLimit : kNoCap;
+    const int background = backgroundLimit > 0 ? backgroundLimit : kNoCap;
+    const int chosen = !windowIsActive && background <= foreground ? background : foreground;
+    if (chosen == kNoCap) return 0;
+    return chosen < kLowestFrameCap ? kLowestFrameCap : chosen;
+}
+
+/// Whether the window is the active one for the cap: not while the system
+/// has the app in the background, and on a desktop only while it holds the
+/// keyboard. A phone or tablet (mobile) has no other window to give the
+/// keyboard to, and SDL leaves its keyboard focus empty with no text input
+/// open - which held iOS to the background cap of 30 - so there the
+/// foreground alone decides.
+constexpr bool windowIsActive(bool inBackground, bool hasKeyboardFocus, bool mobile) {
+    return !inBackground && (mobile || hasKeyboardFocus);
+}
+
+/// What a FramePacer reads and how it waits: the steady clock, the thread's
+/// sleep and its yield (steadyPacerClock), or a test's own, so that what the
+/// pacer does is checked against a clock the test moves and not against the
+/// load of the machine running it.
+class PacerClock {
+public:
+    virtual ~PacerClock() = default;
+    [[nodiscard]] virtual std::int64_t nowNs() = 0;
+    virtual void sleepNs(std::int64_t ns) = 0;
+    virtual void yield() = 0;
+};
+/// The real one: FramePacer::nowNs, std::this_thread's sleep_for and yield.
+PacerClock& steadyPacerClock();
+
 class FramePacer {
 public:
+    FramePacer() : clock_(&steadyPacerClock()) {}
+    explicit FramePacer(PacerClock& clock) : clock_(&clock) {}
+
     /// Nanoseconds since the last call, from a monotonic clock. The first
     /// call establishes the baseline and returns 0.
     [[nodiscard]] std::int64_t tickNs();
@@ -55,6 +106,7 @@ public:
     [[nodiscard]] static std::int64_t nowNs();
 
 private:
+    PacerClock* clock_;
     std::int64_t lastNs_ = 0;
     bool started_ = false;
     /// The running estimate of how late a sleep returns, which is what the

@@ -27,8 +27,8 @@ WHAT THE CATEGORIES MEAN
       `OptionsFrame_ToggleSubCategories` is assigned from XML while the function
       that exists is `OptionsListButton_ToggleSubCategories`. Both assign nil in
       the real client too. Defining them would diverge from retail, not fix it.
-    - Frames the C client creates. worldmapframe.lua says so in a comment -
-      "PlayerArrowEffectFrame is created in code: CWorldMap::CreatePlayerArrowFrame()".
+    - Frames the C client creates. worldmapframe.lua says so in a comment:
+      PlayerArrowEffectFrame is created in code, not in the XML.
       This client draws its own world map, so those stay absent on purpose.
 
 * **assigned nil at file scope** - `ZonePVPType = nil` in zonetext.lua. Lua

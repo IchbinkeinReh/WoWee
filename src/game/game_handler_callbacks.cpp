@@ -1,18 +1,46 @@
+#include "core/crt_round.hpp"
+#include "core/app_clock.hpp"
+#include "core/platform.hpp"
+#include "game/weapon_icon.hpp"
+#include "game/char_screen_results.hpp"
+#include "game/mail_text.hpp"
+#include "game/ground_target.hpp"
+#include <array>
+#include <string_view>
+#include "game/interface_text.hpp"
+#include "game/spell_rank.hpp"
+#include "game/pet_action.hpp"
+#include "game/unit_combat.hpp"
+#include "game/soft_interact.hpp"
+#include "game/vehicle_mover.hpp"
+#include "game/mover_keys.hpp"
+#include "game/stand_state_rules.hpp"
+#include "game/unit_name_rules.hpp"
+#include "rendering/mount_transition.hpp"
+#include "rendering/animation_controller.hpp"
 #include "game/game_handler.hpp"
+#include "game/mail_template.hpp"
+#include "game/chat_profanity.hpp"
+#include "game/inventory_alerts.hpp"
 #include "game/reputation_standing.hpp"
 #include "addons/lua_api_registrations.hpp"
 #include "game/spell_description_eval.hpp"
-#include "game/gather_spells.hpp"
+#include "game/spell_target_kind.hpp"
+#include "game/spell_visual_choice.hpp"
 #include "game/packed_time.hpp"
 #include "game/inventory_slots.hpp"
 #include "game/game_utils.hpp"
 #include "game/chat_handler.hpp"
+#include "game/chat_language.hpp"
 #include "game/movement_handler.hpp"
 #include "game/combat_handler.hpp"
 #include "game/spell_handler.hpp"
+#include "game/aura_vision.hpp"
 #include "game/inventory_handler.hpp"
 #include "game/social_handler.hpp"
 #include "game/quest_handler.hpp"
+#include "game/npc_interaction.hpp"
+#include "game/pet_action_bar.hpp"
 #include "game/warden_handler.hpp"
 #include "game/warden_crypto.hpp"
 #include "game/warden_memory.hpp"
@@ -28,10 +56,8 @@
 #include "rendering/post_process_pipeline.hpp"
 #include "rendering/spell_visual_system.hpp"
 #include "audio/audio_coordinator.hpp"
-#include "audio/activity_sound_manager.hpp"
 #include "audio/player_voice_manager.hpp"
 #include "audio/combat_sound_manager.hpp"
-#include "audio/spell_sound_manager.hpp"
 #include "audio/ui_sound_manager.hpp"
 #include "pipeline/dbc_layout.hpp"
 #include "network/world_socket.hpp"
@@ -39,10 +65,14 @@
 #include "auth/crypto.hpp"
 #include "core/coordinates.hpp"
 #include "core/application.hpp"
+#include "addons/addon_manager.hpp"
+#include "addons/lua_engine.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/dbc_loader.hpp"
 #include "core/logger.hpp"
 #include "rendering/animation/animation_ids.hpp"
+#include "rendering/animation/animation_data.hpp"
+#include "mcp/gate.hpp"
 #include <glm/gtx/quaternion.hpp>
 #include <algorithm>
 #include <cmath>
@@ -63,8 +93,6 @@
 #include <cstdio>
 #include <climits>
 #include <cstring>
-#include <bit>
-#include <optional>
 #include <limits>
 #include <openssl/sha.h>
 #include <openssl/hmac.h>
@@ -75,264 +103,7 @@ namespace game {
 
 namespace {
 
-std::string lowerCopy(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return value;
-}
 
-bool containsAnyTerm(const std::string& haystack, const char* const* terms, size_t count) {
-    for (size_t i = 0; i < count; ++i) {
-        if (haystack.find(terms[i]) != std::string::npos) return true;
-    }
-    return false;
-}
-
-// GAMEOBJECT_TYPE_FISHINGHOLE. A fishing school is not a container: retail
-// gives it no interact cursor at all, and the only way to take from it is to
-// fish in it. Clicking one here sent CMSG_GAMEOBJ_USE and, while its metadata
-// was still pending, a CMSG_LOOT as well - which the server answers with the
-// hole's loot, harvesting the school in one right-click.
-constexpr uint32_t kGoTypeFishingHole = 25;
-
-// The Lock.dbc row a game object is opened through. Most types keep it in
-// data[0]; doors and buttons in data[1]. The same on every expansion.
-uint32_t gameObjectLockId(const GameObjectQueryResponseData* info) {
-    if (!info || !info->hasData) return 0;
-    switch (info->type) {
-        case 0:  // DOOR
-        case 1:  // BUTTON
-            return info->data[1];
-        case 2:  // QUESTGIVER
-        case 3:  // CHEST
-        case 6:  // TRAP
-        case 10: // GOOBER
-        case 12: // AREADAMAGE
-        case 13: // CAMERA
-        case 24: // FLAGSTAND
-        case 26: // FLAGDROP
-            return info->data[0];
-        default:
-            return 0;
-    }
-}
-
-// How the local player should open a game object, decided from its Lock.dbc row.
-enum class LockOpenMethod {
-    UseDirect,  // CMSG_GAMEOBJ_USE. Opens unlocked/quest containers and, crucially,
-                // key-item chests: the server credits the key (from a bag) and opens
-                // it. keyItemId names the key so the caller can ensure it's in a bag.
-    CastSpell,  // cast a KNOWN player OPEN_LOCK spell at the GO (rogue Pick Lock).
-                // Generic Opening spells the player does not know are rejected by
-                // the server (BAD_TARGETS), so we never fabricate a cast.
-};
-
-struct LockOpenPlan {
-    LockOpenMethod method = LockOpenMethod::UseDirect;
-    uint32_t spellId = 0;
-    uint32_t keyItemId = 0;  // required key item (LOCK_KEY_ITEM), 0 if none
-};
-
-// Decide how to open a game object from its Lock.dbc row. Only a known player
-// OPEN_LOCK spell yields CastSpell; every other case (including key-item locks)
-// is UseDirect, with keyItemId set so the caller can move the key into a bag.
-LockOpenPlan planGameObjectOpen(pipeline::AssetManager* assets,
-                                const GameObjectQueryResponseData* info,
-                                const std::unordered_set<uint32_t>& knownSpells,
-                                uint32_t playerLevel, uint32_t goLevel) {
-    LockOpenPlan plan;
-    const uint32_t lockId = gameObjectLockId(info);
-    if (!assets || lockId == 0) return plan;
-
-    auto lockDbc = assets->loadDBC("Lock.dbc");
-    auto spellDbc = assets->loadDBC("Spell.dbc");
-    // Which columns hold the spell's effects and their misc values, from the
-    // layout. They were 71 and 110, the WotLK positions, behind a demand that
-    // Spell.dbc have 234 fields - which is the WotLK file and nothing else, so
-    // on Classic (173) and TBC (216) this walked away and every locked chest
-    // went to the server as a bare USE. The effect block starts at 61 on
-    // vanilla and 65 on TBC because both carry an EffectBaseDice this one does
-    // not; the misc values are at 106 there rather than 110.
-    const auto* spellL = pipeline::getActiveDBCLayout()
-        ? pipeline::getActiveDBCLayout()->getLayout("Spell") : nullptr;
-    const uint32_t effect0Field = spellL ? spellL->field("Effect0") : 0xFFFFFFFF;
-    const uint32_t misc0Field   = spellL ? spellL->field("EffectMiscValue0") : 0xFFFFFFFF;
-    // The 3.3.5a client (CGGameObject_C::IsLocked) only takes a spell whose
-    // minimum points reach the lock's Skill, or 5 x the object's level when the
-    // lock has none. The player's skill never enters it: Pick Lock's points grow
-    // 5 per level and stand in for it. Only the WotLK layout maps these columns.
-    // Before 3.1 Lockpicking was a trained skill the server added to the
-    // points, so the check would turn away picks those servers accept.
-    const uint32_t base0Field     = spellL ? spellL->field("EffectBasePoints0") : 0xFFFFFFFF;
-    const uint32_t perLevel0Field = spellL ? spellL->field("EffectRealPointsPerLevel0") : 0xFFFFFFFF;
-    const uint32_t maxLevelField  = spellL ? spellL->field("MaxLevel") : 0xFFFFFFFF;
-    const uint32_t baseLevelField = spellL ? spellL->field("BaseLevel") : 0xFFFFFFFF;
-    const uint32_t spellLevelField = spellL ? spellL->field("SpellLevel") : 0xFFFFFFFF;
-    const bool checkPoints =
-        base0Field != 0xFFFFFFFF && perLevel0Field != 0xFFFFFFFF &&
-        maxLevelField != 0xFFFFFFFF && baseLevelField != 0xFFFFFFFF &&
-        spellLevelField != 0xFFFFFFFF &&
-        base0Field + 3 <= spellDbc->getFieldCount() &&
-        perLevel0Field + 3 <= spellDbc->getFieldCount();
-    // basePoints + 1 + perLevel x (caster level, clamped to the spell's level
-    // range, minus SpellLevel); Spell_C_GetMinMaxPoints without modifiers.
-    const auto minPoints = [&](uint32_t spellRow, uint32_t effect) {
-        int32_t level = static_cast<int32_t>(playerLevel);
-        const int32_t maxLevel = spellDbc->getInt32(spellRow, maxLevelField);
-        const int32_t baseLevel = spellDbc->getInt32(spellRow, baseLevelField);
-        if (maxLevel > 0 && level > maxLevel) level = maxLevel;
-        else if (level < baseLevel) level = baseLevel;
-        level -= spellDbc->getInt32(spellRow, spellLevelField);
-        return spellDbc->getInt32(spellRow, base0Field + effect) + 1 +
-               static_cast<int32_t>(spellDbc->getFloat(spellRow, perLevel0Field + effect) *
-                                    static_cast<float>(level));
-    };
-    if (!lockDbc || !spellDbc || !lockDbc->isLoaded() || !spellDbc->isLoaded() ||
-        lockDbc->getFieldCount() < 33 ||
-        effect0Field == 0xFFFFFFFF || misc0Field == 0xFFFFFFFF ||
-        effect0Field + 3 > spellDbc->getFieldCount() ||
-        misc0Field + 3 > spellDbc->getFieldCount()) {
-        return plan; // Can't inspect the lock - let the server adjudicate a USE.
-    }
-
-    for (uint32_t row = 0; row < lockDbc->getRecordCount(); ++row) {
-        if (lockDbc->getUInt32(row, 0) != lockId) continue;
-
-        for (uint32_t slot = 0; slot < 8; ++slot) {
-            // Lock.dbc: Type[8] at cols 1-8, Index[8] at cols 9-16.
-            constexpr uint32_t kLockKeyItem = 1;   // requires a key item
-            constexpr uint32_t kLockKeySkill = 2;  // requires a skill (LockType id)
-            const uint32_t keyType = lockDbc->getUInt32(row, 1 + slot);
-            const uint32_t keyIndex = lockDbc->getUInt32(row, 9 + slot);
-            if (keyIndex == 0) continue;
-            // Skill[8] at cols 17-24.
-            const uint32_t lockSkill = lockDbc->getUInt32(row, 17 + slot);
-            const int32_t requiredPoints = static_cast<int32_t>(lockSkill ? lockSkill : 5 * goLevel);
-
-            if (keyType == kLockKeyItem) {
-                plan.keyItemId = keyIndex; // remember the key so we can locate it
-                continue;
-            }
-            if (keyType != kLockKeySkill) continue;
-
-            // A known player spell whose OPEN_LOCK effect matches this LockType
-            // lets us open it directly (Lockpicking, etc.).
-            for (uint32_t spellRow = 0; spellRow < spellDbc->getRecordCount(); ++spellRow) {
-                const uint32_t spellId = spellDbc->getUInt32(spellRow, 0);
-                if (knownSpells.count(spellId) == 0) continue;
-                for (uint32_t effect = 0; effect < 3; ++effect) {
-                    constexpr uint32_t kSpellEffectOpenLock = 33;
-                    if (spellDbc->getUInt32(spellRow, effect0Field + effect) == kSpellEffectOpenLock &&
-                        spellDbc->getUInt32(spellRow, misc0Field + effect) == keyIndex) {
-                        if (checkPoints && minPoints(spellRow, effect) < requiredPoints) {
-                            LOG_INFO("GO open-lock spell ", spellId, " too weak: points ",
-                                     minPoints(spellRow, effect), " < ", requiredPoints,
-                                     " (lockId=", lockId, ")");
-                            continue;
-                        }
-                        plan.method = LockOpenMethod::CastSpell;
-                        plan.spellId = spellId;
-                        return plan;
-                    }
-                }
-            }
-        }
-        break;
-    }
-    return plan;
-}
-
-
-// Whether a point is close enough to use a game object, as the 3.3.5a client's
-// CGGameObject_C_TypeBase::CheckRange (0x0070FA70) decides it: the display's
-// GeoBox, scaled, grown by the reach on every side and tested in the object's
-// own frame, so a big object is usable from anywhere along its length and a
-// small one only from close by. The reach is 5 yards, or the open spell's range
-// when one opens it; every OPEN_LOCK and gather spell in Spell.dbc has the
-// 5-yard Combat Range, so the two agree. Fishing nodes reach 100 and spell
-// focuses test a sphere. The client uses the door's animation bounds for type
-// 0; the display box stands in for them, as it does on the server. nullopt
-// when the layout has no box (only WotLK's maps one) or the display has no row.
-std::optional<bool> withinGameObjectReach(pipeline::AssetManager* assets,
-                                          const GameObjectQueryResponseData* info,
-                                          const Entity& go, const glm::vec3& point) {
-    if (!assets || !info) return std::nullopt;
-    constexpr uint32_t kGoTypeSpellFocus = 8;
-    constexpr uint32_t kGoTypeFishingNode = 17;
-    const float reach = info->type == kGoTypeFishingNode ? 100.0f : 5.0f;
-    const glm::vec3 offset = point - glm::vec3(go.getX(), go.getY(), go.getZ());
-    if (info->type == kGoTypeSpellFocus) return glm::length(offset) <= reach;
-
-    const auto* layout = pipeline::getActiveDBCLayout()
-        ? pipeline::getActiveDBCLayout()->getLayout("GameObjectDisplayInfo") : nullptr;
-    const uint32_t minField = layout ? layout->field("GeoBoxMinX") : 0xFFFFFFFF;
-    const uint32_t maxField = layout ? layout->field("GeoBoxMaxX") : 0xFFFFFFFF;
-    if (minField == 0xFFFFFFFF || maxField == 0xFFFFFFFF) return std::nullopt;
-    auto displayDbc = assets->loadDBC("GameObjectDisplayInfo.dbc");
-    if (!displayDbc || !displayDbc->isLoaded() ||
-        minField + 3 > displayDbc->getFieldCount() ||
-        maxField + 3 > displayDbc->getFieldCount()) {
-        return std::nullopt;
-    }
-    const int32_t row = displayDbc->findRecordById(info->displayId);
-    if (row < 0) return std::nullopt;
-
-    float scale = 1.0f;
-    const uint16_t scaleField = fieldIndex(UF::OBJECT_FIELD_SCALE_X);
-    if (scaleField != 0xFFFF && go.getField(scaleField) != 0) {
-        scale = std::bit_cast<float>(go.getField(scaleField));
-        if (scale <= 0.01f || scale > 100.0f) scale = 1.0f;
-    }
-    // Into the model's frame: +X along its facing, +Y to its left. Canonical
-    // yaw c faces (cos c, -sin c) in (north, west).
-    const float c = go.getOrientation();
-    const glm::vec3 local(offset.x * std::cos(c) - offset.y * std::sin(c),
-                          offset.x * std::sin(c) + offset.y * std::cos(c),
-                          offset.z);
-    for (int axis = 0; axis < 3; ++axis) {
-        const float lo = displayDbc->getFloat(static_cast<uint32_t>(row), minField + axis) * scale - reach;
-        const float hi = displayDbc->getFloat(static_cast<uint32_t>(row), maxField + axis) * scale + reach;
-        if (!(local[axis] > lo && local[axis] < hi)) return false;
-    }
-    return true;
-}
-
-uint32_t gatherSpellForGameObject(const GameObjectQueryResponseData* info, const std::string& name) {
-    if (info && info->type != 3) return 0; // GAMEOBJECT_TYPE_CHEST
-
-    const std::string lower = lowerCopy(name);
-    static constexpr const char* kMiningTerms[] = {
-        "vein", "deposit", "mineral"
-    };
-    static constexpr const char* kHerbTerms[] = {
-        "peacebloom", "silverleaf", "earthroot", "mageroyal", "briarthorn",
-        "stranglekelp", "bruiseweed", "steelbloom", "grave moss", "kingsblood",
-        "liferoot", "fadeleaf", "goldthorn", "khadgar", "wintersbite",
-        "firebloom", "purple lotus", "arthas", "sungrass", "blindweed",
-        "ghost mushroom", "gromsblood", "dreamfoil", "silversage",
-        "plaguebloom", "icecap", "black lotus", "felweed", "dreaming glory",
-        "terocone", "ragveil", "ancient lichen", "netherbloom",
-        "nightmare vine", "mana thistle"
-    };
-
-    if (containsAnyTerm(lower, kMiningTerms, sizeof(kMiningTerms) / sizeof(kMiningTerms[0]))) return kMiningBaseSpellId;
-    if (containsAnyTerm(lower, kHerbTerms, sizeof(kHerbTerms) / sizeof(kHerbTerms[0]))) return kHerbBaseSpellId;
-    return 0;
-}
-
-uint32_t knownGatherRank(const SpellHandler* spellHandler, uint32_t baseSpellId) {
-    if (!spellHandler) return 0;
-
-    size_t count = 0;
-    const uint32_t* ranks = gatherRanksForBase(baseSpellId, count);
-    if (!ranks) return 0;
-
-    for (size_t i = count; i > 0; --i) {
-        const uint32_t spellId = ranks[i - 1];
-        if (spellHandler->hasKnownSpell(spellId)) return spellId;
-    }
-    return 0;
-}
 
 } // end anonymous namespace
 
@@ -360,6 +131,51 @@ void GameHandler::handleAuthChallenge(network::Packet& packet) {
     sendAuthSession();
 }
 
+void GameHandler::handleAddonInfo(network::Packet& packet) {
+    // For each addon CMSG_AUTH_SESSION named, in that order, its state - 0
+    // banned, 2 secure-capable - whether a key and a revision follow, and
+    // whether a url does; then the server's ban list, each entry the MD5 of an
+    // addon's name and version and whether it is banned.
+    addonVerdicts_.clear();
+    for (const auto& sent : sentAuthAddons_) {
+        if (!packet.hasRemaining(2)) break;
+        AddonVerdict v;
+        const uint8_t state = packet.readUInt8();
+        const uint8_t hasKeyInfo = packet.readUInt8();
+        if (hasKeyInfo) {
+            if (!packet.hasRemaining(1)) break;
+            if (packet.readUInt8()) {          // the key itself, 256 bytes
+                if (!packet.hasRemaining(256)) break;
+                for (int i = 0; i < 256; ++i) packet.readUInt8();
+            }
+            if (!packet.hasRemaining(4)) break;
+            v.revision = packet.readUInt32();
+        }
+        if (!packet.hasRemaining(1)) break;
+        if (packet.readUInt8()) v.url = packet.readString();
+        v.secureCapable = state == 2;
+        v.banned = state == 0;
+        addonVerdicts_[sent.name] = v;
+    }
+    if (packet.hasRemaining(4)) {
+        const uint32_t count = packet.readUInt32();
+        for (uint32_t i = 0; i < count && packet.hasRemaining(4 + 16 + 16 + 4 + 4); ++i) {
+            packet.readUInt32();                               // the entry's id
+            std::vector<uint8_t> nameHash(16);
+            for (auto& b : nameHash) b = packet.readUInt8();
+            for (int k = 0; k < 16; ++k) packet.readUInt8();   // version hash
+            packet.readUInt32();                               // timestamp
+            const uint32_t isBanned = packet.readUInt32();
+            if (!isBanned) continue;
+            for (const auto& sent : sentAuthAddons_) {
+                if (auth::Crypto::md5(sent.name) == nameHash) addonVerdicts_[sent.name].banned = true;
+            }
+        }
+    }
+    LOG_INFO("SMSG_ADDON_INFO: ", addonVerdicts_.size(), " addons answered");
+    if (addonInfoCallback_) addonInfoCallback_();
+}
+
 void GameHandler::sendAuthSession() {
     LOG_INFO("Sending CMSG_AUTH_SESSION");
 
@@ -370,8 +186,11 @@ void GameHandler::sendAuthSession() {
         clientSeed,
         sessionKey,
         serverSeed,
-        realmId_
+        realmId_,
+        authAddons_
     );
+    // SMSG_ADDON_INFO answers these, in this order.
+    sentAuthAddons_ = authAddons_;
 
     LOG_DEBUG("CMSG_AUTH_SESSION packet size: ", packet.getSize(), " bytes");
 
@@ -397,6 +216,11 @@ void GameHandler::handleAuthResponse(network::Packet& packet) {
         return;
     }
 
+    // Kept for the whole session, as the client keeps it: the client stores the
+    // block on the connection object and the billing bindings read it back
+    // there long after the response itself has been dealt with.
+    accountStateRef() = response.account;
+
     if (!response.isSuccess()) {
         std::string reason = std::string("Authentication failed: ") +
                            getAuthResultString(response.result);
@@ -417,7 +241,10 @@ void GameHandler::handleAuthResponse(network::Packet& packet) {
 
     setState(WorldState::READY);
 
-    // Request character list automatically
+    // The account's copies of its settings first, then the character list.
+    accountDataKnown_.fill(false);
+    accountDataAwaited_.fill(false);
+    sendReadyForAccountDataTimes();
     requestCharacterList();
 
     // Call success callback
@@ -487,6 +314,10 @@ void GameHandler::handleCharEnum(network::Packet& packet) {
     LOG_INFO("   CHARACTER LIST RECEIVED");
     LOG_INFO("========================================");
     LOG_INFO("Found ", characters.size(), " character(s)");
+    // The test harness's watchdog waits for this line: a run that has not
+    // reached the character list soon after its start is hung (login, realm
+    // list or the world server's connect) and is killed and tried again.
+    LOG_INFO("CHARLIST reached");
 
     if (characters.empty()) {
         LOG_INFO("No characters on this account");
@@ -538,7 +369,9 @@ void GameHandler::handleCharCreateResponse(network::Packet& packet) {
         return;
     }
 
-    if (data.result == CharCreateResult::SUCCESS || data.result == CharCreateResult::IN_PROGRESS) {
+    // On WotLK only CHAR_CREATE_SUCCESS (0x2f) is a success.
+    if (char_screen_results::createSucceeded(static_cast<uint8_t>(data.result),
+                                             isActiveExpansion("wotlk"))) {
         LOG_INFO("Character created successfully (code=", static_cast<int>(data.result), ")");
         requestCharacterList();
         if (charCreateCallback_) {
@@ -623,24 +456,28 @@ void GameHandler::playErrorSpeech(audio::PlayerErrorSpeech type) {
     const Character* ch = getActiveCharacter();
     if (!ch) return;
     voice->playError(type, static_cast<uint8_t>(ch->race),
-                     static_cast<uint8_t>(toServerGender(ch->gender)));
+                     static_cast<uint8_t>(toServerGender(ch->gender)),
+                     static_cast<uint8_t>(ch->characterClass));
+}
+
+void GameHandler::playGameErrorSound(std::string_view gameErrorKey) {
+    // The game error ERR_BAG_FULL (11) triggers tutorial 0x39.
+    if (gameErrorKey == "ERR_BAG_FULL") triggerTutorial(0x39);
+    if (const auto speech = audio::vocal_error::forGameError(gameErrorKey)) {
+        playErrorSpeech(*speech);
+        return;
+    }
+    if (const auto sound = audio::vocal_error::namedSound(gameErrorKey)) {
+        if (auto* ac = services_.audioCoordinator)
+            if (auto* ui = ac->getUiSoundManager()) ui->playByName(std::string(*sound));
+    }
 }
 
 void GameHandler::handleCharLoginFailed(network::Packet& packet) {
     uint8_t reason = packet.readUInt8();
 
-    static const char* reasonNames[] = {
-        "Login failed",          // 0
-        "World server is down",  // 1
-        "Duplicate character",   // 2 (session still active)
-        "No instance servers",   // 3
-        "Login disabled",        // 4
-        "Character not found",   // 5
-        "Locked for transfer",   // 6
-        "Locked by billing",     // 7
-        "Using remote",          // 8
-    };
-    const char* msg = (reason < 9) ? reasonNames[reason] : "Unknown reason";
+    // 1..8 name their CHAR_LOGIN_* result, the rest is CHAR_LOGIN_FAILED.
+    const char* msg = char_screen_results::loginFailedText(reason);
 
     LOG_ERROR("SMSG_CHARACTER_LOGIN_FAILED: reason=", static_cast<int>(reason), " (", msg, ")");
 
@@ -671,6 +508,28 @@ void GameHandler::selectCharacter(uint64_t characterGuid) {
     // is where that showed: the click passed the check, the server refused it
     // with error 9, and an empty vault window was already on screen.
     if (socialHandler_) socialHandler_->clearGuildMembership();
+    if (socialHandler_) socialHandler_->resetForWorldEntry();
+    // No equipment set list yet.
+    if (inventoryHandler_) inventoryHandler_->forgetEquipmentSetList();
+    // A new combat log, timed from now.
+    if (combatLogFeed_) combatLogFeed_->enterWorld();
+    // The player in the first phase again, and the world state frame's place
+    // forgotten - so the login's SMSG_INIT_WORLD_STATES always finds the place
+    // moved and says UPDATE_WORLD_STATES, also on a relog in the same spot with
+    // the same values (V828 note).
+    {
+        world_state_ui::Place place = worldStateUiPlace_;
+        place.phaseMask = 1;
+        place.mapId = -1;
+        place.zoneId = 0;
+        setWorldStateUiPlace(place);
+    }
+    arenaRoster_.clear();
+    // The battlefield's state starts afresh with the world.
+    worldPvpQueue_.reset();
+    // As the title: a field of 0 is not in the player's create, so the last
+    // character's would stay.
+    chosenTitleBit_ = 0;
 
     LOG_INFO("========================================");
     LOG_INFO("   ENTERING WORLD");
@@ -680,6 +539,7 @@ void GameHandler::selectCharacter(uint64_t characterGuid) {
     // Find character name for logging
     for (const auto& character : characters) {
         if (character.guid == characterGuid) {
+            loadingTipDue_ = !character.firstLogin;
             LOG_INFO("Character: ", character.name);
             LOG_INFO("Level ", static_cast<int>(character.level), " ",
                      getRaceName(character.race), " ",
@@ -691,12 +551,22 @@ void GameHandler::selectCharacter(uint64_t characterGuid) {
 
     // Store player GUID
     playerGuid = characterGuid;
+    // Entering the world clears a difficulty change's cooldown.
+    playerDifficultyCooldownEnd_ = 0;
 
     // Reset per-character state so previous character data doesn't bleed through
     inventory = Inventory();
     onlineItems_.clear();
+    itemEnchantExpiry_.clear();
+    pendingEnchantExpiry_.clear();
     itemInfoCache_.clear();
     pendingItemQueries_.clear();
+    // Item names are read again from their kept records as they are asked for.
+    itemNames_.clear();
+    pendingItemNameQueries_.clear();
+    // The answers kept from earlier runs and this one are known at once, as
+    // the client's item cache holds them from start-up.
+    loadItemWdb();
     equipSlotGuids_ = {};
     backpackSlotGuids_ = {};
     keyringSlotGuids_ = {};
@@ -722,17 +592,36 @@ void GameHandler::selectCharacter(uint64_t characterGuid) {
     std::fill(std::begin(playerSpellCritPct_), std::end(playerSpellCritPct_), -1.0f);
     std::fill(std::begin(playerCombatRatings_), std::end(playerCombatRatings_), -1);
     if (spellHandler_) spellHandler_->resetAllState();
+    // The trade partner and who asked: one left from the last world - logged
+    // out or cut off mid-request - answered every request with
+    // ERR_ALREADY_TRADING.
+    if (inventoryHandler_) inventoryHandler_->resetTradeState();
     if (auto* renderer = services_.renderer) {
         if (auto* camera = renderer->getCameraController()) camera->setIntoxication(0.0f);
-        if (auto* post = renderer->getPostProcessPipeline()) post->setIntoxication(0.0f);
     }
     spellFlatMods_.clear();
     spellPctMods_.clear();
     actionBar = {};
-    petGuid_ = 0;
+    characterConfigOf_ = 0;
+    // The interface's own start: no combo points, on nobody - the server says
+    // them again only when they change, so the last character's stayed on the
+    // next one's frame.
+    comboPoints_ = 0;
+    comboTarget_ = 0;
+    // And the pet's information: no pet, its spell list emptied, its bar and
+    // its combo points with it. The server sends SMSG_PET_SPELLS only for a pet
+    // there is.
+    setActivePet(0);
+    petSpellList_.clear();
+    petAutocastSpells_.clear();
+    petAutocastableSpells_.clear();
+    std::fill(std::begin(petActionSlots_), std::end(petActionSlots_), 0u);
+    petComboPoints_ = 0;
+    petComboTarget_ = 0;
     stableWindowOpen_  = false;
     stableMasterGuid_  = 0;
     stableNumSlots_    = 0;
+    stableSelection_   = 0;
     stabledPets_.clear();
     playerXp_ = 0;
     playerNextLevelXp_ = 0;
@@ -744,6 +633,7 @@ void GameHandler::selectCharacter(uint64_t characterGuid) {
     // forwards there, so clearing the copies here cleared nothing anyone
     // looks at and the previous character's quests stayed in the log.
     if (questHandler_) questHandler_->clearQuestStateForCharacterSwitch();
+    if (inventoryHandler_) inventoryHandler_->forgetTrainer();
     pendingLoginQuestResync_ = false;
     pendingLoginQuestResyncTimeout_ = 0.0f;
     if (questHandler_) {
@@ -752,21 +642,24 @@ void GameHandler::selectCharacter(uint64_t characterGuid) {
     }
     if (combatHandler_) combatHandler_->resetAllCombatState();
     // resetCastState() already called inside resetAllState() above
-    pendingGameObjectInteractGuid_ = 0;
-    lastInteractedGoGuid_ = 0;
     playerDead_ = false;
     releasedSpirit_ = false;
-    // A character whose flags are all clear sends no PLAYER_FLAGS on login,
-    // so nothing else would put down the last character's inn.
-    isResting_ = false;
+    // Back to "nothing has been decided", which is what the client's own
+    // start-up does with the same pair: a character that has not died answers
+    // nought, not the -1 a death would have stamped.
+    releaseStampMs_ = 0;
+    releaseNoTimer_ = false;
     corpseGuid_ = 0;
-    corpsePositionValid_ = false;
+    forgetCorpsePlace();
+    forgetDeathRelease();
     corpseReclaimAvailableMs_ = 0;
     targetGuid = 0;
     focusGuid = 0;
     lastTargetGuid = 0;
     tabCycleStale = true;
     entityController_->clearAll();
+    // A new character's session starts with no transports.
+    if (transportManager_) transportManager_->clearTransports("character login");
 
     // Build CMSG_PLAYER_LOGIN packet
     auto packet = PlayerLoginPacket::build(characterGuid);
@@ -778,40 +671,6 @@ void GameHandler::selectCharacter(uint64_t characterGuid) {
     LOG_INFO("CMSG_PLAYER_LOGIN sent, entering world...");
 }
 
-// SMSG_WEATHER, and the 0x006B alias some 1.12 servers send it as.
-void GameHandler::applyWeather(uint32_t state, float intensity) {
-    const WeatherKind was = weatherKind(weatherType_);
-    const WeatherKind kind = weatherKind(state);
-    weatherType_ = state;
-    weatherIntensity_ = intensity;
-    LOG_INFO("Weather changed: state=", state, ", intensity=", intensity);
-    // Announce weather changes (including initial zone weather)
-    if (kind != was) {
-        const auto announced = [](WeatherKind k) {
-            return k == WeatherKind::RAIN || k == WeatherKind::SNOW ||
-                   k == WeatherKind::THUNDERSTORM;
-        };
-        const char* weatherMsg = nullptr;
-        if (intensity < 0.05f || kind == WeatherKind::NONE) {
-            if (announced(was)) weatherMsg = "The weather clears.";
-        } else if (kind == WeatherKind::RAIN) {
-            weatherMsg = "It begins to rain.";
-        } else if (kind == WeatherKind::SNOW) {
-            weatherMsg = "It begins to snow.";
-        } else if (kind == WeatherKind::THUNDERSTORM) {
-            weatherMsg = "A storm rolls in.";
-        }
-        if (weatherMsg) addSystemChatMessage(weatherMsg);
-    }
-    // Notify addons of weather change
-    fireAddonEvent("WEATHER_CHANGED", {std::to_string(state), std::to_string(intensity)});
-    // Storm transition: trigger a low-frequency thunder rumble shake
-    if (kind == WeatherKind::THUNDERSTORM && intensity > 0.3f && cameraShakeCallback_) {
-        float mag = 0.03f + intensity * 0.04f; // 0.03–0.07 units
-        cameraShakeCallback_(mag, 6.0f, 0.6f);
-    }
-}
-
 void GameHandler::handleLoginSetTimeSpeed(network::Packet& packet) {
     // SMSG_LOGIN_SETTIMESPEED (0x042)
     // Structure: PackedTime gameTime, float timeScale
@@ -821,7 +680,8 @@ void GameHandler::handleLoginSetTimeSpeed(network::Packet& packet) {
     // 86400 to get a time of day, which made the sky's clock a number with no
     // relation to the hour the server sent.
     //
-    // timeScale: game minutes per real second (0.0166, so the clock keeps realm time)
+    // timeScale: game minutes per real second. Servers send 1/60, so a game day
+    // lasts a real day; the clock runs on from here (getGameTime).
 
     if (packet.getSize() < 8) {
         LOG_WARNING("SMSG_LOGIN_SETTIMESPEED: packet too small (", packet.getSize(), " bytes)");
@@ -830,17 +690,21 @@ void GameHandler::handleLoginSetTimeSpeed(network::Packet& packet) {
 
     const WowDate now = unpackWowPackedTime(packet.readUInt32());
     float timeScale = packet.readFloat();
+    // A third field, the realm's zone, kept as the clock's +0x1c.
+    if (packet.hasRemaining(4)) realmZoneHours_ = static_cast<int32_t>(packet.readUInt32());
 
     // Hours since midnight, which is what GetGameTime already assumed and what
     // the sky wants. One meaning for this field, written down here.
-    gameTimeSetAt_ = std::chrono::steady_clock::now();
     gameTime_ = static_cast<float>(now.hour) + static_cast<float>(now.minute) / 60.0f;
-    timeSpeed_ = timeScale;
+    gameTimeSetAt_ = std::chrono::steady_clock::now();
+    gameDateSet_ = now;
+    timeSpeed_ = clampGameTimeSpeed(timeScale);
 
     LOG_INFO("Server time: ", now.hour, ":", now.minute, " (gameTime=", gameTime_,
-             "h), timeSpeed=", timeSpeed_);
+             "h), timeSpeed=", timeSpeed_, " game minutes per second");
 }
 
+// SMSG_LOGIN_VERIFY_WORLD.
 void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
     LOG_INFO("Handling SMSG_LOGIN_VERIFY_WORLD");
     const bool initialWorldEntry = (state == WorldState::ENTERING_WORLD);
@@ -859,46 +723,20 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
     glm::vec3 canonical = core::coords::serverToCanonical(glm::vec3(data.x, data.y, data.z));
     const bool alreadyInWorld = (state == WorldState::IN_WORLD);
     const bool sameMap = alreadyInWorld && (currentMapId_ == data.mapId);
-    const float dxCurrent = movementInfo.x - canonical.x;
-    const float dyCurrent = movementInfo.y - canonical.y;
-    const float dzCurrent = movementInfo.z - canonical.z;
-    const float distSqCurrent = dxCurrent * dxCurrent + dyCurrent * dyCurrent + dzCurrent * dzCurrent;
-
-    // Some realms emit a late duplicate LOGIN_VERIFY_WORLD after the client is already
-    // in-world. Re-running full world-entry handling here can trigger an expensive
-    // same-map reload/reset path and starve networking for tens of seconds.
-    // The distance test alone is not enough while flying. A taxi carries the
-    // player a long way from where the packet's position points, so a late
-    // duplicate stops looking like a duplicate and is taken for a teleport -
-    // and world entry puts the player back at the position it carries, which
-    // is where they logged in. Any of these arriving mid-flight is a duplicate
-    // whatever the distance says: the server moves a passenger along the
-    // spline, not by sending them into the world again.
-    const bool flying = isOnTaxiFlight();
-    if (!initialWorldEntry && sameMap &&
-        (flying || distSqCurrent <= (5.0f * 5.0f))) {
-        LOG_INFO("Ignoring duplicate SMSG_LOGIN_VERIFY_WORLD while already in world: mapId=",
-                 data.mapId, " dist=", std::sqrt(distSqCurrent),
-                 flying ? " (on a taxi flight)" : "");
+    // On the map the world already shows the client does nothing with it at
+    // all, whatever position it carries - only another map moves the player
+    // into a world.
+    if (!initialWorldEntry && sameMap) {
+        LOG_INFO("Ignoring SMSG_LOGIN_VERIFY_WORLD on the current map: mapId=", data.mapId);
         return;
     }
-
-    // Said at warning level when it happens in-world, because from here the
-    // player is moved to the position this packet carries. A duplicate that
-    // slips past the test above is indistinguishable, after the fact, from a
-    // teleport nobody asked for - and one arriving in-world is what puts a
-    // player back where they logged in.
     if (!initialWorldEntry) {
-        LOG_WARNING("SMSG_LOGIN_VERIFY_WORLD in-world is being treated as a "
-                    "teleport: mapId=", data.mapId, " sameMap=", sameMap,
-                    " dist=", std::sqrt(distSqCurrent),
-                    " onTaxi=", flying,
-                    " - the player is about to be placed at (", data.x, ", ",
-                    data.y, ", ", data.z, ")");
+        LOG_INFO("SMSG_LOGIN_VERIFY_WORLD in-world for another map: mapId=", data.mapId);
     }
 
     // Successfully entered the world (or teleported)
     currentMapId_ = data.mapId;
+    forgetPendingPlayerTransport();
     setState(WorldState::IN_WORLD);
     if (socket) {
         socket->tracePacketsFor(std::chrono::seconds(12), "login_verify_world");
@@ -923,11 +761,15 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
     movementInfo.flags2 = 0;
     if (movementHandler_) {
         movementHandler_->resetMovementClock();
+        movementHandler_->forgetMoveSplines();
+        movementHandler_->forgetTaxi();
+        movementHandler_->noteServerPlace(canonical);
+        movementHandler_->dropTeleportAck();
+        movementHandler_->forgetCollisionHeight();
     }
     movementInfo.time = nextMovementTimestampMs();
     if (movementHandler_) {
-        movementHandler_->setFalling(false);
-        movementHandler_->setFallStartMs(0);
+        movementHandler_->forgetFall();
     }
     movementInfo.fallTime = 0;
     movementInfo.jumpVelocity = 0.0f;
@@ -947,6 +789,8 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
     taxiStartGrace_ = 0.0f;
     currentMountDisplayId_ = 0;
     vehicleId_ = 0;
+    vehicleRoster_.clear();
+    castVisuals_.clear();
     if (mountCallback_) {
         mountCallback_(0);
     }
@@ -954,33 +798,22 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
     // Clear boss encounter unit slots and raid marks on world transfer
     if (socialHandler_) socialHandler_->resetTransferState();
 
-    // Suppress area triggers on initial login - prevents exit portals from
-    // immediately firing when spawning inside a dungeon/instance. Deeprun Tram
-    // (map 369) needs a shorter window because exits are close to the spawn.
-    const bool deeprunTram = data.mapId == 369;
-    activeAreaTriggers_.clear();
-    areaTriggerCheckTimer_ = deeprunTram ? -1.0f : -5.0f;
-    areaTriggerSuppressFirst_ = true;
-    areaTriggerCooldown_ = deeprunTram ? 1.5f : 10.0f;
-
     // Notify application to load terrain for this map/position (online mode)
     if (worldEntryCallback_) {
         worldEntryCallback_(data.mapId, data.x, data.y, data.z, initialWorldEntry);
     }
 
-    // Send CMSG_SET_ACTIVE_MOVER on initial world entry and world transfers.
+    // Send CMSG_SET_ACTIVE_MOVER on initial world entry and world transfers:
+    // the player moves itself again.
+    if (movementHandler_) movementHandler_->resetActiveMover();
     if (playerGuid != 0 && socket) {
         auto activeMoverPacket = SetActiveMoverPacket::build(playerGuid);
         socket->send(activeMoverPacket);
         LOG_INFO("Sent CMSG_SET_ACTIVE_MOVER for player 0x", std::hex, playerGuid, std::dec);
-    }
-
-    // Immediately sync our position so the server doesn't keep stale coordinates
-    // from a previous session or character. Without this, the server can think
-    // the player is elsewhere and issue a corrective teleport.
-    if (socket) {
-        sendMovement(game::Opcode::MSG_MOVE_STOP);
-        sendMovement(game::Opcode::MSG_MOVE_HEARTBEAT);
+        // Said for this load: the player object made next does not say it
+        // again, but it says the new mover's VEHICLE_UPDATE and aim then, just
+        // before PLAYER_ENTERING_WORLD - not here, at the load's start.
+        if (movementHandler_) movementHandler_->noteMoverAnnounced();
     }
 
     // Kick the first keepalive immediately on world entry. Classic-like realms
@@ -1012,6 +845,8 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
         // Buyback mirror persists across vendor windows within a session but
         // must not leak into another character's session.
         if (inventoryHandler_) inventoryHandler_->clearBuybackState();
+        // A new player object asks no loot.
+        if (inventoryHandler_) inventoryHandler_->setAskedLoot(0);
 
         // Reset talent initialization so the first SMSG_TALENTS_INFO after login
         // correctly sets the active spec (static locals don't reset across logins).
@@ -1019,16 +854,13 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
 
         // Auto-join default chat channels only on first world entry.
         autoJoinDefaultChannels();
+        // A new session: its first entry asks the calendar's pending invites.
+        worldEntryListFirst_ = true;
 
-        // Auto-query guild info on login.
-        const Character* activeChar = getActiveCharacter();
-        if (activeChar && activeChar->hasGuild() && socket) {
-            auto gqPacket = GuildQueryPacket::build(activeChar->guildId);
-            socket->send(gqPacket);
-            auto grPacket = GuildRosterPacket::build();
-            socket->send(grPacket);
-            LOG_INFO("Auto-queried guild info (guildId=", activeChar->guildId, ")");
-        }
+        // No guild request of its own here (T492): the client sends a roster only
+        // from GuildRoster (which FrameXML calls after load) and the client's
+        // code, and asks a guild's name only where its cache has none - the
+        // character list's queries have it by now.
 
         if (questHandler_) {
             questHandler_->pendingQuestAcceptTimeoutsRef().clear();
@@ -1040,23 +872,16 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
         completedQuests_.clear();
         LOG_INFO("Queued quest log resync for login (from server quest slots)");
 
-        // Request completed quest IDs when the expansion supports it. Classic-like
-        // opcode tables do not define this packet, and sending 0xFFFF during world
-        // entry can desync the early session handshake.
-        if (socket) {
-            const uint16_t queryCompletedWire = wireOpcode(Opcode::CMSG_QUERY_QUESTS_COMPLETED);
-            if (queryCompletedWire != 0xFFFF) {
-                network::Packet cqcPkt(queryCompletedWire);
-                socket->send(cqcPkt);
-                LOG_INFO("Sent CMSG_QUERY_QUESTS_COMPLETED");
-            } else {
-                LOG_INFO("Skipping CMSG_QUERY_QUESTS_COMPLETED: opcode not mapped for current expansion");
-            }
-        }
+        // Not asked for here: the client sends CMSG_QUERY_QUESTS_COMPLETED only
+        // from QueryQuestsCompleted, the one place 0x500 is written, so the
+        // list stays empty until an addon asks for it.
 
         // Auto-request played time on login so the character Stats tab is
-        // populated immediately without requiring /played.
-        if (socket) {
+        // populated immediately without requiring /played. Not for WotLK
+        // (T483): there the player object's creation asks (EntityController),
+        // the only CMSG_PLAYED_TIME the client sends besides /played - a second here
+        // made two answers per login.
+        if (socket && isPreWotlk()) {
             auto ptPkt = RequestPlayedTimePacket::build(false);  // false = don't show in chat
             socket->send(ptPkt);
             LOG_INFO("Auto-requested played time on login");
@@ -1067,43 +892,59 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
     // needs spell/title/achievement data doesn't stall mid-gameplay (the
     // Spell.dbc cache alone is ~170ms on a cold load).
     if (initialWorldEntry) {
+#ifdef WOWEE_MOBILE
+        // Behind the world's loading screen instead (runPendingDbcPreload):
+        // here the character selection is still up, undrawn, for its length.
+        dbcPreloadPending_ = true;
+#else
         preloadDBCCaches();
-        // Asked once, read all session: the reply carries how long until the
-        // daily quests reset, which is the only place that figure comes from.
-        // Silently - the announcement belongs to /time.
-        queryServerTime(false);
+#endif
     }
+    // A world entered: the player object of the world before is gone, and the
+    // entry list runs again - now if the player and the interface are both
+    // here, else from whichever of them comes last.
+    forgetWorldEntryList();
+    runWorldEntryList();
 
     // Fire PLAYER_ENTERING_WORLD - THE most important event for addon initialization.
     // Fires on initial login, teleports, instance transitions, and zone changes.
     if (addonEventCallback_) {
-        fireAddonEvent("PLAYER_ENTERING_WORLD", {initialWorldEntry ? "1" : "0"});
+        // In the world already, this is another map: the player is made anew
+        // and its the client says PLAYER_ENTERING_WORLD and then
+        // PLAYER_ALIVE/PLAYER_DEAD once - WorldLoader says both when that map's
+        // load ends, as for SMSG_NEW_WORLD. Said here too, they came twice.
+        if (initialWorldEntry)
+            fireAddonEvent("PLAYER_ENTERING_WORLD", {"1"});
         // FrameXML arranges itself from this event, so the interface diagnostics
         // wait for it rather than describing a layout nobody ever sees.
         ui::frameXmlNoteWorldEntry();
-        // Also fire ZONE_CHANGED_NEW_AREA and UPDATE_WORLD_STATES so map/BG addons refresh
-        fireAddonEvent("ZONE_CHANGED_NEW_AREA", {});
-        fireAddonEvent("UPDATE_WORLD_STATES", {});
-        // Entering a battleground, told apart by the map itself rather than by
-        // anything the server says about it - BattlemasterList.dbc names the
-        // maps and this client already reads it for the queue list.
-        //
-        // The battleground frame answers this by filtering chat: a battleground
-        // announces every player joining and leaving, and the filter collapses
-        // that into one line that counts them. Without the event the filter is
-        // never installed and all of it goes to the chat window one at a time.
-        if (isBattlegroundMap(getCurrentMapId())) {
-            fireAddonEvent("PLAYER_ENTERING_BATTLEGROUND", {});
-        }
-        // The currencies are known now - CurrencyTypes.dbc is read on demand
-        // and the amounts are item stacks that have just arrived with the
+        // No UPDATE_WORLD_STATES here: the client raises it only from the world
+        // state packets and from a capture point going - the realm's
+        // INIT_WORLD_STATES of the new place says it. Nor
+        // ZONE_CHANGED_NEW_AREA: the client raises that from the player's area,
+        // which Renderer::updatePlayerArea follows. Nor
+        // PLAYER_ENTERING_BATTLEGROUND: WorldLoader says it with every entry's
+        // events, to an interface that is there; said here it went to none. The
+        // currencies are known now - CurrencyTypes.dbc is read on demand and
+        // the amounts are item stacks that have just arrived with the
         // inventory. The main bar builds its token frame on this and had no
         // reason to, so the frame stayed empty however much was held.
         //
-        // One event, not two: KNOWN_CURRENCY_TYPES_UPDATE and
-        // CURRENCY_DISPLAY_UPDATE share a branch there, and the branch rebuilds
-        // the whole row either way.
-        fireAddonEvent("KNOWN_CURRENCY_TYPES_UPDATE", {});
+        // CURRENCY_DISPLAY_UPDATE (605) is the event the client raises here,
+        // from the pass it runs once the player object is live: the client
+        // installs the player's field watchers and then calls the client's
+        // code, a refresh list guarded to run once per player object, whose
+        // currency entry is a call - rebuild the list, raise 605.
+        // KNOWN_CURRENCY_TYPES_UPDATE (604) is not raised on the way in at all:
+        // it has exactly one site, the callback watching the known-currency
+        // pair (+0x790, eight bytes), and that belongs to a mask that moves
+        // rather than to a character arriving.
+        //
+        // The main bar answers 604 and 605 with one branch
+        // (mainmenubar.lua:176-177,193), so either event fills the row - which
+        // is why this is a matter of which name is right, not of whether the
+        // frame comes up.
+        fireAddonEvent("CURRENCY_DISPLAY_UPDATE", {});
         // PLAYER_LOGIN fires only on initial login (not teleports)
         if (initialWorldEntry) {
             fireAddonEvent("PLAYER_LOGIN", {});
@@ -1137,14 +978,22 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
         // pulls them to the graveyard. Same reason every UNIT_ value above is
         // re-sent here: a frame built after the fact has missed the event that
         // would have filled it in.
-        if (isPlayerDead()) {
+        if (initialWorldEntry && isPlayerDead()) {
+            // Stamped first, and here rather than at the fields: the client
+            // decides this countdown at the death and at the forced-death
+            // packet, and never again while the player lives, so a death nobody
+            // watched needs the one place it can be decided at. The interface
+            // asks as soon as it hears PLAYER_DEAD, so an unstamped arrival
+            // would answer nought - the one answer that shows no release dialog
+            // at all - and the player would sit in a corpse with nothing to
+            // click.
+            decideReleaseTimer();
             fireAddonEvent("PLAYER_DEAD", {});
         }
         // The durability warnings hide themselves when nothing is damaged, and
-        // this is the event that asks them to look. Without it the frame keeps
+        // this is the pass that asks them to look. Without it the frame keeps
         // the state its XML was written with, which is shown.
-        fireAddonEvent("UPDATE_INVENTORY_ALERTS", {});
-        fireAddonEvent("UPDATE_INVENTORY_DURABILITY", {});
+        updateInventoryAlerts();
     }
 }
 
@@ -1156,6 +1005,148 @@ void GameHandler::handleClientCacheVersion(network::Packet& packet) {
 
     uint32_t version = packet.readUInt32();
     LOG_INFO("SMSG_CLIENTCACHE_VERSION: ", version);
+    // Each cache takes the realm's version; one unlike its own empties it, what
+    // came from the file with it.
+    readWdbOnce();
+    if (wdbFolder_.empty()) return;
+    for (size_t i = 0; i < wdbCaches_.size(); ++i) {
+        if (!wdbCaches_[i].setCacheVersion(version)) continue;
+        LOG_INFO("WDB cache ", WdbCache::fileName(static_cast<WdbKind>(i)), ": the realm's cache version ",
+                 version, " is new - kept answers dropped");
+        if (static_cast<WdbKind>(i) == WdbKind::Item) itemInfoCache_.clear();
+        if (static_cast<WdbKind>(i) == WdbKind::ItemName) itemNames_.clear();
+    }
+    // An answer queued from a record just dropped is not given.
+    wdbAnswers_.clear();
+}
+
+void GameHandler::readWdbOnce() {
+    if (wdbFolder_.empty() || wdbRead_) return;
+    wdbRead_ = true;
+    const auto* profile = services_.expansionRegistry ? services_.expansionRegistry->getActive() : nullptr;
+    const std::string locale = profile ? profile->locale : std::string("enUS");
+    wdbLocale_ = WdbCache::localeConstant(locale);
+    for (size_t i = 0; i < wdbCaches_.size(); ++i) {
+        const char* name = WdbCache::fileName(static_cast<WdbKind>(i));
+        // Fixed now, so a later change of the working directory writes it
+        // back where it was read.
+        std::error_code ec;
+        std::filesystem::path file = std::filesystem::path(wdbFolder_) / locale / name;
+        if (const auto absolute = std::filesystem::absolute(file, ec); !ec) file = absolute;
+        wdbPaths_[i] = file.string();
+        WdbCache& cache = wdbCaches_[i];
+        switch (cache.load(wdbPaths_[i], build, wdbLocale_)) {
+            case WdbCache::LoadResult::Loaded:
+                LOG_INFO("WDB cache: ", cache.records().size(), " answers read from ", wdbPaths_[i]);
+                break;
+            case WdbCache::LoadResult::Missing:
+                LOG_INFO("WDB cache: no ", wdbPaths_[i], " yet");
+                break;
+            case WdbCache::LoadResult::Rejected:
+                LOG_INFO("WDB cache: ", wdbPaths_[i], " is of another build, locale or layout - not read");
+                break;
+            case WdbCache::LoadResult::Truncated:
+                LOG_WARNING("WDB cache: ", wdbPaths_[i], " is cut short - not read");
+                break;
+        }
+    }
+}
+
+bool GameHandler::answerFromWdb(WdbKind kind, uint32_t id) {
+    readWdbOnce();
+    if (wdbFolder_.empty() || id == 0) return false;
+    const auto& records = wdbCaches_[static_cast<size_t>(kind)].records();
+    const auto it = records.find(id);
+    if (it == records.end()) return false;
+    Opcode opcode = Opcode::SMSG_ITEM_QUERY_SINGLE_RESPONSE;
+    switch (kind) {
+        case WdbKind::Creature: opcode = Opcode::SMSG_CREATURE_QUERY_RESPONSE; break;
+        case WdbKind::GameObject: opcode = Opcode::SMSG_GAMEOBJECT_QUERY_RESPONSE; break;
+        case WdbKind::Quest: opcode = Opcode::SMSG_QUEST_QUERY_RESPONSE; break;
+        case WdbKind::NpcText: opcode = Opcode::SMSG_NPC_TEXT_UPDATE; break;
+        case WdbKind::PageText: opcode = Opcode::SMSG_PAGE_TEXT_QUERY_RESPONSE; break;
+        default: break;
+    }
+    const uint16_t wire = wireOpcode(opcode);
+    if (wire == 0xFFFF) return false;
+    // The answer as it came: its id, then the record - or the record alone
+    // where it holds the id itself.
+    std::vector<uint8_t> bytes;
+    if (!WdbCache::payloadHoldsId(kind))
+        for (int i = 0; i < 4; ++i) bytes.push_back(static_cast<uint8_t>((id >> (8 * i)) & 0xff));
+    bytes.insert(bytes.end(), it->second.begin(), it->second.end());
+    wdbAnswers_.emplace_back(wire, std::move(bytes));
+    return true;
+}
+
+void GameHandler::answerKeptQueries() {
+    if (wdbAnswers_.empty()) return;
+    std::vector<network::Packet> answers;
+    answers.swap(wdbAnswers_);
+    answeringFromWdb_ = true;
+    for (auto& answer : answers) handlePacket(answer);
+    answeringFromWdb_ = false;
+}
+
+void GameHandler::loadItemWdb() {
+    readWdbOnce();
+    if (wdbFolder_.empty()) return;
+    WdbCache& itemWdb = wdbCaches_[static_cast<size_t>(WdbKind::Item)];
+    std::vector<uint32_t> unreadable;
+    for (const auto& [entry, payload] : itemWdb.records()) {
+        if (itemInfoCache_.count(entry)) continue;
+        // The record as the answer carried it: its id, then the rest.
+        std::vector<uint8_t> bytes(4 + payload.size());
+        for (int i = 0; i < 4; ++i) bytes[i] = static_cast<uint8_t>((entry >> (8 * i)) & 0xff);
+        std::copy(payload.begin(), payload.end(), bytes.begin() + 4);
+        network::Packet record(0, std::move(bytes));
+        ItemQueryResponseData data;
+        const bool parsed = packetParsers_ ? packetParsers_->parseItemQueryResponse(record, data)
+                                           : ItemQueryResponseParser::parse(record, data);
+        if (!parsed || !data.valid || data.entry != entry) {
+            unreadable.push_back(entry);
+            continue;
+        }
+        itemInfoCache_[entry] = std::move(data);
+    }
+    for (uint32_t entry : unreadable) itemWdb.erase(entry);
+}
+
+void GameHandler::keepWdbRecord(WdbKind kind, uint32_t id, std::vector<uint8_t> payload) {
+    readWdbOnce();
+    if (wdbFolder_.empty()) return;
+    wdbCaches_[static_cast<size_t>(kind)].put(id, std::move(payload));
+}
+
+void GameHandler::dropWdbRecord(WdbKind kind, uint32_t id) {
+    readWdbOnce();
+    if (wdbFolder_.empty()) return;
+    wdbCaches_[static_cast<size_t>(kind)].erase(id);
+}
+
+void GameHandler::keepWdbAnswer(WdbKind kind, const network::Packet& packet, size_t start, size_t end,
+                                uint32_t id, bool found) {
+    if (!found) {
+        dropWdbRecord(kind, id);
+        return;
+    }
+    const auto& bytes = packet.getData();
+    const size_t from = start + (WdbCache::payloadHoldsId(kind) ? 0 : 4);
+    if (end > bytes.size() || from >= end) return;
+    keepWdbRecord(kind, id, std::vector<uint8_t>(bytes.begin() + from, bytes.begin() + end));
+}
+
+void GameHandler::saveWdbCaches() {
+    if (wdbFolder_.empty() || !wdbRead_) return;
+    for (size_t i = 0; i < wdbCaches_.size(); ++i) {
+        WdbCache& cache = wdbCaches_[i];
+        if (!cache.dirty()) continue;
+        if (cache.save(wdbPaths_[i], build, wdbLocale_)) {
+            LOG_INFO("WDB cache: ", cache.records().size(), " answers written to ", wdbPaths_[i]);
+        } else {
+            LOG_WARNING("WDB cache: could not write ", wdbPaths_[i]);
+        }
+    }
 }
 
 void GameHandler::handleTutorialFlags(network::Packet& packet) {
@@ -1169,21 +1160,14 @@ void GameHandler::handleTutorialFlags(network::Packet& packet) {
         v = packet.readUInt32();
     }
 
+    tutorials_.loadFlags(flags);
+    if (entryTutorialsPending_) {
+        entryTutorialsPending_ = false;
+        triggerEntryTutorials();
+    }
     LOG_INFO("SMSG_TUTORIAL_FLAGS: [",
              flags[0], ", ", flags[1], ", ", flags[2], ", ", flags[3], ", ",
              flags[4], ", ", flags[5], ", ", flags[6], ", ", flags[7], "]");
-}
-
-void GameHandler::handleAccountDataTimes(network::Packet& packet) {
-    LOG_DEBUG("Handling SMSG_ACCOUNT_DATA_TIMES");
-
-    AccountDataTimesData data;
-    if (!AccountDataTimesParser::parse(packet, data)) {
-        LOG_WARNING("Failed to parse SMSG_ACCOUNT_DATA_TIMES");
-        return;
-    }
-
-    LOG_DEBUG("Account data times received (server time: ", data.serverTime, ")");
 }
 
 void GameHandler::handleMotd(network::Packet& packet) {
@@ -1193,10 +1177,35 @@ void GameHandler::handleMotd(network::Packet& packet) {
 void GameHandler::handleNotification(network::Packet& packet) {
     // SMSG_NOTIFICATION: single null-terminated string
     std::string message = packet.readString();
-    if (!message.empty()) {
-        LOG_INFO("Server notification: ", message);
-        addSystemChatMessage(message);
+    if (message.empty()) return;
+    LOG_INFO("Server notification: ", message);
+    // The text goes on the red error line, not into chat - this printed it as a
+    // system line. A "DEBUGACTION: " prefix is dropped. A leading '~' carries
+    // switches: '>' keeps it off the screen, '#' puts it in chat as well, and
+    // '^n' makes n the chat type, with anything but 3 going to the yellow info
+    // line.
+    std::string_view text = message;
+    if (text.rfind("DEBUGACTION: ", 0) == 0) text.remove_prefix(13);
+    if (text.empty() || text.front() != '~') {
+        addUIError(std::string(text));
+        return;
     }
+    text.remove_prefix(1);
+    bool onScreen = true, inChat = false;
+    int level = 3, chatType = 0;
+    if (!text.empty() && text.front() == '>') { onScreen = false; text.remove_prefix(1); }
+    if (!text.empty() && text.front() == '#') { inChat = true; text.remove_prefix(1); }
+    if (text.size() >= 2 && text.front() == '^') {
+        level = text[1] - '0';
+        chatType = level;
+        text.remove_prefix(2);
+    }
+    const std::string line(text);
+    if (onScreen && !line.empty()) {
+        if (level == 3) addUIError(line);
+        else addUIInfoMessage(line);
+    }
+    if (inChat) addLocalChatLine(static_cast<ChatType>(chatType), line);
 }
 
 void GameHandler::sendPing() {
@@ -1218,12 +1227,257 @@ void GameHandler::sendPing() {
     socket->send(packet);
 }
 
+// The vehicle interface's requests. A passenger that does not drive asks the
+// server; the driver - its vehicle the active mover, the player on it - sends
+// the vehicle's own with its movement.
+namespace {
+/// Whether the player drives the vehicle it rides: that vehicle is the active
+/// mover.
+bool drivesItsVehicle(const vehicle::VehicleRoster& roster, uint64_t player, uint64_t mover) {
+    const auto p = roster.passenger(player);
+    return p && mover != 0 && mover != player && p->vehicleGuid == mover;
+}
+}  // namespace
+
+MovementSpeeds GameHandler::moverSpeeds() const {
+    return movementHandler_ ? movementHandler_->moverSpeeds() : MovementSpeeds{};
+}
+
+uint64_t GameHandler::activeMover() const {
+    return movementHandler_ ? movementHandler_->activeMover() : playerGuid;
+}
+
+bool GameHandler::moverPossessed() const { return movementHandler_ && movementHandler_->moverPossessed(); }
+
+const MovementInfo& GameHandler::playerMovementInfo() const {
+    static const MovementInfo kNone{};
+    return movementHandler_ ? movementHandler_->playerMovement() : kNone;
+}
+
+uint64_t GameHandler::cameraTarget() const {
+    return movementHandler_ ? movementHandler_->cameraTarget() : playerGuid;
+}
+
+bool GameHandler::onMoveSpline(uint64_t guid) {
+    return movementHandler_ && movementHandler_->onMoveSpline(guid);
+}
+
+std::optional<uint32_t> GameHandler::moveSplineFlags(uint64_t guid) {
+    return movementHandler_ ? movementHandler_->moveSplineFlags(guid) : std::nullopt;
+}
+
+namespace {
+// The client's millisecond clock as the client reads it.
+uint32_t dialogClockMs() { return static_cast<uint32_t>(core::appTimeSeconds() * 1000.0); }
+}  // namespace
+
+void GameHandler::rebuildUnitModel(uint64_t guid) {
+    if (entityController_) entityController_->forceDisplayUpdate(guid);
+}
+
+uint32_t GameHandler::humanoidMorphDisplay(uint64_t guid) const {
+    return spellHandler_ ? spellHandler_->humanoidMorphDisplay(guid) : 0u;
+}
+
+void GameHandler::queueDialogEmotes(uint64_t guid, const std::vector<DialogEmote>& pairs) {
+    if (guid == 0) return;
+    // Only one-shot rows (EmoteSpecProc 0) are queued; a row this client
+    // has no animation for is read as one it does not have.
+    dialogEmotes_[guid].start(pairs, dialogClockMs(), [](uint32_t emote) {
+        return rendering::AnimationController::getEmoteAnimByEmotesId(emote) != 0 &&
+               !rendering::AnimationController::isStateEmoteById(emote);
+    });
+    if (!dialogEmotes_[guid].active()) dialogEmotes_.erase(guid);
+}
+
+void GameHandler::updateDialogEmotes() {
+    if (dialogEmotes_.empty()) return;
+    const uint32_t now = dialogClockMs();
+    for (auto it = dialogEmotes_.begin(); it != dialogEmotes_.end();) {
+        const uint64_t guid = it->first;
+        // Its AnimID played as any animation asked of the unit, the next one
+        // waiting out this one's length and half a second.
+        const auto played = it->second.take(now, [&](uint32_t emote) -> uint32_t {
+            const uint32_t anim = rendering::AnimationController::getEmoteAnimByEmotesId(emote);
+            return unitAnimationLengthResolver_ ? unitAnimationLengthResolver_(guid, anim) : 0u;
+        });
+        if (played && emoteAnimCallback_ && getEntityManager().getEntity(guid)) {
+            emoteAnimCallback_(guid, rendering::AnimationController::getEmoteAnimByEmotesId(*played), false);
+        }
+        if (!it->second.active()) it = dialogEmotes_.erase(it);
+        else ++it;
+    }
+}
+
+std::optional<uint32_t> GameHandler::keptMoveSplineFlags(uint64_t guid) const {
+    return movementHandler_ ? movementHandler_->keptMoveSplineFlags(guid) : std::nullopt;
+}
+
+uint32_t GameHandler::getSpellAttributesEx(uint32_t spellId) const {
+    if (spellId == 0) return 0;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    return it != spellNameCache_.end() ? it->second.attrEx : 0u;
+}
+
+uint32_t GameHandler::getSpellAttributesEx2(uint32_t spellId) const {
+    if (spellId == 0) return 0;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    return it != spellNameCache_.end() ? it->second.attrEx2 : 0u;
+}
+
+uint32_t GameHandler::getSpellAttributesEx7(uint32_t spellId) const {
+    if (spellId == 0) return 0;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    return it != spellNameCache_.end() ? it->second.attrEx7 : 0u;
+}
+
 void GameHandler::sendRequestVehicleExit() {
-    if (state != WorldState::IN_WORLD || vehicleId_ == 0) return;
-    // CMSG_REQUEST_VEHICLE_EXIT has no payload - opcode only
-    network::Packet pkt(wireOpcode(Opcode::CMSG_REQUEST_VEHICLE_EXIT));
-    socket->send(pkt);
-    vehicleId_ = 0;  // Optimistically clear; server will confirm via SMSG_PLAYER_VEHICLE_DATA(0)
+    if (state != WorldState::IN_WORLD || !socket) return;
+    if (drivesItsVehicle(vehicleRoster_, playerGuid, activeMover())) {
+        // The driver's exit is PetDismiss: the vehicle as its pet leaves by
+        // CMSG_DISMISS_CONTROLLED_VEHICLE, any other falls through to sending
+        // the pet away.
+        dismissPet();
+        return;
+    }
+    socket->send(VehiclePackets::requestExit());
+}
+
+void GameHandler::sendRequestVehicleSeatStep(bool next) {
+    if (state != WorldState::IN_WORLD || !socket) return;
+    if (drivesItsVehicle(vehicleRoster_, playerGuid, activeMover())) {
+        // The seat change with no vehicle and seat 1 (next) or 0xff
+        // (previous).
+        askVehicleSeatChange();
+        if (movementHandler_) movementHandler_->sendChangeSeatsOnControlledVehicle(0, next ? 1 : 0xff);
+        return;
+    }
+    socket->send(next ? VehiclePackets::requestNextSeat() : VehiclePackets::requestPrevSeat());
+}
+
+void GameHandler::sendRequestVehicleSwitchSeat(uint64_t vehicleGuid, uint8_t seat) {
+    if (state != WorldState::IN_WORLD || !socket) return;
+    if (drivesItsVehicle(vehicleRoster_, playerGuid, activeMover())) {
+        // The seat change with the vehicle and the seat.
+        askVehicleSeatChange();
+        if (movementHandler_) movementHandler_->sendChangeSeatsOnControlledVehicle(vehicleGuid, seat);
+        return;
+    }
+    socket->send(VehiclePackets::requestSwitchSeat(vehicleGuid, seat));
+}
+
+uint64_t GameHandler::vehicleAimUnit() const {
+    // The mover - or, where it sits in a control seat (Flags 0x800), the
+    // vehicle under it.
+    const uint64_t mover = activeMover();
+    if (mover == 0 || !entityController_ || !getEntityManager().getEntity(mover)) return 0;
+    if (vehicleRoster_.seatState(mover) == 3) {
+        const auto p = vehicleRoster_.passenger(mover);
+        const vehicle::SeatRecord* seat = vehicleRoster_.seatOf(mover);
+        if (p && seat && (seat->flags & 0x800) != 0 && getEntityManager().getEntity(p->vehicleGuid) &&
+            vehicleRoster_.vehicleId(p->vehicleGuid) != 0)
+            return p->vehicleGuid;
+    }
+    return mover;
+}
+
+float GameHandler::unitPitch(uint64_t guid) const {
+    return guid == activeMover() ? movementInfo.pitch : vehicleRoster_.pitch(guid);
+}
+
+float GameHandler::vehicleAimBasePitch() const {
+    // The mover's pitch is movementInfo's, which the movement handler shares.
+    if (!movementHandler_) return movementInfo.pitch;
+    return movementHandler_->aimBasePitch();
+}
+
+const vehicle::VehicleRecord* GameHandler::vehicleRowOf(uint64_t guid) const {
+    const auto* tables = vehicleRoster_.tables();
+    return tables ? tables->vehicle(vehicleRoster_.vehicleId(guid)) : nullptr;
+}
+
+void GameHandler::fireVehicleAngleUpdate(float pitch) {
+    // By the mover's row; nothing without one.
+    if (const vehicle::VehicleRecord* moverRow = vehicleRowOf(activeMover())) {
+        fireAddonEvent("VEHICLE_ANGLE_UPDATE",
+                       {std::to_string(vehicle::normalizedAim(moverRow, pitch)), std::to_string(pitch)});
+    }
+}
+
+void GameHandler::setVehicleAimKey(bool up, bool held) {
+    if (movementHandler_) movementHandler_->setAimKey(up, held);
+}
+
+void GameHandler::requestVehicleAim(uint64_t unit, float pitch) {
+    // Held in the unit's row's limits, then set on it - at once and sent
+    // (MSG_MOVE_SET_PITCH), or over time for movement flags2 0x10. Only the
+    // mover's own movement goes out.
+    const vehicle::VehicleRecord* row = vehicleRowOf(unit);
+    pitch = vehicle::clampAim(row, pitch);
+    if (unit == 0 || unit != activeMover() || !movementHandler_) return;
+    // Each path through it ends: the aim preview shows.
+    vehicleAimAsked_ = true;
+    const bool overTime = (movementInfo.flags2 & 0x0010) != 0;
+    movementHandler_->requestMoverPitch(pitch);
+    if (!overTime && row && (row->flags & vehicle::kVehicleFlagAimAngle)) fireVehicleAngleUpdate(pitch);
+}
+
+namespace {
+uint32_t seatClockMs() {
+    using namespace std::chrono;
+    return static_cast<uint32_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+}  // namespace
+
+void GameHandler::askVehicleSeatChange() {
+    // The seated player's movement keys are let go and pressed again, and the
+    // seat change is marked asked (+0x10 0x8, +0x4c), which holds its mover.
+    if (vehicleRoster_.seatState(playerGuid) != 3) return;
+    vehicleRoster_.markSeatChangeAsked(playerGuid, seatClockMs());
+}
+
+bool GameHandler::heldBySeat(uint64_t unit) const {
+    // The unit's own seat, and the driver's - the player, where the unit is the
+    // vehicle it drives. A move held for the vehicle's animation is the
+    // passenger's +0x10 0x200.
+    if (unit == 0) return false;
+    const bool driven = drivesItsVehicle(vehicleRoster_, playerGuid, unit);
+    const uint8_t driverState = driven ? vehicleRoster_.seatState(playerGuid) : 0;
+    const auto animHeld = [this](uint64_t guid) {
+        return movementHandler_ && movementHandler_->vehicleMoveHeld(guid);
+    };
+    return vehicle::moverHeldBySeat(vehicleRoster_.seatState(unit), animHeld(unit), driverState,
+                                    driven && animHeld(playerGuid),
+                                    driven && vehicleRoster_.seatChangeAsked(playerGuid, seatClockMs()));
+}
+
+void GameHandler::announceVehicleAim() {
+    // Whether the aim's angle (Flags 0x400) and power (0x800) are shown -
+    // neither while it may not move for its seat - then the angle.
+    const uint64_t mover = activeMover();
+    const vehicle::VehicleRecord* row = vehicleRowOf(mover);
+    const bool moving = moverHeldBySeat();
+    const bool angle = !moving && row && (row->flags & vehicle::kVehicleFlagAimAngle);
+    const bool power = !moving && row && (row->flags & vehicle::kVehicleFlagAimPower);
+    fireAddonEvent("VEHICLE_ANGLE_SHOW", angle ? std::vector<std::string>{"1"} : std::vector<std::string>{});
+    fireAddonEvent("VEHICLE_POWER_SHOW", power ? std::vector<std::string>{"1"} : std::vector<std::string>{});
+    if (row) {
+        const float pitch = movementInfo.pitch;
+        fireAddonEvent("VEHICLE_ANGLE_UPDATE",
+                       {std::to_string(vehicle::normalizedAim(row, pitch)), std::to_string(pitch)});
+    }
+}
+
+void GameHandler::releaseVehicleMove(uint64_t mover) {
+    if (movementHandler_) movementHandler_->releaseHeldVehicleMove(mover);
+}
+
+void GameHandler::sendEjectPassenger(uint64_t passengerGuid) {
+    if (state != WorldState::IN_WORLD || !socket) return;
+    socket->send(VehiclePackets::ejectPassenger(passengerGuid));
 }
 
 const std::vector<GameHandler::EquipmentSetInfo>& GameHandler::getEquipmentSets() const {
@@ -1251,6 +1505,25 @@ bool GameHandler::hasPendingTradeRequest() const {
 bool GameHandler::isTradeOpen() const {
     return inventoryHandler_ ? inventoryHandler_->isTradeOpen() : false;
 }
+uint64_t GameHandler::getTradePeerGuid() const {
+    return inventoryHandler_ ? inventoryHandler_->getTradePeerGuid() : 0;
+}
+
+bool GameHandler::feedPetWithItem(uint64_t itemGuid) {
+    if (!spellHandler_ || itemGuid == 0) return false;
+    for (uint32_t spellId : spellHandler_->getKnownSpells()) {
+        const auto it = spellNameCache_.find(spellId);
+        if (it == spellNameCache_.end()) continue;
+        for (uint32_t effect : it->second.effectIds) {
+            if (effect == 101) {
+                spellHandler_->castSpellAtItem(spellId, itemGuid);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 const std::string& GameHandler::getTradePeerName() const {
     if (inventoryHandler_) return inventoryHandler_->getTradePeerName();
     return tradePeerName_;
@@ -1260,11 +1533,34 @@ const std::array<GameHandler::TradeSlot, GameHandler::TRADE_SLOT_COUNT>& GameHan
         // Convert InventoryHandler::TradeSlot → GameHandler::TradeSlot (different struct layouts)
         static std::array<TradeSlot, TRADE_SLOT_COUNT> converted{};
         const auto& src = inventoryHandler_->getMyTradeSlots();
+        const auto& guids = inventoryHandler_->getMyTradeItemGuids();
         for (size_t i = 0; i < TRADE_SLOT_COUNT; i++) {
+            // The own half is the item put there: AC sends
+            // SMSG_TRADE_STATUS_EXTENDED for this side to the partner only, so
+            // a row from the realm alone left Locki's half empty and the bag
+            // item unlocked (T553).
+            const auto online = guids[i] ? onlineItems_.find(guids[i]) : onlineItems_.end();
+            if (online != onlineItems_.end()) {
+                TradeSlot row;
+                row.itemId = online->second.entry;
+                const auto* info = getItemInfo(row.itemId);
+                row.displayId = info ? info->displayInfoId : src[i].displayId;
+                row.stackCount = online->second.stackCount;
+                row.itemGuid = guids[i];
+                row.inst = itemLinkInstance(guids[i]);
+                row.creatorGuid = online->second.creatorGuid;
+                row.maxDurability = online->second.maxDurability;
+                row.durability = online->second.curDurability;
+                row.occupied = row.itemId != 0;
+                converted[i] = row;
+                continue;
+            }
+            converted[i] = TradeSlot{};
             converted[i].itemId = src[i].itemId;
             converted[i].displayId = src[i].displayId;
             converted[i].stackCount = src[i].stackCount;
             converted[i].itemGuid = src[i].itemGuid;
+            converted[i].inst = src[i].inst;
             converted[i].occupied = (src[i].itemId != 0);
         }
         return converted;
@@ -1280,7 +1576,14 @@ const std::array<GameHandler::TradeSlot, GameHandler::TRADE_SLOT_COUNT>& GameHan
             converted[i].displayId = src[i].displayId;
             converted[i].stackCount = src[i].stackCount;
             converted[i].itemGuid = src[i].itemGuid;
+            converted[i].inst = src[i].inst;
             converted[i].occupied = (src[i].itemId != 0);
+            converted[i].creatorGuid = src[i].creatorGuid;
+            converted[i].giftCreatorGuid = src[i].giftCreatorGuid;
+            converted[i].wrapped = src[i].wrapped;
+            converted[i].charges = src[i].charges;
+            converted[i].maxDurability = src[i].maxDurability;
+            converted[i].durability = src[i].durability;
         }
         return converted;
     }
@@ -1292,22 +1595,36 @@ uint64_t GameHandler::getMyTradeGold() const {
 uint64_t GameHandler::getPeerTradeGold() const {
     return inventoryHandler_ ? inventoryHandler_->getPeerTradeGold() : peerTradeGold_;
 }
+uint32_t GameHandler::getTradeEnchantSpell(bool ownSide) const {
+    return inventoryHandler_ ? inventoryHandler_->getTradeEnchantSpell(ownSide) : 0;
+}
+
+std::string GameHandler::itemNameWithProperty(const std::string& name, int32_t randomPropertyId) const {
+    if (randomPropertyId == 0 || name.empty()) return name;
+    const std::string property = getRandomPropertyName(randomPropertyId);
+    if (property.empty()) return name;
+    return interfaceFormat("ITEM_SUFFIX_TEMPLATE", "%s %s", {name, property});
+}
 
 bool GameHandler::supportsEquipmentSets() const {
     return inventoryHandler_ && inventoryHandler_->supportsEquipmentSets();
 }
 
-void GameHandler::useEquipmentSet(uint32_t setId) {
-    if (inventoryHandler_) inventoryHandler_->useEquipmentSet(setId);
+bool GameHandler::useEquipmentSet(const std::string& name, bool itemOnCursor) {
+    return inventoryHandler_ && inventoryHandler_->useEquipmentSet(name, itemOnCursor);
 }
 
-void GameHandler::saveEquipmentSet(const std::string& name, const std::string& iconName,
-                                    uint64_t existingGuid, uint32_t setIndex) {
-    if (inventoryHandler_) inventoryHandler_->saveEquipmentSet(name, iconName, existingGuid, setIndex);
+void GameHandler::saveEquipmentSet(const std::string& name, const std::string& iconName, uint32_t ignoredSlotMask) {
+    if (inventoryHandler_) inventoryHandler_->saveEquipmentSet(name, iconName, ignoredSlotMask);
 }
 
-void GameHandler::deleteEquipmentSet(uint64_t setGuid) {
-    if (inventoryHandler_) inventoryHandler_->deleteEquipmentSet(setGuid);
+void GameHandler::renameEquipmentSet(const std::string& oldName, const std::string& newName,
+                                     uint32_t ignoredSlotMask) {
+    if (inventoryHandler_) inventoryHandler_->renameEquipmentSet(oldName, newName, ignoredSlotMask);
+}
+
+void GameHandler::deleteEquipmentSet(const std::string& name) {
+    if (inventoryHandler_) inventoryHandler_->deleteEquipmentSet(name);
 }
 
 // --- Inventory state delegation (canonical state lives in InventoryHandler) ---
@@ -1320,9 +1637,92 @@ const std::string& GameHandler::getItemText() const {
     if (inventoryHandler_) return inventoryHandler_->getItemText();
     return itemText_;
 }
+void GameHandler::openBook(uint32_t firstPage, uint64_t object) {
+    if (object != 0) setBookObject(object);
+    bookPageWithSkill_ = true;
+    book_.open(firstPage);
+    if (const uint32_t page = book_.wanted()) {
+        // pagetextcache.wdb: a page kept from an earlier run answers it.
+        if (socket && state == WorldState::IN_WORLD && !answerFromWdb(WdbKind::PageText, page))
+            socket->send(PageTextQueryPacket::build(page, object != 0 ? object : playerGuid));
+        return;
+    }
+    fireAddonEvent("ITEM_TEXT_BEGIN", {});
+    fireAddonEvent("ITEM_TEXT_READY", {});
+}
+
+void GameHandler::turnBookPage(bool on) {
+    if (!(on ? book_.turnOn() : book_.turnBack())) return;
+    bookPageWithSkill_ = true;
+    if (const uint32_t page = book_.wanted()) {
+        if (socket && state == WorldState::IN_WORLD && !answerFromWdb(WdbKind::PageText, page))
+            socket->send(PageTextQueryPacket::build(page, bookObjectGuid_ != 0 ? bookObjectGuid_ : playerGuid));
+        return;
+    }
+    fireAddonEvent("ITEM_TEXT_READY", {});
+}
+
+void GameHandler::refreshReadItemPage(uint64_t itemGuid, bool withSkill) {
+    if (itemGuid == 0 || itemGuid != bookObjectGuid_) return;
+    if (onlineItems_.find(itemGuid) == onlineItems_.end()) return;
+    // A page still asked for is drawn when it comes.
+    if (!book_.isOpen() || book_.wanted() != 0) return;
+    bookPageWithSkill_ = withSkill;
+    fireAddonEvent("ITEM_TEXT_READY", {});
+}
+
+uint32_t GameHandler::itemTimeLeft(uint64_t guid) const {
+    const auto it = itemTimeEnds_.find(guid);
+    if (it == itemTimeEnds_.end()) return 0;
+    const int64_t left = it->second - static_cast<int64_t>(std::time(nullptr));
+    return left > 0 ? static_cast<uint32_t>(left) : 0u;
+}
+
+void GameHandler::noteItemTimeUpdate(uint64_t guid, int32_t seconds) {
+    if (onlineItems_.find(guid) == onlineItems_.end()) return;
+    if (seconds > 0) itemTimeEnds_[guid] = static_cast<int64_t>(std::time(nullptr)) + seconds;
+    else itemTimeEnds_.erase(guid);
+}
+
+std::string GameHandler::bookPageShown() {
+    const std::string& text = book_.text();
+    // An item (OBJECT_FIELD_TYPE 0x2) not yet read (ITEM_FIELD_FLAGS 0x2) goes
+    // through the language scramble in its proto's language. A game object (type bit
+    // 0x20) goes through it in the language its template data holds for its type
+    // (the type byte of GAMEOBJECT_BYTES_1).
+    if (!chatHandler_) return text;
+    if (const auto e = bookObjectGuid_ != 0 ? getEntityManager().getEntity(bookObjectGuid_) : nullptr;
+        e && e->getType() == ObjectType::GAMEOBJECT) {
+        const auto* go = static_cast<const GameObject*>(e.get());
+        const auto* info = getCachedGameObjectInfo(go->getEntry());
+        if (!info || !info->hasData) return text;
+        const uint16_t bytes1 = fieldIndex(UF::GAMEOBJECT_BYTES_1);
+        const uint32_t type = bytes1 != 0xFFFF ? ((go->getField(bytes1) >> 8) & 0xFFu) : info->type;
+        const uint32_t language = chat_language::gameObjectPageLanguage(type, info->data);
+        if (language == 0) return text;
+        return chatHandler_->pageInLanguage(language, text, bookPageWithSkill_);
+    }
+    const auto item = onlineItems_.find(bookObjectGuid_);
+    if (item == onlineItems_.end() || (item->second.flags & 0x2u) != 0) return text;
+    const ItemQueryResponseData* proto = getItemInfo(item->second.entry);
+    if (!proto || proto->languageId == 0) return text;
+    return chatHandler_->pageInLanguage(proto->languageId, text, bookPageWithSkill_);
+}
+
 void GameHandler::closeItemText() {
-    if (inventoryHandler_) inventoryHandler_->closeItemText();
+    // Whatever is read - a letter's text, a book used from the bags or a
+    // plaque's pages - is let go and then ITEM_TEXT_CLOSED goes out (event
+    // 0x117), once; with nothing open it is silent, which is what keeps the
+    // frame's OnHide from bouncing. A book used from the bags is not a letter's
+    // text, and was closed without the event: CloseItemText left its window up
+    // and empty (T427).
+    const bool open = isItemTextOpen() || book_.isOpen();
+    if (inventoryHandler_) inventoryHandler_->dropItemText();
     else itemTextOpen_ = false;
+    // The pages go with the book, and so does the place in it - left behind,
+    // the next book opens at whatever page the last one was left on.
+    clearBook();
+    if (open) fireAddonEvent("ITEM_TEXT_CLOSED", {});
 }
 
 // Loot
@@ -1336,6 +1736,10 @@ const LootResponseData& GameHandler::getCurrentLoot() const {
 void GameHandler::setAutoLoot(bool enabled) {
     if (inventoryHandler_) inventoryHandler_->setAutoLoot(enabled);
     else autoLoot_ = enabled;
+}
+bool GameHandler::clickAutoLoots() const {
+    const bool byDefault = addons::storedCVarValue("autoLootDefault", "0") != "0";
+    return byDefault != addons::modifiedClickHeld("AUTOLOOTTOGGLE");
 }
 bool GameHandler::isAutoLoot() const {
     return inventoryHandler_ ? inventoryHandler_->isAutoLoot() : autoLoot_;
@@ -1373,20 +1777,64 @@ const ListInventoryData& GameHandler::getVendorItems() const {
     if (inventoryHandler_) return inventoryHandler_->getVendorItems();
     return currentVendorItems;
 }
+void GameHandler::updateInventoryAlerts() {
+    namespace ia = inventory_alerts;
+    bool moved = false;
+    for (int i = 0; i < ia::kCount; ++i) {
+        const int slot = ia::kSlots[static_cast<size_t>(i)];
+        int status = 0;
+        if (slot < 0) {
+            const uint32_t ammo = getAmmoId();
+            status = ia::ammoAlert(ammo, ammo ? static_cast<uint32_t>(getInventory().countItem(ammo)) : 0);
+        } else {
+            const auto& s = getInventory().getEquipSlot(static_cast<EquipSlot>(slot));
+            ia::Item item;
+            item.present = !s.empty();
+            item.durability = s.item.curDurability;
+            item.maxDurability = s.item.maxDurability;
+            item.fieldFlags = getItemFieldFlags(getEquipSlotGuid(slot));
+            const ia::Result r = ia::itemAlert(item);
+            status = r.status;
+            if (r.tutorial >= 0) triggerTutorial(static_cast<uint32_t>(r.tutorial));
+        }
+        if (inventoryAlerts_[static_cast<size_t>(i)] != status) {
+            inventoryAlerts_[static_cast<size_t>(i)] = status;
+            moved = true;
+        }
+    }
+    if (moved) fireAddonEvent("UPDATE_INVENTORY_ALERTS", {});
+    fireAddonEvent("UPDATE_INVENTORY_DURABILITY", {});
+}
+
 void GameHandler::setVendorCanRepair(bool v) {
     if (inventoryHandler_) inventoryHandler_->setVendorCanRepair(v);
     else currentVendorItems.canRepair = v;
 }
 const std::deque<GameHandler::BuybackItem>& GameHandler::getBuybackItems() const {
     if (inventoryHandler_) {
-        // Layout-identical structs (InventoryHandler::BuybackItem == GameHandler::BuybackItem)
-        return reinterpret_cast<const std::deque<BuybackItem>&>(inventoryHandler_->getBuybackItems());
+        return inventoryHandler_->getBuybackItems();
     }
     return buybackItems_;
 }
 uint64_t GameHandler::getVendorGuid() const {
     if (inventoryHandler_) return inventoryHandler_->getVendorGuid();
     return currentVendorItems.vendorGuid;
+}
+uint32_t GameHandler::buybackFieldPrice(uint32_t wireSlot) const {
+    return inventoryHandler_ ? inventoryHandler_->buybackFieldPrice(wireSlot) : 0u;
+}
+uint32_t GameHandler::buybackRowCount() const {
+    if (inventoryHandler_) return inventoryHandler_->buybackRowCount();
+    // No handler of its own: this deque is a leftover of the time the vendor
+    // state lived here, and nothing ever filled ring slots into it.
+    return static_cast<uint32_t>(buybackItems_.size());
+}
+const GameHandler::BuybackItem* GameHandler::buybackRowAt(uint32_t row) const {
+    if (inventoryHandler_) {
+        return inventoryHandler_->buybackRow(row);
+    }
+    if (row >= buybackItems_.size()) return nullptr;
+    return &buybackItems_[row];
 }
 
 // Mail
@@ -1404,6 +1852,11 @@ uint32_t GameHandler::getSocketItemId() const {
 uint32_t GameHandler::getSocketPendingGemItemId(int index) const {
     if (!inventoryHandler_ || index < 0 || index > 2) return 0;
     return inventoryHandler_->getSocketSession().newGemItemId[index];
+}
+
+uint64_t GameHandler::getSocketPendingGemGuid(int index) const {
+    if (!inventoryHandler_ || index < 0 || index > 2) return 0;
+    return inventoryHandler_->getSocketSession().newGemGuid[static_cast<size_t>(index)];
 }
 
 void GameHandler::openSocketing(uint64_t itemGuid) {
@@ -1433,18 +1886,21 @@ std::vector<MailMessage>& GameHandler::mailInboxRef() {
     if (inventoryHandler_) return inventoryHandler_->mailInboxRef();
     return mailInbox_;
 }
+void GameHandler::filterMatureLanguage(std::string& text) {
+    if (chatHandler_) chatHandler_->filterMatureLanguage(text);
+}
+
 std::string GameHandler::getMailDisplaySubject(const MailMessage& mail) {
-    if (mail.messageType != 2) return mail.subject;
-
-    AuctionMailSubject auction;
-    if (!parseAuctionMailSubject(mail.subject, auction)) return mail.subject;
-
-    ensureItemInfo(auction.itemEntry);
-    const auto* info = getItemInfo(auction.itemEntry);
-    const std::string itemName = info && !info->name.empty()
-        ? info->name
-        : "Item #" + std::to_string(auction.itemEntry);
-    return formatAuctionMailSubject(auction, itemName);
+    std::string subject = mail_text::subject(
+        mail, mailTemplate(services_.assetManager, mail.mailTemplateId),
+        [this](const AuctionMailSubject& auction) {
+            ensureItemInfo(auction.itemEntry);
+            const auto* info = getItemInfo(auction.itemEntry);
+            return info ? info->name : std::string();
+        },
+        [](const char* key, const char* enUS) { return interfaceString(key, enUS); });
+    filterMatureLanguage(subject);
+    return subject;
 }
 int GameHandler::getSelectedMailIndex() const {
     return inventoryHandler_ ? inventoryHandler_->getSelectedMailIndex() : selectedMailIndex_;
@@ -1502,6 +1958,31 @@ const GuildBankData& GameHandler::getGuildBankData() const {
     if (inventoryHandler_) return inventoryHandler_->getGuildBankData();
     return guildBankData_;
 }
+void GameHandler::requestGuildBankWithdrawMoney() {
+    if (inventoryHandler_) inventoryHandler_->requestGuildBankWithdrawMoney();
+}
+
+int32_t GameHandler::getGuildBankWithdrawMoney() const {
+    return inventoryHandler_ ? inventoryHandler_->getGuildBankWithdrawMoney() : 0;
+}
+
+void GameHandler::requestGuildPermissions() {
+    if (socialHandler_) socialHandler_->requestGuildPermissions();
+    requestGuildBankWithdrawMoney();
+}
+
+uint8_t GameHandler::getGuildBankTabCount() const {
+    return inventoryHandler_ ? inventoryHandler_->getGuildBankTabCount() : 0;
+}
+
+void GameHandler::setGuildBankTabCount(uint8_t count) {
+    if (inventoryHandler_) inventoryHandler_->setGuildBankTabCount(count);
+}
+
+void GameHandler::storeGuildBankTabInfo(uint8_t tab, const std::string& name, const std::string& icon) {
+    if (inventoryHandler_) inventoryHandler_->storeGuildBankTabInfo(tab, name, icon);
+}
+
 void GameHandler::setGuildBankMoney(uint64_t money) {
     if (inventoryHandler_) inventoryHandler_->setGuildBankMoney(money);
     else guildBankData_.money = money;
@@ -1515,6 +1996,9 @@ void GameHandler::setGuildBankActiveTab(uint8_t tab) {
 }
 
 // Auction House
+uint32_t GameHandler::getAuctionHouseId() const {
+    return inventoryHandler_ ? inventoryHandler_->getAuctionHouseId() : 0;
+}
 bool GameHandler::isAuctionHouseOpen() const {
     return inventoryHandler_ ? inventoryHandler_->isAuctionHouseOpen() : auctionOpen_;
 }
@@ -1559,6 +2043,13 @@ float GameHandler::getAuctionSearchDelay() const {
 // Trainer
 bool GameHandler::isTrainerWindowOpen() const {
     return inventoryHandler_ ? inventoryHandler_->isTrainerWindowOpen() : trainerWindowOpen_;
+}
+void GameHandler::trainerServicesChanged() {
+    // The client does nothing without a trainer; else each service's state
+    // again, the list filtered again and event 0x127. Raised by a spell learned
+    // or removed, a rank superceded, the money, a skill's
+    // value or most / permanent bonus and the pet's spells.
+    if (isTrainerWindowOpen()) fireAddonEvent("TRAINER_UPDATE", {});
 }
 const TrainerListData& GameHandler::getTrainerSpells() const {
     if (inventoryHandler_) return inventoryHandler_->getTrainerSpells();
@@ -1609,6 +2100,17 @@ bool GameHandler::isServerMovementAllowed() const {
     return movementHandler_ ? movementHandler_->isServerMovementAllowed() : true;
 }
 
+bool GameHandler::playerHandsFree() const {
+    const auto self = getEntityManager().getEntity(playerGuid);
+    if (!self || !self->isUnit()) return false;
+    return handsFree(isServerMovementAllowed(), static_cast<const Unit*>(self.get())->getUnitFlags());
+}
+
+bool GameHandler::playerInControl() const {
+    const auto self = getEntityManager().getEntity(playerGuid);
+    return self && self->isUnit() && isServerMovementAllowed();
+}
+
 uint32_t GameHandler::nextMovementTimestampMs() {
     if (movementHandler_) return movementHandler_->nextMovementTimestampMs();
     return 0;
@@ -1616,6 +2118,31 @@ uint32_t GameHandler::nextMovementTimestampMs() {
 
 void GameHandler::sendMovement(Opcode opcode) {
     if (movementHandler_) movementHandler_->sendMovement(opcode);
+}
+
+// ToggleRun: the mover's walk mode. Refused while a server spline carries the
+// mover (its +0xbc without 0x400), while its seat holds it, and unless it is
+// alive, standing, unrooted and off a transport. Otherwise the mode flips by
+// the move event 0x11/0x12, which sets or clears WALKING and sends
+// MSG_MOVE_SET_RUN_MODE or MSG_MOVE_SET_WALK_MODE.
+void GameHandler::toggleRun() {
+    if (state != WorldState::IN_WORLD) return;
+    const uint64_t mover = activeMover();
+    auto unit = std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(mover));
+    if (!unit || onMoveSpline(mover) || moverHeldBySeat()) return;
+    constexpr uint32_t kRefused = static_cast<uint32_t>(MovementFlags::ROOT) |
+                                  static_cast<uint32_t>(MovementFlags::ONTRANSPORT) | 0x00100000u;
+    constexpr uint8_t kStandStateDead = 7;
+    if (unit->getHealth() == 0 || (movementInfo.flags & kRefused) != 0 || isOnTransport() ||
+        unit->getStandState() == kStandStateDead) {
+        return;
+    }
+    sendMovement(movementInfo.hasFlag(MovementFlags::WALKING) ? Opcode::MSG_MOVE_SET_RUN_MODE
+                                                               : Opcode::MSG_MOVE_SET_WALK_MODE);
+}
+
+bool GameHandler::isWalkMode() const {
+    return movementInfo.hasFlag(MovementFlags::WALKING);
 }
 
 void GameHandler::sanitizeMovementForTaxi() {
@@ -1638,16 +2165,32 @@ void GameHandler::setOrientation(float orientation) {
 // applyUpdateObjectBlock, finalizeUpdateObjectBatch, handleCompressedUpdateObject,
 // handleDestroyObject) moved to EntityController - see entity_controller.cpp
 
-void GameHandler::sendChatMessage(ChatType type, const std::string& message, const std::string& target) {
-    if (chatHandler_) chatHandler_->sendChatMessage(type, message, target);
+void GameHandler::sendChatMessage(ChatType type, const std::string& message, const std::string& target,
+                                  uint32_t language, bool linePrepared) {
+    if (chatHandler_) chatHandler_->sendChatMessage(type, message, target, language, linePrepared);
 }
 
 void GameHandler::sendAddonMessage(ChatType type, const std::string& message, const std::string& target) {
     if (chatHandler_) chatHandler_->sendAddonMessage(type, message, target);
 }
 
-void GameHandler::sendTextEmote(uint32_t textEmoteId, uint64_t targetGuid) {
+bool GameHandler::sendTextEmote(uint32_t textEmoteId, uint64_t targetGuid) {
+    // An emote the player may not do now is not sent; one refused for moving
+    // says so (ERR_NOEMOTEWHILERUNNING). One that is sent puts the weapons away
+    // first.
+    if (textEmoteGateCallback_ && state == WorldState::IN_WORLD) {
+        switch (textEmoteGateCallback_(textEmoteId)) {
+            case TextEmoteGate::Send: break;
+            case TextEmoteGate::RefuseWhileMoving:
+                raiseUiError(interfaceString("ERR_NOEMOTEWHILERUNNING", "You can't do that while moving!"));
+                return false;
+            case TextEmoteGate::Refuse: return false;
+        }
+    }
+    // Aimed at the player itself, it is aimed at nobody.
+    if (targetGuid == playerGuid) targetGuid = 0;
     if (chatHandler_) chatHandler_->sendTextEmote(textEmoteId, targetGuid);
+    return true;
 }
 
 void GameHandler::joinChannel(const std::string& channelName, const std::string& password) {
@@ -1655,7 +2198,8 @@ void GameHandler::joinChannel(const std::string& channelName, const std::string&
 }
 
 void GameHandler::leaveChannel(const std::string& channelName) {
-    if (chatHandler_) chatHandler_->leaveChannel(channelName);
+    // Only LeaveChannelByName and /leave come here: a leave asked for.
+    if (chatHandler_) chatHandler_->leaveChannel(channelName, /*byPlayer=*/true);
 }
 
 std::string GameHandler::getChannelByIndex(int index) const {
@@ -1679,6 +2223,10 @@ void GameHandler::autoJoinDefaultChannels() {
 
 void GameHandler::setTarget(uint64_t guid) {
     if (combatHandler_) combatHandler_->setTarget(guid);
+}
+
+bool GameHandler::targetUnit(uint64_t guid) {
+    return combatHandler_ ? combatHandler_->targetUnit(guid) : false;
 }
 
 void GameHandler::clearTarget() {
@@ -1705,6 +2253,50 @@ std::shared_ptr<Entity> GameHandler::getFocus() const {
     return combatHandler_ ? combatHandler_->getFocus() : nullptr;
 }
 
+void GameHandler::stopAutoRepeat(bool tellServer) {
+    if (!autoRepeating_) return;
+    if (tellServer && socket && isInWorld()) {
+        network::Packet packet(wireOpcode(Opcode::CMSG_CANCEL_AUTO_REPEAT_SPELL));
+        socket->send(packet);
+    }
+    // The repeating spell's pending casts end with it.
+    if (auto* spells = getSpellHandler()) spells->cancelCastsOfSpell(autoRepeatSpellId_);
+    autoRepeating_ = false;
+    autoRepeatSpellId_ = 0;
+    fireAddonEvent("STOP_AUTOREPEAT_SPELL", {});
+    // +0x1858's repeat bits cleared, the binding mode judged.
+    judgeBindingMode();
+}
+
+namespace {
+std::string questRewardLine(const ItemQueryResponseData& info, uint32_t count, uint32_t level) {
+    const std::string link = buildItemLink(info.entry, info.quality, info.name, level);
+    if (count > 1)
+        return interfaceFormat("ERR_QUEST_REWARD_ITEM_MULT_IS", "Received %d of item: %s.",
+                               {std::to_string(count), link});
+    return interfaceFormat("ERR_QUEST_REWARD_ITEM_S", "Received item: %s.", {link});
+}
+}  // namespace
+
+void GameHandler::announceQuestRewardItem(uint32_t itemId, uint32_t count) {
+    if (itemId == 0) return;
+    if (const auto* info = getItemInfo(itemId); info && info->valid) {
+        addSystemChatMessage(questRewardLine(*info, count, getPlayerLevel()));
+        return;
+    }
+    pendingQuestRewardItems_.emplace_back(itemId, count);
+    ensureItemInfo(itemId);
+}
+
+void GameHandler::questRewardItemArrived(uint32_t itemId) {
+    const auto* info = getItemInfo(itemId);
+    for (auto it = pendingQuestRewardItems_.begin(); it != pendingQuestRewardItems_.end();) {
+        if (it->first != itemId) { ++it; continue; }
+        if (info && info->valid) addSystemChatMessage(questRewardLine(*info, it->second, getPlayerLevel()));
+        it = pendingQuestRewardItems_.erase(it);
+    }
+}
+
 void GameHandler::targetLastTarget() {
     if (combatHandler_) combatHandler_->targetLastTarget();
 }
@@ -1728,6 +2320,19 @@ void GameHandler::targetNearestPartyMember(bool reverse) {
 void GameHandler::targetNearestRaidMember(bool reverse) {
     if (combatHandler_) combatHandler_->targetNearestRaidMember(reverse);
 }
+void GameHandler::targetNearest(bool reverse) {
+    if (combatHandler_) combatHandler_->targetNearest(reverse);
+}
+void GameHandler::attackTarget() {
+    // A running swing (the player's +0x1858 0x2, or a unit it is aimed at) is
+    // stopped while the player has control; otherwise one is started at the
+    // target, where there is one.
+    if (isAutoAttacking()) {
+        stopAutoAttack();
+        return;
+    }
+    if (targetGuid != 0) startAutoAttack(targetGuid);
+}
 void GameHandler::targetLastEnemy() {
     if (combatHandler_) combatHandler_->targetLastEnemy();
 }
@@ -1747,8 +2352,34 @@ void GameHandler::requestInspectHonorData(uint64_t guid) {
     if (socialHandler_) socialHandler_->requestInspectHonorData(guid);
 }
 
+uint64_t GameHandler::inspectTargetGuid() const { return socialHandler_ ? socialHandler_->inspectTargetGuid() : 0; }
+
+void GameHandler::clearInspectPlayer() {
+    if (socialHandler_) socialHandler_->clearInspectPlayer();
+}
+
 const GameHandler::InspectResult* GameHandler::getInspectResult() const {
     return socialHandler_ ? socialHandler_->getInspectResult() : nullptr;
+}
+
+const GameHandler::InspectResult* GameHandler::getInspectHonorResult() const {
+    return socialHandler_ ? socialHandler_->getInspectHonorResult() : nullptr;
+}
+
+const ArenaTeamQueryData* GameHandler::knownArenaTeam(uint32_t teamId) const {
+    return socialHandler_ ? socialHandler_->knownArenaTeam(teamId) : nullptr;
+}
+
+const ArenaTeamQueryData* GameHandler::arenaTeamQuery(uint32_t teamId) {
+    return socialHandler_ ? socialHandler_->arenaTeamQuery(teamId) : nullptr;
+}
+
+void GameHandler::sendZoneUpdate(uint32_t zoneId) {
+    if (zoneId == 0 || state != WorldState::IN_WORLD || !socket) return;
+    if (wireOpcode(Opcode::CMSG_ZONEUPDATE) == 0xFFFF) return;
+    network::Packet packet(wireOpcode(Opcode::CMSG_ZONEUPDATE));
+    packet.writeUInt32(zoneId);
+    socket->send(packet);
 }
 
 void GameHandler::queryServerTime(bool announce) {
@@ -1759,12 +2390,22 @@ uint64_t GameHandler::getTalentWipeNpcGuid() const {
     return spellHandler_ ? spellHandler_->getTalentWipeNpcGuid() : 0u;
 }
 
-uint32_t GameHandler::getSecondsUntilDailyReset() const {
-    return socialHandler_ ? socialHandler_->getSecondsUntilDailyReset() : 0u;
+void GameHandler::reAskServerTimeIfDue() {
+    if (socialHandler_) socialHandler_->reAskServerTimeIfDue();
 }
 
-void GameHandler::requestPlayedTime() {
-    if (socialHandler_) socialHandler_->requestPlayedTime();
+void GameHandler::runQuestLogRebuildIfClockDue() {
+    if (!socialHandler_ || !socialHandler_->serverTimeReAskDue()) return;
+    if (questHandler_) questHandler_->runQuestLogRebuild();
+    else socialHandler_->reAskServerTimeIfDue();
+}
+
+double GameHandler::questResetTimeLeft() const {
+    return socialHandler_ ? socialHandler_->questResetTimeLeft() : -static_cast<double>(time(nullptr));
+}
+
+void GameHandler::requestPlayedTime(bool forChat) {
+    if (socialHandler_) socialHandler_->requestPlayedTime(forChat);
 }
 
 void GameHandler::queryWho(const std::string& playerName) {
@@ -1795,7 +2436,17 @@ void GameHandler::removeIgnore(const std::string& playerName) {
     if (socialHandler_) socialHandler_->removeIgnore(playerName);
 }
 
+void GameHandler::addVoiceIgnore(const std::string& playerName) {
+    if (socialHandler_) socialHandler_->addVoiceIgnore(playerName);
+}
+
+void GameHandler::removeVoiceIgnore(const std::string& playerName) {
+    if (socialHandler_) socialHandler_->removeVoiceIgnore(playerName);
+}
+
 void GameHandler::faceCanonicalYaw(float canonicalYaw) {
+    // A facing set by anything but click-to-move ends it.
+    stopClickToMove();
     movementInfo.orientation = canonicalYaw;
 
     // One-shot check that the renderer's facing round-trips to the same
@@ -1826,6 +2477,7 @@ void GameHandler::faceCanonicalYaw(float canonicalYaw) {
 }
 
 void GameHandler::requestLogout(bool exitAfterLogout) {
+    if (exitAfterLogout && !mcp::gate::quitAllowed()) return;
     if (socialHandler_) socialHandler_->requestLogout(exitAfterLogout);
 }
 
@@ -1833,12 +2485,53 @@ void GameHandler::cancelLogout() {
     if (socialHandler_) socialHandler_->cancelLogout();
 }
 
+void GameHandler::dropLogoutForNewWorld() {
+    if (socialHandler_) socialHandler_->dropLogoutForNewWorld();
+}
+
 void GameHandler::sendSetDifficulty(uint32_t difficulty, bool raid) {
     if (socialHandler_) socialHandler_->sendSetDifficulty(difficulty, raid);
 }
 
+void GameHandler::closeBarberShop(bool standUp) {
+    if (!barberShopOpen_) return;
+    barberShopOpen_ = false;
+    fireAddonEvent("BARBER_SHOP_CLOSE", {});
+    if (standUp && standState_ >= 4 && standState_ <= 6) setStandState(0);
+}
+
+StandStateAsker standStateAskerOf(GameHandler& gh) {
+    StandStateAsker a;
+    const auto self = std::dynamic_pointer_cast<Unit>(gh.getEntityManager().getEntity(gh.getPlayerGuid()));
+    if (!self) return a;
+    a.present = true;
+    a.mounted = gh.isMounted();
+    a.unitFlags = self->getUnitFlags();
+    a.health = static_cast<int32_t>(self->getHealth());
+    if (const uint16_t f2 = fieldIndex(UF::UNIT_FIELD_FLAGS_2); f2 != 0xFFFF) a.unitFlags2 = self->getField(f2);
+    a.inVehicle = gh.vehicleRoster().passenger(gh.getPlayerGuid()).has_value();
+    a.hasControl = gh.isServerMovementAllowed();
+    if (const uint16_t ch = fieldIndex(UF::UNIT_CHANNEL_SPELL); ch != 0xFFFF) a.channelSpell = self->getField(ch);
+    if (a.channelSpell != 0) {
+        gh.loadSpellNameCache();
+        const auto it = gh.spellNameCacheRef().find(a.channelSpell);
+        if (it != gh.spellNameCacheRef().end()) a.channelAttributes = it->second.attr;
+    }
+    a.moveFlags = gh.getMovementInfo().flags;
+    return a;
+}
+
 void GameHandler::setStandState(uint8_t standState) {
+    // The client asks first; refused, nothing is sent and nothing said.
+    if (!standStateMayChange(standState, standStateAskerOf(*this))) return;
     if (socialHandler_) socialHandler_->setStandState(standState);
+}
+
+void GameHandler::requestSheathState(uint8_t state) {
+    if (!isInWorld()) return;
+    auto packet = SetSheathedPacket::build(state);
+    socket->send(packet);
+    LOG_INFO("CMSG_SET_SHEATHED ", static_cast<int>(state));
 }
 
 void GameHandler::toggleHelm() {
@@ -1853,6 +2546,10 @@ void GameHandler::followTarget() {
     if (movementHandler_) movementHandler_->followTarget();
 }
 
+void GameHandler::followGuid(uint64_t guid) {
+    if (movementHandler_) movementHandler_->followGuid(guid);
+}
+
 void GameHandler::cancelFollow() {
     if (movementHandler_) movementHandler_->cancelFollow();
 }
@@ -1865,12 +2562,19 @@ void GameHandler::togglePvp() {
     if (combatHandler_) combatHandler_->togglePvp();
 }
 
+void GameHandler::setPvpState(uint8_t state) {
+    if (combatHandler_) combatHandler_->setPvpState(state);
+}
+
 void GameHandler::requestGuildInfo() {
     if (socialHandler_) socialHandler_->requestGuildInfo();
 }
 
 void GameHandler::requestGuildRoster() {
     if (socialHandler_) socialHandler_->requestGuildRoster();
+}
+void GameHandler::requestGuildRosterThrottled() {
+    if (socialHandler_) socialHandler_->requestGuildRosterThrottled();
 }
 
 void GameHandler::setGuildMotd(const std::string& motd) {
@@ -1909,6 +2613,18 @@ void GameHandler::forfeitDuel() {
     if (socialHandler_) socialHandler_->forfeitDuel();
 }
 
+void GameHandler::clearAfkMoving() {
+    if (afkStatus_ && addons::storedCVarValue("autoClearAFK", "1") != "0") toggleAfk();
+}
+
+void GameHandler::logoutIdle() {
+    if (isLoggingOut()) return;
+    addSystemChatMessage(interfaceString(
+        "IDLE_MESSAGE", "You have been inactive for some time and will be logged out of the game. If you wish to "
+                        "remain logged in, hit the cancel button."));
+    requestLogout();
+}
+
 void GameHandler::toggleAfk(const std::string& message) {
     if (chatHandler_) chatHandler_->toggleAfk(message);
 }
@@ -1922,7 +2638,8 @@ void GameHandler::replyToLastWhisper(const std::string& message) {
 }
 
 void GameHandler::setGuildBankTabText(uint8_t tab, const std::string& text) {
-    if (socialHandler_) socialHandler_->setGuildBankTabText(tab, text);
+    // At a banker, for a bought tab.
+    if (inventoryHandler_) inventoryHandler_->setGuildBankTabText(tab, text);
 }
 
 void GameHandler::channelModeration(Opcode op, const std::string& channelName,
@@ -1936,8 +2653,12 @@ void GameHandler::promoteToLeader(uint64_t guid) {
     if (socialHandler_) socialHandler_->promoteToLeader(guid);
 }
 
-void GameHandler::uninvitePlayer(const std::string& playerName) {
-    if (socialHandler_) socialHandler_->uninvitePlayer(playerName);
+void GameHandler::uninvitePlayer(const std::string& playerName, const std::string& reason) {
+    if (socialHandler_) socialHandler_->uninvitePlayer(playerName, reason);
+}
+
+void GameHandler::uninviteGuid(uint64_t guid, const std::string& reason) {
+    if (socialHandler_) socialHandler_->uninviteGuid(guid, reason);
 }
 
 void GameHandler::leaveParty() {
@@ -1992,8 +2713,26 @@ void GameHandler::initiateTrade(uint64_t targetGuid) {
     if (inventoryHandler_) inventoryHandler_->initiateTrade(targetGuid);
 }
 
-void GameHandler::reportPlayer(uint64_t targetGuid, const std::string& reason) {
-    if (socialHandler_) socialHandler_->reportPlayer(targetGuid, reason);
+void GameHandler::complainChat(const std::string& name, const std::string& text, uint32_t lineId) {
+    if (getState() != WorldState::IN_WORLD || !getSocket() || !chatHandler_) return;
+    const ChatHandler::RememberedLine* line = chatHandler_->findChatLine(name, text, lineId);
+    if (!line || line->guid == 0) return;
+    // The player in view, complaints on, not the player's own line, not a
+    // friend's.
+    if (!getEntityManager().getEntity(playerGuid) || !complaintsEnabled() || line->guid == playerGuid) return;
+    for (const auto& contact : getContacts())
+        if (contact.isFriend() && contact.guid == line->guid) return;
+    // One reported before is said so and not sent again, else noted and
+    // reported. Nothing else is said: the answer is the server's
+    // SMSG_COMPLAIN_RESULT.
+    if (reportedBeforeOrNote(line->guid)) {
+        addSystemChatMessage(interfaceString("COMPLAINT_ADDED", "Complaint Registered."));
+        return;
+    }
+    const int64_t age = static_cast<int64_t>(std::time(nullptr)) - line->receivedAt;
+    getSocket()->send(ComplainPacket::build(line->guid, line->senderFlags, line->chatType, line->zoneChannelId,
+                                            static_cast<uint32_t>(age), line->description));
+    LOG_INFO("Reported chat line ", line->id, " of 0x", std::hex, line->guid, std::dec);
 }
 
 void GameHandler::stopCasting() {
@@ -2012,10 +2751,6 @@ void GameHandler::releaseSpirit() {
     if (combatHandler_) combatHandler_->releaseSpirit();
 }
 
-bool GameHandler::canReclaimCorpse() const {
-    return combatHandler_ ? combatHandler_->canReclaimCorpse() : false;
-}
-
 float GameHandler::getCorpseReclaimDelaySec() const {
     return combatHandler_ ? combatHandler_->getCorpseReclaimDelaySec() : 0.0f;
 }
@@ -2030,6 +2765,44 @@ void GameHandler::useSelfRes() {
 
 void GameHandler::activateSpiritHealer(uint64_t npcGuid) {
     if (combatHandler_) combatHandler_->activateSpiritHealer(npcGuid);
+}
+
+namespace {
+// The spirit healer a unit in sight, no further than its combat reach (+0xf0)
+// plus 4 yards - centre to centre, in 3D.
+bool spiritHealerBeside(const EntityManager& em, uint64_t healerGuid, uint64_t playerGuid) {
+    const auto healer = healerGuid != 0 ? em.getEntity(healerGuid) : nullptr;
+    const auto me = em.getEntity(playerGuid);
+    if (!healer || !healer->isUnit() || !me) return false;
+    const float reach = static_cast<const Unit&>(*healer).getCombatReach() + 4.0f;
+    const float dx = healer->getX() - me->getX(), dy = healer->getY() - me->getY(),
+                dz = healer->getZ() - me->getZ();
+    return dx * dx + dy * dy + dz * dz <= reach * reach;
+}
+}  // namespace
+
+bool GameHandler::spiritHealerInReach() const {
+    return spiritHealerBeside(getEntityManager(), spiritHealerConfirmGuid_, playerGuid);
+}
+
+void GameHandler::confirmSpiritHealer(uint64_t named) {
+    // From SMSG_SPIRIT_HEALER_CONFIRM, the healer's click (npc flag
+    // 0x4000) and AcceptXPLoss (guid 0): a ghost only (PLAYER_FLAGS 0x10), and
+    // only beside the healer. One named is remembered and asked with
+    // CONFIRM_XP_LOSS; none named accepts the remembered one at once. The
+    // resurrect offer is not touched: AcceptResurrect answers that one alone.
+    if (!isPlayerGhost()) return;
+    const uint64_t npcGuid = named != 0 ? named : spiritHealerConfirmGuid_;
+    if (!spiritHealerBeside(getEntityManager(), npcGuid, playerGuid)) return;
+    if (named == 0) {
+        activateSpiritHealer(npcGuid);
+        return;
+    }
+    spiritHealerConfirmGuid_ = named;
+    // One "%d", five percent of the level; uiparent.lua's XP_LOSS popup
+    // answers it and its Accept calls AcceptXPLoss.
+    fireAddonEventValues("CONFIRM_XP_LOSS", {combat_log::Arg::num(
+        npc_interaction::confirmXpLossArg(playerNextLevelXp_))});
 }
 
 void GameHandler::acceptResurrect() {
@@ -2060,6 +2833,10 @@ void GameHandler::clearChatHistory() {
 
 bool GameHandler::ownsChatChannel(const std::string& name) const {
     return chatHandler_ && chatHandler_->ownsChannel(name);
+}
+
+int GameHandler::getPlayerRestState() const {
+    return entityController_ ? entityController_->lastRestState() : -1;
 }
 
 uint64_t GameHandler::chatLineSender(uint32_t lineId) const {
@@ -2139,6 +2916,12 @@ uint32_t GameHandler::getCreatureDisplayIdForEntry(uint32_t entry) {
     return 0;
 }
 
+void GameHandler::askUnansweredAgain() {
+    if (entityController_) entityController_->askAgain();
+    if (spellHandler_) spellHandler_->askPetNamesAgain();
+    if (inventoryHandler_) inventoryHandler_->askItemsAgain();
+}
+
 void GameHandler::queryGameObjectInfo(uint32_t entry, uint64_t guid) {
     if (entityController_) entityController_->queryGameObjectInfo(entry, guid);
 }
@@ -2159,6 +2942,67 @@ void GameHandler::queryItemInfo(uint32_t entry, uint64_t guid) {
     if (inventoryHandler_) inventoryHandler_->queryItemInfo(entry, guid);
 }
 
+const GameHandler::ItemNameRecord* GameHandler::getItemNameRecord(uint32_t itemId) {
+    if (itemId == 0) return nullptr;
+    if (const auto it = itemNames_.find(itemId); it != itemNames_.end()) return &it->second;
+    // A record kept from an earlier run (itemnamecache.wdb): the answer after
+    // its id - the name, its terminator, the inventory type.
+    readWdbOnce();
+    if (wdbFolder_.empty()) return nullptr;
+    const auto& records = wdbCaches_[static_cast<size_t>(WdbKind::ItemName)].records();
+    const auto kept = records.find(itemId);
+    if (kept == records.end()) return nullptr;
+    const auto& bytes = kept->second;
+    const auto end = std::find(bytes.begin(), bytes.end(), uint8_t{0});
+    if (end == bytes.end()) return nullptr;
+    ItemNameRecord record;
+    record.name.assign(bytes.begin(), end);
+    const size_t at = static_cast<size_t>(end - bytes.begin()) + 1;
+    if (at + 4 <= bytes.size())
+        record.inventoryType = static_cast<uint32_t>(bytes[at]) | (static_cast<uint32_t>(bytes[at + 1]) << 8) |
+                               (static_cast<uint32_t>(bytes[at + 2]) << 16) |
+                               (static_cast<uint32_t>(bytes[at + 3]) << 24);
+    return &(itemNames_[itemId] = std::move(record));
+}
+
+void GameHandler::queryItemName(uint32_t itemId) {
+    if (itemId == 0 || !socket || state != WorldState::IN_WORLD) return;
+    if (pendingItemNameQueries_.count(itemId) || getItemNameRecord(itemId)) return;
+    const uint16_t wire = wireOpcode(Opcode::CMSG_ITEM_NAME_QUERY);
+    if (wire == 0xFFFF) return;
+    // The id, then the guid of the callback that asked - the tooltip's set
+    // block passes none.
+    network::Packet packet(wire);
+    packet.writeUInt32(itemId);
+    packet.writeUInt64(0);
+    socket->send(packet);
+    pendingItemNameQueries_.insert(itemId);
+}
+
+void GameHandler::handleItemNameQueryResponse(network::Packet& packet) {
+    // One record for the item-name cache, the id's high bit for "not found",
+    // which drops the record held.
+    if (!packet.hasRemaining(4)) return;
+    const size_t start = packet.getReadPos();
+    const uint32_t raw = packet.readUInt32();
+    const uint32_t itemId = raw & 0x7fffffffu;
+    pendingItemNameQueries_.erase(itemId);
+    if ((raw & 0x80000000u) != 0) {
+        itemNames_.erase(itemId);
+        dropWdbRecord(WdbKind::ItemName, itemId);
+        packet.skipAll();
+        return;
+    }
+    ItemNameRecord record;
+    record.name = packet.readString();
+    if (packet.hasRemaining(4)) record.inventoryType = packet.readUInt32();
+    keepWdbAnswer(WdbKind::ItemName, packet, start, packet.getReadPos(), itemId, true);
+    itemNames_[itemId] = std::move(record);
+    packet.skipAll();
+    // The tooltip that asked is drawn again (its callback).
+    if (addonEventCallback_) addonEventCallback_("WOWEE_ITEM_NAME_RECEIVED", {std::to_string(itemId)});
+}
+
 uint64_t GameHandler::resolveOnlineItemGuid(uint32_t itemId) const {
     return inventoryHandler_ ? inventoryHandler_->resolveOnlineItemGuid(itemId) : 0;
 }
@@ -2167,39 +3011,19 @@ void GameHandler::detectInventorySlotBases(const FlatFieldMap& fields) {
     if (inventoryHandler_) inventoryHandler_->detectInventorySlotBases(fields);
 }
 
-bool GameHandler::applyInventoryFields(const FlatFieldMap& fields) {
-    return inventoryHandler_ ? inventoryHandler_->applyInventoryFields(fields) : false;
+bool GameHandler::applyInventoryFields(const FlatFieldMap& fields, bool initial) {
+    return inventoryHandler_ ? inventoryHandler_->applyInventoryFields(fields, initial) : false;
 }
 
-uint64_t GameHandler::getInteractNpcGuid() const {
-    if (inventoryHandler_) {
-        if (const uint64_t peer = inventoryHandler_->getTradePeerGuid()) return peer;
-        if (const uint64_t vendor = getVendorGuid()) return vendor;
+uint64_t GameHandler::questNpcGuid() const {
+    if (!questHandler_) return 0;
+    if (questHandler_->isQuestOfferRewardOpen()) return questHandler_->getQuestOfferReward().npcGuid;
+    if (questHandler_->isQuestRequestItemsOpen()) return questHandler_->getQuestRequestItems().npcGuid;
+    if (questHandler_->isQuestDetailsOpen()) {
+        const auto& details = questHandler_->getQuestDetails();
+        return details.informUnit != 0 ? details.informUnit : details.npcGuid;
     }
-    // The trainer, which the list above this function has always named and
-    // this function never asked.
-    //
-    // Nothing else answers for it either: SMSG_TRAINER_LIST closes the gossip
-    // that led to the trainer, so by the time the panel is up the gossip row
-    // below returns 0 as well. With no unit to render, the portrait kept the
-    // stand-in SetPortraitTexture stamps when it cannot get a face - which is
-    // a class circle, and a tailoring trainer was drawn as a warrior's sword.
-    //
-    // Above the gossip for the same reason the vendor is: a trainer is a window
-    // opened from a gossip and covering it.
-    if (isTrainerWindowOpen()) {
-        if (const uint64_t trainer = getTrainerSpells().trainerGuid) return trainer;
-    }
-    // From the movement handler, which owns both. GameHandler kept members of
-    // the same two names that the decomposition left behind unwritten, so this
-    // read false forever and the flight master had no portrait in the taxi
-    // frame.
-    if (movementHandler_ && movementHandler_->isTaxiWindowOpen()) {
-        if (const uint64_t taxiNpc = movementHandler_->getTaxiNpcGuid()) return taxiNpc;
-    }
-    if (questHandler_) {
-        if (const uint64_t gossip = questHandler_->getCurrentGossip().npcGuid) return gossip;
-    }
+    if (questHandler_->isQuestGreetingOpen()) return questHandler_->getCurrentGossip().npcGuid;
     return 0;
 }
 
@@ -2209,6 +3033,12 @@ bool GameHandler::getOtherPlayerEquipment(uint64_t guid,
     return inventoryHandler_
         ? inventoryHandler_->resolveOtherPlayerEquipment(guid, displayIds, invTypes)
         : false;
+}
+
+void GameHandler::otherPlayerDressState(uint64_t guid, bool& wearsAnything, bool& itemsAsked) const {
+    wearsAnything = false;
+    itemsAsked = false;
+    if (inventoryHandler_) inventoryHandler_->otherPlayerDressState(guid, wearsAnything, itemsAsked);
 }
 
 void GameHandler::extractContainerFields(uint64_t containerGuid, const FlatFieldMap& fields) {
@@ -2227,8 +3057,9 @@ void GameHandler::updateOtherPlayerVisibleItems(uint64_t guid, const FlatFieldMa
     if (inventoryHandler_) inventoryHandler_->updateOtherPlayerVisibleItems(guid, fields);
 }
 
-void GameHandler::cacheInspectedPlayerEquipment(uint64_t guid, const std::array<uint32_t, 19>& itemEntries) {
-    if (inventoryHandler_) inventoryHandler_->cacheInspectedPlayerEquipment(guid, itemEntries);
+void GameHandler::cacheInspectedPlayerEquipment(uint64_t guid, const std::array<uint32_t, 19>& itemEntries,
+                                                const std::array<ItemLinkInstance, 19>& instances) {
+    if (inventoryHandler_) inventoryHandler_->cacheInspectedPlayerEquipment(guid, itemEntries, instances);
 }
 
 void GameHandler::emitOtherPlayerEquipment(uint64_t guid) {
@@ -2239,12 +3070,21 @@ void GameHandler::emitAllOtherPlayerEquipment() {
     if (inventoryHandler_) inventoryHandler_->emitAllOtherPlayerEquipment();
 }
 
+void GameHandler::respawnKnownEntities() {
+    if (entityController_) entityController_->respawnKnownEntities();
+    // Their equipment reaches the spawner by its own callback, not with them.
+    emitAllOtherPlayerEquipment();
+    // The player's own mount is the player's state rather than an entity's,
+    // and the spawner forgot it along with every instance.
+    if (currentMountDisplayId_ != 0 && mountCallback_) mountCallback_(currentMountDisplayId_);
+}
+
 // ============================================================
 // Combat (delegated to CombatHandler)
 // ============================================================
 
-void GameHandler::startAutoAttack(uint64_t targetGuid) {
-    if (combatHandler_) combatHandler_->startAutoAttack(targetGuid);
+bool GameHandler::startAutoAttack(uint64_t targetGuid) {
+    return combatHandler_ && combatHandler_->startAutoAttack(targetGuid);
 }
 
 void GameHandler::stopAutoAttack() {
@@ -2252,8 +3092,9 @@ void GameHandler::stopAutoAttack() {
 }
 
 void GameHandler::addCombatText(CombatTextEntry::Type type, int32_t amount, uint32_t spellId, bool isPlayerSource, uint8_t powerType,
-                                uint64_t srcGuid, uint64_t dstGuid) {
-    if (combatHandler_) combatHandler_->addCombatText(type, amount, spellId, isPlayerSource, powerType, srcGuid, dstGuid);
+                                uint64_t srcGuid, uint64_t dstGuid, bool spellFlag, bool periodic) {
+    if (combatHandler_)
+        combatHandler_->addCombatText(type, amount, spellId, isPlayerSource, powerType, srcGuid, dstGuid, spellFlag, periodic);
 }
 
 bool GameHandler::shouldLogSpellstealAura(uint64_t casterGuid, uint64_t victimGuid, uint32_t spellId) {
@@ -2261,19 +3102,19 @@ bool GameHandler::shouldLogSpellstealAura(uint64_t casterGuid, uint64_t victimGu
 }
 
 void GameHandler::updateCombatText(float deltaTime) {
-    if (combatHandler_) combatHandler_->updateCombatText(deltaTime);
+    if (!combatHandler_) return;
+    combatHandler_->updateCombatText(deltaTime);
+    combatHandler_->raiseUnitEvents();
 }
 
 bool GameHandler::isAutoAttacking() const {
     return combatHandler_ ? combatHandler_->isAutoAttacking() : false;
 }
 
-bool GameHandler::hasAutoAttackIntent() const {
-    return combatHandler_ ? combatHandler_->hasAutoAttackIntent() : false;
-}
-
 bool GameHandler::isInCombat() const {
-    return combatHandler_ ? combatHandler_->isInCombat() : false;
+    const auto me = getEntityManager().getEntity(playerGuid);
+    const uint16_t flags = fieldIndex(UF::UNIT_FIELD_FLAGS);
+    return me && flags != 0xFFFF && (me->getField(flags) & 0x80000u) != 0;
 }
 
 bool GameHandler::isInCombatWith(uint64_t guid) const {
@@ -2284,12 +3125,20 @@ uint64_t GameHandler::getAutoAttackTargetGuid() const {
     return combatHandler_ ? combatHandler_->getAutoAttackTargetGuid() : 0;
 }
 
-bool GameHandler::isAggressiveTowardPlayer(uint64_t guid) const {
-    return combatHandler_ ? combatHandler_->isAggressiveTowardPlayer(guid) : false;
+uint64_t GameHandler::getUnitMeleeTarget(uint64_t guid) const {
+    return combatHandler_ ? combatHandler_->getUnitMeleeTarget(guid) : 0;
 }
 
 uint64_t GameHandler::getLastMeleeSwingMs() const {
     return combatHandler_ ? combatHandler_->getLastMeleeSwingMs() : 0;
+}
+
+uint32_t GameHandler::numPlayerDamageHits() const {
+    return combatHandler_ ? combatHandler_->playerDamageHits() : 0u;
+}
+
+bool GameHandler::combatTextOurs(uint64_t src, uint64_t dst) const {
+    return combatHandler_ && combatHandler_->combatTextOurs(src, dst);
 }
 
 const std::vector<CombatTextEntry>& GameHandler::getCombatText() const {
@@ -2302,10 +3151,9 @@ const std::deque<CombatLogEntry>& GameHandler::getCombatLog() const {
     return combatHandler_ ? combatHandler_->getCombatLog() : empty;
 }
 
-uint64_t GameHandler::getCombatLogAppended() const {
-    return combatHandler_ ? combatHandler_->getCombatLogAppended() : 0;
+void GameHandler::clearCombatLog() {
+    if (combatHandler_) combatHandler_->clearCombatLog();
 }
-
 
 void GameHandler::clearCombatText() {
     if (combatHandler_) combatHandler_->clearCombatText();
@@ -2315,12 +3163,36 @@ void GameHandler::clearHostileAttackers() {
     if (combatHandler_) combatHandler_->clearHostileAttackers();
 }
 
-const std::vector<GameHandler::ThreatEntry>* GameHandler::getThreatList(uint64_t unitGuid) const {
-    return combatHandler_ ? combatHandler_->getThreatList(unitGuid) : nullptr;
+const ThreatTable* GameHandler::getThreatTable(uint64_t unit) const {
+    return combatHandler_ ? combatHandler_->getThreatTable(unit) : nullptr;
+}
+
+CombatHandler::ThreatSituation GameHandler::threatSituation(uint64_t victim, uint64_t unit) const {
+    return combatHandler_ ? combatHandler_->threatSituation(victim, unit) : CombatHandler::ThreatSituation{};
+}
+
+uint8_t GameHandler::threatStatus(uint64_t victim) const {
+    return combatHandler_ ? combatHandler_->threatStatus(victim) : uint8_t{0};
 }
 
 bool GameHandler::isHostileAttacker(uint64_t guid) const {
     return combatHandler_ ? combatHandler_->isHostileAttacker(guid) : false;
+}
+
+void GameHandler::askBinder(uint64_t guid) {
+    // The innkeeper remembered, and CONFIRM_BINDER asks with the name of the
+    // area the player stands in - the subzone's, else the zone's - or HOME_INN
+    // where there is none. Only with the innkeeper a unit in sight within its
+    // combat reach + 4 yards (the same 3D test as the spirit healer's);
+    // otherwise nothing at all.
+    if (guid == 0 || !spiritHealerBeside(getEntityManager(), guid, playerGuid)) return;
+    binderGuid_ = guid;
+    std::string where;
+    if (const auto* r = services_.renderer) {
+        if (const auto* t = r->getZoneTexts()) where = !t->subzone.empty() ? t->subzone : t->zone;
+    }
+    if (where.empty()) where = interfaceString("HOME_INN", "your inn");
+    fireAddonEvent("CONFIRM_BINDER", {where});
 }
 
 void GameHandler::confirmBinder() {
@@ -2356,9 +3228,11 @@ bool GameHandler::hasPendingBgInvite() const {
 void GameHandler::setSelectedGuildRank(int index) {
     selectedGuildRank_ = index;
     pendingGuildRank_ = PendingGuildRank{};
-    const auto& roster = getGuildRoster();
-    if (index < 1 || index > static_cast<int>(roster.ranks.size())) return;
-    const auto& r = roster.ranks[static_cast<size_t>(index) - 1];
+    // Off the rank table, as the client reads it for the rank chosen.
+    if (index < 1) return;
+    const GuildRankInfo* row = getGuildRankRow(static_cast<uint32_t>(index) - 1);
+    if (!row) return;
+    const auto& r = *row;
     pendingGuildRank_.rights    = r.rights;
     pendingGuildRank_.goldLimit = r.goldLimit;
     pendingGuildRank_.tabRights = r.bankTabRights;
@@ -2369,9 +3243,11 @@ void GameHandler::saveGuildRank(const std::string& rankName) {
     if (!socialHandler_) return;
     if (selectedGuildRank_ < 1) return;
     const auto& p = pendingGuildRank_;
-    // Ranks are zero-based on the wire and one-based in the panel.
+    // Ranks are zero-based on the wire and one-based in the panel. The gold a
+    // day goes as the row holds it times 10000: SetGuildBankWithdrawLimit
+    // writes gold, the roster copper.
     socialHandler_->saveGuildRank(static_cast<uint32_t>(selectedGuildRank_ - 1),
-                                  p.rights, rankName, p.goldLimit,
+                                  p.rights, rankName, p.goldLimit * 10000u,
                                   p.tabRights.data(), p.tabSlots.data());
 }
 
@@ -2412,6 +3288,11 @@ void GameHandler::joinBattlefield(uint64_t battlemasterGuid, uint32_t bgTypeId,
     if (socialHandler_) socialHandler_->joinBattlefield(battlemasterGuid, bgTypeId, instanceId, asGroup);
 }
 
+void GameHandler::joinArena(uint64_t battlemasterGuid, uint32_t bgTypeId, uint8_t bracket, bool asGroup,
+                            bool rated) {
+    if (socialHandler_) socialHandler_->joinArena(battlemasterGuid, bgTypeId, bracket, asGroup, rated);
+}
+
 void GameHandler::leaveBattlefield() {
     if (socialHandler_) socialHandler_->leaveBattlefield();
 }
@@ -2436,12 +3317,60 @@ void GameHandler::acceptBattlefield(uint32_t queueSlot) {
 // LFG outgoing packets
 // ---------------------------------------------------------------------------
 
-void GameHandler::lfgJoin(const std::vector<uint32_t>& dungeonIds, uint8_t roles) {
-    if (socialHandler_) socialHandler_->lfgJoin(dungeonIds, roles);
+const LfgLocalJoin* GameHandler::getLfgLocalJoin() const {
+    return socialHandler_ ? &socialHandler_->getLfgLocalJoin() : nullptr;
 }
 
-void GameHandler::lfgLeave() {
-    if (socialHandler_) socialHandler_->lfgLeave();
+const std::vector<uint32_t>* GameHandler::getLfgQueuedSlots() const {
+    return socialHandler_ ? &socialHandler_->getLfgQueuedSlots(socialHandler_->isInGroup()) : nullptr;
+}
+
+const LfgUpdateBody* GameHandler::getLfgServerRecord() const {
+    return socialHandler_ ? &socialHandler_->getLfgServerRecord(socialHandler_->isInGroup()) : nullptr;
+}
+
+double GameHandler::getLfgQueuedSince() const {
+    return socialHandler_ ? socialHandler_->getLfgQueuedSince() : 0.0;
+}
+
+uint32_t GameHandler::getLfgQueueStatusDungeon() const {
+    return socialHandler_ ? socialHandler_->getLfgQueueStatusDungeon() : 0;
+}
+
+void GameHandler::lfgAddSlot(uint32_t slot) {
+    if (!socialHandler_) return;
+    // How many others the party holds.
+    const size_t others = socialHandler_->isInGroup()
+        ? std::min<size_t>(socialHandler_->getPartyData().members.size(), 4) : 0;
+    socialHandler_->lfgAddSlot(slot, static_cast<int>(others));
+}
+
+void GameHandler::lfgRemoveSlot(uint32_t slot) {
+    if (socialHandler_) socialHandler_->lfgRemoveSlot(slot);
+}
+
+void GameHandler::lfgClearSlots() {
+    if (socialHandler_) socialHandler_->lfgClearSlots();
+}
+
+void GameHandler::lfgJoinLocal(uint8_t roles) {
+    if (socialHandler_) socialHandler_->lfgJoinLocal(roles);
+}
+
+void GameHandler::lfgStartBackfill(uint32_t entry, uint8_t roles) {
+    if (socialHandler_) socialHandler_->lfgStartBackfill(entry, roles);
+}
+
+int GameHandler::lfgCompleteRoleCheck(bool accept) {
+    return socialHandler_ ? socialHandler_->lfgCompleteRoleCheck(accept) : -1;
+}
+
+void GameHandler::lfgLeaveLocal() {
+    if (socialHandler_) socialHandler_->lfgLeaveLocal();
+}
+
+void GameHandler::lfgSetComment(const std::string& comment) {
+    if (socialHandler_) socialHandler_->lfgSetComment(comment);
 }
 
 void GameHandler::requestLfgPlayerLockInfo() {
@@ -2486,6 +3415,18 @@ void GameHandler::requestArenaTeamRoster(uint32_t teamId) {
     if (socialHandler_) socialHandler_->requestArenaTeamRoster(teamId);
 }
 
+void GameHandler::requestArenaTeamRosterOfSlot(uint32_t slot) {
+    if (socialHandler_) socialHandler_->requestArenaTeamRosterOfSlot(slot);
+}
+
+void GameHandler::onArenaTeamFieldsChanged() {
+    if (socialHandler_) socialHandler_->onArenaTeamFieldsChanged();
+}
+
+const ArenaTeamQueryData* GameHandler::ownArenaTeamQuery(uint32_t teamId) {
+    return socialHandler_ ? socialHandler_->ownArenaTeamQuery(teamId) : nullptr;
+}
+
 void GameHandler::requestPvpLog() {
     if (socialHandler_) socialHandler_->requestPvpLog();
 }
@@ -2499,8 +3440,92 @@ void GameHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
 }
 
 void GameHandler::cancelCast() {
-    if (spellHandler_) spellHandler_->cancelCast();
+    // SpellStopCasting's cancel: the trade skill repeat ends with the cast.
+    if (!spellHandler_) return;
+    const bool had = spellHandler_->hasOwnCast();
+    spellHandler_->cancelCast();
+    if (had) spellHandler_->cancelCraftQueue();
 }
+
+bool GameHandler::isGroundTargeting() const { return spellHandler_ && spellHandler_->isGroundTargeting(); }
+uint32_t GameHandler::groundTargetSpellId() const {
+    return spellHandler_ ? spellHandler_->groundTargetSpellId() : 0;
+}
+spell_mods::Sum GameHandler::getSpellModifiers(uint32_t spellId, SpellModOp op) const {
+    return spellHandler_ ? spellHandler_->spellModifiers(spellId, static_cast<uint8_t>(op)) : spell_mods::Sum{};
+}
+uint64_t GameHandler::getCloneCasterGuid(const Unit& unit) const {
+    const auto* auras = getUnitAuras(unit.getGuid());
+    if (!auras || auras->empty()) return 0;
+    return unit_names::cloneCasterGuid(*auras, [this](uint32_t spellId, int k) -> uint32_t {
+        getSpellName(spellId);  // fills the cache
+        auto it = spellNameCache_.find(spellId);
+        return it != spellNameCache_.end() ? it->second.effectAuraIds[k] : 0u;
+    });
+}
+
+std::string GameHandler::shownUnitName(const Unit& unit) {
+    const uint64_t caster = getCloneCasterGuid(unit);
+    if (caster == 0) {
+        // A unit with a pet number goes by the pet name cache's record at its
+        // name timestamp, never by its creature's name; without one the realm
+        // is asked and it is UNKNOWNOBJECT until the answer.
+        const std::string* petName = nullptr;
+        if (spellHandler_ && spellHandler_->petNumberName(unit.getGuid(), petName))
+            return petName ? *petName : interfaceString("UNKNOWNOBJECT", "Unknown");
+        return unit.getName();
+    }
+    // The caster's own name while it is about; else what is cached for it,
+    // which a name query fills for a player.
+    if (auto e = entityController_->getEntityManager().getEntity(caster); e && e->isUnit()) {
+        const auto& u = static_cast<const Unit&>(*e);
+        if (!u.getName().empty()) return u.getName();
+    }
+    const std::string& cached = lookupName(caster);
+    if (cached.empty() && (caster >> 48) == 0) queryPlayerName(caster);
+    return cached;
+}
+
+bool GameHandler::cancelGroundTargeting() { return spellHandler_ && spellHandler_->cancelGroundTargeting(); }
+bool GameHandler::isUnitTargeting() const { return spellHandler_ && spellHandler_->isUnitTargeting(); }
+void GameHandler::spellTargetUnit(uint64_t unitGuid) {
+    if (spellHandler_) spellHandler_->spellTargetUnit(unitGuid);
+}
+bool GameHandler::spellCanTargetUnit(uint64_t unitGuid) const {
+    return spellHandler_ && spellHandler_->spellCanTargetUnit(unitGuid);
+}
+uint32_t GameHandler::worldPickFlags() const { return spellHandler_ ? spellHandler_->worldPickFlags() : 0u; }
+bool GameHandler::worldPickTakes(uint64_t guid, uint32_t flags) const {
+    return spellHandler_ && spellHandler_->worldPickTakes(guid, flags);
+}
+bool GameHandler::turnOrCancelGroundTargeting() {
+    return spellHandler_ && spellHandler_->turnOrCancelGroundTargeting();
+}
+void GameHandler::placeGroundTarget(const ground_target::Place& place) {
+    if (spellHandler_) spellHandler_->placeGroundTarget(place);
+}
+std::optional<GameHandler::GroundTargetAim> GameHandler::aimGroundTarget(std::optional<ground_target::Place> place) {
+    if (!spellHandler_) return std::nullopt;
+    spellHandler_->setGroundTargetCursor(place);
+    if (!place || !spellHandler_->isGroundTargeting()) return std::nullopt;
+    GroundTargetAim aim;
+    aim.placement = spellHandler_->groundTargetPlacement(place->canonical);
+    aim.circleRadius = ground_target::circleRadius(static_cast<ground_target::Placement>(aim.placement),
+                                                   spellHandler_->groundTargetSpellArea());
+    return aim;
+}
+uint32_t GameHandler::groundTargetObjectEntry() const {
+    return spellHandler_ ? spellHandler_->groundTargetObjectEntry() : 0;
+}
+float GameHandler::groundTargetObjectFacing() const {
+    // Effect 81's starts at 0 and turns by right clicks.
+    if (spellHandler_ && spellHandler_->groundTargetObjectFixedFacing()) return spellHandler_->groundTargetObjectFacing();
+    return movementInfo.orientation;
+}
+std::optional<ground_target::Place> GameHandler::groundTargetCursor() const {
+    return spellHandler_ ? spellHandler_->groundTargetCursor() : std::nullopt;
+}
+
 
 void GameHandler::startCraftQueue(uint32_t spellId, int count) {
     if (spellHandler_) spellHandler_->startCraftQueue(spellId, count);
@@ -2514,16 +3539,551 @@ void GameHandler::cancelAura(uint32_t spellId) {
     if (spellHandler_) spellHandler_->cancelAura(spellId);
 }
 
-uint32_t GameHandler::getTempEnchantRemainingMs(uint32_t slot) const {
-    return inventoryHandler_ ? inventoryHandler_->getTempEnchantRemainingMs(slot) : 0u;
+void GameHandler::cancelOpenStableAuras() {
+    if (spellHandler_) spellHandler_->cancelOpenStableAuras();
+}
+
+namespace {
+uint64_t enchantClockMs() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
+}
+}  // namespace
+
+void GameHandler::setItemEnchantExpiry(uint64_t itemGuid, uint32_t slot, int32_t seconds) {
+    if (slot >= kEnchantmentSlots) return;
+    if (seconds > 0) {
+        itemEnchantExpiry_[itemGuid][slot] = enchantClockMs() + static_cast<uint64_t>(seconds) * 1000u;
+    } else if (auto it = itemEnchantExpiry_.find(itemGuid); it != itemEnchantExpiry_.end()) {
+        it->second[slot] = 0;
+    }
+}
+
+uint32_t GameHandler::itemEnchantTimeLeft(uint64_t itemGuid, uint32_t slot) const {
+    if (slot >= kEnchantmentSlots) return 0;
+    const auto it = itemEnchantExpiry_.find(itemGuid);
+    if (it == itemEnchantExpiry_.end() || it->second[slot] == 0) return 0;
+    const uint64_t now = enchantClockMs();
+    return it->second[slot] > now ? static_cast<uint32_t>(it->second[slot] - now) : 0u;
+}
+
+void GameHandler::itemEnchantExpiryArrived(uint64_t itemGuid) {
+    for (auto it = pendingEnchantExpiry_.begin(); it != pendingEnchantExpiry_.end();) {
+        if (it->item == itemGuid) {
+            setItemEnchantExpiry(it->item, it->slot, it->seconds);
+            it = pendingEnchantExpiry_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void GameHandler::handlePetSpells(network::Packet& packet) {
     if (spellHandler_) spellHandler_->handlePetSpells(packet);
 }
 
+void GameHandler::petStopAttack() {
+    if (!petAttacking_) return;
+    if (socket && state == WorldState::IN_WORLD && wireOpcode(Opcode::CMSG_PET_STOP_ATTACK) != 0xFFFF) {
+        network::Packet packet(wireOpcode(Opcode::CMSG_PET_STOP_ATTACK));
+        packet.writeUInt64(petGuid_);
+        socket->send(packet);
+    }
+    petAttacking_ = false;
+}
+
+void GameHandler::sendCommentatorRequest(network::Packet& packet) {
+    if (socket && state == WorldState::IN_WORLD) socket->send(packet);
+}
+
+void GameHandler::sendInterfaceRequest(network::Packet& packet) {
+    if (socket && state == WorldState::IN_WORLD && packet.getOpcode() != 0xFFFF) socket->send(packet);
+}
+
+void GameHandler::sendActionBarToggles(uint8_t mask) {
+    if (!socket || state != WorldState::IN_WORLD || wireOpcode(Opcode::CMSG_SET_ACTIONBAR_TOGGLES) == 0xFFFF) return;
+    const int before = actionBarToggles_ ? *actionBarToggles_ : 0;
+    mcp::gate::noteSetting("SetActionBarToggles", std::to_string(before), std::to_string(int{mask}), -1);
+    network::Packet packet(wireOpcode(Opcode::CMSG_SET_ACTIONBAR_TOGGLES));
+    packet.writeUInt8(mask);
+    socket->send(packet);
+}
+
+void GameHandler::flagTutorial(uint32_t id) {
+    if (!tutorials_.flag(id)) return;
+    if (!socket || state != WorldState::IN_WORLD || wireOpcode(Opcode::CMSG_TUTORIAL_FLAG) == 0xFFFF) return;
+    network::Packet packet(wireOpcode(Opcode::CMSG_TUTORIAL_FLAG));
+    packet.writeUInt32(id);
+    socket->send(packet);
+}
+
+void GameHandler::triggerTutorial(uint32_t id) {
+    const bool show = addons::storedCVarValue("showTutorials", "1") != "0";
+    switch (tutorials_.trigger(id, show)) {
+    case TutorialState::Trigger::Nothing:
+        break;
+    case TutorialState::Trigger::Flag:
+        flagTutorial(id);
+        break;
+    case TutorialState::Trigger::Popup:
+        if (auto* ac = services().audioCoordinator) {
+            if (auto* sfx = ac->getUiSoundManager()) sfx->playByName("TutorialPopup");
+        }
+        fireAddonEvent("TUTORIAL_TRIGGER", {std::to_string(id + 1)});
+        break;
+    }
+}
+
+// The battleground queues' status (CMSG_BATTLEFIELD_STATUS), then the dungeon
+// finder's. All three are bare opcodes.
+void GameHandler::requestEntryQueueStatus() {
+    if (!socket) return;
+    for (Opcode op : {Opcode::CMSG_BATTLEFIELD_STATUS, Opcode::CMSG_LFG_GET_STATUS,
+                      Opcode::CMSG_LFD_PLAYER_LOCK_INFO_REQUEST}) {
+        if (wireOpcode(op) == 0xFFFF) continue;
+        network::Packet pkt(wireOpcode(op));
+        socket->send(pkt);
+    }
+}
+
+// The parts that ask the realm, in its order (T497). The client runs it at
+// every world entry - the login and each SMSG_NEW_WORLD, whose the client lets
+// its guard go - once the active player is there (it requires one). The
+// interface condition is this client's: the client loads FrameXML before the
+// world, here the first entry comes before it, and answers raised to no one are
+// lost - the dungeon finder's LFG_UPDATE_RANDOM_INFO among them, which is what
+// picks LFDQueueFrame's random dungeon.
+void GameHandler::runWorldEntryList() {
+    if (worldEntryListRun_ || !interfaceLoaded_ || state != WorldState::IN_WORLD || !socket) return;
+    const auto me = getEntityManager().getEntity(playerGuid);
+    if (!me) return;
+    worldEntryListRun_ = true;
+    const auto sendBare = [&](Opcode op) {
+        if (wireOpcode(op) == 0xFFFF) return;
+        network::Packet pkt(wireOpcode(op));
+        socket->send(pkt);
+    };
+    // CMSG_QUERY_TIME, silently - the announcement belongs to /time. Its answer
+    // carries how long until the daily quests reset.
+    queryServerTime(false);
+    // With a pet - the charm, else the summon - its bar and spells asked for
+    // again, a bare CMSG_REQUEST_PET_INFO.
+    {
+        const auto guidAt = [&](UF low) -> uint64_t {
+            const uint16_t i = fieldIndex(low);
+            return i != 0xFFFF ? me->getField(i) | (static_cast<uint64_t>(me->getField(static_cast<uint16_t>(i + 1))) << 32)
+                               : 0ull;
+        };
+        const uint64_t charm = guidAt(UF::UNIT_FIELD_CHARM);
+        const uint64_t pet = charm != 0 ? charm : guidAt(UF::UNIT_FIELD_SUMMON);
+        if (pet != 0) sendBare(Opcode::CMSG_REQUEST_PET_INFO);
+    }
+    // The letters on their way forgotten and the next mail time asked for
+    // (MSG_QUERY_NEXT_MAIL_TIME), unconditionally.
+    if (inventoryHandler_) inventoryHandler_->queryNextMailTimeAtEntry();
+    // The arena's opponents and their pets forgotten and
+    // ARENA_OPPONENT_UPDATE(arenaN, "cleared") then (arenapetN, "cleared") for
+    // each of the five slots - outside a display restart, which this client has
+    // none of.
+    arenaRoster_.clear();
+    for (int i = 1; i <= static_cast<int>(arena::Roster::kSlots); ++i) {
+        fireAddonEvent("ARENA_OPPONENT_UPDATE", {"arena" + std::to_string(i), "cleared"});
+        fireAddonEvent("ARENA_OPPONENT_UPDATE", {"arenapet" + std::to_string(i), "cleared"});
+    }
+    // CMSG_BATTLEFIELD_STATUS; CMSG_LFG_GET_STATUS and the player's lock list.
+    requestEntryQueueStatus();
+    // The auction sell box let go - its item unlocked and NEW_AUCTION_UPDATE
+    // when it held one.
+    if (inventoryHandler_) inventoryHandler_->releaseAuctionSellSlot();
+    // A raid roster taken before the player existed gets its row filled and
+    // says RAID_ROSTER_UPDATE.
+    if (socialHandler_) socialHandler_->fillRaidPlayerRow();
+    // The guild money the player may take today.
+    requestGuildBankWithdrawMoney();
+    // Rank 0's tab rights forgotten, MSG_GUILD_PERMISSIONS in a guild.
+    if (socialHandler_) socialHandler_->onPlayerEnteredWorld();
+    // No calendar request pending (event 0x247), and at the session's first
+    // entry the pending invites asked (T495).
+    setCalendarActionPending(false);
+    if (worldEntryListFirst_) {
+        worldEntryListFirst_ = false;
+        if (socialHandler_) socialHandler_->requestCalendarPendingCount();
+    }
+    // The tutorials, each shown once: 0x29, 1, 2 and 0 in that order. The
+    // client runs this once the world is loaded, by when the server's flags are
+    // always in; here they wait for SMSG_TUTORIAL_FLAGS when it has not
+    // arrived.
+    if (tutorials_.loaded()) triggerEntryTutorials();
+    else entryTutorialsPending_ = true;
+    // At its end, always: CMSG_VOICE_SESSION_ENABLE with two bytes, voice chat
+    // on and the microphone on (the CVars EnableVoiceChat and EnableMicrophone,
+    // read as numbers).
+    if (wireOpcode(Opcode::CMSG_VOICE_SESSION_ENABLE) != 0xFFFF) {
+        const auto on = [](const char* name, const char* byDefault) {
+            try {
+                return std::stoi(addons::storedCVarValue(name, byDefault)) != 0;
+            } catch (...) {
+                return false;
+            }
+        };
+        network::Packet pkt(wireOpcode(Opcode::CMSG_VOICE_SESSION_ENABLE));
+        pkt.writeUInt8(on("EnableVoiceChat", "0") ? 1 : 0);
+        pkt.writeUInt8(on("EnableMicrophone", "1") ? 1 : 0);
+        socket->send(pkt);
+    }
+}
+
+void GameHandler::setInterfaceLoaded(bool loaded) {
+    interfaceLoaded_ = loaded;
+    if (loaded) runWorldEntryList();
+    // The login's roster came before this interface existed (T388).
+    if (loaded && socialHandler_) socialHandler_->replayGroupEventsForInterface();
+}
+
+void GameHandler::triggerEntryTutorials() {
+    for (uint32_t id : {0x29u, 1u, 2u, 0u}) triggerTutorial(id);
+}
+
+void GameHandler::clearTutorials() {
+    tutorials_.setAll();
+    sendTutorialClear();
+}
+
+void GameHandler::resetTutorials() {
+    tutorials_.reset();
+    if (!socket || state != WorldState::IN_WORLD || wireOpcode(Opcode::CMSG_TUTORIAL_RESET) == 0xFFFF) return;
+    network::Packet packet(wireOpcode(Opcode::CMSG_TUTORIAL_RESET));
+    socket->send(packet);
+}
+
+void GameHandler::sendTutorialClear() {
+    if (!socket || state != WorldState::IN_WORLD || wireOpcode(Opcode::CMSG_TUTORIAL_CLEAR) == 0xFFFF) return;
+    network::Packet packet(wireOpcode(Opcode::CMSG_TUTORIAL_CLEAR));
+    socket->send(packet);
+}
+
 void GameHandler::sendPetAction(uint32_t action, uint64_t targetGuid) {
     if (spellHandler_) spellHandler_->sendPetAction(action, targetGuid);
+}
+
+namespace {
+uint64_t guidFieldOf(const Entity& e, UF low) {
+    const uint16_t idx = fieldIndex(low);
+    if (idx == 0xFFFF) return 0;
+    return e.getField(idx) | (static_cast<uint64_t>(e.getField(static_cast<uint16_t>(idx + 1))) << 32);
+}
+}  // namespace
+
+bool GameHandler::isHuntersPet(const Unit& pet) const {
+    const uint16_t number = fieldIndex(UF::UNIT_FIELD_PETNUMBER);
+    if (number == 0xFFFF || pet.getField(number) == 0) return false;
+    const auto owner = getEntityManager().getEntity(guidFieldOf(pet, UF::UNIT_FIELD_CREATEDBY));
+    if (!owner || !owner->isUnit()) return false;
+    const uint16_t bytes = fieldIndex(UF::UNIT_FIELD_BYTES_0);
+    return bytes != 0xFFFF && ((owner->getField(bytes) >> 8) & 0xFFu) == static_cast<uint32_t>(Class::HUNTER);
+}
+
+pet::PetBarContext GameHandler::petBarContext() const {
+    pet::PetBarContext c;
+    c.pet = petGuid_;
+    const auto entity = petGuid_ != 0 ? getEntityManager().getEntity(petGuid_) : nullptr;
+    const auto* unit = entity && entity->isUnit() ? static_cast<const Unit*>(entity.get()) : nullptr;
+    c.possessed = petPossessed_;
+    c.possessSpell = possessSpellId_;
+    if (!unit) return c;
+    c.inView = true;
+    c.health = unit->getHealth();
+    const auto& templates = getCreatureInfoCache();
+    if (const auto it = templates.find(unit->getEntry()); it != templates.end()) c.creatureTypeFlags = it->second.typeFlags;
+    const auto passenger = vehicleRoster_.passenger(playerGuid);
+    c.playersVehicle = passenger && passenger->vehicleGuid == petGuid_;
+    if (const auto* seat = vehicleRoster_.seatOf(playerGuid)) {
+        c.seatKnown = true;
+        c.seatAbilityDisplay = static_cast<uint32_t>(seat->vehicleAbilityDisplay);
+    }
+    c.huntersPet = isHuntersPet(*unit);
+    return c;
+}
+
+bool GameHandler::petHasActionBar() const { return pet::petHasActionBar(petBarContext(), petActionsOnBonusBar_); }
+
+void GameHandler::setPossessSpell(uint32_t spellId) {
+    if (spellId != 0) petPossessed_ = true;
+    if (possessSpellId_ == spellId) return;
+    possessSpellId_ = spellId;
+    fireAddonEvent("UPDATE_BONUS_ACTIONBAR", {});  // event 0xb4
+}
+
+uint64_t GameHandler::petUnitGuid() const {
+    // The older expansions' tables name neither.
+    if (fieldIndex(UF::UNIT_FIELD_CHARM) == 0xFFFF && fieldIndex(UF::UNIT_FIELD_SUMMON) == 0xFFFF) return petGuid_;
+    const auto player = getEntityManager().getEntity(playerGuid);
+    if (!player) return 0;
+    const uint64_t charm = guidFieldOf(*player, UF::UNIT_FIELD_CHARM);
+    return charm != 0 ? charm : guidFieldOf(*player, UF::UNIT_FIELD_SUMMON);
+}
+
+uint64_t GameHandler::playerCharmGuid() const {
+    if (fieldIndex(UF::UNIT_FIELD_CHARM) == 0xFFFF) return 0;
+    const auto player = getEntityManager().getEntity(playerGuid);
+    return player ? guidFieldOf(*player, UF::UNIT_FIELD_CHARM) : 0;
+}
+
+std::optional<std::pair<uint64_t, int>> GameHandler::petPulse() const {
+    const uint64_t pet = petUnitGuid();
+    const auto entity = pet != 0 ? getEntityManager().getEntity(pet) : nullptr;
+    const auto* unit = entity ? dynamic_cast<const Unit*>(entity.get()) : nullptr;
+    if (!unit || !unit->targetChangedAt()) return std::nullopt;
+    const int elapsedMs = static_cast<int>((core::appTimeSeconds() - *unit->targetChangedAt()) * 1000.0);
+    if (elapsedMs < 0 || elapsedMs >= 1000) return std::nullopt;
+    return std::make_pair(pet, elapsedMs);
+}
+
+void GameHandler::updatePossessSpell() {
+    // On PLAYER_FARSIGHT.
+    auto player = getEntityManager().getEntity(playerGuid);
+    if (!player) return;
+    const uint64_t farsight = guidFieldOf(*player, UF::PLAYER_FARSIGHT);
+    if (farsight == 0 || !getEntityManager().getEntity(farsight)) {
+        setPossessSpell(0);
+        return;
+    }
+    // The player rides its charm, or its summon when it has no charm (+0xd0's
+    // first guid, else its second, against the vehicle the player sits in).
+    uint64_t controlled = guidFieldOf(*player, UF::UNIT_FIELD_CHARM);
+    if (controlled == 0) controlled = guidFieldOf(*player, UF::UNIT_FIELD_SUMMON);
+    const auto passenger = vehicleRoster_.passenger(playerGuid);
+    const bool ridesItsCharm = passenger && passenger->vehicleGuid != 0 && passenger->vehicleGuid == controlled;
+    std::shared_ptr<pipeline::DBCFile> props;
+    std::vector<pet::PossessAura> auras;
+    for (const AuraSlot& slot : getPlayerAuras()) {
+        pet::PossessAura a;
+        if (!slot.isEmpty()) {
+            getSpellName(slot.spellId);  // fills the cache
+            const auto it = spellNameCache_.find(slot.spellId);
+            if (it != spellNameCache_.end()) {
+                a.spellId = slot.spellId;
+                a.flags = slot.flags;
+                for (int i = 0; i < 3; ++i) {
+                    a.effects[i] = it->second.effectIds[i];
+                    a.auraTypes[i] = it->second.effectAuraIds[i];
+                    if (a.effects[i] != pet::kEffectSummon) continue;
+                    if (!props) {
+                        auto* am = services_.assetManager;
+                        props = am && am->isInitialized() ? am->loadDBCOptional("SummonProperties.dbc") : nullptr;
+                    }
+                    const int32_t row = props && props->getFieldCount() > 1
+                        ? props->findRecordById(it->second.effectMiscValuesB[i]) : -1;
+                    if (row >= 0) a.summonControl[i] = static_cast<int32_t>(props->getUInt32(static_cast<uint32_t>(row), 1));
+                }
+            }
+        }
+        auras.push_back(a);
+    }
+    if (const auto spell = pet::possessBarSpell(auras, ridesItsCharm)) setPossessSpell(*spell);
+}
+
+bool GameHandler::petSpellInEffect(uint32_t spell) {
+    // Its toggle spells, companions and mounts.
+    if (petGuid_ == 0) return false;
+    static const std::vector<AuraSlot> kNoAuras;
+    const auto* auras = getUnitAuras(petGuid_);
+    return unitSpellInEffect(petGuid_, spell, auras ? *auras : kNoAuras);
+}
+
+bool GameHandler::unitSpellInEffect(uint64_t guid, uint32_t spell, const std::vector<AuraSlot>& auras) const {
+    if (spell == 0) return false;
+    loadSpellNameCache();
+    const auto it = spellNameCache_.find(spell);
+    if (it == spellNameCache_.end()) return false;
+    auto self = std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(guid));
+    if (!self) return false;
+    pet::ToggleSpell toggle;
+    toggle.id = spell;
+    toggle.activeIconId = it->second.activeIconId;
+    for (int k = 0; k < 3; ++k) {
+        toggle.effects[k] = it->second.effectIds[k];
+        toggle.auras[k] = it->second.effectAuraIds[k];
+        toggle.misc[k] = it->second.effectMiscValues[k];
+    }
+    toggle.miscB0 = it->second.effectMiscValuesB[0];
+    pet::ToggleUnit unit;
+    const uint64_t critter = guidFieldOf(*self, UF::UNIT_FIELD_CRITTER);
+    unit.critterEntry = static_cast<uint32_t>((critter >> 24) & 0xFFFFFFFu);  // its entry bits
+    if (const auto p = vehicleRoster_.passenger(guid)) {
+        if (auto v = std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(p->vehicleGuid))) {
+            unit.vehicleEntry = v->getEntry();
+            unit.vehicleMadeByPlayer = guidFieldOf(*v, UF::UNIT_FIELD_CREATEDBY) == playerGuid;
+        }
+    }
+    // Only the first EffectMiscValueB's row is asked, and the cache holds its
+    // Slot.
+    const uint32_t slot0 = it->second.summonSlot0;
+    const auto slotOf = [slot0](uint32_t) -> uint32_t { return slot0; };
+    const auto mountOf = [&](uint32_t auraSpell) -> std::pair<uint32_t, uint32_t> {
+        const auto m = spellNameCache_.find(auraSpell);
+        if (m == spellNameCache_.end()) return {0u, 0u};
+        return {m->second.effectAuraIds[0], m->second.effectMiscValues[0]};
+    };
+    return pet::spellInEffectOn(toggle, unit, slotOf, auras, mountOf);
+}
+
+void GameHandler::usePetSlot(uint32_t packed, uint64_t targetGuid) {
+    // The attack command asks the pet first.
+    if (((packed >> 24) & 0x3Fu) == 7 && (packed & 0x00FFFFFFu) == pet::kAttack) {
+        petAttackAt(packed, unit_target::askedNoUnit(targetGuid) ? 0 : targetGuid, false);
+        return;
+    }
+    // A spell the pet casts itself - AttributesEx4 0x20, or the pet is the unit
+    // it possesses - goes as the player's casts do at the unit asked; anything
+    // else is CMSG_PET_ACTION.
+    if (const uint32_t spell = pet::petSlotSpell(packed); spell != 0 && petGuid_ != 0) {
+        loadSpellNameCache();
+        const auto it = spellNameCache_.find(spell);
+        const uint32_t attrEx4 = it != spellNameCache_.end() ? it->second.attrEx4 : 0;
+        // Nothing for a pet out of view.
+        auto petEntity = getEntityManager().getEntity(petGuid_);
+        auto petUnit = std::dynamic_pointer_cast<Unit>(petEntity);
+        if (!petUnit) return;
+        // A spell in effect on the pet is taken off it.
+        if (it != spellNameCache_.end()) {
+            if (petSpellInEffect(spell)) {
+                // Not within 1.5 s of its cooldown beginning, with
+                // secureAbilityToggle.
+                if (spellHandler_ && spellHandler_->petToggleHeld(spell)) return;
+                if (pet::spellAppliesAura(it->second.effectIds) && socket) {
+                    if (const uint16_t wire = wireOpcode(Opcode::CMSG_PET_CANCEL_AURA); wire != 0xFFFF) {
+                        network::Packet pkt(wire);
+                        pkt.writeUInt64(petGuid_);
+                        pkt.writeUInt32(spell);
+                        socket->send(pkt);
+                    }
+                }
+                return;
+            }
+        }
+        // None cast by a pet stunned, fleeing or confused where the spell does
+        // not allow it; nothing said.
+        const uint32_t attrEx5 = it != spellNameCache_.end() ? it->second.attrEx5 : 0;
+        if (pet::petsCannotCast(std::array<uint32_t, 1>{petUnit->getUnitFlags()}, attrEx5)) return;
+        if (pet::petCastsItself(attrEx4, petGuid_ == possessedUnit())) {
+            if (spellHandler_) spellHandler_->castPetSpell(petGuid_, spell, targetGuid);
+            return;
+        }
+        // Its global cooldown into the pet's history.
+        if (unit_target::askedNoUnit(targetGuid)) return;
+        if (spellHandler_) spellHandler_->notePetActionCast(spell, petGuid_);
+    }
+    // The unit asked, else the target - none is 0; the pet itself was put in
+    // its place.
+    sendPetAction(packed, unit_target::askedNoUnit(targetGuid) ? 0 : targetGuid);
+}
+
+void GameHandler::petAttackAt(uint32_t packed, uint64_t asked, bool named) {
+    if (petGuid_ == 0) return;
+    // Every pet in view is asked whether it may act - silently, so nothing is
+    // said where it refuses.
+    uint64_t unit = asked;
+    if (!named && unit == 0) unit = targetGuid;
+    bool may = false;
+    if (auto petUnit = std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(petGuid_))) {
+        bool able = true;
+        // Charmed by someone other than the player.
+        const uint64_t charmer = guidFieldOf(*petUnit, UF::UNIT_FIELD_CHARMEDBY);
+        if (charmer != 0 && charmer != playerGuid) able = false;
+        // Stunned (0x40000), pacified (0x20000), fleeing (0x800000), confused
+        // (0x400000).
+        if ((petUnit->getUnitFlags() & 0x00C60000u) != 0) able = false;
+        // A channel of a known spell.
+        if (able) {
+            const uint16_t channelIdx = fieldIndex(UF::UNIT_CHANNEL_SPELL);
+            if (const uint32_t channel = channelIdx == 0xFFFF ? 0 : petUnit->getField(channelIdx); channel != 0) {
+                loadSpellNameCache();
+                if (spellNameCache_.count(channel) != 0) able = false;
+            }
+        }
+        if (able) {
+            if (!named) {
+                // A unit the pet regards as friendly is dropped; none gives way
+                // to the nearest enemy, a unit to its targeting. Then the
+                // target is the unit attacked.
+                auto victim = unit != 0 ? getEntityManager().getEntity(unit) : nullptr;
+                if (victim && victim->isUnit() && unitReaction(*petUnit, *victim) >= 4) unit = 0;
+                if (unit == 0) {
+                    targetEnemy(false);
+                    unit = targetGuid;
+                } else if (victim) {
+                    if (unit != targetGuid) setTarget(unit);
+                    unit = targetGuid;
+                }
+            }
+            auto victim = unit != 0 ? std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(unit)) : nullptr;
+            // Of the pet: alive, at a unit with health or flagged dead, one it
+            // may attack.
+            may = victim && unit_target::mayAttackNow(petUnit->getHealth() == 0, false, true, victim->getHealth(),
+                                                      victim->getDynamicFlags(), unitMayAttack(petGuid_, unit));
+        }
+    }
+    // Nothing at all where no pet may and none is attacking.
+    if (!may && !petAttacking_) return;
+    sendPetAction(packed, unit);
+}
+
+bool GameHandler::castPetSpellByName(uint32_t spell, bool outright, uint64_t targetGuid) {
+    if (spell == 0) return false;
+    // "!Name": the bar's slot, else the book, as CastSpellByID.
+    if (outright) {
+        castSpellByIdThroughPet(spell, targetGuid);
+        return true;
+    }
+    // Its book entry: the spell as state 1.
+    if (const auto book = getPetBookSpells(); std::find(book.begin(), book.end(), spell) != book.end()) {
+        usePetSlot(spell | 0x1000000u, targetGuid);
+        return true;
+    }
+    // Else the bar's slot holding it.
+    for (const uint32_t slot : petActionSlots_) {
+        if (pet::petSlotSpell(slot) == spell) {
+            usePetSlot(slot, targetGuid);
+            return true;
+        }
+    }
+    return false;
+}
+
+void GameHandler::castSpellByIdThroughPet(uint32_t spell, uint64_t targetGuid) {
+    // The client past the player's own list: with a pet, its action bar's slot
+    // holding the spell, else its spell book as state 1; a spell known to
+    // neither casts nothing.
+    if (spell == 0 || petGuid_ == 0) return;
+    uint32_t packed = 0;
+    for (const uint32_t slot : petActionSlots_) {
+        if (pet::petSlotSpell(slot) == spell) {
+            packed = slot;
+            break;
+        }
+    }
+    if (packed == 0) {
+        if (std::find(petSpellList_.begin(), petSpellList_.end(), spell) == petSpellList_.end()) return;
+        packed = spell | 0x1000000u;
+    }
+    // The pet in view, or nothing.
+    auto petUnit = std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(petGuid_));
+    if (!petUnit) return;
+    loadSpellNameCache();
+    const auto it = spellNameCache_.find(spell);
+    const uint32_t attrEx4 = it != spellNameCache_.end() ? it->second.attrEx4 : 0;
+    // AttributesEx4 0x20 (the record's +0x20 byte), or the pet the unit the
+    // player possesses: cast as the player's are.
+    if (pet::petCastsItself(attrEx4, petGuid_ == possessedUnit())) {
+        if (spellHandler_) spellHandler_->castPetSpell(petGuid_, spell, targetGuid);
+        return;
+    }
+    // Else its global cooldown into the pet's history and CMSG_PET_ACTION
+    // (0x175): the pet, the slot's value, the unit asked.
+    if (spellHandler_) spellHandler_->notePetActionCast(spell, petGuid_);
+    sendPetAction(packed, targetGuid);
 }
 
 void GameHandler::dismissCritter() {
@@ -2538,12 +4098,82 @@ void GameHandler::dismissCritter() {
     // alone so a refused dismiss does not leave the client thinking it worked.
 }
 
-void GameHandler::dismissPet() {
-    if (spellHandler_) spellHandler_->dismissPet();
+uint32_t GameHandler::summonPropertiesFlagsOf(uint64_t unitGuid) {
+    // The creating spell's first SUMMON effect's (28) EffectMiscValueB, as a
+    // SummonProperties row; its Flags (+0x14).
+    auto unit = getEntityManager().getEntity(unitGuid);
+    const uint16_t bySpell = fieldIndex(UF::UNIT_CREATED_BY_SPELL);
+    const uint32_t spellId = unit && bySpell != 0xFFFF ? unit->getField(bySpell) : 0;
+    if (spellId == 0) return 0;
+    getSpellName(spellId);  // fills the cache
+    const auto it = spellNameCache_.find(spellId);
+    if (it == spellNameCache_.end()) return 0;
+    for (int k = 0; k < 3; ++k) {
+        if (it->second.effectIds[k] != 28) continue;
+        auto* am = services_.assetManager;
+        auto props = am && am->isInitialized() ? am->loadDBCOptional("SummonProperties.dbc") : nullptr;
+        const int32_t row = props && props->getFieldCount() > 5 ? props->findRecordById(it->second.effectMiscValuesB[k]) : -1;
+        return row >= 0 ? props->getUInt32(static_cast<uint32_t>(row), 5) : 0;
+    }
+    return 0;
 }
 
-void GameHandler::togglePetSpellAutocast(uint32_t spellId) {
-    if (spellHandler_) spellHandler_->togglePetSpellAutocast(spellId);
+pet::DismissContext GameHandler::petDismissContext() const {
+    pet::DismissContext c;
+    auto player = getEntityManager().getEntity(playerGuid);
+    if (player) {
+        c.player = playerGuid;
+        c.playerCharmedBy = guidFieldOf(*player, UF::UNIT_FIELD_CHARMEDBY);
+        const uint16_t farsightIdx = fieldIndex(UF::PLAYER_FARSIGHT);
+        if (farsightIdx != 0xFFFF) c.farsight = guidFieldOf(*player, UF::PLAYER_FARSIGHT);
+    }
+    c.pet = petGuid_;
+    if (auto pet = petGuid_ ? getEntityManager().getEntity(petGuid_) : nullptr) {
+        c.petInView = true;
+        const uint64_t charmedBy = guidFieldOf(*pet, UF::UNIT_FIELD_CHARMEDBY);
+        c.petOwner = charmedBy != 0 ? charmedBy : guidFieldOf(*pet, UF::UNIT_FIELD_SUMMONEDBY_LO);
+        if (auto u = std::dynamic_pointer_cast<Unit>(pet)) c.petUnitFlags = u->getUnitFlags();
+    }
+    c.mover = activeMover();
+    if (const auto p = vehicleRoster_.passenger(playerGuid)) c.playerTransport = p->vehicleGuid;
+    c.moverIsVehicle = c.mover != 0 && vehicleRoster_.vehicleId(c.mover) != 0;
+    if (const vehicle::SeatRecord* seat = vehicleRoster_.seatOf(playerGuid)) {
+        c.seatKnown = true;
+        c.seatFlags = seat->flags;
+    }
+    return c;
+}
+
+bool GameHandler::petActionsUsable() const {
+    // GetPetActionsUsable.
+    return pet::canDismissPet(petDismissContext());
+}
+
+void GameHandler::dismissPet() {
+    // The pet dismiss.
+    if (state != WorldState::IN_WORLD || !socket) return;
+    pet::DismissContext c = petDismissContext();
+    if (pet::canDismissPet(c) && !(c.pet == c.mover && c.playerTransport == c.pet))
+        c.summonPropertiesFlags = summonPropertiesFlagsOf(c.pet);
+    switch (pet::dismissAction(c)) {
+        case pet::DismissAction::DismissControlledVehicle:
+            // The seat change asked first, then the vehicle's own request.
+            askVehicleSeatChange();
+            if (movementHandler_) movementHandler_->sendDismissControlledVehicle();
+            break;
+        case pet::DismissAction::PetAction:
+            // CMSG_PET_ACTION, COMMAND_ABANDON at no target, and
+            // PET_DISMISS_START with 10000 (event 0x176).
+            socket->send(PetActionPacket::build(petGuid_, pet::packPetAction(pet::ActionType::Command, pet::kAbandon), 0));
+            fireAddonEvent("PET_DISMISS_START", {"10000"});
+            break;
+        case pet::DismissAction::None:
+            break;
+    }
+}
+
+void GameHandler::togglePetSpellAutocast(uint32_t spellId, int state) {
+    if (spellHandler_) spellHandler_->togglePetSpellAutocast(spellId, state);
 }
 
 void GameHandler::renamePet(const std::string& newName) {
@@ -2554,8 +4184,8 @@ void GameHandler::requestStabledPetList() {
     if (spellHandler_) spellHandler_->requestStabledPetList();
 }
 
-void GameHandler::stablePet(uint8_t slot) {
-    if (spellHandler_) spellHandler_->stablePet(slot);
+void GameHandler::stablePet() {
+    if (spellHandler_) spellHandler_->stablePet();
 }
 
 void GameHandler::buyStableSlot() {
@@ -2591,12 +4221,23 @@ void GameHandler::unstablePet(uint32_t petNumber) {
     if (spellHandler_) spellHandler_->unstablePet(petNumber);
 }
 
+void GameHandler::swapStablePet(uint32_t petNumber) {
+    if (spellHandler_) spellHandler_->swapStablePet(petNumber);
+}
+
 void GameHandler::handleListStabledPets(network::Packet& packet) {
     if (spellHandler_) spellHandler_->handleListStabledPets(packet);
 }
 
+bool GameHandler::actionBarLocked() const {
+    const auto locked = actionBarLockedOn_.lock();
+    return locked && locked == getEntityManager().getEntity(playerGuid);
+}
+
 void GameHandler::setActionBarSlot(int slot, ActionBarSlot::Type type, uint32_t id) {
     if (slot < 0 || slot >= ACTION_BAR_SLOTS) return;
+    // Nothing while the bar is locked (+0x1954).
+    if (actionBarLocked()) return;
     actionBar[slot].type = type;
     actionBar[slot].id = id;
     // Pre-query item information so action bar displays item name instead of "Item" placeholder
@@ -2604,9 +4245,9 @@ void GameHandler::setActionBarSlot(int slot, ActionBarSlot::Type type, uint32_t 
         queryItemInfo(id, 0);
     }
     saveCharacterConfig();
-    // Notify Lua addons that the action bar changed
-        fireAddonEvent("ACTIONBAR_SLOT_CHANGED", {std::to_string(slot + 1)});
-        fireAddonEvent("ACTIONBAR_UPDATE_STATE", {});
+    // ACTIONBAR_SLOT_CHANGED (0xb0) for the slot only; no
+    // ACTIONBAR_UPDATE_STATE.
+    fireAddonEvent("ACTIONBAR_SLOT_CHANGED", {std::to_string(slot + 1)});
     // Notify the server so the action bar persists across relogs.
     if (isInWorld()) {
         const bool classic = isClassicLikeExpansion();
@@ -2635,22 +4276,49 @@ uint32_t GameHandler::getPlayerGuildRankIndex() const {
     return socialHandler_ ? socialHandler_->getPlayerGuildRankIndex() : 0xFFFFFFFFu;
 }
 
-float GameHandler::getSpellCooldown(uint32_t spellId) const {
-    if (spellHandler_) return spellHandler_->getSpellCooldown(spellId);
-    return 0;
+uint32_t GameHandler::getPlayerGuildRankField() const {
+    return socialHandler_ ? socialHandler_->getPlayerGuildRankField() : 0xFFFFFFFFu;
 }
 
-float GameHandler::getSpellCooldownTotal(uint32_t spellId) const {
-    if (spellHandler_) return spellHandler_->getSpellCooldownTotal(spellId);
-    return 0;
+const GuildRankInfo* GameHandler::getGuildRankRow(uint32_t rank) const {
+    return socialHandler_ ? socialHandler_->getGuildRankRow(rank) : nullptr;
 }
 
 // ============================================================
 // Talents
 // ============================================================
 
+uint8_t GameHandler::getPetTalentRank(uint32_t talentId) const {
+    return spellHandler_ ? spellHandler_->getPetTalentRank(talentId) : 0;
+}
+
+uint32_t GameHandler::getPetUnspentTalentPoints() const {
+    return spellHandler_ ? spellHandler_->getPetUnspentTalentPoints() : 0;
+}
+
+const std::unordered_map<uint32_t, uint8_t>& GameHandler::getPetTalents() const {
+    static const std::unordered_map<uint32_t, uint8_t> none;
+    return spellHandler_ ? spellHandler_->getPetTalents() : none;
+}
+
+const TalentTabEntry* GameHandler::getPetTalentTab() const {
+    return spellHandler_ ? spellHandler_->getPetTalentTab() : nullptr;
+}
+
+void GameHandler::learnPreviewPetTalents(const std::vector<std::pair<uint32_t, uint32_t>>& talentRanks) {
+    if (spellHandler_) spellHandler_->learnPreviewPetTalents(talentRanks);
+}
+
+void GameHandler::learnPetTalent(uint32_t talentId, uint32_t requestedRank) {
+    if (spellHandler_) spellHandler_->learnPetTalent(talentId, requestedRank);
+}
+
 void GameHandler::learnTalent(uint32_t talentId, uint32_t requestedRank) {
     if (spellHandler_) spellHandler_->learnTalent(talentId, requestedRank);
+}
+
+void GameHandler::learnPreviewTalents(const std::vector<std::pair<uint32_t, uint32_t>>& talentRanks) {
+    if (spellHandler_) spellHandler_->learnPreviewTalents(talentRanks);
 }
 
 void GameHandler::switchTalentSpec(uint8_t newSpec) {
@@ -2677,12 +4345,12 @@ void GameHandler::sendAlterAppearance(uint32_t hairStyleEntry, uint32_t hairColo
 // Group/Party
 // ============================================================
 
-void GameHandler::inviteToGroup(const std::string& playerName) {
-    if (socialHandler_) socialHandler_->inviteToGroup(playerName);
+void GameHandler::inviteToGroup(const std::string& playerName, uint32_t roles) {
+    if (socialHandler_) socialHandler_->inviteToGroup(playerName, roles);
 }
 
-void GameHandler::acceptGroupInvite() {
-    if (socialHandler_) socialHandler_->acceptGroupInvite();
+void GameHandler::acceptGroupInvite(uint32_t roles) {
+    if (socialHandler_) socialHandler_->acceptGroupInvite(roles);
 }
 
 void GameHandler::declineGroupInvite() {
@@ -2691,6 +4359,10 @@ void GameHandler::declineGroupInvite() {
 
 void GameHandler::leaveGroup() {
     if (socialHandler_) socialHandler_->leaveGroup();
+}
+
+void GameHandler::forgetLfgDungeonOnWorldport(uint32_t mapId) {
+    if (socialHandler_) socialHandler_->forgetLfgDungeonOnWorldport(mapId);
 }
 
 void GameHandler::convertToRaid() {
@@ -2733,8 +4405,128 @@ void GameHandler::declineGuildInvite() {
     if (socialHandler_) socialHandler_->declineGuildInvite();
 }
 
-void GameHandler::submitGmTicket(const std::string& text) {
-    if (chatHandler_) chatHandler_->submitGmTicket(text);
+// GMSurveyAnswerSubmit(question, rank, comment): question 0-9's rank and
+// comment, kept for the submit.
+void GameHandler::setGmSurveyAnswer(uint32_t question, uint8_t rank, const std::string& comment) {
+    if (question >= gmSurveyRanks_.size()) return;
+    gmSurveyRanks_[question] = rank;
+    gmSurveyComments_[question] = comment;
+}
+
+// GMSurveyCommentSubmit(comment).
+void GameHandler::setGmSurveyComment(const std::string& comment) { gmSurveyComment_ = comment; }
+
+GameHandler::GmSurvey GameHandler::currentGmSurvey() const {
+    // The client's locale index; enGB reads as enUS.
+    const auto* profile = services_.expansionRegistry ? services_.expansionRegistry->getActive() : nullptr;
+    const uint32_t localeIndex =
+        static_cast<uint32_t>(chat_profanity::localeIndex(profile ? profile->locale : std::string("enUS")));
+    GmSurvey survey;
+    if (auto* am = services_.assetManager; am && am->isInitialized()) {
+        auto current = am->loadDBCOptional("GMSurveyCurrentSurvey.dbc");
+        if (current && current->isLoaded()) {
+            const int32_t row = current->findRecordById(localeIndex);
+            if (row >= 0) survey.id = current->getUInt32(static_cast<uint32_t>(row), 1);
+        }
+        auto surveys = am->loadDBCOptional("GMSurveySurveys.dbc");
+        if (surveys && surveys->isLoaded() && survey.id != 0) {
+            const int32_t row = surveys->findRecordById(survey.id);
+            if (row >= 0 && surveys->getFieldCount() >= 11) {
+                survey.present = true;
+                for (uint32_t i = 0; i < survey.questions.size(); ++i)
+                    survey.questions[i] = surveys->getUInt32(static_cast<uint32_t>(row), 1 + i);
+            }
+        }
+    }
+    return survey;
+}
+
+// GMSurveyQuestion(index): the current survey's question at 1-10, looked up in
+// GMSurveyQuestions; its text (+4).
+std::optional<std::string> GameHandler::gmSurveyQuestion(int32_t question) const {
+    if (question < 1 || question > 10) return std::nullopt;
+    const GmSurvey survey = currentGmSurvey();
+    const auto id = static_cast<int32_t>(survey.questions[question - 1]);
+    if (!survey.present || id <= 0) return std::nullopt;
+    auto* am = services_.assetManager;
+    auto questions = am ? am->loadDBCOptional("GMSurveyQuestions.dbc") : nullptr;
+    if (!questions || !questions->isLoaded() || questions->getFieldCount() < 2) return std::nullopt;
+    const int32_t row = questions->findRecordById(static_cast<uint32_t>(id));
+    if (row < 0) return std::nullopt;
+    return questions->getString(static_cast<uint32_t>(row), 1);
+}
+
+// GMSurveyAnswer(question, answer): the first GMSurveyAnswers row, in file
+// order, of that question (+8) whose sort index (+4) is answer - 1; its text
+// (+0xc).
+std::optional<std::string> GameHandler::gmSurveyAnswer(int32_t question, int32_t answer) const {
+    if (question < 1 || question > 10) return std::nullopt;
+    const GmSurvey survey = currentGmSurvey();
+    const auto id = static_cast<int32_t>(survey.questions[question - 1]);
+    if (!survey.present || id < 1) return std::nullopt;
+    auto* am = services_.assetManager;
+    auto questions = am ? am->loadDBCOptional("GMSurveyQuestions.dbc") : nullptr;
+    if (!questions || !questions->isLoaded() || questions->findRecordById(static_cast<uint32_t>(id)) < 0)
+        return std::nullopt;
+    auto answers = am->loadDBCOptional("GMSurveyAnswers.dbc");
+    if (!answers || !answers->isLoaded() || answers->getFieldCount() < 4) return std::nullopt;
+    for (uint32_t r = 0; r < answers->getRecordCount(); ++r) {
+        if (answers->getInt32(r, 2) == id && answers->getInt32(r, 1) == answer - 1)
+            return answers->getString(r, 3);
+    }
+    return std::nullopt;
+}
+
+// GMSurveyNumAnswers(question). Not what the name says: with a current survey,
+// it takes question - 1 itself as a GMSurveyQuestions id, not the survey's
+// question at that index, and counts the GMSurveyAnswers rows of that question
+// among ids 0 to the row count - 1. Blizzard_GMSurveyUI never calls it.
+int32_t GameHandler::gmSurveyNumAnswers(int32_t question) const {
+    if (question < 1 || question > 10) return 0;
+    if (!currentGmSurvey().present) return 0;
+    const int32_t id = question - 1;
+    if (id <= 0) return 0;
+    auto* am = services_.assetManager;
+    auto questions = am ? am->loadDBCOptional("GMSurveyQuestions.dbc") : nullptr;
+    if (!questions || !questions->isLoaded() || questions->findRecordById(static_cast<uint32_t>(id)) < 0)
+        return 0;
+    auto answers = am->loadDBCOptional("GMSurveyAnswers.dbc");
+    if (!answers || !answers->isLoaded() || answers->getFieldCount() < 4) return 0;
+    int32_t count = 0;
+    for (uint32_t answerId = 0; answerId < answers->getRecordCount(); ++answerId) {
+        const int32_t row = answers->findRecordById(answerId);
+        if (row >= 0 && answers->getInt32(static_cast<uint32_t>(row), 2) == id) ++count;
+    }
+    return count;
+}
+
+// GMSurveySubmit: CMSG_GMSURVEY_SUBMIT. The survey is GMSurveyCurrentSurvey's
+// for the client's locale index; each of its ten questions goes as its id, then
+// - while there is one - the rank and comment given it, the first missing id
+// ending the list; then the comment. What was kept is let go after.
+void GameHandler::submitGmSurvey() {
+    const GmSurvey survey = currentGmSurvey();
+    const uint32_t surveyId = survey.id;
+    const auto& questions = survey.questions;
+    if (isInWorld()) {
+        network::Packet packet(wireOpcode(Opcode::CMSG_GMSURVEY_SUBMIT));
+        packet.writeUInt32(surveyId);
+        for (uint32_t i = 0; i < questions.size(); ++i) {
+            packet.writeUInt32(questions[i]);
+            if (questions[i] == 0) break;
+            packet.writeUInt8(gmSurveyRanks_[i]);
+            packet.writeString(gmSurveyComments_[i]);
+        }
+        packet.writeString(gmSurveyComment_);
+        socket->send(packet);
+    }
+    gmSurveyRanks_.fill(0);
+    for (auto& comment : gmSurveyComments_) comment.clear();
+    gmSurveyComment_.clear();
+}
+
+void GameHandler::submitGmTicket(const std::string& text, bool needResponse, bool needMoreHelp) {
+    if (chatHandler_) chatHandler_->submitGmTicket(text, needResponse, needMoreHelp);
 }
 
 void GameHandler::updateGmTicket(const std::string& text) {
@@ -2742,12 +4534,17 @@ void GameHandler::updateGmTicket(const std::string& text) {
 }
 
 void GameHandler::destroyTotem(int slot) {
-    // CMSG_TOTEM_DESTROYED carries the slot and nothing else on these
-    // expansions; the guid form arrived a expansion later than any of them.
-    if (slot < 0 || slot > 3 || !isInWorld() || !getSocket()) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_TOTEM_DESTROYED));
-    pkt.writeUInt8(static_cast<uint8_t>(slot));
-    getSocket()->send(pkt);
+    // Only a slot with a totem in it. CMSG_TOTEM_DESTROYED carries the slot and
+    // nothing else on these expansions; the slot is emptied at once and the bar
+    // told, not left for the server's answer.
+    if (slot < 0 || slot >= NUM_TOTEM_SLOTS || activeTotemSlots_[slot].guid == 0) return;
+    if (isInWorld() && getSocket()) {
+        network::Packet pkt(wireOpcode(Opcode::CMSG_TOTEM_DESTROYED));
+        pkt.writeUInt8(static_cast<uint8_t>(slot));
+        getSocket()->send(pkt);
+    }
+    activeTotemSlots_[slot] = TotemSlot{};
+    fireAddonEvent("PLAYER_TOTEM_UPDATE", {std::to_string(slot + 1)});
 }
 
 void GameHandler::deleteGmTicket() {
@@ -2775,10 +4572,30 @@ void GameHandler::queryGuildInfo(uint32_t guildId) {
     if (socialHandler_) socialHandler_->queryGuildInfo(guildId);
 }
 
+std::optional<GuildEmblem> GameHandler::lookupGuildEmblem(uint32_t guildId) {
+    return socialHandler_ ? socialHandler_->lookupGuildEmblem(guildId) : std::nullopt;
+}
+
+void GameHandler::noteGuildTimestamp(uint32_t guildId, uint32_t timestamp) {
+    if (socialHandler_) socialHandler_->noteGuildTimestamp(guildId, timestamp);
+}
+
+uint32_t GameHandler::guildEmblemGeneration() const {
+    return socialHandler_ ? socialHandler_->guildEmblemGeneration() : 0;
+}
+
 const std::string& GameHandler::lookupGuildName(uint32_t guildId) {
     static const std::string kEmpty;
     if (socialHandler_) return socialHandler_->lookupGuildName(guildId);
     return kEmpty;
+}
+
+void GameHandler::askGuildInfoFor(uint32_t guildId, uint64_t playerGuid) {
+    if (socialHandler_) socialHandler_->askGuildInfoFor(guildId, playerGuid);
+}
+
+std::string GameHandler::guildRankNameById(uint32_t guildId, uint32_t rank) const {
+    return socialHandler_ ? socialHandler_->guildRankNameById(guildId, rank) : std::string();
 }
 
 uint32_t GameHandler::getEntityGuildId(uint64_t guid) const {
@@ -2807,16 +4624,24 @@ void GameHandler::buyPetition(uint64_t npcGuid, const std::string& guildName,
     if (socialHandler_) socialHandler_->buyPetition(npcGuid, guildName, clientIndex);
 }
 
-void GameHandler::signPetition(uint64_t petitionGuid) {
-    if (socialHandler_) socialHandler_->signPetition(petitionGuid);
+void GameHandler::signPetition(uint64_t petitionGuid, uint8_t slot) {
+    if (socialHandler_) socialHandler_->signPetition(petitionGuid, slot);
 }
 
-void GameHandler::turnInPetition(uint64_t petitionGuid) {
-    if (socialHandler_) socialHandler_->turnInPetition(petitionGuid);
+void GameHandler::closePetition() {
+    if (socialHandler_) socialHandler_->closePetition();
 }
 
-void GameHandler::offerPetition(uint64_t petitionGuid, uint64_t targetGuid) {
-    if (socialHandler_) socialHandler_->offerPetition(petitionGuid, targetGuid);
+void GameHandler::turnInArenaPetition(uint64_t petitionGuid, const std::array<uint32_t, 5>& design) {
+    if (socialHandler_) socialHandler_->turnInArenaPetition(petitionGuid, design);
+}
+
+void GameHandler::turnInPetition(uint64_t petitionGuid, bool blankDesign) {
+    if (socialHandler_) socialHandler_->turnInPetition(petitionGuid, blankDesign);
+}
+
+void GameHandler::offerPetition(uint64_t petitionGuid, uint64_t targetGuid, uint32_t leadWord) {
+    if (socialHandler_) socialHandler_->offerPetition(petitionGuid, targetGuid, leadWord);
 }
 
 // ============================================================
@@ -2825,6 +4650,52 @@ void GameHandler::offerPetition(uint64_t petitionGuid, uint64_t targetGuid) {
 
 void GameHandler::lootTarget(uint64_t guid) {
     if (inventoryHandler_) inventoryHandler_->lootTarget(guid);
+}
+
+void GameHandler::lootCorpse(uint64_t guid, bool clickToMove) {
+    if (!isInWorld()) return;
+    // The loot test of the unit first: dead, its loot not held back and
+    // lootable.
+    if (auto unit = std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(guid));
+        unit && !click_to_move::lootableNow(static_cast<int32_t>(unit->getHealth()), 0, 0, unit->getDynamicFlags()))
+        return;
+    // A corpse further than the two units' melee reach is walked to (kind 6),
+    // and looted there.
+    if (clickToMove) {
+        auto corpse = std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(guid));
+        auto me = std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(getPlayerGuid()));
+        if (corpse && me) {
+            const float reach = click_to_move::meleeReach(corpse->getCombatReach(), me->getCombatReach());
+            const float dx = movementInfo.x - corpse->getX();
+            const float dy = movementInfo.y - corpse->getY();
+            const float dz = movementInfo.z - corpse->getZ();
+            if (reach * reach < dx * dx + dy * dy + dz * dz &&
+                clickToMoveApproach(guid, click_to_move::Kind::Loot))
+                return;
+        }
+    }
+    // A corpse is looted standing still - while the player moves the click does
+    // nothing at all.
+    if ((movementInfo.flags & 0xc010ffu) != 0) return;
+    // A mounted player gets down first where Auto Dismount (and, in the air,
+    // Auto Dismount in Flight) lets it, else is told so and nothing is sent.
+    if (isMounted() && !isTaxiMountActive()) {
+        auto me = std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(getPlayerGuid()));
+        const uint32_t unitFlags = me ? me->getUnitFlags() : 0u;
+        const bool getsDown = (unitFlags & 0x100000u) == 0 &&
+                              addons::storedCVarValue("autoDismount", "1") != "0" &&
+                              (!isPlayerFlying() ||
+                               addons::storedCVarValue("autoDismountFlying", "0") != "0");
+        if (!getsDown) {
+            playGameErrorSound("ERR_NOT_WHILE_MOUNTED");
+            raiseUiError(interfaceString("ERR_NOT_WHILE_MOUNTED", "You can't do that while mounted."));
+            return;
+        }
+        dismount();
+    }
+    // Whether this loot is taken at once.
+    setAutoLoot(clickAutoLoots());
+    lootTarget(guid);
 }
 
 void GameHandler::lootItem(uint8_t slotIndex, bool confirmed) {
@@ -2847,110 +4718,67 @@ void GameHandler::cancelTempEnchantment(uint8_t handIndex) {
     if (inventoryHandler_) inventoryHandler_->cancelTempEnchantment(handIndex);
 }
 
+void GameHandler::checkMountRoom(uint32_t mountDisplay) {
+    if (mountDisplay == 0 || isTaxiMountActive() || !mountRoomCallback_ || !mountRoomCallback_(mountDisplay)) return;
+    dismount();
+}
+
+void GameHandler::mountSpecial() {
+    if (mountSpecialCallback_) mountSpecialCallback_(playerGuid);
+    if (isInWorld()) socket->send(network::Packet(wireOpcode(Opcode::CMSG_MOUNTSPECIAL_ANIM)));
+}
+
+void GameHandler::closeLootByMoving() {
+    if (!inventoryHandler_ || !inventoryHandler_->isLootWindowOpen()) return;
+    constexpr uint64_t kHighItem = 0x4000;
+    if ((inventoryHandler_->getCurrentLoot().lootGuid >> 48) == kHighItem) return;
+    inventoryHandler_->closeLoot(false);   // Nothing taken
+}
+
 void GameHandler::closeLoot() {
     if (inventoryHandler_) inventoryHandler_->closeLoot();
-}
-
-void GameHandler::scheduleGameObjectLootOpen(uint64_t guid, float delaySeconds, uint8_t attempts) {
-    if (guid == 0) return;
-    clearPendingGameObjectLootOpen(guid);
-    PendingLootOpen pending;
-    pending.guid = guid;
-    pending.timer = std::max(0.0f, delaySeconds);
-    pending.remainingAttempts = std::max<uint8_t>(attempts, 1);
-    pendingGameObjectLootOpens_.push_back(pending);
-}
-
-bool GameHandler::isFishingHoleGameObject(uint64_t guid) const {
-    if (guid == 0 || !entityController_) return false;
-    auto entity = entityController_->getEntityManager().getEntity(guid);
-    if (!entity || entity->getType() != ObjectType::GAMEOBJECT) return false;
-    const auto* info = getCachedGameObjectInfo(
-        std::static_pointer_cast<GameObject>(entity)->getEntry());
-    return info && info->type == kGoTypeFishingHole;
-}
-
-void GameHandler::clearPendingGameObjectLootOpen(uint64_t guid) {
-    pendingGameObjectLootOpens_.erase(
-        std::remove_if(pendingGameObjectLootOpens_.begin(), pendingGameObjectLootOpens_.end(),
-                       [guid](const PendingLootOpen& pending) {
-                           return guid == 0 || pending.guid == guid;
-                       }),
-        pendingGameObjectLootOpens_.end());
-}
-
-bool GameHandler::hasPendingGameObjectLootOpen(uint64_t guid) const {
-    if (guid == 0) return false;
-    return std::any_of(pendingGameObjectLootOpens_.begin(), pendingGameObjectLootOpens_.end(),
-                       [guid](const PendingLootOpen& pending) {
-                           return pending.guid == guid;
-                       });
-}
-
-bool GameHandler::isGatherGameObject(uint64_t guid) const {
-    if (guid == 0 || !entityController_) return false;
-    auto entity = entityController_->getEntityManager().getEntity(guid);
-    if (!entity || entity->getType() != ObjectType::GAMEOBJECT) return false;
-
-    auto go = std::static_pointer_cast<GameObject>(entity);
-    const GameObjectQueryResponseData* goInfo = getCachedGameObjectInfo(go->getEntry());
-    return gatherSpellForGameObject(goInfo, go->getName()) != 0;
-}
-
-void GameHandler::despawnCreatureLocally(uint64_t guid) {
-    if (guid == 0 || !entityController_) return;
-
-    auto& entityManager = entityController_->getEntityManager();
-    auto entity = entityManager.getEntity(guid);
-    if (!entity || entity->getType() != ObjectType::UNIT) return;
-
-    if (creatureDespawnCallback_) creatureDespawnCallback_(guid);
-    entityManager.removeEntity(guid);
-
-    if (combatHandler_ && guid == combatHandler_->getAutoAttackTargetGuid()) stopAutoAttack();
-    if (getTargetGuid() == guid) setTargetGuidRaw(0);
-    tabCycleStale = true;
-
-    LOG_INFO("Locally despawned looted corpse: 0x", std::hex, guid, std::dec);
-}
-
-void GameHandler::despawnGameObjectLocally(uint64_t guid) {
-    if (guid == 0 || !entityController_) return;
-
-    auto& entityManager = entityController_->getEntityManager();
-    auto entity = entityManager.getEntity(guid);
-    if (!entity || entity->getType() != ObjectType::GAMEOBJECT) return;
-
-    if (gameObjectDespawnCallback_) gameObjectDespawnCallback_(guid);
-    entityManager.removeEntity(guid);
-
-    clearPendingGameObjectLootOpen(guid);
-    if (lastInteractedGoGuid_ == guid) lastInteractedGoGuid_ = 0;
-    if (pendingGameObjectInteractGuid_ == guid) pendingGameObjectInteractGuid_ = 0;
-    if (getTargetGuid() == guid) setTargetGuidRaw(0);
-    tabCycleStale = true;
-
-    LOG_INFO("Locally despawned game object: 0x", std::hex, guid, std::dec);
 }
 
 void GameHandler::lootMasterGive(uint8_t lootSlot, uint64_t targetGuid) {
     if (inventoryHandler_) inventoryHandler_->lootMasterGive(lootSlot, targetGuid);
 }
 
-void GameHandler::interactWithNpc(uint64_t guid) {
+void GameHandler::interactWithNpc(uint64_t guid, bool clickToMove) {
     if (!isInWorld()) return;
-    // A dead player at an area spirit healer is a different conversation. The
-    // battleground ones do not answer a gossip hello at all - they answer
-    // CMSG_AREA_SPIRIT_HEALER_QUERY with the seconds to the next mass
-    // resurrection, and the client has to ask. Nothing here ever asked, so the
-    // reply never came, the countdown never appeared, and the queue that
-    // actually resurrects anyone was never joined.
-    if (isPlayerDead() || isPlayerGhost()) {
-        auto entity = getEntityManager().getEntity(guid);
+    // The client first: in a form that takes no items whose row is missing or
+    // lacks flag 8, the player leaves it where autoUnshift lets it and is
+    // refused ERR_CANT_INTERACT_SHAPESHIFTED where it does not.
+    if (const uint8_t form = getShapeshiftFormId(); form != 0) {
+        const auto* row = shapeshiftFormRow(form);
+        if ((!row || (row->flags & 0x1u) == 0) && (!row || (row->flags & 0x8u) == 0)) {
+            if (!wouldAutoUnshift()) {
+                playGameErrorSound("ERR_CANT_INTERACT_SHAPESHIFTED");
+                raiseUiError(interfaceString("ERR_CANT_INTERACT_SHAPESHIFTED",
+                                             "Can't speak while shapeshifted."));
+                return;
+            }
+            leaveShapeshiftForm();
+        }
+    }
+    // Nothing past the NPC's combat reach plus four yards (a straight-line
+    // distance, height included) is spoken to. With click-to-move interaction
+    // (autoInteract) the client walks there instead (kind 5) and speaks on
+    // arrival; without it, or when the walk does not start, it says so and
+    // sends nothing.
+    if (auto entity = getEntityManager().getEntity(guid)) {
         if (auto* unit = dynamic_cast<Unit*>(entity.get())) {
-            constexpr uint32_t kSpiritFlags = NPC_FLAG_SPIRIT_GUIDE | NPC_FLAG_SPIRIT_HEALER;
-            if (unit->getNpcFlags() & kSpiritFlags) {
-                queryAreaSpiritHealer(guid);
+            const float dx = movementInfo.x - entity->getX();
+            const float dy = movementInfo.y - entity->getY();
+            const float dz = movementInfo.z - entity->getZ();
+            const float reach = unit->getCombatReach() + 4.0f;
+            if (clickToMove && dx * dx + dy * dy + dz * dz > reach * reach &&
+                clickToMoveApproach(guid, click_to_move::Kind::NpcInteract))
+                return;
+            if (dx * dx + dy * dy + dz * dz > reach * reach) {
+                playGameErrorSound("ERR_TOO_FAR_TO_INTERACT");
+                raiseUiError(interfaceString("ERR_TOO_FAR_TO_INTERACT",
+                                             "You need to be closer to interact with that target."));
+                return;
             }
         }
     }
@@ -2986,7 +4814,78 @@ void GameHandler::interactWithNpc(uint64_t guid) {
         }
     }
 
-    auto packet = GossipHelloPacket::build(guid);
+    // A questgiver with nothing for the player yet (status 1) opens its
+    // tutorial.
+    if (getQuestGiverStatus(guid) == QuestGiverStatus::UNAVAILABLE) triggerTutorial(0x2a);
+
+    const npc_interaction::Unit u = npcInteractionFacts(guid);
+    // A flight master whose node is not yet learned is told so first
+    // (CMSG_ENABLETAXI); only a questgiver with something to say is spoken to
+    // past it.
+    if (u.taxiNodeUnknown) {
+        network::Packet enable(wireOpcode(Opcode::CMSG_ENABLETAXI));
+        enable.writeUInt64(guid);
+        socket->send(enable);
+        if (!npc_interaction::questGiverHas(u)) return;
+    }
+    switch (npc_interaction::decide(u)) {
+        case npc_interaction::Action::SpellClick:
+        case npc_interaction::Action::VehicleEnter:
+            clickUnitBeyondHellos(guid);
+            return;
+        case npc_interaction::Action::Mailbox:
+            openMailbox(guid);
+            return;
+        case npc_interaction::Action::Nothing:
+            return;
+        case npc_interaction::Action::Hello:
+            break;
+    }
+    // The hello its flags ask for, each with its own opcode.
+    namespace ni = npc_interaction;
+    Opcode op = Opcode::CMSG_GOSSIP_HELLO;
+    switch (ni::hello(u)) {
+        case ni::Hello::Gossip: op = Opcode::CMSG_GOSSIP_HELLO; break;
+        case ni::Hello::QuestGiver: op = Opcode::CMSG_QUESTGIVER_HELLO; break;
+        case ni::Hello::FlightMaster: op = Opcode::CMSG_TAXIQUERYAVAILABLENODES; break;
+        case ni::Hello::Vendor: op = Opcode::CMSG_LIST_INVENTORY; break;
+        case ni::Hello::Trainer: op = Opcode::CMSG_TRAINER_LIST; break;
+        case ni::Hello::SpiritHealer:
+            // Only a ghost, and nothing sent yet - the healer is remembered and
+            // CONFIRM_XP_LOSS asks; its accept activates it.
+            confirmSpiritHealer(guid);
+            return;
+        case ni::Hello::SpiritGuide:
+            // A ghost asks the battleground's spirit healer when it next
+            // resurrects (CMSG_AREA_SPIRIT_HEALER_QUERY).
+            if (isPlayerGhost()) {
+                takeSpiritGuide(0);
+                takeSpiritGuide(guid);
+            }
+            return;
+        case ni::Hello::Innkeeper:
+            // Remembered and asked, nothing sent until the accept.
+            askBinder(guid);
+            return;
+        case ni::Hello::Banker: op = Opcode::CMSG_BANKER_ACTIVATE; break;
+        case ni::Hello::Petitioner: op = Opcode::CMSG_PETITION_SHOWLIST; break;
+        case ni::Hello::TabardDesigner:
+            activateTabardVendor(guid);
+            return;
+        case ni::Hello::Battlemaster: op = Opcode::CMSG_BATTLEMASTER_HELLO; break;
+        case ni::Hello::Auctioneer: op = Opcode::MSG_AUCTION_HELLO; break;
+        case ni::Hello::StableMaster: op = Opcode::MSG_LIST_STABLED_PETS; break;
+        case ni::Hello::GuildBanker:
+            // With the byte that asks for the slots too.
+            socket->send(GuildBankerActivatePacket::build(guid));
+            return;
+        case ni::Hello::None: return;
+    }
+    if (wireOpcode(op) == 0xFFFF) return;
+    // The trainer asked is the one whose list will be shown.
+    if (op == Opcode::CMSG_TRAINER_LIST && inventoryHandler_) inventoryHandler_->askTrainer(guid);
+    network::Packet packet(wireOpcode(op));
+    packet.writeUInt64(guid);
     socket->send(packet);
 
     pendingNpcHello_ = PendingNpcHello{};
@@ -3007,9 +4906,321 @@ void GameHandler::interactWithNpc(uint64_t guid) {
               pendingNpcHello_.distance, " yards");
 }
 
+npc_interaction::Unit GameHandler::npcInteractionFacts(uint64_t guid) const {
+    npc_interaction::Unit u;
+    auto entity = getEntityManager().getEntity(guid);
+    auto* unit = dynamic_cast<Unit*>(entity.get());
+    if (!unit) return u;
+    u.npcFlags = unit->getNpcFlags();
+    if (const uint16_t f = fieldIndex(UF::UNIT_FIELD_FLAGS_2); f != 0xFFFF) u.flags2 = unit->getField(f);
+    u.questStatus = static_cast<uint8_t>(getQuestGiverStatus(guid));
+    u.isPlayer = entity->getType() == ObjectType::PLAYER;
+    u.isSelf = guid == playerGuid;
+    for (const auto& m : getPartyData().members) {
+        if (m.guid == guid) { u.inGroup = true; break; }
+    }
+    u.emptySeats = vehicleRoster_.emptySeats(guid);
+    u.taxiNodeUnknown = isTaxiNodeUnknown(guid);
+    return u;
+}
+
+void GameHandler::vehicleGone(uint64_t vehicleGuid) {
+    // As the vehicle object goes: every rider is taken off with no transport.
+    // The active mover's placed fall is queued first and the server is told the
+    // transport changed (CMSG_MOVE_CHNG_TRANSPORT, 0x38d); any other rider is
+    // let go. Only a vehicle (a unit with a Vehicle.dbc row) has this; a
+    // transport's riders are another matter.
+    if (vehicleRoster_.vehicleId(vehicleGuid) == 0) return;
+    std::vector<uint64_t> riders;
+    for (const auto& [guid, seat] : vehicleRoster_.passengers())
+        if (seat.vehicleGuid == vehicleGuid) riders.push_back(guid);
+    const uint64_t mover = activeMover();
+    // The unit the camera looks at (camera +0x88): the mover, else the player.
+    const uint64_t cameraUnit = mover != 0 ? mover : playerGuid;
+    for (const uint64_t rider : riders) {
+        const bool own = rider == mover;
+        // The camera's unit first lets the camera off the vehicle's frame: its
+        // view from then on is the world's.
+        if (rider == cameraUnit && cameraTransportClearedCallback_) cameraTransportClearedCallback_(vehicleGuid);
+        if (own && placedFallCallback_) placedFallCallback_();
+        vehicleRoster_.leave(rider);
+        clearTransportAttachment(rider);
+        if (own) {
+            if (playerTransportGuid_ == vehicleGuid) clearPlayerTransport();
+            sendMovement(Opcode::CMSG_MOVE_CHNG_TRANSPORT);
+        }
+    }
+}
+
+bool GameHandler::npcServiceOffered(uint64_t guid) const {
+    const auto ask = serviceAskOf(guid);
+    return ask && npc_interaction::serviceOffered(*ask);
+}
+
+bool GameHandler::mayInteractWith(uint64_t guid) const {
+    const auto ask = serviceAskOf(guid);
+    return ask && npc_interaction::mayInteract(*ask);
+}
+
+std::optional<npc_interaction::ServiceAsk> GameHandler::serviceAskOf(uint64_t guid) const {
+    // With the player as asker.
+    auto entity = getEntityManager().getEntity(guid);
+    auto* unit = dynamic_cast<Unit*>(entity.get());
+    auto playerEntity = getEntityManager().getEntity(playerGuid);
+    auto* player = dynamic_cast<Unit*>(playerEntity.get());
+    if (!unit || !player) return std::nullopt;
+    const auto field = [](const Entity& e, UF f) -> uint32_t {
+        const uint16_t i = fieldIndex(f);
+        return i == 0xFFFF ? 0u : e.getField(i);
+    };
+    const auto guidField = [](const Entity& e, UF f) -> uint64_t {
+        const uint16_t i = fieldIndex(f);
+        if (i == 0xFFFF) return 0;
+        return (static_cast<uint64_t>(e.getField(static_cast<uint16_t>(i + 1))) << 32) | e.getField(i);
+    };
+    npc_interaction::ServiceAsk a;
+    a.playerUnitFlags = player->getUnitFlags();
+    a.playerFlags2 = field(*player, UF::UNIT_FIELD_FLAGS_2);
+    a.playerCharmed = guidField(*player, UF::UNIT_FIELD_CHARMEDBY) != 0;
+    a.playerAlive = player->getHealth() > 0;
+    a.playerGhost = isPlayerGhost();
+    a.playerInForm = playerInForm();
+    if (const auto* row = shapeshiftFormRow(getShapeshiftFormId())) a.formFlags = row->flags;
+    a.wouldAutoUnshift = wouldAutoUnshift();
+    a.alive = unit->getHealth() > 0;
+    if (const auto& infos = getCreatureInfoCache(); entity->getType() == ObjectType::UNIT)
+        if (auto it = infos.find(unit->getEntry()); it != infos.end())
+        a.typeFlags = it->second.typeFlags;
+    a.charmed = guidField(*unit, UF::UNIT_FIELD_CHARMEDBY) != 0;
+    a.vehicle = vehicleRoster_.vehicleId(guid) != 0;
+    a.inCombat = (unit->getUnitFlags() & 0x800u) != 0 || getUnitMeleeTarget(guid) != 0;
+    a.isPlayer = entity->getType() == ObjectType::PLAYER;
+    a.unitFlags = unit->getUnitFlags();
+    a.npcFlags = unit->getNpcFlags();
+    a.flags2 = field(*unit, UF::UNIT_FIELD_FLAGS_2);
+    a.createdByOther = guidField(*unit, UF::UNIT_FIELD_CREATEDBY) != playerGuid;
+    a.spellClickable = npc_interaction::spellClickable(npcInteractionFacts(guid));
+    const auto [toPlayer, fromPlayer] = unitReactionsBothWays(*unit, *player);
+    a.reactionToPlayer = toPlayer;
+    a.playerReaction = fromPlayer;
+    return a;
+}
+
+uint64_t GameHandler::softInteractTarget() {
+    namespace si = soft_interact;
+    auto playerEntity = getEntityManager().getEntity(playerGuid);
+    const auto* player = dynamic_cast<const Unit*>(playerEntity.get());
+    if (!player) return 0;
+    // The unit possessed, else the player: where the search stands and the way
+    // it faces.
+    const uint64_t possessed = possessedUnit();
+    const uint64_t moverGuid = possessed != 0 ? possessed : playerGuid;
+    auto moverEntity = getEntityManager().getEntity(moverGuid);
+    if (!moverEntity) moverEntity = playerEntity;
+    const bool moverIsPlayer = moverEntity->getGuid() == playerGuid;
+    const glm::vec3 from = core::coords::canonicalToServer(
+        moverIsPlayer ? glm::vec3(movementInfo.x, movementInfo.y, movementInfo.z)
+                      : glm::vec3(moverEntity->getX(), moverEntity->getY(), moverEntity->getZ()));
+    si::Asker ask;
+    ask.facing = core::coords::canonicalToServerYaw(moverIsPlayer ? movementInfo.orientation
+                                                                  : moverEntity->getOrientation());
+    ask.playerIsMover = moverIsPlayer;
+    ask.playerPacified = (player->getUnitFlags() & 0x20000u) != 0;
+    ask.hasControl = isServerMovementAllowed();
+
+    // The gather spells the player knows (noted as each is learned):
+    // SKINNING (95) by its kind - 0 skinning, 1 herbs, 2 ore, 3 parts - and
+    // SKIN_PLAYER_CORPSE, a player's or a corpse's (type mask 0x90).
+    std::array<uint32_t, 4> gather{};
+    uint32_t skinPlayer = 0;
+    loadSpellNameCache();
+    for (const uint32_t id : getKnownSpells()) {
+        const auto it = spellNameCache_.find(id);
+        if (it == spellNameCache_.end()) continue;
+        for (int e = 0; e < 3; ++e) {
+            if (it->second.effectIds[e] == 95 && it->second.effectMiscValues[e] < 4)
+                gather[it->second.effectMiscValues[e]] = id;
+            if (it->second.effectIds[e] == 116) skinPlayer = id;
+        }
+    }
+    const uint64_t lootObject = isLootWindowOpen() ? getCurrentLoot().lootGuid : 0;
+    const float playerReach = player->getCombatReach();
+    const si::LootCheck lootBase = playerLootCheck();
+    // The race a corpse was, by CORPSE_FIELD_BYTES_1's second byte, and that
+    // race's faction (ChrRaces FactionID) as the player regards it.
+    const auto corpseFriendly = [&](const Entity& corpse) {
+        const uint16_t bytes1 = fieldIndex(UF::CORPSE_FIELD_BYTES_1);
+        if (bytes1 == 0xFFFF) return false;
+        const uint32_t race = (corpse.getField(bytes1) >> 8) & 0xFFu;
+        auto* am = core::Application::getInstance().getAssetManager();
+        auto races = am ? am->loadDBCOptional("ChrRaces.dbc") : nullptr;
+        const auto* layout = pipeline::getActiveDBCLayout() ? pipeline::getActiveDBCLayout()->getLayout("ChrRaces")
+                                                            : nullptr;
+        const uint32_t field = layout ? layout->tryField("FactionID") : 0xFFFFFFFF;
+        const int32_t row = races && field < races->getFieldCount() ? races->findRecordById(race) : -1;
+        if (row < 0) return false;
+        const auto mine = factionTemplates_.find(player->getFactionTemplate());
+        const auto theirs = factionTemplates_.find(races->getUInt32(static_cast<uint32_t>(row), field));
+        // The client answers 3 where either has no template.
+        if (mine == factionTemplates_.end() || theirs == factionTemplates_.end()) return false;
+        return reaction::templateReaction(mine->second, theirs->second) > reaction::kNeutral;
+    };
+    std::vector<si::Candidate> objects;
+    objects.reserve(getEntityManager().getEntities().size());
+    for (const auto& [guid, e] : getEntityManager().getEntities()) {
+        if (!e) continue;
+        si::Candidate c;
+        c.guid = guid;
+        c.isMover = guid == moverEntity->getGuid();
+        const glm::vec3 at = guid == playerGuid
+            ? core::coords::canonicalToServer(glm::vec3(movementInfo.x, movementInfo.y, movementInfo.z))
+            : core::coords::canonicalToServer(glm::vec3(e->getX(), e->getY(), e->getZ()));
+        c.dx = at.x - from.x;
+        c.dy = at.y - from.y;
+        c.dz = at.z - from.z;
+        const float distSq = c.dx * c.dx + c.dy * c.dy + c.dz * c.dz;
+        if (e->getType() == ObjectType::GAMEOBJECT) {
+            c.kind = si::Kind::GameObject;
+            // The handler's +0x18 and +0x1c: clickable, usable now.
+            c.goUsable = gameObjectPointer(guid).interactive;
+        } else if (e->getType() == ObjectType::CORPSE) {
+            c.kind = si::Kind::Corpse;
+            const uint16_t dynIdx = fieldIndex(UF::CORPSE_FIELD_DYNAMIC_FLAGS);
+            const uint16_t flagsIdx = fieldIndex(UF::CORPSE_FIELD_FLAGS);
+            // CORPSE_FIELD_DYNAMIC_FLAGS 0x1.
+            c.corpseLootable = dynIdx != 0xFFFF && (e->getField(dynIdx) & 0x1u) != 0;
+            // The client within five yards: a corpse is no unit.
+            si::LootCheck check = lootBase;
+            check.reachSq = 25.0f;
+            check.distSq = distSq;
+            c.playerMayLoot = c.corpseLootable && lootObject != guid && si::playerMayLoot(check);
+            c.playersLootTarget = lootObject == guid;
+            // CORPSE_FIELD_FLAGS 0x20 with SKIN_PLAYER_CORPSE.
+            if (!c.corpseLootable && flagsIdx != 0xFFFF && (e->getField(flagsIdx) & 0x20u) != 0 && skinPlayer != 0) {
+                c.corpseFriendly = corpseFriendly(*e);
+                if (!c.corpseFriendly && spellHandler_) c.gatherReach = spellHandler_->getSpellMaxRange(skinPlayer);
+            }
+        } else if (e->isUnit()) {
+            const auto& u = static_cast<const Unit&>(*e);
+            c.kind = si::Kind::Unit;
+            c.serviceOffered = npcServiceOffered(guid);
+            c.npcFlags = u.getNpcFlags();
+            c.combatReach = u.getCombatReach();
+            const uint32_t dyn = u.getDynamicFlags();
+            // Dead and lootable.
+            c.lootableDead = u.getHealth() < 1 && (dyn & UNIT_DYNFLAG_LOOTABLE) != 0;
+            // Within the larger of five yards and both reaches and four thirds
+            // (any distance with autoInteract and a target), in no form that
+            // forbids it, looting nothing, alive, not falling, not stunned and
+            // in the client's control.
+            si::LootCheck check = lootBase;
+            const float reach = si::lootReach(u.getCombatReach(), playerReach);
+            check.reachSq = reach * reach;
+            check.distSq = distSq;
+            c.playerMayLoot = c.lootableDead && lootObject != guid && si::playerMayLoot(check);
+            c.playersLootTarget = lootObject == guid;
+            // UNIT_FLAG_SKINNABLE with the player's spell for it: a player's
+            // SKIN_PLAYER_CORPSE, unless the player may help it (which sends it
+            // on to the fight's reach).
+            if ((u.getUnitFlags() & 0x4000000u) != 0 && e->getType() == ObjectType::PLAYER) {
+                if (skinPlayer != 0 && !unitMayAssist(playerGuid, guid) && spellHandler_)
+                    c.gatherReach = spellHandler_->getSpellMaxRange(skinPlayer);
+            } else if ((u.getUnitFlags() & 0x4000000u) != 0 && e->getType() == ObjectType::UNIT) {
+                // Its kind by the creature's type flags.
+                uint32_t kind = 0;
+                const auto& infos = getCreatureInfoCache();
+                if (auto it = infos.find(u.getEntry()); it != infos.end()) {
+                    const uint32_t tf = it->second.typeFlags;
+                    kind = (tf & 0x100u) ? 1u : (tf & 0x200u) ? 2u : (tf & 0x8000u) ? 3u : 0u;
+                }
+                if (gather[kind] != 0 && spellHandler_) c.gatherReach = spellHandler_->getSpellMaxRange(gather[kind]);
+            }
+            // One the player may fight, alive or showing dead.
+            c.attackable = (u.getHealth() > 0 || (dyn & UNIT_DYNFLAG_DEAD) != 0) && unitMayAttack(playerGuid, guid);
+        }
+        objects.push_back(c);
+    }
+    return si::pick(ask, objects);
+}
+
+bool GameHandler::clickUnitBeyondHellos(uint64_t guid) {
+    if (!isInWorld() || !socket || guid == 0) return false;
+    if (!dynamic_cast<Unit*>(getEntityManager().getEntity(guid).get())) return false;
+    const npc_interaction::Unit u = npcInteractionFacts(guid);
+    const auto action = npc_interaction::decide(u);
+    if (action != npc_interaction::Action::SpellClick &&
+        action != npc_interaction::Action::VehicleEnter) {
+        return false;
+    }
+    const Opcode op = action == npc_interaction::Action::SpellClick
+                          ? Opcode::CMSG_SPELLCLICK
+                          : Opcode::CMSG_PLAYER_VEHICLE_ENTER;
+    if (wireOpcode(op) == 0xFFFF) return false;
+    network::Packet packet(wireOpcode(op));
+    packet.writeUInt64(guid);
+    socket->send(packet);
+    LOG_INFO(action == npc_interaction::Action::SpellClick ? "CMSG_SPELLCLICK" : "CMSG_PLAYER_VEHICLE_ENTER",
+             ": 0x", std::hex, guid, std::dec);
+    return true;
+}
+
+void GameHandler::loadingKeepAlive(bool starting) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!starting && now < nextLoadingKeepAlive_) return;
+    if (!starting && socket && wireOpcode(Opcode::CMSG_KEEP_ALIVE) != 0xFFFF) {
+        network::Packet packet(wireOpcode(Opcode::CMSG_KEEP_ALIVE));
+        socket->send(packet);
+    }
+    nextLoadingKeepAlive_ = now + std::chrono::seconds(30);
+}
+
+void GameHandler::takeSpiritGuide(uint64_t guid) {
+    if (areaSpiritHealerGuid_ == guid) return;
+    areaSpiritHealerGuid_ = guid;
+    constexpr uint32_t kWaitingToResurrect = 0xa18;
+    if (areaSpiritHealerEnds_) cancelAura(kWaitingToResurrect);
+    areaSpiritHealerEnds_.reset();
+    if (guid != 0) queryAreaSpiritHealer(guid);
+}
+
+int GameHandler::getAreaSpiritHealerTime() const {
+    if (!areaSpiritHealerEnds_) return 0;
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(*areaSpiritHealerEnds_ - core::steadyNow());
+    return std::max(0, static_cast<int>(left.count())) / 1000;
+}
+
+void GameHandler::stepSpiritGuide() {
+    if (!isPlayerGhost()) {
+        takeSpiritGuide(0);
+        return;
+    }
+    const auto self = getEntityManager().getEntity(playerGuid);
+    if (!self) return;
+    const MovementInfo& me = playerMovementInfo();
+    const auto distSq = [&me](const Entity& e) {
+        const glm::vec3 away(me.x - e.getX(), me.y - e.getY(), me.z - e.getZ());
+        return glm::dot(away, away);
+    };
+    if (areaSpiritHealerGuid_ != 0) {
+        const auto guide = getEntityManager().getEntity(areaSpiritHealerGuid_);
+        if (!guide || !guide->isUnit() || distSq(*guide) > 484.00003f) takeSpiritGuide(0);
+    }
+    if (areaSpiritHealerGuid_ != 0) return;
+    // Each that qualifies in turn.
+    std::vector<std::shared_ptr<Entity>> around;
+    getEntityManager().getEntitiesNear(me.x, me.y, 20.0f, around);
+    for (const auto& e : around) {
+        if (!e->isUnit()) continue;
+        const auto& unit = static_cast<const Unit&>(*e);
+        // It may help the player; the other way round its own UNIT_FLAG 0x100
+        // refuses.
+        if ((unit.getNpcFlags() & 0x8000u) == 0 || !unitMayAssist(unit.getGuid(), playerGuid)) continue;
+        if (distSq(unit) <= 400.0f) takeSpiritGuide(unit.getGuid());
+    }
+}
+
 void GameHandler::queryAreaSpiritHealer(uint64_t guid) {
     if (!isInWorld() || !socket) return;
-    areaSpiritHealerGuid_ = guid;
     network::Packet packet(wireOpcode(Opcode::CMSG_AREA_SPIRIT_HEALER_QUERY));
     packet.writeUInt64(guid);
     socket->send(packet);
@@ -3028,377 +5239,112 @@ void GameHandler::queueAreaSpiritHeal() {
 }
 
 void GameHandler::interactWithGameObject(uint64_t guid) {
-    LOG_DEBUG("[GO-DIAG] interactWithGameObject called: guid=0x", std::hex, guid, std::dec);
-    if (guid == 0) { LOG_DEBUG("[GO-DIAG] BLOCKED: guid==0"); return; }
-    if (!isInWorld()) { LOG_DEBUG("[GO-DIAG] BLOCKED: not in world"); return; }
-    // Do not overlap an actual spell cast. Reeling an owned fishing bobber is
-    // the deliberate exception: the fishing spell remains channelled while the
-    // bobber is in the water, and using the hooked bobber is what ends it.
-    const bool reelingHookedFishingBobber = guid == hookedFishingBobberGuid_;
-    if (!reelingHookedFishingBobber && spellHandler_ && spellHandler_->isCasting() &&
-        spellHandler_->getCurrentCastSpellId() != 0) {
-        LOG_DEBUG("[GO-DIAG] BLOCKED: already casting spellId=", spellHandler_->getCurrentCastSpellId());
-        return;
-    }
-    // In the air, a click is not an order to get off. A node or a chest
-    // clicked by accident from a flying mount dismounted the player there and
-    // then, and they fell out of the sky. The same rule casting follows: with
-    // Auto Dismount in Flight off - the default - it is refused, and the
-    // player stays up.
-    if (isMounted() && !isTaxiMountActive() && isPlayerFlying() &&
-        addons::storedCVarValue("autoDismountFlying", "0") == "0") {
-        addUIError("You can't do that while flying.");
-        return;
-    }
-    // Always clear melee intent before GO interactions.
-    stopAutoAttack();
-    // And get off the mount. Opening a chest, gathering a node or using very
-    // nearly anything else puts a player on foot in WoW, and staying mounted
-    // through it both looks wrong and leaves the server refusing the actions
-    // that check for it.
-    //
-    // Only for something within reach. The server lets an object be used from
-    // five yards or so - ten for a few kinds - and refuses anything further,
-    // so a click on one across the valley cost the mount and did nothing.
-    //
-    // Not on a taxi: the flight's mount is not the player's to dismiss, and
-    // there is nothing to interact with mid-flight anyway.
-    if (isMounted() && !isTaxiMountActive()) {
-        constexpr float kGameObjectReach = 12.0f;
-        bool inReach = true;
-        if (auto entity = getEntityManager().getEntity(guid)) {
-            const float dx = movementInfo.x - entity->getX();
-            const float dy = movementInfo.y - entity->getY();
-            const float dz = movementInfo.z - entity->getZ();
-            inReach = dx * dx + dy * dy + dz * dz <= kGameObjectReach * kGameObjectReach;
-        }
-        if (inReach) {
-            LOG_DEBUG("[GO-DIAG] dismounting before interacting");
-            dismount();
-        }
-    }
-    // Set the pending GO guid so that:
-    // 1. cancelCast() won't send CMSG_CANCEL_CAST for GO-triggered casts
-    //    (e.g., "Opening" on a quest chest) - without this, any movement
-    //    during the cast cancels it server-side and quest credit is lost.
-    // 2. The cast-completion fallback in update() can call
-    //    performGameObjectInteractionNow after the cast timer expires.
-    // 3. isGameObjectInteractionCasting() returns true during GO casts.
-    pendingGameObjectInteractGuid_ = guid;
+    if (guid == 0 || !isInWorld()) return;
     performGameObjectInteractionNow(guid);
 }
 
-// The original client can't use an object it has no template for, and neither
-// can this: what to send depends on the type and the lock. A click that beats
-// the query response used to go out as a bare USE plus LOOT probes, which
-// AzerothCore ignores for a chest, and the click was lost. Hold it instead.
-bool GameHandler::deferGameObjectClickUntilQueried(uint64_t guid) {
-    if (deferredGameObjectClick_.guid == guid && deferredGameObjectClick_.released) {
-        deferredGameObjectClick_ = {};
+bool GameHandler::meetingStoneAllowsUse(const GameObjectQueryResponseData* goInfo) {
+    // A summoning stone, in its order: a group to summon for; a target; the
+    // player's own level in the stone's range (its first two data fields); the
+    // target in the party or raid; and the target's level in the range too -
+    // read off the unit, or off its group row when it is online and out of
+    // sight, and ERR_MEETING_STONE_NOT_FOUND when neither says.
+    auto refuse = [this](const char* key, const char* enUS) {
+        playGameErrorSound(key);
+        addUIError(interfaceString(key, enUS));
         return false;
+    };
+    if (!isInGroup())
+        return refuse("ERR_MEETING_STONE_NEED_PARTY", "You must be in a party to use this meeting stone.");
+    const uint64_t target = getTargetGuid();
+    if (target == 0) return refuse("ERR_GENERIC_NO_TARGET", "You have no target.");
+    const uint32_t minLevel = goInfo && goInfo->hasData ? goInfo->data[0] : 0;
+    const uint32_t maxLevel = goInfo && goInfo->hasData ? goInfo->data[1] : 0;
+    auto inRange = [&](uint32_t level) { return level >= minLevel && level <= maxLevel; };
+    if (!inRange(getPlayerLevel()))
+        return refuse("ERR_MEETING_STONE_INVALID_LEVEL", "You are not the correct level to use this meeting stone.");
+    const GroupMember* row = nullptr;
+    for (const auto& m : getPartyData().members) {
+        if (m.guid == target) { row = &m; break; }
     }
-    if (!entityController_) return false;
-    auto entity = entityController_->getEntityManager().getEntity(guid);
-    if (!entity || entity->getType() != ObjectType::GAMEOBJECT) return false;
-    const uint32_t entry = std::static_pointer_cast<GameObject>(entity)->getEntry();
-    if (entry == 0 || getCachedGameObjectInfo(entry)) return false;
-
-    queryGameObjectInfo(entry, guid);
-    deferredGameObjectClick_ = {guid, entry, 1.5f, false};
-    LOG_INFO("GO click held for query response: guid=0x", std::hex, guid, std::dec,
-             " entry=", entry);
+    if (!row)
+        return refuse("ERR_MEETING_STONE_TARGET_NOT_IN_PARTY", "Your target is not in your party.");
+    uint32_t targetLevel = 0;
+    if (auto* unit = dynamic_cast<Unit*>(getEntityManager().getEntity(target).get())) {
+        targetLevel = unit->getLevel();
+    } else if (row->isOnline && row->level != 0) {
+        targetLevel = row->level;
+    } else {
+        return refuse("ERR_MEETING_STONE_NOT_FOUND", "Your target could not be found.");
+    }
+    if (!inRange(targetLevel))
+        return refuse("ERR_MEETING_STONE_TARGET_INVALID_LEVEL",
+                      "Your target is not the correct level to use this meeting stone.");
     return true;
-}
-
-void GameHandler::updateDeferredGameObjectClick(float deltaTime) {
-    auto& click = deferredGameObjectClick_;
-    if (click.guid == 0 || click.released) return;
-    click.timer -= deltaTime;
-    const bool ready = getCachedGameObjectInfo(click.entry) != nullptr;
-    if (!ready && click.timer > 0.0f) return;
-    if (!isInWorld() || !getEntityManager().getEntity(click.guid)) {
-        click = {};
-        return;
-    }
-    if (!ready) {
-        // Dispatched anyway, the way it was before clicks were held.
-        LOG_WARNING("GO query response never arrived for entry=", click.entry,
-                    " - using guid=0x", std::hex, click.guid, std::dec, " without it");
-    }
-    click.released = true;
-    performGameObjectInteractionNow(click.guid);
 }
 
 void GameHandler::performGameObjectInteractionNow(uint64_t guid) {
     if (guid == 0) return;
     if (!isInWorld()) return;
-    if (deferGameObjectClickUntilQueried(guid)) return;
-    // Rate-limit to prevent spamming the server
-    static uint64_t lastInteractGuid = 0;
-    static std::chrono::steady_clock::time_point lastInteractTime{};
-    auto now = std::chrono::steady_clock::now();
-    // Keep duplicate suppression, but allow quick retry clicks.
-    constexpr int64_t minRepeatMs = 150;
-    if (guid == lastInteractGuid &&
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - lastInteractTime).count() < minRepeatMs) {
-        return;
-    }
-    lastInteractGuid = guid;
-    lastInteractTime = now;
-
-    // Ensure GO interaction isn't blocked by stale or active melee state.
-    stopAutoAttack();
     auto entity = entityController_->getEntityManager().getEntity(guid);
-    uint32_t goEntry = 0;
-    uint32_t goType = 0;
-    std::string goName;
-    const GameObjectQueryResponseData* goInfo = nullptr;
-    float interactionDistance = -1.0f;
+    if (!entity || entity->getType() != ObjectType::GAMEOBJECT) return;
+    auto go = std::static_pointer_cast<GameObject>(entity);
+    const uint32_t goEntry = go->getEntry();
+    const std::string goName = go->getName();
+    const GameObjectQueryResponseData* goInfo = getCachedGameObjectInfo(goEntry);
+    const GameObjectFacts facts = gameObjectFacts(*go, goInfo);
+    const uint32_t goType = facts.type;
+    // An object its handler says cannot be clicked - a fishing school, a
+    // transport, someone else's bobber, an unselectable or busy one - takes no
+    // click at all. One that can lets go of the loot open (CMSG_LOOT_RELEASE)
+    // before it is used.
+    if (!gameObjectClickable(*go, facts)) return;
+    closeLoot();
+    setAutoLoot(clickAutoLoots());
 
-    if (entity) {
-        if (entity->getType() == ObjectType::GAMEOBJECT) {
-            auto go = std::static_pointer_cast<GameObject>(entity);
-            goEntry = go->getEntry();
-            goName = go->getName();
-            goInfo = getCachedGameObjectInfo(goEntry);
-            if (goInfo) goType = goInfo->type;
-            if (goType == kGoTypeFishingHole) {
-                // Nothing sent, and nothing scheduled: the school is fished, not
-                // opened. Silent, because retail does not respond to the click
-                // either.
-                LOG_INFO("GO fishing hole click ignored: guid=0x", std::hex, guid,
-                         std::dec, " entry=", goEntry, " name='", goName, "'");
+    // The type's handler is asked whether the object may be used and its
+    // refusal said when not - out of reach is ERR_USE_TOO_FAR, by a box round
+    // the object's model rather than a distance from its middle.
+    {
+        std::string arg;
+        if (const uint16_t refusal = gameObjectRefusal(*go, facts, arg); refusal != 0) {
+            // Out of reach, and not a fishing hole: with autoInteract the
+            // player walks to it and uses it there.
+            if (refusal == go_use::err::kTooFar && goType != 17 &&
+                clickToMoveToObject(guid, gameObjectUseReach(facts)))
                 return;
-            }
-            if (goType == 5 && !goName.empty()) {
-                std::string lower = lowerCopy(goName);
-                if (lower.rfind("doodad_", 0) != 0) {
-                    addSystemChatMessage(goName);
-                }
-            }
-        }
-        // Face object and send heartbeat before use so strict servers don't require
-        // a nudge movement to accept interaction.
-        float dx = entity->getX() - movementInfo.x;
-        float dy = entity->getY() - movementInfo.y;
-        float dz = entity->getZ() - movementInfo.z;
-        float dist3d = std::sqrt(dx * dx + dy * dy + dz * dz);
-        interactionDistance = dist3d;
-        // Fishing bobbers are intentionally cast beyond normal GO-use range.
-        // Only the owned bobber whose bite we observed gets the extended range.
-        // Anything else is measured against its display box when there is one,
-        // and against a 10-yard sphere when there is not.
-        const std::optional<bool> inReach = guid == hookedFishingBobberGuid_
-            ? std::nullopt
-            : withinGameObjectReach(services_.assetManager, goInfo, *entity,
-                                    glm::vec3(movementInfo.x, movementInfo.y, movementInfo.z));
-        const float maxInteractDistance = (guid == hookedFishingBobberGuid_) ? 30.0f : 10.0f;
-        if (inReach ? !*inReach : dist3d > maxInteractDistance) {
-            raiseUiError("Too far away.");
+            if (refusal != go_use::kRefusedSilently)
+                sayGameObjectError(refusal, arg.empty() ? std::vector<std::string>{} : std::vector<std::string>{arg});
             return;
         }
-        // Stop movement before interacting - servers may reject GO use or
-        // immediately cancel the resulting spell cast if the player is moving.
-        const uint32_t moveFlags = movementInfo.flags;
-        const bool isMoving = (moveFlags & 0x00000001u) || // FORWARD
-                              (moveFlags & 0x00000002u) || // BACKWARD
-                              (moveFlags & 0x00000004u) || // STRAFE_LEFT
-                              (moveFlags & 0x00000008u);   // STRAFE_RIGHT
-        if (isMoving) {
-            movementInfo.flags &= ~0x0000000Fu; // clear directional movement flags
-            sendMovement(Opcode::MSG_MOVE_STOP);
-        }
-        if (std::abs(dx) > 0.01f || std::abs(dy) > 0.01f) {
-            faceCanonicalYaw(std::atan2(-dy, dx));
-        }
-        sendMovement(Opcode::MSG_MOVE_HEARTBEAT);
     }
-
-    // Determine GO type for interaction strategy
-    bool isMailbox = false;
-    bool isGuildBank = false;
-    bool isReadable = false;
-    bool chestLike = false;
-    bool metadataPending = false;
-    if (entity && entity->getType() == ObjectType::GAMEOBJECT) {
-        auto go = std::static_pointer_cast<GameObject>(entity);
-        if (!goInfo) goInfo = getCachedGameObjectInfo(go->getEntry());
-        metadataPending = (goInfo == nullptr);
-        if (goInfo && goInfo->type == 19) {
-            isMailbox = true;
-        } else if (goInfo && goInfo->type == 34) { // GAMEOBJECT_TYPE_GUILD_BANK
-            isGuildBank = true;
-        } else if (goInfo && goInfo->type == 3) {
-            chestLike = true;
-        } else if (goInfo && (goInfo->type == 9 ||
-                              (goInfo->type == 10 && goInfo->hasData && goInfo->data[7] != 0))) {
-            // 9 is TEXT - a sign - and a GOOBER carries a page of its own in
-            // data[7] when it has one to show.
-            isReadable = true;
-        }
-    }
-    LOG_INFO("GO interaction: guid=0x", std::hex, guid, std::dec,
-             " entry=", goEntry, " type=", goType,
-             " name='", goName, "' chestLike=", chestLike,
-             " metadataPending=", metadataPending, " isMailbox=", isMailbox,
-             " lockId=", gameObjectLockId(goInfo));
-
-    // The original client sends CMSG_GAMEOBJ_REPORT_USE after every use, whether
-    // it went out as a USE, an open-lock cast, a key or a gather. The server runs
-    // the object's report-use scripts (SmartAI quest credit) and the use-object
-    // achievement criteria from it. Only WotLK's table has the opcode.
-    const auto sendReportUse = [this, guid]() {
-        const auto* table = getActiveOpcodeTable();
-        if (table && table->hasOpcode(Opcode::CMSG_GAMEOBJ_REPORT_USE)) {
-            network::Packet reportUse(wireOpcode(Opcode::CMSG_GAMEOBJ_REPORT_USE));
-            reportUse.writeUInt64(guid);
-            socket->send(reportUse);
-        }
-    };
-
-    const uint32_t gatherBaseSpellId = gatherSpellForGameObject(goInfo, goName);
-    if (gatherBaseSpellId != 0) {
-        const uint32_t gatherSpellId = knownGatherRank(spellHandler_.get(), gatherBaseSpellId);
-        if (gatherSpellId == 0) {
-            addSystemChatMessage(gatherBaseSpellId == kMiningBaseSpellId ? "Requires Mining."
-                                                    : "Requires Herbalism.");
-            LOG_INFO("GO gather skipped: no known rank for base spell=", gatherBaseSpellId,
-                     " guid=0x", std::hex, guid, std::dec, " name='", goName, "'");
-            return;
-        }
-        auto castPacket = getPacketParsers()
-            ? getPacketParsers()->buildCastGameObjectSpell(gatherSpellId, guid, 0)
-            : CastSpellPacket::buildGameObjectTarget(gatherSpellId, guid, 0);
-        socket->send(castPacket);
-        lastInteractedGoGuid_ = guid;
-        scheduleGameObjectLootOpen(guid, 0.50f, 8);
-        sendReportUse();
-        LOG_INFO("GO gather cast: spell=", gatherSpellId, " guid=0x",
-                 std::hex, guid, std::dec, " name='", goName, "'");
-        return;
-    }
-
-    if (gameObjectLockId(goInfo) != 0) {
-        // A locked object is opened by casting an OPEN_LOCK spell at it (a known
-        // Pick Lock, or the generic Opening), on every expansion; the server then
-        // validates the lock. A plain CMSG_GAMEOBJ_USE only opens unlocked /
-        // server-gated quest containers (e.g. the Legend of Stalvan Sealed Crate).
-        const uint16_t goLevelField = fieldIndex(UF::GAMEOBJECT_LEVEL);
-        const uint32_t goLevel = (entity && goLevelField != 0xFFFF)
-            ? entity->getField(goLevelField) : 0;
-        const LockOpenPlan plan = planGameObjectOpen(
-            services_.assetManager, goInfo, spellHandler_->getKnownSpells(),
-            getPlayerLevel(), goLevel);
-        if (plan.method == LockOpenMethod::CastSpell) {
-            auto castPacket = getPacketParsers()->buildCastGameObjectSpell(
-                plan.spellId, guid, 0);
-            socket->send(castPacket);
-            lastInteractedGoGuid_ = guid;
-            scheduleGameObjectLootOpen(guid, 0.60f, 8);
-            sendReportUse();
-            LOG_INFO("GO open-lock cast: spell=", plan.spellId,
-                     " guid=0x", std::hex, guid, std::dec,
-                     " entry=", goEntry, " name='", goName, "'");
-            return;
-        }
-        // Key-item lock: a warrior knows no open-lock spell. Open it by USING the
-        // key item on the chest (CMSG_USE_ITEM targeting the GO) - the server casts
-        // the key's on-use OPEN_LOCK spell because the player holds the key. A plain
-        // USE does not open a locked type-3 chest, and casting the item's spell via
-        // CMSG_CAST_SPELL is rejected (the player doesn't "know" it).
-        if (plan.keyItemId != 0) {
-            const ItemQueryResponseData* keyInfo = getItemInfo(plan.keyItemId);
-            uint32_t keyUseSpell = 0;
-            if (keyInfo) {
-                for (const auto& sp : keyInfo->spells)
-                    if (sp.spellTrigger == 0 && sp.spellId != 0 && keyUseSpell == 0)
-                        keyUseSpell = sp.spellId;
-            } else {
-                ensureItemInfo(plan.keyItemId); // not cached yet - request for next click
-            }
-
-            // Locate the key: wire (bag, slot) + item GUID. Keyring wire slots
-            // start at 86; backpack at 23 in bag 0xFF; equipped bags are 19..22.
-            const Inventory& inv = getInventory();
-            uint8_t keyBag = 0xFF, keySlot = 0; uint64_t keyGuid = 0; bool keyFound = false;
-            for (int i = 0; i < inv.getBackpackSize() && !keyFound; ++i)
-                if (inv.getBackpackSlot(i).item.itemId == plan.keyItemId) {
-                    keyBag = 0xFF; keySlot = static_cast<uint8_t>(game::slots::backpackWireSlot(i));
-                    keyGuid = inv.getBackpackSlot(i).item.guid; keyFound = true;
-                }
-            for (int b = 0; b < Inventory::NUM_BAG_SLOTS && !keyFound; ++b)
-                for (int s = 0; s < inv.getBagSize(b) && !keyFound; ++s)
-                    if (inv.getBagSlot(b, s).item.itemId == plan.keyItemId) {
-                        keyBag = static_cast<uint8_t>(game::slots::wornBagContainer(b)); keySlot = static_cast<uint8_t>(s);
-                        keyGuid = inv.getBagSlot(b, s).item.guid; keyFound = true;
-                    }
-            for (int i = 0; i < inv.getKeyringSize() && !keyFound; ++i)
-                if (inv.getKeyringSlot(i).item.itemId == plan.keyItemId) {
-                    keyBag = 0xFF; keySlot = static_cast<uint8_t>(game::slots::keyringWireSlot(i));
-                    keyGuid = inv.getKeyringSlot(i).item.guid; keyFound = true;
-                }
-
-            if (keyFound && keyUseSpell != 0) {
-                auto usePacket = getPacketParsers()->buildUseItem(keyBag, keySlot, keyGuid,
-                                                                  keyUseSpell, 0, 0, guid);
-                socket->send(usePacket);
-                lastInteractedGoGuid_ = guid;
-                scheduleGameObjectLootOpen(guid, 0.60f, 8);
-                sendReportUse();
-                LOG_INFO("GO key-item use: keyItem=", plan.keyItemId,
-                         " spell=", keyUseSpell, " keySlot(bag=", (int)keyBag,
-                         " slot=", (int)keySlot, ") guid=0x", std::hex, guid, std::dec,
-                         " entry=", goEntry, " name='", goName, "'");
-                return;
-            }
-        }
-        // LockOpenMethod::UseDirect - fall through to CMSG_GAMEOBJ_USE.
-        LOG_INFO("GO opens via direct USE: lockId=", gameObjectLockId(goInfo),
-                 " keyItem=", plan.keyItemId,
-                 " guid=0x", std::hex, guid, std::dec,
-                 " entry=", goEntry, " name='", goName, "'");
-    }
-
-    // Every expansion activates game objects through CMSG_GAMEOBJ_USE.
-    auto usePacket = GameObjectUsePacket::build(guid);
-    socket->send(usePacket);
-    lastInteractedGoGuid_ = guid;
-    if (guid == hookedFishingBobberGuid_) {
-        LOG_WARNING("Fishing bobber reel sent: guid=0x", std::hex, guid, std::dec,
-                    " distance=", interactionDistance);
-        hookedFishingBobberGuid_ = 0;
-    }
-
-    if (chestLike || metadataPending) {
-        // Don't send CMSG_LOOT immediately - the server may start a timed cast
-        // (e.g., "Opening") and the GO isn't lootable until the cast finishes.
-        // Sending LOOT prematurely gets an empty response or is silently dropped,
-        // which can interfere with the server's loot state machine.
-        // Queue a delayed open: if a server-side gather cast starts, update()
-        // defers this until the cast is over; if no cast packet arrives, retry
-        // a few times so resource nodes do not fail after one early CMSG_LOOT.
-        // Unknown metadata is common immediately after a GO spawn. A delayed
-        // loot probe is harmless for non-loot objects and prevents the first
-        // click on quest containers from being lost while their query is pending.
-        scheduleGameObjectLootOpen(guid, 0.35f, 8);
-    } else if (isMailbox) {
-        openMailbox(guid);
-    } else if (isGuildBank) {
-        // Guild vault: CMSG_GAMEOBJ_USE above is a no-op on the server; the bank
-        // opens via CMSG_GUILD_BANKER_ACTIVATE, which openGuildBank() sends.
-        openGuildBank(guid);
-    } else if (isReadable) {
-        // A sign, a plaque, a gravestone: the client reads it.
-        //
-        // Nothing happened when one was clicked because this waited for
-        // SMSG_GAMEOBJECT_PAGETEXT, which is the server offering a page - and
-        // for a type 9 the server has nothing to offer, the page id being in
-        // the object's own data where the real client reads it from. Stormwind
-        // is full of signs that answered a click with silence.
+    if (goType == 23 && !meetingStoneAllowsUse(goInfo)) return;
+    // The types whose handler has a use of its own: the sign reads its page
+    // into the item text frame, the mailbox opens the mail frame and the guild
+    // vault asks the server (CMSG_GUILD_BANKER_ACTIVATE) - none sends
+    // CMSG_GAMEOBJ_USE. Every other type uses.
+    LOG_INFO("GO interaction: guid=0x", std::hex, guid, std::dec, " entry=", goEntry, " type=", goType,
+             " name='", goName, "' lockId=", gameObjectData(facts, go_use::Field::Lock));
+    if (goType == 9) {
         if (entityController_) entityController_->showGameObjectPageText(guid);
+    } else if (goType == 19) {
+        openMailbox(guid);
+    } else if (goType == 34) {
+        openGuildBank(guid);
+    } else if (useGameObjectByLock(*go, facts)) {
+        // A GOOBER's page comes back from the server (SMSG_GAMEOBJECT_PAGETEXT).
+        if (guid == hookedFishingBobberGuid_) hookedFishingBobberGuid_ = 0;
     }
 
-    sendReportUse();
+    // The client reports every use it let through, whatever the use did
+    // (CMSG_GAMEOBJ_REPORT_USE, 0x481) - which is what GO scripts give quest
+    // credit from.
+    const auto* table = getActiveOpcodeTable();
+    if (table && table->hasOpcode(Opcode::CMSG_GAMEOBJ_REPORT_USE)) {
+        network::Packet reportUse(wireOpcode(Opcode::CMSG_GAMEOBJ_REPORT_USE));
+        reportUse.writeUInt64(guid);
+        socket->send(reportUse);
+    }
 }
 
 void GameHandler::selectGossipOption(uint32_t optionId, const std::string& code) {
@@ -3422,6 +5368,170 @@ Unit* GameHandler::getUnitByGuid(uint64_t guid) {
     // Use the type tag to skip RTTI - both UNIT and PLAYER object types derive from Unit.
     if (!entity || !entity->isUnit()) return nullptr;
     return static_cast<Unit*>(entity.get());
+}
+
+// The tooltip only for a unit in view, the event whether or not.
+void GameHandler::announceUnitName(uint64_t guid) {
+    if (guid == 0) return;
+    if (entityController_->getEntityManager().getEntity(guid)) noteUnitTooltip(guid);
+    for (const auto& unitId : unitTokensForGuid(guid)) fireAddonEvent("UNIT_NAME_UPDATE", {unitId});
+}
+
+// Player, vehicle, pet, the first party slot, the first raid slot, the first
+// arena slot (opponent before its pet), the first boss slot, target, focus and
+// npc (the unit whose window is open). Mouseover is not on the list: no
+// per-unit event reaches a frame watching "mouseover". Within a party slot the
+// member comes before its pet (partyN, then partypetN), and the same for a raid
+// index.
+std::vector<std::string> GameHandler::unitTokensForGuid(uint64_t guid) const {
+    std::vector<std::string> out;
+    if (guid == 0) return out;
+    if (guid == playerGuid) out.emplace_back("player");
+    if (vehicleRoster_.seatState(playerGuid) == 3) {
+        if (const auto p = vehicleRoster_.passenger(playerGuid); p && p->vehicleGuid == guid)
+            out.emplace_back("vehicle");
+    }
+    if (guid == petUnitGuid()) out.emplace_back("pet");
+    if (isInGroup()) {
+        const auto& group = getPartyData();
+        for (int slot = 1; slot <= 4; ++slot) {
+            if (partySlotGuid(group, playerGuid, slot) == guid) {
+                out.push_back("party" + std::to_string(slot));
+                break;
+            }
+            if (partyPetGuid(slot) == guid) {
+                out.push_back("partypet" + std::to_string(slot));
+                break;
+            }
+        }
+        if (groupIsRaid(group.groupType)) {
+            for (int i = 1, size = raidRosterSize(); i <= size; ++i) {
+                if (raidRosterGuid(i) == guid) {
+                    out.push_back("raid" + std::to_string(i));
+                    break;
+                }
+                if (raidPetGuid(i) == guid) {
+                    out.push_back("raidpet" + std::to_string(i));
+                    break;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < arena::Roster::kSlots; ++i) {
+        if (arenaRoster_.opponent(i) == guid) { out.push_back("arena" + std::to_string(i + 1)); break; }
+        if (arenaRoster_.pet(i) == guid) { out.push_back("arenapet" + std::to_string(i + 1)); break; }
+    }
+    for (uint32_t i = 0; i < kMaxEncounterSlots; ++i) {
+        if (getEncounterUnitGuid(i) == guid) { out.push_back("boss" + std::to_string(i + 1)); break; }
+    }
+    if (guid == targetGuid) out.emplace_back("target");
+    if (guid == focusGuid) out.emplace_back("focus");
+    // Whoever the open window belongs to, and the quest window's own.
+    if (guid == getInteractionObject()) out.emplace_back("npc");
+    if (guid == questNpcGuid()) out.emplace_back("questnpc");
+    return out;
+}
+
+namespace {
+// The member's own player object, when the client knows it, names the pet by
+// its UNIT_FIELD_CHARM, else UNIT_FIELD_SUMMON.
+uint64_t memberPetGuid(const EntityManager& entities, const GroupMember& m, bool raidRecord) {
+    const auto e = m.guid != 0 ? entities.getEntity(m.guid) : nullptr;
+    const bool known = e && e->getType() == ObjectType::PLAYER;
+    return groupMemberPetGuid(m, raidRecord, known, known ? guidFieldOf(*e, UF::UNIT_FIELD_CHARM) : 0,
+                              known ? guidFieldOf(*e, UF::UNIT_FIELD_SUMMON) : 0);
+}
+}  // namespace
+
+uint64_t GameHandler::partyPetGuid(int slot) const {
+    if (!isInGroup()) return 0;
+    const auto& group = getPartyData();
+    const uint64_t member = partySlotGuid(group, playerGuid, slot);
+    if (member == 0) return 0;
+    for (const auto& m : group.members)
+        if (m.guid == member) return memberPetGuid(getEntityManager(), m, false);
+    return 0;
+}
+
+uint64_t GameHandler::raidPetGuid(int index) const {
+    const auto member = raidRosterMember(index);
+    return member ? memberPetGuid(getEntityManager(), *member, true) : 0;
+}
+
+int GameHandler::raidRosterSize() const {
+    if (!isInGroup() || !groupIsRaid(getPartyData().groupType)) return 0;
+    return std::min(static_cast<int>(getPartyData().members.size()) + 1, 40);
+}
+
+uint64_t GameHandler::raidRosterGuid(int index) const {
+    const int size = raidRosterSize();
+    if (index < 1 || index > size) return 0;
+    const auto& members = getPartyData().members;
+    return index <= static_cast<int>(members.size()) ? members[static_cast<size_t>(index - 1)].guid : playerGuid;
+}
+
+int GameHandler::raidRosterIndex(uint64_t guid) const {
+    for (int i = 1, size = guid != 0 ? raidRosterSize() : 0; i <= size; ++i)
+        if (raidRosterGuid(i) == guid) return i;
+    return 0;
+}
+
+std::optional<GroupMember> GameHandler::raidRosterMember(int index) const {
+    const int size = raidRosterSize();
+    if (index < 1 || index > size) return std::nullopt;
+    const auto& group = getPartyData();
+    if (index <= static_cast<int>(group.members.size())) return group.members[static_cast<size_t>(index - 1)];
+    GroupMember self;
+    self.guid = playerGuid;
+    self.name = lookupName(playerGuid);
+    if (self.name.empty()) {
+        if (const Character* c = getActiveCharacter()) self.name = c->name;
+    }
+    self.isOnline = 1;
+    self.subGroup = group.subGroup;
+    self.flags = group.flags;
+    self.roles = group.roles;
+    self.level = static_cast<uint16_t>(getPlayerLevel());
+    self.zoneId = static_cast<uint16_t>(getWorldStateZoneId());
+    self.onlineStatus = static_cast<uint16_t>(0x0001u | (isPlayerDead() ? 0x0004u : 0u));
+    return self;
+}
+
+// UNIT_COMBAT, once per token naming the unit: "%s%s%s%d%d" - the unit, the
+// action, the flag the amount and hit flags give, the amount and the school
+// mask.
+void GameHandler::fireUnitCombat(uint64_t guid, const char* action, int32_t amount, int32_t school,
+                                 uint32_t hitInfo) {
+    if (!action || guid == 0) return;
+    const char* flag = unit_combat::flag(amount, hitInfo);
+    for (const auto& unit : unitTokensForGuid(guid)) {
+        fireAddonEventValues("UNIT_COMBAT", {combat_log::Arg::str(unit), combat_log::Arg::str(action),
+                                             combat_log::Arg::str(flag), combat_log::Arg::num(amount),
+                                             combat_log::Arg::num(school)});
+    }
+}
+
+void GameHandler::fireSpellMissileMiss(uint32_t spellId, uint64_t casterGuid, uint64_t unitGuid,
+                                       uint32_t missReason) {
+    if (missReason == 0 || unitGuid == 0) return;
+    // The client names the unit the missile reached, the client only a listed
+    // one it can find (type mask 8).
+    if (unitGuid != playerGuid) {
+        const auto e = getEntityManager().getEntity(unitGuid);
+        if (!e || !e->isUnit()) return;
+    }
+    // For a spell its log does not hide: the unit's combat text and
+    // UNIT_COMBAT.
+    if (unit_combat::spellRaises(getSpellAttributes(spellId))) {
+        const bool playerIsCaster = casterGuid != 0 && casterGuid == playerGuid;
+        if (combatTextOurs(casterGuid, unitGuid))
+            addCombatText(combatTextTypeFromSpellMissInfo(missReason), 0, spellId, playerIsCaster, 0, casterGuid,
+                          unitGuid);
+        if (const char* action = unit_combat::missAction(missReason))
+            fireUnitCombat(unitGuid, action, 0, unit_combat::kPhysicalSchoolMask, 0);
+    }
+    // Its combat log line, from the missile's caster.
+    if (isActiveExpansion("wotlk")) combatLogFeed().spellMissed(casterGuid, unitGuid, spellId, missReason, false, false);
 }
 
 std::string GameHandler::guidToUnitId(uint64_t guid) const {
@@ -3462,12 +5572,16 @@ void GameHandler::clearPendingQuestAccept(uint32_t questId) {
     if (questHandler_) questHandler_->clearPendingQuestAccept(questId);
 }
 
-void GameHandler::triggerQuestAcceptResync(uint32_t questId, uint64_t npcGuid, const char* reason) {
-    if (questHandler_) questHandler_->triggerQuestAcceptResync(questId, npcGuid, reason);
+void GameHandler::triggerQuestAcceptResync(uint32_t questId, const char* reason) {
+    if (questHandler_) questHandler_->triggerQuestAcceptResync(questId, reason);
 }
 
 void GameHandler::acceptQuest() {
     if (questHandler_) questHandler_->acceptQuest();
+}
+
+void GameHandler::leaveQuestPage() {
+    if (questHandler_) questHandler_->leaveQuestPage();
 }
 
 void GameHandler::declineQuest(bool announce) {
@@ -3503,8 +5617,20 @@ void GameHandler::closeGossip() {
     if (questHandler_) questHandler_->closeGossip();
 }
 
+void GameHandler::closeQuestGreeting() {
+    if (questHandler_) questHandler_->closeQuestGreeting();
+}
+
 void GameHandler::offerQuestFromItem(uint64_t itemGuid, uint32_t questId) {
     if (questHandler_) questHandler_->offerQuestFromItem(itemGuid, questId);
+}
+
+uint64_t GameHandler::getBankSlotGuid(int slot) const {
+    return inventoryHandler_ ? inventoryHandler_->getBankSlotGuid(slot) : 0;
+}
+
+uint64_t GameHandler::getBankBagItemGuid(int bag, int slot) const {
+    return inventoryHandler_ ? inventoryHandler_->getBankBagItemGuid(bag, slot) : 0;
 }
 
 uint64_t GameHandler::getBagItemGuid(int bagIndex, int slotIndex) const {
@@ -3530,8 +5656,94 @@ void GameHandler::buyItem(uint64_t vendorGuid, uint32_t itemId, uint32_t slot, u
     if (inventoryHandler_) inventoryHandler_->buyItem(vendorGuid, itemId, slot, count);
 }
 
-void GameHandler::buyBackItem(uint32_t buybackSlot) {
-    if (inventoryHandler_) inventoryHandler_->buyBackItem(buybackSlot);
+void GameHandler::buyItemInSlot(uint64_t vendorGuid, uint32_t itemId, uint32_t vendorSlot,
+                                uint8_t wireBag, uint8_t wireSlot, uint32_t count) {
+    if (inventoryHandler_) inventoryHandler_->buyItemInSlot(vendorGuid, itemId, vendorSlot, wireBag, wireSlot, count);
+}
+
+bool GameHandler::petBarEditable() const {
+    if (petGuid_ == 0) return false;
+    auto pet = getEntityManager().getEntity(petGuid_);
+    auto* unit = dynamic_cast<const Unit*>(pet.get());
+    return unit && (unit->getUnitFlags() & 0x01000000u) == 0;
+}
+
+namespace {
+/// CMSG_PET_SET_ACTION: the pet, the other slot that moved and its action when
+/// there is one, then the slot and its action.
+void sendPetSetAction(network::WorldSocket* socket, uint64_t pet, int moved, uint32_t movedAction,
+                      int slot, uint32_t action) {
+    if (!socket || wireOpcode(Opcode::CMSG_PET_SET_ACTION) == 0xFFFF) return;
+    network::Packet packet(wireOpcode(Opcode::CMSG_PET_SET_ACTION));
+    packet.writeUInt64(pet);
+    if (moved >= 0) {
+        packet.writeUInt32(static_cast<uint32_t>(moved));
+        packet.writeUInt32(movedAction);
+    }
+    packet.writeUInt32(static_cast<uint32_t>(slot));
+    packet.writeUInt32(action);
+    socket->send(packet);
+}
+}  // namespace
+
+uint32_t GameHandler::placePetAction(int idx, uint32_t action) {
+    namespace pab = pet_action_bar;
+    if (!petBarEditable() || idx < 0 || idx >= pab::kSlots) return 0;
+    // A passive spell is not put on the bar (Attributes 0x40).
+    if (pab::typeOf(action) == pab::kTypeSpell && pab::valueOf(action) != 0 &&
+        isSpellPassive(pab::valueOf(action))) {
+        return 0;
+    }
+    pab::Slots slots{};
+    for (int i = 0; i < pab::kSlots; ++i) slots[static_cast<size_t>(i)] = petActionSlots_[i];
+    const auto placed = pab::place(slots, idx, action);
+    if (!placed.changed) return 0;
+    for (int i = 0; i < pab::kSlots; ++i) petActionSlots_[i] = slots[static_cast<size_t>(i)];
+    if (state == WorldState::IN_WORLD)
+        sendPetSetAction(socket.get(), petGuid_, placed.moved,
+                         placed.moved >= 0 ? petActionSlots_[placed.moved] : 0, idx, petActionSlots_[idx]);
+    fireAddonEvent("PET_BAR_UPDATE", {});
+    return placed.displaced;
+}
+
+void GameHandler::togglePetSlotAutocast(int idx) {
+    // A slot whose action may be cast by itself (its top bit) gets the autocast
+    // bit turned over, the pet's spell list along with it for a spell, and the
+    // slot is sent back (CMSG_PET_SET_ACTION). PET_BAR_UPDATE either way.
+    if (idx < 0 || idx >= PET_ACTION_BAR_SLOTS || !hasPet()) return;
+    uint32_t& slot = petActionSlots_[idx];
+    if (pet::petSlotAutocastAllowed(slot)) {
+        slot = pet::petSlotToggledAutocast(slot);
+        const uint32_t spell = slot & 0x00FFFFFFu;
+        if ((slot & 0x3F000000u) == 0x01000000u && spell != 0 && petAutocastableSpells_.count(spell) != 0) {
+            if ((slot & 0x40000000u) != 0) petAutocastSpells_.insert(spell);
+            else petAutocastSpells_.erase(spell);
+        }
+        if (state == WorldState::IN_WORLD) sendPetSetAction(socket.get(), petGuid_, -1, 0, idx, slot);
+    }
+    fireAddonEvent("PET_BAR_UPDATE", {});
+}
+
+void GameHandler::clearPetActionSlot(int idx) {
+    namespace pab = pet_action_bar;
+    if (idx < 0 || idx >= pab::kSlots) return;
+    placePetAction(idx, petActionSlots_[idx] & 0xff000000u);
+}
+
+bool GameHandler::wrappingItem() const {
+    return inventoryHandler_ && inventoryHandler_->wrapping();
+}
+
+void GameHandler::wrapItemAt(uint8_t wireBag, uint8_t wireSlot) {
+    if (inventoryHandler_) inventoryHandler_->wrapItemAt(wireBag, wireSlot);
+}
+
+void GameHandler::cancelWrapping() {
+    if (inventoryHandler_) inventoryHandler_->cancelWrapping();
+}
+
+void GameHandler::buyBackItem(uint32_t row) {
+    if (inventoryHandler_) inventoryHandler_->buyBackItem(row);
 }
 
 void GameHandler::repairItem(uint64_t vendorGuid, uint64_t itemGuid) {
@@ -3547,6 +5759,84 @@ uint32_t GameHandler::estimateRepairAllCost() const {
     return 0;
 }
 
+uint32_t GameHandler::itemSellPriceShown(uint64_t itemGuid, uint32_t itemId, uint32_t stackCount) const {
+    const auto* info = getItemInfo(itemId);
+    if (!info || !info->valid || info->sellPrice == 0) return 0;
+    uint32_t price = info->sellPrice;
+    const uint32_t repair = inventoryHandler_ && itemGuid ? inventoryHandler_->estimateItemRepairCost(itemGuid) : 0;
+    if (repair >= price) price = 1;
+    else price -= repair;
+    return stackCount > 1 ? price * stackCount : price;
+}
+
+int GameHandler::discountStanding(uint64_t npcGuid) const {
+    const auto player = getEntityManager().getEntity(playerGuid);
+    const auto npc = npcGuid != 0 ? getEntityManager().getEntity(npcGuid) : nullptr;
+    const uint16_t ft = fieldIndex(UF::UNIT_FIELD_FACTIONTEMPLATE);
+    auto* am = services_.assetManager;
+    if (!player || !npc || !am || !am->isInitialized() || ft == 0xFFFF) return 3;
+    auto templates = am->loadDBCOptional("FactionTemplate.dbc");
+    auto factions = am->loadDBCOptional("Faction.dbc");
+    if (!templates || !templates->isLoaded() || !factions || !factions->isLoaded()) return 3;
+    const int32_t tr = templates->findRecordById(npc->getField(ft));
+    if (tr < 0) return 3;
+    const int32_t fr = factions->findRecordById(templates->getUInt32(static_cast<uint32_t>(tr), 1));
+    if (fr < 0 || static_cast<int32_t>(factions->getUInt32(static_cast<uint32_t>(fr), 1)) < 0) return 3;
+    return unitReaction(*npc, *player);
+}
+
+std::optional<GameHandler::RepairAllCost> GameHandler::repairAllCost() const {
+    if (!isVendorWindowOpen()) return std::nullopt;
+    const auto merchant =
+        std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(getVendorItems().vendorGuid));
+    if (!merchant || (merchant->getNpcFlags() & NPC_FLAG_REPAIR) == 0) return std::nullopt;
+    RepairAllCost all;
+    const auto add = [&](const ItemDef& item) {
+        if (item.itemId == 0 || item.guid == 0) return;
+        const auto it = onlineItems_.find(item.guid);
+        if (it == onlineItems_.end()) return;
+        const auto& held = it->second;
+        if ((held.flags & 0x8u) != 0 || held.maxDurability == 0) return;
+        all.cost += itemRepairCostShown(item.guid);
+        if (held.curDurability < held.maxDurability) all.damaged = true;
+    };
+    const Inventory& inv = inventory;
+    for (int slot = 0; slot <= static_cast<int>(EquipSlot::TABARD); ++slot)
+        add(inv.getEquipSlot(static_cast<EquipSlot>(slot)).item);
+    for (int i = 0; i < inv.getBackpackSize(); ++i) add(inv.getBackpackSlot(i).item);
+    for (int b = 0; b < Inventory::NUM_BAG_SLOTS; ++b)
+        for (int i = 0; i < inv.getBagSize(b); ++i) add(inv.getBagSlot(b, i).item);
+    return all;
+}
+
+uint32_t GameHandler::itemRepairCostShown(uint64_t itemGuid) const {
+    if (!inventoryHandler_ || itemGuid == 0) return 0;
+    const uint32_t cost = inventoryHandler_->estimateItemRepairCost(itemGuid);
+    float discount = 0.0f;
+    const auto player = getEntityManager().getEntity(playerGuid);
+    const auto merchant = isVendorWindowOpen() ? getEntityManager().getEntity(getVendorItems().vendorGuid) : nullptr;
+    if (player && merchant) {
+        const uint16_t ft = fieldIndex(UF::UNIT_FIELD_FACTIONTEMPLATE);
+        auto* am = services_.assetManager;
+        auto templates = am && am->isInitialized() ? am->loadDBCOptional("FactionTemplate.dbc") : nullptr;
+        auto factions = am && am->isInitialized() ? am->loadDBCOptional("Faction.dbc") : nullptr;
+        const int32_t tr = templates && templates->isLoaded() && ft != 0xFFFF
+            ? templates->findRecordById(merchant->getField(ft)) : -1;
+        const int32_t fr = tr >= 0 && factions && factions->isLoaded()
+            ? factions->findRecordById(templates->getUInt32(static_cast<uint32_t>(tr), 1)) : -1;
+        if (fr >= 0 && static_cast<int32_t>(factions->getUInt32(static_cast<uint32_t>(fr), 1)) >= 0) {
+            switch (unitReaction(*merchant, *player)) {
+                case 4: discount = 0.05f; break;
+                case 5: discount = 0.10f; break;
+                case 6: discount = 0.15f; break;
+                case 7: discount = 0.20f; break;
+                default: break;
+            }
+        }
+    }
+    return static_cast<uint32_t>(std::lround(static_cast<float>(cost) * (1.0f - discount)));
+}
+
 void GameHandler::sellItem(uint64_t vendorGuid, uint64_t itemGuid, uint32_t count) {
     if (inventoryHandler_) inventoryHandler_->sellItem(vendorGuid, itemGuid, count);
 }
@@ -3555,12 +5845,22 @@ void GameHandler::sellItemBySlot(int backpackIndex) {
     if (inventoryHandler_) inventoryHandler_->sellItemBySlot(backpackIndex);
 }
 
-void GameHandler::equipItemToSlot(uint64_t itemGuid, uint8_t equipSlot) {
-    if (inventoryHandler_) inventoryHandler_->equipItemToSlot(itemGuid, equipSlot);
+void GameHandler::equipItemToSlot(uint64_t itemGuid, uint8_t equipSlot, bool confirmed) {
+    if (inventoryHandler_) inventoryHandler_->equipItemToSlot(itemGuid, equipSlot, confirmed);
 }
 
 void GameHandler::autoEquipItemBySlot(int backpackIndex, bool confirmed) {
     if (inventoryHandler_) inventoryHandler_->autoEquipItemBySlot(backpackIndex, confirmed);
+}
+
+void GameHandler::setAmmo(uint32_t itemId) {
+    if (inventoryHandler_) inventoryHandler_->setAmmo(itemId);
+}
+
+uint32_t GameHandler::getAmmoId() const {
+    const uint16_t idx = fieldIndex(UF::PLAYER_AMMO_ID);
+    const auto player = getEntityManager().getEntity(playerGuid);
+    return player && idx != 0xFFFF ? player->getField(idx) : 0u;
 }
 
 bool GameHandler::equipWouldBindFromBackpack(int backpackIndex) const {
@@ -3571,12 +5871,12 @@ bool GameHandler::equipWouldBindFromBag(int bagIndex, int slotIndex) const {
     return inventoryHandler_ && inventoryHandler_->equipWouldBindFromBag(bagIndex, slotIndex);
 }
 
-void GameHandler::equipPendingItem() {
-    if (inventoryHandler_) inventoryHandler_->equipPendingItem();
+void GameHandler::equipPendingItem(int index) {
+    if (inventoryHandler_) inventoryHandler_->equipPendingItem(index);
 }
 
-void GameHandler::cancelPendingEquip() {
-    if (inventoryHandler_) inventoryHandler_->cancelPendingEquip();
+void GameHandler::cancelPendingEquip(int index) {
+    if (inventoryHandler_) inventoryHandler_->cancelPendingEquip(index);
 }
 
 void GameHandler::autoEquipItemInBag(int bagIndex, int slotIndex, bool confirmed) {
@@ -3592,9 +5892,10 @@ void GameHandler::unequipToBackpack(EquipSlot equipSlot) {
 }
 
 void GameHandler::swapContainerItems(uint8_t srcBag, uint8_t srcSlot, uint8_t dstBag,
-                                     uint8_t dstSlot, bool applyLocally) {
+                                     uint8_t dstSlot, bool applyLocally, bool confirmed) {
     if (inventoryHandler_) {
-        inventoryHandler_->swapContainerItems(srcBag, srcSlot, dstBag, dstSlot, applyLocally);
+        inventoryHandler_->swapContainerItems(srcBag, srcSlot, dstBag, dstSlot, applyLocally,
+                                              confirmed);
     }
 }
 
@@ -3610,11 +5911,11 @@ void GameHandler::destroyItem(uint8_t bag, uint8_t slot, uint8_t count) {
     if (inventoryHandler_) inventoryHandler_->destroyItem(bag, slot, count);
 }
 
-void GameHandler::splitItem(uint8_t srcBag, uint8_t srcSlot, uint8_t count) {
+void GameHandler::splitItem(uint8_t srcBag, uint8_t srcSlot, uint32_t count) {
     if (inventoryHandler_) inventoryHandler_->splitItem(srcBag, srcSlot, count);
 }
 void GameHandler::splitItemTo(uint8_t srcBag, uint8_t srcSlot,
-                              uint8_t dstBag, uint8_t dstSlot, uint8_t count) {
+                              uint8_t dstBag, uint8_t dstSlot, uint32_t count) {
     if (inventoryHandler_) inventoryHandler_->splitItemTo(srcBag, srcSlot, dstBag, dstSlot, count);
 }
 
@@ -3622,12 +5923,28 @@ void GameHandler::useItemBySlot(int backpackIndex, bool confirmed, uint64_t unit
     if (inventoryHandler_) inventoryHandler_->useItemBySlot(backpackIndex, confirmed, unitTarget);
 }
 
-void GameHandler::useKeyringItem(int index, bool confirmed) {
-    if (inventoryHandler_) inventoryHandler_->useKeyringItem(index, confirmed);
+void GameHandler::useKeyringItem(int index, bool confirmed, uint64_t unitTarget) {
+    if (inventoryHandler_) inventoryHandler_->useKeyringItem(index, confirmed, unitTarget);
 }
 
-void GameHandler::placeGlyphFromBag(uint8_t wireBag, uint8_t wireSlot, uint32_t socketIndex) {
-    if (inventoryHandler_) inventoryHandler_->placeGlyphFromBag(wireBag, wireSlot, socketIndex);
+void GameHandler::useEquippedItem(int equipSlot, bool confirmed, uint64_t unitTarget) {
+    if (inventoryHandler_) inventoryHandler_->useEquippedItem(equipSlot, confirmed, unitTarget);
+}
+
+bool GameHandler::isAwaitingGlyphTarget() const {
+    return inventoryHandler_ && inventoryHandler_->isAwaitingGlyphTarget();
+}
+
+uint32_t GameHandler::getPendingGlyphSpellId() const {
+    return inventoryHandler_ ? inventoryHandler_->getPendingGlyphSpellId() : 0;
+}
+
+void GameHandler::cancelGlyphTargeting() {
+    if (inventoryHandler_) inventoryHandler_->cancelGlyphTargeting();
+}
+
+bool GameHandler::placePendingGlyph(uint32_t socketIndex) {
+    return inventoryHandler_ && inventoryHandler_->placePendingGlyph(socketIndex);
 }
 
 void GameHandler::useItemInBag(int bagIndex, int slotIndex, bool confirmed,
@@ -3683,6 +6000,14 @@ void GameHandler::replaceEnchant() {
     if (inventoryHandler_) inventoryHandler_->replaceEnchant();
 }
 
+void GameHandler::bindEnchant() {
+    if (inventoryHandler_) inventoryHandler_->replaceEnchant(true);
+}
+
+void GameHandler::endBoundTradeableSpell() {
+    if (spellHandler_) spellHandler_->endBoundTradeableSpell();
+}
+
 void GameHandler::openItemBySlot(int backpackIndex) {
     if (inventoryHandler_) inventoryHandler_->openItemBySlot(backpackIndex);
 }
@@ -3734,23 +6059,23 @@ uint32_t GameHandler::getItemIdForSpell(uint32_t spellId) const {
 void GameHandler::unstuck() {
     if (unstuckCallback_) {
         unstuckCallback_();
-        addSystemChatMessage("Unstuck: snapped upward. Use /unstuckgy for full teleport.");
+        addSystemChatMessage("Befreit: nach oben versetzt. /unstuckgy bringt Euch zum Friedhof.");
     }
 }
 
 void GameHandler::unstuckGy() {
     if (unstuckGyCallback_) {
         unstuckGyCallback_();
-        addSystemChatMessage("Unstuck: teleported to safe location.");
+        addSystemChatMessage("Befreit: an einen sicheren Ort teleportiert.");
     }
 }
 
 void GameHandler::unstuckHearth() {
     if (unstuckHearthCallback_) {
         unstuckHearthCallback_();
-        addSystemChatMessage("Unstuck: teleported to hearthstone location.");
+        addSystemChatMessage("Befreit: zum Ort Eures Ruhesteins teleportiert.");
     } else {
-        addSystemChatMessage("No hearthstone bind point set.");
+        addSystemChatMessage("Für Euren Ruhestein ist kein Ort gesetzt.");
     }
 }
 
@@ -3781,6 +6106,11 @@ void GameHandler::preloadDBCCaches() const {
     if (auto* am = services_.assetManager) {
         auto animDbc = am->loadDBC("AnimationData.dbc");
         rendering::anim::validateAgainstDBC(animDbc);
+        // The rows the renderer walks for what a model lacks.
+        if (animDbc) rendering::anim::setAnimationData(rendering::anim::loadAnimationData(*animDbc));
+        // Streaming: the tables first opened in play read ahead in the
+        // background, so opening one is not a wait for the server.
+        am->warmDbcsInBackground();
     }
 
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3851,179 +6181,555 @@ const std::string& GameHandler::getSpellDescription(uint32_t spellId) const {
 }
 
 namespace {
-// Format a duration in seconds the way WoW tooltips do: "12 sec", "5 min", "1 hour".
-std::string formatSpellDurationSec(float sec) {
-    if (sec <= 0.0f) return {};
-    auto trim = [](float v) {
-        char buf[32];
-        if (v == static_cast<float>(static_cast<long>(v)))
-            snprintf(buf, sizeof(buf), "%ld", static_cast<long>(v));
-        else
-            snprintf(buf, sizeof(buf), "%.1f", v);
-        return std::string(buf);
-    };
-    if (sec >= 3600.0f && std::fmod(sec, 3600.0f) == 0.0f) {
-        float h = sec / 3600.0f;
-        return trim(h) + (h == 1.0f ? " hour" : " hours");
-    }
-    if (sec >= 60.0f) return trim(sec / 60.0f) + " min";
-    return trim(sec) + " sec";
+/// How a description is worked out: the aura's level - zero for anything but
+/// another's aura, as every other tooltip has it - the stack count its points
+/// are multiplied by, and whether it is an aura's tooltip, whose values the
+/// talents do not touch.
+struct AuraScale {
+    int level = 0;
+    int stacks = 1;
+    bool aura = false;
+};
+
+const GameHandler::SpellNameEntry* spellEntryOf(const GameHandler& gh, uint32_t spellId) {
+    if (spellId == 0) return nullptr;
+    gh.getSpellName(spellId);  // loads the cache
+    const auto& cache = gh.spellNameCacheRef();
+    const auto it = cache.find(spellId);
+    return it != cache.end() ? &it->second : nullptr;
 }
-} // namespace
+
+/// The talents' modifiers on a spell, op by op - none for an aura's tooltip.
+SpellModifierLookup modifiersFor(const GameHandler& gh, uint32_t spellId, const AuraScale& scale) {
+    if (scale.aura) return {};
+    return [&gh, spellId](uint8_t op) {
+        return gh.getSpellModifiers(spellId, static_cast<GameHandler::SpellModOp>(op));
+    };
+}
+
+/// The least and the most effect `index` of a spell does at the player's level
+/// - or, for an aura, at the level `scale` gives (auraTokenLevel; `reference`
+/// for another spell's token) - through the talents unless it is an aura's,
+/// rounded as the effect's kind has it, and times the stacks. False for an
+/// unknown spell or index.
+bool spellEffectPointsOf(const GameHandler& gh, uint32_t spellId, int index, SpellEffectPoints& out,
+                         const AuraScale& scale = {}, bool reference = false) {
+    if (spellId == 0 || index < 0 || index > 2) return false;
+    if (!gh.getSpellEffectBasePoints(spellId)) return false;  // also loads the cache
+    const auto* e = spellEntryOf(gh, spellId);
+    if (!e) return false;
+    const std::size_t k = static_cast<std::size_t>(index);
+    int level = static_cast<int>(gh.getPlayerLevel());
+    int maxLevel = e->maxLevel;
+    if (scale.level > 0) {
+        const AuraTokenLevel at = auraTokenLevel(reference, scale.level, level, e->attrEx2);
+        level = at.level;
+        if (!at.heldToMaxLevel) maxLevel = 0;
+    }
+    out = spellEffectPoints(e->effectBasePoints[k], e->effectDieSides[k], e->effectPointsPerLevel[k],
+                            level, e->baseLevel, maxLevel);
+    out = finishSpellEffectPoints(out, index, e->effectIds[k], e->effectAuraIds[k],
+                                  modifiersFor(gh, spellId, scale));
+    out.min *= static_cast<float>(scale.stacks);
+    out.max *= static_cast<float>(scale.stacks);
+    return true;
+}
+
+/// A whole number through the player's talents for an op.
+int modifiedBy(const GameHandler& gh, uint32_t spellId, GameHandler::SpellModOp op, int value) {
+    const spell_mods::Sum mods = gh.getSpellModifiers(spellId, op);
+    return mods.any ? applySpellModifier(value, mods.flat, mods.pct) : value;
+}
+
+/// A number with a fraction through them.
+float modifiedBy(const GameHandler& gh, uint32_t spellId, GameHandler::SpellModOp op, float value) {
+    return spell_mods::apply(value, gh.getSpellModifiers(spellId, op));
+}
+
+/// The player's UNIT_MOD_CAST_SPEED, 0 without a player.
+float playerCastSpeed(const GameHandler& gh) {
+    const auto player = gh.getEntityManager().getEntity(gh.getPlayerGuid());
+    if (!player) return 0.0f;
+    const uint16_t speedIdx = fieldIndex(UF::UNIT_MOD_CAST_SPEED);
+    const uint32_t raw = speedIdx != 0xFFFF ? player->getField(speedIdx) : 0u;
+    float speed = 0.0f;
+    std::memcpy(&speed, &raw, sizeof speed);
+    return speed;
+}
+
+/// How long a spell lasts for this player, in milliseconds: SpellDuration.dbc's
+/// row at the player's level, then the talents that lengthen it unless `scale`
+/// is an aura's (its fourth argument) - and, where `haste` (its fifth) asks,
+/// the player's haste on a periodic spell whose period it shortens
+/// (hastedSpellDurationMs). $d asks; $o's total does not. Zero for a spell
+/// without a row; negative for one that lasts until cancelled.
+int spellDurationFor(const GameHandler& gh, uint32_t spellId, bool haste = false,
+                     const AuraScale& scale = {}) {
+    const auto* e = spellEntryOf(gh, spellId);
+    if (!e) return 0;
+    const int ms = spellDurationMs(e->durationBaseMs, e->durationPerLevelMs, e->durationMaxMs,
+                                   static_cast<int>(gh.getPlayerLevel()), e->baseLevel);
+    const int modified = scale.aura ? ms : modifiedBy(gh, spellId, GameHandler::SpellModOp::Duration, ms);
+    if (!haste) return modified;
+    if (!gh.getEntityManager().getEntity(gh.getPlayerGuid())) return modified;
+    const bool periodic = e->effectAmplitudeMs[0] != 0 || e->effectAmplitudeMs[1] != 0 ||
+                          e->effectAmplitudeMs[2] != 0;
+    constexpr uint32_t kAttrEx5HasteAffectsDuration = 0x2000u;
+    constexpr uint32_t kAuraPeriodicHaste = 316;
+    const auto* sh = gh.getSpellHandler();
+    const bool shortens = (e->attrEx5 & kAttrEx5HasteAffectsDuration) != 0 ||
+                          (sh && sh->playerAuraAffects(kAuraPeriodicHaste, spellId));
+    return hastedSpellDurationMs(modified, periodic, shortens, e->attrEx3, playerCastSpeed(gh));
+}
+
+/// An effect's period in milliseconds as an expression's $t reads it: five
+/// seconds for a spell with ProcFlags bit 0, else EffectAmplitude through the
+/// talents' ActivationTime op.
+int spellPeriodFor(const GameHandler& gh, uint32_t spellId, int index) {
+    const auto* e = spellEntryOf(gh, spellId);
+    if (!e || index < 0 || index > 2) return 0;
+    if (e->procFlags & 1u) return 5000;
+    return modifiedBy(gh, spellId, GameHandler::SpellModOp::ActivationTime,
+                      e->effectAmplitudeMs[index]);
+}
+
+/// The period the text's $t writes: the same, and then - where the spell has a
+/// period at all, haste shortens it (AttributesEx5 0x2000) and AttributesEx3
+/// 0x20000000 does not forbid it - times the player's UNIT_MOD_CAST_SPEED where
+/// that is over 0.001, rounded.
+int spellPeriodTextFor(const GameHandler& gh, uint32_t spellId, int index) {
+    const auto* e = spellEntryOf(gh, spellId);
+    if (!e || index < 0 || index > 2) return 0;
+    if (e->procFlags & 1u) return 5000;
+    const int ms = spellPeriodFor(gh, spellId, index);
+    const bool periodic = e->effectAmplitudeMs[0] != 0 || e->effectAmplitudeMs[1] != 0 ||
+                          e->effectAmplitudeMs[2] != 0;
+    if (!periodic || (e->attrEx5 & 0x2000u) == 0 || (e->attrEx3 & 0x20000000u) != 0) return ms;
+    const float speed = playerCastSpeed(gh);
+    if (!(speed > 0.001f)) return ms;
+    return static_cast<int>(std::nearbyint(static_cast<float>(ms) * speed));
+}
+
+/// $o: the effect's least and most over the whole duration, the duration
+/// through the talents as the points are.
+bool spellPeriodicPointsOf(const GameHandler& gh, uint32_t spellId, int index, SpellEffectPoints& out,
+                           const AuraScale& scale = {}, bool reference = false) {
+    if (!spellEffectPointsOf(gh, spellId, index, out, scale, reference)) return false;
+    const auto* e = spellEntryOf(gh, spellId);
+    if (!e) return false;
+    constexpr uint32_t kAttrEx5TickOnApply = 0x200;
+    out = spellPeriodicTotal(out, e->effectAmplitudeMs[index], spellDurationFor(gh, spellId, false, scale),
+                             (e->attrEx5 & kAttrEx5TickOnApply) != 0);
+    return true;
+}
+
+/// An effect's radius as SpellRadius.dbc has it (+4), 0 without a row.
+float spellRadiusOf(const GameHandler::SpellNameEntry& e, int index) {
+    return e.effectRadiusIndex[index] != 0 ? e.effectRadius[index] : 0.0f;
+}
+
+/// The hostile maximum of the spell's SpellRange row (+0xc) - row 1 where its
+/// index is not over 1.
+float spellRangeOf(const GameHandler::SpellNameEntry& e) {
+    if (e.rangeIndex <= 1 || !e.hasRangeRow) return 0.0f;
+    return e.rangeMax[0] > 0.0f ? e.rangeMax[0] : 0.0f;
+}
+
+/// The local player's update field `f` + `offset`, 0 without one.
+uint32_t playerField(const GameHandler& gh, UF f, uint32_t offset = 0) {
+    const auto player = gh.getEntityManager().getEntity(gh.getPlayerGuid());
+    const uint16_t i = fieldIndex(f);
+    if (!player || i == 0xFFFF) return 0u;
+    return player->getField(static_cast<uint16_t>(i + offset));
+}
+float playerFloatField(const GameHandler& gh, UF f, uint32_t offset = 0) {
+    const uint32_t raw = playerField(gh, f, offset);
+    float v = 0.0f;
+    std::memcpy(&v, &raw, sizeof v);
+    return v;
+}
+}  // namespace
+
+bool GameHandler::playerSpellEffectRange(uint32_t spellId, int index, float& min, float& max) const {
+    SpellEffectPoints p;
+    if (!spellEffectPointsOf(*this, spellId, index, p)) return false;
+    min = p.min;
+    max = p.max;
+    return true;
+}
+
+/// The variables of the client beyond the spell's magnitudes, duration and
+/// period: the spell record's (radius, cost, chain targets, proc chance...) and
+/// the player's (stats, attack and spell power, weapon damage...).
+bool GameHandler::descriptionVariable(uint32_t spellId, const std::string& name, int stacks, bool aura,
+                                      double& out) const {
+    const auto* e = spellEntryOf(*this, spellId);
+    if (!e) return false;
+    (void)stacks;  // the talents reach these whatever the tooltip
+    (void)aura;
+    const char c = name[0];
+    const bool indexed = name.size() >= 2 && std::isdigit(static_cast<unsigned char>(name.back()));
+    const int index = indexed ? std::clamp(name.back() - '1', 0, 2) : 0;
+    const std::string lower = [&] {
+        std::string s = name;
+        for (auto& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return s;
+    }();
+
+    // The spell's own columns.
+    if (name.size() == 2 && indexed) {
+        switch (c) {
+            case 'a': case 'A':   // radius, through op 6
+                out = modifiedBy(*this, spellId, SpellModOp::Radius, spellRadiusOf(*e, index));
+                return true;
+            case 'x': case 'X':
+                out = modifiedBy(*this, spellId, SpellModOp::JumpTargets,
+                                 static_cast<int>(e->effectChainTarget[index]));
+                return true;
+            case 'b': case 'B':
+                out = e->effectPointsPerComboPoint[index];
+                return true;
+            case 'e': case 'E':
+                out = modifiedBy(*this, spellId, SpellModOp::ValueMultiplier, e->effectMultipleValue[index]);
+                return true;
+            case 'f': case 'F':
+                out = e->effectDamageMultiplier[index];
+                return true;
+            case 'q': case 'Q':
+                // The client takes 0x54/0x57 from these ids as from $f's, which
+                // leaves an index of 3 or more: always 0.
+                out = 0.0;
+                return true;
+            default: break;
+        }
+    }
+    if (lower == "bc1" || lower == "bc2" || lower == "bc3") {
+        out = modifiedBy(*this, spellId, SpellModOp::BonusMultiplier, e->effectBonusMultiplier[index]);
+        return true;
+    }
+    if (name.size() == 1) {
+        switch (c) {
+            case 'c': case 'C':
+                out = spellHandler_ ? spellHandler_->tooltipCost(spellId).cost : 0;
+                return true;
+            case 'p': case 'P':
+                out = spellHandler_ ? spellHandler_->tooltipCost(spellId).perSecond : 0;
+                return true;
+            case 'h': case 'H':
+                out = modifiedBy(*this, spellId, SpellModOp::ChanceOfSuccess, static_cast<int>(e->procChance));
+                return true;
+            case 'n': case 'N':
+                out = modifiedBy(*this, spellId, SpellModOp::Charges, static_cast<int>(e->procCharges));
+                return true;
+            case 'u': case 'U': out = static_cast<int32_t>(e->stackAmount); return true;
+            case 'v': case 'V': out = static_cast<int32_t>(e->maxTargetLevel); return true;
+            case 'i': case 'I': out = static_cast<int32_t>(e->maxAffectedTargets); return true;
+            default: break;
+        }
+    }
+
+    // The player's.
+    static constexpr const char* kStats[] = {"str", "agi", "sta", "int", "spi"};
+    for (uint32_t s = 0; s < 5; ++s) {
+        if (lower != kStats[s]) continue;
+        const int32_t stat = static_cast<int32_t>(playerField(*this, UF::UNIT_FIELD_STAT0, s));
+        if (std::isupper(static_cast<unsigned char>(c))) {
+            out = stat < 0 ? 0 : stat;
+        } else {
+            out = static_cast<double>(stat) -
+                  static_cast<int32_t>(playerField(*this, UF::UNIT_FIELD_POSSTAT0, s)) -
+                  static_cast<int32_t>(playerField(*this, UF::UNIT_FIELD_NEGSTAT0, s));
+        }
+        return true;
+    }
+    auto attackPower = [&](UF base, UF mods, UF mult, bool full) {
+        const int32_t ap = static_cast<int32_t>(playerField(*this, base));
+        if (!full) return static_cast<double>(std::max(ap, 0));
+        const uint32_t m = playerField(*this, mods);
+        const float v = (playerFloatField(*this, mult) + 1.0f) *
+                        static_cast<float>(static_cast<int16_t>(m >> 16) + static_cast<int16_t>(m & 0xFFFF) + ap);
+        return static_cast<double>(std::max(v, 0.0f));
+    };
+    if (name == "ap" || name == "AP") {
+        out = attackPower(UF::UNIT_FIELD_ATTACK_POWER, UF::UNIT_FIELD_ATTACK_POWER_MODS,
+                          UF::UNIT_FIELD_ATTACK_POWER_MULTIPLIER, c == 'A');
+        return true;
+    }
+    if (name == "rap" || name == "RAP") {
+        out = attackPower(UF::UNIT_FIELD_RANGED_ATTACK_POWER, UF::UNIT_FIELD_RANGED_ATTACK_POWER_MODS,
+                          UF::UNIT_FIELD_RANGED_ATTACK_POWER_MULTIPLIER, c == 'R');
+        return true;
+    }
+    // A weapon's own damage, from its template: 0 for no weapon, or one whose
+    // first damage is not physical.
+    if (lower == "mwb" || lower == "owb" || lower == "rwb") {
+        const EquipSlot slot = lower[0] == 'm' ? EquipSlot::MAIN_HAND
+                             : lower[0] == 'o' ? EquipSlot::OFF_HAND : EquipSlot::RANGED;
+        out = 0.0;
+        const auto it = onlineItems_.find(getEquipSlotGuid(static_cast<int>(slot)));
+        if (it != onlineItems_.end()) {
+            if (const auto* info = getItemInfo(it->second.entry); info && info->damages[0].type == 0)
+                out = std::isupper(static_cast<unsigned char>(name[1])) ? info->damages[0].max
+                                                                        : info->damages[0].min;
+        }
+        return true;
+    }
+    // The damage the character sheet shows: at least 1, the least down and
+    // the most up.
+    if (lower == "mw" || lower == "ow" || lower == "rw") {
+        const UF lo = lower[0] == 'm' ? UF::UNIT_FIELD_MINDAMAGE
+                    : lower[0] == 'o' ? UF::UNIT_FIELD_MINOFFHANDDAMAGE : UF::UNIT_FIELD_MINRANGEDDAMAGE;
+        const UF hi = lower[0] == 'm' ? UF::UNIT_FIELD_MAXDAMAGE
+                    : lower[0] == 'o' ? UF::UNIT_FIELD_MAXOFFHANDDAMAGE : UF::UNIT_FIELD_MAXRANGEDDAMAGE;
+        const bool most = std::isupper(static_cast<unsigned char>(c));
+        const float v = most ? std::ceil(playerFloatField(*this, hi)) : std::floor(playerFloatField(*this, lo));
+        out = std::max(v, 1.0f);
+        return true;
+    }
+    if (lower == "ar") {
+        // $ar its base (the whole less the buffs), $AR the whole, not under 0.
+        const int32_t whole = static_cast<int32_t>(playerField(*this, UF::UNIT_FIELD_RESISTANCES));
+        if (c == 'A') {
+            out = std::max(whole, 0);
+        } else {
+            out = static_cast<double>(whole) -
+                  static_cast<int32_t>(playerField(*this, UF::UNIT_FIELD_RESISTANCEBUFFMODSPOSITIVE)) -
+                  static_cast<int32_t>(playerField(*this, UF::UNIT_FIELD_RESISTANCEBUFFMODSNEGATIVE));
+        }
+        return true;
+    }
+    if (lower == "mws" || lower == "ows" || lower == "rws") {
+        const uint32_t ms = lower[0] == 'm' ? playerField(*this, UF::UNIT_FIELD_BASEATTACKTIME)
+                          : lower[0] == 'o' ? playerField(*this, UF::UNIT_FIELD_BASEATTACKTIME, 1)
+                                            : playerField(*this, UF::UNIT_FIELD_RANGEDATTACKTIME);
+        out = static_cast<double>(ms) * 0.001;
+        return true;
+    }
+    if (lower == "pl") {
+        out = static_cast<int32_t>(playerField(*this, UF::UNIT_FIELD_LEVEL));
+        return true;
+    }
+    if (lower == "hnd") {
+        // A two-handed weapon (class 2, subclass 1 5 6 8 10 12 17 20) in the
+        // main hand makes 2.
+        out = 1.0;
+        const auto it = onlineItems_.find(getEquipSlotGuid(static_cast<int>(EquipSlot::MAIN_HAND)));
+        if (it != onlineItems_.end()) {
+            if (const auto* info = getItemInfo(it->second.entry); info && info->itemClass == 2) {
+                switch (info->subClass) {
+                    case 1: case 5: case 6: case 8: case 10: case 12: case 17: case 20: out = 2.0; break;
+                    default: break;
+                }
+            }
+        }
+        return true;
+    }
+    // Spell power: a school's PLAYER_FIELD_MOD_DAMAGE_DONE_POS and _NEG; $sp
+    // the least of the six.
+    auto schoolPower = [&](uint32_t school) {
+        return static_cast<int32_t>(playerField(*this, UF::PLAYER_FIELD_MOD_DAMAGE_DONE_POS, school)) +
+               static_cast<int32_t>(playerField(*this, UF::PLAYER_FIELD_MOD_DAMAGE_DONE_NEG, school));
+    };
+    static constexpr const char* kSchools[] = {"h", "fi", "n", "fr", "s", "a"};
+    if (lower == "sp") {
+        int32_t least = schoolPower(1);
+        for (uint32_t s = 2; s <= 6; ++s) least = std::min(least, schoolPower(s));
+        out = least;
+        return true;
+    }
+    for (uint32_t s = 0; s < 6; ++s) {
+        if (lower == std::string("sp") + kSchools[s]) {
+            out = schoolPower(s + 1);
+            return true;
+        }
+        if (lower == std::string("p") + kSchools[s]) {
+            out = playerFloatField(*this, UF::PLAYER_FIELD_MOD_DAMAGE_DONE_PCT, s + 1);
+            return true;
+        }
+    }
+    if (lower == "bh") {
+        out = static_cast<int32_t>(playerField(*this, UF::PLAYER_FIELD_MOD_HEALING_DONE_POS));
+        return true;
+    }
+    if (lower == "pbh" || lower == "pbhd") {
+        // PLAYER_FIELD_MOD_HEALING_PCT and _DONE_PCT, the two after it.
+        out = playerFloatField(*this, UF::PLAYER_FIELD_MOD_HEALING_DONE_POS, lower.size() == 3 ? 1u : 2u);
+        return true;
+    }
+    return false;
+}
 
 /// The evaluator's window onto this client: what a magnitude is, and which
 /// spells the player knows.
 SpellDescriptionContext GameHandler::descriptionContext(
         uint32_t spellId, const std::string* declarations) const {
+    return descriptionContext(spellId, declarations, 1, false);
+}
+
+SpellDescriptionContext GameHandler::descriptionContext(
+        uint32_t spellId, const std::string* declarations, int stacks, bool aura) const {
     SpellDescriptionContext ctx;
     ctx.declarations = declarations;
-    ctx.magnitude = [this, spellId](int index, double& out) {
-        const int32_t* bp = getSpellEffectBasePoints(spellId);
-        if (!bp || index < 0 || index > 2) return false;
-        out = std::abs(static_cast<double>(bp[index]) + 1.0);
+    const AuraScale scale{0, stacks, aura};
+    // Inside an expression $m1 is the least and $M1 the most, sign and all,
+    // times the stacks.
+    ctx.magnitude = [this, spellId, scale](char code, int index, double& out) {
+        SpellEffectPoints points;
+        if (!spellEffectPointsOf(*this, spellId, index, points, scale)) return false;
+        out = (code == 'M') ? points.max : points.min;
         return true;
     };
-    ctx.knowsSpell = [this](uint32_t id) { return isSpellKnownToClient(id); };
+    // Known to the PLAYER - the spell book, talents included - not merely a
+    // row of Spell.dbc. isSpellKnownToClient answers the latter, which is true
+    // for every spell in the game, so "$?s61331[${115}][...]" took the
+    // talent's branch for anyone and Sinister Strike read 115% for a mage.
+    ctx.knowsSpell = [this](uint32_t id) { return spellHandler_ && spellHandler_->hasKnownSpell(id); };
+    // The player's auras, as a sentence's $?a asks them (T374).
+    ctx.hasAura = [this](uint32_t id) {
+        for (const auto& a : getPlayerAuras())
+            if (!a.isEmpty() && a.spellId == id) return true;
+        return false;
+    };
+    // $d in seconds, $t in milliseconds, and another spell's tokens.
+    ctx.quantity = [this, spellId, scale](uint32_t refId, char code, int index, double& out) {
+        const uint32_t target = refId != 0 ? refId : spellId;
+        if (!spellEntryOf(*this, target)) return false;
+        switch (code) {
+            case 'd': case 'D':
+                out = spellDurationFor(*this, target, true, scale) * 0.001;
+                return true;
+            case 't': case 'T':
+                out = spellPeriodFor(*this, target, index);
+                return true;
+            default: {
+                SpellEffectPoints points;
+                if (!spellEffectPointsOf(*this, target, index, points, scale)) return false;
+                out = (code == 'M') ? points.max : points.min;
+                return true;
+            }
+        }
+    };
+    ctx.variable = [this, spellId, scale](uint32_t refId, const std::string& name, double& out) {
+        return descriptionVariable(refId != 0 ? refId : spellId, name, scale.stacks, scale.aura, out);
+    };
     return ctx;
 }
 
 std::string GameHandler::formatSpellDescription(uint32_t selfSpellId,
                                                 const std::string& raw) const {
+    return formatAuraDescription(selfSpellId, raw, 0, 1, false);
+}
+
+namespace {
+/// What a $l counts: the last number a token set. The client keeps it in one
+/// global that nothing clears between descriptions.
+long gDescriptionCount = 0;
+}  // namespace
+
+std::string GameHandler::formatAuraDescription(uint32_t selfSpellId, const std::string& raw,
+                                               int auraLevel, int stacks, bool aura) const {
     if (raw.empty()) return raw;
+    const AuraScale scale{auraLevel, stacks, aura};
 
     std::string out;
     out.reserve(raw.size());
     const size_t n = raw.size();
-    long lastValue = -1;  // drives $l plural selection
 
-    // Resolve a base-point magnitude ($s/$o/$m/$M) for a spell + effect index.
-    auto basePoints = [&](uint32_t sid, int idx) -> long {
-        const int32_t* bp = getSpellEffectBasePoints(sid);
-        if (!bp || idx < 0 || idx > 2) return LONG_MIN;
-        return std::labs(static_cast<long>(bp[idx]) + 1);  // stored as value-1
+    // The client's own words for a spread: "%1$d bis %2$d" on a German one.
+    auto spreadText = [](const char* key, const char* english) {
+        if (auto* addons = core::Application::getInstance().getAddonManager()) {
+            if (auto* lua = addons->getLuaEngine()) {
+                std::string text = lua->globalText(key);
+                if (!text.empty()) return text;
+            }
+        }
+        return std::string(english);
+    };
+    auto declarationsOf = [this](uint32_t spellId) -> const std::string* {
+        const auto& cache = const_cast<GameHandler*>(this)->spellNameCacheRef();
+        const auto entry = cache.find(spellId);
+        if (entry == cache.end() || entry->second.descriptionVariableId == 0) return nullptr;
+        auto& table = const_cast<GameHandler*>(this)->spellDescriptionVariablesRef();
+        const auto row = table.find(entry->second.descriptionVariableId);
+        return row != table.end() ? &row->second : nullptr;
+    };
+    auto printed = [](const char* fmt, double v) {
+        char buf[64];
+        if (std::strcmp(fmt, "%d") == 0) std::snprintf(buf, sizeof(buf), "%ld", static_cast<long>(v));
+        else std::snprintf(buf, sizeof(buf), fmt, core::halfUp(v, 1));
+        return std::string(buf);
     };
 
     for (size_t i = 0; i < n; ) {
-        char c = raw[i];
+        const char c = raw[i];
         if (c != '$') { out += c; ++i; continue; }
-        if (i + 1 >= n) { out += c; ++i; continue; }
+        // What follows a '$' the formatter could not use is written as it
+        // stands, behind the '$'.
+        size_t j = i + 1;
+        auto failAt = [&](size_t resume) {
+            out += '$';
+            i = resume;
+        };
+        if (j >= n) { failAt(j); continue; }
+        const char next = raw[j];
 
-        char next = raw[i + 1];
-
-        // Plural "$lsingular:plural;" / gender "$gmale:female;" - emit one branch.
-        if (next == 'l' || next == 'L' || next == 'g' || next == 'G') {
-            size_t semi = raw.find(';', i + 2);
-            if (semi != std::string::npos) {
-                std::string body = raw.substr(i + 2, semi - (i + 2));
-                size_t colon = body.find(':');
-                std::string a = (colon == std::string::npos) ? body : body.substr(0, colon);
-                std::string b = (colon == std::string::npos) ? body : body.substr(colon + 1);
-                bool plural = (next == 'l' || next == 'L') ? (lastValue != 1) : false;
-                out += plural ? b : a;
-                i = semi + 1;
+        // ${ expression }[.N]: the value in "%.0f", or with N decimals.
+        if (next == '{') {
+            const size_t close = raw.find('}', j + 1);
+            if (close != std::string::npos) {
+                size_t resume = close + 1;
+                int decimals = 0;
+                if (resume + 1 < n && raw[resume] == '.' && raw[resume + 1] >= '1' && raw[resume + 1] <= '9') {
+                    decimals = raw[resume + 1] - '0';
+                    resume += 2;
+                }
+                const SpellDescriptionContext ctx =
+                    descriptionContext(selfSpellId, declarationsOf(selfSpellId), stacks, aura);
+                double v = 0.0;
+                if (evaluateSpellExpression(raw.substr(j + 1, close - (j + 1)), ctx, v)) {
+                    out += formatSpellExpressionValue(static_cast<float>(v), decimals);
+                    gDescriptionCount = std::lround(v);
+                    i = resume;
+                } else {
+                    failAt(resume);
+                }
                 continue;
             }
         }
 
-        // A named variable "$<percent>", declared in this spell's row of
-        // SpellDescriptionVariables.dbc. Nothing read that table, and the
-        // parser had no branch for '<' - so it dropped the "$<" as an unknown
-        // token and left "percent>" sitting in the sentence.
+        // $<name>: a declaration of SpellDescriptionVariables.dbc's row for the
+        // spell, written as its "${...}" was.
         if (next == '<') {
-            const size_t close = raw.find('>', i + 2);
+            const size_t close = raw.find('>', j + 1);
             if (close != std::string::npos) {
-                const std::string name = raw.substr(i + 2, close - (i + 2));
-                i = close + 1;
-
-                const auto& cache = const_cast<GameHandler*>(this)->spellNameCacheRef();
-                const auto entry = cache.find(selfSpellId);
-                const std::string* decls = nullptr;
-                if (entry != cache.end() && entry->second.descriptionVariableId != 0) {
-                    auto& table = const_cast<GameHandler*>(this)->spellDescriptionVariablesRef();
-                    const auto row = table.find(entry->second.descriptionVariableId);
-                    if (row != table.end()) decls = &row->second;
-                }
-
-                const SpellDescriptionContext ctx = descriptionContext(selfSpellId, decls);
+                const std::string name = raw.substr(j + 1, close - (j + 1));
+                const std::string* decls = declarationsOf(selfSpellId);
+                const SpellDescriptionContext ctx = descriptionContext(selfSpellId, decls, stacks, aura);
                 std::string decl;
                 double v = 0.0;
-                if (decls && spellDeclarationOf(ctx, name, decl) &&
-                    evaluateSpellExpression(decl, ctx, v)) {
-                    const long rounded = std::lround(v);
-                    out += std::to_string(rounded);
-                    lastValue = rounded;
-                } else if (i < n && raw[i] == '%') {
-                    // Unresolvable: drop the token and the percent sign it
-                    // qualified, rather than leave a bare "%" behind.
-                    ++i;
-                }
-                continue;
-            }
-        }
-
-        // Bracketed math expression "${...}" - evaluate where it can be, strip
-        // it (and a trailing %) where it cannot.
-        if (next == '{') {
-            size_t close = raw.find('}', i + 2);
-            if (close != std::string::npos) {
-                const auto& cache = const_cast<GameHandler*>(this)->spellNameCacheRef();
-                const auto entry = cache.find(selfSpellId);
-                const std::string* decls = nullptr;
-                if (entry != cache.end() && entry->second.descriptionVariableId != 0) {
-                    auto& table = const_cast<GameHandler*>(this)->spellDescriptionVariablesRef();
-                    const auto row = table.find(entry->second.descriptionVariableId);
-                    if (row != table.end()) decls = &row->second;
-                }
-                const SpellDescriptionContext ctx = descriptionContext(selfSpellId, decls);
-                double v = 0.0;
-                if (evaluateSpellExpression(raw.substr(i + 2, close - (i + 2)), ctx, v)) {
-                    const long rounded = std::lround(v);
-                    out += std::to_string(rounded);
-                    lastValue = rounded;
+                if (decls && spellDeclarationOf(ctx, name, decl) && evaluateSpellExpression(decl, ctx, v)) {
+                    out += formatSpellExpressionValue(static_cast<float>(v), 0);
+                    gDescriptionCount = std::lround(v);
                     i = close + 1;
-                    continue;
+                } else {
+                    failAt(j);
                 }
-                i = close + 1;
-                if (i < n && raw[i] == '%') ++i;
                 continue;
             }
         }
 
-        // Division token "$/N;<valueToken>" - e.g. "$/5;s1" is "s1 divided by 5"
-        // (food eat spells: "Restores $/5;s1 health per second").
-        if (next == '/') {
-            size_t k = i + 2;
-            long divisor = 0;
-            while (k < n && raw[k] >= '0' && raw[k] <= '9') { divisor = divisor * 10 + (raw[k] - '0'); ++k; }
-            if (k < n && raw[k] == ';' && divisor != 0) {
-                ++k;  // past ';'
-                uint32_t rid = 0; bool hr = false;
-                while (k < n && raw[k] >= '0' && raw[k] <= '9') { rid = rid * 10 + (raw[k] - '0'); hr = true; ++k; }
-                if (k < n) {
-                    char cd = raw[k++];
-                    int ix = 0;
-                    if (k < n && raw[k] >= '1' && raw[k] <= '3') { ix = raw[k] - '1'; ++k; }
-                    if (cd == 's' || cd == 'S' || cd == 'o' || cd == 'O' || cd == 'm' || cd == 'M') {
-                        long v = basePoints(hr ? rid : selfSpellId, ix);
-                        if (v != LONG_MIN) {
-                            long dv = v / divisor;
-                            out += std::to_string(dv);
-                            lastValue = dv;
-                            i = k;
-                            continue;
-                        }
-                    }
-                }
-            }
-            // Unparseable division token - strip through the terminating ';' if present.
-            size_t semi = raw.find(';', i + 2);
-            i = (semi != std::string::npos) ? semi + 1 : i + 2;
-            if (i < n && raw[i] == '%') ++i;
-            continue;
+        // "$/N;" or "$*N;" in front of a token divides or multiplies it.
+        float factor = 1.0f;
+        if ((next == '/' || next == '*') && raw.find(';', j + 1) != std::string::npos) {
+            const size_t semi = raw.find(';', j + 1);
+            const int k = static_cast<int>(std::atof(raw.substr(j + 1, semi - (j + 1)).c_str()));
+            if (k != 0) factor = (next == '/') ? 1.0f / static_cast<float>(k) : static_cast<float>(k);
+            j = semi + 1;
         }
 
-        // General token: $ [spellId] letter [effectIndex]
-        size_t j = i + 1;
+        // Another spell's number: its record, at the player's level where it
+        // says so (AttributesEx2 0x1000000) - one that is not there fails the
+        // token, the number read.
         uint32_t refId = 0;
         bool hasRef = false;
         while (j < n && raw[j] >= '0' && raw[j] <= '9') {
@@ -4031,72 +6737,182 @@ std::string GameHandler::formatSpellDescription(uint32_t selfSpellId,
             hasRef = true;
             ++j;
         }
-        if (j >= n) { out += c; ++i; continue; }
-        char code = raw[j++];
+        const uint32_t target = hasRef ? refId : selfSpellId;
+        const auto* e = spellEntryOf(*this, target);
+        if (hasRef && !e) { failAt(j); continue; }
+        if (j >= n) { failAt(j); continue; }
+
+        const char code = raw[j];
+        // A digit after the letter is the effect: 1 to 3, anything up to 9
+        // read and taken as the first.
         int idx = 0;
-        if (j < n && raw[j] >= '1' && raw[j] <= '3') { idx = raw[j] - '1'; ++j; }
-        uint32_t target = hasRef ? refId : selfSpellId;
+        bool digit = false;
+        if (j + 1 < n && raw[j + 1] >= '1' && raw[j + 1] <= '9') {
+            digit = true;
+            idx = raw[j + 1] - '1';
+            if (idx > 2) idx = 0;
+        }
+        const size_t after = j + 1 + (digit ? 1 : 0);
 
-        bool resolved = false;
+        // The plural, gender and branch forms read on from the letter.
+        if (code == 'l' || code == 'L') {
+            size_t at = j + 1;
+            std::string form;
+            if (pickPluralForm(raw, at, gDescriptionCount, form)) { out += form; i = at; }
+            else i = j + 1;
+            continue;
+        }
+        if (code == 'g' || code == 'G') {
+            size_t at = j + 1;
+            std::string form;
+            uint8_t gender = static_cast<uint8_t>((playerField(*this, UF::UNIT_FIELD_BYTES_0) >> 16) & 0xFF);
+            if (gender == 2) gender = static_cast<uint8_t>(playerField(*this, UF::PLAYER_BYTES_3) & 0xFF);
+            if (pickGenderForm(raw, at, gender == 1, form)) { out += form; i = at; }
+            else i = j + 1;
+            continue;
+        }
+        if (code == '?') {
+            // A choice in the sentence: the branch the player's spells and
+            // auras pick, written out as any other text.
+            const DescriptionBranch branch = pickDescriptionBranch(raw, j + 1, [this](char letter, uint32_t id) {
+                if (letter == 's') return spellHandler_ && spellHandler_->hasKnownSpell(id);
+                for (const auto& a : getPlayerAuras())
+                    if (!a.isEmpty() && a.spellId == id) return true;
+                return false;
+            });
+            if (branch.ok) {
+                out += formatAuraDescription(selfSpellId, branch.body, auraLevel, stacks, aura);
+                i = branch.end;
+            } else {
+                i = j + 1;
+            }
+            continue;
+        }
+
+        if (!e) { failAt(j); continue; }
+        auto count = [](long v) { gDescriptionCount = v; };
+        bool resolved = true;
         switch (code) {
-            case 's': case 'S': case 'o': case 'O':
-            case 'm': case 'M': {
-                long v = basePoints(target, idx);
-                if (v != LONG_MIN) { out += std::to_string(v); lastValue = v; resolved = true; }
+            case 's': case 'S': case 'm': case 'M': case 'o': case 'O': {
+                // $m the least, $M the most, $s both - "least to most" - when
+                // the dice can vary the effect; $o all of a periodic effect's
+                // ticks, written as $s.
+                SpellEffectPoints points;
+                const bool periodic = code == 'o' || code == 'O';
+                const bool ok = periodic ? spellPeriodicPointsOf(*this, target, idx, points, scale, hasRef)
+                                         : spellEffectPointsOf(*this, target, idx, points, scale, hasRef);
+                if (!ok) { resolved = false; break; }
+                const SpellPointsText shown = formatSpellPoints(
+                    periodic ? 's' : code, scaledSpellPoints(points, factor),
+                    spreadText("INT_SPELL_POINTS_SPREAD_TEMPLATE", "%d to %d"),
+                    spreadText("SPELL_POINTS_SPREAD_TEMPLATE", "%.1f to %.1f"));
+                out += shown.text;
+                count(shown.shown);
                 break;
             }
-            case 'd': {
-                std::string dur = formatSpellDurationSec(getSpellDuration(target));
-                if (!dur.empty()) { out += dur; resolved = true; }
+            case 'a': case 'A': {
+                // The radius, cut to a whole number, through op 6.
+                const int r = static_cast<int>(spellRadiusOf(*e, idx));
+                out += std::to_string(modifiedBy(*this, target, SpellModOp::Radius, r));
                 break;
             }
-            case 'z': {
-                // Where the hearthstone sends you. Spell.dbc says "Returns you
-                // to $z.", and with the token dropped the tooltip read
-                // "Returns you to ." - which is the one fact the line exists
-                // to carry. The bind zone comes from SMSG_BINDPOINTUPDATE; the
-                // continent is a poor second but beats a blank.
+            case 'b': case 'B': {
+                const long v = static_cast<long>(e->effectPointsPerComboPoint[idx]);
+                out += std::to_string(v);
+                count(v);
+                break;
+            }
+            case 'c': case 'C':
+                out += std::to_string(spellHandler_ ? spellHandler_->tooltipCost(target).cost : 0);
+                break;
+            case 'p': case 'P':
+                out += std::to_string(spellHandler_ ? spellHandler_->tooltipCost(target).perSecond : 0);
+                break;
+            case 'd': case 'D':
+                // "5 Sek.", "1.50 Min.", "bis Abbruch".
+                out += formatSpellDuration(spellDurationFor(*this, target, true, scale), interfaceString);
+                break;
+            case 'e': case 'E':
+                out += printed("%.1f", modifiedBy(*this, target, SpellModOp::ValueMultiplier,
+                                                  e->effectMultipleValue[idx]) * factor);
+                break;
+            case 'f':
+                out += printed("%.1f", e->effectDamageMultiplier[idx] * factor);
+                break;
+            case 'F':
+                out += std::to_string(spellRoundHalfAway(e->effectDamageMultiplier[idx] * factor));
+                break;
+            case 'h': case 'H': {
+                const int v = modifiedBy(*this, target, SpellModOp::ChanceOfSuccess, static_cast<int>(e->procChance));
+                out += std::to_string(v);
+                count(v);
+                break;
+            }
+            case 'n': case 'N': {
+                const int v = modifiedBy(*this, target, SpellModOp::Charges, static_cast<int>(e->procCharges));
+                out += std::to_string(v);
+                count(v);
+                break;
+            }
+            case 'x': case 'X': {
+                const int v = modifiedBy(*this, target, SpellModOp::JumpTargets,
+                                         static_cast<int>(e->effectChainTarget[idx]));
+                out += std::to_string(v);
+                count(v);
+                break;
+            }
+            case 'i': case 'I':
+                out += std::to_string(static_cast<int32_t>(e->maxAffectedTargets));
+                count(static_cast<int32_t>(e->maxAffectedTargets));
+                break;
+            case 'u': case 'U':
+                out += std::to_string(static_cast<int32_t>(e->stackAmount));
+                count(static_cast<int32_t>(e->stackAmount));
+                break;
+            case 'v': case 'V':
+                out += std::to_string(static_cast<int32_t>(e->maxTargetLevel));
+                count(static_cast<int32_t>(e->maxTargetLevel));
+                break;
+            case 'q': case 'Q':
+                out += std::to_string(static_cast<int32_t>(e->effectMiscValues[idx]));
+                count(static_cast<int32_t>(e->effectMiscValues[idx]));
+                break;
+            case 'r': case 'R': {
+                // The reach through op 5: written cut to a whole number,
+                // counted rounded up.
+                const float r = modifiedBy(*this, target, SpellModOp::Range, spellRangeOf(*e));
+                out += std::to_string(static_cast<long>(r));
+                count(static_cast<long>(std::ceil(r)));
+                break;
+            }
+            case 't': case 'T':
+                // An effect's period in seconds: "alle 3 Sek.".
+                out += formatSpellPeriod(spellPeriodTextFor(*this, target, idx));
+                break;
+            case 'z': case 'Z': {
+                // Where the hearthstone sends you: the bind area's name, else
+                // HOME_INN.
                 std::string home = getAreaName(getHomeBindZoneId());
-                if (home.empty()) {
-                    uint32_t bindMap = 0;
-                    glm::vec3 bindPos(0.0f);
-                    if (getHomeBind(bindMap, bindPos)) home = getMapName(bindMap);
-                }
-                if (!home.empty()) { out += home; resolved = true; }
+                if (home.empty()) home = interfaceString("HOME_INN", "your inn");
+                out += home;
                 break;
             }
-            default: break;  // $h proc chance, $t period, $a radius, ... - not resolvable here
+            default:
+                resolved = false;
+                break;
         }
-
-        if (resolved) {
-            i = j;
-        } else {
-            // Drop the whole token; a value slot immediately followed by '%' drops that too,
-            // so we don't leave a dangling "%".
-            i = j;
-            if (i < n && raw[i] == '%') ++i;
-        }
+        if (resolved) i = after;
+        else failAt(j);
     }
+    return out;
+}
 
-    // Collapse whitespace left behind by stripped tokens ("a  chance" -> "a chance").
-    std::string cleaned;
-    cleaned.reserve(out.size());
-    bool prevSpace = false;
-    for (char c : out) {
-        bool isSpace = (c == ' ');
-        if (isSpace && prevSpace) continue;
-        // A token that could not be resolved leaves the space in front of it
-        // sitting against the punctuation that followed it - "Returns you to ."
-        // Drop that space too, so an unresolved token reads as a gap in the
-        // sentence rather than as a typo.
-        if (!cleaned.empty() && prevSpace &&
-            (c == '.' || c == ',' || c == ';' || c == '!' || c == '?' || c == ')')) {
-            cleaned.pop_back();
-        }
-        cleaned += c;
-        prevSpace = isSpace;
-    }
-    return cleaned;
+const std::string* GameHandler::getSpellMechanicName(uint32_t mechanicId) const {
+    return spellHandler_ ? spellHandler_->getSpellMechanicName(mechanicId) : nullptr;
+}
+
+uint32_t GameHandler::playerAuraMechanic(std::initializer_list<uint32_t> auraTypes) const {
+    return spellHandler_ ? spellHandler_->playerAuraMechanic(auraTypes) : 0;
 }
 
 const std::string& GameHandler::getSpellFocusName(uint32_t focusId) const {
@@ -4107,6 +6923,14 @@ const std::string& GameHandler::getSpellFocusName(uint32_t focusId) const {
 const std::string& GameHandler::getTotemCategoryName(uint32_t categoryId) const {
     if (spellHandler_) return spellHandler_->getTotemCategoryName(categoryId);
     return EMPTY_STRING;
+}
+
+bool GameHandler::enchantSoulbinds(uint32_t enchantId) const {
+    return spellHandler_ && spellHandler_->enchantSoulbinds(enchantId);
+}
+
+bool GameHandler::isItemSoulbound(uint64_t guid) const {
+    return inventoryHandler_ && inventoryHandler_->itemBound(guid);
 }
 
 std::string GameHandler::getEnchantName(uint32_t enchantId) const {
@@ -4134,6 +6958,460 @@ bool GameHandler::isSpellPassive(uint32_t spellId) const {
     return false;
 }
 
+std::vector<uint32_t> GameHandler::getPetBookSpells() const {
+    loadSpellNameCache();
+    std::vector<uint32_t> book;
+    book.reserve(petSpellList_.size());
+    for (uint32_t id : petSpellList_) {
+        const auto it = spellNameCache_.find(id);
+        if (it != spellNameCache_.end() && !pet::petSpellInBook(it->second.attr, it->second.attrEx4)) continue;
+        book.push_back(id);
+    }
+    std::stable_sort(book.begin(), book.end(), [this](uint32_t a, uint32_t b) {
+        return spell_rank::bookBefore(getSpellName(a), getSpellRank(a), 0, getSpellName(b), getSpellRank(b), 0);
+    });
+    return book;
+}
+
+/// `pick` among the player's spells in the name list, then among the pet's.
+template <typename Pick>
+static uint32_t namedSpell(const GameHandler& gh, bool* pet, Pick&& pick) {
+    const auto& cache = gh.spellNameCacheRef();
+    const auto candidate = [&](uint32_t id) {
+        const auto it = cache.find(id);
+        const uint32_t level = it != cache.end() ? it->second.spellLevel : 0;
+        return spell_rank::Candidate{id, gh.getSpellName(id), gh.getSpellRank(id), level};
+    };
+    std::vector<spell_rank::Candidate> known;
+    known.reserve(gh.getKnownSpells().size());
+    for (const uint32_t id : gh.getKnownSpells()) {
+        const auto it = cache.find(id);
+        if (it != cache.end() && !spell_rank::inNameList(it->second.attr)) continue;
+        known.push_back(candidate(id));
+    }
+    if (pet) *pet = false;
+    if (const uint32_t id = pick(known)) return id;
+    known.clear();
+    for (const uint32_t id : gh.getPetBookSpells()) known.push_back(candidate(id));
+    const uint32_t id = pick(known);
+    if (pet) *pet = id != 0;
+    return id;
+}
+
+uint32_t GameHandler::spellByName(std::string_view text, bool* pet) const {
+    loadSpellNameCache();
+    return namedSpell(*this, pet, [&](const auto& known) { return spell_rank::spellByName(known, text); });
+}
+
+uint32_t GameHandler::bookSpellByName(std::string_view name, std::string_view rank, bool* pet) const {
+    loadSpellNameCache();
+    bool ofPet = false;
+    const uint32_t id = namedSpell(*this, &ofPet, [&](const auto& known) {
+        return rank.empty() ? spell_rank::spellByName(known, name) : spell_rank::spellByNameAndRank(known, name, rank);
+    });
+    if (pet) *pet = ofPet;
+    return id != 0 && !ofPet && !spellInPlayerBook(id) ? 0 : id;
+}
+
+std::string GameHandler::getShownSpellIcon(uint32_t spellId) const {
+    loadSpellNameCache();
+    const std::string own = getSpellIconPath(spellId);
+    const auto it = spellNameCache_.find(spellId);
+    if (it == spellNameCache_.end()) return own;
+    const SpellIcon kind = spellIconOf(it->second.effectIds[0], it->second.attr, it->second.attrEx2);
+    if (kind == SpellIcon::Own) return own;
+    uint32_t subClass = 0;
+    const auto worn = [&](EquipSlot at) -> std::string {
+        const ItemSlot& slot = getInventory().getEquipSlot(at);
+        if (slot.empty()) return {};
+        const auto* info = getItemInfo(slot.item.itemId);
+        if (info && info->valid) subClass = info->subClass;
+        return getItemIconPath(info && info->displayInfoId != 0 ? info->displayInfoId : slot.item.displayInfoId);
+    };
+    const auto entity = getEntityManager().getEntity(getPlayerGuid());
+    const auto* player = entity && entity->isUnit() ? static_cast<const Unit*>(entity.get()) : nullptr;
+    const uint16_t flags2At = fieldIndex(UF::UNIT_FIELD_FLAGS_2);
+    const uint32_t flags = player ? player->getUnitFlags() : 0;
+    const uint32_t flags2 = player && flags2At != 0xFFFF ? player->getField(flags2At) : 0;
+    if (kind == SpellIcon::Ranged) {
+        const std::string weapon = worn(EquipSlot::RANGED);
+        const std::string icon = rangedIcon((flags2 & 0x400u) != 0, subClass, weapon);
+        return icon.empty() ? own : icon;
+    }
+    const ShapeshiftFormRow* form = getShapeshiftFormId() != 0 ? shapeshiftFormRow(getShapeshiftFormId()) : nullptr;
+    return attackIcon(form && form->attackIcon != 0 ? getIconPath(form->attackIcon) : std::string(),
+                      (flags & 0x200000u) != 0, worn(EquipSlot::MAIN_HAND));
+}
+
+bool GameHandler::spellInPlayerBook(uint32_t spellId) const {
+    loadSpellNameCache();
+    const auto it = spellNameCache_.find(spellId);
+    if (it != spellNameCache_.end() && !spell_rank::inPlayerBook(it->second.attr, it->second.attrEx4)) return false;
+    // A companion or a mount goes to its own list instead.
+    for (const bool mounts : {false, true})
+        for (const Companion& c : getCompanions(mounts))
+            if (c.spellId == spellId) return false;
+    return true;
+}
+
+std::optional<uint32_t> GameHandler::getSpellAttributes(uint32_t spellId) const {
+    if (spellId == 0) return std::nullopt;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    if (it == spellNameCache_.end()) return std::nullopt;
+    return it->second.attr;
+}
+
+uint32_t GameHandler::getSpellVisualId(uint32_t spellId) const {
+    if (spellId == 0) return 0;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    if (it == spellNameCache_.end()) return 0;
+    // The second where violenceLevel is under 2.
+    return spell_visual::choose(
+        it->second.spellVisualId, it->second.spellVisualId2,
+        spell_visual::violenceLevel(addons::storedCVarValue("violenceLevel",
+                                                            std::to_string(spell_visual::kViolenceLevelLimit))));
+}
+
+GameHandler::HeldItemDisplay GameHandler::heldItemDisplay(uint64_t unitGuid, uint32_t hand) const {
+    // A player's visible item (records 15 to 17), a creature's virtual item
+    // slot.
+    const auto entity = entityController_->getEntityManager().getEntity(unitGuid);
+    if (!entity || !entity->isUnit() || hand > 2) return {};
+    uint32_t entry = 0;
+    if (entity->getType() == ObjectType::PLAYER) {
+        constexpr uint32_t kSlotMainHand = 15;
+        if (visibleItemEntryBase_ >= 0)
+            entry = visibleItemEntryField(entity->getField(
+                static_cast<uint16_t>(visibleItemEntryBase_ + static_cast<int>((kSlotMainHand + hand) * 2))));
+    } else {
+        const uint16_t slots = fieldIndex(UF::UNIT_VIRTUAL_ITEM_SLOT_ID);
+        if (slots != 0xFFFF) entry = entity->getField(static_cast<uint16_t>(slots + hand));
+    }
+    if (entry == 0) return {};
+    if (const auto* info = getItemInfo(entry); info && info->valid) return {info->displayInfoId, info->inventoryType};
+    // Item.dbc's (WotLK's eight columns: display at 5, inventory type at 6)
+    // while the item's query is out.
+    auto* am = services_.assetManager;
+    auto items = am && am->isInitialized() ? am->loadDBCOptional("Item.dbc") : nullptr;
+    const int32_t row = items && items->getFieldCount() >= 8 ? items->findRecordById(entry) : -1;
+    if (row < 0) return {};
+    return {items->getUInt32(static_cast<uint32_t>(row), 5), items->getUInt32(static_cast<uint32_t>(row), 6)};
+}
+
+uint32_t GameHandler::rangedWeaponDisplayId(uint64_t unitGuid) const { return heldItemDisplay(unitGuid, 2).displayId; }
+
+uint32_t GameHandler::getUnitSpellVisualId(uint64_t casterGuid, uint32_t spellId) const {
+    const uint32_t own = getSpellVisualId(spellId);
+    // Only a spell with Attributes 0x2 (a ranged one) takes from the caster's
+    // ranged weapon.
+    const auto attributes = getSpellAttributes(spellId);
+    if (!attributes || (*attributes & 0x2u) == 0 || casterGuid == 0) return own;
+    const uint32_t display = rangedWeaponDisplayId(casterGuid);
+    if (display == 0) return own;
+    auto* am = services_.assetManager;
+    auto displays = am && am->isInitialized() ? am->loadDBCOptional("ItemDisplayInfo.dbc") : nullptr;
+    const auto* layout = pipeline::getActiveDBCLayout() ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo")
+                                                        : nullptr;
+    const uint32_t visualField = layout ? layout->tryField("SpellVisualID") : 0xFFFFFFFFu;
+    if (!displays || visualField >= displays->getFieldCount()) return own;
+    const int32_t row = displays->findRecordById(display);
+    const uint32_t weaponVisual = row >= 0 ? displays->getUInt32(static_cast<uint32_t>(row), visualField) : 0u;
+    auto* renderer = services_.renderer;
+    auto* svs = renderer ? renderer->getSpellVisualSystem() : nullptr;
+    if (weaponVisual == 0 || !svs) return own;
+    return svs->mergedVisual(own, weaponVisual);
+}
+
+uint64_t GameHandler::listenerObject() const {
+    auto& entities = entityController_->getEntityManager();
+    uint64_t object = 0;
+    if (const uint64_t mover = activeMover(); mover != 0) {
+        if (auto unit = entities.getEntity(mover); unit && unit->isUnit()) object = mover;
+    }
+    if (object == 0 && entities.getEntity(playerGuid)) object = playerGuid;
+    if (object == 0) return 0;
+    // The client answers for the active player only.
+    if (object == playerGuid && movementHandler_ && movementHandler_->farSightAnnounced()) {
+        if (auto player = entities.getEntity(playerGuid)) {
+            const uint16_t field = fieldIndex(UF::PLAYER_FARSIGHT);
+            if (field != 0xFFFF) {
+                const uint64_t farsight =
+                    (static_cast<uint64_t>(player->getField(static_cast<uint16_t>(field + 1))) << 32) |
+                    player->getField(field);
+                if (farsight != 0 && entities.getEntity(farsight)) return farsight;
+            }
+        }
+    }
+    return object;
+}
+
+cast_visual::Spell GameHandler::castVisualSpell(uint32_t spellId) const {
+    cast_visual::Spell spell;
+    loadSpellNameCache();
+    const auto it = spellNameCache_.find(spellId);
+    if (it == spellNameCache_.end()) return spell;
+    spell.attributes = it->second.attr;
+    spell.attributesEx2 = it->second.attrEx2;
+    spell.attributesEx4 = it->second.attrEx4;
+    // The SpellVisual it shows, its PrecastKit (+0x4), the kit's
+    // StartAnimID (+0x4) or AnimID (+0x8) above 0.
+    const uint32_t visualId = getSpellVisualId(spellId);
+    if (visualId == 0) return spell;
+    const auto known = precastKitAnimates_.find(visualId);
+    if (known != precastKitAnimates_.end()) {
+        spell.precastKitAnimates = known->second;
+        return spell;
+    }
+    bool animates = false;
+    auto* am = services_.assetManager;
+    auto visuals = am && am->isInitialized() ? am->loadDBCOptional("SpellVisual.dbc") : nullptr;
+    auto kits = am && am->isInitialized() ? am->loadDBCOptional("SpellVisualKit.dbc") : nullptr;
+    const int32_t visualRow = visuals && visuals->getFieldCount() > 1 ? visuals->findRecordById(visualId) : -1;
+    if (visualRow >= 0 && kits && kits->getFieldCount() > 2) {
+        const uint32_t kitId = visuals->getUInt32(static_cast<uint32_t>(visualRow), 1);
+        const int32_t kitRow = kitId != 0 ? kits->findRecordById(kitId) : -1;
+        if (kitRow >= 0) {
+            animates = kits->getInt32(static_cast<uint32_t>(kitRow), 1) > 0 ||
+                       kits->getInt32(static_cast<uint32_t>(kitRow), 2) > 0;
+        }
+    }
+    precastKitAnimates_[visualId] = animates;
+    spell.precastKitAnimates = animates;
+    return spell;
+}
+
+bool GameHandler::isSpellMissileInFlight(uint64_t caster, uint32_t spellId, uint32_t castTime) const {
+    return spellHandler_ && spellHandler_->isMissileInFlight(caster, spellId, castTime);
+}
+
+uint32_t GameHandler::getSpellMountCreature(uint32_t spellId) const {
+    if (spellId == 0) return 0;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    if (it == spellNameCache_.end()) return 0;
+    for (int i = 0; i < 3; ++i) {
+        if (it->second.effectIds[i] == rendering::mount_transition::kEffectApplyAura &&
+            it->second.effectAuraIds[i] == rendering::mount_transition::kAuraMounted)
+            return it->second.effectMiscValues[i];
+    }
+    return 0;
+}
+
+bool GameHandler::spellAppliesMountedAura(uint32_t spellId) const {
+    if (spellId == 0) return false;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    if (it == spellNameCache_.end()) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (it->second.effectAuraIds[i] == rendering::mount_transition::kAuraMounted) return true;
+    }
+    return false;
+}
+
+uint32_t GameHandler::spellRequiredVision(uint32_t spellId) const {
+    if (spellId == 0) return 0;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    if (it == spellNameCache_.end()) return 0;
+    return aura_vision::requiredVision(it->second.requiredAuraVision, it->second.effectAuraIds,
+                                       it->second.effectMiscValues);
+}
+
+uint32_t GameHandler::playerAuraVision() const {
+    const uint16_t i = fieldIndex(UF::PLAYER_FIELD_BYTES2);
+    auto player = getEntityManager().getEntity(getPlayerGuid());
+    if (i == 0xFFFF || !player) return 0;
+    return (player->getField(i) >> 24) & 0xFFu;
+}
+
+uint32_t GameHandler::spellEffectType(uint32_t spellId, int k) const {
+    if (spellId == 0 || k < 0 || k > 2) return 0;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    return it != spellNameCache_.end() ? it->second.effectIds[k] : 0u;
+}
+
+int GameHandler::referAFriendGrantCheck(uint64_t guid) const {
+    if (guid == 0) return 8;
+    const auto target = std::dynamic_pointer_cast<Player>(getEntityManager().getEntity(guid));
+    if (!target) return 4;
+    if ((target->getDynamicFlags() & UNIT_DYNFLAG_REFER_A_FRIEND) == 0) return 1;
+    const auto me = std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(playerGuid));
+    if (!me) return 4;
+    // Both FactionTemplate rows' FactionGroup (+0xc) - only when both have one.
+    const auto group = [this](const Unit& u) -> int64_t {
+        const auto it = factionTemplates_.find(u.getFactionTemplate());
+        return it != factionTemplates_.end() ? static_cast<int64_t>(it->second.factionGroup) : -1;
+    };
+    const int64_t mine = group(*me), theirs = group(*target);
+    if (mine >= 0 && theirs >= 0 && mine != theirs) return 5;
+    if (target->getLevel() > 59) return 7;
+    if (me->getLevel() <= target->getLevel()) return 2;
+    if (!unitMayAssist(playerGuid, guid)) return 6;
+    // PLAYER_FIELD_BYTES byte 1: the levels the player may still grant
+    // (descriptor +0x1008 is UNIT_END, +0x1065 that byte).
+    const uint16_t bytes = fieldIndex(UF::PLAYER_FIELD_BYTES);
+    const uint32_t grantable = bytes != 0xFFFF ? (me->getField(bytes) >> 8) & 0xffu : 0u;
+    return grantable == 0 ? 3 : 0;
+}
+
+uint32_t GameHandler::summonFriendSpell() const {
+    for (const uint32_t spellId : getKnownSpells())
+        for (int k = 0; k < 3; ++k)
+            if (spellEffectType(spellId, k) == 152) return spellId;
+    return 0;
+}
+
+namespace {
+
+// The four party slots' stats records or the raid roster's records: the
+// member's record.
+const GroupMember* groupStatsRecord(const GroupListData& pd, uint64_t playerGuid, uint64_t guid) {
+    if (guid == 0) return nullptr;
+    bool listed = groupIsRaid(pd.groupType);
+    for (int slot = 1; slot <= 4 && !listed; ++slot) listed = partySlotGuid(pd, playerGuid, slot) == guid;
+    if (!listed) return nullptr;
+    for (const auto& m : pd.members)
+        if (m.guid == guid) return &m;
+    return nullptr;
+}
+
+}  // namespace
+
+bool GameHandler::referAFriendLinked(uint64_t guid) const {
+    // The player object there: its UNIT_DYNAMIC_FLAGS (descriptor +0x124) 0x40.
+    if (const auto target = std::dynamic_pointer_cast<Player>(getEntityManager().getEntity(guid)))
+        return (target->getDynamicFlags() & UNIT_DYNFLAG_REFER_A_FRIEND) != 0;
+    // A group record's status word (+8) MEMBER_STATUS_RAF 0x100.
+    if (const auto* m = groupStatsRecord(getPartyData(), playerGuid, guid); m && (m->onlineStatus & 0x100) != 0)
+        return true;
+    // The friend row: status byte (+1) FRIEND_STATUS_RAF 0x08.
+    if (guid == 0) return false;
+    for (const auto& c : getContacts())
+        if (c.isFriend() && c.guid == guid) return (c.status & 0x08) != 0;
+    return false;
+}
+
+int GameHandler::referAFriendSummonCheck(uint64_t guid) const {
+    if (guid == 0) return 8;
+    if (!referAFriendLinked(guid)) return 1;
+    // In the party (the player too) or the raid.
+    const auto& pd = getPartyData();
+    bool member = guid == playerGuid;
+    for (int slot = 1; slot <= 4 && !member; ++slot) member = partySlotGuid(pd, playerGuid, slot) == guid;
+    if (!member && groupIsRaid(pd.groupType))
+        for (const auto& m : pd.members) member = member || m.guid == guid;
+    if (!member) return 9;
+    uint32_t level = 0;
+    if (const auto target = std::dynamic_pointer_cast<Player>(getEntityManager().getEntity(guid))) {
+        level = target->getLevel();   // UNIT_FIELD_LEVEL (+0xc0)
+    } else {
+        const auto* m = groupStatsRecord(pd, playerGuid, guid);
+        if (!m) return 9;
+        if ((m->onlineStatus & 0x1) == 0) return 13;   // offline
+        level = m->level;                               // record +0x18
+    }
+    if (level >= 61) return 10;
+    // On the summon spell (store 0).
+    return playerSpellCooldown(summonFriendSpell()).running ? 11 : 0;
+}
+
+void GameHandler::summonFriend(uint64_t guid) {
+    const int reason = referAFriendSummonCheck(guid);
+    if (reason != 0 || !getEntityManager().getEntity(playerGuid)) {
+        if (reason != 9 && reason != 13) {
+            sayReferAFriendError(reason, "");
+            return;
+        }
+        // Said now when the name is cached, else once the name query answers.
+        const std::string name = lookupName(guid);
+        if (!name.empty()) {
+            sayReferAFriendError(reason, name);
+            return;
+        }
+        rafRefusalsAwaitingName_.emplace_back(guid, reason);
+        queryPlayerName(guid);
+        return;
+    }
+    // The client only sends the selection; the client's own target stays.
+    const uint64_t before = getTargetGuid();
+    const bool swap = guid != before;
+    if (swap && socket) socket->send(SetSelectionPacket::build(guid));
+    if (const uint32_t spell = summonFriendSpell()) castSpell(spell, guid);
+    if (swap && socket) socket->send(SetSelectionPacket::build(before));
+}
+
+void GameHandler::onReferAFriendNameKnown(uint64_t guid, const std::string& name) {
+    for (auto it = rafRefusalsAwaitingName_.begin(); it != rafRefusalsAwaitingName_.end();) {
+        if (it->first != guid) { ++it; continue; }
+        sayReferAFriendError(it->second, name);
+        it = rafRefusalsAwaitingName_.erase(it);
+    }
+}
+
+void GameHandler::sayReferAFriendError(int reason, const std::string& name) {
+    if (socialHandler_) socialHandler_->sayReferAFriendError(static_cast<uint32_t>(reason), name);
+}
+
+void GameHandler::grantLevel(uint64_t guid) {
+    if (!socket || wireOpcode(Opcode::CMSG_GRANT_LEVEL) == 0xFFFF) return;
+    network::Packet packet(wireOpcode(Opcode::CMSG_GRANT_LEVEL));
+    packet.writePackedGuid(guid);
+    socket->send(packet);
+}
+
+uint32_t GameHandler::spellEffectAuraType(uint32_t spellId, int k) const {
+    if (spellId == 0 || k < 0 || k > 2) return 0;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    return it != spellNameCache_.end() ? it->second.effectAuraIds[k] : 0u;
+}
+
+bool GameHandler::spellAppliesAura(uint32_t spellId, uint32_t auraType) const {
+    // Any of the three effects' EffectApplyAuraName.
+    if (spellId == 0) return false;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    if (it == spellNameCache_.end()) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (it->second.effectAuraIds[i] == auraType) return true;
+    }
+    return false;
+}
+
+bool GameHandler::spellShapeshiftsInto(uint32_t spellId, uint8_t form) const {
+    if (spellId == 0) return false;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    if (it == spellNameCache_.end()) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (it->second.effectAuraIds[i] == kAuraModShapeshift && it->second.effectMiscValues[i] == form) return true;
+    }
+    return false;
+}
+
+FormAuraCancel GameHandler::formAuraCancelFor(uint32_t spellId) const {
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    if (it == spellNameCache_.end()) return FormAuraCancel::Send;
+    return formAuraCancel(getShapeshiftFormId(), it->second.effectAuraIds, it->second.effectMiscValues,
+                          [this](uint8_t form) { return shapeshiftFormRow(form); });
+}
+
+uint32_t GameHandler::getSpellTargetKind(uint32_t spellId) const {
+    if (spellId == 0) return 0;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    if (it == spellNameCache_.end()) return 0;
+    const auto& e = it->second;
+    return spellTargetKind(e.targetFlags,
+                           {e.implicitTargetsA[0], e.implicitTargetsA[1], e.implicitTargetsA[2]},
+                           {e.implicitTargetsB[0], e.implicitTargetsB[1], e.implicitTargetsB[2]},
+                           {e.effectAuraIds[0], e.effectAuraIds[1], e.effectAuraIds[2]});
+}
+
 uint32_t GameHandler::getSpellSchoolMask(uint32_t spellId) const {
     if (spellHandler_) return spellHandler_->getSpellSchoolMask(spellId);
     return 0;
@@ -4144,6 +7422,340 @@ const std::string& GameHandler::getSkillLineName(uint32_t skillLineId) const {
     return EMPTY_STRING;
 }
 
+
+const std::vector<CalendarHoliday>& GameHandler::holidayTable() {
+    auto* am = services_.assetManager;
+    if (holidayTableRead_ || !am || !am->isInitialized()) return holidayTable_;
+    holidayTableRead_ = true;
+    const auto rows = am->loadDBCOptional("Holidays.dbc");
+    const auto names = am->loadDBCOptional("HolidayNames.dbc");
+    if (!rows || !names || rows->getFieldCount() < 54 || names->getFieldCount() < 2) return holidayTable_;
+    for (uint32_t i = 0; i < rows->getRecordCount(); ++i) {
+        const int32_t name = names->findRecordById(rows->getUInt32(i, 49));
+        if (name < 0 || names->getString(static_cast<uint32_t>(name), 1).empty()) continue;
+        CalendarHoliday h;
+        h.id = rows->getUInt32(i, 0);
+        for (uint32_t k = 0; k < 10; ++k) h.durations[k] = rows->getUInt32(i, 1 + k);
+        for (uint32_t k = 0; k < 26; ++k) h.dates[k] = rows->getUInt32(i, 11 + k);
+        h.region = rows->getUInt32(i, 37);
+        h.looping = rows->getUInt32(i, 38);
+        for (uint32_t k = 0; k < 10; ++k) h.calendarFlags[k] = rows->getUInt32(i, 39 + k);
+        h.textureFilename = rows->getString(i, 51);
+        h.priority = rows->getUInt32(i, 52);
+        h.calendarFilterType = rows->getUInt32(i, 53);
+        if (rows->getFieldCount() > 54) h.flags = rows->getUInt32(i, 54);
+        holidayTable_.push_back(std::move(h));
+    }
+    return holidayTable_;
+}
+
+void GameHandler::handleCalendarPacket(CalendarPacket which, network::Packet& packet) {
+    CalendarContext ctx{calendarData_, calendarEventDetail_};
+    ctx.player = playerGuid;
+    ctx.newEventOpen = calendarDraftOpen_;
+    ctx.playerLevel = static_cast<uint8_t>(serverPlayerLevel_);
+    ctx.isIgnored = [this](uint64_t guid) { return ignoreListGuids_.count(guid) != 0; };
+    ctx.nameKnown = [this](uint64_t guid) {
+        return guid == playerGuid || !lookupName(guid).empty();
+    };
+    // The event a removal names: one handler reads it first, the other after
+    // its clear-pending byte.
+    const bool removal = which == CalendarPacket::EventRemovedAlert || which == CalendarPacket::InviteRemovedAlert;
+    uint64_t removedId = 0;
+    if (removal) {
+        const size_t at = packet.getReadPos();
+        const size_t lead = which == CalendarPacket::EventRemovedAlert ? 1 : 0;
+        if (packet.hasRemaining(lead + 8)) {
+            if (lead != 0) packet.readUInt8();
+            removedId = packet.readUInt64();
+        }
+        packet.setReadPos(at);
+    }
+    if (!applyCalendarPacket(which, packet, ctx)) {
+        LOG_WARNING("Calendar packet ", static_cast<int>(which),
+                    " could not be read whole; the calendar is left as it was");
+        packet.skipAll();
+        return;
+    }
+    // An event opened - not one just made - is the open row, and one taken away
+    // is no more: the client's path that drops the event clear the open row
+    // when it is that event, and the client also the event
+    // CalendarContextEventCopy kept.
+    if (which == CalendarPacket::SendEvent && calendarEventDetail_.sendType != 1 && calendarEventDetail_.sendType != 2) {
+        calendarOpenRow_ = {};
+        calendarOpenRow_.eventId = calendarEventDetail_.eventId;
+    } else if (removal && removedId != 0) {
+        const bool dropped = std::none_of(calendarData_.events.begin(), calendarData_.events.end(),
+                                          [&](const CalendarEvent& e) { return e.eventId == removedId; });
+        if (dropped && calendarOpenRow_.eventId == removedId) calendarOpenRow_ = {};
+        if (which == CalendarPacket::EventRemovedAlert && calendarClipboard_.eventId == removedId)
+            calendarClipboard_ = {};
+    }
+    // The server sends the holidays it has changed; the rest are the table's.
+    if (which == CalendarPacket::SendCalendar)
+        calendarData_.holidays = calendarMergedHolidays(holidayTable(), calendarData_.holidays);
+    packet.skipAll();
+    // An event sent in full is the open one now, in place of a new one.
+    if (which == CalendarPacket::SendEvent) calendarDraftOpen_ = false;
+    // Every path that stores an event record re-arms that record's
+    // fifteen-minutes-before reminder (called by the calendar list, by an event
+    // added and by an event updated - and by the last two with the status byte
+    // carried over from the record being replaced, which is how an event
+    // answered since the calendar was last read still gets one).
+    armCalendarAlarms();
+    // The list ordered before it is announced, once every name is in: an event
+    // sent in full, or a guild's or arena team's list, by status; an invitee
+    // added, by the order kept.
+    const auto says = [&ctx](const char* event) {
+        return std::any_of(ctx.signals.begin(), ctx.signals.end(),
+                           [event](const CalendarSignal& s) { return s.event == event; });
+    };
+    if ((which == CalendarPacket::SendEvent &&
+         (says("CALENDAR_OPEN_EVENT") || says("CALENDAR_NEW_EVENT"))) ||
+        ((which == CalendarPacket::FilterGuild || which == CalendarPacket::ArenaTeam) &&
+         says("CALENDAR_UPDATE_INVITE_LIST"))) {
+        calendarSortInvites(calendarEventDetail_, 3, false, calendarSortKeys(*this));
+    } else if (which == CalendarPacket::EventInvite && says("CALENDAR_UPDATE_INVITE_LIST")) {
+        calendarSortInvites(calendarEventDetail_, calendarEventDetail_.inviteSortCriterion, false,
+                            calendarSortKeys(*this));
+    }
+    for (const auto& signal : ctx.signals) {
+        // The dispatcher's ending clears the pending action as it says so.
+        if (signal.event == "CALENDAR_ACTION_PENDING") {
+            setCalendarActionPending(false);
+            continue;
+        }
+        // A removed invitation that leaves a mail looks for it where the client
+        // does, between its event-list and pending-invite events.
+        if (signal.event == kCalendarCheckMail) {
+            if (inventoryHandler_) inventoryHandler_->checkForMail(0.0f);
+            continue;
+        }
+        fireAddonEvent(signal.event, signal.args);
+    }
+    for (uint64_t guid : ctx.nameQueries) queryPlayerName(guid);
+    // An alert about an event the calendar has not loaded asks for the pending
+    // count instead.
+    if (ctx.askNumPending && isInWorld() && socket) {
+        network::Packet ask(wireOpcode(Opcode::CMSG_CALENDAR_GET_NUM_PENDING));
+        socket->send(ask);
+    }
+}
+
+void GameHandler::armCalendarAlarms() {
+    const std::optional<WowDate> now = getGameDate();
+    // No game date, nothing to arm against: the times the calendar sends are
+    // the server's own, and without a clock of the server's they cannot be
+    // placed at all. The same holds for what is still ahead in the calendar
+    // (calendarInviteState, the pending invites).
+    calendarAlarms_ = calendarArmAlarms(calendarData_, playerGuid, now ? &*now : nullptr);
+}
+
+void GameHandler::sayCalendarAlarms(const WowDate& now) {
+    const int64_t nowKey = calendarMinuteKey(now);
+    for (auto it = calendarAlarms_.begin(); it != calendarAlarms_.end();) {
+        const int64_t dueKey = calendarMinuteKey(it->at);
+        if (dueKey > nowKey) { ++it; continue; }
+        if (dueKey == nowKey) {
+            // The title is the row's own; the two numbers are the event's hour
+            // and minute, which is what the interface calls them and what it
+            // ignores - the words, with the fifteen minutes in them, are
+            // FrameXML's (CALENDAR_EVENT_ALARM_MESSAGE, printed by
+            // gametime.lua:175 into the chat frame in the system colour).
+            fireAddonEvent("CALENDAR_EVENT_ALARM",
+                           {it->title, std::to_string(it->eventTime.hour),
+                            std::to_string(it->eventTime.minute)});
+        }
+        // Past that minute, it is not said late. The client's scheduler matches
+        // the moment rather than passing it, so an alarm armed for a moment
+        // already gone - a calendar opened ten minutes before its event, say -
+        // stays silent for good rather than printing "begins in 15 minutes"
+        // about an event already under way.
+        it = calendarAlarms_.erase(it);
+    }
+}
+
+bool GameHandler::playerNameQueryPending(uint64_t guid) const {
+    return entityController_ && entityController_->playerNameQueryPending(guid);
+}
+
+void GameHandler::onContactNameAnswered(uint64_t guid, bool found) {
+    if (socialHandler_) socialHandler_->contactNameAnswered(guid, found);
+}
+
+void GameHandler::onCalendarNameKnown(uint64_t guid) {
+    std::vector<CalendarSignal> said;
+    calendarNameArrived(calendarEventDetail_, guid, said);
+    // The last name in orders the list by the order kept.
+    if (!said.empty()) {
+        calendarSortInvites(calendarEventDetail_, calendarEventDetail_.inviteSortCriterion, false,
+                            calendarSortKeys(*this));
+    }
+    for (const auto& signal : said) fireAddonEvent(signal.event, signal.args);
+    // A name a calendar list asked for: known now, the list is said again
+    // through the event queue.
+    if (calendarListNamesAwaited_.erase(guid) != 0 && !lookupName(guid).empty())
+        queueAddonEvent("CALENDAR_UPDATE_EVENT_LIST");
+}
+
+bool GameHandler::wouldAutoUnshift() const {
+    auto me = getEntityManager().getEntity(getPlayerGuid());
+    const auto* unit = dynamic_cast<const Unit*>(me.get());
+    if (!unit || (unit->getUnitFlags() & 0x100000u) != 0) return false;
+    if (addons::storedCVarValue("autoUnshift", "1") == "0") return false;
+    if ((movementInfo.flags & 0x2000000u) != 0 && addons::storedCVarValue("autoDismountFlying", "0") == "0")
+        return false;
+    const auto* row = shapeshiftFormRow(getShapeshiftFormId());
+    return !row || (row->flags & 0x100u) == 0;
+}
+
+std::optional<uint32_t> GameHandler::displayModelFlags(uint32_t displayId) const {
+    auto* am = services_.assetManager;
+    if (!am || !am->isInitialized() || displayId == 0) return std::nullopt;
+    const auto displays = am->loadDBCOptional("CreatureDisplayInfo.dbc");
+    const auto models = am->loadDBCOptional("CreatureModelData.dbc");
+    if (!displays || !models) return std::nullopt;
+    const int32_t drow = displays->findRecordById(displayId);
+    if (drow < 0 || displays->getFieldCount() <= 1) return std::nullopt;
+    const int32_t mrow = models->findRecordById(displays->getUInt32(static_cast<uint32_t>(drow), 1));
+    if (mrow < 0 || models->getFieldCount() <= 1) return std::nullopt;
+    return models->getUInt32(static_cast<uint32_t>(mrow), 1);
+}
+
+std::optional<GameHandler::ShownBody> GameHandler::ownEquipmentDisplay(uint32_t displayId) const {
+    auto* am = services_.assetManager;
+    const auto* layout = pipeline::getActiveDBCLayout() ? pipeline::getActiveDBCLayout()->getLayout("CreatureDisplayInfoExtra")
+                                                        : nullptr;
+    if (displayId == 0 || !am || !am->isInitialized() || !layout) return std::nullopt;
+    const uint32_t flagsField = layout->tryField("Flags");
+    const auto displays = am->loadDBCOptional("CreatureDisplayInfo.dbc");
+    const auto extras = am->loadDBCOptional("CreatureDisplayInfoExtra.dbc");
+    if (flagsField == 0xFFFFFFFFu || !displays || !extras || displays->getFieldCount() <= 3 ||
+        extras->getFieldCount() <= flagsField)
+        return std::nullopt;
+    const int32_t drow = displays->findRecordById(displayId);
+    if (drow < 0) return std::nullopt;
+    const int32_t erow = extras->findRecordById(displays->getUInt32(static_cast<uint32_t>(drow), 3));
+    if (erow < 0) return std::nullopt;
+    const auto row = static_cast<uint32_t>(erow);
+    if (!wearsOwnEquipment(displayModelFlags(displayId).value_or(0), true, extras->getUInt32(row, flagsField)))
+        return std::nullopt;
+    return ShownBody{.displayId = displayId,
+                     .race = static_cast<uint8_t>(extras->getUInt32(row, (*layout)["RaceID"])),
+                     .sex = static_cast<uint8_t>(extras->getUInt32(row, (*layout)["SexID"]))};
+}
+
+std::optional<GameHandler::ShownBody> GameHandler::getShownBody(uint64_t guid) const {
+    const auto unit = getEntityManager().getEntity(guid);
+    if (!unit || unit->getType() != ObjectType::PLAYER) return std::nullopt;
+    const auto field = [&](UF f) {
+        const uint16_t i = fieldIndex(f);
+        return i != 0xFFFF ? unit->getField(i) : 0u;
+    };
+    const uint32_t display = field(UF::UNIT_FIELD_DISPLAYID);
+    const uint32_t native = field(UF::UNIT_FIELD_NATIVEDISPLAYID);
+    if (display == 0 || native == 0 || display == native) return std::nullopt;
+    return ownEquipmentDisplay(display);
+}
+
+Character GameHandler::getShownCharacter(const Character& character) const {
+    Character shown = character;
+    if (const auto body = getShownBody(playerGuid)) {
+        shown.race = static_cast<Race>(body->race);
+        shown.gender = body->sex == 1 ? Gender::FEMALE : Gender::MALE;
+        shown.useFemaleModel = body->sex == 1;
+    }
+    return shown;
+}
+
+bool GameHandler::mayMountAsShown() const {
+    MountShownInput in;
+    const uint8_t form = getShapeshiftFormId();
+    in.inForm = inShapeshiftForm(form, shapeshiftFormRow(form));
+    const auto me = getEntityManager().getEntity(playerGuid);
+    if (me && !in.inForm) {
+        const auto field = [&](UF f) {
+            const uint16_t i = fieldIndex(f);
+            return i != 0xFFFF ? me->getField(i) : 0u;
+        };
+        const uint32_t display = field(UF::UNIT_FIELD_DISPLAYID);
+        in.nativeShown = display == field(UF::UNIT_FIELD_NATIVEDISPLAYID);
+        auto* am = services_.assetManager;
+        if (!in.nativeShown && am && am->isInitialized()) {
+            // CreatureDisplayInfo ExtendedDisplayInfoID (+0xc) to its extra
+            // row, whose race (+4) is a ChrRaces row.
+            const auto displays = am->loadDBCOptional("CreatureDisplayInfo.dbc");
+            const auto extras = am->loadDBCOptional("CreatureDisplayInfoExtra.dbc");
+            const auto races = am->loadDBCOptional("ChrRaces.dbc");
+            const int32_t drow = displays ? displays->findRecordById(display) : -1;
+            if (drow >= 0 && extras && displays->getFieldCount() > 3) {
+                const int32_t erow = extras->findRecordById(displays->getUInt32(static_cast<uint32_t>(drow), 3));
+                if (erow >= 0) {
+                    in.hasExtra = true;
+                    in.modelFlags = displayModelFlags(display).value_or(0);
+                    const int32_t rrow = races && extras->getFieldCount() > 1
+                                             ? races->findRecordById(extras->getUInt32(static_cast<uint32_t>(erow), 1))
+                                             : -1;
+                    if (rrow >= 0 && races->getFieldCount() > 1)
+                        in.raceFlags = races->getUInt32(static_cast<uint32_t>(rrow), 1);
+                }
+            }
+        }
+    }
+    return game::mayMountAsShown(in);
+}
+
+void GameHandler::leaveFormForMount() {
+    const uint8_t form = getShapeshiftFormId();
+    if (inShapeshiftForm(form, shapeshiftFormRow(form))) leaveShapeshiftForm();
+    const auto me = getEntityManager().getEntity(playerGuid);
+    if (!me) return;
+    const uint16_t displayField = fieldIndex(UF::UNIT_FIELD_DISPLAYID);
+    const uint16_t nativeField = fieldIndex(UF::UNIT_FIELD_NATIVEDISPLAYID);
+    if (displayField == 0xFFFF || nativeField == 0xFFFF || me->getField(displayField) == me->getField(nativeField))
+        return;
+    loadSpellNameCache();
+    std::vector<uint32_t> cancel;
+    for (const auto& aura : getPlayerAuras()) {
+        if ((aura.flags & 0x10) == 0 || aura.spellId == 0) continue;
+        const auto it = spellNameCache_.find(aura.spellId);
+        if (it == spellNameCache_.end()) continue;
+        bool hit = false;
+        for (int k = 0; k < 3 && !hit; ++k) {
+            if (it->second.effectAuraIds[k] != kAuraModShapeshift) continue;
+            const auto* row = shapeshiftFormRow(static_cast<uint8_t>(it->second.effectMiscValues[k]));
+            if (!row) continue;
+            for (uint32_t display : row->displays) {
+                if (display == 0) continue;
+                const auto flags = displayModelFlags(display);
+                if (flags && (*flags & kModelFlagMountable) == 0) {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if (hit) cancel.push_back(aura.spellId);
+    }
+    for (uint32_t spellId : cancel) cancelAura(spellId);
+}
+
+void GameHandler::unshiftForMountSpell(uint32_t spellId) {
+    if (spellId == 0 || !spellAppliesAura(spellId, 78)) return;
+    if (!mayMountAsShown() && wouldAutoUnshift()) leaveFormForMount();
+}
+
+void GameHandler::leaveShapeshiftForm() {
+    if (getShapeshiftFormId() == 0) return;
+    std::vector<uint32_t> spells;
+    for (const auto& aura : getPlayerAuras()) {
+        if ((aura.flags & 0x10) != 0) spells.push_back(aura.spellId);
+    }
+    // The form is read again for each: the first cancel leaves it.
+    for (uint32_t spellId : spells) {
+        const uint8_t form = getShapeshiftFormId();
+        if (form != 0 && spellShapeshiftsInto(spellId, form)) cancelAura(spellId);
+    }
+}
 
 } // namespace game
 } // namespace wowee

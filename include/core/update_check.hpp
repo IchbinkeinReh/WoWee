@@ -12,9 +12,12 @@
 /// party made on the player's connection.
 
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
+
+#include "core/https_get.hpp"
 
 namespace wowee::core {
 
@@ -49,12 +52,50 @@ private:
     std::atomic<bool> finished_{false};
 };
 
-/// Compare two `vX.Y.Z` tags, ignoring anything git describe appended.
+/// Compare two `vX.Y.Z` tags, ignoring anything git describe appended - or
+/// two `build-N-<hash>` tags (the fork's releases and its dev builds) by N.
+/// A mixed pair compares as vX.Y.Z, where build-N reads as 0.0.0.
 ///
 /// Exposed for the tests: the ordering is the whole of the decision, and a
 /// wrong answer either nags somebody who is current or silences the notice
 /// for somebody who is not.
 /// @return true when `candidate` is newer than `current`.
 [[nodiscard]] bool isNewerVersion(const std::string& candidate, const std::string& current);
+
+/// Whether a `build-M-<hash>` release can only be judged against this build
+/// by its commit: this build has commits on top of its own tag
+/// (`build-N-<hash>-K-g<commit>`), so M > N says nothing - the release may be
+/// of a commit this build already holds. Then the update check asks GitHub
+/// how the two commits stand and offers the release only when it is ahead.
+[[nodiscard]] bool needsCommitCompare(const std::string& candidate, const std::string& current);
+
+/// The answer of GitHub's compare (`/compare/<ours>...<theirs>`): only
+/// "ahead" - the release holds every commit of this build and more - is
+/// newer. "identical", "behind", "diverged" and anything unread are not:
+/// nothing is offered that is not shown to be newer.
+[[nodiscard]] bool compareSaysNewer(const std::string& status);
+
+/// The hash of a `build-N-<hash>` tag, or empty.
+[[nodiscard]] std::string buildTagCommit(const std::string& tag);
+
+/// One GET of api.github.com by path. The check hands httpsGet in; the tests
+/// hand in GitHub's answers.
+using GitHubGet = std::function<HttpsResponse(const std::string& path)>;
+
+/// What the check made of GitHub's answers.
+struct UpdateVerdict {
+    bool newer = false;      ///< offer `tag`
+    std::string tag;         ///< the latest release's tag, or empty
+    std::string url;         ///< its page
+    std::string compared;    ///< the compare path asked, empty when none was
+    std::string status;      ///< the compare's "status", empty when unread
+};
+
+/// The whole decision: the latest release (`/releases/latest`), and for a
+/// build past its tag GitHub's compare of this build's commit with the
+/// release's. A release of this very commit, one shown identical, behind or
+/// diverged, and any answer not read are never offered.
+[[nodiscard]] UpdateVerdict decideUpdate(const std::string& ourVersion, const std::string& ourCommit,
+                                         const GitHubGet& get);
 
 }  // namespace wowee::core

@@ -90,8 +90,12 @@ bool MacroEvaluator::evalCondition(const std::string& raw, uint64_t& tgt) const 
     if (c == "dead")     return gameState_.entityIsDead(eff);
     if (c == "nodead")   return !gameState_.entityIsDead(eff);
 
-    if (c == "harm" || c == "nohelp") return gameState_.entityIsHostile(eff);
-    if (c == "help" || c == "noharm") return !gameState_.entityIsHostile(eff);
+    // The player may attack it, may help it. A unit can be neither - "no" is
+    // the one negated.
+    if (c == "harm")   return gameState_.entityMayAttack(eff);
+    if (c == "noharm") return !gameState_.entityMayAttack(eff);
+    if (c == "help")   return gameState_.entityMayAssist(eff);
+    if (c == "nohelp") return !gameState_.entityMayAssist(eff);
 
     // --- Mounted / swimming / flying ---
     if (c == "mounted")   return gameState_.isMounted();

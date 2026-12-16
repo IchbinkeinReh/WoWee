@@ -1,5 +1,6 @@
 #include "pipeline/wmo_loader.hpp"
 #include "core/logger.hpp"
+#include <cstddef>
 #include <cstring>
 #include <glm/gtc/quaternion.hpp>
 
@@ -22,6 +23,8 @@ constexpr uint32_t MODS = 0x4D4F4453;  // Doodad sets
 constexpr uint32_t MOPV = 0x4D4F5056;  // Portal vertices
 constexpr uint32_t MOPT = 0x4D4F5054;  // Portal info
 constexpr uint32_t MOPR = 0x4D4F5052;  // Portal references
+constexpr uint32_t MFOG = 0x4D464F47;  // Fog
+constexpr uint32_t MCVP = 0x4D435650;  // Convex volume planes (a transport's hold)
 
 // WMO group chunk identifiers
 constexpr uint32_t MOGP = 0x4D4F4750;  // Group header
@@ -31,6 +34,92 @@ constexpr uint32_t MOCV = 0x4D4F4356;  // Vertex colors
 constexpr uint32_t MONR = 0x4D4F4E52;  // Normals
 constexpr uint32_t MOTV = 0x4D4F5456;  // Texture coords
 constexpr uint32_t MLIQ = 0x4D4C4951;  // Liquid
+constexpr uint32_t MODR = 0x4D4F4452;  // Doodad references
+constexpr uint32_t MOVT = 0x4D4F5654;  // Vertices
+constexpr uint32_t MOPY = 0x4D4F5059;  // Triangle material info
+
+// SMOMaterial (MOMT entry, 64 bytes).
+struct MomtEntryDisk {
+    uint32_t flags;
+    uint32_t shader;
+    uint32_t blendMode;
+    uint32_t texture1;          // MOTX offset
+    uint32_t sidnColor;         // emissive
+    uint32_t frameSidnColor;    // not read
+    uint32_t texture2;          // MOTX offset
+    uint32_t diffColor;
+    uint32_t groundType;        // TerrainType id
+    uint32_t texture3;          // MOTX offset
+    uint32_t color2;
+    uint32_t flags2;            // not read
+    uint32_t runtimeData[4];    // not read
+};
+static_assert(sizeof(MomtEntryDisk) == 64,
+              "MomtEntryDisk is read straight from the file: 64 bytes, no padding");
+
+// SMODoodadSet (MODS entry, 32 bytes).
+struct ModsEntryDisk {
+    char name[20];
+    uint32_t startIndex;        // first doodad in MODD
+    uint32_t count;
+    uint32_t padding;
+};
+static_assert(sizeof(ModsEntryDisk) == 32,
+              "ModsEntryDisk is read straight from the file: 32 bytes, no padding");
+
+// MOGP header (68 bytes), ahead of the group's sub-chunks.
+struct MogpHeaderDisk {
+    uint32_t groupName;             // MOGN offset - not read
+    uint32_t descriptiveGroupName;  // MOGN offset - not read
+    uint32_t flags;
+    float boundingBoxMin[3];
+    float boundingBoxMax[3];
+    uint16_t portalStart;
+    uint16_t portalCount;
+    uint16_t transBatchCount;
+    uint16_t intBatchCount;
+    uint16_t extBatchCount;         // not read
+    uint16_t padding;
+    uint8_t fogIndices[4];          // 4 x uint8, NOT 4 x uint32
+    uint32_t liquidType;
+    int32_t areaGroupId;            // WMOAreaTable's WMOGroupID (the client's group +0x180)
+    uint32_t flags2;                // not read
+    uint32_t unused;
+};
+static_assert(sizeof(MogpHeaderDisk) == 68,
+              "MogpHeaderDisk is read straight from the file: 68 bytes, no padding");
+static_assert(offsetof(MogpHeaderDisk, flags) == 8 &&
+              offsetof(MogpHeaderDisk, fogIndices) == 48 &&
+              offsetof(MogpHeaderDisk, areaGroupId) == 56,
+              "MogpHeaderDisk fields must sit where the client reads them");
+
+// SMOBatch (MOBA entry, 24 bytes).
+struct MobaEntryDisk {
+    int16_t boundingBox[6];     // not read
+    uint32_t startIndex;
+    uint16_t count;
+    uint16_t minIndex;
+    uint16_t maxIndex;
+    uint8_t flags;
+    uint8_t materialId;
+};
+static_assert(sizeof(MobaEntryDisk) == 24,
+              "MobaEntryDisk is read straight from the file: 24 bytes, no padding");
+
+// MLIQ header (30 bytes, unaligned fields - hence packed), then per-vertex
+// data and per-tile flags.
+#pragma pack(push, 1)
+struct MliqHeaderDisk {
+    uint32_t xVerts;
+    uint32_t yVerts;
+    uint32_t xTiles;
+    uint32_t yTiles;
+    float basePosition[3];
+    uint16_t materialId;
+};
+#pragma pack(pop)
+static_assert(sizeof(MliqHeaderDisk) == 30,
+              "MliqHeaderDisk is read straight from the file: 30 bytes, no padding");
 
 // Read utilities
 template<typename T>
@@ -120,7 +209,7 @@ WMOModel WMOLoader::load(const std::vector<uint8_t>& wmoData) {
                 model.ambientColor.r = ((ambColor >> 16) & 0xFF) / 255.0f;
                 model.ambientColor.g = ((ambColor >>  8) & 0xFF) / 255.0f;
                 model.ambientColor.b = ((ambColor >>  0) & 0xFF) / 255.0f;
-                [[maybe_unused]] uint32_t wmoID = read<uint32_t>(wmoData, offset);
+                model.wmoId = read<uint32_t>(wmoData, offset);  // WMOAreaTable's WMOID
 
                 model.boundingBoxMin.x = read<float>(wmoData, offset);
                 model.boundingBoxMin.y = read<float>(wmoData, offset);
@@ -130,8 +219,10 @@ WMOModel WMOLoader::load(const std::vector<uint8_t>& wmoData) {
                 model.boundingBoxMax.y = read<float>(wmoData, offset);
                 model.boundingBoxMax.z = read<float>(wmoData, offset);
 
-                // flags and numLod (uint16 each) - skip for now
-                offset += 4;
+                // flags and numLod (uint16 each). Flag 0x2 adds the ambient to
+                // the floor colour a unit is lit by.
+                model.flags = read<uint16_t>(wmoData, offset);
+                offset += 2;
 
                 core::Logger::getInstance().debug("WMO header: nTextures=", model.nTextures, " nGroups=", model.nGroups);
                 break;
@@ -166,34 +257,22 @@ WMOModel WMOLoader::load(const std::vector<uint8_t>& wmoData) {
             }
 
             case MOMT: {
-                // Materials - dump raw fields to find correct layout
-                uint32_t nMaterials = chunkSize / 64;  // Each material is 64 bytes
+                // Materials, SMOMaterial (wowdev.wiki): see MomtEntryDisk
+                uint32_t nMaterials = chunkSize / sizeof(MomtEntryDisk);
                 for (uint32_t i = 0; i < nMaterials; i++) {
-                    // Read all 16 uint32 fields (64 bytes)
-                    uint32_t fields[16];
-                    for (uint32_t& field : fields) {
-                        field = read<uint32_t>(wmoData, offset);
-                    }
+                    const auto entry = read<MomtEntryDisk>(wmoData, offset);
 
-                    // SMOMaterial layout (wowdev.wiki):
-                    // 0: flags, 1: shader, 2: blendMode
-                    // 3: texture_1 (MOTX offset)
-                    // 4: sidnColor (emissive), 5: frameSidnColor
-                    // 6: texture_2 (MOTX offset)
-                    // 7: diffColor, 8: ground_type
-                    // 9: texture_3 (MOTX offset)
-                    // 10: color_2, 11: flags2
-                    // 12-15: runtime
                     WMOMaterial mat;
-                    mat.flags = fields[0];
-                    mat.shader = fields[1];
-                    mat.blendMode = fields[2];
-                    mat.texture1 = fields[3];
-                    mat.color1 = fields[4];
-                    mat.texture2 = fields[6];  // Skip frameSidnColor at [5]
-                    mat.color2 = fields[7];
-                    mat.texture3 = fields[9];  // Skip ground_type at [8]
-                    mat.color3 = fields[10];
+                    mat.flags = entry.flags;
+                    mat.shader = entry.shader;
+                    mat.blendMode = entry.blendMode;
+                    mat.texture1 = entry.texture1;
+                    mat.color1 = entry.sidnColor;
+                    mat.texture2 = entry.texture2;
+                    mat.color2 = entry.diffColor;
+                    mat.texture3 = entry.texture3;
+                    mat.color3 = entry.color2;
+                    mat.groundType = entry.groundType;
 
                     model.materials.push_back(mat);
                 }
@@ -238,32 +317,37 @@ WMOModel WMOLoader::load(const std::vector<uint8_t>& wmoData) {
             }
 
             case MOLT: {
-                // Lights
-                uint32_t nLights = chunkSize / 48;  // Approximate size
-                for (uint32_t i = 0; i < nLights && offset < chunkEnd; i++) {
+                // Lights, 0x30 bytes each: type and attenuation switch as
+                // bytes, the colour as a BGRA CImVector, the position, the
+                // intensity, four floats (a spot's rotation), and the
+                // attenuation's start and end. This used to be read as 0x40
+                // bytes - a 32-bit type and a float colour - which ran every
+                // record into the next; nothing used the result then.
+                const uint32_t nLights = chunkSize / 48;
+                for (uint32_t i = 0; i < nLights && offset + 48 <= chunkEnd; i++) {
                     WMOLight light;
-                    light.type = read<uint32_t>(wmoData, offset);
+                    light.type = read<uint8_t>(wmoData, offset);
                     light.useAttenuation = read<uint8_t>(wmoData, offset);
                     light.pad[0] = read<uint8_t>(wmoData, offset);
                     light.pad[1] = read<uint8_t>(wmoData, offset);
-                    light.pad[2] = read<uint8_t>(wmoData, offset);
+                    light.pad[2] = 0;
 
-                    light.color.r = read<float>(wmoData, offset);
-                    light.color.g = read<float>(wmoData, offset);
-                    light.color.b = read<float>(wmoData, offset);
-                    light.color.a = read<float>(wmoData, offset);
+                    const uint8_t b = read<uint8_t>(wmoData, offset);
+                    const uint8_t g = read<uint8_t>(wmoData, offset);
+                    const uint8_t r = read<uint8_t>(wmoData, offset);
+                    const uint8_t a = read<uint8_t>(wmoData, offset);
+                    light.color = glm::vec4(r, g, b, a) / 255.0f;
 
                     light.position.x = read<float>(wmoData, offset);
                     light.position.y = read<float>(wmoData, offset);
                     light.position.z = read<float>(wmoData, offset);
 
                     light.intensity = read<float>(wmoData, offset);
-                    light.attenuationStart = read<float>(wmoData, offset);
-                    light.attenuationEnd = read<float>(wmoData, offset);
-
                     for (float& value : light.unknown) {
                         value = read<float>(wmoData, offset);
                     }
+                    light.attenuationStart = read<float>(wmoData, offset);
+                    light.attenuationEnd = read<float>(wmoData, offset);
 
                     model.lights.push_back(light);
                 }
@@ -324,17 +408,17 @@ WMOModel WMOLoader::load(const std::vector<uint8_t>& wmoData) {
 
             case MODS: {
                 // Doodad sets: 20-byte name + 3×uint32 = 32 bytes each.
-                // Use bounds check before memcpy to avoid OOB on truncated files
-                // (the raw memcpy bypassed the safe read<T> template).
-                uint32_t nSets = chunkSize / 32;
+                // Through the bounds-checked read<T>: the chunk lies inside
+                // the file, so every whole entry does too.
+                uint32_t nSets = chunkSize / sizeof(ModsEntryDisk);
                 for (uint32_t i = 0; i < nSets; i++) {
+                    const auto entry = read<ModsEntryDisk>(wmoData, offset);
                     WMODoodadSet set;
-                    if (offset + 20 > wmoData.size()) break;
-                    std::memcpy(set.name, &wmoData[offset], 20);
-                    offset += 20;
-                    set.startIndex = read<uint32_t>(wmoData, offset);
-                    set.count = read<uint32_t>(wmoData, offset);
-                    set.padding = read<uint32_t>(wmoData, offset);
+                    static_assert(sizeof(set.name) == sizeof(entry.name), "MODS names are 20 bytes");
+                    std::memcpy(set.name, entry.name, sizeof(set.name));
+                    set.startIndex = entry.startIndex;
+                    set.count = entry.count;
+                    set.padding = entry.padding;
 
                     model.doodadSets.push_back(set);
                 }
@@ -362,12 +446,10 @@ WMOModel WMOLoader::load(const std::vector<uint8_t>& wmoData) {
                     WMOPortal portal;
                     portal.startVertex = read<uint16_t>(wmoData, offset);
                     portal.vertexCount = read<uint16_t>(wmoData, offset);
-                    portal.planeIndex = read<uint16_t>(wmoData, offset);
-                    portal.padding = read<uint16_t>(wmoData, offset);
-
-                    // Skip additional data (12 bytes)
-                    offset += 12;
-
+                    portal.normal.x = read<float>(wmoData, offset);
+                    portal.normal.y = read<float>(wmoData, offset);
+                    portal.normal.z = read<float>(wmoData, offset);
+                    portal.distance = read<float>(wmoData, offset);
                     model.portals.push_back(portal);
                 }
                 core::Logger::getInstance().debug("WMO portals: ", model.portals.size());
@@ -386,6 +468,51 @@ WMOModel WMOLoader::load(const std::vector<uint8_t>& wmoData) {
                     model.portalRefs.push_back(ref);
                 }
                 core::Logger::getInstance().debug("WMO portal refs: ", model.portalRefs.size());
+                break;
+            }
+
+            case MFOG: {
+                // Fog spheres, 48 bytes each. Colours are BGRA, red in the
+                // third byte.
+                const auto bgra = [](uint32_t c) {
+                    return glm::vec4(static_cast<float>((c >> 16) & 0xFF) / 255.0f,
+                                     static_cast<float>((c >> 8) & 0xFF) / 255.0f,
+                                     static_cast<float>(c & 0xFF) / 255.0f,
+                                     static_cast<float>((c >> 24) & 0xFF) / 255.0f);
+                };
+                const uint32_t nFogs = chunkSize / 48;
+                for (uint32_t i = 0; i < nFogs; i++) {
+                    WMOFog fog;
+                    fog.flags = read<uint32_t>(wmoData, offset);
+                    fog.position.x = read<float>(wmoData, offset);
+                    fog.position.y = read<float>(wmoData, offset);
+                    fog.position.z = read<float>(wmoData, offset);
+                    fog.smallRadius = read<float>(wmoData, offset);
+                    fog.largeRadius = read<float>(wmoData, offset);
+                    fog.endDist = read<float>(wmoData, offset);
+                    fog.startFactor = read<float>(wmoData, offset);
+                    fog.color1 = bgra(read<uint32_t>(wmoData, offset));
+                    fog.endDist2 = read<float>(wmoData, offset);
+                    fog.startFactor2 = read<float>(wmoData, offset);
+                    fog.color2 = bgra(read<uint32_t>(wmoData, offset));
+                    model.fogs.push_back(fog);
+                }
+                break;
+            }
+
+            case MCVP: {
+                // The convex volume a transport holds its passengers in:
+                // C4Plane - normal, then distance - 16 bytes.
+                const uint32_t nPlanes = chunkSize / 16;
+                model.convexVolumePlanes.reserve(nPlanes);
+                for (uint32_t i = 0; i < nPlanes; i++) {
+                    glm::vec4 plane;
+                    plane.x = read<float>(wmoData, offset);
+                    plane.y = read<float>(wmoData, offset);
+                    plane.z = read<float>(wmoData, offset);
+                    plane.w = read<float>(wmoData, offset);
+                    model.convexVolumePlanes.push_back(plane);
+                }
                 break;
             }
 
@@ -447,41 +574,36 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
         else if (chunkId == MOGP) {
             // Group header - parse sub-chunks
             // MOGP header is 68 bytes, followed by sub-chunks
-            if (chunkSize < 68) {
+            if (chunkSize < sizeof(MogpHeaderDisk)) {
                 offset = chunkEnd;
                 continue;
             }
 
             // Read MOGP header
-            // MOGP starts with groupName(4) + descriptiveName(4) offsets into MOGN,
-            // followed by flags at offset +8.
             uint32_t mogpOffset = offset;
-            mogpOffset += 4; // skip groupName offset
-            mogpOffset += 4; // skip descriptiveGroupName offset
-            group.flags = read<uint32_t>(groupData, mogpOffset);
+            const auto mogp = read<MogpHeaderDisk>(groupData, mogpOffset);
+            group.flags = mogp.flags;
             bool isInterior = (group.flags & 0x2000) != 0;
             core::Logger::getInstance().debug("  Group flags: 0x", std::hex, group.flags, std::dec,
                                               (isInterior ? " (INTERIOR)" : " (exterior)"));
-            group.boundingBoxMin.x = read<float>(groupData, mogpOffset);
-            group.boundingBoxMin.y = read<float>(groupData, mogpOffset);
-            group.boundingBoxMin.z = read<float>(groupData, mogpOffset);
-            group.boundingBoxMax.x = read<float>(groupData, mogpOffset);
-            group.boundingBoxMax.y = read<float>(groupData, mogpOffset);
-            group.boundingBoxMax.z = read<float>(groupData, mogpOffset);
-            group.portalStart = read<uint16_t>(groupData, mogpOffset);
-            group.portalCount = read<uint16_t>(groupData, mogpOffset);
-            mogpOffset += 8; // transBatchCount, intBatchCount, extBatchCount, padding
+            group.boundingBoxMin = glm::vec3(mogp.boundingBoxMin[0], mogp.boundingBoxMin[1], mogp.boundingBoxMin[2]);
+            group.boundingBoxMax = glm::vec3(mogp.boundingBoxMax[0], mogp.boundingBoxMax[1], mogp.boundingBoxMax[2]);
+            group.portalStart = mogp.portalStart;
+            group.portalCount = mogp.portalCount;
+            group.transBatchCount = mogp.transBatchCount;
+            group.intBatchCount = mogp.intBatchCount;
             // fogIndices: 4 × uint8 (4 bytes total, NOT 4 × uint32)
-            group.fogIndices[0] = read<uint8_t>(groupData, mogpOffset);
-            group.fogIndices[1] = read<uint8_t>(groupData, mogpOffset);
-            group.fogIndices[2] = read<uint8_t>(groupData, mogpOffset);
-            group.fogIndices[3] = read<uint8_t>(groupData, mogpOffset);
-            group.liquidType = read<uint32_t>(groupData, mogpOffset);
-            // Skip to end of 68-byte header
-            mogpOffset = offset + 68;
+            for (int i = 0; i < 4; i++) group.fogIndices[i] = mogp.fogIndices[i];
+            group.liquidType = mogp.liquidType;
+            // WMOAreaTable's WMOGroupID (the client's group +0x180).
+            group.areaGroupId = mogp.areaGroupId;
+            // The sub-chunks follow the 68-byte header
+            mogpOffset = offset + static_cast<uint32_t>(sizeof(MogpHeaderDisk));
 
             // Parse sub-chunks within MOGP
             int groupLogCount = 0;
+            int motvSeen = 0;
+            int mocvSeen = 0;
             while (mogpOffset + 8 < chunkEnd) {
                 uint32_t subChunkId = read<uint32_t>(groupData, mogpOffset);
                 uint32_t subChunkSize = read<uint32_t>(groupData, mogpOffset);
@@ -511,7 +633,7 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
                     groupLogCount++;
                 }
 
-                if (subChunkId == 0x4D4F5654) { // MOVT - Vertices
+                if (subChunkId == MOVT) { // Vertices
                     uint32_t vertexCount = subChunkSize / 12; // 3 floats per vertex
                     for (uint32_t i = 0; i < vertexCount; i++) {
                         WMOVertex vertex;
@@ -531,14 +653,15 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
                         group.indices.push_back(read<uint16_t>(groupData, mogpOffset));
                     }
                 }
-                else if (subChunkId == 0x4D4F5059) { // MOPY - Triangle material info
+                else if (subChunkId == MOPY) { // Triangle material info
                     // 2 bytes per triangle: flags (uint8) + materialId (uint8)
                     // flag 0x04 = detail/decorative geometry (no collision)
                     uint32_t triCount = subChunkSize / 2;
                     group.triFlags.resize(triCount);
+                    group.triMaterials.resize(triCount);
                     for (uint32_t i = 0; i < triCount; i++) {
                         group.triFlags[i] = read<uint8_t>(groupData, mogpOffset);
-                        read<uint8_t>(groupData, mogpOffset); // materialId (skip)
+                        group.triMaterials[i] = read<uint8_t>(groupData, mogpOffset);
                     }
                 }
                 else if (subChunkId == MONR) { // Normals
@@ -555,12 +678,15 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
                     }
                 }
                 else if (subChunkId == MOTV) { // Texture coords
-                    // Update texture coords for existing vertices
+                    // The first MOTV is the UVs; a second one (MOGP 0x2000000)
+                    // is the second layer's, which used to overwrite them.
+                    const bool second = motvSeen++ > 0;
                     uint32_t texCoordCount = subChunkSize / 8;
                     core::Logger::getInstance().debug("  MOTV: ", texCoordCount, " tex coords for ", group.vertices.size(), " vertices");
                     for (uint32_t i = 0; i < texCoordCount && i < group.vertices.size(); i++) {
-                        group.vertices[i].texCoord.x = read<float>(groupData, mogpOffset);
-                        group.vertices[i].texCoord.y = read<float>(groupData, mogpOffset);
+                        glm::vec2& uv = second ? group.vertices[i].texCoord2 : group.vertices[i].texCoord;
+                        uv.x = read<float>(groupData, mogpOffset);
+                        uv.y = read<float>(groupData, mogpOffset);
                     }
                     if (texCoordCount > 0 && !group.vertices.empty()) {
                         core::Logger::getInstance().debug("    First UV: (", group.vertices[0].texCoord.x, ", ", group.vertices[0].texCoord.y, ")");
@@ -568,6 +694,9 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
                 }
                 else if (subChunkId == MOCV) { // Vertex colors
                     // Update vertex colors
+                    // The first MOCV is the colours; a second one (MOGP
+                    // 0x1000000) is MapObjComposite's blend.
+                    const bool second = mocvSeen++ > 0;
                     uint32_t colorCount = subChunkSize / 4;
                     core::Logger::getInstance().debug("  MOCV: ", colorCount, " vertex colors for ", group.vertices.size(), " vertices");
                     for (uint32_t i = 0; i < colorCount && i < group.vertices.size(); i++) {
@@ -575,32 +704,36 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
                         uint8_t g = read<uint8_t>(groupData, mogpOffset);
                         uint8_t r = read<uint8_t>(groupData, mogpOffset);
                         uint8_t a = read<uint8_t>(groupData, mogpOffset);
-                        group.vertices[i].color = glm::vec4(r/255.0f, g/255.0f, b/255.0f, a/255.0f);
+                        (second ? group.vertices[i].color2 : group.vertices[i].color) =
+                            glm::vec4(r/255.0f, g/255.0f, b/255.0f, a/255.0f);
                     }
                     if (colorCount > 0 && !group.vertices.empty()) {
                         const auto& c = group.vertices[0].color;
                         core::Logger::getInstance().debug("    First color: (", c.r, ", ", c.g, ", ", c.b, ", ", c.a, ")");
                     }
                 }
+                else if (subChunkId == MODR) { // Doodad references
+                    // The MODD entries this group owns. The client makes a
+                    // group's doodads from this list and lights them by the
+                    // group's interior or exterior flags.
+                    const uint32_t refCount = subChunkSize / 2;
+                    group.doodadRefs.reserve(refCount);
+                    for (uint32_t i = 0; i < refCount; i++) {
+                        group.doodadRefs.push_back(read<uint16_t>(groupData, mogpOffset));
+                    }
+                }
                 else if (subChunkId == MOBA) { // Batches
-                    // SMOBatch structure (24 bytes):
-                    // - 6 x int16 bounding box (12 bytes)
-                    // - uint32 startIndex (4 bytes)
-                    // - uint16 count (2 bytes)
-                    // - uint16 minIndex (2 bytes)
-                    // - uint16 maxIndex (2 bytes)
-                    // - uint8 flags (1 byte)
-                    // - uint8 material_id (1 byte)
-                    uint32_t batchCount = subChunkSize / 24;
+                    // SMOBatch structure (24 bytes): see MobaEntryDisk
+                    uint32_t batchCount = subChunkSize / sizeof(MobaEntryDisk);
                     for (uint32_t i = 0; i < batchCount; i++) {
+                        const auto entry = read<MobaEntryDisk>(groupData, mogpOffset);
                         WMOBatch batch;
-                        mogpOffset += 12; // Skip bounding box (6 x int16 = 12 bytes)
-                        batch.startIndex = read<uint32_t>(groupData, mogpOffset);
-                        batch.indexCount = read<uint16_t>(groupData, mogpOffset);
-                        batch.startVertex = read<uint16_t>(groupData, mogpOffset);
-                        batch.lastVertex = read<uint16_t>(groupData, mogpOffset);
-                        batch.flags = read<uint8_t>(groupData, mogpOffset);
-                        batch.materialId = read<uint8_t>(groupData, mogpOffset);
+                        batch.startIndex = entry.startIndex;
+                        batch.indexCount = entry.count;
+                        batch.startVertex = entry.minIndex;
+                        batch.lastVertex = entry.maxIndex;
+                        batch.flags = entry.flags;
+                        batch.materialId = entry.materialId;
                         group.batches.push_back(batch);
 
                         // Non-static so each group gets its own throttle window.
@@ -612,22 +745,25 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
                     }
                 }
                 else if (subChunkId == MLIQ) { // MLIQ - WMO liquid data
-                    // Basic WotLK layout:
-                    // uint32 xVerts, yVerts, xTiles, yTiles
-                    // float  baseX, baseY, baseZ
-                    // uint16 materialId
+                    // Basic WotLK layout: MliqHeaderDisk, then
                     // (optional pad/unknown bytes)
                     // followed by vertex/tile payload
                     uint32_t parseOffset = mogpOffset;
-                    if (parseOffset + 30 <= subChunkEnd) {
-                        group.liquid.xVerts = read<uint32_t>(groupData, parseOffset);
-                        group.liquid.yVerts = read<uint32_t>(groupData, parseOffset);
-                        group.liquid.xTiles = read<uint32_t>(groupData, parseOffset);
-                        group.liquid.yTiles = read<uint32_t>(groupData, parseOffset);
-                        group.liquid.basePosition.x = read<float>(groupData, parseOffset);
-                        group.liquid.basePosition.y = read<float>(groupData, parseOffset);
-                        group.liquid.basePosition.z = read<float>(groupData, parseOffset);
-                        group.liquid.materialId = read<uint16_t>(groupData, parseOffset);
+                    if (parseOffset + sizeof(MliqHeaderDisk) <= subChunkEnd) {
+                        const auto mliq = read<MliqHeaderDisk>(groupData, parseOffset);
+                        group.liquid.xVerts = mliq.xVerts;
+                        group.liquid.yVerts = mliq.yVerts;
+                        group.liquid.xTiles = mliq.xTiles;
+                        group.liquid.yTiles = mliq.yTiles;
+                        group.liquid.basePosition =
+                            glm::vec3(mliq.basePosition[0], mliq.basePosition[1], mliq.basePosition[2]);
+                        group.liquid.materialId = mliq.materialId;
+                        group.liquid.momtIndex = group.liquid.materialId;
+                        group.liquid.groupFlags = group.flags;
+                        group.liquid.liquidType =
+                            wmoGroupLiquidType(group.liquidType, group.flags, model.flags);
+                        group.liquid.groupInfoFlags =
+                            groupIndex < model.groupInfo.size() ? model.groupInfo[groupIndex].flags : 0u;
 
                         // Keep parser resilient across minor format variants:
                         // prefer explicit per-vertex floats, otherwise fall back to flat.
@@ -645,8 +781,9 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
                         const size_t VERTEX_STRIDE = 8; // bytes per vertex
                         if (vertexCount > 0 && bytesRemaining >= vertexCount * VERTEX_STRIDE) {
                             group.liquid.heights.resize(vertexCount);
+                            group.liquid.vertexInfo.resize(vertexCount);
                             for (size_t i = 0; i < vertexCount; i++) {
-                                parseOffset += 4; // skip flow/unknown data
+                                group.liquid.vertexInfo[i] = read<uint32_t>(groupData, parseOffset);
                                 group.liquid.heights[i] = read<float>(groupData, parseOffset);
                             }
                         } else if (vertexCount > 0 && bytesRemaining >= vertexCount * sizeof(float)) {
@@ -665,9 +802,10 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
                         } else if (tileCount > 0) {
                             group.liquid.flags.resize(tileCount, 0);
                         }
-
-                        if (group.liquid.materialId == 0) {
-                            group.liquid.materialId = static_cast<uint16_t>(group.liquidType);
+                        // A group naming no liquid of its own takes its tiles'.
+                        if (group.liquid.liquidType == 0) {
+                            group.liquid.liquidType =
+                                wmoLiquidTypeFromTiles(group.liquid.flags, group.flags);
                         }
                     }
                 }
@@ -679,14 +817,8 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
         offset = chunkEnd;
     }
 
-    // Create a default batch if none were loaded
-    if (group.batches.empty() && !group.indices.empty()) {
-        WMOBatch batch;
-        batch.startIndex = 0;
-        batch.indexCount = static_cast<uint16_t>(group.indices.size());
-        batch.materialId = 0;
-        group.batches.push_back(batch);
-    }
+    // A group draws its batches, so one without any is there to be walked
+    // against alone.
 
     core::Logger::getInstance().debug("WMO group ", groupIndex, " loaded: ",
                                       group.vertices.size(), " vertices, ",

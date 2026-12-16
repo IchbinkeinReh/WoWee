@@ -1,5 +1,5 @@
 // Combat commands: /cast, /castsequence, /use, /equip, /equipset,
-//                  /startattack, /stopattack, /stopcasting, /cancelqueuedspell
+//                  /startattack, /stopattack, /stopcasting
 // Moved from ChatPanel::sendChatMessage() if/else chain (Phase 3).
 #include "ui/chat/i_chat_command.hpp"
 #include "ui/chat/macro_evaluator.hpp"
@@ -22,54 +22,14 @@ inline void trimInPlace(std::string& s) {
     while (!s.empty() && s.back()  == ' ') s.pop_back();
 }
 
-// Try to parse a spell by name among known spells, optionally with a specific
-// rank.  Returns the best matching spell ID, or 0 if none found.
-uint32_t resolveSpellByName(game::GameHandler& gh, const std::string& spellArg, int requestedRank = -1) {
-    std::string spellName = spellArg;
-    // Parse optional "(Rank N)" suffix
-    {
-        auto rankPos = spellArg.find('(');
-        if (rankPos != std::string::npos) {
-            std::string rankStr = spellArg.substr(rankPos + 1);
-            auto closePos = rankStr.find(')');
-            if (closePos != std::string::npos) rankStr = rankStr.substr(0, closePos);
-            for (char& c : rankStr) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (rankStr.rfind("rank ", 0) == 0) {
-                try { requestedRank = std::stoi(rankStr.substr(5)); } catch (...) {}
-            }
-            spellName = spellArg.substr(0, rankPos);
-            while (!spellName.empty() && spellName.back() == ' ') spellName.pop_back();
-        }
-    }
-
-    std::string spellNameLower = spellName;
-    for (char& c : spellNameLower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-
-    uint32_t bestId = 0;
-    int bestRank = -1;
-    for (uint32_t sid : gh.getKnownSpells()) {
-        const std::string& sName = gh.getSpellName(sid);
-        if (sName.empty()) continue;
-        std::string sLow = sName;
-        for (char& c : sLow) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (sLow != spellNameLower) continue;
-
-        int sRank = 0;
-        const std::string& rk = gh.getSpellRank(sid);
-        if (!rk.empty()) {
-            std::string rLow = rk;
-            for (char& c : rLow) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (rLow.rfind("rank ", 0) == 0) {
-                try { sRank = std::stoi(rLow.substr(5)); } catch (...) {}
-            }
-        }
-        if (requestedRank >= 0) {
-            if (sRank == requestedRank) return sid;
-        } else {
-            if (sRank > bestRank) { bestRank = sRank; bestId = sid; }
-        }
-    }
-    return bestId;
+// The spell a name stands for among the player's spells of the client's name
+// list: its highest rank by the number in the rank text whatever the client's
+// language, or one rank asked for as "Name(Rank N)" (GameHandler::spellByName).
+// 0 for none.
+uint32_t resolveSpellByName(game::GameHandler& gh, const std::string& spellArg) {
+    bool pet = false;
+    const uint32_t id = gh.spellByName(spellArg, &pet);
+    return pet ? 0 : id;
 }
 
 // Try to parse numeric spell ID (with optional '#' prefix). Returns 0 if not numeric.
@@ -102,8 +62,10 @@ public:
             trimInPlace(spellArg);
         }
 
-        // Strip leading '!' (force recast)
-        if (!spellArg.empty() && spellArg.front() == '!') spellArg.erase(spellArg.begin());
+        // "!Name" casts it whether it is on or not; a name on its own takes off
+        // one that is.
+        const bool outright = !spellArg.empty() && spellArg.front() == '!';
+        if (outright) spellArg.erase(spellArg.begin());
 
         // Numeric spell ID
         uint32_t numId = parseNumericSpellId(spellArg);
@@ -115,13 +77,22 @@ public:
             return {};
         }
 
-        // Name-based lookup
+        // Name-based lookup. A pet's spell goes to the pet.
+        bool ofPet = false;
+        if (const uint32_t petSpell = ctx.gameHandler.spellByName(spellArg, &ofPet); petSpell != 0 && ofPet) {
+            const uint64_t targetGuid = (castTargetOverride != static_cast<uint64_t>(-1))
+                ? castTargetOverride
+                : (ctx.gameHandler.hasTarget() ? ctx.gameHandler.getTargetGuid() : 0);
+            ctx.gameHandler.castPetSpellByName(petSpell, outright, targetGuid);
+            return {};
+        }
         uint32_t bestSpellId = resolveSpellByName(ctx.gameHandler, spellArg);
         if (bestSpellId) {
             uint64_t targetGuid = (castTargetOverride != static_cast<uint64_t>(-1))
                 ? castTargetOverride
                 : (ctx.gameHandler.hasTarget() ? ctx.gameHandler.getTargetGuid() : 0);
-            ctx.gameHandler.castSpell(bestSpellId, targetGuid);
+            if (outright) ctx.gameHandler.castSpell(bestSpellId, targetGuid);
+            else ctx.gameHandler.useSpell(bestSpellId, targetGuid);
         } else {
             // Build error message
             std::string spellName = spellArg;
@@ -231,7 +202,9 @@ public:
                 } else if (plow == "target") {
                     if (ctx.gameHandler.getTargetGuid() != seqState.lastTargetGuid) shouldReset = true;
                 } else if (plow == "combat") {
-                    if (ctx.gameHandler.isInCombat() != seqState.lastInCombat) shouldReset = true;
+                    // Leaving it, and not entering it (PLAYER_REGEN_ENABLED,
+                    // CastSequenceManager_OnEvent).
+                    if (seqState.lastInCombat && !ctx.gameHandler.isInCombat()) shouldReset = true;
                 }
                 if (slash == std::string::npos) break;
                 rpos = slash + 1;
@@ -248,7 +221,8 @@ public:
         // Cast the selected spell
         std::string ssLow = seqSpell;
         for (char& c : ssLow) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (!ssLow.empty() && ssLow.front() == '!') ssLow.erase(ssLow.begin());
+        const bool outright = !ssLow.empty() && ssLow.front() == '!';
+        if (outright) ssLow.erase(ssLow.begin());
 
         uint64_t seqTargetGuid = (seqTgtOver != static_cast<uint64_t>(-1) && seqTgtOver != 0)
             ? seqTgtOver : (ctx.gameHandler.hasTarget() ? ctx.gameHandler.getTargetGuid() : 0);
@@ -258,7 +232,8 @@ public:
             ctx.gameHandler.castSpell(numId, seqTargetGuid);
         } else {
             uint32_t best = resolveSpellByName(ctx.gameHandler, ssLow);
-            if (best) ctx.gameHandler.castSpell(best, seqTargetGuid);
+            if (best && outright) ctx.gameHandler.castSpell(best, seqTargetGuid);
+            else if (best) ctx.gameHandler.useSpell(best, seqTargetGuid);
         }
         return {};
     }
@@ -446,7 +421,7 @@ public:
             }
         }
         if (found) {
-            ctx.gameHandler.useEquipmentSet(found->setId);
+            ctx.gameHandler.useEquipmentSet(std::string(found->name), false);
         } else {
             sysSay("[System] No equipment set matching '" + setName + "'.");
         }
@@ -511,17 +486,6 @@ public:
     [[nodiscard]] std::string helpText() const override { return "Stop current cast"; }
 };
 
-// --- /cancelqueuedspell, /stopspellqueue ---
-class CancelQueuedSpellCommand : public IChatCommand {
-public:
-    ChatCommandResult execute(ChatCommandContext& ctx) override {
-        ctx.gameHandler.cancelQueuedSpell();
-        return {};
-    }
-    [[nodiscard]] std::vector<std::string> aliases() const override { return {"cancelqueuedspell", "stopspellqueue"}; }
-    [[nodiscard]] std::string helpText() const override { return "Cancel queued spell"; }
-};
-
 // --- Registration ---
 void registerCombatCommands(ChatCommandRegistry& reg) {
     reg.registerCommand(std::make_unique<CastCommand>());
@@ -532,7 +496,6 @@ void registerCombatCommands(ChatCommandRegistry& reg) {
     reg.registerCommand(std::make_unique<StartAttackCommand>());
     reg.registerCommand(std::make_unique<StopAttackCommand>());
     reg.registerCommand(std::make_unique<StopCastingCommand>());
-    reg.registerCommand(std::make_unique<CancelQueuedSpellCommand>());
 }
 
 } // namespace ui

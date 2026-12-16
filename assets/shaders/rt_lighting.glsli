@@ -1,84 +1,419 @@
-// Ray traced lighting as the surface shaders read it (RtLighting).
+// Ray traced lighting as the surface shaders take it (RtLighting,
+// docs/deferred_rt_design.md).
 //
-// The result was traced last frame, so a surface finds its texels by
-// projecting its world position with that frame's matrix, and trusts them only
-// where the distance stored there matches its own - anything else is a surface
-// that was hidden, off screen or somewhere else last frame. Where nothing
-// matches, every term falls back to what the shader computed without ray
-// tracing.
+// The terms are traced in the frame that shows them, from a G-buffer the
+// opaque surfaces write beside their colour. Such a surface - a pipeline built
+// for the G-buffer pass, kGbuffer - draws with the traced terms at their
+// neutral values (rtNeutral) and writes down how its colour depends on them
+// (rtWriteGbuffer, rt_gbuffer.glsli); the apply pass puts them in once the
+// trace has run. Its shader still computes everything else of the client's
+// colour itself, the probes' light included.
 //
-// The including shader must declare, at the end of its PerFrame block:
-//     mat4 rtViewProj;   // the frame the result was traced in
-//     vec4 rtCameraPos;  // its camera position
-//     vec4 rtParams;     // x = mode (0 off, 1 sun, 2 +AO, 3 +bounce)
+// What is drawn after the trace - the blended batches, a unit drawn
+// see-through - reads the frame's result where it stands (rtLightAt): the
+// texels of the half-resolution result whose distance is its own. Where none
+// is, it is drawn as without the tracing; a unit drawn see-through takes the
+// light of what stands right behind it instead (rtLightBehind).
+//
+// The bounced light comes from the probe volume (RtGiProbes, rt_gi.glsli),
+// which a surface reads at its own position and normal; outside the volume it
+// fades to the flat ambient.
+//
+// The point lights - torches, braziers, lamps (rt_point_lights.hpp) - come
+// the same way as the sun: their light unshadowed in uRtPointLight, the
+// fraction of it that arrives beside the sun's visibility, multiplied
+// together. The client lights nothing with them at runtime, so a surface
+// adds that light to its own (rtPointLight) only where there is a result -
+// except a building's own lights, which its interior has baked into its
+// colours already: there they only cast their shadows (rtPointLightOwn,
+// rtBakedShade).
+//
+// The including shader must declare, in its PerFrame block, view, projection,
+// viewPos and:
+//     vec4 rtParams;     // x = mode (0 off, 1 sun, 2 +AO, 3 +probe light),
+//                        // 0 too where this frame has no result
+// and after the shadow cascades at its end:
+//     vec4 giVolume[2];
+//     vec4 giVolumeMod[2];
+//     vec4 giSky;        // w = strength
+//     vec4 giGround;     // w = largest ratio
+//     vec4 giParams;     // x = on, y = debug view, z = chroma, w the least ratio
+//     vec4 rtTune;       // x shadow darkness, y point lights, z baked-lamp
+//                        // shadows; w 1 when these three blocks are set
+//     vec4 lightTune;    // x baked light, y traced sun shadows, z point
+//                        // lights' shadows, w traced occlusion
+//     vec4 rtTune2;      // x the probes' bounced light, y z inside, a baked
+//                        // colour where no point light reaches and the light
+//                        // where all of it shows (rtInteriorShade), w the
+//                        // most light the traced lights add (rtCapLight)
 
-layout(set = 0, binding = 3) uniform sampler2D uRtLight;  // r sun, g AO, a distance
-layout(set = 0, binding = 4) uniform sampler2D uRtGi;     // rgb incoming light
+#include "rt_gi.glsli"
+#include "rt_gbuffer.glsli"
+#include "rt_upsample.glsli"
+#include "rt_sun_shade.glsli"
+
+// A pipeline built for the G-buffer pass (PipelineBuilder::setGbufferOutputs).
+layout(constant_id = 0) const bool kGbuffer = false;
+
+layout(set = 0, binding = 3) uniform sampler2D uRtLight;     // r sun, g AO, b point lights' share, a distance
+layout(set = 0, binding = 4) uniform sampler2D uRtGiProbes;  // the probe atlas
+layout(set = 0, binding = 5) uniform sampler2D uRtPointLight;  // rgb the point lights unshadowed, a the baked ones' part
+
+// The G-buffer, written only by a kGbuffer pipeline (rtWriteGbuffer).
+layout(location = 1) out vec4 outRtGbuf0;
+layout(location = 2) out vec4 outRtGbuf1;
 
 struct RtLight {
     float weight;
     float sun;
     float ao;
-    vec3 gi;
+    vec3 point;       // the point lights' light here, shadowed, times weight
+    vec3 pointOwn;    // the same less the buildings' own (baked) lights
+    float bakedShade; // what those lights' shadows leave of a baked colour
+    float interiorShade;  // inside, what the room's own light leaves of it (rtInteriorShade)
 };
 
-// The result is traced at half resolution, so a surface's texel neighbours
-// can be other surfaces - most of all along an object's silhouette, where a
-// single filtered read would average the object with what is behind it, fail
-// the distance test and drop the pixel to the fallback: a bright rim. So the
+// How much of a baked colour a lamp's shadow takes, where the lamp alone
+// lights it fully. Not all of it: the bake holds the room's ambient and its
+// other lamps too, and it is a vertex colour - an average over a polygon
+// that may reach well past the shadow. The Debug Graphics settings can move
+// it (rtTune.z).
+// The Debug Graphics split (a WoWee-only view): right of the share of the
+// scene's width in rtParams.w (rtParams.z its reciprocal width), drawn as
+// without the tracing - no traced result, no probes' light.
+bool rtSplitOff() { return rtParams.w > 0.0 && gl_FragCoord.x * rtParams.z >= rtParams.w; }
+float rtMode() { return rtSplitOff() ? 0.0 : rtParams.x; }
+bool rtGiOff() { return giParams.x < 0.5 || rtSplitOff(); }
+
+const float RT_BAKED_SHADOW = 0.6;
+float rtBakedShadowStrength() { return rtTune.w > 0.5 ? rtTune.z : RT_BAKED_SHADOW; }
+float rtPointStrength() { return rtTune.w > 0.5 ? rtTune.y : 1.0; }
+
+// The baked light's strength - an interior's vertex colours, a doodad's MODD
+// colour, a unit's floor colour: 1 as the client has it, with or without
+// the ray tracing (the Debug Graphics settings, lightTune.x).
+float rtBakedLight() { return rtTune.w > 0.5 ? lightTune.x : 1.0; }
+
+// How much of each traced term shows, 1 as traced (the Debug Graphics
+// settings): the sun's shadows, the point lights' shadows, the occlusion
+// and the probes' bounced light.
+float rtSunShadowStrength() { return rtTune.w > 0.5 ? lightTune.y : 1.0; }
+float rtPointShadowStrength() { return rtTune.w > 0.5 ? lightTune.z : 1.0; }
+float rtAoStrength() { return rtTune.w > 0.5 ? lightTune.w : 1.0; }
+float rtBounceStrength() { return rtTune.w > 0.5 ? rtTune2.x : 1.0; }
+// Inside, what of a baked colour shows where no point light reaches, and the
+// light at which all of it does (rtInteriorShade); 1, the bake as painted,
+// without the settings.
+float rtInteriorBase() { return rtTune.w > 0.5 ? rtTune2.y : 1.0; }
+float rtInteriorFullAt() { return rtTune.w > 0.5 ? rtTune2.z : 1.0; }
+// The most light the traced lights may add (rtCapLight); 0, no limit.
+float rtMaxLight() { return rtTune.w > 0.5 ? rtTune2.w : 0.0; }
+
+// What WOWEE_GI_DEBUG shows instead of the surface, when it shows anything.
+vec3 rtGiDebugColour = vec3(0.0);
+bool rtGiDebugSet = false;
+
+// WOWEE_GI_DEBUG 5, 6 and 7 for what reads the result itself (the apply pass
+// shows them for the opaque surfaces): the traced sun's visibility (red where
+// there is no result of its own), the point lights' light as it is added, and
+// the traced occlusion.
+RtLight rtLightDebug(RtLight r) {
+    int debugView = int(giParams.y + 0.5);
+    if (debugView == 5) {
+        rtGiDebugSet = true;
+        rtGiDebugColour = r.weight > 0.0 ? vec3(r.sun) : vec3(1.0, 0.0, 0.0);
+    } else if (debugView == 6 || debugView == 14) {
+        // 14, the kind of each light: the trace tinted r.point already.
+        rtGiDebugSet = true;
+        rtGiDebugColour = r.point;
+    } else if (debugView == 7) {
+        rtGiDebugSet = true;
+        rtGiDebugColour = r.weight > 0.0 ? vec3(r.ao) : vec3(1.0, 0.0, 0.0);
+    }
+    return r;
+}
+
+// The traced terms with nothing traced in them, for a surface of the G-buffer
+// pass: weighed in fully, so every formula takes the traced shadow's strength
+// and shape, with the sun's visibility and the occlusion at 1 and no point
+// lights. The apply pass puts in what the trace found.
+RtLight rtNeutral() {
+    return RtLight(1.0, 1.0, 1.0, vec3(0.0), vec3(0.0), 1.0, 1.0);
+}
+
+// What the opaque surface of a G-buffer pipeline writes beside its colour
+// c0: how that colour depends on the traced terms (rt_gbuffer.glsli). A debug
+// view drawn instead of the surface is no surface of the tracing's.
+void rtWriteGbuffer(RtSurface s, vec3 c0) {
+    if (!kGbuffer) return;
+    if (rtGiDebugSet) s = rtSurfaceNone();
+    rtSurfacePack(s, c0, outRtGbuf0, outRtGbuf1);
+}
+
+// One texel of the result into the running sums, by weight w: the sun and
+// the occlusion; the point lights' light that arrives, and of it the baked
+// lights' (brightest channel's worth); and the baked lights' that does not.
+void rtGather(ivec2 q, vec4 l, float w, inout vec2 sunAo, inout vec4 point, inout float bakedDark) {
+    vec4 p = texelFetch(uRtPointLight, q, 0);
+    // Below 0 where the ground or a building stopped the light (rt_trace's
+    // rtHardShadowVis): no light through it at any shadow strength, and as
+    // a shadow no more than whole.
+    float vis = l.b;
+    point += p * (max(mix(1.0, vis, rtPointShadowStrength()), 0.0) * w);
+    bakedDark += rtBakedDarkness(p.a, clamp(vis, 0.0, 1.0)) * w;
+    sunAo += l.rg * w;
+}
+
+// The terms from the sums over wsum, weighed in by weight.
+RtLight rtLightFrom(float weight, float wsum, vec2 sunAo, vec4 point, float bakedDark) {
+    RtLight r = RtLight(weight, sunAo.x / wsum, sunAo.y / wsum, vec3(0.0), vec3(0.0), 1.0, 1.0);
+    r.point = point.rgb / wsum * (weight * rtPointStrength());
+    // The other lights' part: the whole less the baked lights' share of it.
+    float total = max(point.r, max(point.g, point.b));
+    r.pointOwn = r.point * (total > 1e-4 ? clamp(1.0 - point.a / total, 0.0, 1.0) : 1.0);
+    r.bakedShade = 1.0 - rtBakedShadowStrength() * weight * bakedDark / wsum;
+    r.interiorShade = rtInteriorShade(point.rgb / wsum, weight, rtInteriorBase(), rtInteriorFullAt());
+    // What is added, held to the most the settings allow; the room's shade
+    // above reads the light as traced.
+    r.point = rtCapLight(r.point, rtMaxLight());
+    r.pointOwn = rtCapLight(r.pointOwn, rtMaxLight());
+    return r;
+}
+
+// This frame's result where worldPos is on screen. The result is traced at
+// half resolution from the opaque surfaces, so a blended surface finds its
+// own texels only where it lies on one of them - a blended layer of a model,
+// a decal on a wall - and a texel's neighbours can be other surfaces: the
 // 3x3 texels around the nearest one are weighed individually, by how close
 // they are and whether their stored distance is this surface's, and only the
-// matching ones are blended.
+// matching ones are blended. Where none match, weight 0: as without the
+// tracing.
 RtLight rtLightAt(vec3 worldPos) {
-    RtLight r = RtLight(0.0, 1.0, 1.0, vec3(0.0));
-    if (rtParams.x < 0.5) return r;
-    vec4 clip = rtViewProj * vec4(worldPos, 1.0);
-    if (clip.w <= 0.0) return r;
+    RtLight r = RtLight(0.0, 1.0, 1.0, vec3(0.0), vec3(0.0), 1.0, 1.0);
+    if (rtMode() < 0.5) return r;
+    vec4 clip = projection * (view * vec4(worldPos, 1.0));
+    if (clip.w <= 0.0) return rtLightDebug(r);
     vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
-    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return r;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return rtLightDebug(r);
 
     ivec2 size = textureSize(uRtLight, 0);
     vec2 f = uv * vec2(size) - 0.5;
     ivec2 center = ivec2(floor(f + 0.5));
-    float expected = length(worldPos - rtCameraPos.xyz);
-    float tolerance = 0.03 * expected + 0.05;
-    bool wantGi = rtParams.x > 2.5;
+    float expected = length(worldPos - viewPos.xyz);
 
     float wsum = 0.0;
     float best = 0.0;
     vec2 sunAo = vec2(0.0);
-    vec3 gi = vec3(0.0);
+    vec4 point = vec4(0.0);
+    float bakedDark = 0.0;
+    // The 3x3 around it, and where none of those is its own, the ring
+    // beyond (rt_upsample.glsli): along an edge the texels take the surface
+    // in front and the one behind in turn, so its own may be two away.
+    for (int ring = 1; ring <= 2; ++ring) {
+        if (ring == 2 && best >= 0.6) break;
+        for (int y = -ring; y <= ring; ++y) {
+            for (int x = -ring; x <= ring; ++x) {
+                if (max(abs(x), abs(y)) != ring && ring == 2) continue;
+                ivec2 q = center + ivec2(x, y);
+                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
+                vec4 l = texelFetch(uRtLight, q, 0);
+                float match = rtDistanceMatch(l.a, expected);
+                vec2 o = vec2(q) - f;
+                float w = match * exp(-dot(o, o));
+                if (w <= 1e-5) continue;
+                best = max(best, match);
+                wsum += w;
+                rtGather(q, l, w, sunAo, point, bakedDark);
+            }
+        }
+    }
+    if (wsum <= 1e-5) return rtLightDebug(r);
+    return rtLightDebug(rtLightFrom(smoothstep(0.1, 0.6, best), wsum, sunAo, point, bakedDark));
+}
+
+// A unit drawn see-through finds nothing of itself in the result: it is not
+// in the G-buffer, and where it stands the result holds what shows through
+// it. Lit as the result would light it, without what the result holds of
+// it: the shadow map's shadow for the traced one, at the traced shadow's
+// strength, no occlusion, and its own point lights where the caller has them
+// (character.frag, rt_see_through.hpp), else those of what stands right behind
+// it, which it shares a place with - not the light without the tracing, whose
+// weaker shadow and missing torchlight would change the body's light the
+// moment it begins to fade. Where it does find its own texels (never, unless
+// something of it is opaque there), those. `seeThrough`: none of its own, so
+// the caller puts the map's light in the place of the sun's visibility, which
+// is the behind's until then (rtSeeThroughSun).
+RtLight rtLightBehind(vec3 worldPos, out bool seeThrough) {
+    RtLight own = rtLightAt(worldPos);
+    seeThrough = own.weight <= 0.0 && rtMode() >= 0.5;
+    if (!seeThrough) return own;
+    RtLight r = RtLight(0.0, 1.0, 1.0, vec3(0.0), vec3(0.0), 1.0, 1.0);
+    vec4 clip = projection * (view * vec4(worldPos, 1.0));
+    if (clip.w <= 0.0) return own;
+    vec2 uv = clamp(clip.xy / clip.w * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+    ivec2 size = textureSize(uRtLight, 0);
+    ivec2 center = ivec2(uv * vec2(size));
+    vec2 sunAo = vec2(0.0);
+    vec4 point = vec4(0.0);
+    float bakedDark = 0.0;
+    float wsum = 0.0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             ivec2 q = clamp(center + ivec2(x, y), ivec2(0), size - 1);
             vec4 l = texelFetch(uRtLight, q, 0);
-            float e = (l.a - expected) / tolerance;
-            float match = l.a > 0.0 ? exp(-e * e) : 0.0;
-            vec2 o = vec2(q) - f;
-            float w = match * exp(-dot(o, o));
-            if (w <= 1e-4) continue;
-            best = max(best, match);
-            wsum += w;
-            sunAo += l.rg * w;
-            if (wantGi) gi += texelFetch(uRtGi, q, 0).rgb * w;
+            if (l.a <= 0.0) continue;
+            rtGather(q, l, 1.0, sunAo, point, bakedDark);
+            wsum += 1.0;
         }
     }
-    if (wsum <= 1e-4) return r;
-    r.weight = smoothstep(0.1, 0.6, best);
-    r.sun = sunAo.x / wsum;
-    r.ao = sunAo.y / wsum;
-    r.gi = gi / wsum;
-    return r;
+    r.weight = 1.0;
+    if (wsum > 0.0) {
+        RtLight behind = rtLightFrom(1.0, wsum, sunAo, point, bakedDark);
+        r.sun = behind.sun;
+        r.point = behind.point;
+        r.pointOwn = behind.pointOwn;
+    }
+    return rtLightDebug(r);
 }
 
-// Characters are not in the acceleration structure and cast only into the
-// shadow map, so the two are combined rather than one replacing the other.
+// The traced shadow and the shadow map combined, the lesser of the two. The
+// traced one alone would do for the world and for the units near the camera;
+// the units it carries in a standing pose (character_renderer_rt.cpp) cast
+// their true pose into the map, and the two together keep that one.
 float rtShadow(RtLight r, float shadowMap) {
-    return min(shadowMap, mix(1.0, r.sun, r.weight));
+    return min(shadowMap, mix(1.0, r.sun, r.weight * rtSunShadowStrength()));
 }
 
+// How far the shadow variants let a face turned edge-on to the sun out of
+// the shadow map's shadow: |1.2 - |N.L||^4, saturated (c4 is the light's
+// view-space direction). That is for the client's coarse map,
+// whose depth test cannot tell a face it grazes from what shades it: it
+// clears the acne on such a face, and with it any shadow at all on flat
+// ground under a low light - half of one at twenty degrees. A traced ray
+// starts off the surface and knows the difference, so its shadow is not
+// lifted: a tree's or a house's would otherwise half vanish from the ground
+// and the grass on it in the evening.
+float rtEdgeOnLift(vec3 n, vec3 toLight) {
+    return clamp(pow(abs(1.2 - abs(dot(n, toLight))), 4.0), 0.0, 1.0);
+}
+
+// The shadow map's light with the edge-on lift; rtShadowEdgeOn's map part.
+float rtMapEdgeOn(float shadowMap, vec3 n, vec3 toLight) {
+    return shadowMap + (1.0 - shadowMap) * rtEdgeOnLift(n, toLight);
+}
+
+// rtShadow with the map's shadow lifted on an edge-on face first, and the
+// traced one taken as it is.
+float rtShadowEdgeOn(RtLight r, float shadowMap, vec3 n, vec3 toLight) {
+    return rtShadow(r, rtMapEdgeOn(shadowMap, n, toLight));
+}
+
+// The point lights' light on this surface, to add to the light it is lit
+// by; nothing without a result.
+vec3 rtPointLight(RtLight r) {
+    return r.point;
+}
+
+// The same for a surface whose colour is a building's baked light - an
+// interior's vertex colours, a doodad's MODD colour, a unit's floor colour.
+// That colour holds the building's own lamps already, unshadowed: only the
+// other lights are added (M2 lights, fires), and the lamps' shadows darken
+// the baked colour instead (rtBakedShade).
+vec3 rtPointLightOwn(RtLight r) {
+    return r.pointOwn;
+}
+
+// What to scale a baked colour by for the shadows the building's lamps cast
+// across it - a unit, a table, a pillar between a lamp and the floor.
+float rtBakedShade(RtLight r) {
+    return r.bakedShade;
+}
+
+// The same for an interior's baked colour (RT_GB_INTERIOR): the room's own
+// light over it, or the lamps' shadows, whichever is darker.
+float rtInteriorBakedShade(RtLight r) {
+    return min(r.bakedShade, r.interiorShade);
+}
+
+// What the shadow variants scale a lit colour by: 0.7 + 0.3 x the light let
+// through, as the client's pixel programs have it, made for its coarse soft
+// map - a shadow that only hints. Where the shadow is traced it is sharp and
+// true to its caster, and a unit standing in the sun should be seen to cast
+// one: 0.4 + 0.6 x the light, still above the flat ambient alone. The Debug
+// Graphics settings can move the 0.6 (rtTune.x).
+const float RT_SHADOW_STRENGTH = 0.6;
+float rtShadowScale(RtLight r, float shadow) {
+    float k = rtTune.w > 0.5 ? rtTune.x : RT_SHADOW_STRENGTH;
+    return rtShadeScale(r.weight, shadow, k);
+}
+
+// rtShadowScale for a colour lit by `ambient` and `direct`, each as the light
+// is (direct times its N.L). In the G-buffer pass the plain scale, for the
+// apply pass does the rest there; without a result of its own, likewise.
+vec3 rtSunShade(RtLight r, float shadow, vec3 ambient, vec3 direct) {
+    float k = rtShadowScale(r, shadow);
+    if (kGbuffer || r.weight <= 0.0) return vec3(k);
+    return rtDirectShade(r.weight, shadow, k, ambient, direct);
+}
+
+// The flat ambient darkened by the traced occlusion: for what the probes must
+// not light (an interior's own ambient), and the rest of it below Full.
 vec3 rtAmbient(RtLight r, vec3 flatAmbient) {
-    if (rtParams.x < 1.5) return flatAmbient;
-    vec3 traced = rtParams.x > 2.5 ? r.gi : flatAmbient * r.ao;
-    return mix(flatAmbient, traced, r.weight);
+    if (rtMode() < 1.5) return flatAmbient;
+    return mix(flatAmbient, flatAmbient * r.ao, r.weight * rtAoStrength());
+}
+
+// How much more or less light than an open field the probes say a surface at
+// worldPos facing n gets. The client has no bounced light at all; its
+// Light.dbc ambient is the open field's, and the artists tuned every zone's
+// colours on that. Taking the probes' irradiance as the ambient would throw
+// those colours away - the old one-bounce mode did, and darkened everything
+// turned away from the sky. As a ratio against the open field (giOpenReference,
+// giAmbientRatio) the probes leave a meadow as it was authored at every
+// orientation, and darken the underside of a bridge, an alley, a doorway; light
+// a shaded wall from the sunlit one across from it; and warm the ground beside
+// a red cliff a little.
+vec3 rtGiRatio(vec3 worldPos, vec3 n) {
+    vec3 v = normalize(viewPos.xyz - worldPos);
+    vec4 e = giIrradiance(uRtGiProbes, giVolume[0], giVolumeMod[0], giVolume[1], giVolumeMod[1],
+                          worldPos, n, v);
+    float lift = texelFetch(uRtGiProbes, GI_EXPOSURE_TEXEL, 0).r;
+    vec3 ratio = giAmbientRatio(e, giSky.rgb, giGround.rgb, n, giSky.w, giGround.w, giParams.z,
+                                lift > 0.0 ? lift : 1.0, giParams.w);
+    ratio = mix(vec3(1.0), ratio, rtBounceStrength());
+
+    int debugView = int(giParams.y + 0.5);
+    if (debugView != 0) {
+        rtGiDebugSet = debugView <= 4 || rtGiDebugSet;
+        if (debugView == 1) rtGiDebugColour = ratio * 0.5;  // grey is an open field
+        else if (debugView == 2) rtGiDebugColour = e.rgb;
+        else if (debugView == 4) {
+            rtGiDebugColour = vec3(giCascadeCover(giVolume[0], worldPos),
+                                   giCascadeCover(giVolume[1], worldPos), 0.0);
+        }
+    }
+    return ratio;
+}
+
+// The ambient of a surface lit by the zone's light, the flat ambient with
+// the probes' ratio over it in Full mode: what the occlusion darkens.
+vec3 rtProbeAmbient(vec3 flatAmbient, vec3 worldPos, vec3 n) {
+    if (rtGiOff()) return flatAmbient;
+    vec3 a = flatAmbient * rtGiRatio(worldPos, n);
+    if (int(giParams.y + 0.5) == 3) rtGiDebugColour = a;
+    return a;
+}
+
+// The ambient of a surface lit by the zone's light: the flat ambient, the
+// traced occlusion, and in Full mode the probes' ratio over it.
+vec3 rtAmbient(RtLight r, vec3 flatAmbient, vec3 worldPos, vec3 n) {
+    vec3 a = rtAmbient(r, flatAmbient);
+    if (rtGiOff()) return a;
+    a *= rtGiRatio(worldPos, n);
+    if (int(giParams.y + 0.5) == 3) rtGiDebugColour = a;
+    return a;
+}
+
+vec3 rtGiDebug(vec3 colour) {
+    return rtGiDebugSet ? rtGiDebugColour : colour;
 }

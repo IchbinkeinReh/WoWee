@@ -123,19 +123,27 @@ FacialHairFields detectFacialHairFields(const DBCFile* dbc, const DBCFieldMap* f
     static FacialHairFields s_cachedResult;
     if (dbc && dbc == s_cached) return s_cachedResult;
 
+    // The client's own file, as the layout gives it: eight columns, read at
+    // +0xc to +0x1c - groups 1, 3, 2, 16 and 17.
     FacialHairFields f;
-    f.geoset100 = fhL ? (*fhL)["Geoset100"] : 6;
-    f.geoset300 = fhL ? (*fhL)["Geoset300"] : 7;
-    f.geoset200 = fhL ? (*fhL)["Geoset200"] : 8;
+    f.geoset100 = fhL ? (*fhL)["Geoset100"] : 3;
+    f.geoset300 = fhL ? (*fhL)["Geoset300"] : 4;
+    f.geoset200 = fhL ? (*fhL)["Geoset200"] : 5;
+    // Asked rather than read: only the WotLK layout names these two.
+    f.geoset1600 = fhL ? fhL->tryField("Geoset1600") : 6;
+    f.geoset1700 = fhL ? fhL->tryField("Geoset1700") : 7;
     if (!dbc || dbc->getRecordCount() == 0) return f;
 
-    // The field count decides it, and decides it exactly: the nine-column file
-    // is the only one where column 8 exists at all. Asked this way there is
-    // nothing to probe and nothing to get wrong on an unusual row.
-    if (dbc->getFieldCount() < 9) {
-        f.geoset100 = 3;
-        f.geoset300 = 4;
-        f.geoset200 = 5;
+    // A nine-column file - not the client's - keeps three unused columns after
+    // the variation, so its geosets sit at 6, 7 and 8 with nothing for groups
+    // 16 and 17. The field count decides it exactly: only that file has a
+    // column 8 at all.
+    if (dbc->getFieldCount() >= 9) {
+        f.geoset100 = 6;
+        f.geoset300 = 7;
+        f.geoset200 = 8;
+        f.geoset1600 = 0xFFFFFFFFu;
+        f.geoset1700 = 0xFFFFFFFFu;
     }
     s_cached = dbc;
     s_cachedResult = f;
@@ -270,7 +278,7 @@ uint32_t detectEnchantmentItemVisualField(const DBCFile* dbc, const DBCFieldMap*
     else                       visualField = 19;  // Vanilla 1.12 / Turtle
 
     if (sieL) {
-        uint32_t f = sieL->field("ItemVisual");
+        uint32_t f = sieL->tryField("ItemVisual");
         if (f != 0xFFFFFFFF && f < fieldCount) visualField = f;
     }
     if (visualField >= fieldCount) return 0;
@@ -297,7 +305,7 @@ uint32_t detectEnchantmentGemItemField(const DBCFile* dbc, const DBCFieldMap* si
     else                       return 0;       // Vanilla 1.12 / Turtle: no gems
 
     if (sieL) {
-        uint32_t f = sieL->field("SrcItemID");
+        uint32_t f = sieL->tryField("SrcItemID");
         if (f != 0xFFFFFFFF && f < fieldCount) gemField = f;
     }
     if (gemField >= fieldCount) return 0;
@@ -328,22 +336,30 @@ std::array<std::string, 5> resolveItemVisualModels(uint32_t itemVisualId,
     return models;
 }
 
-std::array<std::string, 5> resolveEnchantItemVisuals(uint32_t enchantId,
-                                                     const DBCFile* spellItemEnchantment,
-                                                     const DBCFile* itemVisuals,
-                                                     const DBCFile* itemVisualEffects,
-                                                     const DBCFieldMap* sieL) {
-    std::array<std::string, 5> models;
-    if (enchantId == 0 || !spellItemEnchantment) return models;
+uint32_t displayItemVisual(const DBCFile& itemDisplayInfo, uint32_t displayId) {
+    const int32_t row = displayId != 0 ? itemDisplayInfo.findRecordById(displayId) : -1;
+    const uint32_t column = itemDisplayInfo.getFieldCount() >= 25 ? 23u : 22u;
+    if (row < 0 || column >= itemDisplayInfo.getFieldCount()) return 0;
+    const uint32_t visual = itemDisplayInfo.getUInt32(static_cast<uint32_t>(row), column);
+    return visual == 0xFFFFFFFFu ? 0u : visual;
+}
 
-    int32_t enchantRow = spellItemEnchantment->findRecordById(enchantId);
-    if (enchantRow < 0) return models;
-
+uint32_t itemVisualOf(uint32_t displayItemVisual, std::span<const uint32_t> enchants,
+                      const DBCFile* spellItemEnchantment, const DBCFile* itemVisuals, const DBCFieldMap* sieL) {
+    if (displayItemVisual != 0 && itemVisuals && itemVisuals->findRecordById(displayItemVisual) >= 0) {
+        return displayItemVisual;
+    }
+    if (!spellItemEnchantment) return 0;
     const uint32_t visualField = detectEnchantmentItemVisualField(spellItemEnchantment, sieL);
-    const uint32_t visualId = spellItemEnchantment->getUInt32(static_cast<uint32_t>(enchantRow), visualField);
-    if (visualId == 0) return models;  // most enchants have no visual
-
-    return resolveItemVisualModels(visualId, itemVisuals, itemVisualEffects);
+    for (const uint32_t enchant : enchants) {
+        if (enchant == 0) continue;
+        const int32_t row = spellItemEnchantment->findRecordById(enchant);
+        if (row < 0) continue;
+        if (const uint32_t visual = spellItemEnchantment->getUInt32(static_cast<uint32_t>(row), visualField)) {
+            return visual;
+        }
+    }
+    return 0;
 }
 
 } // namespace pipeline
