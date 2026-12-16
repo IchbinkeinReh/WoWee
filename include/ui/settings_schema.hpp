@@ -242,9 +242,17 @@ struct PresetRowValue {
 
 /// What choosing a preset does to every row on the preset pages
 /// (kGraphicsPresetPages) that is neither the preset row itself nor one of
-/// the table's columns (kGraphicsPresetKeys): its default, or for Super-Ultra
-/// its kSuperUltraExtras value where it has one. In schema order.
-std::vector<PresetRowValue> presetRowValues(bool superUltra);
+/// the table's columns (kGraphicsPresetKeys): its default, or for the three
+/// above Ultra their own value where they have one (presetExtraValue). By the
+/// preset's stored index (graphics_preset; 0 Custom). In schema order.
+std::vector<PresetRowValue> presetRowValues(int storedPreset);
+
+/// An Enum row's choices in the order its dropdown shows them, as stored
+/// indices: 0..count-1 for every row but the quality preset, whose order
+/// shown is not its order stored (kGraphicsPresetDisplayOrder). Every
+/// dropdown of a row goes through this, the interface's options panel too
+/// (WoweeSettingList's "order").
+std::vector<int> settingChoiceOrder(const std::string& key, std::size_t count);
 
 }  // namespace ui
 }  // namespace wowee

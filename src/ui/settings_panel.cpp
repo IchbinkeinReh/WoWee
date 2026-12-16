@@ -947,13 +947,20 @@ void SettingsPanel::drawSchemaCategory(const char* category,
                         at, bar == std::string::npos ? bar : bar - at));
                     at = (bar == std::string::npos) ? bar : bar + 1;
                 }
+                // Shown in the row's display order, where it has one (the
+                // quality preset: settingChoiceOrder), and stored by index.
+                const std::vector<int> order = settingChoiceOrder(d.key, labels.size());
                 std::vector<const char*> items;
-                items.reserve(labels.size());
-                for (const auto& label : labels) items.push_back(label.c_str());
-                int v = std::atoi(current.c_str());
-                if (ImGui::Combo(label.c_str(), &v, items.data(),
+                items.reserve(order.size());
+                for (const int stored : order) items.push_back(labels[static_cast<std::size_t>(stored)].c_str());
+                const int stored = std::atoi(current.c_str());
+                int shown = 0;
+                for (std::size_t i = 0; i < order.size(); ++i) {
+                    if (order[i] == stored) shown = static_cast<int>(i);
+                }
+                if (ImGui::Combo(label.c_str(), &shown, items.data(),
                                  static_cast<int>(items.size()))) {
-                    changed = setSettingValue(d.key, std::to_string(v));
+                    changed = setSettingValue(d.key, std::to_string(order[static_cast<std::size_t>(shown)]));
                 }
                 break;
             }
@@ -1126,7 +1133,7 @@ bool isGraphicsPresetKey(const std::string& key) {
     }
     // And every other row on the preset pages, which a preset puts back to
     // its default (presetRowValues).
-    for (const auto& r : presetRowValues(false)) {
+    for (const auto& r : presetRowValues(0)) {
         if (key == r.row->key) return true;
     }
     return false;
@@ -1191,19 +1198,20 @@ void SettingsPanel::applyGraphicsPreset(GraphicsPreset preset) {
             applySettingSideEffects(key);
             addons::noteClientSettingChanged(key, settingValue(key));
         }
-        // Every other row on the preset pages: its default, or Super-Ultra's
-        // own value (kSuperUltraExtras), through the one setter every control
-        // uses. A preset that left them alone kept Super-Ultra's ray tracing
-        // on under Ultra (user decision 2026-11-13: defaults unless the preset
-        // says otherwise).
-        for (const auto& r : presetRowValues(preset == GraphicsPreset::SUPER_ULTRA)) {
+        // Every other row on the preset pages: its default, or the value of
+        // one of the three above Ultra (presetExtraValue), through the one
+        // setter every control uses. A preset that left them alone kept Ultra
+        // Super's ray tracing on under Ultra (user decision 2026-11-13:
+        // defaults unless the preset says otherwise).
+        for (const auto& r : presetRowValues(static_cast<int>(preset))) {
             setSettingValue(r.row->key, settingNumberText(r.value));
         }
-        // And Super-Ultra's Debug pages, the user's tuned lighting (user
-        // decision 2026-11-14). The other presets leave those pages alone.
-        if (preset == GraphicsPreset::SUPER_ULTRA) {
-            for (const auto& e : kSuperUltraDebugValues) setSettingValue(e.key, settingNumberText(e.value));
-            for (const auto& e : kSuperUltraCameraValues) setSettingValue(e.key, settingNumberText(e.value));
+        // And the Debug pages of the three above Ultra, the user's tuned
+        // lighting (user decision 2026-12-16). The other presets leave those
+        // pages alone.
+        if (isUltraUserPreset(static_cast<int>(preset))) {
+            for (const auto& e : kUltraDebugValues) setSettingValue(e.key, settingNumberText(e.value));
+            for (const auto& e : kUltraCameraValues) setSettingValue(e.key, settingNumberText(e.value));
         }
     }
 
@@ -1259,11 +1267,13 @@ SettingsPanel::GraphicsPreset SettingsPanel::matchingGraphicsPreset() const {
                           std::abs(pendingGrassHeight - p.grassHeight) <= 5 &&
                           std::abs(pendingGrassDistance - p.grassDistance) <= 10));
         // And the rest of the preset pages: each preset puts them back to
-        // their defaults, Super-Ultra to its own values (presetRowValues).
+        // their defaults, the three above Ultra to their own values
+        // (presetRowValues). Those three share their columns and differ here
+        // alone - Ultra Plus in the volumetric light, Ultra Mega in the trace
+        // resolution - so this is what tells them apart, each exactly.
         bool extrasMatch = true;
         if (matches) {
-            const bool superUltra = static_cast<GraphicsPreset>(i + 1) == GraphicsPreset::SUPER_ULTRA;
-            for (const auto& r : presetRowValues(superUltra)) {
+            for (const auto& r : presetRowValues(i + 1)) {
                 const std::string text = settingValue(r.row->key);
                 if (text.empty()) continue;  // a row this build does not keep
                 const double v = std::atof(text.c_str());
@@ -1283,7 +1293,8 @@ void SettingsPanel::publishGraphicsPresetLabel() {
     // it. "Custom (from Low)" is Low with something changed since - the shape
     // a saved file or a hand-set switch leaves behind.
     if (!services_.renderer) return;
-    static constexpr const char* kNames[] = {"Custom", "Low", "Medium", "High", "Ultra", "Super-Ultra"};
+    static constexpr const char* kNames[] = {"Custom", "Low", "Medium", "High", "Ultra",
+                                             "Ultra Super", "Ultra Plus", "Ultra Mega"};
     const auto name = [](GraphicsPreset p) {
         const int i = static_cast<int>(p);
         return (i >= 0 && i < static_cast<int>(std::size(kNames))) ? kNames[i] : "?";

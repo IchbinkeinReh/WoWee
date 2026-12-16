@@ -21,7 +21,7 @@ constexpr SettingGerman kGerman[] = {
      "Stellt alle Grafikoptionen auf einmal ein: Sichtweite, Schatten, Kantenglättung, "
      "Oberflächendetails, Bodenbewuchs und Gras. Wird danach eine davon geändert, steht hier "
      "Benutzerdefiniert.",
-     "Benutzerdefiniert|Niedrig|Mittel|Hoch|Ultra|Super-Ultra", nullptr, nullptr},
+     "Benutzerdefiniert|Niedrig|Mittel|Hoch|Ultra|Ultra Super|Ultra Plus|Ultra Mega", nullptr, nullptr},
     {"viewdistance",
      "Sichtweite",
      "Wie weit die Welt in die Ferne gezeichnet wird, in Metern. Der größte einzelne Kostenpunkt "

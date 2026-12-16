@@ -379,7 +379,12 @@ public:
         MEDIUM = 2,
         HIGH = 3,
         ULTRA = 4,
-        SUPER_ULTRA = 5   // after Ultra, so a saved 0-4 keeps its meaning
+        // Each added at the end, so a saved index keeps its meaning; the
+        // dropdown shows them as Ultra Plus, Ultra Super, Ultra Mega
+        // (kGraphicsPresetDisplayOrder).
+        ULTRA_SUPER = 5,  // once Super-Ultra
+        ULTRA_PLUS = 6,
+        ULTRA_MEGA = 7
     };
     GraphicsPreset currentGraphicsPreset = GraphicsPreset::CUSTOM;
     GraphicsPreset pendingGraphicsPreset = GraphicsPreset::CUSTOM;

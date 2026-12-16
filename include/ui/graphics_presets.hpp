@@ -17,14 +17,18 @@
 namespace wowee {
 namespace ui {
 
-/// What each quality preset means, in the order Low, Medium, High, Ultra,
-/// Super-Ultra (the last added at the end, so the stored indices 0-4 keep
-/// their meaning).
+/// What each quality preset means, in the order the config file holds them:
+/// Low, Medium, High, Ultra, Ultra Super, Ultra Plus, Ultra Mega. Each was
+/// added at the end, so a stored index keeps its meaning - Ultra Super (once
+/// called Super-Ultra) is 5, and Ultra Plus and Ultra Mega (user decision
+/// 2026-12-16) came after it as 6 and 7.
 ///
-/// That order is what the config file holds. graphics_preset is written as an
-/// index - 0 for Custom, then one per row here - so a preset added at the front
-/// or in the middle changes what every saved file means, and a player who chose
-/// Ultra comes back on High. Add at the end, or migrate the stored value.
+/// graphics_preset is written as an index - 0 for Custom, then one per row
+/// here - so a preset added at the front or in the middle changes what every
+/// saved file means, and a player who chose Ultra comes back on High. Add at
+/// the end, or migrate the stored value. Where a preset belongs somewhere else
+/// in the dropdown, kGraphicsPresetDisplayOrder puts it there: the order shown
+/// and the order stored are two lists.
 ///
 /// The same is true of the antiAliasing column below: it is an index into a
 /// dropdown whose order is also persisted, so a row here can be wrong in two
@@ -64,9 +68,9 @@ struct GraphicsPresetValues {
     /// The extras the client does not have: the lens flare, the
     /// sharp-point starfield, sun shafts, light shafts and mist, fog tinted
     /// by the sky, and the enhanced water. Off on the client's own levels, Low
-    /// to Ultra, so those give the client's own picture; Super-Ultra is the
-    /// user's picture and has them on (2026-11-13). Each stays in the panel
-    /// to be set by hand.
+    /// to Ultra, so those give the client's own picture; the three above Ultra
+    /// are the user's picture and take them as their settings file has them.
+    /// Each stays in the panel to be set by hand.
     float lensFlare;
     bool  sharpStars;
     bool  sunShafts;
@@ -74,8 +78,8 @@ struct GraphicsPresetValues {
     float fogSkyBlend;
     /// The client's 'specular' cvar. The exe holds no quality presets: its only
     /// other source is the hardware row of VideoHardware.dbc, so none of the
-    /// client's own levels, Low to Ultra, turns it on. Super-Ultra, the user's
-    /// picture, does (2026-11-14).
+    /// client's own levels, Low to Ultra, turns it on. The three above Ultra,
+    /// the user's picture, do (2026-11-14).
     bool  specular;
     /// The rest of the client's own quality levels (FrameXML
     /// GraphicsQualityLevels.lua, the Effects panel's rows), in this
@@ -112,77 +116,137 @@ struct GraphicsPresetValues {
 // MSAA, where there is nothing left for it to find and its sub-pixel filter
 // only softened the resolve. It stays in the panel for anyone who wants it,
 // which mostly means anyone running without MSAA.
-// Super-Ultra (user decision 2026-11-13) comes after the client's own Ultra
-// (FrameXML GlobalStrings VIDEO_QUALITY_LABEL5 "Ultra", GraphicsQualityLevels
-// [5] "ULTRA mode") and is the user's own picture, from their settings file
-// (user decision 2026-11-14, tests/data/super_ultra_user_settings.cfg): ray
-// traced lighting with shadows, occlusion and bounce at full resolution, the
-// extras (lens flare, sharp stars, sun shafts, light shafts on High) on, the
-// shadow map on at 500 yards beside the traced shadows, FXAA over 8x MSAA,
-// the client's specular on, normal maps at 0.4 and clutter out to 300 yards.
-// The rows it sets beyond these columns are kSuperUltraExtras and
-// kSuperUltraDebugValues below. Grass is off on every row (user decision
-// 2026-11-13): it costs main-thread time and has known faults.
+// The three above Ultra (user decision 2026-12-16) come after the client's
+// own Ultra (FrameXML GlobalStrings VIDEO_QUALITY_LABEL5 "Ultra",
+// GraphicsQualityLevels [5] "ULTRA mode") and are the user's own picture.
+// Ultra Super is every graphics row of their settings file of 2026-12-12
+// (tests/data/ultra_super_user_settings.cfg) but the trace resolution, 50%
+// where the file has 100: ray traced lighting with shadows, occlusion and
+// bounce, the shadow map and MSAA off, FXAA and FSR 1 on, volumetric light on
+// High, the extras (lens flare, sharp stars, sun shafts) on, the client's
+// specular on, normal maps at full strength and clutter out to 300 yards.
+// Ultra Plus is Ultra Super without the volumetric light, Ultra Mega is it
+// at the full trace resolution. All three share the row below; what tells
+// them apart is kUltraSuperExtras with the two overrides. The rows they set
+// beyond these columns are kUltraSuperExtras and kUltraDebugValues below.
+// Grass is off on every row (user decision 2026-11-13): it costs main-thread
+// time and has known faults.
 // The view distances are the client's own quality levels' farclip
 // (FrameXML GraphicsQualityLevels.lua): Low 177, Good 727, High 1057 and Ultra
 // 1277 - its Fair, 507, has no row here.
+/// The columns of the three above Ultra, which they share.
+inline constexpr GraphicsPresetValues kUltraUserRow = {.viewDistance = 1277.0f, .shadows = false, .shadowDistance = 500.0f, .antiAliasing = 0, .fxaa = true,  .normalMapping = true,  .normalMapStrength = 1.0f, .groundClutter = 150, .grass = false, .grassDensity = 70, .grassHeight = 50, .grassDistance = 215, .lensFlare = 1.0f, .sharpStars = true,  .sunShafts = true,  .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = true,  .environmentDetail = 150, .groundClutterDistance = 300, .particleDensity = 100, .weatherDetail = 3, .textureCompression = false, .interactiveWater = true};
 constexpr GraphicsPresetValues kGraphicsPresets[] = {
     /* Low    */ { .viewDistance = 177.0f, .shadows = false, .shadowDistance = 100.0f, .antiAliasing = 0, .fxaa = false, .normalMapping = false, .normalMapStrength = 0.3f, .groundClutter = 25,  .grass = false, .grassDensity = 70, .grassHeight = 50, .grassDistance = 215, .lensFlare = 0.0f, .sharpStars = false, .sunShafts = false, .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = false, .environmentDetail = 50,  .groundClutterDistance = 70,  .particleDensity = 10,  .weatherDetail = 0, .textureCompression = true, .interactiveWater = false},
     /* Medium */ { .viewDistance = 727.0f, .shadows = true,  .shadowDistance = 200.0f, .antiAliasing = 1, .fxaa = false, .normalMapping = true,  .normalMapStrength = 0.3f, .groundClutter = 60,  .grass = false, .grassDensity = 70, .grassHeight = 50, .grassDistance = 215, .lensFlare = 0.0f, .sharpStars = false, .sunShafts = false, .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = false, .environmentDetail = 100, .groundClutterDistance = 120, .particleDensity = 60,  .weatherDetail = 2, .textureCompression = false, .interactiveWater = false},
     /* High   */ {.viewDistance = 1057.0f, .shadows = true,  .shadowDistance = 350.0f, .antiAliasing = 2, .fxaa = false, .normalMapping = true,  .normalMapStrength = 0.3f, .groundClutter = 100, .grass = false, .grassDensity = 70, .grassHeight = 50, .grassDistance = 215, .lensFlare = 0.0f, .sharpStars = false, .sunShafts = false, .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = false, .environmentDetail = 125, .groundClutterDistance = 130, .particleDensity = 80,  .weatherDetail = 3, .textureCompression = false, .interactiveWater = true},
     /* Ultra  */ {.viewDistance = 1277.0f, .shadows = true,  .shadowDistance = 500.0f, .antiAliasing = 3, .fxaa = false, .normalMapping = true,  .normalMapStrength = 0.3f, .groundClutter = 150, .grass = false, .grassDensity = 70, .grassHeight = 50, .grassDistance = 215, .lensFlare = 0.0f, .sharpStars = false, .sunShafts = false, .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = false, .environmentDetail = 150, .groundClutterDistance = 140, .particleDensity = 100, .weatherDetail = 3, .textureCompression = false, .interactiveWater = true},
-    /* Super-Ultra */ {.viewDistance = 1277.0f, .shadows = true,  .shadowDistance = 500.0f, .antiAliasing = 3, .fxaa = true,  .normalMapping = true,  .normalMapStrength = 0.4f, .groundClutter = 150, .grass = false, .grassDensity = 70, .grassHeight = 50, .grassDistance = 215, .lensFlare = 1.0f, .sharpStars = true,  .sunShafts = true,  .lightShafts = 3, .fogSkyBlend = 0.0f, .specular = true,  .environmentDetail = 150, .groundClutterDistance = 300, .particleDensity = 100, .weatherDetail = 3, .textureCompression = false, .interactiveWater = true},
+    /* Ultra Super */ kUltraUserRow,   // stored 5
+    /* Ultra Plus  */ kUltraUserRow,   // stored 6
+    /* Ultra Mega  */ kUltraUserRow,   // stored 7
 };
 
-/// The settings Super-Ultra sets beyond the columns above: the rest of the
-/// graphics pages (Graphics, Shadows, Detail, Water, Ray Tracing with its eye
-/// adaptation, Upscaling), as the user's settings have them. Low to Ultra
-/// put these back to their defaults (presetRowValues). (Frame generation,
-/// off in their file, is a row only in builds with FSR 3 frame generation,
-/// so it is not one of these: its default, off, is what every preset sets.)
-/// Nor is the volumetric light (volumetriclight, 2026-11-27): newer than the
-/// user's file, which has it off, so every preset puts it back to off -
-/// Super-Ultra included until the user says otherwise.
+/// The settings Ultra Super sets beyond the columns above: every other row
+/// of the graphics pages (Graphics, Shadows, Detail, Water, Ray Tracing with
+/// its eye adaptation, Upscaling), as the user's settings file has it, each
+/// stated even where it is the default. Low to Ultra put these back to their
+/// defaults (presetRowValues). (Frame generation, off in their file, is a row
+/// only in builds with FSR 3 frame generation, so it is not one of these: its
+/// default, off, is what every preset sets.)
+///
+/// The one row not as the file has it: the trace resolution, 50% where the
+/// file has 100 (user decision 2026-12-16) - Ultra Mega is the one at 100.
 struct GraphicsPresetExtra {
     const char* key;   ///< the schema key
     float value;
 };
-inline constexpr GraphicsPresetExtra kSuperUltraExtras[] = {
+inline constexpr GraphicsPresetExtra kUltraSuperExtras[] = {
+    {"rtlightreach", 100.0f},
     {"fogstrength", 1.0f},       {"mistdensity", 1.0f},
     {"shadowresolution", 1.0f},  {"shadowcascades", 2.0f},
     {"texturefiltering", 4.0f},
+    {"volumetriclight", 2.0f},
     {"rtwater", 1.0f},           {"rtswimwaves", 1.0f},
     {"rtwaveamp", 50.0f},        {"rtwavefreq", 50.0f},
-    {"raytracedlighting", 3.0f}, {"rttracescale", 100.0f},
+    {"physwaves", 1.0f},         {"physwind", 3.0f},
+    {"weatherwaves", 100.0f},
+    {"watertess", 1.0f},         {"watertessdensity", 100.0f},
+    {"shorewaves", 1.0f},        {"ridewaves", 1.0f},
+    {"raytracedlighting", 3.0f}, {"rttracescale", 50.0f},
     {"rtroomsun", 1.0f},         {"rtsoftlamps", 0.0f},
-    {"rtrealisticfalloff", 0.0f}, {"rtminbrightness", 20.0f},
+    {"rtrealisticfalloff", 1.0f}, {"rtminbrightness", 20.0f},
     {"rteyebrighten", 100.0f},   {"rteyeseconds", 2.5f},
     {"rteyesensitivity", 0.0f},
     {"rtsunrays", 1.0f},         {"rtaorays", 1.0f},
     {"rtpointrays", 1.0f},       {"rtbouncerays", 1.0f},
-    {"upscaling", 0.0f},         {"fsrquality", 3.0f},
-    {"fsrsharpness", 1.6f},
+    {"upscaling", 1.0f},         {"fsrquality", 2.0f},
+    {"fsrsharpness", 1.5f},
 };
 
-/// Super-Ultra's camera rows, the user's own (user decision 2026-11-14: the
-/// field of view goes into the preset too). The other presets leave the
-/// camera alone.
-inline constexpr GraphicsPresetExtra kSuperUltraCameraValues[] = {
+/// Ultra Plus: Ultra Super with the volumetric light off.
+inline constexpr GraphicsPresetExtra kUltraPlusOverrides[] = {
+    {"volumetriclight", 0.0f},
+};
+/// Ultra Mega: Ultra Super at the full trace resolution.
+inline constexpr GraphicsPresetExtra kUltraMegaOverrides[] = {
+    {"rttracescale", 100.0f},
+};
+
+/// The stored indices of the three above Ultra (graphics_preset; 0 is Custom).
+inline constexpr int kPresetUltraSuper = 5;
+inline constexpr int kPresetUltraPlus = 6;
+inline constexpr int kPresetUltraMega = 7;
+
+/// Whether a stored preset index is one of the three above Ultra - the user's
+/// picture, which sets kUltraSuperExtras, the camera and the Debug pages.
+constexpr bool isUltraUserPreset(int stored) {
+    return stored >= kPresetUltraSuper && stored <= kPresetUltraMega;
+}
+
+namespace detail {
+constexpr bool sameKey(const char* a, const char* b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+}  // namespace detail
+
+/// What a preset (by stored index) sets this row of the preset pages to
+/// beyond its columns: the three above Ultra their own value where they have
+/// one - an override first, then kUltraSuperExtras - and otherwise `fallback`,
+/// the row's default.
+constexpr float presetExtraValue(int stored, const char* key, float fallback) {
+    if (!isUltraUserPreset(stored)) return fallback;
+    if (stored == kPresetUltraPlus) {
+        for (const auto& e : kUltraPlusOverrides) if (detail::sameKey(e.key, key)) return e.value;
+    }
+    if (stored == kPresetUltraMega) {
+        for (const auto& e : kUltraMegaOverrides) if (detail::sameKey(e.key, key)) return e.value;
+    }
+    for (const auto& e : kUltraSuperExtras) if (detail::sameKey(e.key, key)) return e.value;
+    return fallback;
+}
+
+/// The camera rows of the three above Ultra, the user's own (user decision
+/// 2026-11-14: the field of view goes into the preset too). The other presets
+/// leave the camera alone.
+inline constexpr GraphicsPresetExtra kUltraCameraValues[] = {
     {"fov", 54.0f},
 };
 
-/// The Debug pages as the user's settings have them (user decision
-/// 2026-11-14: "all my settings, the debug menu's too"), which only
-/// Super-Ultra sets. Every row the settings file keeps on those pages, each
-/// stated even where it is the default, so Super-Ultra gives the same
-/// lighting whatever was tuned before it. Low to Ultra leave the Debug pages
+/// The Debug pages as the user's settings file of 2026-12-12 has them (user
+/// decision 2026-12-16: all three above Ultra take every Debug-page row),
+/// which only those three set. Every row the settings file keeps on those
+/// pages, each stated even where it is the default, so they give the same
+/// lighting whatever was tuned before. Low to Ultra leave the Debug pages
 /// alone, as they always have, and a preset is recognised by its own pages
 /// alone (matchingGraphicsPreset): a lamp's reach tuned by hand does not make
 /// the dropdown read Custom.
 ///
 /// Not here: the debug view (dbgview), which the file does not keep - it is
-/// for the session it is picked in - and is left as it is.
-inline constexpr GraphicsPresetExtra kSuperUltraDebugValues[] = {
+/// for the session it is picked in - and the Debug Time page's hour (dbgtime),
+/// which does nothing while the override these set off is off. Both are left
+/// as they are.
+inline constexpr GraphicsPresetExtra kUltraDebugValues[] = {
     // Debug Graphics
     {"dbgsplitrt", 0.0f},
     {"dbgambient", 100.0f},          {"dbgsun", 100.0f},
@@ -190,24 +254,26 @@ inline constexpr GraphicsPresetExtra kSuperUltraDebugValues[] = {
     {"dbgbounce", 50.0f},
     {"dbginteriorbase", 0.0f},       {"dbginteriorfullat", 100.0f},
     {"rtnormalkeep", 30.0f},         {"rtnormalface", 50.0f},
-    // Debug Time: off, the server's time of day.
-    {"dbgtimeoverride", 0.0f},       {"dbgtime", 19.25f},
+    // Debug Time: not the file's (user decision 2026-12-16) - always the
+    // server's time of day, the override off. The hour it would set is left
+    // as it is: it does nothing while the override is off.
+    {"dbgtimeoverride", 0.0f},
     // Debug Lights
-    {"dbgmodellightintensity", 100.0f},    {"dbgmodellightreach", 300.0f},
-    {"dbgfirelightintensity", 100.0f},     {"dbgfirelightreach", 130.0f},
-    {"dbglamplightintensity", 100.0f},     {"dbglamplightreach", 500.0f},
-    {"dbgbuildinglightintensity", 30.0f},  {"dbgbuildinglightreach", 100.0f},
-    {"dbgunitlightintensity", 100.0f},     {"dbgunitlightreach", 100.0f},
-    {"dbgmaxlight", 100.0f},               {"dbglightcountlimit", 2048.0f},
+    {"dbgmodellightintensity", 100.0f},      {"dbgmodellightreach", 300.0f},
+    {"dbgfirelightintensity", 100.0f},       {"dbgfirelightreach", 300.0f},
+    {"dbglamplightintensity", 100.0f},       {"dbglamplightreach", 300.0f},
+    {"dbgbuildinglightintensity", 94.515f},  {"dbgbuildinglightreach", 300.0f},
+    {"dbgunitlightintensity", 100.0f},       {"dbgunitlightreach", 300.0f},
+    {"dbgmaxlight", 100.0f},                 {"dbglightcountlimit", 2048.0f},
     {"rtpointselfshadow", 1.0f},
-    // Debug Glow
-    {"dbgemissivelightintensity", 30.0f},  {"dbgemissivelightreach", 100.0f},
-    {"dbgparticlelightintensity", 110.0f}, {"dbgparticlelightreach", 150.0f},
-    {"dbgglowpulse", 100.0f},              {"dbgfireflicker", 100.0f},
-    {"dbgmodelflicker", 100.0f},           {"dbgglowanim", 100.0f},
+    // Debug Glow, the volumetric light's rows with it
+    {"dbgvlsun", 1000.0f},      {"dbgvlmoon", 1000.0f},
+    {"dbgvllights", 1000.0f},   {"dbgvlhistory", 60.0f},
+    {"dbgemissivelightintensity", 97.892f},  {"dbgemissivelightreach", 300.0f},
+    {"dbgparticlelightintensity", 99.58f},   {"dbgparticlelightreach", 300.0f},
+    {"dbgglowpulse", 50.0f},                 {"dbgfireflicker", 50.0f},
+    {"dbgmodelflicker", 50.0f},              {"dbgglowanim", 50.0f},
     {"rtparticlelights", 3.0f},
-    {"dbgvlsun", 200.0f},       {"dbgvlmoon", 200.0f},
-    {"dbgvllights", 200.0f},    {"dbgvlhistory", 20.0f},
     // Debug Shadows
     {"dbgshadowdarkness", 70.0f},    {"rtunitselfshadow", 1.0f},
     {"dbgtracedsunshadow", 100.0f},  {"dbgpointshadow", 100.0f},
@@ -231,11 +297,11 @@ inline constexpr const char* kGraphicsPresetKeys[] = {
 
 /// The pages a preset is the whole of (user decision 2026-11-13): every row
 /// on them that a preset has no column for is put back to its default -
-/// or, for Super-Ultra, to its kSuperUltraExtras value where it has one - so
-/// that Ultra after Super-Ultra is Ultra, not Ultra with ray tracing left on.
+/// or, for the three above Ultra, to their own value (presetExtraValue) - so
+/// that Ultra after Ultra Super is Ultra, not Ultra with ray tracing left on.
 /// Not Display (window, resolution, frame cap, brightness: the screen's, not
-/// the picture's quality) and not the Debug pages, which only Super-Ultra
-/// sets (kSuperUltraDebugValues).
+/// the picture's quality) and not the Debug pages, which only the three
+/// above Ultra set (kUltraDebugValues).
 inline constexpr const char* kGraphicsPresetPages[] = {
     "Graphics", "Shadows", "Detail", "Grass", "Water", "Ray Tracing", "Upscaling",
 };
@@ -244,6 +310,18 @@ inline constexpr const char* kGraphicsPresetPages[] = {
 /// but the name for "these are whatever you made them".
 inline constexpr int kGraphicsPresetCount =
     static_cast<int>(sizeof(kGraphicsPresets) / sizeof(kGraphicsPresets[0]));
+
+/// The preset dropdown's entries in the order it shows them, by stored index
+/// (0 Custom): Custom, Low, Medium, High, Ultra, Ultra Plus, Ultra Super,
+/// Ultra Mega. Not the stored order - Ultra Plus came after Ultra Super - so
+/// every dropdown of the row (the settings window, before the world and in
+/// it, and the interface's options panel) goes through this.
+inline constexpr int kGraphicsPresetDisplayOrder[] = {
+    0, 1, 2, 3, 4, kPresetUltraPlus, kPresetUltraSuper, kPresetUltraMega,
+};
+static_assert(sizeof(kGraphicsPresetDisplayOrder) / sizeof(kGraphicsPresetDisplayOrder[0]) ==
+                  static_cast<unsigned>(kGraphicsPresetCount) + 1,
+              "every preset, and Custom, has a place in the dropdown");
 
 }  // namespace ui
 }  // namespace wowee

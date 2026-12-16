@@ -461,6 +461,17 @@ local function addDropdown(layout, panel, setting, onChanged)
     for choice in tostring(setting.choices or ""):gmatch("[^|]+") do
         table.insert(choices, choice)
     end
+    -- The order they are shown in, as stored indices from 0, where it is not
+    -- the stored order (the quality preset): shown[n] is the n-th entry's
+    -- index into choices, from 1.
+    local shown = {}
+    for stored in tostring(setting.order or ""):gmatch("[^|]+") do
+        table.insert(shown, (tonumber(stored) or 0) + 1)
+    end
+    if #shown ~= #choices then
+        shown = {}
+        for index = 1, #choices do shown[index] = index end
+    end
 
     -- The dropdown template carries about sixteen units of its own inset on the
     -- left, so it is anchored back by that much to line its box up with the
@@ -482,7 +493,8 @@ local function addDropdown(layout, panel, setting, onChanged)
         return math.floor(tonumber(WoweeGetSetting(setting.key)) or 0) + 1
     end
     UIDropDownMenu_Initialize(dropdown, function(self, level)
-        for index, choice in ipairs(choices) do
+        for _, index in ipairs(shown) do
+            local choice = choices[index]
             local info = UIDropDownMenu_CreateInfo()
             info.text = choice
             info.value = index

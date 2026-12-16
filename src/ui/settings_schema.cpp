@@ -4,6 +4,8 @@
 #include "ui/graphics_defaults.hpp"
 #include "ui/graphics_presets.hpp"
 
+#include <iterator>
+
 namespace wowee {
 namespace ui {
 
@@ -35,11 +37,13 @@ constexpr SettingDesc kSchema[] = {
     // them. Both panels show the label as the title and these lines under it,
     // and the interface's panel adds the reason when a control is greyed, so
     // no line here needs to say what it depends on.
-    {"graphicspreset", "Quality preset", SettingKind::Enum, 0, 5, 1, "Graphics", "Quality",
+    {"graphicspreset", "Quality preset", SettingKind::Enum, 0, 7, 1, "Graphics", "Quality",
      "Sets every graphics option at once: view distance, shadows,\n"
      "anti-aliasing, surface detail, ground clutter and grass.\n"
      "Change any one of them afterwards and this reads Custom.",
-     "Custom|Low|Medium|High|Ultra|Super-Ultra", 0},
+     // In the stored order; the dropdown shows them in
+     // kGraphicsPresetDisplayOrder's.
+     "Custom|Low|Medium|High|Ultra|Ultra Super|Ultra Plus|Ultra Mega", 0},
     // The shadow rows are on a Shadows page of their own, after this one. The
     // client's farclip: its slider's range and step, 177 to 1277 in tenths
     // (FrameXML VideoOptionsPanels.lua), and its Ultra level's value. What is
@@ -1616,7 +1620,17 @@ bool settingNeedsRayTracing(const std::string& key) {
     return false;
 }
 
-std::vector<PresetRowValue> presetRowValues(bool superUltra) {
+std::vector<int> settingChoiceOrder(const std::string& key, std::size_t count) {
+    std::vector<int> order;
+    if (key == "graphicspreset" && count == std::size(kGraphicsPresetDisplayOrder)) {
+        order.assign(std::begin(kGraphicsPresetDisplayOrder), std::end(kGraphicsPresetDisplayOrder));
+        return order;
+    }
+    for (std::size_t i = 0; i < count; ++i) order.push_back(static_cast<int>(i));
+    return order;
+}
+
+std::vector<PresetRowValue> presetRowValues(int storedPreset) {
     std::vector<PresetRowValue> out;
     std::size_t count = 0;
     const SettingDesc* schema = clientSettingsSchema(count);
@@ -1631,13 +1645,7 @@ std::vector<PresetRowValue> presetRowValues(bool superUltra) {
         bool column = false;
         for (const char* k : kGraphicsPresetKeys) column = column || key == k;
         if (column) continue;
-        float value = row.defaultValue;
-        if (superUltra) {
-            for (const auto& e : kSuperUltraExtras) {
-                if (key == e.key) value = e.value;
-            }
-        }
-        out.push_back({&row, value});
+        out.push_back({&row, presetExtraValue(storedPreset, row.key, row.defaultValue)});
     }
     return out;
 }

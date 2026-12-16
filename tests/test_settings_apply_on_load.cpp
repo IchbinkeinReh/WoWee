@@ -304,20 +304,20 @@ TEST_CASE("the presets are written once", "[settings]") {
 TEST_CASE("Low turns dynamic shadows off and the client's other levels leave them on", "[settings]") {
     // The client's own Low quality level has ShadowQuality 0 and every level
     // from Good up has dynamic shadows. Off skips the shadow pass now, so the
-    // column means what it says. Super-Ultra, after the client's levels, is
-    // the user's picture (2026-11-14): the shadow map on beside the traced sun
-    // and moon shadows.
-    REQUIRE(wowee::ui::kGraphicsPresetCount == 5);
+    // column means what it says. The three above Ultra are the user's picture
+    // (2026-12-16): the traced sun and moon shadows alone, the shadow map off
+    // as their settings file has it.
+    REQUIRE(wowee::ui::kGraphicsPresetCount == 7);
     CHECK_FALSE(wowee::ui::kGraphicsPresets[0].shadows);
-    for (int i = 1; i < 5; ++i) {
+    for (int i = 1; i < 4; ++i) {
         INFO("preset index " << i << " turns shadows off");
         CHECK(wowee::ui::kGraphicsPresets[i].shadows);
     }
-    bool traced = false;
-    for (const auto& e : wowee::ui::kSuperUltraExtras) {
-        if (std::string(e.key) == "raytracedlighting") traced = e.value >= 1.0f;
+    for (int stored : {5, 6, 7}) {
+        INFO("stored preset " << stored);
+        CHECK_FALSE(wowee::ui::kGraphicsPresets[stored - 1].shadows);
+        CHECK(wowee::ui::presetExtraValue(stored, "raytracedlighting", 0.0f) >= 1.0f);
     }
-    CHECK(traced);
 }
 
 TEST_CASE("the presets carry the client's own detail levels", "[settings]") {
@@ -325,9 +325,9 @@ TEST_CASE("the presets carry the client's own detail levels", "[settings]") {
     // distances already come from: EnvironmentDetail, ClutterRadius,
     // ParticleDensity and WeatherIntensity, in this client's units.
     struct Row { int environment, clutterRadius, particles, weather; };
-    // Super-Ultra, after them, is the user's own (its own case below).
+    // The three above Ultra are the user's own (their own case below).
     constexpr Row kClient[] = {{50, 70, 10, 0}, {100, 120, 60, 2}, {125, 130, 80, 3}, {150, 140, 100, 3}};
-    REQUIRE(wowee::ui::kGraphicsPresetCount == 5);
+    REQUIRE(wowee::ui::kGraphicsPresetCount == 7);
     for (int i = 0; i < 4; ++i) {
         const auto& p = wowee::ui::kGraphicsPresets[i];
         INFO("preset index " << i);
@@ -361,8 +361,8 @@ TEST_CASE("a preset applies the detail levels it carries", "[settings]") {
 TEST_CASE("the client's own levels leave its missing extras off", "[settings]") {
     // Lens flare, sharp stars, sun shafts, light shafts and sky-tinted fog are
     // not in the client. They stay as opt-in extras; picking Low,
-    // Medium, High or Ultra turns each off. Super-Ultra is the user's own
-    // picture, which has them (see the next case).
+    // Medium, High or Ultra turns each off. The three above Ultra are the
+    // user's own picture, which has them (see the next case).
     for (int i = 0; i < 4; ++i) {
         const auto& p = wowee::ui::kGraphicsPresets[i];
         INFO("preset index " << i);
@@ -396,11 +396,12 @@ TEST_CASE("Ultra is the client's own top level, as before", "[settings]") {
 
 namespace {
 
-/// What Super-Ultra sets, by schema key: the table's columns, the rest of the
-/// preset pages (presetRowValues) and the Debug pages it alone sets - in the
-/// order applyGraphicsPreset assigns them, so a later one wins.
-std::map<std::string, float> superUltraSettings() {
-    const auto& u = wowee::ui::kGraphicsPresets[4];
+/// What a preset above Ultra sets, by schema key: the table's columns, the
+/// rest of the preset pages (presetRowValues) and the Debug pages those three
+/// alone set - in the order applyGraphicsPreset assigns them, so a later one
+/// wins.
+std::map<std::string, float> ultraUserSettings(int stored) {
+    const auto& u = wowee::ui::kGraphicsPresets[stored - 1];
     std::map<std::string, float> out = {
         {"viewdistance", u.viewDistance},
         {"shadows", u.shadows ? 1.0f : 0.0f},
@@ -427,9 +428,9 @@ std::map<std::string, float> superUltraSettings() {
         {"texturecompression", u.textureCompression ? 1.0f : 0.0f},
         {"interactivewater", u.interactiveWater ? 1.0f : 0.0f},
     };
-    for (const auto& r : wowee::ui::presetRowValues(true)) out[r.row->key] = r.value;
-    for (const auto& e : wowee::ui::kSuperUltraDebugValues) out[e.key] = e.value;
-    for (const auto& e : wowee::ui::kSuperUltraCameraValues) out[e.key] = e.value;
+    for (const auto& r : wowee::ui::presetRowValues(stored)) out[r.row->key] = r.value;
+    for (const auto& e : wowee::ui::kUltraDebugValues) out[e.key] = e.value;
+    for (const auto& e : wowee::ui::kUltraCameraValues) out[e.key] = e.value;
     return out;
 }
 
@@ -452,12 +453,15 @@ std::string schemaKeyOfFileKey(const std::string& fileKey) {
 
 }  // namespace
 
-TEST_CASE("Super-Ultra is the user's own settings of 2026-11-14", "[settings]") {
-    // User decision 2026-11-14: every setting of theirs, the Debug pages' too.
-    // tests/data/super_ultra_user_settings.cfg is the rows of their settings
-    // file a preset should set, copied as the file spells them; Super-Ultra
-    // has to give each exactly, and set nothing the file does not have.
-    const std::string file = wowee::test::slurp("tests/data/super_ultra_user_settings.cfg");
+TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") {
+    // User decision 2026-12-16: every graphics setting of theirs, the Debug
+    // pages' too. tests/data/ultra_super_user_settings.cfg is the rows of
+    // their settings file a preset should set, copied as the file spells
+    // them; Ultra Super has to give each exactly, and set nothing the file
+    // does not have - but for the two the user named: the trace resolution at
+    // 50 where the file has 100, and the Debug Time page at the server's time
+    // whatever the file says, its hour not set at all.
+    const std::string file = wowee::test::slurp("tests/data/ultra_super_user_settings.cfg");
     REQUIRE(file.size() > 500);
     std::map<std::string, float> user;
     std::istringstream lines(file);
@@ -468,10 +472,15 @@ TEST_CASE("Super-Ultra is the user's own settings of 2026-11-14", "[settings]") 
         REQUIRE(eq != std::string::npos);
         user[schemaKeyOfFileKey(line.substr(0, eq))] = std::stof(line.substr(eq + 1));
     }
-    // It is the fifth preset, stored as 5, so a saved 0-4 means what it did.
+    // It is stored as 5, so a saved 0-4 means what it did.
     REQUIRE(user.count("graphicspreset") == 1);
     CHECK(user["graphicspreset"] == 5.0f);
     user.erase("graphicspreset");
+    REQUIRE(user.count("rttracescale") == 1);
+    user["rttracescale"] = 50.0f;
+    REQUIRE(user.count("dbgtimeoverride") == 1);
+    user["dbgtimeoverride"] = 0.0f;
+    user.erase("dbgtime");
 
     std::size_t count = 0;
     const auto* schema = wowee::ui::clientSettingsSchema(count);
@@ -482,7 +491,8 @@ TEST_CASE("Super-Ultra is the user's own settings of 2026-11-14", "[settings]") 
         return nullptr;
     };
 
-    const auto produced = superUltraSettings();
+    const auto produced = ultraUserSettings(wowee::ui::kPresetUltraSuper);
+    CHECK(produced.count("dbgtime") == 0);
     for (const auto& [key, value] : user) {
         INFO(key << ": the user has " << value);
         REQUIRE(row(key) != nullptr);
@@ -491,7 +501,7 @@ TEST_CASE("Super-Ultra is the user's own settings of 2026-11-14", "[settings]") 
         CHECK(it->second == Catch::Approx(value).margin(1e-4));
     }
     for (const auto& [key, value] : produced) {
-        INFO(key << " is set by Super-Ultra to " << value);
+        INFO(key << " is set by Ultra Super to " << value);
         // Rows only some builds have: off, and the debug build's jitter,
         // at their defaults - the user's file has them so (framegen 0,
         // fsr2_jitter_sign 0.38) but not under the schema's name.
@@ -510,13 +520,15 @@ TEST_CASE("Super-Ultra is the user's own settings of 2026-11-14", "[settings]") 
     }
 }
 
-TEST_CASE("Super-Ultra alone sets the Debug pages, and never the debug view", "[settings]") {
+TEST_CASE("only the three above Ultra set the Debug pages, never the debug view or the hour", "[settings]") {
     std::size_t count = 0;
     const auto* schema = wowee::ui::clientSettingsSchema(count);
     std::set<std::string> keys;
-    for (const auto& e : wowee::ui::kSuperUltraDebugValues) {
+    for (const auto& e : wowee::ui::kUltraDebugValues) {
         INFO(e.key);
         CHECK(keys.insert(e.key).second);
+        // The Debug Time page is the server's time (user decision 2026-12-16).
+        if (std::string(e.key) == "dbgtimeoverride") CHECK(e.value == 0.0f);
         const wowee::ui::SettingDesc* r = nullptr;
         for (std::size_t i = 0; i < count; ++i) {
             if (std::string(e.key) == schema[i].key) r = &schema[i];
@@ -526,22 +538,28 @@ TEST_CASE("Super-Ultra alone sets the Debug pages, and never the debug view", "[
         // A diagnostic picture would make the game look broken.
         CHECK(std::string(e.key) != "dbgview");
     }
-    // Every Debug-page row the settings file keeps (all but the view).
+    // Every Debug-page row the settings file keeps (all but the view), and
+    // the hour, which does nothing while the override is off.
+    CHECK(keys.count("dbgtimeoverride") == 1);
+    CHECK(keys.count("dbgtime") == 0);
     for (std::size_t i = 0; i < count; ++i) {
         if (std::string(schema[i].category).rfind("Debug", 0) != 0) continue;
         const std::string key = schema[i].key;
         INFO(key);
-        CHECK((key == "dbgview" || keys.count(key) == 1));
+        CHECK((key == "dbgview" || key == "dbgtime" || keys.count(key) == 1));
     }
-    // The panel applies them under Super-Ultra only.
+    // The panel applies them under the three above Ultra only.
     const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
     const size_t at = panel.find("void SettingsPanel::applyGraphicsPreset");
     REQUIRE(at != std::string::npos);
     const std::string body = panel.substr(at, panel.find("\n}\n", at) - at);
-    const size_t gate = body.find("if (preset == GraphicsPreset::SUPER_ULTRA)");
+    const size_t gate = body.find("if (isUltraUserPreset(static_cast<int>(preset)))");
     REQUIRE(gate != std::string::npos);
-    CHECK(body.find("kSuperUltraDebugValues", gate) != std::string::npos);
-    CHECK(body.find("kSuperUltraDebugValues") > gate);
+    CHECK(body.find("kUltraDebugValues", gate) != std::string::npos);
+    CHECK(body.find("kUltraDebugValues") > gate);
+    for (int stored = 0; stored <= wowee::ui::kGraphicsPresetCount; ++stored) {
+        CHECK(wowee::ui::isUltraUserPreset(stored) == (stored >= 5 && stored <= 7));
+    }
 }
 
 TEST_CASE("ray tracing is no longer called an experiment", "[settings]") {
@@ -561,13 +579,85 @@ TEST_CASE("ray tracing is no longer called an experiment", "[settings]") {
     }
 }
 
-TEST_CASE("the preset row offers Super-Ultra after Ultra", "[settings]") {
+TEST_CASE("the preset row offers Ultra Plus, Ultra Super and Ultra Mega after Ultra", "[settings]") {
+    // User decision 2026-12-16. Stored in the order they were added - Ultra
+    // Super (once Super-Ultra) 5, Ultra Plus 6, Ultra Mega 7 - and shown
+    // Plus, Super, Mega.
     const std::string schema = wowee::test::slurp("src/ui/settings_schema.cpp");
-    CHECK(schema.find("\"Custom|Low|Medium|High|Ultra|Super-Ultra\"") != std::string::npos);
+    CHECK(schema.find("\"Custom|Low|Medium|High|Ultra|Ultra Super|Ultra Plus|Ultra Mega\"") != std::string::npos);
     const std::string i18n = wowee::test::slurp("src/ui/settings_i18n.cpp");
-    CHECK(i18n.find("\"Benutzerdefiniert|Niedrig|Mittel|Hoch|Ultra|Super-Ultra\"") != std::string::npos);
+    CHECK(i18n.find("\"Benutzerdefiniert|Niedrig|Mittel|Hoch|Ultra|Ultra Super|Ultra Plus|Ultra Mega\"") !=
+          std::string::npos);
     const std::string load = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
-    CHECK(load.find("std::clamp(std::stoi(val), 0, 5)") != std::string::npos);
+    CHECK(load.find("std::clamp(std::stoi(val), 0, kGraphicsPresetCount)") != std::string::npos);
+    REQUIRE(wowee::ui::kGraphicsPresetCount == 7);
+
+    // The order shown, by stored index, in both languages' labels.
+    const std::vector<int> order = wowee::ui::settingChoiceOrder("graphicspreset", 8);
+    CHECK(order == std::vector<int>{0, 1, 2, 3, 4, 6, 5, 7});
+    const std::vector<std::string> english = {"Custom", "Low", "Medium", "High", "Ultra",
+                                              "Ultra Super", "Ultra Plus", "Ultra Mega"};
+    std::vector<std::string> shown;
+    for (int stored : order) shown.push_back(english[static_cast<std::size_t>(stored)]);
+    CHECK(shown == std::vector<std::string>{"Custom", "Low", "Medium", "High", "Ultra",
+                                            "Ultra Plus", "Ultra Super", "Ultra Mega"});
+    std::size_t count = 0;
+    const auto* rows = wowee::ui::clientSettingsSchema(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (std::string(rows[i].key) != "graphicspreset") continue;
+        CHECK(rows[i].maxValue == 7.0f);
+        std::size_t bars = 0;
+        for (const char* c = rows[i].choices; *c; ++c) bars += *c == '|' ? 1 : 0;
+        CHECK(bars + 1 == order.size());
+    }
+    // Any other row's order is its stored order.
+    CHECK(wowee::ui::settingChoiceOrder("upscaling", 3) == std::vector<int>{0, 1, 2});
+    // Every dropdown of the row goes through it: the settings window's and
+    // the interface options panel's.
+    CHECK(wowee::test::slurp("src/ui/settings_panel.cpp").find("settingChoiceOrder(d.key") != std::string::npos);
+    CHECK(wowee::test::slurp("src/addons/lua_system_api.cpp").find("settingChoiceOrder(d.key") != std::string::npos);
+    CHECK(wowee::test::slurp("include/addons/addon_lua_snippets.hpp").find("setting.order") != std::string::npos);
+}
+
+TEST_CASE("Ultra Plus and Ultra Mega are Ultra Super with one row each changed", "[settings]") {
+    // User decision 2026-12-16: Ultra Super with the trace resolution at 50;
+    // Ultra Mega at 100; Ultra Plus with the volumetric light off.
+    using namespace wowee::ui;
+    CHECK(presetExtraValue(kPresetUltraSuper, "rttracescale", -1.0f) == 50.0f);
+    CHECK(presetExtraValue(kPresetUltraMega, "rttracescale", -1.0f) == 100.0f);
+    CHECK(presetExtraValue(kPresetUltraPlus, "rttracescale", -1.0f) == 50.0f);
+    CHECK(presetExtraValue(kPresetUltraSuper, "volumetriclight", -1.0f) == 2.0f);
+    CHECK(presetExtraValue(kPresetUltraMega, "volumetriclight", -1.0f) == 2.0f);
+    CHECK(presetExtraValue(kPresetUltraPlus, "volumetriclight", -1.0f) == 0.0f);
+    // Below Ultra Super: the fallback, the row's default.
+    for (int stored = 0; stored < kPresetUltraSuper; ++stored) {
+        CHECK(presetExtraValue(stored, "rttracescale", -1.0f) == -1.0f);
+    }
+    // Everything else the same, and the columns shared.
+    const auto super = ultraUserSettings(kPresetUltraSuper);
+    for (const int stored : {kPresetUltraPlus, kPresetUltraMega}) {
+        const auto other = ultraUserSettings(stored);
+        REQUIRE(other.size() == super.size());
+        std::set<std::string> differ;
+        for (const auto& [key, value] : super) {
+            REQUIRE(other.count(key) == 1);
+            if (other.at(key) != value) differ.insert(key);
+        }
+        INFO("stored preset " << stored);
+        CHECK(differ == std::set<std::string>{stored == kPresetUltraPlus ? "volumetriclight" : "rttracescale"});
+    }
+    // Each is told apart from the others on the preset pages alone, the rows
+    // matchingGraphicsPreset reads: no two of the three give the same values.
+    const auto pageValues = [](int stored) {
+        std::map<std::string, float> out;
+        for (const auto& r : presetRowValues(stored)) out[r.row->key] = r.value;
+        return out;
+    };
+    CHECK(pageValues(kPresetUltraSuper) != pageValues(kPresetUltraPlus));
+    CHECK(pageValues(kPresetUltraSuper) != pageValues(kPresetUltraMega));
+    CHECK(pageValues(kPresetUltraPlus) != pageValues(kPresetUltraMega));
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    CHECK(panel.find("for (const auto& r : presetRowValues(i + 1))") != std::string::npos);
 }
 
 TEST_CASE("no preset grows grass, and grass is off by default", "[settings]") {
@@ -575,7 +665,7 @@ TEST_CASE("no preset grows grass, and grass is off by default", "[settings]") {
         INFO("preset index " << i);
         CHECK_FALSE(wowee::ui::kGraphicsPresets[i].grass);
     }
-    for (const auto& e : wowee::ui::kSuperUltraExtras) CHECK(std::string(e.key) != "grassenabled");
+    for (const auto& e : wowee::ui::kUltraSuperExtras) CHECK(std::string(e.key) != "grassenabled");
     std::size_t count = 0;
     const auto* schema = wowee::ui::clientSettingsSchema(count);
     for (std::size_t i = 0; i < count; ++i) {
@@ -586,8 +676,10 @@ TEST_CASE("no preset grows grass, and grass is off by default", "[settings]") {
 TEST_CASE("the presets climb", "[settings]") {
     // Each step up is meant to ask for more than the one below it. A column
     // that goes backwards is a preset that improves something by turning it
-    // down, which is how the two copies were spotted disagreeing.
-    for (int i = 1; i < wowee::ui::kGraphicsPresetCount; ++i) {
+    // down, which is how the two copies were spotted disagreeing. The
+    // client's own levels, Low to Ultra: the three above them are the user's
+    // picture, traced rather than multisampled and shadow-mapped.
+    for (int i = 1; i < 4; ++i) {
         const auto& lo = wowee::ui::kGraphicsPresets[i - 1];
         const auto& hi = wowee::ui::kGraphicsPresets[i];
         INFO("preset " << i << " asks for less than " << (i - 1));
@@ -910,8 +1002,8 @@ TEST_CASE("nothing writes a live setting without the field it is saved from", "[
 
 TEST_CASE("none of the client's own levels turns its specular option on", "[settings]") {
     // The client's cvar defaults to "0" and the exe holds no quality presets
-    // that would set it; only VideoHardware.dbc rows do. Super-Ultra, the
-    // user's picture, has it on (2026-11-14).
+    // that would set it; only VideoHardware.dbc rows do. The three above
+    // Ultra, the user's picture, have it on (2026-11-14).
     for (int i = 0; i < 4; ++i) {
         INFO("preset index " << i);
         CHECK_FALSE(wowee::ui::kGraphicsPresets[i].specular);
@@ -989,14 +1081,14 @@ TEST_CASE("Restore Video Defaults puts back every graphics page but the Debug on
 
 TEST_CASE("a preset puts every other row on its pages back to its default", "[settings]") {
     // User decision 2026-11-13: Ultra after Super-Ultra kept ray tracing on,
-    // the client's own levels never having touched the rows Super-Ultra adds.
-    // Every row on the preset pages a preset has no column for now gets its
-    // default - and under Super-Ultra its own value where it has one.
+    // the client's own levels never having touched the rows it adds. Every
+    // row on the preset pages a preset has no column for now gets its default
+    // - and under Ultra Super its own value where it has one.
     std::map<std::string, float> extras;
-    for (const auto& e : wowee::ui::kSuperUltraExtras) extras[e.key] = e.value;
+    for (const auto& e : wowee::ui::kUltraSuperExtras) extras[e.key] = e.value;
 
-    const auto plain = wowee::ui::presetRowValues(false);
-    const auto superUltra = wowee::ui::presetRowValues(true);
+    const auto plain = wowee::ui::presetRowValues(4);
+    const auto superUltra = wowee::ui::presetRowValues(wowee::ui::kPresetUltraSuper);
     REQUIRE(plain.size() == superUltra.size());
     std::set<std::string> keys;
     for (std::size_t i = 0; i < plain.size(); ++i) {
@@ -1010,9 +1102,9 @@ TEST_CASE("a preset puts every other row on its pages back to its default", "[se
         CHECK(key != "graphicspreset");
         for (const char* column : wowee::ui::kGraphicsPresetKeys) CHECK(key != column);
     }
-    // Every Super-Ultra extra is one of those rows, so Ultra resets each.
+    // Every Ultra Super extra is one of those rows, so Ultra resets each.
     for (const auto& [key, value] : extras) {
-        INFO(key << " is set by Super-Ultra but not put back by the other presets");
+        INFO(key << " is set by Ultra Super but not put back by the other presets");
         CHECK(keys.count(key) == 1);
     }
     // Ray tracing in particular: off under Low to Ultra.
@@ -1041,10 +1133,10 @@ TEST_CASE("a preset puts every other row on its pages back to its default", "[se
         CHECK((column || keys.count(key) == 1));
     }
 
-    // And the panel applies them for every preset, not only Super-Ultra.
+    // And the panel applies them for every preset, not only the ones above Ultra.
     const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
     const size_t at = panel.find("void SettingsPanel::applyGraphicsPreset");
     REQUIRE(at != std::string::npos);
     const std::string body = panel.substr(at, panel.find("\n}\n", at) - at);
-    CHECK(body.find("presetRowValues(preset == GraphicsPreset::SUPER_ULTRA)") != std::string::npos);
+    CHECK(body.find("presetRowValues(static_cast<int>(preset))") != std::string::npos);
 }

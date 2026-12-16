@@ -93,18 +93,21 @@ TEST_CASE("volumetric light: the settings file saves and loads it", "[volumetric
     CHECK(panel.find("\"sunshafts\", \"volumetriclight\",") != std::string::npos);
 }
 
-TEST_CASE("volumetric light: no preset turns it on", "[volumetric_light][settings]") {
+TEST_CASE("volumetric light: Ultra Super and Ultra Mega turn it on, the rest off", "[volumetric_light][settings]") {
     // Not a preset column: every preset puts the row back to its default,
-    // off. Super-Ultra too, being the user's own settings file of 2026-11-14,
-    // which predates the option (tests/data/super_ultra_user_settings.cfg
-    // has it at 0) - whether it should turn it on is the user's to say.
+    // off - but Ultra Super and Ultra Mega, the user's own settings file of
+    // 2026-12-12, which has it on High (tests/data/ultra_super_user_settings.cfg),
+    // and Ultra Plus, which is Ultra Super with it off (user decision
+    // 2026-12-16).
     for (const char* key : wowee::ui::kGraphicsPresetKeys) CHECK(std::string(key) != "volumetriclight");
-    for (const bool superUltra : {false, true}) {
+    for (int stored = 0; stored <= wowee::ui::kGraphicsPresetCount; ++stored) {
+        INFO("stored preset " << stored);
+        const bool on = stored == wowee::ui::kPresetUltraSuper || stored == wowee::ui::kPresetUltraMega;
         bool seen = false;
-        for (const auto& r : wowee::ui::presetRowValues(superUltra)) {
+        for (const auto& r : wowee::ui::presetRowValues(stored)) {
             if (std::string(r.row->key) != "volumetriclight") continue;
             seen = true;
-            CHECK(r.value == 0.0f);
+            CHECK(r.value == (on ? 2.0f : 0.0f));
         }
         CHECK(seen);
     }
@@ -795,14 +798,14 @@ TEST_CASE("volumetric light: three Debug Glow sliders, 200 % by default", "[volu
         CHECK(r->defaultValue == 200.0f);
         CHECK(std::string(r->category) == "Debug Glow");
         CHECK(std::string(r->enabledWhen) == "volumetriclight");
-        // The panel opens there when the file has no value, and Super-Ultra
-        // sets the same.
+        // The panel opens there when the file has no value; the presets
+        // above Ultra set the user's own, ten times the base (2026-12-12).
         CHECK(header.find(std::string("int ") + s.field + " = 200;") != std::string::npos);
         bool inPreset = false;
-        for (const auto& e : wowee::ui::kSuperUltraDebugValues) {
+        for (const auto& e : wowee::ui::kUltraDebugValues) {
             if (std::string(e.key) == s.key) {
                 inPreset = true;
-                CHECK(e.value == 200.0f);
+                CHECK(e.value == 1000.0f);
             }
         }
         CHECK(inPreset);
@@ -855,7 +858,8 @@ TEST_CASE("volumetric light: the smoothing slider, 1-60 frames, 20 by default", 
     REQUIRE(de->tooltip != nullptr);
     CHECK(std::string(de->tooltip).find("Standard 20") != std::string::npos);
     // The panel's field opens at the default when the file has none; saved,
-    // loaded clamped to 1-60, bound, applied live; Super-Ultra sets 20.
+    // loaded clamped to 1-60, bound, applied live; the presets above Ultra
+    // set the user's 60.
     const std::string header = wowee::test::slurp("include/ui/settings_panel.hpp");
     CHECK(header.find("int pendingDbgVlHistory = 20;") != std::string::npos);
     const std::string io = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
@@ -867,10 +871,10 @@ TEST_CASE("volumetric light: the smoothing slider, 1-60 frames, 20 by default", 
     CHECK(panel.find("key == \"dbgvlhistory\"") != std::string::npos);
     CHECK(panel.find("t.volumetricHistoryFrames = pendingDbgVlHistory;") != std::string::npos);
     bool inPreset = false;
-    for (const auto& e : wowee::ui::kSuperUltraDebugValues) {
+    for (const auto& e : wowee::ui::kUltraDebugValues) {
         if (std::string(e.key) == "dbgvlhistory") {
             inPreset = true;
-            CHECK(e.value == 20.0f);
+            CHECK(e.value == 60.0f);
         }
     }
     CHECK(inPreset);

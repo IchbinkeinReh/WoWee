@@ -8222,6 +8222,24 @@ static int lua_WoweeSettingList(lua_State* L) {
         lua_pushstring(L, text.section.c_str());  lua_setfield(L, -2, "sectionlabel");
         lua_pushstring(L, text.tooltip.c_str());  lua_setfield(L, -2, "tooltip");
         lua_pushstring(L, text.choices.c_str());  lua_setfield(L, -2, "choices");
+        // The choices' order on screen, as stored indices ('|'-separated), for
+        // a row whose order shown is not its order stored (the quality preset,
+        // settingChoiceOrder); absent where the two are the same.
+        if (d.kind == ui::SettingKind::Enum) {
+            std::size_t n = text.choices.empty() ? 0 : 1;
+            for (char c : text.choices) n += c == '|' ? 1 : 0;
+            const std::vector<int> order = ui::settingChoiceOrder(d.key, n);
+            bool identity = true;
+            std::string list;
+            for (std::size_t i = 0; i < order.size(); ++i) {
+                identity = identity && order[i] == static_cast<int>(i);
+                list += (i ? "|" : "") + std::to_string(order[i]);
+            }
+            if (!identity) {
+                lua_pushstring(L, list.c_str());
+                lua_setfield(L, -2, "order");
+            }
+        }
         lua_pushnumber(L, d.defaultValue); lua_setfield(L, -2, "default");
         lua_pushstring(L, d.enabledWhen);  lua_setfield(L, -2, "enabledwhen");
         lua_pushstring(L, d.store);        lua_setfield(L, -2, "store");
