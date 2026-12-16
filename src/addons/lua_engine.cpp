@@ -11549,8 +11549,11 @@ static int lua_GetCursorPosition(lua_State* L) {
     }
     ui::mouseToTreeSpace(px, py, io.DisplaySize.y, tree ? tree->uiScale() : 1.0f);
     const float of = tree ? tree->userScale() : 1.0f;
-    lua_pushnumber(L, px * of);
-    lua_pushnumber(L, py * of);
+    // Scaled in float, as the position is, before it becomes a Lua number.
+    const float x = px * of;
+    const float y = py * of;
+    lua_pushnumber(L, x);
+    lua_pushnumber(L, y);
     return 2;
 }
 
@@ -12678,8 +12681,10 @@ void LuaEngine::registerCoreAPI() {
             const glm::vec4 clip = camera->getViewProjectionMatrix() * glm::vec4(at, 1.0f);
             if (clip.w <= 0.0f) return 0;
             const glm::vec3 ndc = glm::vec3(clip) / clip.w;
-            lua_pushnumber(L, (ndc.x + 1.0f) * 0.5f * static_cast<float>(window->getWidth()));
-            lua_pushnumber(L, (ndc.y + 1.0f) * 0.5f * static_cast<float>(window->getHeight()));
+            const float sx = (ndc.x + 1.0f) * 0.5f * static_cast<float>(window->getWidth());
+            const float sy = (ndc.y + 1.0f) * 0.5f * static_cast<float>(window->getHeight());
+            lua_pushnumber(L, sx);
+            lua_pushnumber(L, sy);
             lua_pushnumber(L, bestD);
             return 3;
         });

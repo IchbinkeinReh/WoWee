@@ -440,9 +440,10 @@ TEST_CASE("the short waves' variety breaks the calm lake's repeating weave", "[w
         for (int lag = 150; lag <= 1500; lag += 3) {
             double ab = 0, aa = 0, bb = 0;
             for (int i = 0; i + lag < static_cast<int>(s.size()); ++i) {
-                ab += s[i] * s[i + lag];
-                aa += s[i] * s[i];
-                bb += s[i + lag] * s[i + lag];
+                const double a = s[i], b = s[i + lag];
+                ab += a * b;
+                aa += a * a;
+                bb += b * b;
             }
             best = std::max(best, ab / std::sqrt(aa * bb));
         }
@@ -512,8 +513,9 @@ SwashStats swashOver(const wsf::WaveParams& p, glm::vec2 at, glm::vec2 toShore, 
         const auto s = levelAt(t);
         v.push_back(s.level);
         const float numeric = (levelAt(t + 1e-2f).level - levelAt(t - 1e-2f).level) / 2e-2f;
-        rateErr += (numeric - s.rate) * (numeric - s.rate);
-        rateRef += s.rate * s.rate;
+        const double err = numeric - s.rate, rate = s.rate;
+        rateErr += err * err;
+        rateRef += rate * rate;
     }
     SwashStats st;
     double mean = 0.0;

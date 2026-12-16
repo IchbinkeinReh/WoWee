@@ -6833,13 +6833,18 @@ std::string GameHandler::formatAuraDescription(uint32_t selfSpellId, const std::
                 // "5 Sek.", "1.50 Min.", "bis Abbruch".
                 out += formatSpellDuration(spellDurationFor(*this, target, true, scale), interfaceString);
                 break;
-            case 'e': case 'E':
-                out += printed("%.1f", modifiedBy(*this, target, SpellModOp::ValueMultiplier,
-                                                  e->effectMultipleValue[idx]) * factor);
+            case 'e': case 'E': {
+                // The product in float, as the values are, then printed.
+                const float value = modifiedBy(*this, target, SpellModOp::ValueMultiplier,
+                                               e->effectMultipleValue[idx]) * factor;
+                out += printed("%.1f", value);
                 break;
-            case 'f':
-                out += printed("%.1f", e->effectDamageMultiplier[idx] * factor);
+            }
+            case 'f': {
+                const float value = e->effectDamageMultiplier[idx] * factor;
+                out += printed("%.1f", value);
                 break;
+            }
             case 'F':
                 out += std::to_string(spellRoundHalfAway(e->effectDamageMultiplier[idx] * factor));
                 break;

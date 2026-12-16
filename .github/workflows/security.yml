@@ -103,8 +103,47 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel $(nproc)
 
+      # paths-ignore in the config does nothing for a compiled language:
+      # extern/ is compiled with the rest, so its results come back. They
+      # are dropped from the SARIF before it goes up instead - the
+      # vendored libraries (ImGui, miniaudio, stb) are not patched here.
       - name: Analyze
+        id: analyze
         uses: github/codeql-action/analyze@v4
+        with:
+          upload: never
+          output: sarif-results
+
+      - name: Drop the results in vendored code
+        env:
+          SARIF_DIR: sarif-results
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          def vendored(result):
+              for loc in result.get("locations", []):
+                  uri = loc.get("physicalLocation", {}).get("artifactLocation", {}).get("uri", "")
+                  if uri.startswith("extern/"):
+                      return True
+              return False
+          for path in glob.glob(os.path.join(os.environ["SARIF_DIR"], "*.sarif")):
+              with open(path, encoding="utf-8") as f:
+                  sarif = json.load(f)
+              dropped = 0
+              for run in sarif.get("runs", []):
+                  results = run.get("results", [])
+                  kept = [r for r in results if not vendored(r)]
+                  dropped += len(results) - len(kept)
+                  run["results"] = kept
+              with open(path, "w", encoding="utf-8") as f:
+                  json.dump(sarif, f)
+              print(f"{path}: dropped {dropped} result(s) in extern/")
+          PY
+
+      - name: Upload the results
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: sarif-results
 
   semgrep:
     name: Semgrep

@@ -1,9 +1,12 @@
 name: wowee-codeql-config
 
-# Skip vendored third-party libraries. We do not modify upstream code in
-# extern/ (ImGui, miniaudio, stb_*, etc.) - those projects own their own
-# triage and accepting CodeQL findings there blocks our update path and
-# drowns out signal in our own code.
+# Vendored third-party libraries are not ours to fix: we do not modify the
+# upstream code in extern/ (ImGui, miniaudio, stb_*, etc.) - those projects
+# own their own triage, and findings there drown out the signal in our own
+# code. paths-ignore below does not keep them out for C/C++ (a compiled
+# language is analysed as it is built, extern/ included), so security.yml
+# drops their results from the SARIF before uploading it; the entry stays
+# for the languages it does work for.
 paths-ignore:
   - extern
 

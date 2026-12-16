@@ -2906,7 +2906,7 @@ bool WMORenderer::isPortalVisible(const ModelData& model, uint16_t portalIndex,
     glm::vec3 center(0.0f);
     glm::vec3 pMin = model.portalVertices[portal.startVertex];
     glm::vec3 pMax = pMin;
-    for (uint16_t i = 0; i < portal.vertexCount; i++) {
+    for (uint32_t i = 0; i < portal.vertexCount; i++) {
         const auto& v = model.portalVertices[portal.startVertex + i];
         center += v;
         pMin = glm::min(pMin, v);
