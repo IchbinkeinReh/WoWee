@@ -432,10 +432,34 @@ template <class Light>
 }
 template <class Light>
 void keepOneLightPerPlace(std::vector<Light>& lights) {
-    std::sort(lights.begin(), lights.end(), [](const Light& a, const Light& b) {
-        if (a.position.x != b.position.x) return a.position.x < b.position.x;
-        return outshines(a, b);
+    // By x, then outshines. Sorted as a small key of each and then put in
+    // that order, rather than moving the lights themselves about - a city's
+    // few thousand, each a large record, every frame (T697). Lights equal
+    // in all of it keep the order they came in.
+    struct Key {
+        float x, strength, end, y, z;
+        uint32_t index;
+    };
+    thread_local std::vector<Key> keys;
+    thread_local std::vector<Light> sorted;
+    keys.resize(lights.size());
+    for (size_t i = 0; i < lights.size(); ++i) {
+        const Light& l = lights[i];
+        keys[i] = {l.position.x, std::max(l.color.r, std::max(l.color.g, l.color.b)), l.attenuationEnd,
+                   l.position.y, l.position.z, static_cast<uint32_t>(i)};
+    }
+    std::sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) {
+        if (a.x != b.x) return a.x < b.x;
+        if (a.strength != b.strength) return a.strength > b.strength;
+        if (a.end != b.end) return a.end > b.end;
+        if (a.y != b.y) return a.y < b.y;
+        if (a.z != b.z) return a.z < b.z;
+        return a.index < b.index;
     });
+    sorted.clear();
+    sorted.reserve(lights.size());
+    for (const Key& k : keys) sorted.push_back(std::move(lights[k.index]));
+    lights.swap(sorted);
     size_t kept = 0;
     for (size_t i = 0; i < lights.size(); ++i) {
         bool merged = false;

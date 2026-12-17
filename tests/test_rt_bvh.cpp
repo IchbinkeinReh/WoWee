@@ -267,7 +267,7 @@ TEST_CASE("RT: a lamp's light leaves its lantern through the glass alone", "[rt_
     const std::string alphaSrc = wowee::test::slurp("assets/shaders/rt_trace_alpha.glsli");
     CHECK(alphaSrc.find("return storey.z > 0.5 ? storey.z < 1.5 : storey.y > -0.5;") != std::string::npos);
     const std::string m2 = wowee::test::slurp("src/rendering/m2_renderer.cpp");
-    CHECK(m2.find("l.fixtureFacesOnly = model->lampEnclosed;") != std::string::npos);
+    CHECK(m2.find("l.fixtureFacesOnly = model.lampEnclosed;") != std::string::npos);
     // A swaying lantern, cut into pieces by bone, keeps its glass.
     CHECK(m2.find("if (!src.roomLight.empty()) piece.roomLight.push_back(src.roomLight[t]);") != std::string::npos);
 }

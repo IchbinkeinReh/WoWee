@@ -7765,63 +7765,11 @@ void Renderer::recordRtLighting() {
         rt_lights::selectLights(lightScratch, in.cameraPos, kLightRange,
                                 rt_lights::lightLimit(lightingTune_.lightCountLimit), inView);
         rtLightDiag_.kept = lightScratch.size();
-        // selectLights merges a source's lights only where there are more
-        // than the limit; within it a light not kept was dropped (too faint,
-        // out of the view), not merged - V591 saw a cauldron's lights called
-        // merged at a limit of 2048.
-        // Looked up rather than searched: every light near the camera against
-        // every light kept was 2.7 ms a frame in Dalaran (T695). The same
-        // answer - the first kept light at its place of its source, else
-        // (merging) the first kept light of its source.
-        const bool merging = rtLightDiag_.gathered > rtLightDiag_.limit;
-        {
-            const auto placeKey = [](const glm::vec3& p, uint32_t group) {
-                // +0.0f folds -0 into 0, which == takes for the same place.
-                const auto bits = [](float f) {
-                    f += 0.0f;
-                    uint32_t u = 0;
-                    std::memcpy(&u, &f, sizeof(u));
-                    return u;
-                };
-                uint64_t h = bits(p.x);
-                h = h * 0x9E3779B97F4A7C15ull ^ bits(p.y);
-                h = h * 0x9E3779B97F4A7C15ull ^ bits(p.z);
-                return h * 0x9E3779B97F4A7C15ull ^ group;
-            };
-            static std::unordered_multimap<uint64_t, uint32_t> firstAtPlace;
-            static std::unordered_map<uint32_t, uint32_t> firstOfGroup;
-            firstAtPlace.clear();
-            firstOfGroup.clear();
-            for (uint32_t k = 0; k < lightScratch.size(); ++k) {
-                const rt_lights::PointLight& l = lightScratch[k];
-                firstAtPlace.emplace(placeKey(l.position, l.group), k);
-                firstOfGroup.emplace(l.group, k);  // keeps the first
-            }
-            for (RtLightDiagEntry& e : rtLightDiag_.lights) {
-                int exact = -1;
-                const auto [from, to] = firstAtPlace.equal_range(placeKey(e.position, e.group));
-                for (auto it = from; it != to; ++it) {
-                    const rt_lights::PointLight& l = lightScratch[it->second];
-                    if (l.position == e.position && l.group == e.group &&
-                        (exact < 0 || it->second < static_cast<uint32_t>(exact))) {
-                        exact = static_cast<int>(it->second);
-                    }
-                }
-                if (exact >= 0) {
-                    e.rank = exact;
-                    e.merged = false;
-                } else if (merging && e.group != 0 && e.rank < 0) {
-                    if (const auto g = firstOfGroup.find(e.group); g != firstOfGroup.end()) {
-                        e.rank = static_cast<int>(g->second);
-                        e.merged = true;
-                    }
-                }
-            }
-        }
-        std::sort(rtLightDiag_.lights.begin(), rtLightDiag_.lights.end(),
-                  [&](const RtLightDiagEntry& a, const RtLightDiagEntry& b) {
-                      return glm::length(a.position - in.cameraPos) < glm::length(b.position - in.cameraPos);
-                  });
+        // What the budget kept, for the ranks of the listed lights - worked
+        // out when the MCP server asks (rtLightDiag), not every frame (T697).
+        rtLightDiagKept_.clear();
+        for (const rt_lights::PointLight& l : lightScratch) rtLightDiagKept_.emplace_back(l.position, l.group);
+        rtLightDiagRanked_ = false;
         // A building's light shades the baked colours of its own storey only
         // (rt_light_storey.hpp): found once per place, a quarter yard apart,
         // and again when a building is added or removed over it. Only there:
@@ -7945,6 +7893,69 @@ void Renderer::recordRtLighting() {
                  m2Renderer ? m2Renderer->rtAnimatedPieces() : 0u, " pieces of animated doodads");
     }
     vkCtx->gpuMark(currentCmd, "rt_lighting");
+}
+
+void Renderer::finishRtLightDiag() const {
+    if (rtLightDiagRanked_) return;
+    rtLightDiagRanked_ = true;
+    const glm::vec3 eye = rtLightDiag_.eye;
+    // selectLights merges a source's lights only where there are more
+    // than the limit; within it a light not kept was dropped (too faint,
+    // out of the view), not merged - V591 saw a cauldron's lights called
+    // merged at a limit of 2048.
+    // Looked up rather than searched: every light near the camera against
+    // every light kept was 2.7 ms a frame in Dalaran (T695). The same
+    // answer - the first kept light at its place of its source, else
+    // (merging) the first kept light of its source.
+    const bool merging = rtLightDiag_.gathered > rtLightDiag_.limit;
+    {
+        const auto placeKey = [](const glm::vec3& p, uint32_t group) {
+            // +0.0f folds -0 into 0, which == takes for the same place.
+            const auto bits = [](float f) {
+                f += 0.0f;
+                uint32_t u = 0;
+                std::memcpy(&u, &f, sizeof(u));
+                return u;
+            };
+            uint64_t h = bits(p.x);
+            h = h * 0x9E3779B97F4A7C15ull ^ bits(p.y);
+            h = h * 0x9E3779B97F4A7C15ull ^ bits(p.z);
+            return h * 0x9E3779B97F4A7C15ull ^ group;
+        };
+        static std::unordered_multimap<uint64_t, uint32_t> firstAtPlace;
+        static std::unordered_map<uint32_t, uint32_t> firstOfGroup;
+        firstAtPlace.clear();
+        firstOfGroup.clear();
+        for (uint32_t k = 0; k < rtLightDiagKept_.size(); ++k) {
+            const auto& [position, group] = rtLightDiagKept_[k];
+            firstAtPlace.emplace(placeKey(position, group), k);
+            firstOfGroup.emplace(group, k);  // keeps the first
+        }
+        for (RtLightDiagEntry& e : rtLightDiag_.lights) {
+            int exact = -1;
+            const auto [from, to] = firstAtPlace.equal_range(placeKey(e.position, e.group));
+            for (auto it = from; it != to; ++it) {
+                const auto& [position, group] = rtLightDiagKept_[it->second];
+                if (position == e.position && group == e.group &&
+                    (exact < 0 || it->second < static_cast<uint32_t>(exact))) {
+                    exact = static_cast<int>(it->second);
+                }
+            }
+            if (exact >= 0) {
+                e.rank = exact;
+                e.merged = false;
+            } else if (merging && e.group != 0 && e.rank < 0) {
+                if (const auto g = firstOfGroup.find(e.group); g != firstOfGroup.end()) {
+                    e.rank = static_cast<int>(g->second);
+                    e.merged = true;
+                }
+            }
+        }
+    }
+    std::sort(rtLightDiag_.lights.begin(), rtLightDiag_.lights.end(),
+              [&](const RtLightDiagEntry& a, const RtLightDiagEntry& b) {
+                  return glm::length(a.position - eye) < glm::length(b.position - eye);
+              });
 }
 
 VkImageView Renderer::getNeutralFogVolumeView() const {

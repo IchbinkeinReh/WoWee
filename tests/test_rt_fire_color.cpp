@@ -218,9 +218,9 @@ TEST_CASE("the fire light of a fire without a light of its own follows its flame
     REQUIRE_FALSE(renderer.empty());
     const size_t fire = renderer.find("// A fire with no light of its own (rt_lights::fireLight), while");
     REQUIRE(fire != std::string::npos);
-    const size_t pushed = renderer.find("pushAlongParticles(l, *model, inst, out);", fire);
+    const size_t pushed = renderer.find("pushAlongParticles(l, model, inst, out);", fire);
     REQUIRE(pushed != std::string::npos);
-    CHECK(renderer.substr(fire, pushed - fire).find("visibleFlameShare(model->particleEmitters, inst.fxView().particles)") !=
+    CHECK(renderer.substr(fire, pushed - fire).find("visibleFlameShare(model.particleEmitters, inst.fxView().particles)") !=
           std::string::npos);
 }
 

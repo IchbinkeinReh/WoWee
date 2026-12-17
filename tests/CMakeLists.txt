@@ -1836,6 +1836,12 @@ wowee_add_test(test_rt_upsample
 wowee_add_test(test_rt_light_storey
     SOURCES test_rt_light_storey.cpp)
 
+# ── test_thread_pool_parallel_for ───────────────────────────
+# Every item once, back only when all are done, also with the pool busy.
+wowee_add_test(test_thread_pool_parallel_for
+    SOURCES test_thread_pool_parallel_for.cpp)
+target_link_libraries(test_thread_pool_parallel_for PRIVATE Threads::Threads)
+
 # ── test_rt_point_lights ─────────────────────────────────────
 # An M2's lights read from a synthetic file and placed by their bone, a
 # building's, the falloff the trace shader shares, and which lights a crowded

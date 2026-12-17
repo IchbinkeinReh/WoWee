@@ -1166,7 +1166,12 @@ public:
         /// light standing in the same place (only where it did).
         std::unordered_map<uint32_t, uint16_t> placeJoined;
     };
-    [[nodiscard]] const RtLightDiag& rtLightDiag() const { return rtLightDiag_; }
+    /// The listed lights' ranks among the kept and their order, nearest
+    /// first, are worked out here, when asked, from the frame's lists.
+    [[nodiscard]] const RtLightDiag& rtLightDiag() const {
+        finishRtLightDiag();
+        return rtLightDiag_;
+    }
     /// The eye adaptation's exposure this frame (1 where it is off) and the
     /// log2 luminance the eye is adapted to.
     [[nodiscard]] float eyeExposure() const;
@@ -1676,7 +1681,12 @@ private:
     int rtDebugView_ = 0;
     bool rtLightKindView_ = false;
     std::vector<RtLightMarker> rtLightMarkers_;
-    RtLightDiag rtLightDiag_;
+    mutable RtLightDiag rtLightDiag_;
+    // What the budget kept this frame (place, source group), for the ranks;
+    // whether they and the order are worked out yet (finishRtLightDiag).
+    std::vector<std::pair<glm::vec3, uint32_t>> rtLightDiagKept_;
+    mutable bool rtLightDiagRanked_ = true;
+    void finishRtLightDiag() const;
     float gameTimeOverride_ = -1.0f;
     /// Screenshots being converted and written on a worker (captureScreenshot);
     /// waited for at shutdown so none is cut off half written.

@@ -501,14 +501,31 @@ void M2Renderer::update(float deltaTime, const glm::vec3& cameraPos, const glm::
     // waterfall with no bones of its own scrolled once after it loaded and
     // then stood still, and one with emitters - wrapped at a fixed 3.3 s
     // below, whatever its sequence - stopped for the rest of each lap.
-    for (auto& instance : instances) {
-        instance.animTime += dtMs;
-        instance.globalSequenceTime += dtMs;
-        const bool steppedBelow = instance.cachedHasAnimation && !instance.cachedDisableAnimation;
-        if (!steppedBelow && instance.animDuration > 0.0f &&
-            instance.animTime >= instance.animDuration) {
-            instance.animTime = std::fmod(instance.animTime, instance.animDuration);
+    //
+    // A city holds over a hundred thousand instances, and each is a large
+    // record, so the walk is mostly waiting on memory: 3 ms a frame in
+    // Dalaran on this worker alone, which the main thread then waited for
+    // (T697). Each instance's clock is its own, so the walk is shared out
+    // in blocks over the frame workers.
+    const auto stepClocks = [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            M2Instance& instance = instances[i];
+            instance.animTime += dtMs;
+            instance.globalSequenceTime += dtMs;
+            const bool steppedBelow = instance.cachedHasAnimation && !instance.cachedDisableAnimation;
+            if (!steppedBelow && instance.animDuration > 0.0f &&
+                instance.animTime >= instance.animDuration) {
+                instance.animTime = std::fmod(instance.animTime, instance.animDuration);
+            }
         }
+    };
+    {
+        constexpr size_t kClockBlock = 8192;
+        const size_t blocks = (instances.size() + kClockBlock - 1) / kClockBlock;
+        auto& pool = core::ThreadPool::frameWorkers();
+        pool.parallelFor(blocks, pool.threadCount(), [&](size_t b) {
+            stepClocks(b * kClockBlock, std::min(instances.size(), (b + 1) * kClockBlock));
+        });
     }
 
     // The sky model's clock, when this is the renderer that draws one.

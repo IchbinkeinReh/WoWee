@@ -10,6 +10,7 @@
 #include "rendering/rt_scene.hpp"
 #include "core/env_flag.hpp"
 #include "core/frame_profiler.hpp"
+#include "core/thread_pool.hpp"
 #include "rendering/m2_renderer_internal.h"
 #include "rendering/m2_blend_mode.hpp"
 #include "rendering/m2_texture_combiner.hpp"
@@ -3061,24 +3062,88 @@ void M2Renderer::syncRtScene() {
     // from farther, and under the bowl's shadow nearer (U24).
     constexpr uint32_t kMaxFarFixturePieces = 3000;
     uint32_t farFixturePieces = 0;
-    for (size_t idx : animatedInstanceIndices_) {
+    // What each animated instance is this frame - unseen or not, whether its
+    // pieces fade, and for one near enough to cast its pieces' matrices and
+    // which of them are unseen - worked out first on the frame workers: they
+    // read the instance, its model and its bones only. Then, in the same
+    // order as before, the scene is told, here - of those it has anything
+    // to tell about: of Dalaran's 24 000 animated instances, the few near
+    // the camera, the fixtures and those with pieces still out. One after
+    // the other here, every one of them, it was 1.5 ms a frame (T697).
+    struct AnimatedLook {
+        bool unseen = false;
+        bool fades = false;
+        bool inReach = false;
+        std::vector<glm::mat4> pieces;
+        std::vector<uint8_t> pieceUnseen;
+    };
+    // Per instance: whether the pass below does anything with it.
+    static std::vector<uint8_t> lookActs;
+    static std::vector<AnimatedLook> looks;  // main thread only; kept for its lists
+    if (looks.size() < animatedInstanceIndices_.size()) looks.resize(animatedInstanceIndices_.size());
+    lookActs.assign(animatedInstanceIndices_.size(), 0);
+    {
+        auto& pool = core::ThreadPool::frameWorkers();
+        constexpr size_t kLookBlock = 64;
+        const size_t count = animatedInstanceIndices_.size();
+        pool.parallelFor((count + kLookBlock - 1) / kLookBlock, pool.threadCount(), [&](size_t block) {
+            for (size_t k = block * kLookBlock; k < std::min(count, (block + 1) * kLookBlock); ++k) {
+                AnimatedLook& look = looks[k];
+                look.unseen = look.fades = look.inReach = false;
+                const size_t idx = animatedInstanceIndices_[k];
+                if (idx >= instances.size()) continue;
+                const M2Instance& inst = instances[idx];
+                const M2ModelGPU* model = modelOf(inst);
+                // Pieces still out are let go of below.
+                lookActs[k] = !inst.rtPieceInstances.empty();
+                if (!model) continue;
+                look.unseen = (!model->rtPieces.empty() || model->rtMesh != RtScene::kInvalid) &&
+                              rtUnseenWhole(*model, inst);
+                look.fades = rtFades(*model);
+                const bool placeable =
+                    !model->rtPieces.empty() && inst.fade >= 1.0f && !inst.rtMoved && !look.unseen;
+                const float castRadius = look.fades ? kFadingCastRadius : kAnimatedCastRadius;
+                const glm::vec3 d = inst.position - cachedCamPos_;
+                look.inReach = placeable && !inst.boneMatrices.empty() && glm::dot(d, d) < castRadius * castRadius;
+                // An unseen one with its still mesh in is unsettled below; a
+                // fixture is placed at any distance; one in reach, piece by piece.
+                if ((look.unseen && inst.rtInstance != RtScene::kInvalid) || (placeable && model->rtFixture) ||
+                    look.inReach) {
+                    lookActs[k] = 1;
+                }
+                if (!look.inReach) continue;
+                look.pieces.resize(model->rtPieces.size());
+                look.pieceUnseen.assign(model->rtPieces.size(), 0);
+                for (size_t i = 0; i < model->rtPieces.size(); ++i) {
+                    const auto& piece = model->rtPieces[i];
+                    if (look.fades && !piece.batches.empty() &&
+                        std::all_of(piece.batches.begin(), piece.batches.end(),
+                                    [&](uint16_t b) { return rtBatchUnseen(*model, inst, b); })) {
+                        look.pieceUnseen[i] = 1;
+                        continue;
+                    }
+                    look.pieces[i] = rtSteadyCarried(*model, inst, piece.bone);
+                }
+            }
+        });
+    }
+    for (size_t k = 0; k < animatedInstanceIndices_.size(); ++k) {
+        if (!lookActs[k]) continue;
+        const size_t idx = animatedInstanceIndices_[k];
         if (idx >= instances.size()) continue;
         M2Instance& inst = instances[idx];
         const M2ModelGPU* model = modelOf(inst);
-        const glm::vec3 d = inst.position - cachedCamPos_;
+        const AnimatedLook& look = looks[k];
         // Unseen by its own colour alpha (rtUnseenWhole): no pieces, and its
         // still mesh out by syncOne.
-        const bool unseen = model && (!model->rtPieces.empty() || model->rtMesh != RtScene::kInvalid) &&
-                            rtUnseenWhole(*model, inst);
+        const bool unseen = model && look.unseen;
         if (unseen && inst.rtInstance != RtScene::kInvalid) markRtUnsettled(inst);
         const bool placeable =
             model && !model->rtPieces.empty() && inst.fade >= 1.0f && !inst.rtMoved && !unseen;
         // A model whose pieces fade - a destroyed building's collapse - is
         // traced as it falls from farther: its own shadow is the event, and
         // a siege engine watches it from catapult range (T672).
-        const float castRadius = model && rtFades(*model) ? kFadingCastRadius : kAnimatedCastRadius;
-        const bool wanted = placeable && !inst.boneMatrices.empty() &&
-                            glm::dot(d, d) < castRadius * castRadius &&
+        const bool wanted = placeable && look.inReach &&
                             rtAnimatedPieces_ + model->rtPieces.size() <= kMaxAnimatedPieces;
         if (!wanted && placeable && model->rtFixture &&
             farFixturePieces + model->rtPieces.size() <= kMaxFarFixturePieces) {
@@ -3101,21 +3166,18 @@ void M2Renderer::syncRtScene() {
             continue;
         }
         inst.rtPieceInstances.resize(model->rtPieces.size(), RtScene::kInvalid);
-        const bool fades = rtFades(*model);
         for (size_t i = 0; i < model->rtPieces.size(); ++i) {
             const auto& piece = model->rtPieces[i];
             uint32_t& id = inst.rtPieceInstances[i];
             // A piece whose every batch is at alpha zero this frame is not
             // drawn, and casts nothing (T672: the collapse's pieces fading
             // as they fall).
-            if (fades && !piece.batches.empty() &&
-                std::all_of(piece.batches.begin(), piece.batches.end(),
-                            [&](uint16_t b) { return rtBatchUnseen(*model, inst, b); })) {
+            if (look.pieceUnseen[i]) {
                 if (id != RtScene::kInvalid && ownsRtSlot(id, piece.mesh, inst.id)) dropRtSlot(id);
                 id = RtScene::kInvalid;
                 continue;
             }
-            const glm::mat4 m = rtSteadyCarried(*model, inst, piece.bone);
+            const glm::mat4& m = look.pieces[i];
             if (id != RtScene::kInvalid && ownsRtSlot(id, piece.mesh, inst.id)) {
                 rtScene_->setInstanceTransform(id, m);
             } else {
@@ -3143,31 +3205,47 @@ void M2Renderer::syncRtSkinned() {
     constexpr size_t kSkinTrianglesPerFrame = 40000;
     size_t triangles = 0;
     const bool cachedModelsValid = !spatialIndexDirty_;
+    const auto modelOf = [&](const M2Instance& inst) -> const M2ModelGPU* {
+        if (cachedModelsValid) return inst.cachedModel;
+        auto it = models.find(inst.modelId);
+        return it != models.end() ? &it->second : nullptr;
+    };
+    // The ones near enough, in order; each posed into a mesh of its own on
+    // the frame workers (it reads the instance, its model and its bones),
+    // then added here in that order, within the frame's triangles as before.
+    struct Skinning {
+        size_t index = 0;
+        RtScene::MeshSource src;
+    };
+    static std::vector<Skinning> skinning;  // main thread only
+    size_t skinCount = 0;
     for (size_t idx : animatedInstanceIndices_) {
         if (idx >= instances.size()) continue;
-        M2Instance& inst = instances[idx];
-        const M2ModelGPU* model = cachedModelsValid ? inst.cachedModel : nullptr;
-        if (!cachedModelsValid) {
-            if (auto it = models.find(inst.modelId); it != models.end()) model = &it->second;
-        }
+        const M2Instance& inst = instances[idx];
+        const M2ModelGPU* model = modelOf(inst);
         if (!model || !model->rtSkin) continue;
-        const auto& skin = *model->rtSkin;
         const glm::vec3 d = inst.position - cachedCamPos_;
-        const size_t tris = skin.bind.indices.size() / 3;
         if (inst.fade < 1.0f || inst.rtMoved || inst.boneMatrices.empty() ||
-            glm::dot(d, d) >= kSkinCastRadius * kSkinCastRadius || triangles + tris > kSkinTrianglesPerFrame ||
-            rtUnseenWhole(*model, inst)) {
+            glm::dot(d, d) >= kSkinCastRadius * kSkinCastRadius || rtUnseenWhole(*model, inst)) {
             continue;  // let go below
         }
-        RtScene::MeshSource src = skin.bind;
+        if (skinCount == skinning.size()) skinning.emplace_back();
+        skinning[skinCount++].index = idx;
+    }
+    auto& pool = core::ThreadPool::frameWorkers();
+    pool.parallelFor(skinCount, pool.threadCount(), [&](size_t k) {
+        const M2Instance& inst = instances[skinning[k].index];
+        const auto& skin = *modelOf(inst)->rtSkin;
+        RtScene::MeshSource& src = skinning[k].src;
+        src = skin.bind;
         const size_t boneCount = inst.boneMatrices.size();
         for (size_t v = 0; v < src.positions.size() && v < skin.boneIdx.size(); ++v) {
             glm::mat4 m(0.0f);
             float total = 0.0f;
-            for (int k = 0; k < 4; ++k) {
-                const float w = static_cast<float>(skin.boneWgt[v][k]) / 255.0f;
+            for (int j = 0; j < 4; ++j) {
+                const float w = static_cast<float>(skin.boneWgt[v][j]) / 255.0f;
                 if (w <= 0.0f) continue;
-                const size_t b = std::min<size_t>(skin.boneIdx[v][k], boneCount - 1);
+                const size_t b = std::min<size_t>(skin.boneIdx[v][j], boneCount - 1);
                 m += inst.boneMatrices[b] * w;
                 total += w;
             }
@@ -3179,7 +3257,12 @@ void M2Renderer::syncRtSkinned() {
                 if (len > 1e-6f) src.normals[v] = n / len;
             }
         }
-        const uint32_t mesh = rtScene_->addMesh(std::move(src), /*urgent=*/true);
+    });
+    for (size_t k = 0; k < skinCount; ++k) {
+        M2Instance& inst = instances[skinning[k].index];
+        const size_t tris = modelOf(inst)->rtSkin->bind.indices.size() / 3;
+        if (triangles + tris > kSkinTrianglesPerFrame) continue;  // let go below
+        const uint32_t mesh = rtScene_->addMesh(std::move(skinning[k].src), /*urgent=*/true);
         if (mesh == RtScene::kInvalid) continue;
         const uint32_t instance = rtScene_->addDynamicInstance(mesh, inst.drawMatrix());
         if (instance == RtScene::kInvalid) {
@@ -3219,6 +3302,10 @@ void M2Renderer::releaseRtSkinned() {
 
 
 
+// The note of the source whose lights this thread gathers (collectRtLights),
+// written by collectRtLightsOf and pushAlongParticles; none outside it.
+static thread_local M2Renderer::RtSourceNote* tl_rtNote = nullptr;
+
 void M2Renderer::pushAlongParticles(const rt_lights::PointLight& light, const M2ModelGPU& model,
                                     const M2Instance& inst, std::vector<rt_lights::PointLight>& out) const {
     // A model's own light - an M2 light, a lamp's, a fire's - shines while
@@ -3256,12 +3343,12 @@ void M2Renderer::pushAlongParticles(const rt_lights::PointLight& light, const M2
         }
     }
     if (paths.empty()) {
-        if (rtNoteNow_) rtNoteNow_->noEmitterOn = true;
+        if (tl_rtNote) tl_rtNote->noEmitterOn = true;
         out.push_back(light);
         return;
     }
-    if (rtNoteNow_)
-        rtNoteNow_->flamePaths = std::max(rtNoteNow_->flamePaths, static_cast<uint16_t>(paths.size()));
+    if (tl_rtNote)
+        tl_rtNote->flamePaths = std::max(tl_rtNote->flamePaths, static_cast<uint16_t>(paths.size()));
     const std::vector<float> weights = rt_lights::particleLightWeights(n);
     const float share = 1.0f / static_cast<float>(paths.size());
     // Parts in one place are one light, summed (rt_lights::addSplitPart);
@@ -3304,7 +3391,7 @@ void M2Renderer::pushAlongParticles(const rt_lights::PointLight& light, const M2
             }
             const size_t before = out.size();
             const size_t at = rt_lights::addSplitPart(out, splitFirst, anchor, part);
-            if (rtNoteNow_ && out.size() == before) ++rtNoteNow_->partsSummed;
+            if (tl_rtNote && out.size() == before) ++tl_rtNote->partsSummed;
             if (!anchor) anchor = at;
         }
     }
@@ -3329,196 +3416,237 @@ struct SourceTag {
 };
 }  // namespace
 
+void M2Renderer::collectRtLightsOf(const M2Instance& inst, const M2ModelGPU& model,
+                                   std::vector<rt_lights::PointLight>& out) const {
+    // Whatever lights this instance gives, one source (U21): the group
+    // and each one's place in it, set as this ends.
+    const SourceTag tag(out, rt_lights::m2SourceGroup(inst.id));
+    const float fade = std::clamp(inst.fade, 0.0f, 1.0f);
+    // The pulse of a glow card's bone (rt_glow_pulse.hpp): the area the
+    // bone's matrix, with its parents', draws it at this frame.
+    const auto pulseOf = [&](uint32_t bone) {
+        return bone < inst.boneMatrices.size()
+                   ? rt_lights::scaledPulse(rt_lights::boneAreaFactor(inst.boneMatrices[bone]), rtGlowPulseStrength_)
+                   : 1.0f;
+    };
+    // The light a model gives of its own (a lamp's, a fire's, an M2
+    // light whose tracks hold still) follows its card's pulse.
+    const float cardPulse = model.glowPulseBone != ~0u ? pulseOf(model.glowPulseBone) : 1.0f;
+    // Every light here shines only while its source shows that it emits
+    // (emission): its particles, or its glowing surface. Glow patches
+    // below carry the same rule batch by batch.
+    if ((model.isLamp || !model.lights.empty()) && !emission(model, inst).any()) {
+        if (tl_rtNote) tl_rtNote->notShown = true;
+        return;
+    }
+    if (model.lights.empty() && model.isLamp) {
+        // A lamp with no light of its own (rt_lights::lampLight).
+        // Where the bones hold the glass this frame (a lantern swings).
+        rt_lights::PointLight l = rt_lights::lampLight(
+            model.lampLocal, rtSteadyCarried(model, inst, model.lampBone));
+        // A lamp with particles - a brazier's flames, a candle's - gives
+        // its light among them (rt_lights::particleCloudOffset), its
+        // flames' where it has any: Camp Narache's tauren lamp posts lit
+        // the ground from their foot.
+        if (!model.flameClouds.empty()) {
+            if (const auto flame = rt_lights::flameCentre(
+                    model.particleEmitters,
+                    [&](uint32_t bone) { return rtSteadyCarried(model, inst, bone); },
+                    &model.flameClouds)) {
+                l.position = *flame;
+            }
+        }
+        // In the colour of its glass and flames (rt_lights::lampColor).
+        l.color *= lampTint(model) * fade * cardPulse;
+        l.cardPulse = cardPulse;
+        l.fixtureFacesOnly = model.lampEnclosed;
+        // A lamp of a WMO interior is in the interior's baked colours
+        // already: there it only casts its shadows (PointLight::baked).
+        // Not a game object's: a server's object (Hallow's End's lit
+        // pumpkins in Undercity) was never in the bake, so it adds its light.
+        l.baked = inst.interiorLit && !inst.isGameObject;
+        pushAlongParticles(l, model, inst, out);
+        return;
+    }
+    if (model.lights.empty() && (model.isBrazierOrFire || model.isTorch)) {
+        // A fire with no light of its own (rt_lights::fireLight), while
+        // it burns (emission).
+        if (!emission(model, inst).any()) {
+            if (tl_rtNote) tl_rtNote->notShown = true;
+            return;
+        }
+        const glm::vec3 bmin = model.hasVertexBox ? model.vertexBoxMin : model.boundMin;
+        const glm::vec3 bmax = model.hasVertexBox ? model.vertexBoxMax : model.boundMax;
+        rt_lights::PointLight l = rt_lights::fireLight(bmin, bmax, inst.modelMatrix, model.isTorch,
+                                                       inst.globalSequenceTime,
+                                                       rt_lights::lightPhaseRadians(glm::vec3(inst.modelMatrix[3])),
+                                                       rtFireFlickerStrength_);
+        // In the colour of its own flames (rt_fire_color.hpp), as strong as
+        // what of them is drawn this moment (visibleFlameShare: the
+        // twinkle's sizes; the user's answer to V417).
+        // WOWEE_RT_FLAME_SHARE=0: the share left at 1, to tell whether
+        // it is what makes fires' light jump (T443) or fall off near (U24).
+        static const bool flameShare = core::envFlagEnabled("WOWEE_RT_FLAME_SHARE", true);
+        l.flameShare = flameShare ? rt_lights::visibleFlameShare(model.particleEmitters, inst.fxView().particles) : 1.0f;
+        l.color *= fireTint(model) * l.flameShare;
+        // At its flames where it has any (rt_lights::flameCentre).
+        if (const auto flame = rt_lights::flameCentre(
+                model.particleEmitters,
+                [&](uint32_t bone) { return rtSteadyCarried(model, inst, bone); },
+                &model.flameClouds)) {
+            l.position = *flame;
+        }
+        l.color *= fade * cardPulse;
+        l.cardPulse = cardPulse;
+        pushAlongParticles(l, model, inst, out);
+        return;
+    }
+    if (model.lights.empty()) {
+        // What glows of it (M2ModelGPU::glowPatches): a light at each
+        // patch, its colour times its batch's colour and transparency
+        // where those move.
+        const size_t firstOfInstance = out.size();
+        const float scale2 = glm::dot(glm::vec3(inst.modelMatrix[0]), glm::vec3(inst.modelMatrix[0]));
+        for (const rt_lights::GlowPatch& patch : model.glowPatches) {
+            glm::vec3 color = patch.color * fade;
+            if (patch.bone < model.pulsingBones.size() && model.pulsingBones[patch.bone]) {
+                color *= pulseOf(patch.bone);
+            }
+            if (patch.animatedBatch < model.batches.size()) {
+                const glm::vec4 mul = batchColorMul(model, model.batches[patch.animatedBatch],
+                                                    inst.currentSequenceIndex, inst.animTime,
+                                                    inst.globalSequenceTime);
+                if (mul.a >= 0.0f) {
+                    // Debug Glow, "Glow colour animation strength": the
+                    // swing about the tracks' own means scaled.
+                    glm::vec4 m = mul;
+                    if (rtGlowAnimationStrength_ != 1.0f) {
+                        const glm::vec4 mean = batchColorMulMean(model, model.batches[patch.animatedBatch],
+                                                                 inst.currentSequenceIndex);
+                        m = glm::vec4(rt_lights::scaledAboutMean(glm::vec3(mul), glm::vec3(mean),
+                                                                 rtGlowAnimationStrength_),
+                                      rt_lights::scaledAboutMean(mul.a, mean.a, rtGlowAnimationStrength_));
+                    }
+                    color *= glm::vec3(m) * m.a;
+                }
+            }
+            const glm::mat4 carried = rtSteadyCarried(model, inst, patch.bone);
+            rt_lights::PointLight l = rt_lights::glowLight(glm::vec3(carried * glm::vec4(patch.centre, 1.0f)), color,
+                                                           patch.area * scale2, rt_lights::Source::Emissive,
+                                                           std::sqrt(scale2));
+            // Inside, the glow is in the baked colours as a lamp's is -
+            // a doodad's, not a game object's.
+            l.baked = inst.interiorLit && !inst.isGameObject;
+            // Patches a bone carries stand where it does: one glow, not
+            // several in one place.
+            auto same = std::find_if(out.begin() + static_cast<std::ptrdiff_t>(firstOfInstance), out.end(),
+                                     [&](const rt_lights::PointLight& o) {
+                                         return rt_lights::coincide(o.position, l.position);
+                                     });
+            if (same != out.end()) {
+                if (tl_rtNote) ++tl_rtNote->partsSummed;
+                same->color += l.color;
+                same->attenuationEnd = std::max(same->attenuationEnd, l.attenuationEnd);
+                same->attenuationStart = std::max(same->attenuationStart, l.attenuationStart);
+            } else {
+                out.push_back(l);
+            }
+        }
+        // The model's patches together no stronger than its emitters may
+        // be (user decision 2026-11-29, rt_lights::capModelGlow).
+        rt_lights::capModelGlow(out, firstOfInstance);
+        return;
+    }
+    for (const auto& light : model.lights) {
+        // On a billboard bone, carried as rtSteadyCarried has it - the
+        // pose given as the model's matrix, with no bones to add to it.
+        const bool turned = light.bone >= 0 && static_cast<size_t>(light.bone) < model.billboardOwner.size() &&
+                            model.billboardOwner[static_cast<size_t>(light.bone)] != ~0u;
+        static const std::vector<glm::mat4> kNoBones;
+        auto l = rt_lights::evaluateM2Light(
+            light, inst.currentSequenceIndex, inst.animTime, inst.globalSequenceTime,
+            model.globalSequenceDurations,
+            turned ? rtSteadyCarried(model, inst, static_cast<uint32_t>(light.bone)) : inst.modelMatrix,
+            turned ? kNoBones : inst.boneMatrices, rtModelFlickerStrength_, inst.animDuration,
+            rt_lights::lightPhaseMs(glm::vec3(inst.modelMatrix[3])));
+        if (!l) {
+            if (tl_rtNote) ++tl_rtNote->lightsOff;
+            return;
+        }
+        l->color *= fade;
+        // A light whose own colour and strength hold still pulses with
+        // its glow card (rt_glow_pulse.hpp).
+        if (cardPulse != 1.0f && !rt_lights::trackMoves(light.diffuseColor) &&
+            !rt_lights::trackMoves(light.diffuseIntensity)) {
+            l->color *= cardPulse;
+            l->cardPulse = cardPulse;
+        }
+        // Carried: it meets the fixtures, as a character's own lights do.
+        l->carried = inst.rtMoved;
+        pushAlongParticles(*l, model, inst, out);
+    }
+}
+
 void M2Renderer::collectRtLights(const glm::vec3& eye, float range,
                                  std::vector<rt_lights::PointLight>& out) const {
+    // The lit instances in reach, in their order; each one's lights are then
+    // gathered on the frame workers into a list of its own, and the lists
+    // joined in that order - the lights and their order as gathered one after
+    // the other here, which was 2.7 ms a frame in Dalaran (T697). An
+    // instance's lights depend on it and its model alone.
+    struct LitWork {
+        const M2Instance* inst = nullptr;
+        std::vector<rt_lights::PointLight> lights;
+        RtSourceNote note;
+    };
+    static std::vector<LitWork> work;  // main thread only; kept for its lists
+    size_t count = 0;
     for (uint32_t id : rtLitInstances_) {
         auto found = instanceIndexById.find(id);
         if (found == instanceIndexById.end() || found->second >= instances.size()) continue;
         const M2Instance& inst = instances[found->second];
         const M2ModelGPU* model = inst.cachedModel;
         if (!model) continue;
-        // Whatever lights this instance gives, one source (U21): the group
-        // and each one's place in it, set as the iteration ends.
-        const SourceTag tag(out, rt_lights::m2SourceGroup(inst.id));
         // The model's own reach plus what its lights could add to it.
         const float reach = range + model->boundRadius * inst.scale + 30.0f;
         const glm::vec3 d = inst.position - eye;
         if (glm::dot(d, d) > reach * reach) continue;
-        // The source's note for rt_lights (setRtSourceNotes), written below
-        // and by pushAlongParticles.
-        rtNoteNow_ = nullptr;
-        if (rtNotesOn_) {
-            rtNoteNow_ = &rtNotes_[rt_lights::m2SourceGroup(inst.id)];
-            *rtNoteNow_ = {};
-            rtNoteNow_->position = inst.position;
-            rtNoteNow_->modelLights = static_cast<uint16_t>(model->lights.size());
-        }
-        const float fade = std::clamp(inst.fade, 0.0f, 1.0f);
-        // The pulse of a glow card's bone (rt_glow_pulse.hpp): the area the
-        // bone's matrix, with its parents', draws it at this frame.
-        const auto pulseOf = [&](uint32_t bone) {
-            return bone < inst.boneMatrices.size()
-                       ? rt_lights::scaledPulse(rt_lights::boneAreaFactor(inst.boneMatrices[bone]), rtGlowPulseStrength_)
-                       : 1.0f;
-        };
-        // The light a model gives of its own (a lamp's, a fire's, an M2
-        // light whose tracks hold still) follows its card's pulse.
-        const float cardPulse = model->glowPulseBone != ~0u ? pulseOf(model->glowPulseBone) : 1.0f;
-        // Every light here shines only while its source shows that it emits
-        // (emission): its particles, or its glowing surface. Glow patches
-        // below carry the same rule batch by batch.
-        if ((model->isLamp || !model->lights.empty()) && !emission(*model, inst).any()) {
-            if (rtNoteNow_) rtNoteNow_->notShown = true;
-            continue;
-        }
-        if (model->lights.empty() && model->isLamp) {
-            // A lamp with no light of its own (rt_lights::lampLight).
-            // Where the bones hold the glass this frame (a lantern swings).
-            rt_lights::PointLight l = rt_lights::lampLight(
-                model->lampLocal, rtSteadyCarried(*model, inst, model->lampBone));
-            // A lamp with particles - a brazier's flames, a candle's - gives
-            // its light among them (rt_lights::particleCloudOffset), its
-            // flames' where it has any: Camp Narache's tauren lamp posts lit
-            // the ground from their foot.
-            if (!model->flameClouds.empty()) {
-                if (const auto flame = rt_lights::flameCentre(
-                        model->particleEmitters,
-                        [&](uint32_t bone) { return rtSteadyCarried(*model, inst, bone); },
-                        &model->flameClouds)) {
-                    l.position = *flame;
-                }
-            }
-            // In the colour of its glass and flames (rt_lights::lampColor).
-            l.color *= lampTint(*model) * fade * cardPulse;
-            l.cardPulse = cardPulse;
-            l.fixtureFacesOnly = model->lampEnclosed;
-            // A lamp of a WMO interior is in the interior's baked colours
-            // already: there it only casts its shadows (PointLight::baked).
-            // Not a game object's: a server's object (Hallow's End's lit
-            // pumpkins in Undercity) was never in the bake, so it adds its light.
-            l.baked = inst.interiorLit && !inst.isGameObject;
-            pushAlongParticles(l, *model, inst, out);
-            continue;
-        }
-        if (model->lights.empty() && (model->isBrazierOrFire || model->isTorch)) {
-            // A fire with no light of its own (rt_lights::fireLight), while
-            // it burns (emission).
-            if (!emission(*model, inst).any()) {
-                if (rtNoteNow_) rtNoteNow_->notShown = true;
-                continue;
-            }
-            const glm::vec3 bmin = model->hasVertexBox ? model->vertexBoxMin : model->boundMin;
-            const glm::vec3 bmax = model->hasVertexBox ? model->vertexBoxMax : model->boundMax;
-            rt_lights::PointLight l = rt_lights::fireLight(bmin, bmax, inst.modelMatrix, model->isTorch,
-                                                           inst.globalSequenceTime,
-                                                           rt_lights::lightPhaseRadians(glm::vec3(inst.modelMatrix[3])),
-                                                           rtFireFlickerStrength_);
-            // In the colour of its own flames (rt_fire_color.hpp), as strong as
-            // what of them is drawn this moment (visibleFlameShare: the
-            // twinkle's sizes; the user's answer to V417).
-            // WOWEE_RT_FLAME_SHARE=0: the share left at 1, to tell whether
-            // it is what makes fires' light jump (T443) or fall off near (U24).
-            static const bool flameShare = core::envFlagEnabled("WOWEE_RT_FLAME_SHARE", true);
-            l.flameShare = flameShare ? rt_lights::visibleFlameShare(model->particleEmitters, inst.fxView().particles) : 1.0f;
-            l.color *= fireTint(*model) * l.flameShare;
-            // At its flames where it has any (rt_lights::flameCentre).
-            if (const auto flame = rt_lights::flameCentre(
-                    model->particleEmitters,
-                    [&](uint32_t bone) { return rtSteadyCarried(*model, inst, bone); },
-                    &model->flameClouds)) {
-                l.position = *flame;
-            }
-            l.color *= fade * cardPulse;
-            l.cardPulse = cardPulse;
-            pushAlongParticles(l, *model, inst, out);
-            continue;
-        }
-        if (model->lights.empty()) {
-            // What glows of it (M2ModelGPU::glowPatches): a light at each
-            // patch, its colour times its batch's colour and transparency
-            // where those move.
-            const size_t firstOfInstance = out.size();
-            const float scale2 = glm::dot(glm::vec3(inst.modelMatrix[0]), glm::vec3(inst.modelMatrix[0]));
-            for (const rt_lights::GlowPatch& patch : model->glowPatches) {
-                glm::vec3 color = patch.color * fade;
-                if (patch.bone < model->pulsingBones.size() && model->pulsingBones[patch.bone]) {
-                    color *= pulseOf(patch.bone);
-                }
-                if (patch.animatedBatch < model->batches.size()) {
-                    const glm::vec4 mul = batchColorMul(*model, model->batches[patch.animatedBatch],
-                                                        inst.currentSequenceIndex, inst.animTime,
-                                                        inst.globalSequenceTime);
-                    if (mul.a >= 0.0f) {
-                        // Debug Glow, "Glow colour animation strength": the
-                        // swing about the tracks' own means scaled.
-                        glm::vec4 m = mul;
-                        if (rtGlowAnimationStrength_ != 1.0f) {
-                            const glm::vec4 mean = batchColorMulMean(*model, model->batches[patch.animatedBatch],
-                                                                     inst.currentSequenceIndex);
-                            m = glm::vec4(rt_lights::scaledAboutMean(glm::vec3(mul), glm::vec3(mean),
-                                                                     rtGlowAnimationStrength_),
-                                          rt_lights::scaledAboutMean(mul.a, mean.a, rtGlowAnimationStrength_));
-                        }
-                        color *= glm::vec3(m) * m.a;
-                    }
-                }
-                const glm::mat4 carried = rtSteadyCarried(*model, inst, patch.bone);
-                rt_lights::PointLight l = rt_lights::glowLight(glm::vec3(carried * glm::vec4(patch.centre, 1.0f)), color,
-                                                               patch.area * scale2, rt_lights::Source::Emissive,
-                                                               std::sqrt(scale2));
-                // Inside, the glow is in the baked colours as a lamp's is -
-                // a doodad's, not a game object's.
-                l.baked = inst.interiorLit && !inst.isGameObject;
-                // Patches a bone carries stand where it does: one glow, not
-                // several in one place.
-                auto same = std::find_if(out.begin() + static_cast<std::ptrdiff_t>(firstOfInstance), out.end(),
-                                         [&](const rt_lights::PointLight& o) {
-                                             return rt_lights::coincide(o.position, l.position);
-                                         });
-                if (same != out.end()) {
-                    if (rtNoteNow_) ++rtNoteNow_->partsSummed;
-                    same->color += l.color;
-                    same->attenuationEnd = std::max(same->attenuationEnd, l.attenuationEnd);
-                    same->attenuationStart = std::max(same->attenuationStart, l.attenuationStart);
-                } else {
-                    out.push_back(l);
-                }
-            }
-            // The model's patches together no stronger than its emitters may
-            // be (user decision 2026-11-29, rt_lights::capModelGlow).
-            rt_lights::capModelGlow(out, firstOfInstance);
-            continue;
-        }
-        for (const auto& light : model->lights) {
-            // On a billboard bone, carried as rtSteadyCarried has it - the
-            // pose given as the model's matrix, with no bones to add to it.
-            const bool turned = light.bone >= 0 && static_cast<size_t>(light.bone) < model->billboardOwner.size() &&
-                                model->billboardOwner[static_cast<size_t>(light.bone)] != ~0u;
-            static const std::vector<glm::mat4> kNoBones;
-            auto l = rt_lights::evaluateM2Light(
-                light, inst.currentSequenceIndex, inst.animTime, inst.globalSequenceTime,
-                model->globalSequenceDurations,
-                turned ? rtSteadyCarried(*model, inst, static_cast<uint32_t>(light.bone)) : inst.modelMatrix,
-                turned ? kNoBones : inst.boneMatrices, rtModelFlickerStrength_, inst.animDuration,
-                rt_lights::lightPhaseMs(glm::vec3(inst.modelMatrix[3])));
-            if (!l) {
-                if (rtNoteNow_) ++rtNoteNow_->lightsOff;
-                continue;
-            }
-            l->color *= fade;
-            // A light whose own colour and strength hold still pulses with
-            // its glow card (rt_glow_pulse.hpp).
-            if (cardPulse != 1.0f && !rt_lights::trackMoves(light.diffuseColor) &&
-                !rt_lights::trackMoves(light.diffuseIntensity)) {
-                l->color *= cardPulse;
-                l->cardPulse = cardPulse;
-            }
-            // Carried: it meets the fixtures, as a character's own lights do.
-            l->carried = inst.rtMoved;
-            pushAlongParticles(*l, *model, inst, out);
-        }
+        // Its tints are worked out once and kept on the model: here, before
+        // the workers could ask for one at once.
+        if (model->lights.empty() && model->isLamp && !model->lampTint) lampTint(*model);
+        if (model->lights.empty() && (model->isBrazierOrFire || model->isTorch) && !model->fireTint) fireTint(*model);
+        if (count == work.size()) work.emplace_back();
+        LitWork& w = work[count++];
+        w.inst = &inst;
+        w.lights.clear();
+        w.note = {};
+        // The source's note for rt_lights (setRtSourceNotes).
+        w.note.position = inst.position;
+        w.note.modelLights = static_cast<uint16_t>(model->lights.size());
     }
-    rtNoteNow_ = nullptr;
+    auto& pool = core::ThreadPool::frameWorkers();
+    pool.parallelFor(count, pool.threadCount(), [&](size_t i) {
+        LitWork& w = work[i];
+        tl_rtNote = rtNotesOn_ ? &w.note : nullptr;
+        collectRtLightsOf(*w.inst, *w.inst->cachedModel, w.lights);
+        tl_rtNote = nullptr;
+    });
+    // Each list into its place in `out`, on the workers too.
+    static std::vector<size_t> at;
+    at.resize(count);
+    size_t total = out.size();
+    for (size_t i = 0; i < count; ++i) {
+        at[i] = total;
+        total += work[i].lights.size();
+    }
+    out.resize(total);
+    pool.parallelFor(count, pool.threadCount(), [&](size_t i) {
+        std::copy(work[i].lights.begin(), work[i].lights.end(), out.begin() + static_cast<std::ptrdiff_t>(at[i]));
+    });
+    if (rtNotesOn_) {
+        for (size_t i = 0; i < count; ++i) rtNoteList_.emplace_back(rt_lights::m2SourceGroup(work[i].inst->id), work[i].note);
+        rtNotesListed_ = false;
+    }
     // The particle emitters' (prepareM2Particles), within the range.
     for (const rt_lights::PointLight& l : rtParticleLights_) {
         if (glm::length(l.position - eye) - l.attenuationEnd > range) continue;

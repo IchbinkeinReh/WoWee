@@ -746,9 +746,20 @@ public:
     /// On: the next collectRtLights keeps a note per source (cleared first).
     void setRtSourceNotes(bool on) const {
         rtNotesOn_ = on;
-        if (on) rtNotes_.clear();
+        if (on) {
+            rtNoteList_.clear();
+            rtNotesListed_ = false;
+        }
     }
-    [[nodiscard]] const std::unordered_map<uint32_t, RtSourceNote>& rtSourceNotes() const { return rtNotes_; }
+    /// By source group; made from the collection's list when first asked.
+    [[nodiscard]] const std::unordered_map<uint32_t, RtSourceNote>& rtSourceNotes() const {
+        if (!rtNotesListed_) {
+            rtNotes_.clear();
+            for (const auto& [group, note] : rtNoteList_) rtNotes_[group] = note;
+            rtNotesListed_ = true;
+        }
+        return rtNotes_;
+    }
     /// WOWEE_RT_LIGHT_DIAG: the doodads within `radius` of `eye` and what
     /// each gives of light - its M2 lights, a fire's or a lamp's, its glow
     /// patches, its emitters - logged.
@@ -1597,11 +1608,14 @@ private:
     void forgetRtLit(M2Instance& inst);
     // The instances whose models carry lights, by M2Instance::id.
     std::vector<uint32_t> rtLitInstances_;
-    // setRtSourceNotes: whether collectRtLights keeps notes, the notes by
-    // source group, and the one the instance being collected writes.
+    // setRtSourceNotes: whether collectRtLights keeps notes, the notes as
+    // it kept them (every frame), and by source group (rtSourceNotes, only
+    // when asked: a map of a city's few thousand sources made every frame
+    // was a third of a millisecond, T697).
     mutable bool rtNotesOn_ = false;
+    mutable std::vector<std::pair<uint32_t, RtSourceNote>> rtNoteList_;
     mutable std::unordered_map<uint32_t, RtSourceNote> rtNotes_;
-    mutable RtSourceNote* rtNoteNow_ = nullptr;
+    mutable bool rtNotesListed_ = false;
     /// One light per particle emitter near the camera whose model gives no
     /// other (rt_lights::ParticleGlow), gathered by prepareM2Particles as it
     /// writes the particles out; read by collectRtLights after the worker
@@ -2034,6 +2048,11 @@ private:
     /// paths with "Point lights per particle light" above one.
     void pushAlongParticles(const rt_lights::PointLight& light, const M2ModelGPU& model, const M2Instance& inst,
                             std::vector<rt_lights::PointLight>& out) const;
+    /// One instance's lights for collectRtLights into `out`, as one source.
+    /// Reads the instance and its model only (their tints already worked
+    /// out), so instances may be gathered at once on several threads.
+    void collectRtLightsOf(const M2Instance& inst, const M2ModelGPU& model,
+                           std::vector<rt_lights::PointLight>& out) const;
     /// The client's ribbons on an instance, as the client drives them each
     /// frame: the tracks, the bone's matrix, the update.
     void updateClientRibbons(M2Instance& inst, const M2ModelGPU& gpu, float dt);

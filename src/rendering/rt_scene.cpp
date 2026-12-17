@@ -3,6 +3,7 @@
 #include <thread>
 
 #include "core/frame_profiler.hpp"
+#include "core/thread_pool.hpp"
 #include "core/logger.hpp"
 #include "core/memory_monitor.hpp"
 #include "rendering/vk_texture.hpp"
@@ -940,10 +941,20 @@ void RtScene::uploadPending(VkCommandBuffer cmd) {
         Mesh& m = meshes_[id];
         if (!m.live || !m.queued) continue;
         m.queued = false;
-        if (!m.prebuilt) buildMesh(m);
-        m.prebuilt = false;
         built += m.triCount;
         batch.push_back(id);
+    }
+    // Each mesh's triangles and hierarchy from its own source, on the frame
+    // workers: the posed meshes made anew each frame (a banner, a skinned
+    // doodad, the characters' shapes) were built one after the other here
+    // (T697).
+    {
+        auto& pool = core::ThreadPool::frameWorkers();
+        pool.parallelFor(batch.size(), pool.threadCount(), [&](size_t i) {
+            Mesh& m = meshes_[batch[i]];
+            if (!m.prebuilt) buildMesh(m);
+            m.prebuilt = false;
+        });
     }
     pendingMeshes_.erase(pendingMeshes_.begin(), pendingMeshes_.begin() + consumed);
     if (batch.empty()) return;

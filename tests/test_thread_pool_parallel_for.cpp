@@ -1,0 +1,62 @@
+// ThreadPool::parallelFor (thread_pool.hpp): every item once, on the caller
+// and the pool's threads, back only when all are done - also when the pool's
+// threads are all busy with other work, which is how the frame workers
+// stand while the world records. A missed or doubled item would leave a
+// light out of the frame or a ground trace unasked, and nothing would fail.
+#include <catch_amalgamated.hpp>
+
+#include "core/thread_pool.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+using wowee::core::ThreadPool;
+
+TEST_CASE("parallelFor does every item once", "[thread_pool]") {
+    ThreadPool pool(4);
+    for (size_t count : {size_t{0}, size_t{1}, size_t{2}, size_t{7}, size_t{1000}}) {
+        std::vector<std::atomic<int>> seen(count);
+        pool.parallelFor(count, pool.threadCount(), [&](size_t i) { seen[i].fetch_add(1); });
+        for (size_t i = 0; i < count; ++i) REQUIRE(seen[i].load() == 1);
+    }
+}
+
+TEST_CASE("parallelFor with no helpers runs on the caller alone", "[thread_pool]") {
+    ThreadPool pool(2);
+    const auto caller = std::this_thread::get_id();
+    bool elsewhere = false;
+    pool.parallelFor(50, 0, [&](size_t) { elsewhere = elsewhere || std::this_thread::get_id() != caller; });
+    REQUIRE_FALSE(elsewhere);
+}
+
+TEST_CASE("parallelFor finishes while the pool is busy", "[thread_pool]") {
+    // Every thread of the pool held by a job until released: the caller does
+    // all the items, and does not wait for helpers that never start.
+    ThreadPool pool(2);
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+    std::vector<std::future<void>> busy;
+    for (size_t t = 0; t < pool.threadCount(); ++t) busy.push_back(pool.submit([released] { released.wait(); }));
+    std::vector<int> seen(100, 0);
+    pool.parallelFor(seen.size(), pool.threadCount(), [&](size_t i) { ++seen[i]; });
+    for (int n : seen) REQUIRE(n == 1);
+    release.set_value();
+    for (auto& f : busy) f.get();
+}
+
+TEST_CASE("parallelFor hands an item's exception to the caller", "[thread_pool]") {
+    ThreadPool pool(3);
+    std::atomic<int> done{0};
+    REQUIRE_THROWS_AS(pool.parallelFor(64, pool.threadCount(),
+                                       [&](size_t i) {
+                                           if (i == 17) throw std::runtime_error("item");
+                                           done.fetch_add(1);
+                                       }),
+                      std::runtime_error);
+    // The others were all done before it returned.
+    REQUIRE(done.load() == 63);
+}
