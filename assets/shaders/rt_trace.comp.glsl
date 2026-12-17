@@ -334,12 +334,94 @@ float rtProbesSeen(vec3 p, vec3 n, inout uint rng) {
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// The lights this workgroup's pixels can be reached by, in the buffer's
+// order. A pixel passes by every light whose reach it lies outside of (the
+// first test of the loop in main) - in Dalaran some five hundred lights, of
+// which a tile of eight by eight pixels lies within the reach of a few, and
+// the loop over all of them, each pixel on its own, took most of the trace's
+// time. Here the tile's pixels are boxed once and each light's reach is
+// tested against the box, by the workgroup together; main loops over what is
+// left. A light whose reach misses the box misses every pixel in it, and the
+// rest are taken in the same order as before with nothing else changed (the
+// random draws included, which only a light within reach takes), so every
+// pixel comes out as it did.
+const uint RT_TILE_LIGHTS_MAX = 2048u;  // rt_lights::kMaxLightLimit, the buffer's size
+const uint RT_TILE_SIZE = 64u;          // the workgroup's pixels
+shared uint rtTileLights[RT_TILE_LIGHTS_MAX];
+shared uint rtTileLightCount;
+shared uint rtTileKeep[RT_TILE_SIZE];
+shared uint rtTileLo[3];
+shared uint rtTileHi[3];
+
+// A float's bits in an order atomicMin and atomicMax keep.
+uint rtOrderedBits(float f) {
+    uint b = floatBitsToUint(f);
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+float rtFromOrderedBits(uint b) {
+    return uintBitsToFloat((b & 0x80000000u) != 0u ? (b & 0x7FFFFFFFu) : ~b);
+}
+
+// Fills rtTileLights with the lights whose reach meets the box round the
+// pixels that have a surface (`valid`, at `p`); none when no pixel has one.
+// Called by every invocation of the workgroup, before any returns.
+void rtCullTileLights(bool valid, vec3 p, uint lightCount) {
+    uint t = gl_LocalInvocationIndex;
+    if (t == 0u) {
+        rtTileLightCount = 0u;
+        for (int c = 0; c < 3; ++c) {
+            rtTileLo[c] = 0xFFFFFFFFu;
+            rtTileHi[c] = 0u;
+        }
+    }
+    barrier();
+    if (valid) {
+        for (int c = 0; c < 3; ++c) {
+            atomicMin(rtTileLo[c], rtOrderedBits(p[c]));
+            atomicMax(rtTileHi[c], rtOrderedBits(p[c]));
+        }
+    }
+    barrier();
+    // No pixel with a surface: the hi stayed at 0, below every float's bits.
+    if (rtTileHi[0] == 0u) return;
+    vec3 lo = vec3(rtFromOrderedBits(rtTileLo[0]), rtFromOrderedBits(rtTileLo[1]), rtFromOrderedBits(rtTileLo[2]));
+    vec3 hi = vec3(rtFromOrderedBits(rtTileHi[0]), rtFromOrderedBits(rtTileHi[1]), rtFromOrderedBits(rtTileHi[2]));
+    uint count = min(lightCount, RT_TILE_LIGHTS_MAX);
+    for (uint first = 0u; first < count; first += RT_TILE_SIZE) {
+        uint i = first + t;
+        bool keep = false;
+        if (i < count) {
+            RtPointLight light = rtPointLights[i];
+            vec3 at = rtLightAim(light);
+            float end = abs(light.positionEnd.w);
+            vec3 off = at - clamp(at, lo, hi);
+            // With room to spare for rounding: a pixel within reach is never
+            // dropped; one kept that is not is dropped by main as before.
+            keep = dot(off, off) < end * end * 1.001 + 0.01;
+        }
+        rtTileKeep[t] = keep ? 1u : 0u;
+        barrier();
+        uint before = 0u;
+        for (uint k = 0u; k < t; ++k) before += rtTileKeep[k];
+        uint listed = rtTileLightCount;
+        if (keep) rtTileLights[listed + before] = i;
+        barrier();
+        if (t == RT_TILE_SIZE - 1u) rtTileLightCount = listed + before + (keep ? 1u : 0u);
+        barrier();
+    }
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(px, ivec2(pass.extent.xy)))) return;
+    // Every invocation boxes its pixel for the tile's lights before any
+    // returns: the workgroup meets at barriers there.
+    bool inside = all(lessThan(px, ivec2(pass.extent.xy)));
+    vec4 g = inside ? texelFetch(uGbufCur, px, 0) : vec4(0.0);
+    float dist = inside ? rtGbufDist(g) : 0.0;
+    rtCullTileLights(inside && dist > 0.0, inside && dist > 0.0 ? rtGbufWorld(g, px) : vec3(0.0),
+                     uint(pass.params.z + 0.5));
+    if (!inside) return;
 
-    vec4 g = texelFetch(uGbufCur, px, 0);
-    float dist = rtGbufDist(g);
     if (dist <= 0.0) {
         imageStore(uRaw, px, vec4(1.0, 1.0, 1.0, 0.0));
         imageStore(uPointOut, px, vec4(0.0));
@@ -533,12 +615,14 @@ void main() {
     // one ray the pick as it always was.
     uint pointRays = rtRayCount(pass.rays.z);
     int picked[RT_MAX_RAYS] = int[RT_MAX_RAYS](-1, -1, -1, -1, -1);
-    uint lightCount = uint(pass.params.z + 0.5);
+    // The lights within reach of this tile (rtCullTileLights), in order.
+    uint lightCount = rtTileLightCount;
     // What of the ground and the buildings stands straight over and under
     // the point, asked the first time a light's storey needs it.
     float storeyAbove = 1e30, storeyBelow = -1e30;
     bool storeyAboveKnown = false, storeyBelowKnown = false;
-    for (uint i = 0u; i < lightCount; ++i) {
+    for (uint j = 0u; j < lightCount; ++j) {
+        uint i = rtTileLights[j];
         RtPointLight light = rtPointLights[i];
         vec3 toLight = rtLightAim(light) - p;
         float d2 = dot(toLight, toLight);
