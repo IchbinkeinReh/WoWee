@@ -130,6 +130,15 @@ private:
     std::optional<Draw> gather(const blob_shadow::Projection& projection, const TerrainManager* terrain,
                                const WMORenderer* wmo, const M2Renderer* m2, glm::vec3* dst,
                                const WaterRenderer* water = nullptr, uint32_t* liquidFrom = nullptr);
+    /// The ground in a projection's box - terrain, buildings, doodads, in
+    /// that order - appended to `out`. Reads the three only, so the units'
+    /// shadows gather theirs on the frame workers at once.
+    static void gatherGround(const blob_shadow::Projection& projection, const TerrainManager* terrain,
+                             const WMORenderer* wmo, const M2Renderer* m2, std::vector<glm::vec3>& out);
+    /// Gathered triangles into the frame's buffer after what is there, as
+    /// many whole ones as it holds: the draw, or none for no room or none.
+    std::optional<Draw> placeGathered(const blob_shadow::Projection& projection,
+                                      const std::vector<glm::vec3>& triangles, glm::vec3* dst);
 
     VkContext* vkCtx_ = nullptr;
     VkDescriptorSetLayout perFrameLayout_ = VK_NULL_HANDLE;
@@ -179,6 +188,13 @@ private:
     uint32_t written_ = 0;  ///< vertices in this frame's buffer
     std::vector<Draw> draws_;
     std::vector<glm::vec3> scratch_;
+    /// prepare's casters in the view this frame, and each one's ground.
+    struct CasterGround {
+        blob_shadow::Projection projection;
+        float alpha = 0.0f;
+        std::vector<glm::vec3> ground;
+    };
+    std::vector<CasterGround> casterGround_;
 };
 
 }  // namespace rendering

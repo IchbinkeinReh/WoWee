@@ -1,7 +1,10 @@
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <future>
 #include <memory>
@@ -85,6 +88,62 @@ public:
     }
 
     [[nodiscard]] size_t threadCount() const { return workers_.size(); }
+
+    // fn(i) for every i below count, on this thread and on up to `helpers`
+    // of the pool's at once; returns when all are done. The items are taken
+    // one at a time by whoever is free, this thread included, and it waits
+    // for the items alone, never for a helper the pool has not started yet -
+    // so a pool busy with long jobs (the world's recording) makes it no
+    // slower than doing them all here. fn must write only what its own item
+    // owns. A helper started after the last item finds none and touches
+    // nothing of the caller's.
+    template <typename F>
+    void parallelFor(size_t count, size_t helpers, F&& fn) {
+        if (count == 0) return;
+        if (count == 1 || helpers == 0) {
+            for (size_t i = 0; i < count; ++i) fn(i);
+            return;
+        }
+        struct State {
+            std::atomic<size_t> next{0};
+            std::atomic<size_t> done{0};
+            std::mutex mutex;
+            std::condition_variable allDone;
+            std::exception_ptr error;
+        };
+        auto state = std::make_shared<State>();
+        auto* body = &fn;
+        const auto work = [state, body, count]() {
+            for (;;) {
+                const size_t i = state->next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= count) return;
+                try {
+                    (*body)(i);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    if (!state->error) state->error = std::current_exception();
+                }
+                if (state->done.fetch_add(1, std::memory_order_acq_rel) + 1 == count) {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    state->allDone.notify_all();
+                }
+            }
+        };
+        const size_t extra = std::min(helpers, count - 1);
+        for (size_t h = 0; h < extra; ++h) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                tasks_.emplace(work);
+            }
+            cv_.notify_one();
+        }
+        work();
+        {
+            std::unique_lock<std::mutex> lock(state->mutex);
+            state->allDone.wait(lock, [&] { return state->done.load(std::memory_order_acquire) == count; });
+        }
+        if (state->error) std::rethrow_exception(state->error);
+    }
 
 private:
     static size_t defaultThreadCount() {

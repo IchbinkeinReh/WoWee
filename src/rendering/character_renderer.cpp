@@ -4512,7 +4512,11 @@ void CharacterRenderer::setRtSeeThroughLights(
     // The nearest alone where a crowd of them stands: each asks the buildings.
     std::sort(faded.begin(), faded.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     if (faded.size() > kSeeThroughLit) faded.resize(kSeeThroughLit);
-    for (const auto& [d2, inst] : faded) {
+    // Each body on a frame worker of its own: its lights' traces to it
+    // through the buildings were up to 7 ms a frame in Dalaran, one body after
+    // the other (T695). Each writes its own bone buffer only, and reads the
+    // lights and the buildings, which nothing changes meanwhile.
+    const auto lightBody = [&](CharacterInstance* inst) {
         const glm::mat4 m = inst->hasOverrideModelMatrix ? inst->overrideModelMatrix : getModelMatrix(*inst);
         const auto& model = *inst->cachedModel;
         const glm::vec3 centre(m * glm::vec4(0.5f * (model.visualBoundMin + model.visualBoundMax), 1.0f));
@@ -4528,7 +4532,9 @@ void CharacterRenderer::setRtSeeThroughLights(
                                  }),
             wrap, realistic);
         memcpy(static_cast<glm::mat4*>(inst->boneMapped[ring]) + MAX_BONES, packed.data(), sizeof(packed));
-    }
+    };
+    auto& pool = core::ThreadPool::frameWorkers();
+    pool.parallelFor(faded.size(), pool.threadCount(), [&](size_t i) { lightBody(faded[i].second); });
 }
 
 namespace {

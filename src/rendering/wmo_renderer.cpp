@@ -45,6 +45,7 @@
 #include <fstream>
 #include <future>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -3648,18 +3649,24 @@ void WMORenderer::GroupResources::gatherCellTriangles(
     // bitset clear it needs are pure cost in the commonest case.
     const bool multiCell = (range->minX != range->maxX || range->minY != range->maxY);
     if (multiCell && !triVisited.empty()) {
+        // The marks are the thread's own: the group's one bitset, shared,
+        // let two threads asking at once - the units' blob shadows gather on
+        // the frame workers (T695) - lose or repeat each other's triangles.
+        // Each is cleared again after use, so the set stays all zero.
+        thread_local std::vector<uint8_t> visited;
+        if (visited.size() < triVisited.size()) visited.resize(triVisited.size(), 0);
         for (int cy = range->minY; cy <= range->maxY; ++cy) {
             for (int cx = range->minX; cx <= range->maxX; ++cx) {
                 visitCell(static_cast<size_t>(cy * gridCellsX + cx), [&](uint32_t tri) {
                     const uint32_t index = tri / 3;
-                    if (!triVisited[index]) {
-                        triVisited[index] = 1;
+                    if (!visited[index]) {
+                        visited[index] = 1;
                         out.push_back(tri);
                     }
                 });
             }
         }
-        for (uint32_t tri : out) triVisited[tri / 3] = 0;
+        for (uint32_t tri : out) visited[tri / 3] = 0;
     } else {
         for (int cy = range->minY; cy <= range->maxY; ++cy) {
             for (int cx = range->minX; cx <= range->maxX; ++cx) {
@@ -4068,6 +4075,9 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
     // problem, not hundreds.
     if (!bestFloor && overlappedInXY && reportMiss) {
         struct ReportedPlace { float x, y, z; };
+        // Asked from the frame workers too (the units' ground, T695).
+        static std::mutex reportedMutex;
+        const std::lock_guard<std::mutex> reportedLock(reportedMutex);
         static std::vector<ReportedPlace> reported;
         static bool reportedCap = false;
         constexpr float kSamePlace = 2.0f;

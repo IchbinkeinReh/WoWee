@@ -38,6 +38,7 @@
 #include "core/frame_profiler.hpp"
 #include "core/slow_step.hpp"
 #include <future>
+#include "core/thread_pool.hpp"
 #include "core/npc_interaction_callback_handler.hpp"
 #include "core/audio_callback_handler.hpp"
 #include "core/entity_spawn_callback_handler.hpp"
@@ -311,9 +312,12 @@ uint32_t unitBodyFlags(const game::Entity& entity, bool moving, bool swimming, b
 // highest of the terrain (its normal from two neighbouring heights), a WMO
 // floor and an M2 floor (taken as level). wowee keeps no movement ground
 // normal, so this stands in.
-std::optional<rendering::mount_transition::GroundHit> groundUnder(rendering::Renderer* renderer,
-                                                                  const glm::vec3& top, const glm::vec3& bottom) {
-    if (!renderer) return std::nullopt;
+// The same of the three given, read only - for the frame workers, which must
+// not call the renderer's getters (they wait for its recording workers).
+std::optional<rendering::mount_transition::GroundHit> groundUnderIn(const rendering::TerrainManager* terrain,
+                                                                    const rendering::WMORenderer* wmo,
+                                                                    const rendering::M2Renderer* m2,
+                                                                    const glm::vec3& top, const glm::vec3& bottom) {
     std::optional<float> best;
     glm::vec3 normal(0.0f, 0.0f, 1.0f);
     auto consider = [&](std::optional<float> z, const glm::vec3& n) {
@@ -322,7 +326,7 @@ std::optional<rendering::mount_transition::GroundHit> groundUnder(rendering::Ren
             normal = n;
         }
     };
-    if (auto* terrain = renderer->getTerrainManager()) {
+    if (terrain) {
         const auto z = terrain->getHeightAt(top.x, top.y);
         const auto zx = terrain->getHeightAt(top.x + 0.5f, top.y);
         const auto zy = terrain->getHeightAt(top.x, top.y + 0.5f);
@@ -330,12 +334,65 @@ std::optional<rendering::mount_transition::GroundHit> groundUnder(rendering::Ren
         if (z && zx && zy) n = glm::normalize(glm::vec3((*z - *zx) * 2.0f, (*z - *zy) * 2.0f, 1.0f));
         consider(z, n);
     }
-    if (auto* wmo = renderer->getWMORenderer()) consider(wmo->getFloorHeight(top.x, top.y, top.z), glm::vec3(0.0f, 0.0f, 1.0f));
-    if (auto* m2 = renderer->getM2Renderer()) consider(m2->getFloorHeight(top.x, top.y, top.z), glm::vec3(0.0f, 0.0f, 1.0f));
+    if (wmo) consider(wmo->getFloorHeight(top.x, top.y, top.z), glm::vec3(0.0f, 0.0f, 1.0f));
+    if (m2) consider(m2->getFloorHeight(top.x, top.y, top.z), glm::vec3(0.0f, 0.0f, 1.0f));
     if (!best) return std::nullopt;
     const float span = top.z - bottom.z;
     return rendering::mount_transition::GroundHit{
         .fraction = span > 0.0f ? (top.z - *best) / span : 0.0f, .normal = normal};
+}
+
+std::optional<rendering::mount_transition::GroundHit> groundUnder(rendering::Renderer* renderer,
+                                                                  const glm::vec3& top, const glm::vec3& bottom) {
+    if (!renderer) return std::nullopt;
+    // In the order they were asked before: each getter waits for what it must.
+    const rendering::TerrainManager* terrain = renderer->getTerrainManager();
+    const rendering::WMORenderer* wmo = renderer->getWMORenderer();
+    const rendering::M2Renderer* m2 = renderer->getM2Renderer();
+    return groundUnderIn(terrain, wmo, m2, top, bottom);
+}
+
+// A unit that leans with the ground it stands on, and what is under it.
+struct GroundLean {
+    uint64_t guid = 0;
+    uint32_t instanceId = 0;
+    glm::vec3 feet{0.0f};
+    float bodyYaw = 0.0f;
+    uint32_t globalFlags = 0;
+    std::optional<rendering::mount_transition::GroundHit> hit;
+};
+
+// The ground under each unit that leans with it: a trace down through the
+// buildings and doodads at its feet each, on the main thread one after the
+// other 2.2 ms a frame in Dalaran (T695). They only read the world, which
+// nothing changes while they run, and each answer is the one asked in the
+// sync loop; the eased normals and the rotations are then set in its order.
+void leanOnGround(rendering::Renderer& renderer, rendering::CharacterRenderer& characters,
+                  std::unordered_map<uint64_t, glm::vec3>& eased, std::vector<GroundLean>& units,
+                  float deltaTime) {
+    if (units.empty()) return;
+    WOWEE_PROFILE_SCOPE("render sync: units on sloped ground", Cpu);
+    // The renderers once, here: their getters wait for its workers.
+    const rendering::TerrainManager* terrain = renderer.getTerrainManager();
+    const rendering::WMORenderer* wmo = renderer.getWMORenderer();
+    const rendering::M2Renderer* m2 = renderer.getM2Renderer();
+    auto& pool = ThreadPool::frameWorkers();
+    pool.parallelFor(units.size(), pool.threadCount(), [&](size_t i) {
+        const glm::vec3 up(0.0f, 0.0f, 2.0f);
+        GroundLean& unit = units[i];
+        unit.hit = groundUnderIn(terrain, wmo, m2, unit.feet + up, unit.feet - up);
+    });
+    for (const GroundLean& unit : units) {
+        const auto known = eased.find(unit.guid);
+        glm::vec3 normal = known != eased.end() ? known->second : glm::vec3(0.0f, 0.0f, 1.0f);
+        if (unit.hit)
+            normal = known != eased.end()
+                         ? rendering::mount_transition::easeGroundNormal(normal, unit.hit->normal, deltaTime)
+                         : unit.hit->normal;
+        eased[unit.guid] = normal;
+        characters.setInstanceRotation(
+            unit.instanceId, rendering::mount_transition::tiltedRotation(normal, unit.bodyYaw, unit.globalFlags));
+    }
 }
 
 // Another unit's swimming or flying tilt (swim_pitch::otherUnit): the pitch its
@@ -6421,6 +6478,9 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
         const uint64_t autoAttackGuid = gameHandler->getAutoAttackTargetGuid();
         static uint32_t creatureFloorFrame = 0;
         const uint32_t floorFrameNo = ++creatureFloorFrame;
+        // The units that lean with the ground, for leanOnGround after the loop.
+        static std::vector<GroundLean> tiltJobs;
+        tiltJobs.clear();
         for (const auto& [guid, instanceId] : _creatureInstances) {
             auto entity = gameHandler->getEntityManager().getEntity(guid);
             // A unit, or a player drawn as its display (a form or a morph).
@@ -6634,24 +6694,22 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
             // stands on eased into +0x9d8, the model tilted on it by its M2
             // global flags & 3 - a catapult or demolisher (flags 0x1b) leans
             // with the slope.
+            // The ground under it is found for all of them at once after
+            // this loop (leanOnGround), and its rotation set there.
             const pipeline::M2Model* unitModel = charRenderer->getInstanceModelData(instanceId);
             if (!swimsOrFlies && !creatureMount && unitModel && (unitModel->globalFlags & 3u) != 0) {
-                auto& eased = entitySpawner_->getUnitGroundNormals();
-                const glm::vec3 feet = renderPos;
-                const glm::vec3 up(0.0f, 0.0f, 2.0f);
-                const auto known = eased.find(guid);
-                glm::vec3 normal = known != eased.end() ? known->second : glm::vec3(0.0f, 0.0f, 1.0f);
-                if (const auto hit = groundUnder(renderer.get(), feet + up, feet - up))
-                    normal = known != eased.end()
-                                 ? rendering::mount_transition::easeGroundNormal(normal, hit->normal, deltaTime)
-                                 : hit->normal;
-                eased[guid] = normal;
-                unitRotation = rendering::mount_transition::tiltedRotation(normal, bodyYaw, unitModel->globalFlags);
+                tiltJobs.push_back({.guid = guid,
+                                    .instanceId = instanceId,
+                                    .feet = renderPos,
+                                    .bodyYaw = bodyYaw,
+                                    .globalFlags = unitModel->globalFlags});
+            } else {
+                charRenderer->setInstanceRotation(instanceId, unitRotation);
             }
-            charRenderer->setInstanceRotation(instanceId, unitRotation);
             if (creatureMount)
                 charRenderer->setInstanceRotation(creatureMount->instanceId, glm::vec3(0.0f, -unitTilt, bodyYaw));
         }
+        leanOnGround(*renderer, *charRenderer, entitySpawner_->getUnitGroundNormals(), tiltJobs, deltaTime);
     }
     {
         float csMs = std::chrono::duration<float, std::milli>(

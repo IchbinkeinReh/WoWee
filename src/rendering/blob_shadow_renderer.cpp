@@ -2,6 +2,7 @@
 #include "rendering/depth_convention.hpp"
 
 #include "core/coordinates.hpp"
+#include "core/thread_pool.hpp"
 #include "core/logger.hpp"
 #include "game/ground_target.hpp"
 #include "pipeline/asset_manager.hpp"
@@ -16,6 +17,7 @@
 #include "rendering/water_renderer.hpp"
 #include "rendering/wmo_renderer.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace wowee::rendering {
@@ -350,11 +352,8 @@ std::optional<BlobShadowRenderer::Draw> BlobShadowRenderer::gather(const blob_sh
                                                                    const WMORenderer* wmo, const M2Renderer* m2,
                                                                    glm::vec3* dst, const WaterRenderer* water,
                                                                    uint32_t* liquidFrom) {
-    // The ground in the box: terrain, then buildings, then doodads.
     scratch_.clear();
-    if (terrain) terrain->gatherBlobShadowGround(projection.boxMin, projection.boxMax, scratch_);
-    if (wmo) wmo->gatherBlobShadowGround(projection.boxMin, projection.boxMax, scratch_);
-    if (m2) m2->gatherBlobShadowGround(projection.boxMin, projection.boxMax, scratch_);
+    gatherGround(projection, terrain, wmo, m2, scratch_);
     // And the liquids' surfaces in it, the spell circle's second pass, after
     // the ground's: a draw after the water lays them over it
     // (renderSpellTargetLiquid).
@@ -365,11 +364,25 @@ std::optional<BlobShadowRenderer::Draw> BlobShadowRenderer::gather(const blob_sh
             [water](float x, float y, float zLo, float zHi) { return water->levelWithin(x, y, zLo, zHi); },
             scratch_);
     }
-    if (scratch_.empty()) return std::nullopt;
+    return placeGathered(projection, scratch_, dst);
+}
+
+void BlobShadowRenderer::gatherGround(const blob_shadow::Projection& projection, const TerrainManager* terrain,
+                                      const WMORenderer* wmo, const M2Renderer* m2, std::vector<glm::vec3>& out) {
+    // The ground in the box: terrain, then buildings, then doodads.
+    if (terrain) terrain->gatherBlobShadowGround(projection.boxMin, projection.boxMax, out);
+    if (wmo) wmo->gatherBlobShadowGround(projection.boxMin, projection.boxMax, out);
+    if (m2) m2->gatherBlobShadowGround(projection.boxMin, projection.boxMax, out);
+}
+
+std::optional<BlobShadowRenderer::Draw> BlobShadowRenderer::placeGathered(const blob_shadow::Projection& projection,
+                                                                          const std::vector<glm::vec3>& triangles,
+                                                                          glm::vec3* dst) {
+    if (triangles.empty()) return std::nullopt;
     const uint32_t count = static_cast<uint32_t>(
-        std::min<size_t>(scratch_.size() - scratch_.size() % 3, kMaxVertices - written_));
+        std::min<size_t>(triangles.size() - triangles.size() % 3, kMaxVertices - written_));
     if (count == 0) return std::nullopt;
-    std::memcpy(dst + written_, scratch_.data(), count * sizeof(glm::vec3));
+    std::memcpy(dst + written_, triangles.data(), count * sizeof(glm::vec3));
     Draw d;
     d.push.uRow = projection.uRow;
     d.push.vRow = projection.vRow;
@@ -398,16 +411,34 @@ void BlobShadowRenderer::prepare(uint32_t frameIndex, const std::vector<blob_sha
     Frustum frustum;
     frustum.extractFromMatrix(viewProj);
 
+    // The casters in the view, in their order.
+    size_t inView = 0;
     for (const blob_shadow::Caster& caster : casters) {
         if (blob_shadow::isEmpty(caster.box)) continue;
         const auto projection = blob_shadow::project(caster.box, caster.world);
         if (!projection || !frustum.intersectsAABB(projection->boxMin, projection->boxMax)) continue;
-        auto d = gather(*projection, terrain, wmo, m2, dst);
+        if (inView == casterGround_.size()) casterGround_.emplace_back();
+        CasterGround& c = casterGround_[inView++];
+        c.projection = *projection;
+        c.alpha = caster.alpha;
+        c.ground.clear();
+    }
+    // The ground under each, on the frame workers at once - a city's four
+    // hundred units each asked the buildings and the doodads under them one
+    // after the other on this thread, 3-4 ms a frame in Dalaran (T695). Each
+    // reads the world only (gatherGround) into a list of its own, and the
+    // lists go into the buffer below in the casters' order, as before.
+    auto& pool = core::ThreadPool::frameWorkers();
+    pool.parallelFor(inView, pool.threadCount(), [&](size_t i) {
+        gatherGround(casterGround_[i].projection, terrain, wmo, m2, casterGround_[i].ground);
+    });
+    for (size_t i = 0; i < inView; ++i) {
+        auto d = placeGathered(casterGround_[i].projection, casterGround_[i].ground, dst);
         if (!d) {
             if (written_ >= kMaxVertices) break;
             continue;
         }
-        d->push.params = glm::vec4(caster.alpha, 0.0f, 0.0f, 0.0f);
+        d->push.params = glm::vec4(casterGround_[i].alpha, 0.0f, 0.0f, 0.0f);
         draws_.push_back(*d);
     }
 }

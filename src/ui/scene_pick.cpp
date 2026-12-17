@@ -75,17 +75,27 @@ ScenePick pickScene(game::GameHandler& gameHandler,
     for (const auto& [guid, entity] : gameHandler.getEntityManager().getEntities()) {
         if (!entity) continue;
         const auto type = entity->getType();
+        // Only these can be under the pointer at all; the rest - the bags'
+        // items, the containers - are not models in the world.
+        if (type != game::ObjectType::CORPSE && type != game::ObjectType::UNIT &&
+            type != game::ObjectType::PLAYER && type != game::ObjectType::GAMEOBJECT)
+            continue;
         // The client runs every candidate: the kinds the flags want, never the
         // player itself nor the unit it possesses unless a held spell may be
         // cast on the caster, and with a spell held only what the spell takes.
-        if (!gameHandler.worldPickTakes(guid, pickFlags)) continue;
+        // Asked once the ray meets the candidate's sphere: the question reads
+        // each unit's relation to the player, and a city has hundreds of units
+        // the ray is nowhere near. The answer is the same asked in either
+        // order; the world is traced after it, as before, so no trace is made
+        // for what it does not take.
+        const auto takes = [&] { return gameHandler.worldPickTakes(guid, pickFlags); };
         if (type == game::ObjectType::CORPSE) {
             // For the pointer only, behind anything a click would take.
             glm::vec3 c;
             float r = 0.0f;
             if (!core::Application::getInstance().getRenderBoundsForGuid(guid, c, r)) continue;
             float t = 0.0f;
-            if (!raySphereIntersect(ray, c, std::max(r, 0.5f), t) || hiddenByWorld(t)) continue;
+            if (!raySphereIntersect(ray, c, std::max(r, 0.5f), t) || !takes() || hiddenByWorld(t)) continue;
             const float centerT = glm::dot(c - ray.origin, ray.direction);
             if (centerT < pick.mouseoverCorpseCenterT) {
                 pick.mouseoverCorpseCenterT = centerT;
@@ -93,10 +103,6 @@ ScenePick pickScene(game::GameHandler& gameHandler,
             }
             continue;
         }
-        if (type != game::ObjectType::UNIT &&
-            type != game::ObjectType::PLAYER &&
-            type != game::ObjectType::GAMEOBJECT) continue;
-
         // Nor the scenery. A trigger is an ordinary unit on the wire - it has
         // health, a name and a model - and UNIT_FLAG_NOT_SELECTABLE is the
         // server saying it is not there to be clicked.
@@ -143,6 +149,7 @@ ScenePick pickScene(game::GameHandler& gameHandler,
 
         float hitT = 0.0f;
         if (!raySphereIntersect(ray, hitCenter, hitRadius, hitT)) continue;
+        if (!takes()) continue;
         // An object is found on the triangles its model draws, and nowhere round
         // it.
         if (type == game::ObjectType::GAMEOBJECT) {

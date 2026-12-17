@@ -881,7 +881,9 @@ private:
         /// are 428 triangles of it.
         bool noBlockingTriangles = false;
 
-        // Scratch bitset for deduplicating triangle queries (sized to numTriangles)
+        // Sized to numTriangles: the size of the bitset a query deduplicates
+        // its triangles with, which is the querying thread's own
+        // (gatherCellTriangles).
         mutable std::vector<uint8_t> triVisited;
 
         // Build the spatial grid from collision geometry
