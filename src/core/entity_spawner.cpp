@@ -3215,9 +3215,12 @@ void EntitySpawner::syncAttachmentParticleTwins() {
     auto* charRenderer = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
     auto* m2 = renderer_ ? renderer_->getM2Renderer() : nullptr;
     if (!charRenderer || !m2) return;
-    std::vector<rendering::CharacterRenderer::AttachedInstance> attached;
+    // Kept between frames, cleared: the lists are as long every frame, and
+    // making them anew was an allocation per attached model a frame.
+    static std::vector<rendering::CharacterRenderer::AttachedInstance> attached;
     charRenderer->collectAttachedInstances(attached);
-    std::unordered_set<uint32_t> present;
+    static std::unordered_set<uint32_t> present;
+    present.clear();
     present.reserve(attached.size());
     for (const auto& a : attached) {
         present.insert(a.instanceId);

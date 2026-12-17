@@ -23,6 +23,7 @@
 #include "game/unit_name_rules.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "rendering/camera.hpp"
+#include "rendering/frustum.hpp"
 #include "rendering/imgui_blend.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/rt_light_kinds.hpp"
@@ -238,6 +239,8 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
     const glm::mat4 proj = camera->getProjectionMatrix();
     const glm::mat4 viewProj = proj * camera->getViewMatrix();
     const glm::vec3 camPos = camera->getPosition();
+    rendering::Frustum viewFrustum;
+    viewFrustum.extractFromMatrix(viewProj);
     const uint64_t playerGuid = gameHandler.getPlayerGuid();
     const uint64_t targetGuid = gameHandler.getTargetGuid();
     auto& app = core::Application::getInstance();
@@ -528,6 +531,17 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
 
         // A rider waiting for its mount is not in the world yet: nor its name.
         if (app.isUnitHeldForMount(guid)) continue;
+
+        // Neither its name nor its plate can show for a unit well outside the
+        // view: both stand over the model, projected from it. A sphere round
+        // where it is drawn, as tall as the model and a name's reach wider,
+        // keeps every unit that could show a pixel; the rest - those behind
+        // the camera most of all - are not looked at further. The target is
+        // always looked at.
+        if (guid != targetGuid) {
+            const float tall = app.getUnitNameModelHeight(guid).value_or(un::kUnknownModelHeightForCull);
+            if (!viewFrustum.intersectsSphere(unitPosition(place), un::nameCullReach(tall))) continue;
+        }
 
         const un::UnitFacts facts = unitFacts(gameHandler, *entityPtr, *unit);
         const bool isTarget = guid == targetGuid;

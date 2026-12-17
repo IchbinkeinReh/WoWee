@@ -201,6 +201,18 @@ constexpr float textHeight(float modelHeight) {
     return scale * 0.2f;
 }
 
+/// How far from where a unit is drawn its name or plate can reach, for the
+/// names' early cull (GameScreen::renderNameplates): the model's height, a
+/// mount's under a rider, and a name's lines and width at its text height -
+/// thirty heights each way is a line of some sixty letters. Generous: what it
+/// leaves in is drawn as before, it only keeps the cull from taking a name
+/// that could show.
+constexpr float nameCullReach(float modelHeight) {
+    return modelHeight + 12.0f + textHeight(modelHeight) * 30.0f;
+}
+/// The height nameCullReach is given for a unit whose model is not known.
+constexpr float kUnknownModelHeightForCull = 50.0f;
+
 /// The raid icon over a name fades in from the camera - 0x22 within 4 yards,
 /// 0xff past 8, a ramp of 55.25 a yard between.
 constexpr int raidIconAlpha(float cameraDistance) {

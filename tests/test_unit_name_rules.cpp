@@ -244,3 +244,12 @@ TEST_CASE("a Mirror Image shows its caster's whole name text while the caster is
     REQUIRE(un::nameTextOwner(0x10, 0x20, false) == 0x10);
     REQUIRE(un::nameTextOwner(0x10, 0, true) == 0x10);
 }
+
+TEST_CASE("the names' early cull reaches past the model and a long name", "[unit_names]") {
+    // A person-sized unit: its height, a mount's 12 yards and thirty text
+    // heights - wider than a 60-letter line at a fifth of a yard.
+    CHECK(un::nameCullReach(2.0f) == Catch::Approx(2.0f + 12.0f + 6.0f));
+    // A giant: the text grows with the model, and so does the reach.
+    CHECK(un::nameCullReach(40.0f) == Catch::Approx(40.0f + 12.0f + 40.0f * 0.375f * 0.2f * 30.0f));
+    CHECK(un::nameCullReach(un::kUnknownModelHeightForCull) > un::nameCullReach(40.0f));
+}
