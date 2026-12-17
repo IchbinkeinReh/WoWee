@@ -1,4 +1,5 @@
 #include "rendering/m2_renderer.hpp"
+#include "rendering/frustum.hpp"
 #include "rendering/rt_ribbon_glow.hpp"
 #include "rendering/rt_fire_color.hpp"
 #include <unordered_set>
@@ -507,6 +508,10 @@ void M2Renderer::gatherRibbonLights() {
 
 void M2Renderer::prepareM2Particles() {
     particlesPrepared_ = true;
+    // This frame's view, taken here before anything returns, so a view set
+    // once is never used another frame (renderOpaque sets it each frame).
+    const bool cullParticles = particleViewValid_;
+    particleViewValid_ = false;
     particleRunCursor_ = 0;
     particleRuns_.clear();
     rtParticleLights_.clear();
@@ -534,6 +539,14 @@ void M2Renderer::prepareM2Particles() {
     ParticleGroup* runGroup = nullptr;
 
     size_t totalParticles = 0;
+
+    // What this frame's view can show (renderOpaque's camera; nothing left
+    // out where it was not set). A particle wholly outside it writes nothing:
+    // it is drawn in no other view, and a light it gives still counts it as
+    // shown below, as a light follows what is drawn of its source rather
+    // than what is on screen.
+    Frustum particleView;
+    if (cullParticles) particleView.extractFromMatrix(particleViewProj_);
 
     // Only the instances that carry emitters, not every instance in the world.
     //
@@ -646,12 +659,25 @@ void M2Renderer::prepareM2Particles() {
         // rather than being buried under it. Where a particle is in the world:
         // a model-space one (flag 0x10) through its emitter's bone as it is
         // this frame.
-        const auto particleWorld = [&inst, &gpu](const M2Particle& q) -> glm::vec3 {
+        // The emitter's world matrix is the same for all its particles: made
+        // once per emitter and instance (the same product, so the same
+        // positions), not once per particle - two thirds of a city's
+        // particles are model-space ones (T701).
+        particleEmitterWorld_.resize(gpu.particleEmitters.size() + 1);
+        particleEmitterWorldMade_.assign(gpu.particleEmitters.size() + 1, 0);
+        const auto particleWorld = [this, &inst, &gpu](const M2Particle& q) -> glm::vec3 {
             if (!q.modelSpace) return q.position;
-            glm::mat4 world = inst.modelMatrix;
-            if (q.emitterIndex >= 0 && q.emitterIndex < static_cast<int>(gpu.particleEmitters.size())) {
-                const uint16_t bone = gpu.particleEmitters[q.emitterIndex].bone;
-                if (bone < inst.boneMatrices.size()) world = world * inst.boneMatrices[bone];
+            const bool hasEmitter =
+                q.emitterIndex >= 0 && q.emitterIndex < static_cast<int>(gpu.particleEmitters.size());
+            const size_t slot = hasEmitter ? static_cast<size_t>(q.emitterIndex) : gpu.particleEmitters.size();
+            glm::mat4& world = particleEmitterWorld_[slot];
+            if (!particleEmitterWorldMade_[slot]) {
+                particleEmitterWorldMade_[slot] = 1;
+                world = inst.modelMatrix;
+                if (hasEmitter) {
+                    const uint16_t bone = gpu.particleEmitters[q.emitterIndex].bone;
+                    if (bone < inst.boneMatrices.size()) world = world * inst.boneMatrices[bone];
+                }
             }
             return glm::vec3(world * glm::vec4(q.position, 1.0f));
         };
@@ -767,9 +793,6 @@ void M2Renderer::prepareM2Particles() {
 
             const auto& em = *cachedEm;
             float lifeRatio = p.life / std::max(p.maxLife, 0.001f);
-            glm::vec3 color = interpFBlockVec3(em.particleColor, lifeRatio);
-            if (cachedColorOverride) color = interpFBlockVec3(cachedOverrideBlock, lifeRatio);
-            float alpha = std::min(interpFBlockFloat(em.particleAlpha, lifeRatio), 1.0f) * modelAlpha;
             float rawScale = interpFBlockFloat(em.particleScale, lifeRatio);
 
             // The authored colour, alpha and size, as they are: the client puts
@@ -785,6 +808,25 @@ void M2Renderer::prepareM2Particles() {
                                      em.twinkleScaleMax, p.twinkleSeed, p.life);
             if (!twinkle.shown) continue;
             const float scale = rawScale * twinkle.size;
+            // Outside the view: its quad's corners lie within half its width
+            // times the square root of two of its centre (m2_particle.vert;
+            // a flat one's along its two axes), with room for the projection's
+            // jitter a pixel or so wide at its distance.
+            if (cullParticles) {
+                const float half = std::fabs(scale * p.sizeVary * cachedModelScale) *
+                                   std::max(1.0f, glm::length(cachedFlatX) + glm::length(cachedFlatY));
+                const float reach = half * 1.5f + 0.01f * glm::length(pWorld - particleViewPos_) + 0.05f;
+                if (!particleView.intersectsSphere(pWorld, reach)) {
+                    if (glowLights && emitterGlowWeight > 0.0f &&
+                        std::min(interpFBlockFloat(em.particleAlpha, lifeRatio), 1.0f) * modelAlpha > 0.0f) {
+                        ++rtEmitterGlowScratch_[static_cast<size_t>(p.emitterIndex)].shown;
+                    }
+                    continue;
+                }
+            }
+            glm::vec3 color = interpFBlockVec3(em.particleColor, lifeRatio);
+            if (cachedColorOverride) color = interpFBlockVec3(cachedOverrideBlock, lifeRatio);
+            float alpha = std::min(interpFBlockFloat(em.particleAlpha, lifeRatio), 1.0f) * modelAlpha;
             // Whether its light shines: a particle of it is drawn. How
             // strong and where is the emitter's steady state, below.
             if (glowLights && emitterGlowWeight > 0.0f && alpha > 0.0f) {

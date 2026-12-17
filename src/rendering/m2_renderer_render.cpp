@@ -306,6 +306,7 @@ uint32_t M2Renderer::createInstance(uint32_t modelId, const glm::vec3& position,
     if (!mdlRef.particleEmitters.empty()) {
         particleInstanceIndices_.push_back(idx);
     }
+    if (!mdlRef.ribbonEmitters.empty()) ribbonInstanceIndices_.push_back(idx);
     if (mdlRef.hasAnimation && !mdlRef.disableAnimation) {
         animatedInstanceIndices_.push_back(idx);
     } else if (!mdlRef.particleEmitters.empty()) {
@@ -407,6 +408,7 @@ uint32_t M2Renderer::createInstanceWithMatrix(uint32_t modelId, const glm::mat4&
     if (!mdl2.particleEmitters.empty()) {
         particleInstanceIndices_.push_back(idx);
     }
+    if (!mdl2.ribbonEmitters.empty()) ribbonInstanceIndices_.push_back(idx);
     if (mdl2.hasAnimation && !mdl2.disableAnimation) {
         animatedInstanceIndices_.push_back(idx);
     } else if (!mdl2.particleEmitters.empty()) {
@@ -1271,6 +1273,10 @@ void M2Renderer::renderOpaque(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, 
     {
         const glm::mat4 vp = camera.getProjectionMatrix() * camera.getViewMatrix();
         frustum.extractFromMatrix(vp);
+        // The same view for this frame's particles (prepareM2Particles).
+        particleViewProj_ = vp;
+        particleViewPos_ = camPos;
+        particleViewValid_ = true;
     }
     const float maxPossibleDistSq = cappedViewDistance() * cappedViewDistance();
 
@@ -1303,21 +1309,21 @@ void M2Renderer::renderOpaque(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, 
             float distSq;
             float effectiveMaxDistSq;
 
-            // A doodad by its size class, the rest as instanceMaxDistSq says.
-            const float instanceMaxDistSq = this->instanceMaxDistSq(instance);
-
             if (!m2MeshDrawn(instance.cachedIsValid, instance.cachedIsInvisibleTrap,
                              instance.cachedModel && instance.cachedModel->particlesOnly, forceNoCull_))
                 continue;
+            // A doodad by its size class, the rest as instanceMaxDistSq says -
+            // asked only of what is inside the view distance at all, the
+            // nearer test being the cheaper (T701).
             if (forceNoCull_) {
                 glm::vec3 toCam = instance.cachedCullCenter - camPos;
                 distSq = glm::dot(toCam, toCam);
-                effectiveMaxDistSq = instanceMaxDistSq;
+                effectiveMaxDistSq = this->instanceMaxDistSq(instance);
             } else {
                 glm::vec3 toCam = instance.cachedCullCenter - camPos;
                 distSq = glm::dot(toCam, toCam);
                 if (distSq > maxPossibleDistSq) continue;
-                effectiveMaxDistSq = instanceMaxDistSq;
+                effectiveMaxDistSq = this->instanceMaxDistSq(instance);
                 if (distSq > effectiveMaxDistSq) continue;
                 float paddedRadius = instance.cachedPaddedRadius;
                 if (paddedRadius > 0.0f && !frustum.intersectsSphere(instance.cachedCullCenter, paddedRadius)) continue;

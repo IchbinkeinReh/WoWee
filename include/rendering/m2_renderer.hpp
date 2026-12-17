@@ -1927,10 +1927,19 @@ private:
         float distSq = 0.0f;
     };
     bool particlesPrepared_ = false;
+    /// The view the particles are drawn in, from this frame's renderOpaque,
+    /// for prepareM2Particles to leave out what it cannot show; false until
+    /// set and once taken, so a renderer that was not culled culls nothing.
+    bool particleViewValid_ = false;
+    glm::mat4 particleViewProj_{1.0f};
+    glm::vec3 particleViewPos_{0.0f};
     size_t particleRunCursor_ = 0;
     std::vector<ParticleRun> particleRuns_;
     /// One instance's particles in drawing order, reused frame to frame.
     std::vector<std::pair<float, uint32_t>> particleSortScratch_;
+    /// One instance's emitters' world matrices, made on first use (prepareM2Particles).
+    std::vector<glm::mat4> particleEmitterWorld_;
+    std::vector<uint8_t> particleEmitterWorldMade_;
     /// Vertices the particle buffer holds. Not MAX_M2_PARTICLES, which is the
     /// cap on one instance's particles: this has to hold a whole frame's.
     static constexpr size_t MAX_M2_PARTICLE_VERTS = 131072;
@@ -1962,6 +1971,8 @@ private:
     std::vector<size_t> animatedInstanceIndices_;   // hasAnimation && !disableAnimation
     std::vector<size_t> particleOnlyInstanceIndices_; // !hasAnimation && hasParticleEmitters
     std::vector<size_t> particleInstanceIndices_;    // ALL instances with particle emitters
+    std::vector<size_t> ribbonInstanceIndices_;      // ALL instances whose model has ribbon emitters (any order)
+    std::vector<size_t> ribbonDrawOrder_;            // renderClientRibbons: those, in instance order
 
     // M2 particle emitter system. The client emits only from a model's own
     // particle and ribbon emitters; nothing is added by model name.

@@ -1987,6 +1987,18 @@ wowee_test_link_glm(test_volumetric_light)
 add_test(NAME volumetric_light COMMAND test_volumetric_light)
 register_test_target(test_volumetric_light)
 
+# -- test_m2_worker_lists --
+# The M2 worker's per-frame walks: the ribbons from the list of instances that
+# have any, the particles outside the view left out (T701).
+add_executable(test_m2_worker_lists
+    test_m2_worker_lists.cpp
+    ${TEST_COMMON_SOURCES})
+target_include_directories(test_m2_worker_lists PRIVATE ${TEST_INCLUDE_DIRS})
+target_include_directories(test_m2_worker_lists SYSTEM PRIVATE ${TEST_SYSTEM_INCLUDE_DIRS})
+target_link_libraries(test_m2_worker_lists PRIVATE catch2_main)
+add_test(NAME m2_worker_lists COMMAND test_m2_worker_lists)
+register_test_target(test_m2_worker_lists)
+
 # ── test_packed_time ─────────────────────────────────────────
 # Header-only domain logic: the one uint32 that carries a whole date, which
 # four separate readers in this tree got wrong in four different ways.

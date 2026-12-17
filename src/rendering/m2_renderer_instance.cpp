@@ -770,6 +770,7 @@ void M2Renderer::removeInstance(uint32_t instanceId) {
     followSwapRemove(animatedInstanceIndices_, idx, last);
     followSwapRemove(particleOnlyInstanceIndices_, idx, last);
     followSwapRemove(particleInstanceIndices_, idx, last);
+    followSwapRemove(ribbonInstanceIndices_, idx, last);
 }
 
 void M2Renderer::setInstanceIsGameObject(uint32_t instanceId, bool isGameObject, uint8_t type) {
@@ -857,6 +858,7 @@ void M2Renderer::removeInstances(const std::vector<uint32_t>& instanceIds) {
             followSwapRemove(animatedInstanceIndices_, idx, last);
             followSwapRemove(particleOnlyInstanceIndices_, idx, last);
             followSwapRemove(particleInstanceIndices_, idx, last);
+            followSwapRemove(ribbonInstanceIndices_, idx, last);
         }
         if (idx + 1 < instances.size()) {
             instances[idx] = std::move(instances.back());
@@ -869,9 +871,11 @@ void M2Renderer::removeInstances(const std::vector<uint32_t>& instanceIds) {
     animatedInstanceIndices_.clear();
     particleOnlyInstanceIndices_.clear();
     particleInstanceIndices_.clear();
+    ribbonInstanceIndices_.clear();
     for (size_t i = 0; i < instances.size(); i++) {
         const auto& ri = instances[i];
         if (ri.cachedHasParticleEmitters) particleInstanceIndices_.push_back(i);
+        if (ri.cachedModel && !ri.cachedModel->ribbonEmitters.empty()) ribbonInstanceIndices_.push_back(i);
         if (ri.cachedHasAnimation && !ri.cachedDisableAnimation)
             animatedInstanceIndices_.push_back(i);
         else if (ri.cachedHasParticleEmitters)
@@ -951,6 +955,7 @@ void M2Renderer::clear() {
     animatedInstanceIndices_.clear();
     particleOnlyInstanceIndices_.clear();
     particleInstanceIndices_.clear();
+    ribbonInstanceIndices_.clear();
 
     // Clear texture cache so stale textures don't block loads for the next
     // character/map.  Without this, the old session's textures fill the cache
@@ -984,6 +989,7 @@ void M2Renderer::clearInstances() {
     animatedInstanceIndices_.clear();
     particleOnlyInstanceIndices_.clear();
     particleInstanceIndices_.clear();
+    ribbonInstanceIndices_.clear();
 }
 
 void M2Renderer::setCollisionFocus(const glm::vec3& worldPos, float radius) {
@@ -1004,6 +1010,7 @@ void M2Renderer::rebuildSpatialIndex() {
     animatedInstanceIndices_.clear();
     particleOnlyInstanceIndices_.clear();
     particleInstanceIndices_.clear();
+    ribbonInstanceIndices_.clear();
 
     for (size_t i = 0; i < instances.size(); i++) {
         auto& inst = instances[i];
@@ -1016,6 +1023,7 @@ void M2Renderer::rebuildSpatialIndex() {
         if (inst.cachedHasParticleEmitters) {
             particleInstanceIndices_.push_back(i);
         }
+        if (inst.cachedModel && !inst.cachedModel->ribbonEmitters.empty()) ribbonInstanceIndices_.push_back(i);
         if (inst.cachedHasAnimation && !inst.cachedDisableAnimation) {
             animatedInstanceIndices_.push_back(i);
         } else if (inst.cachedHasParticleEmitters) {

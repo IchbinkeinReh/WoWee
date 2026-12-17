@@ -5180,13 +5180,17 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
                 const auto tBegin = std::chrono::steady_clock::now();
                 {
                     WOWEE_PROFILE_SCOPE("m2 models (cull, sort, record)", Worker);
-                    m2Renderer->renderOpaque(cmd, perFrameSet, *camera, deferred);
+                    {
+                        WOWEE_PROFILE_SCOPE("m2 opaque pass", Worker);
+                        m2Renderer->renderOpaque(cmd, perFrameSet, *camera, deferred);
+                    }
                     if (deferred) {
                         // The rest goes after the trace, in a buffer of its own.
                         vkEndCommandBuffer(cmd);
                         cmd = beginSecondary(SEC_M2_BLEND);
                         setSecondaryViewportScissor(cmd);
                     }
+                    WOWEE_PROFILE_SCOPE("m2 blended pass (and blended characters)", Worker);
                     renderM2Blended(cmd, perFrameSet, !skipChars);
                 }
                 sceneMark(cmd, kMarkM2Blended, "m2 transparent + blended characters");

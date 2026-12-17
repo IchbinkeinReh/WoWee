@@ -2,6 +2,8 @@
 // pass over its ribbons and the ribbon emitter (rendering/client_ribbon.hpp).
 #include "rendering/m2_renderer.hpp"
 
+#include <algorithm>
+
 #include "rendering/m2_renderer_internal.h"
 #include "rendering/m2_track_sampler.hpp"
 #include "rendering/vk_context.hpp"
@@ -84,7 +86,15 @@ void M2Renderer::renderClientRibbons(VkCommandBuffer cmd, VkDescriptorSet perFra
     ribbonDraws_.clear();
     std::vector<client_ribbon::Vertex> strip;
 
-    for (const auto& inst : instances) {
+    // Only the instances whose model has ribbons, in the order of the
+    // instances as before (the list follows swaps in any order): the walk
+    // over every instance of a city, each a large record, was a millisecond
+    // and a half of the M2 worker for the few dozen that have any (T701).
+    ribbonDrawOrder_.assign(ribbonInstanceIndices_.begin(), ribbonInstanceIndices_.end());
+    std::sort(ribbonDrawOrder_.begin(), ribbonDrawOrder_.end());
+    for (size_t idx : ribbonDrawOrder_) {
+        if (idx >= instances.size()) continue;
+        const auto& inst = instances[idx];
         if (!inst.cachedModel || !inst.effects) continue;
         const auto& gpu = *inst.cachedModel;
         const auto& ribbons = inst.effects->clientRibbons;
