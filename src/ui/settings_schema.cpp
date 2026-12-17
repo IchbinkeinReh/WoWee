@@ -219,20 +219,11 @@ constexpr SettingDesc kSchema[] = {
     {"normalmapstrength", "Bump strength", SettingKind::Float, 0, 2, 0.1f, "Detail", "",
      "How pronounced those surface bumps look. 1 is as the textures\n"
      "were made; higher exaggerates them.", "", 0.3f, "normalmapping"},
-
-    {"particledensity", "Particle density", SettingKind::Int, 10, 100, 5, "Detail", "Effects",
-     "How many particles a spell, fire or waterfall throws, as a\n"
-     "percentage of what it asks for. Lower thins every effect at once.", "", 100},
-    {"weatherdetail", "Weather", SettingKind::Enum, 0, 3, 1, "Detail", "",
-     "How much of the rain, snow and sand is drawn: a tenth, a third,\n"
-     "two thirds or all of it. The 3.3.5a client's weatherDensity,\n"
-     "which starts at two thirds.",
-     "Low|Fair|Good|High", 2},
-    {"environmentdetail", "Object detail", SettingKind::Int, 50, 150, 5, "Detail", "",
-     "How far out doodads - crates, bushes, lamps, fences - keep being\n"
-     "drawn, as a percentage. Lower empties the middle distance first.", "", 100},
-
-    {"texturefiltering", "Texture filtering", SettingKind::Enum, 0, 4, 1, "Detail", "Textures",
+    // The textures under Surfaces rather than a heading of their own: with
+    // "VL lamp rays" (T700) the Atmosphere rows ran 25 pixels past the foot
+    // of this page's second column in the interface options, and one
+    // heading fewer is what they need.
+    {"texturefiltering", "Texture filtering", SettingKind::Enum, 0, 4, 1, "Detail", "",
      "How sharp textures stay when seen at a shallow angle - a road\n"
      "ahead, a floor underfoot. Costs little on any modern card, and\n"
      "applies to textures loaded from here on.",
@@ -247,6 +238,19 @@ constexpr SettingDesc kSchema[] = {
      "of the memory. Those skins lose a little detail. Applies to\n"
      "textures loaded from here on: everything after the next\n"
      "loading screen.", "", 0},
+
+    {"particledensity", "Particle density", SettingKind::Int, 10, 100, 5, "Detail", "Effects",
+     "How many particles a spell, fire or waterfall throws, as a\n"
+     "percentage of what it asks for. Lower thins every effect at once.", "", 100},
+    {"weatherdetail", "Weather", SettingKind::Enum, 0, 3, 1, "Detail", "",
+     "How much of the rain, snow and sand is drawn: a tenth, a third,\n"
+     "two thirds or all of it. The 3.3.5a client's weatherDensity,\n"
+     "which starts at two thirds.",
+     "Low|Fair|Good|High", 2},
+    {"environmentdetail", "Object detail", SettingKind::Int, 50, 150, 5, "Detail", "",
+     "How far out doodads - crates, bushes, lamps, fences - keep being\n"
+     "drawn, as a percentage. Lower empties the middle distance first.", "", 100},
+
     // Its own switch rather than riding on fog thickness: the distance fog
     // is the zone's haze and costs nothing, this is a compute pass every
     // frame, and a player may want either without the other. Here, with the
@@ -277,6 +281,18 @@ constexpr SettingDesc kSchema[] = {
      "fires, lamps and lava. With ray tracing on, traced against the\n"
      "world. High is sharper and costs more. Not in the 3.3.5a client.",
      "Off|Low|High", 0},
+    // How many of a lamp's samples along a view ray ask whether the lamp is
+    // in sight (volumetric_light::withLampRays): the rays toward the lamps
+    // are nearly all of the volumetric light's cost (T699: 17 of 19 ms in
+    // Dalaran at 4). 1 by default (user decision 2026-12-17); 4 is the
+    // picture High drew before this row.
+    {"vllamprays", "VL lamp rays", SettingKind::Int, 1, 5, 1,
+     "Detail", "",
+     "How many rays the volumetric light sends toward each lamp along\n"
+     "a line of sight, to see whether the lamp is hidden. More shows\n"
+     "shadows in a lamp's glow sooner and calmer; each costs about as\n"
+     "much as the first. Default 1.",
+     "", 1, "volumetriclight"},
     // The ray traced water (water_rt.glsli): with the ray traced lighting
     // on, water and ocean are this client's own - waves, the world in the
     // mirror and the bed through it, traced. Otherwise every liquid is the

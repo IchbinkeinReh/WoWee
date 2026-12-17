@@ -76,6 +76,8 @@ public:
     int pendingVolumetricFog = 0;
     /// Volumetric light: 0 off, 1 low, 2 high. See VolumetricLight.
     int pendingVolumetricLight = 0;
+    /// Its rays per lamp, 1-5 (Detail, "VL lamp rays"; default 1).
+    int pendingVlLampRays = 1;
     /// Ray traced lighting: 0 off, 1 sun, 2 + occlusion, 3 + bounce. See RtLighting.
     int pendingRtLighting = 0;
     int pendingRtTraceScale = 50;  ///< trace resolution, percent per axis (Ray Tracing, 10-100)

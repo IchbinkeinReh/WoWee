@@ -435,11 +435,19 @@ void main() {
         // (volumetric_light::lampRaysFor, lampGlowSeen). Where nothing shades the lamp
         // that is exact; at a shadow's edge in the air the history gathers
         // the other samples' rays over the next frames.
+        // A count that does not divide the samples (3 or 5 of 8, the "VL lamp
+        // rays" row) takes that many spread evenly from the same moving start
+        // (volumetric_light::lampRaySample); one that does, every stride-th
+        // as always, so 1, 2 and 4 ask the same samples in the same order.
+        float turn = fract(offset + 0.38196601 * float(i));
         int stride = max(lampSteps / lampRays, 1);
-        int pick = int(fract(offset + 0.38196601 * float(i)) * float(stride)) % stride;
+        bool evenStride = lampSteps % lampRays == 0;
+        int pick = int(turn * float(stride)) % stride;
         float asked = 0.0;
         float inSight = 0.0;
-        for (int k = pick; k < lampSteps; k += stride) {
+        for (int j = 0; j < lampRays; ++j) {
+            int k = evenStride ? pick + j * stride
+                               : min(int((float(j) + turn) * float(lampSteps) / float(lampRays)), lampSteps - 1);
             if (f[k] <= 0.0) continue;
             float a = mix(a0, a1, (float(k) + offset) / float(lampSteps));
             vec3 p = eye + dir * (along + h * tan(a));

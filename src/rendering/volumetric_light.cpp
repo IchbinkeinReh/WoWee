@@ -479,7 +479,8 @@ bool VolumetricLight::record(VkCommandBuffer cmd, uint32_t frame, VkExtent2D ext
             traced = true;
         }
     }
-    const volumetric_light::Budget budget = volumetric_light::budgetFor(quality_);
+    const volumetric_light::Budget budget =
+        volumetric_light::withLampRays(volumetric_light::budgetFor(quality_), lampRays_);
     Occlusion body = in.bodyOcclusion;
     if (body == Occlusion::Traced && !traced) body = in.shadowView != VK_NULL_HANDLE ? Occlusion::ShadowMap : Occlusion::None;
     if (body == Occlusion::ShadowMap && in.shadowView == VK_NULL_HANDLE) body = Occlusion::None;

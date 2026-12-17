@@ -165,6 +165,12 @@ constexpr SettingGerman kGerman[] = {
      "Raytracing gegen die Welt verfolgt. Hoch ist schärfer und kostet mehr. Nicht im "
      "ursprünglichen Client.",
      "Aus|Niedrig|Hoch", nullptr, nullptr},
+    {"vllamprays",
+     "VL-Lampenstrahlen",
+     "Wie viele Strahlen das volumetrische Licht entlang einer Sichtlinie zu jeder Lampe schickt, "
+     "um zu sehen, ob sie verdeckt ist. Mehr zeigt Schatten im Schein einer Lampe schneller und "
+     "ruhiger; jeder kostet etwa so viel wie der erste. Standard 1.",
+     nullptr, nullptr, nullptr},
     {"interactivewater",
      "Interaktives Wasser",
      "Auf dem Raytracing-Wasser: eine Bugwelle vor jedem, der schwimmt oder watet, und ein "

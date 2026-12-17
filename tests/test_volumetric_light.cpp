@@ -925,3 +925,107 @@ TEST_CASE("volumetric light: 100 % leaves each term as it is, others scale it", 
     CHECK(r.find("tunedScatter(bodyScatter, lightingTune_.volumetricMoon)") != std::string::npos);
     CHECK(r.find("tunedScatter(scatter.lamp, lightingTune_.volumetricLights)") != std::string::npos);
 }
+
+// "VL lamp rays" (T700, user decision 2026-12-17): the rays per lamp as a
+// row of its own, 1 by default and in every preset, 4 the picture High drew
+// before it.
+TEST_CASE("volumetric light: the lamp rays row", "[volumetric_light][settings]") {
+    const auto* r = row("vllamprays");
+    REQUIRE(r != nullptr);
+    CHECK(r->kind == wowee::ui::SettingKind::Int);
+    CHECK(r->minValue == 1.0f);
+    CHECK(r->maxValue == 5.0f);
+    CHECK(r->step == 1.0f);
+    CHECK(r->defaultValue == 1.0f);
+    CHECK(static_cast<int>(r->defaultValue) == vl::kDefaultLampRays);
+    CHECK(static_cast<int>(r->maxValue) == vl::kMaxLampRays);
+    // On the volumetric light's page, greyed while it is off.
+    CHECK(std::string(r->category) == "Detail");
+    CHECK(std::string(r->enabledWhen) == "volumetriclight");
+
+    const auto* de = wowee::ui::germanSettingText("vllamprays");
+    REQUIRE(de != nullptr);
+    REQUIRE(de->label != nullptr);
+    CHECK(std::string(de->label) == "VL-Lampenstrahlen");
+    CHECK(characters(de->label) <= 24);
+    REQUIRE(de->tooltip != nullptr);
+    CHECK(std::string(de->tooltip).size() > 40);
+
+    // Saved and loaded; a file without the key keeps the default, 1.
+    const std::string io = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
+    CHECK(io.find("out << \"vl_lamp_rays=\" << settingsPanel_.pendingVlLampRays") != std::string::npos);
+    CHECK(io.find("key == \"vl_lamp_rays\") settingsPanel_.pendingVlLampRays = std::clamp(std::stoi(val), 1, 5)") !=
+          std::string::npos);
+    const std::string header = wowee::test::slurp("include/ui/settings_panel.hpp");
+    CHECK(header.find("int pendingVlLampRays = 1;") != std::string::npos);
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    CHECK(panel.find("{.key = \"vllamprays\",     .asInt   = &SettingsPanel::pendingVlLampRays}") != std::string::npos);
+    CHECK(panel.find("renderer->setVolumetricLightLampRays(pendingVlLampRays)") != std::string::npos);
+    CHECK(panel.find("\"vllamprays\", \"lensflare\",") != std::string::npos);
+
+    // Every preset sets it to 1: Ultra Super, Plus and Mega by their list,
+    // the others to the row's default.
+    for (int stored = 0; stored <= wowee::ui::kGraphicsPresetCount; ++stored) {
+        INFO("stored preset " << stored);
+        bool seen = false;
+        for (const auto& v : wowee::ui::presetRowValues(stored)) {
+            if (std::string(v.row->key) != "vllamprays") continue;
+            seen = true;
+            CHECK(v.value == 1.0f);
+        }
+        CHECK(seen);
+    }
+    CHECK(wowee::ui::presetExtraValue(wowee::ui::kPresetUltraSuper, "vllamprays", -1.0f) == 1.0f);
+    CHECK(wowee::ui::presetExtraValue(wowee::ui::kPresetUltraMega, "vllamprays", -1.0f) == 1.0f);
+    CHECK(wowee::ui::presetExtraValue(wowee::ui::kPresetUltraPlus, "vllamprays", -1.0f) == 1.0f);
+}
+
+TEST_CASE("volumetric light: the row's rays per lamp in the budget", "[volumetric_light]") {
+    const vl::Budget high = vl::budgetFor(vl::Quality::High);
+    const vl::Budget low = vl::budgetFor(vl::Quality::Low);
+    // 4 on High is High as it was; the rest only the rays change.
+    const vl::Budget four = vl::withLampRays(high, 4);
+    CHECK(four.lampRays == high.lampRays);
+    CHECK(four.divisor == high.divisor);
+    CHECK(four.sunSteps == high.sunSteps);
+    CHECK(four.lightSteps == high.lightSteps);
+    CHECK(four.maxLights == high.maxLights);
+    for (int rays = 1; rays <= vl::kMaxLampRays; ++rays) {
+        CHECK(vl::lampRaysFor(high.lightSteps, vl::withLampRays(high, rays)) == static_cast<unsigned>(rays));
+    }
+    // Clamped to the row's range; Low at the default as it was; Off stays off.
+    CHECK(vl::withLampRays(high, 0).lampRays == 1);
+    CHECK(vl::withLampRays(high, 9).lampRays == 5);
+    CHECK(vl::withLampRays(low, vl::kDefaultLampRays).lampRays == low.lampRays);
+    CHECK(vl::withLampRays(vl::budgetFor(vl::Quality::Off), 4).lampRays == 0);
+    // More rays than samples: every sample asks.
+    CHECK(vl::lampRaysFor(low.lightSteps, vl::withLampRays(low, 5)) == low.lightSteps);
+}
+
+TEST_CASE("volumetric light: which samples ask, for every ray count", "[volumetric_light]") {
+    // A count that divides the samples asks every stride-th from the pick,
+    // as the march always did; any other that many, each once.
+    for (unsigned steps : {4u, 8u}) {
+        for (unsigned rays = 1; rays <= steps; ++rays) {
+            for (float turn : {0.0f, 0.13f, 0.5f, 0.77f, 0.999f}) {
+                INFO("steps " << steps << " rays " << rays << " turn " << turn);
+                std::vector<bool> asked(steps, false);
+                for (unsigned j = 0; j < rays; ++j) {
+                    const unsigned k = vl::lampRaySample(steps, rays, j, turn);
+                    REQUIRE(k < steps);
+                    CHECK(!asked[k]);
+                    asked[k] = true;
+                }
+                if (steps % rays == 0) {
+                    const unsigned stride = vl::lampRayStride(steps, rays);
+                    const unsigned pick = static_cast<unsigned>(turn * static_cast<float>(stride)) % stride;
+                    for (unsigned j = 0; j < rays; ++j) CHECK(vl::lampRaySample(steps, rays, j, turn) == pick + j * stride);
+                }
+            }
+        }
+    }
+    // The march mirrors it.
+    const std::string shader = wowee::test::slurp("assets/shaders/volumetric_light.comp.glsl");
+    CHECK(shader.find("bool evenStride = lampSteps % lampRays == 0;") != std::string::npos);
+    CHECK(shader.find("for (int j = 0; j < lampRays; ++j) {") != std::string::npos);
+}

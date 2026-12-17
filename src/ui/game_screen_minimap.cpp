@@ -1974,6 +1974,7 @@ void GameScreen::saveSettings() {
     out << "fog_strength=" << settingsPanel_.pendingFogStrength << "\n";
     out << "light_shafts=" << settingsPanel_.pendingVolumetricFog << "\n";
     out << "volumetric_light=" << settingsPanel_.pendingVolumetricLight << "\n";
+    out << "vl_lamp_rays=" << settingsPanel_.pendingVlLampRays << "\n";
     out << "ray_traced_lighting=" << settingsPanel_.pendingRtLighting << "\n";
     out << "rt_trace_scale=" << settingsPanel_.pendingRtTraceScale << "\n";
     out << "rt_soft_lamps=" << (settingsPanel_.pendingRtSoftLamps ? 1 : 0) << "\n";
@@ -2340,6 +2341,7 @@ void GameScreen::loadSettings() {
             else if (key == "fog_strength") settingsPanel_.pendingFogStrength = std::clamp(std::stof(val), 0.0f, 2.0f);
             else if (key == "light_shafts") settingsPanel_.pendingVolumetricFog = std::clamp(std::stoi(val), 0, 3);
             else if (key == "volumetric_light") settingsPanel_.pendingVolumetricLight = std::clamp(std::stoi(val), 0, 2);
+            else if (key == "vl_lamp_rays") settingsPanel_.pendingVlLampRays = std::clamp(std::stoi(val), 1, 5);
             else if (key == "ray_traced_lighting") settingsPanel_.pendingRtLighting = std::clamp(std::stoi(val), 0, 3);
             else if (key == "rt_trace_scale")
                 settingsPanel_.pendingRtTraceScale = wowee::rendering::rt_trace::clampPercent(std::stoi(val));

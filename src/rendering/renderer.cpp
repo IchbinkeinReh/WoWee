@@ -1201,6 +1201,7 @@ bool Renderer::initialize(core::Window* win) {
         volumetricLight_.reset();
     } else {
         volumetricLight_->setQuality(volumetric_light::qualityFromIndex(volumetricLightQuality_));
+        volumetricLight_->setLampRays(volumetricLightLampRays_);
     }
 
     // Not fatal either: without it the eye does not adapt.
@@ -9013,6 +9014,11 @@ void Renderer::recordPreviewComposites() {
 void Renderer::setVolumetricLightQuality(int quality) {
     volumetricLightQuality_ = std::clamp(quality, 0, 2);
     if (volumetricLight_) volumetricLight_->setQuality(volumetric_light::qualityFromIndex(volumetricLightQuality_));
+}
+
+void Renderer::setVolumetricLightLampRays(int rays) {
+    volumetricLightLampRays_ = std::clamp(rays, 1, volumetric_light::kMaxLampRays);
+    if (volumetricLight_) volumetricLight_->setLampRays(volumetricLightLampRays_);
 }
 
 bool Renderer::volumetricLightDebugViewShown() const {

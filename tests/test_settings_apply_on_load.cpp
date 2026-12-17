@@ -459,9 +459,10 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
     // pages' too. tests/data/ultra_super_user_settings.cfg is the rows of
     // their settings file a preset should set, copied as the file spells
     // them; Ultra Super has to give each exactly, and set nothing the file
-    // does not have - but for the two the user named: the trace resolution at
+    // does not have - but for the three the user named: the trace resolution at
     // 50 where the file has 100, and the Debug Time page at the server's time
-    // whatever the file says, its hour not set at all.
+    // whatever the file says, its hour not set at all, and the volumetric
+    // light's rays per lamp, a row the file predates, at 1.
     const std::string file = wowee::test::slurp("tests/data/ultra_super_user_settings.cfg");
     REQUIRE(file.size() > 500);
     std::map<std::string, float> user;
@@ -482,6 +483,10 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
     REQUIRE(user.count("dbgtimeoverride") == 1);
     user["dbgtimeoverride"] = 0.0f;
     user.erase("dbgtime");
+    // A row newer than the file: the volumetric light's rays per lamp, 1 in
+    // every preset (T700, user decision 2026-12-17). The file's High drew 4.
+    REQUIRE(user.count("vllamprays") == 0);
+    user["vllamprays"] = 1.0f;
 
     std::size_t count = 0;
     const auto* schema = wowee::ui::clientSettingsSchema(count);

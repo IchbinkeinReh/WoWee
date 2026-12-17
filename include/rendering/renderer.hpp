@@ -1010,6 +1010,9 @@ public:
     /// openings and the glow round lamps, fires and lava. 0 off, 1 low, 2
     /// high (volumetric_light::Quality). See VolumetricLight.
     void setVolumetricLightQuality(int quality);
+    /// Rays per lamp of the volumetric light, 1-5 (Detail, "VL lamp rays";
+    /// volumetric_light::withLampRays).
+    void setVolumetricLightLampRays(int rays);
     /// Whether the debug view "Volumetric light only" (Debug Graphics, "Show
     /// instead of the picture", kVolumetricLightOnlyView) is on screen: the
     /// volumetric light alone over black, ten times as bright
@@ -1732,6 +1735,7 @@ private:
     // picture right after them. See VolumetricLight.
     std::unique_ptr<VolumetricLight> volumetricLight_;
     int volumetricLightQuality_ = 0;  // opt-in: the client has none
+    int volumetricLightLampRays_ = 1;  // volumetric_light::kDefaultLampRays
     bool volumetricLightDebugView_ = false;  // the session's, never saved
     void recordVolumetricLight();
     void recordEyeAdaptation();

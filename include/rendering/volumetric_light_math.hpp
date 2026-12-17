@@ -82,6 +82,36 @@ inline unsigned lampRayStride(unsigned steps, unsigned rays) {
     return rays == 0 ? 1u : std::max(steps / rays, 1u);
 }
 
+/// The rays per lamp the "VL lamp rays" row chooses (Detail; user decision
+/// 2026-12-17): 1 by default, up to 5. 4 is what High asked before the row.
+inline constexpr int kDefaultLampRays = 1;
+inline constexpr int kMaxLampRays = 5;
+
+/// A quality's budget with the row's rays per lamp in place of its own
+/// (lampRaysFor shares them out over fewer samples as before). Off stays off.
+inline Budget withLampRays(Budget b, int rays) {
+    if (b.lightSteps != 0) b.lampRays = static_cast<unsigned>(std::clamp(rays, 1, kMaxLampRays));
+    return b;
+}
+
+/// The `j`-th sample (0..rays-1) of `steps` that asks for the lamp's sight,
+/// `turn` (0..1) the march's moving start for this lamp. A count that divides
+/// the samples takes every stride-th from the pick (lampRayStride), as
+/// before; any other, 3 or 5 of 8, that many spread evenly from the same
+/// start - none twice, the count exactly what was chosen.
+/// volumetric_light.comp.glsl's lamp loop mirrors this.
+inline unsigned lampRaySample(unsigned steps, unsigned rays, unsigned j, float turn) {
+    rays = std::clamp(rays, 1u, std::max(steps, 1u));
+    const unsigned stride = lampRayStride(steps, rays);
+    if (steps % rays == 0) {
+        const unsigned pick = static_cast<unsigned>(turn * static_cast<float>(stride)) % stride;
+        return pick + j * stride;
+    }
+    const auto k = static_cast<unsigned>((static_cast<float>(j) + turn) * static_cast<float>(steps) /
+                                         static_cast<float>(rays));
+    return std::min(k, steps - 1);
+}
+
 /// A lamp's glow seen through the samples that asked: `total` the glow of
 /// all samples, unshadowed; `asked` and `inSight` the glow of those that
 /// asked and of those of them whose ray reached the lamp. Nothing asked,

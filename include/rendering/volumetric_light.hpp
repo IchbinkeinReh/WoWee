@@ -151,6 +151,8 @@ public:
     /// Off frees its images; a quality builds them at the next record.
     void setQuality(Quality q);
     [[nodiscard]] Quality quality() const { return quality_; }
+    /// Rays per lamp ("VL lamp rays", volumetric_light::withLampRays).
+    void setLampRays(int rays) { lampRays_ = rays; }
     /// The pipelines built: the option can work here.
     [[nodiscard]] bool usable() const { return usable_; }
 
@@ -178,6 +180,7 @@ private:
     VkContext* ctx_ = nullptr;
     bool usable_ = false;
     Quality quality_ = Quality::Off;
+    int lampRays_ = volumetric_light::kDefaultLampRays;
 
     /// One each, not one a frame slot (user memory item (11), 2026-12-03):
     /// only this frame's compute passes read them, and each pass's first
