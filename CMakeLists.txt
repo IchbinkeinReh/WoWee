@@ -1555,6 +1555,12 @@ if(WIN32)
     )
     set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} -I ${CMAKE_CURRENT_BINARY_DIR} -I ${CMAKE_CURRENT_SOURCE_DIR}")
     list(APPEND WOWEE_PLATFORM_SOURCES resources/wowee.rc)
+    # Ninja keeps no header-style dependencies for a resource script, so a
+    # new icon left the old one compiled into wowee.exe (the .rc.obj of
+    # 11-24 still in the playtest build in December). The icon, as the
+    # source tree has it and as it is copied above, rebuilds the resource.
+    set_source_files_properties(resources/wowee.rc PROPERTIES OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/Wowee.ico;${CMAKE_CURRENT_BINARY_DIR}/assets/wowee.ico")
 endif()
 
 # ---- Lua 5.1.5 (vendored, static library) ----
