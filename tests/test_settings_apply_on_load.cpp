@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "addons/graphics_cvars.hpp"
 #include "ui/graphics_defaults.hpp"
 #include "ui/graphics_presets.hpp"
 #include "ui/settings_schema.hpp"
@@ -1139,4 +1140,94 @@ TEST_CASE("a preset puts every other row on its pages back to its default", "[se
     REQUIRE(at != std::string::npos);
     const std::string body = panel.substr(at, panel.find("\n}\n", at) - at);
     CHECK(body.find("presetRowValues(static_cast<int>(preset))") != std::string::npos);
+}
+
+TEST_CASE("a first start, with no settings file, is Ultra Super in every row it sets", "[settings]") {
+    // T696 (user decision 2026-12-17): the default preset is Ultra Super.
+    REQUIRE(wowee::ui::kDefaultGraphicsPreset == wowee::ui::kPresetUltraSuper);
+    // What a fresh panel holds for the rows a preset sets is what applying
+    // the default preset puts there: the user's Ultra Super, row for row.
+    const auto fresh = ultraUserSettings(wowee::ui::kDefaultGraphicsPreset);
+    const auto ultraSuper = ultraUserSettings(wowee::ui::kPresetUltraSuper);
+    CHECK(fresh == ultraSuper);
+    CHECK(fresh.count("fov") == 1);
+    CHECK(fresh.count("dbgtimeoverride") == 1);
+    CHECK(fresh.count("raytracedlighting") == 1);
+
+    // The loader applies it when there is no file, before anything else
+    // returns, and nowhere else: a file that lacks a row keeps the row's own
+    // default, so no saved settings change meaning.
+    const std::string loader = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
+    const size_t at = loader.find("void GameScreen::loadSettings");
+    REQUIRE(at != std::string::npos);
+    const size_t noFile = loader.find("if (!in.is_open()) {", at);
+    REQUIRE(noFile != std::string::npos);
+    const size_t back = loader.find("return;", noFile);
+    const size_t start = loader.find("settingsPanel_.startAtDefaultGraphics();", noFile);
+    REQUIRE(start != std::string::npos);
+    CHECK(start < back);
+    CHECK(loader.find("startAtDefaultGraphics", back) == std::string::npos);
+
+    // And it is the dropdown's own preset application, which sets the
+    // dropdown to the preset too (graphics_preset 5).
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    const size_t fn = panel.find("void SettingsPanel::startAtDefaultGraphics()");
+    REQUIRE(fn != std::string::npos);
+    const std::string body = panel.substr(fn, panel.find('}', fn) - fn);
+    CHECK(body.find("applyGraphicsPreset(static_cast<GraphicsPreset>(kDefaultGraphicsPreset))") != std::string::npos);
+    const size_t apply = panel.find("void SettingsPanel::applyGraphicsPreset");
+    REQUIRE(apply != std::string::npos);
+    const std::string applyBody = panel.substr(apply, panel.find("void SettingsPanel::", apply + 10) - apply);
+    CHECK(applyBody.find("pendingGraphicsPreset = preset;") != std::string::npos);
+}
+
+TEST_CASE("the video options in Config.wtf are not taken over", "[settings]") {
+    // T696: Config.wtf's CVars fill the store GetCVar reads, and the store
+    // was replayed into WoWee's settings at start - the original's farclip,
+    // vsync, texture filtering and detail sliders set WoWee's picture.
+    using wowee::addons::cvarDrivesGraphicsSetting;
+    for (const char* name : {"gxresolution", "gxwindow", "gxvsync", "gxmultisample", "gxmaximize", "farclip",
+                             "groundeffectdensity", "groundeffectdist", "particledensity", "weatherdensity",
+                             "environmentdetail", "texturefilteringmode", "specular", "ffxglow",
+                             "extshadowquality", "ffxdeath"}) {
+        INFO(name);
+        CHECK(cvarDrivesGraphicsSetting(name));
+    }
+    for (const char* name : {"sound_mastervolume", "uiscale", "useuiscale", "autolootdefault", "camerayawmovespeed",
+                             "violencelevel", "locale", "realmlist", "accountname", "chatstyle"}) {
+        INFO(name);
+        CHECK_FALSE(cvarDrivesGraphicsSetting(name));
+    }
+    // Every CVar bound to a row on a graphics page or the Display page is one
+    // of them (kClientCVars in lua_system_api.cpp, {"cvar", "setting"}).
+    const std::string api = wowee::test::slurp("src/addons/lua_system_api.cpp");
+    const size_t table = api.find("constexpr ClientCVarBinding kClientCVars[] = {");
+    REQUIRE(table != std::string::npos);
+    const std::string body = api.substr(table, api.find("};", table) - table);
+    std::size_t count = 0;
+    const auto* schema = wowee::ui::clientSettingsSchema(count);
+    const std::regex binding(R"RX(\{"([a-z_]+)",\s*"([a-z]+)")RX");
+    std::size_t graphicsBound = 0;
+    for (std::sregex_iterator it(body.begin(), body.end(), binding), last; it != last; ++it) {
+        const std::string cvar = (*it)[1].str();
+        const std::string setting = (*it)[2].str();
+        for (std::size_t i = 0; i < count; ++i) {
+            if (setting != schema[i].key) continue;
+            const std::string category = schema[i].category;
+            if (!wowee::ui::isGraphicsCategory(category)) break;
+            INFO(cvar << " -> " << setting << " (" << category << ")");
+            CHECK(cvarDrivesGraphicsSetting(cvar));
+            ++graphicsBound;
+        }
+    }
+    CHECK(graphicsBound >= 5);
+    // Neither read from the original's WTF files nor replayed over settings.cfg.
+    const size_t read = api.find("static size_t readClientConsoleFile");
+    REQUIRE(read != std::string::npos);
+    CHECK(api.find("if (addons::cvarDrivesGraphicsSetting(name)) continue;", read) <
+          api.find("cvarStore()[name] = value;", read));
+    const size_t replay = api.find("void applyStoredCVarSideEffects");
+    REQUIRE(replay != std::string::npos);
+    CHECK(api.find("if (cvarDrivesGraphicsSetting(key)) continue;", replay) <
+          api.find("applyCVarSideEffects(L, key, value);", replay));
 }

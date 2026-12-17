@@ -1224,6 +1224,10 @@ void SettingsPanel::applyGraphicsPreset(GraphicsPreset preset) {
     publishGraphicsPresetLabel();
 }
 
+void SettingsPanel::startAtDefaultGraphics() {
+    applyGraphicsPreset(static_cast<GraphicsPreset>(kDefaultGraphicsPreset));
+}
+
 void SettingsPanel::updateGraphicsPresetFromCurrentSettings() {
     pendingGraphicsPreset = matchingGraphicsPreset();
     publishGraphicsPresetLabel();

@@ -1,6 +1,7 @@
 // lua_system_api.cpp - System, time, sound, locale, map, addons, instances, and utilities Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
 #include <array>
+#include "addons/graphics_cvars.hpp"
 #include "addons/lua_deferred_error.hpp"
 #include "addons/lua_text_functions.hpp"
 #include "rendering/m2_renderer.hpp"
@@ -999,6 +1000,9 @@ static size_t readClientConsoleFile(const std::filesystem::path& file) {
         value = first == std::string::npos ? std::string() : value.substr(first);
         if (value.size() >= 2 && value.front() == '"' && value.back() == '"') value = value.substr(1, value.size() - 2);
         toLowerInPlace(name);
+        // Not the original's video options (T696): WoWee's picture is its
+        // own settings', and a CVar read here is written on into cvars.cfg.
+        if (addons::cvarDrivesGraphicsSetting(name)) continue;
         cvarStore()[name] = value;
         cvarStartupValues()[name] = value;
         ++set;
@@ -2902,6 +2906,12 @@ bool replayingStoredCVars() { return g_replayingStoredCVars; }
 void applyStoredCVarSideEffects(lua_State* L) {
     g_replayingStoredCVars = true;
     for (const auto& [key, value] : cvarStore()) {
+        // The picture is settings.cfg's (T696): the store holds the original
+        // client's Config.wtf too, and replayed it set WoWee's view distance,
+        // vsync, texture filtering, detail and glow from the original's own
+        // video options at every start. GetCVar still answers from the store
+        // and the bound settings; a SetCVar while playing still applies.
+        if (cvarDrivesGraphicsSetting(key)) continue;
         applyCVarSideEffects(L, key, value);
     }
     g_replayingStoredCVars = false;

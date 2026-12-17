@@ -432,6 +432,10 @@ public:
 
     // ---- Public methods ----
 
+    /// A first start - no settings file yet: the graphics at the default
+    /// preset (kDefaultGraphicsPreset, Ultra Super), every row it sets.
+    void startAtDefaultGraphics();
+
     /// Render the settings window (call from GameScreen::render)
     void renderSettingsWindow(ChatPanel& chatPanel, const std::function<void()>& saveCallback);
 

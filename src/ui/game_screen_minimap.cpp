@@ -2162,6 +2162,11 @@ void GameScreen::loadSettings() {
 #endif
     };
     if (!in.is_open()) {
+        // A first start: the default preset's picture (T696). Not on a
+        // phone, whose GPU does not draw it at a playable rate.
+#ifndef WOWEE_MOBILE
+        settingsPanel_.startAtDefaultGraphics();
+#endif
         applyMobileRenderScale();
         return;
     }

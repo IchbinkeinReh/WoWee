@@ -197,6 +197,13 @@ inline constexpr int kPresetUltraSuper = 5;
 inline constexpr int kPresetUltraPlus = 6;
 inline constexpr int kPresetUltraMega = 7;
 
+/// The preset a first start is at (T696, user decision 2026-12-17): with no
+/// settings file, every row Ultra Super sets - its columns, the rest of the
+/// preset pages, the Debug pages and the field of view - starts at its value,
+/// and the dropdown reads Ultra Super. A file that lacks a row keeps the row's
+/// own default (settings_schema), as it always has: no saved settings change.
+inline constexpr int kDefaultGraphicsPreset = kPresetUltraSuper;
+
 /// Whether a stored preset index is one of the three above Ultra - the user's
 /// picture, which sets kUltraSuperExtras, the camera and the Debug pages.
 constexpr bool isUltraUserPreset(int stored) {
