@@ -7042,7 +7042,16 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
         }
     });
     // Every unit's channel, whose ChannelKit it holds while the channel lasts.
-    if (auto* svs = renderer ? renderer->getSpellVisualSystem() : nullptr; svs && gameHandler) {
+    // This and the fishing-line walk below read every entity, so they run
+    // where an update-object block moved a channel field (EntityController
+    // says so) or every half second as a fallback for a path that says
+    // nothing - a unit whose render instance came after the scan, above all.
+    const bool channelFieldsMoved = gameHandler ? gameHandler->takeChannelFieldsChanged() : false;
+    static float channelRescanTimer = 0.0f;
+    channelRescanTimer += deltaTime;
+    const bool channelScanDue = channelFieldsMoved || channelRescanTimer >= 0.5f;
+    if (channelScanDue) channelRescanTimer = 0.0f;
+    if (auto* svs = renderer ? renderer->getSpellVisualSystem() : nullptr; svs && gameHandler && channelScanDue) {
         std::vector<rendering::SpellVisualSystem::ChannelState> channels;
         const uint16_t channelField = game::fieldIndex(game::UF::UNIT_FIELD_CHANNEL_OBJECT);
         const uint16_t spellField = game::fieldIndex(game::UF::UNIT_CHANNEL_SPELL);
@@ -7060,8 +7069,9 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
     }
     // Fishing lines: every unit channelling a spell at a bobber - its
     // UNIT_FIELD_CHANNEL_OBJECT a game object of type 17 - with something in
-    // its right hand.
-    if (auto* lines = renderer ? renderer->getFishingLineRenderer() : nullptr; lines && gameHandler && entitySpawner_) {
+    // its right hand. On the channel scan's turn, the same fields drive it.
+    if (auto* lines = renderer ? renderer->getFishingLineRenderer() : nullptr;
+        lines && gameHandler && entitySpawner_ && channelScanDue) {
         std::vector<rendering::FishingLineRenderer::Line> found;
         const uint16_t channelField = game::fieldIndex(game::UF::UNIT_FIELD_CHANNEL_OBJECT);
         const uint16_t spellField = game::fieldIndex(game::UF::UNIT_CHANNEL_SPELL);
@@ -7194,9 +7204,18 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
     runInGameStage("updateFlightCeiling", [&] {
         updateFlightCeiling();
     });
-    runInGameStage("updateLootSparkles", [&] {
-        updateLootSparkles();
-    });
+    // The walk behind the sparkles reads every entity for the dead and
+    // lootable, so it runs where an update-object block moved dynamic flags
+    // (EntityController says so) or every second as a fallback.
+    const bool dynamicFlagsMoved = gameHandler ? gameHandler->takeDynamicFlagsChanged() : false;
+    static float lootRescanTimer = 0.0f;
+    lootRescanTimer += deltaTime;
+    if (dynamicFlagsMoved || lootRescanTimer >= 1.0f) {
+        lootRescanTimer = 0.0f;
+        runInGameStage("updateLootSparkles", [&] {
+            updateLootSparkles();
+        });
+    }
     // Sync server run speed to camera controller
     inGameStep = "post-update sync";
     updateCheckpoint = "in_game: post-update sync";
@@ -9113,27 +9132,30 @@ void Application::updateQuestMarkers() {
     std::vector<rendering::QuestGiverMarkers::Marker> wanted;
     // Not with the interface hidden (Alt-Z): SetUIVisibility re-flags every
     // unit's TalkToMe model by it.
-    std::unordered_map<uint64_t, game::QuestGiverStatus> statuses;
-    if (gameHandler->isUiVisible()) {
-        statuses = gameHandler->getNpcQuestStatuses();
-        for (const auto& [guid, known] : gameHandler->taxiNodeStatuses())
-            if (!known) statuses.try_emplace(guid, game::QuestGiverStatus::NONE);
-    }
-    for (const auto& [guid, status] : statuses) {
+    // The status map is walked as it is kept rather than copied per frame;
+    // the taxi nodes without a status of their own are met after it, as NONE.
+    auto consider = [&](uint64_t guid, game::QuestGiverStatus status) {
         const char* model = game::questGiverMarkerModel(status, trivial, gameHandler->isTaxiNodeUnknown(guid));
-        if (!model) continue;
+        if (!model) return;
         auto entity = gameHandler->getEntityManager().getEntity(guid);
-        if (!entity) continue;
+        if (!entity) return;
         // A unit's mark is put up only while it lives.
         if (entity->getType() == game::ObjectType::UNIT &&
             static_cast<const game::Unit&>(*entity).getHealth() == 0) {
-            continue;
+            return;
         }
         const auto frame = entitySpawner_ ? entitySpawner_->questMarkerFrame(guid) : std::nullopt;
-        if (!frame) continue;
+        if (!frame) return;
         // Turned to the camera, whichever way the questgiver faces.
         wanted.push_back({guid, model,
                           camera ? rendering::markerFrameFacing(*frame, camera->getPosition()) : *frame});
+    };
+    if (gameHandler->isUiVisible()) {
+        const auto& statuses = gameHandler->getNpcQuestStatuses();
+        for (const auto& [guid, status] : statuses) consider(guid, status);
+        for (const auto& [guid, known] : gameHandler->taxiNodeStatuses())
+            if (!known && statuses.find(guid) == statuses.end())
+                consider(guid, game::QuestGiverStatus::NONE);
     }
     markers->update(renderer->getM2Renderer(), assetManager.get(), wanted);
 }

@@ -273,6 +273,13 @@ void EntityController::processOutOfRangeObjects(const std::vector<uint64_t>& gui
         }
 
         LOG_DEBUG("Entity went out of range: 0x", std::hex, guid, std::dec);
+        // What the per-frame channel and loot scans read of it: as for
+        // SMSG_DESTROY_OBJECT, a unit's channel ends with it and a game object
+        // leaving can be a fishing bobber's.
+        if (entity->isUnit() || entity->getType() == ObjectType::GAMEOBJECT) {
+            owner_.noteChannelFieldsChanged();
+            owner_.noteDynamicFlagsChanged();
+        }
         if (entity->isUnit() && owner_.getCombatHandler()) owner_.getCombatHandler()->unitLeavesView(guid);
         else if (guid == owner_.getTargetGuid()) owner_.setTargetGuidRaw(0);
         // The cast or channel it showed ends with it.
@@ -4281,8 +4288,17 @@ void EntityController::handleCreateObject(const UpdateBlock& block, bool& newIte
     }
 
     // Set fields
+    const uint16_t channelSpellAt = fieldIndex(UF::UNIT_CHANNEL_SPELL);
+    const uint16_t channelObjectAt = fieldIndex(UF::UNIT_FIELD_CHANNEL_OBJECT);
+    const uint16_t dynamicAt = fieldIndex(UF::UNIT_DYNAMIC_FLAGS);
     for (const auto& field : block.fields) {
         entity->setField(field.first, field.second);
+        if (field.first == channelSpellAt ||
+            (channelObjectAt != 0xFFFF &&
+             (field.first == channelObjectAt || field.first == channelObjectAt + 1)))
+            owner_.noteChannelFieldsChanged();
+        else if (field.first == dynamicAt)
+            owner_.noteDynamicFlagsChanged();
     }
 
     // Add to manager
@@ -4487,6 +4503,11 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
     std::vector<const char*> fieldEvents;
     UnitSigns signs;
     const uint16_t bytes2At = fieldIndex(UF::UNIT_FIELD_BYTES_2), dynamicAt = fieldIndex(UF::UNIT_DYNAMIC_FLAGS);
+    // The fields the per-frame scans read (Application's channel and
+    // fishing-line walks, its loot sparkles): a block moving one of them says
+    // so, and the scans run instead of every frame.
+    const uint16_t channelSpellAt = fieldIndex(UF::UNIT_CHANNEL_SPELL);
+    const uint16_t channelObjectAt = fieldIndex(UF::UNIT_FIELD_CHANNEL_OBJECT);
     const uint16_t flagsAt = fieldIndex(UF::UNIT_FIELD_FLAGS), bytes0At = fieldIndex(UF::UNIT_FIELD_BYTES_0);
     const auto signsNow = [&] {
         const auto at = [&](uint16_t index) { return index == 0xFFFF ? 0u : entity->getField(index); };
@@ -4575,6 +4596,12 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
     // Set fields (common)
     for (const auto& field : block.fields) {
         entity->setField(field.first, field.second);
+        if (field.first == channelSpellAt ||
+            (channelObjectAt != 0xFFFF &&
+             (field.first == channelObjectAt || field.first == channelObjectAt + 1)))
+            owner_.noteChannelFieldsChanged();
+        else if (field.first == dynamicAt)
+            owner_.noteDynamicFlagsChanged();
     }
 
     if (playerFlagsCame)
@@ -4881,6 +4908,13 @@ void EntityController::handleDestroyObject(network::Packet& packet) {
         }
         // Mirror out-of-range handling: invoke render-layer despawn callbacks before entity removal.
         auto entity = entityManager.getEntity(data.guid);
+        // What the per-frame channel and loot scans read of it: a unit's or
+        // player's channel ends with it, and a game object leaving can be a
+        // fishing bobber's.
+        if (entity && (entity->isUnit() || entity->getType() == ObjectType::GAMEOBJECT)) {
+            owner_.noteChannelFieldsChanged();
+            owner_.noteDynamicFlagsChanged();
+        }
         if (entity && entity->isUnit() && owner_.getCombatHandler()) {
             destroyedUnit = true;
             owner_.getCombatHandler()->unitLeavesView(data.guid);

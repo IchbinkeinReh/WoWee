@@ -446,6 +446,25 @@ public:
     EntityManager& getEntityManager() override { return entityController_->getEntityManager(); }
     const EntityManager& getEntityManager() const override { return entityController_->getEntityManager(); }
 
+    /// Set when an update-object block moved a unit's channel fields
+    /// (UNIT_CHANNEL_SPELL, UNIT_FIELD_CHANNEL_OBJECT and its halves) or its
+    /// dynamic flags, so the per-frame scans that read them - Application's
+    /// channel and fishing-line walks, its loot sparkles - can run when
+    /// something moved instead of every frame. Each scan keeps a slow rescan
+    /// of its own for a path that says nothing.
+    void noteChannelFieldsChanged() { channelFieldsChanged_ = true; }
+    void noteDynamicFlagsChanged() { dynamicFlagsChanged_ = true; }
+    [[nodiscard]] bool takeChannelFieldsChanged() {
+        const bool changed = channelFieldsChanged_;
+        channelFieldsChanged_ = false;
+        return changed;
+    }
+    [[nodiscard]] bool takeDynamicFlagsChanged() {
+        const bool changed = dynamicFlagsChanged_;
+        dynamicFlagsChanged_ = false;
+        return changed;
+    }
+
     /**
      * Send a chat message
      * @param type Chat type (SAY, YELL, WHISPER, etc.)
@@ -8267,6 +8286,10 @@ private:
     bool deafForTest_ = false;
     bool rxSilenceLogged_ = false;
     bool rxSilence15sLogged_ = false;
+
+    // ---- Scan-dirty flags (see noteChannelFieldsChanged above) ----
+    bool channelFieldsChanged_ = false;
+    bool dynamicFlagsChanged_ = false;
 
     // ---- XP tracking ----
     uint32_t playerXp_ = 0;
