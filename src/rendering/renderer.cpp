@@ -106,6 +106,7 @@
 #include "core/world_loader.hpp"
 #include "core/window.hpp"
 #include "core/logger.hpp"
+#include "mcp/gate.hpp"
 #include "game/world.hpp"
 #include "game/zone_manager.hpp"
 #include "audio/audio_coordinator.hpp"
@@ -7720,14 +7721,20 @@ void Renderer::recordRtLighting() {
         // Lava (rt_lights::liquidGlowPatches).
         if (waterRenderer) waterRenderer->collectRtLights(in.cameraPos, kLightRange, lightScratch);
         // What keepOneLightPerPlace folds together, per source (rt_lights).
-        // Their groups kept, counted when the MCP server asks (finishRtLightDiag).
-        rtLightGroupsBefore_.clear();
-        for (const rt_lights::PointLight& l : lightScratch)
-            if (l.group != 0) rtLightGroupsBefore_.push_back(l.group);
+        // Their groups kept, counted when the MCP server asks (finishRtLightDiag) -
+        // collected only while one runs, as there is no one to ask otherwise.
+        const bool rtDiagOn = mcp::gate::serverActive();
+        if (rtDiagOn) {
+            rtLightGroupsBefore_.clear();
+            for (const rt_lights::PointLight& l : lightScratch)
+                if (l.group != 0) rtLightGroupsBefore_.push_back(l.group);
+        }
         rt_lights::keepOneLightPerPlace(lightScratch);
-        rtLightGroupsAfter_.clear();
-        for (const rt_lights::PointLight& l : lightScratch)
-            if (l.group != 0) rtLightGroupsAfter_.push_back(l.group);
+        if (rtDiagOn) {
+            rtLightGroupsAfter_.clear();
+            for (const rt_lights::PointLight& l : lightScratch)
+                if (l.group != 0) rtLightGroupsAfter_.push_back(l.group);
+        }
         // The Debug Graphics settings' strength and reach per kind of light.
         for (rt_lights::PointLight& l : lightScratch) {
             // A light fades out by where it stands over the last 15 % of the
@@ -7750,28 +7757,33 @@ void Renderer::recordRtLighting() {
         rtLightDiag_.radius = kLightDiagRadius;
         rtLightDiag_.gathered = lightScratch.size();
         rtLightDiag_.limit = rt_lights::lightLimit(lightingTune_.lightCountLimit);
-        rtLightDiag_.lights.clear();
         const auto inView = [&](const glm::vec3& p, float r) { return frustum.intersectsSphere(p, r); };
-        for (const rt_lights::PointLight& l : lightScratch) {
-            if (glm::length(l.position - in.cameraPos) > kLightDiagRadius) continue;
-            rtLightDiag_.lights.push_back(
-                {.position = l.position,
-                 .color = l.color,
-                 .attenuationStart = l.attenuationStart,
-                 .attenuationEnd = l.attenuationEnd,
-                 .flameShare = l.flameShare,
-                 .cardPulse = l.cardPulse,
-                 .group = l.group,
-                 .source = static_cast<uint8_t>(l.source),
-                 .drop = static_cast<uint8_t>(rt_lights::lightDropBeforeBudget(l, in.cameraPos, kLightRange, inView))});
+        if (rtDiagOn) {
+            rtLightDiag_.lights.clear();
+            for (const rt_lights::PointLight& l : lightScratch) {
+                if (glm::length(l.position - in.cameraPos) > kLightDiagRadius) continue;
+                rtLightDiag_.lights.push_back(
+                    {.position = l.position,
+                     .color = l.color,
+                     .attenuationStart = l.attenuationStart,
+                     .attenuationEnd = l.attenuationEnd,
+                     .flameShare = l.flameShare,
+                     .cardPulse = l.cardPulse,
+                     .group = l.group,
+                     .source = static_cast<uint8_t>(l.source),
+                     .drop = static_cast<uint8_t>(rt_lights::lightDropBeforeBudget(l, in.cameraPos, kLightRange, inView))});
+            }
         }
         rt_lights::selectLights(lightScratch, in.cameraPos, kLightRange,
                                 rt_lights::lightLimit(lightingTune_.lightCountLimit), inView);
         rtLightDiag_.kept = lightScratch.size();
         // What the budget kept, for the ranks of the listed lights - worked
-        // out when the MCP server asks (rtLightDiag), not every frame (T697).
-        rtLightDiagKept_.clear();
-        for (const rt_lights::PointLight& l : lightScratch) rtLightDiagKept_.emplace_back(l.position, l.group);
+        // out when the MCP server asks (rtLightDiag), not every frame (T697),
+        // and collected only while one runs.
+        if (rtDiagOn) {
+            rtLightDiagKept_.clear();
+            for (const rt_lights::PointLight& l : lightScratch) rtLightDiagKept_.emplace_back(l.position, l.group);
+        }
         rtLightDiagRanked_ = false;
         // A building's light shades the baked colours of its own storey only
         // (rt_light_storey.hpp): found once per place, a quarter yard apart,
