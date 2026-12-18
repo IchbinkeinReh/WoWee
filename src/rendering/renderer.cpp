@@ -3855,10 +3855,21 @@ void Renderer::update(float deltaTime) {
     // The units' particle twins, posed from the units as they were just
     // animated, and only then their particles stepped: a torch's flame on a
     // running bearer's hand emits from the hand as it is drawn this frame.
+    // The posing stays here - it writes the instances' poses, which the light
+    // gathering and the blob shadows below read - but the stepping itself,
+    // the emission and the particles and ribbons over every emitter in range,
+    // runs on a frame worker: it writes only each instance's own particles,
+    // and nothing the main thread does before the join below touches them.
+    std::future<void> particleStepFuture;
+    bool particleStepLaunched = false;
     if (m2Renderer) {
         WOWEE_PROFILE_SCOPE("particle twins", Cpu); WOWEE_STEP_TIMER("particle twins");
         if (particleTwinPoser_) particleTwinPoser_();
-        m2Renderer->stepPosedParticles(deltaTime);
+        particleStepFuture = core::ThreadPool::frameWorkers().submit([this, deltaTime]() {
+            WOWEE_PROFILE_SCOPE("worker: particle step", Worker);
+            m2Renderer->stepPosedParticles(deltaTime);
+        });
+        particleStepLaunched = true;
     }
     // The client's M2 point lights outside the ray traced lighting, this
     // frame's (m2_vertex_lights.hpp): every model's and every unit's that was
@@ -4007,6 +4018,18 @@ void Renderer::update(float deltaTime) {
     // Update performance HUD
     if (performanceHUD) {
         performanceHUD->update(deltaTime);
+    }
+
+    // The particle step joins here, before the cache hygiene below: a cleanup
+    // can drop the models and instances the step reads. Nothing between the
+    // step and here touches an instance's particles - the light gathering and
+    // the event sounds read what the step does not write, and the blob
+    // shadows, footprints and zone audio read geometry and game state.
+    if (particleStepLaunched) {
+        WOWEE_PROFILE_SCOPE("join particle step", Cpu); WOWEE_STEP_TIMER("join particle step");
+        try { particleStepFuture.get(); }
+        catch (const std::exception& e) { LOG_ERROR("particle step worker: ", e.what()); }
+        particleStepLaunched = false;
     }
 
     // Periodic cache hygiene: drop model GPU data no longer referenced by active instances.
