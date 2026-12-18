@@ -5168,16 +5168,34 @@ void Application::applyServerMovementState(float deltaTime) {
             mouseTurns = game::mouseMayTurn(health, moverUnit->getUnitFlags(), stand, animation);
         }
         if (!keysMove || !keysTurn) {
-            std::string why = std::string(!keysMove ? "keys may not move" : "") +
-                              (!keysMove && !keysTurn ? ", " : "") + (!keysTurn ? "keys may not turn" : "");
-            if (moverUnit) {
-                why += " (health " + std::to_string(moverUnit->getHealth()) + ", stand " +
-                       std::to_string(moverUnit->getStandState()) + ", unit flags 0x";
-                char hex[16];
-                std::snprintf(hex, sizeof(hex), "%x", moverUnit->getUnitFlags());
-                why += std::string(hex) + ", animation " + std::to_string(moverAnimation) + ")";
+            // The reason is rebuilt only where what it names changes: while
+            // the mover is held it is the same line every frame, and building
+            // it was a handful of strings' worth of allocation a frame.
+            const uint32_t whyHealth = moverUnit ? moverUnit->getHealth() : 0;
+            const uint8_t whyStand = moverUnit ? moverUnit->getStandState() : 0;
+            const uint32_t whyFlags = moverUnit ? moverUnit->getUnitFlags() : 0;
+            struct HeldWhy {
+                bool keysMove = true, keysTurn = true;
+                uint32_t health = 0, flags = 0;
+                uint8_t stand = 0;
+                uint32_t animation = 0;
+                std::string text;
+            };
+            static HeldWhy why;
+            if (!(why.keysMove == keysMove && why.keysTurn == keysTurn && why.health == whyHealth &&
+                  why.stand == whyStand && why.flags == whyFlags && why.animation == moverAnimation)) {
+                std::string text = std::string(!keysMove ? "keys may not move" : "") +
+                                   (!keysMove && !keysTurn ? ", " : "") + (!keysTurn ? "keys may not turn" : "");
+                if (moverUnit) {
+                    text += " (health " + std::to_string(whyHealth) + ", stand " +
+                            std::to_string(whyStand) + ", unit flags 0x";
+                    char hex[16];
+                    std::snprintf(hex, sizeof(hex), "%x", whyFlags);
+                    text += std::string(hex) + ", animation " + std::to_string(moverAnimation) + ")";
+                }
+                why = HeldWhy{keysMove, keysTurn, whyHealth, whyFlags, whyStand, moverAnimation, std::move(text)};
             }
-            movementHolds_.push_back(std::move(why));
+            movementHolds_.push_back(why.text);
         }
         if (gameHandler->isPlayerRooted()) movementHolds_.emplace_back("rooted");
         if (gameHandler->moverHeldBySeat()) movementHolds_.emplace_back("held for a seat");
@@ -5480,12 +5498,20 @@ void Application::applyServerMovementState(float deltaTime) {
         hold(deckFloorPending_, "ship deck floor pending");
         hold(vehiclePassenger && drivenUnit == 0, "vehicle passenger");
         hold(noMover, "no active mover");
-        std::string joined;
-        for (const auto& h : movementHolds_) joined += (joined.empty() ? "" : "; ") + h;
-        if (joined != movementHoldsLogged_) {
-            if (joined.empty()) LOG_INFO("Movement holds: none");
-            else LOG_INFO("Movement holds: ", joined);
-            movementHoldsLogged_ = std::move(joined);
+        // The joined line is built only where the holds differ from the last
+        // frame's: the list is rebuilt every frame, but what it says changes
+        // rarely, and building it to compare was a few strings' worth of
+        // allocation a frame for a line logged when it changes.
+        static std::vector<std::string> holdsLast;
+        if (movementHolds_ != holdsLast) {
+            holdsLast = movementHolds_;
+            std::string joined;
+            for (const auto& h : movementHolds_) joined += (joined.empty() ? "" : "; ") + h;
+            if (joined != movementHoldsLogged_) {
+                if (joined.empty()) LOG_INFO("Movement holds: none");
+                else LOG_INFO("Movement holds: ", joined);
+                movementHoldsLogged_ = std::move(joined);
+            }
         }
     }
     renderer->getCameraController()->setExternalFollow(

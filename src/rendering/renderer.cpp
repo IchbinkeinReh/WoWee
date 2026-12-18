@@ -3655,8 +3655,9 @@ void Renderer::update(float deltaTime) {
             const glm::vec2 db(b.feet - charPos);
             return glm::dot(da, da) < glm::dot(db, db);
         });
-        std::vector<float> unitYards;
-        unitYards.reserve(rtWaterUnits_.size());
+        // Main thread only; kept to keep its capacity, as lightScratch below.
+        static std::vector<float> unitYards;
+        unitYards.clear();
         for (const RtWaterUnit& u : rtWaterUnits_) unitYards.push_back(glm::length(glm::vec2(u.feet - charPos)));
         const auto shares = water_share::shareOut(unitYards, swim_wave::kMaxWaves - swim_wave::kOwnRings,
                                                   static_cast<size_t>(kMaxWakePoints - kOwnWakePoints));
