@@ -721,6 +721,10 @@ private:
         // Pre-classified at load time to avoid per-batch string ops in render loop
         bool isKoboldFlame = false;
         bool hasBillboardBones = false;
+        /// The events a unit's model hands on (unit_event::handedOn), by
+        /// their index in its events, in order: what stepInstanceEvents
+        /// looks at each frame rather than asking every event again.
+        std::vector<uint32_t> handedOnEvents;
         bool isSkyBird = false;
         /// Has a body-skin slot: dressed by the character component, so an
         /// unfiltered draw leaves out its cloak and eye glow

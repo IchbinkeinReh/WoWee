@@ -6513,8 +6513,11 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
             const auto* creatureMount = entitySpawner_->getRemotePlayerMount(guid);
             std::optional<glm::vec3> previousGroundPos = previousRenderPos;
             if (creatureMount && previousGroundPos) previousGroundPos->z -= creatureMount->riderHeight;
-            const bool groundCreature = !_creatureFlyingState.count(guid) &&
-                                        !_creatureSwimmingState.count(guid);
+            // Asked once for the whole of this unit's sync: nothing here
+            // changes either (movement packets and despawns do).
+            const bool swimmingState = _creatureSwimmingState.count(guid) > 0;
+            const bool flyingState = _creatureFlyingState.count(guid) > 0;
+            const bool groundCreature = !flyingState && !swimmingState;
             if (unitOnFloorWhileMoving(*entity) && groundCreature) {
                 if (auto floorZ = unitMovingFloor(guid, renderer.get(), renderPos,
                                                   previousGroundPos, floorFrameNo)) {
@@ -6604,7 +6607,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                                                      isMovingNow ? entity->getMoveSpeed() : 0.0f);
                 syncUnitAnimation(*charRenderer, *gameHandler, *entitySpawner_, renderer->getSpellVisualSystem(), guid,
                                   instanceId, *unitPtr,
-                                  isMovingNow, _creatureSwimmingState.count(guid) > 0, _creatureFlyingState.count(guid) > 0,
+                                  isMovingNow, swimmingState, flyingState,
                                   creatureMount ? creatureMount->instanceId : 0u);
 
                 // Drive movement animation: Walk/Run/Swim (4/5/42) when moving,
@@ -6612,7 +6615,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 // WoW M2 animation IDs: 4=Walk, 5=Run, 41=SwimIdle, 42=Swim.
                 // Only switch on transitions to avoid resetting animation time.
                 // Don't override Death (1) animation.
-                const bool isSwimmingNow = _creatureSwimmingState.count(guid) > 0;
+                const bool isSwimmingNow = swimmingState;
                 // Walk or Run by the pace, as the client picks it: Run when the
                 // current speed is more than twice the unit's walk speed, Walk
                 // otherwise. The speed is the spline's own (length over
@@ -6621,7 +6624,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 // guards are moved at walk pace with no WALKING flag at all,
                 // and played Run slowed to that pace.
                 const bool isWalkingNow  = (isMovingNow && entity->movesAtWalkPace());
-                const bool isFlyingNow   = _creatureFlyingState.count(guid) > 0;
+                const bool isFlyingNow   = flyingState;
                 bool prevMoving   = _creatureWasMoving[guid];
                 bool prevSwimming = _creatureWasSwimming[guid];
                 bool prevFlying   = _creatureWasFlying[guid];
@@ -6686,8 +6689,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
             // Tilted by its pitch while it swims or flies forward or back
             // (swim_pitch::otherUnit): the model's own Y axis, nose up
             // positive, as the player's (Renderer).
-            const bool swimsOrFlies = _creatureSwimmingState.count(guid) > 0 ||
-                                      _creatureFlyingState.count(guid) > 0;
+            const bool swimsOrFlies = swimmingState || flyingState;
             const float unitTilt = unitSwimTilt(*gameHandler, *entity, guid, swimsOrFlies);
             glm::vec3 unitRotation(0.0f, -unitTilt, bodyYaw);
             // On the ground (not swimming or flying): the ground normal it

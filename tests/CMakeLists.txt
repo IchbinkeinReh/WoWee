@@ -1999,6 +1999,19 @@ target_link_libraries(test_m2_worker_lists PRIVATE catch2_main)
 add_test(NAME m2_worker_lists COMMAND test_m2_worker_lists)
 register_test_target(test_m2_worker_lists)
 
+# -- test_main_thread_update --
+# The main thread's world update with less work each frame: events from a
+# list per model, loop sounds from tables loaded once, twins placed only
+# where they moved, folded lights counted when asked (T702).
+add_executable(test_main_thread_update
+    test_main_thread_update.cpp
+    ${TEST_COMMON_SOURCES})
+target_include_directories(test_main_thread_update PRIVATE ${TEST_INCLUDE_DIRS})
+target_include_directories(test_main_thread_update SYSTEM PRIVATE ${TEST_SYSTEM_INCLUDE_DIRS})
+target_link_libraries(test_main_thread_update PRIVATE catch2_main)
+add_test(NAME main_thread_update COMMAND test_main_thread_update)
+register_test_target(test_main_thread_update)
+
 # ── test_packed_time ─────────────────────────────────────────
 # Header-only domain logic: the one uint32 that carries a whole date, which
 # four separate readers in this tree got wrong in four different ways.

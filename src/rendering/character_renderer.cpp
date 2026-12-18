@@ -2238,6 +2238,9 @@ bool CharacterRenderer::loadModel(std::shared_ptr<const pipeline::M2Model> share
     for (const auto& bone : gpuModel.data().bones) {
         gpuModel.hasBillboardBones = gpuModel.hasBillboardBones || (bone.flags & kM2BoneSphericalBillboard) != 0;
     }
+    for (uint32_t e = 0; e < gpuModel.data().events.size(); ++e) {
+        if (unit_event::handedOn(gpuModel.data().events[e].id)) gpuModel.handedOnEvents.push_back(e);
+    }
 
     {
         std::string lowerName = gpuModel.data().name;
@@ -6436,7 +6439,9 @@ void CharacterRenderer::stepInstanceEvents(uint32_t instanceId, const CharacterI
     // A unit's model: not a login scene's, nor an effect hung on a unit.
     if (!inst.cachedModel || inst.isSceneModel || inst.isEffectModel) return;
     const auto& model = inst.cachedModel->data();
-    if (model.events.empty() || sequence < 0 || static_cast<size_t>(sequence) >= model.sequences.size()) return;
+    // Only what a unit's callback plays (handedOnEvents, found at load).
+    const auto& handedOn = inst.cachedModel->handedOnEvents;
+    if (handedOn.empty() || sequence < 0 || static_cast<size_t>(sequence) >= model.sequences.size()) return;
     int sequenceBone = 0;
     if (keyBoneId >= 0) {
         while (static_cast<size_t>(sequenceBone) < model.bones.size() && model.bones[sequenceBone].keyBoneId != keyBoneId)
@@ -6447,13 +6452,12 @@ void CharacterRenderer::stepInstanceEvents(uint32_t instanceId, const CharacterI
         return bone >= 0 && static_cast<size_t>(bone) < model.bones.size() ? static_cast<int>(model.bones[bone].parentBone)
                                                                            : -1;
     };
-    for (uint32_t e = 0; e < model.events.size(); ++e) {
+    for (const uint32_t e : handedOn) {
         const auto& event = model.events[e];
         // Only what a unit's callback plays. An event on a global sequence
         // reads the first sequence's times, on the playing sequence's clock as
         // any other. A melee swing's were not among them, so no blow landed:
         // the next swing settled it, without its target's part.
-        if (!unit_event::handedOn(event.id)) continue;
         if (!unit_event::passesOnBone(sequenceBone, static_cast<int>(event.bone), parentOf)) continue;
         const size_t timeline = event.globalSequence >= 0 ? 0u : static_cast<size_t>(sequence);
         if (timeline >= event.times.size()) continue;

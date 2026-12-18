@@ -1688,6 +1688,11 @@ private:
     // What the budget kept this frame (place, source group), for the ranks;
     // whether they and the order are worked out yet (finishRtLightDiag).
     std::vector<std::pair<glm::vec3, uint32_t>> rtLightDiagKept_;
+    /// The source groups of the frame's lights before and after
+    /// keepOneLightPerPlace, for placeJoined - counted when asked, not each
+    /// frame.
+    std::vector<uint32_t> rtLightGroupsBefore_;
+    std::vector<uint32_t> rtLightGroupsAfter_;
     mutable bool rtLightDiagRanked_ = true;
     void finishRtLightDiag() const;
     float gameTimeOverride_ = -1.0f;

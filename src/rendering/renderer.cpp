@@ -7720,16 +7720,14 @@ void Renderer::recordRtLighting() {
         // Lava (rt_lights::liquidGlowPatches).
         if (waterRenderer) waterRenderer->collectRtLights(in.cameraPos, kLightRange, lightScratch);
         // What keepOneLightPerPlace folds together, per source (rt_lights).
-        static std::unordered_map<uint32_t, uint16_t> perSourceBefore;
-        perSourceBefore.clear();
+        // Their groups kept, counted when the MCP server asks (finishRtLightDiag).
+        rtLightGroupsBefore_.clear();
         for (const rt_lights::PointLight& l : lightScratch)
-            if (l.group != 0) ++perSourceBefore[l.group];
+            if (l.group != 0) rtLightGroupsBefore_.push_back(l.group);
         rt_lights::keepOneLightPerPlace(lightScratch);
-        rtLightDiag_.placeJoined.clear();
+        rtLightGroupsAfter_.clear();
         for (const rt_lights::PointLight& l : lightScratch)
-            if (l.group != 0) --perSourceBefore[l.group];
-        for (const auto& [group, joined] : perSourceBefore)
-            if (joined != 0) rtLightDiag_.placeJoined[group] = joined;
+            if (l.group != 0) rtLightGroupsAfter_.push_back(l.group);
         // The Debug Graphics settings' strength and reach per kind of light.
         for (rt_lights::PointLight& l : lightScratch) {
             // A light fades out by where it stands over the last 15 % of the
@@ -7903,6 +7901,15 @@ void Renderer::recordRtLighting() {
 void Renderer::finishRtLightDiag() const {
     if (rtLightDiagRanked_) return;
     rtLightDiagRanked_ = true;
+    {
+        // What keepOneLightPerPlace folded together, per source.
+        std::unordered_map<uint32_t, uint16_t> perSource;
+        for (const uint32_t group : rtLightGroupsBefore_) ++perSource[group];
+        for (const uint32_t group : rtLightGroupsAfter_) --perSource[group];
+        rtLightDiag_.placeJoined.clear();
+        for (const auto& [group, joined] : perSource)
+            if (joined != 0) rtLightDiag_.placeJoined[group] = joined;
+    }
     const glm::vec3 eye = rtLightDiag_.eye;
     // selectLights merges a source's lights only where there are more
     // than the limit; within it a light not kept was dropped (too faint,

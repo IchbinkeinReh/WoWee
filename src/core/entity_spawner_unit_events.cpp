@@ -139,17 +139,22 @@ int32_t EntitySpawner::unitSoundRow(const game::Unit& unit, bool petRow) const {
     auto models = assetManager_->loadDBCOptional("CreatureModelData.dbc");
     auto sounds = assetManager_->loadDBCOptional("CreatureSoundData.dbc");
     if (!displays || !models || !sounds || sounds->getFieldCount() < ue::kColumnCount) return -1;
+    return unitSoundRow(*displays, *models, *sounds, unit, petRow);
+}
+
+int32_t EntitySpawner::unitSoundRow(const pipeline::DBCFile& displays, const pipeline::DBCFile& models,
+                                    const pipeline::DBCFile& sounds, const game::Unit& unit, bool petRow) {
     // A display's: the row it names, else its model's.
     const auto rowOfDisplay = [&](uint32_t displayId) -> int32_t {
-        const int32_t display = displays->findRecordById(displayId);
-        if (display < 0 || displays->getFieldCount() <= kDisplaySoundColumn) return -1;
-        const uint32_t named = displays->getUInt32(static_cast<uint32_t>(display), kDisplaySoundColumn);
-        if (const int32_t row = named != 0 ? sounds->findRecordById(named) : -1; row >= 0) return row;
-        if (models->getFieldCount() <= kModelSoundColumn) return -1;
+        const int32_t display = displays.findRecordById(displayId);
+        if (display < 0 || displays.getFieldCount() <= kDisplaySoundColumn) return -1;
+        const uint32_t named = displays.getUInt32(static_cast<uint32_t>(display), kDisplaySoundColumn);
+        if (const int32_t row = named != 0 ? sounds.findRecordById(named) : -1; row >= 0) return row;
+        if (models.getFieldCount() <= kModelSoundColumn) return -1;
         const int32_t model =
-            models->findRecordById(displays->getUInt32(static_cast<uint32_t>(display), kDisplayModelColumn));
-        const uint32_t modelsRow = model >= 0 ? models->getUInt32(static_cast<uint32_t>(model), kModelSoundColumn) : 0u;
-        return modelsRow != 0 ? sounds->findRecordById(modelsRow) : -1;
+            models.findRecordById(displays.getUInt32(static_cast<uint32_t>(display), kDisplayModelColumn));
+        const uint32_t modelsRow = model >= 0 ? models.getUInt32(static_cast<uint32_t>(model), kModelSoundColumn) : 0u;
+        return modelsRow != 0 ? sounds.findRecordById(modelsRow) : -1;
     };
     const int32_t own = rowOfDisplay(unit.getDisplayId());
     if (!petRow) return own;
@@ -157,10 +162,10 @@ int32_t EntitySpawner::unitSoundRow(const game::Unit& unit, bool petRow) const {
     const uint16_t petField = game::fieldIndex(game::UF::UNIT_FIELD_PETNUMBER);
     const uint32_t petNumber = petField != 0xFFFF ? unit.getField(petField) : 0u;
     const auto pet =
-        own >= 0 ? static_cast<int32_t>(sounds->getUInt32(static_cast<uint32_t>(own), ue::kColumnPetRow)) : 0;
+        own >= 0 ? static_cast<int32_t>(sounds.getUInt32(static_cast<uint32_t>(own), ue::kColumnPetRow)) : 0;
     switch (ue::soundRowOf(mount >= 0, petNumber, pet)) {
     case ue::SoundRow::Mount: return mount;
-    case ue::SoundRow::Pet: return sounds->findRecordById(static_cast<uint32_t>(pet));
+    case ue::SoundRow::Pet: return sounds.findRecordById(static_cast<uint32_t>(pet));
     case ue::SoundRow::Own: break;
     }
     return own;
@@ -224,21 +229,23 @@ void EntitySpawner::updateUnitLoopSounds() {
     auto& audio = audio::AudioEngine::instance();
     auto sounds = assetManager_->loadDBCOptional("CreatureSoundData.dbc");
     const bool table = sounds && sounds->getFieldCount() > ue::kColumnLoop;
+    // The tables unitSoundRow reads, once for the pass rather than per unit.
+    auto displays = assetManager_->loadDBCOptional("CreatureDisplayInfo.dbc");
+    auto models = assetManager_->loadDBCOptional("CreatureModelData.dbc");
+    const bool rows = displays && models && sounds && sounds->getFieldCount() >= ue::kColumnCount;
     const uint16_t flags2Field = game::fieldIndex(game::UF::UNIT_FIELD_FLAGS_2);
-    std::vector<uint64_t> units;
-    units.reserve(creatureInstances_.size() + playerInstances_.size() + 1);
-    for (const auto& [guid, instance] : creatureInstances_) units.push_back(guid);
-    for (const auto& [guid, instance] : playerInstances_) units.push_back(guid);
     const uint64_t self = gameHandler_->getPlayerGuid();
-    if (self != 0 && !playerInstances_.count(self)) units.push_back(self);
-    std::unordered_set<uint64_t> present;
-    for (const uint64_t guid : units) {
-        present.insert(guid);
+    // The units there are: every creature's and player's, and the player's
+    // own. Asked of the tables themselves, not copied into a set each frame.
+    const auto present = [&](uint64_t guid) {
+        return creatureInstances_.count(guid) != 0 || playerInstances_.count(guid) != 0 || (self != 0 && guid == self);
+    };
+    const auto update = [&](uint64_t guid) {
         auto entity = gameHandler_->getEntityManager().getEntity(guid);
         const auto* unit = entity && entity->isUnit() ? static_cast<const game::Unit*>(entity.get()) : nullptr;
         uint32_t loop = 0;
         if (unit && table) {
-            if (const int32_t row = unitSoundRow(*unit, true); row >= 0)
+            if (const int32_t row = rows ? unitSoundRow(*displays, *models, *sounds, *unit, true) : -1; row >= 0)
                 loop = sounds->getUInt32(static_cast<uint32_t>(row), ue::kColumnLoop);
         }
         const uint32_t flags2 = unit && flags2Field != 0xFFFF ? unit->getField(flags2Field) : 0u;
@@ -249,14 +256,14 @@ void EntitySpawner::updateUnitLoopSounds() {
                 audio.stopSoundWithFade(it->second.handle, ue::kLoopFadeOutSeconds);
                 unitLoopSounds_.erase(it);
             }
-            continue;
+            return;
         }
         const auto at = unitSoundPosition(guid);
-        if (!at) continue;
+        if (!at) return;
         if (it != unitLoopSounds_.end() && audio.isSoundPlaying(it->second.handle)) {
             audio.setSoundPosition(it->second.handle, *at);
             it->second.at = *at;
-            continue;
+            return;
         }
         bool sameNear = false;
         for (const auto& [other, playing] : unitLoopSounds_) {
@@ -264,12 +271,15 @@ void EntitySpawner::updateUnitLoopSounds() {
             const glm::vec3 d = playing.at - *at;
             if (glm::dot(d, d) < ue::kSameSoundNearSq) { sameNear = true; break; }
         }
-        if (sameNear) continue;
+        if (sameNear) return;
         const uint32_t handle = renderer_->getM2EventSounds().playLoop(loop, *at, 0.0f, assetManager_);
         if (handle != 0) unitLoopSounds_[guid] = UnitLoopSound{handle, loop, *at};
-    }
+    };
+    for (const auto& [guid, instance] : creatureInstances_) update(guid);
+    for (const auto& [guid, instance] : playerInstances_) update(guid);
+    if (self != 0 && !playerInstances_.count(self)) update(self);
     for (auto it = unitLoopSounds_.begin(); it != unitLoopSounds_.end();) {
-        if (present.count(it->first)) { ++it; continue; }
+        if (present(it->first)) { ++it; continue; }
         audio.stopSoundWithFade(it->second.handle, rendering::m2_event::kOwnerGoneFadeSeconds);
         it = unitLoopSounds_.erase(it);
     }

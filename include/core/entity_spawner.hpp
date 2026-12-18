@@ -1696,6 +1696,10 @@ private:
     /// A unit's CreatureSoundData row, its pet row in its place where asked; -1
     /// for none.
     int32_t unitSoundRow(const game::Unit& unit, bool petRow) const;
+    /// The same from the three tables already at hand, for a pass over every
+    /// unit (updateUnitLoopSounds) rather than three cache lookups per unit.
+    static int32_t unitSoundRow(const pipeline::DBCFile& displays, const pipeline::DBCFile& models,
+                                const pipeline::DBCFile& sounds, const game::Unit& unit, bool petRow);
     /// A unit's sound slot: by its chance unless `always`, at `at` or where the
     /// unit is.
     void playUnitSlot(const game::Unit& unit, uint32_t slot, bool always, const glm::vec3* at);
