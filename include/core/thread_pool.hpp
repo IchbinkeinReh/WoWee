@@ -177,5 +177,22 @@ private:
     bool stop_ = false;
 };
 
+// Waits, at the end of its scope, for a pool task still running: for one whose
+// captures or data must not be let go of under it, where the code between the
+// launch and the join can throw - a pool's future, unlike std::async's, does
+// not wait when it is destroyed. Made before the launch, after the future.
+class JoinOnExit {
+public:
+    explicit JoinOnExit(std::future<void>& future) : future_(future) {}
+    ~JoinOnExit() {
+        if (future_.valid()) future_.wait();
+    }
+    JoinOnExit(const JoinOnExit&) = delete;
+    JoinOnExit& operator=(const JoinOnExit&) = delete;
+
+private:
+    std::future<void>& future_;
+};
+
 } // namespace core
 } // namespace wowee

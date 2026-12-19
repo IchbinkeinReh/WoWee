@@ -39,10 +39,6 @@ namespace {
 /// The one there is, for the questions of gate.hpp.
 Server* gServer = nullptr;
 
-/// Whether one runs: gate.hpp's serverActive, for what only a server's tools
-/// read (the ray traced lighting's diagnostics).
-bool serverRunning() { return gServer != nullptr; }
-
 /// The log's lines, and when they came: any thread may be writing one while
 /// the server goes.
 RingLog<LogLine>& logLines() {
@@ -110,7 +106,7 @@ std::unique_ptr<Server> Server::start(core::Application& app, const Options& opt
     gate::allowsAccountData = &Server::gateAccountData;
     gate::heardEvent = &Server::gateEvent;
     gate::heardChatWindowLine = &Server::gateChatWindowLine;
-    gate::serverRunning = &serverRunning;
+    gate::serverRunning = true;
     core::Logger::getInstance().setTap(&Server::logTap);
     return server;
 }
@@ -165,7 +161,7 @@ Server::~Server() {
     gate::allowsAccountData = nullptr;
     gate::heardEvent = nullptr;
     gate::heardChatWindowLine = nullptr;
-    gate::serverRunning = nullptr;
+    gate::serverRunning = false;
     addons::putBackCVars();
     // Those who wait are told first, or the threads that wait would be waited
     // for.

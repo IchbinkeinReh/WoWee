@@ -1842,6 +1842,11 @@ wowee_add_test(test_thread_pool_parallel_for
     SOURCES test_thread_pool_parallel_for.cpp)
 target_link_libraries(test_thread_pool_parallel_for PRIVATE Threads::Threads)
 
+# ── test_watched_units ──────────────────────────────────────
+# The units the channel, fishing-line and loot sparkle passes look at.
+wowee_add_test(test_watched_units
+    SOURCES test_watched_units.cpp)
+
 # ── test_rt_point_lights ─────────────────────────────────────
 # An M2's lights read from a synthetic file and placed by their bone, a
 # building's, the falloff the trace shader shares, and which lights a crowded

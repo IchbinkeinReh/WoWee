@@ -60,3 +60,31 @@ TEST_CASE("parallelFor hands an item's exception to the caller", "[thread_pool]"
     // The others were all done before it returned.
     REQUIRE(done.load() == 63);
 }
+
+TEST_CASE("JoinOnExit waits for the task when the scope is left by a throw", "[thread_pool]") {
+    ThreadPool pool(1);
+    std::atomic<bool> done{false};
+    try {
+        std::future<void> task;
+        const wowee::core::JoinOnExit join(task);
+        task = pool.submit([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            done = true;
+        });
+        throw std::runtime_error("between the launch and the join");
+    } catch (const std::runtime_error&) {
+        REQUIRE(done.load());
+    }
+}
+
+TEST_CASE("JoinOnExit leaves a joined or never launched task alone", "[thread_pool]") {
+    ThreadPool pool(1);
+    std::future<void> never, joined;
+    {
+        const wowee::core::JoinOnExit a(never), b(joined);
+        joined = pool.submit([] {});
+        joined.get();
+    }
+    CHECK_FALSE(never.valid());
+    CHECK_FALSE(joined.valid());
+}

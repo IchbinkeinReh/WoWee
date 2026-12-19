@@ -40,7 +40,7 @@ inline void (*heardChatWindowLine)(const std::string& window, const std::string&
 /// start with --mcp. The client collects what only the server's tools read
 /// (the ray traced lighting's diagnostics) only while one does, as there is
 /// no one to ask otherwise.
-inline bool (*serverRunning)() = nullptr;
+inline bool serverRunning = false;
 
 inline bool sendAllowed(uint16_t wireOpcode, std::span<const uint8_t> payload) {
     return allowsSend == nullptr || allowsSend(wireOpcode, payload);
@@ -55,6 +55,5 @@ inline bool accountDataAllowed(uint32_t type, const std::string& before, const s
 inline bool luaAllowed() { return allowsLua == nullptr || allowsLua(); }
 inline bool quitAllowed() { return allowsQuit == nullptr || allowsQuit(); }
 inline bool quitToolAsked() { return quitByTool != nullptr && quitByTool(); }
-inline bool serverActive() { return serverRunning != nullptr && serverRunning(); }
 
 }  // namespace wowee::mcp::gate

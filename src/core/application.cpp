@@ -5171,31 +5171,29 @@ void Application::applyServerMovementState(float deltaTime) {
             // The reason is rebuilt only where what it names changes: while
             // the mover is held it is the same line every frame, and building
             // it was a handful of strings' worth of allocation a frame.
-            const uint32_t whyHealth = moverUnit ? moverUnit->getHealth() : 0;
-            const uint8_t whyStand = moverUnit ? moverUnit->getStandState() : 0;
-            const uint32_t whyFlags = moverUnit ? moverUnit->getUnitFlags() : 0;
             struct HeldWhy {
-                bool keysMove = true, keysTurn = true;
-                uint32_t health = 0, flags = 0;
-                uint8_t stand = 0;
-                uint32_t animation = 0;
-                std::string text;
+                bool keysMove, keysTurn, hasUnit;
+                uint32_t health, stand, flags, animation;
+                bool operator==(const HeldWhy&) const = default;
             };
-            static HeldWhy why;
-            if (!(why.keysMove == keysMove && why.keysTurn == keysTurn && why.health == whyHealth &&
-                  why.stand == whyStand && why.flags == whyFlags && why.animation == moverAnimation)) {
-                std::string text = std::string(!keysMove ? "keys may not move" : "") +
-                                   (!keysMove && !keysTurn ? ", " : "") + (!keysTurn ? "keys may not turn" : "");
-                if (moverUnit) {
-                    text += " (health " + std::to_string(whyHealth) + ", stand " +
-                            std::to_string(whyStand) + ", unit flags 0x";
+            const HeldWhy why{keysMove, keysTurn, moverUnit != nullptr,
+                              moverUnit ? moverUnit->getHealth() : 0u,
+                              moverUnit ? moverUnit->getStandState() : 0u,
+                              moverUnit ? moverUnit->getUnitFlags() : 0u, moverAnimation};
+            static std::optional<HeldWhy> lastWhy;
+            static std::string whyText;
+            if (lastWhy != why) {
+                lastWhy = why;
+                whyText = std::string(!keysMove ? "keys may not move" : "") +
+                          (!keysMove && !keysTurn ? ", " : "") + (!keysTurn ? "keys may not turn" : "");
+                if (why.hasUnit) {
                     char hex[16];
-                    std::snprintf(hex, sizeof(hex), "%x", whyFlags);
-                    text += std::string(hex) + ", animation " + std::to_string(moverAnimation) + ")";
+                    std::snprintf(hex, sizeof(hex), "%x", why.flags);
+                    whyText += " (health " + std::to_string(why.health) + ", stand " + std::to_string(why.stand) +
+                               ", unit flags 0x" + hex + ", animation " + std::to_string(why.animation) + ")";
                 }
-                why = HeldWhy{keysMove, keysTurn, whyHealth, whyFlags, whyStand, moverAnimation, std::move(text)};
             }
-            movementHolds_.push_back(why.text);
+            movementHolds_.push_back(whyText);
         }
         if (gameHandler->isPlayerRooted()) movementHolds_.emplace_back("rooted");
         if (gameHandler->moverHeldBySeat()) movementHolds_.emplace_back("held for a seat");
@@ -5502,16 +5500,11 @@ void Application::applyServerMovementState(float deltaTime) {
         // frame's: the list is rebuilt every frame, but what it says changes
         // rarely, and building it to compare was a few strings' worth of
         // allocation a frame for a line logged when it changes.
-        static std::vector<std::string> holdsLast;
-        if (movementHolds_ != holdsLast) {
-            holdsLast = movementHolds_;
+        if (movementHolds_ != movementHoldsLogged_) {
+            movementHoldsLogged_ = movementHolds_;
             std::string joined;
             for (const auto& h : movementHolds_) joined += (joined.empty() ? "" : "; ") + h;
-            if (joined != movementHoldsLogged_) {
-                if (joined.empty()) LOG_INFO("Movement holds: none");
-                else LOG_INFO("Movement holds: ", joined);
-                movementHoldsLogged_ = std::move(joined);
-            }
+            LOG_INFO("Movement holds: ", joined.empty() ? std::string("none") : joined);
         }
     }
     renderer->getCameraController()->setExternalFollow(
@@ -7068,64 +7061,51 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
         }
     });
     // Every unit's channel, whose ChannelKit it holds while the channel lasts.
-    // This and the fishing-line walk below read every entity, so they run
-    // where an update-object block moved a channel field (EntityController
-    // says so) or every half second as a fallback for a path that says
-    // nothing - a unit whose render instance came after the scan, above all.
-    const bool channelFieldsMoved = gameHandler ? gameHandler->takeChannelFieldsChanged() : false;
-    static float channelRescanTimer = 0.0f;
-    channelRescanTimer += deltaTime;
-    const bool channelScanDue = channelFieldsMoved || channelRescanTimer >= 0.5f;
-    if (channelScanDue) channelRescanTimer = 0.0f;
-    if (auto* svs = renderer ? renderer->getSpellVisualSystem() : nullptr; svs && gameHandler && channelScanDue) {
-        std::vector<rendering::SpellVisualSystem::ChannelState> channels;
+    // Both passes read the units an update block said channel, live each frame.
+    const auto eachChannelling = [this](const auto& visit) {
         const uint16_t channelField = game::fieldIndex(game::UF::UNIT_FIELD_CHANNEL_OBJECT);
         const uint16_t spellField = game::fieldIndex(game::UF::UNIT_CHANNEL_SPELL);
-        if (channelField != 0xFFFF && spellField != 0xFFFF) {
-            for (const auto& [guid, entity] : gameHandler->getEntityManager().getEntities()) {
-                if (!entity || !entity->isUnit()) continue;
-                const uint32_t spell = entity->getField(spellField);
-                if (spell == 0) continue;
-                const uint64_t object = static_cast<uint64_t>(entity->getField(channelField)) |
-                    (static_cast<uint64_t>(entity->getField(static_cast<uint16_t>(channelField + 1))) << 32);
-                channels.push_back({.unitGuid = guid, .spellId = spell, .channelObject = object});
-            }
-        }
+        if (channelField == 0xFFFF || spellField == 0xFFFF) return;
+        gameHandler->channellingUnits().visit(
+            [&](uint64_t guid) { return gameHandler->getEntityManager().getEntity(guid); },
+            [&](const game::Entity& unit) { return unit.isUnit() && unit.getField(spellField) != 0; },
+            [&](uint64_t guid, const game::Entity& unit) {
+                const uint64_t object = static_cast<uint64_t>(unit.getField(channelField)) |
+                    (static_cast<uint64_t>(unit.getField(static_cast<uint16_t>(channelField + 1))) << 32);
+                visit(guid, unit.getField(spellField), object);
+            });
+    };
+    if (auto* svs = renderer ? renderer->getSpellVisualSystem() : nullptr; svs && gameHandler) {
+        std::vector<rendering::SpellVisualSystem::ChannelState> channels;
+        eachChannelling([&](uint64_t guid, uint32_t spell, uint64_t object) {
+            channels.push_back({.unitGuid = guid, .spellId = spell, .channelObject = object});
+        });
         svs->setUnitChannels(channels);
     }
     // Fishing lines: every unit channelling a spell at a bobber - its
     // UNIT_FIELD_CHANNEL_OBJECT a game object of type 17 - with something in
-    // its right hand. On the channel scan's turn, the same fields drive it.
+    // its right hand.
     if (auto* lines = renderer ? renderer->getFishingLineRenderer() : nullptr;
-        lines && gameHandler && entitySpawner_ && channelScanDue) {
+        lines && gameHandler && entitySpawner_) {
         std::vector<rendering::FishingLineRenderer::Line> found;
-        const uint16_t channelField = game::fieldIndex(game::UF::UNIT_FIELD_CHANNEL_OBJECT);
-        const uint16_t spellField = game::fieldIndex(game::UF::UNIT_CHANNEL_SPELL);
         const uint16_t goBytes1 = game::fieldIndex(game::UF::GAMEOBJECT_BYTES_1);
         auto& entities = gameHandler->getEntityManager();
-        if (channelField != 0xFFFF && spellField != 0xFFFF) {
-            for (const auto& [guid, entity] : entities.getEntities()) {
-                if (!entity || (entity->getType() != game::ObjectType::UNIT &&
-                                entity->getType() != game::ObjectType::PLAYER)) continue;
-                if (entity->getField(spellField) == 0) continue;
-                const uint64_t object = static_cast<uint64_t>(entity->getField(channelField)) |
-                    (static_cast<uint64_t>(entity->getField(static_cast<uint16_t>(channelField + 1))) << 32);
-                if (object == 0) continue;
-                auto bobber = entities.getEntity(object);
-                if (!bobber || bobber->getType() != game::ObjectType::GAMEOBJECT) continue;
-                const auto* info = gameHandler->getCachedGameObjectInfo(
-                    static_cast<const game::GameObject&>(*bobber).getEntry());
-                const uint32_t type = info ? info->type
-                                           : (goBytes1 != 0xFFFF ? (bobber->getField(goBytes1) >> 8) & 0xFFu : 0);
-                if (type != core::kGameObjectTypeFishingNode) continue;
-                const auto& objects = entitySpawner_->getGameObjectInstances();
-                auto goIt = objects.find(object);
-                if (goIt == objects.end() || goIt->second.isWmo) continue;
-                const uint32_t unitInstance = gameHandler->resolveUnitRenderInstance(guid);
-                if (unitInstance == 0) continue;
-                found.push_back({.unitInstance = unitInstance, .bobberInstance = goIt->second.instanceId});
-            }
-        }
+        eachChannelling([&](uint64_t guid, uint32_t, uint64_t object) {
+            if (object == 0) return;
+            auto bobber = entities.getEntity(object);
+            if (!bobber || bobber->getType() != game::ObjectType::GAMEOBJECT) return;
+            const auto* info = gameHandler->getCachedGameObjectInfo(
+                static_cast<const game::GameObject&>(*bobber).getEntry());
+            const uint32_t type = info ? info->type
+                                       : (goBytes1 != 0xFFFF ? (bobber->getField(goBytes1) >> 8) & 0xFFu : 0);
+            if (type != core::kGameObjectTypeFishingNode) return;
+            const auto& objects = entitySpawner_->getGameObjectInstances();
+            auto goIt = objects.find(object);
+            if (goIt == objects.end() || goIt->second.isWmo) return;
+            const uint32_t unitInstance = gameHandler->resolveUnitRenderInstance(guid);
+            if (unitInstance == 0) return;
+            found.push_back({.unitInstance = unitInstance, .bobberInstance = goIt->second.instanceId});
+        });
         lines->setLines(std::move(found));
     }
     // Self-heal missing creature visuals: if a nearby UNIT exists in
@@ -7230,18 +7210,9 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
     runInGameStage("updateFlightCeiling", [&] {
         updateFlightCeiling();
     });
-    // The walk behind the sparkles reads every entity for the dead and
-    // lootable, so it runs where an update-object block moved dynamic flags
-    // (EntityController says so) or every second as a fallback.
-    const bool dynamicFlagsMoved = gameHandler ? gameHandler->takeDynamicFlagsChanged() : false;
-    static float lootRescanTimer = 0.0f;
-    lootRescanTimer += deltaTime;
-    if (dynamicFlagsMoved || lootRescanTimer >= 1.0f) {
-        lootRescanTimer = 0.0f;
-        runInGameStage("updateLootSparkles", [&] {
-            updateLootSparkles();
-        });
-    }
+    runInGameStage("updateLootSparkles", [&] {
+        updateLootSparkles();
+    });
     // Sync server run speed to camera controller
     inGameStep = "post-update sync";
     updateCheckpoint = "in_game: post-update sync";
@@ -9064,14 +9035,17 @@ void Application::updateLootSparkles() {
     // Dead and marked lootable - the flag the server sends only to a player
     // allowed to loot the body, so a corpse tapped by someone else stays dull.
     std::vector<rendering::LootSparkles::Corpse> corpses;
-    for (const auto& [guid, entity] : gameHandler->getEntityManager().getEntities()) {
-        if (!entity || entity->getType() != game::ObjectType::UNIT) continue;
-        const auto* unit = static_cast<const game::Unit*>(entity.get());
-        if (unit->getHealth() != 0) continue;
-        if ((unit->getDynamicFlags() & game::UNIT_DYNFLAG_LOOTABLE) == 0) continue;
-        glm::vec3 position;
-        if (getRenderPositionForGuid(guid, position)) corpses.emplace_back(guid, position);
-    }
+    gameHandler->lootableUnits().visit(
+        [&](uint64_t guid) { return gameHandler->getEntityManager().getEntity(guid); },
+        [](const game::Entity& entity) {
+            return entity.getType() == game::ObjectType::UNIT &&
+                   (static_cast<const game::Unit&>(entity).getDynamicFlags() & game::UNIT_DYNFLAG_LOOTABLE) != 0;
+        },
+        [&](uint64_t guid, const game::Entity& entity) {
+            if (static_cast<const game::Unit&>(entity).getHealth() != 0) return;
+            glm::vec3 position;
+            if (getRenderPositionForGuid(guid, position)) corpses.emplace_back(guid, position);
+        });
     sparkles->update(renderer->getM2Renderer(), assetManager.get(), corpses);
 }
 

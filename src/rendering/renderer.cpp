@@ -3817,6 +3817,7 @@ void Renderer::update(float deltaTime) {
 
     // Launch M2 doodad animation on background thread (overlaps with character animation + audio)
     std::future<void> m2AnimFuture;
+    const core::JoinOnExit m2AnimJoin(m2AnimFuture);
     bool m2AnimLaunched = false;
     if (m2Renderer && camera) {
         float m2DeltaTime = deltaTime;
@@ -3860,8 +3861,10 @@ void Renderer::update(float deltaTime) {
     // the emission and the particles and ribbons over every emitter in range,
     // runs on a frame worker: it writes only each instance's own particles,
     // and nothing the main thread does before the join below touches them.
+    // Joined on the way out as well, should anything in between throw: the
+    // next frame may drop what the step reads.
     std::future<void> particleStepFuture;
-    bool particleStepLaunched = false;
+    const core::JoinOnExit particleStepJoin(particleStepFuture);
     if (m2Renderer) {
         WOWEE_PROFILE_SCOPE("particle twins", Cpu); WOWEE_STEP_TIMER("particle twins");
         if (particleTwinPoser_) particleTwinPoser_();
@@ -3869,7 +3872,6 @@ void Renderer::update(float deltaTime) {
             WOWEE_PROFILE_SCOPE("worker: particle step", Worker);
             m2Renderer->stepPosedParticles(deltaTime);
         });
-        particleStepLaunched = true;
     }
     // The client's M2 point lights outside the ray traced lighting, this
     // frame's (m2_vertex_lights.hpp): every model's and every unit's that was
@@ -4025,11 +4027,10 @@ void Renderer::update(float deltaTime) {
     // step and here touches an instance's particles - the light gathering and
     // the event sounds read what the step does not write, and the blob
     // shadows, footprints and zone audio read geometry and game state.
-    if (particleStepLaunched) {
+    if (particleStepFuture.valid()) {
         WOWEE_PROFILE_SCOPE("join particle step", Cpu); WOWEE_STEP_TIMER("join particle step");
         try { particleStepFuture.get(); }
         catch (const std::exception& e) { LOG_ERROR("particle step worker: ", e.what()); }
-        particleStepLaunched = false;
     }
 
     // Periodic cache hygiene: drop model GPU data no longer referenced by active instances.
@@ -7747,7 +7748,7 @@ void Renderer::recordRtLighting() {
         // What keepOneLightPerPlace folds together, per source (rt_lights).
         // Their groups kept, counted when the MCP server asks (finishRtLightDiag) -
         // collected only while one runs, as there is no one to ask otherwise.
-        const bool rtDiagOn = mcp::gate::serverActive();
+        const bool rtDiagOn = mcp::gate::serverRunning;
         if (rtDiagOn) {
             rtLightGroupsBefore_.clear();
             for (const rt_lights::PointLight& l : lightScratch)

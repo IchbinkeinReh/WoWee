@@ -617,7 +617,7 @@ private:
     /// movementHolds(), rebuilt by applyServerMovementState each frame, and
     /// what of it was last written to the log (once per change).
     std::vector<std::string> movementHolds_;
-    std::string movementHoldsLogged_;
+    std::vector<std::string> movementHoldsLogged_;
     /// The local player's passenger state last frame, and the camera distance a
     /// seat's zoom put away.
     int localSeatStateLastFrame_ = 0;

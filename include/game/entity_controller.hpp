@@ -218,6 +218,9 @@ private:
                                  const FlatFieldMap& newFields);
 
     void handleCreateObject(const UpdateBlock& block, bool& newItemCreated);
+    /// Says the unit to GameHandler's channellingUnits and lootableUnits where
+    /// the block's fields make it one.
+    void watchUnitFields(const UpdateBlock& block, const Entity& entity);
     void handleValuesUpdate(const UpdateBlock& block);
     /// The spline of a unit's create or movement block (MovementHandler::takeBlockSpline).
     void takeBlockSpline(const UpdateBlock& block, const std::shared_ptr<Entity>& entity);

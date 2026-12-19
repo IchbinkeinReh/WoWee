@@ -8958,9 +8958,6 @@ void SpellHandler::handleSpellUpdateChainTargets(network::Packet& packet) {
             entity->setField(channelField, static_cast<uint32_t>(targets[0]));
             entity->setField(static_cast<uint16_t>(channelField + 1), static_cast<uint32_t>(targets[0] >> 32));
             movedChannelObject = targets[0];
-            // The channel moved without an update block saying so: the scan
-            // that carries the channel object to the visuals runs on this.
-            owner_.noteChannelFieldsChanged();
         }
     }
     // Then the unit's hits and the spell's effects on it again.
