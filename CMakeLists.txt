@@ -821,6 +821,7 @@ set(WOWEE_SOURCES
     src/core/input.cpp
     src/core/gamepad.cpp
     src/core/logger.cpp
+    src/core/thread_priority.cpp
     src/core/memory_monitor.cpp
     src/core/app_clock.cpp
     src/core/config_paths.cpp
@@ -3173,6 +3174,7 @@ add_executable(wowee_editor
     # Core
     src/core/window.cpp
     src/core/logger.cpp
+    src/core/thread_priority.cpp
     src/core/memory_monitor.cpp
 
     # stb_image (needed by AssetManager for PNG overrides)

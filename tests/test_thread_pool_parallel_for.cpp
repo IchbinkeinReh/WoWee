@@ -88,3 +88,23 @@ TEST_CASE("JoinOnExit leaves a joined or never launched task alone", "[thread_po
     CHECK_FALSE(never.valid());
     CHECK_FALSE(joined.valid());
 }
+
+TEST_CASE("a pool's start hook runs once on each of its threads, before any task", "[thread_pool]") {
+    std::atomic<int> started{0};
+    std::atomic<bool> early{false};
+    {
+        thread_local bool mine = false;
+        ThreadPool pool(3, [&] {
+            mine = true;
+            started.fetch_add(1);
+        });
+        std::vector<std::future<void>> tasks;
+        for (int i = 0; i < 50; ++i)
+            tasks.push_back(pool.submit([&] {
+                if (!mine) early = true;
+            }));
+        for (auto& task : tasks) task.get();
+    }
+    CHECK(started.load() == 3);
+    CHECK_FALSE(early.load());
+}

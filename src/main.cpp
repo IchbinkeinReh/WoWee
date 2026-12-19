@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "core/stall_report.hpp"
+#include "core/thread_priority.hpp"
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -396,6 +397,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
             return 1;
         }
 
+        wowee::core::setThisThreadRole(wowee::core::ThreadRole::Main);
         app.run();
         app.shutdown();
 

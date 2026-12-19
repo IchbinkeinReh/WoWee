@@ -31,6 +31,7 @@
 #include "pipeline/wowee_building.hpp"
 #include "pipeline/wowee_collision.hpp"
 #include "core/memory_monitor.hpp"
+#include "core/thread_priority.hpp"
 #include "core/profiler.hpp"
 #include "core/frame_profiler.hpp"
 #include "pipeline/asset_manager.hpp"
@@ -1564,6 +1565,7 @@ void TerrainManager::workerLoop() {
     // Leave placement to the OS scheduler. Artificially reserving CPU 0 made
     // this worker policy depend on the old main-thread pin and reduced the
     // scheduler's ability to balance streaming with render workers.
+    core::setThisThreadRole(core::ThreadRole::Background);
     LOG_INFO("Terrain worker thread started");
 
     while (workerRunning.load()) {

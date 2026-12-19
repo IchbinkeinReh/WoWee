@@ -1,9 +1,12 @@
 #pragma once
 
+#include "core/thread_priority.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <future>
@@ -30,10 +33,14 @@ namespace core {
 // so the queue always drains and such waits always complete.
 class ThreadPool {
 public:
-    explicit ThreadPool(size_t threadCount) {
+    /// `onStart`, where given, runs first on each of the pool's threads.
+    explicit ThreadPool(size_t threadCount, std::function<void()> onStart = {}) {
         workers_.reserve(threadCount);
         for (size_t i = 0; i < threadCount; ++i) {
-            workers_.emplace_back([this]() { workerLoop(); });
+            workers_.emplace_back([this, onStart]() {
+                if (onStart) onStart();
+                workerLoop();
+            });
         }
     }
 
@@ -68,7 +75,7 @@ public:
     // Small, separate pool for blocking filesystem work. Keeping it distinct from
     // frameWorkers prevents a slow disk read from occupying render/update workers.
     static ThreadPool& ioWorkers() {
-        static ThreadPool* pool = new ThreadPool(2);
+        static ThreadPool* pool = new ThreadPool(2, [] { setThisThreadRole(ThreadRole::Background); });
         return *pool;
     }
 
@@ -147,6 +154,10 @@ public:
 
 private:
     static size_t defaultThreadCount() {
+        // Asked for outright, to measure by.
+        if (const char* asked = std::getenv("WOWEE_FRAME_WORKERS")) {
+            if (const long n = std::strtol(asked, nullptr, 10); n >= 1 && n <= 64) return static_cast<size_t>(n);
+        }
         size_t hw = std::thread::hardware_concurrency();
         if (hw == 0) hw = 4;
         // Leave a core for the main thread; cap for very wide machines.
