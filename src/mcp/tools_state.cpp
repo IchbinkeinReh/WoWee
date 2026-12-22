@@ -490,6 +490,35 @@ json rtLightsOf(ToolContext& context, const json& args) {
         vl["from_trace"] = vd.fromRt;
         vl["offered"] = vd.offered;
         vl["glowing"] = vd.glowing;
+        // Of the glowing lamps that reach the view: how many glow how much
+        // seen through their middle, unshadowed, and how many of those the
+        // march took (T707: whether 256 would be enough).
+        if (vd.offers) {
+            json bands = json::array();
+            for (float at : {0.001f, 0.004f, 0.016f, 0.064f}) {
+                size_t n = 0, taken = 0;
+                for (const auto& o : *vd.offers) {
+                    if (o.peak < at) continue;
+                    ++n;
+                    taken += o.taken ? 1 : 0;
+                }
+                bands.push_back({{"peak_at_least", at}, {"lamps", n}, {"taken", taken}});
+            }
+            vl["reaching_view"] = vd.offers->size();
+            vl["by_glow"] = std::move(bands);
+            float leftBest = 0.0f, leftScore = 0.0f, takenLeastScore = 1e30f;
+            for (const auto& o : *vd.offers) {
+                if (o.taken) {
+                    takenLeastScore = std::min(takenLeastScore, o.score);
+                } else if (o.score > leftScore) {
+                    leftScore = o.score;
+                    leftBest = o.peak;
+                }
+            }
+            vl["taken_least_score"] = takenLeastScore < 1e30f ? takenLeastScore : 0.0f;
+            vl["left_best_score"] = leftScore;
+            vl["left_best_peak"] = leftBest;
+        }
         if (vd.light) {
             const auto& d = vd.light->lastDiag();
             vl["drawn"] = d.drawn;

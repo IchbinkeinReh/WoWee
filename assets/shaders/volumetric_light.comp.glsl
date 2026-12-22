@@ -118,6 +118,15 @@ const int kMaxLampSteps = 16;       // volumetric_light::kMaxLampSteps
 // volumetric_light::kLampNegligible: a lamp's glow on a texel this faint
 // (its brightest channel, unshadowed) asks no ray.
 const float kLampNegligible = 3e-5;
+// The lamps' summed glow held softly under a ceiling (volumetric_light::
+// lampCapped, kLampInScatterCap): in units of the lamp scatter.
+const float kLampInScatterCap = 100.0;
+vec3 vlLampCapped(vec3 s, float scatter) {
+    float cap = kLampInScatterCap * scatter;
+    float peak = max(max(s.r, s.g), s.b);
+    if (!(cap > 0.0) || !(peak > 0.0)) return s;
+    return s * (cap / (cap + peak));
+}
 
 vec3 unproject(vec2 uv, float depth) {
     vec4 w = vl.invViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
@@ -384,6 +393,7 @@ void main() {
     }
 
     // The lamps.
+    vec3 lampLight = vec3(0.0);
     int lamps = min(vl.modes.x, 32);
     int lampSteps = clamp(int(vl.air.w + 0.5), 1, kMaxLampSteps);
     int lampRays = clamp(int(vl.camForward.w + 0.5), 1, lampSteps);
@@ -491,8 +501,9 @@ void main() {
         // No sample asked (all of the picked ones without glow): nothing is
         // known of the lamp's sight, and it adds nothing this frame.
         if (!(asked > 0.0)) continue;
-        light += unshadowed * (inSight / asked);
+        lampLight += unshadowed * (inSight / asked);
     }
+    light += vlLampCapped(lampLight, vl.air.y);
 
     // Up to ten times the scatter (the Debug Glow sliders at 1000 %): kept
     // finite and inside the half-float image's range (vlFinite).

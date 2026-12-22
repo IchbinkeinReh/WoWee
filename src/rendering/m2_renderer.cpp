@@ -2468,6 +2468,40 @@ void M2Renderer::detectLamp(M2ModelGPU& gpuModel, const pipeline::M2Model& model
             gpuModel.lampBone = rt_lights::dominantBone(model.vertices, model.indices,
                                                         [&](size_t i) { return !any || glows[i] != 0; });
             gpuModel.isLamp = true;
+            // How wide what is seen glowing is (rt_lights::sizeLampToSource):
+            // its glowing batches' box; with none, its flames - a candle's,
+            // whose light is its particles alone: each as wide as twice its
+            // largest scale (a particle's half size), their mean, across
+            // where they start (a chandelier's ring of candles is wide).
+            {
+                glm::vec3 lo(1e30f), hi(-1e30f);
+                for (size_t i = 0; i < model.indices.size(); ++i) {
+                    if (!any || glows[i] == 0 || model.indices[i] >= positions.size()) continue;
+                    lo = glm::min(lo, positions[model.indices[i]]);
+                    hi = glm::max(hi, positions[model.indices[i]]);
+                }
+                float size = hi.x >= lo.x ? std::max(hi.x - lo.x, std::max(hi.y - lo.y, hi.z - lo.z)) : 0.0f;
+                if (!(size > 0.0f)) {
+                    glm::vec3 elo(1e30f), ehi(-1e30f);
+                    float widths = 0.0f;
+                    int count = 0;
+                    for (const auto& em : gpuModel.particleEmitters) {
+                        if (em.blendingType < 2) continue;
+                        float scale = 0.0f;
+                        for (float v : em.particleScale.floatValues) scale = std::max(scale, v);
+                        if (!(scale > 0.0f)) continue;
+                        widths += 2.0f * scale;
+                        ++count;
+                        elo = glm::min(elo, em.position);
+                        ehi = glm::max(ehi, em.position);
+                    }
+                    if (count > 0) {
+                        const glm::vec3 span = ehi - elo;
+                        size = widths / static_cast<float>(count) + std::max(span.x, std::max(span.y, span.z));
+                    }
+                }
+                gpuModel.lampSourceSize = size;
+            }
             // Its own faces but its glass stop its light, whichever way they
             // face (T664: the cap over Undercity's lanterns let it through
             // onto the wall and ceiling above). Where those faces close the
@@ -3444,6 +3478,9 @@ void M2Renderer::collectRtLightsOf(const M2Instance& inst, const M2ModelGPU& mod
         // Where the bones hold the glass this frame (a lantern swings).
         rt_lights::PointLight l = rt_lights::lampLight(
             model.lampLocal, rtSteadyCarried(model, inst, model.lampBone));
+        // As strong and as far as what is seen glowing is wide: a candle
+        // less than a street lamp (T704).
+        rt_lights::sizeLampToSource(l, model.lampSourceSize * glm::length(glm::vec3(inst.modelMatrix[0])));
         // A lamp with particles - a brazier's flames, a candle's - gives
         // its light among them (rt_lights::particleCloudOffset), its
         // flames' where it has any: Camp Narache's tauren lamp posts lit

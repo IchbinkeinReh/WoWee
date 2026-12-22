@@ -9205,8 +9205,26 @@ void Renderer::recordVolumetricLight() {
         const auto strengthOf = [](const rt_lights::PointLight& l) {
             return std::max(l.color.r, std::max(l.color.g, l.color.b));
         };
-        for (size_t i : volumetric_light::pickLights(glowing, in.cameraPos, kLampRange, budget.maxLights, strengthOf)) {
-            in.lamps.push_back(rt_lights::toGpu(glowing[i]));
+        const std::vector<size_t> picked =
+            volumetric_light::pickLights(glowing, in.cameraPos, kLampRange, budget.maxLights, strengthOf);
+        for (size_t i : picked) in.lamps.push_back(rt_lights::toGpu(glowing[i]));
+        vlDiagOffers_.clear();
+        if (mcp::gate::serverRunning) {
+            std::vector<bool> taken(glowing.size(), false);
+            for (size_t i : picked) taken[i] = true;
+            for (size_t i = 0; i < glowing.size(); ++i) {
+                const rt_lights::PointLight& l = glowing[i];
+                const float d = glm::length(l.position - in.cameraPos);
+                if (!(l.attenuationEnd > 0.0f) || d - l.attenuationEnd > kLampRange) continue;
+                float through = 0.0f;
+                constexpr int kSteps = 64;
+                for (int k = 0; k < kSteps; ++k) {
+                    const float x = (static_cast<float>(k) + 0.5f) / kSteps * l.attenuationEnd;
+                    through += 2.0f * volumetric_light::glowFalloff(x, l.attenuationEnd) * (l.attenuationEnd / kSteps);
+                }
+                vlDiagOffers_.push_back({volumetric_light::glowInView(strengthOf(l), d, l.attenuationEnd),
+                                         strengthOf(l) * in.lampScatter * through, d, taken[i]});
+            }
         }
 
         // The minimap, where it was drawn with the scene, is left out: it is

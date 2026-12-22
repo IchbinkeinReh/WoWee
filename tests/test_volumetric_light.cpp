@@ -491,7 +491,7 @@ TEST_CASE("volumetric light: the shaders say what the arithmetic says", "[volume
     CHECK(vl::kLampNegligible == 3e-5f);
     CHECK(march.find("int lampRays = clamp(int(vl.camForward.w + 0.5), 1, lampSteps);") != std::string::npos);
     CHECK(march.find("int stride = max(lampSteps / lampRays, 1);") != std::string::npos);
-    CHECK(march.find("light += unshadowed * (inSight / asked);") != std::string::npos);
+    CHECK(march.find("lampLight += unshadowed * (inSight / asked);") != std::string::npos);
     const size_t beside = march.find("if (!besideInAir(q)) continue;");
     const size_t litRay = march.find("float first = vlBodyAsk(litFirst ? p : q, toBody, litFirst, rng);");
     REQUIRE(beside != std::string::npos);
@@ -798,6 +798,35 @@ TEST_CASE("volumetric light: the march ranks the lamps by how their glow shows",
     // The renderer ranks so.
     const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
     CHECK(r.find("pickLights(glowing, in.cameraPos, kLampRange, budget.maxLights, strengthOf)") != std::string::npos);
+}
+
+TEST_CASE("volumetric light: the lamps' summed glow is held softly under a ceiling (T704)", "[volumetric_light]") {
+    const float scatter = 0.0423f;  // Ultra Super, 1000 %, Dalaran at night
+    // One lamp seen through its middle: glowFalloff across its reach.
+    float one = 0.0f;
+    const float end = 27.0f;
+    const int n = 20000;
+    for (int i = 0; i < n; ++i) {
+        const float x = -end + (2.0f * end) * (static_cast<float>(i) + 0.5f) / static_cast<float>(n);
+        one += vl::glowFalloff(std::abs(x), end) * (2.0f * end / static_cast<float>(n));
+    }
+    CHECK(one == Catch::Approx(8.9f).margin(0.1f));
+    const glm::vec3 single = glm::vec3(1.0f, 0.78f, 0.48f) * (one * scatter);
+    // One lamp barely, three lined up somewhat, a pile of twenty to a third.
+    CHECK(vl::lampCapped(single, scatter).r / single.r > 0.9f);
+    CHECK(vl::lampCapped(3.0f * single, scatter).r / (3.0f * single.r) > 0.75f);
+    CHECK(vl::lampCapped(20.0f * single, scatter).r / (20.0f * single.r) < 0.4f);
+    // The hue kept; never more than the ceiling; nothing stays nothing.
+    const glm::vec3 c = vl::lampCapped(20.0f * single, scatter);
+    CHECK(c.g / c.r == Catch::Approx(0.78f));
+    CHECK(vl::lampCapped(glm::vec3(1e6f), scatter).r <= vl::kLampInScatterCap * scatter);
+    CHECK(vl::lampCapped(glm::vec3(0.0f), scatter) == glm::vec3(0.0f));
+    // The march applies the same ceiling to the lamps' sum only.
+    const std::string g = wowee::test::slurp("assets/shaders/volumetric_light.comp.glsl");
+    CHECK(g.find("const float kLampInScatterCap = 100.0;") != std::string::npos);
+    CHECK(g.find("lampLight += unshadowed * (inSight / asked);") != std::string::npos);
+    CHECK(g.find("light += vlLampCapped(lampLight, vl.air.y);") != std::string::npos);
+    CHECK(vl::kLampInScatterCap == 100.0f);
 }
 
 TEST_CASE("volumetric light: three Debug Glow sliders, 200 % by default", "[volumetric_light][settings]") {

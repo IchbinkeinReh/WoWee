@@ -154,6 +154,10 @@ struct M2ModelGPU {
     // its own space (rt_lights::lampLight). Set when its ray traced mesh is.
     bool isLamp = false;
     glm::vec3 lampLocal{0.0f};
+    /// How wide what glows of the lamp is, in its own space (rt_lights::
+    /// sizeLampToSource): its glowing batches, or its glowing particles
+    /// across where they are emitted; 0 where nothing says.
+    float lampSourceSize = 0.0f;
     /// Of a lamp: its glowing batches' colours by their areas, and what
     /// lampLight's colour is times for its glass and flames
     /// (M2Renderer::lampTint, rt_lights::lampColor).

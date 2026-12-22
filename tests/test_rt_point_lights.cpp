@@ -431,6 +431,41 @@ TEST_CASE("a lamp without a light of its own is lit at its glass, at night", "[r
     CHECK(small.attenuationEnd == Catch::Approx(3.0f * kWorldReachScale));
 }
 
+TEST_CASE("A lamp's light is sized to what of it glows: a candle is no street lamp (T704)", "[rt_point_lights]") {
+    const glm::mat4 model(1.0f);
+    const PointLight street = lampLight(glm::vec3(0.0f), model);
+    // A street lamp's glass (Stormwind's, a yard), lanterns' (0.72 yd, a
+    // long hanging one's 0.52): as before.
+    for (float size : {1.02f, 0.72f, 0.52f, kLampFullSize}) {
+        PointLight l = street;
+        sizeLampToSource(l, size);
+        CHECK(l.color.r == Catch::Approx(street.color.r));
+        CHECK(l.attenuationEnd == Catch::Approx(street.attenuationEnd));
+    }
+    // Unknown: as before.
+    PointLight unknown = street;
+    sizeLampToSource(unknown, 0.0f);
+    CHECK(unknown.attenuationEnd == Catch::Approx(street.attenuationEnd));
+    // A candle: its flame and its glow particles, 0.08 and 0.44 yd across,
+    // a third of a yard on the mean with the 0.06 yd between them.
+    PointLight candle = street;
+    sizeLampToSource(candle, 0.32f);
+    const float share = 0.32f / kLampFullSize;
+    CHECK(candle.attenuationEnd == Catch::Approx(street.attenuationEnd * share));
+    CHECK(candle.attenuationStart == Catch::Approx(street.attenuationStart * share));
+    CHECK(candle.color.r == Catch::Approx(street.color.r * share * share));
+    CHECK(candle.color.r < 0.45f * street.color.r);
+    // Nothing goes below the least share.
+    PointLight speck = street;
+    sizeLampToSource(speck, 0.001f);
+    CHECK(speck.attenuationEnd == Catch::Approx(street.attenuationEnd * kLampMinShare));
+    // The renderer sizes every lamp with no light of its own so.
+    const std::string m2 = wowee::test::slurp("src/rendering/m2_renderer.cpp");
+    CHECK(m2.find("rt_lights::sizeLampToSource(l, model.lampSourceSize * glm::length(glm::vec3(inst.modelMatrix[0])));") !=
+          std::string::npos);
+    CHECK(m2.find("gpuModel.lampSourceSize = size;") != std::string::npos);
+}
+
 TEST_CASE("A rug is a flat sheet; a table, a post and a plate on its edge are not", "[rt_point_lights]") {
     auto box = [](glm::vec3 lo, glm::vec3 hi) {
         std::vector<pipeline::M2Vertex> v(2);

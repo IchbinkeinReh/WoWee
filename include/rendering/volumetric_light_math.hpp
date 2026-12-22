@@ -66,6 +66,23 @@ inline constexpr unsigned kMaxLampSteps = 16;
 /// adds nothing, as if the lamp were hidden.
 inline constexpr float kLampNegligible = 3e-5f;
 
+/// The lamps' glow on one texel, summed, held softly under a ceiling (T704,
+/// user decision 2026-12-22): s -> cap s / (cap + s) by its brightest
+/// channel, the hue kept. The ceiling is in units of the lamp scatter (so
+/// the "VL Lichter" slider scales it with the glow): one lamp's glow seen
+/// through its middle gathers about 8.9 of them (glowFalloff across its
+/// reach, the 1.5-yard core at a street lamp's reach), so 100 keeps 92 % of
+/// one lamp, 79 % of three lined up, and pulls a pile of twenty (Dalaran's
+/// cellar candles) to a third. volumetric_light.comp.glsl's vlLampCapped
+/// must agree.
+inline constexpr float kLampInScatterCap = 100.0f;
+inline glm::vec3 lampCapped(const glm::vec3& s, float scatter) {
+    const float cap = kLampInScatterCap * scatter;
+    const float peak = std::max(std::max(s.r, s.g), s.b);
+    if (!(cap > 0.0f) || !(peak > 0.0f)) return s;
+    return s * (cap / (cap + peak));
+}
+
 /// How many of `steps` samples ask for the lamp's sight: `rays` (the
 /// quality's), the same share of fewer samples, at least one, at most all.
 inline unsigned lampRaysFor(unsigned steps, const Budget& b) {

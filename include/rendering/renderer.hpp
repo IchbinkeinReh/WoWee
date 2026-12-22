@@ -1171,14 +1171,21 @@ public:
     };
     /// The listed lights' ranks among the kept and their order, nearest
     /// first, are worked out here, when asked, from the frame's lists.
+    struct VlLampOffer {
+        float score = 0.0f;
+        float peak = 0.0f;
+        float distance = 0.0f;
+        bool taken = false;
+    };
     struct VlLampDiag {
         bool fromRt = false;
         size_t offered = 0;
         size_t glowing = 0;
         const VolumetricLight* light = nullptr;
+        const std::vector<VlLampOffer>* offers = nullptr;
     };
     [[nodiscard]] VlLampDiag volumetricLampDiag() const {
-        return {vlDiagFromRt_, vlDiagOffered_, vlDiagGlowing_, volumetricLight_.get()};
+        return {vlDiagFromRt_, vlDiagOffered_, vlDiagGlowing_, volumetricLight_.get(), &vlDiagOffers_};
     }
     [[nodiscard]] const RtLightDiag& rtLightDiag() const {
         finishRtLightDiag();
@@ -1756,6 +1763,11 @@ private:
     bool vlDiagFromRt_ = false;
     size_t vlDiagOffered_ = 0;
     size_t vlDiagGlowing_ = 0;
+    // Each glowing lamp's rank score (glowInView), its glow seen through its
+    // middle unshadowed (strength x lamp scatter x glowFalloff across it),
+    // its distance, and whether the march took it - only while the MCP
+    // server runs.
+    std::vector<VlLampOffer> vlDiagOffers_;
     void recordVolumetricLight();
     void recordEyeAdaptation();
 

@@ -763,6 +763,30 @@ inline PointLight lampLight(const glm::vec3& local, const glm::mat4& modelMatrix
     return out;
 }
 
+/// A lamp's light sized to what of it is seen glowing (T704, user decision
+/// 2026-12-22): a candle is no street lamp. `size` is the visible source's
+/// width in yards in the world - its glowing batches' extent, or with none
+/// its flames' particles across where they are emitted - and a lamp at least
+/// kLampFullSize wide (a lantern's glass, a street lamp's) keeps lampLight's
+/// strength and reach. A smaller one is the share size / kLampFullSize of
+/// it (no less than kLampMinShare): its reach that share, its strength that
+/// share squared, as the glowing area. Dalaran's cellar candles - a flame of
+/// a tenth of a yard under a glow of half a yard, a third of a yard on the
+/// mean - each lit as a street lamp, and twenty-two of them filled the air
+/// with light. Unknown (0): as before.
+inline constexpr float kLampFullSize = 0.5f;
+inline constexpr float kLampMinShare = 0.15f;
+[[nodiscard]] inline float lampSizeShare(float size) {
+    if (!(size > 0.0f)) return 1.0f;
+    return std::clamp(size / kLampFullSize, kLampMinShare, 1.0f);
+}
+inline void sizeLampToSource(PointLight& l, float size) {
+    const float share = lampSizeShare(size);
+    l.color *= share * share;
+    l.attenuationEnd *= share;
+    l.attenuationStart *= share;
+}
+
 /// Where a lamp's light comes from in its model's space: the middle of what
 /// glows - its unlit or additive batches, or its glow cards - weighted by
 /// their vertices; the top of its box, as a fire's, when none does.
