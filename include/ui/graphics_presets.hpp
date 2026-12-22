@@ -179,7 +179,7 @@ inline constexpr GraphicsPresetExtra kUltraSuperExtras[] = {
     {"rteyesensitivity", 0.0f},
     {"rtsunrays", 1.0f},         {"rtaorays", 1.0f},
     {"rtpointrays", 1.0f},       {"rtbouncerays", 1.0f},
-    {"upscaling", 1.0f},         {"fsrquality", 2.0f},
+    {"upscaling", 0.0f},         {"fsrquality", 2.0f},
     {"fsrsharpness", 1.5f},
 };
 
@@ -210,6 +210,19 @@ constexpr bool isUltraUserPreset(int stored) {
     return stored >= kPresetUltraSuper && stored <= kPresetUltraMega;
 }
 
+/// What every preset sets, Low to Ultra Mega - and so the first start, at
+/// Ultra Super (user decision 2026-12-22, T706): the model lights' flicker at
+/// a tenth, the volumetric light smoothed over five frames, no upscaling.
+/// The upscaling row is on a preset page (presetExtraValue); the other two
+/// are Debug rows, which Low to Ultra otherwise leave alone - these two they
+/// set as well (SettingsPanel::applyGraphicsPreset). The three above Ultra
+/// carry the same values in their own tables.
+inline constexpr GraphicsPresetExtra kAllPresetValues[] = {
+    {"dbgmodelflicker", 10.0f},
+    {"dbgvlhistory", 5.0f},
+    {"upscaling", 0.0f},
+};
+
 namespace detail {
 constexpr bool sameKey(const char* a, const char* b) {
     while (*a && *a == *b) { ++a; ++b; }
@@ -220,8 +233,11 @@ constexpr bool sameKey(const char* a, const char* b) {
 /// What a preset (by stored index) sets this row of the preset pages to
 /// beyond its columns: the three above Ultra their own value where they have
 /// one - an override first, then kUltraSuperExtras - and otherwise `fallback`,
-/// the row's default.
+/// the row's default. What every preset sets (kAllPresetValues) comes first.
 constexpr float presetExtraValue(int stored, const char* key, float fallback) {
+    if (stored >= 1 && stored <= kPresetUltraMega) {
+        for (const auto& e : kAllPresetValues) if (detail::sameKey(e.key, key)) return e.value;
+    }
     if (!isUltraUserPreset(stored)) return fallback;
     if (stored == kPresetUltraPlus) {
         for (const auto& e : kUltraPlusOverrides) if (detail::sameKey(e.key, key)) return e.value;
@@ -275,11 +291,11 @@ inline constexpr GraphicsPresetExtra kUltraDebugValues[] = {
     {"rtpointselfshadow", 1.0f},
     // Debug Glow, the volumetric light's rows with it
     {"dbgvlsun", 1000.0f},      {"dbgvlmoon", 1000.0f},
-    {"dbgvllights", 1000.0f},   {"dbgvlhistory", 60.0f},
+    {"dbgvllights", 1000.0f},   {"dbgvlhistory", 5.0f},
     {"dbgemissivelightintensity", 97.892f},  {"dbgemissivelightreach", 300.0f},
     {"dbgparticlelightintensity", 99.58f},   {"dbgparticlelightreach", 300.0f},
     {"dbgglowpulse", 50.0f},                 {"dbgfireflicker", 50.0f},
-    {"dbgmodelflicker", 50.0f},              {"dbgglowanim", 50.0f},
+    {"dbgmodelflicker", 10.0f},              {"dbgglowanim", 50.0f},
     {"rtparticlelights", 3.0f},
     // Debug Shadows
     {"dbgshadowdarkness", 70.0f},    {"rtunitselfshadow", 1.0f},

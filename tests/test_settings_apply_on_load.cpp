@@ -487,6 +487,15 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
     // every preset (T700, user decision 2026-12-17). The file's High drew 4.
     REQUIRE(user.count("vllamprays") == 0);
     user["vllamprays"] = 1.0f;
+    // Three every preset sets (T706, user decision 2026-12-22): the model
+    // lights' flicker at 10 %, the volumetric light over 5 frames, no
+    // upscaling - where the file has 50, 60 and FSR 1.
+    REQUIRE(user.count("dbgmodelflicker") == 1);
+    user["dbgmodelflicker"] = 10.0f;
+    REQUIRE(user.count("dbgvlhistory") == 1);
+    user["dbgvlhistory"] = 5.0f;
+    REQUIRE(user.count("upscaling") == 1);
+    user["upscaling"] = 0.0f;
 
     std::size_t count = 0;
     const auto* schema = wowee::ui::clientSettingsSchema(count);
@@ -1235,4 +1244,39 @@ TEST_CASE("the video options in Config.wtf are not taken over", "[settings]") {
     REQUIRE(replay != std::string::npos);
     CHECK(api.find("if (cvarDrivesGraphicsSetting(key)) continue;", replay) <
           api.find("applyCVarSideEffects(L, key, value);", replay));
+}
+
+TEST_CASE("every preset sets the model light flicker, the VL smoothing and upscaling off", "[settings]") {
+    // T706 (user decision 2026-12-22): Low to Ultra Mega, and so the first
+    // start at Ultra Super.
+    using namespace wowee::ui;
+    for (int stored = 1; stored <= kPresetUltraMega; ++stored) {
+        INFO("stored preset " << stored);
+        CHECK(presetExtraValue(stored, "dbgmodelflicker", -1.0f) == 10.0f);
+        CHECK(presetExtraValue(stored, "dbgvlhistory", -1.0f) == 5.0f);
+        CHECK(presetExtraValue(stored, "upscaling", -1.0f) == 0.0f);
+        bool upscalingRow = false;
+        for (const auto& r : presetRowValues(stored)) {
+            if (std::string(r.row->key) == "upscaling") {
+                upscalingRow = true;
+                CHECK(r.value == 0.0f);
+            }
+        }
+        CHECK(upscalingRow);
+    }
+    // Custom sets nothing.
+    CHECK(presetExtraValue(0, "dbgvlhistory", -1.0f) == -1.0f);
+    // The three above Ultra's own tables agree.
+    for (const auto& e : kUltraDebugValues) {
+        if (std::string(e.key) == "dbgmodelflicker") CHECK(e.value == 10.0f);
+        if (std::string(e.key) == "dbgvlhistory") CHECK(e.value == 5.0f);
+    }
+    for (const auto& e : kUltraSuperExtras) {
+        if (std::string(e.key) == "upscaling") CHECK(e.value == 0.0f);
+    }
+    // And the Debug rows among them are set by every preset, not only the
+    // three above Ultra.
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    CHECK(panel.find("for (const auto& e : kAllPresetValues) setSettingValue(e.key, settingNumberText(e.value));") !=
+          std::string::npos);
 }

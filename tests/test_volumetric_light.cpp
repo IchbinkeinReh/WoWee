@@ -874,7 +874,7 @@ TEST_CASE("volumetric light: the smoothing slider, 1-60 frames, 20 by default", 
     for (const auto& e : wowee::ui::kUltraDebugValues) {
         if (std::string(e.key) == "dbgvlhistory") {
             inPreset = true;
-            CHECK(e.value == 60.0f);
+            CHECK(e.value == 5.0f);
         }
     }
     CHECK(inPreset);
