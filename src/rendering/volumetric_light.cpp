@@ -510,6 +510,17 @@ bool VolumetricLight::record(VkCommandBuffer cmd, uint32_t frame, VkExtent2D ext
                            static_cast<float>(lampSteps));
     const size_t lampCount = std::min<size_t>(in.lamps.size(), std::min(budget.maxLights, volumetric_light::kMaxLights));
     for (size_t i = 0; i < lampCount; ++i) params.lights[i] = in.lamps[i];
+    diag_.frame = frameNumber_;
+    diag_.drawn = true;
+    diag_.traced = traced;
+    diag_.hardware = in.hardware;
+    diag_.bodyOcclusion = static_cast<int>(body);
+    diag_.lampOcclusion = static_cast<int>(lamps);
+    diag_.bodyScatter = in.bodyScatter;
+    diag_.lampScatter = in.lampScatter;
+    diag_.lampSteps = lampSteps;
+    diag_.lampRays = static_cast<unsigned>(params.camForward.w);
+    diag_.lamps.assign(in.lamps.begin(), in.lamps.begin() + static_cast<std::ptrdiff_t>(lampCount));
     params.modes = glm::ivec4(static_cast<int>(lampCount), static_cast<int>(body), static_cast<int>(lamps),
                               in.sceneHasContent ? 1 : 0);
     params.screen = glm::vec4(static_cast<float>(targetExtent_.width), static_cast<float>(targetExtent_.height),

@@ -1171,6 +1171,15 @@ public:
     };
     /// The listed lights' ranks among the kept and their order, nearest
     /// first, are worked out here, when asked, from the frame's lists.
+    struct VlLampDiag {
+        bool fromRt = false;
+        size_t offered = 0;
+        size_t glowing = 0;
+        const VolumetricLight* light = nullptr;
+    };
+    [[nodiscard]] VlLampDiag volumetricLampDiag() const {
+        return {vlDiagFromRt_, vlDiagOffered_, vlDiagGlowing_, volumetricLight_.get()};
+    }
     [[nodiscard]] const RtLightDiag& rtLightDiag() const {
         finishRtLightDiag();
         return rtLightDiag_;
@@ -1742,6 +1751,11 @@ private:
     int volumetricLightQuality_ = 0;  // opt-in: the client has none
     int volumetricLightLampRays_ = 1;  // volumetric_light::kDefaultLampRays
     bool volumetricLightDebugView_ = false;  // the session's, never saved
+    // The volumetric light's last lamp lists, for the MCP server's rt_lights:
+    // whether they came from the trace, how many it offered, how many glow.
+    bool vlDiagFromRt_ = false;
+    size_t vlDiagOffered_ = 0;
+    size_t vlDiagGlowing_ = 0;
     void recordVolumetricLight();
     void recordEyeAdaptation();
 

@@ -24,6 +24,7 @@
 #include "mcp/object_fields.hpp"
 #include "mcp/schema.hpp"
 #include "mcp/tool_context.hpp"
+#include "rendering/volumetric_light.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/camera_controller.hpp"
 #include "rendering/character_renderer.hpp"
@@ -466,6 +467,9 @@ json rtLightsOf(ToolContext& context, const json& args) {
                 if (n.noEmitterOn) say("no emitter on: one light where the model gives it, not along flames");
                 if (n.flamePaths) say("split along " + std::to_string(n.flamePaths) + " flame path(s)");
                 if (n.partsSummed) say(std::to_string(n.partsSummed) + " part(s) summed with one in the same place");
+                if (n.animId >= 0)
+                    say("plays animation " + std::to_string(n.animId) + " at " +
+                        std::to_string(static_cast<int>(n.animMs)) + " ms");
             }
         }
         if (const auto it = diag.placeJoined.find(group); it != diag.placeJoined.end())
@@ -479,7 +483,41 @@ json rtLightsOf(ToolContext& context, const json& args) {
         }
         sources.push_back(std::move(s));
     }
+    // The volumetric light's lamps as its march last had them.
+    json vl = json::object();
+    {
+        const auto vd = renderer->volumetricLampDiag();
+        vl["from_trace"] = vd.fromRt;
+        vl["offered"] = vd.offered;
+        vl["glowing"] = vd.glowing;
+        if (vd.light) {
+            const auto& d = vd.light->lastDiag();
+            vl["drawn"] = d.drawn;
+            vl["traced"] = d.traced;
+            vl["hardware"] = d.hardware;
+            vl["body_occlusion"] = d.bodyOcclusion;
+            vl["lamp_occlusion"] = d.lampOcclusion;
+            vl["body_scatter"] = d.bodyScatter;
+            vl["lamp_scatter"] = d.lampScatter;
+            vl["lamp_steps"] = d.lampSteps;
+            vl["lamp_rays"] = d.lampRays;
+            json ls = json::array();
+            for (const auto& l : d.lamps) {
+                const glm::vec3 p(l.positionEnd);
+                if (glm::length(p - diag.eye) > radius) continue;
+                ls.push_back({{"pos", vec3Json(p)},
+                              {"end", rounded(l.positionEnd.w, 2)},
+                              {"color", vec3Json(glm::vec3(l.colorStart))},
+                              {"start", rounded(l.colorStart.w, 2)},
+                              {"storey", {rounded(l.storey.x, 2), rounded(l.storey.y, 2), rounded(l.storey.z, 2),
+                                          rounded(l.storey.w, 2)}}});
+            }
+            vl["lamps_uploaded"] = d.lamps.size();
+            vl["lamps"] = std::move(ls);
+        }
+    }
     return {{"frame", diag.frame},
+            {"vl", std::move(vl)},
             {"camera", vec3Json(diag.eye)},
             {"exposure", rounded(renderer->eyeExposure(), 3)},
             {"adapted_log2", rounded(renderer->eyeAdaptedLog2(), 2)},

@@ -9199,7 +9199,13 @@ void Renderer::recordVolumetricLight() {
         for (const rt_lights::PointLight& l : lamps) {
             if (volumetric_light::glowsInAir(l.source, rt_lights::Source::Building)) glowing.push_back(l);
         }
-        for (size_t i : volumetric_light::pickLights(glowing, in.cameraPos, kLampRange, budget.maxLights)) {
+        vlDiagFromRt_ = fromRt;
+        vlDiagOffered_ = lamps.size();
+        vlDiagGlowing_ = glowing.size();
+        const auto strengthOf = [](const rt_lights::PointLight& l) {
+            return std::max(l.color.r, std::max(l.color.g, l.color.b));
+        };
+        for (size_t i : volumetric_light::pickLights(glowing, in.cameraPos, kLampRange, budget.maxLights, strengthOf)) {
             in.lamps.push_back(rt_lights::toGpu(glowing[i]));
         }
 

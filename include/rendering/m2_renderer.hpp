@@ -742,6 +742,8 @@ public:
         uint16_t partsSummed = 0;  ///< parts added to one in the same place
         bool notShown = false;     ///< no flames or glow shown: no light (emission)
         bool noEmitterOn = false;  ///< emitters, none on: the light where the model gives it
+        int32_t animId = -1;       ///< the sequence it plays (its animation id), as collected
+        float animMs = 0.0f;       ///< and how far into it
     };
     /// On: the next collectRtLights keeps a note per source (cleared first).
     void setRtSourceNotes(bool on) const {

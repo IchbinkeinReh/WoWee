@@ -769,6 +769,37 @@ TEST_CASE("volumetric light: the most important lamps that reach the view", "[vo
     CHECK(vl::pickLights(edge, glm::vec3(0.0f), 80.0f, 32).size() == 1);
 }
 
+TEST_CASE("volumetric light: the march ranks the lamps by how their glow shows", "[volumetric_light]") {
+    // T703: a list ranked for the trace put wide room glows far off first,
+    // and a lit lamp post ten yards away fell past the march's count.
+    struct Lit {
+        glm::vec3 position;
+        float attenuationEnd;
+        float strength;
+    };
+    std::vector<Lit> lamps = {
+        {{60.0f, 0.0f, 0.0f}, 48.0f, 1.17f},  // a room's wide glow, far off
+        {{70.0f, 0.0f, 0.0f}, 48.0f, 1.17f},
+        {{10.0f, 0.0f, 0.0f}, 20.0f, 0.48f},  // the lamp post near the eye
+        {{200.0f, 0.0f, 0.0f}, 5.0f, 9.0f},   // out of range
+        {{12.0f, 0.0f, 0.0f}, 0.0f, 1.0f},    // no reach
+    };
+    const auto strengthOf = [](const Lit& l) { return l.strength; };
+    const auto two = vl::pickLights(lamps, glm::vec3(0.0f), 80.0f, 2, strengthOf);
+    CHECK(two == std::vector<size_t>{2, 0});
+    const auto all = vl::pickLights(lamps, glm::vec3(0.0f), 80.0f, 32, strengthOf);
+    CHECK(all == std::vector<size_t>{2, 0, 1});
+    // Nearer is more; a stronger lamp more at the same distance; inside the
+    // core no more than at it.
+    CHECK(vl::glowInView(1.0f, 10.0f, 9.0f) > vl::glowInView(1.0f, 20.0f, 9.0f));
+    CHECK(vl::glowInView(1.0f, 10.0f, 9.0f) > vl::glowInView(0.5f, 10.0f, 9.0f));
+    CHECK(vl::glowInView(1.0f, 0.0f, 9.0f) == vl::glowInView(1.0f, vl::glowCore(9.0f), 9.0f));
+    CHECK(vl::glowInView(0.0f, 10.0f, 9.0f) == 0.0f);
+    // The renderer ranks so.
+    const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
+    CHECK(r.find("pickLights(glowing, in.cameraPos, kLampRange, budget.maxLights, strengthOf)") != std::string::npos);
+}
+
 TEST_CASE("volumetric light: three Debug Glow sliders, 200 % by default", "[volumetric_light][settings]") {
     // User request 2026-11-27 (VL3): the sun's, the moon's and the lamps'
     // part each as a percent of today's, live. 200 by default (user

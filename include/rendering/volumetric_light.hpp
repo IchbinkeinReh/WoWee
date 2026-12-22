@@ -156,6 +156,23 @@ public:
     /// The pipelines built: the option can work here.
     [[nodiscard]] bool usable() const { return usable_; }
 
+    /// What the last recorded frame handed the march, for the MCP server's
+    /// rt_lights: the lamps as uploaded, their count, how they were shaded.
+    struct Diag {
+        uint64_t frame = 0;
+        bool drawn = false;
+        bool traced = false;
+        bool hardware = false;
+        int bodyOcclusion = 0;
+        int lampOcclusion = 0;
+        float bodyScatter = 0.0f;
+        float lampScatter = 0.0f;
+        unsigned lampSteps = 0;
+        unsigned lampRays = 0;
+        std::vector<rt_lights::PointLightGPU> lamps;
+    };
+    [[nodiscard]] const Diag& lastDiag() const { return diag_; }
+
     /// Build this frame's light. Outside any render pass, after the scene's
     /// last one has closed. Returns whether composite() has something to add.
     bool record(VkCommandBuffer cmd, uint32_t frame, VkExtent2D extent, const FrameInputs& in);
@@ -168,6 +185,7 @@ public:
     [[nodiscard]] bool debugViewDrawn(uint32_t frame) const;
 
 private:
+    Diag diag_;
     static constexpr uint32_t MAX_FRAMES = 2;
 
     bool ensureTargets(VkExtent2D extent);

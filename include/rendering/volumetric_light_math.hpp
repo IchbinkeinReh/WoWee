@@ -508,4 +508,38 @@ std::vector<size_t> pickLights(const std::vector<Light>& lights, const glm::vec3
     return out;
 }
 
+/// How much a lamp's glow shows in the picture, for the march's pick: its
+/// strength times how large its reach looks from the eye - (reach / distance)
+/// squared, the distance no less than its glow's core. Near lamps first, a
+/// strong or wide one before a faint or small one at the same distance.
+inline float glowInView(float strength, float distance, float end) {
+    if (!(strength > 0.0f) || !(end > 0.0f)) return 0.0f;
+    const float d = std::max(distance, glowCore(end));
+    const float seen = end / d;
+    return strength * seen * seen;
+}
+
+/// The lamps the march takes out of a longer list ranked for the trace
+/// (T703): the trace's own order put rooms' wide glows 40 to 70 yards off
+/// first, and Dalaran's lamp posts ten yards from the eye - lit, their glass
+/// shining - fell past the march's 32 and had no glow in the air. Here every
+/// lamp that reaches the view is ranked by glowInView, `strengthOf(light)`
+/// its strength; the first `max` of them, ties in list order.
+template <class Light, class StrengthOf>
+std::vector<size_t> pickLights(const std::vector<Light>& lights, const glm::vec3& eye, float range, size_t max,
+                               StrengthOf&& strengthOf) {
+    std::vector<std::pair<float, size_t>> ranked;
+    for (size_t i = 0; i < lights.size(); ++i) {
+        const Light& l = lights[i];
+        if (!(l.attenuationEnd > 0.0f)) continue;
+        const float d = glm::length(l.position - eye);
+        if (d - l.attenuationEnd > range) continue;
+        ranked.emplace_back(glowInView(strengthOf(l), d, l.attenuationEnd), i);
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<size_t> out;
+    for (size_t k = 0; k < ranked.size() && out.size() < max; ++k) out.push_back(ranked[k].second);
+    return out;
+}
+
 }  // namespace wowee::rendering::volumetric_light

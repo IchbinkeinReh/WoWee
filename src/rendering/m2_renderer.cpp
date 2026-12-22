@@ -3623,6 +3623,11 @@ void M2Renderer::collectRtLights(const glm::vec3& eye, float range,
         // The source's note for rt_lights (setRtSourceNotes).
         w.note.position = inst.position;
         w.note.modelLights = static_cast<uint16_t>(model->lights.size());
+        if (inst.currentSequenceIndex >= 0 &&
+            static_cast<size_t>(inst.currentSequenceIndex) < model->sequences.size()) {
+            w.note.animId = model->sequences[static_cast<size_t>(inst.currentSequenceIndex)].id;
+        }
+        w.note.animMs = inst.animTime;
     }
     auto& pool = core::ThreadPool::frameWorkers();
     pool.parallelFor(count, pool.threadCount(), [&](size_t i) {
