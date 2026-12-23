@@ -11,6 +11,7 @@
 #include "core/profiler.hpp"
 #include "core/frame_profiler.hpp"
 #include <cstdlib>
+#include <utility>
 #include <algorithm>
 #include <glm/gtc/matrix_inverse.hpp>
 
@@ -182,6 +183,13 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
     sceneDepthLayout_ = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     bool inlineMode = false;
     ++frameNumber_;
+    namesWentBeforeFxaa_ = false;
+    frameWithoutNamesMade_ = false;
+    // Taken for this frame only.
+    const auto namesDraw = std::move(namesBeforeFxaa_);
+    namesBeforeFxaa_ = nullptr;
+    const VkImage withoutNamesImage = std::exchange(withoutNamesImage_, VK_NULL_HANDLE);
+    const VkFramebuffer withoutNames = std::exchange(withoutNamesFramebuffer_, VK_NULL_HANDLE);
 
     if (temporal_.enabled && temporal_.sceneFramebuffer) {
         // End the off-screen scene render pass
@@ -278,6 +286,12 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
             renderTemporalSharpen();
             vkCmdEndRenderPass(currentCmd_);
             vkCtx_->gpuMark(currentCmd_, "FSR sharpen (before FXAA)");
+            // No upscaler ran (frame generation's plain path): the names go
+            // into the sharpened image, before FXAA, as with the temporal
+            // path off.
+            if (namesDraw && !xess_.ready() && !fsr3_.ready()) {
+                drawNamesBeforeFxaa(namesDraw, withoutNamesImage, withoutNames);
+            }
             // The pass leaves it in PRESENT_SRC; FXAA samples it as read-only.
             transitionImageLayout(currentCmd_, fxaa_.sceneColor.image,
                 VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -368,6 +382,66 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
     currentCmd_ = VK_NULL_HANDLE;
     camera_ = nullptr;
     return inlineMode;
+}
+
+void PostProcessPipeline::setNamesBeforeFxaa(std::function<void(VkCommandBuffer)> draw, VkImage withoutNamesImage,
+                                             VkFramebuffer withoutNames) {
+    namesBeforeFxaa_ = std::move(draw);
+    withoutNamesImage_ = withoutNamesImage;
+    withoutNamesFramebuffer_ = withoutNames;
+}
+
+void PostProcessPipeline::drawNamesBeforeFxaa(const std::function<void(VkCommandBuffer)>& draw,
+                                             VkImage withoutNamesImage, VkFramebuffer withoutNames) {
+    const VkExtent2D ext = vkCtx_->getSwapchainExtent();
+    VkViewport vp{};
+    vp.width = static_cast<float>(ext.width);
+    vp.height = static_cast<float>(ext.height);
+    vp.maxDepth = 1.0f;
+    VkRect2D sc{};
+    sc.extent = ext;
+    VkRenderPassBeginInfo rp{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rp.renderArea.extent = ext;
+
+    // The frame generation's copy without the names: FXAA over the image as
+    // it is now, so it matches the shown frame but for them.
+    if (withoutNamesImage != VK_NULL_HANDLE && withoutNames != VK_NULL_HANDLE) {
+        transitionImageLayout(currentCmd_, fxaa_.sceneColor.image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        // Its last reader is the frame generation the last frame's present
+        // recorded on this queue.
+        transitionImageLayout(currentCmd_, withoutNamesImage, VK_IMAGE_LAYOUT_UNDEFINED,
+                              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        VkClearValue clear{};
+        rp.renderPass = vkCtx_->getOverlayClearRenderPass();
+        rp.framebuffer = withoutNames;
+        rp.clearValueCount = 1;
+        rp.pClearValues = &clear;
+        vkCmdBeginRenderPass(currentCmd_, &rp, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdSetViewport(currentCmd_, 0, 1, &vp);
+        vkCmdSetScissor(currentCmd_, 0, 1, &sc);
+        renderFXAAPass();
+        vkCmdEndRenderPass(currentCmd_);
+        transitionImageLayout(currentCmd_, fxaa_.sceneColor.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        vkCtx_->gpuMark(currentCmd_, "FXAA into the frame without the names (frame generation)");
+        frameWithoutNamesMade_ = true;
+    }
+
+    rp.renderPass = vkCtx_->getOverlayRenderPass();
+    rp.framebuffer = fxaa_.sharpenFramebuffer;
+    rp.clearValueCount = 0;
+    rp.pClearValues = nullptr;
+    vkCmdBeginRenderPass(currentCmd_, &rp, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdSetViewport(currentCmd_, 0, 1, &vp);
+    vkCmdSetScissor(currentCmd_, 0, 1, &sc);
+    draw(currentCmd_);
+    vkCmdEndRenderPass(currentCmd_);
+    vkCtx_->gpuMark(currentCmd_, "names over heads (before FXAA)");
+    namesWentBeforeFxaa_ = true;
 }
 
 void PostProcessPipeline::destroyAllResources() {

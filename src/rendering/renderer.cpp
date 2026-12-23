@@ -2136,6 +2136,21 @@ void Renderer::endFrame() {
         // the primary may record into. Otherwise the scene pass, perhaps one
         // that takes only secondaries, is still open.
         const bool namesAfterUpscale = postProcessPipeline_->scenePassesThroughUpscaler();
+        const bool namesHere = namesAfterUpscale && worldText_ && camera && !volumetricLightDebugViewShown();
+        const auto drawNames = [this](VkCommandBuffer cmd) {
+            worldText_->renderAfterUpscale(cmd, perFrameDescSets[vkCtx->getCurrentFrame()],
+                                           postProcessPipeline_->upscalerSceneDepthView(),
+                                           postProcessPipeline_->upscalerRenderExtent(),
+                                           vkCtx->getSwapchainExtent(), camera->getUnjitteredProjectionMatrix());
+        };
+        // With no upscaler running (frame generation's plain path) and FXAA
+        // on, the names go in before FXAA, as with the temporal path off;
+        // the copy without them gets the same FXAA.
+        if (namesHere) {
+            postProcessPipeline_->setNamesBeforeFxaa(
+                drawNames, frameGenerationUi ? vkCtx->frameGenerationHudlessImage() : VK_NULL_HANDLE,
+                frameGenerationUi ? vkCtx->frameGenerationHudlessFramebuffer() : VK_NULL_HANDLE);
+        }
         if (postProcessPipeline_->executePostProcessing(
                 currentCmd, currentImageIndex, camera.get(), lastDeltaTime_)) {
             postProcessed = true;
@@ -2148,12 +2163,11 @@ void Renderer::endFrame() {
             // it stands before them is kept, and the in-between frames are
             // made from that with the effects drawn over it too, the names
             // taken into them from the drawn frame unmoved.
-            if (namesAfterUpscale && worldText_ && camera && !volumetricLightDebugViewShown()) {
+            if (postProcessPipeline_->namesWentBeforeFxaa()) {
+                hudlessThisFrame = frameGenerationUi && postProcessPipeline_->frameWithoutNamesMade();
+            } else if (namesHere) {
                 hudlessThisFrame = frameGenerationUi && keepFrameWithoutNames();
-                worldText_->renderAfterUpscale(currentCmd, perFrameDescSets[vkCtx->getCurrentFrame()],
-                                               postProcessPipeline_->upscalerSceneDepthView(),
-                                               postProcessPipeline_->upscalerRenderExtent(),
-                                               vkCtx->getSwapchainExtent(), camera->getUnjitteredProjectionMatrix());
+                drawNames(currentCmd);
                 vkCtx->gpuMark(currentCmd, "names over heads (after the upscaler)");
             }
         }

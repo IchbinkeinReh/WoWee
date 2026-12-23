@@ -166,7 +166,7 @@ TEST_CASE("under frame generation the names are in the frame, its HUD-less copy 
     // in-between frames and given the same effects.
     const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
     const size_t keep = r.find("hudlessThisFrame = frameGenerationUi && keepFrameWithoutNames();");
-    const size_t names = r.find("worldText_->renderAfterUpscale(", keep);
+    const size_t names = r.find("drawNames(currentCmd);", keep);
     const size_t effects = r.find("recordScreenEffects();", names);
     const size_t over = r.find("if (hudlessThisFrame) drawEffectsOverFrameWithoutNames();", effects);
     REQUIRE(keep != std::string::npos);
@@ -187,4 +187,29 @@ TEST_CASE("under frame generation the names are in the frame, its HUD-less copy 
     CHECK(ctx.find("fgHudlessDrawn_ ? fgHudlessImage_ : VK_NULL_HANDLE") != std::string::npos);
     const std::string gen = wowee::test::slurp("src/rendering/frame_generation.cpp");
     CHECK(gen.find("config.HUDLessColor = textureResource(hudless") != std::string::npos);
+}
+
+TEST_CASE("with no upscaler running the names go in before FXAA, the HUD-less copy given FXAA too", "[framegen]") {
+    // frame generation's plain path (no upscaler) with FXAA on drew the
+    // names over FXAA's output; with frame generation off they go in before.
+    const std::string p = wowee::test::slurp("src/rendering/post_process_pipeline.cpp");
+    const size_t sharpen = p.find("\"FSR sharpen (before FXAA)\"");
+    const size_t call = p.find("if (namesDraw && !xess_.ready() && !fsr3_.ready()) {", sharpen);
+    const size_t fxaa = p.find("renderFXAAPass();", call);
+    REQUIRE(sharpen != std::string::npos);
+    CHECK(sharpen < call);
+    CHECK(call < fxaa);
+    // In the body: FXAA into the copy without them first, then the names.
+    const size_t body = p.find("void PostProcessPipeline::drawNamesBeforeFxaa(");
+    REQUIRE(body != std::string::npos);
+    const size_t copyFxaa = p.find("renderFXAAPass();", body);
+    const size_t names = p.find("draw(currentCmd_);", body);
+    CHECK(copyFxaa < names);
+    CHECK(p.find("rp.framebuffer = fxaa_.sharpenFramebuffer;", body) < names);
+    // The renderer does not draw them again, nor copy the frame with them.
+    const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
+    const size_t before = r.find("if (postProcessPipeline_->namesWentBeforeFxaa()) {");
+    REQUIRE(before != std::string::npos);
+    CHECK(r.find("hudlessThisFrame = frameGenerationUi && postProcessPipeline_->frameWithoutNamesMade();", before) <
+          r.find("hudlessThisFrame = frameGenerationUi && keepFrameWithoutNames();", before));
 }

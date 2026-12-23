@@ -89,6 +89,19 @@ public:
     bool executePostProcessing(VkCommandBuffer cmd, uint32_t imageIndex,
                                Camera* camera, float deltaTime);
 
+    /// For the next executePostProcessing: what draws the names over heads,
+    /// should the scene go through the temporal path with no upscaler
+    /// running (frame generation's plain path) and FXAA on. They then go in
+    /// before FXAA, as they do with the temporal path off, instead of over
+    /// its output. `withoutNames`, if given, is the frame generation's
+    /// copy without the names: FXAA is run into it before they go in.
+    void setNamesBeforeFxaa(std::function<void(VkCommandBuffer)> draw, VkImage withoutNamesImage = VK_NULL_HANDLE,
+                            VkFramebuffer withoutNames = VK_NULL_HANDLE);
+    /// Whether the last executePostProcessing drew the names before FXAA,
+    /// and whether it made the copy without them as well.
+    [[nodiscard]] bool namesWentBeforeFxaa() const { return namesWentBeforeFxaa_; }
+    [[nodiscard]] bool frameWithoutNamesMade() const { return frameWithoutNamesMade_; }
+
     // --- MSAA interop (called from Renderer::applyMsaaChange) ---
 
     /// Destroy FXAA and temporal upscaling resources (they will be lazily recreated).
@@ -171,6 +184,15 @@ private:
 
     // Brightness
     float brightness_ = 1.0f;
+
+    // setNamesBeforeFxaa, taken by the next executePostProcessing.
+    std::function<void(VkCommandBuffer)> namesBeforeFxaa_;
+    VkImage withoutNamesImage_ = VK_NULL_HANDLE;
+    VkFramebuffer withoutNamesFramebuffer_ = VK_NULL_HANDLE;
+    bool namesWentBeforeFxaa_ = false;
+    bool frameWithoutNamesMade_ = false;
+    void drawNamesBeforeFxaa(const std::function<void(VkCommandBuffer)>& draw, VkImage withoutNamesImage,
+                             VkFramebuffer withoutNames);
 
     MotionVectorPass motion_;
     /// Counts executePostProcessing's calls: a frame the motion vectors were
