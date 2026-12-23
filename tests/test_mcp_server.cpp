@@ -164,7 +164,10 @@ TEST_CASE("slow requests and too many connections are let go of", "[mcp][server]
     HttpServerLimits limits;
     limits.connections = 2;
     limits.request = 300ms;
-    limits.idle = 1500ms;
+    // Far above any stall of a busy runner: the two silent connections below
+    // must still hold their places when the third knocks. Nothing here waits
+    // for it - they are closed by hand - and the server's stop does not.
+    limits.idle = 30s;
     Running r(limits);
     const uint16_t port = r.server.port();
     const auto begun = std::chrono::steady_clock::now();
@@ -177,8 +180,16 @@ TEST_CASE("slow requests and too many connections are let go of", "[mcp][server]
     CHECK(status(talk(port, request(port, "{}"), true)) == 503);
     wowee::net::closeSocket(a);
     wowee::net::closeSocket(b);
-    std::this_thread::sleep_for(900ms);
-    CHECK(status(talk(port, request(port, "{}"))) == 200);
+    // Their places come free once the server has seen them close; asked
+    // again until then, within a few seconds.
+    int last = 0;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    do {
+        last = status(talk(port, request(port, "{}")));
+        if (last == 200) break;
+        std::this_thread::sleep_for(50ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    CHECK(last == 200);
 }
 
 TEST_CASE("only the loopback is listened on, and not after the end", "[mcp][server]") {
