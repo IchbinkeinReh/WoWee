@@ -1157,6 +1157,7 @@ set(WOWEE_SOURCES
     src/rendering/rt_gi_probes.cpp
     src/rendering/performance_hud.cpp
     src/rendering/water_renderer.cpp
+    src/rendering/water_renderer_motion.cpp
     src/rendering/skybox.cpp
     src/rendering/celestial.cpp
     src/rendering/starfield.cpp
@@ -1168,17 +1169,20 @@ set(WOWEE_SOURCES
     src/rendering/lighting_manager.cpp
     src/rendering/sky_system.cpp
     src/rendering/character_renderer.cpp
+    src/rendering/character_renderer_motion.cpp
     src/rendering/character_renderer_rt.cpp
     src/rendering/character_preview.cpp
     src/rendering/character_preview_warm.cpp
     src/rendering/model_frame_view.cpp
     src/rendering/wmo_renderer.cpp
+    src/rendering/wmo_renderer_motion.cpp
     src/rendering/imgui_texture.cpp
     src/rendering/imgui_blend.cpp
     src/rendering/bone_slots.cpp
     src/rendering/normal_map.cpp
     src/rendering/m2_renderer.cpp
     src/rendering/m2_renderer_render.cpp
+    src/rendering/m2_renderer_motion.cpp
     src/rendering/m2_renderer_particles.cpp
     src/rendering/m2_renderer_ribbons.cpp
     src/rendering/m2_renderer_clutter.cpp
@@ -1236,6 +1240,7 @@ set(WOWEE_SOURCES
     src/rendering/spell_visual_system.cpp
     src/rendering/missile_motion.cpp
     src/rendering/post_process_pipeline.cpp
+    src/rendering/motion_vectors.cpp
     src/rendering/overlay_system.cpp
     src/rendering/animation_controller.cpp
     src/rendering/animation/animation_ids.cpp
@@ -3158,8 +3163,11 @@ add_executable(wowee_editor
     src/rendering/m2_renderer_ribbons.cpp
     src/rendering/m2_renderer_clutter.cpp
     src/rendering/m2_renderer_render.cpp
+    src/rendering/m2_renderer_motion.cpp
+    src/rendering/motion_vectors.cpp
     src/rendering/m2_model_classifier.cpp
     src/rendering/wmo_renderer.cpp
+    src/rendering/wmo_renderer_motion.cpp
     src/rendering/imgui_texture.cpp
     src/rendering/bone_slots.cpp
     src/rendering/normal_map.cpp

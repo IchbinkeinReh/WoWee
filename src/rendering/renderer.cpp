@@ -1179,6 +1179,15 @@ bool Renderer::initialize(core::Window* win) {
     // Create PostProcessPipeline (§4.3 - owns FSR/FXAA/FSR2/FSR3/brightness)
     postProcessPipeline_ = std::make_unique<PostProcessPipeline>();
     postProcessPipeline_->initialize(vkCtx);
+    // What moves on its own, for the temporal upscaler's motion vectors: the
+    // buildings, the doodads, the units, then the liquids' and particles'
+    // share of the reactive mask. Called only while the upscaler is on.
+    postProcessPipeline_->motionVectors().setRecorder([this](const MotionDrawContext& ctx) {
+        if (wmoRenderer) wmoRenderer->recordMotion(ctx);
+        if (m2Renderer) m2Renderer->recordMotion(ctx);
+        if (characterRenderer) characterRenderer->recordMotion(ctx);
+        if (waterRenderer) waterRenderer->recordReactive(ctx);
+    });
 
     // Not fatal: without them the picture is only missing its glow.
     screenEffects_ = std::make_unique<ScreenEffects>();
@@ -2075,6 +2084,15 @@ void Renderer::endFrame() {
     // caller: the UI is drawn in the overlay pass, which this function opens
     // itself once whichever pass is current has been closed.
     bool postProcessed = false;
+    if (postProcessPipeline_ && postProcessPipeline_->motionVectorsActive()) {
+        MotionVectorPass& motion = postProcessPipeline_->motionVectors();
+        motion.setPerFrameSet(perFrameDescSets[vkCtx->getCurrentFrame()]);
+        // A loading screen's frames break the history as a teleport does.
+        const auto* loader = core::Application::getInstance().getWorldLoader();
+        if ((loader && loader->isWorldEntryUnderway()) || core::Application::getInstance().loadingScreenUp()) {
+            motion.requestReset();
+        }
+    }
     if (postProcessPipeline_) {
         // True when it closed the scene pass and opened its own output pass,
         // which is when there is something of its own to mark - and a pass
@@ -2175,6 +2193,13 @@ void Renderer::endFrame() {
         // (and the minimap drawn here) - VolumetricLight::composite.
         if (volumetricLight_ && volumetricLight_->debugViewDrawn(vkCtx->getCurrentFrame())) {
             volumetricLight_->composite(currentCmd, vkCtx->getCurrentFrame());
+        }
+        // The motion vectors or the reactive mask in place of the picture, to
+        // be checked by eye (WOWEE_MOTION_DEBUG): after the eye's exposure,
+        // so the colours are the vectors' own.
+        if (postProcessPipeline_ && postProcessPipeline_->motionVectorsActive() &&
+            MotionVectorPass::debugMode() > 0) {
+            postProcessPipeline_->motionVectors().drawDebug(currentCmd, vkCtx->getOverlayRenderPass(), ext);
         }
 
         // After the water's capture of the finished frame, or the traced
@@ -4460,6 +4485,12 @@ void Renderer::setFSR2Enabled(bool enabled) {
         }
     }
     auto req = postProcessPipeline_->setFSR2Enabled(enabled, camera.get());
+    // Off: what the motion vectors kept of the frames goes with it.
+    if (!enabled) {
+        if (m2Renderer) m2Renderer->forgetMotion();
+        if (characterRenderer) characterRenderer->forgetMotion();
+        if (wmoRenderer) wmoRenderer->forgetMotion();
+    }
     if (req.requested) {
         pendingMsaaSamples_ = req.samples;
         msaaChangePending_ = true;

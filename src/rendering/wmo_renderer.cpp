@@ -406,6 +406,7 @@ void WMORenderer::shutdown() {
     VmaAllocator allocator = vkCtx_->getAllocator();
 
     ::wowee::rendering::deviceWaitIdle(device);
+    releaseMotion();
 
     // Free all GPU resources for loaded models
     for (auto& [id, model] : loadedModels) {
@@ -1965,6 +1966,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
 
     // Resize drawLists to match (reuses previous capacity)
     drawLists_.resize(visibleInstances_.size());
+    ++renderSerial_;
 
     // Sequential culling (parallel dispatch overhead > savings for typical instance counts)
     for (size_t j = 0; j < visibleInstances_.size(); ++j) {

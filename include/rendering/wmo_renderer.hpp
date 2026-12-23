@@ -13,6 +13,7 @@
 #include "rendering/vk_shader.hpp"
 #include "rendering/spatial_grid.hpp"
 #include "rendering/shadow_params.hpp"
+#include "rendering/motion_vectors.hpp"
 
 #include "pipeline/blp_loader.hpp"
 #include "pipeline/grass_clearing.hpp"
@@ -295,6 +296,15 @@ public:
     /// for renderBlended, which draws them after its trace.
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
                 const glm::vec3* viewerPos = nullptr, bool gbuffer = false);
+    /// The buildings' part of the motion pass (MotionVectorPass), only while
+    /// a temporal upscaler is on: a building drawn this frame that moved
+    /// since the previous frame - a ship, a zeppelin, a lift - again with both
+    /// frames' transform. Main thread, after the scene is recorded.
+    void recordMotion(const MotionDrawContext& ctx);
+    /// What recordMotion keeps, dropped at shutdown.
+    void releaseMotion();
+    /// What it remembers of the frames, dropped while no upscaler wants it.
+    void forgetMotion();
     /// The ground under the camera, where there is some (no hole), for
     /// whether the camera is in a room or on the ground over one.
     void setCameraGround(std::optional<float> z) { cameraGround_ = z; }
@@ -1473,6 +1483,19 @@ private:
             entries[slot] = { .key = k, .resultZ = result, .normalZ = normalZ, .frameId = frame };
         }
     };
+
+    // The motion pass (wmo_renderer_motion.cpp): each instance's transform as
+    // the previous frame drew it, by instance id.
+    struct MotionTrack {
+        glm::mat4 model{1.0f};
+        uint64_t frame = 0;
+    };
+    std::unordered_map<uint32_t, MotionTrack> motionTracks_;
+    MotionObjectPipeline motionObject_;
+    /// Counts render()'s calls; the draw lists are this frame's only when it
+    /// moved since the last motion pass.
+    uint64_t renderSerial_ = 0;
+    uint64_t motionSeenSerial_ = 0;
 };
 
 } // namespace rendering

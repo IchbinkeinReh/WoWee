@@ -1,0 +1,24 @@
+// The motion pass's frame (MotionVectorPass, motion_history.hpp): set 0 of the
+// camera's vectors and of every object draw.
+//
+// Nothing here has the world's origin in it. The object matrices are taken to
+// the camera's position on the CPU, in double, and so are these.
+layout(set = 0, binding = 0) uniform MotionFrame {
+    // (ndc x, ndc y, depth, 1) of this frame's jittered picture to the
+    // previous frame's unjittered clip space, and to this frame's.
+    mat4 depthToPrevClip;
+    mat4 depthToCurrClip;
+    // Camera-relative to clip: this frame jittered (what the scene was drawn
+    // with), this frame unjittered, the previous frame unjittered.
+    mat4 jitteredViewProj;
+    mat4 currViewProj;
+    mat4 prevViewProj;
+    vec4 renderSize;  // w, h, 1/w, 1/h
+    vec4 params;      // x: how near, relative, an object's depth must be to the scene's
+} motion;
+layout(set = 0, binding = 1) uniform sampler2D sceneDepth;
+
+// From this frame's position to the previous frame's, in UV, y down.
+vec2 motionOf(vec4 currClip, vec4 prevClip) {
+    return 0.5 * (prevClip.xy / prevClip.w - currClip.xy / currClip.w);
+}

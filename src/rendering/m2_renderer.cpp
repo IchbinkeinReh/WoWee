@@ -115,6 +115,19 @@ M2Renderer::~M2Renderer() {
     shutdown();
 }
 
+std::vector<VkVertexInputAttributeDescription> M2Renderer::particleVertexAttributes() {
+    return {
+        {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},                    // position
+        {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 3 * sizeof(float)}, // color
+        {.location = 2, .binding = 0, .format = VK_FORMAT_R32_SFLOAT, .offset = 7 * sizeof(float)},          // size
+        {.location = 3, .binding = 0, .format = VK_FORMAT_R32_SFLOAT, .offset = 8 * sizeof(float)},          // tile
+        {.location = 4, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 9 * sizeof(float)},       // turn: sin, cos
+        {.location = 5, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 11 * sizeof(float)},   // flat: X axis
+        {.location = 6, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 14 * sizeof(float)},   // flat: Y axis
+        {.location = 7, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 17 * sizeof(float)}, // streak, is it
+    };
+}
+
 /// The nine main-pass pipelines, built once at startup and again after a
 /// device loss.
 ///
@@ -306,16 +319,7 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
         // sprite - which a driver clamps in size and draws as a square.
         pBind.inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
 
-        std::vector<VkVertexInputAttributeDescription> pAttrs = {
-            {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},                    // position
-            {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 3 * sizeof(float)}, // color
-            {.location = 2, .binding = 0, .format = VK_FORMAT_R32_SFLOAT, .offset = 7 * sizeof(float)},          // size
-            {.location = 3, .binding = 0, .format = VK_FORMAT_R32_SFLOAT, .offset = 8 * sizeof(float)},          // tile
-            {.location = 4, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 9 * sizeof(float)},       // turn: sin, cos
-            {.location = 5, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 11 * sizeof(float)},   // flat: X axis
-            {.location = 6, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 14 * sizeof(float)},   // flat: Y axis
-            {.location = 7, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 17 * sizeof(float)}, // streak, is it
-        };
+        const std::vector<VkVertexInputAttributeDescription> pAttrs = particleVertexAttributes();
 
         auto buildParticlePipeline = [&](VkPipelineColorBlendAttachmentState blend) -> VkPipeline {
             return PipelineBuilder()
@@ -828,6 +832,7 @@ void M2Renderer::shutdown() {
     ::wowee::rendering::deviceWaitIdle(vkCtx_->getDevice());
     VkDevice device = vkCtx_->getDevice();
     VmaAllocator alloc = vkCtx_->getAllocator();
+    releaseMotion();
 
     // Delete model GPU resources
     for (auto& [id, model] : models) {

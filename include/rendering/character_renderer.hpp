@@ -13,6 +13,7 @@
 #include "rendering/m2_track_sampler.hpp"
 #include "rendering/m2_vertex_lights.hpp"
 #include "rendering/rt_see_through.hpp"
+#include "rendering/motion_vectors.hpp"
 #include "rendering/vehicle_seat.hpp"
 #include "rendering/animation/animation_data.hpp"
 #include "rendering/animation/upper_body.hpp"
@@ -261,6 +262,16 @@ public:
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
                 Phase phase = Phase::All, uint32_t onlyInstance = 0, bool gbuffer = false,
                 uint32_t part = 0, uint32_t parts = 1);
+
+    /// The units' part of the motion pass (MotionVectorPass), only while a
+    /// temporal upscaler is on: every unit drawn opaque this frame whose
+    /// transform or pose changed since the previous frame, again with both.
+    /// Main thread, after the scene is recorded.
+    void recordMotion(const MotionDrawContext& ctx);
+    /// What recordMotion keeps, dropped at shutdown.
+    void releaseMotion();
+    /// What it remembers of the frames, dropped while no upscaler wants it.
+    void forgetMotion();
 
     /// An instance with blended batches, and its squared distance from the camera.
     struct BlendedDraw {
@@ -1458,6 +1469,16 @@ private:
     void rtDropInstances(RtCharacter& rc);
     void rtForget(RtCharacter& rc);
     const std::vector<glm::mat4>& rtStandPose(M2ModelGPU& gm);
+
+    // The motion pass (character_renderer_motion.cpp).
+    struct MotionTrack {
+        glm::mat4 model{1.0f};
+        uint64_t frame = 0;
+        std::vector<glm::mat4> bones;
+    };
+    std::unordered_map<uint32_t, MotionTrack> motionTracks_;
+    MotionUploadRing motionRing_;
+    MotionObjectPipeline motionObject_;
 };
 
 } // namespace rendering

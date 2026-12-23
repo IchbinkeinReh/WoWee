@@ -79,6 +79,10 @@ public:
     PipelineBuilder& setColorBlendAttachment(
         VkPipelineColorBlendAttachmentState blendState);
 
+    /// One blend for each colour attachment of a pass with several.
+    PipelineBuilder& setColorBlendAttachments(
+        const std::vector<VkPipelineColorBlendAttachmentState>& blendStates);
+
     // No color attachment (depth-only pass)
     PipelineBuilder& setNoColorAttachment();
 

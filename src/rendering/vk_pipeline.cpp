@@ -108,6 +108,13 @@ PipelineBuilder& PipelineBuilder::setColorBlendAttachment(
     return *this;
 }
 
+PipelineBuilder& PipelineBuilder::setColorBlendAttachments(
+    const std::vector<VkPipelineColorBlendAttachmentState>& blendStates)
+{
+    colorBlendAttachments_ = blendStates;
+    return *this;
+}
+
 PipelineBuilder& PipelineBuilder::setSampleShading(bool enable) {
     sampleShading_ = enable;
     return *this;

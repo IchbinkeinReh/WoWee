@@ -2637,6 +2637,14 @@ wowee_add_test(test_camera
             ${CMAKE_SOURCE_DIR}/src/rendering/camera.cpp
             ${TEST_COMMON_SOURCES})
 
+# ── test_motion_history ──────────────────────────────────────
+# The temporal upscaler's motion vectors: the jitter against Camera::setJitter,
+# the matrices the vectors are made with, and when the history starts over.
+wowee_add_test(test_motion_history
+    SOURCES test_motion_history.cpp
+            ${CMAKE_SOURCE_DIR}/src/rendering/camera.cpp
+            ${TEST_COMMON_SOURCES})
+
 # ── test_install_probe ───────────────────────────────────────
 # Which folder the archives are in, given whatever somebody pointed at. Links
 # the probe alone: it is deliberately free of the extractor and the MPQ

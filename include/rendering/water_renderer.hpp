@@ -1,6 +1,7 @@
 #pragma once
 
 #include <vector>
+#include "rendering/motion_vectors.hpp"
 #include "rendering/collision_facets.hpp"
 #include "rendering/wave_spectrum.hpp"
 #include "rendering/wave_surface.hpp"
@@ -255,6 +256,10 @@ public:
     }
 
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera, float time, bool use1x = false, uint32_t frameIndex = 0);
+    /// The liquids' share of the reactive mask in the motion pass
+    /// (MotionVectorPass), only while a temporal upscaler is on.
+    void recordReactive(const MotionDrawContext& ctx);
+    void releaseReactive();
     void captureSceneHistory(VkCommandBuffer cmd,
                              VkImage srcColorImage,
                              VkImage srcDepthImage,
@@ -688,6 +693,12 @@ private:
     bool renderingEnabled = true;
     bool refractionEnabled = false;
     VkExtent2D renderExtent_{.width = 0, .height = 0};
+
+    // The reactive mask (water_renderer_motion.cpp): one pipeline for the
+    // client's liquid mesh, one for the traced water's.
+    VkRenderPass reactivePass_ = VK_NULL_HANDLE;
+    VkPipeline reactiveClientPipeline_ = VK_NULL_HANDLE;
+    VkPipeline reactiveTracedPipeline_ = VK_NULL_HANDLE;
 };
 
 } // namespace rendering

@@ -50,6 +50,7 @@ void PostProcessPipeline::shutdown() {
     destroyFSRResources();
     destroyFSR2Resources();
     destroyFXAAResources();
+    motion_.shutdown();
     vkCtx_ = nullptr;
 }
 
@@ -121,7 +122,20 @@ void PostProcessPipeline::applyJitter(Camera* camera) {
     if (!fsr2_.enabled || !fsr2_.sceneFramebuffer || !camera) return;
 
     if (!fsr2_.useAmdBackend) {
-        camera->setJitter(0.0f, 0.0f);
+        // No upscaler here reads a jittered picture yet. The motion vectors'
+        // debug view may ask for the jitter (WOWEE_MOTION_DEBUG_JITTER=1), to
+        // check that a still scene's vectors stay at zero under it.
+        static const bool debugJitter = std::getenv("WOWEE_MOTION_DEBUG_JITTER") != nullptr;
+        if (debugJitter && MotionVectorPass::debugMode() > 0) {
+            const uint32_t phases = motion_history::jitterPhaseCount(
+                fsr2_.internalWidth, vkCtx_->getSwapchainExtent().width);
+            const glm::vec2 px = motion_history::jitterPixels(frameNumber_, phases);
+            const glm::vec2 off =
+                motion_history::jitterProjectionOffset(px, fsr2_.internalWidth, fsr2_.internalHeight);
+            camera->setJitter(off.x, off.y);
+        } else {
+            camera->setJitter(0.0f, 0.0f);
+        }
     } else {
 #if WOWEE_HAS_AMD_FSR2
         // AMD-recommended jitter sequence in pixel space, converted to NDC projection offset.
@@ -220,11 +234,26 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
     lastDeltaTime_ = deltaTime;
     sceneDepthLayout_ = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     bool inlineMode = false;
+    ++frameNumber_;
 
     if (fsr2_.enabled && fsr2_.sceneFramebuffer) {
         // End the off-screen scene render pass
         vkCmdEndRenderPass(currentCmd_);
         vkCtx_->gpuMark(currentCmd_, "scene pass end (store / resolve)");
+
+        // The depth the passes read, read-only from here: the motion vectors
+        // sample it, the upscaler reads it.
+        transitionImageLayout(currentCmd_, fsr2ReadDepth().image,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+        sceneDepthLayout_ = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        if (motion_.ready() && camera_) {
+            motion_.record(currentCmd_, *camera_, frameNumber_);
+            vkCtx_->gpuMark(currentCmd_, "motion vectors");
+        }
 
         if (fsr2_.useAmdBackend) {
             // Compute passes: motion vectors -> temporal accumulation
@@ -335,7 +364,6 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
             // Draw RCAS sharpening from accumulated history buffer
             renderFSR2Sharpen();
         }
-
         // Maintain frame bookkeeping
         fsr2_.prevViewProjection = camera_->getViewProjectionMatrix();
         fsr2_.prevJitter = camera_->getJitter();
@@ -525,6 +553,7 @@ MsaaChangeRequest PostProcessPipeline::setFSR2Enabled(bool enabled, Camera* came
         fsr2_.scaleFactor = fsr_.scaleFactor;
         fsr2_.sharpness = fsr_.sharpness;
         fsr2_.needsHistoryReset = true;
+        motion_.requestReset();
     } else {
         fsr2_.needsRecreate = true;
         if (camera) camera->clearJitter();
@@ -1345,6 +1374,12 @@ bool PostProcessPipeline::initFSR2Resources() {
         // Descriptors updated dynamically each frame to point at the correct history buffer
     }
 
+    // The motion vectors at the render size, over the depth the passes read.
+    if (!motion_.initialize(vkCtx_) ||
+        !motion_.createTargets(fsr2_.internalWidth, fsr2_.internalHeight, fsr2ReadDepth().imageView)) {
+        LOG_WARNING("Motion vectors: not available; the upscaler runs without them");
+    }
+
     fsr2_.needsHistoryReset = true;
     fsr2_.frameIndex = 0;
     LOG_INFO("FSR2: initialized successfully");
@@ -1360,6 +1395,7 @@ void PostProcessPipeline::destroyFSR2Resources() {
     VkDevice device = vkCtx_->getDevice();
     VmaAllocator alloc = vkCtx_->getAllocator();
     ::wowee::rendering::deviceWaitIdle(device);
+    motion_.destroyTargets();
 
 #if WOWEE_HAS_AMD_FSR2
     if (fsr2_.useAmdBackend) {
@@ -1418,14 +1454,7 @@ void PostProcessPipeline::destroyFSR2Resources() {
 void PostProcessPipeline::dispatchMotionVectors() {
     if (!fsr2_.motionVecPipeline || currentCmd_ == VK_NULL_HANDLE) return;
 
-    // Transition the depth the passes read: DEPTH_STENCIL_ATTACHMENT → DEPTH_STENCIL_READ_ONLY
-    transitionImageLayout(currentCmd_, fsr2ReadDepth().image,
-        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    sceneDepthLayout_ = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-
+    // The depth is read-only already (executePostProcessing).
     // Transition motion vectors: UNDEFINED → GENERAL
     transitionImageLayout(currentCmd_, fsr2_.motionVectors.image,
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,

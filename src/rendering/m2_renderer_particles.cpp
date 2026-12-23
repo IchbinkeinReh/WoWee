@@ -541,6 +541,7 @@ void M2Renderer::gatherRibbonLights() {
 
 void M2Renderer::prepareM2Particles() {
     particlesPrepared_ = true;
+    particleRunsStep_ = boneStepCount_;
     // This frame's view, taken here before anything returns, so a view set
     // once is never used another frame (renderOpaque sets it each frame).
     const bool cullParticles = particleViewValid_;

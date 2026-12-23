@@ -378,6 +378,10 @@ struct CharVertexGPU {
     glm::vec4 tangent;       // 16 bytes, offset 40 (xyz=dir, w=handedness)
     glm::vec2 texCoords2;    // 8 bytes,  offset 56: the second UV set
 };  // 64 bytes total
+// character_renderer_motion.cpp reads the position and the bones at these.
+static_assert(sizeof(CharVertexGPU) == 64 && offsetof(CharVertexGPU, boneWeights) == 12 &&
+                  offsetof(CharVertexGPU, boneIndices) == 16,
+              "character_renderer_motion.cpp's vertex layout");
 
 CharacterRenderer::CharacterRenderer() {
 }
@@ -747,6 +751,7 @@ void CharacterRenderer::shutdown() {
     ::wowee::rendering::deviceWaitIdle(vkCtx_->getDevice());
     VkDevice device = vkCtx_->getDevice();
     VmaAllocator alloc = vkCtx_->getAllocator();
+    releaseMotion();
 
     // Clean up GPU resources for models
     for (auto& pair : models) {

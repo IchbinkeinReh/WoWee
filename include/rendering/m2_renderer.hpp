@@ -21,6 +21,7 @@
 #include "rendering/rt_glow_pulse.hpp"
 #include "rendering/m2_vertex_lights.hpp"
 #include "rendering/rt_particle_lights.hpp"
+#include "rendering/motion_vectors.hpp"
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 #include <glm/glm.hpp>
@@ -811,6 +812,16 @@ public:
 
     /// The client's ribbons, each emitter's strip oldest edge first.
     void renderClientRibbons(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
+    /// The doodads' part of the motion pass (MotionVectorPass), only while a
+    /// temporal upscaler is on: every opaque instance drawn this frame that
+    /// moved or was posed anew since the previous frame, again with both
+    /// frames' transform and bones; then the particles' share of the
+    /// reactive mask. Main thread, after the scene is recorded.
+    void recordMotion(const MotionDrawContext& ctx);
+    /// What recordMotion keeps, dropped at shutdown.
+    void releaseMotion();
+    /// What it remembers of the frames, dropped while no upscaler wants it.
+    void forgetMotion();
 
     /// A strip built outside the M2s and drawn with the ribbons' state: a
     /// spell's chain effects and weapon swing trails.
@@ -2093,6 +2104,32 @@ private:
     void seedUnanimatedSequence(const M2ModelGPU& model, M2Instance& instance);
     /// The sequence a model plays of itself put on an instance, at a place of its own in it.
     void seedIdleSequence(const M2ModelGPU& model, M2Instance& instance);
+
+    // The motion pass (m2_renderer_motion.cpp).
+    /// What the previous frame drew an instance with, by instance id: its
+    /// transform, and its bones as of the bone step they were made in.
+    struct MotionTrack {
+        glm::mat4 model{1.0f};
+        uint64_t frame = 0;
+        uint32_t bonesStep = 0;
+        std::vector<glm::mat4> bones;
+    };
+    std::unordered_map<uint32_t, MotionTrack> motionTracks_;
+    struct MotionDraw {
+        uint32_t index = 0;
+        glm::mat4 prevModel{1.0f};
+        bool prevBonesTracked = false;
+    };
+    std::vector<MotionDraw> motionDraws_;
+    MotionUploadRing motionRing_;
+    MotionObjectPipeline motionObject_;
+    VkPipeline particleReactivePipeline_ = VK_NULL_HANDLE;
+    /// boneStepCount_ when prepareM2Particles last filled the runs.
+    uint32_t particleRunsStep_ = UINT32_MAX;
+    bool buildMotionPipelines(const MotionDrawContext& ctx);
+    /// A particle's record (kParticleVertexFloats floats, read per instance)
+    /// as m2_particle.vert takes it.
+    static std::vector<VkVertexInputAttributeDescription> particleVertexAttributes();
 };
 
 } // namespace rendering

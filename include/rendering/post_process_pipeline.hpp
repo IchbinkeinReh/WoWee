@@ -9,6 +9,7 @@
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 #include "rendering/vk_utils.hpp"
+#include "rendering/motion_vectors.hpp"
 #if WOWEE_HAS_AMD_FSR2
 #include "ffx_fsr2.h"
 #include "ffx_fsr2_vk.h"
@@ -154,6 +155,12 @@ public:
     [[nodiscard]] size_t getAmdFsr3FallbackCount() const { return fsr2_.amdFsr3FallbackCount; }
 
     // Brightness (1.0 = default, <1 darkens, >1 brightens)
+    /// The motion vectors and reactive mask the temporal upscaler reads
+    /// (MotionVectorPass): made while it is on, nothing while it is off. The
+    /// renderer sets its recorder, which draws the renderers' parts.
+    [[nodiscard]] MotionVectorPass& motionVectors() { return motion_; }
+    [[nodiscard]] bool motionVectorsActive() const { return fsr2_.enabled && motion_.ready(); }
+
     void setBrightness(float b) { brightness_ = b; }
     [[nodiscard]] float getBrightness() const { return brightness_; }
 
@@ -169,6 +176,11 @@ private:
 
     // Brightness
     float brightness_ = 1.0f;
+
+    MotionVectorPass motion_;
+    /// Counts executePostProcessing's calls: a frame the motion vectors were
+    /// not made in breaks the upscaler's history.
+    uint64_t frameNumber_ = 0;
 
     [[nodiscard]] bool needsFXAAPass() const { return fxaa_.enabled; }
 

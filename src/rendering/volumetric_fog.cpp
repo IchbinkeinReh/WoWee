@@ -1,5 +1,6 @@
 #include "rendering/volumetric_fog.hpp"
 #include "rendering/volumetric_fog_math.hpp"
+#include "rendering/motion_history.hpp"
 #include "rendering/vk_context.hpp"
 #include "rendering/vk_shader.hpp"
 #include "rendering/vk_utils.hpp"
@@ -46,16 +47,7 @@ glm::uvec3 sizeForQuality(VolumetricFog::Quality q) {
     return {0, 0, 0};
 }
 
-float halton(uint32_t index, uint32_t base) {
-    float f = 1.0f;
-    float r = 0.0f;
-    while (index > 0) {
-        f /= static_cast<float>(base);
-        r += f * static_cast<float>(index % base);
-        index /= base;
-    }
-    return r;
-}
+using motion_history::halton;
 
 }  // namespace
 

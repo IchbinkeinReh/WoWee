@@ -465,6 +465,7 @@ void WaterRenderer::shutdown() {
     if (!vkCtx) return;
     VkDevice device = vkCtx->getDevice();
     ::wowee::rendering::deviceWaitIdle(device);
+    releaseReactive();
 
     // clear() defers surface destruction, and those lambdas free descriptor sets
     // from the pools destroyed just below. Drain them here, while the pools are
