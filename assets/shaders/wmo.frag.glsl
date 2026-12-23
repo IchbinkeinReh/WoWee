@@ -39,6 +39,7 @@ layout(set = 0, binding = 0) uniform PerFrame {
 };
 
 #include "rt_lighting.glsli"
+#define TEXTURE_MIP_SCALE (lightColor.w)
 #include "texture_filter.glsli"
 #include "shadow_csm.glsli"
 

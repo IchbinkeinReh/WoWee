@@ -5,6 +5,7 @@
 #include <mutex>
 #include <memory>
 #include "rendering/vk_context.hpp"
+#include "rendering/xess_runtime.hpp"
 #if defined(__ANDROID__)
 #include "core/android_gpu_driver.hpp"
 #include <SDL3/SDL_properties.h>
@@ -582,6 +583,36 @@ bool VkContext::createInstance([[maybe_unused]] SDL_Window* window) {
         builder.enable_extension(ext);
     }
 
+    // XeSS (XessRuntime) is loaded here, before the instance exists, because
+    // it names instance extensions of its own. Only those the loader lists
+    // are enabled; one missing leaves XeSS unavailable rather than failing
+    // the instance.
+    if (XessRuntime::get().load()) {
+        uint32_t xessApi = 0;
+        const auto xessExts = XessRuntime::get().requiredInstanceExtensions(xessApi);
+        uint32_t extCount = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
+        std::vector<VkExtensionProperties> available(extCount);
+        vkEnumerateInstanceExtensionProperties(nullptr, &extCount, available.data());
+        bool all = XessRuntime::get().unavailableReason().empty();
+        for (const char* ext : xessExts) {
+            const bool present = std::any_of(available.begin(), available.end(),
+                [ext](const VkExtensionProperties& p) { return std::strcmp(p.extensionName, ext) == 0; });
+            if (!present) {
+                XessRuntime::get().markUnavailable(std::string("the Vulkan driver lacks ") + ext);
+                all = false;
+            }
+        }
+        if (xessApi > VK_API_VERSION_1_3) {
+            XessRuntime::get().markUnavailable("it needs a newer Vulkan than this client asks for");
+            all = false;
+        }
+        if (all) {
+            for (const char* ext : xessExts) builder.enable_extension(ext);
+            LOG_INFO("XeSS: ", xessExts.size(), " instance extension(s) enabled for it");
+        }
+    }
+
     // Allow turning validation on in a release build via env var, so the
     // Khronos validation layer's messages (e.g. the exact VK error behind an
     // FSR3 pipeline-creation failure) get routed to our log via debugCallback.
@@ -950,6 +981,98 @@ bool VkContext::useDynamicRendering() const {
     return dynamicRenderingSupported_ && !disabled;
 }
 
+namespace {
+
+// Sets in `dst` every VkBool32 feature field that is set in `src`: the
+// fields of a Vk*Features structure are all VkBool32, after sType and pNext.
+template <typename Features>
+void orFeatureFields(Features& dst, const Features& src) {
+    constexpr std::size_t first = offsetof(Features, pNext) + sizeof(void*);
+    constexpr std::size_t count = (sizeof(Features) - first) / sizeof(VkBool32);
+    auto* d = reinterpret_cast<VkBool32*>(reinterpret_cast<char*>(&dst) + first);
+    const auto* sp = reinterpret_cast<const VkBool32*>(reinterpret_cast<const char*>(&src) + first);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (sp[i]) d[i] = VK_TRUE;
+    }
+}
+
+// Whether any field of `f` from byte `first` on, all VkBool32, is set.
+template <typename Features>
+bool anyFeatureField(const Features& f, std::size_t first) {
+    const auto* p = reinterpret_cast<const VkBool32*>(reinterpret_cast<const char*>(&f) + first);
+    for (std::size_t i = 0; i < (sizeof(Features) - first) / sizeof(VkBool32); ++i) {
+        if (p[i]) return true;
+    }
+    return false;
+}
+
+template <typename Features>
+bool anyFeatureField(const Features& f) {
+    return anyFeatureField(f, offsetof(Features, pNext) + sizeof(void*));
+}
+
+}  // namespace
+
+bool VkContext::enableXessRequirements(VkPhysicalDeviceVulkan11Features& v11,
+                                       VkPhysicalDeviceVulkan12Features& v12) {
+    XessRuntime& xess = XessRuntime::get();
+    if (!xess.loaded() || !xess.unavailableReason().empty()) return false;
+    const std::vector<const char*> exts = xess.requiredDeviceExtensions(instance, physicalDevice);
+    if (!xess.unavailableReason().empty()) return false;
+    for (const char* ext : exts) {
+        if (!vkbPhysicalDevice_.is_extension_present(ext)) {
+            xess.markUnavailable(std::string("the GPU lacks ") + ext);
+            return false;
+        }
+    }
+    XessRuntime::DeviceFeatures f;
+    if (!xess.requiredDeviceFeatures(instance, physicalDevice, f)) return false;
+    if (!f.unknown.empty()) {
+        xess.markUnavailable("it asks for a device feature this client does not know (structure " +
+                             std::to_string(static_cast<int>(f.unknown.front())) + ")");
+        return false;
+    }
+    // 1.3's: this device's own structures carry dynamic rendering and
+    // synchronization2 (both on whenever 1.3 is), and a Vulkan13Features
+    // beside them would name the same features twice. The one XeSS may want
+    // besides goes in its own structure.
+    VkPhysicalDeviceVulkan13Features rest13 = f.v13;
+    rest13.dynamicRendering = VK_FALSE;
+    rest13.synchronization2 = VK_FALSE;
+    rest13.shaderIntegerDotProduct = VK_FALSE;
+    if (anyFeatureField(rest13)) {
+        xess.markUnavailable("it asks for a Vulkan 1.3 feature this client does not enable");
+        return false;
+    }
+    // Everything it asked for is known now; the device has to have it. The
+    // extensions go last, so a feature missing leaves none of them on.
+    if (anyFeatureField(f.core.features, 0) &&
+        !vkbPhysicalDevice_.enable_features_if_present(f.core.features)) {
+        xess.markUnavailable("the GPU lacks a core feature it needs");
+        return false;
+    }
+    if (f.mutableDescriptor.mutableDescriptorType) {
+        VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT m{};
+        m.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+        m.mutableDescriptorType = VK_TRUE;
+        if (!vkbPhysicalDevice_.enable_extension_features_if_present(m)) {
+            xess.markUnavailable("the GPU lacks mutableDescriptorType");
+            return false;
+        }
+    }
+    if (f.v13.shaderIntegerDotProduct) {
+        VkPhysicalDeviceShaderIntegerDotProductFeatures d{};
+        d.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+        d.shaderIntegerDotProduct = VK_TRUE;
+        vkbPhysicalDevice_.enable_extension_features_if_present(d);
+    }
+    for (const char* ext : exts) vkbPhysicalDevice_.enable_extension_if_present(ext);
+    v11 = f.v11;
+    v12 = f.v12;
+    LOG_INFO("XeSS: device created with its ", exts.size(), " extension(s) and features");
+    return true;
+}
+
 bool VkContext::createLogicalDevice() {
     // Every enable_extension_if_present has to happen before this line.
     // vkb::DeviceBuilder takes the physical device by value, so a call made
@@ -1055,6 +1178,12 @@ bool VkContext::createLogicalDevice() {
         // when the sample count is known (Renderer::createPerFrameResources).
     }
 
+    // XeSS's extensions and features, which like everything above have to be
+    // enabled before the builder takes its copy of the physical device.
+    VkPhysicalDeviceVulkan11Features xess11{};
+    VkPhysicalDeviceVulkan12Features xess12{};
+    xessDeviceReady_ = enableXessRequirements(xess11, xess12);
+
     vkb::DeviceBuilder deviceBuilder{vkbPhysicalDevice_};
 
     // Enable optional Vulkan 1.1/1.2 features for FSR2/FSR3 compute shaders.
@@ -1115,6 +1244,10 @@ bool VkContext::createLogicalDevice() {
         // Add each struct separately - vk-bootstrap owns the pNext chaining;
         // manually linking them would be overwritten when it appends the next.
         if (hardwareRayQuery_) enabled12.bufferDeviceAddress = VK_TRUE;
+        if (xessDeviceReady_) {
+            orFeatureFields(enabled11, xess11);
+            orFeatureFields(enabled12, xess12);
+        }
         deviceBuilder.add_pNext(&enabled11);
         deviceBuilder.add_pNext(&enabled12);
     }

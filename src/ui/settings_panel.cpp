@@ -31,6 +31,8 @@
 #include "core/android_gpu_driver.hpp"
 #include "core/version.hpp"
 #include "rendering/renderer.hpp"
+#include "rendering/vk_context.hpp"
+#include "rendering/xess_runtime.hpp"
 #include "rendering/lens_flare.hpp"
 #include "rendering/day_night.hpp"
 #include "rendering/post_process_pipeline.hpp"
@@ -1861,8 +1863,13 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
         if (renderer) renderer->setScreenGlowEnabled(pendingScreenGlow);
     } else if (key == "upscaler") {
         if (renderer) {
+            // XeSS runs on the FSR 2.2 path's targets, so it is picked first
+            // and that path turned on for either.
+            if (auto* post = renderer->getPostProcessPipeline()) {
+                post->setXessSelected(pendingUpscaler == kUpscalerXess);
+            }
             renderer->setFSREnabled(pendingUpscaler == kUpscalerFsr1);
-            renderer->setFSR2Enabled(pendingUpscaler == kUpscalerFsr);
+            renderer->setFSR2Enabled(pendingUpscaler == kUpscalerFsr || pendingUpscaler == kUpscalerXess);
             // Multisampling is the player's own setting and survives the
             // upscaler either way: re-asserted here so a device that had to
             // give it up while upscaling gets it back the moment upscaling is
@@ -2137,8 +2144,15 @@ double clampedToSchema(const std::string& key, double value) {
 std::string SettingsPanel::choiceUnavailableReason(const std::string& key, int choice) const {
     if (key != "upscaler") return {};
     if (choice == kUpscalerXess) {
-        return g_settingsGerman ? "XeSS ist in diesem Build noch nicht enthalten."
-                                : "XeSS is not in this build yet.";
+        // Ready only where the device was created with everything it asked
+        // for and nothing has ruled it out since (XessRuntime).
+        const rendering::VkContext* ctx = rendering::VkContext::globalInstance();
+        const std::string& ruledOut = rendering::XessRuntime::get().unavailableReason();
+        if (ctx && ctx->isXessDeviceReady() && ruledOut.empty()) return {};
+        const std::string why = !ruledOut.empty() ? ruledOut
+                              : ctx ? std::string("the GPU did not take it")
+                                    : std::string("no Vulkan device yet");
+        return (g_settingsGerman ? "XeSS nicht verfügbar: " : "XeSS unavailable: ") + why;
     }
     return {};
 }

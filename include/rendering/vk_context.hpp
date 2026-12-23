@@ -443,6 +443,10 @@ public:
     /// render pass. Decided at device selection; the view above exists only
     /// while MSAA is on, so this is the question to ask before turning it on.
     [[nodiscard]] bool isDepthResolveSupported() const { return depthResolveSupported_; }
+    /// Whether the device was created with everything XeSS asked for
+    /// (XessRuntime). False on a build or machine without it; the reason is
+    /// XessRuntime::get().unavailableReason().
+    [[nodiscard]] bool isXessDeviceReady() const { return xessDeviceReady_; }
     [[nodiscard]] VkImageView getDepthImageView() const { return depthImageView; }
     /// The multisampled colour the swapchain's scene pass draws into under MSAA.
     [[nodiscard]] VkImageView getMsaaColorImageView() const { return msaaColorView_; }
@@ -554,6 +558,10 @@ private:
     bool selectPhysicalDevice();
     void reportUnsuitableDevices() const;
     bool createLogicalDevice();
+    /// Enables the device extensions and core/extension features XeSS asks
+    /// for, all of them or none (XessRuntime says why); the 1.1/1.2 fields
+    /// it wants are left in `v11`/`v12` to be merged into the device's own.
+    bool enableXessRequirements(VkPhysicalDeviceVulkan11Features& v11, VkPhysicalDeviceVulkan12Features& v12);
     bool createAllocator();
     /// The host-write pool on a small device-local host-visible heap (the BAR
     /// window), when the GPU has one (vk_utils.hpp HostWritePool).
@@ -670,6 +678,7 @@ private:
     /// back to a legacy vkCmdPipelineBarrier when this is false.
     bool synchronization2Supported_ = false;
     bool dynamicRenderingSupported_ = false;
+    bool xessDeviceReady_ = false;
     /// Whether it came from core 1.3 rather than the extension. Decides which
     PFN_vkCmdPipelineBarrier2KHR cmdPipelineBarrier2_ = nullptr;
 

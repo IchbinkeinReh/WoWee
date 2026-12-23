@@ -46,9 +46,21 @@ vec4 textureBSpline(sampler2D tex, vec2 uv, vec2 texSize) {
     return g0.y * (g0.x * t00 + g1.x * t10) + g1.y * (g0.x * t01 + g1.x * t11);
 }
 
+// The texture mip bias a temporal upscaler wants (XeSS: log2 of render over
+// display size), as a scale on the screen derivatives: the picture is
+// filtered for the display's pixels rather than the render's. An including
+// shader defines TEXTURE_MIP_SCALE from its per-frame data (lightColor.w,
+// written by the renderer; anything not above 0 is no bias).
+#ifndef TEXTURE_MIP_SCALE
+#define TEXTURE_MIP_SCALE 1.0
+#endif
+
 // textureGrad, with the cubic filter blended in where the texture is
 // magnified. dx and dy are the uv's screen derivatives.
 vec4 textureFilteredGrad(sampler2D tex, vec2 uv, vec2 dx, vec2 dy, int mode) {
+    const float mipScale = TEXTURE_MIP_SCALE > 0.0 ? TEXTURE_MIP_SCALE : 1.0;
+    dx *= mipScale;
+    dy *= mipScale;
     const vec4 base = textureGrad(tex, uv, dx, dy);
     if (mode <= 0) return base;
     const vec2 texSize = vec2(textureSize(tex, 0));

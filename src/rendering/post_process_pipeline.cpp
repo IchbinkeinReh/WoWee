@@ -2,6 +2,7 @@
 // Extracted from Renderer to isolate post-processing concerns.
 
 #include "rendering/post_process_pipeline.hpp"
+#include "rendering/xess_runtime.hpp"
 #include "rendering/vk_context.hpp"
 #include "rendering/vk_shader.hpp"
 #include "rendering/vk_pipeline.hpp"
@@ -35,7 +36,7 @@ PostProcessPipeline::TargetBytes PostProcessPipeline::targetBytes() const {
                sizeOf(fxaa_.sceneDepthResolve);
     out.fsr2 = sizeOf(fsr2_.sceneColor) + sizeOf(fsr2_.sceneDepth) + sizeOf(fsr2_.sceneMsaaColor) +
                sizeOf(fsr2_.sceneDepthResolve) + sizeOf(fsr2_.motionVectors) + sizeOf(fsr2_.history[0]) +
-               sizeOf(fsr2_.history[1]) + sizeOf(fsr2_.framegenOutput);
+               sizeOf(fsr2_.history[1]) + sizeOf(fsr2_.framegenOutput) + sizeOf(xess_.output());
 #if WOWEE_HAS_AMD_FSR2
     out.fsr2Scratch = fsr2_.amdScratchBuffer ? fsr2_.amdScratchBufferSize : 0;
 #endif
@@ -126,15 +127,17 @@ void PostProcessPipeline::applyJitter(Camera* camera) {
         // debug view may ask for the jitter (WOWEE_MOTION_DEBUG_JITTER=1), to
         // check that a still scene's vectors stay at zero under it.
         static const bool debugJitter = std::getenv("WOWEE_MOTION_DEBUG_JITTER") != nullptr;
-        if (debugJitter && MotionVectorPass::debugMode() > 0) {
+        if (xess_.ready() || (debugJitter && MotionVectorPass::debugMode() > 0)) {
             const uint32_t phases = motion_history::jitterPhaseCount(
                 fsr2_.internalWidth, vkCtx_->getSwapchainExtent().width);
             const glm::vec2 px = motion_history::jitterPixels(frameNumber_, phases);
             const glm::vec2 off =
                 motion_history::jitterProjectionOffset(px, fsr2_.internalWidth, fsr2_.internalHeight);
             camera->setJitter(off.x, off.y);
+            xessJitter_ = px;
         } else {
             camera->setJitter(0.0f, 0.0f);
+            xessJitter_ = glm::vec2(0.0f);
         }
     } else {
 #if WOWEE_HAS_AMD_FSR2
@@ -281,6 +284,17 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
             }
+        } else if (xess_.ready()) {
+            XessUpscaler::Inputs in;
+            in.color = &fsr2_.sceneColor;
+            in.depthImage = fsr2ReadDepth().image;
+            in.depthView = fsr2ReadDepth().imageView;
+            in.depthFormat = fsr2ReadDepth().format;
+            in.motion = &motion_.motion();
+            in.reactive = &motion_.reactive();
+            xess_.record(currentCmd_, in, xessJitter_, motion_.historyCut() || fsr2_.needsHistoryReset);
+            fsr2_.needsHistoryReset = false;
+            vkCtx_->gpuMark(currentCmd_, "XeSS upscale (compute)");
         } else {
             transitionImageLayout(currentCmd_, fsr2_.sceneColor.image,
                 VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -559,6 +573,23 @@ MsaaChangeRequest PostProcessPipeline::setFSR2Enabled(bool enabled, Camera* came
         if (camera) camera->clearJitter();
     }
     return req;
+}
+
+void PostProcessPipeline::setXessSelected(bool xess) {
+    if (xessSelected_ == xess) return;
+    xessSelected_ = xess;
+    if (fsr2_.enabled && fsr2_.sceneFramebuffer) {
+        fsr2_.needsRecreate = true;
+        fsr2_.needsHistoryReset = true;
+    }
+    motion_.requestReset();
+}
+
+float PostProcessPipeline::textureMipScale() const {
+    if (!isXessActive() || !vkCtx_) return 1.0f;
+    const VkExtent2D out = vkCtx_->getSwapchainExtent();
+    if (out.width == 0 || fsr2_.internalWidth >= out.width) return 1.0f;
+    return static_cast<float>(fsr2_.internalWidth) / static_cast<float>(out.width);
 }
 
 void PostProcessPipeline::setFSR2DebugTuning(float jitterSign, float motionVecScaleX, float motionVecScaleY) {
@@ -904,6 +935,7 @@ bool PostProcessPipeline::initFSR2Resources() {
     fsr2_.internalHeight = static_cast<uint32_t>(swapExtent.height * fsr2_.scaleFactor);
     fsr2_.internalWidth = (fsr2_.internalWidth + 1) & ~1u;
     fsr2_.internalHeight = (fsr2_.internalHeight + 1) & ~1u;
+    if (xessSelected_ && !startXess(swapExtent)) return false;
 
     LOG_INFO("FSR2: initializing at ", fsr2_.internalWidth, "x", fsr2_.internalHeight,
              " -> ", swapExtent.width, "x", swapExtent.height,
@@ -1379,11 +1411,33 @@ bool PostProcessPipeline::initFSR2Resources() {
         !motion_.createTargets(fsr2_.internalWidth, fsr2_.internalHeight, fsr2ReadDepth().imageView)) {
         LOG_WARNING("Motion vectors: not available; the upscaler runs without them");
     }
+    if (xessSelected_ && !finishXess()) return false;
 
     fsr2_.needsHistoryReset = true;
     fsr2_.frameIndex = 0;
     LOG_INFO("FSR2: initialized successfully");
     return true;
+}
+
+bool PostProcessPipeline::startXess(VkExtent2D output) {
+    // XeSS names the render size for its quality step itself.
+    if (xess_.createContext(vkCtx_, output.width, output.height, fsr2_.scaleFactor,
+                            fsr2_.internalWidth, fsr2_.internalHeight)) {
+        return true;
+    }
+    LOG_ERROR("XeSS: ", xess_.lastError());
+    XessRuntime::get().markUnavailable(xess_.lastError());
+    return false;
+}
+
+bool PostProcessPipeline::finishXess() {
+    if (motion_.ready() && xess_.initialize(fsr2_.sceneColor.format)) return true;
+    // Ruled out for the session: the setting greys it with this reason.
+    const std::string why = motion_.ready() ? xess_.lastError() : "no motion vectors";
+    LOG_ERROR("XeSS: ", why);
+    XessRuntime::get().markUnavailable(why);
+    destroyFSR2Resources();
+    return false;
 }
 
 void PostProcessPipeline::destroyFSR2Resources() {
@@ -1395,6 +1449,7 @@ void PostProcessPipeline::destroyFSR2Resources() {
     VkDevice device = vkCtx_->getDevice();
     VmaAllocator alloc = vkCtx_->getAllocator();
     ::wowee::rendering::deviceWaitIdle(device);
+    xess_.destroy();
     motion_.destroyTargets();
 
 #if WOWEE_HAS_AMD_FSR2
@@ -1686,6 +1741,8 @@ void PostProcessPipeline::renderFSR2Sharpen() {
         imgInfo.imageView = (fsr2_.amdFsr3FramegenEnabled && fsr2_.amdFsr3FramegenRuntimeActive && fsr2_.framegenOutput.imageView)
             ? fsr2_.framegenOutput.imageView
             : fsr2_.history[outputIdx].imageView;
+    } else if (xess_.ready()) {
+        imgInfo.imageView = xess_.output().imageView;
     } else {
         imgInfo.imageView = fsr2_.sceneColor.imageView;
     }
@@ -1703,7 +1760,9 @@ void PostProcessPipeline::renderFSR2Sharpen() {
     vkCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
         fsr2_.sharpenPipelineLayout, 0, 1, &descSet, 0, nullptr);
 
-    glm::vec4 params(1.0f / ext.width, 1.0f / ext.height, fsr2_.sharpness, 0.0f);
+    // XeSS's output is shown as it comes: it has no sharpening to tune, and
+    // the option is not offered with it.
+    glm::vec4 params(1.0f / ext.width, 1.0f / ext.height, xess_.ready() ? 0.0f : fsr2_.sharpness, 0.0f);
     vkCmdPushConstants(currentCmd_, fsr2_.sharpenPipelineLayout,
         VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(glm::vec4), &params);
 

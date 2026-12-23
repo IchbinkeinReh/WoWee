@@ -10,6 +10,7 @@
 #include <vk_mem_alloc.h>
 #include "rendering/vk_utils.hpp"
 #include "rendering/motion_vectors.hpp"
+#include "rendering/xess_upscaler.hpp"
 #if WOWEE_HAS_AMD_FSR2
 #include "ffx_fsr2.h"
 #include "ffx_fsr2_vk.h"
@@ -129,6 +130,16 @@ public:
     MsaaChangeRequest setFSR2Enabled(bool enabled, Camera* camera);
     [[nodiscard]] bool isFSR2Enabled() const { return fsr2_.enabled; }
     void setFSR2DebugTuning(float jitterSign, float motionVecScaleX, float motionVecScaleY);
+    /// Which temporal upscaler the FSR 2.2 path's targets feed: its own
+    /// (false) or XeSS (true). Takes effect at the next frame; a failure to
+    /// start XeSS turns the path off and says why in the log.
+    void setXessSelected(bool xess);
+    [[nodiscard]] bool isXessSelected() const { return xessSelected_; }
+    [[nodiscard]] bool isXessActive() const { return fsr2_.enabled && xess_.ready(); }
+    /// The texture mip bias the scene's shaders apply, as a scale on their
+    /// screen derivatives (2^bias): render / display width while a temporal
+    /// upscaler fills in the detail between, 1 otherwise.
+    [[nodiscard]] float textureMipScale() const;
 
     // FSR3 Framegen
     void setAmdFsr3FramegenEnabled(bool enabled);
@@ -329,6 +340,9 @@ private:
         glm::mat4 lastStableVP = glm::mat4(1.0f);
     };
     FSR2State fsr2_;
+    XessUpscaler xess_;
+    bool xessSelected_ = false;
+    glm::vec2 xessJitter_{0.0f};
     bool initFSR2Resources();
     /// The single-sampled depth the upscaler's passes read: the resolve while
     /// MSAA is on, the scene depth itself otherwise.
@@ -336,6 +350,12 @@ private:
         return fsr2_.sceneDepthResolve.image != VK_NULL_HANDLE ? fsr2_.sceneDepthResolve : fsr2_.sceneDepth;
     }
     void destroyFSR2Resources();
+    /// XeSS's context and its render size, before the targets are made; and
+    /// its pipelines and output after. False, with XeSS ruled out and the
+    /// reason given (XessRuntime), where either fails; finishXess lets the
+    /// targets go again.
+    bool startXess(VkExtent2D output);
+    bool finishXess();
     void dispatchMotionVectors();
     void dispatchAmdFsr2();
     void dispatchAmdFsr3Framegen();

@@ -628,7 +628,10 @@ void Renderer::updatePerFrameUBO() {
         // The Debug Graphics settings' sun and baked-shadow strengths, 1 by
         // default (lightingTune_).
         const float sunScale = std::max(lightingTune_.sun, 0.0f);
-        currentFrameData.lightColor = glm::vec4(lp.diffuseColor * glareDim * sunScale, 1.0f);
+        // w: the texture mip bias a temporal upscaler wants, as a scale on
+        // the derivatives (texture_filter.glsli), 1 for none.
+        currentFrameData.lightColor = glm::vec4(lp.diffuseColor * glareDim * sunScale,
+            postProcessPipeline_ ? postProcessPipeline_->textureMipScale() : 1.0f);
         // w: how much of the terrain's painted shadow (MCSH) shows, the Debug
         // Shadows "Terrain painted shadows" setting (1 as the client draws it).
         // ch8's red, the zone's shadow opacity, went here before, and no shader
@@ -4476,7 +4479,8 @@ void Renderer::setFSR2Enabled(bool enabled) {
     // The FSR2 compute shaders need shaderStorageImageWriteWithoutFormat and
     // shaderInt16. A device without them used to be refused at startup; now it
     // starts, so the setting has to refuse instead.
-    if (enabled) {
+    // XeSS, which runs on the same targets, asks for what it needs itself.
+    if (enabled && !postProcessPipeline_->isXessSelected()) {
         VkContext* ctx = VkContext::globalInstance();
         if (ctx && !ctx->areFsr2ComputeFeaturesSupported()) {
             LOG_WARNING("FSR2 needs shaderStorageImageWriteWithoutFormat and shaderInt16, "
@@ -8602,8 +8606,8 @@ std::string Renderer::qualitySummary() const {
         s.msaaSamples = static_cast<int>(vkCtx->getMsaaSamples());
     }
     if (postProcessPipeline_) {
-        s.upscaler = postProcessPipeline_->isFSR2Enabled() ? 2
-                   : postProcessPipeline_->isFSREnabled() ? 1 : 0;
+        s.upscaler = !postProcessPipeline_->isFSR2Enabled() ? (postProcessPipeline_->isFSREnabled() ? 1 : 0)
+                   : postProcessPipeline_->isXessSelected() ? 3 : 2;
         s.fxaa = postProcessPipeline_->isFXAAEnabled();
     }
     s.shadows = shadowsEnabled;

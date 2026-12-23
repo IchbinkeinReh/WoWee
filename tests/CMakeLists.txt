@@ -2654,6 +2654,14 @@ wowee_add_test(test_upscaler_setting
             ${CMAKE_SOURCE_DIR}/src/ui/settings_schema.cpp
             ${TEST_COMMON_SOURCES})
 
+# ── test_xess_runtime ────────────────────────────────────────
+# XeSS loaded at run time: unavailable with a reason where its DLL is not,
+# the DLL and licence beside the executable, the mip bias in the shaders.
+wowee_add_test(test_xess_runtime
+    SOURCES test_xess_runtime.cpp
+            ${CMAKE_SOURCE_DIR}/src/rendering/xess_runtime.cpp
+            ${TEST_COMMON_SOURCES})
+
 # ── test_install_probe ───────────────────────────────────────
 # Which folder the archives are in, given whatever somebody pointed at. Links
 # the probe alone: it is deliberately free of the extractor and the MPQ

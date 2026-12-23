@@ -188,6 +188,28 @@ else()
     endif()
 endif()
 
+# Intel XeSS Super Resolution, loaded at run time (src/rendering/xess_runtime.cpp).
+# Only its headers are compiled against; libxess.dll is found beside the
+# executable when the client starts, and a machine without it, or a GPU it does
+# not run on, leaves the "XeSS" upscaler greyed with the reason. Point
+# WOWEE_XESS_SDK_DIR at an unpacked XeSS SDK (github.com/intel/xess releases,
+# 2.x or 3.x: inc/xess/xess_vk.h, bin/libxess.dll, LICENSE.txt); nothing of it
+# is in this repository. Windows x86-64 only.
+set(WOWEE_XESS_SDK_DIR "" CACHE PATH "Unpacked Intel XeSS SDK (optional; Windows x86-64)")
+set(WOWEE_HAS_XESS_SDK OFF)
+if(WIN32 AND WOWEE_XESS_SDK_DIR AND EXISTS "${WOWEE_XESS_SDK_DIR}/inc/xess/xess_vk.h"
+        AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(WOWEE_HAS_XESS_SDK ON)
+    add_compile_definitions(WOWEE_HAS_XESS=1)
+    include_directories(SYSTEM "${WOWEE_XESS_SDK_DIR}/inc")
+    message(STATUS "XeSS: SDK at ${WOWEE_XESS_SDK_DIR} (libxess.dll loaded at run time)")
+else()
+    add_compile_definitions(WOWEE_HAS_XESS=0)
+    if(WOWEE_XESS_SDK_DIR)
+        message(WARNING "XeSS: no inc/xess/xess_vk.h under ${WOWEE_XESS_SDK_DIR}, or not a Windows x86-64 build; XeSS is left out")
+    endif()
+endif()
+
 # AMD FidelityFX SDK (FSR3 frame generation interfaces) detection under extern/FidelityFX-SDK
 set(WOWEE_AMD_FFX_SDK_KITS_DIR ${CMAKE_SOURCE_DIR}/extern/FidelityFX-SDK/Kits/FidelityFX)
 set(WOWEE_AMD_FFX_SDK_KITS_FG_HEADER ${WOWEE_AMD_FFX_SDK_KITS_DIR}/framegeneration/include/ffx_framegeneration.h)
@@ -1241,6 +1263,8 @@ set(WOWEE_SOURCES
     src/rendering/missile_motion.cpp
     src/rendering/post_process_pipeline.cpp
     src/rendering/motion_vectors.cpp
+    src/rendering/xess_runtime.cpp
+    src/rendering/xess_upscaler.cpp
     src/rendering/overlay_system.cpp
     src/rendering/animation_controller.cpp
     src/rendering/animation/animation_ids.cpp
@@ -2127,6 +2151,22 @@ if(WIN32)
     else()
         message(STATUS "  vulkan-1.dll not found - skipping copy (MSYS2 provides it via PATH)")
     endif()
+endif()
+
+# XeSS: Intel's DLL, unmodified, and its licence texts beside the executable
+# (the licence asks for them to travel with the binary). Renamed with a
+# libxess- prefix so they are not taken for this project's own.
+if(WOWEE_HAS_XESS_SDK)
+    add_custom_command(TARGET wowee POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${WOWEE_XESS_SDK_DIR}/bin/libxess.dll" "$<TARGET_FILE_DIR:wowee>/libxess.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${WOWEE_XESS_SDK_DIR}/LICENSE.txt" "$<TARGET_FILE_DIR:wowee>/libxess-LICENSE.txt"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${WOWEE_XESS_SDK_DIR}/third-party-programs.txt"
+            "$<TARGET_FILE_DIR:wowee>/libxess-third-party-programs.txt"
+        COMMENT "Copying libxess.dll and its licence beside the executable"
+    )
 endif()
 
 # Install targets
