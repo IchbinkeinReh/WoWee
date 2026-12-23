@@ -424,7 +424,7 @@ bool VolumetricLight::ensureTargets(VkExtent2D extent) {
     sourceExtent_ = extent;
     targetQuality_ = quality_;
     LOG_INFO("VolumetricLight: ", targetExtent_.width, "x", targetExtent_.height, " targets for a ",
-             extent.width, "x", extent.height, " swapchain");
+             extent.width, "x", extent.height, " scene");
     return true;
 }
 

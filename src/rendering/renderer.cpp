@@ -9312,8 +9312,12 @@ void Renderer::recordVolumetricLight() {
         in.depthGeneration = (vkCtx->swapchainGeneration() << 32) ^ ppGen;
     }
     // Every frame, the off ones included, so the composite knows there is
-    // nothing of this frame's to add.
-    volumetricLight_->record(currentCmd, frame, vkCtx->getSwapchainExtent(), in);
+    // nothing of this frame's to add. Its targets are a fraction of the size
+    // the scene is rendered at, not of the display: under an upscaler the
+    // light is marched for the render's pixels, as with upscaling off it is
+    // for the display's (the same extent then). Everything it reads and
+    // writes goes by UV, so only the cost changes with it.
+    volumetricLight_->record(currentCmd, frame, sceneRenderExtent(), in);
 }
 
 void Renderer::recordSunShafts() {
