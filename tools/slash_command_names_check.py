@@ -50,7 +50,7 @@ KNOWN_CLIENT = {
 
 DEVELOPER = {
     # this client's diagnostics
-    "gps", "loc", "coords", "whereami", "zone", "cam", "daytime", "mem", "profile", "perf",
+    "gps", "loc", "coords", "whereami", "zone", "cam", "daytime", "timewarp", "mem", "profile", "perf",
     "record", "fxcheck", "transportinfo", "transport", "unstuck", "unstuckgy",
     "unstuckhearth", "maxout",
     # the original's console command table, typed bare

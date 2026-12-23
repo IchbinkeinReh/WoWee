@@ -21,6 +21,7 @@
 #include "core/coordinates.hpp"
 #include "rendering/camera_controller.hpp"
 #include "rendering/renderer.hpp"
+#include "rendering/time_warp.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/dbc_loader.hpp"
 #include "rendering/vk_context.hpp"
@@ -352,6 +353,49 @@ public:
     [[nodiscard]] std::vector<std::string> aliases() const override { return {"daytime"}; }
     [[nodiscard]] std::string helpText() const override {
         return "Draw the light at a time of day as /gps reported it (/daytime 19:30 | off)";
+    }
+};
+
+// ---------------------------------------------------------------------------
+// /timewarp [seconds] [days] - the drawn time of day runs through that many
+// in-game days (default 1) in that many seconds of real time (default 5), at
+// an even pace from the time drawn now; then its own clock again. Only what
+// is drawn (Renderer::startTimeWarp).
+// ---------------------------------------------------------------------------
+class TimeWarpCommand : public IChatCommand {
+public:
+    ChatCommandResult execute(ChatCommandContext& ctx) override {
+        const auto say = [&](const std::string& text) {
+            ctx.gameHandler.addLocalChatMessage(chat_utils::makeSystemMessage(text));
+            LOG_INFO("/timewarp: ", text);
+        };
+        const auto args = rendering::time_warp::parse(ctx.args);
+        if (!args) {
+            say(chatText(ChatText::TimeWarpUsage));
+            return {};
+        }
+        auto* renderer = ctx.services.renderer;
+        if (!renderer) {
+            say(chatText(ChatText::TimeWarpNoRenderer));
+            return {};
+        }
+        const float from = renderer->startTimeWarp(*args);
+        const auto number = [](float v) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%g", static_cast<double>(v));
+            return std::string(buf);
+        };
+        if (args->days == 1.0f) {
+            say(chatFormat(ChatText::TimeWarpStartedOneDay, {number(args->seconds), client_gps::clockText(from)}));
+        } else {
+            say(chatFormat(ChatText::TimeWarpStarted,
+                           {number(args->days), number(args->seconds), client_gps::clockText(from)}));
+        }
+        return {};
+    }
+    [[nodiscard]] std::vector<std::string> aliases() const override { return {"timewarp"}; }
+    [[nodiscard]] std::string helpText() const override {
+        return "Run the time of day through in-game days in a few seconds (/timewarp [seconds] [days], 5 and 1)";
     }
 };
 
@@ -1035,6 +1079,7 @@ void registerSystemCommands(ChatCommandRegistry& reg) {
     reg.registerCommand(std::make_unique<GpsCommand>());
     reg.registerCommand(std::make_unique<CamCommand>());
     reg.registerCommand(std::make_unique<DaytimeCommand>());
+    reg.registerCommand(std::make_unique<TimeWarpCommand>());
     reg.registerCommand(std::make_unique<MemCommand>());
     reg.registerCommand(std::make_unique<RunCommand>());
     reg.registerCommand(std::make_unique<DumpCommand>());

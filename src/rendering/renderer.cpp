@@ -1501,6 +1501,15 @@ void Renderer::shutdown() {
     LOG_INFO("Renderer shutdown");
 }
 
+float Renderer::startTimeWarp(const time_warp::Args& args) {
+    // From the time drawn now, so the light does not jump when it starts.
+    float drawn = gameTimeOverride_ >= 0.0f ? std::fmod(gameTimeOverride_, 24.0f) : 12.0f;
+    if (lightingManager) drawn = lightingManager->getTimeOfDayHours();
+    timeWarp_ = time_warp::start(drawn, args);
+    timeWarpStart_ = std::chrono::steady_clock::now();
+    return timeWarp_->startHours;
+}
+
 void Renderer::registerPreview(CharacterPreview* preview) {
     if (!preview) return;
     auto it = std::find(activePreviews_.begin(), activePreviews_.end(), preview);
@@ -3310,6 +3319,16 @@ void Renderer::update(float deltaTime) {
         }();
         if (gameTimeOverride_ >= 0.0f) gameTime = std::fmod(gameTimeOverride_, 24.0f);
         else if (envGameTime >= 0.0f) gameTime = envGameTime;
+        // A /timewarp under way wins over both, until its real time is up.
+        if (timeWarp_) {
+            const float elapsed =
+                std::chrono::duration<float>(std::chrono::steady_clock::now() - timeWarpStart_).count();
+            if (time_warp::finished(*timeWarp_, elapsed)) {
+                timeWarp_.reset();
+            } else {
+                gameTime = time_warp::hoursAt(*timeWarp_, elapsed);
+            }
+        }
         // SMSG_WEATHER names a Weather.dbc row; the weather takes it from
         // there. Nothing falls without one: the client makes up no weather of
         // its own, and draws it indoors as out, the ground it traces against

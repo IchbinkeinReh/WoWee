@@ -214,6 +214,11 @@ wowee_add_test(test_own_chat_text
 wowee_add_test(test_client_gps
     SOURCES test_client_gps.cpp)
 
+# /timewarp: the drawn time of day run through in-game days in a few
+# seconds. Header-only.
+wowee_add_test(test_time_warp
+    SOURCES test_time_warp.cpp)
+
 # The combat log as the client keeps it: the unit flags, each
 # subevent's arguments, the store's order, retention and walk, and
 # CombatLogAddFilter's matching. No game state.

@@ -14,6 +14,7 @@ struct ImDrawList;
 #include <optional>
 #include "rendering/rt_rays.hpp"
 #include "rendering/day_night.hpp"
+#include "rendering/time_warp.hpp"
 #include "rendering/lightning_flash.hpp"
 #include "rendering/blob_shadow.hpp"
 #include "game/vehicle_aim_arc.hpp"
@@ -1218,6 +1219,12 @@ public:
     void setGameTimeOverride(float hours) { gameTimeOverride_ = hours; }
     /// The Debug Time override in hours, or below 0 with none (/gps).
     [[nodiscard]] float getGameTimeOverride() const { return gameTimeOverride_; }
+    /// /timewarp: the drawn time of day runs through `args.days` in-game
+    /// days in `args.seconds` of real time, from the time drawn now; then
+    /// its own clock again. Only what is drawn. Returns the hour it starts at.
+    float startTimeWarp(const time_warp::Args& args);
+    /// Whether a /timewarp is running.
+    [[nodiscard]] bool timeWarpRunning() const { return timeWarp_.has_value(); }
     /// A multiplier on how thick that air is; 1 is the default mist.
     void setVolumetricFogDensity(float density) { volumetricFogDensity_ = glm::clamp(density, 0.0f, 3.0f); }
     /// Rays streaming from the sun across the finished picture. See SunShafts.
@@ -1739,6 +1746,8 @@ private:
     mutable bool rtLightDiagRanked_ = true;
     void finishRtLightDiag() const;
     float gameTimeOverride_ = -1.0f;
+    std::optional<time_warp::Warp> timeWarp_;
+    std::chrono::steady_clock::time_point timeWarpStart_{};
     /// Screenshots being converted and written on a worker (captureScreenshot);
     /// waited for at shutdown so none is cut off half written.
     std::vector<std::future<void>> screenshotWrites_;

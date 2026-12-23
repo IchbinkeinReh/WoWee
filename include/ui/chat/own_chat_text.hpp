@@ -38,6 +38,11 @@ enum class ChatText {
     DaytimeNotSet,
     DaytimeOff,
     DaytimeAt,
+    // /timewarp
+    TimeWarpUsage,
+    TimeWarpNoRenderer,
+    TimeWarpStarted,
+    TimeWarpStartedOneDay,
     // /mem, /profile
     MemLowSimulated,
     ProfileSettings,

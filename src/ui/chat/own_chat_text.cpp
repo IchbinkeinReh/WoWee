@@ -34,6 +34,16 @@ constexpr Line kLines[] = {
     {ChatText::DaytimeOff, "Debug time: off - the server's time of day again.",
      "Debug-Zeit: aus - wieder die Tageszeit des Servers."},
     {ChatText::DaytimeAt, "Debug time: {}", "Debug-Zeit: {}"},
+    {ChatText::TimeWarpUsage,
+     "Usage: /timewarp [seconds] [days] - the time of day runs through that many in-game days (1) in that many "
+     "seconds (5)",
+     "Aufruf: /timewarp [Sekunden] [Tage] - die Tageszeit läuft so viele Spieltage (1) in so vielen Sekunden (5) "
+     "durch"},
+    {ChatText::TimeWarpNoRenderer, "Time warp: no world drawn.", "Zeitraffer: keine Welt gezeichnet."},
+    {ChatText::TimeWarpStarted, "Time warp: {} in-game days in {} s, from {}.",
+     "Zeitraffer: {} Spieltage in {} s, ab {}."},
+    {ChatText::TimeWarpStartedOneDay, "Time warp: one in-game day in {} s, from {}.",
+     "Zeitraffer: ein Spieltag in {} s, ab {}."},
 
     {ChatText::MemLowSimulated, "Memory: the system's low-memory notice simulated.",
      "Speicher: Speichermangel-Meldung des Systems nachgestellt."},
