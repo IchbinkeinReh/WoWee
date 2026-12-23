@@ -802,6 +802,45 @@ else()
     message(FATAL_ERROR "vk-bootstrap not found in extern/vk-bootstrap")
 endif()
 
+# AMD FSR 3.1 upscaler (FidelityFX SDK 2.4.0, MIT), vendored in third_party/fsr3
+# unchanged: the upscaler's own functions and the Vulkan backend, not the
+# SDK's provider layer. compat/ holds what the SDK leaves out or assumes of
+# MSVC; the SPIR-V permutations are committed and rebuilt only by
+# tools/fsr3/build_fsr3_permutations.py (DXC is not needed to build).
+set(WOWEE_FSR3_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/fsr3)
+set(WOWEE_FSR3_KIT ${WOWEE_FSR3_DIR}/Kits/FidelityFX)
+add_library(wowee_fsr3_upscaler STATIC
+    ${WOWEE_FSR3_KIT}/upscalers/fsr3/internal/ffx_fsr3upscaler.cpp
+    ${WOWEE_FSR3_KIT}/upscalers/fsr3/internal/ffx_fsr3upscaler_shaderblobs.cpp
+    ${WOWEE_FSR3_KIT}/backend/vk/ffx_vk.cpp
+    ${WOWEE_FSR3_KIT}/backend/vk/ffx_backends_vk.cpp
+    ${WOWEE_FSR3_KIT}/api/internal/ffx_assert.cpp
+    ${WOWEE_FSR3_KIT}/api/internal/ffx_message.cpp
+    ${WOWEE_FSR3_KIT}/api/internal/ffx_object_management.cpp
+)
+target_include_directories(wowee_fsr3_upscaler PRIVATE
+    ${WOWEE_FSR3_DIR}/compat
+    ${WOWEE_FSR3_DIR}/permutations/vk
+)
+# SYSTEM: AMD's headers are not this project's to police.
+target_include_directories(wowee_fsr3_upscaler SYSTEM PUBLIC
+    ${WOWEE_FSR3_KIT}/upscalers/fsr3/include
+    ${WOWEE_FSR3_KIT}/backend/vk
+    ${WOWEE_FSR3_KIT}/api/include
+    ${WOWEE_FSR3_DIR}/compat
+)
+if(MSVC)
+    target_compile_options(wowee_fsr3_upscaler PRIVATE /w "/FI${WOWEE_FSR3_DIR}/compat/ffx_wowee_compat.h")
+else()
+    target_compile_options(wowee_fsr3_upscaler PRIVATE -w "SHELL:-include \"${WOWEE_FSR3_DIR}/compat/ffx_wowee_compat.h\"")
+endif()
+set_target_properties(wowee_fsr3_upscaler PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_link_libraries(wowee_fsr3_upscaler PUBLIC Vulkan::Vulkan)
+if(UNIX AND NOT APPLE AND NOT ANDROID)
+    find_package(Threads REQUIRED)
+    target_link_libraries(wowee_fsr3_upscaler PRIVATE Threads::Threads)
+endif()
+
 # Source files
 set(WOWEE_SOURCES
     # Core

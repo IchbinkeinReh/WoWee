@@ -6,6 +6,7 @@ src/game/warden_*  *  # Warden's scan tables: the addresses are the values the s
 include/game/warden_*  *  # Warden's scan tables, as above
 tools/original_reference_check.py  *  # the check's own patterns
 tools/original_reference_allow.txt  *  # this list
+third_party/fsr3/license.md  *  # AMD's licence for the vendored FSR 3.1 code, word for word
 
 # The client's executable as a file WoWee itself handles: the extractor copies it
 # beside the assets, Warden's memory and code checks read their answers from it.

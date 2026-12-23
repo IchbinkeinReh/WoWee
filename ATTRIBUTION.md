@@ -55,6 +55,7 @@ This project uses the following open-source libraries:
 | [nlohmann/json](https://github.com/nlohmann/json) | MIT | JSON parsing (opcode tables, manifests) |
 | [stb_image / stb_image_write](https://github.com/nothings/stb) | MIT/Public Domain | PNG/JPG decode and write |
 | [AMD FidelityFX FSR2](https://github.com/GPUOpen-Effects/FidelityFX-FSR2) | MIT | Optional temporal upscaling |
+| [AMD FidelityFX SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK): FSR 3.1 upscaler, Vulkan backend (`third_party/fsr3`) | MIT | FSR 3.1 temporal upscaling |
 
 ## Cryptographic Standards
 
