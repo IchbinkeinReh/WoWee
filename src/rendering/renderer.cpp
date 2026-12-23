@@ -3,6 +3,7 @@
 #include "rendering/renderer.hpp"
 #include "rendering/water_unit_share.hpp"
 #include "rendering/model_frame_view.hpp"
+#include "rendering/imgui_blend.hpp"
 #include "rendering/shadow_sun.hpp"
 #include "rendering/rt_lamp_wrap.hpp"
 #include "rendering/rt_min_brightness.hpp"
@@ -2273,7 +2274,9 @@ void Renderer::endFrame() {
             WOWEE_PROFILE_SCOPE("record interface (ImGui)", Cpu);
 #ifndef WOWEE_VR
             updateImGuiTextures(ImGui::GetDrawData());
+            setImGuiBlendLayer(frameGenerationUi);
             ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), currentCmd);
+            setImGuiBlendLayer(false);
 #endif
         }
         minimapQueuedInInterface_ = false;

@@ -22,6 +22,11 @@ enum class ImGuiBlend : uint8_t { Blend, Add, Mod, Opaque, AlphaKey, Premultipli
 void initImGuiBlend(VkContext* ctx);
 void shutdownImGuiBlend();
 void setImGuiBlend(ImDrawList* list, ImGuiBlend blend);
+/// While the interface is drawn into frame generation's own interface image,
+/// a premultiplied layer: the other blends then also say how much of the
+/// world they leave showing (imgui_blend.cpp). Set around the draw data's
+/// recording; its callbacks bind by it.
+void setImGuiBlendLayer(bool layer);
 
 }  // namespace rendering
 }  // namespace wowee
