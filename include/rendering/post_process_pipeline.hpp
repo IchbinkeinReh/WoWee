@@ -132,6 +132,14 @@ public:
     [[nodiscard]] bool isXessSelected() const { return temporalUpscaler_ == TemporalUpscaler::Xess; }
     [[nodiscard]] bool isXessActive() const { return temporal_.enabled && xess_.ready(); }
     [[nodiscard]] bool isFsr3Active() const { return temporal_.enabled && fsr3_.ready(); }
+    /// Whether this frame's scene goes through the temporal path, whose
+    /// output pass is open after executePostProcessing: what is drawn there
+    /// is at the display's resolution, after the upscaler. The names over
+    /// heads go there (WorldTextRenderer::renderAfterUpscale), tested against
+    /// the scene's depth, read-only then, at the render size.
+    [[nodiscard]] bool scenePassesThroughUpscaler() const { return temporal_.enabled && temporal_.sceneFramebuffer; }
+    [[nodiscard]] VkImageView upscalerSceneDepthView() const { return temporalReadDepth().imageView; }
+    [[nodiscard]] VkExtent2D upscalerRenderExtent() const { return {temporal_.internalWidth, temporal_.internalHeight}; }
     /// Why FSR 3.1 did not start the last time it was asked to; empty if it did.
     [[nodiscard]] const std::string& fsr3Error() const { return fsr3Error_; }
     /// The texture mip bias the scene's shaders apply, as a scale on their

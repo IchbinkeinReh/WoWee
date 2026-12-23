@@ -18,6 +18,18 @@ namespace wowee::rendering {
 namespace {
 constexpr const char* kVert = "assets/shaders/world_text.vert.spv";
 constexpr const char* kFrag = "assets/shaders/world_text.frag.spv";
+constexpr const char* kOverlayVert = "assets/shaders/world_text_overlay.vert.spv";
+constexpr const char* kOverlayFrag = "assets/shaders/world_text_overlay.frag.spv";
+
+/// world_text_overlay.vert/.frag's push constants.
+struct OverlayPush {
+    glm::mat4 projection;   // unjittered
+    glm::vec4 depthScale;   // render / display size (x, y), depth tolerance (z)
+};
+// A name lies on its anchor's depth while the scene's depth is of a jittered
+// frame and a coarser grid: a hair of slack, relative to the reversed depth,
+// so a name is not eaten by the ground it stands over.
+constexpr float kDepthTolerance = 0.002f;
 }  // namespace
 
 WorldTextRenderer::~WorldTextRenderer() { shutdown(); }
@@ -53,6 +65,34 @@ bool WorldTextRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFram
         shutdown();
         return false;
     }
+
+    // The after-upscale variant. Not fatal: without it the names stay in the
+    // scene, as they are without an upscaler.
+    VkDescriptorSetLayoutBinding depthBinding = sampler;
+    depthLayout_ = createDescriptorSetLayout(device, {depthBinding});
+    VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(OverlayPush)};
+    if (depthLayout_) overlayLayout_ = createPipelineLayout(device, {perFrameLayout_, textureLayout_, depthLayout_}, {push});
+    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFrames};
+    VkDescriptorPoolCreateInfo poolInfo{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    poolInfo.maxSets = kFrames;
+    poolInfo.poolSizeCount = 1;
+    poolInfo.pPoolSizes = &poolSize;
+    if (overlayLayout_ && vkCreateDescriptorPool(device, &poolInfo, nullptr, &depthPool_) == VK_SUCCESS) {
+        VkDescriptorSetLayout layouts[kFrames];
+        for (auto& l : layouts) l = depthLayout_;
+        VkDescriptorSetAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = depthPool_;
+        ai.descriptorSetCount = kFrames;
+        ai.pSetLayouts = layouts;
+        if (vkAllocateDescriptorSets(device, &ai, depthSet_) != VK_SUCCESS) {
+            for (auto& set : depthSet_) set = VK_NULL_HANDLE;
+        }
+    }
+    VkSamplerCreateInfo nearest{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    nearest.magFilter = nearest.minFilter = VK_FILTER_NEAREST;
+    nearest.addressModeU = nearest.addressModeV = nearest.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    depthSampler_ = vkCtx_->getOrCreateSampler(nearest);
+    buildOverlayPipeline();
     for (uint32_t f = 0; f < kFrames; ++f) {
         AllocatedBuffer buf = createBuffer(vkCtx_->getAllocator(), kMaxVertices * sizeof(Vertex),
                                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
@@ -97,6 +137,37 @@ void WorldTextRenderer::buildPipeline() {
         .build(device, vkCtx_->getPipelineCache());
 }
 
+/// The same over the upscaler's output: the overlay pass, one sample, no
+/// depth attachment - the fragment shader tests against the scene's depth.
+void WorldTextRenderer::buildOverlayPipeline() {
+    if (!overlayLayout_) return;
+    VkDevice device = vkCtx_->getDevice();
+    auto shaders = loadShaderPair(device, kOverlayVert, kOverlayFrag, "world text after upscaling");
+    if (!shaders) return;
+    const std::vector<VkVertexInputAttributeDescription> attributes = {
+        {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT,
+         .offset = static_cast<uint32_t>(offsetof(Vertex, anchor))},
+        {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT,
+         .offset = static_cast<uint32_t>(offsetof(Vertex, offset))},
+        {.location = 2, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT,
+         .offset = static_cast<uint32_t>(offsetof(Vertex, uv))},
+        {.location = 3, .binding = 0, .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .offset = static_cast<uint32_t>(offsetof(Vertex, colour))},
+    };
+    overlayPipeline_ = PipelineBuilder()
+        .setShaders(shaders.vertStage, shaders.fragStage)
+        .setVertexInput({tightVertexBinding(sizeof(Vertex))}, attributes)
+        .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+        .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
+        .setNoDepthTest()
+        .setColorBlendAttachment(PipelineBuilder::blendAlpha())
+        .setMultisample(VK_SAMPLE_COUNT_1_BIT)
+        .setLayout(overlayLayout_)
+        .setRenderPass(vkCtx_->getOverlayClearRenderPass())
+        .setDynamicStates(viewportAndScissorDynamic())
+        .build(device, vkCtx_->getPipelineCache());
+}
+
 void WorldTextRenderer::shutdown() {
     if (!vkCtx_) return;
     VkDevice device = vkCtx_->getDevice();
@@ -105,6 +176,11 @@ void WorldTextRenderer::shutdown() {
         vertexMapped_[f] = nullptr;
     }
     destroyPipeline(device, pipeline_, pipelineLayout_);
+    destroyPipeline(device, overlayPipeline_, overlayLayout_);
+    destroy(device, depthPool_);  // frees the sets
+    for (auto& set : depthSet_) set = VK_NULL_HANDLE;
+    depthSampler_ = VK_NULL_HANDLE;  // VkContext's sampler cache owns it
+    destroy(device, depthLayout_);
     destroy(device, textureLayout_);
     vkCtx_ = nullptr;
     triangles_.clear();
@@ -116,6 +192,8 @@ void WorldTextRenderer::recreatePipelines() {
     if (!vkCtx_) return;
     destroy(vkCtx_->getDevice(), pipeline_);
     buildPipeline();
+    destroy(vkCtx_->getDevice(), overlayPipeline_);
+    buildOverlayPipeline();
 }
 
 void WorldTextRenderer::setText(std::vector<Vertex> triangles, ImTextureData* texture, std::vector<Run> runs) {
@@ -144,21 +222,21 @@ void WorldTextRenderer::followUnits(const std::function<bool(uint64_t, glm::vec3
     }
 }
 
-void WorldTextRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
+uint32_t WorldTextRenderer::stageText(VkDescriptorSet& fontTexture, bool laidOutThisFrame) {
     // Text laid out by the interface frame before this one: the interface
     // begins its frame before the world is drawn and lays the names out
     // after, so the scene draws what the last frame laid out. A new frame
     // frees only textures the backend destroyed in the one before, and the
     // last frame's names were laid out on a texture still the atlas's then,
     // so it is alive here - even should the atlas have been repacked since.
-    const bool laidOutLastFrame = texture_ && textFrame_ + 1 == ImGui::GetFrameCount();
+    // Drawn after the upscaler, at the frame's end, the text is the one this
+    // frame's interface has just laid out - on a texture whose set exists
+    // only once the interface has drawn it (none: nothing this frame).
+    const int wanted = laidOutThisFrame ? ImGui::GetFrameCount() : ImGui::GetFrameCount() - 1;
+    const bool laidOut = texture_ && textFrame_ == wanted;
     // NOLINTNEXTLINE(performance-no-int-to-ptr) - ImTextureID carries the set.
-    const auto fontTexture =
-        laidOutLastFrame ? reinterpret_cast<VkDescriptorSet>(texture_->GetTexID()) : VK_NULL_HANDLE;
-    if (triangles_.empty() || fontTexture == VK_NULL_HANDLE || pipeline_ == VK_NULL_HANDLE) {
-        clear();
-        return;
-    }
+    fontTexture = laidOut ? reinterpret_cast<VkDescriptorSet>(texture_->GetTexID()) : VK_NULL_HANDLE;
+    if (triangles_.empty() || fontTexture == VK_NULL_HANDLE) return 0;
     if (texture_->WantDestroyNextFrame) {
         // Given up by the atlas: the backend destroys it once it has gone
         // unused for as many interface frames as there are swapchain images,
@@ -168,20 +246,67 @@ void WorldTextRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet)
         texture_->UnusedFrames = std::min(texture_->UnusedFrames, 2 - static_cast<int>(kFrames));
     }
     const uint32_t frame = vkCtx_->getCurrentFrame() % kFrames;
-    if (!vertexMapped_[frame]) return;
+    if (!vertexMapped_[frame]) return 0;
     // Whole triangles only.
     const size_t count = std::min(triangles_.size(), kMaxVertices) / 3 * 3;
-    if (count == 0) return;
+    if (count == 0) return 0;
     std::memcpy(vertexMapped_[frame], triangles_.data(), count * sizeof(Vertex));
+    return static_cast<uint32_t>(count);
+}
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-    const VkDescriptorSet sets[2] = {perFrameSet, fontTexture};
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 2, sets, 0, nullptr);
-    VkDeviceSize offset = 0;
-    vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer_[frame], &offset);
-    vkCmdDraw(cmd, static_cast<uint32_t>(count), 1, 0, 0);
+void WorldTextRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
+    VkDescriptorSet fontTexture = VK_NULL_HANDLE;
+    const uint32_t count = pipeline_ ? stageText(fontTexture, false) : 0;
+    if (count > 0) {
+        const uint32_t frame = vkCtx_->getCurrentFrame() % kFrames;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+        const VkDescriptorSet sets[2] = {perFrameSet, fontTexture};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 2, sets, 0, nullptr);
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer_[frame], &offset);
+        vkCmdDraw(cmd, count, 1, 0, 0);
+    }
     // Drawn once: the interface lays the text out again every frame, and a
     // frame it does not - out of the world - leaves none standing.
+    clear();
+}
+
+void WorldTextRenderer::renderAfterUpscale(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, VkImageView sceneDepth,
+                                           VkExtent2D renderSize, VkExtent2D displaySize,
+                                           const glm::mat4& unjitteredProjection) {
+    const uint32_t frame = vkCtx_ ? vkCtx_->getCurrentFrame() % kFrames : 0;
+    if (!overlayPipeline_ || !depthSet_[frame] || sceneDepth == VK_NULL_HANDLE || displaySize.width == 0 ||
+        displaySize.height == 0) {
+        clear();
+        return;
+    }
+    VkDescriptorSet fontTexture = VK_NULL_HANDLE;
+    const uint32_t count = stageText(fontTexture, true);
+    if (count > 0) {
+        // The frame's own set, written every frame: the one of the frame
+        // before may be in flight, and a remade depth target can come back
+        // with its old view's handle.
+        VkDescriptorImageInfo info{depthSampler_, sceneDepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = depthSet_[frame];
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &info;
+        vkUpdateDescriptorSets(vkCtx_->getDevice(), 1, &w, 0, nullptr);
+        OverlayPush push{};
+        push.projection = unjitteredProjection;
+        push.depthScale = glm::vec4(static_cast<float>(renderSize.width) / static_cast<float>(displaySize.width),
+                                    static_cast<float>(renderSize.height) / static_cast<float>(displaySize.height),
+                                    kDepthTolerance, 0.0f);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipeline_);
+        const VkDescriptorSet sets[3] = {perFrameSet, fontTexture, depthSet_[frame]};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayLayout_, 0, 3, sets, 0, nullptr);
+        vkCmdPushConstants(cmd, overlayLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(push), &push);
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer_[frame], &offset);
+        vkCmdDraw(cmd, count, 1, 0, 0);
+    }
     clear();
 }
 

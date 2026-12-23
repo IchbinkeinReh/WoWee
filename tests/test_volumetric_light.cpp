@@ -621,6 +621,11 @@ TEST_CASE("volumetric light: the debug view is the last entry of the Debug Graph
     }
     CHECK(names == 2);
     CHECK(guarded == names);
+    // And the third, over a temporal upscaler's output.
+    const size_t after = renderer.find("worldText_->renderAfterUpscale(");
+    REQUIRE(after != std::string::npos);
+    const size_t guard = renderer.rfind("if (", after);
+    CHECK(renderer.substr(guard, after - guard).find("!volumetricLightDebugViewShown()") != std::string::npos);
 }
 
 TEST_CASE("volumetric light: a lamp's glow fainter by day", "[volumetric_light]") {

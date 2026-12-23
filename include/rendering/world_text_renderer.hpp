@@ -87,8 +87,27 @@ public:
     /// handed over again for every frame it should stand in.
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
 
+    /// The same text drawn over a temporal upscaler's output instead, at the
+    /// display's resolution, in the overlay pass. In the scene it would be
+    /// drawn small and jittered, and the upscaler, which has no motion for
+    /// it, smears it over the frames: a walking unit's name trailed ghosts.
+    /// Tested against the scene's depth (`sceneDepth`, read-only, at the
+    /// render size) by the fragment shader, through the unjittered
+    /// projection - still the depth test the client's world batch has, a
+    /// wall in front hides it. Called after the interface has laid this
+    /// frame's text out (Renderer::endFrame).
+    void renderAfterUpscale(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, VkImageView sceneDepth,
+                            VkExtent2D renderSize, VkExtent2D displaySize,
+                            const glm::mat4& unjitteredProjection);
+
 private:
     void buildPipeline();
+    void buildOverlayPipeline();
+    /// The text to draw this frame copied into the frame's vertex buffer;
+    /// the font's set and the vertex count, or a count of 0. The scene draws
+    /// the text the last interface frame laid out; after the upscaler, at
+    /// the frame's end, this frame's interface has laid out its own.
+    uint32_t stageText(VkDescriptorSet& fontTexture, bool laidOutThisFrame);
 
     static constexpr uint32_t kFrames = 2;
     static constexpr size_t kMaxVertices = 96 * 1024;
@@ -98,6 +117,14 @@ private:
     VkDescriptorSetLayout textureLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
+    // The after-upscale variant: the scene's depth as a texture (set 2) and
+    // the unjittered projection with the depth's scale as push constants.
+    VkDescriptorSetLayout depthLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool depthPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet depthSet_[kFrames] = {};
+    VkSampler depthSampler_ = VK_NULL_HANDLE;
+    VkPipelineLayout overlayLayout_ = VK_NULL_HANDLE;
+    VkPipeline overlayPipeline_ = VK_NULL_HANDLE;
     VkBuffer vertexBuffer_[kFrames] = {};
     VmaAllocation vertexAlloc_[kFrames] = {};
     void* vertexMapped_[kFrames] = {};

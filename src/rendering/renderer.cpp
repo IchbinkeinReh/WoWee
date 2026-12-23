@@ -2112,10 +2112,21 @@ void Renderer::endFrame() {
         // which is when there is something of its own to mark - and a pass
         // the primary may record into. Otherwise the scene pass, perhaps one
         // that takes only secondaries, is still open.
+        const bool namesAfterUpscale = postProcessPipeline_->scenePassesThroughUpscaler();
         if (postProcessPipeline_->executePostProcessing(
                 currentCmd, currentImageIndex, camera.get(), lastDeltaTime_)) {
             postProcessed = true;
             if (vkCtx) vkCtx->gpuMark(currentCmd, "post-process output (FXAA / upscaler sharpen)");
+            // The names over heads, over the upscaler's output at the
+            // display's resolution: in its scene they would be drawn small
+            // and jittered and smeared by it (WorldTextRenderer).
+            if (namesAfterUpscale && worldText_ && camera && !volumetricLightDebugViewShown()) {
+                worldText_->renderAfterUpscale(currentCmd, perFrameDescSets[vkCtx->getCurrentFrame()],
+                                               postProcessPipeline_->upscalerSceneDepthView(),
+                                               postProcessPipeline_->upscalerRenderExtent(),
+                                               vkCtx->getSwapchainExtent(), camera->getUnjitteredProjectionMatrix());
+                vkCtx->gpuMark(currentCmd, "names over heads (after the upscaler)");
+            }
         }
     }
 
@@ -4497,6 +4508,10 @@ PostProcessPipeline* Renderer::getPostProcessPipeline() const {
     return postProcessPipeline_.get();
 }
 
+bool Renderer::namesDrawnAfterUpscale() const {
+    return postProcessPipeline_ && postProcessPipeline_->scenePassesThroughUpscaler();
+}
+
 void Renderer::setTemporalUpscalingEnabled(bool enabled) {
     if (!postProcessPipeline_) return;
     // Never refused for what the device lacks: FSR 3.1 checks its own needs
@@ -5359,8 +5374,10 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
             if (blobShadowRenderer && camera) blobShadowRenderer->renderSpellTarget(cmd, perFrameSet);
             // The names over heads, a world string batch: in the scene, tested
             // against its depth. Not under the volumetric light's debug view
-            // (volumetricLightDebugViewShown).
-            if (worldText_ && camera && !volumetricLightDebugViewShown()) worldText_->render(cmd, perFrameSet);
+            // (volumetricLightDebugViewShown). While an upscaler runs they go
+            // over its output instead (below).
+            const bool namesHere = !namesDrawnAfterUpscale();
+            if (worldText_ && camera && namesHere && !volumetricLightDebugViewShown()) worldText_->render(cmd, perFrameSet);
             sceneMark(cmd, kMarkSelection, "selection circle");
             vkEndCommandBuffer(cmd);
         }
@@ -5607,7 +5624,8 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
         if (blobShadowRenderer && camera) blobShadowRenderer->renderAimImpact(currentCmd, perFrameSet);
         if (blobShadowRenderer && camera) blobShadowRenderer->renderSelection(currentCmd, perFrameSet);
         if (blobShadowRenderer && camera) blobShadowRenderer->renderSpellTarget(currentCmd, perFrameSet);
-        if (worldText_ && camera && !volumetricLightDebugViewShown()) worldText_->render(currentCmd, perFrameSet);
+        const bool namesHere = !namesDrawnAfterUpscale();
+        if (worldText_ && camera && namesHere && !volumetricLightDebugViewShown()) worldText_->render(currentCmd, perFrameSet);
         sceneMark(currentCmd, kMarkSelection, "selection circle");
     }
 

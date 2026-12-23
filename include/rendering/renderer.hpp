@@ -1349,6 +1349,9 @@ private:
     // The sounds the M2 models' events play (game objects', spell effects').
     std::unique_ptr<M2EventSounds> m2EventSounds_;
 
+    /// The names over heads go over the upscaler's output, not into the
+    /// scene, while the scene passes through a temporal upscaler.
+    [[nodiscard]] bool namesDrawnAfterUpscale() const;
     // Post-process pipeline - owns the FXAA and temporal upscaling state (extracted §4.3)
     std::unique_ptr<PostProcessPipeline> postProcessPipeline_;
 
