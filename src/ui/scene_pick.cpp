@@ -7,6 +7,7 @@
 #include "game/world_pick.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/ray_mesh.hpp"
+#include "rendering/pointer_pick.hpp"
 #include "rendering/renderer.hpp"
 
 #include <algorithm>
@@ -72,6 +73,7 @@ ScenePick pickScene(game::GameHandler& gameHandler,
     std::vector<UnitCandidate> livingHits;
     std::vector<UnitCandidate> deadHits;
 
+    auto& app = core::Application::getInstance();
     for (const auto& [guid, entity] : gameHandler.getEntityManager().getEntities()) {
         if (!entity) continue;
         const auto type = entity->getType();
@@ -93,7 +95,7 @@ ScenePick pickScene(game::GameHandler& gameHandler,
             // For the pointer only, behind anything a click would take.
             glm::vec3 c;
             float r = 0.0f;
-            if (!core::Application::getInstance().getRenderBoundsForGuid(guid, c, r)) continue;
+            if (!app.getRenderBoundsForGuid(guid, c, r)) continue;
             float t = 0.0f;
             if (!raySphereIntersect(ray, c, std::max(r, 0.5f), t) || !takes() || hiddenByWorld(t)) continue;
             const float centerT = glm::dot(c - ray.origin, ray.direction);
@@ -107,30 +109,27 @@ ScenePick pickScene(game::GameHandler& gameHandler,
         // health, a name and a model - and UNIT_FLAG_NOT_SELECTABLE is the
         // server saying it is not there to be clicked.
         if (type == game::ObjectType::UNIT) {
-            auto unit = std::static_pointer_cast<game::Unit>(entity);
+            const auto* unit = static_cast<const game::Unit*>(entity.get());
             if (unit->getUnitFlags() & game::UNIT_FLAG_NOT_SELECTABLE) continue;
         }
 
-        if (type == game::ObjectType::GAMEOBJECT) {
-            // The client finds an object only on the triangles its model draws,
-            // so a model that draws none is never under the pointer, whatever
-            // its type would allow.
-            if (core::Application::getInstance().gameObjectDrawsNothing(guid)) continue;
-        }
-
+        // The client finds an object only on the triangles its model draws, so
+        // a model that draws none is never under the pointer, whatever its
+        // type would allow. Asked with the sphere, each map once
+        // (EntitySpawner::pickBoundsOf): every frame, for every unit and
+        // object about.
         glm::vec3 hitCenter;
         float hitRadius = 0.0f;
-        const bool hasBounds =
-            type == game::ObjectType::GAMEOBJECT
-                ? core::Application::getInstance().getGameObjectPickBounds(guid, hitCenter, hitRadius)
-                : core::Application::getInstance().getRenderBoundsForGuid(guid, hitCenter, hitRadius);
+        const auto bounds = app.pickBoundsOf(guid, type == game::ObjectType::GAMEOBJECT, hitCenter, hitRadius);
+        if (bounds == rendering::pointer_pick::PickBounds::DrawsNothing) continue;
+        const bool hasBounds = bounds == rendering::pointer_pick::PickBounds::Found;
         if (!hasBounds) {
             // Match the hover-cursor sizes, so the reticle agrees with the
             // cursor affordance - otherwise NPCs feel hard to click.
             float heightOffset = params.unitHeightOffset;
             hitRadius = params.unitHitRadius;
             if (type == game::ObjectType::UNIT) {
-                auto unit = std::static_pointer_cast<game::Unit>(entity);
+                const auto* unit = static_cast<const game::Unit*>(entity.get());
                 // Critters have very low max health.
                 if (unit->getMaxHealth() > 0 && unit->getMaxHealth() < 100) {
                     hitRadius = 0.5f;
@@ -154,7 +153,7 @@ ScenePick pickScene(game::GameHandler& gameHandler,
         // it.
         if (type == game::ObjectType::GAMEOBJECT) {
             const float reach = glm::dot(hitCenter - ray.origin, ray.direction) + hitRadius;
-            const auto hit = core::Application::getInstance().rayHitGameObject(guid, ray.origin, ray.direction, reach);
+            const auto hit = app.rayHitGameObject(guid, ray.origin, ray.direction, reach);
             if (hit.known && !hit.at) continue;
             if (hit.at) hitT = *hit.at;
         }
@@ -216,7 +215,6 @@ ScenePick pickScene(game::GameHandler& gameHandler,
     // is for. Nearest sphere first: one whose sphere the ray enters only past a
     // body already met cannot be in front of it, and is not skinned at all. And
     // against an object: whichever's triangles are in front.
-    auto& app = core::Application::getInstance();
     const auto trianglesAt = [&app, &ray](uint64_t guid, float reach) {
         return app.rayHitUnit(guid, ray.origin, ray.direction, reach);
     };

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <limits>
+
 #include "rendering/model_sphere.hpp"
 #include "rendering/memory_report.hpp"
 
@@ -462,6 +464,10 @@ public:
     bool getAnimationSequences(uint32_t instanceId, std::vector<pipeline::M2Sequence>& out) const;
     bool getInstanceModelName(uint32_t instanceId, std::string& modelName) const;
     bool getInstanceBounds(uint32_t instanceId, glm::vec3& outCenter, float& outRadius) const;
+    /// getInstanceBounds for the pointer's pick, every frame for every unit:
+    /// the same sphere, its turned centre kept with the turn and the box it
+    /// was worked out from rather than turned again.
+    bool getInstancePickBounds(uint32_t instanceId, glm::vec3& outCenter, float& outRadius) const;
     /// Where a world ray (`direction` unit length) first meets the triangles
     /// the instance draws - its active geosets, in the pose it was last drawn
     /// in - no farther than `maxDistance`; none if it misses them
@@ -770,6 +776,11 @@ private:
         glm::mat4 waveWorld{1.0f};
         glm::vec3 rotation;
         float scale;
+        /// getInstancePickBounds: the model's centre, turned and scaled, and
+        /// the rotation and scaled centre it was worked out from.
+        mutable glm::vec3 pickTurnRotation{std::numeric_limits<float>::quiet_NaN()};
+        mutable glm::vec3 pickTurnLocal{std::numeric_limits<float>::quiet_NaN()};
+        mutable glm::vec3 pickTurned{0.0f};
         bool visible = true;  // For first-person camera hiding
         /// Whether its bones have been computed from its animation at least
         /// once. Until then it is not drawn: a model drawn before that stands

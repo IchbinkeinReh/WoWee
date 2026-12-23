@@ -416,6 +416,8 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     float prevAlpha = ImGui::GetStyle().Alpha;
     ImGui::GetStyle().Alpha = settingsPanel_.uiOpacity_;
 
+    {
+    WOWEE_PROFILE_SCOPE("interface: settings apply", Cpu);
     // Sync minimap opacity with UI opacity
     {
         auto* renderer = services_.renderer;
@@ -627,6 +629,7 @@ void GameScreen::render(game::GameHandler& gameHandler) {
         }
     }
 
+    }
     // Apply auto-loot / auto-sell settings to GameHandler every frame (cheap bool sync)
     gameHandler.setAutoFaceTarget(settingsPanel_.pendingAutoFaceTarget);
     // Pushed rather than applied once: a /reload makes a new engine.
@@ -646,7 +649,10 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     gameHandler.chatAutoJoin.local = chatPanel_.chatAutoJoinLocal;
 
     // Process targeting input before UI windows
-    processTargetInput(gameHandler);
+    {
+        WOWEE_PROFILE_SCOPE("interface: target input", Cpu);
+        processTargetInput(gameHandler);
+    }
 
 
     // Render windows
@@ -667,6 +673,7 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     // every one of them ran, set its flag, and had it read by nobody:
     // /inspect, /threat, /bgscore, /gm and /who all did nothing at all.
     {
+        WOWEE_PROFILE_SCOPE("interface: slash commands", Cpu);
         auto cmds = chatPanel_.consumeSlashCommands();
         if (cmds.showInspect) openInspectWindow(gameHandler);
         if (cmds.toggleThreat) combatUI_.showThreatWindow_ = !combatUI_.showThreatWindow_;
@@ -707,30 +714,58 @@ void GameScreen::render(game::GameHandler& gameHandler) {
         settingsPanel_.pendingShowRightBar = (*bars & 0x4u) != 0;
         settingsPanel_.pendingShowLeftBar = (*bars & 0x8u) != 0;
     }
+    {
+    WOWEE_PROFILE_SCOPE("interface: zoom limit cvar", Cpu);
     // cameraDistanceMax, the other half of the zoom limit.
-    if (auto* renderer = services_.renderer; renderer && renderer->getCameraController()) {
-        float yards = 15.0f;
-        try { yards = std::stof(addons::storedCVarValue("cameraDistanceMax", "15.0")); } catch (...) {}
-        renderer->getCameraController()->setDistanceMax(yards);
+    // Only when the stored value changes, and without waiting for the
+    // world's workers, which never read the camera controller
+    // (Renderer::cameraControllerNoSync): asked every frame, the wait ended
+    // the interface's overlap with the doodads' recording.
+    if (auto* renderer = services_.renderer) {
+        if (auto* cc = renderer->cameraControllerNoSync()) {
+            const std::string stored = addons::storedCVarValue("cameraDistanceMax", "15.0");
+            // Set again as well where the controller no longer holds it - a
+            // new controller starts from its own.
+            if (stored != zoomLimitStored_ || cc->getDistanceMax() != zoomLimitSet_) {
+                float yards = 15.0f;
+                try { yards = std::stof(stored); } catch (...) {}
+                cc->setDistanceMax(yards);
+                zoomLimitStored_ = stored;
+                zoomLimitSet_ = cc->getDistanceMax();
+            }
+        }
     }
-    renderLightKindOverlay();       // Debug Graphics: the lights' kinds
+    }
+    {
+        WOWEE_PROFILE_SCOPE("interface: light kind overlay", Cpu);
+        renderLightKindOverlay();       // Debug Graphics: the lights' kinds
+    }
     offerPendingTradeItem(gameHandler);
     // Not under enableCombatText: that is Blizzard_CombatText's switch, and
     // the numbers over the world answer to CombatDamage and CombatHealing,
     // which the handler reads as each one arrives (renderCombatText).
+    {
+    WOWEE_PROFILE_SCOPE("interface: combat text", Cpu);
     if (!frameXmlDrawsCombatText()) {
         combatUI_.renderCombatText(gameHandler);
     }
-    dialogManager_.renderDialogs(gameHandler);
+    }
+    {
+        WOWEE_PROFILE_SCOPE("interface: dialogs", Cpu);
+        dialogManager_.renderDialogs(gameHandler);
+    }
     // FriendsFrame is what "social" suppresses, and its tabs are the friends
     // list, the who list and the guild roster. Only the friends list was gated
     // on this side, so handing social over left two of this client's three
     // windows drawing beside FrameXML's tabs.
+    {
+    WOWEE_PROFILE_SCOPE("interface: own windows", Cpu);
     windowManager_.renderInstanceLockouts(gameHandler);
     combatUI_.renderCombatLog(gameHandler, spellbookScreen);
     windowManager_.renderSkillsWindow(gameHandler);
     windowManager_.renderEquipSetWindow(gameHandler);
     combatUI_.renderThreatWindow(gameHandler);
+    }
     // The blips, whoever draws the ring around them.
     //
     // This was gated on the element the way every other pass is, and the
@@ -744,17 +779,32 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     // The pass stands down where FrameXML genuinely does own the work: its
     // input, and the mail and battlefield indicators. Both gates are inside
     // it now.
+    {
+    WOWEE_PROFILE_SCOPE("interface: minimap markers", Cpu);
     if (showMinimap_) {
         renderMinimapMarkers(gameHandler);
     }
-    dialogManager_.renderLateDialogs(gameHandler);
-    chatPanel_.renderBubbles(gameHandler);
+    }
+    {
+        WOWEE_PROFILE_SCOPE("interface: late dialogs", Cpu);
+        dialogManager_.renderLateDialogs(gameHandler);
+    }
+    {
+        WOWEE_PROFILE_SCOPE("interface: chat bubbles", Cpu);
+        chatPanel_.renderBubbles(gameHandler);
+    }
     // Not gated on GameMenu ownership. FrameXML's own options frames are shells
     // - its menu buttons are routed here through ShowUIPanel - and this window
     // draws nothing unless something opened it, so leaving it out cost every
     // setting in it the moment the menu was handed over.
-    settingsPanel_.renderSettingsWindow(chatPanel_, [this]() { saveSettings(); });
-    toastManager_.renderLateToasts(gameHandler);
+    {
+        WOWEE_PROFILE_SCOPE("interface: settings window", Cpu);
+        settingsPanel_.renderSettingsWindow(chatPanel_, [this]() { saveSettings(); });
+    }
+    {
+        WOWEE_PROFILE_SCOPE("interface: toasts", Cpu);
+        toastManager_.renderLateToasts(gameHandler);
+    }
     // No weather is drawn here. An ImGui overlay used to paint rain lines (and
     // snow dots, and a storm vignette) across the screen whenever the server
     // named a weather: the same lines sliding down the glass, with no depth,
@@ -768,7 +818,10 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     // the half that renders it was not. renderWorldMap decides for itself
     // whether the map is wanted; under FrameXML that is FrameXML's frame being
     // on screen rather than this client's own flag.
-    renderWorldMap(gameHandler);
+    {
+        WOWEE_PROFILE_SCOPE("interface: world map", Cpu);
+        renderWorldMap(gameHandler);
+    }
     renderTouchChatButton(gameHandler);
 
     // Insert spell link into chat if player shift-clicked a spellbook entry
@@ -780,6 +833,8 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     }
 
 
+    {
+    WOWEE_PROFILE_SCOPE("interface: inventory and equipment", Cpu);
     // Set up inventory screen asset manager + player appearance (re-init on character switch)
     {
         uint64_t activeGuid = gameHandler.getActiveCharacterGuid();
@@ -830,6 +885,9 @@ void GameScreen::render(game::GameHandler& gameHandler) {
         if (appearanceComposer_) appearanceComposer_->loadEquippedWeapons();
     }
 
+    }
+    {
+    WOWEE_PROFILE_SCOPE("interface: renderer sync", Cpu);
     // The ghost's opacity and the selection circle
     auto* renderer = services_.renderer;
     if (renderer) {
@@ -886,6 +944,9 @@ void GameScreen::render(game::GameHandler& gameHandler) {
         }
     }
 
+    }
+    {
+    WOWEE_PROFILE_SCOPE("interface: vignettes", Cpu);
     // Screen edge damage flash - a red vignette when a hit does the player
     // damage (GameHandler::numPlayerDamageHits): a melee or spell hit, a tick,
     // a fall. Not on the health merely falling - a buff running out or gear
@@ -939,6 +1000,7 @@ void GameScreen::render(game::GameHandler& gameHandler) {
         }
     }
 
+    }
     // Restore previous alpha
     ImGui::GetStyle().Alpha = prevAlpha;
 }

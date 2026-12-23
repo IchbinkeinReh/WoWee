@@ -236,6 +236,12 @@ public:
     /// Waits like the renderers' getters below: the doodad worker reads the
     /// camera, and the controller is what moves it.
     CameraController* getCameraController() { syncWorldRecording(); return cameraController.get(); }
+    /// The camera controller without waiting for the world's workers (T708):
+    /// neither the doodad worker nor the shadow worker reads the controller -
+    /// they take the Camera and the renderers - and its state is written
+    /// only on the main thread (CameraController::update and the setters).
+    /// For the interface's per-frame reads and its zoom limit.
+    CameraController* cameraControllerNoSync() { return cameraController.get(); }
     /// These three wait for the shadow worker, which draws the ground and the
     /// buildings into the shadow map while the interface runs. The manager
     /// is what streams the ground in and out of the renderer.

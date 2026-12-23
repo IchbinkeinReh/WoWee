@@ -146,6 +146,8 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 #include <cstdlib>
+#include <string_view>
+#include "core/stall_report.hpp"
 #include <optional>
 #include <cstring>
 #include <unordered_map>
@@ -5575,6 +5577,29 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
     if (!pendingWorld_.parallel) finishRenderWorld();
 }
 
+// Where in the frame the main thread waits for the doodad or the shadow
+// worker: a scope per stage the wait falls in (T708). Only a wait that
+// happens is timed.
+namespace {
+const char* worldWaitLabel(const char* stage) {
+    if (!stage) return "world wait: outside any stage";
+    const std::string_view s(stage);
+    if (s == "uiManager->render") return "world wait: in uiManager->render";
+    if (s == "frameXml->draw") return "world wait: in frameXml->draw";
+    if (s == "finishWorld") return "world wait: in finishWorld";
+    if (s == "endFrame") return "world wait: in endFrame";
+    if (s == "mapWindow") return "world wait: in mapWindow";
+    return "world wait: in another stage";
+}
+template <class Join>
+void timedWorldWait(Join&& join) {
+    std::optional<core::ProfileScope> scope;
+    if (core::FrameProfiler::enabled())
+        scope.emplace(worldWaitLabel(core::stall_report::stage()), core::ProfileKind::Cpu);
+    join();
+}
+}  // namespace
+
 void Renderer::joinM2Worker() const {
     // Only the main thread. The others that reach the getters are the render
     // workers themselves - the post worker asks for the model renderer for its
@@ -5590,8 +5615,10 @@ void Renderer::joinM2Worker() const {
     }
     // Written only here, on the main thread, which is also the only reader.
     auto* self = const_cast<Renderer*>(this);
-    try { if (m2Future_.valid()) self->lastM2RenderMs = m2Future_.get(); }
-    catch (const std::exception& e) { LOG_ERROR("M2 render worker: ", e.what()); }
+    timedWorldWait([&] {
+        try { if (m2Future_.valid()) self->lastM2RenderMs = m2Future_.get(); }
+        catch (const std::exception& e) { LOG_ERROR("M2 render worker: ", e.what()); }
+    });
     m2WorkerInFlight_.store(false, std::memory_order_release);
 }
 
@@ -7222,8 +7249,10 @@ void Renderer::joinShadowWorker() const {
     if (core::FrameProfiler::enabled()) {
         joinScope.emplace("join shadow worker", core::ProfileKind::Cpu);
     }
-    try { if (shadowFuture_.valid()) shadowFuture_.get(); }
-    catch (const std::exception& e) { LOG_ERROR("Shadow render worker: ", e.what()); }
+    timedWorldWait([&] {
+        try { if (shadowFuture_.valid()) shadowFuture_.get(); }
+        catch (const std::exception& e) { LOG_ERROR("Shadow render worker: ", e.what()); }
+    });
     shadowWorkerInFlight_.store(false, std::memory_order_release);
 }
 

@@ -253,3 +253,14 @@ TEST_CASE("the names' early cull reaches past the model and a long name", "[unit
     CHECK(un::nameCullReach(40.0f) == Catch::Approx(40.0f + 12.0f + 40.0f * 0.375f * 0.2f * 30.0f));
     CHECK(un::nameCullReach(un::kUnknownModelHeightForCull) > un::nameCullReach(40.0f));
 }
+
+TEST_CASE("the names' cull reach never falls as the model grows", "[unit_names]") {
+    // The cull asks the reach of no height first: a unit that meets the view
+    // with it meets it with its own (T708).
+    float last = un::nameCullReach(0.0f);
+    for (float h = 0.0f; h < 200.0f; h += 0.05f) {
+        const float reach = un::nameCullReach(h);
+        CHECK(reach >= last);
+        last = reach;
+    }
+}

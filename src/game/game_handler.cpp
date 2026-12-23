@@ -3396,6 +3396,17 @@ int GameHandler::unitReactionToPlayer(const Unit& unit) const {
     return isFriendlyFaction(ft) ? 5 : 4;
 }
 
+std::function<int(const Unit&)> GameHandler::unitReactionToPlayerAsker() const {
+    auto me = getEntityManager().getEntity(getPlayerGuid());
+    if (!me || factionTemplates_.empty()) return [this](const Unit& unit) { return unitReactionToPlayer(unit); };
+    const ReactionWorld w{*this, factionTemplates_,
+                          combatHandler_ ? &combatHandler_->getForcedReactions() : nullptr, getPlayerGuid(),
+                          socialHandler_ ? socialHandler_->getDuelOpponentGuid() : 0};
+    return [this, w, player = reactionWho(*this, *me)](const Unit& unit) {
+        return reaction::unitReaction(w, reactionWho(*this, unit), player) + 1;
+    };
+}
+
 int GameHandler::playerReactionTo(const Unit& unit) const {
     // The client asked by the player about the unit.
     if (auto me = getEntityManager().getEntity(getPlayerGuid()); me && !factionTemplates_.empty())

@@ -6737,6 +6737,47 @@ bool CharacterRenderer::getInstanceBounds(uint32_t instanceId, glm::vec3& outCen
     return true;
 }
 
+bool CharacterRenderer::getInstancePickBounds(uint32_t instanceId, glm::vec3& outCenter, float& outRadius) const {
+    auto it = instances.find(instanceId);
+    if (it == instances.end()) return false;
+    auto mIt = models.find(it->second.modelId);
+    if (mIt == models.end()) return false;
+
+    const auto& inst = it->second;
+    const auto& model = mIt->second.data();
+
+    // As getInstanceBounds, step for step.
+    glm::vec3 boundsMin = mIt->second.visualBoundMin;
+    glm::vec3 boundsMax = mIt->second.visualBoundMax;
+    float radius = mIt->second.visualBoundRadius;
+    if (radius <= 0.001f) {
+        boundsMin = model.boundMin;
+        boundsMax = model.boundMax;
+        radius = model.boundRadius;
+        if (radius <= 0.001f) {
+            radius = glm::length(boundsMax - boundsMin) * 0.5f;
+        }
+    }
+
+    float scale = std::max(0.001f, inst.scale);
+    const glm::vec3 localCenter = (boundsMin + boundsMax) * 0.5f;
+    const glm::vec3 scaled = localCenter * scale;
+    // Turned again only for another turn or centre, compared bit for bit.
+    if (std::memcmp(&inst.pickTurnRotation, &inst.rotation, sizeof(glm::vec3)) != 0 ||
+        std::memcmp(&inst.pickTurnLocal, &scaled, sizeof(glm::vec3)) != 0) {
+        glm::mat4 rotation(1.0f);
+        rotation = glm::rotate(rotation, inst.rotation.z, glm::vec3(0.0f, 0.0f, 1.0f));
+        rotation = glm::rotate(rotation, inst.rotation.y, glm::vec3(0.0f, 1.0f, 0.0f));
+        rotation = glm::rotate(rotation, inst.rotation.x, glm::vec3(1.0f, 0.0f, 0.0f));
+        inst.pickTurned = glm::vec3(rotation * glm::vec4(scaled, 0.0f));
+        inst.pickTurnRotation = inst.rotation;
+        inst.pickTurnLocal = scaled;
+    }
+    outCenter = inst.position + inst.pickTurned;
+    outRadius = std::max(0.5f, radius * scale);
+    return true;
+}
+
 std::optional<float> CharacterRenderer::rayHitInstance(uint32_t instanceId, const glm::vec3& origin,
                                                        const glm::vec3& direction, float maxDistance) const {
     auto it = instances.find(instanceId);

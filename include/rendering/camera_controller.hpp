@@ -72,6 +72,7 @@ public:
     }
     /// cameraDistanceMax, 0..50 as the client registers it.
     void setDistanceMax(float yards) { distanceMax_ = std::clamp(yards, 0.0f, MAX_DISTANCE_EXTENDED); }
+    [[nodiscard]] float getDistanceMax() const { return distanceMax_; }
     [[nodiscard]] float maxDistanceFactor() const { return maxDistanceFactor_; }
     [[nodiscard]] bool isExtendedZoom() const { return extendedZoom_; }
     void setEnabled(bool enabled) { this->enabled = enabled; }

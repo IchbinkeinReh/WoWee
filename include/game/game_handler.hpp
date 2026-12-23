@@ -2776,6 +2776,11 @@ public:
     /// How a unit regards the player, numbered as UnitReaction numbers it:
     /// 1 hated to 8 exalted - unitReaction(unit, player) + 1.
     [[nodiscard]] int unitReactionToPlayer(const Unit& unit) const;
+    /// unitReactionToPlayer for one unit after another in one pass, as the
+    /// minimap asks it of every unit about: the player's side worked out once
+    /// for the asker rather than again for each unit. Each answer is the one
+    /// unitReactionToPlayer gives, so long as nothing changes between them.
+    [[nodiscard]] std::function<int(const Unit&)> unitReactionToPlayerAsker() const;
     /// How the player regards a unit - unitReaction(player, unit) + 1, what
     /// deciding to attack asks.
     [[nodiscard]] int playerReactionTo(const Unit& unit) const;

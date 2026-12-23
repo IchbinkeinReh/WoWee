@@ -218,6 +218,12 @@ public:
     /// A game object whose model is loaded and draws nothing (M2Renderer::
     /// instanceDrawsNothing). False while there is no model yet.
     [[nodiscard]] bool gameObjectDrawsNothing(uint64_t guid) const;
+    /// The pointer's pick of one entity, every frame for each (ui::pickScene):
+    /// for a game object what gameObjectDrawsNothing and then
+    /// getGameObjectPickBounds answer, for a unit getRenderBoundsForGuid,
+    /// each map asked once and a unit's turn kept with its inputs.
+    [[nodiscard]] rendering::pointer_pick::PickBounds pickBoundsOf(uint64_t guid, bool gameObject, glm::vec3& outCenter,
+                                                                 float& outRadius) const;
     /// The game object a collision face belongs to (Application's).
     [[nodiscard]] uint64_t gameObjectOfFace(bool building, uint32_t owner, const glm::vec3& at) const;
     /// Where a world ray first meets the triangles a unit's model draws

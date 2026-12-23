@@ -899,6 +899,10 @@ public:
     /// trap, or a model reduced to its particles. Nothing of it can be under
     /// the pointer. False for an unknown instance.
     [[nodiscard]] bool instanceDrawsNothing(uint32_t instanceId) const;
+    /// The pointer's pick of a game object's model in one look-up: Nothing
+    /// where instanceDrawsNothing, else Found with getInstanceBounds' sphere
+    /// where that has one, else None.
+    [[nodiscard]] pointer_pick::PickBounds instancePickBounds(uint32_t instanceId, glm::vec3& outCenter, float& outRadius) const;
     /// An instance's position and scale, and its model's height - the header's
     /// vertex box, as a game object keeps it.
     bool getInstanceHeight(uint32_t instanceId, glm::vec3& outPosition, float& outScale,

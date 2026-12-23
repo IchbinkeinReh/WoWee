@@ -953,12 +953,14 @@ void GameScreen::renderMinimapObjectBlips(const MinimapFrame& frame, const Entit
         blips.push_back({icon, verdict.grey, sx, sy, name});
     };
 
+    // The player's side worked out once for every unit's question.
+    const auto reactionToPlayer = gameHandler.unitReactionToPlayerAsker();
     constexpr uint32_t kCreatureTypeFlagDeadInteract = 0x80;
     const auto& creatureInfo = gameHandler.getCreatureInfoCache();
     const auto classifyUnit = [&](const std::shared_ptr<game::Entity>& entity) {
         const uint64_t guid = entity->getGuid();
         if (guid == selfGuid || group.count(guid)) return;
-        auto unit = std::static_pointer_cast<game::Unit>(entity);
+        const auto* unit = static_cast<const game::Unit*>(entity.get());
         minimap_blips::UnitFacts f;
         const uint64_t charmer = guidField(*unit, game::UF::UNIT_FIELD_CHARMEDBY);
         f.ownMinion = charmer != 0 ? charmer == selfGuid
@@ -971,7 +973,7 @@ void GameScreen::renderMinimapObjectBlips(const MinimapFrame& frame, const Entit
                              (info->second.typeFlags & kCreatureTypeFlagDeadInteract) != 0;
         }
         // unitReactionToPlayer counts from 1, the client's from 0.
-        f.reaction = gameHandler.unitReactionToPlayer(*unit) - 1;
+        f.reaction = reactionToPlayer(*unit) - 1;
         // Each regards the other as neutral or better.
         f.otherTracked = otherEntry && otherEntry->kind == mt::Kind::NpcFlag &&
                          (unit->getNpcFlags() & otherEntry->mask) != 0 && f.reaction > 2 && self &&
@@ -996,7 +998,7 @@ void GameScreen::renderMinimapObjectBlips(const MinimapFrame& frame, const Entit
     const bool ghost = gameHandler.isPlayerGhost();
     for (const auto& entity : gameObjects) {
         const auto* info = gameHandler.getCachedGameObjectInfo(
-            std::static_pointer_cast<game::GameObject>(entity)->getEntry());
+            static_cast<const game::GameObject*>(entity.get())->getEntry());
         minimap_blips::GameObjectFacts f;
         f.otherTracked = otherEntry && otherEntry->kind == mt::Kind::GameObjectType && info &&
                          info->type == otherEntry->mask && !ghost;

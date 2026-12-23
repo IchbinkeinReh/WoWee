@@ -107,6 +107,155 @@ std::optional<float> rayHitSkinned(const std::vector<Vertex>& vertices,
     return best;
 }
 
+/// A run of a mesh's triangles, and where its vertices can be once posed:
+/// skin() puts a vertex at the sum, over its weighted bones, of the weight
+/// times where that bone moves it, so it lies within the weighted sum of the
+/// boxes its bones move their vertices' unposed box to. A ray missing that
+/// misses every triangle of the run, which is then not posed nor met at all:
+/// the nearest hit is the one of the runs it does reach.
+struct TriangleRun {
+    struct BoneBox {
+        uint8_t bone = 0;  ///< as the vertices name it; clamped as skin() does
+        glm::vec3 lo{0.0f}, hi{0.0f};
+    };
+    uint32_t first = 0, count = 0;  ///< indices
+    std::vector<BoneBox> boneBoxes;
+    float weightMin = 1.0f, weightMax = 1.0f;  ///< a weighted vertex's summed weight
+    bool unweighted = false;                   ///< a vertex skin() leaves where it is
+    glm::vec3 rawLo{0.0f}, rawHi{0.0f};        ///< every vertex unposed
+};
+
+/// Triangles per run: the fountain of Dalaran's 21,693 in 340 runs.
+inline constexpr uint32_t kTrianglesPerRun = 64;
+
+template <class Vertex>
+std::vector<TriangleRun> triangleRuns(const std::vector<Vertex>& vertices, const std::vector<uint16_t>& indices) {
+    std::vector<TriangleRun> runs;
+    const uint32_t step = kTrianglesPerRun * 3;
+    for (uint32_t first = 0; first < indices.size(); first += step) {
+        TriangleRun run;
+        run.first = first;
+        run.count = std::min<uint32_t>(step, static_cast<uint32_t>(indices.size()) - first);
+        bool anyRaw = false, anyWeighted = false;
+        for (uint32_t i = first; i < first + run.count; ++i) {
+            if (indices[i] >= vertices.size()) continue;
+            const Vertex& v = vertices[indices[i]];
+            const glm::vec3 p = v.position;
+            run.rawLo = anyRaw ? glm::min(run.rawLo, p) : p;
+            run.rawHi = anyRaw ? glm::max(run.rawHi, p) : p;
+            anyRaw = true;
+            float total = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                if (v.boneWeights[k] == 0) continue;
+                total += static_cast<float>(v.boneWeights[k]) / 255.0f;
+                auto box = std::find_if(run.boneBoxes.begin(), run.boneBoxes.end(),
+                                        [&](const TriangleRun::BoneBox& b) { return b.bone == v.boneIndices[k]; });
+                if (box == run.boneBoxes.end()) {
+                    run.boneBoxes.push_back({v.boneIndices[k], p, p});
+                } else {
+                    box->lo = glm::min(box->lo, p);
+                    box->hi = glm::max(box->hi, p);
+                }
+            }
+            if (total <= 0.0f) {
+                run.unweighted = true;
+            } else {
+                run.weightMin = anyWeighted ? std::min(run.weightMin, total) : total;
+                run.weightMax = anyWeighted ? std::max(run.weightMax, total) : total;
+                anyWeighted = true;
+            }
+        }
+        runs.push_back(std::move(run));
+    }
+    return runs;
+}
+
+/// Whether the ray `o + t d`, 0 <= t <= maxT, can reach the run's box, posed
+/// by `bones`. Never no where a triangle of the run is met: the box is the
+/// bound above, widened for rounding.
+inline bool runReachable(const TriangleRun& run, const std::vector<glm::mat4>& bones, const glm::vec3& o,
+                         const glm::vec3& d, float maxT) {
+    glm::vec3 lo, hi;
+    if (bones.empty()) {
+        lo = run.rawLo;
+        hi = run.rawHi;
+    } else {
+        bool any = false;
+        glm::vec3 L(0.0f), H(0.0f);
+        for (const auto& box : run.boneBoxes) {
+            const glm::mat4& m = bones[std::min<size_t>(box.bone, bones.size() - 1)];
+            const glm::vec3 c = (box.lo + box.hi) * 0.5f;
+            const glm::vec3 e = (box.hi - box.lo) * 0.5f;
+            const glm::vec3 mc = glm::vec3(m * glm::vec4(c, 1.0f));
+            glm::vec3 me;
+            for (int a = 0; a < 3; ++a)
+                me[a] = std::abs(m[0][a]) * e.x + std::abs(m[1][a]) * e.y + std::abs(m[2][a]) * e.z;
+            L = any ? glm::min(L, mc - me) : mc - me;
+            H = any ? glm::max(H, mc + me) : mc + me;
+            any = true;
+        }
+        if (any) {
+            lo = glm::min(L * run.weightMin, L * run.weightMax);
+            hi = glm::max(H * run.weightMin, H * run.weightMax);
+            if (run.unweighted) {
+                lo = glm::min(lo, run.rawLo);
+                hi = glm::max(hi, run.rawHi);
+            }
+        } else {
+            lo = run.rawLo;
+            hi = run.rawHi;
+        }
+    }
+    const float size = std::max({std::abs(lo.x), std::abs(lo.y), std::abs(lo.z), std::abs(hi.x), std::abs(hi.y),
+                                 std::abs(hi.z), 1.0f});
+    const glm::vec3 pad(1e-3f * size);
+    lo -= pad;
+    hi += pad;
+    float t0 = 0.0f, t1 = maxT;
+    for (int a = 0; a < 3; ++a) {
+        if (std::abs(d[a]) < 1e-20f) {
+            if (o[a] < lo[a] || o[a] > hi[a]) return false;
+            continue;
+        }
+        float ta = (lo[a] - o[a]) / d[a];
+        float tb = (hi[a] - o[a]) / d[a];
+        if (ta > tb) std::swap(ta, tb);
+        t0 = std::max(t0, ta);
+        t1 = std::min(t1, tb);
+    }
+    const float slack = 1e-4f * std::max(1.0f, std::abs(t1));
+    return t0 <= t1 + slack;
+}
+
+/// rayHitSkinned over a mesh's runs, asking only the triangles of the runs
+/// the ray reaches: the same nearest hit, as the skipped ones are met by no ray.
+template <class Vertex>
+std::optional<float> rayHitSkinnedRuns(const std::vector<Vertex>& vertices, const std::vector<uint16_t>& indices,
+                                       const std::vector<TriangleRun>& runs, const std::vector<glm::mat4>& bones,
+                                       const glm::mat4& model, const glm::vec3& origin, const glm::vec3& dir,
+                                       float maxT) {
+    const glm::mat4 toModel = glm::inverse(model);
+    const glm::vec3 o = glm::vec3(toModel * glm::vec4(origin, 1.0f));
+    const glm::vec3 d = glm::vec3(toModel * glm::vec4(dir, 0.0f));
+    std::optional<float> best;
+    float limit = maxT;
+    for (const auto& run : runs) {
+        if (!runReachable(run, bones, o, d, maxT)) continue;
+        const size_t end = std::min<size_t>(size_t(run.first) + run.count, indices.size());
+        for (size_t i = run.first; i + 2 < end; i += 3) {
+            const uint16_t a = indices[i], b = indices[i + 1], c = indices[i + 2];
+            if (a >= vertices.size() || b >= vertices.size() || c >= vertices.size()) continue;
+            const auto t = rayTriangle(o, d, skin(vertices[a], bones), skin(vertices[b], bones),
+                                       skin(vertices[c], bones));
+            if (t && *t <= limit) {
+                limit = *t;
+                best = *t;
+            }
+        }
+    }
+    return best;
+}
+
 /// Of the units a ray's spheres met, the one it meets first on their
 /// triangles: `hits` as (precise distance or none, index). The index of the
 /// nearest precise hit, or none when the ray met no triangle of any - which

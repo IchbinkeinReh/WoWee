@@ -8943,6 +8943,12 @@ bool Application::getGameObjectPickBounds(uint64_t guid, glm::vec3& outCenter, f
     return entitySpawner_ && entitySpawner_->getGameObjectPickBounds(guid, outCenter, outRadius);
 }
 
+rendering::pointer_pick::PickBounds Application::pickBoundsOf(uint64_t guid, bool gameObject, glm::vec3& outCenter,
+                                                            float& outRadius) const {
+    return entitySpawner_ ? entitySpawner_->pickBoundsOf(guid, gameObject, outCenter, outRadius)
+                          : rendering::pointer_pick::PickBounds::None;
+}
+
 bool Application::gameObjectDrawsNothing(uint64_t guid) const {
     return entitySpawner_ && entitySpawner_->gameObjectDrawsNothing(guid);
 }

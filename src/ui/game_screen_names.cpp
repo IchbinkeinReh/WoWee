@@ -537,10 +537,15 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
         // where it is drawn, as tall as the model and a name's reach wider,
         // keeps every unit that could show a pixel; the rest - those behind
         // the camera most of all - are not looked at further. The target is
-        // always looked at.
+        // always looked at. The least reach any model gives, meeting the
+        // view, settles it without asking the model's height: its own is no
+        // smaller (T708).
         if (guid != targetGuid) {
-            const float tall = app.getUnitNameModelHeight(guid).value_or(un::kUnknownModelHeightForCull);
-            if (!viewFrustum.intersectsSphere(unitPosition(place), un::nameCullReach(tall))) continue;
+            const glm::vec3 drawnAt = unitPosition(place);
+            if (!viewFrustum.intersectsSphere(drawnAt, un::nameCullReach(0.0f))) {
+                const float tall = app.getUnitNameModelHeight(guid).value_or(un::kUnknownModelHeightForCull);
+                if (!viewFrustum.intersectsSphere(drawnAt, un::nameCullReach(tall))) continue;
+            }
         }
 
         const un::UnitFacts facts = unitFacts(gameHandler, *entityPtr, *unit);

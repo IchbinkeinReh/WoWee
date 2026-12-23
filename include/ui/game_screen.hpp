@@ -475,6 +475,10 @@ private:
     bool mouseoverFromFrame_ = false;
     /// The extra bars the realm keeps for the character, as last applied.
     std::optional<uint8_t> appliedBarToggles_;
+    // The zoom limit as last handed to the camera controller: the stored
+    // cameraDistanceMax it was read from, and what the controller made of it.
+    std::string zoomLimitStored_;
+    float zoomLimitSet_ = -1.0f;
     uint64_t plateMouseover_ = 0;
     void commitMouseover(game::GameHandler& gameHandler);
     // Right-click interact/attack fires on release only if the press was a tap, not a

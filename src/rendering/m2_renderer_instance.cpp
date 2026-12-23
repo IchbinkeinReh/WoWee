@@ -562,6 +562,21 @@ bool M2Renderer::getInstanceBounds(uint32_t instanceId, glm::vec3& outCenter, fl
     return outRadius > 0.0f;
 }
 
+pointer_pick::PickBounds M2Renderer::instancePickBounds(uint32_t instanceId, glm::vec3& outCenter,
+                                                      float& outRadius) const {
+    auto idxIt = instanceIndexById.find(instanceId);
+    if (idxIt == instanceIndexById.end()) return pointer_pick::PickBounds::None;
+    const auto& inst = instances[idxIt->second];
+    auto modelIt = models.find(inst.modelId);
+    if (modelIt != models.end() && (modelIt->second.isInvisibleTrap || modelIt->second.indexCount == 0 ||
+                                    modelIt->second.vertexCount == 0)) {
+        return pointer_pick::PickBounds::DrawsNothing;
+    }
+    outCenter = inst.cachedCullCenter;
+    outRadius = inst.cachedVisualRadius;
+    return outRadius > 0.0f ? pointer_pick::PickBounds::Found : pointer_pick::PickBounds::None;
+}
+
 bool M2Renderer::instanceDrawsNothing(uint32_t instanceId) const {
     auto idxIt = instanceIndexById.find(instanceId);
     if (idxIt == instanceIndexById.end()) return false;

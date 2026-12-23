@@ -118,7 +118,8 @@ void CombatUI::renderCombatText(game::GameHandler& gameHandler) {
     auto& app = core::Application::getInstance();
 
     // First person: the camera this close to its unit.
-    const auto* cc = appRenderer->getCameraController();
+    // Without waiting for the world's workers (Renderer::cameraControllerNoSync).
+    const auto* cc = appRenderer->cameraControllerNoSync();
     const bool firstPerson = cc && cc->getCurrentDistance() < wt::kFirstPersonDistance;
     const uint64_t cameraUnit = gameHandler.cameraTarget();
 

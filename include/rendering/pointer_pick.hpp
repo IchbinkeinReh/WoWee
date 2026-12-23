@@ -83,8 +83,15 @@ inline constexpr uint32_t kTraceGround = 0x100151;       ///< ...its second, for
 struct DoodadMesh {
     std::vector<ray_mesh::SkinnedVertex> vertices;
     std::vector<uint16_t> indices;
+    /// Its triangles in runs, each with where it can be once posed
+    /// (ray_mesh::TriangleRun): a ray asks only those of the runs it reaches.
+    std::vector<ray_mesh::TriangleRun> runs;
     [[nodiscard]] bool empty() const { return indices.empty(); }
 };
+
+/// What the pointer's pick learns of a game object's model in one look-up
+/// (M2Renderer::instancePickBounds, EntitySpawner::pickBoundsOf).
+enum class PickBounds : uint8_t { None, Found, DrawsNothing };
 
 template <class Vertex>
 DoodadMesh doodadMesh(const std::vector<Vertex>& vertices, const std::vector<uint16_t>& indices,
@@ -116,6 +123,7 @@ DoodadMesh doodadMesh(const std::vector<Vertex>& vertices, const std::vector<uin
     }
     mesh.vertices.shrink_to_fit();
     mesh.indices.shrink_to_fit();
+    mesh.runs = ray_mesh::triangleRuns(mesh.vertices, mesh.indices);
     return mesh;
 }
 
@@ -139,6 +147,8 @@ struct ObjectHit {
 [[nodiscard]] inline std::optional<float> rayHitDoodad(const DoodadMesh& mesh, const std::vector<glm::mat4>& bones,
                                                        const glm::mat4& model, const glm::vec3& origin,
                                                        const glm::vec3& dir, float maxT) {
+    if (!mesh.runs.empty())
+        return ray_mesh::rayHitSkinnedRuns(mesh.vertices, mesh.indices, mesh.runs, bones, model, origin, dir, maxT);
     return ray_mesh::rayHitSkinned(mesh.vertices, mesh.indices,
                                    {{0u, static_cast<uint32_t>(mesh.indices.size())}}, bones, model, origin, dir,
                                    maxT);

@@ -2004,6 +2004,32 @@ bool EntitySpawner::getGameObjectPickBounds(uint64_t guid, glm::vec3& outCenter,
     return true;
 }
 
+rendering::pointer_pick::PickBounds EntitySpawner::pickBoundsOf(uint64_t guid, bool gameObject, glm::vec3& outCenter,
+                                                              float& outRadius) const {
+    using PB = rendering::pointer_pick::PickBounds;
+    if (!renderer_) return PB::None;
+    if (gameObject) {
+        const auto goIt = gameObjectInstances_.find(guid);
+        if (goIt == gameObjectInstances_.end()) return PB::None;
+        if (goIt->second.isWmo) {
+            const auto* wmo = renderer_->queryWMORenderer();
+            glm::vec3 lo, hi;
+            if (!wmo || !wmo->getInstanceWorldBounds(goIt->second.instanceId, lo, hi)) return PB::None;
+            outCenter = (lo + hi) * 0.5f;
+            outRadius = glm::length(hi - lo) * 0.5f;
+            return PB::Found;
+        }
+        const auto* m2 = renderer_->queryM2Renderer();
+        return m2 ? m2->instancePickBounds(goIt->second.instanceId, outCenter, outRadius) : PB::None;
+    }
+    // A unit is never among the game objects getRenderBoundsForGuid asks first.
+    const auto* characters = renderer_->queryCharacterRenderer();
+    if (!characters) return PB::None;
+    const uint32_t instanceId = characterInstanceIdForGuid(guid);
+    if (instanceId == 0) return PB::None;
+    return characters->getInstancePickBounds(instanceId, outCenter, outRadius) ? PB::Found : PB::None;
+}
+
 bool EntitySpawner::gameObjectDrawsNothing(uint64_t guid) const {
     auto goIt = gameObjectInstances_.find(guid);
     if (goIt == gameObjectInstances_.end() || goIt->second.isWmo || !renderer_) return false;

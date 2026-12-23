@@ -202,3 +202,65 @@ TEST_CASE("an object is found by its first layers, blended or not", "[pointer]")
     CHECK_FALSE(rayHitDoodad(mesh, bones, glm::mat4(1.0f), glm::vec3(0.8f, 0.8f, 4.0f), down, 100.0f));
     CHECK_FALSE(rayHitDoodad(mesh, bones, glm::mat4(1.0f), glm::vec3(5.2f, 0.2f, 4.0f), down, 100.0f));
 }
+
+TEST_CASE("asking only the runs a ray reaches finds the nearest hit every triangle gives", "[ray_mesh][pointer]") {
+    // A lumpy skinned mesh over a few bones, some vertices on two or three
+    // of them, some on none; posed by bones that turn, move and scale it.
+    uint32_t seed = 12345u;
+    const auto rnd = [&seed] {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<float>(seed >> 8) / static_cast<float>(1u << 24);
+    };
+    std::vector<SkinnedVertex> vertices(3000);
+    for (auto& v : vertices) {
+        v.position = glm::vec3(rnd() * 4.0f - 2.0f, rnd() * 4.0f - 2.0f, rnd() * 6.0f);
+        const int count = static_cast<int>(rnd() * 4.0f);  // 0 to 3 bones
+        int left = 255;
+        for (int k = 0; k < count; ++k) {
+            const int w = k + 1 == count ? left : static_cast<int>(rnd() * static_cast<float>(left));
+            v.boneWeights[k] = static_cast<uint8_t>(w);
+            v.boneIndices[k] = static_cast<uint8_t>(rnd() * 7.0f);  // past the bones at times
+            left -= w;
+        }
+    }
+    std::vector<uint16_t> indices;
+    for (int t = 0; t < 4000; ++t) {
+        // Neighbouring vertices mostly, so a run's box is not the whole mesh.
+        const auto a = static_cast<uint16_t>(rnd() * 2990.0f);
+        indices.push_back(a);
+        indices.push_back(static_cast<uint16_t>(a + 1 + static_cast<int>(rnd() * 8.0f)));
+        indices.push_back(static_cast<uint16_t>(a + 1 + static_cast<int>(rnd() * 8.0f)));
+    }
+    const auto runs = triangleRuns(vertices, indices);
+    REQUIRE(runs.size() == (indices.size() + kTrianglesPerRun * 3 - 1) / (kTrianglesPerRun * 3));
+
+    std::vector<glm::mat4> bones(5);
+    for (auto& b : bones) {
+        b = glm::translate(glm::mat4(1.0f), glm::vec3(rnd() - 0.5f, rnd() - 0.5f, rnd() - 0.5f)) *
+            glm::rotate(glm::mat4(1.0f), rnd() * 6.0f, glm::normalize(glm::vec3(rnd(), rnd(), rnd()) + 0.1f)) *
+            glm::scale(glm::mat4(1.0f), glm::vec3(0.6f + rnd()));
+    }
+    const glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(100.0f, -50.0f, 20.0f)) *
+                            glm::rotate(glm::mat4(1.0f), 0.7f, glm::vec3(0, 0, 1)) *
+                            glm::scale(glm::mat4(1.0f), glm::vec3(1.3f));
+    const std::vector<glm::mat4> none;
+    int hits = 0;
+    for (int r = 0; r < 600; ++r) {
+        const glm::vec3 target = glm::vec3(model * glm::vec4(rnd() * 5.0f - 2.5f, rnd() * 5.0f - 2.5f, rnd() * 7.0f, 1.0f));
+        const glm::vec3 origin = target + glm::vec3(rnd() * 40.0f - 20.0f, rnd() * 40.0f - 20.0f, rnd() * 20.0f);
+        const glm::vec3 dir = glm::normalize(target - origin);
+        const float maxT = r % 3 == 0 ? glm::length(target - origin) : 100.0f;
+        const std::vector<glm::mat4>* poses[] = {&bones, &none};
+        for (const auto* pose : poses) {
+            const auto all = rayHitSkinned(vertices, indices, {{0u, static_cast<uint32_t>(indices.size())}}, *pose,
+                                           model, origin, dir, maxT);
+            const auto fewer = rayHitSkinnedRuns(vertices, indices, runs, *pose, model, origin, dir, maxT);
+            REQUIRE(all.has_value() == fewer.has_value());
+            if (all) {
+                CHECK(*all == *fewer);
+                ++hits;
+            }
+        }
+    }
+    CHECK(hits > 200);
+}

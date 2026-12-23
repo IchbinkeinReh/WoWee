@@ -196,6 +196,9 @@ public:
     bool getRenderBoundsForGuid(uint64_t guid, glm::vec3& outCenter, float& outRadius) const;
     bool getGameObjectPickBounds(uint64_t guid, glm::vec3& outCenter, float& outRadius) const;
     [[nodiscard]] bool gameObjectDrawsNothing(uint64_t guid) const;
+    /// EntitySpawner::pickBoundsOf.
+    [[nodiscard]] rendering::pointer_pick::PickBounds pickBoundsOf(uint64_t guid, bool gameObject, glm::vec3& outCenter,
+                                                                 float& outRadius) const;
     /// The game object a collision face belongs to, by the face's owner
     /// (collision::Facet::owner) and a place on it; 0 for the world's own.
     /// `building`: a map object's face, not a model's.
