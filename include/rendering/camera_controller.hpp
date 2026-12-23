@@ -1019,34 +1019,6 @@ public:
         return std::clamp(characterHeight * (setting / kPivotReferenceHeight), 0.2f, 3.0f);
     }
 
-    /// How far the pivot has to rise for the camera to clear the ground.
-    ///
-    /// The camera sits behind the character along the look direction, so on a
-    /// slope it can end up inside the hill; raising the pivot raises it with
-    /// it. All four arguments are in world Z except the direction, which is
-    /// the vertical part of the unit vector from pivot to camera.
-    ///
-    /// Measured at the camera rather than at the pivot, and against a small
-    /// clearance rather than a fixed height above the terrain. The rule was
-    /// "keep the pivot two metres above the ground under the camera", which
-    /// is an absolute height and therefore undoes any attempt to put the
-    /// pivot on the character by exactly the amount that attempt moved it: on
-    /// flat ground a gnome's 0.65 was lifted by 1.35 and a human's 1.60 by
-    /// 0.40, and both ended up at 2.00 above the feet. It made no difference
-    /// which character was being followed, which is what made three separate
-    /// fixes to the pivot itself change nothing on screen.
-    ///
-    /// Static and given everything it uses, so the rule can be checked
-    /// against a gnome on flat ground without standing a world up.
-    [[nodiscard]] static float terrainPivotLift(float pivotZ, float camDirZ, float distance,
-                                                float terrainZAtCamera) {
-        constexpr float kMinCamClearance = 0.6f;
-        constexpr float kMaxLift = 1.4f;
-        const float camZ = pivotZ + camDirZ * distance;
-        const float clearance = camZ - terrainZAtCamera;
-        if (clearance >= kMinCamClearance) return 0.0f;
-        return std::clamp(kMinCamClearance - clearance, 0.0f, kMaxLift);
-    }
 
     /// The pivot for whoever is being followed right now.
     ///
@@ -1146,9 +1118,6 @@ private:
     [[nodiscard]] float followedCollisionHeight() const {
         return followingOtherUnit() ? camera_pivot::kUnitCeilingHeight : collisionHeight_;
     }
-    /// Whether the terrain is currently raising the pivot, so that starting
-    /// and stopping is said once each rather than every frame.
-    bool pivotLiftActive_ = false;
     static constexpr float CAM_SPHERE_RADIUS = 0.32f;  // Keep camera farther from geometry to avoid clipping-through surfaces
     static constexpr float COLLISION_FOCUS_RADIUS_THIRD_PERSON = 20.0f;  // Reduced for performance
     static constexpr float COLLISION_FOCUS_RADIUS_FREE_FLY = 20.0f;
@@ -1163,10 +1132,6 @@ private:
     float pitchLimitMaxDeg_ = 89.0f;
     glm::vec3* followTarget = nullptr;
     float smoothedCollisionDist_ = -1.0f;           // Asymmetrically-smoothed WMO collision limit (-1 = uninitialised)
-    /// The ground's own limit, smoothed before it is combined with the built
-    /// geometry's. A hillside's marched height moves a little with every step
-    /// the player takes, and passing that straight through is a shudder.
-    float smoothedTerrainDist_ = -1.0f;
     /// How far the camera is currently being lifted clear of, or dropped
     /// below, the water surface. Eased both ways so crossing the water's
     /// edge does not jump the view.
@@ -1208,25 +1173,16 @@ private:
     int insideWMOCheckCounter = 0;
     glm::vec3 lastInsideWMOCheckPos = glm::vec3(0.0f);
 
-    // Cached camera WMO floor query (skip if camera moved < 0.3 units)
-    glm::vec3 lastCamFloorQueryPos = glm::vec3(0.0f);
-    std::optional<float> cachedCamWmoFloor;
-    bool hasCachedCamFloor = false;
 
-    // Terrain-aware camera pivot lift cache (throttled for performance).
-    glm::vec3 lastPivotLiftQueryPos_ = glm::vec3(0.0f);
-    float lastPivotLiftDistance_ = 0.0f;
-    int pivotLiftQueryCounter_ = 0;
-    float cachedPivotLift_ = 0.0f;
-    static constexpr int PIVOT_LIFT_QUERY_INTERVAL = 3;
-    static constexpr float PIVOT_LIFT_POS_THRESHOLD = 0.5f;
-    static constexpr float PIVOT_LIFT_DIST_THRESHOLD = 0.5f;
 
 
 
     // Ray-march the terrain heightfield along pivot→camDir and return the
     // farthest camera distance that keeps clearance above the terrain surface.
     // Returns maxDist when the ray stays clear (or terrain is unavailable).
+    // The ground's triangles in [lo, hi], from the heightfield's vertices,
+    // for the camera's sweep as the client's trace meets the map chunks.
+    void gatherTerrainTriangles(const glm::vec3& lo, const glm::vec3& hi, std::vector<glm::vec3>& out) const;
     [[nodiscard]] float raymarchTerrainCameraLimit(const glm::vec3& pivot, const glm::vec3& camDir,
                                      float maxDist) const;
 

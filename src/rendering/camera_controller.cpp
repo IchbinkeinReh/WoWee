@@ -475,20 +475,51 @@ std::optional<float> selectHighestFloor(const std::optional<float>& a,
     return best;
 }
 
-std::optional<float> selectClosestFloor(const std::optional<float>& a,
-                                        const std::optional<float>& b,
-                                        float refZ) {
-    if (a && b) {
-        float da = std::abs(*a - refZ);
-        float db = std::abs(*b - refZ);
-        return (da <= db) ? a : b;
-    }
-    if (a) return a;
-    if (b) return b;
-    return std::nullopt;
-}
-
 } // namespace
+
+void CameraController::gatherTerrainTriangles(const glm::vec3& lo, const glm::vec3& hi,
+                                              std::vector<glm::vec3>& out) const {
+    if (!terrainManager) return;
+    // A map chunk's cell: its four corners on the outer grid and the inner
+    // vertex at its middle, four triangles about that (the ADT's layout). The
+    // grid lies on whole cells from the world's origin.
+    constexpr float kCell = core::coords::TILE_SIZE / 128.0f;
+    const int x0 = static_cast<int>(std::floor(lo.x / kCell));
+    const int x1 = static_cast<int>(std::floor(hi.x / kCell));
+    const int y0 = static_cast<int>(std::floor(lo.y / kCell));
+    const int y1 = static_cast<int>(std::floor(hi.y / kCell));
+    // The box of a camera at its farthest is some twenty cells across.
+    if (x1 < x0 || y1 < y0 || (x1 - x0 + 1) * (y1 - y0 + 1) > 4096) return;
+    for (int ix = x0; ix <= x1; ++ix) {
+        for (int iy = y0; iy <= y1; ++iy) {
+            const float ax = static_cast<float>(ix) * kCell;
+            const float ay = static_cast<float>(iy) * kCell;
+            const float mx = ax + 0.5f * kCell;
+            const float my = ay + 0.5f * kCell;
+            if (terrainManager->isHoleAt(mx, my)) continue;
+            const glm::vec2 at[5] = {{ax, ay}, {ax + kCell, ay}, {ax + kCell, ay + kCell}, {ax, ay + kCell}, {mx, my}};
+            glm::vec3 v[5];
+            bool whole = true;
+            float zLo = 1e30f;
+            float zHi = -1e30f;
+            for (int k = 0; k < 5 && whole; ++k) {
+                const auto h = terrainManager->getHeightAt(at[k].x, at[k].y);
+                if (!h) whole = false;
+                else {
+                    v[k] = glm::vec3(at[k].x, at[k].y, *h);
+                    zLo = std::min(zLo, *h);
+                    zHi = std::max(zHi, *h);
+                }
+            }
+            if (!whole || zLo > hi.z || zHi < lo.z) continue;
+            for (int k = 0; k < 4; ++k) {
+                out.push_back(v[4]);
+                out.push_back(v[k]);
+                out.push_back(v[(k + 1) % 4]);
+            }
+        }
+    }
+}
 
 CameraController::CameraController(Camera* cam) : camera(cam) {
     yaw = defaultYaw;
@@ -984,8 +1015,6 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
             insideStateCheckCounter_ = 0;
             lastInsideStateCheckPos_ = targetPos;
 
-            bool prevInside = cachedInsideWMO;
-            bool prevInsideInterior = cachedInsideInteriorWMO;
             cachedInsideWMO = wmoRenderer->isInsideWMO(targetPos.x, targetPos.y, targetPos.z + 1.0f, nullptr);
             // Only on a building's floor: in a box with the ground under the
             // feet nearer than any of its faces the unit is outside
@@ -1005,10 +1034,6 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
             }
             cachedInsideInteriorWMO = cachedInsideWMO &&
                 wmoRenderer->isInsideInteriorWMO(targetPos.x, targetPos.y, targetPos.z + 1.0f);
-            if (cachedInsideWMO != prevInside || cachedInsideInteriorWMO != prevInsideInterior) {
-                hasCachedCamFloor = false;
-                cachedPivotLift_ = 0.0f;
-            }
         }
     }
 
@@ -1055,79 +1080,12 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
     // whatever is over the unit - the mount's seat and the rider's pose in it
     // are in the target.
     const float pivotHeightNow = collideFollowedPivot(targetPos, deltaTime);
-    float pivotLift = 0.0f;
-    if (terrainManager && !externalFollow_ && !cachedInsideInteriorWMO) {
-        float plx = targetPos.x - lastPivotLiftQueryPos_.x;
-        float ply = targetPos.y - lastPivotLiftQueryPos_.y;
-        float movedSq = plx * plx + ply * ply;
-        constexpr float kPivotLiftPosSq = PIVOT_LIFT_POS_THRESHOLD * PIVOT_LIFT_POS_THRESHOLD;
-        float distDelta = std::abs(currentDistance - lastPivotLiftDistance_);
-        bool queryLift = (++pivotLiftQueryCounter_ >= PIVOT_LIFT_QUERY_INTERVAL) ||
-                         (movedSq >= kPivotLiftPosSq) ||
-                         (distDelta >= PIVOT_LIFT_DIST_THRESHOLD);
-        if (queryLift) {
-            pivotLiftQueryCounter_ = 0;
-            lastPivotLiftQueryPos_ = targetPos;
-            lastPivotLiftDistance_ = currentDistance;
-
-            // Estimate where camera sits horizontally and ensure enough terrain clearance.
-            glm::vec3 probeCam = targetPos + (-f.forward3D) * currentDistance;
-            auto terrainAtCam = terrainManager->getHeightAt(probeCam.x, probeCam.y);
-            auto terrainAtPivot = terrainManager->getHeightAt(targetPos.x, targetPos.y);
-
-            float desiredLift = 0.0f;
-            if (terrainAtCam) {
-                // Keep the camera high enough that its ray does not cut
-                // through a hill behind the character.
-                //
-                // Measured at the camera, which is the thing that has to
-                // clear the ground. It was measured at the pivot, against a
-                // fixed two metres above the terrain - and an absolute height
-                // undoes any attempt to place the pivot on the character, by
-                // exactly the amount that attempt moved it. On flat ground a
-                // gnome's pivot at 0.65 was lifted 1.35 and a human's at 1.60
-                // was lifted 0.40, both landing on 2.00 above the feet. Every
-                // race got the same pivot, every time, and which character was
-                // being followed made no difference to it.
-                //
-                // That is why zooming in on a gnome put them at the bottom of
-                // the frame: the camera was aiming at a point nearly twice
-                // their height, on level ground, with no hill in sight.
-                const float basePivotZ = targetPos.z + pivotHeightNow;
-                // The camera sits behind the character along the look
-                // direction, which carries the pitch with it.
-                desiredLift = terrainPivotLift(basePivotZ, (-f.forward3D).z,
-                                               currentDistance, *terrainAtCam);
-            }
-            // If character is already below local terrain sample, avoid lifting aggressively.
-            if (terrainAtPivot && targetPos.z < *terrainAtPivot - 0.2f) {
-                desiredLift = 0.0f;
-            }
-            // Said when it starts and when it stops, because a lift is the
-            // camera being moved by the ground rather than by the player and
-            // there was no way to tell the two apart from outside. This one
-            // was applying on flat ground in every session ever played.
-            const bool lifting = desiredLift > 0.01f;
-            if (lifting != pivotLiftActive_) {
-                pivotLiftActive_ = lifting;
-                LOG_WARNING("Camera pivot: terrain lift ",
-                            lifting ? "on, raising the pivot by " : "off, was ",
-                            desiredLift, " (pivot ", pivotHeightNow,
-                            " above the feet, ground at the camera ",
-                            terrainAtCam ? *terrainAtCam - targetPos.z : 0.0f,
-                            " relative to them)");
-            }
-            cachedPivotLift_ = desiredLift;
-        }
-        pivotLift = cachedPivotLift_;
-    } else if (cachedInsideInteriorWMO) {
-        // Inside WMO volumes (including tunnel/cave shells): terrain-above samples
-        // are not relevant for camera pivoting.
-        cachedPivotLift_ = 0.0f;
-    }
-    // Not out of the water the unit is under.
-    if (waterCollision_ && followedWater_ == camera_pivot::Water::Under) pivotLift = 0.0f;
-    glm::vec3 pivot = targetPos + glm::vec3(0.0f, 0.0f, pivotHeightNow + pivotLift);
+    // The pivot where the client's camera leaves it: drawn down under a ceiling, never
+    // raised. A hill behind the character is the sweep's below, as in the
+    // client - the line and the near clip's box meet the ground and draw the
+    // camera in. A lift of up to 1.4 yards over the ground at the
+    // camera stood here, which the client has nowhere.
+    glm::vec3 pivot = targetPos + glm::vec3(0.0f, 0.0f, pivotHeightNow);
 
     // Camera direction from yaw/pitch (already computed as forward3D)
     glm::vec3 camDir = -f.forward3D;  // Camera looks at pivot, so it's behind
@@ -1186,7 +1144,7 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
     // took that for a wall and took the zoom in, and the zoom crept back out
     // a tenth of a yard a second while the player stood still.
     const float probeDistance = std::max(currentDistance, userTargetDistance + collisionZoomDebt_);
-    if ((wmoRenderer || m2Renderer || terrainManager) && currentDistance > MIN_DISTANCE) {
+    if ((wmoRenderer || m2Renderer || terrainManager) && currentDistance > 0.0f) {
         // Built geometry and the ground are treated separately from here on.
         //
         // A wall or a pillar is a thing with a side to step around, and it wants
@@ -1224,6 +1182,17 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
             m2Renderer->gatherCollisionTriangles(glm::min(pivot, tip) - pad, glm::max(pivot, tip) + pad,
                                                  doodadTris, false, /*includeGameObjects=*/true);
         }
+        // And the ground: the trace walks the map chunks under its box
+        // and meets their triangles as it meets the building's,
+        // along the line and in the swept box alike. Its triangles here from
+        // the heightfield's vertices, a hole's cell left out.
+        static thread_local std::vector<glm::vec3> terrainTris;
+        terrainTris.clear();
+        if (terrainManager) {
+            const glm::vec3 tip = pivot + camDir * probeDistance;
+            const glm::vec3 pad(boxPad);
+            gatherTerrainTriangles(glm::min(pivot, tip) - pad, glm::max(pivot, tip) + pad, terrainTris);
+        }
         // And the liquids' surfaces, from above and below, with
         // cameraWaterCollision (the trace's 0x20000).
         static thread_local std::vector<glm::vec3> waterTris;
@@ -1250,6 +1219,7 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
             float nearest = wmoRenderer ? wmoRenderer->raycastBoundingBoxes(pivot, dir, probeDistance)
                                         : probeDistance;
             nearest = std::min(nearest, doodadHit(pivot, dir, nearest));
+            nearest = hitOf(terrainTris, pivot, dir, nearest);
             nearest = hitOf(waterTris, pivot, dir, nearest);
             // From where the line left the camera, the near clip's rectangle
             // swept as a box back to the pivot - every triangle in it, not eight
@@ -1274,8 +1244,10 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
                         camera_sweep::bounds(solid, lo, hi);
                         wmoRenderer->gatherCameraTriangles(lo, hi, buildingTris);
                     }
-                    int kind = 0;
-                    for (const auto* tris : {&buildingTris, &doodadTris}) {
+                    // Kinds as CAMCOL names them: wmo, doodad, (water), terrain.
+                    const std::pair<const std::vector<glm::vec3>*, int> lists[] = {
+                        {&buildingTris, 0}, {&doodadTris, 1}, {&terrainTris, 3}};
+                    for (const auto& [tris, kind] : lists) {
                         for (size_t i = 0; i + 2 < tris->size(); i += 3) {
                             const float r =
                                 camera_sweep::reach(solid, (*tris)[i], (*tris)[i + 1], (*tris)[i + 2]);
@@ -1285,7 +1257,6 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
                                 boxDiag_.tri = {(*tris)[i], (*tris)[i + 1], (*tris)[i + 2]};
                             }
                         }
-                        ++kind;
                     }
                 }
                 if (!waterTris.empty()) {
@@ -1303,7 +1274,8 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
                 boxDiag_.reached = reached;
                 nearest = camera_sweep::boxDistance(nearest, nearClip, reached);
             }
-            return camera_sweep::sweptDistance(probeDistance, nearest, MIN_DISTANCE);
+            // Down to nothing, the camera at the pivot (the client sets 0).
+            return camera_sweep::sweptDistance(probeDistance, nearest, 0.0f);
         };
 
         boxDiag_ = {};
@@ -1316,29 +1288,9 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
         // Only pulled in along the line it looks down, never turned aside: the
         // client's sweep shortens the distance and leaves the yaw alone.
 
-        // The ground, folded in on its own timing.
-        //
-        // Its own limit is smoothed before it is used, because the marched
-        // height changes a little every step the player takes and that
-        // arrives as a shudder if it is passed straight through.
-        if (!cachedInsideInteriorWMO) {
-            const float terrainLimit =
-                raymarchTerrainCameraLimit(pivot, camDir, probeDistance);
-            if (smoothedTerrainDist_ < 0.0f) smoothedTerrainDist_ = terrainLimit;
-            // Slower coming in than the built geometry above, which is what
-            // makes a slope feel like a slope rather than a series of nudges.
-            const float terrainTau = (terrainLimit < smoothedTerrainDist_) ? 0.18f : 0.45f;
-            const float terrainAlpha = 1.0f - std::exp(-deltaTime / terrainTau);
-            smoothedTerrainDist_ += (terrainLimit - smoothedTerrainDist_) * terrainAlpha;
-            if (terrainLimit >= probeDistance - kClearEps) {
-                smoothedTerrainDist_ = std::max(smoothedTerrainDist_, terrainLimit);
-            }
-            rawLimit = std::min(rawLimit, smoothedTerrainDist_);
-        } else {
-            smoothedTerrainDist_ = -1.0f;
-        }
-
-        pivotStanding_.distanceHit = probeDistance > MIN_DISTANCE + 0.1f && rawLimit < probeDistance - kClearEps;
+        // The ground is in the sweep above, taken as it is each frame as the
+        // client takes it; no heightfield march of its own, eased.
+        pivotStanding_.distanceHit = probeDistance > 0.1f && rawLimit < probeDistance - kClearEps;
 
         // Initialise smoothed state on first use.
         if (smoothedCollisionDist_ < 0.0f) {
@@ -1412,16 +1364,7 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
     } else {
         pivotStanding_.distanceHit = false;
         smoothedCollisionDist_ = -1.0f;   // Reset when no collision sources available
-        smoothedTerrainDist_ = -1.0f;
     }
-
-    // Camera collision: terrain-only floor clamping
-    auto getTerrainFloorAt = [&](float x, float y) -> std::optional<float> {
-        if (terrainManager) {
-            return terrainManager->getHeightAt(x, y);
-        }
-        return std::nullopt;
-    };
 
     // Use collision distance (don't exceed user target)
     float actualDist = std::min(currentDistance, collisionDistance);
@@ -1445,7 +1388,7 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
             // its share of the way, and how far it lies from the pivot and off
             // the line (T533).
             if (boxDiag_.reached >= 0.0f) {
-                static constexpr const char* kKinds[] = {"wmo", "doodad", "water"};
+                static constexpr const char* kKinds[] = {"wmo", "doodad", "water", "terrain"};
                 const auto& t = boxDiag_.tri;
                 const glm::vec3 c = (t[0] + t[1] + t[2]) / 3.0f;
                 const glm::vec3 r = c - pivot;
@@ -1472,13 +1415,11 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
     }
 
     // Compute actual camera position
-    glm::vec3 actualCam;
-    if (actualDist < MIN_DISTANCE + 0.1f) {
-        // First-person: position camera at pivot (player's eyes)
-        actualCam = pivot + f.forward3D * 0.1f;  // Slightly forward to not clip head
-    } else {
-        actualCam = pivot + camDir * actualDist;
-    }
+    // Where the sweep leaves it, down to the pivot itself: the client has no
+    // step forward of its own there, and a tenth
+    // of a yard ahead of the pivot put the eye through a wall the character
+    // stood against.
+    glm::vec3 actualCam = pivot + camDir * actualDist;
 
     // Prefer a view clearly above the water or clearly below it.
     //
@@ -1547,80 +1488,9 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
     // position towards that point, and doing so made it trail sideways
     // while strafing.
 
-    // ===== Final floor clearance check =====
-    // Use WMO-aware floor so the camera doesn't pop above tunnels/caves.
-    constexpr float MIN_FLOOR_CLEARANCE = 0.35f;
-    if (!cachedInsideWMO) {
-        std::optional<float> camTerrainH;
-        if (!cachedInsideInteriorWMO) {
-            camTerrainH = getTerrainFloorAt(actualCam.x, actualCam.y);
-        }
-        std::optional<float> camWmoH;
-        if (wmoRenderer) {
-            // Skip expensive WMO floor query if camera barely moved
-            float cdx = actualCam.x - lastCamFloorQueryPos.x;
-            float cdy = actualCam.y - lastCamFloorQueryPos.y;
-            float camDeltaSq = cdx * cdx + cdy * cdy;
-            if (camDeltaSq < 0.09f && hasCachedCamFloor) {
-                camWmoH = cachedCamWmoFloor;
-            } else {
-                float camFloorProbeZ = actualCam.z;
-                if (cachedInsideInteriorWMO) {
-                    // Inside tunnels/buildings, probe near player height so roof
-                    // triangles above the camera don't get treated as floor.
-                    camFloorProbeZ = std::min(actualCam.z, targetPos.z + 1.0f);
-                }
-                camWmoH = wmoRenderer->getFloorHeight(
-                    actualCam.x, actualCam.y, camFloorProbeZ);
-
-                if (cachedInsideInteriorWMO && camWmoH) {
-                    // Never let camera floor clamp latch to tunnel ceilings / upper decks.
-                    float maxValidIndoorFloor = targetPos.z + 0.9f;
-                    if (*camWmoH > maxValidIndoorFloor) {
-                        camWmoH = std::nullopt;
-                    }
-                }
-                cachedCamWmoFloor = camWmoH;
-                hasCachedCamFloor = true;
-                lastCamFloorQueryPos = actualCam;
-            }
-        }
-        // When camera/character are inside a WMO, force WMO floor usage for camera
-        // clearance to avoid snapping toward terrain above enclosed tunnels/caves.
-        std::optional<float> camFloorH;
-        if (cachedInsideWMO && camWmoH && camTerrainH) {
-            // Transition seam: avoid terrain-above clamp near tunnel entrances.
-            float camDropFromPlayer = targetPos.z - *camWmoH;
-            if ((*camTerrainH - *camWmoH) > 1.2f &&
-                (*camTerrainH - *camWmoH) < 8.0f &&
-                camDropFromPlayer >= -0.4f &&
-                camDropFromPlayer < 1.8f) {
-                camFloorH = camWmoH;
-            } else {
-                camFloorH = selectClosestFloor(camTerrainH, camWmoH, actualCam.z);
-            }
-        } else {
-            camFloorH = selectReachableFloor(
-                camTerrainH, camWmoH, actualCam.z, 0.5f);
-        }
-        // Terrain has no underside. The reachability filter above is for
-        // structure floors, where something half a yard over the camera may be
-        // a deck it is under; applied to the heightfield it meant that a
-        // camera which had sunk more than half a yard into a hill - coming in
-        // from a taxi, or on a sharp rise - was left there, the ground now
-        // counting as a ceiling. While the character stands on or above the
-        // terrain, the camera belongs above it too.
-        if (!cachedInsideInteriorWMO) {
-            auto groundH = cameraTerrainFloor(actualCam.x, actualCam.y, targetPos);
-            if (groundH && (!camFloorH || *groundH > *camFloorH)) camFloorH = groundH;
-        }
-        if (camFloorH && actualCam.z < *camFloorH + MIN_FLOOR_CLEARANCE) {
-            actualCam.z = *camFloorH + MIN_FLOOR_CLEARANCE;
-            pivotStanding_.distanceHit = true;
-        }
-    }
-    // Never let camera sink below the character's feet plane.
-    actualCam.z = std::max(actualCam.z, targetPos.z + 0.15f);
+    // Nothing lifts it off the ground or the floors afterwards: the sweep
+    // above meets them as the client's does, which has no clearance of its
+    // own after it.
 
     camera->setPosition(actualCam);
     // The pitch offset tilts the view, easing back to 0 out of a seat.
@@ -2340,7 +2210,6 @@ void CameraController::update(float deltaTime) {
         // limit measured somewhere else entirely; starting over takes the
         // ground as it is at the landing.
         smoothedCollisionDist_ = -1.0f;
-        smoothedTerrainDist_ = -1.0f;
 
         return;
     }
@@ -3970,7 +3839,6 @@ void CameraController::faceAfterTeleport(float yawDeg) {
     // The smoothed limits belonged to the old place too: eased up from there,
     // the first frames here read as a wall and took the zoom in again.
     smoothedCollisionDist_ = -1.0f;
-    smoothedTerrainDist_ = -1.0f;
 }
 
 } // namespace rendering

@@ -9,6 +9,7 @@
 #include <catch_amalgamated.hpp>
 
 #include "rendering/camera_controller.hpp"
+#include "test_support.hpp"
 #include "rendering/camera_entry.hpp"
 
 using wowee::rendering::CameraController;
@@ -98,75 +99,30 @@ TEST_CASE("the pivot is clamped to something a camera can use") {
     CHECK(CameraController::pivotHeightFor(kDefault, 40.0f, 30.0f) <= 3.0f);
 }
 
-// ── the terrain lift ─────────────────────────────────────────
+// ── no lift, no step ─────────────────────────────────────────
 //
-// The pivot the tests above choose was then raised again, by a rule written
-// as an absolute height above the ground. That is what made all of the work
-// above invisible on screen: it added back exactly what the pivot had moved.
+// The client's camera draws the pivot down under a ceiling and
+// the distance in along the line and the near clip's box, down to nothing;
+// it raises nothing and steps nowhere. A hill behind the character is met by
+// that sweep, and at a wall the eye stays at the pivot.
 
-namespace {
-// A camera five metres back and pitched slightly down, which is what a player
-// has after a couple of notches of the wheel.
-constexpr float kBehind = 5.0f;
-constexpr float kSlightlyAbove = 0.2f;  // the vertical part of pivot -> camera
-}  // namespace
-
-TEST_CASE("flat ground lifts nobody, whatever their height") {
-    // The bug, stated as the thing it broke. Ground at the character's feet
-    // is zero here, so a lift of anything at all is the camera being moved by
-    // terrain that is not in the way.
-    for (const Race& race : {kGnomeMale, kGnomeFemale, kHumanMale, kNightElfFemale, kDwarfMale}) {
-        INFO(race.name);
-        const float pivotZ = pivot(race);
-        CHECK(CameraController::terrainPivotLift(pivotZ, kSlightlyAbove, kBehind, 0.0f)
-              == Catch::Approx(0.0f).margin(0.001f));
-    }
-}
-
-TEST_CASE("a hill behind the character raises the pivot") {
-    // Standing at the foot of a slope. The camera is at 2.6 here - a 1.6
-    // pivot plus a metre of pitch over five metres - so ground at 1.9 still
-    // clears it and only something higher is in the way.
-    //
-    // 1.9 rather than 2.0, which is the exact height at which the clearance
-    // equals the margin. A test that sits on a threshold is a test of the
-    // compiler's rounding: 2.6 - 2.0 came out a hundred-millionth under 0.6
-    // on Linux and a hundred-millionth over it on macOS, so this passed on
-    // one and failed on the other with nothing to choose between them.
-    const float pivotZ = pivot(kHumanMale);
-    CHECK(CameraController::terrainPivotLift(pivotZ, kSlightlyAbove, kBehind, 1.9f)
-          == Catch::Approx(0.0f).margin(0.001f));
-    const float lift = CameraController::terrainPivotLift(pivotZ, kSlightlyAbove, kBehind, 2.5f);
-    CHECK(lift > 0.0f);
-    // And never more than the cap, or the camera leaves the character behind.
-    CHECK(lift <= 1.4f);
-}
-
-TEST_CASE("the lift is what the clearance is short by") {
-    // Camera at 1.0, ground at 0.8, so it clears by 0.2 and wants 0.6.
-    const float lift = CameraController::terrainPivotLift(1.0f, 0.0f, 5.0f, 0.8f);
-    CHECK(lift == Catch::Approx(0.4f));
-}
-
-TEST_CASE("a steep hill does not lift a gnome further than a human") {
-    // Both are short of the same clearance by the same amount once the
-    // ground is far enough above them, so the cap holds them together - the
-    // lift is about the ground, not about the character.
-    const float gnome = CameraController::terrainPivotLift(pivot(kGnomeMale), 0.0f, kBehind, 6.0f);
-    const float human = CameraController::terrainPivotLift(pivot(kHumanMale), 0.0f, kBehind, 6.0f);
-    CHECK(gnome == Catch::Approx(human));
-    CHECK(gnome == Catch::Approx(1.4f));
-}
-
-TEST_CASE("looking up puts the camera near the ground, and lifts it") {
-    // Pitched up steeply the camera swings down behind the character, which
-    // is the other way it ends up in the dirt.
-    const float pivotZ = pivot(kHumanMale);
-    CHECK(CameraController::terrainPivotLift(pivotZ, -0.4f, kBehind, 0.0f) > 0.0f);
-    // The same pitch with the camera close in is fine, because it has not
-    // swung far.
-    CHECK(CameraController::terrainPivotLift(pivotZ, -0.4f, 1.0f, 0.0f)
-          == Catch::Approx(0.0f).margin(0.001f));
+TEST_CASE("the follow camera has no lift, no forward step and no floor clamp of its own") {
+    const std::string src = wowee::test::slurp("src/rendering/camera_controller.cpp");
+    const size_t begin = src.find("void CameraController::updateOrbitCamera(");
+    REQUIRE(begin != std::string::npos);
+    const size_t end = src.find("\nvoid CameraController::", begin + 10);
+    const std::string body = src.substr(begin, end - begin);
+    CHECK(body.find("glm::vec3 pivot = targetPos + glm::vec3(0.0f, 0.0f, pivotHeightNow);") != std::string::npos);
+    CHECK(body.find("pivotLift") == std::string::npos);
+    CHECK(body.find("f.forward3D * 0.1f") == std::string::npos);
+    CHECK(body.find("glm::vec3 actualCam = pivot + camDir * actualDist;") != std::string::npos);
+    CHECK(body.find("MIN_FLOOR_CLEARANCE") == std::string::npos);
+    CHECK(body.find("targetPos.z + 0.15f") == std::string::npos);
+    // The ground in the sweep, along the line and in the box, down to zero.
+    CHECK(body.find("gatherTerrainTriangles(") != std::string::npos);
+    CHECK(body.find("hitOf(terrainTris, pivot, dir, nearest)") != std::string::npos);
+    CHECK(body.find("{&terrainTris, 3}") != std::string::npos);
+    CHECK(body.find("camera_sweep::sweptDistance(probeDistance, nearest, 0.0f)") != std::string::npos);
 }
 
 TEST_CASE("the camera is read from the CVars at the login and kept over a map change") {
