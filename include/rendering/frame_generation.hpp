@@ -66,13 +66,16 @@ public:
     /// work not yet submitted; call this first before those images go.
     void waitForPresents();
     /// For deviceWaitIdle, before it takes the queue lock: the queue to wait
-    /// for in place of the device, or none for a device wait. When one is, its two queues are submitted to
-    /// by AMD's own threads outside the client's queue lock, so a device
-    /// wait would not be the only access to every queue as Vulkan requires.
-    /// On the main thread its presents are waited for first (after which
-    /// those threads rest until the next present, which only the main thread
-    /// makes), and the device wait is safe; elsewhere the caller waits for
-    /// the game queue alone (returned).
+    /// for in place of the device, or none for a device wait.
+    ///
+    /// While frame generation is up, its two queues are submitted to by
+    /// AMD's own threads outside the client's queue lock, so a device wait
+    /// would not be the only access to every queue as Vulkan requires. On the
+    /// main thread its presents are waited for here first (after which those
+    /// threads rest until the next present, which only the main thread
+    /// makes) and none is returned: the device wait is safe. On any other
+    /// thread the game queue is returned, to be waited for alone. With no
+    /// frame generation up, none.
     static VkQueue beforeDeviceWait();
     [[nodiscard]] bool live() const;
 
