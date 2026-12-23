@@ -35,6 +35,9 @@ struct VLParamsGPU {
 };
 static_assert(sizeof(VLParamsGPU) == 3 * 64 + 8 * 16 + volumetric_light::kMaxLights * 48,
               "VLParamsGPU is uploaded as std140");
+// Every Vulkan device takes a uniform buffer of 16 KiB (maxUniformBufferRange's
+// required minimum).
+static_assert(sizeof(VLParamsGPU) <= 16384, "VLParamsGPU must fit one uniform buffer on every device");
 
 /// The composite's push constants (volumetric_light_composite.frag.glsl).
 struct CompositePush {

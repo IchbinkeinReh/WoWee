@@ -47,7 +47,7 @@ layout(set = 1, binding = 0) uniform VLParams {
     vec4 air;
     ivec4 modes;
     vec4 screen;        // xy = the march's size, z = the frame's number, w = history usable
-    VLLight lights[32];
+    VLLight lights[256];  // volumetric_light::kMaxLights
     mat4 prevViewProj;  // last frame's
     vec4 prevCamPos;    // xyz = last frame's eye, w = this frame's weight in the history
 } vl;

@@ -94,7 +94,7 @@ layout(set = 1, binding = 0) uniform VLParams {
     ivec4 modes;        // x = lamps, y = sky body occlusion (0 none, 1 shadow map, 2 traced),
                         // z = lamp occlusion (1 the depth, 2 traced), w = the traced scene has content
     vec4 screen;        // xy = the march's size, z = the frame's number (0..1023), w = history usable
-    VLLight lights[32];
+    VLLight lights[256];  // volumetric_light::kMaxLights
 } vl;
 
 layout(set = 1, binding = 1) uniform sampler2D uShadowDepth;
@@ -394,7 +394,7 @@ void main() {
 
     // The lamps.
     vec3 lampLight = vec3(0.0);
-    int lamps = min(vl.modes.x, 32);
+    int lamps = min(vl.modes.x, 256);  // volumetric_light::kMaxLights
     int lampSteps = clamp(int(vl.air.w + 0.5), 1, kMaxLampSteps);
     int lampRays = clamp(int(vl.camForward.w + 0.5), 1, lampSteps);
     for (int i = 0; i < lamps; ++i) {

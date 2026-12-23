@@ -223,8 +223,11 @@ inline float coverageFade(float edge) {
     return 1.0f - t * t * (3.0f - 2.0f * t);
 }
 
-/// The most lamps any quality takes: the size of the shader's array.
-inline constexpr unsigned kMaxLights = 32;
+/// The most lamps the march can take: the size of the shader's array
+/// (volumetric_light.comp.glsl, VLParams). Room for 256 (T707), 48 bytes
+/// each, so the parameters stay under the 16 KiB every device's uniform
+/// buffers allow; the qualities take fewer (budgetFor).
+inline constexpr unsigned kMaxLights = 256;
 
 /// How far along the view the sun's and the moon's light is gathered, yards.
 /// The near air, where a shaft is a real share of what the eye looks

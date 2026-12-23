@@ -123,7 +123,10 @@ TEST_CASE("volumetric light: each quality has a bounded cost", "[volumetric_ligh
     CHECK(high.divisor >= 2);
     CHECK(low.maxLights <= vl::kMaxLights);
     CHECK(high.maxLights <= vl::kMaxLights);
-    CHECK(high.maxLights == vl::kMaxLights);
+    // High keeps 32 until the measurements say otherwise (T707); the array
+    // has room for 256.
+    CHECK(high.maxLights == 32u);
+    CHECK(vl::kMaxLights == 256u);
     // Low is cheaper in every part.
     CHECK(low.divisor > high.divisor);
     CHECK(low.sunSteps < high.sunSteps);
