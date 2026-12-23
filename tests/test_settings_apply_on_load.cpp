@@ -1251,6 +1251,21 @@ TEST_CASE("the video options in Config.wtf are not taken over", "[settings]") {
           api.find("applyCVarSideEffects(L, key, value);", replay));
 }
 
+TEST_CASE("the stored sound volumes are not replayed over the settings", "[settings]") {
+    // A master volume set in the settings window went back, at the next
+    // /reload or relog, to the Sound_MasterVolume the interface had last
+    // written into the CVar store. The settings own the four sound CVars; the
+    // replay leaves them alone, a SetCVar while playing still sets them.
+    const std::string api = wowee::test::slurp("src/addons/lua_system_api.cpp");
+    const size_t sound = api.find("if (key == \"sound_mastervolume\" || key == \"sound_musicvolume\" ||");
+    REQUIRE(sound != std::string::npos);
+    const size_t skip = api.find("if (g_replayingStoredCVars) return;", sound);
+    const size_t write = api.find("svc->setAudioSetting(which,", sound);
+    REQUIRE(skip != std::string::npos);
+    REQUIRE(write != std::string::npos);
+    CHECK(skip < write);
+}
+
 TEST_CASE("every preset sets the model light flicker, the VL smoothing and upscaling off", "[settings]") {
     // User decision 2026-12-22: Low to Ultra Mega, and so the first
     // start at Ultra Super.

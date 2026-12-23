@@ -2707,8 +2707,14 @@ static void applyCVarSideEffects(lua_State* L, const std::string& key,
     // won. A client left muted by its own setting came back silent however the
     // interface's Sound panel was set, because the next thing to touch the
     // settings slammed the master volume back to zero.
+    //
+    // Not from the store's replay at start-up and on /reload: the settings
+    // hold these, and the store only what the interface last wrote - a master
+    // volume set in the settings window afterwards went back to that at the
+    // next /reload or relog.
     if (key == "sound_mastervolume" || key == "sound_musicvolume" ||
         key == "sound_ambiencevolume" || key == "sound_enableallsound") {
+        if (g_replayingStoredCVars) return;
         if (auto* svc = getLuaServices(L); svc && svc->setAudioSetting) {
             const char* which = key == "sound_mastervolume"   ? "master"
                               : key == "sound_musicvolume"    ? "music"
