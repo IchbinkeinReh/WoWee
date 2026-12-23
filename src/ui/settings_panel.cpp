@@ -12,6 +12,7 @@
 #include "ui/graphics_presets.hpp"
 #include "ui/settings_panel.hpp"
 #include "addons/addon_manager.hpp"
+#include "addons/client_cvar_registry.hpp"
 #include "ui/settings_schema.hpp"
 #include "ui/settings_i18n.hpp"
 #include <cstring>
@@ -864,6 +865,10 @@ void SettingsPanel::drawSchemaCategory(const char* category,
     const std::string rtReason = services_.renderer ? services_.renderer->rtUnavailableReason(g_settingsGerman) : std::string();
     // The traced lighting as it runs: asked for, and the device runs it.
     const bool rtOn = rtReason.empty() && settingIsOn(settingValue("raytracedlighting"));
+    // Before a character is in the world (over the login card and the
+    // character list) the rows kept per character are greyed with a note:
+    // there is no character's value to show or change.
+    const bool inWorld = services_.gameHandler && services_.gameHandler->getState() == game::WorldState::IN_WORLD;
     for (std::size_t i = 0; i < count; ++i) {
         const auto& d = schema[i];
         if (std::string(d.category) != category) continue;
@@ -874,7 +879,7 @@ void SettingsPanel::drawSchemaCategory(const char* category,
         // The row's words in the client's language (settings_i18n), the key
         // as the control's id so a translation cannot collide or move it.
         const SettingText text = settingText(d, g_settingsGerman);
-        const std::string label = text.label + "##" + d.key;
+        std::string label = text.label + "##" + d.key;
         if (d.section[0] != '\0' && d.section != heading) {
             heading = d.section;
             ImGui::SeparatorText(text.section.c_str());
@@ -891,6 +896,16 @@ void SettingsPanel::drawSchemaCategory(const char* category,
         // reason in its tooltip.
         // The texture compression row likewise, on a device with no BC formats.
         std::string unavailableReason = settingNeedsRayTracing(d.key) ? rtReason : std::string();
+        const bool perCharacterHere =
+            !inWorld && settingStoredPerCharacter(d, [](const std::string& name) {
+                return addons::clientCVarFlags(name);
+            });
+        if (perCharacterHere) {
+            const std::string note = perCharacterNote(g_settingsGerman);
+            unavailableReason = g_settingsGerman ? "Gilt pro Charakter: im Spiel mit dem Charakter einstellbar."
+                                                 : "Applies per character: set it in the world, with the character.";
+            label = text.label + " (" + note + ")##" + d.key;
+        }
         if (unavailableReason.empty() && std::string(d.key) == "texturecompression" && services_.renderer) {
             unavailableReason = services_.renderer->textureCompressionUnavailableReason();
         }

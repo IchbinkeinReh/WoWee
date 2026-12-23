@@ -1515,6 +1515,8 @@ const SettingDesc* clientSettingsSchema(std::size_t& count) {
     return kSchema;
 }
 
+const char* perCharacterNote(bool german) { return german ? "gilt pro Charakter" : "applies per character"; }
+
 bool settingHeldToStep(const std::string& key) {
     // The four the game's own Sound panel has sliders for, in its steps of
     // 0.1 (SOUND_MASTERVOLUME_STEP and the rest): a volume between two

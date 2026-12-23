@@ -20,6 +20,7 @@
  */
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -204,6 +205,31 @@ const SettingDesc* clientSettingsSchema(std::size_t& count);
 /// start. Ask the row instead. Returns false for a key with no row, leaving the
 /// arguments untouched.
 bool settingRange(const std::string& key, float& lo, float& hi);
+
+/// Whether a setting is kept for each character rather than for the client:
+/// the extra action bars (the realm keeps them with the character,
+/// SetActionBarToggles), the two nameplate switches the game's own panel
+/// drives (nameplateShowFriends and nameplateShowEnemies), and every row on
+/// a CVar the game registers as stored with the character (flag 0x20, asked
+/// through cvarFlags: name -> std::optional<uint32_t>). Before a character is
+/// in the world there is no value of its to show, so the settings window
+/// greys these rows there with the note that they apply per character (user
+/// decision).
+template <class CVarFlags>
+bool settingStoredPerCharacter(const SettingDesc& row, CVarFlags&& cvarFlags) {
+    const std::string key = row.key;
+    if (key == "showbar2" || key == "showrightbar" || key == "showleftbar" || key == "friendlyplates" ||
+        key == "enemyplates") {
+        return true;
+    }
+    const std::string store = row.store ? row.store : "";
+    if (store.rfind("cvar:", 0) != 0) return false;
+    const auto flags = cvarFlags(store.substr(5));
+    return flags && (*flags & 0x20u) != 0;
+}
+
+/// The note on such a row before the world.
+const char* perCharacterNote(bool german);
 
 /// Whether a setting's value is held to its row's step however it is set -
 /// the slider, a typed value (ctrl+click), Lua, settings.cfg: the four

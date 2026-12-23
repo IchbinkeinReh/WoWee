@@ -16,6 +16,7 @@
 
 #include <map>
 #include <regex>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -613,4 +614,35 @@ TEST_CASE("the four volumes move in the game's own steps of 10 %", "[settings]")
     // And every other way in (slider, ctrl+click, Lua) through the schema clamp.
     const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
     CHECK(panel.find("if (settingHeldToStep(key)) return settingOnStep(*row, value);") != std::string::npos);
+}
+
+TEST_CASE("before the world the rows kept per character are greyed with a note", "[settings]") {
+    std::size_t n = 0;
+    const SettingDesc* rows = clientSettingsSchema(n);
+    // A stand-in for the CVar registry: only blockTrades kept with the character.
+    const auto flags = [](const std::string& name) -> std::optional<uint32_t> {
+        if (name == "blockTrades") return 0x20u;
+        if (name == "showClock") return 0x10u;
+        return std::nullopt;
+    };
+    std::set<std::string> perCharacter;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (settingStoredPerCharacter(rows[i], flags)) perCharacter.insert(rows[i].key);
+    }
+    for (const char* k : {"showbar2", "showrightbar", "showleftbar", "friendlyplates", "enemyplates", "blocktrades"}) {
+        INFO(k);
+        CHECK(perCharacter.count(k) == 1);
+    }
+    // Everything else stays usable there: the volumes, the bars' offsets.
+    for (const char* k : {"mastervolume", "loopmusic", "bar2offsetx", "actionbarscale", "minimapclock"}) {
+        INFO(k);
+        CHECK(perCharacter.count(k) == 0);
+    }
+    CHECK(std::string(perCharacterNote(true)) == "gilt pro Charakter");
+    CHECK(std::string(perCharacterNote(false)) == "applies per character");
+    // The window asks only while no character is in the world.
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    const size_t asked = panel.find("!inWorld && settingStoredPerCharacter(d,");
+    REQUIRE(asked != std::string::npos);
+    CHECK(panel.find("perCharacterNote(g_settingsGerman)", asked) != std::string::npos);
 }
