@@ -2545,6 +2545,10 @@ void GameScreen::loadSettings() {
         settingsPanel_.pendingRtNormalFace = rendering::kNormalBlendFaceDefault;
     }
     settingsPanel_.applyLoadedSettings();
+    // The preset the dropdown shows is the one the loaded values are, else
+    // Custom; the stored one stays as what they came from. A file
+    // saved as Ultra with ray tracing changed by hand showed Ultra.
+    settingsPanel_.updateGraphicsPresetFromCurrentSettings();
 
     LOG_INFO("Settings loaded from ", path);
 }

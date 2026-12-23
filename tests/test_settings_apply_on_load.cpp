@@ -1323,3 +1323,15 @@ TEST_CASE("no preset touches the Debug Time page, nor reads it to name itself", 
     for (const auto& e : wowee::ui::kUltraSuperExtras) CHECK_FALSE(isTimeRow(e.key));
     for (const auto& e : wowee::ui::kUltraCameraValues) CHECK_FALSE(isTimeRow(e.key));
 }
+
+TEST_CASE("the loaded settings show the preset they match, not the stored name", "[settings]") {
+    // A file saved as Ultra with a row changed by hand read Ultra in the
+    // dropdown until something was touched. The loader asks the values.
+    const std::string load = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
+    const size_t applied = load.find("settingsPanel_.applyLoadedSettings();");
+    REQUIRE(applied != std::string::npos);
+    const size_t asked = load.find("settingsPanel_.updateGraphicsPresetFromCurrentSettings();", applied);
+    const size_t logged = load.find("LOG_INFO(\"Settings loaded from \"", applied);
+    REQUIRE(asked != std::string::npos);
+    CHECK(asked < logged);
+}

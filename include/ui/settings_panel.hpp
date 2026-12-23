@@ -405,6 +405,8 @@ public:
     };
     GraphicsPreset currentGraphicsPreset = GraphicsPreset::CUSTOM;
     GraphicsPreset pendingGraphicsPreset = GraphicsPreset::CUSTOM;
+    /// The dropdown's preset from the values now set: the matching one, else Custom.
+    void updateGraphicsPresetFromCurrentSettings();
 
     // ---- Applied-once flags (used by GameScreen::render() one-time-apply blocks) ----
     bool fsrSettingsApplied_ = false;
@@ -539,7 +541,6 @@ private:
     void renderSettingsAudioTab(std::function<void()> saveCallback);
     void renderSettingsAboutTab();
     void applyGraphicsPreset(GraphicsPreset preset);
-    void updateGraphicsPresetFromCurrentSettings();
     /// The preset whose values the settings are now, or Custom.
     [[nodiscard]] GraphicsPreset matchingGraphicsPreset() const;
     /// Hands the renderer the preset's name for /perf (qualitySummary).
