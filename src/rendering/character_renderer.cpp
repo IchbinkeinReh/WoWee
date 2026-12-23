@@ -2241,7 +2241,7 @@ bool CharacterRenderer::loadModel(std::shared_ptr<const pipeline::M2Model> share
         });
 
     for (const auto& bone : gpuModel.data().bones) {
-        gpuModel.hasBillboardBones = gpuModel.hasBillboardBones || (bone.flags & kM2BoneSphericalBillboard) != 0;
+        gpuModel.hasBillboardBones = gpuModel.hasBillboardBones || (bone.flags & kM2BoneAnyBillboard) != 0;
     }
     for (uint32_t e = 0; e < gpuModel.data().events.size(); ++e) {
         if (unit_event::handedOn(gpuModel.data().events[e].id)) gpuModel.handedOnEvents.push_back(e);
@@ -4303,6 +4303,17 @@ void CharacterRenderer::calculateBoneMatrices(CharacterInstance& instance) {
             instance.boneMatrices[i] = instance.boneMatrices[bone.parentBone] * localTransform;
         } else {
             instance.boneMatrices[i] = localTransform;
+        }
+
+        // A cylindrical billboard bone (0x10/0x20/0x40) keeps one of its own
+        // axes and turns about it to the camera, posed as M2Renderer poses
+        // it (billboardBoneMatrix). The battleground portals in Dalaran and
+        // the mage portals stand on one (0x40); left unturned they were seen
+        // edge on from the side.
+        if (haveCamera && (bone.flags & kM2BoneSphericalBillboard) == 0 &&
+            (bone.flags & kM2BoneAnyBillboard) != 0) {
+            instance.boneMatrices[i] = billboardBoneMatrix(bone.flags, instance.boneMatrices[i], glm::quat(1.0f, 0.0f, 0.0f, 0.0f),
+                                                           bone.pivot, camModel);
         }
 
         // Diagnostic: detect bones with extreme translation. Gated so the abs()
