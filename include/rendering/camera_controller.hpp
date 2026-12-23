@@ -1180,9 +1180,6 @@ private:
     // Ray-march the terrain heightfield along pivot→camDir and return the
     // farthest camera distance that keeps clearance above the terrain surface.
     // Returns maxDist when the ray stays clear (or terrain is unavailable).
-    // The ground's triangles in [lo, hi], from the heightfield's vertices,
-    // for the camera's sweep as the client's trace meets the map chunks.
-    void gatherTerrainTriangles(const glm::vec3& lo, const glm::vec3& hi, std::vector<glm::vec3>& out) const;
     [[nodiscard]] float raymarchTerrainCameraLimit(const glm::vec3& pivot, const glm::vec3& camDir,
                                      float maxDist) const;
 

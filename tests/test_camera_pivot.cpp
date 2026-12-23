@@ -119,7 +119,7 @@ TEST_CASE("the follow camera has no lift, no forward step and no floor clamp of 
     CHECK(body.find("MIN_FLOOR_CLEARANCE") == std::string::npos);
     CHECK(body.find("targetPos.z + 0.15f") == std::string::npos);
     // The ground in the sweep, along the line and in the box, down to zero.
-    CHECK(body.find("gatherTerrainTriangles(") != std::string::npos);
+    CHECK(body.find("terrainManager->gatherBlobShadowGround(") != std::string::npos);
     CHECK(body.find("hitOf(terrainTris, pivot, dir, nearest)") != std::string::npos);
     CHECK(body.find("{&terrainTris, 3}") != std::string::npos);
     CHECK(body.find("camera_sweep::sweptDistance(probeDistance, nearest, 0.0f)") != std::string::npos);

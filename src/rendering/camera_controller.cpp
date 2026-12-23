@@ -477,50 +477,6 @@ std::optional<float> selectHighestFloor(const std::optional<float>& a,
 
 } // namespace
 
-void CameraController::gatherTerrainTriangles(const glm::vec3& lo, const glm::vec3& hi,
-                                              std::vector<glm::vec3>& out) const {
-    if (!terrainManager) return;
-    // A map chunk's cell: its four corners on the outer grid and the inner
-    // vertex at its middle, four triangles about that (the ADT's layout). The
-    // grid lies on whole cells from the world's origin.
-    constexpr float kCell = core::coords::TILE_SIZE / 128.0f;
-    const int x0 = static_cast<int>(std::floor(lo.x / kCell));
-    const int x1 = static_cast<int>(std::floor(hi.x / kCell));
-    const int y0 = static_cast<int>(std::floor(lo.y / kCell));
-    const int y1 = static_cast<int>(std::floor(hi.y / kCell));
-    // The box of a camera at its farthest is some twenty cells across.
-    if (x1 < x0 || y1 < y0 || (x1 - x0 + 1) * (y1 - y0 + 1) > 4096) return;
-    for (int ix = x0; ix <= x1; ++ix) {
-        for (int iy = y0; iy <= y1; ++iy) {
-            const float ax = static_cast<float>(ix) * kCell;
-            const float ay = static_cast<float>(iy) * kCell;
-            const float mx = ax + 0.5f * kCell;
-            const float my = ay + 0.5f * kCell;
-            if (terrainManager->isHoleAt(mx, my)) continue;
-            const glm::vec2 at[5] = {{ax, ay}, {ax + kCell, ay}, {ax + kCell, ay + kCell}, {ax, ay + kCell}, {mx, my}};
-            glm::vec3 v[5];
-            bool whole = true;
-            float zLo = 1e30f;
-            float zHi = -1e30f;
-            for (int k = 0; k < 5 && whole; ++k) {
-                const auto h = terrainManager->getHeightAt(at[k].x, at[k].y);
-                if (!h) whole = false;
-                else {
-                    v[k] = glm::vec3(at[k].x, at[k].y, *h);
-                    zLo = std::min(zLo, *h);
-                    zHi = std::max(zHi, *h);
-                }
-            }
-            if (!whole || zLo > hi.z || zHi < lo.z) continue;
-            for (int k = 0; k < 4; ++k) {
-                out.push_back(v[4]);
-                out.push_back(v[k]);
-                out.push_back(v[(k + 1) % 4]);
-            }
-        }
-    }
-}
-
 CameraController::CameraController(Camera* cam) : camera(cam) {
     yaw = defaultYaw;
     facingYaw = defaultYaw;
@@ -1191,7 +1147,8 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
         if (terrainManager) {
             const glm::vec3 tip = pivot + camDir * probeDistance;
             const glm::vec3 pad(boxPad);
-            gatherTerrainTriangles(glm::min(pivot, tip) - pad, glm::max(pivot, tip) + pad, terrainTris);
+            terrainManager->gatherBlobShadowGround(glm::min(pivot, tip) - pad, glm::max(pivot, tip) + pad,
+                                                   terrainTris);
         }
         // And the liquids' surfaces, from above and below, with
         // cameraWaterCollision (the trace's 0x20000).

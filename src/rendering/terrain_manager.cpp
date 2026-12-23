@@ -2554,34 +2554,46 @@ void TerrainManager::gatherBlobShadowGround(const glm::vec3& boxMin, const glm::
                                             std::vector<glm::vec3>& out) const {
     // The quads lie on one grid across the map, an eighth of a chunk each,
     // counted from the map's corner; each is drawn as four triangles fanned
-    // from its centre vertex, and a hole drops the whole quad.
-    // A corner is read a hair inside its quad, so the chunk it is read from
-    // is the quad's own even on a chunk's edge.
-    constexpr float kInset = 1e-3f;
-    using blob_shadow::forEachGridCell;
-    forEachGridCell(boxMin, boxMax, CHUNK_SIZE / 8.0f, core::coords::ZEROPOINT,
-                    [&](float x0, float y0, float x1, float y1) {
-        const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
-        const auto hc = getHeightAt(cx, cy);
-        if (!hc || isHoleAt(cx, cy)) return;
-        const auto h00 = getHeightAt(x0 + kInset, y0 + kInset);
-        const auto h10 = getHeightAt(x1 - kInset, y0 + kInset);
-        const auto h11 = getHeightAt(x1 - kInset, y1 - kInset);
-        const auto h01 = getHeightAt(x0 + kInset, y1 - kInset);
-        if (!h00 || !h10 || !h11 || !h01) return;
-        const glm::vec3 c(cx, cy, *hc);
-        const glm::vec3 p[4] = {{x0, y0, *h00}, {x1, y0, *h10}, {x1, y1, *h11}, {x0, y1, *h01}};
-        for (int e = 0; e < 4; ++e) {
-            const glm::vec3& a = p[e];
-            const glm::vec3& b = p[(e + 1) & 3];
-            const float zLo = std::min(c.z, std::min(a.z, b.z));
-            const float zHi = std::max(c.z, std::max(a.z, b.z));
-            if (zHi < boxMin.z || zLo > boxMax.z) continue;
-            out.push_back(c);
-            out.push_back(a);
-            out.push_back(b);
+    // from its centre vertex, and a hole drops the whole quad. One chunk
+    // lookup a quad, its five vertices read from that chunk's own heights:
+    // the camera asks for this every frame, at its farthest some hundred
+    // quads, and six lookups a quad were some 40 us of the main thread.
+    const float unit = CHUNK_SIZE / 8.0f;
+    const float origin = core::coords::ZEROPOINT;
+    const int kMin = static_cast<int>(std::floor((origin - boxMax.x) / unit));
+    const int kMax = static_cast<int>(std::floor((origin - boxMin.x) / unit));
+    const int lMin = static_cast<int>(std::floor((origin - boxMax.y) / unit));
+    const int lMax = static_cast<int>(std::floor((origin - boxMin.y) / unit));
+    if (kMax - kMin > 64 || lMax - lMin > 64) return;
+    for (int k = kMin; k <= kMax; ++k) {
+        const float cx = origin - (static_cast<float>(k) + 0.5f) * unit;
+        for (int l = lMin; l <= lMax; ++l) {
+            const float cy = origin - (static_cast<float>(l) + 0.5f) * unit;
+            float fracX = 0.0f, fracY = 0.0f;
+            const pipeline::MapChunk* chunk = findChunkAt(cx, cy, fracX, fracY);
+            if (!chunk) continue;
+            const int qx = glm::clamp(static_cast<int>(std::floor(fracX)), 0, 7);
+            const int qy = glm::clamp(static_cast<int>(std::floor(fracY)), 0, 7);
+            if (chunk->holes != 0 && chunk->isHole(qy, qx)) continue;
+            auto at = [&](float fx, float fy) {
+                return pipeline::TerrainMeshGenerator::chunkSurfacePoint(chunk->position, chunk->heightMap, fx, fy,
+                                                                         unit);
+            };
+            const float x0 = static_cast<float>(qx), y0 = static_cast<float>(qy);
+            const glm::vec3 c = at(x0 + 0.5f, y0 + 0.5f);
+            const glm::vec3 p[4] = {at(x0, y0), at(x0 + 1.0f, y0), at(x0 + 1.0f, y0 + 1.0f), at(x0, y0 + 1.0f)};
+            for (int e = 0; e < 4; ++e) {
+                const glm::vec3& a = p[e];
+                const glm::vec3& b = p[(e + 1) & 3];
+                const float zLo = std::min(c.z, std::min(a.z, b.z));
+                const float zHi = std::max(c.z, std::max(a.z, b.z));
+                if (zHi < boxMin.z || zLo > boxMax.z) continue;
+                out.push_back(c);
+                out.push_back(a);
+                out.push_back(b);
+            }
         }
-    });
+    }
 }
 
 void TerrainManager::gatherCollisionFacets(const glm::vec3& boxMin, const glm::vec3& boxMax,

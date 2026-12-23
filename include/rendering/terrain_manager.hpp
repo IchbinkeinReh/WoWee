@@ -327,6 +327,7 @@ public:
     /// a chunk the box reaches, as the four triangles fanned from its centre
     /// that the mesh draws, holes left out. World-space corners, three to a
     /// triangle.
+    /// The follow camera's sweep takes the ground from here too, every frame.
     void gatherBlobShadowGround(const glm::vec3& boxMin, const glm::vec3& boxMax,
                                 std::vector<glm::vec3>& out) const;
     /// The ground's faces for the movement sweep: the same four triangles a
