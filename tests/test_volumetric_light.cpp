@@ -15,6 +15,7 @@
 
 #include <glm/glm.hpp>
 
+#include "rendering/rt_point_lights.hpp"
 #include "rendering/volumetric_light_math.hpp"
 #include "test_support.hpp"
 #include "ui/graphics_presets.hpp"
@@ -123,10 +124,13 @@ TEST_CASE("volumetric light: each quality has a bounded cost", "[volumetric_ligh
     CHECK(high.divisor >= 2);
     CHECK(low.maxLights <= vl::kMaxLights);
     CHECK(high.maxLights <= vl::kMaxLights);
-    // High keeps 32 until the measurements say otherwise (T707); the array
-    // has room for 256.
-    CHECK(high.maxLights == 32u);
-    CHECK(vl::kMaxLights == 256u);
+    // The user's decision (2026-12-23): Low 128 lamps, High 512 - every
+    // lamp the trace hands over, which the array holds.
+    CHECK(low.maxLights == 128u);
+    CHECK(high.maxLights == 512u);
+    CHECK(vl::kMaxLights == 512u);
+    CHECK(vl::kMaxLights >= static_cast<unsigned>(wowee::rendering::rt_lights::kDefaultLightLimit));
+    CHECK(high.maxLights == vl::kMaxLights);
     // Low is cheaper in every part.
     CHECK(low.divisor > high.divisor);
     CHECK(low.sunSteps < high.sunSteps);
@@ -185,8 +189,15 @@ TEST_CASE("volumetric light: a lamp's sight from some samples stands for all", "
         mean += vl::lampGlowSeen(total, asked, inSight) / static_cast<float>(stride);
     }
     CHECK(mean == Catch::Approx(exact).epsilon(0.15));
-    // A negligible glow is far under one 8-bit step.
-    CHECK(vl::kLampNegligible * 32.0f * 4.0f < 1.0f / 255.0f);
+    // All the lamps a march takes skipped as negligible together stay under
+    // one 8-bit step, brightened four times by the eye - at High's 512 too.
+    CHECK(vl::kLampNegligibleTotal * 4.0f < 1.0f / 255.0f);
+    for (unsigned lamps : {1u, 32u, 128u, 512u}) {
+        CHECK(vl::lampNegligible(lamps) * static_cast<float>(lamps) * 4.0f < 1.0f / 255.0f);
+    }
+    // At 32 lamps the threshold it had before.
+    CHECK(vl::lampNegligible(32) == Catch::Approx(3e-5f));
+    CHECK(vl::lampNegligible(0) == vl::kLampNegligibleTotal);
 }
 
 TEST_CASE("volumetric light: a lamp's glow fades from its core to nothing at its reach", "[volumetric_light]") {
@@ -490,8 +501,10 @@ TEST_CASE("volumetric light: the shaders say what the arithmetic says", "[volume
     // sky body's two rays after the screen's word on the point beside.
     CHECK(march.find("const int kMaxLampSteps = 16;") != std::string::npos);
     CHECK(vl::kMaxLampSteps == 16);
-    CHECK(march.find("const float kLampNegligible = 3e-5;") != std::string::npos);
-    CHECK(vl::kLampNegligible == 3e-5f);
+    CHECK(march.find("const float kLampNegligibleTotal = 9.6e-4;") != std::string::npos);
+    CHECK(vl::kLampNegligibleTotal == 9.6e-4f);
+    CHECK(march.find("float lampNegligible = kLampNegligibleTotal / float(max(lamps, 1));") != std::string::npos);
+    CHECK(march.find("< lampNegligible) continue;") != std::string::npos);
     CHECK(march.find("int lampRays = clamp(int(vl.camForward.w + 0.5), 1, lampSteps);") != std::string::npos);
     CHECK(march.find("int stride = max(lampSteps / lampRays, 1);") != std::string::npos);
     CHECK(march.find("lampLight += unshadowed * (inSight / asked);") != std::string::npos);
@@ -1091,4 +1104,26 @@ TEST_CASE("volumetric light: which samples ask, for every ray count", "[volumetr
     const std::string shader = wowee::test::slurp("assets/shaders/volumetric_light.comp.glsl");
     CHECK(shader.find("bool evenStride = lampSteps % lampRays == 0;") != std::string::npos);
     CHECK(shader.find("for (int j = 0; j < lampRays; ++j) {") != std::string::npos);
+}
+
+TEST_CASE("volumetric light: the lamp parameters are a storage buffer of 512", "[volumetric_light]") {
+    // Past the 16 KiB a uniform buffer is sure of: a storage buffer, in both
+    // shaders that read it, the same array size as kMaxLights.
+    for (const char* path : {"assets/shaders/volumetric_light.comp.glsl",
+                             "assets/shaders/volumetric_light_temporal.comp.glsl"}) {
+        const std::string src = wowee::test::slurp(path);
+        CHECK(src.find("layout(std430, set = 1, binding = 0) readonly buffer VLParams {") != std::string::npos);
+        CHECK(src.find("uniform VLParams") == std::string::npos);
+        CHECK(src.find("VLLight lights[512];  // volumetric_light::kMaxLights") != std::string::npos);
+    }
+    const std::string march = wowee::test::slurp("assets/shaders/volumetric_light.comp.glsl");
+    CHECK(march.find("int lamps = min(vl.modes.x, 512);") != std::string::npos);
+    const std::string cpp = wowee::test::slurp("src/rendering/volumetric_light.cpp");
+    CHECK(cpp.find("VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER") == std::string::npos);
+    CHECK(cpp.find("bufCI.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;") != std::string::npos);
+    // The traced march adds the parameters' buffer to the scene's, against
+    // the device's per-stage limit.
+    CHECK(cpp.find("sceneStorageBuffers + kParamsStorageBuffers > maxStageStorageBuffers_") != std::string::npos);
+    CHECK(cpp.find("static_assert(volumetric_light::kMaxLights >= static_cast<unsigned>(rt_lights::kDefaultLightLimit)") !=
+          std::string::npos);
 }

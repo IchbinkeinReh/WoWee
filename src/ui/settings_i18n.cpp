@@ -162,8 +162,8 @@ constexpr SettingGerman kGerman[] = {
      "Volumetrisches Licht",
      "Licht, das in der Luft selbst zu sehen ist: Strahlen von Sonne und Mond durch Lücken in "
      "Bäumen, Türen und Fenstern und der Schein um Fackeln, Feuer, Lampen und Lava. Mit "
-     "Raytracing gegen die Welt verfolgt. Hoch ist schärfer und kostet mehr. Nicht im "
-     "ursprünglichen Client.",
+     "Raytracing gegen die Welt verfolgt. Niedrig nimmt bis zu 128 Lampen, Hoch bis zu 512; "
+     "Hoch ist schärfer und kostet mehr. Nicht im ursprünglichen Client.",
      "Aus|Niedrig|Hoch", nullptr, nullptr},
     {"vllamprays",
      "VL-Lampenstrahlen",

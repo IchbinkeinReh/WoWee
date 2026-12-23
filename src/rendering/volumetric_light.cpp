@@ -33,11 +33,19 @@ struct VLParamsGPU {
     glm::mat4 prevViewProj;  // last drawn frame's, for the history (volumetric_light_temporal.comp.glsl)
     glm::vec4 prevCamPos;    // last drawn frame's eye
 };
+// Every member a vec4 or made of them: std430's layout, which the shaders
+// read it with, is std140's.
 static_assert(sizeof(VLParamsGPU) == 3 * 64 + 8 * 16 + volumetric_light::kMaxLights * 48,
-              "VLParamsGPU is uploaded as std140");
-// Every Vulkan device takes a uniform buffer of 16 KiB (maxUniformBufferRange's
-// required minimum).
-static_assert(sizeof(VLParamsGPU) <= 16384, "VLParamsGPU must fit one uniform buffer on every device");
+              "VLParamsGPU is uploaded as std430 with vec4 members only");
+// A storage buffer: past the 16 KiB a uniform buffer is sure of, far under
+// the 128 MiB a storage buffer is (maxStorageBufferRange's minimum).
+static_assert(sizeof(VLParamsGPU) > 16384, "VLParamsGPU no longer needs a storage buffer");
+static_assert(sizeof(VLParamsGPU) <= (1u << 27), "VLParamsGPU must fit one storage buffer on every device");
+// Room for every lamp the trace hands over (volumetricLampsFromRt holds at
+// most rt_lights::kDefaultLightLimit by default): High takes them all.
+static_assert(volumetric_light::kMaxLights >= static_cast<unsigned>(rt_lights::kDefaultLightLimit),
+              "the march's lamp array must hold every lamp the trace hands over");
+static_assert(volumetric_light::budgetFor(volumetric_light::Quality::High).maxLights <= volumetric_light::kMaxLights);
 
 /// The composite's push constants (volumetric_light_composite.frag.glsl).
 struct CompositePush {
@@ -86,6 +94,18 @@ bool VolumetricLight::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
     pointSampler_ = ctx_->getOrCreateSampler(sampCI);
     if (linearSampler_ == VK_NULL_HANDLE || pointSampler_ == VK_NULL_HANDLE) return false;
 
+    // The parameters are a storage buffer (VLParamsGPU); the plain passes
+    // need only that one, which every device allows (4 is the minimum).
+    {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(ctx_->getPhysicalDevice(), &props);
+        maxStageStorageBuffers_ = props.limits.maxPerStageDescriptorStorageBuffers;
+        if (maxStageStorageBuffers_ < kParamsStorageBuffers) {
+            LOG_WARNING("VolumetricLight: no storage buffer for its parameters - unavailable");
+            return false;
+        }
+    }
+
     // Set 1, shared by the four compute passes; each reads what it names.
     //   0  VLParams
     //   1  the shadow map (or the 1x1 stand-in)
@@ -96,7 +116,7 @@ bool VolumetricLight::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
     //   6  the history of the frames before
     //   7  the history with this frame's light in it
     const VkDescriptorType types[kSetBindings] = {
-        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
@@ -148,7 +168,7 @@ bool VolumetricLight::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
     }
 
     VkDescriptorPoolSize sizes[3] = {
-        {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = MAX_FRAMES},
+        {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = MAX_FRAMES},
         {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = MAX_FRAMES * 3},
         {.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = MAX_FRAMES * 5},
     };
@@ -171,12 +191,12 @@ bool VolumetricLight::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
 
         VkBufferCreateInfo bufCI{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bufCI.size = sizeof(VLParamsGPU);
-        bufCI.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+        bufCI.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         VmaAllocationCreateInfo allocCI{};
         allocCI.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
         allocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
         VmaAllocationInfo mapInfo{};
-        if (createVmaBuffer(ctx_->getAllocator(), &bufCI, &allocCI, &paramsUBO_[i], &paramsAlloc_[i],
+        if (createVmaBuffer(ctx_->getAllocator(), &bufCI, &allocCI, &paramsBuffer_[i], &paramsAlloc_[i],
                             &mapInfo) != VK_SUCCESS) {
             LOG_ERROR("VolumetricLight: failed to create parameter buffer ", i);
             return false;
@@ -294,9 +314,21 @@ bool VolumetricLight::ensureCompositePipeline() {
     return true;
 }
 
-VkPipeline VolumetricLight::tracedPipeline(VkDescriptorSetLayout sceneLayout, bool hardware) {
+VkPipeline VolumetricLight::tracedPipeline(VkDescriptorSetLayout sceneLayout, uint32_t sceneStorageBuffers,
+                                           bool hardware) {
     if (sceneLayout == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     VkDevice device = ctx_->getDevice();
+    // The scene's storage buffers and the parameters' own, all in the one
+    // compute stage: a device that allows fewer per stage marches untraced.
+    if (sceneStorageBuffers + kParamsStorageBuffers > maxStageStorageBuffers_) {
+        if (!tracedSwFailed_ || !tracedHwFailed_) {
+            LOG_WARNING("VolumetricLight: the traced march needs ", sceneStorageBuffers + kParamsStorageBuffers,
+                        " storage buffers per stage, the device allows ", maxStageStorageBuffers_,
+                        " - its light is not traced");
+        }
+        tracedSwFailed_ = tracedHwFailed_ = true;
+        return VK_NULL_HANDLE;
+    }
     if (sceneLayout != tracedSceneLayout_) {
         // The scene made its set layout again: what was built on the old one
         // goes, once no frame can still be using it.
@@ -476,7 +508,7 @@ bool VolumetricLight::record(VkCommandBuffer cmd, uint32_t frame, VkExtent2D ext
     VkPipelineLayout marchLayout = baseLayout_;
     bool traced = false;
     if (wantsTrace && in.sceneSet != VK_NULL_HANDLE) {
-        if (VkPipeline p = tracedPipeline(in.sceneLayout, in.hardware)) {
+        if (VkPipeline p = tracedPipeline(in.sceneLayout, in.sceneStorageBuffers, in.hardware)) {
             march = p;
             marchLayout = tracedLayout_;
             traced = true;
@@ -533,7 +565,7 @@ bool VolumetricLight::record(VkCommandBuffer cmd, uint32_t frame, VkExtent2D ext
     std::memcpy(paramsMapped_[frame], &params, sizeof(params));
 
     {
-        VkDescriptorBufferInfo ubo{.buffer = paramsUBO_[frame], .offset = 0, .range = sizeof(VLParamsGPU)};
+        VkDescriptorBufferInfo ubo{.buffer = paramsBuffer_[frame], .offset = 0, .range = sizeof(VLParamsGPU)};
         VkDescriptorImageInfo shadow{.sampler = pointSampler_,
                                      .imageView = in.shadowView != VK_NULL_HANDLE ? in.shadowView : dummyShadow_.view,
                                      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -557,7 +589,7 @@ bool VolumetricLight::record(VkCommandBuffer cmd, uint32_t frame, VkExtent2D ext
             w[b].dstSet = sets_[frame];
             w[b].dstBinding = b;
             w[b].descriptorCount = 1;
-            w[b].descriptorType = b == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+            w[b].descriptorType = b == 0 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
                                   : b <= 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
                                            : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             if (b == 0) w[b].pBufferInfo = &ubo;
@@ -716,7 +748,7 @@ void VolumetricLight::shutdown() {
     for (uint32_t i = 0; i < MAX_FRAMES; i++) {
         sets_[i] = VK_NULL_HANDLE;
         compositeSets_[i] = VK_NULL_HANDLE;
-        if (paramsUBO_[i] != VK_NULL_HANDLE) destroy(ctx_->getAllocator(), paramsUBO_[i], paramsAlloc_[i]);
+        if (paramsBuffer_[i] != VK_NULL_HANDLE) destroy(ctx_->getAllocator(), paramsBuffer_[i], paramsAlloc_[i]);
         paramsMapped_[i] = nullptr;
     }
     destroy(device, depthPipeline_);

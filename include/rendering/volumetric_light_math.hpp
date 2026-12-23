@@ -48,10 +48,12 @@ struct Budget {
     unsigned lampRays = 0;    ///< of a lamp's samples, how many ask for its sight
 };
 
-inline Budget budgetFor(Quality q) {
+constexpr Budget budgetFor(Quality q) {
     switch (q) {
-        case Quality::Low: return {.divisor = 4, .sunSteps = 8, .lightSteps = 4, .maxLights = 16, .lampRays = 1};
-        case Quality::High: return {.divisor = 2, .sunSteps = 16, .lightSteps = 8, .maxLights = 32, .lampRays = 4};
+        // Lamps: Low 128, High 512 (the user's decision, 2026-12-23) -
+        // High every lamp the trace hands over (kMaxLights).
+        case Quality::Low: return {.divisor = 4, .sunSteps = 8, .lightSteps = 4, .maxLights = 128, .lampRays = 1};
+        case Quality::High: return {.divisor = 2, .sunSteps = 16, .lightSteps = 8, .maxLights = 512, .lampRays = 4};
         case Quality::Off: break;
     }
     return {};
@@ -60,11 +62,19 @@ inline Budget budgetFor(Quality q) {
 /// The most samples a lamp takes (the march's array of them).
 inline constexpr unsigned kMaxLampSteps = 16;
 
+/// What the lamps a texel's march skips as too faint may add up to, their
+/// brightest channels unshadowed: brightened four times by the eye, still
+/// under one 8-bit step (4 x 9.6e-4 = 0.00384 < 1/255).
+inline constexpr float kLampNegligibleTotal = 9.6e-4f;
+
 /// A lamp's glow on a texel this faint, its brightest channel unshadowed,
-/// changes nothing on screen - thirty-two of them stay under a third of one
-/// 8-bit step even brightened four times by the eye - and asks no ray; it
-/// adds nothing, as if the lamp were hidden.
-inline constexpr float kLampNegligible = 3e-5f;
+/// asks no ray and adds nothing, as if the lamp were hidden: the total's
+/// share of each of the `lamps` the march takes, so that all of them skipped
+/// together still change nothing on screen. At 32 lamps 3e-5, as it was
+/// before; at High's 512 a sixteenth of that.
+inline float lampNegligible(unsigned lamps) {
+    return kLampNegligibleTotal / static_cast<float>(std::max(lamps, 1u));
+}
 
 /// The lamps' glow on one texel, summed, held softly under a ceiling (T704,
 /// user decision 2026-12-22): s -> cap s / (cap + s) by its brightest
@@ -224,10 +234,12 @@ inline float coverageFade(float edge) {
 }
 
 /// The most lamps the march can take: the size of the shader's array
-/// (volumetric_light.comp.glsl, VLParams). Room for 256 (T707), 48 bytes
-/// each, so the parameters stay under the 16 KiB every device's uniform
-/// buffers allow; the qualities take fewer (budgetFor).
-inline constexpr unsigned kMaxLights = 256;
+/// (volumetric_light.comp.glsl, VLParams), 48 bytes each. 512, past the 16
+/// KiB a uniform buffer is sure of, so the parameters are a storage buffer.
+/// As many as the trace hands over at most (rt_lights::kDefaultLightLimit,
+/// the lamps a frame traces): with the trace's lamps (volumetricLampsFromRt)
+/// High takes them all. A static_assert in volumetric_light.cpp ties them.
+inline constexpr unsigned kMaxLights = 512;
 
 /// How far along the view the sun's and the moon's light is gathered, yards.
 /// The near air, where a shaft is a real share of what the eye looks

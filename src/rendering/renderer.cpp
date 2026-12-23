@@ -9198,6 +9198,7 @@ void Renderer::recordVolumetricLight() {
         if (traced) {
             in.sceneSet = rtScene_->descriptorSet();
             in.sceneLayout = rtScene_->descriptorSetLayout();
+            in.sceneStorageBuffers = rtScene_->storageBufferCount();
             in.sceneHasContent = rtScene_->hasContent();
             in.hardware = hardware;
         }

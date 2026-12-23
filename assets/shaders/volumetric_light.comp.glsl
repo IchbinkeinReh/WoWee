@@ -22,7 +22,7 @@
 //                  the glow is bright (volumetric_light::glowSample), all
 //                  weighed and only some asking whether the lamp is in sight
 //                  (volumetric_light::lampRaysFor; a glow too faint to see
-//                  asks none, kLampNegligible) - a traced ray to a
+//                  asks none, lampNegligible) - a traced ray to a
 //                  point of the lamp's flame or glass (its size, as the
 //                  traced lamps' own soft shadows) with the ray traced
 //                  lighting, otherwise a few steps toward it against the
@@ -81,8 +81,10 @@ struct VLLight {
     vec4 storey;
 };
 
-// VolumetricLight's VLParamsGPU (std140).
-layout(set = 1, binding = 0) uniform VLParams {
+// VolumetricLight's VLParamsGPU: a storage buffer, as 512 lamps pass the
+// 16 KiB a uniform buffer is sure of; every member a vec4 or of them, so
+// std430 lays it out as std140 did.
+layout(std430, set = 1, binding = 0) readonly buffer VLParams {
     mat4 invViewProj;   // clip (reversed depth) to world
     mat4 viewProj;
     vec4 camPos;        // xyz = the eye, w = how far the sky body's light is gathered
@@ -94,7 +96,7 @@ layout(set = 1, binding = 0) uniform VLParams {
     ivec4 modes;        // x = lamps, y = sky body occlusion (0 none, 1 shadow map, 2 traced),
                         // z = lamp occlusion (1 the depth, 2 traced), w = the traced scene has content
     vec4 screen;        // xy = the march's size, z = the frame's number (0..1023), w = history usable
-    VLLight lights[256];  // volumetric_light::kMaxLights
+    VLLight lights[512];  // volumetric_light::kMaxLights
 } vl;
 
 layout(set = 1, binding = 1) uniform sampler2D uShadowDepth;
@@ -115,9 +117,10 @@ layout(set = 1, binding = 4, rgba16f) uniform writeonly image2D uMarch;
 const int RT_LIGHT_KIND_UNIT = 4;  // rt_lights::Source::Unit
 const int RT_LIGHT_KIND_LAMP = 2;  // rt_lights::Source::Lamp
 const int kMaxLampSteps = 16;       // volumetric_light::kMaxLampSteps
-// volumetric_light::kLampNegligible: a lamp's glow on a texel this faint
-// (its brightest channel, unshadowed) asks no ray.
-const float kLampNegligible = 3e-5;
+// volumetric_light::kLampNegligibleTotal: what the lamps a texel skips as too
+// faint may add up to; each lamp's glow under its share of it (its brightest
+// channel, unshadowed) asks no ray (lampNegligible).
+const float kLampNegligibleTotal = 9.6e-4;
 // The lamps' summed glow held softly under a ceiling (volumetric_light::
 // lampCapped, kLampInScatterCap): in units of the lamp scatter.
 const float kLampInScatterCap = 100.0;
@@ -394,7 +397,8 @@ void main() {
 
     // The lamps.
     vec3 lampLight = vec3(0.0);
-    int lamps = min(vl.modes.x, 256);  // volumetric_light::kMaxLights
+    int lamps = min(vl.modes.x, 512);  // volumetric_light::kMaxLights
+    float lampNegligible = kLampNegligibleTotal / float(max(lamps, 1));
     int lampSteps = clamp(int(vl.air.w + 0.5), 1, kMaxLampSteps);
     int lampRays = clamp(int(vl.camForward.w + 0.5), 1, lampSteps);
     for (int i = 0; i < lamps; ++i) {
@@ -434,10 +438,10 @@ void main() {
         if (!(total > 0.0)) continue;
         vec3 unshadowed = vl.lights[i].colorStart.rgb * (total / float(lampSteps) * vl.air.y);
         // A glow too faint to change the picture even unshadowed asks no
-        // ray (volumetric_light::kLampNegligible): it adds nothing, as if
+        // ray (volumetric_light::lampNegligible): it adds nothing, as if
         // its lamp were hidden - so it never lights what a ray would have
         // found shaded.
-        if (max(max(unshadowed.r, unshadowed.g), unshadowed.b) < kLampNegligible) continue;
+        if (max(max(unshadowed.r, unshadowed.g), unshadowed.b) < lampNegligible) continue;
         // Then whether the lamp is in sight: a ray from only some of the
         // samples (vl.camForward.w of them, every stride-th, which ones
         // moving from frame to frame and from lamp to lamp), their glow-

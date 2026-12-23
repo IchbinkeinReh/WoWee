@@ -109,6 +109,7 @@ public:
         /// layout, which tracer, whether it holds anything.
         VkDescriptorSet sceneSet = VK_NULL_HANDLE;
         VkDescriptorSetLayout sceneLayout = VK_NULL_HANDLE;
+        uint32_t sceneStorageBuffers = 0;  ///< the storage buffers sceneLayout holds
         bool hardware = false;
         bool sceneHasContent = false;
 
@@ -192,7 +193,7 @@ private:
     void destroyTargets();
     bool ensureCompositePipeline();
     /// The march with the traced scene at set 2, for this layout and tracer.
-    VkPipeline tracedPipeline(VkDescriptorSetLayout sceneLayout, bool hardware);
+    VkPipeline tracedPipeline(VkDescriptorSetLayout sceneLayout, uint32_t sceneStorageBuffers, bool hardware);
     void destroyTracedPipelines();
 
     VkContext* ctx_ = nullptr;
@@ -231,7 +232,7 @@ private:
     VkSampler pointSampler_ = VK_NULL_HANDLE;
     SceneDepthView depthView_;
 
-    VkBuffer paramsUBO_[MAX_FRAMES] = {};
+    VkBuffer paramsBuffer_[MAX_FRAMES] = {};
     VmaAllocation paramsAlloc_[MAX_FRAMES] = {};
     void* paramsMapped_[MAX_FRAMES] = {};
 
@@ -250,6 +251,10 @@ private:
     VkPipeline tracedHw_ = VK_NULL_HANDLE;
     bool tracedSwFailed_ = false;
     bool tracedHwFailed_ = false;
+    /// The parameters' storage buffer (VLParamsGPU), and how many storage
+    /// buffers the device allows a stage (the traced march adds the scene's).
+    static constexpr uint32_t kParamsStorageBuffers = 1;
+    uint32_t maxStageStorageBuffers_ = 0;
 
     VkDescriptorSetLayout compositeSetLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout compositeLayout_ = VK_NULL_HANDLE;

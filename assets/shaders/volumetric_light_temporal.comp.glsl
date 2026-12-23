@@ -35,9 +35,9 @@ struct VLLight {
     vec4 storey;
 };
 
-// VolumetricLight's VLParamsGPU (std140), as volumetric_light.comp.glsl has
+// VolumetricLight's VLParamsGPU (a storage buffer), as volumetric_light.comp.glsl has
 // it, and its two last members.
-layout(set = 1, binding = 0) uniform VLParams {
+layout(std430, set = 1, binding = 0) readonly buffer VLParams {
     mat4 invViewProj;
     mat4 viewProj;
     vec4 camPos;
@@ -47,7 +47,7 @@ layout(set = 1, binding = 0) uniform VLParams {
     vec4 air;
     ivec4 modes;
     vec4 screen;        // xy = the march's size, z = the frame's number, w = history usable
-    VLLight lights[256];  // volumetric_light::kMaxLights
+    VLLight lights[512];  // volumetric_light::kMaxLights
     mat4 prevViewProj;  // last frame's
     vec4 prevCamPos;    // xyz = last frame's eye, w = this frame's weight in the history
 } vl;

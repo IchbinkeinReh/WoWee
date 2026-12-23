@@ -185,6 +185,9 @@ inline float importance(const PointLight& l, const glm::vec3& eye) {
 /// The buffer the shader reads holds kMaxLightLimit (RtLighting).
 inline constexpr int kMinLightLimit = 8;
 inline constexpr int kMaxLightLimit = 2048;
+/// The volumetric light's lamp array (volumetric_light::kMaxLights) holds as
+/// many, so its High takes every lamp the trace hands it; a static_assert in
+/// volumetric_light.cpp keeps the two together.
 inline constexpr int kDefaultLightLimit = 512;
 inline size_t lightLimit(int requested) {
     return static_cast<size_t>(std::clamp(requested, kMinLightLimit, kMaxLightLimit));

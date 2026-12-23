@@ -216,6 +216,7 @@ bool RtScene::createDescriptors() {
         if (b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) storageCount += b.descriptorCount;
         else asCount += b.descriptorCount;
     }
+    storageBufferCount_ = storageCount;
     std::vector<VkDescriptorPoolSize> sizes;
     sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storageCount * MAX_FRAMES_IN_FLIGHT});
     if (asCount != 0) {

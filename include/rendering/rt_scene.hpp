@@ -235,6 +235,9 @@ public:
     void update(VkCommandBuffer cmd);
 
     [[nodiscard]] VkDescriptorSetLayout descriptorSetLayout() const { return setLayout_; }
+    /// The storage buffers that layout holds, for a pass that adds its own
+    /// to a stage's count (VolumetricLight::tracedPipeline).
+    [[nodiscard]] uint32_t storageBufferCount() const { return storageBufferCount_; }
     /// The set for the current frame slot. Valid after update().
     [[nodiscard]] VkDescriptorSet descriptorSet() const;
     /// Whether this frame's set names the scene as it now stands, and not
@@ -487,6 +490,7 @@ private:
 
     FrameResources frames_[MAX_FRAMES_IN_FLIGHT];
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
+    uint32_t storageBufferCount_ = 0;
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
     // Bound where a real buffer does not exist yet, so every set is complete.
     AllocatedBuffer placeholder_{};
