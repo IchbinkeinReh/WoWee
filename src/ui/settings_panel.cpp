@@ -610,7 +610,7 @@ void SettingsPanel::renderSettingsWindow(ChatPanel& chatPanel,
                 // The pipeline may not be built yet on the screens before
                 // the world, where this window is drawn too.
                 auto* post = renderer ? renderer->getPostProcessPipeline() : nullptr;
-                if (pendingUpscalingMode == 2 && post) {
+                if (pendingUpscaler == kUpscalerFsr && post) {
                     ImGui::TextDisabled("FSR3 backend: %s",
                         post->isAmdFsr2SdkAvailable() ? "AMD FidelityFX SDK"
                                                       : "Internal fallback");
@@ -958,9 +958,22 @@ void SettingsPanel::drawSchemaCategory(const char* category,
                 for (std::size_t i = 0; i < order.size(); ++i) {
                     if (order[i] == stored) shown = static_cast<int>(i);
                 }
-                if (ImGui::Combo(label.c_str(), &shown, items.data(),
-                                 static_cast<int>(items.size()))) {
-                    changed = setSettingValue(d.key, std::to_string(order[static_cast<std::size_t>(shown)]));
+                // A choice this device cannot run is listed greyed, with why
+                // (choiceUnavailableReason), rather than left out: the list
+                // says what there is.
+                if (ImGui::BeginCombo(label.c_str(), items.empty() ? "" : items[static_cast<std::size_t>(shown)])) {
+                    for (std::size_t i = 0; i < items.size(); ++i) {
+                        const std::string why = choiceUnavailableReason(d.key, order[i]);
+                        const ImGuiSelectableFlags flags =
+                            why.empty() ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled;
+                        if (ImGui::Selectable(items[i], static_cast<int>(i) == shown, flags)) {
+                            changed = setSettingValue(d.key, std::to_string(order[i]));
+                        }
+                        if (!why.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                            ImGui::SetTooltip("%s", why.c_str());
+                        }
+                    }
+                    ImGui::EndCombo();
                 }
                 break;
             }
@@ -1092,7 +1105,7 @@ constexpr const char* kGraphicsApplyKeys[] = {
     "antialiasing", "fxaa",
     "normalmapping", "normalmapstrength",
     "groundclutter", "grassenabled", "grassdensity", "grassheight",
-    "grassdistance", "specular", "upscaling", "fsrquality",
+    "grassdistance", "specular", "upscaler", "fsrquality",
     "fsrsharpness", "framegen", "brightness", "uiopacity", "minimapsquare",
     "minimapnpcdots", "minimapclock", "minimapcoords", "minimaprotate", "latencymeter", "showfps",
     "animatedportraits",
@@ -1478,7 +1491,7 @@ constexpr FieldBinding kFieldBindings[] = {
     {.key = "screenglow",        .asBool  = &SettingsPanel::pendingScreenGlow},
 
     // --- Upscaling ---
-    {.key = "upscaling",     .asInt   = &SettingsPanel::pendingUpscalingMode},
+    {.key = "upscaler",      .asInt   = &SettingsPanel::pendingUpscaler},
     {.key = "fsrquality",    .asInt   = &SettingsPanel::pendingFSRQuality},
     {.key = "fsrsharpness",  .asFloat = &SettingsPanel::pendingFSRSharpness},
     {.key = "framegen",      .asBool  = &SettingsPanel::pendingAMDFramegen},
@@ -1846,14 +1859,10 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
         if (renderer) renderer->setSunShaftsEnabled(pendingSunShafts);
     } else if (key == "screenglow") {
         if (renderer) renderer->setScreenGlowEnabled(pendingScreenGlow);
-    } else if (key == "upscaling") {
-        // pendingFSR is the older flag for "FSR 1 is on" and is what the saved
-        // settings still carry, so the mode and the flag are set together
-        // rather than left to disagree.
-        pendingFSR = (pendingUpscalingMode == 1);
+    } else if (key == "upscaler") {
         if (renderer) {
-            renderer->setFSREnabled(pendingUpscalingMode == 1);
-            renderer->setFSR2Enabled(pendingUpscalingMode == 2);
+            renderer->setFSREnabled(pendingUpscaler == kUpscalerFsr1);
+            renderer->setFSR2Enabled(pendingUpscaler == kUpscalerFsr);
             // Multisampling is the player's own setting and survives the
             // upscaler either way: re-asserted here so a device that had to
             // give it up while upscaling gets it back the moment upscaling is
@@ -2108,19 +2117,31 @@ namespace {
 /// were what kept it from being worse than wrong.
 ///
 /// Keys with no schema row are returned untouched.
-double clampedToSchema(const std::string& key, double value) {
+const SettingDesc* schemaRowFor(const std::string& key) {
     std::size_t count = 0;
     const SettingDesc* schema = clientSettingsSchema(count);
     for (std::size_t i = 0; i < count; ++i) {
-        if (key != schema[i].key) continue;
-        if (schema[i].kind == SettingKind::Bool) return value;
-        return std::clamp(value, static_cast<double>(schema[i].minValue),
-                          static_cast<double>(schema[i].maxValue));
+        if (key == schema[i].key) return &schema[i];
     }
-    return value;
+    return nullptr;
+}
+
+double clampedToSchema(const std::string& key, double value) {
+    const SettingDesc* row = schemaRowFor(key);
+    if (!row || row->kind == SettingKind::Bool) return value;
+    return std::clamp(value, static_cast<double>(row->minValue), static_cast<double>(row->maxValue));
 }
 
 }  // namespace
+
+std::string SettingsPanel::choiceUnavailableReason(const std::string& key, int choice) const {
+    if (key != "upscaler") return {};
+    if (choice == kUpscalerXess) {
+        return g_settingsGerman ? "XeSS ist in diesem Build noch nicht enthalten."
+                                : "XeSS is not in this build yet.";
+    }
+    return {};
+}
 
 bool SettingsPanel::setSettingValue(const std::string& key, const std::string& value) {
     const double v = std::atof(value.c_str());
@@ -2150,7 +2171,15 @@ bool SettingsPanel::setSettingValue(const std::string& key, const std::string& v
     if (!b) return false;
     // Every control that sets these comes through here; loading the file does
     // not. Neither has a CVar, so the start-up replay does not either.
-    if (key == "upscaling" || key == "fsrquality") upscalingChosen_ = true;
+    // A choice this device cannot run is refused, as its greyed entry is.
+    if (const SettingDesc* row = schemaRowFor(key); row && row->kind == SettingKind::Enum) {
+        const std::string why = choiceUnavailableReason(key, static_cast<int>(v + 0.5));
+        if (!why.empty()) {
+            LOG_WARNING("Setting '", key, "' = ", value, " refused: ", why);
+            return false;
+        }
+    }
+    if (key == "upscaler" || key == "fsrquality") upscalingChosen_ = true;
     if (b->asBool) {
         this->*(b->asBool) = on;
     } else if (b->asInt) {

@@ -614,16 +614,21 @@ void GameScreen::render(game::GameHandler& gameHandler) {
             renderer->getPostProcessPipeline()->setFSRSharpness(settingsPanel_.pendingFSRSharpness);
             renderer->getPostProcessPipeline()->setFSR2DebugTuning(settingsPanel_.pendingFSR2JitterSign, settingsPanel_.pendingFSR2MotionVecScaleX, settingsPanel_.pendingFSR2MotionVecScaleY);
             renderer->getPostProcessPipeline()->setAmdFsr3FramegenEnabled(settingsPanel_.pendingAMDFramegen);
-            int effectiveMode = settingsPanel_.pendingUpscalingMode;
+            // A saved choice this device cannot run (choiceUnavailableReason)
+            // is kept in the file and drawn as Off here.
+            const int upscaler = settingsPanel_.pendingUpscaler;
+            const bool runnable =
+                settingsPanel_.choiceUnavailableReason("upscaler", upscaler).empty();
+            const bool temporal = runnable && upscaler == SettingsPanel::kUpscalerFsr;
 
             // Defer FSR2/FSR3 activation until fully in-world to avoid
             // init issues during login/character selection screens.
-            if (effectiveMode == 2 && gameHandler.getState() != game::WorldState::IN_WORLD) {
+            if (temporal && gameHandler.getState() != game::WorldState::IN_WORLD) {
                 renderer->setFSREnabled(false);
                 renderer->setFSR2Enabled(false);
             } else {
-                renderer->setFSREnabled(effectiveMode == 1);
-                renderer->setFSR2Enabled(effectiveMode == 2);
+                renderer->setFSREnabled(runnable && upscaler == SettingsPanel::kUpscalerFsr1);
+                renderer->setFSR2Enabled(temporal);
                 settingsPanel_.fsrSettingsApplied_ = true;
             }
         }

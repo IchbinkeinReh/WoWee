@@ -613,18 +613,18 @@ constexpr SettingGerman kGerman[] = {
      "Runde Schatten (%)",
      "Die runden Schatten unter Einheiten bei ausgeschalteten Schatten und Raytracing.",
      nullptr, nullptr, nullptr},
-    {"upscaling",
+    {"upscaler",
      "Hochskalierung",
      "Die Welt kleiner zeichnen und dann auf den Bildschirm hochskalieren, für mehr Bilder je "
-     "Sekunde. FSR 1 ist eine günstige, schärfende Hochskalierung. FSR 3 baut Details aus früheren "
-     "Bildern wieder auf: schärfer und ruhiger, und es glättet auch Kanten. Beide wirken mit MSAA "
-     "und FXAA.",
-     "Aus|FSR 1 (räumlich, günstig)|FSR 3 (zeitlich, schärfer)", nullptr, nullptr},
+     "Sekunde. XeSS baut Details aus früheren Bildern wieder auf: schärfer und ruhiger, und in "
+     "nativer Auflösung glättet es nur die Kanten. FSR ist AMDs Hochskalierung, bis FSR 3.1 da "
+     "ist in Version 2.2. Alle wirken mit MSAA und FXAA.",
+     "Aus|FSR 2.2 (bis FSR 3.1)|XeSS|FSR 1 (bis FSR 3.1)", nullptr, nullptr},
     {"fsrquality",
      "Renderauflösung",
      "Wie groß die Welt vor dem Hochskalieren gezeichnet wird, als Anteil des Bildschirms. Kleiner "
-     "ist schneller und weicher. Nativ behält die volle Größe und nutzt FSR 3 allein zur "
-     "Kantenglättung.",
+     "ist schneller und weicher. Nativ behält die volle Größe und nutzt die Hochskalierung allein "
+     "zur Kantenglättung.",
      "Ultra-Qualität (77 %)|Qualität (67 %)|Ausgewogen (59 %)|Nativ (100 %)", nullptr, nullptr},
     {"fsrsharpness",
      "Nachschärfen",

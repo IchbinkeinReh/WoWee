@@ -441,7 +441,8 @@ std::string schemaKeyOfFileKey(const std::string& fileKey) {
     static const std::map<std::string, std::string> kRenamed = {
         {"ground_clutter_density", "groundclutter"},
         {"dbg_interior_unlit", "dbginteriorbase"},
-        {"upscaling_mode", "upscaling"},
+        // The older key, whose 1 (FSR 1) the upscaler reads as its own 1.
+        {"upscaling_mode", "upscaler"},
         {"graphics_preset", "graphicspreset"},
     };
     if (auto it = kRenamed.find(fileKey); it != kRenamed.end()) return it->second;
@@ -494,8 +495,8 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
     user["dbgmodelflicker"] = 10.0f;
     REQUIRE(user.count("dbgvlhistory") == 1);
     user["dbgvlhistory"] = 5.0f;
-    REQUIRE(user.count("upscaling") == 1);
-    user["upscaling"] = 0.0f;
+    REQUIRE(user.count("upscaler") == 1);
+    user["upscaler"] = 0.0f;
 
     std::size_t count = 0;
     const auto* schema = wowee::ui::clientSettingsSchema(count);
@@ -626,7 +627,7 @@ TEST_CASE("the preset row offers Ultra Plus, Ultra Super and Ultra Mega after Ul
         CHECK(bars + 1 == order.size());
     }
     // Any other row's order is its stored order.
-    CHECK(wowee::ui::settingChoiceOrder("upscaling", 3) == std::vector<int>{0, 1, 2});
+    CHECK(wowee::ui::settingChoiceOrder("upscaler", 4) == std::vector<int>{0, 1, 2, 3});
     // Every dropdown of the row goes through it: the settings window's and
     // the interface options panel's.
     CHECK(wowee::test::slurp("src/ui/settings_panel.cpp").find("settingChoiceOrder(d.key") != std::string::npos);
@@ -763,7 +764,7 @@ TEST_CASE("the settings window holds up before the world", "[settings]") {
     const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
     REQUIRE(panel.size() > 1000);
     CHECK(panel.find("auto* post = renderer ? renderer->getPostProcessPipeline() : nullptr;") != std::string::npos);
-    CHECK(panel.find("pendingUpscalingMode == 2 && post)") != std::string::npos);
+    CHECK(panel.find("pendingUpscaler == kUpscalerFsr && post)") != std::string::npos);
     const size_t chat = panel.find("key == \"chatboxvisible\"");
     REQUIRE(chat != std::string::npos);
     const std::string branch = panel.substr(chat, panel.find("runInterfaceCommand", chat) - chat);
@@ -1254,10 +1255,10 @@ TEST_CASE("every preset sets the model light flicker, the VL smoothing and upsca
         INFO("stored preset " << stored);
         CHECK(presetExtraValue(stored, "dbgmodelflicker", -1.0f) == 10.0f);
         CHECK(presetExtraValue(stored, "dbgvlhistory", -1.0f) == 5.0f);
-        CHECK(presetExtraValue(stored, "upscaling", -1.0f) == 0.0f);
+        CHECK(presetExtraValue(stored, "upscaler", -1.0f) == 0.0f);
         bool upscalingRow = false;
         for (const auto& r : presetRowValues(stored)) {
-            if (std::string(r.row->key) == "upscaling") {
+            if (std::string(r.row->key) == "upscaler") {
                 upscalingRow = true;
                 CHECK(r.value == 0.0f);
             }
@@ -1272,7 +1273,7 @@ TEST_CASE("every preset sets the model light flicker, the VL smoothing and upsca
         if (std::string(e.key) == "dbgvlhistory") CHECK(e.value == 5.0f);
     }
     for (const auto& e : kUltraSuperExtras) {
-        if (std::string(e.key) == "upscaling") CHECK(e.value == 0.0f);
+        if (std::string(e.key) == "upscaler") CHECK(e.value == 0.0f);
     }
     // And the Debug rows among them are set by every preset, not only the
     // three above Ultra.

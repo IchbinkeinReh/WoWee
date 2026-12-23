@@ -179,7 +179,7 @@ inline constexpr GraphicsPresetExtra kUltraSuperExtras[] = {
     {"rteyesensitivity", 0.0f},
     {"rtsunrays", 1.0f},         {"rtaorays", 1.0f},
     {"rtpointrays", 1.0f},       {"rtbouncerays", 1.0f},
-    {"upscaling", 0.0f},         {"fsrquality", 2.0f},
+    {"upscaler", 0.0f},          {"fsrquality", 2.0f},
     {"fsrsharpness", 1.5f},
 };
 
@@ -213,14 +213,14 @@ constexpr bool isUltraUserPreset(int stored) {
 /// What every preset sets, Low to Ultra Mega - and so the first start, at
 /// Ultra Super (user decision 2026-12-22, T706): the model lights' flicker at
 /// a tenth, the volumetric light smoothed over five frames, no upscaling.
-/// The upscaling row is on a preset page (presetExtraValue); the other two
+/// The upscaler row is on a preset page (presetExtraValue); the other two
 /// are Debug rows, which Low to Ultra otherwise leave alone - these two they
 /// set as well (SettingsPanel::applyGraphicsPreset). The three above Ultra
 /// carry the same values in their own tables.
 inline constexpr GraphicsPresetExtra kAllPresetValues[] = {
     {"dbgmodelflicker", 10.0f},
     {"dbgvlhistory", 5.0f},
-    {"upscaling", 0.0f},
+    {"upscaler", 0.0f},
 };
 
 namespace detail {

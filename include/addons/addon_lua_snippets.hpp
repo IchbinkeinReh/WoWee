@@ -499,6 +499,13 @@ local function addDropdown(layout, panel, setting, onChanged)
             info.text = choice
             info.value = index
             info.checked = (index == selected())
+            -- A choice this device cannot run, greyed with why
+            -- (choiceunavailable, keyed by the stored index from 0).
+            local why = setting.choiceunavailable and setting.choiceunavailable[index - 1]
+            if why and why ~= "" then
+                info.disabled = 1
+                info.text = choice .. " - " .. why
+            end
             info.func = function(button)
                 WoweeSetSetting(setting.key, tostring(button.value - 1))
                 UIDropDownMenu_SetText(dropdown, choices[button.value])

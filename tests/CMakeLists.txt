@@ -2645,6 +2645,15 @@ wowee_add_test(test_motion_history
             ${CMAKE_SOURCE_DIR}/src/rendering/camera.cpp
             ${TEST_COMMON_SOURCES})
 
+# ── test_upscaler_setting ────────────────────────────────────
+# The "upscaler" setting: a saved file's older keys read into it (an old
+# upscaling_mode=2 is FSR, never the new XeSS), its row, and a choice the
+# device cannot run greyed and refused.
+wowee_add_test(test_upscaler_setting
+    SOURCES test_upscaler_setting.cpp
+            ${CMAKE_SOURCE_DIR}/src/ui/settings_schema.cpp
+            ${TEST_COMMON_SOURCES})
+
 # ── test_install_probe ───────────────────────────────────────
 # Which folder the archives are in, given whatever somebody pointed at. Links
 # the probe alone: it is deliberately free of the extractor and the MPQ

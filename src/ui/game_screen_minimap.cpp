@@ -2064,8 +2064,9 @@ void GameScreen::saveSettings() {
     out << "normal_map_strength=" << settingsPanel_.pendingNormalMapStrength << "\n";
     out << "lens_flare=" << settingsPanel_.pendingLensFlare << "\n";
     out << "frame_cap=" << settingsPanel_.pendingFrameCap << "\n";
-    out << "upscaling_mode=" << settingsPanel_.pendingUpscalingMode << "\n";
-    out << "fsr=" << (settingsPanel_.pendingFSR ? 1 : 0) << "\n";
+    // upscaler, not the upscaling_mode and fsr before it, which are only read
+    // (SettingsPanel::upscalerFromSaved).
+    out << "upscaler=" << settingsPanel_.pendingUpscaler << "\n";
     out << "fsr_quality=" << settingsPanel_.pendingFSRQuality << "\n";
     out << "upscaling_chosen=" << (settingsPanel_.upscalingChosen_ ? 1 : 0) << "\n";
     out << "fsr_sharpness=" << settingsPanel_.pendingFSRSharpness << "\n";
@@ -2156,8 +2157,7 @@ void GameScreen::loadSettings() {
         const int choice = SettingsPanel::recommendedMobileRenderScale(
             io.DisplaySize.x * io.DisplayFramebufferScale.x, io.DisplaySize.y * io.DisplayFramebufferScale.y);
         if (choice >= 0) {
-            settingsPanel_.pendingUpscalingMode = 1;
-            settingsPanel_.pendingFSR = true;
+            settingsPanel_.pendingUpscaler = SettingsPanel::kUpscalerFsr1;
             settingsPanel_.pendingFSRQuality = choice;
         }
 #else
@@ -2177,6 +2177,9 @@ void GameScreen::loadSettings() {
     bool bagScaleLoaded = false;
     bool windowScaleLoaded = false;
     bool actionBarScaleLoaded = false;
+    int savedUpscaler = -1;
+    int savedUpscalingMode = -1;
+    int savedFsr = -1;
     std::string line;
     while (std::getline(in, line)) {
         size_t eq = line.find('=');
@@ -2466,14 +2469,11 @@ void GameScreen::loadSettings() {
             else if (key == "normal_map_strength") settingsPanel_.pendingNormalMapStrength = std::clamp(std::stof(val), 0.0f, 2.0f);
             else if (key == "lens_flare") settingsPanel_.pendingLensFlare = std::clamp(std::stof(val), 0.0f, 2.0f);
             else if (key == "frame_cap") settingsPanel_.pendingFrameCap = std::clamp(std::stoi(val), 0, 6);
-            else if (key == "upscaling_mode") {
-                settingsPanel_.pendingUpscalingMode = std::clamp(std::stoi(val), 0, 2);
-                settingsPanel_.pendingFSR = (settingsPanel_.pendingUpscalingMode == 1);
-            } else if (key == "fsr") {
-                settingsPanel_.pendingFSR = (std::stoi(val) != 0);
-                // Backward compatibility: old configs only had fsr=0/1.
-                if (settingsPanel_.pendingUpscalingMode == 0 && settingsPanel_.pendingFSR) settingsPanel_.pendingUpscalingMode = 1;
-            }
+            // Gathered, and settled after the whole file is read: an older
+            // file's keys count only where it has no upscaler of its own.
+            else if (key == "upscaler") savedUpscaler = std::max(0, std::stoi(val));
+            else if (key == "upscaling_mode") savedUpscalingMode = std::max(0, std::stoi(val));
+            else if (key == "fsr") savedFsr = std::max(0, std::stoi(val));
             else if (key == "fsr_quality") settingsPanel_.pendingFSRQuality = std::clamp(std::stoi(val), 0, 3);
             else if (key == "upscaling_chosen") settingsPanel_.upscalingChosen_ = (std::stoi(val) != 0);
             else if (key == "fsr_sharpness") settingsPanel_.pendingFSRSharpness = std::clamp(std::stof(val), 0.0f, 2.0f);
@@ -2512,6 +2512,8 @@ void GameScreen::loadSettings() {
             else if (key == "chat_bubbles_party") chatPanel_.chatPartyBubbles = (std::stoi(val) != 0);
         } catch (...) {}
     }
+    settingsPanel_.pendingUpscaler =
+        upscalerFromSaved(savedUpscaler, savedUpscalingMode, savedFsr);
     applyMobileRenderScale();
 
     if (!bagScaleLoaded || !windowScaleLoaded || !actionBarScaleLoaded) {

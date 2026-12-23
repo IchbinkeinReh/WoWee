@@ -1547,6 +1547,11 @@ void Application::openGameData(const std::string& dataPath, bool atStartup) {
             const auto* profile = expansionRegistry_ ? expansionRegistry_->getActive() : nullptr;
             return renderer->rtUnavailableReason(profile && ui::settingsLocaleGerman(profile->locale));
         };
+        luaSvc.settingChoiceUnavailable = [uim = uiManager.get()](const std::string& key,
+                                                                  int choice) -> std::string {
+            if (!uim) return {};
+            return uim->getGameScreen().getSettingsPanel().choiceUnavailableReason(key, choice);
+        };
         luaSvc.setClientSetting = [uim = uiManager.get()](const std::string& key,
                                                           const std::string& value) {
             if (!uim) return;

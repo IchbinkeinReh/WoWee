@@ -746,20 +746,25 @@ constexpr SettingDesc kSchema[] = {
      "The round shadows under units with shadows and ray tracing off.", "", 100},
 
     // --------------------------------------------------------------- Upscaling
-    {"upscaling", "Upscaling", SettingKind::Enum, 0, 2, 1, "Upscaling", "Mode",
+    // "upscaler", not the "upscaling" it replaced: a saved upscaling_mode=2
+    // was FSR 2.2, and the same 2 here is XeSS (SettingsPanel::upscalerFromSaved).
+    // The FSR 1 entry is the phones' reduced resolution until FSR 3.1 is in.
+    {"upscaler", "Upscaling", SettingKind::Enum, 0, 3, 1, "Upscaling", "Mode",
      "Draw the world smaller, then scale it up to fill your screen,\n"
-     "for more frames a second. FSR 1 is a cheap sharpening upscale.\n"
-     "FSR 3 rebuilds detail from earlier frames: sharper and steadier,\n"
-     "and it smooths edges too. Both work with MSAA and FXAA.",
-     "Off|FSR 1 (spatial, cheap)|FSR 3 (temporal, sharper)", 0},
+     "for more frames a second. XeSS rebuilds detail from earlier\n"
+     "frames: sharper and steadier, and at native resolution it only\n"
+     "smooths edges. FSR is AMD's upscaler, until FSR 3.1 is in its\n"
+     "2.2. All work with MSAA and FXAA.",
+     "Off|FSR 2.2 (until FSR 3.1)|XeSS|FSR 1 (until FSR 3.1)", 0},
     {"fsrquality", "Render resolution", SettingKind::Enum, 0, 3, 1, "Upscaling", "",
      "How large the world is drawn before upscaling, as a share of your\n"
      "screen. Smaller is faster and softer. Native keeps full size and\n"
-     "uses FSR 3 for its edge smoothing alone.",
-     "Ultra Quality (77%)|Quality (67%)|Balanced (59%)|Native (100%)", 3, "upscaling!=0"},
+     "uses the upscaler for its edge smoothing alone.",
+     "Ultra Quality (77%)|Quality (67%)|Balanced (59%)|Native (100%)", 3, "upscaler!=0"},
+    // XeSS has no sharpening of its own.
     {"fsrsharpness", "Sharpening", SettingKind::Float, 0, 2, 0.1f, "Upscaling", "",
      "Sharpening applied after the upscale. Raise it if the picture\n"
-     "reads soft; too far and edges grow bright halos.", "", 1.6f, "upscaling!=0"},
+     "reads soft; too far and edges grow bright halos.", "", 1.6f, "upscaler!=0&upscaler!=2"},
     // Only when AMD's runtime is actually in the build. It is the one setting
     // here with no in-tree implementation behind it: the temporal upscaler is
     // this client's own compute shaders and runs either way, but frame
@@ -790,7 +795,7 @@ constexpr SettingDesc kSchema[] = {
     {"framegen", "Frame generation", SettingKind::Bool, 0, 0, 0, "Upscaling", "",
      "Insert a generated frame between each pair of real ones. FSR 3\n"
      "only. Experimental, and known broken on RADV/Mesa.",
-     "", 0, "upscaling=2"},
+     "", 0, "upscaler=1"},
 #endif
     // A debugging aid, so it is not built into a release.
     //
@@ -801,7 +806,7 @@ constexpr SettingDesc kSchema[] = {
 #ifndef NDEBUG
     {"fsrjittersign", "Jitter sign", SettingKind::Float, -2, 2, 0.02f, "Upscaling", "FSR 3 tuning",
      "Which way FSR 3's sub-pixel jitter is applied. 0.38 is the value that\n"
-     "currently looks right; the rest of the range is for finding out why.", "", 0.38f, "upscaling=2"},
+     "currently looks right; the rest of the range is for finding out why.", "", 0.38f, "upscaler=1"},
 #endif
 
     // ----------------------------------------------------------------- Display

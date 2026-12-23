@@ -185,7 +185,7 @@ TEST_CASE("a control that depends on another names one that exists", "[settings]
 }
 
 TEST_CASE("a control gated on a dropdown names an index it has", "[settings][schema]") {
-    // "upscaling=2" is a comparison against a chosen index. An index the
+    // "upscaler=1" is a comparison against a chosen index. An index the
     // dropdown cannot reach is a control nothing can ever enable.
     std::map<std::string, const SettingDesc*> byKey;
     auto rows = schema();
@@ -405,7 +405,7 @@ TEST_CASE("The ray tracing rows are the ones that need it", "[settings_schema]")
         CHECK(settingNeedsRayTracing(key));
     }
     for (const char* key : {"dbgambient", "dbgsun", "dbgbakedlight", "dbgtimeoverride", "dbgmapsunshadow",
-                            "dbgterrainshadow", "dbgblobshadow", "antialiasing", "upscaling", "nosuchkey"}) {
+                            "dbgterrainshadow", "dbgblobshadow", "antialiasing", "upscaler", "nosuchkey"}) {
         INFO(key);
         CHECK_FALSE(settingNeedsRayTracing(key));
     }
@@ -443,7 +443,7 @@ TEST_CASE("the graphics reset covers every graphics row and nothing else", "[set
     // A few by name, from both ends: the tracing and its debug pages are
     // in; sound, chat and the interface are out.
     for (const char* k : {"raytracedlighting", "rteyebrighten", "rtsunrays", "dbgview", "dbgtime",
-                          "upscaling", "shadows", "grassdensity", "fullscreen"}) {
+                          "upscaler", "shadows", "grassdensity", "fullscreen"}) {
         INFO(k);
         CHECK(reset.count(k) == 1u);
     }

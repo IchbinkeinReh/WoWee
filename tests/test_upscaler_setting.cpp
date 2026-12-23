@@ -1,0 +1,86 @@
+// The "upscaler" setting: how a saved file is read into it, the schema row's
+// choices, and the plumbing that keeps a choice this device cannot run greyed
+// and refused.
+
+#include <catch_amalgamated.hpp>
+
+#include <string>
+
+#include "test_support.hpp"
+#include "ui/settings_schema.hpp"
+#include "ui/upscaler_choice.hpp"
+
+using namespace wowee::ui;
+
+TEST_CASE("a saved file's upscaler: its own key, else the older ones", "[settings][upscaler]") {
+    // A file with the new key: as it says, XeSS included.
+    CHECK(upscalerFromSaved(kUpscalerOff, -1, -1) == kUpscalerOff);
+    CHECK(upscalerFromSaved(kUpscalerFsr, -1, -1) == kUpscalerFsr);
+    CHECK(upscalerFromSaved(kUpscalerXess, -1, -1) == kUpscalerXess);
+    CHECK(upscalerFromSaved(kUpscalerFsr1, -1, -1) == kUpscalerFsr1);
+    // An index past the list is Off, not a choice that is not there.
+    CHECK(upscalerFromSaved(9, -1, -1) == kUpscalerOff);
+
+    // The new key wins over the older ones in the same file.
+    CHECK(upscalerFromSaved(kUpscalerOff, 2, 1) == kUpscalerOff);
+    CHECK(upscalerFromSaved(kUpscalerXess, 1, 1) == kUpscalerXess);
+
+    // A file from before it: FSR 1 and FSR 2.2 are both the FSR entry - and
+    // the old 2 (FSR 2.2) is never the new 2 (XeSS).
+    CHECK(upscalerFromSaved(-1, 0, -1) == kUpscalerOff);
+    CHECK(upscalerFromSaved(-1, 1, -1) == kUpscalerFsr);
+    CHECK(upscalerFromSaved(-1, 2, -1) == kUpscalerFsr);
+    CHECK(upscalerFromSaved(-1, 2, 0) == kUpscalerFsr);
+    CHECK(upscalerFromSaved(-1, 1, 1) == kUpscalerFsr);
+    // The oldest files had fsr=0/1 alone, or with a 0 mode written beside it.
+    CHECK(upscalerFromSaved(-1, -1, 1) == kUpscalerFsr);
+    CHECK(upscalerFromSaved(-1, 0, 1) == kUpscalerFsr);
+    CHECK(upscalerFromSaved(-1, -1, 0) == kUpscalerOff);
+    // Nothing at all: Off.
+    CHECK(upscalerFromSaved(-1, -1, -1) == kUpscalerOff);
+}
+
+TEST_CASE("the upscaler row lists every stored value, in order", "[settings][upscaler]") {
+    std::size_t count = 0;
+    const SettingDesc* schema = clientSettingsSchema(count);
+    const SettingDesc* row = nullptr;
+    for (std::size_t i = 0; i < count; ++i) {
+        CHECK(std::string(schema[i].key) != "upscaling");  // retired: its 2 was FSR 2.2
+        if (std::string(schema[i].key) == "upscaler") row = &schema[i];
+    }
+    REQUIRE(row != nullptr);
+    CHECK(row->kind == SettingKind::Enum);
+    CHECK(row->maxValue == static_cast<float>(kUpscalerChoices - 1));
+    CHECK(row->defaultValue == static_cast<float>(kUpscalerOff));
+    const std::string choices = row->choices;
+    CHECK(choices.rfind("Off|", 0) == 0);
+    CHECK(choices.find("|XeSS|") != std::string::npos);
+}
+
+TEST_CASE("the upscaler is saved under its own key and read through upscalerFromSaved",
+          "[settings][upscaler]") {
+    const std::string screen = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
+    REQUIRE(screen.size() > 1000);
+    CHECK(screen.find("out << \"upscaler=\"") != std::string::npos);
+    // The older keys are only read, never written again.
+    CHECK(screen.find("out << \"upscaling_mode=\"") == std::string::npos);
+    CHECK(screen.find("out << \"fsr=\"") == std::string::npos);
+    CHECK(screen.find("upscalerFromSaved(savedUpscaler, savedUpscalingMode, savedFsr)") != std::string::npos);
+}
+
+TEST_CASE("a choice this device cannot run is greyed and refused", "[settings][upscaler]") {
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    REQUIRE(panel.size() > 1000);
+    // The settings window: listed greyed, with why.
+    CHECK(panel.find("ImGuiSelectableFlags_Disabled") != std::string::npos);
+    // And refused when set, from any control or addon.
+    CHECK(panel.find("const std::string why = choiceUnavailableReason(key,") != std::string::npos);
+    // The interface's options panel gets the reasons and greys the entry.
+    const std::string api = wowee::test::slurp("src/addons/lua_system_api.cpp");
+    CHECK(api.find("\"choiceunavailable\"") != std::string::npos);
+    const std::string snippets = wowee::test::slurp("include/addons/addon_lua_snippets.hpp");
+    CHECK(snippets.find("setting.choiceunavailable") != std::string::npos);
+    // And a saved choice the device cannot run is drawn as Off, not tried.
+    const std::string game = wowee::test::slurp("src/ui/game_screen.cpp");
+    CHECK(game.find("choiceUnavailableReason(\"upscaler\", upscaler).empty()") != std::string::npos);
+}

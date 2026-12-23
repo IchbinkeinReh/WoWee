@@ -4,6 +4,7 @@
 #include "ui/buff_bar_layout.hpp"
 #include "ui/graphics_defaults.hpp"
 #include "ui/ui_services.hpp"
+#include "ui/upscaler_choice.hpp"
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <string>
@@ -283,6 +284,17 @@ public:
         }
         return 2;
     }
+
+    /// The "upscaler" row's stored values (ui/upscaler_choice.hpp).
+    static constexpr int kUpscalerOff = ui::kUpscalerOff;
+    static constexpr int kUpscalerFsr = ui::kUpscalerFsr;
+    static constexpr int kUpscalerXess = ui::kUpscalerXess;
+    static constexpr int kUpscalerFsr1 = ui::kUpscalerFsr1;
+
+    /// Why this device cannot use one of an enum setting's choices, or ""
+    /// where it can: drawn greyed with the reason, and refused when set.
+    [[nodiscard]] std::string choiceUnavailableReason(const std::string& key, int choice) const;
+
     bool pendingMinimapRotate = false;
     bool pendingMinimapSquare = false;
     bool pendingMinimapNpcDots = false;
@@ -360,13 +372,12 @@ public:
     bool pendingSharpStars = false;
     bool pendingSunShafts = false;      // screen-space rays from the sun (opt-in)
     bool pendingScreenGlow = true;      // the client's ffxGlow, on by default
-    bool pendingFSR = false;
-    int pendingUpscalingMode = 0;       // 0=Off, 1=FSR1, 2=FSR3
+    int pendingUpscaler = kUpscalerOff;  // the "upscaler" row: kUpscalerOff and on
     int pendingFSRQuality = 3;          // 0=UltraQuality, 1=Quality, 2=Balanced, 3=Native(100%)
-    /// The player set the upscaling mode or render resolution themselves
+    /// The player set the upscaler or render resolution themselves
     /// (setSettingValue). Until then a phone takes the reduced resolution
     /// GameScreen::loadSettings picks for its screen, whatever an earlier
-    /// save wrote into upscaling_mode.
+    /// save wrote into the upscaler.
     bool upscalingChosen_ = false;
     float pendingFSRSharpness = 1.6f;
     float pendingFSR2JitterSign = 0.38f;

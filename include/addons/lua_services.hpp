@@ -73,6 +73,10 @@ struct LuaServices {
     /// (rendering/rt_capability.hpp). WoweeSettingList hands it to the
     /// options panels as `unavailable`, which grey the row and say why.
     std::function<std::string(const std::string& key)> settingUnavailable;
+    /// Why one choice of an enum setting cannot be used on this device, or ""
+    /// when it can (SettingsPanel::choiceUnavailableReason): handed to the
+    /// panels as `choiceunavailable`, and WoweeSetSetting refuses it.
+    std::function<std::string(const std::string& key, int choice)> settingChoiceUnavailable;
 
     /// Ask for the interface to be reloaded, as ReloadUI() does.
     ///

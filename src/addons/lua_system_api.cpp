@@ -8249,6 +8249,20 @@ static int lua_WoweeSettingList(lua_State* L) {
                 lua_pushstring(L, list.c_str());
                 lua_setfield(L, -2, "order");
             }
+            // Why a choice cannot be used on this device, keyed by its stored
+            // index; absent where every choice can.
+            if (svc && svc->settingChoiceUnavailable) {
+                bool any = false;
+                for (std::size_t c = 0; c < n; ++c) {
+                    const std::string why = svc->settingChoiceUnavailable(d.key, static_cast<int>(c));
+                    if (why.empty()) continue;
+                    if (!any) lua_newtable(L);
+                    any = true;
+                    lua_pushstring(L, why.c_str());
+                    lua_rawseti(L, -2, static_cast<int>(c));
+                }
+                if (any) lua_setfield(L, -2, "choiceunavailable");
+            }
         }
         lua_pushnumber(L, d.defaultValue); lua_setfield(L, -2, "default");
         lua_pushstring(L, d.enabledWhen);  lua_setfield(L, -2, "enabledwhen");
@@ -8435,11 +8449,22 @@ static int lua_WoweeSetSetting(lua_State* L) {
     if (lua_isboolean(L, 2)) value = lua_toboolean(L, 2) ? "1" : "0";
     else if (lua_isstring(L, 2) || lua_isnumber(L, 2)) value = lua_tostring(L, 2);
     else value = "0";
-    if (const auto* row = schemaRow(key); row && row->store[0] != '\0') {
+    const auto* row = schemaRow(key);
+    auto* svc = getLuaServices(L);
+    // A choice this device cannot run: false and why, and nothing changed.
+    if (row && row->kind == ui::SettingKind::Enum && svc && svc->settingChoiceUnavailable) {
+        const std::string why = svc->settingChoiceUnavailable(key, std::atoi(value.c_str()));
+        if (!why.empty()) {
+            lua_pushboolean(L, 0);
+            lua_pushstring(L, why.c_str());
+            return 2;
+        }
+    }
+    if (row && row->store[0] != '\0') {
         writeStoredSetting(L, *row, value);
         return 0;
     }
-    if (auto* svc = getLuaServices(L); svc && svc->setClientSetting) {
+    if (svc && svc->setClientSetting) {
         svc->setClientSetting(key, value);
     }
     return 0;
