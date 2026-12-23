@@ -459,8 +459,12 @@ bool PostProcessPipeline::initTemporalResources() {
     const float scale = temporalUpscaler_ == TemporalUpscaler::None ? 1.0f : temporal_.scaleFactor;
     temporal_.internalWidth = static_cast<uint32_t>(swapExtent.width * scale);
     temporal_.internalHeight = static_cast<uint32_t>(swapExtent.height * scale);
-    temporal_.internalWidth = (temporal_.internalWidth + 1) & ~1u;
-    temporal_.internalHeight = (temporal_.internalHeight + 1) & ~1u;
+    // Even for an upscaler; frame generation alone draws at the display's
+    // own size, which may be odd (a window's height), not a pixel past it.
+    if (temporalUpscaler_ != TemporalUpscaler::None) {
+        temporal_.internalWidth = (temporal_.internalWidth + 1) & ~1u;
+        temporal_.internalHeight = (temporal_.internalHeight + 1) & ~1u;
+    }
     if (isXessSelected() && !startXess(swapExtent)) return false;
 
     LOG_INFO("Temporal upscaling: initializing at ", temporal_.internalWidth, "x", temporal_.internalHeight,

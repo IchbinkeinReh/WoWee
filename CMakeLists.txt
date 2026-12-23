@@ -105,8 +105,13 @@ endif()
 # (the wowee_fsr3_framegen target below). Its swap chain is Windows' own - a
 # pacing thread, events, the performance counter, DWM - so elsewhere it is
 # compiled out and the setting greyed with that reason
-# (FrameGeneration::buildReason).
-if(WIN32)
+# (FrameGeneration::buildReason). Windows on Arm too: AMD builds and tests it
+# for x86-64 only.
+set(WOWEE_BUILD_FSR3_FRAMEGEN OFF)
+if(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+    set(WOWEE_BUILD_FSR3_FRAMEGEN ON)
+endif()
+if(WOWEE_BUILD_FSR3_FRAMEGEN)
     add_compile_definitions(WOWEE_HAS_FSR3_FRAMEGEN=1)
 else()
     add_compile_definitions(WOWEE_HAS_FSR3_FRAMEGEN=0)
@@ -648,7 +653,7 @@ endif()
 # with FFX_FRAMEGENERATION (ffxGetInterfaceVK), and the swap chain calls back
 # into it - one library, without a cycle between two. wowee_fsr3_framegen
 # names it for those that link frame generation.
-if(WIN32)
+if(WOWEE_BUILD_FSR3_FRAMEGEN)
     set(WOWEE_FSR3_FRAMEGEN_SOURCES
         ${WOWEE_FSR3_KIT}/framegeneration/fsr3/internal/ffx_frameinterpolation.cpp
         ${WOWEE_FSR3_KIT}/framegeneration/fsr3/internal/ffx_frameinterpolation_shaderblobs.cpp

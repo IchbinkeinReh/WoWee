@@ -4493,8 +4493,12 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
         // whether this frame can be generated from and where the
         // interface is.
         if (frameGeneration_.live()) {
-            frameGeneration_.configure(fgUiDrawn_ ? fgUiImage_ : VK_NULL_HANDLE, swapchainFormat, swapchainExtent);
+            {
+                WOWEE_PROFILE_SCOPE("frame generation: configure", Cpu);
+                frameGeneration_.configure(fgUiDrawn_ ? fgUiImage_ : VK_NULL_HANDLE, swapchainFormat, swapchainExtent);
+            }
             fgUiDrawn_ = false;
+            WOWEE_PROFILE_SCOPE("frame generation: present (AMD's swap chain)", Cpu);
             result = frameGeneration_.present(graphicsQueue, &presentInfo);
             core::FrameProfiler::get().setShownFrames(frameGeneration_.shownFrames());
         } else {

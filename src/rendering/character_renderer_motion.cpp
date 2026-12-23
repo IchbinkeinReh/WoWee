@@ -4,6 +4,7 @@
 
 #include <cstring>
 
+#include "core/frame_profiler.hpp"
 #include "core/logger.hpp"
 #include "rendering/character_renderer.hpp"
 #include "rendering/frustum.hpp"
@@ -85,13 +86,17 @@ void CharacterRenderer::recordMotion(const MotionDrawContext& ctx) {
     // added, so the pointers hold.
     std::vector<std::pair<MotionTrack*, const CharacterInstance*>> bonesDue;
     uint32_t matrices = 0;
+    {
+    WOWEE_PROFILE_SCOPE("motion vectors: units, select", Cpu);
     for (auto& [id, instance] : instances) {
         // What the opaque pass drew this frame: a candidate, not see-through,
         // its bones written into this frame's buffer.
-        if (!isDrawCandidate(instance, camPos, frustum, renderRadiusSq)) continue;
-        if (drawnFaded(instance.opacity, instance.kitAlpha, instance.cameraAlpha)) continue;
+        // The cheap tests first: a unit whose bones this frame did not write
+        // was drawn by nothing, and most of a city's are out of view.
         const int numBones = std::min(static_cast<int>(instance.boneMatrices.size()), MAX_BONES);
         if (numBones <= 0 || !instance.boneSet[ring] || instance.boneWritten[ring] != boneFrame_) continue;
+        if (drawnFaded(instance.opacity, instance.kitAlpha, instance.cameraAlpha)) continue;
+        if (!isDrawCandidate(instance, camPos, frustum, renderRadiusSq)) continue;
         const glm::mat4 model = instance.hasOverrideModelMatrix ? instance.overrideModelMatrix : getModelMatrix(instance);
         auto [it, fresh] = motionTracks_.try_emplace(id);
         MotionTrack& track = it->second;
@@ -106,6 +111,7 @@ void CharacterRenderer::recordMotion(const MotionDrawContext& ctx) {
         track.frame = frame;
         track.model = model;
         if (!sameBones) bonesDue.emplace_back(&track, &instance);
+    }
     }
 
     glm::mat4* data = matrices ? motionRing_.reserve(ctx.frameSlot, matrices) : nullptr;
@@ -155,6 +161,9 @@ void CharacterRenderer::recordMotion(const MotionDrawContext& ctx) {
             }
             filter = any;
         }
+        // Batches that follow each other in the index buffer go as one draw:
+        // the pass writes only motion, so their materials make no difference.
+        uint32_t runStart = 0, runCount = 0;
         for (const auto& batch : model.batches) {
             const uint16_t blend =
                 batch.materialIndex < model.materials.size() ? model.materials[batch.materialIndex].blendMode : 0;
@@ -164,12 +173,20 @@ void CharacterRenderer::recordMotion(const MotionDrawContext& ctx) {
             } else if (m2UnfilteredSectionHidden(gpuModel.dressedByCharacterComponent, batch.submeshId)) {
                 continue;
             }
-            vkCmdDrawIndexed(cmd, batch.indexCount, 1, batch.indexStart, 0, 0);
+            if (runCount > 0 && runStart + runCount == batch.indexStart) {
+                runCount += batch.indexCount;
+                continue;
+            }
+            if (runCount > 0) vkCmdDrawIndexed(cmd, runCount, 1, runStart, 0, 0);
+            runStart = batch.indexStart;
+            runCount = batch.indexCount;
         }
+        if (runCount > 0) vkCmdDrawIndexed(cmd, runCount, 1, runStart, 0, 0);
     }
 
     // This frame's poses into the tracks, for the next frame.
     // Those whose pose did not change already hold it.
+    WOWEE_PROFILE_SCOPE("motion vectors: units, keep poses", Cpu);
     for (auto& [track, instance] : bonesDue) {
         const int numBones = std::min(static_cast<int>(instance->boneMatrices.size()), MAX_BONES);
         track->bones.assign(instance->boneMatrices.begin(), instance->boneMatrices.begin() + numBones);

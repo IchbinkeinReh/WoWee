@@ -150,8 +150,10 @@ private:
     };
 
     /// Fixed, so a slot never moves while a worker is adding to it. More labels
-    /// than this are dropped rather than grown into.
-    static constexpr int kMaxSlots = 192;
+    /// than this are dropped rather than grown into, and once announced
+    /// (slot()). 192 was full in a city: the labels met last - frame
+    /// generation's own among them - were missing from the table and the CSV.
+    static constexpr int kMaxSlots = 512;
     Slot slots_[kMaxSlots];
     std::atomic<int> slotCount_{0};
     std::mutex registerMutex_;

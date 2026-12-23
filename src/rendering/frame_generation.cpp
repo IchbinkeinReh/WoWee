@@ -6,6 +6,7 @@
 #include "rendering/vk_context.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 
 #if WOWEE_HAS_FSR3_FRAMEGEN
@@ -62,6 +63,8 @@ VkResult submitOnGameQueue(uint32_t count, const VkSubmitInfo* submits, VkFence 
 std::atomic<uint64_t> g_generated{0};
 
 ffxReturnCode_t generate(ffxDispatchDescFrameGeneration* params, void* user) {
+    // Called by the swap chain's present, on the thread presenting.
+    WOWEE_PROFILE_SCOPE("frame generation: record the in-between frame", Cpu);
     const ffxReturnCode_t rc = ffxDispatch(static_cast<ffxContext*>(user), &params->header);
     if (rc == FFX_API_RETURN_OK) g_generated.fetch_add(params->numGeneratedFrames, std::memory_order_relaxed);
     return rc;
@@ -96,6 +99,7 @@ struct FrameGeneration::Impl {
     VkExtent2D extent{};
     uint64_t frameId = 1;
     uint64_t preparedFrameId = 0;
+    std::chrono::steady_clock::time_point lastResetLogged{};
 };
 
 FrameGeneration::FrameGeneration() = default;
@@ -284,6 +288,16 @@ bool FrameGeneration::prepare(const PrepareInputs& in) {
         return false;
     }
     impl_->preparedFrameId = impl_->frameId;
+    // A cut (teleport, loading screen, camera jump): the frame made before
+    // this one repeats it rather than blending across the cut. Said at most
+    // every two seconds - a fast turn can cut on frame after frame.
+    if (in.reset) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - impl_->lastResetLogged > std::chrono::seconds(2)) {
+            impl_->lastResetLogged = now;
+            LOG_WARNING("FSR 3 frame generation: history reset (a cut) at frame ", impl_->frameId);
+        }
+    }
     return true;
 }
 
@@ -334,8 +348,8 @@ FrameGeneration::~FrameGeneration() = default;
 
 bool FrameGeneration::compiledIn() { return false; }
 std::string FrameGeneration::buildReason(bool german) {
-    return german ? "AMDs Swapchain für die Bildgenerierung gibt es nur unter Windows."
-                  : "AMD's frame generation swap chain runs on Windows only.";
+    return german ? "AMDs Swapchain für die Bildgenerierung gibt es nur unter Windows auf x86-64."
+                  : "AMD's frame generation swap chain runs on Windows x86-64 only.";
 }
 bool FrameGeneration::create(VkPhysicalDevice, VkDevice, const Queues&, const VkSwapchainCreateInfoKHR&,
                              VkSwapchainKHR*) {

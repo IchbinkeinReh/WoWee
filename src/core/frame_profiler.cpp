@@ -104,7 +104,14 @@ int FrameProfiler::slot(const char* label, ProfileKind kind, int parent) {
     for (int i = 0; i < n; ++i) {
         if (slots_[i].kind == kind && std::strcmp(slots_[i].label, label) == 0) return i;
     }
-    if (n >= kMaxSlots) return -1;
+    if (n >= kMaxSlots) {
+        static bool told = false;
+        if (!told) {
+            told = true;
+            LOG_WARNING("Frame profiler: more than ", kMaxSlots, " labels; '", label, "' and later ones are not timed");
+        }
+        return -1;
+    }
     Slot& s = slots_[n];
     s.label = label;
     s.kind = kind;
@@ -410,6 +417,9 @@ void FrameProfiler::writeCsv(const Snapshot& s) {
     const double t = static_cast<double>(nowNs() - csvStartNs_) / 1.0e9;
     std::fprintf(csv_, "%.2f,frame,frame,%.3f,%.3f,%d\n", t, s.frameAvgMs, s.frameMaxMs, s.frames);
     std::fprintf(csv_, "%.2f,frame,fps,%.2f,,\n", t, s.fps);
+    // Frame generation: the frames shown, drawn and generated; 0 without it
+    // (the fps above is the drawn ones either way).
+    std::fprintf(csv_, "%.2f,frame,shown fps,%.2f,,\n", t, s.shownFps);
     std::fprintf(csv_, "%.2f,frame,cpu busy,%.3f,,\n", t, s.cpuBusyAvgMs);
     std::fprintf(csv_, "%.2f,frame,waiting,%.3f,,\n", t, s.waitAvgMs);
     std::fprintf(csv_, "%.2f,frame,sleeping,%.3f,,\n", t, s.idleAvgMs);
