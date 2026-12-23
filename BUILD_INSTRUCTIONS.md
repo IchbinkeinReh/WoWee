@@ -355,8 +355,6 @@ Pass these to the configure step as `-D<option>=ON|OFF`.
 | `WOWEE_BUILD_EDITOR` | `OFF` | Adds the standalone world editor to the default build. Without it, `cmake --build build --target wowee_editor` still builds it on demand |
 | `WOWEE_BUILD_FRAMEXML_RUN` | `OFF` | Builds `framexml_run`, the headless FrameXML runner (see [TESTING.md](TESTING.md)). Compiles the client a second time |
 | `WOWEE_XESS_SDK_DIR` | empty | An unpacked Intel XeSS SDK (Windows x86-64); without it the XeSS choice is greyed. `tools/ci/fetch_xess_sdk.sh <dir>` fetches the version the releases use |
-| `WOWEE_ENABLE_AMD_FSR3_FRAMEGEN` | `OFF` | AMD FidelityFX SDK FSR3 frame generation probe, when the SDK is under `extern/` |
-| `WOWEE_BUILD_AMD_FSR3_RUNTIME` | `OFF` | Builds AMD's native FidelityFX Vulkan runtime from `extern/FidelityFX-SDK/Kits` |
 
 ---
 
@@ -370,10 +368,6 @@ Pass these to the configure step as `-D<option>=ON|OFF`.
   ```
 - The client's own upscaling (FSR 3.1, in `third_party/fsr3`) is in-tree and
   needs no external SDK.
-- The AMD FidelityFX frame generation backend is off by default and is
-  compiled only with the `WOWEE_ENABLE_AMD_FSR3_FRAMEGEN` options above.
-  `build.sh` / `rebuild.sh` / `build.ps1` / `rebuild.ps1` still fetch its SDK
-  when it is missing, at the commit recorded for the `extern/` submodule:
-  - `https://github.com/Kelsidavis/FidelityFX-SDK.git` into `extern/FidelityFX-SDK`
-    (`WOWEE_FFX_SDK_REPO` and `WOWEE_FFX_SDK_REF` choose another repository or
-    branch, tag or commit)
+- AMD's FSR 3 frame generation (the "Frame generation" setting) is in-tree
+  too, under `third_party/fsr3`, and built on Windows only: its swap chain is
+  Windows' own. Elsewhere the setting is greyed with that reason.

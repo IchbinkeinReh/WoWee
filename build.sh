@@ -5,41 +5,7 @@ set -e  # Exit on error
 
 cd "$(dirname "$0")"
 
-# Commit the superproject records for a submodule path; empty outside a git checkout.
-recorded_commit() {
-    git rev-parse -q --verify "HEAD:$1" 2>/dev/null || true
-}
-
-# Shallow-fetch one ref (branch, tag or commit SHA) of a repository into a directory.
-fetch_at_ref() {
-    local repo="$1" ref="$2" dir="$3"
-    git init -q "$dir" &&
-        git -C "$dir" fetch -q --depth 1 "$repo" "$ref" &&
-        git -C "$dir" checkout -q --detach FETCH_HEAD
-}
-
-ensure_fidelityfx_sdk() {
-    local sdk_dir="extern/FidelityFX-SDK"
-    local sdk_header="$sdk_dir/Kits/FidelityFX/framegeneration/fsr3/include/ffx_frameinterpolation.h"
-    local sdk_repo="${WOWEE_FFX_SDK_REPO:-https://github.com/Kelsidavis/FidelityFX-SDK.git}"
-    if [ -f "$sdk_header" ]; then
-        return
-    fi
-    if ! command -v git >/dev/null 2>&1; then
-        echo "Warning: git not found; cannot auto-fetch AMD FidelityFX SDK."
-        return
-    fi
-    local sdk_ref="${WOWEE_FFX_SDK_REF:-$(recorded_commit "$sdk_dir")}"
-    sdk_ref="${sdk_ref:-main}"
-    echo "Fetching AMD FidelityFX SDK ($sdk_ref from $sdk_repo) into $sdk_dir ..."
-    mkdir -p extern
-    fetch_at_ref "$sdk_repo" "$sdk_ref" "$sdk_dir" || {
-        echo "Warning: failed to clone AMD FidelityFX SDK. FSR3 framegen extern will be unavailable."
-    }
-}
-
 echo "Building wowee..."
-ensure_fidelityfx_sdk
 
 # Create build directory if it doesn't exist
 mkdir -p build

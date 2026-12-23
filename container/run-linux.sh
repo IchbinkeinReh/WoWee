@@ -5,8 +5,6 @@
 #   ./container/run-linux.sh [--rebuild-image]
 #
 # Environment variables:
-#   WOWEE_FFX_SDK_REPO  - FidelityFX SDK git repo URL (passed through to container)
-#   WOWEE_FFX_SDK_REF   - FidelityFX SDK git ref / tag      (passed through to container)
 #   REBUILD_IMAGE       - Set to 1 to force a fresh docker build (same as --rebuild-image)
 
 set -euo pipefail
@@ -51,8 +49,6 @@ echo "==> Starting Linux build (output: ${BUILD_OUTPUT})"
 docker run --rm \
   --mount "type=bind,src=${PROJECT_ROOT},dst=/src,readonly" \
   --mount "type=bind,src=${BUILD_OUTPUT},dst=/out" \
-  ${WOWEE_FFX_SDK_REPO:+--env "WOWEE_FFX_SDK_REPO=${WOWEE_FFX_SDK_REPO}"} \
-  ${WOWEE_FFX_SDK_REF:+--env "WOWEE_FFX_SDK_REF=${WOWEE_FFX_SDK_REF}"} \
   "$IMAGE_NAME"
 
 echo "==> Linux build complete. Artifacts in: ${BUILD_OUTPUT}"

@@ -7,8 +7,6 @@
 # public software update catalog.  No manual SDK download required.
 #
 # Environment variables:
-#   WOWEE_FFX_SDK_REPO  - FidelityFX SDK git repo URL (passed through to container)
-#   WOWEE_FFX_SDK_REF   - FidelityFX SDK git ref / tag      (passed through to container)
 
 param(
     [switch]$RebuildImage,
@@ -56,12 +54,6 @@ $dockerArgs = @(
     "--env", "MACOS_ARCH=$Arch"
 )
 
-if ($env:WOWEE_FFX_SDK_REPO) {
-    $dockerArgs += @("--env", "WOWEE_FFX_SDK_REPO=$env:WOWEE_FFX_SDK_REPO")
-}
-if ($env:WOWEE_FFX_SDK_REF) {
-    $dockerArgs += @("--env", "WOWEE_FFX_SDK_REF=$env:WOWEE_FFX_SDK_REF")
-}
 
 $dockerArgs += $ImageName
 

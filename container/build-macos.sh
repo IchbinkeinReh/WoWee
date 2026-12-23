@@ -29,20 +29,6 @@ if [[ -z "${TARGET}" ]]; then
 fi
 echo "==> Detected osxcross target: ${TARGET}"
 
-# Commit the source checkout records for a submodule path; empty when /src is not a
-# git checkout. The copied tree drops .git, so ask the bind-mounted source.
-recorded_commit() {
-    git -c safe.directory='*' -C "${SRC}" rev-parse -q --verify "HEAD:$1" 2>/dev/null || true
-}
-
-# Shallow-fetch one ref (branch, tag or commit SHA) of a repository into a directory.
-fetch_at_ref() {
-    local repo="$1" ref="$2" dir="$3"
-    git init -q "$dir" &&
-        git -C "$dir" fetch -q --depth 1 "$repo" "$ref" &&
-        git -C "$dir" checkout -q --detach FETCH_HEAD
-}
-
 echo "==> [macos/${ARCH}] Copying source tree..."
 mkdir -p /wowee-build-src
 tar -C "${SRC}" \
@@ -57,16 +43,6 @@ tar -C "${SRC}" \
     -cf - . | tar -C /wowee-build-src -xf -
 
 cd /wowee-build-src
-
-echo "==> [macos/${ARCH}] Fetching external SDKs (if needed)..."
-
-SDK_REPO="${WOWEE_FFX_SDK_REPO:-https://github.com/Kelsidavis/FidelityFX-SDK.git}"
-SDK_REF="${WOWEE_FFX_SDK_REF:-$(recorded_commit extern/FidelityFX-SDK)}"
-SDK_REF="${SDK_REF:-main}"
-if [ ! -f "extern/FidelityFX-SDK/Kits/FidelityFX/framegeneration/fsr3/include/ffx_frameinterpolation.h" ]; then
-    fetch_at_ref "${SDK_REPO}" "${SDK_REF}" extern/FidelityFX-SDK \
-        || echo "Warning: FidelityFX-SDK clone failed"
-fi
 
 echo "==> [macos/${ARCH}] Configuring with CMake (Release, Ninja, osxcross ${TARGET})..."
 cmake -S . -B "${OUT}" \

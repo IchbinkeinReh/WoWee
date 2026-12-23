@@ -7,7 +7,6 @@ when upgrading any dependency so maintainers can track drift.
 |---------|---------|--------|-------|
 | Dear ImGui | 1.92.6 WIP | https://github.com/ocornut/imgui | Git submodule |
 | vk-bootstrap | v1.3.302 | https://github.com/charles-lunarg/vk-bootstrap | Git submodule |
-| FidelityFX-SDK | tracks `main` (ce81c67…) | https://github.com/Kelsidavis/FidelityFX-SDK | Git submodule (fork pinned by build scripts) |
 | Vulkan Memory Allocator | 3.4.0 | https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator | Single header |
 | miniaudio | 0.11.24 | https://miniaud.io/ | Single header |
 | nlohmann/json | 3.11.3 | https://github.com/nlohmann/json | Single header (`extern/nlohmann/json.hpp`) |

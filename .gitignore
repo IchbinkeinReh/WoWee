@@ -82,7 +82,6 @@ extern/*
 !extern/catch2
 !extern/imgui
 !extern/vk-bootstrap
-!extern/FidelityFX-SDK
 !extern/vk_mem_alloc.h
 !extern/lua-5.1.5
 !extern/VERSIONS.md

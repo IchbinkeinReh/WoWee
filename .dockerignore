@@ -11,7 +11,6 @@ cache/
 .github/
 
 # Large external directories (fetched at build time inside the container)
-extern/FidelityFX-SDK/
 
 # IDE / editor files
 .vscode/

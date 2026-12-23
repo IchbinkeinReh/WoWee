@@ -144,10 +144,10 @@ is the original one.
 
 ### Experimental components
 
-The world editor and AMD FSR3 frame generation are early developer features.
+The world editor and AMD FSR 3 frame generation are early developer features.
 Their interfaces, formats, runtime requirements, and behavior may change. Frame
-generation is only built when `WOWEE_ENABLE_AMD_FSR3_FRAMEGEN` is turned on
-with AMD's SDK under `extern/`. FSR 3.1 upscaling is built in, but
+generation is built in on Windows (its swap chain is Windows' own) and off by
+default. FSR 3.1 upscaling is built in, but
 graphics acceleration features are still under active development and should
 not be treated as release-critical functionality. Grass is marked experimental
 in the settings.
@@ -255,10 +255,9 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ```
 
-The `build.sh` and `build.ps1` helpers run the same build and also clone AMD's
-FidelityFX SDK into `extern/`. It is only used when `WOWEE_ENABLE_AMD_FSR3_FRAMEGEN`
-is turned on, which is off by default; the client's own FSR 3.1 upscaling does
-not need it.
+The `build.sh` and `build.ps1` helpers run the same build. AMD's FSR 3.1
+upscaling and FSR 3 frame generation are in-tree (`third_party/fsr3`) and need
+no external SDK.
 
 ### 3. Game data
 

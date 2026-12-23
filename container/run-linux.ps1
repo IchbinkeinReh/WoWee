@@ -4,8 +4,6 @@
 #   .\container\run-linux.ps1 [-RebuildImage]
 #
 # Environment variables:
-#   WOWEE_FFX_SDK_REPO  - FidelityFX SDK git repo URL (passed through to container)
-#   WOWEE_FFX_SDK_REF   - FidelityFX SDK git ref / tag      (passed through to container)
 
 param(
     [switch]$RebuildImage
@@ -49,12 +47,6 @@ $dockerArgs = @(
     "--mount", "type=bind,src=$BuildOutput,dst=/out"
 )
 
-if ($env:WOWEE_FFX_SDK_REPO) {
-    $dockerArgs += @("--env", "WOWEE_FFX_SDK_REPO=$env:WOWEE_FFX_SDK_REPO")
-}
-if ($env:WOWEE_FFX_SDK_REF) {
-    $dockerArgs += @("--env", "WOWEE_FFX_SDK_REF=$env:WOWEE_FFX_SDK_REF")
-}
 
 $dockerArgs += $ImageName
 

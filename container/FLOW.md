@@ -23,8 +23,7 @@ run-{platform}.sh/.ps1
   │
   └─ docker run                   build-{platform}.sh (entrypoint)
        ├─ bind /src (readonly)      ├─ tar copy source → /wowee-build-src
-       └─ bind /out (writable)      ├─ git clone FidelityFX SDKs
-                                    ├─ cmake -S . -B /out
+       └─ bind /out (writable)      ├─ cmake -S . -B /out
                                     ├─ cmake --build /out
                                     └─ artifacts appear in /out
 ```
@@ -56,15 +55,14 @@ run-{platform}.sh/.ps1
 
 ```
 1. tar copy /src → /wowee-build-src (excludes build/, .git/, large Data/ dirs)
-2. git clone FidelityFX-SDK (if missing)
-3. cmake configure:
+2. cmake configure:
      -G Ninja
      -DCMAKE_BUILD_TYPE=Release
      -DCMAKE_C_COMPILER=gcc
      -DCMAKE_CXX_COMPILER=g++
      -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
-4. cmake --build (parallel)
-5. Create Data symlink: build/linux/bin/Data → ../../../Data
+3. cmake --build (parallel)
+4. Create Data symlink: build/linux/bin/Data → ../../../Data
 ```
 
 ### Output
@@ -145,8 +143,7 @@ set(VCPKG_CHAINLOAD_TOOLCHAIN_FILE /opt/osxcross-toolchain.cmake)
 2. Pick vcpkg triplet: arm64-osx-cross or x64-osx-cross
 3. Auto-detect darwin target from osxcross binaries
 4. tar copy /src → /wowee-build-src
-5. git clone FidelityFX-SDK (if missing)
-6. cmake configure:
+5. cmake configure:
      -G Ninja
      -DCMAKE_BUILD_TYPE=Release
      -DCMAKE_SYSTEM_NAME=Darwin
@@ -156,7 +153,7 @@ set(VCPKG_CHAINLOAD_TOOLCHAIN_FILE /opt/osxcross-toolchain.cmake)
      -DCMAKE_TOOLCHAIN_FILE=vcpkg.cmake
      -DVCPKG_TARGET_TRIPLET=arm64-osx-cross
      -DVCPKG_OVERLAY_TRIPLETS=/opt/vcpkg-triplets
-7. cmake --build (parallel)
+6. cmake --build (parallel)
 ```
 
 ### CMakeLists.txt Integration
@@ -195,13 +192,12 @@ The main CMakeLists.txt has a macOS cross-compile branch that:
 ```
 1. Set up no-op powershell.exe (if not already present)
 2. tar copy /src → /wowee-build-src
-3. git clone FidelityFX-SDK (if missing)
-4. Generate Vulkan import library:
+3. Generate Vulkan import library:
      a. Extract vk* symbols from vulkan_core.h
      b. Create vulkan-1.def file
      c. Run dlltool to create libvulkan-1.a
-5. Lock PKG_CONFIG_LIBDIR to vcpkg packages only
-6. cmake configure:
+4. Lock PKG_CONFIG_LIBDIR to vcpkg packages only
+5. cmake configure:
      -G Ninja
      -DCMAKE_BUILD_TYPE=Release
      -DCMAKE_SYSTEM_NAME=Windows
@@ -212,7 +208,7 @@ The main CMakeLists.txt has a macOS cross-compile branch that:
      -DCMAKE_TOOLCHAIN_FILE=vcpkg.cmake
      -DVCPKG_TARGET_TRIPLET=x64-mingw-static
      -DVCPKG_APPLOCAL_DEPS=OFF
-7. cmake --build (parallel)
+6. cmake --build (parallel)
 ```
 
 ### Vulkan Import Library Generation
@@ -251,16 +247,10 @@ tar -C /src \
 **Kept:** `Data/opcodes/`, `Data/expansions/` (small, needed at build time for configuration).  
 **Excluded:** Large game asset directories (character, creature, environment, etc.) not needed for compilation.
 
-### FidelityFX SDK Fetch
-
-All platforms clone the same repo at build time:
-1. **FidelityFX-SDK** - FSR 3.0 frame generation (repo URL/ref configurable via env vars)
-
 ### .dockerignore
 
 The `.dockerignore` at the project root minimizes the Docker build context by excluding:
 - `build/`, `cache/`, `logs/`, `.git/`
-- Large external dirs (`extern/FidelityFX-*`)
 - IDE files, documentation, host-only scripts
 - SDK tarballs (`*.tar.xz`, `*.tar.gz`, etc.)
 
