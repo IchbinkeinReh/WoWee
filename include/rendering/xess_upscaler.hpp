@@ -66,6 +66,7 @@ public:
     [[nodiscard]] const AllocatedImage& output() const { return output_; }
 
 private:
+#if WOWEE_HAS_XESS
     VkContext* ctx_ = nullptr;
     void* context_ = nullptr;  // xess_context_handle_t
     int quality_ = 0;          // xess_quality_settings_t
@@ -73,6 +74,7 @@ private:
     uint32_t outputHeight_ = 0;
     uint32_t renderWidth_ = 0;
     uint32_t renderHeight_ = 0;
+#endif
     AllocatedImage output_{};
     bool initialized_ = false;
     std::string error_;
