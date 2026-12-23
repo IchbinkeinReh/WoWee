@@ -14,8 +14,18 @@ namespace wowee::rendering::unit_name_anchor {
 constexpr uint32_t kAttachmentPlayerName = 18;
 constexpr uint32_t kAttachmentPlayerNameMounted = 29;
 
+/// The height a name is raised by without an attachment: the model file's own
+/// box - the header's vertex box - as its top less its bottom, set when the
+/// unit's model loads; 0 for a box empty along any axis. Not
+/// CreatureModelData's GeoBox, which sizes the name's text and is all zero
+/// for many models whose own box is not flat: Dalaran's battleground portals,
+/// whose names stand eleven yards up, in the stone over their alcoves.
+inline float modelBoxHeight(const glm::vec3& boxMin, const glm::vec3& boxMax) {
+    if (!(boxMin.x < boxMax.x) || !(boxMin.y < boxMax.y) || !(boxMin.z < boxMax.z)) return 0.0f;
+    return boxMax.z - boxMin.z;
+}
 /// The client's anchor without either attachment: the unit's position raised by
-/// its height times its scale, and a quarter again.
+/// its height (modelBoxHeight) times its scale, and a quarter again.
 inline glm::vec3 fallbackNamePosition(const glm::vec3& position, float height, float scale) {
     return position + glm::vec3(0.0f, 0.0f, height * scale * 1.25f);
 }

@@ -236,17 +236,21 @@ std::optional<glm::vec3> EntitySpawner::unitNamePosition(uint64_t guid) const {
 
     glm::vec3 position(frame[3]);
     glm::mat4 mountFrame;
+    // The height is the model's the unit is drawn as: its mount's while it
+    // rides (the rider is attached to it), its own otherwise.
+    uint32_t heightInstance = instanceId;
     if (mountInstance != 0 && characters->getInstanceFrame(mountInstance, mountFrame)) {
         position = glm::vec3(mountFrame[3]);
+        heightInstance = mountInstance;
     }
     const float scale = glm::length(glm::vec3(frame[0]));
+    // The model file's own box, not CreatureModelData's GeoBox;
+    // a flat or missing one puts the name at the unit's feet, as there.
     float height = 0.0f;
-    if (auto entity = gameHandler_->getEntityManager().getEntity(guid); entity && entity->isUnit()) {
-        uint32_t displayId = static_cast<const game::Unit&>(*entity).getDisplayId();
-        if (auto d = creatureDisplayIds_.find(guid); d != creatureDisplayIds_.end()) displayId = d->second;
-        if (const ModelGeoBox* box = geoBoxForDisplay(displayId)) height = box->box.max.z - box->box.min.z;
+    if (const pipeline::M2Model* model = characters->getInstanceModelData(heightInstance);
+        model && model->hasVertexBox) {
+        height = una::modelBoxHeight(model->vertexBoxMin, model->vertexBoxMax);
     }
-    if (!(height > 0.0f)) return std::nullopt;
     return una::fallbackNamePosition(position, height, scale);
 }
 

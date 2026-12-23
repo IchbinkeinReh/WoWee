@@ -23,6 +23,17 @@ TEST_CASE("without an attachment the name is 1.25 heights up", "[unit_name_ancho
     CHECK(p.z == Catch::Approx(3.0f + 2.0f * 1.5f * 1.25f));
 }
 
+TEST_CASE("the height a name is raised by is the model file's box, 0 when flat", "[unit_name_anchor]") {
+    // The model file's header vertex box, top less bottom.
+    // Portal_ArathiBasinHorde's, whose GeoBox is all zero.
+    CHECK(una::modelBoxHeight({-0.81f, -4.50f, -2.47f}, {0.81f, 4.51f, 6.48f}) == Catch::Approx(8.95f));
+    CHECK(una::modelBoxHeight({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}) == 0.0f);
+    // Empty along any one axis is empty.
+    CHECK(una::modelBoxHeight({0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 2.0f}) == 0.0f);
+    CHECK(una::modelBoxHeight({0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 2.0f}) == 0.0f);
+    CHECK(una::modelBoxHeight({0.0f, 0.0f, 3.0f}, {1.0f, 1.0f, 2.0f}) == 0.0f);
+}
+
 TEST_CASE("a plate stands two thirds of a yard over the name", "[unit_name_anchor]") {
     CHECK(una::kPlateLift == Catch::Approx(2.0f / 3.0f));
 }
