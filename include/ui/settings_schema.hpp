@@ -205,6 +205,15 @@ const SettingDesc* clientSettingsSchema(std::size_t& count);
 /// arguments untouched.
 bool settingRange(const std::string& key, float& lo, float& hi);
 
+/// Whether a setting's value is held to its row's step however it is set -
+/// the slider, a typed value (ctrl+click), Lua, settings.cfg: the four
+/// volumes, which the game's own Sound panel moves in steps of 10 %.
+bool settingHeldToStep(const std::string& key);
+
+/// value on row's step (min + step * n, rounded half away from zero) and in
+/// its range.
+double settingOnStep(const SettingDesc& row, double value);
+
 /// Whether a setting does anything only with the ray traced lighting: the
 /// mode itself, and the Debug rows that tune what it traces. Greyed, with the
 /// reason, where the device cannot run it (rendering/rt_capability.hpp) - in

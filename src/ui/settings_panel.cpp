@@ -2125,6 +2125,7 @@ const SettingDesc* schemaRowFor(const std::string& key) {
 double clampedToSchema(const std::string& key, double value) {
     const SettingDesc* row = schemaRowFor(key);
     if (!row || row->kind == SettingKind::Bool) return value;
+    if (settingHeldToStep(key)) return settingOnStep(*row, value);
     return std::clamp(value, static_cast<double>(row->minValue), static_cast<double>(row->maxValue));
 }
 

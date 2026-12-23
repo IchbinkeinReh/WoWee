@@ -580,3 +580,37 @@ TEST_CASE("the water tessellation slider's row is the renderer's range", "[setti
     CHECK(std::string(row->category) == "Water");
     CHECK(std::string(row->enabledWhen).find("watertess") != std::string::npos);
 }
+
+TEST_CASE("the four volumes move in the game's own steps of 10 %", "[settings]") {
+    std::size_t n = 0;
+    const SettingDesc* rows = clientSettingsSchema(n);
+    int seen = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::string key = rows[i].key;
+        if (!settingHeldToStep(key)) continue;
+        ++seen;
+        INFO(key);
+        CHECK(rows[i].step == 10.0f);
+        // Rounded as the game's slider rounds, never off the step.
+        CHECK(settingOnStep(rows[i], 45.0) == 50.0);
+        CHECK(settingOnStep(rows[i], 44.0) == 40.0);
+        CHECK(settingOnStep(rows[i], 35.0) == 40.0);
+        CHECK(settingOnStep(rows[i], 100.0) == 100.0);
+        CHECK(settingOnStep(rows[i], 120.0) == 100.0);
+        CHECK(settingOnStep(rows[i], -3.0) == 0.0);
+    }
+    CHECK(seen == 4);
+    CHECK_FALSE(settingHeldToStep("uivolume"));
+    // settings.cfg's volumes go through the same step, so an old 45 is 50
+    // from the first load and does not move again.
+    const std::string load = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
+    for (const char* k : {"master_volume", "effects_volume", "music_volume", "ambient_volume"}) {
+        INFO(k);
+        const size_t at = load.find(std::string("key == \"") + k + "\"");
+        REQUIRE(at != std::string::npos);
+        CHECK(load.find("volumeOnStep(", at) < load.find('\n', at));
+    }
+    // And every other way in (slider, ctrl+click, Lua) through the schema clamp.
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    CHECK(panel.find("if (settingHeldToStep(key)) return settingOnStep(*row, value);") != std::string::npos);
+}

@@ -4,6 +4,8 @@
 #include "ui/graphics_defaults.hpp"
 #include "ui/graphics_presets.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <iterator>
 
 namespace wowee {
@@ -1310,7 +1312,7 @@ constexpr SettingDesc kSchema[] = {
     {"mutesound", "Mute all sound", SettingKind::Bool, 0, 0, 0, "Sound", "Output",
      "Silence everything at once. The speaker button beside the minimap is\n"
      "the same switch.", "", 0},
-    {"mastervolume", "Master volume", SettingKind::Int, 0, 100, 5, "Sound", "",
+    {"mastervolume", "Master volume", SettingKind::Int, 0, 100, 10, "Sound", "",
      "One scale over everything below.", "", 100},
     {"soundinbackground", "Play while in the background", SettingKind::Bool, 0, 0, 0,
      "Sound", "",
@@ -1320,7 +1322,7 @@ constexpr SettingDesc kSchema[] = {
      "Off silences the score without disturbing the volume below.", "", 1},
     // At the level the client registers its music CVar at, and ambience below
     // at "0.6" - master and the effects scale stay at full, as they do there.
-    {"musicvolume", "Music volume", SettingKind::Int, 0, 100, 5, "Sound", "",
+    {"musicvolume", "Music volume", SettingKind::Int, 0, 100, 10, "Sound", "",
      "The zone's music.", "", 40},
     {"loopmusic", "Play without gaps", SettingKind::Bool, 0, 0, 0, "Sound", "",
      "Start the zone's next track straight away rather than leaving the\n"
@@ -1328,7 +1330,7 @@ constexpr SettingDesc kSchema[] = {
 
     {"enableambience", "Enable ambience", SettingKind::Bool, 0, 0, 0, "Sound", "Ambience",
      "Off silences the world's own noise without disturbing the volumes below.", "", 1},
-    {"ambientvolume", "Ambience volume", SettingKind::Int, 0, 100, 5, "Sound", "",
+    {"ambientvolume", "Ambience volume", SettingKind::Int, 0, 100, 10, "Sound", "",
      "Wind, water, birds and the rest of the world's own noise.", "", 60},
 
     {"npcvoicevolume", "NPC voices", SettingKind::Int, 0, 100, 5, "Sound", "Voices",
@@ -1346,7 +1348,7 @@ constexpr SettingDesc kSchema[] = {
     {"enablesoundeffects", "Enable sound effects", SettingKind::Bool, 0, 0, 0,
      "Sound Effects", "Effects",
      "Off silences every effect below at once.", "", 1},
-    {"effectsvolume", "All effects", SettingKind::Int, 0, 100, 5, "Sound Effects", "",
+    {"effectsvolume", "All effects", SettingKind::Int, 0, 100, 10, "Sound Effects", "",
      "One scale over the four below. This is the slider the game's own\n"
      "Sound panel called Sound Effects.", "", 100},
     {"uivolume", "Interface", SettingKind::Int, 0, 100, 5, "Sound Effects", "",
@@ -1511,6 +1513,23 @@ constexpr SettingDesc kSchema[] = {
 const SettingDesc* clientSettingsSchema(std::size_t& count) {
     count = sizeof(kSchema) / sizeof(kSchema[0]);
     return kSchema;
+}
+
+bool settingHeldToStep(const std::string& key) {
+    // The four the game's own Sound panel has sliders for, in its steps of
+    // 0.1 (SOUND_MASTERVOLUME_STEP and the rest): a volume between two
+    // steps came back rounded from that panel at the next /reload, which
+    // puts what it is given on its step (user decision).
+    return key == "mastervolume" || key == "effectsvolume" || key == "musicvolume" || key == "ambientvolume";
+}
+
+double settingOnStep(const SettingDesc& row, double value) {
+    if (row.step <= 0.0f) return value;
+    const double lo = row.minValue;
+    const double step = row.step;
+    // Rounded half away from zero, as the game's slider does.
+    const double n = std::round((value - lo) / step);
+    return std::clamp(lo + n * step, lo, static_cast<double>(row.maxValue));
 }
 
 bool settingRange(const std::string& key, float& lo, float& hi) {

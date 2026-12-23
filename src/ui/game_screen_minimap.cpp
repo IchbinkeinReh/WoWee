@@ -2117,6 +2117,17 @@ std::pair<float, float> windowUiScaleRange() {
     settingRange("windowuiscale", lo, hi);
     return {lo, hi};
 }
+
+/// A volume read from settings.cfg, on its row's step.
+int volumeOnStep(const char* key, const std::string& text) {
+    std::size_t n = 0;
+    const SettingDesc* rows = clientSettingsSchema(n);
+    const double v = std::stod(text);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (std::string(rows[i].key) == key) return static_cast<int>(settingOnStep(rows[i], v) + 0.5);
+    }
+    return std::clamp(static_cast<int>(v), 0, 100);
+}
 }  // namespace
 
 void GameScreen::loadSettings() {
@@ -2288,10 +2299,13 @@ void GameScreen::loadSettings() {
             else if (key == "enable_ambience") settingsPanel_.pendingEnableAmbience = (val != "0");
             else if (key == "error_speech") settingsPanel_.pendingErrorSpeech = (val != "0");
             else if (key == "enable_sound_effects") settingsPanel_.pendingEnableSoundEffects = (val != "0");
-            else if (key == "master_volume") settingsPanel_.pendingMasterVolume = std::clamp(std::stoi(val), 0, 100);
-            else if (key == "effects_volume") settingsPanel_.pendingEffectsVolume = std::clamp(std::stoi(val), 0, 100);
-            else if (key == "music_volume") settingsPanel_.pendingMusicVolume = std::clamp(std::stoi(val), 0, 100);
-            else if (key == "ambient_volume") settingsPanel_.pendingAmbientVolume = std::clamp(std::stoi(val), 0, 100);
+            // On their step, as the game's Sound panel makes a volume between
+            // two (settingHeldToStep): an old 45 is 50 from here on, and
+            // stays so.
+            else if (key == "master_volume") settingsPanel_.pendingMasterVolume = volumeOnStep("mastervolume", val);
+            else if (key == "effects_volume") settingsPanel_.pendingEffectsVolume = volumeOnStep("effectsvolume", val);
+            else if (key == "music_volume") settingsPanel_.pendingMusicVolume = volumeOnStep("musicvolume", val);
+            else if (key == "ambient_volume") settingsPanel_.pendingAmbientVolume = volumeOnStep("ambientvolume", val);
             else if (key == "ui_volume") settingsPanel_.pendingUiVolume = std::clamp(std::stoi(val), 0, 100);
             else if (key == "combat_volume") settingsPanel_.pendingCombatVolume = std::clamp(std::stoi(val), 0, 100);
             else if (key == "spell_volume") settingsPanel_.pendingSpellVolume = std::clamp(std::stoi(val), 0, 100);
