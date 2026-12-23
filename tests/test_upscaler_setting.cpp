@@ -161,7 +161,7 @@ TEST_CASE("the motion pass reads no draw list of models destroyed during the fra
 }
 
 TEST_CASE("under frame generation the names are in the frame, its HUD-less copy taken before them", "[framegen]") {
-    ///: the names drawn into the frame as without frame generation,
+    // The names drawn into the frame as without frame generation,
     // the screen effects over them; the frame without them kept for the
     // in-between frames and given the same effects.
     const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
