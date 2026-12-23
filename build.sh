@@ -18,26 +18,6 @@ fetch_at_ref() {
         git -C "$dir" checkout -q --detach FETCH_HEAD
 }
 
-ensure_fsr2_sdk() {
-    local sdk_dir="extern/FidelityFX-FSR2"
-    local sdk_header="$sdk_dir/src/ffx-fsr2-api/ffx_fsr2.h"
-    if [ -f "$sdk_header" ]; then
-        return
-    fi
-    if ! command -v git >/dev/null 2>&1; then
-        echo "Warning: git not found; cannot auto-fetch AMD FSR2 SDK."
-        return
-    fi
-    local sdk_ref
-    sdk_ref="$(recorded_commit "$sdk_dir")"
-    sdk_ref="${sdk_ref:-master}"
-    echo "Fetching AMD FidelityFX FSR2 SDK ($sdk_ref) into $sdk_dir ..."
-    mkdir -p extern
-    fetch_at_ref https://github.com/GPUOpen-Effects/FidelityFX-FSR2.git "$sdk_ref" "$sdk_dir" || {
-        echo "Warning: failed to clone AMD FSR2 SDK. Build will use internal fallback path."
-    }
-}
-
 ensure_fidelityfx_sdk() {
     local sdk_dir="extern/FidelityFX-SDK"
     local sdk_header="$sdk_dir/Kits/FidelityFX/framegeneration/fsr3/include/ffx_frameinterpolation.h"
@@ -59,7 +39,6 @@ ensure_fidelityfx_sdk() {
 }
 
 echo "Building wowee..."
-ensure_fsr2_sdk
 ensure_fidelityfx_sdk
 
 # Create build directory if it doesn't exist

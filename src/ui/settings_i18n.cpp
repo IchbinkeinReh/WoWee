@@ -619,7 +619,7 @@ constexpr SettingGerman kGerman[] = {
      "Sekunde. FSR 3.1 (von AMD) und XeSS (von Intel) bauen Details aus früheren Bildern wieder "
      "auf: schärfer und ruhiger, und in nativer Auflösung glätten sie nur die Kanten. Alle "
      "wirken mit MSAA und FXAA.",
-     "Aus|FSR 3.1|XeSS|FSR 1 (bis FSR 3.1)", nullptr, nullptr},
+     "Aus|FSR 3.1|XeSS", nullptr, nullptr},
     {"fsrquality",
      "Renderauflösung",
      "Wie groß die Welt vor dem Hochskalieren gezeichnet wird, als Anteil des Bildschirms. Kleiner "
@@ -651,11 +651,6 @@ constexpr SettingGerman kGerman[] = {
      "Wie weit hinaus Gras gezeichnet wird, in Metern. Über 45 wird das Feld mit der Entfernung "
      "dünner, und jeder Halm wird eingeblendet, wenn Ihr darauf zureitet. Weiter kostet bei jeder "
      "Bewegung mehr.",
-     nullptr, nullptr, nullptr},
-    {"fsrjittersign",
-     "Jitter-Vorzeichen",
-     "In welche Richtung der Subpixel-Versatz von FSR 3 angewandt wird. 0,38 ist der Wert, der "
-     "derzeit richtig aussieht; der Rest des Bereichs dient der Fehlersuche.",
      nullptr, nullptr, nullptr},
     {"fullscreen",
      "Vollbild",

@@ -87,8 +87,9 @@ TEST_CASE("the German table has the schema's rows and no others", "[settings][i1
     for (std::size_t i = 0; i < count; ++i) keys.insert(rows[i].key);
 
     // The rows a release build leaves out of the schema (#ifndef NDEBUG),
-    // which a debug build shows and so has the German of.
-    const std::set<std::string> debugOnly = {"fsrjittersign"};
+    // which a debug build shows and so has the German of. None since the
+    // FSR 2.2 jitter tuning went (2026-12-23).
+    const std::set<std::string> debugOnly = {};
 
     std::size_t germanCount = 0;
     const SettingGerman* german = germanSettingTable(germanCount);

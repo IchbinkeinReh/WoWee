@@ -615,7 +615,7 @@ void SettingsPanel::renderSettingsWindow(ChatPanel& chatPanel,
                 if (pendingUpscaler == kUpscalerFsr && post) {
                     if (post->isFsr3Active()) {
                         ImGui::TextDisabled("FSR 3.1.6 (AMD FidelityFX SDK 2.4.0)");
-                    } else if (post->isFSR2Enabled() && !post->fsr3Error().empty()) {
+                    } else if (post->isTemporalUpscalingEnabled() && !post->fsr3Error().empty()) {
                         ImGui::TextDisabled("FSR 3.1 could not start (%s): the picture is scaled plainly",
                                             post->fsr3Error().c_str());
                     }
@@ -1500,7 +1500,6 @@ constexpr FieldBinding kFieldBindings[] = {
     {.key = "fsrquality",    .asInt   = &SettingsPanel::pendingFSRQuality},
     {.key = "fsrsharpness",  .asFloat = &SettingsPanel::pendingFSRSharpness},
     {.key = "framegen",      .asBool  = &SettingsPanel::pendingAMDFramegen},
-    {.key = "fsrjittersign", .asFloat = &SettingsPanel::pendingFSR2JitterSign},
 
     // --- Display ---
     {.key = "fullscreen", .asBool = &SettingsPanel::pendingFullscreen},
@@ -1873,8 +1872,7 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
                                               ? rendering::PostProcessPipeline::TemporalUpscaler::Xess
                                               : rendering::PostProcessPipeline::TemporalUpscaler::Fsr3);
             }
-            renderer->setFSREnabled(pendingUpscaler == kUpscalerFsr1);
-            renderer->setFSR2Enabled(pendingUpscaler == kUpscalerFsr || pendingUpscaler == kUpscalerXess);
+            renderer->setTemporalUpscalingEnabled(pendingUpscaler == kUpscalerFsr || pendingUpscaler == kUpscalerXess);
             // Multisampling is the player's own setting and survives the
             // upscaler either way: re-asserted here so a device that had to
             // give it up while upscaling gets it back the moment upscaling is
@@ -2015,11 +2013,6 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
         }
     } else if (key == "framegen") {
         if (post) post->setAmdFsr3FramegenEnabled(pendingAMDFramegen);
-    } else if (key == "fsrjittersign") {
-        if (post) {
-            post->setFSR2DebugTuning(pendingFSR2JitterSign, pendingFSR2MotionVecScaleX,
-                                     pendingFSR2MotionVecScaleY);
-        }
     } else if (key == "brightness") {
         // 50 is neutral, so the field is twice the multiplier the pipeline wants.
         if (post) post->setBrightness(static_cast<float>(pendingBrightness) / 50.0f);

@@ -122,7 +122,8 @@ struct GraphicsPresetValues {
 // Ultra Super is every graphics row of their settings file of 2026-12-12
 // (tests/data/ultra_super_user_settings.cfg) but the trace resolution, 50%
 // where the file has 100: ray traced lighting with shadows, occlusion and
-// bounce, the shadow map and MSAA off, FXAA and FSR 1 on, volumetric light on
+// bounce, the shadow map and MSAA off, FXAA on (FSR 1 too, then; no upscaling
+// since 2026-12-23), volumetric light on
 // High, the extras (lens flare, sharp stars, sun shafts) on, the client's
 // specular on, normal maps at full strength and clutter out to 300 yards.
 // Ultra Plus is Ultra Super without the volumetric light, Ultra Mega is it

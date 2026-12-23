@@ -217,11 +217,10 @@ TEST_CASE("a control gated on a dropdown names an index it has", "[settings][sch
 // ---------------------------------------------------------------------------
 // A row that is only compiled sometimes must not be one another row leans on.
 //
-// An empty section continues the section above, and fsrjittersign is behind
-// #ifndef NDEBUG while carrying the heading "FSR 3 tuning". It is the last row
-// of its category, so nothing currently inherits from it - but a row added
-// after it with an empty section would land under "FSR 3 tuning" in a debug
-// build and under "Mode" in a release one. A panel whose headings depend on the
+// An empty section continues the section above. A row behind #ifndef NDEBUG
+// with a heading of its own (the FSR jitter tuning was one, until 2026-12-23) would
+// hand that heading to a row added after it with an empty section in a debug
+// build and not in a release one. A panel whose headings depend on the
 // build configuration is not something a player could report usefully.
 //
 // This reads the source rather than the compiled schema, because the compiled
@@ -332,8 +331,8 @@ TEST_CASE("no row inherits a heading from a conditional one", "[settings][schema
 // table - and the answer is the same in each: something has to pin the count.
 
 TEST_CASE("the schema has not lost rows", "[settings][schema]") {
-    // 74 in a debug build, 72 in a release one: fsrjittersign is behind
-    // ifndef NDEBUG and framegen behind the AMD backend being present. The
+    // framegen is behind the AMD backend being present (the FSR jitter
+    // tuning, behind ifndef NDEBUG, went on 2026-12-23). The
     // floor is under both, and well over the handful a gutted schema leaves.
     const auto rows = schema();
     INFO("the schema has " << rows.size() << " rows where at least 70 are"

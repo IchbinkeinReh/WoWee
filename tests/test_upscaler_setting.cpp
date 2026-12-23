@@ -17,7 +17,10 @@ TEST_CASE("a saved file's upscaler: its own key, else the older ones", "[setting
     CHECK(upscalerFromSaved(kUpscalerOff, -1, -1) == kUpscalerOff);
     CHECK(upscalerFromSaved(kUpscalerFsr, -1, -1) == kUpscalerFsr);
     CHECK(upscalerFromSaved(kUpscalerXess, -1, -1) == kUpscalerXess);
-    CHECK(upscalerFromSaved(kUpscalerFsr1, -1, -1) == kUpscalerFsr1);
+    // FSR 1 is gone (2026-12-23): a file that chose it, the phones' default
+    // included, now gets FSR 3.1 - not Off, not full resolution.
+    CHECK(upscalerFromSaved(kUpscalerRetiredFsr1, -1, -1) == kUpscalerFsr);
+    CHECK(upscalerFromSaved(kUpscalerRetiredFsr1, 0, 0) == kUpscalerFsr);
     // An index past the list is Off, not a choice that is not there.
     CHECK(upscalerFromSaved(9, -1, -1) == kUpscalerOff);
 
@@ -54,7 +57,29 @@ TEST_CASE("the upscaler row lists every stored value, in order", "[settings][ups
     CHECK(row->defaultValue == static_cast<float>(kUpscalerOff));
     const std::string choices = row->choices;
     CHECK(choices.rfind("Off|", 0) == 0);
-    CHECK(choices.find("|XeSS|") != std::string::npos);
+    CHECK(choices == "Off|FSR 3.1|XeSS");
+    CHECK(row->maxValue == 2.0f);
+}
+
+TEST_CASE("FSR 1 and FSR 2.2 are gone, FSR 3.1 carries the phones' reduced size",
+          "[settings][upscaler]") {
+    // A phone's automatic reduced render size asks for FSR 3.1 now.
+    const std::string screen = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
+    REQUIRE(screen.size() > 1000);
+    CHECK(screen.find("pendingUpscaler = SettingsPanel::kUpscalerFsr;") != std::string::npos);
+    CHECK(screen.find("kUpscalerFsr1") == std::string::npos);
+    // Nothing refuses the temporal path for features FSR 3.1 checks itself:
+    // a device without them gets the plain scaling, not full resolution.
+    const std::string renderer = wowee::test::slurp("src/rendering/renderer.cpp");
+    REQUIRE(renderer.size() > 1000);
+    CHECK(renderer.find("areFsr2ComputeFeaturesSupported") == std::string::npos);
+    CHECK(renderer.find("setFSREnabled") == std::string::npos);
+    // The plain scaling stays: the scene itself where no upscaler ran.
+    const std::string post = wowee::test::slurp("src/rendering/post_process_pipeline.cpp");
+    REQUIRE(post.size() > 1000);
+    CHECK(post.find("imgInfo.imageView = temporal_.sceneColor.imageView;") != std::string::npos);
+    CHECK(post.find("fsr_easu") == std::string::npos);
+    CHECK(post.find("ffxFsr2") == std::string::npos);
 }
 
 TEST_CASE("the upscaler is saved under its own key and read through upscalerFromSaved",

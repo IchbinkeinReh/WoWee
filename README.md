@@ -70,7 +70,7 @@ is the original one.
   flare are available too.
 - **Normal mapping** on buildings, plus **grass** that bends in the wind and
   parts as you walk through it *(experimental)*.
-- **Upscaling and anti-aliasing**: AMD FSR 1 and FSR 3 (temporal), optional
+- **Upscaling and anti-aliasing**: AMD FSR 3.1 and Intel XeSS, optional
   FSR 3 frame generation, FXAA, MSAA up to 8x and 16x anisotropic filtering.
 - **Beyond the original's limits**: longer view distance, denser ground
   clutter, sharp stars, a modern Vulkan 1.3 renderer at any resolution, and
@@ -147,7 +147,7 @@ is the original one.
 The world editor and AMD FSR3 frame generation are early developer features.
 Their interfaces, formats, runtime requirements, and behavior may change. Frame
 generation is only built when `WOWEE_ENABLE_AMD_FSR3_FRAMEGEN` is turned on
-with AMD's SDK under `extern/`. FSR 1 and FSR 3 upscaling are built in, but
+with AMD's SDK under `extern/`. FSR 3.1 upscaling is built in, but
 graphics acceleration features are still under active development and should
 not be treated as release-critical functionality. Grass is marked experimental
 in the settings.
@@ -256,9 +256,9 @@ cmake --build build --parallel
 ```
 
 The `build.sh` and `build.ps1` helpers run the same build and also clone AMD's
-FidelityFX SDKs into `extern/`. Those are only used when `WOWEE_ENABLE_AMD_FSR2`
-or `WOWEE_ENABLE_AMD_FSR3_FRAMEGEN` is turned on, and both are off by default;
-the client's own FSR 1 and FSR 3 upscaling need neither.
+FidelityFX SDK into `extern/`. It is only used when `WOWEE_ENABLE_AMD_FSR3_FRAMEGEN`
+is turned on, which is off by default; the client's own FSR 3.1 upscaling does
+not need it.
 
 ### 3. Game data
 
@@ -549,7 +549,7 @@ Escape opens the game menu. This client's own settings sit under a **WoWee**
 heading in the game's **Video**, **Sound** and **Interface** panels: Graphics,
 Detail, Grass, Upscaling and Display under Video, with the quality preset on
 Graphics. View distance, shadow distance and MSAA have the largest performance
-cost; FSR 1 or FSR 3 upscaling can improve frame rate on weaker hardware.
+cost; FSR 3.1 or XeSS upscaling can improve frame rate on weaker hardware.
 
 ## Soundtrack
 

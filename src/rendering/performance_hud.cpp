@@ -201,21 +201,13 @@ void PerformanceHUD::render(const Renderer* renderer, const Camera* camera) {
                            0, nullptr, 0.0f, 33.33f, ImVec2(200, 40));
         }
 
-        // FSR info
-        if (renderer->getPostProcessPipeline()->isFSREnabled()) {
-            ImGui::TextColored(colors::kGreen, "FSR 1.0: ON");
-            auto* ctx = renderer->getVkContext();
-            if (ctx) {
-                auto ext = ctx->getSwapchainExtent();
-                float sf = renderer->getPostProcessPipeline()->getFSRScaleFactor();
-                uint32_t iw = static_cast<uint32_t>(ext.width * sf) & ~1u;
-                uint32_t ih = static_cast<uint32_t>(ext.height * sf) & ~1u;
-                ImGui::Text("  %ux%u -> %ux%u (%.0f%%)", iw, ih, ext.width, ext.height, sf * 100.0f);
-            }
-        }
-        if (renderer->getPostProcessPipeline()->isFSR2Enabled()) {
-            ImGui::TextColored(ImVec4(0.4f, 0.9f, 1.0f, 1.0f), "FSR 3 Upscale: ON");
-            ImGui::Text("  JitterSign=%.2f", renderer->getPostProcessPipeline()->getFSR2JitterSign());
+        // Upscaling info
+        if (renderer->getPostProcessPipeline()->isTemporalUpscalingEnabled()) {
+            auto* post = renderer->getPostProcessPipeline();
+            ImGui::TextColored(ImVec4(0.4f, 0.9f, 1.0f, 1.0f), "Upscaling: %s",
+                               post->isXessActive()   ? "XeSS"
+                               : post->isFsr3Active() ? "FSR 3.1"
+                                                      : "plain scaling");
             const bool fgEnabled = renderer->getPostProcessPipeline()->isAmdFsr3FramegenEnabled();
             const bool fgReady = renderer->getPostProcessPipeline()->isAmdFsr3FramegenRuntimeReady();
             const bool fgActive = renderer->getPostProcessPipeline()->isAmdFsr3FramegenRuntimeActive();
@@ -233,8 +225,8 @@ void PerformanceHUD::render(const Renderer* renderer, const Camera* camera) {
             ImGui::Text("  FG Fallbacks: %zu", renderer->getPostProcessPipeline()->getAmdFsr3FallbackCount());
         }
         if (renderer->getPostProcessPipeline()->isFXAAEnabled()) {
-            if (renderer->getPostProcessPipeline()->isFSR2Enabled()) {
-                ImGui::TextColored(ImVec4(0.6f, 1.0f, 0.8f, 1.0f), "FXAA: ON (FSR3+FXAA combined)");
+            if (renderer->getPostProcessPipeline()->isTemporalUpscalingEnabled()) {
+                ImGui::TextColored(ImVec4(0.6f, 1.0f, 0.8f, 1.0f), "FXAA: ON (after the upscaler)");
             } else {
                 ImGui::TextColored(ImVec4(0.8f, 1.0f, 0.6f, 1.0f), "FXAA: ON");
             }

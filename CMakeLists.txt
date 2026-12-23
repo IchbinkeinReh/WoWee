@@ -101,92 +101,20 @@ if(WOWEE_FAST_LINK AND NOT MSVC)
         message(STATUS "ThinLTO cache: ${WOWEE_THINLTO_CACHE_DIR}")
     endif()
 endif()
-# AMD's FidelityFX SDK backends, off by default.
+# AMD's FidelityFX SDK frame generation backend, off by default.
 #
-# They give neither a performance nor a quality gain here today, and FSR3 frame
-# generation is broken on RADV/Mesa. Turning them off also takes AMD's headers
+# It gives neither a performance nor a quality gain here today, and FSR3 frame
+# generation is broken on RADV/Mesa. Turning it off also takes AMD's headers
 # out of the build, which -Werror was policing: the macOS build failed on a
 # -Wmissing-braces inside ffx_internal_types.h.
 #
-# This client's own upscaling is unaffected. FSR 1 (fsr_easu/fsr_rcas) and the
-# fsr2_* compute shaders are in-tree and stay in the build; only the vendored
-# SDK path is gone.
-#
-# To build it back, set any of these ON and place the SDKs under extern/:
-#   extern/FidelityFX-FSR2   github.com/GPUOpen-Effects/FidelityFX-FSR2
+# Upscaling does not depend on it: FSR 3.1 is built in (third_party/fsr3, FSR
+# 1 and FSR 2.2 are gone since 2026-12-23). To build frame generation back, set these
+# ON and place the SDK under extern/:
 #   extern/FidelityFX-SDK    github.com/Kelsidavis/FidelityFX-SDK
-# build.sh / build.ps1 fetch both at their recorded submodule commits.
-# CI used to clone both on every run and no longer does.
-option(WOWEE_ENABLE_AMD_FSR2 "Enable AMD FidelityFX FSR2 backend when SDK is present" OFF)
+# build.sh / build.ps1 fetch it at its recorded submodule commit.
 option(WOWEE_ENABLE_AMD_FSR3_FRAMEGEN "Enable AMD FidelityFX SDK FSR3 frame generation interface probe when SDK is present" OFF)
 option(WOWEE_BUILD_AMD_FSR3_RUNTIME "Build native AMD FidelityFX VK runtime (Path A) from extern/FidelityFX-SDK/Kits" OFF)
-
-# AMD FidelityFX FSR2 SDK detection (drop-in under extern/FidelityFX-FSR2)
-set(WOWEE_AMD_FSR2_DIR ${CMAKE_SOURCE_DIR}/extern/FidelityFX-FSR2)
-set(WOWEE_AMD_FSR2_HEADER ${WOWEE_AMD_FSR2_DIR}/src/ffx-fsr2-api/ffx_fsr2.h)
-set(WOWEE_AMD_FSR2_VK_PERM_HEADER ${WOWEE_AMD_FSR2_DIR}/src/ffx-fsr2-api/vk/shaders/ffx_fsr2_accumulate_pass_permutations.h)
-set(WOWEE_AMD_FSR2_VK_VENDOR_DIR ${CMAKE_SOURCE_DIR}/third_party/fsr2_vk_permutations)
-
-# Upstream SDK checkouts may not ship generated Vulkan permutation headers.
-# If we have a vendored snapshot, copy it into the SDK tree before detection.
-if(WOWEE_ENABLE_AMD_FSR2 AND EXISTS ${WOWEE_AMD_FSR2_HEADER} AND NOT EXISTS ${WOWEE_AMD_FSR2_VK_PERM_HEADER} AND EXISTS ${WOWEE_AMD_FSR2_VK_VENDOR_DIR})
-    file(GLOB WOWEE_AMD_FSR2_VK_VENDOR_HEADERS "${WOWEE_AMD_FSR2_VK_VENDOR_DIR}/ffx_fsr2_*pass*.h")
-    list(LENGTH WOWEE_AMD_FSR2_VK_VENDOR_HEADERS WOWEE_AMD_FSR2_VK_VENDOR_COUNT)
-    if(WOWEE_AMD_FSR2_VK_VENDOR_COUNT GREATER 0)
-        file(MAKE_DIRECTORY ${WOWEE_AMD_FSR2_DIR}/src/ffx-fsr2-api/vk/shaders)
-        file(COPY ${WOWEE_AMD_FSR2_VK_VENDOR_HEADERS} DESTINATION ${WOWEE_AMD_FSR2_DIR}/src/ffx-fsr2-api/vk/shaders)
-        message(STATUS "AMD FSR2: bootstrapped ${WOWEE_AMD_FSR2_VK_VENDOR_COUNT} vendored Vulkan permutation headers")
-    endif()
-endif()
-
-if(WOWEE_ENABLE_AMD_FSR2 AND EXISTS ${WOWEE_AMD_FSR2_HEADER} AND EXISTS ${WOWEE_AMD_FSR2_VK_PERM_HEADER})
-    message(STATUS "AMD FSR2 SDK detected at ${WOWEE_AMD_FSR2_DIR}")
-    add_compile_definitions(WOWEE_HAS_AMD_FSR2=1)
-    add_compile_definitions(FFX_GCC=1)
-
-    # AMD FSR2 Vulkan backend sources (official SDK implementation)
-    set(WOWEE_AMD_FSR2_SOURCES
-        ${WOWEE_AMD_FSR2_DIR}/src/ffx-fsr2-api/ffx_assert.cpp
-        ${WOWEE_AMD_FSR2_DIR}/src/ffx-fsr2-api/ffx_fsr2.cpp
-        ${WOWEE_AMD_FSR2_DIR}/src/ffx-fsr2-api/vk/ffx_fsr2_vk.cpp
-        ${WOWEE_AMD_FSR2_DIR}/src/ffx-fsr2-api/vk/shaders/ffx_fsr2_shaders_vk.cpp
-    )
-    add_library(wowee_fsr2_amd_vk STATIC ${WOWEE_AMD_FSR2_SOURCES})
-    set_target_properties(wowee_fsr2_amd_vk PROPERTIES
-        CXX_STANDARD 17
-        CXX_STANDARD_REQUIRED ON
-    )
-    # SYSTEM: these are AMD's headers, not ours. Without it they are ordinary
-    # -I includes and -Werror polices vendored code, which failed the macOS
-    # build on a -Wmissing-braces inside ffx_internal_types.h.
-    target_include_directories(wowee_fsr2_amd_vk SYSTEM PUBLIC
-        ${WOWEE_AMD_FSR2_DIR}/src
-        ${WOWEE_AMD_FSR2_DIR}/src/ffx-fsr2-api
-        ${WOWEE_AMD_FSR2_DIR}/src/ffx-fsr2-api/vk
-        ${WOWEE_AMD_FSR2_DIR}/src/ffx-fsr2-api/vk/shaders
-    )
-    set(WOWEE_FFX_COMPAT_HEADER ${CMAKE_SOURCE_DIR}/include/third_party/ffx_fsr2_compat.h)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(wowee_fsr2_amd_vk PRIVATE
-            "-include${WOWEE_FFX_COMPAT_HEADER}"
-            -Wno-deprecated-declarations
-        )
-    elseif(MSVC)
-        target_compile_options(wowee_fsr2_amd_vk PRIVATE
-            "/FI${WOWEE_FFX_COMPAT_HEADER}"
-        )
-    endif()
-    target_link_libraries(wowee_fsr2_amd_vk PUBLIC Vulkan::Vulkan)
-else()
-    add_compile_definitions(WOWEE_HAS_AMD_FSR2=0)
-    if(WOWEE_ENABLE_AMD_FSR2)
-        if(NOT EXISTS ${WOWEE_AMD_FSR2_HEADER})
-            message(WARNING "AMD FSR2 SDK not found at ${WOWEE_AMD_FSR2_DIR}; using internal fallback implementation.")
-        elseif(NOT EXISTS ${WOWEE_AMD_FSR2_VK_PERM_HEADER})
-            message(WARNING "AMD FSR2 SDK found, but generated Vulkan permutation headers are missing (e.g. ${WOWEE_AMD_FSR2_VK_PERM_HEADER}); using internal fallback implementation.")
-        endif()
-    endif()
-endif()
 
 # Intel XeSS Super Resolution, loaded at run time (src/rendering/xess_runtime.cpp).
 # Only its headers are compiled against; libxess.dll is found beside the
@@ -233,7 +161,7 @@ if(WOWEE_ENABLE_AMD_FSR3_FRAMEGEN AND WOWEE_AMD_FFX_SDK_KITS_READY)
         CXX_STANDARD 17
         CXX_STANDARD_REQUIRED ON
     )
-    # SYSTEM, for the reason given at the FSR2 target above.
+    # SYSTEM: these are AMD's headers, not ours; -Werror must not police them.
     target_include_directories(wowee_fsr3_framegen_amd_vk_probe SYSTEM PUBLIC
         ${WOWEE_AMD_FFX_SDK_KITS_DIR}/upscalers/include
         ${WOWEE_AMD_FFX_SDK_KITS_DIR}/upscalers/fsr3/include
@@ -1934,9 +1862,6 @@ if(TARGET vk-bootstrap)
 endif()
 target_link_libraries(wowee PRIVATE wowee_fsr3_upscaler)
 
-if(TARGET wowee_fsr2_amd_vk)
-    target_link_libraries(wowee PRIVATE wowee_fsr2_amd_vk)
-endif()
 if(TARGET wowee_fsr3_framegen_amd_vk_probe)
     target_link_libraries(wowee PRIVATE wowee_fsr3_framegen_amd_vk_probe)
 endif()
@@ -1996,7 +1921,7 @@ else()
         target_compile_options(wowee PRIVATE -Werror)
     endif()
     # GCC LTO emits -Wodr for FFX enum-name mismatches across SDK generations.
-    # We intentionally keep FSR2+FSR3 integrations in separate TUs and suppress
+    # The built-in FSR 3.1 and the frame generation SDK sit in separate TUs; suppress
     # this linker-time diagnostic to avoid CI noise.
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         target_compile_options(wowee PRIVATE -Wno-odr)

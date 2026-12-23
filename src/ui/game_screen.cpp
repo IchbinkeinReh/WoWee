@@ -602,17 +602,14 @@ void GameScreen::render(game::GameHandler& gameHandler) {
             // Upscaling itself is no longer turned off here. This used to force
             // the whole mode to Off on every start, which left the control
             // working for the session and back at Off at the next one - and the
-            // next save wrote that Off over what the player had chosen. Neither
-            // upscaler needs the FidelityFX SDK: FSR 1 is a shader of this
-            // client's own and FSR 3 falls back to its own compute path, which
-            // is what a macOS log shows initialising. Where the device really
-            // cannot carry FSR 3, setFSR2Enabled refuses it by name and says so.
+            // next save wrote that Off over what the player had chosen. FSR 3.1
+            // is built in, and where the device cannot carry it the picture is
+            // scaled plainly and the panel says why.
             settingsPanel_.pendingAMDFramegen = false;
 #endif
             renderer->getPostProcessPipeline()->setFSRQuality(
                 fsrScaleForChoice(settingsPanel_.pendingFSRQuality));
             renderer->getPostProcessPipeline()->setFSRSharpness(settingsPanel_.pendingFSRSharpness);
-            renderer->getPostProcessPipeline()->setFSR2DebugTuning(settingsPanel_.pendingFSR2JitterSign, settingsPanel_.pendingFSR2MotionVecScaleX, settingsPanel_.pendingFSR2MotionVecScaleY);
             renderer->getPostProcessPipeline()->setAmdFsr3FramegenEnabled(settingsPanel_.pendingAMDFramegen);
             // A saved choice this device cannot run (choiceUnavailableReason)
             // is kept in the file and drawn as Off here.
@@ -626,14 +623,12 @@ void GameScreen::render(game::GameHandler& gameHandler) {
                     ? rendering::PostProcessPipeline::TemporalUpscaler::Xess
                     : rendering::PostProcessPipeline::TemporalUpscaler::Fsr3);
 
-            // Defer FSR2/FSR3 activation until fully in-world to avoid
+            // Defer temporal upscaling until fully in-world to avoid
             // init issues during login/character selection screens.
             if (temporal && gameHandler.getState() != game::WorldState::IN_WORLD) {
-                renderer->setFSREnabled(false);
-                renderer->setFSR2Enabled(false);
+                renderer->setTemporalUpscalingEnabled(false);
             } else {
-                renderer->setFSREnabled(runnable && upscaler == SettingsPanel::kUpscalerFsr1);
-                renderer->setFSR2Enabled(temporal);
+                renderer->setTemporalUpscalingEnabled(temporal);
                 settingsPanel_.fsrSettingsApplied_ = true;
             }
         }

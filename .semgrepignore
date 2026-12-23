@@ -4,5 +4,4 @@ extern/imgui/
 extern/stb_image.h
 extern/stb_image_write.h
 extern/vk-bootstrap/
-extern/FidelityFX-FSR2/
 extern/FidelityFX-SDK/

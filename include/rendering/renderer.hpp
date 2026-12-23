@@ -1245,8 +1245,7 @@ public:
 
     // Post-process pipeline API - delegates to PostProcessPipeline (§4.3)
     PostProcessPipeline* getPostProcessPipeline() const;
-    void setFSREnabled(bool enabled);
-    void setFSR2Enabled(bool enabled);
+    void setTemporalUpscalingEnabled(bool enabled);
 
     /// Off (the default): the client's own liquid (WaterRenderer's client
     /// path). On: this client's procedural water, with its reflection pass and
@@ -1350,7 +1349,7 @@ private:
     // The sounds the M2 models' events play (game objects', spell effects').
     std::unique_ptr<M2EventSounds> m2EventSounds_;
 
-    // Post-process pipeline - owns all FSR/FXAA/FSR2 state (extracted §4.3)
+    // Post-process pipeline - owns the FXAA and temporal upscaling state (extracted §4.3)
     std::unique_ptr<PostProcessPipeline> postProcessPipeline_;
 
     bool playerIndoors_ = false;  ///< Where the player stands (updatePlayerArea), as IsIndoors has it

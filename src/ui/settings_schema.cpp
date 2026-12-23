@@ -748,15 +748,14 @@ constexpr SettingDesc kSchema[] = {
     // --------------------------------------------------------------- Upscaling
     // "upscaler", not the "upscaling" it replaced: a saved upscaling_mode=2
     // was FSR 2.2, and the same 2 here is XeSS (SettingsPanel::upscalerFromSaved).
-    // The FSR 1 entry is the phones' reduced resolution until FSR 3.1 has
-    // been seen running on them.
-    {"upscaler", "Upscaling", SettingKind::Enum, 0, 3, 1, "Upscaling", "Mode",
+    // A saved 3, the retired FSR 1, is read as FSR 3.1 (upscalerFromSaved).
+    {"upscaler", "Upscaling", SettingKind::Enum, 0, 2, 1, "Upscaling", "Mode",
      "Draw the world smaller, then scale it up to fill your screen,\n"
      "for more frames a second. FSR 3.1 (AMD's) and XeSS (Intel's)\n"
      "rebuild detail from earlier frames: sharper and steadier, and at\n"
      "native resolution they only smooth edges. All work with MSAA and\n"
      "FXAA.",
-     "Off|FSR 3.1|XeSS|FSR 1 (until FSR 3.1)", 0},
+     "Off|FSR 3.1|XeSS", 0},
     {"fsrquality", "Render resolution", SettingKind::Enum, 0, 3, 1, "Upscaling", "",
      "How large the world is drawn before upscaling, as a share of your\n"
      "screen. Smaller is faster and softer. Native keeps full size and\n"
@@ -797,17 +796,6 @@ constexpr SettingDesc kSchema[] = {
      "Insert a generated frame between each pair of real ones. FSR 3\n"
      "only. Experimental, and known broken on RADV/Mesa.",
      "", 0, "upscaler=1"},
-#endif
-    // A debugging aid, so it is not built into a release.
-    //
-    // Its own tooltip says the rest of the range is "for finding out why",
-    // which is not a sentence a player can act on: the control has one correct
-    // value and every other setting of it makes the picture worse. It stays in
-    // a debug build, where the finding-out happens.
-#ifndef NDEBUG
-    {"fsrjittersign", "Jitter sign", SettingKind::Float, -2, 2, 0.02f, "Upscaling", "FSR 3 tuning",
-     "Which way FSR 3's sub-pixel jitter is applied. 0.38 is the value that\n"
-     "currently looks right; the rest of the range is for finding out why.", "", 0.38f, "upscaler=1"},
 #endif
 
     // ----------------------------------------------------------------- Display

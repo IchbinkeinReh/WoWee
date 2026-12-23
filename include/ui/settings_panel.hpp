@@ -289,7 +289,6 @@ public:
     static constexpr int kUpscalerOff = ui::kUpscalerOff;
     static constexpr int kUpscalerFsr = ui::kUpscalerFsr;
     static constexpr int kUpscalerXess = ui::kUpscalerXess;
-    static constexpr int kUpscalerFsr1 = ui::kUpscalerFsr1;
 
     /// Why this device cannot use one of an enum setting's choices, or ""
     /// where it can: drawn greyed with the reason, and refused when set.
@@ -380,9 +379,6 @@ public:
     /// save wrote into the upscaler.
     bool upscalingChosen_ = false;
     float pendingFSRSharpness = 1.6f;
-    float pendingFSR2JitterSign = 0.38f;
-    float pendingFSR2MotionVecScaleX = 1.0f;
-    float pendingFSR2MotionVecScaleY = 1.0f;
     bool pendingAMDFramegen = false;
 
     // ---- Graphics quality presets ----

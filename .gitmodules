@@ -11,8 +11,3 @@
 	url = https://github.com/Kelsidavis/FidelityFX-SDK.git
         shallow = true
         update = none
-[submodule "extern/FidelityFX-FSR2"]
-	path = extern/FidelityFX-FSR2
-	url = https://github.com/Kelsidavis/FidelityFX-FSR2.git
-	shallow = true
-	ignore = dirty

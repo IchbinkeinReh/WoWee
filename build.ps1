@@ -31,25 +31,6 @@ function Invoke-FetchAtRef([string]$Repo, [string]$Ref, [string]$Dir) {
     return ($LASTEXITCODE -eq 0)
 }
 
-function Ensure-Fsr2Sdk {
-    $sdkDir = Join-Path $ScriptDir "extern\FidelityFX-FSR2"
-    $sdkHeader = Join-Path $sdkDir "src\ffx-fsr2-api\ffx_fsr2.h"
-    if (Test-Path $sdkHeader) { return }
-
-    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-        Write-Warning "git not found; cannot auto-fetch AMD FSR2 SDK."
-        return
-    }
-
-    $sdkRef = Get-RecordedCommit "extern/FidelityFX-FSR2"
-    if (-not $sdkRef) { $sdkRef = "master" }
-    Write-Host "Fetching AMD FidelityFX FSR2 SDK ($sdkRef) into $sdkDir ..."
-    New-Item -ItemType Directory -Path (Join-Path $ScriptDir "extern") -Force | Out-Null
-    if (-not (Invoke-FetchAtRef "https://github.com/GPUOpen-Effects/FidelityFX-FSR2.git" $sdkRef $sdkDir)) {
-        Write-Warning "Failed to clone AMD FSR2 SDK. Build will use internal fallback path."
-    }
-}
-
 function Ensure-FidelityFxSdk {
     $sdkDir = Join-Path $ScriptDir "extern\FidelityFX-SDK"
     $sdkHeader = Join-Path $sdkDir "Kits\FidelityFX\framegeneration\fsr3\include\ffx_frameinterpolation.h"
@@ -71,7 +52,6 @@ function Ensure-FidelityFxSdk {
 }
 
 Write-Host "Building wowee..."
-Ensure-Fsr2Sdk
 Ensure-FidelityFxSdk
 
 # Create build directory if it doesn't exist

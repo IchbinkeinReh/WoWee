@@ -354,7 +354,6 @@ Pass these to the configure step as `-D<option>=ON|OFF`.
 | `WOWEE_SHADER_DEBUG_INFO` | `OFF` | Compiles shaders unoptimised with debug info, so GPU validation can name a line. Rewrites the tracked `.spv` files in place |
 | `WOWEE_BUILD_EDITOR` | `OFF` | Adds the standalone world editor to the default build. Without it, `cmake --build build --target wowee_editor` still builds it on demand |
 | `WOWEE_BUILD_FRAMEXML_RUN` | `OFF` | Builds `framexml_run`, the headless FrameXML runner (see [TESTING.md](TESTING.md)). Compiles the client a second time |
-| `WOWEE_ENABLE_AMD_FSR2` | `OFF` | AMD FidelityFX FSR2 SDK backend, when the SDK is under `extern/` |
 | `WOWEE_ENABLE_AMD_FSR3_FRAMEGEN` | `OFF` | AMD FidelityFX SDK FSR3 frame generation probe, when the SDK is under `extern/` |
 | `WOWEE_BUILD_AMD_FSR3_RUNTIME` | `OFF` | Builds AMD's native FidelityFX Vulkan runtime from `extern/FidelityFX-SDK/Kits` |
 
@@ -368,18 +367,12 @@ Pass these to the configure step as `-D<option>=ON|OFF`.
   ```bash
   git submodule update --init --recursive
   ```
-- The client's own upscaling (FSR 1 and the FSR 3 temporal upscaler) is
-  in-tree and needs no external SDK.
-- The AMD FidelityFX backends are off by default and are compiled only with
-  the `WOWEE_ENABLE_AMD_*` options above. `build.sh` / `rebuild.sh` /
-  `build.ps1` / `rebuild.ps1` still fetch both SDKs when they are missing, at
-  the commits recorded for the `extern/` submodules:
-  - `https://github.com/GPUOpen-Effects/FidelityFX-FSR2.git` into `extern/FidelityFX-FSR2`
+- The client's own upscaling (FSR 3.1, in `third_party/fsr3`) is in-tree and
+  needs no external SDK.
+- The AMD FidelityFX frame generation backend is off by default and is
+  compiled only with the `WOWEE_ENABLE_AMD_FSR3_FRAMEGEN` options above.
+  `build.sh` / `rebuild.sh` / `build.ps1` / `rebuild.ps1` still fetch its SDK
+  when it is missing, at the commit recorded for the `extern/` submodule:
   - `https://github.com/Kelsidavis/FidelityFX-SDK.git` into `extern/FidelityFX-SDK`
     (`WOWEE_FFX_SDK_REPO` and `WOWEE_FFX_SDK_REF` choose another repository or
     branch, tag or commit)
-- With `WOWEE_ENABLE_AMD_FSR2=ON`, if the SDK checkout is missing its generated
-  Vulkan permutation headers, CMake bootstraps them from:
-  - `third_party/fsr2_vk_permutations`
-- With `WOWEE_ENABLE_AMD_FSR2=ON` and no SDK headers, CMake warns and the
-  build uses the internal FSR2 fallback path.

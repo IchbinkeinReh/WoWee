@@ -748,10 +748,10 @@ void VkContext::reportUnsuitableDevices() const {
 bool VkContext::selectPhysicalDevice() {
     // Nothing is demanded of the device here beyond a queue that can draw and
     // present. The four features this used to require - samplerAnisotropy,
-    // fillModeNonSolid, and the two FSR2 compute features - each already had a
-    // fallback further in: the sampler clamps anisotropy off, the terrain
-    // wireframe is a debug view that warns and draws filled, and FSR2 is a
-    // setting that can be off. Requiring them at selection turned four soft
+    // fillModeNonSolid, and the two compute features the retired FSR 2.2 path
+    // wanted - each already had a fallback further in: the sampler clamps
+    // anisotropy off, the terrain wireframe is a debug view that warns and
+    // draws filled, and FSR 3.1 scales plainly without what it needs. Requiring them at selection turned four soft
     // degradations into one hard refusal to start, which is what a Pixel 9a got.
     vkb::PhysicalDeviceSelector selector{vkbInstance_};
     selector.set_surface(surface)
@@ -870,7 +870,6 @@ bool VkContext::selectPhysicalDevice() {
         enableIfPresent(&VkPhysicalDeviceFeatures::shaderStorageImageReadWithoutFormat);
     storageImagesWithoutFormat_ = readWithoutFormat && writeWithoutFormat;
     shaderInt16Enabled_ = enableIfPresent(&VkPhysicalDeviceFeatures::shaderInt16);
-    fsr2ComputeFeaturesSupported_ = writeWithoutFormat && shaderInt16Enabled_;
     // A DXT BLP is handed to the GPU as BC1/BC2/BC3. Mobile parts carry ASTC
     // and ETC2 instead and sample a BC image as nothing at all, which is an
     // untextured wall and a black doodad rather than an error. Told to the
@@ -897,8 +896,7 @@ bool VkContext::selectPhysicalDevice() {
     LOG_INFO("Wireframe views supported: ", fillModeNonSolidSupported_ ? "YES" : "NO");
     LOG_INFO("Multi-draw indirect supported: ", multiDrawIndirectSupported_ ? "YES" : "NO");
     LOG_INFO("Tessellation shaders supported: ", tessellationShaderSupported_ ? "YES" : "NO");
-    LOG_INFO("FSR2 compute features supported: ",
-             fsr2ComputeFeaturesSupported_ ? "YES" : "NO");
+    LOG_INFO("Storage images without a format (FSR 3.1): ", storageImagesWithoutFormat_ ? "YES" : "NO");
     LOG_INFO("Block compressed textures (BC1/2/3) supported: ",
              blockCompressionSupported_ ? "YES" : "NO");
 
@@ -1194,7 +1192,7 @@ bool VkContext::createLogicalDevice() {
 
     vkb::DeviceBuilder deviceBuilder{vkbPhysicalDevice_};
 
-    // Enable optional Vulkan 1.1/1.2 features for FSR2/FSR3 compute shaders.
+    // Enable optional Vulkan 1.1/1.2 features for FSR 3's compute shaders.
     // shaderFloat16 covers fp16 *arithmetic*; the AMD FSR3 SDK shaders also pack
     // fp16 into storage buffers, which needs the 16-bit *storage* features
     // (storageBuffer16BitAccess / uniformAndStorageBuffer16BitAccess). Without
@@ -1217,7 +1215,7 @@ bool VkContext::createLogicalDevice() {
         if (supported12.shaderFloat16) {
             enabled12.shaderFloat16 = VK_TRUE;
             shaderFloat16Enabled_ = true;
-            LOG_INFO("Enabling shaderFloat16 for FSR2/FSR3 compute shaders");
+            LOG_INFO("Enabling shaderFloat16 for FSR 3 compute shaders");
         }
         if (supported12.shaderInt8) {
             enabled12.shaderInt8 = VK_TRUE;

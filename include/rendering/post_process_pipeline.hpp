@@ -12,10 +12,6 @@
 #include "rendering/motion_vectors.hpp"
 #include "rendering/fsr3_upscaler.hpp"
 #include "rendering/xess_upscaler.hpp"
-#if WOWEE_HAS_AMD_FSR2
-#include "ffx_fsr2.h"
-#include "ffx_fsr2_vk.h"
-#endif
 
 namespace wowee {
 namespace rendering {
@@ -24,14 +20,14 @@ class VkContext;
 class Camera;
 class AmdFsr3Runtime;
 
-/// Returned by setFSREnabled/setFSR2Enabled when they need the Renderer
+/// Returned by setTemporalUpscalingEnabled when it needs the Renderer
 /// to schedule an MSAA sample-count change (§4.3).
 struct MsaaChangeRequest {
     bool requested = false;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
 };
 
-/// PostProcessPipeline owns all FSR 1.0, FXAA, and FSR 2.2/3 state and
+/// PostProcessPipeline owns FXAA and the temporal upscalers' (FSR 3.1, XeSS) state and
 /// orchestrates post-processing passes between the scene render pass and
 /// the final swapchain presentation (§4.3 extraction from Renderer).
 class PostProcessPipeline {
@@ -44,13 +40,13 @@ public:
 
     // --- Frame-loop integration (called from Renderer::beginFrame) ---
 
-    /// Lazy-create / lazy-destroy FSR/FXAA/FSR2 resources between frames.
+    /// Lazy-create / lazy-destroy FXAA and temporal upscaling resources between frames.
     void manageResources();
 
     /// Recreate post-process resources after swapchain resize.
     void handleSwapchainResize();
 
-    /// Apply FSR2 temporal jitter to the camera projection.
+    /// Apply the temporal upscaler's jitter to the camera projection.
     void applyJitter(Camera* camera);
 
     /// Returns the framebuffer the scene should render into.
@@ -61,11 +57,11 @@ public:
     /// Falls back to swapchain extent if nothing is active.
     [[nodiscard]] VkExtent2D getSceneRenderExtent() const;
 
-    /// The images the passes hold, for /mem: FSR 1 and FXAA scene targets,
-    /// FSR 2's scene targets, motion vectors, history and frame generation
-    /// output (GPU), and FSR 2's scratch buffer (CPU, 0 without the AMD SDK).
+    /// The images the passes hold, for /mem: FXAA's scene targets, and the
+    /// temporal path's scene targets, upscaler outputs and frame generation
+    /// images (all GPU).
     struct TargetBytes {
-        uint64_t fsr = 0, fxaa = 0, fsr2 = 0, fsr2Scratch = 0;
+        uint64_t fxaa = 0, temporal = 0;
     };
     [[nodiscard]] TargetBytes targetBytes() const;
     // The images behind getSceneFramebuffer(), so the scene can be copied for
@@ -84,7 +80,7 @@ public:
     bool getSceneAttachments(VkImageView& colour, VkImageView& depth, VkImage& depthImage) const;
 
 
-    /// True when FXAA alone (no FSR2) needs its own off-screen pass.
+    /// True when FXAA alone (no temporal upscaler) needs its own off-screen pass.
     [[nodiscard]] bool useFXAAPostPass() const { return fxaa_.enabled; }
 
     // --- Frame-loop integration (called from Renderer::endFrame) ---
@@ -96,17 +92,16 @@ public:
 
     // --- MSAA interop (called from Renderer::applyMsaaChange) ---
 
-    /// Destroy FSR/FSR2/FXAA resources (they will be lazily recreated).
+    /// Destroy FXAA and temporal upscaling resources (they will be lazily recreated).
     void destroyAllResources();
 
-    /// True when FSR2 is active and MSAA changes should be blocked.
     /// True only where the temporal upscaler cannot share the scene with
     /// multisampling: it needs a single-sampled depth to read, which with MSAA
     /// on is the render pass's depth resolve, and a device without depth
     /// resolve has no such image. Everywhere else the two run together.
-    [[nodiscard]] bool isFsr2BlockingMsaa() const;
+    [[nodiscard]] bool isTemporalBlockingMsaa() const;
 
-    /// Counts every time a scene target of this pipeline (the FXAA, FSR or
+    /// Counts every time a scene target of this pipeline (the FXAA or
     /// temporal upscaler's colour and depth) is destroyed. What another
     /// system made over those targets - a framebuffer, a view - is stale once
     /// this has moved, even when the new targets' handles have the old values
@@ -119,18 +114,14 @@ public:
     void setFXAAEnabled(bool enabled);
     [[nodiscard]] bool isFXAAEnabled() const { return fxaa_.enabled; }
 
-    // FSR 1.0
-    MsaaChangeRequest setFSREnabled(bool enabled);
-    [[nodiscard]] bool isFSREnabled() const { return fsr_.enabled; }
+    // The temporal path: its render scale and the sharpening of its output
+    // (the settings keep their FSR names).
     void setFSRQuality(float scaleFactor);
     void setFSRSharpness(float sharpness);
-    [[nodiscard]] float getFSRScaleFactor() const { return fsr_.scaleFactor; }
-    [[nodiscard]] float getFSRSharpness() const { return fsr_.sharpness; }
 
-    // FSR 2.2
-    MsaaChangeRequest setFSR2Enabled(bool enabled, Camera* camera);
-    [[nodiscard]] bool isFSR2Enabled() const { return fsr2_.enabled; }
-    void setFSR2DebugTuning(float jitterSign, float motionVecScaleX, float motionVecScaleY);
+    // Temporal upscaling (FSR 3.1 or XeSS)
+    MsaaChangeRequest setTemporalUpscalingEnabled(bool enabled, Camera* camera);
+    [[nodiscard]] bool isTemporalUpscalingEnabled() const { return temporal_.enabled; }
     /// Which temporal upscaler the temporal path's targets feed. Takes effect
     /// at the next frame. A failure to start XeSS turns the path off; one to
     /// start FSR 3.1 leaves it scaling the picture plainly (and sharpening
@@ -139,8 +130,8 @@ public:
     void setTemporalUpscaler(TemporalUpscaler upscaler);
     [[nodiscard]] TemporalUpscaler temporalUpscaler() const { return temporalUpscaler_; }
     [[nodiscard]] bool isXessSelected() const { return temporalUpscaler_ == TemporalUpscaler::Xess; }
-    [[nodiscard]] bool isXessActive() const { return fsr2_.enabled && xess_.ready(); }
-    [[nodiscard]] bool isFsr3Active() const { return fsr2_.enabled && fsr3_.ready(); }
+    [[nodiscard]] bool isXessActive() const { return temporal_.enabled && xess_.ready(); }
+    [[nodiscard]] bool isFsr3Active() const { return temporal_.enabled && fsr3_.ready(); }
     /// Why FSR 3.1 did not start the last time it was asked to; empty if it did.
     [[nodiscard]] const std::string& fsr3Error() const { return fsr3Error_; }
     /// The texture mip bias the scene's shaders apply, as a scale on their
@@ -150,34 +141,26 @@ public:
 
     // FSR3 Framegen
     void setAmdFsr3FramegenEnabled(bool enabled);
-    [[nodiscard]] bool isAmdFsr3FramegenEnabled() const { return fsr2_.amdFsr3FramegenEnabled; }
-    [[nodiscard]] float getFSR2JitterSign() const { return fsr2_.jitterSign; }
-    [[nodiscard]] float getFSR2MotionVecScaleX() const { return fsr2_.motionVecScaleX; }
-    [[nodiscard]] float getFSR2MotionVecScaleY() const { return fsr2_.motionVecScaleY; }
-#if WOWEE_HAS_AMD_FSR2
-    bool isAmdFsr2SdkAvailable() const { return true; }
-#else
-    [[nodiscard]] bool isAmdFsr2SdkAvailable() const { return false; }
-#endif
+    [[nodiscard]] bool isAmdFsr3FramegenEnabled() const { return temporal_.amdFsr3FramegenEnabled; }
 #if WOWEE_HAS_AMD_FSR3_FRAMEGEN
     bool isAmdFsr3FramegenSdkAvailable() const { return true; }
 #else
     [[nodiscard]] bool isAmdFsr3FramegenSdkAvailable() const { return false; }
 #endif
-    [[nodiscard]] bool isAmdFsr3FramegenRuntimeActive() const { return fsr2_.amdFsr3FramegenRuntimeActive; }
-    [[nodiscard]] bool isAmdFsr3FramegenRuntimeReady() const { return fsr2_.amdFsr3FramegenRuntimeReady; }
+    [[nodiscard]] bool isAmdFsr3FramegenRuntimeActive() const { return temporal_.amdFsr3FramegenRuntimeActive; }
+    [[nodiscard]] bool isAmdFsr3FramegenRuntimeReady() const { return temporal_.amdFsr3FramegenRuntimeReady; }
     [[nodiscard]] const char* getAmdFsr3FramegenRuntimePath() const;
-    [[nodiscard]] const std::string& getAmdFsr3FramegenRuntimeError() const { return fsr2_.amdFsr3RuntimeLastError; }
-    [[nodiscard]] size_t getAmdFsr3UpscaleDispatchCount() const { return fsr2_.amdFsr3UpscaleDispatchCount; }
-    [[nodiscard]] size_t getAmdFsr3FramegenDispatchCount() const { return fsr2_.amdFsr3FramegenDispatchCount; }
-    [[nodiscard]] size_t getAmdFsr3FallbackCount() const { return fsr2_.amdFsr3FallbackCount; }
+    [[nodiscard]] const std::string& getAmdFsr3FramegenRuntimeError() const { return temporal_.amdFsr3RuntimeLastError; }
+    [[nodiscard]] size_t getAmdFsr3UpscaleDispatchCount() const { return temporal_.amdFsr3UpscaleDispatchCount; }
+    [[nodiscard]] size_t getAmdFsr3FramegenDispatchCount() const { return temporal_.amdFsr3FramegenDispatchCount; }
+    [[nodiscard]] size_t getAmdFsr3FallbackCount() const { return temporal_.amdFsr3FallbackCount; }
 
     // Brightness (1.0 = default, <1 darkens, >1 brightens)
     /// The motion vectors and reactive mask the temporal upscaler reads
     /// (MotionVectorPass): made while it is on, nothing while it is off. The
     /// renderer sets its recorder, which draws the renderers' parts.
     [[nodiscard]] MotionVectorPass& motionVectors() { return motion_; }
-    [[nodiscard]] bool motionVectorsActive() const { return fsr2_.enabled && motion_.ready(); }
+    [[nodiscard]] bool motionVectorsActive() const { return temporal_.enabled && motion_.ready(); }
 
     void setBrightness(float b) { brightness_ = b; }
     [[nodiscard]] float getBrightness() const { return brightness_; }
@@ -201,35 +184,6 @@ private:
     uint64_t frameNumber_ = 0;
 
     [[nodiscard]] bool needsFXAAPass() const { return fxaa_.enabled; }
-
-    // FSR 1.0 upscaling state
-    struct FSRState {
-        bool enabled = false;
-        bool needsRecreate = false;
-        float scaleFactor = 1.00f;  // Native default
-        float sharpness = 1.6f;
-        uint32_t internalWidth = 0;
-        uint32_t internalHeight = 0;
-
-        // Off-screen scene target (reduced resolution)
-        AllocatedImage sceneColor{};        // 1x color (non-MSAA render target / MSAA resolve target)
-        AllocatedImage sceneDepth{};        // Depth (matches current MSAA sample count)
-        AllocatedImage sceneMsaaColor{};    // MSAA color target (only when MSAA > 1x)
-        AllocatedImage sceneDepthResolve{}; // Depth resolve (only when MSAA + depth resolve)
-        VkFramebuffer sceneFramebuffer = VK_NULL_HANDLE;
-        VkSampler sceneSampler = VK_NULL_HANDLE;
-
-        // Upscale pipeline
-        VkPipeline pipeline = VK_NULL_HANDLE;
-        VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-        VkDescriptorSetLayout descSetLayout = VK_NULL_HANDLE;
-        VkDescriptorPool descPool = VK_NULL_HANDLE;
-        VkDescriptorSet descSet = VK_NULL_HANDLE;
-    };
-    FSRState fsr_;
-    bool initFSRResources();
-    void destroyFSRResources();
-    void renderFSRUpscale();
 
     // FXAA post-process state
     struct FXAAState {
@@ -264,51 +218,33 @@ private:
     void destroyFXAAResources();
     void renderFXAAPass();
 
-    // FSR 2.2 temporal upscaling state
-    struct FSR2State {
+    // The temporal path: the scene drawn smaller, then FSR 3.1 or XeSS (or,
+    // where neither starts, plain scaling) and RCAS to the display.
+    struct TemporalState {
         bool enabled = false;
         bool needsRecreate = false;
-        float scaleFactor = 0.77f;
-        float sharpness = 3.0f;  // Very strong RCAS to counteract upscale softness
+        float scaleFactor = 1.00f;  // Native default
+        float sharpness = 1.6f;
         uint32_t internalWidth = 0;
         uint32_t internalHeight = 0;
 
-        // Off-screen scene targets at the internal resolution, laid out like
-        // FSR 1's: with MSAA on, the scene draws into the multisampled pair
-        // and the render pass resolves both into the single-sampled pair,
-        // which is what the upscaler reads. It used to insist on 1x and
-        // switch multisampling off behind the player's back to get it.
+        // Off-screen scene targets at the internal resolution: with MSAA on,
+        // the scene draws into the multisampled pair and the render pass
+        // resolves both into the single-sampled pair, which is what the
+        // upscaler reads.
         AllocatedImage sceneColor{};        // 1x: the render target, or the resolve target under MSAA
         AllocatedImage sceneDepth{};        // at the scene's sample count
         AllocatedImage sceneMsaaColor{};    // MSAA colour target, only while MSAA is on
         AllocatedImage sceneDepthResolve{}; // 1x depth, only while MSAA is on
         VkFramebuffer sceneFramebuffer = VK_NULL_HANDLE;
 
-        // Samplers
-        VkSampler linearSampler = VK_NULL_HANDLE;   // For color
-        VkSampler nearestSampler = VK_NULL_HANDLE;  // For depth / motion vectors
+        VkSampler linearSampler = VK_NULL_HANDLE;
 
-        // Motion vector buffer (internal resolution)
-        AllocatedImage motionVectors{};
-
-        // History buffers (display resolution, ping-pong)
-        AllocatedImage history[2]{};
+        // AMD's frame generation runtime (Path A, not decided yet): its
+        // upscaled frame and its generated one, only while it is on.
+        AllocatedImage framegenUpscaled{};
         AllocatedImage framegenOutput{};
         bool framegenOutputValid = false;
-        uint32_t currentHistory = 0;  // Output index (0 or 1)
-
-        // Compute pipelines
-        VkPipeline motionVecPipeline = VK_NULL_HANDLE;
-        VkPipelineLayout motionVecPipelineLayout = VK_NULL_HANDLE;
-        VkDescriptorSetLayout motionVecDescSetLayout = VK_NULL_HANDLE;
-        VkDescriptorPool motionVecDescPool = VK_NULL_HANDLE;
-        VkDescriptorSet motionVecDescSet = VK_NULL_HANDLE;
-
-        VkPipeline accumulatePipeline = VK_NULL_HANDLE;
-        VkPipelineLayout accumulatePipelineLayout = VK_NULL_HANDLE;
-        VkDescriptorSetLayout accumulateDescSetLayout = VK_NULL_HANDLE;
-        VkDescriptorPool accumulateDescPool = VK_NULL_HANDLE;
-        VkDescriptorSet accumulateDescSets[2] = {};  // Per ping-pong
 
         // RCAS sharpening pass (display resolution)
         VkPipeline sharpenPipeline = VK_NULL_HANDLE;
@@ -317,12 +253,7 @@ private:
         VkDescriptorPool sharpenDescPool = VK_NULL_HANDLE;
         VkDescriptorSet sharpenDescSets[2] = {};
 
-        // Previous frame state for motion vector reprojection
-        glm::mat4 prevViewProjection = glm::mat4(1.0f);
-        glm::vec2 prevJitter = glm::vec2(0.0f);
-        uint32_t frameIndex = 0;
         bool needsHistoryReset = true;
-        bool useAmdBackend = false;
         bool amdFsr3FramegenEnabled = false;
         bool amdFsr3FramegenRuntimeActive = false;
         bool amdFsr3FramegenRuntimeReady = false;
@@ -331,35 +262,22 @@ private:
         size_t amdFsr3UpscaleDispatchCount = 0;
         size_t amdFsr3FramegenDispatchCount = 0;
         size_t amdFsr3FallbackCount = 0;
-        float jitterSign = 0.38f;
-        float motionVecScaleX = 1.0f;
-        float motionVecScaleY = 1.0f;
-#if WOWEE_HAS_AMD_FSR2
-        FfxFsr2Context amdContext{};
-        FfxFsr2Interface amdInterface{};
-        void* amdScratchBuffer = nullptr;
-        size_t amdScratchBufferSize = 0;
-#endif
         std::unique_ptr<AmdFsr3Runtime> amdFsr3Runtime;
-
-        // Convergent accumulation: jitter for N frames then freeze
-        int convergenceFrame = 0;
-        glm::mat4 lastStableVP = glm::mat4(1.0f);
     };
-    FSR2State fsr2_;
+    TemporalState temporal_;
     XessUpscaler xess_;
     Fsr3Upscaler fsr3_;
     std::string fsr3Error_;
     TemporalUpscaler temporalUpscaler_ = TemporalUpscaler::Fsr3;
     /// The jitter of this frame in pixels, for the temporal upscaler.
     glm::vec2 upscalerJitter_{0.0f};
-    bool initFSR2Resources();
+    bool initTemporalResources();
     /// The single-sampled depth the upscaler's passes read: the resolve while
     /// MSAA is on, the scene depth itself otherwise.
-    [[nodiscard]] const AllocatedImage& fsr2ReadDepth() const {
-        return fsr2_.sceneDepthResolve.image != VK_NULL_HANDLE ? fsr2_.sceneDepthResolve : fsr2_.sceneDepth;
+    [[nodiscard]] const AllocatedImage& temporalReadDepth() const {
+        return temporal_.sceneDepthResolve.image != VK_NULL_HANDLE ? temporal_.sceneDepthResolve : temporal_.sceneDepth;
     }
-    void destroyFSR2Resources();
+    void destroyTemporalResources();
     /// XeSS's context and its render size, before the targets are made; and
     /// its pipelines and output after. False, with XeSS ruled out and the
     /// reason given (XessRuntime), where either fails; finishXess lets the
@@ -370,11 +288,13 @@ private:
     /// on and scales plainly, so this is always true; the reason is logged
     /// and kept (fsr3Error).
     bool startFsr3(VkExtent2D output);
-    void dispatchMotionVectors();
-    void dispatchAmdFsr2();
+#if WOWEE_HAS_AMD_FSR3_FRAMEGEN
+    /// AMD's frame generation runtime over the made targets, where it is
+    /// asked for and the GPU is AMD's; it stays off where it fails.
+    void startFramegenRuntime(VkExtent2D output);
+#endif
     void dispatchAmdFsr3Framegen();
-    void renderFSR2Sharpen();
-    static float halton(uint32_t index, uint32_t base);
+    void renderTemporalSharpen();
 };
 
 } // namespace rendering

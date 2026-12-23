@@ -1179,7 +1179,7 @@ bool Renderer::initialize(core::Window* win) {
         LOG_WARNING("Failed to create secondary command buffers - falling back to single-threaded rendering");
     }
 
-    // Create PostProcessPipeline (§4.3 - owns FSR/FXAA/FSR2/FSR3/brightness)
+    // Create PostProcessPipeline (§4.3 - owns FXAA, FSR 3.1/XeSS and brightness)
     postProcessPipeline_ = std::make_unique<PostProcessPipeline>();
     postProcessPipeline_->initialize(vkCtx);
     // What moves on its own, for the temporal upscaler's motion vectors: the
@@ -1456,7 +1456,7 @@ void Renderer::shutdown() {
         overlaySystem_.reset();
     }
 
-    // Shutdown post-process pipeline (FSR/FXAA/FSR2 resources) (§4.3)
+    // Shutdown post-process pipeline (FXAA and temporal upscaling resources) (§4.3)
     if (postProcessPipeline_) {
         postProcessPipeline_->shutdown();
         postProcessPipeline_.reset();
@@ -1531,7 +1531,7 @@ void Renderer::setMsaaSamples(VkSampleCountFlagBits samples) {
     // temporal upscaler and multisampling; everywhere else both run. The
     // saved choice is kept either way and re-asserted when the upscaler goes
     // off, by the settings panel.
-    if (postProcessPipeline_ && postProcessPipeline_->isFsr2BlockingMsaa() && samples > VK_SAMPLE_COUNT_1_BIT) {
+    if (postProcessPipeline_ && postProcessPipeline_->isTemporalBlockingMsaa() && samples > VK_SAMPLE_COUNT_1_BIT) {
         LOG_WARNING("Multisampling left off: the temporal upscaler is on and this device "
                     "cannot resolve depth");
         return;
@@ -1571,7 +1571,7 @@ void Renderer::applyMsaaChange() {
     // Only where the upscaler cannot share a multisampled scene - a device
     // with no depth resolve - does a queued change have to fall back to 1x.
     if (samples > VK_SAMPLE_COUNT_1_BIT &&
-        postProcessPipeline_ && postProcessPipeline_->isFsr2BlockingMsaa()) {
+        postProcessPipeline_ && postProcessPipeline_->isTemporalBlockingMsaa()) {
         samples = VK_SAMPLE_COUNT_1_BIT;
     }
 
@@ -1651,7 +1651,7 @@ void Renderer::applyMsaaChange() {
     // asked for, held off or given back.
     setRtLightingMode(rtRequestedMode_);
 
-    // Selection circle + overlay + FSR use lazy init, just destroy them
+    // Selection circle + overlay + upscaling use lazy init, just destroy them
     if (overlaySystem_) overlaySystem_->recreatePipelines();
     if (postProcessPipeline_) postProcessPipeline_->destroyAllResources(); // Will be lazily recreated in beginFrame()
     // Everything sized from the swapchain was rebuilt above, against the
@@ -1805,8 +1805,7 @@ void Renderer::beginFrame() {
         minimap->recreatePipelines();
         gVrMinimapBuiltFor = minimap.get();
     }
-    if (postProcessPipeline_ && postProcessPipeline_->isFSREnabled()) setFSREnabled(false);
-    if (postProcessPipeline_ && postProcessPipeline_->isFSR2Enabled()) setFSR2Enabled(false);
+    if (postProcessPipeline_ && postProcessPipeline_->isTemporalUpscalingEnabled()) setTemporalUpscalingEnabled(false);
 #else
     if (!window->hasDrawableArea()) return;
 #endif
@@ -1910,7 +1909,7 @@ void Renderer::beginFrame() {
         moonQueryVisibility_ = seen.moon;
     }
 
-    // FSR2 jitter pattern (§4.3 - delegates to PostProcessPipeline)
+    // The temporal upscaler's jitter (§4.3 - delegates to PostProcessPipeline)
     if (postProcessPipeline_ && camera) postProcessPipeline_->applyJitter(camera.get());
 
     // Whether the scene draws through the ray traced lighting's G-buffer pass
@@ -2116,7 +2115,7 @@ void Renderer::endFrame() {
         if (postProcessPipeline_->executePostProcessing(
                 currentCmd, currentImageIndex, camera.get(), lastDeltaTime_)) {
             postProcessed = true;
-            if (vkCtx) vkCtx->gpuMark(currentCmd, "post-process output (FXAA / FSR / sharpen)");
+            if (vkCtx) vkCtx->gpuMark(currentCmd, "post-process output (FXAA / upscaler sharpen)");
         }
     }
 
@@ -4498,29 +4497,14 @@ PostProcessPipeline* Renderer::getPostProcessPipeline() const {
     return postProcessPipeline_.get();
 }
 
-void Renderer::setFSREnabled(bool enabled) {
+void Renderer::setTemporalUpscalingEnabled(bool enabled) {
     if (!postProcessPipeline_) return;
-    auto req = postProcessPipeline_->setFSREnabled(enabled);
-    if (req.requested) {
-        pendingMsaaSamples_ = req.samples;
-        msaaChangePending_ = true;
-    }
-}
-void Renderer::setFSR2Enabled(bool enabled) {
-    if (!postProcessPipeline_) return;
-    // The FSR2 compute shaders need shaderStorageImageWriteWithoutFormat and
-    // shaderInt16. A device without them used to be refused at startup; now it
-    // starts, so the setting has to refuse instead.
-    // XeSS, which runs on the same targets, asks for what it needs itself.
-    if (enabled && !postProcessPipeline_->isXessSelected()) {
-        VkContext* ctx = VkContext::globalInstance();
-        if (ctx && !ctx->areFsr2ComputeFeaturesSupported()) {
-            LOG_WARNING("FSR2 needs shaderStorageImageWriteWithoutFormat and shaderInt16, "
-                        "which this device does not support - leaving it off");
-            return;
-        }
-    }
-    auto req = postProcessPipeline_->setFSR2Enabled(enabled, camera.get());
+    // Never refused for what the device lacks: FSR 3.1 checks its own needs
+    // when it starts and the path scales the picture plainly where they are
+    // missing - not full resolution by surprise (a phone's reduced render
+    // size); XeSS, which runs on the same targets, asks for what it needs
+    // itself.
+    auto req = postProcessPipeline_->setTemporalUpscalingEnabled(enabled, camera.get());
     // Off: what the motion vectors kept of the frames goes with it.
     if (!enabled) {
         if (m2Renderer) m2Renderer->forgetMotion();
@@ -4534,7 +4518,7 @@ void Renderer::setFSR2Enabled(bool enabled) {
     // A pending multisampling change loaded before the upscaler only has to
     // yield on a device that cannot resolve depth.
     if (enabled && msaaChangePending_ && pendingMsaaSamples_ > VK_SAMPLE_COUNT_1_BIT &&
-        postProcessPipeline_->isFsr2BlockingMsaa()) {
+        postProcessPipeline_->isTemporalBlockingMsaa()) {
         pendingMsaaSamples_ = VK_SAMPLE_COUNT_1_BIT;
     }
 }
@@ -8379,9 +8363,9 @@ void Renderer::renderTargetMemory(std::vector<MemoryEntry>& out) const {
     out.push_back({buf, uint64_t(ext.width) * ext.height * texel * images, 0});
     if (postProcessPipeline_) {
         const auto pp = postProcessPipeline_->targetBytes();
-        out.push_back({"Render targets: post-process FSR 1 / FXAA", pp.fsr + pp.fxaa, 0});
-        out.push_back({"Render targets: FSR 2 (scene, motion vectors, history, frame generation)", pp.fsr2,
-                       pp.fsr2Scratch});
+        out.push_back({"Render targets: post-process FXAA", pp.fxaa, 0});
+        out.push_back({"Render targets: temporal upscaling (scene, upscaler output, frame generation)",
+                       pp.temporal, 0});
     }
     const auto& tally = screenTargetTally();
     std::snprintf(buf, sizeof(buf),
@@ -8638,10 +8622,10 @@ std::string Renderer::qualitySummary() const {
         s.msaaSamples = static_cast<int>(vkCtx->getMsaaSamples());
     }
     if (postProcessPipeline_) {
-        s.upscaler = !postProcessPipeline_->isFSR2Enabled() ? (postProcessPipeline_->isFSREnabled() ? 1 : 0)
-                   : postProcessPipeline_->isXessSelected() ? 3
-                   : postProcessPipeline_->isFsr3Active()   ? 2
-                                                            : 4;
+        s.upscaler = !postProcessPipeline_->isTemporalUpscalingEnabled() ? 0
+                   : postProcessPipeline_->isXessSelected() ? 2
+                   : postProcessPipeline_->isFsr3Active()   ? 1
+                                                            : 3;
         s.fxaa = postProcessPipeline_->isFXAAEnabled();
     }
     s.shadows = shadowsEnabled;

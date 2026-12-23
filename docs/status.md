@@ -62,7 +62,7 @@ Recent work (August 2026):
 
 - FrameXML interface transition: the original interface owns the chat window, and this client's own was removed along with the tab manager and completer that served it. The command registry, macro evaluation, and chat bubbles stay - FrameXML's edit box routes unknown slash commands into `runClientChatCommand`. The rest of the interface followed in v3.1.8; see `CHANGELOG.md`
 - Warnings are errors: `WOWEE_WARNINGS_AS_ERRORS` (default ON) puts `-Werror` / `/WX` on the `wowee` target. Turn it off for a bisect or an unfamiliar compiler
-- AMD FidelityFX SDK backends are off by default (`WOWEE_ENABLE_AMD_FSR2`, `WOWEE_ENABLE_AMD_FSR3_FRAMEGEN`). This client's own FSR 1 and `fsr2_*` compute shaders are in-tree and unaffected
+- AMD FidelityFX SDK frame generation is off by default (`WOWEE_ENABLE_AMD_FSR3_FRAMEGEN`). The client's own FSR 3.1 (`third_party/fsr3`) is in-tree and unaffected; FSR 1 and FSR 2.2 are gone (2026-12-23)
 - 89 test suites registered with CTest, up from the 31 noted above
 - macOS: SIGPIPE is ignored at startup, so a send to a dropped connection no longer terminates the client; crash backtraces now work there as well as on Linux
 

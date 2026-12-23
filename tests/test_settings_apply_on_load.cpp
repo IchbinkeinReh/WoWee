@@ -519,10 +519,9 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
     }
     for (const auto& [key, value] : produced) {
         INFO(key << " is set by Ultra Super to " << value);
-        // Rows only some builds have: off, and the debug build's jitter,
-        // at their defaults - the user's file has them so (framegen 0,
-        // fsr2_jitter_sign 0.38) but not under the schema's name.
-        if (key == "framegen" || key == "fsrjittersign") {
+        // A row only some builds have: off, at its default - the user's
+        // file has it so (framegen 0) but not under the schema's name.
+        if (key == "framegen") {
             CHECK(value == row(key)->defaultValue);
             continue;
         }

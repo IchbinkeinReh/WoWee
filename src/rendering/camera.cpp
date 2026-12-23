@@ -70,7 +70,7 @@ glm::vec3 Camera::getUp() const {
 }
 
 void Camera::setJitter(float jx, float jy) {
-    // Sub-pixel jitter for temporal anti-aliasing (TAA / FSR2).
+    // Sub-pixel jitter for the temporal upscalers (FSR 3.1, XeSS).
     // Column 2 of the projection matrix holds the NDC x/y offset - modifying
     // [2][0] and [2][1] shifts the entire rendered image by a sub-pixel amount
     // each frame, giving the upscaler different sample positions to reconstruct.

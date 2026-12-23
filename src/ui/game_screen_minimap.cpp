@@ -2070,9 +2070,6 @@ void GameScreen::saveSettings() {
     out << "fsr_quality=" << settingsPanel_.pendingFSRQuality << "\n";
     out << "upscaling_chosen=" << (settingsPanel_.upscalingChosen_ ? 1 : 0) << "\n";
     out << "fsr_sharpness=" << settingsPanel_.pendingFSRSharpness << "\n";
-    out << "fsr2_jitter_sign=" << settingsPanel_.pendingFSR2JitterSign << "\n";
-    out << "fsr2_mv_scale_x=" << settingsPanel_.pendingFSR2MotionVecScaleX << "\n";
-    out << "fsr2_mv_scale_y=" << settingsPanel_.pendingFSR2MotionVecScaleY << "\n";
     out << "amd_fsr3_framegen=" << (settingsPanel_.pendingAMDFramegen ? 1 : 0) << "\n";
 
     // Controls
@@ -2140,7 +2137,8 @@ void GameScreen::loadSettings() {
     // would be the better shape and would change what an existing 1.0 means.
     settingsPanel_.pendingActionBarScale =
         SettingsPanel::recommendedPixelScale(currentDisplayHeight, 0.5f, 2.0f);
-    // A phone draws the world smaller and FSR 1 scales it up, by default:
+    // A phone draws the world smaller and FSR 3.1 scales it up, by default
+    // (plainly, where the device cannot carry FSR 3.1):
     // native on a 2400x1080 panel is more pixels than its GPU fills at a
     // playable rate. Applied after the file is read, unless the player has
     // chosen an upscaling mode or render resolution themselves
@@ -2157,7 +2155,7 @@ void GameScreen::loadSettings() {
         const int choice = SettingsPanel::recommendedMobileRenderScale(
             io.DisplaySize.x * io.DisplayFramebufferScale.x, io.DisplaySize.y * io.DisplayFramebufferScale.y);
         if (choice >= 0) {
-            settingsPanel_.pendingUpscaler = SettingsPanel::kUpscalerFsr1;
+            settingsPanel_.pendingUpscaler = SettingsPanel::kUpscalerFsr;
             settingsPanel_.pendingFSRQuality = choice;
         }
 #else
@@ -2477,9 +2475,6 @@ void GameScreen::loadSettings() {
             else if (key == "fsr_quality") settingsPanel_.pendingFSRQuality = std::clamp(std::stoi(val), 0, 3);
             else if (key == "upscaling_chosen") settingsPanel_.upscalingChosen_ = (std::stoi(val) != 0);
             else if (key == "fsr_sharpness") settingsPanel_.pendingFSRSharpness = std::clamp(std::stof(val), 0.0f, 2.0f);
-            else if (key == "fsr2_jitter_sign") settingsPanel_.pendingFSR2JitterSign = std::clamp(std::stof(val), -2.0f, 2.0f);
-            else if (key == "fsr2_mv_scale_x") settingsPanel_.pendingFSR2MotionVecScaleX = std::clamp(std::stof(val), -2.0f, 2.0f);
-            else if (key == "fsr2_mv_scale_y") settingsPanel_.pendingFSR2MotionVecScaleY = std::clamp(std::stof(val), -2.0f, 2.0f);
             else if (key == "amd_fsr3_framegen") settingsPanel_.pendingAMDFramegen = (std::stoi(val) != 0);
             // Controls
             else if (key == "mouse_sensitivity") settingsPanel_.pendingMouseSensitivity = std::clamp(std::stof(val), 0.05f, 1.0f);

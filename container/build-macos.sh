@@ -59,11 +59,6 @@ tar -C "${SRC}" \
 cd /wowee-build-src
 
 echo "==> [macos/${ARCH}] Fetching external SDKs (if needed)..."
-if [ ! -f extern/FidelityFX-FSR2/src/ffx-fsr2-api/ffx_fsr2.h ]; then
-    FSR2_REF="$(recorded_commit extern/FidelityFX-FSR2)"
-    fetch_at_ref https://github.com/GPUOpen-Effects/FidelityFX-FSR2.git \
-        "${FSR2_REF:-master}" extern/FidelityFX-FSR2 || echo "Warning: FSR2 clone failed"
-fi
 
 SDK_REPO="${WOWEE_FFX_SDK_REPO:-https://github.com/Kelsidavis/FidelityFX-SDK.git}"
 SDK_REF="${WOWEE_FFX_SDK_REF:-$(recorded_commit extern/FidelityFX-SDK)}"

@@ -10,7 +10,7 @@ namespace {
 bool has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
 }  // namespace
 
-TEST_CASE("a phone on Low with FSR 1 says so", "[quality_summary]") {
+TEST_CASE("a phone on Low with FSR 3.1 says so", "[quality_summary]") {
     QualitySummary q;
     q.preset = "Low";
     q.outputWidth = 2400;
@@ -26,7 +26,7 @@ TEST_CASE("a phone on Low with FSR 1 says so", "[quality_summary]") {
     INFO(line);
     CHECK(has(line, "preset Low"));
     CHECK(has(line, "1848x832 of 2400x1080 (77%)"));
-    CHECK(has(line, "upscaling FSR 1"));
+    CHECK(has(line, "upscaling FSR 3.1"));
     CHECK(has(line, "shadows off"));
     CHECK(has(line, "view 177 yd"));
     CHECK(has(line, "low-cost shading on"));
@@ -59,11 +59,14 @@ TEST_CASE("nothing known yet still makes a line", "[quality_summary]") {
 
 TEST_CASE("the temporal path names what it runs", "[quality_summary]") {
     QualitySummary q;
-    q.upscaler = 2;
+    q.upscaler = 1;
     CHECK(has(formatQualitySummary(q), "upscaling FSR 3.1"));
-    q.upscaler = 3;
+    q.upscaler = 2;
     CHECK(has(formatQualitySummary(q), "upscaling XeSS"));
     // FSR 3.1 asked for and unable to start: the picture is scaled plainly.
-    q.upscaler = 4;
+    q.upscaler = 3;
     CHECK(has(formatQualitySummary(q), "upscaling plain"));
+    // FSR 1 is gone (2026-12-23): its old index is no longer a name.
+    q.upscaler = 4;
+    CHECK(has(formatQualitySummary(q), "upscaling ?"));
 }
