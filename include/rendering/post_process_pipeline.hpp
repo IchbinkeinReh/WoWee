@@ -10,6 +10,7 @@
 #include <vk_mem_alloc.h>
 #include "rendering/vk_utils.hpp"
 #include "rendering/motion_vectors.hpp"
+#include "rendering/fsr3_upscaler.hpp"
 #include "rendering/xess_upscaler.hpp"
 #if WOWEE_HAS_AMD_FSR2
 #include "ffx_fsr2.h"
@@ -130,12 +131,18 @@ public:
     MsaaChangeRequest setFSR2Enabled(bool enabled, Camera* camera);
     [[nodiscard]] bool isFSR2Enabled() const { return fsr2_.enabled; }
     void setFSR2DebugTuning(float jitterSign, float motionVecScaleX, float motionVecScaleY);
-    /// Which temporal upscaler the FSR 2.2 path's targets feed: its own
-    /// (false) or XeSS (true). Takes effect at the next frame; a failure to
-    /// start XeSS turns the path off and says why in the log.
-    void setXessSelected(bool xess);
-    [[nodiscard]] bool isXessSelected() const { return xessSelected_; }
+    /// Which temporal upscaler the temporal path's targets feed. Takes effect
+    /// at the next frame. A failure to start XeSS turns the path off; one to
+    /// start FSR 3.1 leaves it scaling the picture plainly (and sharpening
+    /// it). Either says why in the log.
+    enum class TemporalUpscaler { Fsr3, Xess };
+    void setTemporalUpscaler(TemporalUpscaler upscaler);
+    [[nodiscard]] TemporalUpscaler temporalUpscaler() const { return temporalUpscaler_; }
+    [[nodiscard]] bool isXessSelected() const { return temporalUpscaler_ == TemporalUpscaler::Xess; }
     [[nodiscard]] bool isXessActive() const { return fsr2_.enabled && xess_.ready(); }
+    [[nodiscard]] bool isFsr3Active() const { return fsr2_.enabled && fsr3_.ready(); }
+    /// Why FSR 3.1 did not start the last time it was asked to; empty if it did.
+    [[nodiscard]] const std::string& fsr3Error() const { return fsr3Error_; }
     /// The texture mip bias the scene's shaders apply, as a scale on their
     /// screen derivatives (2^bias): render / display width while a temporal
     /// upscaler fills in the detail between, 1 otherwise.
@@ -341,8 +348,11 @@ private:
     };
     FSR2State fsr2_;
     XessUpscaler xess_;
-    bool xessSelected_ = false;
-    glm::vec2 xessJitter_{0.0f};
+    Fsr3Upscaler fsr3_;
+    std::string fsr3Error_;
+    TemporalUpscaler temporalUpscaler_ = TemporalUpscaler::Fsr3;
+    /// The jitter of this frame in pixels, for the temporal upscaler.
+    glm::vec2 upscalerJitter_{0.0f};
     bool initFSR2Resources();
     /// The single-sampled depth the upscaler's passes read: the resolve while
     /// MSAA is on, the scene depth itself otherwise.
@@ -356,6 +366,10 @@ private:
     /// targets go again.
     bool startXess(VkExtent2D output);
     bool finishXess();
+    /// FSR 3.1 over the made targets. Where it cannot start, the path stays
+    /// on and scales plainly, so this is always true; the reason is logged
+    /// and kept (fsr3Error).
+    bool startFsr3(VkExtent2D output);
     void dispatchMotionVectors();
     void dispatchAmdFsr2();
     void dispatchAmdFsr3Framegen();

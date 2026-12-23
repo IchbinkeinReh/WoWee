@@ -860,9 +860,12 @@ bool VkContext::selectPhysicalDevice() {
         const VkFormatFeatureFlags wanted = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
         rt.storageImageRgba16f = (rgba16f.optimalTilingFeatures & wanted) == wanted;
     }
-    fsr2ComputeFeaturesSupported_ =
-        enableIfPresent(&VkPhysicalDeviceFeatures::shaderStorageImageWriteWithoutFormat) &&
-        enableIfPresent(&VkPhysicalDeviceFeatures::shaderInt16);
+    // Each asked for on its own: FSR 3.1's 16-bit shaders want shaderInt16
+    // whether or not the device writes storage images without a format.
+    const bool writeWithoutFormat =
+        enableIfPresent(&VkPhysicalDeviceFeatures::shaderStorageImageWriteWithoutFormat);
+    shaderInt16Enabled_ = enableIfPresent(&VkPhysicalDeviceFeatures::shaderInt16);
+    fsr2ComputeFeaturesSupported_ = writeWithoutFormat && shaderInt16Enabled_;
     // A DXT BLP is handed to the GPU as BC1/BC2/BC3. Mobile parts carry ASTC
     // and ETC2 instead and sample a BC image as nothing at all, which is an
     // untextured wall and a black doodad rather than an error. Told to the
@@ -1208,6 +1211,7 @@ bool VkContext::createLogicalDevice() {
         vkGetPhysicalDeviceFeatures2(physicalDevice, &features2);
         if (supported12.shaderFloat16) {
             enabled12.shaderFloat16 = VK_TRUE;
+            shaderFloat16Enabled_ = true;
             LOG_INFO("Enabling shaderFloat16 for FSR2/FSR3 compute shaders");
         }
         if (supported12.shaderInt8) {

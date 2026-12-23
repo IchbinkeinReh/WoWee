@@ -37,7 +37,8 @@ PostProcessPipeline::TargetBytes PostProcessPipeline::targetBytes() const {
                sizeOf(fxaa_.sceneDepthResolve);
     out.fsr2 = sizeOf(fsr2_.sceneColor) + sizeOf(fsr2_.sceneDepth) + sizeOf(fsr2_.sceneMsaaColor) +
                sizeOf(fsr2_.sceneDepthResolve) + sizeOf(fsr2_.motionVectors) + sizeOf(fsr2_.history[0]) +
-               sizeOf(fsr2_.history[1]) + sizeOf(fsr2_.framegenOutput) + sizeOf(xess_.output());
+               sizeOf(fsr2_.history[1]) + sizeOf(fsr2_.framegenOutput) + sizeOf(xess_.output()) +
+               sizeOf(fsr3_.output());
 #if WOWEE_HAS_AMD_FSR2
     out.fsr2Scratch = fsr2_.amdScratchBuffer ? fsr2_.amdScratchBufferSize : 0;
 #endif
@@ -124,21 +125,24 @@ void PostProcessPipeline::applyJitter(Camera* camera) {
     if (!fsr2_.enabled || !fsr2_.sceneFramebuffer || !camera) return;
 
     if (!fsr2_.useAmdBackend) {
-        // No upscaler here reads a jittered picture yet. The motion vectors'
-        // debug view may ask for the jitter (WOWEE_MOTION_DEBUG_JITTER=1), to
-        // check that a still scene's vectors stay at zero under it.
+        // Jittered only for a temporal upscaler; the plain scaling would
+        // shake. The motion vectors' debug view may ask for the jitter
+        // (WOWEE_MOTION_DEBUG_JITTER=1), to check that a still scene's
+        // vectors stay at zero under it.
         static const bool debugJitter = std::getenv("WOWEE_MOTION_DEBUG_JITTER") != nullptr;
-        if (xess_.ready() || (debugJitter && MotionVectorPass::debugMode() > 0)) {
-            const uint32_t phases = motion_history::jitterPhaseCount(
-                fsr2_.internalWidth, vkCtx_->getSwapchainExtent().width);
+        if (xess_.ready() || fsr3_.ready() || (debugJitter && MotionVectorPass::debugMode() > 0)) {
+            const uint32_t display = vkCtx_->getSwapchainExtent().width;
+            const uint32_t phases = fsr3_.ready()
+                                        ? Fsr3Upscaler::jitterPhaseCount(fsr2_.internalWidth, display)
+                                        : motion_history::jitterPhaseCount(fsr2_.internalWidth, display);
             const glm::vec2 px = motion_history::jitterPixels(frameNumber_, phases);
             const glm::vec2 off =
                 motion_history::jitterProjectionOffset(px, fsr2_.internalWidth, fsr2_.internalHeight);
             camera->setJitter(off.x, off.y);
-            xessJitter_ = px;
+            upscalerJitter_ = px;
         } else {
             camera->setJitter(0.0f, 0.0f);
-            xessJitter_ = glm::vec2(0.0f);
+            upscalerJitter_ = glm::vec2(0.0f);
         }
     } else {
 #if WOWEE_HAS_AMD_FSR2
@@ -295,9 +299,27 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
             in.motion = &motion_.motion();
             in.reactive = &motion_.reactive();
             WOWEE_PROFILE_SCOPE("XeSS: record", Cpu);
-            xess_.record(currentCmd_, in, xessJitter_, motion_.historyCut() || fsr2_.needsHistoryReset);
+            xess_.record(currentCmd_, in, upscalerJitter_, motion_.historyCut() || fsr2_.needsHistoryReset);
             fsr2_.needsHistoryReset = false;
             vkCtx_->gpuMark(currentCmd_, "XeSS upscale (compute)");
+        } else if (fsr3_.ready()) {
+            Fsr3Upscaler::Inputs in;
+            in.color = &fsr2_.sceneColor;
+            in.depthImage = fsr2ReadDepth().image;
+            in.depthFormat = fsr2ReadDepth().format;
+            in.motion = &motion_.motion();
+            in.reactive = &motion_.reactive();
+            Fsr3Upscaler::View view;
+            if (camera_) {
+                view.nearPlane = camera_->getNearPlane();
+                view.farPlane = camera_->getFarPlane();
+                view.fovYRadians = glm::radians(camera_->getFovDegrees());
+            }
+            view.frameTimeMs = glm::max(0.001f, lastDeltaTime_ * 1000.0f);
+            WOWEE_PROFILE_SCOPE("FSR 3.1: record", Cpu);
+            fsr3_.record(currentCmd_, in, upscalerJitter_, view, motion_.historyCut() || fsr2_.needsHistoryReset);
+            fsr2_.needsHistoryReset = false;
+            vkCtx_->gpuMark(currentCmd_, "FSR 3.1 upscale (compute)");
         } else {
             transitionImageLayout(currentCmd_, fsr2_.sceneColor.image,
                 VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -578,9 +600,9 @@ MsaaChangeRequest PostProcessPipeline::setFSR2Enabled(bool enabled, Camera* came
     return req;
 }
 
-void PostProcessPipeline::setXessSelected(bool xess) {
-    if (xessSelected_ == xess) return;
-    xessSelected_ = xess;
+void PostProcessPipeline::setTemporalUpscaler(TemporalUpscaler upscaler) {
+    if (temporalUpscaler_ == upscaler) return;
+    temporalUpscaler_ = upscaler;
     if (fsr2_.enabled && fsr2_.sceneFramebuffer) {
         fsr2_.needsRecreate = true;
         fsr2_.needsHistoryReset = true;
@@ -589,7 +611,7 @@ void PostProcessPipeline::setXessSelected(bool xess) {
 }
 
 float PostProcessPipeline::textureMipScale() const {
-    if (!isXessActive() || !vkCtx_) return 1.0f;
+    if (!(isXessActive() || isFsr3Active()) || !vkCtx_) return 1.0f;
     const VkExtent2D out = vkCtx_->getSwapchainExtent();
     if (out.width == 0 || fsr2_.internalWidth >= out.width) return 1.0f;
     return static_cast<float>(fsr2_.internalWidth) / static_cast<float>(out.width);
@@ -938,7 +960,7 @@ bool PostProcessPipeline::initFSR2Resources() {
     fsr2_.internalHeight = static_cast<uint32_t>(swapExtent.height * fsr2_.scaleFactor);
     fsr2_.internalWidth = (fsr2_.internalWidth + 1) & ~1u;
     fsr2_.internalHeight = (fsr2_.internalHeight + 1) & ~1u;
-    if (xessSelected_ && !startXess(swapExtent)) return false;
+    if (isXessSelected() && !startXess(swapExtent)) return false;
 
     LOG_INFO("FSR2: initializing at ", fsr2_.internalWidth, "x", fsr2_.internalHeight,
              " -> ", swapExtent.width, "x", swapExtent.height,
@@ -1414,7 +1436,7 @@ bool PostProcessPipeline::initFSR2Resources() {
         !motion_.createTargets(fsr2_.internalWidth, fsr2_.internalHeight, fsr2ReadDepth().imageView)) {
         LOG_WARNING("Motion vectors: not available; the upscaler runs without them");
     }
-    if (xessSelected_ && !finishXess()) return false;
+    if (isXessSelected() ? !finishXess() : !startFsr3(swapExtent)) return false;
 
     fsr2_.needsHistoryReset = true;
     fsr2_.frameIndex = 0;
@@ -1443,6 +1465,18 @@ bool PostProcessPipeline::finishXess() {
     return false;
 }
 
+bool PostProcessPipeline::startFsr3(VkExtent2D output) {
+    fsr3Error_.clear();
+    if (!motion_.ready()) {
+        fsr3Error_ = "no motion vectors";
+    } else if (!fsr3_.initialize(vkCtx_, fsr2_.internalWidth, fsr2_.internalHeight, output.width,
+                                 output.height)) {
+        fsr3Error_ = fsr3_.lastError();
+    }
+    if (!fsr3Error_.empty()) LOG_WARNING("FSR 3.1: ", fsr3Error_, "; the picture is scaled plainly");
+    return true;  // the path runs either way
+}
+
 void PostProcessPipeline::destroyFSR2Resources() {
     if (!vkCtx_) return;
     // Whatever was made over these targets is stale from here, whatever
@@ -1453,6 +1487,7 @@ void PostProcessPipeline::destroyFSR2Resources() {
     VmaAllocator alloc = vkCtx_->getAllocator();
     ::wowee::rendering::deviceWaitIdle(device);
     xess_.destroy();
+    fsr3_.destroy();
     motion_.destroyTargets();
 
 #if WOWEE_HAS_AMD_FSR2
@@ -1746,6 +1781,8 @@ void PostProcessPipeline::renderFSR2Sharpen() {
             : fsr2_.history[outputIdx].imageView;
     } else if (xess_.ready()) {
         imgInfo.imageView = xess_.output().imageView;
+    } else if (fsr3_.ready()) {
+        imgInfo.imageView = fsr3_.output().imageView;
     } else {
         imgInfo.imageView = fsr2_.sceneColor.imageView;
     }

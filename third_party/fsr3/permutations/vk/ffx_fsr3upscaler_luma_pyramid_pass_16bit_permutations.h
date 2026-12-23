@@ -1,4 +1,4 @@
-#include "ffx_fsr3upscaler_luma_pyramid_pass_16bit_ff71b7a4eaf67cdc.h"
+#include "ffx_fsr3upscaler_luma_pyramid_pass_16bit_4896b049469b2f43.h"
 
 typedef union ffx_fsr3upscaler_luma_pyramid_pass_16bit_PermutationKey {
     struct {
@@ -129,6 +129,6 @@ static const uint32_t g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_IndirectionTabl
 };
 
 static const ffx_fsr3upscaler_luma_pyramid_pass_16bit_PermutationInfo g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_PermutationInfo[] = {
-    { g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_ff71b7a4eaf67cdc_size, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_ff71b7a4eaf67cdc_data, "CS", 1, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_ff71b7a4eaf67cdc_CBVResourceNames, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_ff71b7a4eaf67cdc_CBVResourceBindings, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_ff71b7a4eaf67cdc_CBVResourceCounts, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_ff71b7a4eaf67cdc_CBVResourceSpaces, 0, 0, 0, 0, 0, 1, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_ff71b7a4eaf67cdc_TextureUAVResourceNames, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_ff71b7a4eaf67cdc_TextureUAVResourceBindings, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_ff71b7a4eaf67cdc_TextureUAVResourceCounts, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_ff71b7a4eaf67cdc_TextureUAVResourceSpaces, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, },
+    { g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_4896b049469b2f43_size, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_4896b049469b2f43_data, "CS", 1, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_4896b049469b2f43_CBVResourceNames, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_4896b049469b2f43_CBVResourceBindings, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_4896b049469b2f43_CBVResourceCounts, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_4896b049469b2f43_CBVResourceSpaces, 0, 0, 0, 0, 0, 1, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_4896b049469b2f43_TextureUAVResourceNames, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_4896b049469b2f43_TextureUAVResourceBindings, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_4896b049469b2f43_TextureUAVResourceCounts, g_ffx_fsr3upscaler_luma_pyramid_pass_16bit_4896b049469b2f43_TextureUAVResourceSpaces, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, },
 };
 

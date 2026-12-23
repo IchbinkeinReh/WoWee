@@ -56,3 +56,14 @@ TEST_CASE("nothing known yet still makes a line", "[quality_summary]") {
     CHECK(has(line, "preset ?"));
     CHECK(has(line, "(?)"));
 }
+
+TEST_CASE("the temporal path names what it runs", "[quality_summary]") {
+    QualitySummary q;
+    q.upscaler = 2;
+    CHECK(has(formatQualitySummary(q), "upscaling FSR 3.1"));
+    q.upscaler = 3;
+    CHECK(has(formatQualitySummary(q), "upscaling XeSS"));
+    // FSR 3.1 asked for and unable to start: the picture is scaled plainly.
+    q.upscaler = 4;
+    CHECK(has(formatQualitySummary(q), "upscaling plain"));
+}

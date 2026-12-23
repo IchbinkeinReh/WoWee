@@ -748,14 +748,15 @@ constexpr SettingDesc kSchema[] = {
     // --------------------------------------------------------------- Upscaling
     // "upscaler", not the "upscaling" it replaced: a saved upscaling_mode=2
     // was FSR 2.2, and the same 2 here is XeSS (SettingsPanel::upscalerFromSaved).
-    // The FSR 1 entry is the phones' reduced resolution until FSR 3.1 is in.
+    // The FSR 1 entry is the phones' reduced resolution until FSR 3.1 has
+    // been seen running on them.
     {"upscaler", "Upscaling", SettingKind::Enum, 0, 3, 1, "Upscaling", "Mode",
      "Draw the world smaller, then scale it up to fill your screen,\n"
-     "for more frames a second. XeSS rebuilds detail from earlier\n"
-     "frames: sharper and steadier, and at native resolution it only\n"
-     "smooths edges. FSR is AMD's upscaler, until FSR 3.1 is in its\n"
-     "2.2. All work with MSAA and FXAA.",
-     "Off|FSR 2.2 (until FSR 3.1)|XeSS|FSR 1 (until FSR 3.1)", 0},
+     "for more frames a second. FSR 3.1 (AMD's) and XeSS (Intel's)\n"
+     "rebuild detail from earlier frames: sharper and steadier, and at\n"
+     "native resolution they only smooth edges. All work with MSAA and\n"
+     "FXAA.",
+     "Off|FSR 3.1|XeSS|FSR 1 (until FSR 3.1)", 0},
     {"fsrquality", "Render resolution", SettingKind::Enum, 0, 3, 1, "Upscaling", "",
      "How large the world is drawn before upscaling, as a share of your\n"
      "screen. Smaller is faster and softer. Native keeps full size and\n"

@@ -621,8 +621,10 @@ void GameScreen::render(game::GameHandler& gameHandler) {
                 settingsPanel_.choiceUnavailableReason("upscaler", upscaler).empty();
             const bool temporal = runnable && (upscaler == SettingsPanel::kUpscalerFsr ||
                                                upscaler == SettingsPanel::kUpscalerXess);
-            renderer->getPostProcessPipeline()->setXessSelected(
-                runnable && upscaler == SettingsPanel::kUpscalerXess);
+            renderer->getPostProcessPipeline()->setTemporalUpscaler(
+                runnable && upscaler == SettingsPanel::kUpscalerXess
+                    ? rendering::PostProcessPipeline::TemporalUpscaler::Xess
+                    : rendering::PostProcessPipeline::TemporalUpscaler::Fsr3);
 
             // Defer FSR2/FSR3 activation until fully in-world to avoid
             // init issues during login/character selection screens.

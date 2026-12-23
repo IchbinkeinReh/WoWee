@@ -8,9 +8,9 @@ namespace wowee {
 namespace ui {
 
 /// Stored by index, so only ever added to (SettingDesc::choices).
-/// kUpscalerFsr runs FSR 2.2 until FSR 3.1 is in, and kUpscalerFsr1 is there
-/// until then too, for the phones' reduced render resolution; it will be read
-/// as kUpscalerFsr.
+/// kUpscalerFsr runs FSR 3.1. kUpscalerFsr1 is there, for the phones' reduced
+/// render resolution, until FSR 3.1 has been seen running; it will then be
+/// read as kUpscalerFsr.
 inline constexpr int kUpscalerOff = 0;
 inline constexpr int kUpscalerFsr = 1;
 inline constexpr int kUpscalerXess = 2;

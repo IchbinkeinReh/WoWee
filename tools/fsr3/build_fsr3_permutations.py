@@ -67,6 +67,11 @@ BASE_ARGS = [
     "-DFFX_GPU=1",
     "-DFFX_HLSL=1",
     "-DFFX_IMPLICIT_SHADER_REGISTER_BINDING_HLSL=0",
+    # The two pyramid passes (SPD) reduce through shared memory, not quad
+    # reads: DXC gives a compute shader with quad reads the
+    # DerivativeGroupLinear mode, which needs VK_KHR_compute_shader_derivatives
+    # on the device. Same result, one Vulkan 1.1 device can run.
+    "-DFFX_SPD_NO_WAVE_OPERATIONS",
     # The Vulkan backend lays a pipeline out by the reflected bindings:
     # each kind of register gets a range of its own, samplers from 320
     # (its SAMPLER_BINDING_SHIFT).

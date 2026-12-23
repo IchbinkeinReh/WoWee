@@ -616,10 +616,10 @@ constexpr SettingGerman kGerman[] = {
     {"upscaler",
      "Hochskalierung",
      "Die Welt kleiner zeichnen und dann auf den Bildschirm hochskalieren, für mehr Bilder je "
-     "Sekunde. XeSS baut Details aus früheren Bildern wieder auf: schärfer und ruhiger, und in "
-     "nativer Auflösung glättet es nur die Kanten. FSR ist AMDs Hochskalierung, bis FSR 3.1 da "
-     "ist in Version 2.2. Alle wirken mit MSAA und FXAA.",
-     "Aus|FSR 2.2 (bis FSR 3.1)|XeSS|FSR 1 (bis FSR 3.1)", nullptr, nullptr},
+     "Sekunde. FSR 3.1 (von AMD) und XeSS (von Intel) bauen Details aus früheren Bildern wieder "
+     "auf: schärfer und ruhiger, und in nativer Auflösung glätten sie nur die Kanten. Alle "
+     "wirken mit MSAA und FXAA.",
+     "Aus|FSR 3.1|XeSS|FSR 1 (bis FSR 3.1)", nullptr, nullptr},
     {"fsrquality",
      "Renderauflösung",
      "Wie groß die Welt vor dem Hochskalieren gezeichnet wird, als Anteil des Bildschirms. Kleiner "

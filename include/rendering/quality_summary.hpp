@@ -22,7 +22,7 @@ struct QualitySummary {
     uint32_t sceneHeight = 0;
     uint32_t outputWidth = 0;    ///< the swapchain
     uint32_t outputHeight = 0;
-    int upscaler = 0;            ///< 0 off, 1 FSR 1, 2 FSR 2.2 (until FSR 3.1), 3 XeSS
+    int upscaler = 0;            ///< 0 off, 1 FSR 1, 2 FSR 3.1, 3 XeSS, 4 plain scaling (FSR 3.1 could not start)
     int msaaSamples = 1;
     bool fxaa = false;
     bool shadows = false;
@@ -38,8 +38,8 @@ inline std::string formatQualitySummary(const QualitySummary& s) {
         std::snprintf(scale, sizeof(scale), "%.0f%%",
                       100.0 * static_cast<double>(s.sceneWidth) / static_cast<double>(s.outputWidth));
     }
-    static constexpr const char* kUpscalers[] = {"off", "FSR 1", "FSR 2.2", "XeSS"};
-    const char* upscaler = (s.upscaler >= 0 && s.upscaler <= 3) ? kUpscalers[s.upscaler] : "?";
+    static constexpr const char* kUpscalers[] = {"off", "FSR 1", "FSR 3.1", "XeSS", "plain"};
+    const char* upscaler = (s.upscaler >= 0 && s.upscaler <= 4) ? kUpscalers[s.upscaler] : "?";
     char shadows[64];
     if (s.shadows) {
         std::snprintf(shadows, sizeof(shadows), "on, %d cascade%s to %.0f yd", s.shadowCascades,

@@ -613,9 +613,12 @@ void SettingsPanel::renderSettingsWindow(ChatPanel& chatPanel,
                 // the world, where this window is drawn too.
                 auto* post = renderer ? renderer->getPostProcessPipeline() : nullptr;
                 if (pendingUpscaler == kUpscalerFsr && post) {
-                    ImGui::TextDisabled("FSR3 backend: %s",
-                        post->isAmdFsr2SdkAvailable() ? "AMD FidelityFX SDK"
-                                                      : "Internal fallback");
+                    if (post->isFsr3Active()) {
+                        ImGui::TextDisabled("FSR 3.1.6 (AMD FidelityFX SDK 2.4.0)");
+                    } else if (post->isFSR2Enabled() && !post->fsr3Error().empty()) {
+                        ImGui::TextDisabled("FSR 3.1 could not start (%s): the picture is scaled plainly",
+                                            post->fsr3Error().c_str());
+                    }
                     if (!post->isAmdFsr3FramegenSdkAvailable()) {
                         ImGui::TextDisabled("Frame generation requires FidelityFX-SDK "
                                             "framegen headers.");
@@ -1863,10 +1866,12 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
         if (renderer) renderer->setScreenGlowEnabled(pendingScreenGlow);
     } else if (key == "upscaler") {
         if (renderer) {
-            // XeSS runs on the FSR 2.2 path's targets, so it is picked first
-            // and that path turned on for either.
+            // FSR 3.1 and XeSS run on the same temporal path's targets, so
+            // the upscaler is picked first and that path turned on for either.
             if (auto* post = renderer->getPostProcessPipeline()) {
-                post->setXessSelected(pendingUpscaler == kUpscalerXess);
+                post->setTemporalUpscaler(pendingUpscaler == kUpscalerXess
+                                              ? rendering::PostProcessPipeline::TemporalUpscaler::Xess
+                                              : rendering::PostProcessPipeline::TemporalUpscaler::Fsr3);
             }
             renderer->setFSREnabled(pendingUpscaler == kUpscalerFsr1);
             renderer->setFSR2Enabled(pendingUpscaler == kUpscalerFsr || pendingUpscaler == kUpscalerXess);

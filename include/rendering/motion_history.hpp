@@ -25,7 +25,8 @@ namespace motion_history {
 // offset for (jx, jy) is (-2 jx / width, -2 jy / height).
 
 /// How many jitter positions one cycle has: 8 x the square of the upscale
-/// factor, as AMD and Intel both size it.
+/// factor, rounded up. FSR 3.1 is given AMD's own count, which rounds down
+/// (Fsr3Upscaler::jitterPhaseCount).
 inline uint32_t jitterPhaseCount(uint32_t renderWidth, uint32_t displayWidth) {
     if (renderWidth == 0) return 1;
     const double ratio = static_cast<double>(displayWidth) / static_cast<double>(renderWidth);

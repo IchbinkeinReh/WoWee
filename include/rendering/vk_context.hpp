@@ -474,6 +474,13 @@ public:
     [[nodiscard]] bool areFsr2ComputeFeaturesSupported() const {
         return fsr2ComputeFeaturesSupported_;
     }
+    /// Whether the device was created with shaderFloat16 and shaderInt16:
+    /// what FSR 3.1's 16-bit shader permutations use (Fsr3Upscaler).
+    [[nodiscard]] bool areHalfPrecisionShadersEnabled() const {
+        return shaderFloat16Enabled_ && shaderInt16Enabled_;
+    }
+    /// The instance's Vulkan version (VK_API_VERSION_1_x).
+    [[nodiscard]] uint32_t getInstanceApiVersion() const { return instanceApiVersion_; }
     /// False on hardware without textureCompressionBC, where a DXT BLP has to
     /// be unpacked to RGBA8 before the GPU can sample it.
     [[nodiscard]] bool isBlockCompressionSupported() const {
@@ -899,6 +906,8 @@ private:
     bool tessellationShaderSupported_ = false;
     uint32_t maxDrawIndirectCount_ = 1;
     bool fsr2ComputeFeaturesSupported_ = false;
+    bool shaderInt16Enabled_ = false;
+    bool shaderFloat16Enabled_ = false;
     bool blockCompressionSupported_ = false;
     /// True when the swapchain was built with a transform the surface is not
     /// using, which makes VK_SUBOPTIMAL_KHR permanent rather than a signal.

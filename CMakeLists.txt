@@ -836,6 +836,9 @@ else()
 endif()
 set_target_properties(wowee_fsr3_upscaler PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
 target_link_libraries(wowee_fsr3_upscaler PUBLIC Vulkan::Vulkan)
+# What the SDK's sources include from beside themselves (the shader blob
+# lookup, for test_fsr3_upscaler).
+set(WOWEE_FSR3_INTERNAL_INCLUDE ${WOWEE_FSR3_KIT}/upscalers/fsr3/internal ${WOWEE_FSR3_DIR}/permutations/vk)
 if(UNIX AND NOT APPLE AND NOT ANDROID)
     find_package(Threads REQUIRED)
     target_link_libraries(wowee_fsr3_upscaler PRIVATE Threads::Threads)
@@ -1304,6 +1307,7 @@ set(WOWEE_SOURCES
     src/rendering/motion_vectors.cpp
     src/rendering/xess_runtime.cpp
     src/rendering/xess_upscaler.cpp
+    src/rendering/fsr3_upscaler.cpp
     src/rendering/overlay_system.cpp
     src/rendering/animation_controller.cpp
     src/rendering/animation/animation_ids.cpp
@@ -1928,6 +1932,7 @@ endif()
 if(TARGET vk-bootstrap)
     target_link_libraries(wowee PRIVATE vk-bootstrap)
 endif()
+target_link_libraries(wowee PRIVATE wowee_fsr3_upscaler)
 
 if(TARGET wowee_fsr2_amd_vk)
     target_link_libraries(wowee PRIVATE wowee_fsr2_amd_vk)

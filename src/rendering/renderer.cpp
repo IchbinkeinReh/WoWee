@@ -8639,7 +8639,9 @@ std::string Renderer::qualitySummary() const {
     }
     if (postProcessPipeline_) {
         s.upscaler = !postProcessPipeline_->isFSR2Enabled() ? (postProcessPipeline_->isFSREnabled() ? 1 : 0)
-                   : postProcessPipeline_->isXessSelected() ? 3 : 2;
+                   : postProcessPipeline_->isXessSelected() ? 3
+                   : postProcessPipeline_->isFsr3Active()   ? 2
+                                                            : 4;
         s.fxaa = postProcessPipeline_->isFXAAEnabled();
     }
     s.shadows = shadowsEnabled;

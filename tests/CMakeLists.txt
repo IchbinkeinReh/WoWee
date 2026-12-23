@@ -2662,6 +2662,16 @@ wowee_add_test(test_xess_runtime
             ${CMAKE_SOURCE_DIR}/src/rendering/xess_runtime.cpp
             ${TEST_COMMON_SOURCES})
 
+# ── test_fsr3_upscaler ───────────────────────────────────────
+# FSR 3.1 from the vendored SDK without a GPU: the jitter is AMD's sequence,
+# and every shader the upscaler can ask for under WoWee's flags is there and
+# needs nothing of the device beyond what VkContext enables.
+wowee_add_test(test_fsr3_upscaler
+    SOURCES test_fsr3_upscaler.cpp
+            ${TEST_COMMON_SOURCES})
+target_link_libraries(test_fsr3_upscaler PRIVATE wowee_fsr3_upscaler)
+target_include_directories(test_fsr3_upscaler SYSTEM PRIVATE ${WOWEE_FSR3_INTERNAL_INCLUDE})
+
 # ── test_install_probe ───────────────────────────────────────
 # Which folder the archives are in, given whatever somebody pointed at. Links
 # the probe alone: it is deliberately free of the extractor and the MPQ
