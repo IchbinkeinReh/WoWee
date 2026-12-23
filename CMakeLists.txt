@@ -3157,6 +3157,8 @@ add_executable(wowee_editor
 
     # Rendering core
     src/rendering/vk_context.cpp
+    # vk_context asks it for the extensions XeSS wants.
+    src/rendering/xess_runtime.cpp
     src/rendering/vk_utils.cpp
     src/rendering/polygon_triangulate.cpp
     src/rendering/collision_sweep.cpp
