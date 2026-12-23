@@ -431,6 +431,10 @@ public:
     /// last readers, else for its next ones (the passes carry only the
     /// overlay pass's dependency, to stay compatible with its pipelines).
     void frameGenerationUiBarrier(VkCommandBuffer cmd, bool beforeDrawing) const;
+    /// The swap chain image under frame generation: handOver true at the end
+    /// of the frame, into the layout AMD's swap chain reads it in
+    /// (SHADER_READ_ONLY_OPTIMAL); false at its start, back to PRESENT_SRC_KHR.
+    void frameGenerationImageBarrier(VkCommandBuffer cmd, VkImage image, bool handOver) const;
     /// The frame as the player sees it, for a screenshot or a recording: the
     /// backbuffer copied here and the interface laid over it, in the overlay
     /// pass's layout (PRESENT_SRC_KHR) and framebuffer.

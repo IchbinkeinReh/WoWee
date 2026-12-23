@@ -642,8 +642,14 @@ endif()
 # greyed with that reason. compat/ffx_wowee_api.cpp stands in for the SDK's
 # provider layer. The permutations are rebuilt only by
 # tools/fsr3/build_fsr3_framegen_permutations.py.
+#
+# In the upscaler's library, not one of its own: they share the Vulkan
+# backend, which hands configurations to the swap chain only when compiled
+# with FFX_FRAMEGENERATION (ffxGetInterfaceVK), and the swap chain calls back
+# into it - one library, without a cycle between two. wowee_fsr3_framegen
+# names it for those that link frame generation.
 if(WIN32)
-    add_library(wowee_fsr3_framegen STATIC
+    set(WOWEE_FSR3_FRAMEGEN_SOURCES
         ${WOWEE_FSR3_KIT}/framegeneration/fsr3/internal/ffx_frameinterpolation.cpp
         ${WOWEE_FSR3_KIT}/framegeneration/fsr3/internal/ffx_frameinterpolation_shaderblobs.cpp
         ${WOWEE_FSR3_KIT}/framegeneration/fsr3/internal/ffx_opticalflow.cpp
@@ -657,22 +663,17 @@ if(WIN32)
         ${WOWEE_FSR3_KIT}/api/internal/ffx_query_fallback.cpp
         ${WOWEE_FSR3_DIR}/compat/ffx_wowee_api.cpp
     )
-    target_include_directories(wowee_fsr3_framegen PRIVATE
-        ${WOWEE_FSR3_DIR}/compat
-        ${WOWEE_FSR3_DIR}/permutations/vk
-    )
-    target_include_directories(wowee_fsr3_framegen SYSTEM PUBLIC
+    target_sources(wowee_fsr3_upscaler PRIVATE ${WOWEE_FSR3_FRAMEGEN_SOURCES})
+    set_source_files_properties(${WOWEE_FSR3_FRAMEGEN_SOURCES}
+        ${WOWEE_FSR3_KIT}/backend/vk/ffx_vk.cpp
+        ${WOWEE_FSR3_KIT}/backend/vk/ffx_backends_vk.cpp
+        PROPERTIES COMPILE_DEFINITIONS "FFX_BACKEND_VK;FFX_FRAMEGENERATION")
+    target_include_directories(wowee_fsr3_upscaler SYSTEM PUBLIC
         ${WOWEE_FSR3_KIT}/framegeneration/include
-        ${WOWEE_FSR3_KIT}/api/include
     )
-    target_compile_definitions(wowee_fsr3_framegen PRIVATE FFX_BACKEND_VK)
-    if(MSVC)
-        target_compile_options(wowee_fsr3_framegen PRIVATE /w "/FI${WOWEE_FSR3_DIR}/compat/ffx_wowee_compat.h")
-    else()
-        target_compile_options(wowee_fsr3_framegen PRIVATE -w "SHELL:-include \"${WOWEE_FSR3_DIR}/compat/ffx_wowee_compat.h\"")
-    endif()
-    set_target_properties(wowee_fsr3_framegen PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
-    target_link_libraries(wowee_fsr3_framegen PUBLIC wowee_fsr3_upscaler Vulkan::Vulkan dwmapi)
+    target_link_libraries(wowee_fsr3_upscaler PUBLIC dwmapi)
+    add_library(wowee_fsr3_framegen INTERFACE)
+    target_link_libraries(wowee_fsr3_framegen INTERFACE wowee_fsr3_upscaler)
 endif()
 
 # Source files

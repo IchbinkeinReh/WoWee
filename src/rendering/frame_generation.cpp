@@ -14,6 +14,9 @@
 #include <vk/ffx_api_vk.h>
 #include <vk/ffx_api_framegeneration_vk.h>
 #include <ffx_wowee_fsr3_framegen_permutation_set.h>
+
+// Patched into AMD's FrameInterpolationSwapchainVK_UiComposition.cpp.
+void ffxWoweeReleaseUiComposition(const VkAllocationCallbacks* pAllocator);
 #endif
 
 namespace wowee {
@@ -214,6 +217,9 @@ void FrameGeneration::destroy() {
     if (impl_->swapchain != VK_NULL_HANDLE && impl_->fns.pOutDestroySwapchainFFXAPI) {
         impl_->fns.pOutDestroySwapchainFFXAPI(impl_->device, impl_->swapchain, nullptr, nullptr);
     }
+    // The swap chain's interface composition keeps its pipelines across swap
+    // chains, for the device; freed here while the device still stands.
+    ::ffxWoweeReleaseUiComposition(nullptr);
     impl_.reset();
     g_gameQueue = VK_NULL_HANDLE;
     core::FrameProfiler::get().setShownFrames(0);

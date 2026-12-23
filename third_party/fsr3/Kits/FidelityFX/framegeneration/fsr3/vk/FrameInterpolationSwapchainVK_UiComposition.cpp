@@ -245,7 +245,7 @@ VkResult CreateUiCompositionPipeline(VkDevice device, VkFormat fmt, const VkAllo
         rasterizationStateCreateInfo.depthBiasConstantFactor                = 0.0f;
         rasterizationStateCreateInfo.depthBiasClamp                         = 0.0f;
         rasterizationStateCreateInfo.depthBiasSlopeFactor                   = 0.0f;
-        rasterizationStateCreateInfo.lineWidth                              = 0.0f;
+        rasterizationStateCreateInfo.lineWidth                              = 1.0f;  // WoWee: 1, as Vulkan requires without wideLines
 
         VkPipelineDepthStencilStateCreateInfo depthStencilStateCreateInfo = {};
         depthStencilStateCreateInfo.sType                                 = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
@@ -398,6 +398,7 @@ FfxErrorCodes verifyUiBlitGpuResources(VkDevice device, VkFormat fmt, const VkAl
         {
             // new device
             releaseUiBlitGpuResources(pAllocator);
+            s_uiCompositionDevice = device;  // WoWee: the new device's own, from here on
         }
         else
         {
@@ -754,4 +755,15 @@ FFX_API ffxReturnCode_t ffxFrameInterpolationUiComposition(ffxCallbackDescFrameG
     }
 
     return FFX_OK;
+}
+
+// WoWee: its resources freed while their device still stands - before a
+// device loss or shutdown destroys it, which the release above would
+// otherwise do afterwards, on the destroyed device.
+void ffxWoweeReleaseUiComposition(const VkAllocationCallbacks* pAllocator)
+{
+    if (s_uiCompositionDevice == VK_NULL_HANDLE)
+        return;
+    releaseUiBlitGpuResources(pAllocator);
+    s_uiCompositionDevice = VK_NULL_HANDLE;
 }

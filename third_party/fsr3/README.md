@@ -51,15 +51,21 @@ vectors at the render size without the jitter, reversed depth.
 ## AMD FSR 3 frame generation (FidelityFX SDK 2.4.0, Windows)
 
 From the same SDK, MIT licensed: frame interpolation, optical flow and the
-Vulkan frame generation swap chain. The CMake target is
-`wowee_fsr3_framegen`, built on Windows only (the swap chain uses Windows'
-threads and events); `src/rendering/frame_generation.cpp` drives it, and is a
+Vulkan frame generation swap chain. Its sources go into
+`wowee_fsr3_upscaler` on Windows only (the swap chain uses Windows' threads
+and events), the backend built with `FFX_FRAMEGENERATION` for the swap
+chain's hooks; `wowee_fsr3_framegen` names it; `src/rendering/frame_generation.cpp` drives it, and is a
 stub that says so elsewhere.
 
 - `Kits/FidelityFX/framegeneration/` - AMD's files at their SDK paths
-  (without the DX12 ones), unchanged but for three lines marked WoWee: the
-  wait callback's cast in `FrameInterpolationSwapchainVK.cpp`, and `ULL` for
-  MSVC's `ui64` in the two providers' ids. Beside them, from `api/`:
+  (without the DX12 ones), unchanged but for the lines marked WoWee: the
+  wait callback's cast in `FrameInterpolationSwapchainVK.cpp`; `ULL` for
+  MSVC's `ui64` in the two providers' ids; in
+  `FrameInterpolationSwapchainVK_UiComposition.cpp` a line width of 1 and
+  `ffxWoweeReleaseUiComposition`, which frees its pipelines while their
+  device stands (AMD's freed them on the next device, after a device loss,
+  on the destroyed one); and the interpolation's output written with four
+  components in `ffx_frameinterpolation_callbacks_hlsl.h`. Beside them, from `api/`:
   `internal/ffx_query_fallback.cpp`, `include/vk/ffx_api_vk.hpp`; and from
   `upscalers/fsr3/include/gpu/` the FSR 2 and 3 resource headers the frame
   generation shaders include.

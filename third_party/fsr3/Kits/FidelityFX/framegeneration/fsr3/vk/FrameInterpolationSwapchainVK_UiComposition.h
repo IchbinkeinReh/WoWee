@@ -31,4 +31,5 @@ VkImageLayout        getVKImageLayoutFromResourceState(FfxApiResourceState state
 VkFormat             ffxGetVkFormatFromSurfaceFormat(FfxApiSurfaceFormat fmt);
 
 FFX_API ffxReturnCode_t ffxFrameInterpolationUiComposition(ffxCallbackDescFrameGenerationPresent* params, void* unusedUserCtx);
+void ffxWoweeReleaseUiComposition(const VkAllocationCallbacks* pAllocator);  // WoWee
 

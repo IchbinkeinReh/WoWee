@@ -535,17 +535,19 @@ FfxFloat32x2 LoadInputMotionVector(FfxInt32x2 iPxDilatedMotionVectorPos)
 // declare UAVs and UAV accessors
 ///////////////////////////////////////////////
 #if defined(FFX_FRAMEINTERPOLATION_BIND_UAV_INPAINTING_MASK) && defined(FFX_FRAMEINTERPOLATION_BIND_UAV_OUTPUT)
-    RWTexture2D<FfxFloat32x3> rw_output          FFX_DECLARE_UAV(FFX_FRAMEINTERPOLATION_BIND_UAV_OUTPUT);
+    // WoWee: four components, as the swap chain image it is bound to has (Vulkan
+    // leaves a three-component write to a four-component image undefined).
+    RWTexture2D<FfxFloat32x4> rw_output          FFX_DECLARE_UAV(FFX_FRAMEINTERPOLATION_BIND_UAV_OUTPUT);
     RWTexture2D<FfxFloat32>   rw_inpainting_mask FFX_DECLARE_UAV(FFX_FRAMEINTERPOLATION_BIND_UAV_INPAINTING_MASK);
 
     FfxFloat32x4 RWLoadFrameinterpolationOutput(FFX_PARAMETER_IN FfxInt32x2 iPxPos)
     {
-        return FfxFloat32x4(rw_output[iPxPos], rw_inpainting_mask[iPxPos]);
+        return FfxFloat32x4(rw_output[iPxPos].rgb, rw_inpainting_mask[iPxPos]);  // WoWee: .rgb
     }
 
     void StoreFrameinterpolationOutput(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FfxFloat32x4 val)
     {
-        rw_output[iPxPos] = val.rgb;
+        rw_output[iPxPos] = FfxFloat32x4(val.rgb, 1.0f);  // WoWee: alpha 1
         rw_inpainting_mask[iPxPos] = val.a;
     }
 

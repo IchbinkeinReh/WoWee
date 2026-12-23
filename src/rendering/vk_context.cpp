@@ -2122,6 +2122,32 @@ bool VkContext::createFrameGenerationTargets() {
     return true;
 }
 
+void VkContext::frameGenerationImageBarrier(VkCommandBuffer cmd, VkImage image, bool handOver) const {
+    VkImageMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (handOver) {
+        b.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &b);
+    } else {
+        // Its last contents are not needed: the frame covers it whole. After
+        // the acquire's semaphore, which the frame waits on at this stage.
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    }
+}
+
 void VkContext::frameGenerationUiBarrier(VkCommandBuffer cmd, bool beforeDrawing) const {
     // Before: after whatever read the image last - the swap chain's copy of
     // it (a transfer or a compute pass) and the capture's sampling.
@@ -4169,6 +4195,12 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
     // its timestamps need the reset below ahead of them and its foliage
     // textures the upload barrier.
     vkBeginCommandBuffer(frame.prologueBuffer, &beginInfo);
+    // Frame generation's swap chain hands its images back in the layout it
+    // reads them in (frameGenerationHandOver); the frame draws over all of
+    // it, from PRESENT_SRC_KHR as without it.
+    if (frameGenerationLive() && imageIndex < swapchainImages.size()) {
+        frameGenerationImageBarrier(frame.prologueBuffer, swapchainImages[imageIndex], false);
+    }
 
     // Reset outside any render pass, which is where this sits, and before the
     // first mark. A pool that is written without being reset returns stale
@@ -4284,6 +4316,11 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
     if (prologueResult != VK_SUCCESS) {
         LOG_ERROR("endFrame[", endFrameCounter, "] vkEndCommandBuffer FAILED for the prologue: ",
                   static_cast<int>(prologueResult));
+    }
+    // AMD's swap chain reads the image it is given in SHADER_READ_ONLY_OPTIMAL
+    // (its optical flow and interface composition), not PRESENT_SRC_KHR.
+    if (frameGenerationLive() && imageIndex < swapchainImages.size()) {
+        frameGenerationImageBarrier(cmd, swapchainImages[imageIndex], true);
     }
     VkResult endResult = vkEndCommandBuffer(cmd);
     if (endResult != VK_SUCCESS) {
