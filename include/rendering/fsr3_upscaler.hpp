@@ -83,6 +83,14 @@ private:
     uint32_t outputWidth_ = 0;
     uint32_t outputHeight_ = 0;
     AllocatedImage output_{};
+    // What FSR 3.1 shares between its passes and across frames, which its
+    // dispatch takes from the caller (AMD's provider layer makes them; this
+    // renderer calls the upscaler directly): dilated depth and motion, and
+    // the previous frame's nearest depth. Kept in GENERAL between frames.
+    AllocatedImage dilatedDepth_{};
+    AllocatedImage dilatedMotion_{};
+    AllocatedImage previousNearestDepth_{};
+    bool sharedLaidOut_ = false;
     bool initialized_ = false;
     std::string error_;
 };

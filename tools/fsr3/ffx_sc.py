@@ -21,6 +21,10 @@ WoWee's copy (tools/fsr3), for the FSR 3.1 upscaler of AMD's FSR SDK 2.4.0:
   - -only=NAME=VALUE keeps the option NAME in the key but builds only its
     permutations with that value. The other keys point at permutation 0
     and must never be asked for: the caller holds its flags to the set.
+  - -unformat-storage-images=<SPIRV-Tools bin dir> gives every storage image
+    the Unknown format but those used atomically (unformat_storage_images),
+    merges the image types that leaves alike (spirv-opt --remove-duplicates)
+    and validates the module (spirv-val) (finish_spirv).
 
 Usage:
     ffx_sc.py [options] <InputFile.hlsl>
@@ -386,6 +390,82 @@ def compile_hlsl_to_spirv(
             os.unlink(output_path)
 
 
+def unformat_storage_images(spirv: bytes) -> bytes:
+    """Every storage image's format to Unknown, but those an atomic reaches.
+
+    DXC gives a storage image the format of the texel type the HLSL names
+    (RWTexture2D<float2> is Rg32f), which need not be the image's: AMD's
+    shaders declare by what they compute in, and the images FSR 3.1 makes
+    are often half floats. A load or store through a format that does not
+    match the view is undefined. With no format it reads and writes the
+    view's own, given StorageImageReadWithoutFormat and ...WriteWithoutFormat,
+    which are added. An image reached by OpImageTexelPointer (an atomic)
+    must keep a 32-bit integer format, and keeps the one it has. (DXC's
+    -fspv-use-unknown-image-format does this to all, atomics too, and fails.)
+    """
+    words = list(struct.unpack("<%dI" % (len(spirv) // 4), spirv))
+    if len(words) < 5 or words[0] != 0x07230203:
+        raise RuntimeError("not SPIR-V")
+    pointee = {}       # OpTypePointer result -> type
+    var_type = {}      # OpVariable result -> pointer type
+    image_types = {}   # OpTypeImage result -> word index
+    atomic_vars = set()
+    caps = set()
+    last_cap_end = 5
+    i = 5
+    while i < len(words):
+        op, count = words[i] & 0xFFFF, words[i] >> 16
+        if count == 0:
+            raise RuntimeError("bad SPIR-V instruction")
+        if op == 17:  # OpCapability
+            caps.add(words[i + 1])
+            last_cap_end = i + count
+        elif op == 32:  # OpTypePointer
+            pointee[words[i + 1]] = words[i + 3]
+        elif op == 59:  # OpVariable
+            var_type[words[i + 2]] = words[i + 1]
+        elif op == 25:  # OpTypeImage
+            image_types[words[i + 1]] = i
+        elif op == 60:  # OpImageTexelPointer
+            atomic_vars.add(words[i + 3])
+        i += count
+    keep = {pointee.get(var_type.get(v)) for v in atomic_vars}
+    changed = False
+    for type_id, at in image_types.items():
+        sampled, fmt = words[at + 7], words[at + 8]
+        if sampled == 2 and fmt != 0 and type_id not in keep:
+            words[at + 8] = 0
+            changed = True
+    if changed:
+        new_caps = [c for c in (55, 56) if c not in caps]  # Storage image read / write without format
+        insert = []
+        for c in new_caps:
+            insert += [(2 << 16) | 17, c]
+        words[last_cap_end:last_cap_end] = insert
+    return struct.pack("<%dI" % len(words), *words)
+
+
+def finish_spirv(spirv: bytes, tools_dir: str) -> bytes:
+    """Merges the types unformat_storage_images left alike (two image types
+    that differed only in format are one now, which SPIR-V does not allow
+    twice) and validates the result for Vulkan 1.1."""
+    exe = ".exe" if sys.platform == "win32" else ""
+    opt = os.path.join(tools_dir, "spirv-opt" + exe)
+    val = os.path.join(tools_dir, "spirv-val" + exe)
+    with tempfile.TemporaryDirectory() as tmp:
+        src, dst = os.path.join(tmp, "in.spv"), os.path.join(tmp, "out.spv")
+        with open(src, "wb") as f:
+            f.write(spirv)
+        r = subprocess.run([opt, "--skip-validation", "--remove-duplicates", src, "-o", dst], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"spirv-opt failed: {r.stderr.strip()}")
+        r = subprocess.run([val, "--target-env", "vulkan1.1", dst], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"spirv-val: {r.stderr.strip() or r.stdout.strip()}")
+        with open(dst, "rb") as f:
+            return f.read()
+
+
 # ---------------------------------------------------------------------------
 # Permutation generation
 # ---------------------------------------------------------------------------
@@ -710,6 +790,8 @@ def main():
     disable_logs = False
     dxc_path_arg = None
     only: Dict[str, str] = {}
+    unformat = False
+    spirv_tools = ""
 
     i = 0
     while i < len(args_list):
@@ -744,6 +826,9 @@ def main():
             deps_format = arg.split("=", 1)[1]
         elif arg.startswith("-num-threads="):
             num_threads = int(arg.split("=", 1)[1])
+        elif arg.startswith("-unformat-storage-images="):
+            unformat = True
+            spirv_tools = arg.split("=", 1)[1]
         elif arg.startswith("-only="):
             name, value = arg.split("=", 2)[1:]
             only[name] = value
@@ -828,6 +913,12 @@ def main():
         except RuntimeError as e:
             print(f"  ERROR: Permutation {key} failed: {e}", file=sys.stderr)
             return key, None
+        if unformat:
+            try:
+                spirv_data = finish_spirv(unformat_storage_images(spirv_data), spirv_tools)
+            except RuntimeError as e:
+                print(f"  ERROR: Permutation {key}: {e}", file=sys.stderr)
+                return key, None
 
         # Hash the binary
         md5 = hashlib.md5(spirv_data).hexdigest()[:16]

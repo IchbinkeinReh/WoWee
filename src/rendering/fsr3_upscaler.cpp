@@ -116,6 +116,10 @@ bool Fsr3Upscaler::initialize(VkContext* ctx, uint32_t renderWidth, uint32_t ren
         error_ = "needs Vulkan 1.1";
         return false;
     }
+    if (!ctx->areStorageImagesWithoutFormatEnabled()) {
+        error_ = "the device cannot read and write storage images without a format";
+        return false;
+    }
     ctx_ = ctx;
     renderWidth_ = renderWidth;
     renderHeight_ = renderHeight;
@@ -130,6 +134,24 @@ bool Fsr3Upscaler::initialize(VkContext* ctx, uint32_t renderWidth, uint32_t ren
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     if (!output_.image) {
         error_ = "no memory for the output image";
+        destroy();
+        return false;
+    }
+
+    // The shared targets, at the render size, in the formats
+    // ffxFsr3UpscalerGetSharedResourceDescriptions gives them. Cleared by a
+    // transfer on a reset, written and read as storage images.
+    const VkImageUsageFlags sharedUsage =
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    dilatedDepth_ = createImage(ctx_->getDevice(), ctx_->getAllocator(), renderWidth_, renderHeight_,
+                                VK_FORMAT_R32_SFLOAT, sharedUsage);
+    dilatedMotion_ = createImage(ctx_->getDevice(), ctx_->getAllocator(), renderWidth_, renderHeight_,
+                                 VK_FORMAT_R16G16_SFLOAT, sharedUsage);
+    previousNearestDepth_ = createImage(ctx_->getDevice(), ctx_->getAllocator(), renderWidth_, renderHeight_,
+                                        VK_FORMAT_R32_UINT, sharedUsage);
+    sharedLaidOut_ = false;
+    if (!dilatedDepth_.image || !dilatedMotion_.image || !previousNearestDepth_.image) {
+        error_ = "no memory for the shared targets";
         destroy();
         return false;
     }
@@ -173,11 +195,15 @@ bool Fsr3Upscaler::initialize(VkContext* ctx, uint32_t renderWidth, uint32_t ren
 
 void Fsr3Upscaler::destroy() {
     if (!ctx_) return;
-    if ((backend_ && backend_->contextMade) || output_.image) vkDeviceWaitIdle(ctx_->getDevice());
+    if ((backend_ && backend_->contextMade) || output_.image || dilatedDepth_.image)
+        vkDeviceWaitIdle(ctx_->getDevice());
     if (backend_ && backend_->contextMade) ffxFsr3UpscalerContextDestroy(&backend_->context);
     backend_.reset();
-    destroyImage(ctx_->getDevice(), ctx_->getAllocator(), output_);
-    output_ = {};
+    for (AllocatedImage* image : {&output_, &dilatedDepth_, &dilatedMotion_, &previousNearestDepth_}) {
+        destroyImage(ctx_->getDevice(), ctx_->getAllocator(), *image);
+        *image = {};
+    }
+    sharedLaidOut_ = false;
     initialized_ = false;
     ctx_ = nullptr;
 }
@@ -204,7 +230,20 @@ bool Fsr3Upscaler::record(VkCommandBuffer cmd, const Inputs& in, glm::vec2 jitte
                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                  compute, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
 
+    // The shared targets once into GENERAL, where FSR 3.1 is told they are
+    // and leaves them after every dispatch; what is in them carries over.
+    if (!sharedLaidOut_) {
+        for (VkImage image : {dilatedDepth_.image, dilatedMotion_.image, previousNearestDepth_.image}) {
+            imageBarrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, compute | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        }
+        sharedLaidOut_ = true;
+        resetHistory = true;
+    }
+
     const uint32_t read = FFX_API_RESOURCE_STATE_COMPUTE_READ;
+    const uint32_t shared = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
     FfxFsr3UpscalerDispatchDescription d{};
     d.commandList = ffxGetCommandListVK(cmd);
     d.color = textureResource(in.color->image, in.color->format, renderWidth_, renderHeight_,
@@ -217,8 +256,15 @@ bool Fsr3Upscaler::record(VkCommandBuffer cmd, const Inputs& in, glm::vec2 jitte
                                  FFX_API_RESOURCE_USAGE_READ_ONLY, read);
     d.output = textureResource(output_.image, output_.format, outputWidth_, outputHeight_,
                                FFX_API_RESOURCE_USAGE_UAV, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
-    // exposure, transparencyAndComposition and the shared dilated targets
-    // stay empty: FSR 3.1 uses its own.
+    d.dilatedDepth = textureResource(dilatedDepth_.image, dilatedDepth_.format, renderWidth_, renderHeight_,
+                                     FFX_API_RESOURCE_USAGE_UAV, shared);
+    d.dilatedMotionVectors = textureResource(dilatedMotion_.image, dilatedMotion_.format, renderWidth_,
+                                             renderHeight_, FFX_API_RESOURCE_USAGE_UAV, shared);
+    d.reconstructedPrevNearestDepth = textureResource(previousNearestDepth_.image, previousNearestDepth_.format,
+                                                      renderWidth_, renderHeight_, FFX_API_RESOURCE_USAGE_UAV,
+                                                      shared);
+    // exposure and transparencyAndComposition stay empty: FSR 3.1 has its
+    // own defaults for both.
     d.jitterOffset = {jitterPixels.x, jitterPixels.y};
     // The vectors are in UV units; it takes pixels at the render size.
     d.motionVectorScale = {static_cast<float>(renderWidth_), static_cast<float>(renderHeight_)};

@@ -1,4 +1,4 @@
-#include "ffx_fsr3upscaler_rcas_pass_47b57b274f218708.h"
+#include "ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef.h"
 
 typedef union ffx_fsr3upscaler_rcas_pass_PermutationKey {
     struct {
@@ -129,6 +129,6 @@ static const uint32_t g_ffx_fsr3upscaler_rcas_pass_IndirectionTable[] = {
 };
 
 static const ffx_fsr3upscaler_rcas_pass_PermutationInfo g_ffx_fsr3upscaler_rcas_pass_PermutationInfo[] = {
-    { g_ffx_fsr3upscaler_rcas_pass_47b57b274f218708_size, g_ffx_fsr3upscaler_rcas_pass_47b57b274f218708_data, "CS", 1, g_ffx_fsr3upscaler_rcas_pass_47b57b274f218708_CBVResourceNames, g_ffx_fsr3upscaler_rcas_pass_47b57b274f218708_CBVResourceBindings, g_ffx_fsr3upscaler_rcas_pass_47b57b274f218708_CBVResourceCounts, g_ffx_fsr3upscaler_rcas_pass_47b57b274f218708_CBVResourceSpaces, 2, g_ffx_fsr3upscaler_rcas_pass_47b57b274f218708_TextureSRVResourceNames, g_ffx_fsr3upscaler_rcas_pass_47b57b274f218708_TextureSRVResourceBindings, g_ffx_fsr3upscaler_rcas_pass_47b57b274f218708_TextureSRVResourceCounts, g_ffx_fsr3upscaler_rcas_pass_47b57b274f218708_TextureSRVResourceSpaces, 1, g_ffx_fsr3upscaler_rcas_pass_47b57b274f218708_TextureUAVResourceNames, g_ffx_fsr3upscaler_rcas_pass_47b57b274f218708_TextureUAVResourceBindings, g_ffx_fsr3upscaler_rcas_pass_47b57b274f218708_TextureUAVResourceCounts, g_ffx_fsr3upscaler_rcas_pass_47b57b274f218708_TextureUAVResourceSpaces, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, },
+    { g_ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef_size, g_ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef_data, "CS", 1, g_ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef_CBVResourceNames, g_ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef_CBVResourceBindings, g_ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef_CBVResourceCounts, g_ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef_CBVResourceSpaces, 2, g_ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef_TextureSRVResourceNames, g_ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef_TextureSRVResourceBindings, g_ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef_TextureSRVResourceCounts, g_ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef_TextureSRVResourceSpaces, 1, g_ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef_TextureUAVResourceNames, g_ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef_TextureUAVResourceBindings, g_ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef_TextureUAVResourceCounts, g_ffx_fsr3upscaler_rcas_pass_1cf1e0f679473eef_TextureUAVResourceSpaces, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, },
 };
 

@@ -476,6 +476,9 @@ public:
     }
     /// Whether the device was created with shaderFloat16 and shaderInt16:
     /// what FSR 3.1's 16-bit shader permutations use (Fsr3Upscaler).
+    /// Whether shaders may read and write storage images that declare no
+    /// format (shaderStorageImageRead/WriteWithoutFormat), which FSR 3.1's do.
+    [[nodiscard]] bool areStorageImagesWithoutFormatEnabled() const { return storageImagesWithoutFormat_; }
     [[nodiscard]] bool areHalfPrecisionShadersEnabled() const {
         return shaderFloat16Enabled_ && shaderInt16Enabled_;
     }
@@ -907,6 +910,7 @@ private:
     uint32_t maxDrawIndirectCount_ = 1;
     bool fsr2ComputeFeaturesSupported_ = false;
     bool shaderInt16Enabled_ = false;
+    bool storageImagesWithoutFormat_ = false;
     bool shaderFloat16Enabled_ = false;
     bool blockCompressionSupported_ = false;
     /// True when the swapchain was built with a transform the surface is not

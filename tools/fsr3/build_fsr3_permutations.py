@@ -5,8 +5,9 @@
 
 The headers in third_party/fsr3/permutations/vk are committed: the CI and
 normal builds never run this. It needs DXC with SPIR-V support (1.10.2611
-was used), from --dxc or the DXC environment variable; DXC is a build tool
-only and is not part of the repository.
+was used), from --dxc or the DXC environment variable, and SPIRV-Tools
+(spirv-opt, spirv-val) from --spirv-tools, SPIRV_TOOLS or PATH; both are
+build tools only and not part of the repository.
 
 Only the permutations WoWee asks for are built (see ONLY below and
 third_party/fsr3/compat/ffx_wowee_fsr3_permutation_set.h, which the
@@ -109,10 +110,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dxc", default=os.environ.get("DXC"), help="dxc with SPIR-V support (or set DXC)")
     parser.add_argument("--jobs", type=int, default=5, help="DXC processes at once (default 5)")
+    parser.add_argument("--spirv-tools", default=os.environ.get("SPIRV_TOOLS"),
+                        help="folder with spirv-opt and spirv-val (or set SPIRV_TOOLS; else found on PATH)")
     parser.add_argument("--out", default=str(OUT), help="output directory")
     args = parser.parse_args()
     if not args.dxc or not Path(args.dxc).is_file():
         print("DXC not found: pass --dxc or set DXC", file=sys.stderr)
+        return 1
+    tools = args.spirv_tools or (os.path.dirname(shutil.which("spirv-opt") or "") or None)
+    if not tools or not (Path(tools) / ("spirv-opt" + (".exe" if os.name == "nt" else ""))).is_file():
+        print("SPIRV-Tools not found: pass --spirv-tools or set SPIRV_TOOLS", file=sys.stderr)
         return 1
 
     out = Path(args.out)
@@ -126,6 +133,13 @@ def main() -> int:
     ]
     perm_args = [f"-D{name}={{0,1}}" for name in OPTIONS]
     only_args = [f"-only={name}={value}" for name, value in ONLY.items()]
+    # Storage images without a declared format (ffx_sc.py's
+    # unformat_storage_images): the HLSL types them by what a texel holds in
+    # the shader (float2), which DXC turns into a format (Rg32f) that need not
+    # match the image (R16G16_SFLOAT), and every load and store through it
+    # would be undefined. Needs the device's shaderStorageImageReadWithoutFormat
+    # and ...WriteWithoutFormat (Fsr3Upscaler asks for both).
+    only_args.append(f"-unformat-storage-images={tools}")
     shaders = KIT / "upscalers" / "fsr3" / "internal" / "shaders"
 
     for pass_name in PASSES:

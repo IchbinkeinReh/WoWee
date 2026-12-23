@@ -864,6 +864,11 @@ bool VkContext::selectPhysicalDevice() {
     // whether or not the device writes storage images without a format.
     const bool writeWithoutFormat =
         enableIfPresent(&VkPhysicalDeviceFeatures::shaderStorageImageWriteWithoutFormat);
+    // FSR 3.1's storage images carry no format in its shaders; it reads
+    // and writes them through that (Fsr3Upscaler asks for both).
+    const bool readWithoutFormat =
+        enableIfPresent(&VkPhysicalDeviceFeatures::shaderStorageImageReadWithoutFormat);
+    storageImagesWithoutFormat_ = readWithoutFormat && writeWithoutFormat;
     shaderInt16Enabled_ = enableIfPresent(&VkPhysicalDeviceFeatures::shaderInt16);
     fsr2ComputeFeaturesSupported_ = writeWithoutFormat && shaderInt16Enabled_;
     // A DXT BLP is handed to the GPU as BC1/BC2/BC3. Mobile parts carry ASTC

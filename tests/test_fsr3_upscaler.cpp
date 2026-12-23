@@ -26,6 +26,8 @@ constexpr uint32_t kCapInt16 = 22;
 constexpr uint32_t kCapFloat16 = 9;
 constexpr uint32_t kCapStorageImageExtendedFormats = 49;
 constexpr uint32_t kCapImageQuery = 50;
+constexpr uint32_t kCapStorageImageReadWithoutFormat = 55;
+constexpr uint32_t kCapStorageImageWriteWithoutFormat = 56;
 
 std::set<uint32_t> capabilities(const FfxShaderBlob& blob, std::set<uint32_t>& extensionsSeen) {
     std::vector<uint32_t> words(blob.size / 4);
@@ -104,13 +106,16 @@ TEST_CASE("every pass has its shader under WoWee's flags", "[fsr3]") {
             CHECK(std::string(blob.entryName) == "CS");
 
             // Nothing a Vulkan 1.1 device has to be asked for beyond what
-            // VkContext enables (16-bit only where it enabled both kinds).
+            // VkContext enables: storage images without a format (Fsr3Upscaler
+            // asks for it), 16-bit only where it enabled both kinds.
             std::set<uint32_t> extensions;
             const std::set<uint32_t> caps = capabilities(blob, extensions);
             CHECK(extensions.empty());
             for (uint32_t cap : caps) {
                 const bool allowed = cap == kCapShader || cap == kCapImageQuery ||
                                      cap == kCapStorageImageExtendedFormats ||
+                                     cap == kCapStorageImageReadWithoutFormat ||
+                                     cap == kCapStorageImageWriteWithoutFormat ||
                                      ((variant & FSR3UPSCALER_SHADER_PERMUTATION_ALLOW_FP16) &&
                                       (cap == kCapInt16 || cap == kCapFloat16));
                 INFO("capability " << cap);
