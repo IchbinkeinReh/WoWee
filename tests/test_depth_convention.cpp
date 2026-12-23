@@ -162,3 +162,36 @@ TEST_CASE("the sweep draws a shortened camera a ninth of a yard further in", "[c
     // Never inside the minimum.
     CHECK(camera_sweep::sweptDistance(8.0f, 0.3f, 0.5f) == 0.5f);
 }
+
+TEST_CASE("pressed to Dalaran's stair wall the box meets the drawn facade at the pivot", "[camera]") {
+    // Measured at the stair landing by the toy shop (map 571), the character
+    // walked against the wall: the pivot, and the facade's detail face (MOPY
+    // 0x64) the camera's mask 0x82 keeps and the movement's 0x84 leaves out,
+    // which stands 0.39 yd before the collision wall (0x48) the body met.
+    using namespace wowee::rendering::camera_sweep;
+    const glm::vec3 pivot(5801.26f, 701.36f, 644.63f);
+    const glm::vec3 a(5801.31f, 701.407f, 638.457f), b(5801.33f, 701.189f, 647.084f), c(5807.16f, 701.169f, 638.47f);
+    // The facade is 0.1 to 0.2 yd from the pivot.
+    const glm::vec3 n = glm::normalize(glm::cross(b - a, c - a));
+    CHECK(std::abs(glm::dot(pivot - a, n)) < 0.25f);
+    // The camera 8 yd out on the open side, 30 degrees off the facade's
+    // plane and pitched 20 degrees: the line from the pivot meets nothing.
+    const float side = glm::dot(pivot - a, n) < 0.0f ? -1.0f : 1.0f;
+    const glm::vec3 away = glm::normalize(glm::vec3(n.x, n.y, 0.0f)) * side;
+    // Along it toward the facade's far corner (+x).
+    glm::vec3 along = glm::normalize(glm::cross(glm::vec3(0, 0, 1), away));
+    if (along.x < 0.0f) along = -along;
+    const glm::vec3 flat = away * std::sin(glm::radians(30.0f)) + along * std::cos(glm::radians(30.0f));
+    const glm::vec3 dir = glm::normalize(flat * std::cos(glm::radians(20.0f)) + glm::vec3(0, 0, std::sin(glm::radians(20.0f))));
+    CHECK(glm::dot(dir, n) * glm::dot(pivot - a, n) > 0.0f);
+    const float fov = sweptFovDegrees(54.0f, 1920.0f / 1032.0f);
+    const Box box1 = box(pivot + dir * 8.0f, pivot, 0.2f, fov, 1920.0f / 1032.0f, kNearRectScale);
+    // The rectangle at 1.75 is a quarter yard each side of the line.
+    CHECK(box1.halfW == Catch::Approx(0.254f).margin(0.01f));
+    CHECK(box1.halfH == Catch::Approx(0.137f).margin(0.01f));
+    // It takes the facade at its pivot end, the whole way: reach 1, distance 0.
+    const float r = reach(box1, a, b, c);
+    CHECK(r == Catch::Approx(1.0f));
+    CHECK(boxDistance(8.0f, 0.2f, r) == Catch::Approx(0.2f));
+    CHECK(sweptDistance(8.0f, boxDistance(8.0f, 0.2f, r), 0.0f) < 0.1f);
+}
