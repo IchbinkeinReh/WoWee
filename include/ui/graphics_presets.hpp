@@ -266,9 +266,10 @@ inline constexpr GraphicsPresetExtra kUltraCameraValues[] = {
 /// the dropdown read Custom.
 ///
 /// Not here: the debug view (dbgview), which the file does not keep - it is
-/// for the session it is picked in - and the Debug Time page's hour (dbgtime),
-/// which does nothing while the override these set off is off. Both are left
-/// as they are.
+/// for the session it is picked in - and the Debug Time page (dbgtimeoverride,
+/// dbgtime): no preset touches it (user decision 2026-12-23). The
+/// server's time is only what a first start begins with (the row's default,
+/// off), and a time set there stays set whatever preset is picked.
 inline constexpr GraphicsPresetExtra kUltraDebugValues[] = {
     // Debug Graphics
     {"dbgsplitrt", 0.0f},
@@ -277,10 +278,6 @@ inline constexpr GraphicsPresetExtra kUltraDebugValues[] = {
     {"dbgbounce", 50.0f},
     {"dbginteriorbase", 0.0f},       {"dbginteriorfullat", 100.0f},
     {"rtnormalkeep", 30.0f},         {"rtnormalface", 50.0f},
-    // Debug Time: not the file's (user decision 2026-12-16) - always the
-    // server's time of day, the override off. The hour it would set is left
-    // as it is: it does nothing while the override is off.
-    {"dbgtimeoverride", 0.0f},
     // Debug Lights
     {"dbgmodellightintensity", 100.0f},      {"dbgmodellightreach", 300.0f},
     {"dbgfirelightintensity", 100.0f},       {"dbgfirelightreach", 300.0f},

@@ -461,8 +461,8 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
     // their settings file a preset should set, copied as the file spells
     // them; Ultra Super has to give each exactly, and set nothing the file
     // does not have - but for the three the user named: the trace resolution at
-    // 50 where the file has 100, and the Debug Time page at the server's time
-    // whatever the file says, its hour not set at all, and the volumetric
+    // 50 where the file has 100, the Debug Time page not set at all (a
+    // user decision 2026-12-23: no preset touches it), and the volumetric
     // light's rays per lamp, a row the file predates, at 1.
     const std::string file = wowee::test::slurp("tests/data/ultra_super_user_settings.cfg");
     REQUIRE(file.size() > 500);
@@ -482,7 +482,7 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
     REQUIRE(user.count("rttracescale") == 1);
     user["rttracescale"] = 50.0f;
     REQUIRE(user.count("dbgtimeoverride") == 1);
-    user["dbgtimeoverride"] = 0.0f;
+    user.erase("dbgtimeoverride");
     user.erase("dbgtime");
     // A row newer than the file: the volumetric light's rays per lamp, 1 in
     // every preset (T700, user decision 2026-12-17). The file's High drew 4.
@@ -509,6 +509,7 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
 
     const auto produced = ultraUserSettings(wowee::ui::kPresetUltraSuper);
     CHECK(produced.count("dbgtime") == 0);
+    CHECK(produced.count("dbgtimeoverride") == 0);
     for (const auto& [key, value] : user) {
         INFO(key << ": the user has " << value);
         REQUIRE(row(key) != nullptr);
@@ -536,15 +537,13 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
     }
 }
 
-TEST_CASE("only the three above Ultra set the Debug pages, never the debug view or the hour", "[settings]") {
+TEST_CASE("only the three above Ultra set the Debug pages, never the debug view or the time", "[settings]") {
     std::size_t count = 0;
     const auto* schema = wowee::ui::clientSettingsSchema(count);
     std::set<std::string> keys;
     for (const auto& e : wowee::ui::kUltraDebugValues) {
         INFO(e.key);
         CHECK(keys.insert(e.key).second);
-        // The Debug Time page is the server's time (user decision 2026-12-16).
-        if (std::string(e.key) == "dbgtimeoverride") CHECK(e.value == 0.0f);
         const wowee::ui::SettingDesc* r = nullptr;
         for (std::size_t i = 0; i < count; ++i) {
             if (std::string(e.key) == schema[i].key) r = &schema[i];
@@ -554,15 +553,19 @@ TEST_CASE("only the three above Ultra set the Debug pages, never the debug view 
         // A diagnostic picture would make the game look broken.
         CHECK(std::string(e.key) != "dbgview");
     }
-    // Every Debug-page row the settings file keeps (all but the view), and
-    // the hour, which does nothing while the override is off.
-    CHECK(keys.count("dbgtimeoverride") == 1);
+    // Every Debug-page row the settings file keeps but the view and the Debug
+    // Time page, which no preset touches (user decision 2026-12-23).
+    CHECK(keys.count("dbgtimeoverride") == 0);
     CHECK(keys.count("dbgtime") == 0);
     for (std::size_t i = 0; i < count; ++i) {
         if (std::string(schema[i].category).rfind("Debug", 0) != 0) continue;
         const std::string key = schema[i].key;
         INFO(key);
-        CHECK((key == "dbgview" || key == "dbgtime" || keys.count(key) == 1));
+        if (std::string(schema[i].category) == "Debug Time") {
+            CHECK(keys.count(key) == 0);
+            continue;
+        }
+        CHECK((key == "dbgview" || keys.count(key) == 1));
     }
     // The panel applies them under the three above Ultra only.
     const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
@@ -1166,7 +1169,9 @@ TEST_CASE("a first start, with no settings file, is Ultra Super in every row it 
     const auto ultraSuper = ultraUserSettings(wowee::ui::kPresetUltraSuper);
     CHECK(fresh == ultraSuper);
     CHECK(fresh.count("fov") == 1);
-    CHECK(fresh.count("dbgtimeoverride") == 1);
+    // The Debug Time page is no preset's: a first start has the server's
+    // time because that is the row's own default.
+    CHECK(fresh.count("dbgtimeoverride") == 0);
     CHECK(fresh.count("raytracedlighting") == 1);
 
     // The loader applies it when there is no file, before anything else
@@ -1280,4 +1285,27 @@ TEST_CASE("every preset sets the model light flicker, the VL smoothing and upsca
     const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
     CHECK(panel.find("for (const auto& e : kAllPresetValues) setSettingValue(e.key, settingNumberText(e.value));") !=
           std::string::npos);
+}
+
+TEST_CASE("no preset touches the Debug Time page, nor reads it to name itself", "[settings]") {
+    // User decision 2026-12-23: the server's time is what a first
+    // start begins with, the row's default; a preset neither sets the page
+    // nor tells itself from Custom by it.
+    std::size_t count = 0;
+    const auto* schema = wowee::ui::clientSettingsSchema(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (std::string(schema[i].key) == "dbgtimeoverride") CHECK(schema[i].defaultValue == 0.0f);
+    }
+    const auto isTimeRow = [](const char* key) {
+        return std::string(key) == "dbgtimeoverride" || std::string(key) == "dbgtime";
+    };
+    for (int stored = 0; stored <= wowee::ui::kGraphicsPresetCount; ++stored) {
+        INFO("stored preset " << stored);
+        for (const auto& r : wowee::ui::presetRowValues(stored)) CHECK_FALSE(isTimeRow(r.row->key));
+        CHECK(wowee::ui::presetExtraValue(stored, "dbgtimeoverride", -1.0f) == -1.0f);
+        CHECK(wowee::ui::presetExtraValue(stored, "dbgtime", -1.0f) == -1.0f);
+    }
+    for (const auto& e : wowee::ui::kUltraDebugValues) CHECK_FALSE(isTimeRow(e.key));
+    for (const auto& e : wowee::ui::kUltraSuperExtras) CHECK_FALSE(isTimeRow(e.key));
+    for (const auto& e : wowee::ui::kUltraCameraValues) CHECK_FALSE(isTimeRow(e.key));
 }
