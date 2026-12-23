@@ -291,8 +291,12 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
 
     // The opaque half's three - opaque, cutout, ground clutter's - once more,
     // with all their variants, for the ray traced lighting's G-buffer pass
-    // (gbufferVariant). The sky's models never draw there.
-    if (vkCtx_->getGbufferRenderPass() && !skyMode_) {
+    // (gbufferVariant). The sky's models never draw there, nor does a
+    // renderer drawing into a pass of its own (a UI model frame's view): its
+    // samples are that pass's, not the G-buffer's, and building against the
+    // G-buffer with them is the mismatch the validation layer named at world
+    // entry (rasterizationSamples 4 against the scene's 8).
+    if (vkCtx_->getGbufferRenderPass() && !skyMode_ && renderPassOverride_ == VK_NULL_HANDLE) {
         for (const auto& spec : variantSpecs) {
             if (!spec.base || (spec.base != opaquePipeline_ && spec.base != alphaTestPipeline_ &&
                                spec.base != cutoutPipeline_)) {
