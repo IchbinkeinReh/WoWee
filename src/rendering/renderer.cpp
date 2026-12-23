@@ -597,6 +597,11 @@ void Renderer::destroyPerFrameResources() {
         rtScene_->shutdown();
         rtScene_.reset();
     }
+    // Its activation listener went with it. A device rebuild makes a new
+    // scene, and without the listener added again the terrain, buildings and
+    // doodads were never told the tracing is on: nothing static registered,
+    // and the world cast no traced shadows.
+    rtListenerAdded_ = false;
 
     // Destroy per-frame shadow resources
     destroyShadowMapImages();
