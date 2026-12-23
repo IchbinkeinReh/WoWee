@@ -440,6 +440,15 @@ public:
     /// pass's layout (PRESENT_SRC_KHR) and framebuffer.
     [[nodiscard]] VkImage frameGenerationCaptureImage() const { return fgCaptureImage_; }
     [[nodiscard]] VkFramebuffer frameGenerationCaptureFramebuffer() const { return fgCaptureFramebuffer_; }
+    /// The frame without the names over heads, for the swap chain to make the
+    /// in-between frames from (its HUD-less colour): the frame copied here
+    /// before the names are drawn into it and the screen effects then drawn
+    /// over it as over the frame. In the overlay pass's layout
+    /// (PRESENT_SRC_KHR) and framebuffer while it is drawn; handed over
+    /// SHADER_READ_ONLY_OPTIMAL with noteFrameGenerationHudlessDrawn.
+    [[nodiscard]] VkImage frameGenerationHudlessImage() const { return fgHudlessImage_; }
+    [[nodiscard]] VkFramebuffer frameGenerationHudlessFramebuffer() const { return fgHudlessFramebuffer_; }
+    void noteFrameGenerationHudlessDrawn() { fgHudlessDrawn_ = true; }
 
     [[nodiscard]] bool isDeviceLost() const { return deviceLost_; }
 
@@ -692,6 +701,11 @@ private:
     VmaAllocation fgCaptureAlloc_ = VK_NULL_HANDLE;
     VkImageView fgCaptureView_ = VK_NULL_HANDLE;
     VkFramebuffer fgCaptureFramebuffer_ = VK_NULL_HANDLE;
+    VkImage fgHudlessImage_ = VK_NULL_HANDLE;
+    VmaAllocation fgHudlessAlloc_ = VK_NULL_HANDLE;
+    VkImageView fgHudlessView_ = VK_NULL_HANDLE;
+    VkFramebuffer fgHudlessFramebuffer_ = VK_NULL_HANDLE;
+    bool fgHudlessDrawn_ = false;
     bool fgUiDrawn_ = false;
     /// AMD's swap chain in place of vk-bootstrap's, the old one gone first.
     bool createFrameGenerationSwapchain(int width, int height);

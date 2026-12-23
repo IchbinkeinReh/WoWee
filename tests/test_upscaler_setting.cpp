@@ -159,3 +159,32 @@ TEST_CASE("the motion pass reads no draw list of models destroyed during the fra
         CHECK(body(wmo, head).find("motionSeenSerial_ = renderSerial_;") != std::string::npos);
     }
 }
+
+TEST_CASE("under frame generation the names are in the frame, its HUD-less copy taken before them", "[framegen]") {
+    ///: the names drawn into the frame as without frame generation,
+    // the screen effects over them; the frame without them kept for the
+    // in-between frames and given the same effects.
+    const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
+    const size_t keep = r.find("hudlessThisFrame = frameGenerationUi && keepFrameWithoutNames();");
+    const size_t names = r.find("worldText_->renderAfterUpscale(", keep);
+    const size_t effects = r.find("recordScreenEffects();", names);
+    const size_t over = r.find("if (hudlessThisFrame) drawEffectsOverFrameWithoutNames();", effects);
+    REQUIRE(keep != std::string::npos);
+    CHECK(keep < names);
+    CHECK(names < effects);
+    CHECK(effects < over);
+    // No longer in the interface's image.
+    CHECK(r.find("names over heads (frame generation's interface)") == std::string::npos);
+    const std::string fg = wowee::test::slurp("src/rendering/renderer_frame_generation.cpp");
+    const size_t body = fg.find("void Renderer::drawEffectsOverFrameWithoutNames()");
+    REQUIRE(body != std::string::npos);
+    for (const char* step : {"screenEffects_->recopy(", "sunShafts_->composite(", "eyeAdaptation_->prepareComposite(",
+                             "noteFrameGenerationHudlessDrawn()"}) {
+        INFO(step);
+        CHECK(fg.find(step, body) != std::string::npos);
+    }
+    const std::string ctx = wowee::test::slurp("src/rendering/vk_context.cpp");
+    CHECK(ctx.find("fgHudlessDrawn_ ? fgHudlessImage_ : VK_NULL_HANDLE") != std::string::npos);
+    const std::string gen = wowee::test::slurp("src/rendering/frame_generation.cpp");
+    CHECK(gen.find("config.HUDLessColor = textureResource(hudless") != std::string::npos);
+}

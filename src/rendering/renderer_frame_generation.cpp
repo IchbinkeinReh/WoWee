@@ -9,6 +9,10 @@
 #include "rendering/vk_context.hpp"
 #include "rendering/vk_pipeline.hpp"
 #include "rendering/vk_shader.hpp"
+#include "rendering/eye_adaptation_pass.hpp"
+#include "rendering/screen_effects.hpp"
+#include "rendering/sun_shafts.hpp"
+#include "rendering/volumetric_light.hpp"
 
 namespace wowee {
 namespace rendering {
@@ -190,6 +194,139 @@ void Renderer::destroyFrameGenerationCapture() {
     if (c.pool) vkDestroyDescriptorPool(device, c.pool, nullptr);
     if (c.setLayout) vkDestroyDescriptorSetLayout(device, c.setLayout, nullptr);
     c = FrameGenerationCapture{};
+}
+
+namespace {
+
+void imageBarrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
+                  VkPipelineStageFlags srcStage, VkAccessFlags srcAccess, VkPipelineStageFlags dstStage,
+                  VkAccessFlags dstAccess) {
+    VkImageMemoryBarrier b{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = srcAccess;
+    b.dstAccessMask = dstAccess;
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+}  // namespace
+
+bool Renderer::keepFrameWithoutNames() {
+    const auto& images = vkCtx->getSwapchainImages();
+    const auto& overlayFbs = vkCtx->getOverlayFramebuffers();
+    const VkImage hudless = vkCtx->frameGenerationHudlessImage();
+    if (hudless == VK_NULL_HANDLE || vkCtx->frameGenerationHudlessFramebuffer() == VK_NULL_HANDLE ||
+        vkCtx->getOverlayRenderPass() == VK_NULL_HANDLE || currentImageIndex >= images.size() ||
+        currentImageIndex >= overlayFbs.size()) {
+        return false;
+    }
+    const VkImage frame = images[currentImageIndex];
+    const VkExtent2D ext = vkCtx->getSwapchainExtent();
+    // Out of the output pass, which leaves the frame in PRESENT_SRC_KHR.
+    vkCmdEndRenderPass(currentCmd);
+    imageBarrier(currentCmd, frame, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    // Its last reader is the frame generation the last frame's present
+    // recorded on this queue.
+    imageBarrier(currentCmd, hudless, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                 VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkImageCopy copy{};
+    copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.dstSubresource = copy.srcSubresource;
+    copy.extent = {ext.width, ext.height, 1};
+    vkCmdCopyImage(currentCmd, frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, hudless,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    imageBarrier(currentCmd, frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    // The overlay pass's layout, as the frame's: the effects take it as such.
+    imageBarrier(currentCmd, hudless, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    vkCtx->gpuMark(currentCmd, "frame without the names kept (frame generation)");
+
+    VkRenderPassBeginInfo rp{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rp.renderPass = vkCtx->getOverlayRenderPass();
+    rp.framebuffer = overlayFbs[currentImageIndex];
+    rp.renderArea.extent = ext;
+    vkCmdBeginRenderPass(currentCmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport vp{};
+    vp.width = static_cast<float>(ext.width);
+    vp.height = static_cast<float>(ext.height);
+    vp.maxDepth = 1.0f;
+    vkCmdSetViewport(currentCmd, 0, 1, &vp);
+    VkRect2D sc{};
+    sc.extent = ext;
+    vkCmdSetScissor(currentCmd, 0, 1, &sc);
+    return true;
+}
+
+void Renderer::drawEffectsOverFrameWithoutNames() {
+    const VkImage hudless = vkCtx->frameGenerationHudlessImage();
+    const VkFramebuffer fb = vkCtx->frameGenerationHudlessFramebuffer();
+    if (hudless == VK_NULL_HANDLE || fb == VK_NULL_HANDLE) return;
+    const uint32_t frame = vkCtx->getCurrentFrame();
+    const VkExtent2D ext = vkCtx->getSwapchainExtent();
+    VkRenderPassBeginInfo rp{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rp.renderPass = vkCtx->getOverlayRenderPass();
+    rp.framebuffer = fb;
+    rp.renderArea.extent = ext;
+    VkViewport vp{};
+    vp.width = static_cast<float>(ext.width);
+    vp.height = static_cast<float>(ext.height);
+    vp.maxDepth = 1.0f;
+    VkRect2D sc{};
+    sc.extent = ext;
+    const auto begin = [&]() {
+        vkCmdBeginRenderPass(currentCmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdSetViewport(currentCmd, 0, 1, &vp);
+        vkCmdSetScissor(currentCmd, 0, 1, &sc);
+    };
+
+    // The same passes over it in the same order as over the frame
+    // (endFrame), from the same inputs; the screen effects and the eye's
+    // exposure redraw from a copy, taken from this image now.
+    const bool screenEffects = screenEffects_ && screenEffects_->recopy(currentCmd, frame, hudless);
+    begin();
+    if (screenEffects) screenEffects_->composite(currentCmd, frame);
+    if (sunShafts_) sunShafts_->composite(currentCmd, frame);
+    if (volumetricLight_ && !volumetricLight_->debugViewDrawn(frame)) volumetricLight_->composite(currentCmd, frame);
+    if (eyeAdaptation_ && eyeAdaptation_->wantsComposite()) {
+        vkCmdEndRenderPass(currentCmd);
+        EyeAdaptationPass::SceneDepth depth;
+        if (postProcessPipeline_ && postProcessPipeline_->getSceneFramebuffer() != VK_NULL_HANDLE) {
+            depth.image = postProcessPipeline_->getSceneDepthImage();
+            depth.multisampled = postProcessPipeline_->sceneDepthIsMsaa();
+            depth.layout = postProcessPipeline_->sceneDepthLayout();
+        } else {
+            depth.image = vkCtx->getDepthCopySourceImage();
+            depth.multisampled = vkCtx->isDepthCopySourceMsaa();
+        }
+        depth.generation = (vkCtx->swapchainGeneration() << 32) ^
+                           (postProcessPipeline_ ? postProcessPipeline_->targetsGeneration() : 0);
+        const bool copied = eyeAdaptation_->prepareComposite(currentCmd, frame, hudless, ext, depth);
+        begin();
+        if (copied) eyeAdaptation_->composite(currentCmd, frame);
+    }
+    if (volumetricLight_ && volumetricLight_->debugViewDrawn(frame)) volumetricLight_->composite(currentCmd, frame);
+    vkCmdEndRenderPass(currentCmd);
+    // For the frame generation this frame's present records.
+    imageBarrier(currentCmd, hudless, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+    vkCtx->noteFrameGenerationHudlessDrawn();
+    vkCtx->gpuMark(currentCmd, "effects over the frame without the names (frame generation)");
 }
 
 }  // namespace rendering

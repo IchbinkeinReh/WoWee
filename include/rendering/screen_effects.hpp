@@ -84,6 +84,13 @@ public:
     /// Redraw the frame with the effects, inside the overlay pass.
     void composite(VkCommandBuffer cmd, uint32_t frame);
 
+    /// After this frame's composite: the frame the next composite redraws
+    /// taken from image instead (PRESENT_SRC, the frame's size), the effect's
+    /// own passes kept - frame generation's frame without the names over
+    /// heads (VkContext::frameGenerationHudlessImage). Outside any render
+    /// pass. Whether there is anything to draw.
+    bool recopy(VkCommandBuffer cmd, uint32_t frame, VkImage image);
+
 private:
     static constexpr uint32_t MAX_FRAMES = 2;
     static constexpr uint32_t kBlurSets = 4;  // box, across, down, frame -> temp

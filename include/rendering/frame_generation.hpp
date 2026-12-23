@@ -110,8 +110,13 @@ public:
     bool prepare(const PrepareInputs& in);
     /// Before the frame's present: generation from it if prepare ran this
     /// frame, and the interface laid over what is shown where ui is given
-    /// (premultiplied, SHADER_READ_ONLY_OPTIMAL). Moves on to the next frame.
-    void configure(VkImage ui, VkFormat uiFormat, VkExtent2D extent);
+    /// (premultiplied, SHADER_READ_ONLY_OPTIMAL). Where hudless is given (the
+    /// frame without the names over heads, SHADER_READ_ONLY_OPTIMAL) the
+    /// in-between frames are made from it, and what the drawn frame has more
+    /// than it - the names - is taken into them from the drawn frame as it
+    /// is, not moved. Both in the swapchain's format. Moves on to the next
+    /// frame.
+    void configure(VkImage ui, VkImage hudless, VkFormat format, VkExtent2D extent);
 
     [[nodiscard]] const std::string& lastError() const { return error_; }
 

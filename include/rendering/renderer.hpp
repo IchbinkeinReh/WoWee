@@ -1796,6 +1796,15 @@ private:
     /// swapchain's, or under frame generation the composed one.
     VkImage frameCaptureSource() const;
     void composeFrameGenerationCapture();
+    /// Under frame generation, in the post-processing's output pass before
+    /// the names over heads: the frame copied to the frame generation's
+    /// HUD-less image, the overlay pass begun again over the frame for the
+    /// names. False (the pass left as it was) where there is no such image.
+    bool keepFrameWithoutNames();
+    /// After the interface: the screen effects, shafts, volumetric light and
+    /// the eye's exposure drawn over the HUD-less image as over the frame,
+    /// and the image handed to the swap chain.
+    void drawEffectsOverFrameWithoutNames();
     void destroyFrameGenerationCapture();
     std::unique_ptr<core::ScreenRecorder> recorder_;
     std::string recordingFailure_;

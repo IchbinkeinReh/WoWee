@@ -2118,7 +2118,9 @@ void Renderer::endFrame() {
     // own, which AMD's swap chain lays over every frame it shows.
     const bool frameGenerationUi = vkCtx->frameGenerationLive() &&
                                    vkCtx->frameGenerationUiFramebuffer() != VK_NULL_HANDLE;
-    bool namesInInterface = false;
+    // Under frame generation, the frame without the names over heads kept
+    // for the in-between frames (VkContext::frameGenerationHudlessImage).
+    bool hudlessThisFrame = false;
     if (postProcessPipeline_ && postProcessPipeline_->motionVectorsActive()) {
         MotionVectorPass& motion = postProcessPipeline_->motionVectors();
         motion.setPerFrameSet(perFrameDescSets[vkCtx->getCurrentFrame()]);
@@ -2141,10 +2143,13 @@ void Renderer::endFrame() {
             // The names over heads, over the upscaler's output at the
             // display's resolution: in its scene they would be drawn small
             // and jittered and smeared by it (WorldTextRenderer). Under
-            // frame generation they are the interface's, drawn into its
-            // image below so the generated frames do not smear them either.
-            namesInInterface = namesAfterUpscale && frameGenerationUi;
-            if (namesAfterUpscale && !frameGenerationUi && worldText_ && camera && !volumetricLightDebugViewShown()) {
+            // frame generation the same, into the frame, the screen effects
+            // then drawn over them as without it; the frame as
+            // it stands before them is kept, and the in-between frames are
+            // made from that with the effects drawn over it too, the names
+            // taken into them from the drawn frame unmoved.
+            if (namesAfterUpscale && worldText_ && camera && !volumetricLightDebugViewShown()) {
+                hudlessThisFrame = frameGenerationUi && keepFrameWithoutNames();
                 worldText_->renderAfterUpscale(currentCmd, perFrameDescSets[vkCtx->getCurrentFrame()],
                                                postProcessPipeline_->upscalerSceneDepthView(),
                                                postProcessPipeline_->upscalerRenderExtent(),
@@ -2271,13 +2276,6 @@ void Renderer::endFrame() {
             vkCmdBeginRenderPass(currentCmd, &uiRp, VK_SUBPASS_CONTENTS_INLINE);
             vkCmdSetViewport(currentCmd, 0, 1, &vp);
             vkCmdSetScissor(currentCmd, 0, 1, &sc);
-            if (namesInInterface && worldText_ && camera && !volumetricLightDebugViewShown()) {
-                worldText_->renderAfterUpscale(currentCmd, perFrameDescSets[vkCtx->getCurrentFrame()],
-                                               postProcessPipeline_->upscalerSceneDepthView(),
-                                               postProcessPipeline_->upscalerRenderExtent(), ext,
-                                               camera->getUnjitteredProjectionMatrix());
-                vkCtx->gpuMark(currentCmd, "names over heads (frame generation's interface)");
-            }
         }
 
         if (minimapDrawsInOverlay_ && !minimapQueuedInInterface_) renderMinimapOverlay(currentCmd);
@@ -2300,6 +2298,7 @@ void Renderer::endFrame() {
             vkCtx->noteFrameGenerationUiDrawn();
         }
         if (vkCtx) vkCtx->gpuMark(currentCmd, "interface (ImGui)");
+        if (hudlessThisFrame) drawEffectsOverFrameWithoutNames();
     } else {
         LOG_ERROR("Overlay render pass missing - UI not drawn this frame");
     }

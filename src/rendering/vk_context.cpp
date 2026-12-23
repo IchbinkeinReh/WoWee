@@ -2014,6 +2014,7 @@ bool VkContext::createFrameGenerationSwapchain(int width, int height) {
     presentsOffNativeTransform_ = false;
     frameGenerationError_.clear();
     fgUiDrawn_ = false;
+    fgHudlessDrawn_ = false;
     LOG_INFO("Vulkan swapchain created by FSR 3 frame generation: ", extent.width, "x", extent.height, " (",
              swapchainImages.size(), " images, ",
              presentMode == VK_PRESENT_MODE_FIFO_KHR ? "vsync on" : "vsync off", ")");
@@ -2050,7 +2051,10 @@ bool VkContext::createFrameGenerationTargets() {
                    fgUiImage_, fgUiAlloc_, fgUiView_) ||
         !makeImage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                        VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                   fgCaptureImage_, fgCaptureAlloc_, fgCaptureView_)) {
+                   fgCaptureImage_, fgCaptureAlloc_, fgCaptureView_) ||
+        !makeImage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                   fgHudlessImage_, fgHudlessAlloc_, fgHudlessView_)) {
         LOG_ERROR("FSR 3 frame generation: the interface's images could not be made");
         destroyFrameGenerationTargets();
         return false;
@@ -2118,7 +2122,13 @@ bool VkContext::createFrameGenerationTargets() {
         destroyFrameGenerationTargets();
         return false;
     }
+    fb.pAttachments = &fgHudlessView_;
+    if (vkCreateFramebuffer(device, &fb, nullptr, &fgHudlessFramebuffer_) != VK_SUCCESS) {
+        destroyFrameGenerationTargets();
+        return false;
+    }
     fgUiDrawn_ = false;
+    fgHudlessDrawn_ = false;
     return true;
 }
 
@@ -2169,7 +2179,7 @@ void VkContext::frameGenerationUiBarrier(VkCommandBuffer cmd, bool beforeDrawing
 
 void VkContext::destroyFrameGenerationTargets() {
     if (device == VK_NULL_HANDLE) return;
-    for (VkFramebuffer* fb : {&fgUiFramebuffer_, &fgCaptureFramebuffer_}) {
+    for (VkFramebuffer* fb : {&fgUiFramebuffer_, &fgCaptureFramebuffer_, &fgHudlessFramebuffer_}) {
         if (*fb) vkDestroyFramebuffer(device, *fb, nullptr);
         *fb = VK_NULL_HANDLE;
     }
@@ -2177,15 +2187,17 @@ void VkContext::destroyFrameGenerationTargets() {
         if (*pass) vkDestroyRenderPass(device, *pass, nullptr);
         *pass = VK_NULL_HANDLE;
     }
-    for (VkImageView* view : {&fgUiView_, &fgCaptureView_}) {
+    for (VkImageView* view : {&fgUiView_, &fgCaptureView_, &fgHudlessView_}) {
         if (*view) vkDestroyImageView(device, *view, nullptr);
         *view = VK_NULL_HANDLE;
     }
     if (fgUiImage_) vmaDestroyImage(allocator, fgUiImage_, fgUiAlloc_);
     if (fgCaptureImage_) vmaDestroyImage(allocator, fgCaptureImage_, fgCaptureAlloc_);
-    fgUiImage_ = fgCaptureImage_ = VK_NULL_HANDLE;
-    fgUiAlloc_ = fgCaptureAlloc_ = VK_NULL_HANDLE;
+    if (fgHudlessImage_) vmaDestroyImage(allocator, fgHudlessImage_, fgHudlessAlloc_);
+    fgUiImage_ = fgCaptureImage_ = fgHudlessImage_ = VK_NULL_HANDLE;
+    fgUiAlloc_ = fgCaptureAlloc_ = fgHudlessAlloc_ = VK_NULL_HANDLE;
     fgUiDrawn_ = false;
+    fgHudlessDrawn_ = false;
 }
 
 bool VkContext::createCommandPools() {
@@ -4500,9 +4512,12 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
         if (frameGeneration_.live()) {
             {
                 WOWEE_PROFILE_SCOPE("frame generation: configure", Cpu);
-                frameGeneration_.configure(fgUiDrawn_ ? fgUiImage_ : VK_NULL_HANDLE, swapchainFormat, swapchainExtent);
+                frameGeneration_.configure(fgUiDrawn_ ? fgUiImage_ : VK_NULL_HANDLE,
+                                           fgHudlessDrawn_ ? fgHudlessImage_ : VK_NULL_HANDLE, swapchainFormat,
+                                           swapchainExtent);
             }
             fgUiDrawn_ = false;
+            fgHudlessDrawn_ = false;
             WOWEE_PROFILE_SCOPE("frame generation: present (AMD's swap chain)", Cpu);
             result = frameGeneration_.present(graphicsQueue, &presentInfo);
             core::FrameProfiler::get().setShownFrames(frameGeneration_.shownFrames());

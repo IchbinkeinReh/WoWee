@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <mutex>
 
 #if WOWEE_HAS_FSR3_FRAMEGEN
@@ -319,7 +320,7 @@ bool FrameGeneration::prepare(const PrepareInputs& in) {
     return true;
 }
 
-void FrameGeneration::configure(VkImage ui, VkFormat uiFormat, VkExtent2D extent) {
+void FrameGeneration::configure(VkImage ui, VkImage hudless, VkFormat uiFormat, VkExtent2D extent) {
     if (!live()) return;
     ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceVK uiDesc{};
     uiDesc.header.type = FFX_API_CONFIGURE_DESC_TYPE_FGSWAPCHAIN_REGISTERUIRESOURCE_VK;
@@ -342,10 +343,20 @@ void FrameGeneration::configure(VkImage ui, VkFormat uiFormat, VkExtent2D extent
     config.frameGenerationEnabled = impl_->preparedFrameId == impl_->frameId;
     config.allowAsyncWorkloads = false;
     config.flags = 0;
-    config.onlyPresentGenerated = false;
+    // WOWEE_FG_ONLY_GENERATED: only the in-between frames shown, so that what
+    // they look like can be seen and captured from the screen.
+    static const bool onlyGenerated = std::getenv("WOWEE_FG_ONLY_GENERATED") != nullptr;
+    config.onlyPresentGenerated = onlyGenerated;
     config.generationRect = {0, 0, static_cast<int32_t>(impl_->extent.width),
                              static_cast<int32_t>(impl_->extent.height)};
     config.frameID = impl_->frameId;
+    // Read on the game queue by the generation this frame's present records
+    // (allowAsyncWorkloads off), before the next frame's commands.
+    if (hudless != VK_NULL_HANDLE) {
+        config.HUDLessColor = textureResource(hudless, uiFormat, extent.width, extent.height,
+                                              FFX_API_RESOURCE_USAGE_READ_ONLY,
+                                              FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+    }
     const ffxReturnCode_t rc = ffxConfigure(&impl_->generationContext, &config.header);
     if (rc != FFX_API_RETURN_OK) {
         static bool logged = false;
@@ -386,7 +397,7 @@ VkResult FrameGeneration::present(VkQueue, const VkPresentInfoKHR*) { return VK_
 uint64_t FrameGeneration::shownFrames() const { return 0; }
 uint64_t FrameGeneration::generatedFrames() const { return 0; }
 bool FrameGeneration::prepare(const PrepareInputs&) { return false; }
-void FrameGeneration::configure(VkImage, VkFormat, VkExtent2D) {}
+void FrameGeneration::configure(VkImage, VkImage, VkFormat, VkExtent2D) {}
 
 #endif
 
