@@ -73,13 +73,17 @@ void CharacterRenderer::recordMotion(const MotionDrawContext& ctx) {
     const float renderRadiusSq = drawRadiusSq();
 
     struct Draw {
-        uint32_t id;
+        MotionTrack* track;
         CharacterInstance* inst;
         glm::mat4 model;
         glm::mat4 prevModel;
         bool prevBonesTracked;
     };
     std::vector<Draw> draws;
+    // The tracks whose bones differ from this frame's pose, and so take it
+    // once the entries have read them. Map entries stay put while others are
+    // added, so the pointers hold.
+    std::vector<std::pair<MotionTrack*, const CharacterInstance*>> bonesDue;
     uint32_t matrices = 0;
     for (auto& [id, instance] : instances) {
         // What the opaque pass drew this frame: a candidate, not see-through,
@@ -96,11 +100,12 @@ void CharacterRenderer::recordMotion(const MotionDrawContext& ctx) {
         const bool sameBones = track.bones.size() == static_cast<size_t>(numBones) &&
                                std::memcmp(track.bones.data(), instance.boneMatrices.data(), bytes) == 0;
         if (known && (track.model != model || !sameBones)) {
-            draws.push_back({id, &instance, model, track.model, track.bones.size() == static_cast<size_t>(numBones)});
+            draws.push_back({&track, &instance, model, track.model, track.bones.size() == static_cast<size_t>(numBones)});
             matrices += kEntryMatrices + static_cast<uint32_t>(numBones);
         }
         track.frame = frame;
         track.model = model;
+        if (!sameBones) bonesDue.emplace_back(&track, &instance);
     }
 
     glm::mat4* data = matrices ? motionRing_.reserve(ctx.frameSlot, matrices) : nullptr;
@@ -116,7 +121,7 @@ void CharacterRenderer::recordMotion(const MotionDrawContext& ctx) {
         if (!data) break;
         CharacterInstance& instance = *d.inst;
         const int numBones = std::min(static_cast<int>(instance.boneMatrices.size()), MAX_BONES);
-        const MotionTrack& track = motionTracks_[d.id];
+        const MotionTrack& track = *d.track;
         const int32_t entry = static_cast<int32_t>(cursor);
         data[cursor + 0] = motion_history::cameraRelative(d.model, ctx.cameraPos);
         data[cursor + 1] = motion_history::cameraRelative(d.prevModel, ctx.cameraPos);
@@ -164,11 +169,10 @@ void CharacterRenderer::recordMotion(const MotionDrawContext& ctx) {
     }
 
     // This frame's poses into the tracks, for the next frame.
-    for (auto& [id, instance] : instances) {
-        auto it = motionTracks_.find(id);
-        if (it == motionTracks_.end() || it->second.frame != frame) continue;
-        const int numBones = std::min(static_cast<int>(instance.boneMatrices.size()), MAX_BONES);
-        it->second.bones.assign(instance.boneMatrices.begin(), instance.boneMatrices.begin() + numBones);
+    // Those whose pose did not change already hold it.
+    for (auto& [track, instance] : bonesDue) {
+        const int numBones = std::min(static_cast<int>(instance->boneMatrices.size()), MAX_BONES);
+        track->bones.assign(instance->boneMatrices.begin(), instance->boneMatrices.begin() + numBones);
     }
     if ((frame & 255u) == 0) {
         for (auto it = motionTracks_.begin(); it != motionTracks_.end();) {

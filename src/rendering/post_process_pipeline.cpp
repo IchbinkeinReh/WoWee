@@ -10,6 +10,7 @@
 #include "rendering/amd_fsr3_runtime.hpp"
 #include "core/logger.hpp"
 #include "core/profiler.hpp"
+#include "core/frame_profiler.hpp"
 #include <cstdlib>
 #include <algorithm>
 #include <glm/gtc/matrix_inverse.hpp>
@@ -254,6 +255,7 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
                 VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
         sceneDepthLayout_ = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
         if (motion_.ready() && camera_) {
+            WOWEE_PROFILE_SCOPE("motion vectors: record", Cpu);
             motion_.record(currentCmd_, *camera_, frameNumber_);
             vkCtx_->gpuMark(currentCmd_, "motion vectors");
         }
@@ -292,6 +294,7 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
             in.depthFormat = fsr2ReadDepth().format;
             in.motion = &motion_.motion();
             in.reactive = &motion_.reactive();
+            WOWEE_PROFILE_SCOPE("XeSS: record", Cpu);
             xess_.record(currentCmd_, in, xessJitter_, motion_.historyCut() || fsr2_.needsHistoryReset);
             fsr2_.needsHistoryReset = false;
             vkCtx_->gpuMark(currentCmd_, "XeSS upscale (compute)");

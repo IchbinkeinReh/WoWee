@@ -1186,10 +1186,22 @@ bool Renderer::initialize(core::Window* win) {
     // buildings, the doodads, the units, then the liquids' and particles'
     // share of the reactive mask. Called only while the upscaler is on.
     postProcessPipeline_->motionVectors().setRecorder([this](const MotionDrawContext& ctx) {
-        if (wmoRenderer) wmoRenderer->recordMotion(ctx);
-        if (m2Renderer) m2Renderer->recordMotion(ctx);
-        if (characterRenderer) characterRenderer->recordMotion(ctx);
-        if (waterRenderer) waterRenderer->recordReactive(ctx);
+        if (wmoRenderer) {
+            WOWEE_PROFILE_SCOPE("motion vectors: buildings", Cpu);
+            wmoRenderer->recordMotion(ctx);
+        }
+        if (m2Renderer) {
+            WOWEE_PROFILE_SCOPE("motion vectors: doodads", Cpu);
+            m2Renderer->recordMotion(ctx);
+        }
+        if (characterRenderer) {
+            WOWEE_PROFILE_SCOPE("motion vectors: units", Cpu);
+            characterRenderer->recordMotion(ctx);
+        }
+        if (waterRenderer) {
+            WOWEE_PROFILE_SCOPE("motion vectors: liquids", Cpu);
+            waterRenderer->recordReactive(ctx);
+        }
     });
 
     // Not fatal: without them the picture is only missing its glow.

@@ -553,6 +553,16 @@ struct M2Instance {
     // index (0 = never uploaded; valid slots start at 1). Lets prepareRender
     // skip the memcpy when the bones are unchanged and still at the same slot.
     uint32_t megaBoneUploadedSlot[2] = {0, 0};
+    /// What the motion pass (m2_renderer_motion.cpp) last drew this instance
+    /// with: the frame (0 for never), its transform, and its bones as of the
+    /// bone step they were made in. Kept here, not in a map by id, so the
+    /// thousands of doodads a frame shows are not looked up twice each.
+    struct MotionTrack {
+        glm::mat4 model{1.0f};
+        uint64_t frame = 0;
+        uint32_t bonesStep = 0;
+        std::vector<glm::mat4> bones;
+    } motion;
 
     // Mega bone SSBO offset - base bone index for this instance (set per-frame in prepareRender)
     uint32_t megaBoneOffset = 0;
@@ -2105,22 +2115,18 @@ private:
     /// The sequence a model plays of itself put on an instance, at a place of its own in it.
     void seedIdleSequence(const M2ModelGPU& model, M2Instance& instance);
 
-    // The motion pass (m2_renderer_motion.cpp).
-    /// What the previous frame drew an instance with, by instance id: its
-    /// transform, and its bones as of the bone step they were made in.
-    struct MotionTrack {
-        glm::mat4 model{1.0f};
-        uint64_t frame = 0;
-        uint32_t bonesStep = 0;
-        std::vector<glm::mat4> bones;
-    };
-    std::unordered_map<uint32_t, MotionTrack> motionTracks_;
+    // The motion pass (m2_renderer_motion.cpp); each instance's track is its
+    // own (M2Instance::motion).
     struct MotionDraw {
         uint32_t index = 0;
         glm::mat4 prevModel{1.0f};
         bool prevBonesTracked = false;
     };
     std::vector<MotionDraw> motionDraws_;
+    std::vector<int32_t> motionEntries_;
+    /// The instances whose tracks take this frame's bones once the entries
+    /// have read the previous ones.
+    std::vector<uint32_t> motionBonesDue_;
     MotionUploadRing motionRing_;
     MotionObjectPipeline motionObject_;
     VkPipeline particleReactivePipeline_ = VK_NULL_HANDLE;

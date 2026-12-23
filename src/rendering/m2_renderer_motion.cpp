@@ -32,15 +32,18 @@ glm::mat4 metaOf(int32_t boneBase, int32_t prevBones, int32_t boneCount, int32_t
 }  // namespace
 
 void M2Renderer::forgetMotion() {
-    motionTracks_.clear();
+    for (M2Instance& inst : instances) inst.motion = {};
     motionDraws_.clear();
     motionDraws_.shrink_to_fit();
+    motionBonesDue_.clear();
+    motionBonesDue_.shrink_to_fit();
     motionRing_.releaseBuffers();
 }
 
 void M2Renderer::releaseMotion() {
-    motionTracks_.clear();
+    for (M2Instance& inst : instances) inst.motion = {};
     motionDraws_.clear();
+    motionBonesDue_.clear();
     if (!vkCtx_) return;
     VkDevice device = vkCtx_->getDevice();
     motionObject_.release(device);
@@ -98,7 +101,9 @@ void M2Renderer::recordMotion(const MotionDrawContext& ctx) {
     const uint32_t slot = ctx.frameSlot;
 
     // What moved since the previous frame, among what this frame drew opaque.
+    // Most did not: for those this is a compare and the transform kept.
     motionDraws_.clear();
+    motionBonesDue_.clear();
     uint32_t matrices = 0;
     for (const auto& e : sortedVisible_) {
         if (e.index >= instances.size()) continue;
@@ -110,12 +115,12 @@ void M2Renderer::recordMotion(const MotionDrawContext& ctx) {
         const glm::mat4 drawn = inst.drawMatrix();
         const bool skinned = model.hasAnimation && !model.disableAnimation && !inst.boneMatrices.empty() &&
                              inst.megaBoneOffset != 0 && megaBoneSet_[slot] != VK_NULL_HANDLE;
-        auto [it, fresh] = motionTracks_.try_emplace(inst.id);
-        MotionTrack& track = it->second;
+        M2Instance::MotionTrack& track = inst.motion;
+        const bool fresh = track.frame == 0;
         const bool known = !fresh && !ctx.historyCut && track.frame + 1 == frame;
-        const bool posed = skinned && (fresh || track.bonesStep != inst.posedStep ||
-                                       track.bones.size() != inst.boneMatrices.size());
-        if (known && (track.model != drawn || posed)) {
+        const bool bonesStale = track.bonesStep != inst.posedStep || track.bones.size() != inst.boneMatrices.size();
+        const bool posed = skinned && (fresh || bonesStale);
+        if (known && (posed || track.model != drawn)) {
             MotionDraw d;
             d.index = e.index;
             d.prevModel = track.model;
@@ -127,20 +132,21 @@ void M2Renderer::recordMotion(const MotionDrawContext& ctx) {
         // they are replaced, below, once the entries are written.
         track.frame = frame;
         track.model = drawn;
+        if (!inst.boneMatrices.empty() && bonesStale) motionBonesDue_.push_back(e.index);
     }
 
     // The entries, then this frame's transform and bones into the tracks.
     glm::mat4* data = matrices ? motionRing_.reserve(slot, matrices) : nullptr;
     uint32_t cursor = 0;
-    std::vector<int32_t> entries;
-    entries.reserve(motionDraws_.size());
+    std::vector<int32_t>& entries = motionEntries_;
+    entries.clear();
     for (const MotionDraw& d : motionDraws_) {
         M2Instance& inst = instances[d.index];
         const M2ModelGPU& model = *inst.cachedModel;
         const bool skinned = model.hasAnimation && !model.disableAnimation && !inst.boneMatrices.empty() &&
                              inst.megaBoneOffset != 0 && megaBoneSet_[slot] != VK_NULL_HANDLE;
         const uint32_t boneCount = skinned ? static_cast<uint32_t>(inst.boneMatrices.size()) : 0u;
-        MotionTrack& track = motionTracks_[inst.id];
+        const M2Instance::MotionTrack& track = inst.motion;
         if (data) {
             const int32_t entry = static_cast<int32_t>(cursor);
             data[cursor + 0] = motion_history::cameraRelative(inst.drawMatrix(), ctx.cameraPos);
@@ -158,22 +164,21 @@ void M2Renderer::recordMotion(const MotionDrawContext& ctx) {
         }
     }
     // The tracks of everything posed anew this frame take its bones now.
-    for (const auto& e : sortedVisible_) {
-        if (e.index >= instances.size()) continue;
-        M2Instance& inst = instances[e.index];
-        auto it = motionTracks_.find(inst.id);
-        if (it == motionTracks_.end() || it->second.frame != frame) continue;
-        MotionTrack& track = it->second;
-        if (!inst.boneMatrices.empty() &&
-            (track.bonesStep != inst.posedStep || track.bones.size() != inst.boneMatrices.size())) {
+    for (const uint32_t index : motionBonesDue_) {
+        M2Instance& inst = instances[index];
+        M2Instance::MotionTrack& track = inst.motion;
+        if (track.bonesStep != inst.posedStep || track.bones.size() != inst.boneMatrices.size()) {
             track.bones = inst.boneMatrices;
             track.bonesStep = inst.posedStep;
         }
     }
-    // Instances not seen for a while are forgotten.
+    // The bones of instances not seen for a while are given back.
     if ((frame & 255u) == 0) {
-        for (auto it = motionTracks_.begin(); it != motionTracks_.end();) {
-            it = (it->second.frame + 256 < frame) ? motionTracks_.erase(it) : std::next(it);
+        for (M2Instance& inst : instances) {
+            if (inst.motion.frame + 256 < frame && !inst.motion.bones.empty()) {
+                inst.motion.bones = {};
+                inst.motion.bonesStep = 0;
+            }
         }
     }
 
