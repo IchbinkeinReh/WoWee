@@ -791,7 +791,7 @@ TEST_CASE("volumetric light: the most important lamps that reach the view", "[vo
 }
 
 TEST_CASE("volumetric light: the march ranks the lamps by how their glow shows", "[volumetric_light]") {
-    // T703: a list ranked for the trace put wide room glows far off first,
+    // A list ranked for the trace put wide room glows far off first,
     // and a lit lamp post ten yards away fell past the march's count.
     struct Lit {
         glm::vec3 position;
@@ -821,7 +821,7 @@ TEST_CASE("volumetric light: the march ranks the lamps by how their glow shows",
     CHECK(r.find("pickLights(glowing, in.cameraPos, kLampRange, budget.maxLights, strengthOf)") != std::string::npos);
 }
 
-TEST_CASE("volumetric light: the lamps' summed glow is held softly under a ceiling (T704)", "[volumetric_light]") {
+TEST_CASE("volumetric light: the lamps' summed glow is held softly under a ceiling", "[volumetric_light]") {
     const float scatter = 0.0423f;  // Ultra Super, 1000 %, Dalaran at night
     // One lamp seen through its middle: glowFalloff across its reach.
     float one = 0.0f;
@@ -1007,7 +1007,7 @@ TEST_CASE("volumetric light: 100 % leaves each term as it is, others scale it", 
     CHECK(r.find("tunedScatter(scatter.lamp, lightingTune_.volumetricLights)") != std::string::npos);
 }
 
-// "VL lamp rays" (T700, user decision 2026-12-17): the rays per lamp as a
+// "VL lamp rays" (user decision 2026-12-17): the rays per lamp as a
 // row of its own, 1 by default and in every preset, 4 the picture High drew
 // before it.
 TEST_CASE("volumetric light: the lamp rays row", "[volumetric_light][settings]") {

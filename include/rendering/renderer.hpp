@@ -235,7 +235,7 @@ public:
     /// Waits like the renderers' getters below: the doodad worker reads the
     /// camera, and the controller is what moves it.
     CameraController* getCameraController() { syncWorldRecording(); return cameraController.get(); }
-    /// The camera controller without waiting for the world's workers (T708):
+    /// The camera controller without waiting for the world's workers:
     /// neither the doodad worker nor the shadow worker reads the controller -
     /// they take the Camera and the renderers - and its state is written
     /// only on the main thread (CameraController::update and the setters).

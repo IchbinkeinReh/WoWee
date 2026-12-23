@@ -76,8 +76,8 @@ inline float lampNegligible(unsigned lamps) {
     return kLampNegligibleTotal / static_cast<float>(std::max(lamps, 1u));
 }
 
-/// The lamps' glow on one texel, summed, held softly under a ceiling (T704,
-/// user decision 2026-12-22): s -> cap s / (cap + s) by its brightest
+/// The lamps' glow on one texel, summed, held softly under a ceiling
+/// (user decision 2026-12-22): s -> cap s / (cap + s) by its brightest
 /// channel, the hue kept. The ceiling is in units of the lamp scatter (so
 /// the "VL Lichter" slider scales it with the glow): one lamp's glow seen
 /// through its middle gathers about 8.9 of them (glowFalloff across its
@@ -552,7 +552,7 @@ inline float glowInView(float strength, float distance, float end) {
 }
 
 /// The lamps the march takes out of a longer list ranked for the trace
-/// (T703): the trace's own order put rooms' wide glows 40 to 70 yards off
+/// The trace's own order put rooms' wide glows 40 to 70 yards off
 /// first, and Dalaran's lamp posts ten yards from the eye - lit, their glass
 /// shining - fell past the march's 32 and had no glow in the air. Here every
 /// lamp that reaches the view is ranked by glowInView, `strengthOf(light)`

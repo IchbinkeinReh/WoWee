@@ -431,7 +431,7 @@ TEST_CASE("a lamp without a light of its own is lit at its glass, at night", "[r
     CHECK(small.attenuationEnd == Catch::Approx(3.0f * kWorldReachScale));
 }
 
-TEST_CASE("A lamp's light is sized to what of it glows: a candle is no street lamp (T704)", "[rt_point_lights]") {
+TEST_CASE("A lamp's light is sized to what of it glows: a candle is no street lamp", "[rt_point_lights]") {
     const glm::mat4 model(1.0f);
     const PointLight street = lampLight(glm::vec3(0.0f), model);
     // A street lamp's glass (Stormwind's, a yard), lanterns' (0.72 yd, a

@@ -2240,7 +2240,7 @@ void Renderer::endFrame() {
         // After the water's capture of the finished frame, or the traced
         // water mirrors the map as a disc in the pond. Under the whole
         // interface only where no Minimap frame put it in its own place in
-        // the interface's order (drawMinimapInInterface, T603).
+        // the interface's order (drawMinimapInInterface).
         if (frameGenerationUi) {
             // The frame is complete; the interface from here on is drawn
             // into its own image, cleared to nothing.
@@ -5699,7 +5699,7 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
 }
 
 // Where in the frame the main thread waits for the doodad or the shadow
-// worker: a scope per stage the wait falls in (T708). Only a wait that
+// worker: a scope per stage the wait falls in. Only a wait that
 // happens is timed.
 namespace {
 const char* worldWaitLabel(const char* stage) {

@@ -3489,7 +3489,7 @@ void M2Renderer::collectRtLightsOf(const M2Instance& inst, const M2ModelGPU& mod
         rt_lights::PointLight l = rt_lights::lampLight(
             model.lampLocal, rtSteadyCarried(model, inst, model.lampBone));
         // As strong and as far as what is seen glowing is wide: a candle
-        // less than a street lamp (T704).
+        // less than a street lamp.
         rt_lights::sizeLampToSource(l, model.lampSourceSize * glm::length(glm::vec3(inst.modelMatrix[0])));
         // A lamp with particles - a brazier's flames, a candle's - gives
         // its light among them (rt_lights::particleCloudOffset), its

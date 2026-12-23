@@ -766,7 +766,7 @@ inline PointLight lampLight(const glm::vec3& local, const glm::mat4& modelMatrix
     return out;
 }
 
-/// A lamp's light sized to what of it is seen glowing (T704, user decision
+/// A lamp's light sized to what of it is seen glowing (user decision
 /// 2026-12-22): a candle is no street lamp. `size` is the visible source's
 /// width in yards in the world - its glowing batches' extent, or with none
 /// its flames' particles across where they are emitted - and a lamp at least

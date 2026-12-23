@@ -89,7 +89,7 @@ void M2Renderer::renderClientRibbons(VkCommandBuffer cmd, VkDescriptorSet perFra
     // Only the instances whose model has ribbons, in the order of the
     // instances as before (the list follows swaps in any order): the walk
     // over every instance of a city, each a large record, was a millisecond
-    // and a half of the M2 worker for the few dozen that have any (T701).
+    // and a half of the M2 worker for the few dozen that have any.
     ribbonDrawOrder_.assign(ribbonInstanceIndices_.begin(), ribbonInstanceIndices_.end());
     std::sort(ribbonDrawOrder_.begin(), ribbonDrawOrder_.end());
     for (size_t idx : ribbonDrawOrder_) {

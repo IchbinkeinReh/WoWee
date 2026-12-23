@@ -696,7 +696,7 @@ void M2Renderer::prepareM2Particles() {
         // The emitter's world matrix is the same for all its particles: made
         // once per emitter and instance (the same product, so the same
         // positions), not once per particle - two thirds of a city's
-        // particles are model-space ones (T701).
+        // particles are model-space ones.
         particleEmitterWorld_.resize(gpu.particleEmitters.size() + 1);
         particleEmitterWorldMade_.assign(gpu.particleEmitters.size() + 1, 0);
         const auto particleWorld = [this, &inst, &gpu](const M2Particle& q) -> glm::vec3 {

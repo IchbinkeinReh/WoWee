@@ -1,4 +1,4 @@
-// The main thread's world update with less work each frame (T702): the
+// The main thread's world update with less work each frame: the
 // events a unit's model hands on found once per model, the loop sounds read
 // from tables loaded once per pass, and the lights folded per source counted
 // only when asked. Source checks, as the renderers need a device to run.

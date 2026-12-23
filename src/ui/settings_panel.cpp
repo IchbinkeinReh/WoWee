@@ -1229,7 +1229,7 @@ void SettingsPanel::applyGraphicsPreset(GraphicsPreset preset) {
             for (const auto& e : kUltraDebugValues) setSettingValue(e.key, settingNumberText(e.value));
             for (const auto& e : kUltraCameraValues) setSettingValue(e.key, settingNumberText(e.value));
         }
-        // And what every preset sets, the Debug rows among it (T706).
+        // And what every preset sets, the Debug rows among it.
         for (const auto& e : kAllPresetValues) setSettingValue(e.key, settingNumberText(e.value));
     }
 

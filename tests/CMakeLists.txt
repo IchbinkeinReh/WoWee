@@ -1994,7 +1994,7 @@ register_test_target(test_volumetric_light)
 
 # -- test_m2_worker_lists --
 # The M2 worker's per-frame walks: the ribbons from the list of instances that
-# have any, the particles outside the view left out (T701).
+# have any, the particles outside the view left out.
 add_executable(test_m2_worker_lists
     test_m2_worker_lists.cpp
     ${TEST_COMMON_SOURCES})
@@ -2007,7 +2007,7 @@ register_test_target(test_m2_worker_lists)
 # -- test_main_thread_update --
 # The main thread's world update with less work each frame: events from a
 # list per model, loop sounds from tables loaded once, twins placed only
-# where they moved, folded lights counted when asked (T702).
+# where they moved, folded lights counted when asked.
 add_executable(test_main_thread_update
     test_main_thread_update.cpp
     ${TEST_COMMON_SOURCES})

@@ -314,7 +314,7 @@ TEST_CASE("no row inherits a heading from a conditional one", "[settings][schema
     }
 
     // None at all is fine where the schema has no preprocessor conditional
-    // (frame generation's row, the last, is in every build since T709b);
+    // (frame generation's row, the last, is in every build);
     // a conditional the parse did not see is not.
     if (!sawConditional) {
         const std::string src = wowee::test::slurp("src/ui/settings_schema.cpp");

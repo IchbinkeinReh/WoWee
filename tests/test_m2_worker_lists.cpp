@@ -1,4 +1,4 @@
-// The M2 worker's per-frame walks (T701): the ribbons drawn from the list of
+// The M2 worker's per-frame walks: the ribbons drawn from the list of
 // the instances that have any rather than from every instance of a city, and
 // the particles left out where the view cannot show them. Source checks, as
 // M2Renderer needs a device to run.

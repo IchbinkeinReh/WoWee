@@ -492,7 +492,7 @@ json rtLightsOf(ToolContext& context, const json& args) {
         vl["glowing"] = vd.glowing;
         // Of the glowing lamps that reach the view: how many glow how much
         // seen through their middle, unshadowed, and how many of those the
-        // march took (T707: whether 256 would be enough).
+        // march took (whether 256 would be enough).
         if (vd.offers) {
             json bands = json::array();
             for (float at : {0.001f, 0.004f, 0.016f, 0.064f}) {

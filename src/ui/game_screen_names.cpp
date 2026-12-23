@@ -539,7 +539,7 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
         // the camera most of all - are not looked at further. The target is
         // always looked at. The least reach any model gives, meeting the
         // view, settles it without asking the model's height: its own is no
-        // smaller (T708).
+        // smaller.
         if (guid != targetGuid) {
             const glm::vec3 drawnAt = unitPosition(place);
             if (!viewFrustum.intersectsSphere(drawnAt, un::nameCullReach(0.0f))) {

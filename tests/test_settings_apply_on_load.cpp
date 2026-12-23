@@ -485,10 +485,10 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
     user.erase("dbgtimeoverride");
     user.erase("dbgtime");
     // A row newer than the file: the volumetric light's rays per lamp, 1 in
-    // every preset (T700, user decision 2026-12-17). The file's High drew 4.
+    // every preset (user decision 2026-12-17). The file's High drew 4.
     REQUIRE(user.count("vllamprays") == 0);
     user["vllamprays"] = 1.0f;
-    // Three every preset sets (T706, user decision 2026-12-22): the model
+    // Three every preset sets (user decision 2026-12-22): the model
     // lights' flicker at 10 %, the volumetric light over 5 frames, no
     // upscaling - where the file has 50, 60 and FSR 1.
     REQUIRE(user.count("dbgmodelflicker") == 1);
@@ -1252,7 +1252,7 @@ TEST_CASE("the video options in Config.wtf are not taken over", "[settings]") {
 }
 
 TEST_CASE("every preset sets the model light flicker, the VL smoothing and upscaling off", "[settings]") {
-    // T706 (user decision 2026-12-22): Low to Ultra Mega, and so the first
+    // User decision 2026-12-22: Low to Ultra Mega, and so the first
     // start at Ultra Super.
     using namespace wowee::ui;
     for (int stored = 1; stored <= kPresetUltraMega; ++stored) {

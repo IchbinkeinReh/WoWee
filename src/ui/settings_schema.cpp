@@ -220,7 +220,7 @@ constexpr SettingDesc kSchema[] = {
      "How pronounced those surface bumps look. 1 is as the textures\n"
      "were made; higher exaggerates them.", "", 0.3f, "normalmapping"},
     // The textures under Surfaces rather than a heading of their own: with
-    // "VL lamp rays" (T700) the Atmosphere rows ran 25 pixels past the foot
+    // "VL lamp rays" the Atmosphere rows ran 25 pixels past the foot
     // of this page's second column in the interface options, and one
     // heading fewer is what they need.
     {"texturefiltering", "Texture filtering", SettingKind::Enum, 0, 4, 1, "Detail", "",

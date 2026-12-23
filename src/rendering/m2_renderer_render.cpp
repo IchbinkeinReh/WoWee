@@ -1314,7 +1314,7 @@ void M2Renderer::renderOpaque(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, 
                 continue;
             // A doodad by its size class, the rest as instanceMaxDistSq says -
             // asked only of what is inside the view distance at all, the
-            // nearer test being the cheaper (T701).
+            // nearer test being the cheaper.
             if (forceNoCull_) {
                 glm::vec3 toCam = instance.cachedCullCenter - camPos;
                 distSq = glm::dot(toCam, toCam);

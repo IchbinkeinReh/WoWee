@@ -212,7 +212,7 @@ constexpr bool isUltraUserPreset(int stored) {
 }
 
 /// What every preset sets, Low to Ultra Mega - and so the first start, at
-/// Ultra Super (user decision 2026-12-22, T706): the model lights' flicker at
+/// Ultra Super (user decision 2026-12-22): the model lights' flicker at
 /// a tenth, the volumetric light smoothed over five frames, no upscaling,
 /// and no frame generation (off by default and in every preset).
 /// The upscaler row is on a preset page (presetExtraValue); the other two

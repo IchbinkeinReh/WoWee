@@ -256,7 +256,7 @@ TEST_CASE("the names' early cull reaches past the model and a long name", "[unit
 
 TEST_CASE("the names' cull reach never falls as the model grows", "[unit_names]") {
     // The cull asks the reach of no height first: a unit that meets the view
-    // with it meets it with its own (T708).
+    // with it meets it with its own.
     float last = un::nameCullReach(0.0f);
     for (float h = 0.0f; h < 200.0f; h += 0.05f) {
         const float reach = un::nameCullReach(h);
