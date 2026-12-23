@@ -207,10 +207,23 @@ bool Server::filterEvent(const SDL_Event& event) {
 
 void Server::afterFrame(rendering::Renderer& renderer) {
     auto& grab = context_.grab;
-    if (!grab.wanted) return;
+    if (!grab.wanted || grabAsked_) return;
     grab.wanted = false;
-    grab.ready = renderer.readFrame(grab.bgra, grab.width, grab.height);
-    grab.failed = !grab.ready;
+    // Copied inside the next frame and answered at its end (on this thread,
+    // the drawing one): the swapchain image is only the client's between its
+    // acquire and its present, which is over by the time this runs.
+    grabAsked_ = true;
+    renderer.requestFrameRead([this](bool ok, const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
+        grabAsked_ = false;
+        auto& g = context_.grab;
+        g.bgra = bgra;
+        g.width = w;
+        g.height = h;
+        g.ready = ok;
+        g.failed = !ok;
+        // The step that waits asks again each turn; this answers it.
+        g.wanted = false;
+    });
 }
 
 void Server::refreshSecrets() {

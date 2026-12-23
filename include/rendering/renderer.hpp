@@ -378,16 +378,28 @@ public:
     /// world, where there is no turn to have been part way through.
     void snapCharacterBodyYaw() { characterBodyInstance_ = 0; }
 
-    /// Copy the frame on screen and write it to a PNG file. Only the copy
-    /// holds the frame; the conversion and the PNG's compression run on a
-    /// worker, so a screenshot no longer freezes the client. True once the
-    /// copy is taken; a failed write is logged.
-    /// Writes the next frame to outputPath, by its extension: .jpg at
+    /// Writes the next frame drawn to outputPath, by its extension: .jpg at
     /// jpegQuality (1-100), .tga (32-bit, uncompressed), anything else PNG.
-    bool captureScreenshot(const std::string& outputPath, int jpegQuality = 90);
-    /// The frame just drawn, four bytes a pixel, blue first, as
-    /// captureScreenshot has it before it is written. The GPU is waited for.
-    bool readFrame(std::vector<uint8_t>& bgra, uint32_t& width, uint32_t& height);
+    /// The copy is taken inside that frame (requestFrameRead); the conversion
+    /// and compression run on a worker. `taken`, when given, is told whether
+    /// the copy was had, at the end of that frame. False where there is no
+    /// renderer to ask.
+    bool captureScreenshot(const std::string& outputPath, int jpegQuality = 90,
+                           std::function<void(bool taken)> taken = {});
+
+    /// The next frame drawn, four bytes a pixel, blue first, handed to `done`
+    /// at the end of that frame, on the thread that draws. It is copied in
+    /// the frame's own command buffer, after the interface and before the
+    /// present, while the swapchain image is the frame's: read after the
+    /// present, as it was, the image had gone back to the presentation engine
+    /// and the validation layer said so. Several asked for in one frame share
+    /// the one copy.
+    using FrameReadDone = std::function<void(bool ok, const std::vector<uint8_t>& bgra, uint32_t width,
+                                             uint32_t height)>;
+    void requestFrameRead(FrameReadDone done) { frameReadRequests_.push_back(std::move(done)); }
+    [[nodiscard]] bool frameReadPending() const {
+        return !frameReadRequests_.empty() || !frameReadInFlight_.empty();
+    }
 
     /// Start writing the screen, interface included, and what the client
     /// plays to a video file. False, with the reason in error, when it cannot.
@@ -1721,6 +1733,18 @@ private:
     /// Screenshots being converted and written on a worker (captureScreenshot);
     /// waited for at shutdown so none is cut off half written.
     std::vector<std::future<void>> screenshotWrites_;
+    // requestFrameRead: waiting for a frame, and copied in the one just
+    // recorded (its staging buffer), answered once that frame is submitted.
+    std::vector<FrameReadDone> frameReadRequests_;
+    std::vector<FrameReadDone> frameReadInFlight_;
+    ::VkBuffer frameReadBuffer_ = VK_NULL_HANDLE;
+    VmaAllocation frameReadAlloc_ = VK_NULL_HANDLE;
+    VkExtent2D frameReadExtent_{};
+    void recordFrameRead();
+    void finishFrameRead();
+    void dropFrameRead();
+    void writeScreenshot(std::vector<uint8_t> pixels, uint32_t w, uint32_t h, const std::string& outputPath,
+                         int jpegQuality);
     void writeRtLightingBindings();
     VkExtent2D sceneRenderExtent() const;
     void recordRtLighting();

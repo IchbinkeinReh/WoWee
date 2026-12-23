@@ -2235,6 +2235,9 @@ void Renderer::endFrame() {
     // recording dot, which it does not.
     recordScreenCapture();
     if (afterInterface_ || recorder_) vkCtx->gpuMark(currentCmd, "capture / after interface");
+    // A screenshot or the MCP's picture of this frame, while its image is
+    // still its own (requestFrameRead).
+    recordFrameRead();
 
     // Submit and present
 #ifdef WOWEE_VR
@@ -2249,6 +2252,7 @@ void Renderer::endFrame() {
 #endif
     vkCtx->endFrame(currentCmd, currentImageIndex);
     currentCmd = VK_NULL_HANDLE;
+    finishFrameRead();
 }
 
 void Renderer::abandonFrame() {
@@ -2260,6 +2264,7 @@ void Renderer::abandonFrame() {
     }
     pendingWorld_.pending = false;
     shadowPlan_.pending = false;
+    dropFrameRead();
     if (!vkCtx || currentCmd == VK_NULL_HANDLE) return;
     vkCtx->endAbandonedFrame(currentCmd, currentImageIndex);
     currentCmd = VK_NULL_HANDLE;
@@ -2376,29 +2381,16 @@ void Renderer::recordScreenCapture() {
     }
 }
 
-bool Renderer::readFrame(std::vector<uint8_t>& bgra, uint32_t& width, uint32_t& height) {
-    if (!vkCtx) return false;
+void Renderer::recordFrameRead() {
+    if (frameReadRequests_.empty() || !vkCtx || currentCmd == VK_NULL_HANDLE) return;
+    const auto& images = vkCtx->getSwapchainImages();
+    if (images.empty() || currentImageIndex >= images.size()) return;
+    const VkExtent2D extent = vkCtx->getSwapchainExtent();
+    const VkDeviceSize bufSize = static_cast<VkDeviceSize>(extent.width) * extent.height * 4;
 
-    VkDevice device     = vkCtx->getDevice();
-    VmaAllocator alloc  = vkCtx->getAllocator();
-    VkExtent2D extent   = vkCtx->getSwapchainExtent();
-    const auto& images  = vkCtx->getSwapchainImages();
-
-    if (images.empty() || currentImageIndex >= images.size()) return false;
-
-    VkImage srcImage = images[currentImageIndex];
-    uint32_t w = extent.width;
-    uint32_t h = extent.height;
-    VkDeviceSize bufSize = static_cast<VkDeviceSize>(w) * h * 4;
-
-    // Stall GPU so the swapchain image is idle
-    ::wowee::rendering::deviceWaitIdle(device);
-
-    // Create staging buffer
     VkBufferCreateInfo bufInfo{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bufInfo.size  = bufSize;
+    bufInfo.size = bufSize;
     bufInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
     // Memory the CPU reads back from: cached, where CPU_ONLY's is write-
     // combined and every byte read from it crawls - the colour swap and the
     // PNG encoder's five filter passes a row over it held the frame for
@@ -2408,78 +2400,107 @@ bool Renderer::readFrame(std::vector<uint8_t>& bgra, uint32_t& width, uint32_t& 
     // Memory of its own, given back with it: in a shared block, VMA keeps
     // the emptied 32 MB block for good after the screenshot.
     allocCI.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-
-    VkBuffer stagingBuf = VK_NULL_HANDLE;
-    VmaAllocation stagingAlloc = VK_NULL_HANDLE;
-    if (vmaCreateBuffer(alloc, &bufInfo, &allocCI, &stagingBuf, &stagingAlloc, nullptr) != VK_SUCCESS) {
+    if (vmaCreateBuffer(vkCtx->getAllocator(), &bufInfo, &allocCI, &frameReadBuffer_, &frameReadAlloc_,
+                        nullptr) != VK_SUCCESS) {
         LOG_WARNING("Screenshot: failed to create staging buffer");
-        return false;
+        frameReadBuffer_ = VK_NULL_HANDLE;
+        frameReadAlloc_ = VK_NULL_HANDLE;
+        for (auto& done : frameReadRequests_) done(false, {}, 0, 0);
+        frameReadRequests_.clear();
+        return;
     }
+    frameReadExtent_ = extent;
+    frameReadInFlight_ = std::move(frameReadRequests_);
+    frameReadRequests_.clear();
 
-    // Record copy commands
-    VkCommandBuffer cmd = vkCtx->beginSingleTimeCommands();
-
-    // Transition swapchain image: PRESENT_SRC → TRANSFER_SRC
+    // The overlay pass left the image ready to present; it is still this
+    // frame's, the present not yet queued.
+    const VkImage image = images[currentImageIndex];
     VkImageMemoryBarrier2 toTransfer{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    toTransfer.srcStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-    toTransfer.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    toTransfer.srcAccessMask       = VK_ACCESS_MEMORY_READ_BIT;
-    toTransfer.dstAccessMask       = VK_ACCESS_TRANSFER_READ_BIT;
-    toTransfer.oldLayout           = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    toTransfer.newLayout           = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    toTransfer.image               = srcImage;
-    toTransfer.subresourceRange    = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .baseMipLevel = 0, .levelCount = 1, .baseArrayLayer = 0, .layerCount = 1};
-    VkDependencyInfo toTransferDep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    toTransferDep.dependencyFlags = 0;
-    toTransferDep.imageMemoryBarrierCount = 1;
-    toTransferDep.pImageMemoryBarriers = &toTransfer;
-    cmdPipelineBarrier2(cmd, toTransferDep);
+    toTransfer.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    toTransfer.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    toTransfer.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    toTransfer.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    toTransfer.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    toTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toTransfer.image = image;
+    toTransfer.subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .baseMipLevel = 0, .levelCount = 1,
+                                   .baseArrayLayer = 0, .layerCount = 1};
+    VkDependencyInfo dep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &toTransfer;
+    cmdPipelineBarrier2(currentCmd, dep);
 
-    // Copy image to buffer
     VkBufferImageCopy region{};
-    region.imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1};
-    region.imageExtent      = {.width = w, .height = h, .depth = 1};
-    vkCmdCopyImageToBuffer(cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           stagingBuf, 1, &region);
+    region.imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .baseArrayLayer = 0,
+                               .layerCount = 1};
+    region.imageExtent = {.width = extent.width, .height = extent.height, .depth = 1};
+    vkCmdCopyImageToBuffer(currentCmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, frameReadBuffer_, 1, &region);
 
-    // Transition back: TRANSFER_SRC → PRESENT_SRC
     VkImageMemoryBarrier2 toPresent = toTransfer;
-    toPresent.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    toPresent.dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-    toPresent.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    toPresent.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-    toPresent.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    toPresent.newLayout     = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    VkDependencyInfo toPresentDep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    toPresentDep.imageMemoryBarrierCount = 1;
-    toPresentDep.pImageMemoryBarriers = &toPresent;
-    cmdPipelineBarrier2(cmd, toPresentDep);
+    toPresent.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    toPresent.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    // The present waits on the frame's semaphore; nothing after reads it.
+    toPresent.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+    toPresent.dstAccessMask = VK_ACCESS_2_NONE;
+    toPresent.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    toPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    dep.pImageMemoryBarriers = &toPresent;
+    cmdPipelineBarrier2(currentCmd, dep);
+    vkCtx->gpuMark(currentCmd, "frame read-back copy");
+}
 
-    vkCtx->endSingleTimeCommands(cmd);
-
-    // The pixels out in one pass, and the buffer given back at once.
-    bgra.resize(static_cast<size_t>(bufSize));
+void Renderer::finishFrameRead() {
+    if (frameReadBuffer_ == VK_NULL_HANDLE) return;
+    VmaAllocator alloc = vkCtx->getAllocator();
+    // The frame was just submitted: wait for it, as the copy after the
+    // present used to wait for the whole device.
+    ::wowee::rendering::deviceWaitIdle(vkCtx->getDevice());
+    std::vector<uint8_t> bgra(static_cast<size_t>(frameReadExtent_.width) * frameReadExtent_.height * 4);
     void* mapped = nullptr;
-    if (vmaMapMemory(alloc, stagingAlloc, &mapped) != VK_SUCCESS) {
-        vmaDestroyBuffer(alloc, stagingBuf, stagingAlloc);
+    const bool ok = vmaMapMemory(alloc, frameReadAlloc_, &mapped) == VK_SUCCESS;
+    if (ok) {
+        vmaInvalidateAllocation(alloc, frameReadAlloc_, 0, VK_WHOLE_SIZE);
+        std::memcpy(bgra.data(), mapped, bgra.size());
+        vmaUnmapMemory(alloc, frameReadAlloc_);
+    } else {
         LOG_WARNING("Screenshot: could not map the staging buffer");
-        return false;
+        bgra.clear();
     }
-    vmaInvalidateAllocation(alloc, stagingAlloc, 0, VK_WHOLE_SIZE);
-    std::memcpy(bgra.data(), mapped, bgra.size());
-    vmaUnmapMemory(alloc, stagingAlloc);
-    vmaDestroyBuffer(alloc, stagingBuf, stagingAlloc);
-    width = w;
-    height = h;
+    vmaDestroyBuffer(alloc, frameReadBuffer_, frameReadAlloc_);
+    frameReadBuffer_ = VK_NULL_HANDLE;
+    frameReadAlloc_ = VK_NULL_HANDLE;
+    auto waiting = std::move(frameReadInFlight_);
+    frameReadInFlight_.clear();
+    for (auto& done : waiting) done(ok, bgra, ok ? frameReadExtent_.width : 0, ok ? frameReadExtent_.height : 0);
+}
+
+void Renderer::dropFrameRead() {
+    // A frame that was not submitted: its copy never ran. The requests wait
+    // for the next one.
+    if (frameReadBuffer_ == VK_NULL_HANDLE) return;
+    vmaDestroyBuffer(vkCtx->getAllocator(), frameReadBuffer_, frameReadAlloc_);
+    frameReadBuffer_ = VK_NULL_HANDLE;
+    frameReadAlloc_ = VK_NULL_HANDLE;
+    for (auto& done : frameReadInFlight_) frameReadRequests_.push_back(std::move(done));
+    frameReadInFlight_.clear();
+}
+
+bool Renderer::captureScreenshot(const std::string& outputPath, int jpegQuality,
+                                 std::function<void(bool taken)> taken) {
+    if (!vkCtx) return false;
+    requestFrameRead([this, outputPath, jpegQuality, taken = std::move(taken)](
+                         bool ok, const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
+        if (taken) taken(ok);
+        if (ok) writeScreenshot(bgra, w, h, outputPath, jpegQuality);
+    });
     return true;
 }
 
-bool Renderer::captureScreenshot(const std::string& outputPath, int jpegQuality) {
-    std::vector<uint8_t> pixels;
-    uint32_t w = 0;
-    uint32_t h = 0;
-    if (!readFrame(pixels, w, h)) return false;
-
+void Renderer::writeScreenshot(std::vector<uint8_t> pixels, uint32_t w, uint32_t h,
+                               const std::string& outputPath, int jpegQuality) {
     // The rest - BGRA to RGBA, the folder, the PNG's compression - on a
     // worker, while the client goes on drawing. Finished writes are dropped
     // from the list; the rest are waited for at shutdown.
@@ -2515,7 +2536,6 @@ bool Renderer::captureScreenshot(const std::string& outputPath, int jpegQuality)
                 LOG_WARNING("Screenshot: could not write ", outputPath);
             }
         }));
-    return true;
 }
 
 void Renderer::resetCombatVisualState() {

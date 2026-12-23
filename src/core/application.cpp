@@ -8360,8 +8360,11 @@ void Application::render() {
         if (const char* at = std::getenv("WOWEE_SCREENSHOT_FRAME"); at != nullptr && std::atoi(at) > 0) {
             frame = std::atoi(at);
         }
+        // The copy is taken in the frame after the request; the client
+        // stops once it has been.
         if (++screenshotFrames_ == frame) {
             renderer->captureScreenshot(shot);
+        } else if (screenshotFrames_ > frame && !renderer->frameReadPending()) {
             running = false;
         }
     }

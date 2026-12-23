@@ -936,10 +936,12 @@ void GameScreen::takeScreenshot() {
     // SCREENSHOT_SUCCEEDED or SCREENSHOT_FAILED, which worldframe.lua shows
     // as SCREENSHOT_SUCCESS / SCREENSHOT_FAILURE in the action status text.
     // No chat line: this printed "Screenshot saved: <path>" in English.
-    const bool saved = renderer->captureScreenshot(path, jpegQuality);
-    if (services_.gameHandler) {
-        services_.gameHandler->fireAddonEvent(saved ? "SCREENSHOT_SUCCEEDED" : "SCREENSHOT_FAILED");
-    }
+    // Told at the end of the next frame, which the copy is taken in.
+    auto* gameHandler = services_.gameHandler;
+    const bool asked = renderer->captureScreenshot(path, jpegQuality, [gameHandler](bool taken) {
+        if (gameHandler) gameHandler->fireAddonEvent(taken ? "SCREENSHOT_SUCCEEDED" : "SCREENSHOT_FAILED");
+    });
+    if (!asked && gameHandler) gameHandler->fireAddonEvent("SCREENSHOT_FAILED");
 }
 
 }} // namespace wowee::ui

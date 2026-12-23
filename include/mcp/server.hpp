@@ -75,6 +75,7 @@ private:
 
     Options options_;
     ToolContext context_;
+    bool grabAsked_ = false;  ///< a picture asked of the renderer's next frame, not yet answered
     bool pumping_ = false;  ///< pump runs (a load begun by a call's step must not pump again)
     std::thread::id gameThread_;
     Toolbox tools_;
