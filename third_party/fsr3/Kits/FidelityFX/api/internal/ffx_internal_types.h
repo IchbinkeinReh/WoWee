@@ -79,7 +79,9 @@
 #define FFX_API __declspec(dllexport)
 #endif // #if defined (FFX_GCC)
 
-#define FFX_SDK_DEFAULT_CONTEXT_SIZE (1024 * 128)
+// WoWee: the contexts hold their resource and pipeline names as wchar_t, which
+// is twice as wide outside Windows (FSR 3.1's: 837824 bytes against 524288).
+#define FFX_SDK_DEFAULT_CONTEXT_SIZE (1024 * 128 * (sizeof(wchar_t) / 2))
 
 /// Maximum supported number of simultaneously bound SRVs.
 ///

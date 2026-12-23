@@ -7,6 +7,9 @@
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <locale>    // ffx_vk.cpp's wstring_convert outside Windows
+#include <mutex>     // ffx_vk.cpp's lock_guard, which libstdc++ brings along
+#include <string>
 
 // ffx_message.cpp outside Windows; the same tokens as ffx_util.h's.
 #ifndef FFX_UNUSED
@@ -34,6 +37,9 @@ struct ffxProviderExternal {
 #endif
 
 #if !defined(_WIN32)
+#ifndef UNREFERENCED_PARAMETER
+#define UNREFERENCED_PARAMETER(x) ((void)(x))
+#endif
 // The secure CRT's string copies, which glibc and Bionic lack.
 inline int wcscpy_s(wchar_t* dst, size_t count, const wchar_t* src) {
     if (!dst || count == 0) return 1;

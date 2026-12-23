@@ -4,10 +4,11 @@ The FSR 3.1.6 upscaler and the Vulkan backend from AMD's FidelityFX SDK
 v2.4.0, MIT licensed (`license.md`, `3rdpartynotice.md`). The CMake target is
 `wowee_fsr3_upscaler`; `src/rendering/fsr3_upscaler.cpp` drives it.
 
-- `Kits/FidelityFX/` - AMD's files, unchanged, at their SDK paths: the
+- `Kits/FidelityFX/` - AMD's files at their SDK paths, unchanged but for two
+  lines marked WoWee (`__declspec` and the context size outside Windows): the
   upscaler (`upscalers/fsr3`, without the FSR 2 and provider files), its HLSL
-  shaders, `backend/vk`, and the parts of `api/` they include. Each file
-  matches the git hash in the SDK's manifest.
+  shaders, `backend/vk`, and the parts of `api/` they include. Every
+  other file matches the git hash in the SDK's manifest.
 - `compat/` - WoWee's: what the SDK leaves out (`git_hash_branch.h`, a
   `miniz.h` stand-in - the blobs here are not compressed - and the external
   provider type of `ffx_provider.h`), and the MSVC functions it assumes

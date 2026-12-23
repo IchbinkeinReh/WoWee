@@ -26,7 +26,11 @@
 extern "C" {
 #endif  // #if defined(__cplusplus)
 
+#if defined(_WIN32)
 #define FFX_API_ENTRY __declspec(dllexport)
+#else   // WoWee: linked statically, and __declspec is Windows' own
+#define FFX_API_ENTRY
+#endif
 
 #include <stdint.h>
 
