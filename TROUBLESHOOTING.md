@@ -202,7 +202,7 @@ Graphics Preset: MEDIUM
 - MSAA: 2x
 - Normal Mapping: On (0.6 strength)
 - Ground clutter: 60%
-- Upscaling: FSR 1 or FSR 3 (optional)
+- Upscaling: FSR 3.1 or XeSS (optional)
 ```
 
 ### For High-End GPUs

@@ -23,7 +23,7 @@ layout(location = 0) out vec4 outColor;
 
 layout(push_constant) uniform PC {
     vec2  rcpFrame;
-    float sharpness;    // 0 = no sharpen, 2 = max (matches FSR2 RCAS range)
+    float sharpness;    // 0 = no sharpen, 2 = max (matches the upscaler RCAS range)
     float pad;
 } pc;
 
@@ -159,7 +159,7 @@ void main() {
 
     vec3 fxaaResult = texture(uScene, finalUV).rgb;
 
-    // Post-FXAA contrast-adaptive sharpening (unsharp mask), only when FSR2
+    // Post-FXAA contrast-adaptive sharpening (unsharp mask), only when an upscaler
     // hands over its sharpness: it restores what the upscale softened.
     if (pc.sharpness > 0.0) {
         vec2 r = pc.rcpFrame;
