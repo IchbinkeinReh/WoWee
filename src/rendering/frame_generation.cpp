@@ -56,6 +56,8 @@ void messageFromFsr(uint32_t type, const wchar_t* message) {
 // submit to as well: the swap chain's submits there go through the same lock
 // (queueSubmit). Its own two queues are its alone.
 VkQueue g_gameQueue = VK_NULL_HANDLE;
+// The one that is up, for beforeDeviceWait.
+std::atomic<FrameGeneration*> g_live{nullptr};
 VkResult submitOnGameQueue(uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
     return queueSubmit(g_gameQueue, count, submits, fence);
 }
@@ -190,19 +192,35 @@ bool FrameGeneration::create(VkPhysicalDevice physicalDevice, VkDevice device, c
     }
 
     *swapchain = made;
+    g_live.store(this);
     LOG_WARNING("FSR 3 frame generation: on, ", createInfo.imageExtent.width, "x", createInfo.imageExtent.height,
                 " (AMD FidelityFX SDK 2.4.0, frame generation ", FFX_FRAMEGENERATION_VERSION_MAJOR, ".",
                 FFX_FRAMEGENERATION_VERSION_MINOR, ".", FFX_FRAMEGENERATION_VERSION_PATCH, ")");
     return true;
 }
 
+void FrameGeneration::waitForPresents() {
+    if (!impl_ || !impl_->swapchainContext) return;
+    ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK wait{};
+    wait.header.type = FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK;
+    ffxDispatch(&impl_->swapchainContext, &wait.header);
+}
+
+VkQueue FrameGeneration::beforeDeviceWait() {
+    FrameGeneration* live = g_live.load();
+    if (!live) return VK_NULL_HANDLE;
+    if (!core::FrameProfiler::isMainThread()) return g_gameQueue;
+    live->waitForPresents();
+    return VK_NULL_HANDLE;
+}
+
 void FrameGeneration::destroy() {
     if (!impl_) return;
-    if (impl_->swapchainContext) {
-        ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK wait{};
-        wait.header.type = FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK;
-        ffxDispatch(&impl_->swapchainContext, &wait.header);
-    }
+    g_live.store(nullptr);
+    waitForPresents();
+    // And for what those presents submitted: the caller's own device wait
+    // came before them, and the images they read go next.
+    if (impl_->device) ::wowee::rendering::deviceWaitIdle(impl_->device);
     if (impl_->generationContext) {
         // Generation off and its callback gone before the context is.
         ffxConfigureDescFrameGeneration off{};
@@ -357,6 +375,8 @@ bool FrameGeneration::create(VkPhysicalDevice, VkDevice, const Queues&, const Vk
     return false;
 }
 void FrameGeneration::destroy() {}
+void FrameGeneration::waitForPresents() {}
+VkQueue FrameGeneration::beforeDeviceWait() { return VK_NULL_HANDLE; }
 bool FrameGeneration::live() const { return false; }
 VkResult FrameGeneration::getImages(VkSwapchainKHR, uint32_t*, VkImage*) { return VK_ERROR_INITIALIZATION_FAILED; }
 VkResult FrameGeneration::acquire(VkSwapchainKHR, uint64_t, VkSemaphore, uint32_t*) {

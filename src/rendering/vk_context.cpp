@@ -3828,6 +3828,11 @@ bool VkContext::recreateSwapchain(int width, int height) {
         return false;
     }
 
+    // Frame generation's last frames first: AMD's pacing thread submits them
+    // after present() has returned, so a device wait before that does not
+    // cover them, and they read images destroyed below. Turning frame
+    // generation off lost the device here.
+    if (frameGeneration_.live()) frameGeneration_.waitForPresents();
     ::wowee::rendering::deviceWaitIdle(device);
 
     // Destroy old framebuffers
@@ -4583,7 +4588,15 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
 }
 
 VkResult deviceWaitIdle(VkDevice device) {
+    // Under frame generation AMD's threads submit to its own two queues
+    // without this lock: on the main thread its presents are waited for
+    // first, so they rest; on any other the game queue is waited for alone
+    // (FrameGeneration::beforeDeviceWait). A device wait beside AMD's
+    // submits lost the device when a model frame closed with frame
+    // generation on.
+    const VkQueue gameQueueOnly = FrameGeneration::beforeDeviceWait();
     const std::lock_guard<std::mutex> lock{queueAccessMutex()};
+    if (gameQueueOnly != VK_NULL_HANDLE) return vkQueueWaitIdle(gameQueueOnly);
     return vkDeviceWaitIdle(device);
 }
 

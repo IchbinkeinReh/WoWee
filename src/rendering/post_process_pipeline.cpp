@@ -678,6 +678,11 @@ void PostProcessPipeline::destroyTemporalResources() {
 
     VkDevice device = vkCtx_->getDevice();
     VmaAllocator alloc = vkCtx_->getAllocator();
+    // Frame generation's last frames may not be submitted yet: AMD's pacing
+    // thread hands them to the GPU after present() has returned, and they read
+    // the depth and motion images going below. Switching the upscaler with it
+    // on lost the device (a write through a freed image).
+    if (vkCtx_->frameGenerationLive()) vkCtx_->frameGeneration().waitForPresents();
     ::wowee::rendering::deviceWaitIdle(device);
     xess_.destroy();
     fsr3_.destroy();

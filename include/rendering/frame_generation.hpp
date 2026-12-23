@@ -59,6 +59,21 @@ public:
                 const VkSwapchainCreateInfoKHR& createInfo, VkSwapchainKHR* swapchain);
     /// Both contexts and the swap chain, after the presents in flight.
     void destroy();
+    /// Until AMD's swap chain has handed every frame it holds to the GPU:
+    /// its pacing thread submits the in-between frames and the interface
+    /// laid over them after present() has returned, reading the depth and
+    /// motion images given to prepare(). A device wait alone does not cover
+    /// work not yet submitted; call this first before those images go.
+    void waitForPresents();
+    /// For deviceWaitIdle, before it takes the queue lock: the queue to wait
+    /// for in place of the device, or none for a device wait. When one is, its two queues are submitted to
+    /// by AMD's own threads outside the client's queue lock, so a device
+    /// wait would not be the only access to every queue as Vulkan requires.
+    /// On the main thread its presents are waited for first (after which
+    /// those threads rest until the next present, which only the main thread
+    /// makes), and the device wait is safe; elsewhere the caller waits for
+    /// the game queue alone (returned).
+    static VkQueue beforeDeviceWait();
     [[nodiscard]] bool live() const;
 
     VkResult getImages(VkSwapchainKHR swapchain, uint32_t* count, VkImage* images);
