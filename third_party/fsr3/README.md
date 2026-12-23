@@ -47,3 +47,35 @@ The script drives `tools/fsr3/ffx_sc.py` (from the FidelityFX-SDK fork's
 Linux port of AMD's shader compiler, with the changes listed at its top)
 and builds only the permutations WoWee asks for: tone-mapped colour, motion
 vectors at the render size without the jitter, reversed depth.
+
+## AMD FSR 3 frame generation (FidelityFX SDK 2.4.0, Windows)
+
+From the same SDK, MIT licensed: frame interpolation, optical flow and the
+Vulkan frame generation swap chain. The CMake target is
+`wowee_fsr3_framegen`, built on Windows only (the swap chain uses Windows'
+threads and events); `src/rendering/frame_generation.cpp` drives it, and is a
+stub that says so elsewhere.
+
+- `Kits/FidelityFX/framegeneration/` - AMD's files at their SDK paths
+  (without the DX12 ones), unchanged but for three lines marked WoWee: the
+  wait callback's cast in `FrameInterpolationSwapchainVK.cpp`, and `ULL` for
+  MSVC's `ui64` in the two providers' ids. Beside them, from `api/`:
+  `internal/ffx_query_fallback.cpp`, `include/vk/ffx_api_vk.hpp`; and from
+  `upscalers/fsr3/include/gpu/` the FSR 2 and 3 resource headers the frame
+  generation shaders include.
+- `framegeneration/internal/ffx_framegeneration_internal.h` - WoWee's: the
+  two version structs the SDK's own copy shares with its DX12 swap chain.
+- `compat/ffx_wowee_api.cpp` - WoWee's: `ffxCreateContext`, `ffxConfigure`,
+  `ffxQuery`, `ffxDispatch` and `ffxDestroyContext` over the two providers
+  here (the frame generation swap chain and frame generation), in place of
+  AMD's provider registry (`ffx_api.cpp`, left out as for the upscaler).
+- `compat/ffx_wowee_fsr3_framegen_permutation_set.h` and the
+  `ffx_frameinterpolation_*` and `ffx_opticalflow_*` headers in
+  `permutations/vk/` - generated:
+
+      python tools/fsr3/build_fsr3_framegen_permutations.py --dxc <dxc> --spirv-tools <dir>
+
+  The same tools and storage image treatment as the upscaler's; the
+  permutations built are motion vectors at the render size without the
+  jitter and reversed depth. The swap chain's own two shaders come compiled
+  with the SDK.

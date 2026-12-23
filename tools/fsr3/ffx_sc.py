@@ -25,6 +25,9 @@ WoWee's copy (tools/fsr3), for the FSR 3.1 upscaler of AMD's FSR SDK 2.4.0:
     the Unknown format but those used atomically (unformat_storage_images),
     merges the image types that leaves alike (spirv-opt --remove-duplicates)
     and validates the module (spirv-val) (finish_spirv).
+  - a struct in the Uniform storage class decorated BufferBlock - the
+    Vulkan 1.0 spelling DXC gives a (RW)StructuredBuffer - is reflected as a
+    storage buffer (SRV or UAV), not a constant buffer.
 
 Usage:
     ffx_sc.py [options] <InputFile.hlsl>
@@ -72,6 +75,7 @@ OP_VARIABLE = 59
 # Decoration IDs
 DECORATION_BINDING = 33
 DECORATION_DESCRIPTOR_SET = 34
+DECORATION_BUFFER_BLOCK = 3
 
 # Storage classes
 STORAGE_CLASS_UNIFORM_CONSTANT = 0
@@ -147,6 +151,7 @@ def parse_spirv_reflection(spirv_data: bytes) -> ReflectionData:
     descriptor_sets: Dict[int, int] = {}
     types: Dict[int, tuple] = {}  # id -> (opcode, operands...)
     variables: Dict[int, tuple] = {}  # id -> (type_id, storage_class)
+    buffer_blocks = set()  # struct ids decorated BufferBlock: storage buffers in Uniform
 
     i = 5  # Skip header
     while i < len(words):
@@ -174,6 +179,8 @@ def parse_spirv_reflection(spirv_data: bytes) -> ReflectionData:
                 bindings[target_id] = operands[2]
             elif decoration == DECORATION_DESCRIPTOR_SET:
                 descriptor_sets[target_id] = operands[2]
+        elif opcode == OP_DECORATE and len(operands) == 2 and operands[1] == DECORATION_BUFFER_BLOCK:
+            buffer_blocks.add(operands[0])
 
         elif opcode in (
             OP_TYPE_VOID, OP_TYPE_BOOL, OP_TYPE_INT, OP_TYPE_FLOAT,
@@ -243,11 +250,15 @@ def parse_spirv_reflection(spirv_data: bytes) -> ReflectionData:
             else:
                 reflection.srv_textures.append(info)
         elif opcode == OP_TYPE_STRUCT:
-            # Struct in Uniform storage class = CBV (uniform buffer)
+            # Struct in Uniform storage class = CBV (uniform buffer), unless
+            # decorated BufferBlock: the Vulkan 1.0 spelling of a storage
+            # buffer, which DXC writes for (RW)StructuredBuffer there.
             # Struct in StorageBuffer = SRV/UAV buffer
-            if storage_class == STORAGE_CLASS_UNIFORM:
+            pointee = types.get(ptr_type_id)
+            struct_id = pointee[2] if pointee and pointee[0] == OP_TYPE_POINTER and len(pointee) >= 3 else None
+            if storage_class == STORAGE_CLASS_UNIFORM and struct_id not in buffer_blocks:
                 reflection.constant_buffers.append(info)
-            elif storage_class == STORAGE_CLASS_STORAGE_BUFFER:
+            elif storage_class in (STORAGE_CLASS_UNIFORM, STORAGE_CLASS_STORAGE_BUFFER):
                 # Heuristic: if name contains "rw" or "RW", it's UAV
                 if "rw_" in name.lower() or name.startswith("RW"):
                     reflection.uav_buffers.append(info)
