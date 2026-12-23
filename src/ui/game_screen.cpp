@@ -594,43 +594,17 @@ void GameScreen::render(game::GameHandler& gameHandler) {
         // pipeline is what this waits for - see the FXAA block above.
         auto* fsrPost = renderer ? renderer->getPostProcessPipeline() : nullptr;
         if (renderer && fsrPost) {
-#ifdef __APPLE__
-            // Frame generation only. It is AMD's runtime and there is none on
-            // this platform, so the saved flag must not survive into a session
-            // that cannot honour it.
-            //
-            // Upscaling itself is no longer turned off here. This used to force
-            // the whole mode to Off on every start, which left the control
-            // working for the session and back at Off at the next one - and the
-            // next save wrote that Off over what the player had chosen. FSR 3.1
-            // is built in, and where the device cannot carry it the picture is
-            // scaled plainly and the panel says why.
-            settingsPanel_.pendingAMDFramegen = false;
-#endif
             renderer->getPostProcessPipeline()->setFSRQuality(
                 fsrScaleForChoice(settingsPanel_.pendingFSRQuality));
             renderer->getPostProcessPipeline()->setFSRSharpness(settingsPanel_.pendingFSRSharpness);
-            renderer->getPostProcessPipeline()->setAmdFsr3FramegenEnabled(settingsPanel_.pendingAMDFramegen);
-            // A saved choice this device cannot run (choiceUnavailableReason)
-            // is kept in the file and drawn as Off here.
-            const int upscaler = settingsPanel_.pendingUpscaler;
-            const bool runnable =
-                settingsPanel_.choiceUnavailableReason("upscaler", upscaler).empty();
-            const bool temporal = runnable && (upscaler == SettingsPanel::kUpscalerFsr ||
-                                               upscaler == SettingsPanel::kUpscalerXess);
-            renderer->getPostProcessPipeline()->setTemporalUpscaler(
-                runnable && upscaler == SettingsPanel::kUpscalerXess
-                    ? rendering::PostProcessPipeline::TemporalUpscaler::Xess
-                    : rendering::PostProcessPipeline::TemporalUpscaler::Fsr3);
-
-            // Defer temporal upscaling until fully in-world to avoid
-            // init issues during login/character selection screens.
-            if (temporal && gameHandler.getState() != game::WorldState::IN_WORLD) {
-                renderer->setTemporalUpscalingEnabled(false);
-            } else {
-                renderer->setTemporalUpscalingEnabled(temporal);
-                settingsPanel_.fsrSettingsApplied_ = true;
-            }
+            // A saved choice this device cannot run (choiceUnavailableReason,
+            // frameGenerationUnavailableReason) is kept in the file and drawn
+            // as Off here. The temporal path - and frame generation's swap
+            // chain with it - waits until fully in the world, to avoid init
+            // issues during the login and character selection screens.
+            const bool inWorld = gameHandler.getState() == game::WorldState::IN_WORLD;
+            settingsPanel_.applyUpscalerAndFrameGeneration(renderer, inWorld);
+            if (inWorld) settingsPanel_.fsrSettingsApplied_ = true;
         }
     }
 

@@ -94,7 +94,6 @@ class QuestGiverMarkers;
 class FootprintRenderer;
 class BlobShadowRenderer;
 class CharacterPreview;
-class AmdFsr3Runtime;
 class SpellVisualSystem;
 class M2EventSounds;
 class PostProcessPipeline;
@@ -1246,6 +1245,14 @@ public:
     // Post-process pipeline API - delegates to PostProcessPipeline (§4.3)
     PostProcessPipeline* getPostProcessPipeline() const;
     void setTemporalUpscalingEnabled(bool enabled);
+    /// FSR 3 frame generation (frame_generation.hpp): AMD's swap chain from
+    /// the next frame on. It needs the temporal path's depth and motion
+    /// vectors, which the settings panel turns on with it - without an
+    /// upscaler at the display's size (TemporalUpscaler::None).
+    void setFrameGenerationEnabled(bool enabled);
+    [[nodiscard]] bool frameGenerationEnabled() const;
+    /// Why it cannot run here; empty where it can.
+    [[nodiscard]] std::string frameGenerationUnavailableReason(bool german = false) const;
 
     /// Off (the default): the client's own liquid (WaterRenderer's client
     /// path). On: this client's procedural water, with its reflection pass and
@@ -1766,6 +1773,21 @@ private:
 
     // Screen recording: the GPU side reads frames back, the recorder encodes.
     std::unique_ptr<ScreenCapture> screenCapture_;
+    /// Under frame generation the interface is drawn into an image of its own
+    /// (VkContext::frameGenerationUi): what a screenshot or the recording
+    /// reads is the frame with it laid over, made here when one is due.
+    struct FrameGenerationCapture {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        VkDescriptorSet sets[2] = {};
+    } fgCapture_;
+    /// The image a frame read or the recording takes this frame: the
+    /// swapchain's, or under frame generation the composed one.
+    VkImage frameCaptureSource() const;
+    void composeFrameGenerationCapture();
+    void destroyFrameGenerationCapture();
     std::unique_ptr<core::ScreenRecorder> recorder_;
     std::string recordingFailure_;
     void collectRecordedFrame();

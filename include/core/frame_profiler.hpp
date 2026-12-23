@@ -85,6 +85,11 @@ public:
     /// Writes the next completed window to the log at warning level, whatever
     /// the log interval is.
     void requestDump() { dumpRequested_.store(true, std::memory_order_relaxed); }
+    /// Frames the display was given so far, where that is not one per frame
+    /// drawn - under frame generation, which makes one between each two -
+    /// or 0 where it is (and the window then reports no shown rate). The fps
+    /// the window measures stays the frames drawn.
+    void setShownFrames(uint64_t total) { shownFrames_.store(total, std::memory_order_relaxed); }
 
     /// One row per label per window, appended for as long as it is open.
     bool startCsv(const std::string& path, std::string& error);
@@ -107,6 +112,7 @@ public:
         double windowSeconds = 0.0;
         int frames = 0;
         double fps = 0.0;
+        double shownFps = 0.0;  ///< frames shown a second where they differ (frame generation); else 0
         double frameAvgMs = 0.0;
         double frameMaxMs = 0.0;
         double waitAvgMs = 0.0;    ///< every Wait row together
@@ -150,6 +156,8 @@ private:
     std::atomic<int> slotCount_{0};
     std::mutex registerMutex_;
 
+    std::atomic<uint64_t> shownFrames_{0};
+    uint64_t windowStartShown_ = 0;
     // The open window, main thread only.
     int64_t windowStartNs_ = 0;
     int64_t lastFrameEndNs_ = 0;

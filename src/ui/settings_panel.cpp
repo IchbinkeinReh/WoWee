@@ -619,21 +619,13 @@ void SettingsPanel::renderSettingsWindow(ChatPanel& chatPanel,
                         ImGui::TextDisabled("FSR 3.1 could not start (%s): the picture is scaled plainly",
                                             post->fsr3Error().c_str());
                     }
-                    if (!post->isAmdFsr3FramegenSdkAvailable()) {
-                        ImGui::TextDisabled("Frame generation requires FidelityFX-SDK "
-                                            "framegen headers.");
-                    } else {
-                        const char* runtimeStatus =
-                            post->isAmdFsr3FramegenRuntimeActive()  ? "Active"
-                            : post->isAmdFsr3FramegenRuntimeReady() ? "Ready"
-                                                                    : "Unavailable";
-                        ImGui::TextDisabled("Frame generation runtime: %s (%s)",
-                            runtimeStatus, post->getAmdFsr3FramegenRuntimePath());
-                        const std::string& runtimeErr = post->getAmdFsr3FramegenRuntimeError();
-                        if (!post->isAmdFsr3FramegenRuntimeReady() && !runtimeErr.empty()) {
-                            ImGui::TextDisabled("Reason: %s", runtimeErr.c_str());
-                        }
-                    }
+                }
+                // Frame generation running: what it shows besides the frames drawn.
+                if (pendingAMDFramegen && renderer && renderer->getVkContext() &&
+                    renderer->getVkContext()->frameGenerationLive()) {
+                    ImGui::TextDisabled("FSR 3 frame generation (AMD FidelityFX SDK 2.4.0): %llu frames generated",
+                                        static_cast<unsigned long long>(
+                                            renderer->getVkContext()->frameGeneration().generatedFrames()));
                 }
 
 #if defined(__ANDROID__)
@@ -901,6 +893,12 @@ void SettingsPanel::drawSchemaCategory(const char* category,
         std::string unavailableReason = settingNeedsRayTracing(d.key) ? rtReason : std::string();
         if (unavailableReason.empty() && std::string(d.key) == "texturecompression" && services_.renderer) {
             unavailableReason = services_.renderer->textureCompressionUnavailableReason();
+        }
+        // Frame generation, where AMD's swap chain cannot run (FrameGeneration).
+        if (unavailableReason.empty() && std::string(d.key) == "framegen") {
+            unavailableReason = services_.renderer
+                                    ? services_.renderer->frameGenerationUnavailableReason(g_settingsGerman)
+                                    : rendering::FrameGeneration::buildReason(g_settingsGerman);
         }
         const bool unavailable = !unavailableReason.empty();
         // And greyed while the ray traced lighting is on, for what it makes
@@ -1865,14 +1863,7 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
         if (renderer) renderer->setScreenGlowEnabled(pendingScreenGlow);
     } else if (key == "upscaler") {
         if (renderer) {
-            // FSR 3.1 and XeSS run on the same temporal path's targets, so
-            // the upscaler is picked first and that path turned on for either.
-            if (auto* post = renderer->getPostProcessPipeline()) {
-                post->setTemporalUpscaler(pendingUpscaler == kUpscalerXess
-                                              ? rendering::PostProcessPipeline::TemporalUpscaler::Xess
-                                              : rendering::PostProcessPipeline::TemporalUpscaler::Fsr3);
-            }
-            renderer->setTemporalUpscalingEnabled(pendingUpscaler == kUpscalerFsr || pendingUpscaler == kUpscalerXess);
+            applyUpscalerAndFrameGeneration(renderer);
             // Multisampling is the player's own setting and survives the
             // upscaler either way: re-asserted here so a device that had to
             // give it up while upscaling gets it back the moment upscaling is
@@ -2012,7 +2003,7 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
             }
         }
     } else if (key == "framegen") {
-        if (post) post->setAmdFsr3FramegenEnabled(pendingAMDFramegen);
+        if (renderer) applyUpscalerAndFrameGeneration(renderer);
     } else if (key == "brightness") {
         // 50 is neutral, so the field is twice the multiplier the pipeline wants.
         if (post) post->setBrightness(static_cast<float>(pendingBrightness) / 50.0f);
@@ -2153,6 +2144,23 @@ std::string SettingsPanel::choiceUnavailableReason(const std::string& key, int c
         return (g_settingsGerman ? "XeSS nicht verfügbar: " : "XeSS unavailable: ") + why;
     }
     return {};
+}
+
+void SettingsPanel::applyUpscalerAndFrameGeneration(rendering::Renderer* renderer, bool temporalNow) {
+    auto* post = renderer ? renderer->getPostProcessPipeline() : nullptr;
+    if (!post) return;
+    using Upscaler = rendering::PostProcessPipeline::TemporalUpscaler;
+    const bool runnable = choiceUnavailableReason("upscaler", pendingUpscaler).empty();
+    const bool fsr = runnable && pendingUpscaler == kUpscalerFsr;
+    const bool xess = runnable && pendingUpscaler == kUpscalerXess;
+    const bool frameGeneration = pendingAMDFramegen && renderer->frameGenerationUnavailableReason().empty();
+    // FSR 3.1 or XeSS run on the same temporal path's targets, so the
+    // upscaler is picked first and that path turned on for either - or for
+    // frame generation alone, without one.
+    post->setTemporalUpscaler(xess ? Upscaler::Xess : fsr ? Upscaler::Fsr3 : frameGeneration ? Upscaler::None
+                                                                                             : Upscaler::Fsr3);
+    renderer->setTemporalUpscalingEnabled(temporalNow && (fsr || xess || frameGeneration));
+    renderer->setFrameGenerationEnabled(temporalNow && frameGeneration);
 }
 
 bool SettingsPanel::setSettingValue(const std::string& key, const std::string& value) {

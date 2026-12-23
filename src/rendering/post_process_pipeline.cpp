@@ -7,7 +7,6 @@
 #include "rendering/vk_shader.hpp"
 #include "rendering/vk_pipeline.hpp"
 #include "rendering/camera.hpp"
-#include "rendering/amd_fsr3_runtime.hpp"
 #include "core/logger.hpp"
 #include "core/profiler.hpp"
 #include "core/frame_profiler.hpp"
@@ -34,8 +33,8 @@ PostProcessPipeline::TargetBytes PostProcessPipeline::targetBytes() const {
     out.fxaa = sizeOf(fxaa_.sceneColor) + sizeOf(fxaa_.sceneDepth) + sizeOf(fxaa_.sceneMsaaColor) +
                sizeOf(fxaa_.sceneDepthResolve);
     out.temporal = sizeOf(temporal_.sceneColor) + sizeOf(temporal_.sceneDepth) + sizeOf(temporal_.sceneMsaaColor) +
-                   sizeOf(temporal_.sceneDepthResolve) + sizeOf(temporal_.framegenUpscaled) +
-                   sizeOf(temporal_.framegenOutput) + sizeOf(xess_.output()) + sizeOf(fsr3_.output());
+                   sizeOf(temporal_.sceneDepthResolve) + sizeOf(xess_.output()) +
+                   sizeOf(fsr3_.output());
     return out;
 }
 
@@ -101,10 +100,10 @@ void PostProcessPipeline::applyJitter(Camera* camera) {
     // Jittered only for a temporal upscaler; the plain scaling would shake.
     // The motion vectors' debug view may ask for the jitter
     // (WOWEE_MOTION_DEBUG_JITTER=1), to check that a still scene's vectors
-    // stay at zero under it. FSR 3.1 and the frame generation runtime
-    // (AMD's FSR 3 too) take AMD's own phase count.
+    // stay at zero under it. FSR 3.1 takes AMD's own phase count. Frame
+    // generation alone (TemporalUpscaler::None) draws the scene unjittered.
     static const bool debugJitter = std::getenv("WOWEE_MOTION_DEBUG_JITTER") != nullptr;
-    const bool amdPhases = fsr3_.ready() || temporal_.amdFsr3FramegenRuntimeReady;
+    const bool amdPhases = fsr3_.ready();
     if (xess_.ready() || amdPhases || (debugJitter && MotionVectorPass::debugMode() > 0)) {
         const uint32_t display = vkCtx_->getSwapchainExtent().width;
         const uint32_t phases = amdPhases ? Fsr3Upscaler::jitterPhaseCount(temporal_.internalWidth, display)
@@ -204,18 +203,7 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
             vkCtx_->gpuMark(currentCmd_, "motion vectors");
         }
 
-        if (temporal_.amdFsr3FramegenRuntimeReady) {
-            // AMD's frame generation runtime (Path A), which upscales too.
-            dispatchAmdFsr3Framegen();
-            vkCtx_->gpuMark(currentCmd_, "FSR 3 runtime upscale + frame generation (compute)");
-            const AllocatedImage& shown = temporal_.amdFsr3FramegenRuntimeActive && temporal_.framegenOutput.image
-                                              ? temporal_.framegenOutput : temporal_.framegenUpscaled;
-            transitionImageLayout(currentCmd_, shown.image,
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-            if (&shown == &temporal_.framegenOutput) temporal_.framegenOutputValid = true;
-        } else if (xess_.ready()) {
+        if (xess_.ready()) {
             XessUpscaler::Inputs in;
             in.color = &temporal_.sceneColor;
             in.depthImage = temporalReadDepth().image;
@@ -251,6 +239,10 @@ bool PostProcessPipeline::executePostProcessing(VkCommandBuffer cmd, uint32_t im
                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         }
+
+        // FSR 3 frame generation's share of this frame: the depth and motion
+        // vectors the next frame is generated from (VkContext::frameGeneration).
+        if (vkCtx_->frameGenerationLive() && motion_.ready()) prepareFrameGeneration();
 
         // With FXAA on as well, the two run in sequence: RCAS sharpens the
         // upscaler's output into FXAA's own full-resolution scene image, which
@@ -418,13 +410,6 @@ MsaaChangeRequest PostProcessPipeline::setTemporalUpscalingEnabled(bool enabled,
     temporal_.enabled = enabled;
 
     if (enabled) {
-        static bool initFramegenToggleFromEnv = false;
-        if (!initFramegenToggleFromEnv) {
-            initFramegenToggleFromEnv = true;
-            if (std::getenv("WOWEE_ENABLE_AMD_FSR3_FRAMEGEN_RUNTIME") != nullptr) {
-                temporal_.amdFsr3FramegenEnabled = true;
-            }
-        }
         // The upscaler reads a single-sampled depth. With MSAA on that is the
         // render pass's depth resolve, so multisampling stays as the player
         // set it; only a device that cannot resolve depth has to give it up.
@@ -461,47 +446,6 @@ float PostProcessPipeline::textureMipScale() const {
     return static_cast<float>(temporal_.internalWidth) / static_cast<float>(out.width);
 }
 
-void PostProcessPipeline::setAmdFsr3FramegenEnabled(bool enabled) {
-    if (temporal_.amdFsr3FramegenEnabled == enabled) return;
-    temporal_.amdFsr3FramegenEnabled = enabled;
-#if WOWEE_HAS_AMD_FSR3_FRAMEGEN
-    if (enabled) {
-        temporal_.amdFsr3FramegenRuntimeActive = false;
-        temporal_.framegenOutputValid = false;
-        temporal_.needsRecreate = true;
-        temporal_.needsHistoryReset = true;
-        temporal_.amdFsr3FramegenRuntimeReady = false;
-        temporal_.amdFsr3RuntimePath = "Path C";
-        temporal_.amdFsr3RuntimeLastError.clear();
-        LOG_INFO("FSR3 framegen requested; runtime will initialize when the temporal path's targets are next made.");
-    } else {
-        temporal_.amdFsr3FramegenRuntimeActive = false;
-        temporal_.amdFsr3FramegenRuntimeReady = false;
-        temporal_.framegenOutputValid = false;
-        temporal_.needsHistoryReset = true;
-        temporal_.needsRecreate = true;
-        temporal_.amdFsr3RuntimePath = "Path C";
-        temporal_.amdFsr3RuntimeLastError = "disabled by user";
-        if (temporal_.amdFsr3Runtime) {
-            temporal_.amdFsr3Runtime->shutdown();
-            temporal_.amdFsr3Runtime.reset();
-        }
-        LOG_INFO("FSR3 framegen disabled; the temporal path's targets are made again without it.");
-    }
-#else
-    temporal_.amdFsr3FramegenRuntimeActive = false;
-    temporal_.amdFsr3FramegenRuntimeReady = false;
-    temporal_.framegenOutputValid = false;
-    if (enabled) {
-        LOG_WARNING("FSR3 framegen requested, but AMD FSR3 framegen SDK headers are unavailable in this build.");
-    }
-#endif
-}
-
-const char* PostProcessPipeline::getAmdFsr3FramegenRuntimePath() const {
-    return temporal_.amdFsr3RuntimePath.c_str();
-}
-
 // ========================= Temporal upscaling =========================
 
 bool PostProcessPipeline::initTemporalResources() {
@@ -511,8 +455,10 @@ bool PostProcessPipeline::initTemporalResources() {
     VmaAllocator alloc = vkCtx_->getAllocator();
     VkExtent2D swapExtent = vkCtx_->getSwapchainExtent();
 
-    temporal_.internalWidth = static_cast<uint32_t>(swapExtent.width * temporal_.scaleFactor);
-    temporal_.internalHeight = static_cast<uint32_t>(swapExtent.height * temporal_.scaleFactor);
+    // Frame generation without an upscaler draws at the display's size.
+    const float scale = temporalUpscaler_ == TemporalUpscaler::None ? 1.0f : temporal_.scaleFactor;
+    temporal_.internalWidth = static_cast<uint32_t>(swapExtent.width * scale);
+    temporal_.internalHeight = static_cast<uint32_t>(swapExtent.height * scale);
     temporal_.internalWidth = (temporal_.internalWidth + 1) & ~1u;
     temporal_.internalHeight = (temporal_.internalHeight + 1) & ~1u;
     if (isXessSelected() && !startXess(swapExtent)) return false;
@@ -520,14 +466,6 @@ bool PostProcessPipeline::initTemporalResources() {
     LOG_INFO("Temporal upscaling: initializing at ", temporal_.internalWidth, "x", temporal_.internalHeight,
              " -> ", swapExtent.width, "x", swapExtent.height,
              " (scale=", temporal_.scaleFactor, ")");
-    temporal_.amdFsr3FramegenRuntimeActive = false;
-    temporal_.amdFsr3FramegenRuntimeReady = false;
-    temporal_.framegenOutputValid = false;
-    temporal_.amdFsr3RuntimePath = "Path C";
-    temporal_.amdFsr3RuntimeLastError.clear();
-    temporal_.amdFsr3UpscaleDispatchCount = 0;
-    temporal_.amdFsr3FramegenDispatchCount = 0;
-    temporal_.amdFsr3FallbackCount = 0;
 
     VkFormat colorFmt = vkCtx_->getSwapchainFormat();
     VkFormat depthFmt = vkCtx_->getDepthFormat();
@@ -564,19 +502,6 @@ bool PostProcessPipeline::initTemporalResources() {
             depthFmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
                     | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         if (!temporal_.sceneDepthResolve.image) { LOG_ERROR("Temporal upscaling: failed to create depth resolve"); destroyTemporalResources(); return false; }
-    }
-
-    // Frame generation's images only while it is on (user decision
-    // 2026-12-03, memory item (8)): the runtime's upscaled frame and its
-    // generated one, display-size RGBA16F images nothing reads otherwise.
-    // Turning it on or off remakes these resources (setAmdFsr3FramegenEnabled
-    // -> needsRecreate), and every use asks the image first.
-    if (temporal_.amdFsr3FramegenEnabled) {
-        for (AllocatedImage* img : {&temporal_.framegenUpscaled, &temporal_.framegenOutput}) {
-            *img = createImage(device, alloc, swapExtent.width, swapExtent.height,
-                VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-            if (!img->image) { LOG_ERROR("Temporal upscaling: failed to create a frame generation image"); destroyTemporalResources(); return false; }
-        }
     }
 
     // Scene framebuffer, in the scene render pass's own attachment order:
@@ -616,10 +541,6 @@ bool PostProcessPipeline::initTemporalResources() {
     samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     temporal_.linearSampler = vkCtx_->getOrCreateSampler(samplerInfo);
-
-#if WOWEE_HAS_AMD_FSR3_FRAMEGEN
-    startFramegenRuntime(swapExtent);
-#endif
 
     // --- RCAS Sharpening Pipeline (fragment shader, fullscreen pass) ---
     {
@@ -702,7 +623,10 @@ bool PostProcessPipeline::initTemporalResources() {
         !motion_.createTargets(temporal_.internalWidth, temporal_.internalHeight, temporalReadDepth().imageView)) {
         LOG_WARNING("Motion vectors: not available; the upscaler runs without them");
     }
-    if (isXessSelected() ? !finishXess() : !startFsr3(swapExtent)) return false;
+    if (isXessSelected() ? !finishXess()
+                         : temporalUpscaler_ == TemporalUpscaler::Fsr3 && !startFsr3(swapExtent)) {
+        return false;
+    }
 
     temporal_.needsHistoryReset = true;
     LOG_INFO("Temporal upscaling: initialized");
@@ -742,41 +666,6 @@ bool PostProcessPipeline::startFsr3(VkExtent2D output) {
     return true;  // the path runs either way
 }
 
-#if WOWEE_HAS_AMD_FSR3_FRAMEGEN
-void PostProcessPipeline::startFramegenRuntime(VkExtent2D output) {
-    // AMD's runtime can corrupt Vulkan driver state on NVIDIA GPUs when
-    // context creation fails, causing a later vkCmdBeginRenderPass to crash:
-    // it is tried on AMD GPUs only. It used to start only once an FSR 2.2
-    // context had; it upscales by itself and needs none.
-    if (!temporal_.amdFsr3FramegenEnabled || !vkCtx_->isAmdGpu() || !temporal_.framegenUpscaled.image) return;
-    if (!temporal_.amdFsr3Runtime) temporal_.amdFsr3Runtime = std::make_unique<AmdFsr3Runtime>();
-    AmdFsr3RuntimeInitDesc fgInit{};
-    fgInit.physicalDevice = vkCtx_->getPhysicalDevice();
-    fgInit.device = vkCtx_->getDevice();
-    fgInit.getDeviceProcAddr = vkGetDeviceProcAddr;
-    fgInit.maxRenderWidth = temporal_.internalWidth;
-    fgInit.maxRenderHeight = temporal_.internalHeight;
-    fgInit.displayWidth = output.width;
-    fgInit.displayHeight = output.height;
-    fgInit.colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-    fgInit.hdrInput = false;
-    fgInit.depthInverted = true;  // depth_convention.hpp
-    fgInit.enableFrameGeneration = true;
-    temporal_.amdFsr3FramegenRuntimeReady = temporal_.amdFsr3Runtime->initialize(fgInit);
-    if (temporal_.amdFsr3FramegenRuntimeReady) {
-        temporal_.amdFsr3RuntimeLastError.clear();
-        temporal_.amdFsr3RuntimePath = "Path A";
-        LOG_INFO("FSR3 framegen runtime library loaded from ", temporal_.amdFsr3Runtime->loadedLibraryPath(),
-                 " (upscale+framegen dispatch enabled)");
-    } else {
-        temporal_.amdFsr3RuntimePath = "Path C";
-        temporal_.amdFsr3RuntimeLastError = temporal_.amdFsr3Runtime->lastError();
-        LOG_WARNING("FSR3 framegen toggle is enabled, but runtime initialization failed: ",
-                    temporal_.amdFsr3RuntimeLastError.empty() ? "(none)" : temporal_.amdFsr3RuntimeLastError);
-    }
-}
-#endif
-
 void PostProcessPipeline::destroyTemporalResources() {
     if (!vkCtx_) return;
     // Whatever was made over these targets is stale from here, whatever
@@ -790,18 +679,6 @@ void PostProcessPipeline::destroyTemporalResources() {
     fsr3_.destroy();
     motion_.destroyTargets();
 
-    temporal_.amdFsr3FramegenRuntimeActive = false;
-    temporal_.amdFsr3FramegenRuntimeReady = false;
-    temporal_.framegenOutputValid = false;
-    temporal_.amdFsr3RuntimePath = "Path C";
-    temporal_.amdFsr3RuntimeLastError.clear();
-#if WOWEE_HAS_AMD_FSR3_FRAMEGEN
-    if (temporal_.amdFsr3Runtime) {
-        temporal_.amdFsr3Runtime->shutdown();
-        temporal_.amdFsr3Runtime.reset();
-    }
-#endif
-
     destroy(device, temporal_.sharpenPipeline);
     destroy(device, temporal_.sharpenPipelineLayout);
     if (temporal_.sharpenDescPool) { vkDestroyDescriptorPool(device, temporal_.sharpenDescPool, nullptr); temporal_.sharpenDescPool = VK_NULL_HANDLE; temporal_.sharpenDescSets[0] = temporal_.sharpenDescSets[1] = VK_NULL_HANDLE; }
@@ -810,8 +687,6 @@ void PostProcessPipeline::destroyTemporalResources() {
     if (temporal_.sceneFramebuffer) { vkDestroyFramebuffer(device, temporal_.sceneFramebuffer, nullptr); temporal_.sceneFramebuffer = VK_NULL_HANDLE; }
     temporal_.linearSampler = VK_NULL_HANDLE;  // Owned by VkContext sampler cache
 
-    destroyImage(device, alloc, temporal_.framegenUpscaled);
-    destroyImage(device, alloc, temporal_.framegenOutput);
     destroyImage(device, alloc, temporal_.sceneDepthResolve);
     destroyImage(device, alloc, temporal_.sceneMsaaColor);
     destroyImage(device, alloc, temporal_.sceneDepth);
@@ -821,102 +696,59 @@ void PostProcessPipeline::destroyTemporalResources() {
     temporal_.internalHeight = 0;
 }
 
-void PostProcessPipeline::dispatchAmdFsr3Framegen() {
-#if WOWEE_HAS_AMD_FSR3_FRAMEGEN
-    if (!temporal_.amdFsr3FramegenEnabled) {
-        temporal_.amdFsr3FramegenRuntimeActive = false;
-        return;
-    }
-    if (!temporal_.amdFsr3Runtime || !temporal_.amdFsr3FramegenRuntimeReady) {
-        temporal_.amdFsr3FramegenRuntimeActive = false;
-        return;
-    }
-    transitionImageLayout(currentCmd_, temporal_.sceneColor.image,
-        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    transitionImageLayout(currentCmd_, temporal_.framegenUpscaled.image,
-        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    if (temporal_.framegenOutput.image) {
-        transitionImageLayout(currentCmd_, temporal_.framegenOutput.image,
-            temporal_.framegenOutputValid ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
-            VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    }
+void PostProcessPipeline::prepareFrameGeneration() {
+    // The depth into the read layout the compute passes take, as for FSR 3.1,
+    // and back to where the passes after these expect it.
+    const AllocatedImage& depth = temporalReadDepth();
+    const VkPipelineStageFlags depthStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkImageMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = depth.image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    b.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(currentCmd_, depthStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+                         1, &b);
 
-    // The motion vectors and the jitter FSR 3.1 is given (MotionVectorPass,
-    // applyJitter): the same AMD API conventions.
-    AmdFsr3RuntimeDispatchDesc fgDispatch{};
-    fgDispatch.commandBuffer = currentCmd_;
-    fgDispatch.colorImage = temporal_.sceneColor.image;
-    fgDispatch.depthImage = temporalReadDepth().image;
-    fgDispatch.motionVectorImage = motion_.motion().image;
-    fgDispatch.outputImage = temporal_.framegenUpscaled.image;
-    fgDispatch.renderWidth = temporal_.internalWidth;
-    fgDispatch.renderHeight = temporal_.internalHeight;
-    fgDispatch.outputWidth = vkCtx_->getSwapchainExtent().width;
-    fgDispatch.outputHeight = vkCtx_->getSwapchainExtent().height;
-    fgDispatch.colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-    fgDispatch.depthFormat = vkCtx_->getDepthFormat();
-    fgDispatch.motionVectorFormat = motion_.motion().format;
-    fgDispatch.outputFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-    fgDispatch.frameGenOutputImage = temporal_.framegenOutput.image;
-    fgDispatch.jitterX = upscalerJitter_.x;
-    fgDispatch.jitterY = upscalerJitter_.y;
-    fgDispatch.motionScaleX = static_cast<float>(temporal_.internalWidth);
-    fgDispatch.motionScaleY = static_cast<float>(temporal_.internalHeight);
-    fgDispatch.frameTimeDeltaMs = glm::max(0.001f, lastDeltaTime_ * 1000.0f);
-    fgDispatch.cameraNear = camera_ ? camera_->getNearPlane() : 0.1f;
-    fgDispatch.cameraFar = camera_ ? camera_->getFarPlane() : 1000.0f;
-    fgDispatch.cameraFovYRadians = camera_ ? glm::radians(camera_->getFovDegrees()) : 1.0f;
-    fgDispatch.reset = temporal_.needsHistoryReset || motion_.historyCut();
-    temporal_.needsHistoryReset = false;
+    FrameGeneration::PrepareInputs in;
+    in.cmd = currentCmd_;
+    in.depth = depth.image;
+    in.depthFormat = depth.format;
+    in.motion = motion_.motion().image;
+    in.motionFormat = motion_.motion().format;
+    in.renderWidth = temporal_.internalWidth;
+    in.renderHeight = temporal_.internalHeight;
+    in.jitterPixels = upscalerJitter_;
+    in.frameTimeMs = glm::max(0.001f, lastDeltaTime_ * 1000.0f);
+    // A cut in the motion vectors' history - a teleport, a loading screen,
+    // the targets made again - is one for the frame made after this too.
+    in.reset = motion_.historyCut();
+    if (camera_) {
+        in.nearPlane = camera_->getNearPlane();
+        in.farPlane = camera_->getFarPlane();
+        in.fovYRadians = glm::radians(camera_->getFovDegrees());
+        const glm::mat4 view = camera_->getViewMatrix();
+        const glm::mat4 world = glm::inverse(view);
+        in.cameraPosition = glm::vec3(world[3]);
+        in.cameraRight = glm::normalize(glm::vec3(world[0]));
+        in.cameraUp = glm::normalize(glm::vec3(world[1]));
+        in.cameraForward = -glm::normalize(glm::vec3(world[2]));
+    }
+    WOWEE_PROFILE_SCOPE("FSR 3 frame generation: prepare", Cpu);
+    vkCtx_->frameGeneration().prepare(in);
 
-
-    if (!temporal_.amdFsr3Runtime->dispatchUpscale(fgDispatch)) {
-        static bool warnedRuntimeDispatch = false;
-        if (!warnedRuntimeDispatch) {
-            warnedRuntimeDispatch = true;
-            LOG_WARNING("FSR3 runtime upscale dispatch failed; FSR 3.1 takes over from the next frame.");
-        }
-        temporal_.amdFsr3RuntimeLastError = temporal_.amdFsr3Runtime->lastError();
-        temporal_.amdFsr3FallbackCount++;
-        temporal_.amdFsr3FramegenRuntimeActive = false;
-        temporal_.amdFsr3FramegenRuntimeReady = false;
-        return;
-    }
-    temporal_.amdFsr3RuntimeLastError.clear();
-    temporal_.amdFsr3UpscaleDispatchCount++;
-
-    if (!temporal_.amdFsr3FramegenEnabled) {
-        temporal_.amdFsr3FramegenRuntimeActive = false;
-        return;
-    }
-    if (!temporal_.amdFsr3Runtime->isFrameGenerationReady()) {
-        temporal_.amdFsr3FramegenRuntimeActive = false;
-        return;
-    }
-    if (!temporal_.amdFsr3Runtime->dispatchFrameGeneration(fgDispatch)) {
-        static bool warnedFgDispatch = false;
-        if (!warnedFgDispatch) {
-            warnedFgDispatch = true;
-            LOG_WARNING("FSR3 runtime frame generation dispatch failed; using upscaled output only.");
-        }
-        temporal_.amdFsr3RuntimeLastError = temporal_.amdFsr3Runtime->lastError();
-        temporal_.amdFsr3FallbackCount++;
-        temporal_.amdFsr3FramegenRuntimeActive = false;
-        return;
-    }
-    temporal_.amdFsr3RuntimeLastError.clear();
-    temporal_.amdFsr3FramegenDispatchCount++;
-    temporal_.framegenOutputValid = true;
-    temporal_.amdFsr3FramegenRuntimeActive = true;
-#else
-    temporal_.amdFsr3FramegenRuntimeActive = false;
-#endif
+    std::swap(b.oldLayout, b.newLayout);
+    b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    b.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(currentCmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, depthStages, 0, 0, nullptr, 0, nullptr,
+                         1, &b);
+    vkCtx_->gpuMark(currentCmd_, "FSR 3 frame generation: prepare (compute)");
 }
 
 void PostProcessPipeline::renderTemporalSharpen() {
@@ -932,11 +764,7 @@ void PostProcessPipeline::renderTemporalSharpen() {
     // where none runs.
     VkDescriptorImageInfo imgInfo{};
     imgInfo.sampler = temporal_.linearSampler;
-    if (temporal_.amdFsr3FramegenRuntimeReady && temporal_.framegenUpscaled.imageView) {
-        imgInfo.imageView = (temporal_.amdFsr3FramegenRuntimeActive && temporal_.framegenOutput.imageView)
-            ? temporal_.framegenOutput.imageView
-            : temporal_.framegenUpscaled.imageView;
-    } else if (xess_.ready()) {
+    if (xess_.ready()) {
         imgInfo.imageView = xess_.output().imageView;
     } else if (fsr3_.ready()) {
         imgInfo.imageView = fsr3_.output().imageView;
@@ -959,7 +787,10 @@ void PostProcessPipeline::renderTemporalSharpen() {
 
     // XeSS's output is shown as it comes: it has no sharpening to tune, and
     // the option is not offered with it.
-    glm::vec4 params(1.0f / ext.width, 1.0f / ext.height, xess_.ready() ? 0.0f : temporal_.sharpness, 0.0f);
+    // Nor the scene drawn at the display's size for frame generation alone,
+    // which is shown as it was drawn.
+    const bool unsharpened = xess_.ready() || temporalUpscaler_ == TemporalUpscaler::None;
+    glm::vec4 params(1.0f / ext.width, 1.0f / ext.height, unsharpened ? 0.0f : temporal_.sharpness, 0.0f);
     vkCmdPushConstants(currentCmd_, temporal_.sharpenPipelineLayout,
         VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(glm::vec4), &params);
 

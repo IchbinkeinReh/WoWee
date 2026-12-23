@@ -123,7 +123,6 @@
 #include "rendering/vk_shader.hpp"
 #include "rendering/vk_pipeline.hpp"
 #include "rendering/vk_utils.hpp"
-#include "rendering/amd_fsr3_runtime.hpp"
 #include "rendering/spell_visual_system.hpp"
 #include "rendering/m2_event_sounds.hpp"
 #include "rendering/post_process_pipeline.hpp"
@@ -1456,6 +1455,8 @@ void Renderer::shutdown() {
         overlaySystem_.reset();
     }
 
+    destroyFrameGenerationCapture();
+
     // Shutdown post-process pipeline (FXAA and temporal upscaling resources) (§4.3)
     if (postProcessPipeline_) {
         postProcessPipeline_->shutdown();
@@ -2098,6 +2099,11 @@ void Renderer::endFrame() {
     // caller: the UI is drawn in the overlay pass, which this function opens
     // itself once whichever pass is current has been closed.
     bool postProcessed = false;
+    // Under FSR 3 frame generation the interface goes into an image of its
+    // own, which AMD's swap chain lays over every frame it shows.
+    const bool frameGenerationUi = vkCtx->frameGenerationLive() &&
+                                   vkCtx->frameGenerationUiFramebuffer() != VK_NULL_HANDLE;
+    bool namesInInterface = false;
     if (postProcessPipeline_ && postProcessPipeline_->motionVectorsActive()) {
         MotionVectorPass& motion = postProcessPipeline_->motionVectors();
         motion.setPerFrameSet(perFrameDescSets[vkCtx->getCurrentFrame()]);
@@ -2119,8 +2125,11 @@ void Renderer::endFrame() {
             if (vkCtx) vkCtx->gpuMark(currentCmd, "post-process output (FXAA / upscaler sharpen)");
             // The names over heads, over the upscaler's output at the
             // display's resolution: in its scene they would be drawn small
-            // and jittered and smeared by it (WorldTextRenderer).
-            if (namesAfterUpscale && worldText_ && camera && !volumetricLightDebugViewShown()) {
+            // and jittered and smeared by it (WorldTextRenderer). Under
+            // frame generation they are the interface's, drawn into its
+            // image below so the generated frames do not smear them either.
+            namesInInterface = namesAfterUpscale && frameGenerationUi;
+            if (namesAfterUpscale && !frameGenerationUi && worldText_ && camera && !volumetricLightDebugViewShown()) {
                 worldText_->renderAfterUpscale(currentCmd, perFrameDescSets[vkCtx->getCurrentFrame()],
                                                postProcessPipeline_->upscalerSceneDepthView(),
                                                postProcessPipeline_->upscalerRenderExtent(),
@@ -2231,6 +2240,31 @@ void Renderer::endFrame() {
         // water mirrors the map as a disc in the pond. Under the whole
         // interface only where no Minimap frame put it in its own place in
         // the interface's order (drawMinimapInInterface, T603).
+        if (frameGenerationUi) {
+            // The frame is complete; the interface from here on is drawn
+            // into its own image, cleared to nothing.
+            vkCmdEndRenderPass(currentCmd);
+            vkCtx->frameGenerationUiBarrier(currentCmd, true);
+            VkRenderPassBeginInfo uiRp{};
+            uiRp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            uiRp.renderPass = vkCtx->frameGenerationUiPass(false);
+            uiRp.framebuffer = vkCtx->frameGenerationUiFramebuffer();
+            uiRp.renderArea.extent = ext;
+            VkClearValue nothing{};
+            uiRp.clearValueCount = 1;
+            uiRp.pClearValues = &nothing;
+            vkCmdBeginRenderPass(currentCmd, &uiRp, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdSetViewport(currentCmd, 0, 1, &vp);
+            vkCmdSetScissor(currentCmd, 0, 1, &sc);
+            if (namesInInterface && worldText_ && camera && !volumetricLightDebugViewShown()) {
+                worldText_->renderAfterUpscale(currentCmd, perFrameDescSets[vkCtx->getCurrentFrame()],
+                                               postProcessPipeline_->upscalerSceneDepthView(),
+                                               postProcessPipeline_->upscalerRenderExtent(), ext,
+                                               camera->getUnjitteredProjectionMatrix());
+                vkCtx->gpuMark(currentCmd, "names over heads (frame generation's interface)");
+            }
+        }
+
         if (minimapDrawsInOverlay_ && !minimapQueuedInInterface_) renderMinimapOverlay(currentCmd);
 
         // ImGui's pipelines are built against the overlay pass, so it always
@@ -2244,6 +2278,10 @@ void Renderer::endFrame() {
         }
         minimapQueuedInInterface_ = false;
         vkCmdEndRenderPass(currentCmd);
+        if (frameGenerationUi) {
+            vkCtx->frameGenerationUiBarrier(currentCmd, false);
+            vkCtx->noteFrameGenerationUiDrawn();
+        }
         if (vkCtx) vkCtx->gpuMark(currentCmd, "interface (ImGui)");
     } else {
         LOG_ERROR("Overlay render pass missing - UI not drawn this frame");
@@ -2253,6 +2291,10 @@ void Renderer::endFrame() {
 
     if (afterInterface_) afterInterface_(currentCmd);
 
+    // Under frame generation the frame with its interface, for what reads it.
+    if (frameGenerationUi && (!frameReadRequests_.empty() || (recorder_ && recorder_->isRecording()))) {
+        composeFrameGenerationCapture();
+    }
     // Last, so the recording holds everything the player sees - and then the
     // recording dot, which it does not.
     recordScreenCapture();
@@ -2390,14 +2432,21 @@ void Renderer::recordScreenCapture() {
     const VkExtent2D extent = vkCtx->getSwapchainExtent();
     int64_t pts = 0;
     if (currentImageIndex < images.size() && recorder_->frameDue(&pts)) {
-        if (!screenCapture_->record(currentCmd, vkCtx->getCurrentFrame(), images[currentImageIndex],
+        if (!screenCapture_->record(currentCmd, vkCtx->getCurrentFrame(), frameCaptureSource(),
                                     extent, pts)) {
             recorder_->frameDropped();
         }
         recorder_->frameTaken(pts);
     }
     const auto& overlayFbs = vkCtx->getOverlayFramebuffers();
-    if (vkCtx->getOverlayRenderPass() != VK_NULL_HANDLE && currentImageIndex < overlayFbs.size()) {
+    if (vkCtx->frameGenerationLive() && vkCtx->frameGenerationUiFramebuffer() != VK_NULL_HANDLE) {
+        // Into the interface's image, which the swap chain shows.
+        vkCtx->frameGenerationUiBarrier(currentCmd, true);
+        screenCapture_->drawIndicator(currentCmd, vkCtx->frameGenerationUiFramebuffer(), extent,
+                                      static_cast<float>(recorder_->elapsedSeconds()),
+                                      vkCtx->frameGenerationUiPass(true));
+        vkCtx->frameGenerationUiBarrier(currentCmd, false);
+    } else if (vkCtx->getOverlayRenderPass() != VK_NULL_HANDLE && currentImageIndex < overlayFbs.size()) {
         screenCapture_->drawIndicator(currentCmd, overlayFbs[currentImageIndex], extent,
                                       static_cast<float>(recorder_->elapsedSeconds()));
     }
@@ -2437,7 +2486,7 @@ void Renderer::recordFrameRead() {
 
     // The overlay pass left the image ready to present; it is still this
     // frame's, the present not yet queued.
-    const VkImage image = images[currentImageIndex];
+    const VkImage image = frameCaptureSource();
     VkImageMemoryBarrier2 toTransfer{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     toTransfer.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     toTransfer.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;

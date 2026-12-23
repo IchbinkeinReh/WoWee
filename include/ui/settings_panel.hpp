@@ -293,6 +293,14 @@ public:
     /// Why this device cannot use one of an enum setting's choices, or ""
     /// where it can: drawn greyed with the reason, and refused when set.
     [[nodiscard]] std::string choiceUnavailableReason(const std::string& key, int choice) const;
+    /// The upscaler row and frame generation together, which share the
+    /// temporal path: FSR 3.1 or XeSS on it, or - frame generation alone -
+    /// the path at the display's size for its depth and motion vectors
+    /// (PostProcessPipeline::TemporalUpscaler::None). Off where neither is.
+    /// A choice this device cannot run is taken as Off (and kept in the file).
+    /// temporalNow false holds the path off for now, swap chain included
+    /// (the screens before the world): what the startup apply defers.
+    void applyUpscalerAndFrameGeneration(rendering::Renderer* renderer, bool temporalNow = true);
 
     bool pendingMinimapRotate = false;
     bool pendingMinimapSquare = false;

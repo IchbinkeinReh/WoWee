@@ -791,12 +791,15 @@ constexpr SettingDesc kSchema[] = {
      "with distance and each blade fades in as you ride toward it.\n"
      "Farther costs more each time you move.", "", 150, "grassenabled"},
 
-#if WOWEE_HAS_AMD_FSR3_FRAMEGEN
+    // Greyed with the reason where AMD's swap chain cannot run
+    // (Renderer::frameGenerationUnavailableReason): not on Windows, too few
+    // graphics queues, or it failed to start.
     {"framegen", "Frame generation", SettingKind::Bool, 0, 0, 0, "Upscaling", "",
-     "Insert a generated frame between each pair of real ones. FSR 3\n"
-     "only. Experimental, and known broken on RADV/Mesa.",
-     "", 0, "upscaler=1"},
-#endif
+     "AMD FSR 3: a frame generated between each two drawn ones, for a\n"
+     "smoother picture at the same cost. The interface is laid over every\n"
+     "frame as drawn, so it stays sharp. With or without an upscaler.\n"
+     "Adds about a frame of latency; best from 60 frames a second up.",
+     "", 0},
 
     // ----------------------------------------------------------------- Display
     {"fullscreen", "Fullscreen", SettingKind::Bool, 0, 0, 0, "Display", "Screen",

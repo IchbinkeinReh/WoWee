@@ -208,21 +208,10 @@ void PerformanceHUD::render(const Renderer* renderer, const Camera* camera) {
                                post->isXessActive()   ? "XeSS"
                                : post->isFsr3Active() ? "FSR 3.1"
                                                       : "plain scaling");
-            const bool fgEnabled = renderer->getPostProcessPipeline()->isAmdFsr3FramegenEnabled();
-            const bool fgReady = renderer->getPostProcessPipeline()->isAmdFsr3FramegenRuntimeReady();
-            const bool fgActive = renderer->getPostProcessPipeline()->isAmdFsr3FramegenRuntimeActive();
-            const char* fgStatus = "Disabled";
-            if (fgEnabled) {
-                fgStatus = fgActive ? "Active" : (fgReady ? "Ready (waiting/fallback)" : "Unavailable");
-            }
-            ImGui::Text("  FSR3 FG: %s (%s)", fgStatus, renderer->getPostProcessPipeline()->getAmdFsr3FramegenRuntimePath());
-            const std::string& fgErr = renderer->getPostProcessPipeline()->getAmdFsr3FramegenRuntimeError();
-            if (!fgErr.empty()) {
-                ImGui::TextWrapped("  FG Last Error: %s", fgErr.c_str());
-            }
-            ImGui::Text("  FG Dispatches: %zu", renderer->getPostProcessPipeline()->getAmdFsr3FramegenDispatchCount());
-            ImGui::Text("  Upscale Dispatches: %zu", renderer->getPostProcessPipeline()->getAmdFsr3UpscaleDispatchCount());
-            ImGui::Text("  FG Fallbacks: %zu", renderer->getPostProcessPipeline()->getAmdFsr3FallbackCount());
+        }
+        if (auto* ctx = renderer->getVkContext(); ctx && ctx->frameGenerationLive()) {
+            ImGui::TextColored(ImVec4(0.4f, 0.9f, 1.0f, 1.0f), "FSR 3 frame generation: %llu generated",
+                               static_cast<unsigned long long>(ctx->frameGeneration().generatedFrames()));
         }
         if (renderer->getPostProcessPipeline()->isFXAAEnabled()) {
             if (renderer->getPostProcessPipeline()->isTemporalUpscalingEnabled()) {
@@ -577,6 +566,10 @@ void PerformanceHUD::renderFrameProfile(const Renderer* renderer) {
 
     ImGui::Text("%.1f fps   frame %.2f ms avg, %.2f ms worst   (over %.1f s)",
                 snap.fps, snap.frameAvgMs, snap.frameMaxMs, snap.windowSeconds);
+    // Under frame generation: the frames shown, drawn and generated together.
+    if (snap.shownFps > 0.0) {
+        ImGui::Text("%.1f fps shown (frame generation; %.1f drawn)", snap.shownFps, snap.fps);
+    }
     // What the run is measuring: the preset, the resolution the world is
     // drawn at and the upscaler, as the renderer has them rather than as the
     // settings panel was asked.

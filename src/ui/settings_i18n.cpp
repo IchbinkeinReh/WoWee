@@ -631,6 +631,13 @@ constexpr SettingGerman kGerman[] = {
      "Schärfung nach dem Hochskalieren. Erhöhen, wenn das Bild weich wirkt; zu weit, und Kanten "
      "bekommen helle Säume.",
      nullptr, nullptr, nullptr},
+    {"framegen",
+     "Bildgenerierung",
+     "AMD FSR 3: zwischen je zwei gezeichneten Bildern ein erzeugtes, für ein flüssigeres Bild "
+     "bei gleichen Kosten. Die Oberfläche wird über jedes Bild so gelegt, wie sie gezeichnet "
+     "wurde, und bleibt scharf. Mit und ohne Hochskalierung. Etwa ein Bild mehr Verzögerung; am "
+     "besten ab 60 Bildern je Sekunde.",
+     nullptr, nullptr, nullptr},
     {"grassenabled",
      "Gras (experimentell)",
      "Gras aus den eigenen Bodeneffektdaten des Geländes wachsen lassen, das sich im Wind biegt "

@@ -519,8 +519,8 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
     }
     for (const auto& [key, value] : produced) {
         INFO(key << " is set by Ultra Super to " << value);
-        // A row only some builds have: off, at its default - the user's
-        // file has it so (framegen 0) but not under the schema's name.
+        // Off in every preset, at its default - the user's file has it so
+        // (framegen 0) but not under the schema's name.
         if (key == "framegen") {
             CHECK(value == row(key)->defaultValue);
             continue;

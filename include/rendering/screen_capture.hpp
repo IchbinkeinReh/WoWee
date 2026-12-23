@@ -60,9 +60,10 @@ public:
 
     /// The recording dot, in the top right corner. Opens and closes its own
     /// instance of the overlay pass; the swapchain image is in PRESENT_SRC
-    /// before and after.
+    /// before and after - or, given renderPass, that pass on its framebuffer
+    /// (frame generation's interface image).
     void drawIndicator(VkCommandBuffer cmd, VkFramebuffer overlayFramebuffer,
-                       VkExtent2D extent, float seconds);
+                       VkExtent2D extent, float seconds, VkRenderPass renderPass = VK_NULL_HANDLE);
 
 private:
     static constexpr uint32_t MAX_FRAMES = 2;

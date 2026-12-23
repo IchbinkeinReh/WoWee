@@ -5,6 +5,7 @@
 #include "rendering/vk_utils.hpp"
 #include "rendering/surface_lifecycle.hpp"
 #include "rendering/rt_capability.hpp"
+#include "rendering/frame_generation.hpp"
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 #include <VkBootstrap.h>
@@ -402,6 +403,40 @@ public:
     [[nodiscard]] bool isVsyncEnabled() const { return vsync_; }
     void setVsync(bool enabled) { vsync_ = enabled; }
 
+    // ---- FSR 3 frame generation (frame_generation.hpp) ----
+    /// Asks for AMD's frame generation swap chain, from the next swapchain
+    /// rebuild on (it marks the swapchain dirty). Where it cannot be made the
+    /// ordinary swapchain is made instead and the reason kept.
+    void setFrameGenerationWanted(bool wanted);
+    [[nodiscard]] bool frameGenerationWanted() const { return frameGenerationWanted_; }
+    /// Whether the swapchain is AMD's now.
+    [[nodiscard]] bool frameGenerationLive() const { return frameGeneration_.live(); }
+    /// Why it cannot run here; empty where it can.
+    [[nodiscard]] std::string frameGenerationUnavailableReason(bool german = false) const;
+    [[nodiscard]] FrameGeneration& frameGeneration() { return frameGeneration_; }
+    [[nodiscard]] const FrameGeneration& frameGeneration() const { return frameGeneration_; }
+    /// While it is live: the interface's own image at the swapchain's size and
+    /// format, which the swap chain lays over every frame it shows. Begun with
+    /// frameGenerationUiPass(false), which clears it to nothing, the interface
+    /// drawn premultiplied; (true) loads it, to draw more. Both leave it
+    /// SHADER_READ_ONLY_OPTIMAL and are compatible with the overlay pass.
+    [[nodiscard]] VkRenderPass frameGenerationUiPass(bool load) const { return load ? fgUiLoadPass_ : fgUiClearPass_; }
+    [[nodiscard]] VkFramebuffer frameGenerationUiFramebuffer() const { return fgUiFramebuffer_; }
+    [[nodiscard]] VkImage frameGenerationUiImage() const { return fgUiImage_; }
+    [[nodiscard]] VkImageView frameGenerationUiView() const { return fgUiView_; }
+    /// Said by whoever drew this frame's interface into the image: a frame
+    /// without (a loading screen's) has none laid over it.
+    void noteFrameGenerationUiDrawn() { fgUiDrawn_ = true; }
+    /// Around each pass into the interface's image: beforeDrawing after its
+    /// last readers, else for its next ones (the passes carry only the
+    /// overlay pass's dependency, to stay compatible with its pipelines).
+    void frameGenerationUiBarrier(VkCommandBuffer cmd, bool beforeDrawing) const;
+    /// The frame as the player sees it, for a screenshot or a recording: the
+    /// backbuffer copied here and the interface laid over it, in the overlay
+    /// pass's layout (PRESENT_SRC_KHR) and framebuffer.
+    [[nodiscard]] VkImage frameGenerationCaptureImage() const { return fgCaptureImage_; }
+    [[nodiscard]] VkFramebuffer frameGenerationCaptureFramebuffer() const { return fgCaptureFramebuffer_; }
+
     [[nodiscard]] bool isDeviceLost() const { return deviceLost_; }
 
     /// Whether a device could be built now: in the foreground, with a native
@@ -635,6 +670,29 @@ private:
     VkQueue transferQueue_ = VK_NULL_HANDLE;
     bool hasDedicatedTransfer_ = false;
     uint32_t graphicsQueueFamilyQueueCount_ = 1; // queried in selectPhysicalDevice
+
+    // FSR 3 frame generation: its swap chain, its two queues of its own (the
+    // graphics family's third and fourth), and the interface's image.
+    FrameGeneration frameGeneration_;
+    bool frameGenerationWanted_ = false;
+    std::string frameGenerationError_;
+    VkQueue fgPresentQueue_ = VK_NULL_HANDLE;
+    VkQueue fgAcquireQueue_ = VK_NULL_HANDLE;
+    VkImage fgUiImage_ = VK_NULL_HANDLE;
+    VmaAllocation fgUiAlloc_ = VK_NULL_HANDLE;
+    VkImageView fgUiView_ = VK_NULL_HANDLE;
+    VkRenderPass fgUiClearPass_ = VK_NULL_HANDLE;
+    VkRenderPass fgUiLoadPass_ = VK_NULL_HANDLE;
+    VkFramebuffer fgUiFramebuffer_ = VK_NULL_HANDLE;
+    VkImage fgCaptureImage_ = VK_NULL_HANDLE;
+    VmaAllocation fgCaptureAlloc_ = VK_NULL_HANDLE;
+    VkImageView fgCaptureView_ = VK_NULL_HANDLE;
+    VkFramebuffer fgCaptureFramebuffer_ = VK_NULL_HANDLE;
+    bool fgUiDrawn_ = false;
+    /// AMD's swap chain in place of vk-bootstrap's, the old one gone first.
+    bool createFrameGenerationSwapchain(int width, int height);
+    bool createFrameGenerationTargets();
+    void destroyFrameGenerationTargets();
 
     // Swapchain
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;

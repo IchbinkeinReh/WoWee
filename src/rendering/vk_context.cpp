@@ -1388,8 +1388,15 @@ bool VkContext::createLogicalDevice() {
         std::vector<vkb::CustomQueueDescription> queueDescs;
         for (uint32_t i = 0; i < static_cast<uint32_t>(families.size()); i++) {
             if (i == gfxFamily) {
-                // Request 2 queues: [0] graphics, [1] transfer uploads
-                queueDescs.emplace_back(i, std::vector<float>{1.0f, 1.0f});
+                // Request 2 queues: [0] graphics, [1] transfer uploads; and
+                // where frame generation is built in and the family has them,
+                // [2] and [3] for its swap chain's presents and acquires
+                // (FrameGeneration::Queues), idle while it is off.
+                if (FrameGeneration::compiledIn() && graphicsQueueFamilyQueueCount_ >= 4) {
+                    queueDescs.emplace_back(i, std::vector<float>{1.0f, 1.0f, 1.0f, 1.0f});
+                } else {
+                    queueDescs.emplace_back(i, std::vector<float>{1.0f, 1.0f});
+                }
             } else {
                 queueDescs.emplace_back(i, std::vector<float>{1.0f});
             }
@@ -1475,6 +1482,12 @@ bool VkContext::createLogicalDevice() {
         vkGetDeviceQueue(device, gfxFamily, 0, &graphicsQueue);
         vkGetDeviceQueue(device, gfxFamily, 1, &transferQueue_);
         hasDedicatedTransfer_ = true;
+        fgPresentQueue_ = VK_NULL_HANDLE;
+        fgAcquireQueue_ = VK_NULL_HANDLE;
+        if (FrameGeneration::compiledIn() && graphicsQueueFamilyQueueCount_ >= 4) {
+            vkGetDeviceQueue(device, gfxFamily, 2, &fgPresentQueue_);
+            vkGetDeviceQueue(device, gfxFamily, 3, &fgAcquireQueue_);
+        }
 
         // Present queue: try the graphics family first (most common), otherwise
         // find a family that supports presentation.
@@ -1778,6 +1791,10 @@ bool VkContext::createSwapchain(int width, int height) {
     swapchainDirty = false;
     return true;
 #endif
+    if (frameGenerationWanted_ && createFrameGenerationSwapchain(width, height)) {
+        swapchainDirty = false;
+        return true;
+    }
     vkb::SwapchainBuilder swapchainBuilder{physicalDevice, device, surface};
 
     auto& builder = swapchainBuilder
@@ -1850,10 +1867,299 @@ void VkContext::destroySwapchain() {
     swapchainImageViews.clear();
     swapchainImages.clear();
 
-    if (swapchain) {
+    if (frameGeneration_.live()) {
+        frameGeneration_.destroy();
+        swapchain = VK_NULL_HANDLE;
+    } else if (swapchain) {
         vkDestroySwapchainKHR(device, swapchain, nullptr);
         swapchain = VK_NULL_HANDLE;
     }
+}
+
+// ---- FSR 3 frame generation ------------------------------------------------
+
+void VkContext::setFrameGenerationWanted(bool wanted) {
+    if (frameGenerationWanted_ == wanted) return;
+    frameGenerationWanted_ = wanted;
+    if (!wanted) frameGenerationError_.clear();
+    swapchainDirty = true;
+}
+
+std::string VkContext::frameGenerationUnavailableReason(bool german) const {
+    if (!FrameGeneration::compiledIn()) return FrameGeneration::buildReason(german);
+    if (device != VK_NULL_HANDLE && (fgPresentQueue_ == VK_NULL_HANDLE || fgAcquireQueue_ == VK_NULL_HANDLE)) {
+        return german ? "Die Grafikkarte hat zu wenige Grafik-Queues dafür (vier nötig)."
+                      : "The GPU has too few graphics queues for it (four are needed).";
+    }
+    if (!frameGenerationError_.empty()) {
+        return (german ? "AMDs Bildgenerierung ließ sich nicht starten: "
+                       : "AMD's frame generation could not start: ") + frameGenerationError_;
+    }
+    return {};
+}
+
+bool VkContext::createFrameGenerationSwapchain(int width, int height) {
+    if (!FrameGeneration::compiledIn() || fgPresentQueue_ == VK_NULL_HANDLE || fgAcquireQueue_ == VK_NULL_HANDLE) {
+        return false;
+    }
+    const auto fail = [&](const std::string& why) {
+        frameGenerationError_ = why;
+        LOG_WARNING("FSR 3 frame generation: ", why, "; the ordinary swapchain is made instead");
+        return false;
+    };
+    VkSurfaceCapabilitiesKHR caps{};
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, &caps) != VK_SUCCESS) {
+        return fail("the surface could not be asked what it can hold");
+    }
+    uint32_t formatCount = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &formatCount, nullptr);
+    std::vector<VkSurfaceFormatKHR> formats(formatCount);
+    vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &formatCount, formats.data());
+    const bool formatOffered = std::any_of(formats.begin(), formats.end(), [](const VkSurfaceFormatKHR& f) {
+        return f.format == VK_FORMAT_B8G8R8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    });
+    if (!formatOffered) return fail("the surface offers no 8-bit BGRA format");
+    uint32_t modeCount = 0;
+    vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, &modeCount, nullptr);
+    std::vector<VkPresentModeKHR> modes(modeCount);
+    vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, &modeCount, modes.data());
+    // As vk-bootstrap is asked for the ordinary swapchain.
+    VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    if (!vsync_) {
+        for (VkPresentModeKHR want : {VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR,
+                                      VK_PRESENT_MODE_FIFO_RELAXED_KHR}) {
+            if (std::find(modes.begin(), modes.end(), want) != modes.end()) {
+                presentMode = want;
+                break;
+            }
+        }
+    }
+    VkExtent2D extent = caps.currentExtent;
+    if (extent.width == UINT32_MAX) {
+        extent.width = std::clamp(static_cast<uint32_t>(width), caps.minImageExtent.width, caps.maxImageExtent.width);
+        extent.height =
+            std::clamp(static_cast<uint32_t>(height), caps.minImageExtent.height, caps.maxImageExtent.height);
+    }
+    if (extent.width == 0 || extent.height == 0) return false;  // minimised: the rebuild waits for a window
+    uint32_t imageCount = std::max(caps.minImageCount, 2u);
+    if (caps.maxImageCount > 0) imageCount = std::min(imageCount, caps.maxImageCount);
+
+    VkSwapchainCreateInfoKHR ci{};
+    ci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    ci.surface = surface;
+    ci.minImageCount = imageCount;
+    ci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+    ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    ci.imageExtent = extent;
+    ci.imageArrayLayers = 1;
+    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.preTransform = caps.currentTransform;
+    ci.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+                            ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+                            : static_cast<VkCompositeAlphaFlagBitsKHR>(caps.supportedCompositeAlpha &
+                                                                       (~caps.supportedCompositeAlpha + 1));
+    ci.presentMode = presentMode;
+    ci.clipped = VK_TRUE;
+
+    // The old swapchain goes first: AMD's makes its own on the same surface.
+    if (swapchain != VK_NULL_HANDLE) {
+        if (frameGeneration_.live()) {
+            frameGeneration_.destroy();
+        } else {
+            vkDestroySwapchainKHR(device, swapchain, nullptr);
+        }
+        swapchain = VK_NULL_HANDLE;
+    }
+
+    FrameGeneration::Queues queues;
+    queues.game = graphicsQueue;
+    queues.gameFamily = graphicsQueueFamily;
+    queues.present = fgPresentQueue_;
+    queues.presentFamily = graphicsQueueFamily;
+    queues.acquire = fgAcquireQueue_;
+    queues.acquireFamily = graphicsQueueFamily;
+    VkSwapchainKHR made = VK_NULL_HANDLE;
+    if (!frameGeneration_.create(physicalDevice, device, queues, ci, &made)) {
+        return fail(frameGeneration_.lastError());
+    }
+    uint32_t count = 0;
+    frameGeneration_.getImages(made, &count, nullptr);
+    std::vector<VkImage> images(count);
+    if (count == 0 || frameGeneration_.getImages(made, &count, images.data()) != VK_SUCCESS) {
+        frameGeneration_.destroy();
+        return fail("its swap chain gave no images");
+    }
+    std::vector<VkImageView> views(count, VK_NULL_HANDLE);
+    for (uint32_t i = 0; i < count; ++i) {
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = images[i];
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = ci.imageFormat;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(device, &vi, nullptr, &views[i]) != VK_SUCCESS) {
+            for (VkImageView v : views) {
+                if (v) vkDestroyImageView(device, v, nullptr);
+            }
+            frameGeneration_.destroy();
+            return fail("a view of its images could not be made");
+        }
+    }
+    swapchain = made;
+    swapchainFormat = ci.imageFormat;
+    swapchainExtent = extent;
+    swapchainImages = std::move(images);
+    swapchainImageViews = std::move(views);
+    presentsOffNativeTransform_ = false;
+    frameGenerationError_.clear();
+    fgUiDrawn_ = false;
+    LOG_INFO("Vulkan swapchain created by FSR 3 frame generation: ", extent.width, "x", extent.height, " (",
+             swapchainImages.size(), " images, ",
+             presentMode == VK_PRESENT_MODE_FIFO_KHR ? "vsync on" : "vsync off", ")");
+    return true;
+}
+
+bool VkContext::createFrameGenerationTargets() {
+    destroyFrameGenerationTargets();
+    const auto makeImage = [&](VkImageUsageFlags usage, VkImage& image, VmaAllocation& alloc, VkImageView& view) {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = swapchainFormat;
+        ii.extent = {swapchainExtent.width, swapchainExtent.height, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VmaAllocationCreateInfo ai{};
+        ai.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+        if (vmaCreateImage(allocator, &ii, &ai, &image, &alloc, nullptr) != VK_SUCCESS) return false;
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = swapchainFormat;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        return vkCreateImageView(device, &vi, nullptr, &view) == VK_SUCCESS;
+    };
+    if (!makeImage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                   fgUiImage_, fgUiAlloc_, fgUiView_) ||
+        !makeImage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                   fgCaptureImage_, fgCaptureAlloc_, fgCaptureView_)) {
+        LOG_ERROR("FSR 3 frame generation: the interface's images could not be made");
+        destroyFrameGenerationTargets();
+        return false;
+    }
+
+    // The interface's passes: the overlay pass's attachment, so its pipelines
+    // draw here, left for the swap chain to read.
+    VkAttachmentDescription color{};
+    color.format = swapchainFormat;
+    color.samples = VK_SAMPLE_COUNT_1_BIT;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    color.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    color.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    color.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkAttachmentReference colorRef{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &colorRef;
+    // The overlay pass's own dependency, so that the interface's pipelines,
+    // made for that pass, are compatible with these (a render pass's
+    // dependencies count towards that). The rest is frameGenerationUiBarrier.
+    VkSubpassDependency dep{};
+    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep.dstSubpass = 0;
+    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+    VkRenderPassCreateInfo rp{};
+    rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rp.attachmentCount = 1;
+    rp.pAttachments = &color;
+    rp.subpassCount = 1;
+    rp.pSubpasses = &subpass;
+    rp.dependencyCount = 1;
+    rp.pDependencies = &dep;
+    if (vkCreateRenderPass(device, &rp, nullptr, &fgUiClearPass_) != VK_SUCCESS) {
+        destroyFrameGenerationTargets();
+        return false;
+    }
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    color.initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (vkCreateRenderPass(device, &rp, nullptr, &fgUiLoadPass_) != VK_SUCCESS) {
+        destroyFrameGenerationTargets();
+        return false;
+    }
+    VkFramebufferCreateInfo fb{};
+    fb.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fb.renderPass = fgUiClearPass_;
+    fb.attachmentCount = 1;
+    fb.pAttachments = &fgUiView_;
+    fb.width = swapchainExtent.width;
+    fb.height = swapchainExtent.height;
+    fb.layers = 1;
+    if (vkCreateFramebuffer(device, &fb, nullptr, &fgUiFramebuffer_) != VK_SUCCESS) {
+        destroyFrameGenerationTargets();
+        return false;
+    }
+    fb.renderPass = overlayRenderPass;
+    fb.pAttachments = &fgCaptureView_;
+    if (vkCreateFramebuffer(device, &fb, nullptr, &fgCaptureFramebuffer_) != VK_SUCCESS) {
+        destroyFrameGenerationTargets();
+        return false;
+    }
+    fgUiDrawn_ = false;
+    return true;
+}
+
+void VkContext::frameGenerationUiBarrier(VkCommandBuffer cmd, bool beforeDrawing) const {
+    // Before: after whatever read the image last - the swap chain's copy of
+    // it (a transfer or a compute pass) and the capture's sampling.
+    // After: the interface written, for those same readers.
+    VkMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    constexpr VkPipelineStageFlags readers =
+        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (beforeDrawing) {
+        vkCmdPipelineBarrier(cmd, readers, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 0,
+                             nullptr);
+    } else {
+        b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, readers, 0, 1, &b, 0, nullptr, 0,
+                             nullptr);
+    }
+}
+
+void VkContext::destroyFrameGenerationTargets() {
+    if (device == VK_NULL_HANDLE) return;
+    for (VkFramebuffer* fb : {&fgUiFramebuffer_, &fgCaptureFramebuffer_}) {
+        if (*fb) vkDestroyFramebuffer(device, *fb, nullptr);
+        *fb = VK_NULL_HANDLE;
+    }
+    for (VkRenderPass* pass : {&fgUiClearPass_, &fgUiLoadPass_}) {
+        if (*pass) vkDestroyRenderPass(device, *pass, nullptr);
+        *pass = VK_NULL_HANDLE;
+    }
+    for (VkImageView* view : {&fgUiView_, &fgCaptureView_}) {
+        if (*view) vkDestroyImageView(device, *view, nullptr);
+        *view = VK_NULL_HANDLE;
+    }
+    if (fgUiImage_) vmaDestroyImage(allocator, fgUiImage_, fgUiAlloc_);
+    if (fgCaptureImage_) vmaDestroyImage(allocator, fgCaptureImage_, fgCaptureAlloc_);
+    fgUiImage_ = fgCaptureImage_ = VK_NULL_HANDLE;
+    fgUiAlloc_ = fgCaptureAlloc_ = VK_NULL_HANDLE;
+    fgUiDrawn_ = false;
 }
 
 bool VkContext::createCommandPools() {
@@ -2800,6 +3106,10 @@ bool VkContext::createOverlayRenderPass() {
             return false;
         }
     }
+    if (frameGeneration_.live() && !createFrameGenerationTargets()) {
+        destroyOverlayRenderPass();
+        return false;
+    }
     return true;
 }
 
@@ -2964,6 +3274,7 @@ void VkContext::destroySceneCutPasses() {
 }
 
 void VkContext::destroyOverlayRenderPass() {
+    destroyFrameGenerationTargets();
     for (VkFramebuffer fb : overlayFramebuffers) {
         if (fb) vkDestroyFramebuffer(device, fb, nullptr);
     }
@@ -3505,6 +3816,14 @@ bool VkContext::recreateSwapchain(int width, int height) {
     }
     swapchainImageViews.clear();
 
+    // AMD's swap chain is no Vulkan handle to hand on as the old one: it goes
+    // first, whichever is made next.
+    if (frameGeneration_.live()) {
+        frameGeneration_.destroy();
+        swapchain = VK_NULL_HANDLE;
+    }
+    const bool madeForFrameGeneration = frameGenerationWanted_ && createFrameGenerationSwapchain(width, height);
+    if (!madeForFrameGeneration) {
     VkSwapchainKHR oldSwapchain = swapchain;
 
     vkb::SwapchainBuilder swapchainBuilder{physicalDevice, device, surface};
@@ -3560,6 +3879,7 @@ bool VkContext::recreateSwapchain(int width, int height) {
     swapchainExtent = vkbSwap.extent;
     swapchainImages = vkbSwap.get_images().value();
     swapchainImageViews = vkbSwap.get_image_views().value();
+    }
 
     // Resize per-image semaphore arrays if the swapchain image count changed
     {
@@ -3797,8 +4117,10 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
         // Blocks when every image is queued for the display - vsync with
         // the frames already in flight.
         WOWEE_PROFILE_SCOPE("wait: swapchain acquire", Wait);
-        result = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX,
-            nextAcquireSemaphore_, VK_NULL_HANDLE, &imageIndex);
+        result = frameGeneration_.live()
+                     ? frameGeneration_.acquire(swapchain, UINT64_MAX, nextAcquireSemaphore_, &imageIndex)
+                     : vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, nextAcquireSemaphore_,
+                                             VK_NULL_HANDLE, &imageIndex);
     }
 
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -4129,7 +4451,18 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
         WOWEE_PROFILE_SCOPE("wait: present", Wait);
         // Under the queue lock, so a worker's upload waits out a vblank
         // here rather than entering the queue alongside the present.
-        result = queuePresent(presentQueue, &presentInfo);
+        // AMD's swap chain takes the lock itself around what it submits
+        // on the graphics queue (FrameGeneration), and is told first
+        // whether this frame can be generated from and where the
+        // interface is.
+        if (frameGeneration_.live()) {
+            frameGeneration_.configure(fgUiDrawn_ ? fgUiImage_ : VK_NULL_HANDLE, swapchainFormat, swapchainExtent);
+            fgUiDrawn_ = false;
+            result = frameGeneration_.present(graphicsQueue, &presentInfo);
+            core::FrameProfiler::get().setShownFrames(frameGeneration_.shownFrames());
+        } else {
+            result = queuePresent(presentQueue, &presentInfo);
+        }
     }
 #if defined(__ANDROID__)
     // The first frame on the screen: a custom GPU driver passed its trial.

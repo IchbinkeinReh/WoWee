@@ -18,7 +18,6 @@ namespace rendering {
 
 class VkContext;
 class Camera;
-class AmdFsr3Runtime;
 
 /// Returned by setTemporalUpscalingEnabled when it needs the Renderer
 /// to schedule an MSAA sample-count change (§4.3).
@@ -125,8 +124,10 @@ public:
     /// Which temporal upscaler the temporal path's targets feed. Takes effect
     /// at the next frame. A failure to start XeSS turns the path off; one to
     /// start FSR 3.1 leaves it scaling the picture plainly (and sharpening
-    /// it). Either says why in the log.
-    enum class TemporalUpscaler { Fsr3, Xess };
+    /// it). Either says why in the log. None is the path without an upscaler,
+    /// at the display's size and unsharpened, for frame generation, which
+    /// needs its depth and motion vectors.
+    enum class TemporalUpscaler { Fsr3, Xess, None };
     void setTemporalUpscaler(TemporalUpscaler upscaler);
     [[nodiscard]] TemporalUpscaler temporalUpscaler() const { return temporalUpscaler_; }
     [[nodiscard]] bool isXessSelected() const { return temporalUpscaler_ == TemporalUpscaler::Xess; }
@@ -147,21 +148,6 @@ public:
     /// upscaler fills in the detail between, 1 otherwise.
     [[nodiscard]] float textureMipScale() const;
 
-    // FSR3 Framegen
-    void setAmdFsr3FramegenEnabled(bool enabled);
-    [[nodiscard]] bool isAmdFsr3FramegenEnabled() const { return temporal_.amdFsr3FramegenEnabled; }
-#if WOWEE_HAS_AMD_FSR3_FRAMEGEN
-    bool isAmdFsr3FramegenSdkAvailable() const { return true; }
-#else
-    [[nodiscard]] bool isAmdFsr3FramegenSdkAvailable() const { return false; }
-#endif
-    [[nodiscard]] bool isAmdFsr3FramegenRuntimeActive() const { return temporal_.amdFsr3FramegenRuntimeActive; }
-    [[nodiscard]] bool isAmdFsr3FramegenRuntimeReady() const { return temporal_.amdFsr3FramegenRuntimeReady; }
-    [[nodiscard]] const char* getAmdFsr3FramegenRuntimePath() const;
-    [[nodiscard]] const std::string& getAmdFsr3FramegenRuntimeError() const { return temporal_.amdFsr3RuntimeLastError; }
-    [[nodiscard]] size_t getAmdFsr3UpscaleDispatchCount() const { return temporal_.amdFsr3UpscaleDispatchCount; }
-    [[nodiscard]] size_t getAmdFsr3FramegenDispatchCount() const { return temporal_.amdFsr3FramegenDispatchCount; }
-    [[nodiscard]] size_t getAmdFsr3FallbackCount() const { return temporal_.amdFsr3FallbackCount; }
 
     // Brightness (1.0 = default, <1 darkens, >1 brightens)
     /// The motion vectors and reactive mask the temporal upscaler reads
@@ -248,11 +234,6 @@ private:
 
         VkSampler linearSampler = VK_NULL_HANDLE;
 
-        // AMD's frame generation runtime (Path A, not decided yet): its
-        // upscaled frame and its generated one, only while it is on.
-        AllocatedImage framegenUpscaled{};
-        AllocatedImage framegenOutput{};
-        bool framegenOutputValid = false;
 
         // RCAS sharpening pass (display resolution)
         VkPipeline sharpenPipeline = VK_NULL_HANDLE;
@@ -262,15 +243,6 @@ private:
         VkDescriptorSet sharpenDescSets[2] = {};
 
         bool needsHistoryReset = true;
-        bool amdFsr3FramegenEnabled = false;
-        bool amdFsr3FramegenRuntimeActive = false;
-        bool amdFsr3FramegenRuntimeReady = false;
-        std::string amdFsr3RuntimePath = "Path C";
-        std::string amdFsr3RuntimeLastError{};
-        size_t amdFsr3UpscaleDispatchCount = 0;
-        size_t amdFsr3FramegenDispatchCount = 0;
-        size_t amdFsr3FallbackCount = 0;
-        std::unique_ptr<AmdFsr3Runtime> amdFsr3Runtime;
     };
     TemporalState temporal_;
     XessUpscaler xess_;
@@ -296,12 +268,9 @@ private:
     /// on and scales plainly, so this is always true; the reason is logged
     /// and kept (fsr3Error).
     bool startFsr3(VkExtent2D output);
-#if WOWEE_HAS_AMD_FSR3_FRAMEGEN
-    /// AMD's frame generation runtime over the made targets, where it is
-    /// asked for and the GPU is AMD's; it stays off where it fails.
-    void startFramegenRuntime(VkExtent2D output);
-#endif
-    void dispatchAmdFsr3Framegen();
+    /// FSR 3 frame generation's preparation from this frame's depth and
+    /// motion vectors, while its swap chain is live (VkContext).
+    void prepareFrameGeneration();
     void renderTemporalSharpen();
 };
 

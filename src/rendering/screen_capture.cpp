@@ -233,7 +233,7 @@ void ScreenCapture::release(uint32_t buffer) {
 }
 
 void ScreenCapture::drawIndicator(VkCommandBuffer cmd, VkFramebuffer overlayFramebuffer,
-                                  VkExtent2D extent, float seconds) {
+                                  VkExtent2D extent, float seconds, VkRenderPass renderPass) {
     if (!ctx_ || indicatorPipeline_ == VK_NULL_HANDLE || overlayFramebuffer == VK_NULL_HANDLE ||
         extent.width < 64 || extent.height < 64) {
         return;
@@ -247,7 +247,7 @@ void ScreenCapture::drawIndicator(VkCommandBuffer cmd, VkFramebuffer overlayFram
     const glm::vec4 push(centre, radius, opacity);
 
     VkRenderPassBeginInfo rp{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    rp.renderPass = ctx_->getOverlayRenderPass();
+    rp.renderPass = renderPass != VK_NULL_HANDLE ? renderPass : ctx_->getOverlayRenderPass();
     rp.framebuffer = overlayFramebuffer;
     rp.renderArea.extent = extent;
     vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);

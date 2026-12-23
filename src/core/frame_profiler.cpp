@@ -134,6 +134,7 @@ void FrameProfiler::addGpuFrame(const std::vector<std::pair<const char*, double>
 
 void FrameProfiler::resetWindow(int64_t now) {
     windowStartNs_ = now;
+    windowStartShown_ = shownFrames_.load(std::memory_order_relaxed);
     windowFrames_ = 0;
     windowFrameSumMs_ = 0.0;
     windowFrameMaxMs_ = 0.0;
@@ -204,6 +205,10 @@ void FrameProfiler::closeWindow(int64_t now) {
         s.frameAvgMs = windowFrameSumMs_ / windowFrames_;
         s.frameMaxMs = windowFrameMaxMs_;
         s.fps = s.windowSeconds > 0.0 ? windowFrames_ / s.windowSeconds : 0.0;
+        const uint64_t shown = shownFrames_.load(std::memory_order_relaxed);
+        if (shown > windowStartShown_ && windowStartShown_ > 0 && s.windowSeconds > 0.0) {
+            s.shownFps = static_cast<double>(shown - windowStartShown_) / s.windowSeconds;
+        }
         s.gpuFrames = windowGpuFrames_;
         if (windowGpuFrames_ > 0) {
             s.gpuAvgMs = windowGpuSumMs_ / windowGpuFrames_;
@@ -296,7 +301,9 @@ std::string FrameProfiler::format(const Snapshot& s) {
     out.setf(std::ios::fixed);
     out.precision(2);
     out << "frame profile over " << s.windowSeconds << "s: " << s.frames << " frames, "
-        << s.fps << " fps, frame " << s.frameAvgMs << "ms avg / " << s.frameMaxMs << "ms worst\n";
+        << s.fps << " fps";
+    if (s.shownFps > 0.0) out << " drawn, " << s.shownFps << " shown (frame generation)";
+    out << ", frame " << s.frameAvgMs << "ms avg / " << s.frameMaxMs << "ms worst\n";
     out << "  verdict: " << s.verdict << " - " << s.reason << "\n";
     out << "  main thread busy " << s.cpuBusyAvgMs << "ms, waiting " << s.waitAvgMs
         << "ms, sleeping " << s.idleAvgMs << "ms; GPU ";

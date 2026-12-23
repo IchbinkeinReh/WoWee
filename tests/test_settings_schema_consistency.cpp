@@ -331,9 +331,9 @@ TEST_CASE("no row inherits a heading from a conditional one", "[settings][schema
 // table - and the answer is the same in each: something has to pin the count.
 
 TEST_CASE("the schema has not lost rows", "[settings][schema]") {
-    // framegen is behind the AMD backend being present (the FSR jitter
-    // tuning, behind ifndef NDEBUG, went on 2026-12-23). The
-    // floor is under both, and well over the handful a gutted schema leaves.
+    // framegen is in every build now, greyed where it cannot run (the FSR
+    // jitter tuning, behind ifndef NDEBUG, went on 2026-12-23). The floor is
+    // well over the handful a gutted schema leaves.
     const auto rows = schema();
     INFO("the schema has " << rows.size() << " rows where at least 70 are"
                               " expected. If settings were removed on purpose -"

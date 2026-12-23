@@ -101,20 +101,16 @@ if(WOWEE_FAST_LINK AND NOT MSVC)
         message(STATUS "ThinLTO cache: ${WOWEE_THINLTO_CACHE_DIR}")
     endif()
 endif()
-# AMD's FidelityFX SDK frame generation backend, off by default.
-#
-# It gives neither a performance nor a quality gain here today, and FSR3 frame
-# generation is broken on RADV/Mesa. Turning it off also takes AMD's headers
-# out of the build, which -Werror was policing: the macOS build failed on a
-# -Wmissing-braces inside ffx_internal_types.h.
-#
-# Upscaling does not depend on it: FSR 3.1 is built in (third_party/fsr3, FSR
-# 1 and FSR 2.2 are gone since 2026-12-23). To build frame generation back, set these
-# ON and place the SDK under extern/:
-#   extern/FidelityFX-SDK    github.com/Kelsidavis/FidelityFX-SDK
-# build.sh / build.ps1 fetch it at its recorded submodule commit.
-option(WOWEE_ENABLE_AMD_FSR3_FRAMEGEN "Enable AMD FidelityFX SDK FSR3 frame generation interface probe when SDK is present" OFF)
-option(WOWEE_BUILD_AMD_FSR3_RUNTIME "Build native AMD FidelityFX VK runtime (Path A) from extern/FidelityFX-SDK/Kits" OFF)
+# AMD FSR 3 frame generation, built from the SDK files in third_party/fsr3
+# (the wowee_fsr3_framegen target below). Its swap chain is Windows' own - a
+# pacing thread, events, the performance counter, DWM - so elsewhere it is
+# compiled out and the setting greyed with that reason
+# (FrameGeneration::buildReason).
+if(WIN32)
+    add_compile_definitions(WOWEE_HAS_FSR3_FRAMEGEN=1)
+else()
+    add_compile_definitions(WOWEE_HAS_FSR3_FRAMEGEN=0)
+endif()
 
 # Intel XeSS Super Resolution, loaded at run time (src/rendering/xess_runtime.cpp).
 # Only its headers are compiled against; libxess.dll is found beside the
@@ -135,140 +131,6 @@ else()
     add_compile_definitions(WOWEE_HAS_XESS=0)
     if(WOWEE_XESS_SDK_DIR)
         message(WARNING "XeSS: no inc/xess/xess_vk.h under ${WOWEE_XESS_SDK_DIR}, or not a Windows x86-64 build; XeSS is left out")
-    endif()
-endif()
-
-# AMD FidelityFX SDK (FSR3 frame generation interfaces) detection under extern/FidelityFX-SDK
-set(WOWEE_AMD_FFX_SDK_KITS_DIR ${CMAKE_SOURCE_DIR}/extern/FidelityFX-SDK/Kits/FidelityFX)
-set(WOWEE_AMD_FFX_SDK_KITS_FG_HEADER ${WOWEE_AMD_FFX_SDK_KITS_DIR}/framegeneration/include/ffx_framegeneration.h)
-
-set(WOWEE_AMD_FFX_SDK_KITS_READY FALSE)
-if(EXISTS ${WOWEE_AMD_FFX_SDK_KITS_DIR}/upscalers/fsr3/include/ffx_fsr3upscaler.h
-   AND EXISTS ${WOWEE_AMD_FFX_SDK_KITS_DIR}/framegeneration/fsr3/include/ffx_frameinterpolation.h
-   AND EXISTS ${WOWEE_AMD_FFX_SDK_KITS_DIR}/framegeneration/fsr3/include/ffx_opticalflow.h
-   AND EXISTS ${WOWEE_AMD_FFX_SDK_KITS_DIR}/backend/vk/ffx_vk.h)
-    set(WOWEE_AMD_FFX_SDK_KITS_READY TRUE)
-endif()
-
-if(WOWEE_ENABLE_AMD_FSR3_FRAMEGEN AND WOWEE_AMD_FFX_SDK_KITS_READY)
-    message(STATUS "AMD FidelityFX-SDK framegen headers detected at ${WOWEE_AMD_FFX_SDK_KITS_DIR} (Kits layout)")
-    add_compile_definitions(WOWEE_AMD_FFX_SDK_KITS=1)
-    add_compile_definitions(WOWEE_HAS_AMD_FSR3_FRAMEGEN=1)
-    add_library(wowee_fsr3_framegen_amd_vk_probe STATIC
-        src/rendering/amd_fsr3_framegen_probe.cpp
-    )
-    set_target_properties(wowee_fsr3_framegen_amd_vk_probe PROPERTIES
-        CXX_STANDARD 17
-        CXX_STANDARD_REQUIRED ON
-    )
-    # SYSTEM: these are AMD's headers, not ours; -Werror must not police them.
-    target_include_directories(wowee_fsr3_framegen_amd_vk_probe SYSTEM PUBLIC
-        ${WOWEE_AMD_FFX_SDK_KITS_DIR}/upscalers/include
-        ${WOWEE_AMD_FFX_SDK_KITS_DIR}/upscalers/fsr3/include
-        ${WOWEE_AMD_FFX_SDK_KITS_DIR}/framegeneration/fsr3/include
-        ${WOWEE_AMD_FFX_SDK_KITS_DIR}/framegeneration/include
-        ${WOWEE_AMD_FFX_SDK_KITS_DIR}/backend/vk
-        ${WOWEE_AMD_FFX_SDK_KITS_DIR}/api/internal
-        ${WOWEE_AMD_FFX_SDK_KITS_DIR}/api/include
-    )
-    target_link_libraries(wowee_fsr3_framegen_amd_vk_probe PUBLIC Vulkan::Vulkan)
-
-    if(WOWEE_BUILD_AMD_FSR3_RUNTIME)
-        message(STATUS "AMD FSR3 Path A runtime target enabled: build with target 'wowee_fsr3_official_runtime_copy'")
-        set(WOWEE_AMD_FSR3_RUNTIME_BUILD_DIR ${CMAKE_BINARY_DIR}/ffx_sdk_runtime_build)
-        if(WIN32)
-            set(WOWEE_AMD_FSR3_RUNTIME_NAME amd_fidelityfx_vk.dll)
-            if(CMAKE_CONFIGURATION_TYPES)
-                set(WOWEE_AMD_FSR3_RUNTIME_SRC ${WOWEE_AMD_FSR3_RUNTIME_BUILD_DIR}/$<CONFIG>/amd_fidelityfx_vk.dll)
-            else()
-                set(WOWEE_AMD_FSR3_RUNTIME_SRC ${WOWEE_AMD_FSR3_RUNTIME_BUILD_DIR}/amd_fidelityfx_vk.dll)
-            endif()
-        elseif(APPLE)
-            set(WOWEE_AMD_FSR3_RUNTIME_NAME libamd_fidelityfx_vk.dylib)
-            if(CMAKE_CONFIGURATION_TYPES)
-                set(WOWEE_AMD_FSR3_RUNTIME_SRC ${WOWEE_AMD_FSR3_RUNTIME_BUILD_DIR}/$<CONFIG>/libamd_fidelityfx_vk.dylib)
-            else()
-                set(WOWEE_AMD_FSR3_RUNTIME_SRC ${WOWEE_AMD_FSR3_RUNTIME_BUILD_DIR}/libamd_fidelityfx_vk.dylib)
-            endif()
-        else()
-            set(WOWEE_AMD_FSR3_RUNTIME_NAME libamd_fidelityfx_vk.so)
-            set(WOWEE_AMD_FSR3_RUNTIME_SRC ${WOWEE_AMD_FSR3_RUNTIME_BUILD_DIR}/libamd_fidelityfx_vk.so)
-        endif()
-
-        if(CMAKE_BUILD_TYPE)
-            set(WOWEE_AMD_FSR3_RUNTIME_BUILD_TYPE ${CMAKE_BUILD_TYPE})
-        else()
-            set(WOWEE_AMD_FSR3_RUNTIME_BUILD_TYPE Release)
-        endif()
-
-        # Locate bash at configure time so the build-time COMMAND works on Windows
-        # (cmake custom commands run via cmd.exe on Windows, so bare 'bash' is not found).
-        find_program(BASH_EXECUTABLE bash
-            HINTS
-                /usr/bin
-                /bin
-                "${MSYS2_PATH}/usr/bin"
-                "$ENV{MSYS2_PATH}/usr/bin"
-                "C:/msys64/usr/bin"
-                "D:/msys64/usr/bin"
-        )
-        if(BASH_EXECUTABLE)
-            add_custom_target(wowee_fsr3_official_runtime_build
-                COMMAND ${CMAKE_COMMAND}
-                    -S ${WOWEE_AMD_FFX_SDK_KITS_DIR}
-                    -B ${WOWEE_AMD_FSR3_RUNTIME_BUILD_DIR}
-                    -DCMAKE_BUILD_TYPE=${WOWEE_AMD_FSR3_RUNTIME_BUILD_TYPE}
-                    -DFFX_BUILD_VK=ON
-                    -DFFX_BUILD_FRAMEGENERATION=ON
-                    -DFFX_BUILD_UPSCALER=ON
-                COMMAND ${BASH_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/generate_ffx_sdk_vk_permutations.sh
-                    ${CMAKE_SOURCE_DIR}/extern/FidelityFX-SDK
-                COMMAND ${CMAKE_COMMAND}
-                    --build ${WOWEE_AMD_FSR3_RUNTIME_BUILD_DIR}
-                    --config $<CONFIG>
-                    --parallel
-                COMMENT "Building native AMD FSR3 runtime (Path A) from FidelityFX-SDK Kits"
-                VERBATIM
-            )
-        else()
-            message(STATUS "bash not found; VK permutation headers will not be auto-generated")
-            add_custom_target(wowee_fsr3_official_runtime_build
-                COMMAND ${CMAKE_COMMAND}
-                    -S ${WOWEE_AMD_FFX_SDK_KITS_DIR}
-                    -B ${WOWEE_AMD_FSR3_RUNTIME_BUILD_DIR}
-                    -DCMAKE_BUILD_TYPE=${WOWEE_AMD_FSR3_RUNTIME_BUILD_TYPE}
-                    -DFFX_BUILD_VK=ON
-                    -DFFX_BUILD_FRAMEGENERATION=ON
-                    -DFFX_BUILD_UPSCALER=ON
-                COMMAND ${CMAKE_COMMAND}
-                    --build ${WOWEE_AMD_FSR3_RUNTIME_BUILD_DIR}
-                    --config $<CONFIG>
-                    --parallel
-                COMMENT "Building native AMD FSR3 runtime (Path A) from FidelityFX-SDK Kits (no permutation bootstrap)"
-                VERBATIM
-            )
-        endif()
-
-        add_custom_target(wowee_fsr3_official_runtime_copy
-            COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                ${WOWEE_AMD_FSR3_RUNTIME_SRC}
-                ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${WOWEE_AMD_FSR3_RUNTIME_NAME}
-            DEPENDS wowee_fsr3_official_runtime_build
-            COMMENT "Copying native AMD FSR3 runtime to ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-            VERBATIM
-        )
-    endif()
-
-else()
-    add_compile_definitions(WOWEE_HAS_AMD_FSR3_FRAMEGEN=0)
-    add_compile_definitions(WOWEE_AMD_FFX_SDK_KITS=0)
-    if(WOWEE_ENABLE_AMD_FSR3_FRAMEGEN)
-        if(EXISTS ${WOWEE_AMD_FFX_SDK_KITS_FG_HEADER})
-            message(STATUS "FidelityFX-SDK Kits layout detected at ${WOWEE_AMD_FFX_SDK_KITS_DIR}, but required FSR3 headers are incomplete. FSR3 framegen interface probe disabled.")
-        else()
-            message(WARNING "AMD FidelityFX-SDK Kits headers not found at ${WOWEE_AMD_FFX_SDK_KITS_DIR}; FSR3 framegen interface probe disabled.")
-        endif()
     endif()
 endif()
 
@@ -772,6 +634,47 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
     target_link_libraries(wowee_fsr3_upscaler PRIVATE Threads::Threads)
 endif()
 
+# AMD FSR 3 frame generation (FidelityFX SDK 2.4.0, MIT), vendored beside the
+# upscaler in third_party/fsr3: frame interpolation, optical flow, and the
+# Vulkan frame generation swap chain that shows a generated frame between two
+# drawn ones. The swap chain is Windows' own (its pacing thread, events and
+# timer), so elsewhere frame generation is compiled out and its setting
+# greyed with that reason. compat/ffx_wowee_api.cpp stands in for the SDK's
+# provider layer. The permutations are rebuilt only by
+# tools/fsr3/build_fsr3_framegen_permutations.py.
+if(WIN32)
+    add_library(wowee_fsr3_framegen STATIC
+        ${WOWEE_FSR3_KIT}/framegeneration/fsr3/internal/ffx_frameinterpolation.cpp
+        ${WOWEE_FSR3_KIT}/framegeneration/fsr3/internal/ffx_frameinterpolation_shaderblobs.cpp
+        ${WOWEE_FSR3_KIT}/framegeneration/fsr3/internal/ffx_opticalflow.cpp
+        ${WOWEE_FSR3_KIT}/framegeneration/fsr3/internal/ffx_opticalflow_shaderblobs.cpp
+        ${WOWEE_FSR3_KIT}/framegeneration/fsr3/internal/ffx_provider_fsr3framegeneration.cpp
+        ${WOWEE_FSR3_KIT}/framegeneration/fsr3/vk/ffx_provider_framegenerationswapchain_vk.cpp
+        ${WOWEE_FSR3_KIT}/framegeneration/fsr3/vk/FrameInterpolationSwapchainVK.cpp
+        ${WOWEE_FSR3_KIT}/framegeneration/fsr3/vk/FrameInterpolationSwapchainVK_Helpers.cpp
+        ${WOWEE_FSR3_KIT}/framegeneration/fsr3/vk/FrameInterpolationSwapchainVK_UiComposition.cpp
+        ${WOWEE_FSR3_KIT}/framegeneration/fsr3/vk/FrameInterpolationSwapchainVK_DebugPacing.cpp
+        ${WOWEE_FSR3_KIT}/api/internal/ffx_query_fallback.cpp
+        ${WOWEE_FSR3_DIR}/compat/ffx_wowee_api.cpp
+    )
+    target_include_directories(wowee_fsr3_framegen PRIVATE
+        ${WOWEE_FSR3_DIR}/compat
+        ${WOWEE_FSR3_DIR}/permutations/vk
+    )
+    target_include_directories(wowee_fsr3_framegen SYSTEM PUBLIC
+        ${WOWEE_FSR3_KIT}/framegeneration/include
+        ${WOWEE_FSR3_KIT}/api/include
+    )
+    target_compile_definitions(wowee_fsr3_framegen PRIVATE FFX_BACKEND_VK)
+    if(MSVC)
+        target_compile_options(wowee_fsr3_framegen PRIVATE /w "/FI${WOWEE_FSR3_DIR}/compat/ffx_wowee_compat.h")
+    else()
+        target_compile_options(wowee_fsr3_framegen PRIVATE -w "SHELL:-include \"${WOWEE_FSR3_DIR}/compat/ffx_wowee_compat.h\"")
+    endif()
+    set_target_properties(wowee_fsr3_framegen PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    target_link_libraries(wowee_fsr3_framegen PUBLIC wowee_fsr3_upscaler Vulkan::Vulkan dwmapi)
+endif()
+
 # Source files
 set(WOWEE_SOURCES
     # Core
@@ -1133,7 +1036,8 @@ set(WOWEE_SOURCES
     # Rendering
     src/rendering/renderer.cpp
     src/rendering/renderer_wave_ride.cpp
-    src/rendering/amd_fsr3_runtime.cpp
+    src/rendering/renderer_frame_generation.cpp
+    src/rendering/frame_generation.cpp
     src/rendering/camera.cpp
     src/rendering/camera_controller.cpp
     src/rendering/liquid_query.cpp
@@ -1650,14 +1554,6 @@ if(WOWEE_MACOS_CROSS_COMPILE)
     target_link_options(wowee PRIVATE "-undefined" "dynamic_lookup")
 endif()
 
-# FidelityFX-SDK headers can trigger compiler-specific pragma/unused-static noise
-# when included through the runtime bridge; keep suppression scoped to that TU.
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set_source_files_properties(src/rendering/amd_fsr3_runtime.cpp PROPERTIES
-        COMPILE_OPTIONS "-Wno-unknown-pragmas;-Wno-unused-variable"
-    )
-endif()
-
 # Compile GLSL shaders to SPIR-V
 if(GLSLC)
     compile_shaders(wowee)
@@ -1862,14 +1758,8 @@ if(TARGET vk-bootstrap)
 endif()
 target_link_libraries(wowee PRIVATE wowee_fsr3_upscaler)
 
-if(TARGET wowee_fsr3_framegen_amd_vk_probe)
-    target_link_libraries(wowee PRIVATE wowee_fsr3_framegen_amd_vk_probe)
-endif()
-if(TARGET wowee_fsr3_official_runtime_copy)
-    # FSR3 Path A runtime is an opt-in artifact; build explicitly with:
-    #   cmake --build build --target wowee_fsr3_official_runtime_copy
-    # Do NOT add as a hard dependency of wowee - it would break arm64 and Windows CI
-    # (no DXC available on arm64; bash context issues on MSYS2 Windows).
+if(TARGET wowee_fsr3_framegen)
+    target_link_libraries(wowee PRIVATE wowee_fsr3_framegen)
 endif()
 
 # Link Unicorn if available
@@ -3159,6 +3049,8 @@ add_executable(wowee_editor
     src/rendering/vk_context.cpp
     # vk_context asks it for the extensions XeSS wants.
     src/rendering/xess_runtime.cpp
+    # vk_context owns frame generation (a stub where AMD's swap chain cannot run).
+    src/rendering/frame_generation.cpp
     src/rendering/vk_utils.cpp
     src/rendering/polygon_triangulate.cpp
     src/rendering/collision_sweep.cpp
@@ -3226,6 +3118,9 @@ target_link_libraries(wowee_editor PRIVATE
     imgui
     vk-bootstrap
 )
+if(TARGET wowee_fsr3_framegen)
+    target_link_libraries(wowee_editor PRIVATE wowee_fsr3_framegen)
+endif()
 if(TARGET glm::glm-header-only)
     target_link_libraries(wowee_editor PRIVATE glm::glm-header-only)
 elseif(TARGET glm::glm)
