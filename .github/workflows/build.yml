@@ -1031,6 +1031,10 @@ jobs:
       shell: msys2 {0}
       run: ccache -z
 
+    - name: Fetch the XeSS SDK
+      shell: msys2 {0}
+      run: bash tools/ci/fetch_xess_sdk.sh "$(cygpath -u '${{ runner.temp }}')/xess-sdk"
+
     - name: Configure
       shell: msys2 {0}
       # As on arm64: the editor ships, the tests are not built here. UCRT64's
@@ -1038,12 +1042,15 @@ jobs:
       # LTO link a parallel ThinLTO one.
       run: |
         cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWOWEE_BUILD_EDITOR=ON -DWOWEE_BUILD_TESTS=OFF \
+          -DWOWEE_XESS_SDK_DIR="$(cygpath -m '${{ runner.temp }}')/xess-sdk" \
           -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_MODULE_LINKER_FLAGS=-fuse-ld=lld
         # The compiler is chosen by CC/CXX above, the LTO by the LLD flag
         # (CMakeLists.txt, "LTO: on"). A build that lost either would still
         # pass, only slower to link or to run, and say nothing.
         grep -q 'set(CMAKE_CXX_COMPILER_ID "Clang")' build/CMakeFiles/*/CMakeCXXCompiler.cmake
         grep -q -- '-flto=thin' build/build.ninja
+        # The same for XeSS: without its SDK the choice is only greyed.
+        grep -q -- '-DWOWEE_HAS_XESS=1' build/build.ninja
 
     - name: Assert AMD FSR3 framegen probe target (if present)
       shell: msys2 {0}
@@ -1086,6 +1093,11 @@ jobs:
         # installed beside wowee.exe; required, so a configure that lost it
         # fails here rather than shipping without it.
         test -x build/bin/wowee_vr.exe
+        # XeSS is loaded at run time, so ldd below does not see it. Its licence
+        # asks for the two texts to go wherever the DLL goes.
+        test -s build/bin/libxess.dll
+        test -s build/bin/libxess-LICENSE.txt
+        test -s build/bin/libxess-third-party-programs.txt
         for exe in build/bin/wowee.exe build/bin/asset_extract.exe build/bin/wowee_assets.exe \
                    build/bin/wowee_editor.exe build/bin/wowee_vr.exe; do
           ldd "$exe" \
@@ -1206,8 +1218,14 @@ jobs:
         path: ${{ runner.temp }}/wowee-dropin/ffmpeg
         key: dropin-ffmpeg-${{ hashFiles('tools/ci/build_windows_dropin.sh', 'tools/build-ffmpeg-minimal.sh') }}
 
+    - name: Fetch the XeSS SDK
+      shell: msys2 {0}
+      run: bash tools/ci/fetch_xess_sdk.sh "$(cygpath -u '${{ runner.temp }}')/xess-sdk"
+
     - name: Build the drop-in executables
       shell: msys2 {0}
+      env:
+        WOWEE_XESS_SDK_DIR: ${{ runner.temp }}/xess-sdk
       run: WOWEE_DROPIN_WORK="$(cygpath -u '${{ runner.temp }}')/wowee-dropin" bash tools/ci/build_windows_dropin.sh dropin-out
 
     - name: Compiler cache statistics
@@ -1226,7 +1244,9 @@ jobs:
       uses: actions/upload-artifact@v7
       with:
         name: wowee-dropin
-        path: dropin-out/*.exe
+        path: |
+          dropin-out/*.exe
+          dropin-out/*.zip
         if-no-files-found: error
 
   build-android:

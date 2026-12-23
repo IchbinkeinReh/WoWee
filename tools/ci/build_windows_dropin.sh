@@ -13,6 +13,10 @@
 # dependencies, StormLib and GNU make installed):
 #   tools/ci/build_windows_dropin.sh <output dir>
 #
+# WOWEE_XESS_SDK_DIR, when set (tools/ci/fetch_xess_sdk.sh), builds XeSS in.
+# The two still need no DLL: libxess.dll is loaded only if it lies beside them,
+# and goes out in a zip of its own with its licence texts, to be unpacked there.
+#
 # The compiler is CMake's choice from CC / CXX. WOWEE_DROPIN_LINKER, when set
 # (CI sets lld with CC=clang, CXX=clang++), is passed as -fuse-ld=<it> for
 # every link; with Clang and LLD the two Release links are ThinLTO, which runs
@@ -56,13 +60,23 @@ if [ -n "$linker" ]; then
                -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=$linker"
                -DCMAKE_MODULE_LINKER_FLAGS="-fuse-ld=$linker")
 fi
+xess=${WOWEE_XESS_SDK_DIR:-}
+xess_args=()
+if [ -n "$xess" ]; then
+    xess=$(cygpath -m "$xess")
+    xess_args=(-DWOWEE_XESS_SDK_DIR="$xess")
+fi
 cmake -S "$src" -B "$work/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DWOWEE_STATIC_RUNTIME=ON \
     -DWOWEE_BUILD_TESTS=OFF \
     -DWOWEE_BUILD_VR=ON \
     -DWOWEE_FFMPEG_ROOT="$work/ffmpeg" \
+    ${xess_args[@]+"${xess_args[@]}"} \
     ${link_args[@]+"${link_args[@]}"}
+if [ -n "$xess" ]; then
+    grep -q -- '-DWOWEE_HAS_XESS=1' "$work/build/build.ninja"
+fi
 if [ "$linker" = lld ]; then
     # The compiler from CC / CXX, the LTO from the LLD flag (CMakeLists.txt,
     # "LTO: on"): a build that lost either would still pass, only slower.
@@ -86,4 +100,16 @@ for exe in wowee.exe wowee_vr.exe; do
     echo "$exe imports: $(objdump -p "$f" | awk '/DLL Name:/ { print $3 }' | sort -u | tr '\n' ' ')"
     cp "$f" "$out/$exe"
 done
+if [ -n "$xess" ]; then
+    # Under the names the installed client has them by (CMakeLists.txt).
+    rm -rf "$work/xess"
+    mkdir -p "$work/xess"
+    cp "$xess/bin/libxess.dll" "$work/xess/libxess.dll"
+    cp "$xess/LICENSE.txt" "$work/xess/libxess-LICENSE.txt"
+    cp "$xess/third-party-programs.txt" "$work/xess/libxess-third-party-programs.txt"
+    zip=$(cd "$out" && pwd)/wowee-dropin-xess.zip
+    rm -f "$zip"
+    (cd "$work/xess" && cmake -E tar cf "$zip" --format=zip -- \
+        libxess.dll libxess-LICENSE.txt libxess-third-party-programs.txt)
+fi
 ls -l "$out"

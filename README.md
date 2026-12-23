@@ -268,6 +268,8 @@ WoWee reads a legally obtained 3.3.5a client's data in one of three ways:
   folder, or to its `Data` folder, or choose that folder in the client. You can
   also copy `wowee.exe` into the WoW folder and start it there (drop-in mode).
   In drop-in mode WoWee keeps everything it writes in a `WoWee\` subfolder.
+  For XeSS upscaling there, unpack the release's `wowee-dropin-xess.zip`
+  beside `wowee.exe`; everything else works without it.
   `WOWEE_DROPIN=0` turns drop-in mode off and `=1` forces it. On its first
   start the login screen takes the server from the installed client's
   `realmlist.wtf` and the remembered account name from `WTF\Config.wtf`

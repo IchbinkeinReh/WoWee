@@ -55,6 +55,7 @@ This project uses the following open-source libraries:
 | [nlohmann/json](https://github.com/nlohmann/json) | MIT | JSON parsing (opcode tables, manifests) |
 | [stb_image / stb_image_write](https://github.com/nothings/stb) | MIT/Public Domain | PNG/JPG decode and write |
 | [AMD FidelityFX SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK): FSR 3.1 upscaler, Vulkan backend (`third_party/fsr3`) | MIT | FSR 3.1 temporal upscaling |
+| [Intel XeSS](https://github.com/intel/xess) (`libxess.dll`, unmodified, in the Windows x86-64 release packages only, not in this repository) | [Intel Simplified Software License](https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt) | XeSS upscaling, loaded at run time |
 
 ## Cryptographic Standards
 

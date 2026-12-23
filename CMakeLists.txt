@@ -2174,6 +2174,13 @@ if(WIN32)
         DESTINATION bin
         FILES_MATCHING PATTERN "*.dll")
 endif()
+# libxess.dll goes with those; its licence texts have to go with it.
+if(WOWEE_HAS_XESS_SDK)
+    install(FILES "${WOWEE_XESS_SDK_DIR}/LICENSE.txt"
+        DESTINATION bin RENAME libxess-LICENSE.txt)
+    install(FILES "${WOWEE_XESS_SDK_DIR}/third-party-programs.txt"
+        DESTINATION bin RENAME libxess-third-party-programs.txt)
+endif()
 
 # Linux desktop integration (launcher + icon)
 if(UNIX AND NOT APPLE)
