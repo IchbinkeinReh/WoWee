@@ -274,7 +274,7 @@ void WaterRenderer::finishRtBuilds() {
 // thread, it stopped the picture for ten seconds and more - behind the loading
 // screen where there was water at the place of arrival, and in the middle of
 // the play where the first lake came into view.
-VkPipeline WaterRenderer::readyRtPipeline() {
+VkPipeline WaterRenderer::readyRtPipeline(bool onePass) {
     if (!vkCtx || !rtPipelineLayout_ || rtPipelineFailed_) return VK_NULL_HANDLE;
     for (size_t i = 0; i < rtBuilds_.size();) {
         if (rtBuilds_[i].pipeline.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
@@ -293,7 +293,7 @@ VkPipeline WaterRenderer::readyRtPipeline() {
             rtPipelineFailed_ = true;
         }
     }
-    const bool onePass = vkCtx->getMsaaSamples() > VK_SAMPLE_COUNT_1_BIT && water1xRenderPass != VK_NULL_HANDLE;
+    onePass = onePass && water1xRenderPass != VK_NULL_HANDLE;
     // Tessellated near the camera when asked for and the device can; where it
     // cannot, or its pipeline will not build, the grid as it is, said once and
     // not tried again every frame.
@@ -327,7 +327,10 @@ VkPipeline WaterRenderer::readyRtPipeline() {
 
 void WaterRenderer::setRtWaterFrame(const RtWaterFrame& frame) {
     rtFrame_ = frame;
-    rtDrawn_ = rtFrame_.on && rtFrame_.sceneSet ? readyRtPipeline() : VK_NULL_HANDLE;
+    // The pass the water will draw in, as far as can be told now: the
+    // single-sampled one under MSAA. render() is told for certain.
+    rtDrawnOnePass_ = vkCtx && vkCtx->getMsaaSamples() > VK_SAMPLE_COUNT_1_BIT;
+    rtDrawn_ = rtFrame_.on && rtFrame_.sceneSet ? readyRtPipeline(rtDrawnOnePass_) : VK_NULL_HANDLE;
 }
 
 void WaterRenderer::recreatePipelines() {
@@ -1389,6 +1392,15 @@ void WaterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
     // The ray traced water this frame (water_rt.glsli).
     VkPipelineLayout layout = rtPipelineLayout_;
     VkPipeline pipeline = rtDrawn_;
+    // Under MSAA the water draws in the multisampled scene pass after all when
+    // the scene goes to the post-processing's target - known for certain only
+    // here, and on the frame that target first appears not before: the
+    // pipeline for the pass it is in, none (no traced water this one frame)
+    // while that one compiles.
+    if (pipeline && use1x != rtDrawnOnePass_) {
+        rtDrawnOnePass_ = use1x;
+        pipeline = rtDrawn_ = readyRtPipeline(use1x);
+    }
     const bool traced = rtWaterDrawn();
     // The client's own liquid: all of it, or with the traced water its magma
     // and slime.

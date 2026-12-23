@@ -600,7 +600,8 @@ private:
     std::vector<RtBuild> rtBuilds_;
     /// This frame's, none while the traced water is not drawn.
     VkPipeline rtDrawn_ = VK_NULL_HANDLE;
-    VkPipeline readyRtPipeline();
+    VkPipeline readyRtPipeline(bool onePass);
+    bool rtDrawnOnePass_ = false;  ///< rtDrawn_ is for the single-sampled water pass
     /// The compiles under way, finished: before what they are made against goes.
     void finishRtBuilds();
     /// Set once the device is found without tessellation shaders, or their
