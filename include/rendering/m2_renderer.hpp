@@ -1956,8 +1956,9 @@ private:
     size_t particleCapacity_ = MAX_M2_PARTICLE_VERTS;   ///< what there is room for
     // A particle's record: position 3, colour 4, size, cell, the turn's sine
     // and cosine, and the plane of a flat (XYQuad) particle - its X and Y
-    // axes in the world, zero for one facing the camera.
-    static constexpr size_t kParticleVertexFloats = 17;
+    // axes in the world, zero for one facing the camera - then its streak's
+    // reach in the world and 1 for the streak's record, 0 for the quad's.
+    static constexpr size_t kParticleVertexFloats = 21;
     /// The instances with live particles this frame, nearest first, so that when
     /// the buffer is full it is the far ones that go without and not whichever
     /// was made last - a campfire a player lights is made after every doodad of

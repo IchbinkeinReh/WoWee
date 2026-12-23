@@ -217,3 +217,31 @@ TEST_CASE("an emitter with the file's 0x8000 makes its rate at once as it turns 
     REQUIRE(burstStep(fired, false, 0.0f) == 0);
     REQUIRE(burstStep(fired, true, 2.5f) == 2);  // ROUND to nearest even
 }
+
+TEST_CASE("a tail particle is a streak from it back along its flight") {
+    // The Violet Gate's crystal (borean_corrupted_crystals_01): tail only,
+    // tail length 0.5, flag 0x400 - the streak no longer than the age.
+    REQUIRE(tailSeconds(0.5f, true, 0.2f) == Approx(0.2f));
+    REQUIRE(tailSeconds(0.5f, true, 0.7f) == Approx(0.5f));
+    REQUIRE(tailSeconds(0.5f, false, 0.2f) == Approx(0.5f));
+
+    // Flying along +x at 2 a second for 0.5 s: the streak runs 1 back
+    // along -x, a half width (0.1) either side in y.
+    const glm::vec3 centre(3.0f, 4.0f, -10.0f);
+    const TailQuad q = tailQuad(centre, glm::vec3(-1.0f, 0.0f, 0.0f), glm::vec2(0.1f));
+    REQUIRE(q.streak);
+    // The texture's left edge at the particle, its right at the streak's end.
+    REQUIRE(q.corner[0].x == Approx(3.0f));
+    REQUIRE(q.corner[1].x == Approx(3.0f));
+    REQUIRE(q.corner[2].x == Approx(2.0f));
+    REQUIRE(q.corner[3].x == Approx(2.0f));
+    REQUIRE(std::fabs(q.corner[0].y - q.corner[1].y) == Approx(0.2f));
+    REQUIRE(q.uv[0].x == 0.0f);
+    REQUIRE(q.uv[2].x == 1.0f);
+
+    // Too short across the view (1/36 or less): the plain quad about it.
+    const TailQuad still = tailQuad(centre, glm::vec3(0.01f, 0.0f, 0.5f), glm::vec2(0.1f));
+    REQUIRE_FALSE(still.streak);
+    REQUIRE(still.corner[0].x == Approx(2.9f));
+    REQUIRE(still.corner[0].y == Approx(4.1f));
+}

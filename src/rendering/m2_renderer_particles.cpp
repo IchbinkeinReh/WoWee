@@ -20,6 +20,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <iterator>
 #include <cmath>
 #include <random>
 #include <limits>
@@ -29,6 +30,38 @@ namespace wowee {
 namespace rendering {
 
 // --- M2 Particle Emitter Helpers ---
+
+namespace {
+// What one particle's records say, before they are written.
+struct ParticleRecord {
+    glm::vec3 position;
+    glm::vec4 color;
+    // A size either side of the centre, so half its width: the scale, times
+    // the particle's own roll of the spread, and the emitter's world scale
+    // where it is flagged 0x20.
+    float halfSize;
+    float tile;
+    float tailTile;
+    m2_particle::SinCos turn;
+    glm::vec3 flatX, flatY;
+    glm::vec3 tail;
+};
+// One record (M2Renderer::kParticleVertexFloats): the quad's, or with
+// `streak` the streak's - which does not turn, does not lie flat, and shows
+// the tail cell.
+void writeParticleRecord(float* vd, const ParticleRecord& r, bool streak) {
+    const glm::vec3 flatX = streak ? glm::vec3(0.0f) : r.flatX;
+    const glm::vec3 flatY = streak ? glm::vec3(0.0f) : r.flatY;
+    const float values[] = {r.position.x, r.position.y, r.position.z,
+                            r.color.r, r.color.g, r.color.b, r.color.a,
+                            r.halfSize, streak ? r.tailTile : r.tile,
+                            streak ? 0.0f : r.turn.s, streak ? 1.0f : r.turn.c,
+                            flatX.x, flatX.y, flatX.z, flatY.x, flatY.y, flatY.z,
+                            r.tail.x, r.tail.y, r.tail.z, streak ? 1.0f : 0.0f};
+    static_assert(std::size(values) == 21, "the record M2Renderer::kParticleVertexFloats says");
+    std::copy(std::begin(values), std::end(values), vd);
+}
+}  // namespace
 
 float M2Renderer::interpFloat(const pipeline::M2AnimationTrack& track, float animTime,
                                 float globalTime, int seqIdx,
@@ -808,14 +841,27 @@ void M2Renderer::prepareM2Particles() {
                                      em.twinkleScaleMax, p.twinkleSeed, p.life);
             if (!twinkle.shown) continue;
             const float scale = rawScale * twinkle.size;
+            // Its streak: back along its velocity for the tail
+            // length in seconds, or its age where that is shorter under flag
+            // 0x400 - from where it was let go, as it has flown straight. A
+            // model-space particle's through its emitter's frame, as its
+            // position is (particleWorld made that frame above).
+            glm::vec3 tailWorld(0.0f);
+            if (em.drawsTail) {
+                const float tailSeconds = m2_particle::tailSeconds(em.tailLength, em.tailNoLongerThanAge, p.life);
+                tailWorld = -p.velocity * tailSeconds;
+                if (p.modelSpace) tailWorld = glm::mat3(particleEmitterWorld_[static_cast<size_t>(p.emitterIndex)]) * tailWorld;
+            }
             // Outside the view: its quad's corners lie within half its width
             // times the square root of two of its centre (m2_particle.vert;
-            // a flat one's along its two axes), with room for the projection's
-            // jitter a pixel or so wide at its distance.
+            // a flat one's along its two axes), and its streak within its
+            // length of it, with room for the projection's jitter a pixel or
+            // so wide at its distance.
             if (cullParticles) {
                 const float half = std::fabs(scale * p.sizeVary * cachedModelScale) *
                                    std::max(1.0f, glm::length(cachedFlatX) + glm::length(cachedFlatY));
-                const float reach = half * 1.5f + 0.01f * glm::length(pWorld - particleViewPos_) + 0.05f;
+                const float reach = half * 1.5f + glm::length(tailWorld) +
+                                    0.01f * glm::length(pWorld - particleViewPos_) + 0.05f;
                 if (!particleView.intersectsSphere(pWorld, reach)) {
                     if (glowLights && emitterGlowWeight > 0.0f &&
                         std::min(interpFBlockFloat(em.particleAlpha, lifeRatio), 1.0f) * modelAlpha > 0.0f) {
@@ -833,7 +879,11 @@ void M2Renderer::prepareM2Particles() {
                 ++rtEmitterGlowScratch_[static_cast<size_t>(p.emitterIndex)].shown;
             }
 
-            if (vbWritten >= particleCapacity_) {
+            // A record for its quad and one for its streak, as the emitter
+            // draws them; neither, nothing.
+            const uint32_t records = (em.drawsHead ? 1u : 0u) + (em.drawsTail ? 1u : 0u);
+            if (records == 0) continue;
+            if (vbWritten + records > particleCapacity_) {
                 droppedParticles += 1;
                 continue;
             }
@@ -882,43 +932,37 @@ void M2Renderer::prepareM2Particles() {
             }
             widestParticle = std::max(widestParticle, scale);
 
-            float* vd = vbBase + static_cast<size_t>(vbWritten) * kParticleVertexFloats;
-            vd[0] = pWorld.x;
-            vd[1] = pWorld.y;
-            vd[2] = pWorld.z;
-            vd[3] = color.r;
-            vd[4] = color.g;
-            vd[5] = color.b;
-            vd[6] = alpha;
-            // The quad is a size either side of the centre, so this is half its
-            // width: the scale, times the particle's own roll of the spread, and
-            // the emitter's world scale where it is flagged 0x20.
-            vd[7] = scale * p.sizeVary * cachedModelScale;
             // The cell of the atlas: the head-cell track at this point of the
-            // particle's life, rounded, whatever the emitter's flags say;
-            // without one, the cell rolled at birth.
+            // particle's life, rounded, whatever the emitter's
+            // flags say; without one, the cell rolled at birth. The streak's
+            // from its own track, the first cell without one.
             float tileIndex = p.tileIndex;
             if (cachedTotalTiles > 1 && !em.headCell.floatValues.empty()) {
                 tileIndex = std::round(interpFBlockFloat(em.headCell, lifeRatio));
             }
             tileIndex = std::clamp(tileIndex, 0.0f, static_cast<float>(cachedTotalTiles) - 1.0f);
-            vd[8] = tileIndex;
-            // The quad's turn in the view, by the client's own sine and cosine;
-            // unturned, (0, 1).
+            float tailTile = 0.0f;
+            if (cachedTotalTiles > 1 && !em.tailCell.floatValues.empty()) {
+                tailTile = std::clamp(std::round(interpFBlockFloat(em.tailCell, lifeRatio)), 0.0f,
+                                      static_cast<float>(cachedTotalTiles) - 1.0f);
+            }
+            // The quad's turn in the view, by the client's own
+            // sine and cosine; unturned, (0, 1). The streak does not turn.
             bool turns = false;
             const float spinAngle = m2_particle::particleSpinAngle(em.spin, em.spinVary, p.life, p.spinBase,
                                                                    p.spinRate, p.spinFlip, turns);
             const m2_particle::SinCos sc = turns ? m2_particle::clientSinCos(spinAngle) : m2_particle::SinCos{};
-            vd[9] = sc.s;
-            vd[10] = sc.c;
-            vd[11] = cachedFlatX.x;
-            vd[12] = cachedFlatX.y;
-            vd[13] = cachedFlatX.z;
-            vd[14] = cachedFlatY.x;
-            vd[15] = cachedFlatY.y;
-            vd[16] = cachedFlatY.z;
-            ++vbWritten;
-            ++particleRuns_.back().count;
+            ParticleRecord rec{.position = pWorld, .color = glm::vec4(color, alpha),
+                               .halfSize = scale * p.sizeVary * cachedModelScale,
+                               .tile = tileIndex, .tailTile = tailTile, .turn = sc,
+                               .flatX = cachedFlatX, .flatY = cachedFlatY, .tail = tailWorld};
+            const auto writeRecord = [&](bool streak) {
+                writeParticleRecord(vbBase + static_cast<size_t>(vbWritten) * kParticleVertexFloats, rec, streak);
+                ++vbWritten;
+                ++particleRuns_.back().count;
+            };
+            if (em.drawsHead) writeRecord(false);
+            if (em.drawsTail) writeRecord(true);
             totalParticles++;
         }
 

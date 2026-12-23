@@ -344,6 +344,17 @@ struct M2ParticleEmitter {
     // WotLK +0x13C: which cell of the texture atlas a particle shows, over its
     // life (cell numbers, interpolated and rounded). Empty: the first cell.
     M2FBlock headCell;
+    // What each particle is drawn as: a
+    // quad about it (file flag 0x20000), a streak behind it (0x40000), or
+    // both. The streak runs back along the particle's velocity for
+    // `tailLength` seconds of it - for no longer than the particle has lived
+    // under flag 0x400 - and shows the cell of `tailCell`. Files before
+    // WotLK keep the quad alone.
+    bool drawsHead = true;
+    bool drawsTail = false;
+    float tailLength = 0.0f;
+    bool tailNoLongerThanAge = false;
+    M2FBlock tailCell;
     // The spreads the client rolls per particle, after the tracks (WotLK):
     // lifespan +0xAC and emission rate +0xC4 are added to their track's value
     // by a random in -1..1; the scale spread +0x134 multiplies a particle's size

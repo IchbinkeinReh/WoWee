@@ -301,6 +301,48 @@ inline Twinkle twinkle(float speed, float percent, float scaleMin, float scaleMa
     return t;
 }
 
+/// How many seconds of its flight a particle's streak covers:
+/// the emitter's tail length, or the particle's age where that is shorter and
+/// the emitter is flagged 0x400 (internal 0x20000).
+inline float tailSeconds(float tailLength, bool noLongerThanAge, float age) {
+    return (noLongerThanAge && age < tailLength) ? age : tailLength;
+}
+
+/// A particle's streak in the view, the four corners in strip
+/// order, as m2_particle.vert builds them. `tail` is its velocity backwards
+/// times the streak's seconds, in view space; `size` the half widths.
+/// Where the streak's length across the view is over 1/36 the quad runs
+/// from the particle (the texture's left edge) to the streak's end (its
+/// right), a half width either side of that line; shorter, the client draws
+/// the plain quad about the particle instead.
+struct TailQuad {
+    glm::vec3 corner[4];
+    glm::vec2 uv[4];
+    bool streak = false;
+};
+inline TailQuad tailQuad(const glm::vec3& centre, const glm::vec3& tail, const glm::vec2& size) {
+    static constexpr glm::vec2 kCorner[4] = {{-1.0f, 1.0f}, {-1.0f, -1.0f}, {1.0f, 1.0f}, {1.0f, -1.0f}};
+    static constexpr glm::vec2 kUv[4] = {{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}};
+    TailQuad q;
+    // A 36th of a yard, squared: the client's own 0.00077160494.
+    constexpr float kShortest = (1.0f / 36.0f) * (1.0f / 36.0f);
+    const float across = tail.x * tail.x + tail.y * tail.y;
+    q.streak = across > kShortest;
+    for (int i = 0; i < 4; ++i) {
+        q.uv[i] = kUv[i];
+        if (!q.streak) {
+            q.corner[i] = centre + glm::vec3(kCorner[i] * size, 0.0f);
+            continue;
+        }
+        const float inv = 1.0f / std::sqrt(across);
+        // A half width either side, square to the streak in the view.
+        const glm::vec2 side(-tail.y * inv * size.y, tail.x * inv * size.x);
+        const glm::vec3 end = kCorner[i].x > 0.0f ? centre + tail : centre;
+        q.corner[i] = end + glm::vec3(side * kCorner[i].y, 0.0f);
+    }
+    return q;
+}
+
 /// What of a particle's area the twinkle leaves on the mean, its table taken
 /// as even over 0..1: the mean of the size's square over the values drawn,
 /// times the share of them drawn (those up to the percent, where it is under 1).

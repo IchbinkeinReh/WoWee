@@ -712,8 +712,8 @@ struct M2ParticleEmitterDisk {
     FBlockDisk scale;               // 0x124
     float scaleVary[2];             // 0x134
     FBlockDisk headCell;            // 0x13C
-    FBlockDisk tailCell;            // 0x14C - not read
-    float tailLength;               // 0x15C - not read
+    FBlockDisk tailCell;            // 0x14C - emitter +0xf0
+    float tailLength;               // 0x15C - emitter +0xac
     float twinkleSpeed;             // 0x160 - emitter +0x13c
     float twinklePercent;           // 0x164 - emitter +0x140
     float twinkleScale[2];          // 0x168 - min, max: emitter +0x144, +0x148
@@ -2049,6 +2049,15 @@ M2Model M2Loader::load(const std::vector<uint8_t>& m2Data) {
                 parseFBlock(m2Data, disk.alpha, em.particleAlpha, FBlockValue::Alpha);
                 parseFBlock(m2Data, disk.scale, em.particleScale, FBlockValue::Scale);
                 parseFBlock(m2Data, disk.headCell, em.headCell, FBlockValue::Cell);
+                // What a particle is drawn as: a
+                // quad about it for file flag 0x20000, a streak behind it for
+                // 0x40000 - as long as its velocity times the tail length, no
+                // longer than its age under 0x400 - with its own cell track.
+                em.drawsHead = (em.flags & 0x20000) != 0;
+                em.drawsTail = (em.flags & 0x40000) != 0;
+                em.tailLength = disk.tailLength;
+                em.tailNoLongerThanAge = (em.flags & 0x400) != 0;
+                parseFBlock(m2Data, disk.tailCell, em.tailCell, FBlockValue::Cell);
             }
 
             model.particleEmitters.push_back(std::move(em));

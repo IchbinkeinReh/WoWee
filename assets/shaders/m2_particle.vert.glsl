@@ -32,6 +32,7 @@ layout(location = 3) in float aTile;
 layout(location = 4) in vec2 aTurn;  // sin, cos of the quad's turn
 layout(location = 5) in vec3 aFlatX; // a flat particle's plane in the world;
 layout(location = 6) in vec3 aFlatY; // zero for one facing the camera
+layout(location = 7) in vec4 aTail;  // xyz: the streak's reach in the world; w: 1 for the streak
 
 layout(location = 0) out vec4 vColor;
 layout(location = 1) out float vTile;
@@ -66,9 +67,22 @@ void main() {
     // Turned in the view by the particle's spin: each corner (x, y) to (c x - s
     // y, s x + c y), as the client builds them.
     const vec2 turned = vec2(aTurn.y * corner.x - aTurn.x * corner.y, aTurn.x * corner.x + aTurn.y * corner.y);
-    if (dot(aFlatX, aFlatX) > 0.0) {
-        // Flat (flag 0x1000): the corners set out along the particle's own X
-        // and Y axes, in the view as the client sets them.
+    if (aTail.w > 0.5) {
+        // The streak (m2_particle::tailQuad): from the particle
+        // (the texture's left edge) to the end of its reach (its right), a
+        // size either side of that line across the view; too short across
+        // the view, the plain quad about the particle.
+        const vec3 tail = mat3(view) * aTail.xyz;
+        const float across = dot(tail.xy, tail.xy);
+        if (across > 0.00077160494) {
+            const vec2 side = vec2(-tail.y, tail.x) * inversesqrt(across) * aSize;
+            viewPos4.xyz += (corner.x > 0.0 ? tail : vec3(0.0)) + vec3(side * corner.y, 0.0);
+        } else {
+            viewPos4.xy += corner * aSize;
+        }
+    } else if (dot(aFlatX, aFlatX) > 0.0) {
+        // Flat (flag 0x1000): the corners set out along the particle's own
+        // X and Y axes, in the view as the client sets them.
         viewPos4.xyz += mat3(view) * ((turned.x * aFlatX + turned.y * aFlatY) * aSize);
     } else {
         viewPos4.xy += turned * aSize;
