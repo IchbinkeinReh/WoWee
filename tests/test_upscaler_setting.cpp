@@ -126,3 +126,36 @@ TEST_CASE("the names over heads go over the upscaler's output, not through it", 
     CHECK(frag.find("uSceneDepth") != std::string::npos);
     CHECK(frag.find("discard") != std::string::npos);
 }
+
+TEST_CASE("the motion pass reads no draw list of models destroyed during the frame", "[upscaler][motion]") {
+    // A logout cleared the M2 renderer between the frame's draw and the
+    // motion pass at its end, which then bound the destroyed models' particle
+    // sets: the driver crashed. Each way a model or instance goes first drops
+    // the lists this frame's draw made.
+    const std::string m2 = wowee::test::slurp("src/rendering/m2_renderer_instance.cpp");
+    const auto body = [&](const std::string& text, const std::string& head) {
+        const size_t at = text.find(head);
+        REQUIRE(at != std::string::npos);
+        const size_t end = text.find("\n}", at);
+        return text.substr(at, end - at);
+    };
+    const std::string forget = body(m2, "void M2Renderer::forgetFrameDraws() {");
+    CHECK(forget.find("particleRuns_.clear();") != std::string::npos);
+    CHECK(forget.find("sortedVisible_.clear();") != std::string::npos);
+    CHECK(forget.find("preAllocSet = VK_NULL_HANDLE") != std::string::npos);
+    for (const char* head : {"void M2Renderer::clear() {", "void M2Renderer::clearInstances() {",
+                             "void M2Renderer::unloadModel(uint32_t modelId) {"}) {
+        INFO(head);
+        CHECK(body(m2, head).find("forgetFrameDraws();") != std::string::npos);
+    }
+    const std::string cleanup = body(m2, "void M2Renderer::cleanupUnusedModels() {");
+    CHECK(cleanup.find("forgetFrameDraws();") < cleanup.find("destroyModelGPU("));
+
+    const std::string wmo = wowee::test::slurp("src/rendering/wmo_renderer.cpp");
+    for (const char* head : {"void WMORenderer::unloadModel(uint32_t id) {",
+                             "void WMORenderer::removeInstances(const std::vector<uint32_t>& instanceIds) {",
+                             "void WMORenderer::clearInstances() {"}) {
+        INFO(head);
+        CHECK(body(wmo, head).find("motionSeenSerial_ = renderSerial_;") != std::string::npos);
+    }
+}

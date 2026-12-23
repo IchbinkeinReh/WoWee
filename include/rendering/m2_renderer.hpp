@@ -1046,6 +1046,9 @@ public:
     /** Drop all instances but keep models in GPU memory. Cheap path for the
      *  editor's rebuild loop where the same model is re-instanced repeatedly. */
     void clearInstances();
+    /// The lists this frame's draw made (visible instances, particle runs),
+    /// dropped when what they point at goes before the frame's end.
+    void forgetFrameDraws();
     void cleanupUnusedModels();
     /// The idle texture trim (user 2026-12-05): drops at most a few cached
     /// textures that nothing points at, that were last asked for five or more

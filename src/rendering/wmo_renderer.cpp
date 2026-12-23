@@ -1095,6 +1095,9 @@ bool WMORenderer::instanceHasCollisionGeometry(uint32_t instanceId) const {
 }
 
 void WMORenderer::unloadModel(uint32_t id) {
+    // This frame's draw lists point at instances by index and at models:
+    // the motion pass at the frame's end must not read them now.
+    motionSeenSerial_ = renderSerial_;
     auto it = loadedModels.find(id);
     if (it == loadedModels.end()) {
         return;
@@ -1537,6 +1540,9 @@ void WMORenderer::removeInstances(const std::vector<uint32_t>& instanceIds) {
     if (instanceIds.empty() || instances.empty()) {
         return;
     }
+    // This frame's draw lists point at instances by index and at models:
+    // the motion pass at the frame's end must not read them now.
+    motionSeenSerial_ = renderSerial_;
 
     std::unordered_set<uint32_t> toRemove(instanceIds.begin(), instanceIds.end());
     // The removed instances leave the grid and take their doodads with them,
@@ -1584,6 +1590,9 @@ void WMORenderer::removeInstances(const std::vector<uint32_t>& instanceIds) {
 }
 
 void WMORenderer::clearInstances() {
+    // This frame's draw lists point at instances by index and at models:
+    // the motion pass at the frame's end must not read them now.
+    motionSeenSerial_ = renderSerial_;
     if (m2Renderer_) {
         for (const auto& inst : instances) {
             for (const auto& doodad : inst.doodads) {

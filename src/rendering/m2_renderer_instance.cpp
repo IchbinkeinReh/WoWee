@@ -898,7 +898,19 @@ void M2Renderer::removeInstances(const std::vector<uint32_t>& instanceIds) {
     }
 }
 
+void M2Renderer::forgetFrameDraws() {
+    particleRuns_.clear();
+    sortedVisible_.clear();
+    motionDraws_.clear();
+    for (auto& [key, group] : particleGroups_) group.preAllocSet = VK_NULL_HANDLE;
+}
+
 void M2Renderer::clear() {
+    // This frame's lists made when it was drawn, read again by the motion
+    // pass at the frame's end: a logout clears the renderer between the two,
+    // and the particle runs kept the descriptor sets of the models just
+    // destroyed - bound by the motion pass, the driver crashed.
+    forgetFrameDraws();
     if (vkCtx_) {
         ::wowee::rendering::deviceWaitIdle(vkCtx_->getDevice());
         for (auto& [id, model] : models) {
@@ -988,6 +1000,11 @@ void M2Renderer::clear() {
 }
 
 void M2Renderer::clearInstances() {
+    // This frame's lists made when it was drawn, read again by the motion
+    // pass at the frame's end: a logout clears the renderer between the two,
+    // and the particle runs kept the descriptor sets of the models just
+    // destroyed - bound by the motion pass, the driver crashed.
+    forgetFrameDraws();
     if (vkCtx_) ::wowee::rendering::deviceWaitIdle(vkCtx_->getDevice());
     for (auto& inst : instances) {
         releaseRtOf(inst);
@@ -1131,6 +1148,8 @@ void M2Renderer::cleanupUnusedModels() {
             std::chrono::steady_clock::now() - waitStart).count();
         LOG_DEBUG("M2 cleanup: vkDeviceWaitIdle took ", waitMs, "ms (", toRemove.size(), " models to remove)");
     }
+    // The frame's lists may hold these models' sets (forgetFrameDraws).
+    if (!toRemove.empty()) forgetFrameDraws();
     for (uint32_t id : toRemove) {
         auto it = models.find(id);
         if (it != models.end()) {
@@ -1159,6 +1178,7 @@ void M2Renderer::unloadModel(uint32_t modelId) {
     auto it = models.find(modelId);
     if (it == models.end()) return;
     if (vkCtx_) ::wowee::rendering::deviceWaitIdle(vkCtx_->getDevice());
+    forgetFrameDraws();
     destroyModelGPU(it->second);
     models.erase(it);
     modelUnusedSince_.erase(modelId);
