@@ -313,9 +313,15 @@ TEST_CASE("no row inherits a heading from a conditional one", "[settings][schema
         CHECK(next.section.empty() == false);
     }
 
-    INFO("no conditionally compiled row was found, so this checked nothing -"
-         " the #ifndef parse has probably stopped matching");
-    CHECK(sawConditional);
+    // None at all is fine where the schema has no preprocessor conditional
+    // (frame generation's row, the last, is in every build since T709b);
+    // a conditional the parse did not see is not.
+    if (!sawConditional) {
+        const std::string src = wowee::test::slurp("src/ui/settings_schema.cpp");
+        INFO("no conditionally compiled row was found, but the schema has an #if:"
+             " the parse has probably stopped matching");
+        CHECK(src.find("\n#if") == std::string::npos);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -30,8 +30,6 @@ static_assert(WOWEE_FSR3_ONLY_JITTERED_MOTION_VECTORS ==
 static_assert(WOWEE_FSR3_ONLY_INVERTED_DEPTH == ((kContextFlags & FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED) != 0),
               "the depth direction must match the built permutations");
 
-// One world unit is a yard.
-constexpr float kMetresPerUnit = 0.9144f;
 
 // The backend reads the device's 16-bit support from what the GPU offers;
 // the 16-bit permutations also need it enabled, which VkContext decides. Read
@@ -278,7 +276,7 @@ bool Fsr3Upscaler::record(VkCommandBuffer cmd, const Inputs& in, glm::vec2 jitte
     d.cameraNear = view.nearPlane;
     d.cameraFar = view.farPlane;
     d.cameraFovAngleVertical = view.fovYRadians;
-    d.viewSpaceToMetersFactor = kMetresPerUnit;
+    d.viewSpaceToMetersFactor = kFsrMetresPerUnit;
     d.flags = 0;
     const FfxErrorCode rc = ffxFsr3UpscalerContextDispatch(&backend_->context, &d);
 

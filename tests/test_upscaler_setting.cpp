@@ -105,9 +105,11 @@ TEST_CASE("a choice this device cannot run is greyed and refused", "[settings][u
     CHECK(api.find("\"choiceunavailable\"") != std::string::npos);
     const std::string snippets = wowee::test::slurp("include/addons/addon_lua_snippets.hpp");
     CHECK(snippets.find("setting.choiceunavailable") != std::string::npos);
-    // And a saved choice the device cannot run is drawn as Off, not tried.
+    // And a saved choice the device cannot run is drawn as Off, not tried:
+    // at startup too, which applies through the same function.
+    CHECK(panel.find("choiceUnavailableReason(\"upscaler\", pendingUpscaler).empty()") != std::string::npos);
     const std::string game = wowee::test::slurp("src/ui/game_screen.cpp");
-    CHECK(game.find("choiceUnavailableReason(\"upscaler\", upscaler).empty()") != std::string::npos);
+    CHECK(game.find("settingsPanel_.applyUpscalerAndFrameGeneration(renderer, inWorld)") != std::string::npos);
 }
 
 TEST_CASE("the names over heads go over the upscaler's output, not through it", "[settings][upscaler]") {

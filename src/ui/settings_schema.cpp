@@ -765,11 +765,15 @@ constexpr SettingDesc kSchema[] = {
     {"fsrsharpness", "Sharpening", SettingKind::Float, 0, 2, 0.1f, "Upscaling", "",
      "Sharpening applied after the upscale. Raise it if the picture\n"
      "reads soft; too far and edges grow bright halos.", "", 1.6f, "upscaler!=0&upscaler!=2"},
-    // Only when AMD's runtime is actually in the build. It is the one setting
-    // here with no in-tree implementation behind it: the temporal upscaler is
-    // this client's own compute shaders and runs either way, but frame
-    // generation is the SDK's alone. With the backend off the control would
-    // tick, save, and change nothing.
+    // Greyed with the reason where AMD's swap chain cannot run
+    // (Renderer::frameGenerationUnavailableReason): not on Windows, too few
+    // graphics queues, or it failed to start.
+    {"framegen", "Frame generation", SettingKind::Bool, 0, 0, 0, "Upscaling", "",
+     "AMD FSR 3: a frame generated between each two drawn ones, for a\n"
+     "smoother picture at the same cost. The interface is laid over every\n"
+     "frame as drawn, so it stays sharp. With or without an upscaler.\n"
+     "Adds about a frame of latency; best from 60 frames a second up.",
+     "", 0},
     // Their own category, which the interface's options panel turns into its
     // own page. They belong beside ground clutter under Graphics, but that
     // page is full - two rows pushed lens flare and sharp stars off the bottom
@@ -790,16 +794,6 @@ constexpr SettingDesc kSchema[] = {
      "How far out grass is drawn, in yards. Beyond 45 the field thins\n"
      "with distance and each blade fades in as you ride toward it.\n"
      "Farther costs more each time you move.", "", 150, "grassenabled"},
-
-    // Greyed with the reason where AMD's swap chain cannot run
-    // (Renderer::frameGenerationUnavailableReason): not on Windows, too few
-    // graphics queues, or it failed to start.
-    {"framegen", "Frame generation", SettingKind::Bool, 0, 0, 0, "Upscaling", "",
-     "AMD FSR 3: a frame generated between each two drawn ones, for a\n"
-     "smoother picture at the same cost. The interface is laid over every\n"
-     "frame as drawn, so it stays sharp. With or without an upscaler.\n"
-     "Adds about a frame of latency; best from 60 frames a second up.",
-     "", 0},
 
     // ----------------------------------------------------------------- Display
     {"fullscreen", "Fullscreen", SettingKind::Bool, 0, 0, 0, "Display", "Screen",
@@ -1302,7 +1296,6 @@ constexpr SettingDesc kSchema[] = {
     {"animatedportraits", "Animated portraits", SettingKind::Bool, 0, 0, 0, "Unit Frames", "Portraits",
      "Show the faces on your frame, your target's, your party's and the\n"
      "rest as live, moving models rather than still pictures.", "", 0},
-
 
     // ------------------------------------------------------------------- Sound
     //

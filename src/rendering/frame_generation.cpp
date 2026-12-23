@@ -2,6 +2,7 @@
 
 #include "core/frame_profiler.hpp"
 #include "core/logger.hpp"
+#include "rendering/fsr3_upscaler.hpp"
 #include "rendering/vk_context.hpp"
 
 #include <atomic>
@@ -38,9 +39,6 @@ static_assert(WOWEE_FSR3_ONLY_FRAMEINTERPOLATION_INVERTED_DEPTH ==
 static_assert(WOWEE_FSR3_ONLY_OPTICALFLOW_HDR_COLOR_INPUT ==
                   ((kContextFlags & FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE) != 0),
               "the colour range must match the built permutations");
-
-// One world unit is a yard.
-constexpr float kMetresPerUnit = 0.9144f;
 
 void messageFromFsr(uint32_t type, const wchar_t* message) {
     if (!message) return;
@@ -260,7 +258,7 @@ bool FrameGeneration::prepare(const PrepareInputs& in) {
     d.cameraNear = in.nearPlane;
     d.cameraFar = in.farPlane;
     d.cameraFovAngleVertical = in.fovYRadians;
-    d.viewSpaceToMetersFactor = kMetresPerUnit;
+    d.viewSpaceToMetersFactor = kFsrMetresPerUnit;
     d.depth = textureResource(in.depth, in.depthFormat, in.renderWidth, in.renderHeight,
                               FFX_API_RESOURCE_USAGE_DEPTHTARGET, FFX_API_RESOURCE_STATE_COMPUTE_READ);
     d.motionVectors = textureResource(in.motion, in.motionFormat, in.renderWidth, in.renderHeight,

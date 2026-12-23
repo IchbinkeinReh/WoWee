@@ -33,6 +33,10 @@ namespace rendering {
 
 class VkContext;
 
+/// One world unit is a yard: AMD's effects take the view space in metres
+/// (viewSpaceToMetersFactor), the upscaler's and frame generation's both.
+inline constexpr float kFsrMetresPerUnit = 0.9144f;
+
 class Fsr3Upscaler {
 public:
     Fsr3Upscaler();
