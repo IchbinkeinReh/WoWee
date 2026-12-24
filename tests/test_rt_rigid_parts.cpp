@@ -147,3 +147,31 @@ TEST_CASE("a parent out of range is a root, a loop is not steady", "[rt][parts]"
     CHECK_FALSE(steady[1]);
     CHECK_FALSE(steady[2]);
 }
+
+TEST_CASE("with an overlap share a seam triangle goes with both bones that carry it", "[rt][parts]") {
+    Strip s;
+    // Bones 0 <- 1, 0 <- 2: two thighs under a root. Quads 0 and 1 wholly on
+    // bones 1 and 2; quad 2, the skirt between them, its top corners 200 of
+    // 255 on bone 2 (a quarter or more of each triangle on either bone);
+    // quad 3 with a sliver (10) of bone 2 at the top.
+    for (int i = 0; i < 10; ++i) s.quad(1, 1, 0);
+    for (int i = 0; i < 10; ++i) s.quad(2, 2, 0);
+    s.quad(1, 2, 200);
+    s.quad(1, 2, 10);
+    const std::vector<int16_t> parents = {-1, 0, 0};
+
+    const auto plain = splitByBone(s.indices, s.weights, s.triangles, parents, 4);
+    const auto both = splitByBone(s.indices, s.weights, s.triangles, parents, 4, 0.25f);
+    REQUIRE(plain.size() == both.size());
+    size_t plainCount = 0, bothCount = 0;
+    for (const auto& p : plain) plainCount += p.triangles.size();
+    for (const auto& p : both) bothCount += p.triangles.size();
+    CHECK(plainCount == s.triangles.size() / 3);
+    // The skirt's two triangles once more; the sliver's not.
+    CHECK(bothCount == plainCount + 2);
+    // Each part's own triangles come first, as without the share.
+    for (size_t i = 0; i < plain.size(); ++i) {
+        REQUIRE(both[i].triangles.size() >= plain[i].triangles.size());
+        CHECK(std::equal(plain[i].triangles.begin(), plain[i].triangles.end(), both[i].triangles.begin()));
+    }
+}

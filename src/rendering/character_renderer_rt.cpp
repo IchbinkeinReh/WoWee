@@ -64,6 +64,12 @@ constexpr float kPosedRadius = 40.0f;
 // A bone piece under this many triangles goes to its parent's (a finger to
 // its hand).
 constexpr uint32_t kMinPieceTriangles = 24;
+// A triangle a second bone carries at least this share of goes with that
+// bone's piece too (rt_parts::splitByBone): a robe's skirt between the
+// thighs came apart into two halves with the bed between them, and one half
+// hung higher than the other, in the swimmer seen through the traced water
+// at every stroke. Built once per model; no ray more.
+constexpr float kPieceOverlapShare = 0.25f;
 // How far a group's box reaches past its geometry, and how far its floor is
 // lifted: the ground the feet stand on must stay outside, or the unit would
 // stop shadowing the ground right at its feet.
@@ -248,7 +254,8 @@ void CharacterRenderer::rtBuildPieces(RtShape& shape, const M2ModelGPU& gm) {
     }
     std::vector<int16_t> parents(data.bones.size());
     for (size_t b = 0; b < data.bones.size(); ++b) parents[b] = data.bones[b].parentBone;
-    const auto parts = rt_parts::splitByBone(idx, wgt, shape.triangles, parents, kMinPieceTriangles);
+    const auto parts =
+        rt_parts::splitByBone(idx, wgt, shape.triangles, parents, kMinPieceTriangles, kPieceOverlapShare);
 
     // Each piece in the bind pose, its vertices its own.
     std::vector<uint32_t> remap(data.vertices.size(), RtScene::kInvalid);

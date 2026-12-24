@@ -19,6 +19,7 @@
 ///
 /// Pure: tests/test_rt_rigid_parts.cpp checks it.
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -34,13 +35,23 @@ struct Part {
 /// `boneIndices` and `boneWeights`: four per vertex. `triangles`: three
 /// vertex indices per triangle. `parents`: one per bone, -1 for a root.
 /// Parts come out ordered by bone.
+///
+/// `overlapShare` above 0: a triangle also goes, as a copy, with every other
+/// piece whose bone carries at least that share of its weight. Where a cloth
+/// hangs between two bones - a robe's skirt between the thighs - each piece
+/// then carries the seam with it, and as the legs part the two copies
+/// overlap where one alone left a hole the ray went through (the swimmer's
+/// robe seen through the water). Each triangle is in its main piece first.
 inline std::vector<Part> splitByBone(std::span<const std::array<uint8_t, 4>> boneIndices,
                                      std::span<const std::array<uint8_t, 4>> boneWeights,
                                      std::span<const uint32_t> triangles,
-                                     std::span<const int16_t> parents, uint32_t minTriangles) {
+                                     std::span<const int16_t> parents, uint32_t minTriangles,
+                                     float overlapShare = 0.0f) {
     const size_t boneCount = parents.size();
     const size_t triCount = triangles.size() / 3;
     std::vector<uint32_t> triBone(triCount, 0);
+    // The other bones that carry at least overlapShare of each triangle.
+    std::vector<std::vector<uint32_t>> triAlso(overlapShare > 0.0f ? triCount : 0);
     std::vector<uint32_t> perBone(std::max<size_t>(boneCount, 1), 0);
     for (size_t t = 0; t < triCount; ++t) {
         // The weight each bone has across the triangle's corners; four
@@ -75,6 +86,16 @@ inline std::vector<Part> splitByBone(std::span<const std::array<uint8_t, 4>> bon
         }
         triBone[t] = best;
         if (best < perBone.size()) ++perBone[best];
+        if (overlapShare > 0.0f) {
+            uint32_t total = 0;
+            for (size_t j = 0; j < n; ++j) total += weight[j];
+            for (size_t j = 0; j < n; ++j) {
+                if (bones[j] != best && total > 0 &&
+                    static_cast<float>(weight[j]) >= overlapShare * static_cast<float>(total)) {
+                    triAlso[t].push_back(bones[j]);
+                }
+            }
+        }
     }
 
     // Small pieces up the hierarchy, judged by what each bone had to begin
@@ -109,6 +130,21 @@ inline std::vector<Part> splitByBone(std::span<const std::array<uint8_t, 4>> bon
     for (size_t t = 0; t < triCount; ++t) {
         const uint32_t to = target[triBone[t]];
         parts[static_cast<size_t>(partOf[to])].triangles.push_back(static_cast<uint32_t>(t));
+    }
+    // The copies, after every piece's own: each piece once, and not where a
+    // bone hands its triangles up to the piece that has the original.
+    for (size_t t = 0; t < triAlso.size(); ++t) {
+        const uint32_t own = target[triBone[t]];
+        std::array<uint32_t, 12> done{};
+        size_t doneCount = 0;
+        for (uint32_t b : triAlso[t]) {
+            if (b >= target.size()) continue;
+            const uint32_t to = target[b];
+            if (to == own || partOf[to] < 0) continue;
+            if (std::find(done.begin(), done.begin() + doneCount, to) != done.begin() + doneCount) continue;
+            done[doneCount++] = to;
+            parts[static_cast<size_t>(partOf[to])].triangles.push_back(static_cast<uint32_t>(t));
+        }
     }
     return parts;
 }
