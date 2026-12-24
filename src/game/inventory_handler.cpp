@@ -3006,6 +3006,16 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
             pendingUnitTarget_ = PendingItemTarget{.bag = wowBag, .slot = wowSlot, .itemGuid = itemGuid, .spellId = useSpellId,
                                                    .itemId = item.itemId, .itemName = item.name, .fromSpell = false};
         };
+        // A spell aimed at an object (implicit target 23) wants an object,
+        // which no selection names, so the cursor holds it until one is
+        // clicked (Samuel's Remains at Marla's grave). It went at once with
+        // no target and the realm refused it.
+        constexpr uint32_t kImplicitTargetGameObject = 23;
+        if (useSpellId != 0 && unitTarget == 0 &&
+            owner_.getSpellImplicitTargetA(useSpellId) == kImplicitTargetGameObject) {
+            holdForUnit();
+            return;
+        }
         // A unit named that is not there, and "none": as a spell's.
         if (unit_target::askedNoUnit(unitTarget)) {
             if (wantsUnit && unitTarget == unit_target::kAskedNobody) {
@@ -3154,6 +3164,12 @@ void InventoryHandler::completeItemUseOnUnit(uint64_t targetUnitGuid) {
 void InventoryHandler::useItemOnClickedUnit(uint8_t bag, uint8_t slot, uint64_t itemGuid, uint32_t spellId,
                                             uint32_t itemId, uint64_t targetUnitGuid) {
     if (targetUnitGuid == 0) return;
+    // An object clicked goes as the object's target, not a unit's.
+    if (auto e = owner_.getEntityManager().getEntity(targetUnitGuid);
+        e && e->getType() == ObjectType::GAMEOBJECT) {
+        if (auto* spells = owner_.getSpellHandler()) spells->castAtGameObject(spellId, targetUnitGuid, itemGuid, bag, slot);
+        return;
+    }
     // T623: the unit clicked goes through the cast routine's checks as the use
     // does.
     if (spellId != 0 && owner_.getSpellHandler() &&

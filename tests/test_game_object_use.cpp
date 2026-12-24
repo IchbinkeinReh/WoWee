@@ -1,6 +1,7 @@
 #include <catch_amalgamated.hpp>
 
 #include "game/game_object_use.hpp"
+#include "test_support.hpp"
 
 #include <vector>
 
@@ -220,4 +221,26 @@ TEST_CASE("go_use: the cast bar caption of an opening", "[go_use]") {
     CHECK(openingCaption(lock, later, laterMisc) == 2);  // the later effect's answer
     const uint32_t keep[3] = {kEffectOpenLock, kEffectOpenLock, 0}, keepMisc[3] = {2, 5, 0};
     CHECK(openingCaption(lock, keep, keepMisc) == 1);    // action 7 leaves it
+}
+
+TEST_CASE("an object's quest field of -1 asks no quest log", "[gameobject]") {
+    // Marlas Grab (178090), a goober with data1 -1: the game reads it
+    // signed and asks the log only above 0.
+    CHECK(requiredQuestIndex(10) == 1);
+    CHECK_FALSE(questGatesMouseover(0xffffffffu));
+    CHECK_FALSE(questGatesMouseover(0u));
+    CHECK(questGatesMouseover(6395u));
+}
+
+TEST_CASE("an item aimed at an object holds the cursor and goes at the clicked object", "[gameobject]") {
+    // Samuel's Remains (spell 20364, implicit target 23) at Marla's grave:
+    // the use waits for an object and is sent with it as the object target.
+    const std::string inv = wowee::test::slurp("src/game/inventory_handler.cpp");
+    const size_t gate = inv.find("owner_.getSpellImplicitTargetA(useSpellId) == kImplicitTargetGameObject) {");
+    REQUIRE(gate != std::string::npos);
+    CHECK(inv.find("holdForUnit();", gate) < inv.find("unit_target::askedNoUnit(unitTarget)", gate));
+    const size_t clicked = inv.find("void InventoryHandler::useItemOnClickedUnit(");
+    REQUIRE(clicked != std::string::npos);
+    CHECK(inv.find("spells->castAtGameObject(spellId, targetUnitGuid, itemGuid, bag, slot);", clicked) <
+          inv.find("sendUseItem(bag, slot, itemGuid, spellId, targetUnitGuid, 0);", clicked));
 }

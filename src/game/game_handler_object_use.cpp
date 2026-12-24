@@ -667,7 +667,9 @@ GameHandler::GameObjectPointer GameHandler::gameObjectPointer(uint64_t guid) {
         }
     }
     if (p.tracked) {
-        if (const uint32_t quest = data(gu::requiredQuestIndex(f.type)); quest != 0) {
+        // The game reads the quest signed and asks the log only above 0:
+        // a template's -1 (Marlas Grab, 178090) is no quest.
+        if (const uint32_t quest = data(gu::requiredQuestIndex(f.type)); gu::questGatesMouseover(quest)) {
             const auto& log = getQuestLog();
             p.tracked = std::any_of(log.begin(), log.end(), [quest](const auto& q) { return q.questId == quest; });
         }

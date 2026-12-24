@@ -189,6 +189,10 @@ inline constexpr uint32_t kDestructibleDoNotHighlightColumn = 16;
     }
 }
 
+/// Whether that field names a quest to ask the log for: the game reads it
+/// signed and asks only above 0, so a template's -1 is none, as 0 is.
+[[nodiscard]] constexpr bool questGatesMouseover(uint32_t field) { return static_cast<int32_t>(field) > 0; }
+
 /// The type handler's reach and the error a locked object refuses with.
 struct Handler {
     float reach = 5.0f;
