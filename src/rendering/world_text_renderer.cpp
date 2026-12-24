@@ -94,7 +94,7 @@ bool WorldTextRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFram
     depthSampler_ = vkCtx_->getOrCreateSampler(nearest);
     buildOverlayPipeline();
     for (uint32_t f = 0; f < kFrames; ++f) {
-        AllocatedBuffer buf = createBuffer(vkCtx_->getAllocator(), kMaxVertices * sizeof(Vertex),
+        AllocatedBuffer buf = createBuffer(vkCtx_->getAllocator(), kRegions * kMaxVertices * sizeof(Vertex),
                                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
         vertexBuffer_[f] = buf.buffer;
         vertexAlloc_[f] = buf.allocation;
@@ -197,18 +197,26 @@ void WorldTextRenderer::recreatePipelines() {
     buildOverlayPipeline();
 }
 
-void WorldTextRenderer::setText(std::vector<Vertex> triangles, ImTextureData* texture, std::vector<Run> runs) {
+void WorldTextRenderer::setText(std::vector<Vertex> triangles, ImTextureData* texture, std::vector<Run> runs,
+                                size_t beforeLiquid) {
     triangles_ = std::move(triangles);
     runs_ = std::move(runs);
     texture_ = texture;
     textFrame_ = ImGui::GetFrameCount();
+    beforeLiquid_ = beforeLiquid;
+    ++textId_;
+    drawnBefore_ = drawnAfter_ = false;
 }
 
-void WorldTextRenderer::swapText(std::vector<Vertex>& triangles, ImTextureData* texture, std::vector<Run>& runs) {
+void WorldTextRenderer::swapText(std::vector<Vertex>& triangles, ImTextureData* texture, std::vector<Run>& runs,
+                                 size_t beforeLiquid) {
     triangles_.swap(triangles);
     runs_.swap(runs);
     texture_ = texture;
     textFrame_ = ImGui::GetFrameCount();
+    beforeLiquid_ = beforeLiquid;
+    ++textId_;
+    drawnBefore_ = drawnAfter_ = false;
 }
 
 void WorldTextRenderer::followUnits(const std::function<bool(uint64_t, glm::vec3&)>& drawnAt) {
@@ -220,10 +228,14 @@ void WorldTextRenderer::followUnits(const std::function<bool(uint64_t, glm::vec3
         const size_t end = std::min(run.first + run.count, triangles_.size());
         for (size_t i = run.first; i < end; ++i) triangles_[i].anchor += moved;
         run.base = now;
+        // Staged before it moved: stage it again.
+        for (auto& regions : stagedId_)
+            for (uint64_t& id : regions) id = 0;
     }
 }
 
-uint32_t WorldTextRenderer::stageText(VkDescriptorSet& fontTexture, WorldTextWhen when) {
+WorldTextRenderer::Staged WorldTextRenderer::stageText(VkDescriptorSet& fontTexture, WorldTextWhen when,
+                                                      WorldTextSide side, uint32_t region) {
     // Text laid out by the interface frame before this one: the interface
     // begins its frame before the world is drawn and lays the names out
     // after, so the scene draws what the last frame laid out. A new frame
@@ -238,7 +250,7 @@ uint32_t WorldTextRenderer::stageText(VkDescriptorSet& fontTexture, WorldTextWhe
     const bool laidOut = texture_ && worldTextFrameUsable(textFrame_, ImGui::GetFrameCount(), when);
     // NOLINTNEXTLINE(performance-no-int-to-ptr) - ImTextureID carries the set.
     fontTexture = laidOut ? reinterpret_cast<VkDescriptorSet>(texture_->GetTexID()) : VK_NULL_HANDLE;
-    if (triangles_.empty() || fontTexture == VK_NULL_HANDLE) return 0;
+    if (triangles_.empty() || fontTexture == VK_NULL_HANDLE) return {};
     if (texture_->WantDestroyNextFrame) {
         // Given up by the atlas: the backend destroys it once it has gone
         // unused for as many interface frames as there are swapchain images,
@@ -248,43 +260,56 @@ uint32_t WorldTextRenderer::stageText(VkDescriptorSet& fontTexture, WorldTextWhe
         texture_->UnusedFrames = std::min(texture_->UnusedFrames, 2 - static_cast<int>(kFrames));
     }
     const uint32_t frame = vkCtx_->getCurrentFrame() % kFrames;
-    if (!vertexMapped_[frame]) return 0;
-    // Whole triangles only.
-    const size_t count = std::min(triangles_.size(), kMaxVertices) / 3 * 3;
-    if (count == 0) return 0;
-    std::memcpy(vertexMapped_[frame], triangles_.data(), count * sizeof(Vertex));
-    return static_cast<uint32_t>(count);
+    if (!vertexMapped_[frame] || region >= kRegions) return {};
+    // Whole triangles only, copied once a text into the region: the scene's
+    // pass and the water's draw the two halves of one text from it.
+    if (stagedId_[frame][region] != textId_) {
+        const size_t count = std::min(triangles_.size(), kMaxVertices) / 3 * 3;
+        std::memcpy(static_cast<Vertex*>(vertexMapped_[frame]) + region * kMaxVertices, triangles_.data(),
+                    count * sizeof(Vertex));
+        stagedId_[frame][region] = textId_;
+        stagedCount_[frame][region] = static_cast<uint32_t>(count);
+    }
+    const uint32_t count = stagedCount_[frame][region];
+    const uint32_t before = std::min(count, static_cast<uint32_t>(beforeLiquid_ / 3 * 3));
+    const uint32_t base = region * static_cast<uint32_t>(kMaxVertices);
+    if (side == WorldTextSide::BeforeLiquid) return {base, before};
+    return {base + before, count - before};
 }
 
-void WorldTextRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, WorldTextWhen when) {
+void WorldTextRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, WorldTextSide side,
+                               WorldTextWhen when) {
+    // Each half of a text once: drawn the frame after its layout, or in it.
+    bool& drawn = side == WorldTextSide::BeforeLiquid ? drawnBefore_ : drawnAfter_;
+    if (drawn) return;
     VkDescriptorSet fontTexture = VK_NULL_HANDLE;
-    const uint32_t count = pipeline_ ? stageText(fontTexture, when) : 0;
-    if (count > 0) {
+    const Staged staged = pipeline_ ? stageText(fontTexture, when, side, 0) : Staged{};
+    if (fontTexture != VK_NULL_HANDLE) drawn = true;
+    if (staged.count > 0) {
         const uint32_t frame = vkCtx_->getCurrentFrame() % kFrames;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
         const VkDescriptorSet sets[2] = {perFrameSet, fontTexture};
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 2, sets, 0, nullptr);
         VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer_[frame], &offset);
-        vkCmdDraw(cmd, count, 1, 0, 0);
+        vkCmdDraw(cmd, staged.count, 1, staged.first, 0);
     }
-    // Drawn once: the interface lays the text out again every frame, and a
-    // frame it does not - out of the world - leaves none standing.
-    clear();
+    // Not cleared: the other half may still be drawn from it. The interface
+    // lays the text out again every frame, and a frame it does not - out of
+    // the world - leaves none standing (worldTextFrameUsable).
 }
 
 void WorldTextRenderer::renderAfterUpscale(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, VkImageView sceneDepth,
                                            VkExtent2D renderSize, VkExtent2D displaySize,
                                            const glm::mat4& unjitteredProjection) {
     const uint32_t frame = vkCtx_ ? vkCtx_->getCurrentFrame() % kFrames : 0;
-    if (!overlayPipeline_ || !depthSet_[frame] || sceneDepth == VK_NULL_HANDLE || displaySize.width == 0 ||
-        displaySize.height == 0) {
-        clear();
+    if (drawnAfter_ || !overlayPipeline_ || !depthSet_[frame] || sceneDepth == VK_NULL_HANDLE ||
+        displaySize.width == 0 || displaySize.height == 0)
         return;
-    }
     VkDescriptorSet fontTexture = VK_NULL_HANDLE;
-    const uint32_t count = stageText(fontTexture, WorldTextWhen::AfterLayout);
-    if (count > 0) {
+    const Staged staged = stageText(fontTexture, WorldTextWhen::AfterLayout, WorldTextSide::AfterLiquid, 1);
+    if (fontTexture != VK_NULL_HANDLE) drawnAfter_ = true;
+    if (staged.count > 0) {
         // The frame's own set, written every frame: the one of the frame
         // before may be in flight, and a remade depth target can come back
         // with its old view's handle.
@@ -307,9 +332,10 @@ void WorldTextRenderer::renderAfterUpscale(VkCommandBuffer cmd, VkDescriptorSet 
                            sizeof(push), &push);
         VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer_[frame], &offset);
-        vkCmdDraw(cmd, count, 1, 0, 0);
+        vkCmdDraw(cmd, staged.count, 1, staged.first, 0);
     }
-    clear();
+    // The half before the liquid stays for the next frame's scene, under
+    // its sheet (Renderer: worldTextPlaceBeforeLiquid).
 }
 
 }  // namespace wowee::rendering

@@ -618,15 +618,16 @@ TEST_CASE("volumetric light: the debug view is the last entry of the Debug Graph
     for (size_t at = renderer.find("worldText_->render("); at != std::string::npos;
          at = renderer.find("worldText_->render(", at + 1)) {
         ++names;
-        const size_t line = renderer.rfind("if (worldTextPlace_ == WorldTextPlace::", at);
+        const size_t line = renderer.rfind("if (worldTextPlace", at);
         if (line != std::string::npos && at - line < 120) ++placed;
     }
-    CHECK(names == 3);  // the scene's two, and the water's pass
+    CHECK(names == 6);  // the scene's two and the water's pass, each before and after the liquid
     CHECK(placed == names);
     wowee::rendering::WorldTextFrame f;
     f.camera = true;
     f.volumetricLightDebugView = true;
     CHECK(wowee::rendering::worldTextPlace(f) == wowee::rendering::WorldTextPlace::None);
+    CHECK(wowee::rendering::worldTextPlaceBeforeLiquid(f) == wowee::rendering::WorldTextPlace::None);
     // And the third, over a temporal upscaler's output or before FXAA on
     // its plain path: drawn only under namesHere, which is that place.
     const size_t here = renderer.find("const bool namesHere = ");

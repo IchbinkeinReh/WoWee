@@ -1,19 +1,19 @@
 #pragma once
 
-// Where the names over heads are drawn in a frame: one place, or none.
+// Where the names over heads are drawn in a frame: each half in one place, or none.
 //
-// Three places can draw them - the scene's pass (with the selection circle),
-// the water's own pass just before the water, and over the upscaler's output -
-// and each frame must draw them in exactly one. The renderer asks this one
-// function at every place, so the condition that takes the names out of one
+// Three places can draw them - the scene's pass, the water's own pass, and
+// over the upscaler's output - and each frame must draw each name in exactly
+// one, before the liquid or after it (WorldTextSide). The renderer asks these
+// functions at every place, so the condition that takes the names out of one
 // place is the condition that puts them in another.
 
 namespace wowee::rendering {
 
 enum class WorldTextPlace {
     None,          ///< no camera, or the volumetric light's debug view
-    Scene,         ///< the scene's pass, after its geometry
-    WaterPass,     ///< the water's own pass, after the copy the water reads
+    Scene,         ///< the scene's pass, around the water there
+    WaterPass,     ///< the water's own pass, after the copy the water reads, around the water
     AfterUpscale,  ///< over a temporal upscaler's output (or before FXAA on its plain path)
 };
 
@@ -31,9 +31,40 @@ struct WorldTextFrame {
     bool namesPipelineForWaterPass = false;
 };
 
+/// Where the half after the liquid is drawn.
 [[nodiscard]] constexpr WorldTextPlace worldTextPlace(const WorldTextFrame& f) {
     if (!f.camera || f.volumetricLightDebugView) return WorldTextPlace::None;
     if (f.sceneThroughUpscaler) return WorldTextPlace::AfterUpscale;
+    if (f.waterInOwnPass && f.namesPipelineForWaterPass) return WorldTextPlace::WaterPass;
+    return WorldTextPlace::Scene;
+}
+
+/// The two halves of the names, by the liquid: the client draws a unit's name
+/// with its model, in the model pass before the liquid when the model's
+/// bounding sphere is wholly below the liquid's plane and the camera is not in
+/// a liquid, and in the pass after it otherwise (with the camera in the liquid
+/// the liquid goes first). The liquid tests depth and writes none, the names
+/// test and write it.
+enum class WorldTextSide {
+    BeforeLiquid,  ///< a wholly submerged unit's, the camera out of the liquid: under the sheet
+    AfterLiquid,   ///< every other: over it, even seen from below
+};
+
+/// Whether a unit's name goes before the liquid: its bounding sphere
+/// (`centreZ`, `radius`) wholly below the surface over it (`level`, when
+/// `liquidOver`), the camera out of the liquid. A sphere that only touches the
+/// plane is below (the client keeps it above only for d > -r).
+[[nodiscard]] constexpr bool worldTextBeforeLiquid(bool cameraInLiquid, bool liquidOver, float level, float centreZ,
+                                                   float radius) {
+    return !cameraInLiquid && liquidOver && centreZ - level <= -radius;
+}
+
+/// Where the half before the liquid is drawn: just before the liquid, after
+/// the copy of the scene it reads - in the water's own pass where it has one,
+/// in the scene's otherwise - and in the scene also while an upscaler takes
+/// the rest over its output, the sheet over them going through it with them.
+[[nodiscard]] constexpr WorldTextPlace worldTextPlaceBeforeLiquid(const WorldTextFrame& f) {
+    if (!f.camera || f.volumetricLightDebugView) return WorldTextPlace::None;
     if (f.waterInOwnPass && f.namesPipelineForWaterPass) return WorldTextPlace::WaterPass;
     return WorldTextPlace::Scene;
 }

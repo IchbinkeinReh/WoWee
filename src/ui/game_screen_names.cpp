@@ -324,6 +324,7 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
         float bakePerYard = 0.0f; // laid-out pixels to the yard
         float spread = 1.0f;      // laid-out pixels to the screen's
         ImU32 color = 0;
+        bool beforeLiquid = false;  // under the liquid's sheet (Renderer::nameBeforeLiquid)
     };
     static thread_local std::vector<NameJob> nameJobs;
     nameJobs.clear();
@@ -462,6 +463,13 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
         if (worldText && nameList) {
             const float perYard = rendering::unit_name_anchor::pixelsPerYard(proj[1][1], screenH, clipW);
             const glm::vec3* drawnAt = modelBase(place);
+            // Drawn with its model's pass: before the liquid while the model's
+            // bounding sphere is wholly under it and the camera is out of
+            // it, after it otherwise.
+            glm::vec3 centre{0.0f};
+            float radius = 0.0f;
+            const bool beforeLiquid = app.getRenderBoundsForGuid(guid, centre, radius) &&
+                                      appRenderer->nameBeforeLiquid(centre, radius);
             nameJobs.push_back({.guid = guid,
                                 .base = drawnAt ? *drawnAt : glm::vec3(0.0f),
                                 .hasBase = drawnAt != nullptr,
@@ -471,7 +479,8 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
                                 .bake = bake,
                                 .bakePerYard = perYard * bake / px,
                                 .spread = bake / px,
-                                .color = color});
+                                .color = color,
+                                .beforeLiquid = beforeLiquid});
         }
 
         // The raid icon over the name, a yard square, fading in from the
@@ -619,6 +628,12 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
         static std::unordered_map<std::string, NameGlyphs> glyphCache;
         static const ImTextureData* glyphsPackedIn = nullptr;
         constexpr size_t kMaxCachedNames = 1024;
+        // The names under the liquid's sheet first, then the rest: the scene
+        // draws the two halves on either side of the liquid
+        // (WorldTextRenderer::swapText's beforeLiquid).
+        std::stable_partition(nameJobs.begin(), nameJobs.end(),
+                              [](const NameJob& job) { return job.beforeLiquid; });
+        size_t beforeLiquidVertices = 0;
         for (int attempt = 0; attempt < 3; ++attempt) {
             const ImTextureData* packedIn = atlas->TexData;
             if (glyphsPackedIn != packedIn || glyphCache.size() > kMaxCachedNames) {
@@ -628,6 +643,7 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
             nameTriangles.clear();
             nameRuns.clear();
             static thread_local std::string key;
+            beforeLiquidVertices = 0;
             for (const NameJob& job : nameJobs) {
                 const size_t runFirst = nameTriangles.size();
                 // The digits std::to_string gave, without a string of their own.
@@ -694,6 +710,7 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
                         out->colour = colour;
                     }
                 }
+                if (job.beforeLiquid) beforeLiquidVertices = nameTriangles.size();
                 if (job.hasBase) {
                     nameRuns.push_back({.guid = job.guid,
                                         .base = job.base,
@@ -703,7 +720,7 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
             }
             if (atlas->TexData == packedIn) break;
         }
-        worldText->swapText(nameTriangles, atlas->TexData, nameRuns);
+        worldText->swapText(nameTriangles, atlas->TexData, nameRuns, beforeLiquidVertices);
     }
 
     // Forget the units whose plates are gone.

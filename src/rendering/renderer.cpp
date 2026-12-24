@@ -1719,6 +1719,7 @@ void Renderer::beginFrame() {
     ZoneScopedN("Renderer::beginFrame");
     // Set by renderWorld for its frame (worldTextPlace_).
     worldTextPlace_ = WorldTextPlace::None;
+    worldTextPlaceBeforeLiquid_ = WorldTextPlace::None;
     // A world still pending here belongs to a frame that never reached
     // endFrame - an exception out of the interface, say. Its command buffer
     // is not going to be submitted; only its worker has to be waited for.
@@ -4607,14 +4608,23 @@ bool Renderer::namesDrawnAfterUpscale() const {
     return postProcessPipeline_ && postProcessPipeline_->scenePassesThroughUpscaler();
 }
 
-WorldTextPlace Renderer::worldTextPlaceNow() const {
+WorldTextFrame Renderer::worldTextFrameNow() const {
     WorldTextFrame f;
     f.camera = worldText_ && camera;
     f.volumetricLightDebugView = volumetricLightDebugViewShown();
     f.sceneThroughUpscaler = namesDrawnAfterUpscale();
     f.waterInOwnPass = waterDrawsInContinuePass();
     f.namesPipelineForWaterPass = worldText_ && worldText_->drawsInWaterPass();
-    return worldTextPlace(f);
+    return f;
+}
+
+bool Renderer::nameBeforeLiquid(const glm::vec3& centre, float radius) const {
+    // The surface over the sphere's centre: a sphere wholly below it has its
+    // centre in the liquid. A group filled throughout has no surface.
+    if (cameraInLiquid_) return false;
+    const auto liquid = liquid_query::atUnit(liquidWorld(), centre);
+    const bool over = liquid && !liquid->filled();
+    return worldTextBeforeLiquid(cameraInLiquid_, over, over ? liquid->level : 0.0f, centre.z, radius);
 }
 
 void Renderer::setTemporalUpscalingEnabled(bool enabled) {
@@ -5190,8 +5200,12 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
     worldDrawnLastFrame_ = true;
     worldDrawnThisFrame_ = true;
     // Where the names over heads go this frame: decided once, read at every
-    // place that can draw them, so exactly one of them does.
-    worldTextPlace_ = worldTextPlaceNow();
+    // place that can draw them, so exactly one of them draws each half.
+    {
+        const WorldTextFrame textFrame = worldTextFrameNow();
+        worldTextPlace_ = worldTextPlace(textFrame);
+        worldTextPlaceBeforeLiquid_ = worldTextPlaceBeforeLiquid(textFrame);
+    }
 
     auto renderStart = std::chrono::steady_clock::now();
     lastTerrainRenderMs = 0.0;
@@ -5480,12 +5494,8 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
             if (blobShadowRenderer && camera) blobShadowRenderer->renderAimImpact(cmd, perFrameSet);
             if (blobShadowRenderer && camera) blobShadowRenderer->renderSelection(cmd, perFrameSet);
             if (blobShadowRenderer && camera) blobShadowRenderer->renderSpellTarget(cmd, perFrameSet);
-            // The names over heads, a world string batch: in the scene, tested
-            // against its depth. Not under the volumetric light's debug view
-            // (volumetricLightDebugViewShown). While an upscaler runs they go
-            // over its output instead (below). With the water in a pass of its
-            // own, in that pass, just before it (worldTextPlace_).
-            if (worldTextPlace_ == WorldTextPlace::Scene) worldText_->render(cmd, perFrameSet);
+            // The names over heads go with the water (SEC_POST), as the
+            // client's go with its models' passes around the liquid.
             sceneMark(cmd, kMarkSelection, "selection circle");
             vkEndCommandBuffer(cmd);
         }
@@ -5540,11 +5550,25 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
 
             VkCommandBuffer cmd = beginSecondary(SEC_POST);
             setSecondaryViewportScissor(cmd);
+            // The names over heads, a world string batch tested against the
+            // scene's depth and writing it, in two
+            // halves about the liquid as the model passes they are drawn in
+            // (worldTextBeforeLiquid): after the copy the water reads, under
+            // its sheet the wholly submerged units' with the camera out of
+            // the liquid, over it all the others. Not under the volumetric
+            // light's debug view; the half after the liquid over the
+            // upscaler's output while one runs; both in the water's own pass
+            // where it has one (worldTextPlace_, worldTextPlaceBeforeLiquid_).
+            // Only here in this frame: recorded on this worker alone.
+            if (worldTextPlaceBeforeLiquid_ == WorldTextPlace::Scene)
+                worldText_->render(cmd, perFrameSet, WorldTextSide::BeforeLiquid);
             if (waterRenderer && camera && !waterDrawsInContinuePass()) {
                 waterRenderer->setRenderExtent(activeRenderExtent_);
                 waterRenderer->render(cmd, perFrameSet, *camera, globalTime, false, frameIdx);
                 sceneMark(cmd, kMarkWater, "water");
             }
+            if (worldTextPlace_ == WorldTextPlace::Scene)
+                worldText_->render(cmd, perFrameSet, WorldTextSide::AfterLiquid);
             if (weather && camera) weather->render(cmd, perFrameSet);
             if (waterMotes_ && camera) waterMotes_->render(cmd, perFrameSet);
             if (lightning && camera && lightning->isEnabled()) lightning->render(cmd, perFrameSet);
@@ -5712,11 +5736,16 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
         if (blobShadowRenderer && camera) blobShadowRenderer->render(currentCmd, perFrameSet);
         sceneMark(currentCmd, kMarkBlobShadows, "blob shadows");
         cutSceneForWater();
+        // The names in two halves about the liquid, as in SEC_POST.
+        if (worldTextPlaceBeforeLiquid_ == WorldTextPlace::Scene)
+            worldText_->render(currentCmd, perFrameSet, WorldTextSide::BeforeLiquid);
         if (waterRenderer && camera && !waterDrawsInContinuePass()) {
             waterRenderer->setRenderExtent(activeRenderExtent_);
             waterRenderer->render(currentCmd, perFrameSet, *camera, globalTime, false, frameIdx);
             sceneMark(currentCmd, kMarkWater, "water");
         }
+        if (worldTextPlace_ == WorldTextPlace::Scene)
+            worldText_->render(currentCmd, perFrameSet, WorldTextSide::AfterLiquid);
         if (weather && camera) weather->render(currentCmd, perFrameSet);
         if (waterMotes_ && camera) waterMotes_->render(currentCmd, perFrameSet);
         if (lightning && camera && lightning->isEnabled()) lightning->render(currentCmd, perFrameSet);
@@ -5732,7 +5761,6 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
         if (blobShadowRenderer && camera) blobShadowRenderer->renderAimImpact(currentCmd, perFrameSet);
         if (blobShadowRenderer && camera) blobShadowRenderer->renderSelection(currentCmd, perFrameSet);
         if (blobShadowRenderer && camera) blobShadowRenderer->renderSpellTarget(currentCmd, perFrameSet);
-        if (worldTextPlace_ == WorldTextPlace::Scene) worldText_->render(currentCmd, perFrameSet);
         sceneMark(currentCmd, kMarkSelection, "selection circle");
     }
 
@@ -5986,18 +6014,27 @@ void Renderer::finishRenderWorld() {
         sc.extent = waterExtent;
         vkCmdSetScissor(currentCmd, 0, 1, &sc);
 
-        // The names over heads, where they stand in the scene's order - under
-        // the water's sheet - but after the copy the water reads: in it, the
-        // traced water seen from below mirrored them, upside down.
+        // The names over heads after the copy the water reads - in it, the
+        // traced water seen from below mirrored them, upside down - in two
+        // halves about the liquid as the client's model passes
+        // (worldTextBeforeLiquid): the wholly submerged units' under the
+        // sheet with the camera out of the liquid, every other after it -
+        // all of them with the camera in it, where drawn first the sheet
+        // nearer the eye covered a name over the surface. Tested against
+        // the scene's depth either way: this pass's is the scene's (the
+        // resolved one with MSAA), the water writes none.
         // Drawn after the interface has laid this frame's text out where the
         // world is finished after it (Application), before where it is
         // finished at once: either (worldTextFrameUsable).
-        if (worldTextPlace_ == WorldTextPlace::WaterPass)
-            worldText_->render(currentCmd, perFrameSet, WorldTextWhen::Either);
+        if (worldTextPlaceBeforeLiquid_ == WorldTextPlace::WaterPass)
+            worldText_->render(currentCmd, perFrameSet, WorldTextSide::BeforeLiquid, WorldTextWhen::Either);
 
         waterRenderer->setRenderExtent(waterExtent);
         waterRenderer->render(currentCmd, perFrameSet, *camera, globalTime, msaaOn, frameIdx);
         if (vkCtx) vkCtx->gpuMark(currentCmd, "water");
+
+        if (worldTextPlace_ == WorldTextPlace::WaterPass)
+            worldText_->render(currentCmd, perFrameSet, WorldTextSide::AfterLiquid, WorldTextWhen::Either);
 
         // The spell circle's part on the liquids, after them: drawn with the
         // rest of the circle before this pass, the water sheet covered it.

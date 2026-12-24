@@ -305,6 +305,10 @@ public:
     FishingLineRenderer* getFishingLineRenderer() const { return fishingLines_.get(); }
     /// The names over heads, drawn in the scene.
     WorldTextRenderer* getWorldTextRenderer() const { return worldText_.get(); }
+    /// Whether a unit's name goes before the liquid, under its sheet
+    /// (worldTextBeforeLiquid): its model's bounding sphere wholly below the
+    /// liquid over it, the camera out of liquid.
+    [[nodiscard]] bool nameBeforeLiquid(const glm::vec3& centre, float radius) const;
     SkySystem* getSkySystem() const { return skySystem.get(); }
     const std::string& getCurrentZoneName() const;
     uint32_t getCurrentZoneId() const;
@@ -1375,10 +1379,13 @@ private:
     /// The names over heads go over the upscaler's output, not into the
     /// scene, while the scene passes through a temporal upscaler.
     [[nodiscard]] bool namesDrawnAfterUpscale() const;
-    /// Where the names over heads go now (worldTextPlace), and where they go
-    /// this frame - decided by renderWorld, read at every place that draws them.
-    [[nodiscard]] WorldTextPlace worldTextPlaceNow() const;
+    /// What decides where the names over heads go now, and where their half
+    /// after the liquid (worldTextPlace) and their half before it
+    /// (worldTextPlaceBeforeLiquid) go this frame - decided by renderWorld,
+    /// read at every place that draws them.
+    [[nodiscard]] WorldTextFrame worldTextFrameNow() const;
     WorldTextPlace worldTextPlace_ = WorldTextPlace::None;
+    WorldTextPlace worldTextPlaceBeforeLiquid_ = WorldTextPlace::None;
     // Post-process pipeline - owns the FXAA and temporal upscaling state (extracted §4.3)
     std::unique_ptr<PostProcessPipeline> postProcessPipeline_;
 

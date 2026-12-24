@@ -250,22 +250,35 @@ TEST_CASE("the names over heads are drawn in exactly one place in every mode", "
         // once a frame has begun; the frame before it may not have yet.
         f.namesPipelineForWaterPass = f.waterInOwnPass && pipelineFollowed != 0;
         const WorldTextPlace place = worldTextPlace(f);
-        // The three places, each asking for its own value.
+        const WorldTextPlace placeBefore = worldTextPlaceBeforeLiquid(f);
+        // The three places, each asking for its own value, for each half.
         const int drawn = (place == WorldTextPlace::Scene) + (place == WorldTextPlace::WaterPass) +
                           (place == WorldTextPlace::AfterUpscale);
+        const int drawnBefore = (placeBefore == WorldTextPlace::Scene) + (placeBefore == WorldTextPlace::WaterPass) +
+                                (placeBefore == WorldTextPlace::AfterUpscale);
         if (vlDebug) {
             CHECK(drawn == 0);
+            CHECK(drawnBefore == 0);
         } else {
             CHECK(drawn == 1);
+            CHECK(drawnBefore == 1);
         }
-        // Never in the scene's pass where the water copies it.
+        // The half under the sheet is drawn before the liquid, in the scene,
+        // never over the upscaler's output, which is after everything.
+        CHECK(placeBefore != WorldTextPlace::AfterUpscale);
+        // Neither half in the scene's pass where the water copies it.
         const bool copiedWithWater = f.waterInOwnPass && f.namesPipelineForWaterPass;
         if (place == WorldTextPlace::Scene) CHECK_FALSE(copiedWithWater);
+        if (placeBefore == WorldTextPlace::Scene) CHECK_FALSE(copiedWithWater);
+        // Both halves in the same pass as the water whenever the scene is
+        // not passed through the upscaler.
+        if (!f.sceneThroughUpscaler) CHECK(place == placeBefore);
         ++frames;
     }
     CHECK(frames == 3 * 2 * 2 * 2 * 2 * 2 * 2 * 2);
     WorldTextFrame none;
     CHECK(worldTextPlace(none) == WorldTextPlace::None);
+    CHECK(worldTextPlaceBeforeLiquid(none) == WorldTextPlace::None);
 
     // The text the water's pass draws: this frame's where the world is
     // finished after the interface's layout, the last frame's where it is
@@ -282,20 +295,101 @@ TEST_CASE("the names over heads are drawn in exactly one place in every mode", "
     // Each place draws by the frame's one decision (worldTextPlace_, made
     // by renderWorld), and the water's pass takes either frame's text.
     const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
-    CHECK(r.find("worldTextPlace_ = worldTextPlaceNow();") != std::string::npos);
+    CHECK(r.find("worldTextPlace_ = worldTextPlace(textFrame);") != std::string::npos);
+    CHECK(r.find("worldTextPlaceBeforeLiquid_ = worldTextPlaceBeforeLiquid(textFrame);") != std::string::npos);
     CHECK(r.find("worldTextPlace_ = WorldTextPlace::None;") != std::string::npos);
-    size_t scene = 0;
-    for (size_t at = r.find("if (worldTextPlace_ == WorldTextPlace::Scene) worldText_->render("); at != std::string::npos;
-         at = r.find("if (worldTextPlace_ == WorldTextPlace::Scene) worldText_->render(", at + 1))
-        ++scene;
-    CHECK(scene == 2);  // the threaded recording and the inline one, never both in a frame
-    const bool waterDraws =
-        r.find("if (worldTextPlace_ == WorldTextPlace::WaterPass)\n            worldText_->render(currentCmd, perFrameSet, WorldTextWhen::Either);") !=
-            std::string::npos ||
-        r.find("if (worldTextPlace_ == WorldTextPlace::WaterPass)\r\n            worldText_->render(currentCmd, perFrameSet, WorldTextWhen::Either);") !=
-            std::string::npos;
-    CHECK(waterDraws);
+    CHECK(r.find("worldTextPlaceBeforeLiquid_ = WorldTextPlace::None;") != std::string::npos);
+    const auto count = [&r](const std::string& what) {
+        size_t n = 0;
+        for (size_t at = r.find(what); at != std::string::npos; at = r.find(what, at + 1)) ++n;
+        return n;
+    };
+    // The threaded recording and the inline one, never both in a frame.
+    CHECK(count("if (worldTextPlace_ == WorldTextPlace::Scene)") == 2);
+    CHECK(count("if (worldTextPlaceBeforeLiquid_ == WorldTextPlace::Scene)") == 2);
+    CHECK(count("if (worldTextPlace_ == WorldTextPlace::WaterPass)") == 1);
+    CHECK(count("if (worldTextPlaceBeforeLiquid_ == WorldTextPlace::WaterPass)") == 1);
+    CHECK(count("worldText_->render(currentCmd, perFrameSet, WorldTextSide::AfterLiquid, WorldTextWhen::Either);") == 1);
+    CHECK(count("worldText_->render(currentCmd, perFrameSet, WorldTextSide::BeforeLiquid, WorldTextWhen::Either);") == 1);
     // The water's pass block runs on exactly the condition the place took.
     CHECK(r.find("if (waterDrawsInContinuePass() && camera) {") != std::string::npos);
     CHECK(r.find("f.waterInOwnPass = waterDrawsInContinuePass();") != std::string::npos);
+}
+
+TEST_CASE("the names over heads go about the liquid as the client's model passes", "[settings][upscaler][names]") {
+    // Seen from under the water, a unit's name over the surface was drawn
+    // before the water's sheet in the water's pass; the sheet, nearer the
+    // eye, then covered it (plain and MSAA). The client draws the liquid
+    // first with the camera in it, every name after it; with the camera
+    // above, a wholly submerged unit's name goes under the sheet, the rest
+    // over it.
+    using namespace wowee::rendering;
+    // Stonebull Lake, where it was seen: the surface at -15.036.
+    constexpr float level = -15.036f;
+    // The camera in the liquid: every name after it, wherever the unit is.
+    CHECK_FALSE(worldTextBeforeLiquid(true, true, level, -17.5f, 0.7f));
+    CHECK_FALSE(worldTextBeforeLiquid(true, true, level, -14.0f, 0.7f));
+    // Above it: a sphere wholly under the surface before it...
+    CHECK(worldTextBeforeLiquid(false, true, level, -17.5f, 0.7f));
+    // ...touching the plane from below still under (kept above only for d > -r)...
+    CHECK(worldTextBeforeLiquid(false, true, 0.0f, -1.0f, 1.0f));
+    // ...one through the surface, as a swimmer's head, or out of the
+    // water, after it.
+    CHECK_FALSE(worldTextBeforeLiquid(false, true, level, -15.4f, 0.8f));
+    CHECK_FALSE(worldTextBeforeLiquid(false, true, level, -10.0f, 0.8f));
+    // No liquid over the unit: after.
+    CHECK_FALSE(worldTextBeforeLiquid(false, false, 0.0f, -17.5f, 0.7f));
+
+    const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
+    // In each place that draws the water, the half before it, the water,
+    // the half after it: the threaded recording, the inline one, the
+    // water's own pass (where the copy is taken just before).
+    const auto inOrder = [&r](size_t from, const char* before, const char* water, const char* after) {
+        const size_t b = r.find(before, from);
+        const size_t w = r.find(water, from);
+        const size_t a = r.find(after, from);
+        REQUIRE(b != std::string::npos);
+        REQUIRE(w != std::string::npos);
+        REQUIRE(a != std::string::npos);
+        CHECK(b < w);
+        CHECK(w < a);
+        return a;
+    };
+    const size_t post = r.find("VkCommandBuffer cmd = beginSecondary(SEC_POST);");
+    REQUIRE(post != std::string::npos);
+    inOrder(post, "worldText_->render(cmd, perFrameSet, WorldTextSide::BeforeLiquid);",
+            "waterRenderer->render(cmd, perFrameSet", "worldText_->render(cmd, perFrameSet, WorldTextSide::AfterLiquid);");
+    const size_t cut = r.find("        cutSceneForWater();\r\n");
+    const size_t cutLf = r.find("        cutSceneForWater();\n");
+    const size_t inlineAt = cut != std::string::npos ? cut : cutLf;
+    REQUIRE(inlineAt != std::string::npos);
+    inOrder(inlineAt, "worldText_->render(currentCmd, perFrameSet, WorldTextSide::BeforeLiquid);",
+            "waterRenderer->render(currentCmd, perFrameSet", "worldText_->render(currentCmd, perFrameSet, WorldTextSide::AfterLiquid);");
+    const size_t capture = r.find("        captureSceneForWater();");
+    REQUIRE(capture != std::string::npos);
+    const size_t after = inOrder(capture, "WorldTextSide::BeforeLiquid, WorldTextWhen::Either);",
+                                 "waterRenderer->render(currentCmd, perFrameSet", "WorldTextSide::AfterLiquid, WorldTextWhen::Either);");
+    // Before the spell circle's part on the liquids, as the model pass
+    // before the circle's part on them.
+    CHECK(after < r.find("blobShadowRenderer->renderSpellTargetLiquid(currentCmd", capture));
+    // Not with the selection circle any more.
+    const size_t sel = r.find("VkCommandBuffer cmd = beginSecondary(SEC_SELECTION);");
+    REQUIRE(sel != std::string::npos);
+    CHECK(r.find("worldText_->render(", sel) > r.find("vkEndCommandBuffer(cmd);", sel));
+    // The rule asked with the camera's liquid, of the unit's model's sphere.
+    CHECK(r.find("return worldTextBeforeLiquid(cameraInLiquid_, over") != std::string::npos);
+    const std::string n = wowee::test::slurp("src/ui/game_screen_names.cpp");
+    CHECK(n.find("app.getRenderBoundsForGuid(guid, centre, radius) &&") != std::string::npos);
+    CHECK(n.find("worldText->swapText(nameTriangles, atlas->TexData, nameRuns, beforeLiquidVertices);") != std::string::npos);
+
+    // Each half of a text drawn once, from regions of their own: the scene's
+    // half under the sheet may be the last layout's while the upscaler's
+    // output takes this frame's.
+    const std::string w = wowee::test::slurp("src/rendering/world_text_renderer.cpp");
+    CHECK(w.find("stageText(fontTexture, when, side, 0)") != std::string::npos);
+    CHECK(w.find("stageText(fontTexture, WorldTextWhen::AfterLayout, WorldTextSide::AfterLiquid, 1)") != std::string::npos);
+    CHECK(w.find("if (drawn) return;") != std::string::npos);
+    CHECK(w.find("if (drawnAfter_ || !overlayPipeline_") != std::string::npos);
+    // Neither clears the text: the other half may still be drawn from it.
+    CHECK(w.find(" clear();") == std::string::npos);
 }

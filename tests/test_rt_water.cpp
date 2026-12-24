@@ -313,18 +313,20 @@ TEST_CASE("RT water: the names over heads are not in the copy of the scene the w
     const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
     const size_t capture = r.find("        captureSceneForWater();");
     REQUIRE(capture != std::string::npos);
-    const size_t names = r.find("if (worldTextPlace_ == WorldTextPlace::WaterPass)", capture);
+    const size_t names = r.find("if (worldTextPlaceBeforeLiquid_ == WorldTextPlace::WaterPass)", capture);
     const size_t water = r.find("waterRenderer->render(currentCmd", capture);
     REQUIRE(names != std::string::npos);
     REQUIRE(water != std::string::npos);
     CHECK(names < water);
     // Left out of the scene's pass while they go there.
     size_t sceneSites = 0;
-    for (size_t at = r.find("if (worldTextPlace_ == WorldTextPlace::Scene) worldText_->render("); at != std::string::npos;
-         at = r.find("if (worldTextPlace_ == WorldTextPlace::Scene) worldText_->render(", at + 1)) {
+    for (size_t at = r.find("if (worldTextPlace_ == WorldTextPlace::Scene)"); at != std::string::npos;
+         at = r.find("if (worldTextPlace_ == WorldTextPlace::Scene)", at + 1)) {
         ++sceneSites;
     }
     CHECK(sceneSites == 2);
+    // And the half after the liquid after the water, in the same pass.
+    CHECK(r.find("if (worldTextPlace_ == WorldTextPlace::WaterPass)", water) != std::string::npos);
     // The pipeline follows the water into its pass, single-sampled with MSAA.
     CHECK(r.find("worldText_->setTargetPass(swimEffectsDrawWithWater_ ? pass : VK_NULL_HANDLE, samples)") !=
           std::string::npos);
