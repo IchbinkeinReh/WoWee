@@ -315,6 +315,14 @@ public:
     /// The texts the interface names the player's place by (game::zone_area),
     /// none until there is a place to name.
     const game::zone_area::Texts* getZoneTexts() const { return zoneTextsKnown_ ? &zoneTexts_ : nullptr; }
+    /// Out of the world, as leaving it clears the client's texts:
+    /// the next area is a new one. A new login, after a character switch,
+    /// does this too, the frames between perhaps never seeing the world left.
+    void forgetZoneTexts() {
+        zoneTextsKnown_ = false;
+        zoneTexts_ = {};
+        zoneUpdateZone_ = zoneUpdateArea_ = 0xFFFFFFFFu;
+    }
     /// The area of a map that is one building (its WDT places a single WMO),
     /// from Map.dbc's AreaTableID; 0 on any other map, or one that names none.
     void setGlobalWmoMapArea(uint32_t areaId) { globalWmoMapArea_ = areaId; }

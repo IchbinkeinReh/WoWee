@@ -853,6 +853,10 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
         // correctly sets the active spec (static locals don't reset across logins).
         if (spellHandler_) spellHandler_->resetTalentState();
 
+        // The last character's zone texts go with it (leaving the world clears
+        // the client's): the zone channels wait for this one's zone, and
+        // joined the old one's after a switch.
+        if (auto* renderer = core::Application::getInstance().getRenderer()) renderer->forgetZoneTexts();
         // Auto-join default chat channels only on first world entry.
         autoJoinDefaultChannels();
         // A new session: its first entry asks the calendar's pending invites.

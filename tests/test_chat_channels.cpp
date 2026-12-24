@@ -4,6 +4,7 @@
 #include <catch_amalgamated.hpp>
 
 #include "game/chat_channels.hpp"
+#include "test_support.hpp"
 
 namespace cc = wowee::game::chat_channels;
 
@@ -253,4 +254,19 @@ TEST_CASE("NOT_IN_LFG has a notice format, as its neighbours do", "[chat_channel
     // The ones GlobalStrings has stay its own.
     CHECK(cc::noticeFallbackFormat("NOT_IN_AREA", "deDE") == nullptr);
     CHECK(cc::noticeFallbackFormat("YOU_JOINED", "enUS") == nullptr);
+}
+
+TEST_CASE("a new login forgets the last character's zone before the channels are joined", "[chat]") {
+    // After a switch the zone channels waited for a zone text that still
+    // held the old character's zone, and joined its channels.
+    const std::string cb = wowee::test::slurp("src/game/game_handler_callbacks.cpp");
+    const size_t forget = cb.find("renderer->forgetZoneTexts();");
+    const size_t join = cb.find("autoJoinDefaultChannels();", forget);
+    REQUIRE(forget != std::string::npos);
+    CHECK(forget < join);
+    CHECK(cb.rfind("if (initialWorldEntry) {", forget) != std::string::npos);
+    const std::string r = wowee::test::slurp("include/rendering/renderer.hpp");
+    const size_t body = r.find("void forgetZoneTexts() {");
+    REQUIRE(body != std::string::npos);
+    CHECK(r.find("zoneTextsKnown_ = false;", body) < r.find('}', body));
 }
