@@ -191,7 +191,11 @@ TEST_CASE("RT water: the frame is reused for the bed only where it shows the bed
     // The bed's depth for the colours: any hit but a unit's (120dd2e5e) -
     // the bent ray passes every unit by looking down, but for the
     // mirror seen from below, which is the traced scene's.
-    CHECK(has(rt, "rtSkipUnits = dir.z < 0.0 && !rtwFromBelow;\n    bool met = rtClosest(origin, dir, reach, rng, t, hn, hs);\n    rtSkipUnits = false;"));
+    // Looking down the units are asked first, only for the walk's fallback;
+    // the bed past them.
+    CHECK(has(rt, "bool looksDown = dir.z < 0.0 && !rtwFromBelow;"));
+    CHECK(has(rt, "    if (unitMet) {\n        rtSkipUnits = true;\n        met = rtClosest(origin, dir, reach, rng, t, hn, hs);\n        rtSkipUnits = false;\n    }"));
+    CHECK(has(rt, "if (!unitFill) rtwBedDepth = depth;"));
     CHECK(has(rt, "rtwBedDepth = depth;"));
     // T653 + T665: a unit under the surface is the frame's, refracted on the
     // screen - the bent ray walked over the frame's depth - never its traced
@@ -205,7 +209,6 @@ TEST_CASE("RT water: the frame is reused for the bed only where it shows the bed
     REQUIRE(screen != std::string::npos);
     CHECK(bent < screen);
     CHECK_FALSE(has(rt, "rtwFrameUnderSurface"));
-    CHECK(rt.find("rtInstances[rtHitInstance].group != 0u", refr) == std::string::npos);
     const size_t walk = rt.find("float rtwScreenRefraction(");
     REQUIRE(walk != std::string::npos);
     // Looking down only; short of the traced bed; under the surface only;
@@ -340,7 +343,7 @@ TEST_CASE("RT water: the mirror seen from below is the traced scene's, not the s
     const std::string rt = wowee::test::slurp("assets/shaders/water_rt.glsli");
     const size_t fn = rt.find("vec4 rtwRefraction(");
     REQUIRE(fn != std::string::npos);
-    CHECK(rt.find("rtSkipUnits = dir.z < 0.0 && !rtwFromBelow;", fn) != std::string::npos);
+    CHECK(rt.find("bool looksDown = dir.z < 0.0 && !rtwFromBelow;", fn) != std::string::npos);
     const size_t guard = rt.find("if (!rtwFromBelow) {", fn);
     const size_t walk = rt.find("rtwScreenRefraction(origin, dir", fn);
     REQUIRE(guard != std::string::npos);
@@ -382,4 +385,42 @@ TEST_CASE("RT water: a bed hit off the frame takes the traced colour, not the fr
     CHECK(gate < around);
     CHECK(around < blend);
     CHECK(rt.find("rtwOffFrame") == std::string::npos);
+}
+
+TEST_CASE("RT water: the walk first, the traced unit only where it found no face", "[rt][water][swimmer]") {
+    // Ratchet: the legs behind the robe's hem, a body behind a fish
+    // in front: what the frame's one layer of depth does not hold was the
+    // bed. The walk keeps every face it finds; only where it finds none does
+    // the traced unit the bent ray met fill in - in the frame's colour where
+    // the frame has that body at the hit, traced where the frame has
+    // something nearer or nothing (off it) - and never where the frame shows
+    // the bed beyond the hit (the stand-in's ring round the body).
+    const std::string rt = wowee::test::slurp("assets/shaders/water_rt.glsli");
+    const size_t fn = rt.find("vec4 rtwRefraction(");
+    REQUIRE(fn != std::string::npos);
+    const std::string body = rt.substr(fn, rt.find("\n}", fn) - fn);
+    const size_t own = body.find("rtMeetsOwnGroup = looksDown;");
+    const size_t walk = body.find("rtwScreenRefraction(origin, dir, met ? t : reach, drawn, rng)");
+    const size_t walkKept = body.find("return vec4(drawn * through", walk);
+    const size_t fill = body.find("if (unitMet) {", walkKept);
+    REQUIRE(own != std::string::npos);
+    REQUIRE(walk != std::string::npos);
+    REQUIRE(walkKept != std::string::npos);
+    REQUIRE(fill != std::string::npos);
+    CHECK(own < walk);
+    CHECK(body.find("if (onFrame && abs(side) <= slack) {", fill) != std::string::npos);
+    CHECK(body.find("if (side < 0.0) {", fill) != std::string::npos);
+    CHECK(body.find("float onScreen = unitFill ? 0.0 : rtwOnScreen(hit, hn, shown);") != std::string::npos);
+    CHECK(body.find("float frameShare = unitFill ? 0.0 : rtwFrameShare(hit);") != std::string::npos);
+    // From below the traced scene as before.
+    CHECK(body.find("if (!rtwFromBelow) {") < walk);
+    // The comb: on an outline the face must be met closer.
+    const size_t sw = rt.find("float rtwScreenRefraction(");
+    const std::string walkBody = rt.substr(sw, rt.find("\n}", sw) - sw);
+    const size_t face = walkBody.find("RTW_SCREEN_FACE + 0.005 * clip.w");
+    const size_t edge = walkBody.find("rtwScreenDepthJump(uv, here) > RTW_EDGE_JUMP + 0.02 * here");
+    REQUIRE(face != std::string::npos);
+    REQUIRE(edge != std::string::npos);
+    CHECK(face < edge);
+    CHECK(edge < walkBody.find("color = rtwFrameColorAt(uv);"));
 }
