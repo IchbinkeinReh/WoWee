@@ -933,7 +933,11 @@ void main() {
                 refractedColor = mix(refractedColor, push.interiorFog > 0.5 ? waterBody : bodyBase, bodyFloor);
             }
         } else {
+            // The mirror of the water below, from the traced scene
+            // (rtwFromBelow).
+            rtwFromBelow = true;
             rtReflect = rtwRefraction(FragPos + n * 0.05, r, ldir, absorptionCoeff, litBase, rng, bedShown).rgb;
+            rtwFromBelow = false;
             if (!tir) refractedColor = rtwReflection(FragPos - n * 0.05, t, ldir, rng);
         }
     }

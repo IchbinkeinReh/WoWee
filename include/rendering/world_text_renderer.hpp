@@ -46,6 +46,21 @@ public:
     void shutdown();
     void recreatePipelines();
 
+    /// The pass the scene's text is drawn in: the water's continuation
+    /// (single-sampled with MSAA) where the water leaves the scene's pass,
+    /// null for the scene's own. The water reads a copy of the scene taken
+    /// when its pass ends, and names drawn in it were mirrored by the traced
+    /// water seen from below, upside down; drawn just before the water in
+    /// its own pass they stay under its sheet as before and out of the copy.
+    /// recreatePipelines when pipelineStale.
+    void setTargetPass(VkRenderPass pass, VkSampleCountFlagBits samples) {
+        targetPass_ = pass;
+        targetSamples_ = samples;
+    }
+    [[nodiscard]] bool pipelineStale() const { return vkCtx_ != nullptr && builtFor_ != targetPass_; }
+    /// Whether render() belongs in the water's pass (the pipeline was built for it).
+    [[nodiscard]] bool drawsInWaterPass() const { return pipeline_ != VK_NULL_HANDLE && builtFor_ != VK_NULL_HANDLE; }
+
     /// The text there is now, as triangles, and the font texture their
     /// glyphs were laid out on. Replaces what was there.
     ///
@@ -117,6 +132,9 @@ private:
     VkDescriptorSetLayout textureLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
+    VkRenderPass targetPass_ = VK_NULL_HANDLE;  ///< null: the scene's pass
+    VkSampleCountFlagBits targetSamples_ = VK_SAMPLE_COUNT_1_BIT;
+    VkRenderPass builtFor_ = VK_NULL_HANDLE;
     // The after-upscale variant: the scene's depth as a texture (set 2) and
     // the unjittered projection with the depth's scale as push constants.
     VkDescriptorSetLayout depthLayout_ = VK_NULL_HANDLE;

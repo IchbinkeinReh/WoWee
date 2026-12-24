@@ -189,8 +189,9 @@ TEST_CASE("RT water: the frame is reused for the bed only where it shows the bed
     CHECK(has(rt, "rtwBehindSurface(origin, depth, under)"));
     CHECK_FALSE(has(rt, "rtwBehindSurface(origin, under)"));
     // The bed's depth for the colours: any hit but a unit's (120dd2e5e) -
-    // the bent ray passes every unit by looking down (T653).
-    CHECK(has(rt, "rtSkipUnits = dir.z < 0.0;\n    bool met = rtClosest(origin, dir, reach, rng, t, hn, hs);\n    rtSkipUnits = false;"));
+    // the bent ray passes every unit by looking down, but for the
+    // mirror seen from below, which is the traced scene's.
+    CHECK(has(rt, "rtSkipUnits = dir.z < 0.0 && !rtwFromBelow;\n    bool met = rtClosest(origin, dir, reach, rng, t, hn, hs);\n    rtSkipUnits = false;"));
     CHECK(has(rt, "rtwBedDepth = depth;"));
     // T653 + T665: a unit under the surface is the frame's, refracted on the
     // screen - the bent ray walked over the frame's depth - never its traced
@@ -304,4 +305,52 @@ TEST_CASE("RT water: the screen walk takes a body only where it met the body's f
     CHECK(face < structure);
     CHECK(face < colour);
     CHECK(rt.find("const float RTW_SCREEN_FACE = 0.15;") != std::string::npos);
+}
+
+TEST_CASE("RT water: the names over heads are not in the copy of the scene the water reads", "[rt][water]") {
+    // Drawn in the scene's pass, they were in the copy taken when it ends,
+    // and the traced water seen from below mirrored them, upside down.
+    const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
+    const size_t capture = r.find("        captureSceneForWater();");
+    REQUIRE(capture != std::string::npos);
+    const size_t names = r.find("if (namesBeforeWater() && !volumetricLightDebugViewShown()) worldText_->render(", capture);
+    const size_t water = r.find("waterRenderer->render(currentCmd", capture);
+    REQUIRE(names != std::string::npos);
+    REQUIRE(water != std::string::npos);
+    CHECK(names < water);
+    // Left out of the scene's pass while they go there.
+    size_t sceneSites = 0;
+    for (size_t at = r.find("const bool namesHere = !namesDrawnAfterUpscale()"); at != std::string::npos;
+         at = r.find("const bool namesHere = !namesDrawnAfterUpscale()", at + 1)) {
+        CHECK(r.compare(at, 72, "const bool namesHere = !namesDrawnAfterUpscale() && !namesBeforeWater();") == 0);
+        ++sceneSites;
+    }
+    CHECK(sceneSites == 2);
+    // The pipeline follows the water into its pass, single-sampled with MSAA.
+    CHECK(r.find("worldText_->setTargetPass(swimEffectsDrawWithWater_ ? pass : VK_NULL_HANDLE, samples)") !=
+          std::string::npos);
+    CHECK(r.find("if (namesMoved) worldText_->recreatePipelines();") != std::string::npos);
+}
+
+TEST_CASE("RT water: the mirror seen from below is the traced scene's, not the screen walk's", "[rt][water][swimmer]") {
+    // Walked along the mirrored ray from below, the screen walk took the
+    // bodies the eye sees straight on for the mirror's and gave them back
+    // torn and stretched.
+    const std::string rt = wowee::test::slurp("assets/shaders/water_rt.glsli");
+    const size_t fn = rt.find("vec4 rtwRefraction(");
+    REQUIRE(fn != std::string::npos);
+    CHECK(rt.find("rtSkipUnits = dir.z < 0.0 && !rtwFromBelow;", fn) != std::string::npos);
+    const size_t guard = rt.find("if (!rtwFromBelow) {", fn);
+    const size_t walk = rt.find("rtwScreenRefraction(origin, dir", fn);
+    REQUIRE(guard != std::string::npos);
+    REQUIRE(walk != std::string::npos);
+    CHECK(guard < walk);
+    const std::string frag = wowee::test::slurp("assets/shaders/water.frag.glsl");
+    const size_t on = frag.find("rtwFromBelow = true;");
+    REQUIRE(on != std::string::npos);
+    const size_t call = frag.find("rtReflect = rtwRefraction(FragPos + n * 0.05, r,", on);
+    const size_t off = frag.find("rtwFromBelow = false;", on);
+    REQUIRE(call != std::string::npos);
+    REQUIRE(off != std::string::npos);
+    CHECK(call < off);
 }

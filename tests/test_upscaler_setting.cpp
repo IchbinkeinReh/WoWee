@@ -118,7 +118,7 @@ TEST_CASE("the names over heads go over the upscaler's output, not through it", 
     // unit's name trailed ghosts (FSR 3.1 a little, XeSS badly).
     const std::string renderer = wowee::test::slurp("src/rendering/renderer.cpp");
     REQUIRE(renderer.size() > 1000);
-    CHECK(renderer.find("const bool namesHere = !namesDrawnAfterUpscale();") != std::string::npos);
+    CHECK(renderer.find("const bool namesHere = !namesDrawnAfterUpscale() && !namesBeforeWater();") != std::string::npos);
     CHECK(renderer.find("camera->getUnjitteredProjectionMatrix()") != std::string::npos);
     // Still depth tested: against the scene's depth, in the shader.
     const std::string frag = wowee::test::slurp("assets/shaders/world_text_overlay.frag.glsl");

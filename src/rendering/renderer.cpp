@@ -4606,6 +4606,11 @@ bool Renderer::namesDrawnAfterUpscale() const {
     return postProcessPipeline_ && postProcessPipeline_->scenePassesThroughUpscaler();
 }
 
+bool Renderer::namesBeforeWater() const {
+    return worldText_ && camera && !namesDrawnAfterUpscale() && worldText_->drawsInWaterPass() &&
+           waterDrawsInContinuePass();
+}
+
 void Renderer::setTemporalUpscalingEnabled(bool enabled) {
     if (!postProcessPipeline_) return;
     // Never refused for what the device lacks: FSR 3.1 checks its own needs
@@ -5469,8 +5474,9 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
             // The names over heads, a world string batch: in the scene, tested
             // against its depth. Not under the volumetric light's debug view
             // (volumetricLightDebugViewShown). While an upscaler runs they go
-            // over its output instead (below).
-            const bool namesHere = !namesDrawnAfterUpscale();
+            // over its output instead (below). With the water in a pass of its
+            // own, in that pass, just before it (namesBeforeWater).
+            const bool namesHere = !namesDrawnAfterUpscale() && !namesBeforeWater();
             if (worldText_ && camera && namesHere && !volumetricLightDebugViewShown()) worldText_->render(cmd, perFrameSet);
             sceneMark(cmd, kMarkSelection, "selection circle");
             vkEndCommandBuffer(cmd);
@@ -5718,7 +5724,7 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
         if (blobShadowRenderer && camera) blobShadowRenderer->renderAimImpact(currentCmd, perFrameSet);
         if (blobShadowRenderer && camera) blobShadowRenderer->renderSelection(currentCmd, perFrameSet);
         if (blobShadowRenderer && camera) blobShadowRenderer->renderSpellTarget(currentCmd, perFrameSet);
-        const bool namesHere = !namesDrawnAfterUpscale();
+        const bool namesHere = !namesDrawnAfterUpscale() && !namesBeforeWater();
         if (worldText_ && camera && namesHere && !volumetricLightDebugViewShown()) worldText_->render(currentCmd, perFrameSet);
         sceneMark(currentCmd, kMarkSelection, "selection circle");
     }
@@ -5973,6 +5979,11 @@ void Renderer::finishRenderWorld() {
         sc.extent = waterExtent;
         vkCmdSetScissor(currentCmd, 0, 1, &sc);
 
+        // The names over heads, where they stand in the scene's order - under
+        // the water's sheet - but after the copy the water reads: in it, the
+        // traced water seen from below mirrored them, upside down.
+        if (namesBeforeWater() && !volumetricLightDebugViewShown()) worldText_->render(currentCmd, perFrameSet);
+
         waterRenderer->setRenderExtent(waterExtent);
         waterRenderer->render(currentCmd, perFrameSet, *camera, globalTime, msaaOn, frameIdx);
         if (vkCtx) vkCtx->gpuMark(currentCmd, "water");
@@ -6035,6 +6046,8 @@ void Renderer::syncSwimEffectsTargetPass() {
     }
 
     if (swimEffects) swimEffects->setTargetPass(pass, samples);
+    // The names over heads too, out of the copy of the scene the water reads.
+    if (worldText_) worldText_->setTargetPass(swimEffectsDrawWithWater_ ? pass : VK_NULL_HANDLE, samples);
     // The spell circle's liquid part follows the water the same way.
     if (blobShadowRenderer)
         blobShadowRenderer->setLiquidTargetPass(swimEffectsDrawWithWater_ ? pass : VK_NULL_HANDLE, samples);
@@ -7050,12 +7063,14 @@ void Renderer::refreshSwimEffectsPass() {
     const bool glareMoved = celestial && (glareDrawsWithWater_ != glareWasWithWater ||
                                           celestial->glarePipelineStale());
     const bool circleMoved = blobShadowRenderer && blobShadowRenderer->liquidPipelineStale();
-    if (!sprayMoved && !minimapMoved && !glareMoved && !circleMoved) return;
+    const bool namesMoved = worldText_ && worldText_->pipelineStale();
+    if (!sprayMoved && !minimapMoved && !glareMoved && !circleMoved && !namesMoved) return;
     ::wowee::rendering::deviceWaitIdle(vkCtx->getDevice());
     if (sprayMoved) swimEffects->recreatePipelines();
     if (minimapMoved) minimap->recreatePipelines();
     if (glareMoved) celestial->recreateGlarePipeline();
     if (circleMoved) blobShadowRenderer->recreateLiquidPipeline();
+    if (namesMoved) worldText_->recreatePipelines();
 }
 
 // ========================= Multithreaded Secondary Command Buffers =========================

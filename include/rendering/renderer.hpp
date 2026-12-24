@@ -1374,6 +1374,9 @@ private:
     /// The names over heads go over the upscaler's output, not into the
     /// scene, while the scene passes through a temporal upscaler.
     [[nodiscard]] bool namesDrawnAfterUpscale() const;
+    /// The names go into the water's own pass, just before the water, not
+    /// into the scene's: out of the copy of the scene the water reads.
+    [[nodiscard]] bool namesBeforeWater() const;
     // Post-process pipeline - owns the FXAA and temporal upscaling state (extracted §4.3)
     std::unique_ptr<PostProcessPipeline> postProcessPipeline_;
 

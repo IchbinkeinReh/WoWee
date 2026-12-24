@@ -130,11 +130,12 @@ void WorldTextRenderer::buildPipeline() {
         .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
         .setDepthTest(true, true, depth::kNearerOrEqual)
         .setColorBlendAttachment(PipelineBuilder::blendAlpha())
-        .setMultisample(vkCtx_->getMsaaSamples())
+        .setMultisample(targetPass_ ? targetSamples_ : vkCtx_->getMsaaSamples())
         .setLayout(pipelineLayout_)
-        .setRenderPass(vkCtx_->getImGuiRenderPass())
+        .setRenderPass(targetPass_ ? targetPass_ : vkCtx_->getImGuiRenderPass())
         .setDynamicStates(viewportAndScissorDynamic())
         .build(device, vkCtx_->getPipelineCache());
+    builtFor_ = targetPass_;
 }
 
 /// The same over the upscaler's output: the overlay pass, one sample, no

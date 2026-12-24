@@ -501,6 +501,16 @@ float rtwDepthBelow(vec3 p, float reach, inout uint rng) {
 // (water.frag: the water's own colour over the path and the shore's masks).
 float rtwBedDepth = -1.0;
 
+// Set by the caller for the mirror the surface is from below (total
+// reflection): what it shows of the water under it is the traced scene's,
+// the units with it. The screen walk (rtwScreenRefraction) finds a body the
+// frame has drawn where a ray bent down through the surface from above
+// passes behind it; walked along the mirrored ray from below it took the
+// bodies the eye sees straight on for what the mirror shows, and gave them
+// back as torn, stretched pieces - a swimmer's own body hanging in rags over
+// its head (Stonebull Lake 2.5 yards down).
+bool rtwFromBelow = false;
+
 // What comes up through the water along the refracted `dir` from `origin`:
 // rgb, and in a the path length the water absorbed over (rtWater2.x where
 // nothing was met).
@@ -520,10 +530,10 @@ vec4 rtwRefraction(vec3 origin, vec3 dir, vec3 toSun, vec3 sigma, vec3 scatterCo
     // second time beside the drawn body - the proxy's outline in a pale or a
     // dark copy (T653, Sunsail Anchorage). Looking up from under the water
     // the traced scene is all there is.
-    rtSkipUnits = dir.z < 0.0;
+    rtSkipUnits = dir.z < 0.0 && !rtwFromBelow;
     bool met = rtClosest(origin, dir, reach, rng, t, hn, hs);
     rtSkipUnits = false;
-    {
+    if (!rtwFromBelow) {
         vec3 drawn;
         // The walk's own check of the frame's point traces too.
         uint bentHit = rtHitInstance, bentTri = rtHitTri;

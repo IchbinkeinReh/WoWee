@@ -619,7 +619,7 @@ TEST_CASE("volumetric light: the debug view is the last entry of the Debug Graph
         const size_t line = renderer.rfind('\n', at);
         if (renderer.substr(line, at - line).find("!volumetricLightDebugViewShown()") != std::string::npos) ++guarded;
     }
-    CHECK(names == 2);
+    CHECK(names == 3);  // the scene's two, and the water's pass
     CHECK(guarded == names);
     // And the third, over a temporal upscaler's output or before FXAA on
     // its plain path: drawn only under namesHere, which holds the guard.
