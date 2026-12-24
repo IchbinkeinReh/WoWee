@@ -3410,6 +3410,15 @@ void Renderer::update(float deltaTime) {
         // The far clip for this map, and the fog's end held inside it.
         if (mapId != farClipMapId_) applyFarClip(mapId);
         lightingManager->setFarClip(farClip_);
+        // The ground under the camera this frame, which bounds the search for
+        // the face below it and so the groups the camera is in (the interior
+        // fog's and the interior pass's).
+        if (wmoRenderer && camera) {
+            const glm::vec3 eye = camera->getPosition();
+            wmoRenderer->setCameraGround(terrainManager && !terrainManager->isHoleAt(eye.x, eye.y)
+                                             ? terrainManager->getHeightAt(eye.x, eye.y)
+                                             : std::nullopt);
+        }
         // The interior fog of the WMO group the camera is in (MFOG).
         {
             std::optional<LightingManager::InteriorFog> interiorFog;
@@ -3445,10 +3454,6 @@ void Renderer::update(float deltaTime) {
                 frustum.extractFromMatrix(camera->getProjectionMatrix() * camera->getViewMatrix());
                 WOWEE_PROFILE_SCOPE("wmo interior pass", Cpu); WOWEE_STEP_TIMER("wmo interior pass");
                 wmoRenderer->updateInteriorPass(camera->getPosition(), &frustum);
-                const glm::vec3 eye = camera->getPosition();
-                wmoRenderer->setCameraGround(terrainManager && !terrainManager->isHoleAt(eye.x, eye.y)
-                                                 ? terrainManager->getHeightAt(eye.x, eye.y)
-                                                 : std::nullopt);
             }
             const auto& zl = lightingManager->getLightingParams();
             // The terrain's baked shadow halves a world object's direct light

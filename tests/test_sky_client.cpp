@@ -516,3 +516,36 @@ TEST_CASE("the area check waits while the loading screen is up (T445)", "[zone][
     REQUIRE(back != std::string::npos);
     CHECK(renderer.substr(underway, back - underway).find("loadingScreenUp()") != std::string::npos);
 }
+
+TEST_CASE("an interior's fog and pass start from the camera's groups, not the boxes holding it", "[sky][mfog]") {
+    // The client reads the groups the camera is in from its list of them
+    // (the interior fog and the interior pass both read it): the room the first
+    // face below the camera is of. A room's box reaches past its walls - the
+    // Stockade's jail room holds the Stormwind canal beside it - so a box
+    // test gave a camera under water there the room's fog, and the figures
+    // near it the room's fog colour.
+    const std::string wmo = wowee::test::slurp("src/rendering/wmo_renderer.cpp");
+    const auto body = [&](const std::string& signature) {
+        const size_t at = wmo.find(signature);
+        REQUIRE(at != std::string::npos);
+        // To the closing brace in the first column.
+        return wmo.substr(at, wmo.find("\n}", at) - at);
+    };
+    for (const std::string& signature : {std::string("WMORenderer::interiorFogAt("),
+                                         std::string("void WMORenderer::updateInteriorPass(")}) {
+        const std::string fn = body(signature);
+        CHECK(fn.find("cameraBuildings(") != std::string::npos);
+        CHECK(fn.find("boundingBoxMin") == std::string::npos);
+    }
+    // The ground that bounds the search for that face is this frame's, set
+    // before the fog asks for the groups.
+    const std::string renderer = wowee::test::slurp("src/rendering/renderer.cpp");
+    const size_t ground = renderer.find("wmoRenderer->setCameraGround(");
+    const size_t fog = renderer.find("wmoRenderer->interiorFogAt(camera->getPosition())");
+    const size_t pass = renderer.find("wmoRenderer->updateInteriorPass(");
+    REQUIRE(ground != std::string::npos);
+    REQUIRE(fog != std::string::npos);
+    REQUIRE(pass != std::string::npos);
+    CHECK(ground < fog);
+    CHECK(ground < pass);
+}

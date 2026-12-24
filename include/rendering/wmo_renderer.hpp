@@ -1160,6 +1160,15 @@ private:
         float distance = 0.0f;
     };
     std::array<FaceBelow, 2> facesBelowCamera(const glm::vec3& cameraPos, const std::optional<float>& ground) const;
+    /// The groups the camera is in (the client's list), per building: the
+    /// building's, then the transport's (wmo_portal_walk::cameraGroups of
+    /// facesBelowCamera). None for one the camera is outside of.
+    struct CameraBuilding {
+        const WMOInstance* instance = nullptr;
+        const ModelData* model = nullptr;
+        std::vector<uint32_t> groups;
+    };
+    [[nodiscard]] std::vector<CameraBuilding> cameraBuildings(const glm::vec3& cameraPos) const;
 
     /**
      * Test if a portal polygon is visible from a position through a frustum

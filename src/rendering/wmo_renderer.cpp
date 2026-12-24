@@ -3437,6 +3437,17 @@ std::optional<WMORenderer::GroupRef> WMORenderer::cameraGroupAt(const glm::vec3&
     return std::nullopt;
 }
 
+std::vector<WMORenderer::CameraBuilding> WMORenderer::cameraBuildings(const glm::vec3& cameraPos) const {
+    std::vector<CameraBuilding> out;
+    for (const FaceBelow& b : facesBelowCamera(cameraPos, cameraGround_)) {
+        if (!b.instance) continue;
+        const glm::vec3 eye(b.instance->invModelMatrix * glm::vec4(cameraPos, 1.0f));
+        auto groups = wmo_portal_walk::cameraGroups(b.model->portalWalk(), eye, b.group, b.distance);
+        if (!groups.empty()) out.push_back({b.instance, b.model, std::move(groups)});
+    }
+    return out;
+}
+
 uint32_t WMORenderer::filledLiquidType(const GroupRef& ref) const {
     const auto at = instanceIndexById.find(ref.instanceId);
     if (at == instanceIndexById.end() || at->second >= instances.size()) return 0;
@@ -5113,28 +5124,15 @@ std::optional<WMORenderer::ObjectFloor> WMORenderer::floorAlong(const glm::vec3&
 void WMORenderer::updateInteriorPass(const glm::vec3& cameraPos, const Frustum* frustum) {
     std::unordered_map<uint32_t, std::vector<uint8_t>> pass;
     std::vector<std::pair<glm::vec3, glm::vec3>> bounds;
-    std::vector<size_t> candidates;
-    gatherCandidates(cameraPos - glm::vec3(0.5f), cameraPos + glm::vec3(0.5f), candidates);
-    for (size_t idx : candidates) {
-        const auto& instance = instances[idx];
-        if (!withinWorldBounds(instance, cameraPos.x, cameraPos.y, cameraPos.z)) continue;
-        auto it = loadedModels.find(instance.modelId);
-        if (it == loadedModels.end()) continue;
-        const ModelData& model = it->second;
-
-        // The groups the camera is in, as interiorFogAt finds them.
+    // The groups the camera is in (the interior pass walks from each): the client's
+    // list of them, as interiorFogAt reads it too.
+    for (const CameraBuilding& at : cameraBuildings(cameraPos)) {
+        const WMOInstance& instance = *at.instance;
+        const ModelData& model = *at.model;
+        const std::vector<uint32_t>& cameraGroups = at.groups;
         const glm::vec3 local = glm::vec3(instance.invModelMatrix * glm::vec4(cameraPos, 1.0f));
-        std::vector<uint32_t> cameraGroups;
         std::vector<uint32_t> flags(model.groups.size());
-        for (size_t gi = 0; gi < model.groups.size(); ++gi) {
-            const auto& g = model.groups[gi];
-            flags[gi] = g.groupFlags;
-            if (glm::all(glm::greaterThanEqual(local, g.boundingBoxMin)) &&
-                glm::all(glm::lessThanEqual(local, g.boundingBoxMax))) {
-                cameraGroups.push_back(static_cast<uint32_t>(gi));
-            }
-        }
-        if (cameraGroups.empty()) continue;
+        for (size_t gi = 0; gi < model.groups.size(); ++gi) flags[gi] = model.groups[gi].groupFlags;
 
         // Through a portal only when the camera can see it.
         std::vector<std::vector<uint32_t>> neighbours(model.groups.size());
@@ -5190,14 +5188,13 @@ std::optional<WMORenderer::InteriorFog> WMORenderer::interiorFogAt(const glm::ve
     constexpr uint32_t kOutsideFlags = 0x8 | 0x40;
     constexpr uint32_t kExteriorFlag = 0x8;
 
-    std::vector<size_t> candidates;
-    gatherCandidates(pos - glm::vec3(0.5f), pos + glm::vec3(0.5f), candidates);
-    for (size_t idx : candidates) {
-        const auto& instance = instances[idx];
-        if (!withinWorldBounds(instance, pos.x, pos.y, pos.z)) continue;
-        auto it = loadedModels.find(instance.modelId);
-        if (it == loadedModels.end()) continue;
-        const ModelData& model = it->second;
+    // The camera's groups, the client's list of them, not every
+    // group whose box holds the camera: a room's box reaches past its walls,
+    // and the Stockade's jail room (BigJailRoom01) holds the Stormwind canal
+    // beside it, so a camera under water there took the room's fog.
+    for (const CameraBuilding& at : cameraBuildings(pos)) {
+        const WMOInstance& instance = *at.instance;
+        const ModelData& model = *at.model;
         // A building whose MFOG holds only the default fog has no fog of its
         // own: the client returns at once when the model's fog count (+0x194,
         // beside the fog array at +0x158) is one, and the zone's light keeps
@@ -5208,11 +5205,8 @@ std::optional<WMORenderer::InteriorFog> WMORenderer::interiorFogAt(const glm::ve
 
         const glm::vec3 local = glm::vec3(instance.invModelMatrix * glm::vec4(pos, 1.0f));
         int groupIndex = -1;
-        for (size_t gi = 0; gi < model.groups.size(); ++gi) {
-            const auto& g = model.groups[gi];
-            if (g.groupFlags & kOutsideFlags) continue;
-            if (glm::all(glm::greaterThanEqual(local, g.boundingBoxMin)) &&
-                glm::all(glm::lessThanEqual(local, g.boundingBoxMax))) {
+        for (uint32_t gi : at.groups) {
+            if (gi < model.groups.size() && (model.groups[gi].groupFlags & kOutsideFlags) == 0) {
                 groupIndex = static_cast<int>(gi);
                 break;
             }
