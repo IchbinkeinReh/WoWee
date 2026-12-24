@@ -201,6 +201,20 @@ float rtwOnScreen(vec3 hit, vec3 hitNormal, out vec3 color) {
     return w;
 }
 
+// How far the frame may stand for `hit` by where it projects: 0 off the frame
+// (or behind the eye), where the frame has nothing of it at all, rising to 1
+// over a band in from the frame's edge (RTW_FRAME_EDGE_BAND, of the screen).
+// The traced colour is lit apart from the frame; switched at the edge, the bed
+// showed a step in shade along the line where the bent rays leave the frame.
+const float RTW_FRAME_EDGE_BAND = 0.08;
+float rtwFrameShare(vec3 hit) {
+    vec4 clip = projection * view * vec4(hit, 1.0);
+    if (clip.w < 0.1) return 0.0;
+    vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+    vec2 edge = min(uv, 1.0 - uv);
+    return smoothstep(0.0, RTW_FRAME_EDGE_BAND, min(edge.x, edge.y));
+}
+
 // The capture's colour for a mirror over a building's interior water, and how
 // far it can be trusted: only a point standing clear of `surfaceZ` whose depth
 // agrees with the capture's. Every test is a fade, and the depth's is taken over
@@ -647,11 +661,23 @@ vec4 rtwRefraction(vec3 origin, vec3 dir, vec3 toSun, vec3 sigma, vec3 scatterCo
             // ray's, and round a swimmer at the edge of a sunlit patch that
             // was the patch - a pale, ragged copy of the swimmer's outline
             // shifted up the screen (T653).
-            vec3 under;
-            vec3 around;
-            vec3 hidden = rtwBedAround(hit, hn, around)        ? around
-                          : rtwBehindSurface(origin, depth, under) ? under
-                                                                 : traced;
+            // Off the frame, nothing of the frame stands for it: the frame's
+            // bed about the hit is not there to ask, and what the frame shows
+            // straight under the pixel is something else - at a flat view a
+            // pier's post, drawn unbent a second time below the line where
+            // the bent rays leave the frame's bottom edge (Ratchet).
+            // The traced scene's own colour there, and toward it over a band
+            // in from the edge rather than at it (rtwFrameShare).
+            vec3 hidden = traced;
+            float frameShare = rtwFrameShare(hit);
+            if (frameShare > 0.0) {
+                vec3 under;
+                vec3 around;
+                vec3 fromFrame = rtwBedAround(hit, hn, around)          ? around
+                                 : rtwBehindSurface(origin, depth, under) ? under
+                                                                          : traced;
+                hidden = mix(traced, fromFrame, frameShare);
+            }
             bed = mix(hidden, shown, onScreen);
         }
         bed = mix(bed, traced, tracedShare);

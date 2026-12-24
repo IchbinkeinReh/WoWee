@@ -355,3 +355,31 @@ TEST_CASE("RT water: the mirror seen from below is the traced scene's, not the s
     REQUIRE(off != std::string::npos);
     CHECK(call < off);
 }
+
+TEST_CASE("RT water: a bed hit off the frame takes the traced colour, not the frame's", "[rt][water]") {
+    // Below the line where the bent rays leave the frame's bottom edge, the
+    // frame straight under the pixel held a pier's post unbent: a second copy.
+    const std::string rt = wowee::test::slurp("assets/shaders/water_rt.glsli");
+    const size_t share = rt.find("float rtwFrameShare(vec3 hit)");
+    const size_t refr = rt.find("vec4 rtwRefraction(");
+    REQUIRE(share != std::string::npos);
+    REQUIRE(refr != std::string::npos);
+    CHECK(share < refr);
+    // 0 off the frame or behind the eye, rising over a band in from the edge.
+    CHECK(rt.find("if (clip.w < 0.1) return 0.0;", share) < rt.find("return smoothstep(0.0, RTW_FRAME_EDGE_BAND,", share));
+    CHECK(rt.find("const float RTW_FRAME_EDGE_BAND = 0.08;") != std::string::npos);
+    // The traced colour by default; the frame's (about the hit, or under the
+    // pixel) only where the hit projects into the frame, blended toward the
+    // traced over the band rather than switched at the edge.
+    const size_t pick = rt.find("vec3 hidden = traced;", refr);
+    REQUIRE(pick != std::string::npos);
+    const size_t gate = rt.find("if (frameShare > 0.0) {", pick);
+    const size_t around = rt.find("rtwBedAround(hit, hn, around)", pick);
+    const size_t blend = rt.find("hidden = mix(traced, fromFrame, frameShare);", pick);
+    REQUIRE(gate != std::string::npos);
+    REQUIRE(around != std::string::npos);
+    REQUIRE(blend != std::string::npos);
+    CHECK(gate < around);
+    CHECK(around < blend);
+    CHECK(rt.find("rtwOffFrame") == std::string::npos);
+}
