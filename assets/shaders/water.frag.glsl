@@ -34,10 +34,23 @@ layout(set = 0, binding = 0) uniform PerFrame {
     vec4 cascadeRect[4];
     vec4 cascadeTexel[4];
     vec4 cascadeInfo;
+    // The irradiance probes (vk_frame_data.hpp, rt_gi.glsli) and the
+    // lighting's strengths after them, as the surface shaders read them:
+    // the traced water lights its hits and its body by the same ambient as
+    // the ground drawn beside it (rtwAmbientAt).
+    vec4 giVolume[2];
+    vec4 giVolumeMod[2];
+    vec4 giSky;
+    vec4 giGround;
+    vec4 giParams;
+    vec4 rtTune;
+    vec4 lightTune;
+    vec4 rtTune2;
 };
 
 layout(set = 0, binding = 1) uniform sampler2DShadow uShadowMap;
 layout(set = 0, binding = 2) uniform sampler3D uFogVolume;
+layout(set = 0, binding = 4) uniform sampler2D uRtGiProbes;
 #include "shadow_csm.glsli"
 
 layout(push_constant) uniform Push {
@@ -308,6 +321,27 @@ vec3 applyFog(vec3 color, vec3 worldPos, float dist, vec3 distanceFog) {
     }
     return color;
 }
+
+#include "rt_gi.glsli"
+
+// What the probes make of the zone's ambient at p for a surface facing n, as
+// the drawn ground there gets it: their ratio against an open field over it
+// (rt_lighting.glsli's rtGiRatio, without its debug views). 1 where the
+// probes are off; outside their volume too, and toward its edge a blend of
+// the two by the probes' cover (giAmbientRatio), so no line shows there.
+vec3 rtwGiRatio(vec3 p, vec3 n) {
+    if (giParams.x < 0.5) return vec3(1.0);
+    vec4 e = giIrradiance(uRtGiProbes, giVolume[0], giVolumeMod[0], giVolume[1], giVolumeMod[1], p, n,
+                          normalize(viewPos.xyz - p));
+    float lift = texelFetch(uRtGiProbes, GI_EXPOSURE_TEXEL, 0).r;
+    vec3 ratio = giAmbientRatio(e, giSky.rgb, giGround.rgb, n, giSky.w, giGround.w, giParams.z,
+                                lift > 0.0 ? lift : 1.0, giParams.w);
+    return mix(vec3(1.0), ratio, rtTune.w > 0.5 ? rtTune2.x : 1.0);
+}
+
+// The zone's ambient at p, as the drawn ground there gets it. Under a cave's
+// roof the ground took the probes' and the traced water's hits did not.
+vec3 rtwAmbientAt(vec3 p, vec3 n) { return ambientColor.rgb * rtwGiRatio(p, n); }
 
 #include "rt_sampling.glsli"
 #ifdef RT_HARDWARE
@@ -730,6 +764,8 @@ void main() {
     vec3 ldir = normalize(-lightDir.xyz);
     float NdotV = max(dot(norm, viewDir), 0.001);
     float NdotL = max(dot(norm, ldir), 0.0);
+    // The body's ambient as the ground at the surface gets it (rtwAmbientAt).
+    vec3 bodyAmbient = rtwAmbientAt(FragPos, vec3(0.0, 0.0, 1.0));
 
     // --- Schlick Fresnel ---
     const vec3 F0 = vec3(0.02);
@@ -828,13 +864,13 @@ void main() {
         }
     } else {
         // No refraction data - use lit water body with animated variation
-        vec3 litWater = waterBody * (ambientColor.rgb * 0.8 + NdotL * lightColor.rgb * 0.6);
+        vec3 litWater = waterBody * (bodyAmbient * 0.8 + NdotL * lightColor.rgb * 0.6);
         float normalShift = dot(detailNorm.xy, vec2(0.5, 0.5));
         litWater += vec3(0.02, 0.06, 0.10) * normalShift;
         refractedColor = litWater;
     }
 
-    vec3 litBase = waterBody * (ambientColor.rgb * 0.7 + NdotL * lightColor.rgb * 0.5);
+    vec3 litBase = waterBody * (bodyAmbient * 0.7 + NdotL * lightColor.rgb * 0.5);
     refractedColor = mix(refractedColor, litBase, clamp(depthFade * 0.3, 0.0, 0.5));
 
     // The ray traced water (water_rt.glsli): the reflection and what comes up
@@ -919,7 +955,7 @@ void main() {
                 if (rtwBedDepth >= 0.0) {
                     float bedFade = max(1.0 - exp(-rtwBedDepth * 0.15), bodyFloor);
                     bodyBase = mix(shallowColor, deepColor, bedFade) *
-                               (ambientColor.rgb * 0.7 + NdotL * lightColor.rgb * 0.5);
+                               (bodyAmbient * 0.7 + NdotL * lightColor.rgb * 0.5 * sunOnWater);
                     refractedColor += (bodyBase - litBase) * (1.0 - exp(-absorptionCoeff * traced.a));
                     if (!depthBelowKnown) shoreDepth = max(shoreDepth, rtwBedDepth);
                     absorbed = exp(-absorptionCoeff * rtwBedDepth);
@@ -1216,7 +1252,14 @@ void main() {
         vec2 atUV = at.xy / max(at.w, 0.1) * 0.5 + 0.5;
         float path = max(linearizeDepth(texture(SceneDepth, atUV).r, near, far) - at.w, 0.0);
         float share = 1.0 - exp(-path * RT_INTERIOR_ABSORB);
-        vec3 body = push.closeColor.rgb * (1.0 + RT_INTERIOR_SLOPE * dot(norm.xy, normalize(viewDir.xy + 1e-4)));
+        // Lit as the ground at that point is, as the open water's body is:
+        // the ambient with the probes' share of it, and the sun where it
+        // reaches the surface. Drawn as the client's unlit colour, it took
+        // no light of the cave's: Blackfathom's lake stood three times as
+        // bright as the rock on its shore, a hard seam along the water's edge,
+        // and setting the ambient to nothing left it as it was.
+        vec3 body = push.closeColor.rgb * (bodyAmbient * 0.7 + NdotL * lightColor.rgb * 0.5 * sunOnWater) *
+                    (1.0 + RT_INTERIOR_SLOPE * dot(norm.xy, normalize(viewDir.xy + 1e-4)));
         // From under the surface there is no mirror to show: the rays there
         // meet the bare bed.
         float f = viewPos.z < FragPos.z ? 0.0 : min(rtFresnel, RT_INTERIOR_MIRROR) * rtwReflectionSeen;

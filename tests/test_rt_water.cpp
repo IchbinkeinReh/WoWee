@@ -478,3 +478,36 @@ TEST_CASE("RT water: a bent ray that meets nothing is water as deep as its reach
     CHECK(body.rfind("} else {", none) != std::string::npos);
     CHECK(body.find("vec3 transmit = exp(-sigma * d);") > none);
 }
+
+TEST_CASE("RT water: lit by the ambient the ground beside it takes, the probes' under a roof", "[rt][water]") {
+    // Blackfathom's lake stood three times as bright as the rock on its
+    // shore: the traced water's hits took the zone's open-field ambient, and
+    // a building's interior water was the client's colour, unlit.
+    const std::string frag = wowee::test::slurp("assets/shaders/water.frag.glsl");
+    const std::string rt = wowee::test::slurp("assets/shaders/water_rt.glsli");
+    // The probe atlas where the surfaces read it, and their ratio.
+    CHECK(frag.find("layout(set = 0, binding = 4) uniform sampler2D uRtGiProbes;") != std::string::npos);
+    CHECK(frag.find("#include \"rt_gi.glsli\"") != std::string::npos);
+    const size_t ratio = frag.find("vec3 rtwGiRatio(vec3 p, vec3 n) {");
+    REQUIRE(ratio != std::string::npos);
+    // The flat ambient with the probes off; giAmbientRatio blends to it
+    // toward the volume's edge.
+    CHECK(frag.find("if (giParams.x < 0.5) return vec3(1.0);", ratio) == frag.find("if (giParams.x", ratio));
+    CHECK(frag.find("if (giParams.x", ratio) != std::string::npos);
+    CHECK(frag.find("giAmbientRatio(e, giSky.rgb", ratio) != std::string::npos);
+    CHECK(frag.find("vec3 rtwAmbientAt(vec3 p, vec3 n) { return ambientColor.rgb * rtwGiRatio(p, n); }") !=
+          std::string::npos);
+    // The hits, by where they lie.
+    CHECK(rt.find("vec3 light = rtwAmbientAt(p, n) + lightColor.rgb * max(dot(n, toSun), 0.0) * sunVis;") !=
+          std::string::npos);
+    CHECK(rt.find("ambientColor") == std::string::npos);
+    // The body, the sun on it only where it reaches the surface.
+    CHECK(frag.find("vec3 bodyAmbient = rtwAmbientAt(FragPos, vec3(0.0, 0.0, 1.0));") != std::string::npos);
+    CHECK(frag.find("(bodyAmbient * 0.7 + NdotL * lightColor.rgb * 0.5 * sunOnWater)") != std::string::npos);
+    // A building's interior water: its colour lit the same way.
+    const size_t interior = frag.find("if (rtOn && push.interiorFog > 0.5) {");
+    REQUIRE(interior != std::string::npos);
+    const size_t body = frag.find("vec3 body = push.closeColor.rgb * (bodyAmbient * 0.7", interior);
+    CHECK(body != std::string::npos);
+    CHECK(body < frag.find("return;", interior));
+}

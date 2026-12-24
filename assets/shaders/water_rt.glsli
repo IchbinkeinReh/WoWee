@@ -40,11 +40,11 @@ vec3 rtwSky(vec3 dir) {
     return mix(rtSkyHorizon.rgb, rtSkyTop.rgb, sqrt(up));
 }
 
-// A traced hit's colour lit: its triangle's under the ambient, and the sun
-// where `sunVis` lets it through - the sum held to 1, as terrain.frag and
-// the models' shaders hold theirs.
-vec3 rtwLitHit(vec4 surface, vec3 n, vec3 toSun, vec3 sunVis) {
-    vec3 light = ambientColor.rgb + lightColor.rgb * max(dot(n, toSun), 0.0) * sunVis;
+// A traced hit's colour lit: its triangle's under the ambient the ground there
+// gets (rtwAmbientAt), and the sun where `sunVis` lets it through - the sum
+// held to 1, as terrain.frag and the models' shaders hold theirs.
+vec3 rtwLitHit(vec4 surface, vec3 p, vec3 n, vec3 toSun, vec3 sunVis) {
+    vec3 light = rtwAmbientAt(p, n) + lightColor.rgb * max(dot(n, toSun), 0.0) * sunVis;
     return surface.rgb * clamp(light, 0.0, 1.0);
 }
 
@@ -544,7 +544,7 @@ vec3 rtwReflection(vec3 origin, vec3 dir, vec3 toSun, inout uint rng) {
     vec3 sunRay = normalize(rtSunRay.xyz);
     float vis = dot(hn, sunRay) > 0.0 && !rtOccludedBy(hit + hn * 0.05, sunRay, 400.0, rng, unit) ? 1.0 : 0.0;
     hs.rgb = rtHitColor(origin, dir, t, rtwFootprint(origin, t), hs.rgb);
-    vec3 c = rtwLitHit(hs, hn, toSun, vec3(vis));
+    vec3 c = rtwLitHit(hs, hit, hn, toSun, vec3(vis));
     // The air between the surface and what it shows.
     float haze = clamp(t / max(fogParams.y, 1.0), 0.0, 1.0);
     return mix(mix(c, fogColor.rgb, haze), shown, onScreen);
@@ -755,7 +755,7 @@ vec4 rtwRefraction(vec3 origin, vec3 dir, vec3 toSun, vec3 sigma, vec3 scatterCo
                 vis = sunRays > 0u ? vis / float(sunRays) * air : 0.0;
             }
             rtGroupFromSet = false;
-            traced = rtwLitHit(hs, ground ? vec3(0.0, 0.0, 1.0) : hn, toSun, exp(-sigma * sunPath) * vis);
+            traced = rtwLitHit(hs, hit, ground ? vec3(0.0, 0.0, 1.0) : hn, toSun, exp(-sigma * sunPath) * vis);
         }
         bed = shown;
         if (onScreen < 1.0) {
