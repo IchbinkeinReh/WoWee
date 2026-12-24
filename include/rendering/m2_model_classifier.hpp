@@ -113,10 +113,13 @@ M2ClassificationResult classifyM2Model(
  * were torches, so the ray traced lighting gave them a fire's flickering
  * light (rt_lights::fireLight) instead of a lamp's (rt_lights::lampLight).
  *
- * A torch is a lantern when it has no particle emitter, no texture whose file
- * name holds a flame word (ember, fire, flame, flamelick: the fire-animation
- * cards of Northrend's and the vrykul's emitterless torches), and a texture
- * whose file name holds "lantern" or "lamp".
+ * A torch is a lantern when no texture's file name holds a flame word (ember,
+ * fire, flame, flamelick: the fire-animation cards of Northrend's and the
+ * vrykul's emitterless torches, the flame licks of the burning ones' particles)
+ * and it has either a texture whose file name holds "lantern" or "lamp", or
+ * particle emitters - which with no flame texture are a glow, not a fire
+ * (Blackfathom's BFD_WallTorch01, Ulduar's UL_Torch01/02). Its light is then a
+ * lamp's, sized and coloured by what of it is seen glowing.
  *
  * @param emitterCount  Number of particle emitters
  * @param texturePaths  The model's texture file names (any case; empty ones skipped)

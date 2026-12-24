@@ -410,8 +410,20 @@ TEST_CASE("a torch of glass and no flame is a lantern", "[m2][classifier][fire]"
                    "World\\Generic\\Undead\\Passive Doodads\\UndercityChandeliers\\UndeadLantern01.blp",
                    "DUNGEONS\\TEXTURES\\DECORATION\\JLO_UNDEADZIGG_CHAIN.BLP"};
         CHECK(torchIsLantern(0, uc));
-        // The same glass with a flame emitter would burn.
-        CHECK_FALSE(torchIsLantern(1, uc));
+        // The same glass with a flame's texture for its emitter would burn.
+        V lit = uc;
+        lit.push_back("FLAMELICKSMALL.BLP");
+        CHECK_FALSE(torchIsLantern(1, lit));
+    }
+    SECTION("a torch whose particles are no flame glows as a lamp") {
+        // Blackfathom's wall torches: a blue glow of dust and a ring in a pot.
+        CHECK(torchIsLantern(3, V{"TJ_BFD_POTS.BLP", "ALPHABW128.BLP", "DUST5.BLP", "SHOCKWAVE10.BLP"}));
+        // Ulduar's: a glowing orb.
+        CHECK(torchIsLantern(1, V{"UL_POT1.BLP", "UL_COPPER_REF_02.BLP", "UL_GLOW_ORB.BLP", "GLOWBALL.BLP",
+                                  "UL_RAYLIGHT01.BLP"}));
+        // Ahn'Qiraj's, the same dust but a flame lick too, burns.
+        CHECK_FALSE(torchIsLantern(2, V{"AHNQUIRAJWALLTORCH.BLP", "ALPHABW128.BLP", "DUST5.BLP",
+                                        "FLAMELICKSMALL.BLP"}));
     }
     SECTION("torches that burn stay torches") {
         // Particles (Torch.m2, GeneralTorch01).

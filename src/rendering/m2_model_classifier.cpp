@@ -565,7 +565,6 @@ M2ClassificationResult classifyM2Model(
 }
 
 bool torchIsLantern(std::size_t emitterCount, const std::vector<std::string>& texturePaths) {
-    if (emitterCount != 0) return false;
     static constexpr auto kFlameWords = std::to_array<std::string_view>({
         "ember", "fire", "flame", "flamelick",
     });
@@ -576,7 +575,10 @@ bool torchIsLantern(std::size_t emitterCount, const std::vector<std::string>& te
         if (hasAnyWord(name, kFlameWords)) return false;
         glass = glass || has(name, "lantern") || has(name, "lamp");
     }
-    return glass;
+    // No flame among its textures, its particles are a glow and no fire:
+    // Blackfathom's wall torches (BFD_WallTorch01) hold a weak blue glow of
+    // dust and a shockwave ring in a pot.
+    return glass || emitterCount != 0;
 }
 
 // ---------------------------------------------------------------------------
