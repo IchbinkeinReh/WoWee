@@ -1,4 +1,5 @@
 #include <catch_amalgamated.hpp>
+#include "addons/threat_tooltip.hpp"
 
 #include "game/threat_table.hpp"
 
@@ -147,4 +148,14 @@ TEST_CASE("the threat colours", "[threat]") {
     CHECK(threatStatusColor(3) == 0xffff9900u);
     CHECK(threatStatusColor(4) == 0xffff0000u);
     CHECK(threatStatusColor(5) == 0xffb0b0b0u);
+}
+
+TEST_CASE("the tooltip's threat takes a half to the even number", "[threat]") {
+    using wowee::addons::threat_text::tooltipPercent;
+    CHECK(tooltipPercent(0.0f) == 0);
+    CHECK(tooltipPercent(1.0f) == 0);
+    CHECK(tooltipPercent(3.0f) == 2);
+    CHECK(tooltipPercent(2.0f) == 2);
+    CHECK(tooltipPercent(57.3f) == 57);
+    CHECK(tooltipPercent(100.0f) == 100);
 }

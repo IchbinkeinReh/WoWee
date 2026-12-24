@@ -2,6 +2,7 @@
 #include "addons/lua_deferred_error.hpp"
 #include "addons/widget_types.hpp"
 #include "addons/event_arg_text.hpp"
+#include "addons/threat_tooltip.hpp"
 #include "addons/saved_variables.hpp"
 #include "addons/chat_bubble_lua.hpp"
 #include "addons/nameplate_lua.hpp"
@@ -6336,8 +6337,10 @@ int lua_Tooltip_SetUnit(lua_State* L) {
     }
 
     // Last, the player's threat on the unit where threat is shown at all:
-    // THREAT_TOOLTIP with the percentage less a half, rounded. SetUnit answers
-    // 1 only when it wrote this line.
+    // THREAT_TOOLTIP with the percentage less a half, rounded as the game's
+    // FPU store does, a half to the even number: 0 % reads 0, not -1 as
+    // lround's away-from-zero gave. SetUnit answers 1 only when it wrote
+    // this line.
     bool threatShown = false;
     if (entity && player) {
         int mode = 3;
@@ -6347,7 +6350,7 @@ int lua_Tooltip_SetUnit(lua_State* L) {
         const auto threat = gh->threatSituation(gh->getPlayerGuid(), guid);
         if (wanted && threat.standing.known) {
             addLine(formatGlobal(L, globalOr(L, "THREAT_TOOLTIP", "%d%% Threat"),
-                                 {std::to_string(std::lround(threat.scaledPercent - 0.5f))}),
+                                 {std::to_string(threat_text::tooltipPercent(threat.scaledPercent))}),
                     1.0f, 1.0f, 1.0f);
             // In front of it the threat icon, tinted by the status.
             const uint32_t tint = game::threatStatusColor(threat.standing.status);
