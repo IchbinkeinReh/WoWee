@@ -313,16 +313,15 @@ TEST_CASE("RT water: the names over heads are not in the copy of the scene the w
     const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
     const size_t capture = r.find("        captureSceneForWater();");
     REQUIRE(capture != std::string::npos);
-    const size_t names = r.find("if (namesBeforeWater() && !volumetricLightDebugViewShown()) worldText_->render(", capture);
+    const size_t names = r.find("if (worldTextPlace_ == WorldTextPlace::WaterPass)", capture);
     const size_t water = r.find("waterRenderer->render(currentCmd", capture);
     REQUIRE(names != std::string::npos);
     REQUIRE(water != std::string::npos);
     CHECK(names < water);
     // Left out of the scene's pass while they go there.
     size_t sceneSites = 0;
-    for (size_t at = r.find("const bool namesHere = !namesDrawnAfterUpscale()"); at != std::string::npos;
-         at = r.find("const bool namesHere = !namesDrawnAfterUpscale()", at + 1)) {
-        CHECK(r.compare(at, 72, "const bool namesHere = !namesDrawnAfterUpscale() && !namesBeforeWater();") == 0);
+    for (size_t at = r.find("if (worldTextPlace_ == WorldTextPlace::Scene) worldText_->render("); at != std::string::npos;
+         at = r.find("if (worldTextPlace_ == WorldTextPlace::Scene) worldText_->render(", at + 1)) {
         ++sceneSites;
     }
     CHECK(sceneSites == 2);

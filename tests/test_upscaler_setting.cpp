@@ -9,6 +9,7 @@
 #include "test_support.hpp"
 #include "ui/settings_schema.hpp"
 #include "ui/upscaler_choice.hpp"
+#include "rendering/world_text_place.hpp"
 
 using namespace wowee::ui;
 
@@ -118,7 +119,8 @@ TEST_CASE("the names over heads go over the upscaler's output, not through it", 
     // unit's name trailed ghosts (FSR 3.1 a little, XeSS badly).
     const std::string renderer = wowee::test::slurp("src/rendering/renderer.cpp");
     REQUIRE(renderer.size() > 1000);
-    CHECK(renderer.find("const bool namesHere = !namesDrawnAfterUpscale() && !namesBeforeWater();") != std::string::npos);
+    CHECK(renderer.find("const bool namesHere = worldTextPlace_ == WorldTextPlace::AfterUpscale && worldText_ && camera;") !=
+          std::string::npos);
     CHECK(renderer.find("camera->getUnjitteredProjectionMatrix()") != std::string::npos);
     // Still depth tested: against the scene's depth, in the shader.
     const std::string frag = wowee::test::slurp("assets/shaders/world_text_overlay.frag.glsl");
@@ -212,4 +214,88 @@ TEST_CASE("with no upscaler running the names go in before FXAA, the HUD-less co
     REQUIRE(before != std::string::npos);
     CHECK(r.find("hudlessThisFrame = frameGenerationUi && postProcessPipeline_->frameWithoutNamesMade();", before) <
           r.find("hudlessThisFrame = frameGenerationUi && keepFrameWithoutNames();", before));
+}
+
+TEST_CASE("the names over heads are drawn in exactly one place in every mode", "[settings][upscaler][names]") {
+    // With the upscaler, MSAA and frame generation all off (the default
+    // preset) the names were taken out of the scene's pass for the water's,
+    // which drew last frame's text only - and in the threaded frame the
+    // interface has laid out this frame's by then: no names anywhere.
+    using namespace wowee::rendering;
+    // Every combination the frame can be in: upscaler or frame generation
+    // (the scene through the temporal path), MSAA 1x or 4x, water seen or
+    // not, ray tracing or not, the water in a pass of its own or the scene's
+    // (MSAA onto an off-screen scene keeps it there, cut or not). Water seen
+    // and ray tracing change nothing about where the water's pass is; they
+    // are run through to say so.
+    int frames = 0;
+    for (int upscaler = 0; upscaler < 3; ++upscaler)
+    for (int frameGen = 0; frameGen < 2; ++frameGen)
+    for (int msaa : {1, 4})
+    for (int offscreen = 0; offscreen < 2; ++offscreen)
+    for (int waterSeen = 0; waterSeen < 2; ++waterSeen)
+    for (int rt = 0; rt < 2; ++rt)
+    for (int pipelineFollowed = 0; pipelineFollowed < 2; ++pipelineFollowed)
+    for (int vlDebug = 0; vlDebug < 2; ++vlDebug) {
+        (void)waterSeen;
+        (void)rt;
+        WorldTextFrame f;
+        f.camera = true;
+        f.volumetricLightDebugView = vlDebug != 0;
+        f.sceneThroughUpscaler = upscaler != 0 || frameGen != 0;
+        // Renderer::waterDrawsInContinuePass: under MSAA only onto the
+        // swapchain (the 1x pass); without it the scene's continuation.
+        f.waterInOwnPass = msaa > 1 ? offscreen == 0 : true;
+        // The pipeline follows the water's pass (syncSwimEffectsTargetPass)
+        // once a frame has begun; the frame before it may not have yet.
+        f.namesPipelineForWaterPass = f.waterInOwnPass && pipelineFollowed != 0;
+        const WorldTextPlace place = worldTextPlace(f);
+        // The three places, each asking for its own value.
+        const int drawn = (place == WorldTextPlace::Scene) + (place == WorldTextPlace::WaterPass) +
+                          (place == WorldTextPlace::AfterUpscale);
+        if (vlDebug) {
+            CHECK(drawn == 0);
+        } else {
+            CHECK(drawn == 1);
+        }
+        // Never in the scene's pass where the water copies it.
+        const bool copiedWithWater = f.waterInOwnPass && f.namesPipelineForWaterPass;
+        if (place == WorldTextPlace::Scene) CHECK_FALSE(copiedWithWater);
+        ++frames;
+    }
+    CHECK(frames == 3 * 2 * 2 * 2 * 2 * 2 * 2 * 2);
+    WorldTextFrame none;
+    CHECK(worldTextPlace(none) == WorldTextPlace::None);
+
+    // The text the water's pass draws: this frame's where the world is
+    // finished after the interface's layout, the last frame's where it is
+    // finished at once. The scene's pass only the last frame's, the
+    // upscaler's output only this frame's.
+    CHECK(worldTextFrameUsable(10, 10, WorldTextWhen::Either));
+    CHECK(worldTextFrameUsable(9, 10, WorldTextWhen::Either));
+    CHECK_FALSE(worldTextFrameUsable(8, 10, WorldTextWhen::Either));
+    CHECK(worldTextFrameUsable(9, 10, WorldTextWhen::BeforeLayout));
+    CHECK_FALSE(worldTextFrameUsable(10, 10, WorldTextWhen::BeforeLayout));
+    CHECK(worldTextFrameUsable(10, 10, WorldTextWhen::AfterLayout));
+    CHECK_FALSE(worldTextFrameUsable(9, 10, WorldTextWhen::AfterLayout));
+
+    // Each place draws by the frame's one decision (worldTextPlace_, made
+    // by renderWorld), and the water's pass takes either frame's text.
+    const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
+    CHECK(r.find("worldTextPlace_ = worldTextPlaceNow();") != std::string::npos);
+    CHECK(r.find("worldTextPlace_ = WorldTextPlace::None;") != std::string::npos);
+    size_t scene = 0;
+    for (size_t at = r.find("if (worldTextPlace_ == WorldTextPlace::Scene) worldText_->render("); at != std::string::npos;
+         at = r.find("if (worldTextPlace_ == WorldTextPlace::Scene) worldText_->render(", at + 1))
+        ++scene;
+    CHECK(scene == 2);  // the threaded recording and the inline one, never both in a frame
+    const bool waterDraws =
+        r.find("if (worldTextPlace_ == WorldTextPlace::WaterPass)\n            worldText_->render(currentCmd, perFrameSet, WorldTextWhen::Either);") !=
+            std::string::npos ||
+        r.find("if (worldTextPlace_ == WorldTextPlace::WaterPass)\r\n            worldText_->render(currentCmd, perFrameSet, WorldTextWhen::Either);") !=
+            std::string::npos;
+    CHECK(waterDraws);
+    // The water's pass block runs on exactly the condition the place took.
+    CHECK(r.find("if (waterDrawsInContinuePass() && camera) {") != std::string::npos);
+    CHECK(r.find("f.waterInOwnPass = waterDrawsInContinuePass();") != std::string::npos);
 }

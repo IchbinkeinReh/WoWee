@@ -223,7 +223,7 @@ void WorldTextRenderer::followUnits(const std::function<bool(uint64_t, glm::vec3
     }
 }
 
-uint32_t WorldTextRenderer::stageText(VkDescriptorSet& fontTexture, bool laidOutThisFrame) {
+uint32_t WorldTextRenderer::stageText(VkDescriptorSet& fontTexture, WorldTextWhen when) {
     // Text laid out by the interface frame before this one: the interface
     // begins its frame before the world is drawn and lays the names out
     // after, so the scene draws what the last frame laid out. A new frame
@@ -233,8 +233,9 @@ uint32_t WorldTextRenderer::stageText(VkDescriptorSet& fontTexture, bool laidOut
     // Drawn after the upscaler, at the frame's end, the text is the one this
     // frame's interface has just laid out - on a texture whose set exists
     // only once the interface has drawn it (none: nothing this frame).
-    const int wanted = laidOutThisFrame ? ImGui::GetFrameCount() : ImGui::GetFrameCount() - 1;
-    const bool laidOut = texture_ && textFrame_ == wanted;
+    // In the water's pass either, by where the frame finishes its world
+    // (worldTextFrameUsable).
+    const bool laidOut = texture_ && worldTextFrameUsable(textFrame_, ImGui::GetFrameCount(), when);
     // NOLINTNEXTLINE(performance-no-int-to-ptr) - ImTextureID carries the set.
     fontTexture = laidOut ? reinterpret_cast<VkDescriptorSet>(texture_->GetTexID()) : VK_NULL_HANDLE;
     if (triangles_.empty() || fontTexture == VK_NULL_HANDLE) return 0;
@@ -255,9 +256,9 @@ uint32_t WorldTextRenderer::stageText(VkDescriptorSet& fontTexture, bool laidOut
     return static_cast<uint32_t>(count);
 }
 
-void WorldTextRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
+void WorldTextRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, WorldTextWhen when) {
     VkDescriptorSet fontTexture = VK_NULL_HANDLE;
-    const uint32_t count = pipeline_ ? stageText(fontTexture, false) : 0;
+    const uint32_t count = pipeline_ ? stageText(fontTexture, when) : 0;
     if (count > 0) {
         const uint32_t frame = vkCtx_->getCurrentFrame() % kFrames;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
@@ -282,7 +283,7 @@ void WorldTextRenderer::renderAfterUpscale(VkCommandBuffer cmd, VkDescriptorSet 
         return;
     }
     VkDescriptorSet fontTexture = VK_NULL_HANDLE;
-    const uint32_t count = stageText(fontTexture, true);
+    const uint32_t count = stageText(fontTexture, WorldTextWhen::AfterLayout);
     if (count > 0) {
         // The frame's own set, written every frame: the one of the frame
         // before may be in flight, and a remade depth target can come back

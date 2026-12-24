@@ -13,6 +13,8 @@
 /// that faces the camera through that anchor, so the words stand where the
 /// unit is when the world is drawn and are tested against its depth.
 
+#include "rendering/world_text_place.hpp"
+
 #include <glm/glm.hpp>
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
@@ -100,7 +102,10 @@ public:
 
     /// Drawn into the scene's pass, after its geometry, once: the text is
     /// handed over again for every frame it should stand in.
-    void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
+    /// `when`: in the scene's pass the last interface frame's text; in the
+    /// water's pass either (worldTextFrameUsable).
+    void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
+                WorldTextWhen when = WorldTextWhen::BeforeLayout);
 
     /// The same text drawn over a temporal upscaler's output instead, at the
     /// display's resolution, in the overlay pass. In the scene it would be
@@ -122,7 +127,7 @@ private:
     /// the font's set and the vertex count, or a count of 0. The scene draws
     /// the text the last interface frame laid out; after the upscaler, at
     /// the frame's end, this frame's interface has laid out its own.
-    uint32_t stageText(VkDescriptorSet& fontTexture, bool laidOutThisFrame);
+    uint32_t stageText(VkDescriptorSet& fontTexture, WorldTextWhen when);
 
     static constexpr uint32_t kFrames = 2;
     static constexpr size_t kMaxVertices = 96 * 1024;

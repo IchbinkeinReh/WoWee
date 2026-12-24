@@ -17,6 +17,7 @@
 
 #include "rendering/rt_point_lights.hpp"
 #include "rendering/volumetric_light_math.hpp"
+#include "rendering/world_text_place.hpp"
 #include "test_support.hpp"
 #include "ui/graphics_presets.hpp"
 #include "ui/settings_i18n.hpp"
@@ -611,22 +612,27 @@ TEST_CASE("volumetric light: the debug view is the last entry of the Debug Graph
     CHECK(debug < ui);
     // The names over heads are world text with depth: under the debug view
     // they ended the light's rays and stood black in it (V594 note), so both
-    // places that draw them leave them out while it is shown.
-    size_t names = 0, guarded = 0;
+    // places that draw them leave them out while it is shown: each draws
+    // only where the frame's place (worldTextPlace) says, which is none then.
+    size_t names = 0, placed = 0;
     for (size_t at = renderer.find("worldText_->render("); at != std::string::npos;
          at = renderer.find("worldText_->render(", at + 1)) {
         ++names;
-        const size_t line = renderer.rfind('\n', at);
-        if (renderer.substr(line, at - line).find("!volumetricLightDebugViewShown()") != std::string::npos) ++guarded;
+        const size_t line = renderer.rfind("if (worldTextPlace_ == WorldTextPlace::", at);
+        if (line != std::string::npos && at - line < 120) ++placed;
     }
     CHECK(names == 3);  // the scene's two, and the water's pass
-    CHECK(guarded == names);
+    CHECK(placed == names);
+    wowee::rendering::WorldTextFrame f;
+    f.camera = true;
+    f.volumetricLightDebugView = true;
+    CHECK(wowee::rendering::worldTextPlace(f) == wowee::rendering::WorldTextPlace::None);
     // And the third, over a temporal upscaler's output or before FXAA on
-    // its plain path: drawn only under namesHere, which holds the guard.
+    // its plain path: drawn only under namesHere, which is that place.
     const size_t here = renderer.find("const bool namesHere = ");
     REQUIRE(here != std::string::npos);
     const size_t hereEnd = renderer.find(';', here);
-    CHECK(renderer.substr(here, hereEnd - here).find("!volumetricLightDebugViewShown()") != std::string::npos);
+    CHECK(renderer.substr(here, hereEnd - here).find("worldTextPlace_ == WorldTextPlace::AfterUpscale") != std::string::npos);
     CHECK(renderer.find("if (namesHere) {", hereEnd) != std::string::npos);
     CHECK(renderer.find("} else if (namesHere) {", hereEnd) != std::string::npos);
 }

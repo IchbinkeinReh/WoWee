@@ -1717,6 +1717,8 @@ void Renderer::rebuildSwapchainSizedResources() {
 
 void Renderer::beginFrame() {
     ZoneScopedN("Renderer::beginFrame");
+    // Set by renderWorld for its frame (worldTextPlace_).
+    worldTextPlace_ = WorldTextPlace::None;
     // A world still pending here belongs to a frame that never reached
     // endFrame - an exception out of the interface, say. Its command buffer
     // is not going to be submitted; only its worker has to be waited for.
@@ -2135,8 +2137,7 @@ void Renderer::endFrame() {
         // which is when there is something of its own to mark - and a pass
         // the primary may record into. Otherwise the scene pass, perhaps one
         // that takes only secondaries, is still open.
-        const bool namesAfterUpscale = postProcessPipeline_->scenePassesThroughUpscaler();
-        const bool namesHere = namesAfterUpscale && worldText_ && camera && !volumetricLightDebugViewShown();
+        const bool namesHere = worldTextPlace_ == WorldTextPlace::AfterUpscale && worldText_ && camera;
         const auto drawNames = [this](VkCommandBuffer cmd) {
             worldText_->renderAfterUpscale(cmd, perFrameDescSets[vkCtx->getCurrentFrame()],
                                            postProcessPipeline_->upscalerSceneDepthView(),
@@ -4606,9 +4607,14 @@ bool Renderer::namesDrawnAfterUpscale() const {
     return postProcessPipeline_ && postProcessPipeline_->scenePassesThroughUpscaler();
 }
 
-bool Renderer::namesBeforeWater() const {
-    return worldText_ && camera && !namesDrawnAfterUpscale() && worldText_->drawsInWaterPass() &&
-           waterDrawsInContinuePass();
+WorldTextPlace Renderer::worldTextPlaceNow() const {
+    WorldTextFrame f;
+    f.camera = worldText_ && camera;
+    f.volumetricLightDebugView = volumetricLightDebugViewShown();
+    f.sceneThroughUpscaler = namesDrawnAfterUpscale();
+    f.waterInOwnPass = waterDrawsInContinuePass();
+    f.namesPipelineForWaterPass = worldText_ && worldText_->drawsInWaterPass();
+    return worldTextPlace(f);
 }
 
 void Renderer::setTemporalUpscalingEnabled(bool enabled) {
@@ -5183,6 +5189,9 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
 
     worldDrawnLastFrame_ = true;
     worldDrawnThisFrame_ = true;
+    // Where the names over heads go this frame: decided once, read at every
+    // place that can draw them, so exactly one of them does.
+    worldTextPlace_ = worldTextPlaceNow();
 
     auto renderStart = std::chrono::steady_clock::now();
     lastTerrainRenderMs = 0.0;
@@ -5475,9 +5484,8 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
             // against its depth. Not under the volumetric light's debug view
             // (volumetricLightDebugViewShown). While an upscaler runs they go
             // over its output instead (below). With the water in a pass of its
-            // own, in that pass, just before it (namesBeforeWater).
-            const bool namesHere = !namesDrawnAfterUpscale() && !namesBeforeWater();
-            if (worldText_ && camera && namesHere && !volumetricLightDebugViewShown()) worldText_->render(cmd, perFrameSet);
+            // own, in that pass, just before it (worldTextPlace_).
+            if (worldTextPlace_ == WorldTextPlace::Scene) worldText_->render(cmd, perFrameSet);
             sceneMark(cmd, kMarkSelection, "selection circle");
             vkEndCommandBuffer(cmd);
         }
@@ -5724,8 +5732,7 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
         if (blobShadowRenderer && camera) blobShadowRenderer->renderAimImpact(currentCmd, perFrameSet);
         if (blobShadowRenderer && camera) blobShadowRenderer->renderSelection(currentCmd, perFrameSet);
         if (blobShadowRenderer && camera) blobShadowRenderer->renderSpellTarget(currentCmd, perFrameSet);
-        const bool namesHere = !namesDrawnAfterUpscale() && !namesBeforeWater();
-        if (worldText_ && camera && namesHere && !volumetricLightDebugViewShown()) worldText_->render(currentCmd, perFrameSet);
+        if (worldTextPlace_ == WorldTextPlace::Scene) worldText_->render(currentCmd, perFrameSet);
         sceneMark(currentCmd, kMarkSelection, "selection circle");
     }
 
@@ -5982,7 +5989,11 @@ void Renderer::finishRenderWorld() {
         // The names over heads, where they stand in the scene's order - under
         // the water's sheet - but after the copy the water reads: in it, the
         // traced water seen from below mirrored them, upside down.
-        if (namesBeforeWater() && !volumetricLightDebugViewShown()) worldText_->render(currentCmd, perFrameSet);
+        // Drawn after the interface has laid this frame's text out where the
+        // world is finished after it (Application), before where it is
+        // finished at once: either (worldTextFrameUsable).
+        if (worldTextPlace_ == WorldTextPlace::WaterPass)
+            worldText_->render(currentCmd, perFrameSet, WorldTextWhen::Either);
 
         waterRenderer->setRenderExtent(waterExtent);
         waterRenderer->render(currentCmd, perFrameSet, *camera, globalTime, msaaOn, frameIdx);

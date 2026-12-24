@@ -5,6 +5,7 @@
 
 struct ImDrawList;
 #include "rendering/wave_surface.hpp"
+#include "rendering/world_text_place.hpp"
 #include "audio/sound_listener.hpp"
 #include "rendering/water_unit_share.hpp"
 #include "rendering/rt_normal_blend.hpp"
@@ -1374,9 +1375,10 @@ private:
     /// The names over heads go over the upscaler's output, not into the
     /// scene, while the scene passes through a temporal upscaler.
     [[nodiscard]] bool namesDrawnAfterUpscale() const;
-    /// The names go into the water's own pass, just before the water, not
-    /// into the scene's: out of the copy of the scene the water reads.
-    [[nodiscard]] bool namesBeforeWater() const;
+    /// Where the names over heads go now (worldTextPlace), and where they go
+    /// this frame - decided by renderWorld, read at every place that draws them.
+    [[nodiscard]] WorldTextPlace worldTextPlaceNow() const;
+    WorldTextPlace worldTextPlace_ = WorldTextPlace::None;
     // Post-process pipeline - owns the FXAA and temporal upscaling state (extracted §4.3)
     std::unique_ptr<PostProcessPipeline> postProcessPipeline_;
 
