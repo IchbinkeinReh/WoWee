@@ -27,6 +27,7 @@
 
 #include "rendering/character_renderer.hpp"
 #include "rendering/rt_unit_cast.hpp"
+#include "rendering/frustum.hpp"
 
 #include "core/logger.hpp"
 #include "rendering/m2_section_visibility.hpp"
@@ -386,6 +387,20 @@ void CharacterRenderer::syncRtScene(const glm::vec3& cameraPos, bool mapCastsUnp
         bodies.resize(kMaxCasting);
     }
     std::sort(bodies.begin(), bodies.end(), nearer);
+    // Posed first: those the water shows (rt_unit_cast::posedFirst). Only a
+    // ranking - as many are posed as before.
+    if (rtPoseViewSet_ && rtPoseAtLiquid_) {
+        Frustum frustum;
+        frustum.extractFromMatrix(rtPoseViewProj_);
+        auto first = [&](const Candidate& c) {
+            if (c.distSq >= kPosedRadius * kPosedRadius) return false;
+            const CharacterInstance& inst = *c.inst;
+            const float radius = std::max(inst.cachedModel->visualBoundRadius * inst.scale, 1.0f);
+            const bool inView = frustum.intersectsSphere(inst.position, radius);
+            return rt_unit_cast::posedFirst(inView, inView && rtPoseAtLiquid_(inst.position), c.distSq, kPosedRadius);
+        };
+        std::stable_partition(bodies.begin(), bodies.end(), first);
+    }
 
     std::vector<std::pair<uint32_t, uint32_t>> batches;
     auto place = [&](const Candidate& c, bool body, size_t rank) {

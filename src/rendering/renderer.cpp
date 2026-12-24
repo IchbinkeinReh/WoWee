@@ -186,6 +186,9 @@ constexpr float kShadowNearPlane = 1.0f;
 /// The least height (sine of elevation) the shadows' sun is held at: the
 /// map's floor (computeLightSpaceMatrix) and the trace's alike.
 constexpr float kShadowSunMinHeight = 0.15f;
+// A unit counts as at a liquid for the traced pose's ranking within this of
+// its surface above it (a wader's feet on a shelf, a swimmer bobbing).
+constexpr float kRtPoseOverLiquid = 0.5f;
 float shadowFarPlane(float distance) { return distance * 6.5f; }
 float shadowDepthRange(float distance) { return shadowFarPlane(distance) - kShadowNearPlane; }
 }  // namespace
@@ -7301,6 +7304,11 @@ bool Renderer::sunShadowMapUsed() const {
 
 void Renderer::syncRtUnits() {
     if (!rtDeferredThisFrame_ || !characterRenderer || !camera) return;
+    // Who is posed first: in view and at a liquid (rt_unit_cast::posedFirst).
+    characterRenderer->setRtPoseView(camera->getViewProjectionMatrix(),
+                                     [world = liquidWorld()](const glm::vec3& feet) {
+                                         return liquid_query::atUnit(world, feet, kRtPoseOverLiquid).has_value();
+                                     });
     characterRenderer->syncRtScene(camera->getPosition(), sunShadowMapUsed(), rtUnitFrame_);
 }
 
@@ -7952,7 +7960,15 @@ void Renderer::recordRtLighting() {
     }
     {
         WOWEE_PROFILE_SCOPE("rt: sync characters", Cpu);
-        if (characterRenderer) characterRenderer->syncRtScene(in.cameraPos, sunShadowMapUsed(), rtUnitFrame_);
+        if (characterRenderer) {
+            if (camera) {
+                characterRenderer->setRtPoseView(camera->getViewProjectionMatrix(),
+                                                 [world = liquidWorld()](const glm::vec3& feet) {
+                                                     return liquid_query::atUnit(world, feet, kRtPoseOverLiquid).has_value();
+                                                 });
+            }
+            characterRenderer->syncRtScene(in.cameraPos, sunShadowMapUsed(), rtUnitFrame_);
+        }
     }
     // The Debug Graphics strengths and view, as the per-frame block carries
     // them to the forward shaders (updatePerFrameUBO), for the apply pass.

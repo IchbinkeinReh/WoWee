@@ -645,6 +645,15 @@ public:
     /// Where the characters cast for the ray traced lighting (RtScene). Set
     /// on the world's renderer, not a preview's.
     void setRtScene(RtScene* scene) { rtScene_ = scene; }
+    /// What the next syncRtScene ranks the units it poses by: the camera's
+    /// view and projection, and whether a unit with its feet at a point is in
+    /// a liquid or just over one. Those in view and at a liquid are posed
+    /// first, the rest nearest first (rt_unit_cast::posedFirst).
+    void setRtPoseView(const glm::mat4& viewProj, std::function<bool(const glm::vec3&)> atLiquid) {
+        rtPoseViewProj_ = viewProj;
+        rtPoseAtLiquid_ = std::move(atLiquid);
+        rtPoseViewSet_ = true;
+    }
     /// Once a frame while the lighting is on: bring the scene's characters in
     /// line with this renderer's, posed as they are drawn this frame
     /// (character_renderer_rt.cpp).
@@ -1453,6 +1462,9 @@ private:
     std::unordered_map<uint32_t, RtCharacter> rtCharacters_;
     uint64_t rtSyncGeneration_ = 0;
     uint64_t rtSyncedFrame_ = 0;
+    glm::mat4 rtPoseViewProj_{1.0f};
+    std::function<bool(const glm::vec3&)> rtPoseAtLiquid_;
+    bool rtPoseViewSet_ = false;
     bool shadowUntracedOnly_ = false;
     RtStats rtStats_;
     /// Counted once a frame by prepareRender: which of an instance's bone

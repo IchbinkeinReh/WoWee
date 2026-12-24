@@ -14,4 +14,13 @@ inline constexpr float kOpaque = 0.999f;
 
 inline bool castsTracedShadow(float opacity, float kitAlpha) { return opacity * kitAlpha >= kOpaque; }
 
+/// Whether a unit is posed before the nearer ones (syncRtScene): what
+/// the traced water shows of it, seen through the surface - in view, in a
+/// liquid or just over one, within the posed reach. Its stand pose there,
+/// upright with its legs down, stands under a swimmer drawn flat at the
+/// surface. The rest are posed nearest first after these.
+inline bool posedFirst(bool inView, bool atLiquid, float distSq, float posedRadius) {
+    return inView && atLiquid && distSq < posedRadius * posedRadius;
+}
+
 }  // namespace wowee::rendering::rt_unit_cast
