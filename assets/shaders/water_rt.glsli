@@ -276,6 +276,12 @@ bool rtwBehindSurface(vec3 p, float bedDepth, out vec3 color) {
 const int RTW_SCREEN_STEPS = 16;
 const float RTW_SCREEN_REACH = 6.0;      // yards along the bent ray at most
 const float RTW_SCREEN_THICKNESS = 0.8;  // yards a drawn body is taken to be deep
+// How near the frame's face the halving must end: a ray that met the face
+// ends within a few hundredths of a yard of it, one that passed behind a thin
+// body (a fish) ends on its outline still that far behind. Taken as a hit, the
+// texel row of the outline was given to every pixel whose ray went behind
+// there - a fish drawn with upright teeth over its back.
+const float RTW_SCREEN_FACE = 0.15;
 float rtwScreenDepthAt(vec2 uv) {
     return linearizeDepth(texture(SceneDepth, uv).r, push.depthRange.x, push.depthRange.y);
 }
@@ -330,6 +336,10 @@ float rtwScreenRefraction(vec3 origin, vec3 dir, float traced, out vec3 color, i
             // shallow water seen flat - is the traced bed's, not a unit's.
             vec3 p = origin + dir * hi;
             vec4 clip = projection * view * vec4(p, 1.0);
+            if (clip.w - rtwScreenDepthAt(uv) > RTW_SCREEN_FACE + 0.005 * clip.w) {
+                prev = s;
+                continue;
+            }
             vec3 shown = rtwFramePoint(p, clip.w, uv);
             vec3 back = normalize(viewPos.xyz - shown);
             float tt;

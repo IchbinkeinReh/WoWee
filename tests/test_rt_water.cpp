@@ -284,3 +284,24 @@ TEST_CASE("the traced water without ray queries asks for none", "[rt_water]") {
     const std::string source = wowee::test::slurp("assets/shaders/water.frag.glsl");
     CHECK(source.find("#include \"rt_trace_sw.glsli\"") != std::string::npos);
 }
+
+TEST_CASE("RT water: the screen walk takes a body only where it met the body's face", "[rt][water][swimmer]") {
+    // The halving between the walk's last two steps ends on the frame's
+    // face when the ray went into a body, and on the body's outline still
+    // half a yard or more behind it when the ray passed behind a thin one (a
+    // fish): measured at Flussnabel, rows 197-203 of a column all ended on the
+    // outline's row 252, 0.4-0.9 yd behind it, and were given its colour.
+    const std::string rt = wowee::test::slurp("assets/shaders/water_rt.glsli");
+    const size_t walk = rt.find("float rtwScreenRefraction(");
+    REQUIRE(walk != std::string::npos);
+    const std::string body = rt.substr(walk, rt.find("\n}", walk) - walk);
+    const size_t face = body.find("if (clip.w - rtwScreenDepthAt(uv) > RTW_SCREEN_FACE + 0.005 * clip.w) {");
+    const size_t structure = body.find("rtClosest(shown + back * 0.3");
+    const size_t colour = body.find("color = rtwFrameColorAt(uv);");
+    REQUIRE(face != std::string::npos);
+    REQUIRE(structure != std::string::npos);
+    REQUIRE(colour != std::string::npos);
+    CHECK(face < structure);
+    CHECK(face < colour);
+    CHECK(rt.find("const float RTW_SCREEN_FACE = 0.15;") != std::string::npos);
+}
