@@ -494,7 +494,7 @@ void M2Renderer::gatherRibbonLights() {
     for (size_t idx : particleInstanceIndices_) {
         if (idx >= instances.size()) continue;
         const M2Instance& inst = instances[idx];
-        if (!inst.cachedModel || !inst.effects || inst.effects->clientRibbons.empty()) continue;
+        if (!inst.cachedModel || !inst.effects || inst.effects->clientRibbons.empty() || inst.givesNoLight) continue;
         const M2ModelGPU& gpu = *inst.cachedModel;
         if (!gpu.lights.empty() || gpu.lightsGivenByUnit || gpu.isBrazierOrFire || gpu.isTorch || gpu.isLamp)
             continue;
@@ -616,7 +616,8 @@ void M2Renderer::prepareM2Particles() {
         // it - the motes about Sunstrider Isle's demon crystals gave none,
         // their crystal's glow standing for them.
         constexpr float kParticleLightRange = 100.0f;
-        const bool glowLights = rtScene_ && particleDrawOrder_[instOrder].first < kParticleLightRange * kParticleLightRange &&
+        const bool glowLights = rtScene_ && !inst.givesNoLight &&
+                                particleDrawOrder_[instOrder].first < kParticleLightRange * kParticleLightRange &&
                                 gpu.lights.empty() && !gpu.lightsGivenByUnit && !gpu.isBrazierOrFire &&
                                 !gpu.isTorch && !gpu.isLamp;
         if (glowLights) rtEmitterGlowScratch_.assign(gpu.particleEmitters.size(), rt_lights::ParticleGlow{});

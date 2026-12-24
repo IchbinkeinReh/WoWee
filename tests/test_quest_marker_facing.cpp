@@ -2,10 +2,12 @@
 #include <catch_amalgamated.hpp>
 
 #include "rendering/quest_giver_markers.hpp"
+#include "test_support.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <cmath>
+#include <string>
 
 using wowee::rendering::markerFrameFacing;
 
@@ -48,4 +50,26 @@ TEST_CASE("a camera straight overhead leaves the mark upright", "[quest_markers]
     const glm::mat4 f = markerFrameFacing(attachment(0.0f, 1.0f), glm::vec3(10.0f, 20.0f, 50.0f));
     CHECK(glm::normalize(glm::vec3(f[2])).z == Catch::Approx(1.0f));
     CHECK(std::isfinite(f[0].x));
+}
+
+TEST_CASE("the questgiver's mark gives no light of its own under the tracing", "[quest][rt]") {
+    // User decision: bright and glowing as drawn, but no light on the
+    // room, the units, the air or the mirrors' lighting. Taken out by what it
+    // is - the mark the client hangs - at every place the traced lights are
+    // gathered from a model: its own lights, its particles' and its ribbons'.
+    const std::string markers = wowee::test::slurp("src/rendering/quest_giver_markers.cpp");
+    const size_t hung = markers.find("m2->createInstance(id,");
+    const size_t dark = markers.find("m2->setInstanceGivesNoLight(instance);");
+    REQUIRE(hung != std::string::npos);
+    REQUIRE(dark != std::string::npos);
+    CHECK(hung < dark);
+    const std::string m2 = wowee::test::slurp("src/rendering/m2_renderer.cpp");
+    CHECK(m2.find("if (inst.rtLit || inst.givesNoLight || !rtModelLit(model)) return;") != std::string::npos);
+    const std::string inst = wowee::test::slurp("src/rendering/m2_renderer_instance.cpp");
+    const size_t setter = inst.find("void M2Renderer::setInstanceGivesNoLight(");
+    REQUIRE(setter != std::string::npos);
+    CHECK(inst.find("forgetRtLit(inst);", setter) < inst.find("\n}", setter));
+    const std::string particles = wowee::test::slurp("src/rendering/m2_renderer_particles.cpp");
+    CHECK(particles.find("inst.effects->clientRibbons.empty() || inst.givesNoLight) continue;") != std::string::npos);
+    CHECK(particles.find("const bool glowLights = rtScene_ && !inst.givesNoLight &&") != std::string::npos);
 }

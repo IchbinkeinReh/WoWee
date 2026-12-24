@@ -76,6 +76,10 @@ void QuestGiverMarkers::update(M2Renderer* m2, pipeline::AssetManager* assets,
             if (instance == 0) continue;
             // Drawn as far as the object it hangs on, not by a doodad's size.
             m2->setInstanceIsGameObject(instance, true);
+            // Bright as drawn, but no light of its own under the tracing: not
+            // on the room, the units, the air or what the mirrors light
+            // (user decision).
+            m2->setInstanceGivesNoLight(instance);
             it = placed_.emplace(marker.guid, Placed{instance, id}).first;
         }
         m2->setInstanceTransform(it->second.instance, marker.frame);

@@ -415,6 +415,11 @@ struct M2Instance {
     // on rtLitInstances_ (its model carries a light).
     bool rtUnsettled = false;
     bool rtLit = false;
+    /// A mark the client hangs over a questgiver (QuestGiverMarkers): bright
+    /// and glowing as drawn, but a light of none of its own under the
+    /// tracing - no model light, no particle or ribbon glow (user
+    /// decision).
+    bool givesNoLight = false;
     // Posed from a unit or a worn model (setInstanceExternalPose): its
     // particles step after the units are animated (stepPosedParticles).
     bool externallyPosed = false;
@@ -1018,6 +1023,9 @@ public:
     /// Mark an instance as a server game object, which the doodad size-class
     /// distances do not hold.
     void setInstanceIsGameObject(uint32_t instanceId, bool isGameObject, uint8_t type = 0xFF);
+    /// The instance gives no light of its own to the traced lighting
+    /// (M2Instance::givesNoLight).
+    void setInstanceGivesNoLight(uint32_t instanceId);
     /// Mark a terrain doodad placed with MDDF flag 0x1, which the client does
     /// not cull or fade by its distance.
     void setInstanceNoDistanceCull(uint32_t instanceId, bool noDistanceCull);

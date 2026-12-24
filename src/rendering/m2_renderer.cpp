@@ -2863,7 +2863,7 @@ bool M2Renderer::rtModelLit(const M2ModelGPU& model) {
 }
 
 void M2Renderer::noteRtLit(M2Instance& inst, const M2ModelGPU& model) {
-    if (inst.rtLit || !rtModelLit(model)) return;
+    if (inst.rtLit || inst.givesNoLight || !rtModelLit(model)) return;
     inst.rtLit = true;
     rtLitInstances_.push_back(inst.id);
 }

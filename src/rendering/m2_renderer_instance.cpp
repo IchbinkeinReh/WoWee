@@ -797,6 +797,14 @@ void M2Renderer::setInstanceIsGameObject(uint32_t instanceId, bool isGameObject,
     inst.gameObjectType = type;
 }
 
+void M2Renderer::setInstanceGivesNoLight(uint32_t instanceId) {
+    auto idxIt = instanceIndexById.find(instanceId);
+    if (idxIt == instanceIndexById.end() || idxIt->second >= instances.size()) return;
+    auto& inst = instances[idxIt->second];
+    inst.givesNoLight = true;
+    forgetRtLit(inst);
+}
+
 void M2Renderer::setInstanceNoDistanceCull(uint32_t instanceId, bool noDistanceCull) {
     auto idxIt = instanceIndexById.find(instanceId);
     if (idxIt == instanceIndexById.end() || idxIt->second >= instances.size()) return;
