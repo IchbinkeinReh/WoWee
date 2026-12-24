@@ -398,6 +398,17 @@ void main() {
             const vec3 direct = worldObject ? vInteriorDirect.rgb : lightColor.rgb;
             light = modelZoneLight(rt, norm, FragPos, shadow, ambient, direct, rtSurface);
         }
+        // A blended batch is drawn over the trace and reads the light the
+        // surface behind it was given: by a light inside the model - a mage
+        // portal's own glow - many times the light's colour, which burnt the
+        // portal's picture to white. Held as the vertex programs hold
+        // the point lights without the tracing (vPointLight, below): the sum
+        // no more than 1, or the light without them where that is more.
+        if (!kGbuffer && blendMode >= 2) {
+            const vec3 points = (vInteriorLit & 1) != 0 ? rtPointLightOwn(rt) : rtPointLight(rt);
+            const vec3 without = light - points;
+            light = min(light, max(without, vec3(1.0)));
+        }
     }
     // The client's M2 point lights outside the ray traced lighting: added to
     // what the zone or the room gives, and the sum held to 1 as the vertex
