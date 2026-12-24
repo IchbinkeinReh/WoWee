@@ -466,10 +466,19 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
             // Drawn with its model's pass: before the liquid while the model's
             // bounding sphere is wholly under it and the camera is out of
             // it, after it otherwise.
+            // Under the traced water, which writes its colour whole: after
+            // it, with what the untraced sheet would leave of it.
             glm::vec3 centre{0.0f};
             float radius = 0.0f;
-            const bool beforeLiquid = app.getRenderBoundsForGuid(guid, centre, radius) &&
-                                      appRenderer->nameBeforeLiquid(centre, radius);
+            const rendering::NameByLiquid byLiquid = app.getRenderBoundsForGuid(guid, centre, radius)
+                                                         ? appRenderer->nameByLiquidAt(centre, radius, anchor)
+                                                         : rendering::NameByLiquid{};
+            ImU32 shown = color;
+            if (byLiquid.opacity < 1.0f) {
+                const float a = static_cast<float>((color >> IM_COL32_A_SHIFT) & 0xFF) * byLiquid.opacity;
+                shown = (color & ~IM_COL32_A_MASK) |
+                        (static_cast<ImU32>(std::clamp(a + 0.5f, 0.0f, 255.0f)) << IM_COL32_A_SHIFT);
+            }
             nameJobs.push_back({.guid = guid,
                                 .base = drawnAt ? *drawnAt : glm::vec3(0.0f),
                                 .hasBase = drawnAt != nullptr,
@@ -479,8 +488,8 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
                                 .bake = bake,
                                 .bakePerYard = perYard * bake / px,
                                 .spread = bake / px,
-                                .color = color,
-                                .beforeLiquid = beforeLiquid});
+                                .color = shown,
+                                .beforeLiquid = byLiquid.beforeLiquid});
         }
 
         // The raid icon over the name, a yard square, fading in from the

@@ -305,10 +305,12 @@ public:
     FishingLineRenderer* getFishingLineRenderer() const { return fishingLines_.get(); }
     /// The names over heads, drawn in the scene.
     WorldTextRenderer* getWorldTextRenderer() const { return worldText_.get(); }
-    /// Whether a unit's name goes before the liquid, under its sheet
-    /// (worldTextBeforeLiquid): its model's bounding sphere wholly below the
-    /// liquid over it, the camera out of liquid.
-    [[nodiscard]] bool nameBeforeLiquid(const glm::vec3& centre, float radius) const;
+    /// Whether a unit's name goes before the liquid, under its sheet, and
+    /// with how much of itself (nameByLiquid): its model's bounding sphere
+    /// (`centre`, `radius`) wholly below the liquid over it with the camera
+    /// out of the liquid (worldTextBeforeLiquid), the name standing at
+    /// `anchor`.
+    [[nodiscard]] NameByLiquid nameByLiquidAt(const glm::vec3& centre, float radius, const glm::vec3& anchor) const;
     SkySystem* getSkySystem() const { return skySystem.get(); }
     const std::string& getCurrentZoneName() const;
     uint32_t getCurrentZoneId() const;

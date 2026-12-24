@@ -10,6 +10,7 @@
 #include "ui/settings_schema.hpp"
 #include "ui/upscaler_choice.hpp"
 #include "rendering/world_text_place.hpp"
+#include "rendering/water_sheet.hpp"
 
 using namespace wowee::ui;
 
@@ -377,9 +378,9 @@ TEST_CASE("the names over heads go about the liquid as the client's model passes
     REQUIRE(sel != std::string::npos);
     CHECK(r.find("worldText_->render(", sel) > r.find("vkEndCommandBuffer(cmd);", sel));
     // The rule asked with the camera's liquid, of the unit's model's sphere.
-    CHECK(r.find("return worldTextBeforeLiquid(cameraInLiquid_, over") != std::string::npos);
+    CHECK(r.find("const bool submerged = worldTextBeforeLiquid(cameraInLiquid_, over") != std::string::npos);
     const std::string n = wowee::test::slurp("src/ui/game_screen_names.cpp");
-    CHECK(n.find("app.getRenderBoundsForGuid(guid, centre, radius) &&") != std::string::npos);
+    CHECK(n.find("appRenderer->nameByLiquidAt(centre, radius, anchor)") != std::string::npos);
     CHECK(n.find("worldText->swapText(nameTriangles, atlas->TexData, nameRuns, beforeLiquidVertices);") != std::string::npos);
 
     // Each half of a text drawn once, from regions of their own: the scene's
@@ -392,4 +393,89 @@ TEST_CASE("the names over heads go about the liquid as the client's model passes
     CHECK(w.find("if (drawnAfter_ || !overlayPipeline_") != std::string::npos);
     // Neither clears the text: the other half may still be drawn from it.
     CHECK(w.find(" clear();") == std::string::npos);
+}
+
+TEST_CASE("a submerged unit's name seen from above stays, under the traced water and the untraced", "[settings][upscaler][names]") {
+    // Plain mode, ray tracing on, the camera over the water: a thresher's
+    // name 36 yd away was gone. The traced water writes its own colour whole
+    // over what was drawn before it - the copy, which holds no names - where
+    // the client's sheet blends over the name and leaves it, tinted.
+    using namespace wowee::rendering;
+    // Not submerged: after the liquid, whole.
+    CHECK_FALSE(nameByLiquid(false, -1.0f).beforeLiquid);
+    CHECK(nameByLiquid(false, 0.5f).opacity == 1.0f);
+    // Under the untraced sheet: before it, which blends over it.
+    CHECK(nameByLiquid(true, -1.0f).beforeLiquid);
+    CHECK(nameByLiquid(true, -1.0f).opacity == 1.0f);
+    // Under the traced water: after it, keeping what the sheet would leave.
+    CHECK_FALSE(nameByLiquid(true, 0.6f).beforeLiquid);
+    CHECK(nameByLiquid(true, 0.6f).opacity == Catch::Approx(0.4f));
+
+    // The sheet's alpha, water.frag's own: the light's river alphas at a few
+    // yards under, from 8 yd at a pitch of 35 degrees and from 36 yd away.
+    water_sheet::Material river;
+    river.lightRamp = true;
+    river.closeAlpha = 0.5f;
+    river.farAlpha = 0.9f;
+    river.waterAlpha = 0.48f;
+    const float near = water_sheet::alpha(river, 3.0f, 0.57f, 8.0f);
+    const float deep = water_sheet::alpha(river, 30.0f, 0.57f, 8.0f);
+    CHECK(near >= 0.15f);
+    CHECK(near < deep);
+    CHECK(deep <= 0.92f);  // the sheet's clamp: the name never wholly gone
+    CHECK(water_sheet::alpha(river, 3.0f, 0.1f, 36.0f) > water_sheet::alpha(river, 3.0f, 0.9f, 36.0f));
+    // Faded out far away with the sheet.
+    CHECK(water_sheet::alpha(river, 3.0f, 0.5f, 2500.0f) == 0.0f);
+    // Twin of the shader: the same expressions.
+    const std::string frag = wowee::test::slurp("assets/shaders/water.frag.glsl");
+    for (const char* expr : {"float depthFade = max(1.0 - exp(-verticalDepth * 0.15), bodyFloor);",
+                             "? mix(push.closeColor.a, push.farColor.a, depthFade)",
+                             ": mix(waterAlpha, min(1.0, waterAlpha * 1.5), depthFade);",
+                             "float alpha = mix(baseAlpha, min(1.0, baseAlpha * 1.3), fresnel) * alphaScale;",
+                             "alpha = clamp(alpha, 0.15, 0.92);",
+                             "alpha *= smoothstep(2400.0, 600.0, dist);",
+                             "const vec3 F0 = vec3(0.02);"}) {
+        INFO(expr);
+        CHECK(frag.find(expr) != std::string::npos);
+    }
+    // The traced water writes itself whole: why the name cannot go under it.
+    CHECK(frag.find("if (rtOn) alpha = max(alpha, smoothstep(0.0, 0.08, shoreDepth));") != std::string::npos);
+
+    // Every mode, the camera above, a submerged unit: drawn once, after the
+    // copy, and visible.
+    for (int traced = 0; traced < 2; ++traced)
+    for (int upscaler = 0; upscaler < 3; ++upscaler)
+    for (int frameGen = 0; frameGen < 2; ++frameGen)
+    for (int msaa : {1, 4})
+    for (int offscreen = 0; offscreen < 2; ++offscreen) {
+        WorldTextFrame f;
+        f.camera = true;
+        f.sceneThroughUpscaler = upscaler != 0 || frameGen != 0;
+        f.waterInOwnPass = msaa > 1 ? offscreen == 0 : true;
+        f.namesPipelineForWaterPass = f.waterInOwnPass;
+        const NameByLiquid by = nameByLiquid(true, traced ? water_sheet::alpha(river, 3.0f, 0.57f, 36.0f) : -1.0f);
+        const WorldTextPlace place = by.beforeLiquid ? worldTextPlaceBeforeLiquid(f) : worldTextPlace(f);
+        CHECK(place != WorldTextPlace::None);
+        // Under traced water only ever after it: never overwritten.
+        if (traced) CHECK_FALSE(by.beforeLiquid);
+        CHECK(by.opacity > 0.0f);
+        const bool copiedWithWater = f.waterInOwnPass && f.namesPipelineForWaterPass;
+        if (place == WorldTextPlace::Scene) CHECK_FALSE(copiedWithWater);
+    }
+
+    // Asked of the water there: traced, water or ocean, not a building's
+    // interior water, from above.
+    const std::string w = wowee::test::slurp("src/rendering/water_renderer.cpp");
+    const size_t fn = w.find("std::optional<float> WaterRenderer::tracedSheetCover(");
+    REQUIRE(fn != std::string::npos);
+    CHECK(w.find("if (!rtWaterDrawn()) return std::nullopt;", fn) != std::string::npos);
+    CHECK(w.find("if (basicType >= 2 || (over->wmoId != 0 && over->wmoInterior)) return std::nullopt;", fn) !=
+          std::string::npos);
+    CHECK(w.find("return water_sheet::alpha(m, level - point.z, NdotV, dist);", fn) != std::string::npos);
+    const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
+    CHECK(r.find("return nameByLiquid(true, cover ? *cover : -1.0f);") != std::string::npos);
+    // And the interface draws it with that much of itself, outline included.
+    const std::string n = wowee::test::slurp("src/ui/game_screen_names.cpp");
+    CHECK(n.find(".color = shown,") != std::string::npos);
+    CHECK(n.find("const ImU32 shadow = IM_COL32(0, 0, 0, (job.color >> IM_COL32_A_SHIFT) & 0xFF);") != std::string::npos);
 }

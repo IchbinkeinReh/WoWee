@@ -4618,13 +4618,19 @@ WorldTextFrame Renderer::worldTextFrameNow() const {
     return f;
 }
 
-bool Renderer::nameBeforeLiquid(const glm::vec3& centre, float radius) const {
+NameByLiquid Renderer::nameByLiquidAt(const glm::vec3& centre, float radius, const glm::vec3& anchor) const {
     // The surface over the sphere's centre: a sphere wholly below it has its
     // centre in the liquid. A group filled throughout has no surface.
-    if (cameraInLiquid_) return false;
+    if (cameraInLiquid_) return {};
     const auto liquid = liquid_query::atUnit(liquidWorld(), centre);
     const bool over = liquid && !liquid->filled();
-    return worldTextBeforeLiquid(cameraInLiquid_, over, over ? liquid->level : 0.0f, centre.z, radius);
+    const bool submerged = worldTextBeforeLiquid(cameraInLiquid_, over, over ? liquid->level : 0.0f, centre.z, radius);
+    if (!submerged) return {};
+    // Under the traced water: after it, with what the untraced sheet would
+    // leave of the name where it stands.
+    std::optional<float> cover;
+    if (waterRenderer && camera) cover = waterRenderer->tracedSheetCover(anchor, camera->getPosition());
+    return nameByLiquid(true, cover ? *cover : -1.0f);
 }
 
 void Renderer::setTemporalUpscalingEnabled(bool enabled) {

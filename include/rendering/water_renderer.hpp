@@ -339,6 +339,14 @@ public:
         return rtFrame_.on && rtDrawn_ != VK_NULL_HANDLE;
     }
 
+    /// How much of a point under the water the untraced sheet over it would
+    /// cover, seen from `eye` (water_sheet::alpha), where the traced water is
+    /// what is drawn there instead - water or ocean outside a building's
+    /// interior, which writes its colour whole rather than blending it over
+    /// what is under it. Nothing where the point is under no such water, or
+    /// the sheet there is the untraced one.
+    [[nodiscard]] std::optional<float> tracedSheetCover(const glm::vec3& point, const glm::vec3& eye) const;
+
     /// LiquidType.dbc and LiquidMaterial.dbc, for the client's liquid. Textures
     /// are loaded on a type's first draw.
     void loadClientLiquids(pipeline::AssetManager* assetManager);
@@ -566,6 +574,15 @@ private:
     glm::vec4 getLiquidColor(uint16_t liquidType) const;
     float getLiquidAlpha(uint16_t liquidType) const;
 
+    /// The material block's values for a surface (updateMaterialUBO).
+    struct MaterialValues {
+        glm::vec4 color{0.0f};
+        float alpha = 0.0f;
+        float shimmerStrength = 0.0f;
+        float alphaScale = 1.0f;
+        float bodyFloor = 0.0f;
+    };
+    [[nodiscard]] MaterialValues materialValuesOf(const WaterSurface& surface) const;
     void updateMaterialUBO(WaterSurface& surface);
     VkDescriptorSet allocateMaterialSet();
     VkExtent2D refractionCaptureExtent() const;

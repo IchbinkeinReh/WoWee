@@ -59,6 +59,26 @@ enum class WorldTextSide {
     return !cameraInLiquid && liquidOver && centreZ - level <= -radius;
 }
 
+/// What becomes of a name by the liquid: drawn before it, or after it and
+/// with how much of itself. Under the untraced sheet a submerged unit's name
+/// is drawn before it and the sheet blends over it, as the client's. The
+/// traced water writes its colour whole over what was drawn before it, so
+/// there the name is drawn after it, unbent, keeping what the untraced sheet
+/// would leave of it: 1 - its alpha there (water_sheet::alpha), the traced
+/// water's own colour coming through for the rest.
+struct NameByLiquid {
+    bool beforeLiquid = false;
+    float opacity = 1.0f;
+};
+/// `submerged`: worldTextBeforeLiquid. `tracedCover`: the untraced sheet's
+/// alpha over the name where the traced water is drawn instead
+/// (WaterRenderer::tracedSheetCover), negative where it is not.
+[[nodiscard]] constexpr NameByLiquid nameByLiquid(bool submerged, float tracedCover) {
+    if (!submerged) return {};
+    if (tracedCover >= 0.0f) return {false, 1.0f - (tracedCover > 1.0f ? 1.0f : tracedCover)};
+    return {true, 1.0f};
+}
+
 /// Where the half before the liquid is drawn: just before the liquid, after
 /// the copy of the scene it reads - in the water's own pass where it has one,
 /// in the scene's otherwise - and in the scene also while an upscaler takes

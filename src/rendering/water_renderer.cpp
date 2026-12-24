@@ -3,6 +3,7 @@
 #include "rendering/water_surface_grid.hpp"
 #include "rendering/water_mask.hpp"
 #include "rendering/water_renderer.hpp"
+#include "rendering/water_sheet.hpp"
 #include "rendering/water_tessellation.hpp"
 #include "rendering/swim_wave.hpp"
 #include "rendering/wave_spectrum.hpp"
@@ -710,7 +711,7 @@ void WaterRenderer::createSceneHistoryResources(VkExtent2D extent, VkFormat colo
     });
 }
 
-void WaterRenderer::updateMaterialUBO(WaterSurface& surface) {
+WaterRenderer::MaterialValues WaterRenderer::materialValuesOf(const WaterSurface& surface) const {
     glm::vec4 color = getLiquidColor(surface.look);
     float alpha = getLiquidAlpha(surface.look);
 
@@ -741,12 +742,17 @@ void WaterRenderer::updateMaterialUBO(WaterSurface& surface) {
         bodyFloor = 0.45f;
     }
 
+    return {color, alpha, shimmerStrength, alphaScale, bodyFloor};
+}
+
+void WaterRenderer::updateMaterialUBO(WaterSurface& surface) {
+    const MaterialValues values = materialValuesOf(surface);
     WaterMaterialUBO mat{};
-    mat.waterColor = color;
-    mat.waterAlpha = alpha;
-    mat.shimmerStrength = shimmerStrength;
-    mat.alphaScale = alphaScale;
-    mat.bodyFloor = bodyFloor;
+    mat.waterColor = values.color;
+    mat.waterAlpha = values.alpha;
+    mat.shimmerStrength = values.shimmerStrength;
+    mat.alphaScale = values.alphaScale;
+    mat.bodyFloor = values.bodyFloor;
 
     // Create UBO
     VkBufferCreateInfo bufCI{};
@@ -1894,6 +1900,50 @@ std::optional<float> WaterRenderer::getWaterHeightAt(float glX, float glY) const
     }
 
     return best;
+}
+
+std::optional<float> WaterRenderer::tracedSheetCover(const glm::vec3& point, const glm::vec3& eye) const {
+    if (!rtWaterDrawn()) return std::nullopt;
+    // The highest surface over the point, as getWaterHeightAt.
+    const WaterSurface* over = nullptr;
+    float level = 0.0f;
+    for (const auto& surface : surfaces) {
+        const auto grid = wateredGridPosition(surface, point.x, point.y);
+        if (!grid) continue;
+        const auto h = sampleGridHeight(surface.heights, surface.width, surface.height, grid->x, grid->y);
+        if (!h || *h <= point.z) continue;
+        if (!over || *h > level) {
+            over = &surface;
+            level = *h;
+        }
+    }
+    if (!over) return std::nullopt;
+    // Traced: water and ocean (water.frag's rtOn), not a building's interior
+    // water, whose traced draw blends its own cover.
+    const uint8_t basicType = wave_surface::basicTypeOf(over->look);
+    if (basicType >= 2 || (over->wmoId != 0 && over->wmoInterior)) return std::nullopt;
+    // Seen from above only: from below the sheet is not between.
+    if (eye.z <= level) return std::nullopt;
+    // Where the line of sight crosses the surface, and the terms there as
+    // render() hands them over (its push constants, the material block).
+    const glm::vec3 toPoint = point - eye;
+    const float t = (level - eye.z) / toPoint.z;
+    const glm::vec3 hit = eye + toPoint * t;
+    const float dist = glm::length(hit - eye);
+    const float NdotV = dist > 1e-4f ? (eye.z - level) / dist : 1.0f;
+    const MaterialValues values = materialValuesOf(*over);
+    water_sheet::Material m;
+    m.waterAlpha = values.alpha;
+    m.alphaScale = values.alphaScale;
+    m.bodyFloor = values.bodyFloor;
+    if (hasLightWaterColors_) {
+        m.lightRamp = true;
+        m.closeAlpha = basicType == 1 ? lightWaterColors_.oceanClose.a : lightWaterColors_.riverClose.a;
+        m.farAlpha = basicType == 1 ? lightWaterColors_.oceanFar.a : lightWaterColors_.riverFar.a;
+    }
+    // The shader's verticalDepth: the depth along the view times its
+    // vertical share, the point's own depth under a flat surface.
+    return water_sheet::alpha(m, level - point.z, NdotV, dist);
 }
 
 std::optional<float> WaterRenderer::raySurfaceHit(const glm::vec3& origin, const glm::vec3& dir, float maxT) const {
