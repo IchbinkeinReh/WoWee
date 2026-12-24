@@ -6535,6 +6535,16 @@ bool CharacterRenderer::hasAnimation(uint32_t instanceId, uint32_t animationId) 
     return false;
 }
 
+bool CharacterRenderer::playsAnimation(uint32_t instanceId, uint32_t animationId) const {
+    auto it = instances.find(instanceId);
+    if (it == instances.end()) return false;
+    auto modelIt = models.find(it->second.modelId);
+    if (modelIt == models.end()) return false;
+    const auto& model = modelIt->second.data();
+    return anim::modelPlays(anim::animationData(), animationId,
+                            [&model](uint32_t id) { return modelHasAnimation(model, id); });
+}
+
 bool CharacterRenderer::getAnimationSequences(uint32_t instanceId, std::vector<pipeline::M2Sequence>& out) const {
     out.clear();
     auto it = instances.find(instanceId);

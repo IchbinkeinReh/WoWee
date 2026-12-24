@@ -472,6 +472,9 @@ public:
     /// The events update() found since the last call, handed over once.
     [[nodiscard]] std::vector<FiredEvent> takeFiredEvents();
     [[nodiscard]] bool hasAnimation(uint32_t instanceId, uint32_t animationId) const;
+    /// Whether the instance's model plays the animation from a sequence of
+    /// its own: the id's, or one its AnimationData Fallbacks reach.
+    [[nodiscard]] bool playsAnimation(uint32_t instanceId, uint32_t animationId) const;
     bool getAnimationSequences(uint32_t instanceId, std::vector<pipeline::M2Sequence>& out) const;
     bool getInstanceModelName(uint32_t instanceId, std::string& modelName) const;
     bool getInstanceBounds(uint32_t instanceId, glm::vec3& outCenter, float& outRadius) const;

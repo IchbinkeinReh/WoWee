@@ -2287,10 +2287,16 @@ void EntitySpawner::playCreatureSpawnPose(uint64_t guid, uint32_t instanceId) {
     if (!charRenderer) return;
 // Spawn in the correct pose. If the server marked this creature dead before
 // the queued spawn was processed, start directly in death animation.
+//
+// A pose is taken where the model plays it - from its own sequence or one
+// its AnimationData Fallbacks reach, as any animation asked of it is played.
+// Many creature models have no Dead of their own and lie through a Fallback:
+// asked only for a sequence of the id itself, a creature that arrived lying
+// as dead (stand state 7) stood until something asked its base animation.
 if (const auto pose = corpsePose(guid); pose && corpseGuids_.count(guid) &&
-    charRenderer->hasAnimation(instanceId, rendering::anim::DEAD)) {
+    charRenderer->playsAnimation(instanceId, rendering::anim::DEAD)) {
     // A corpse lies in Dead, or Drowned under water.
-    charRenderer->playAnimation(instanceId, charRenderer->hasAnimation(instanceId, *pose) ? *pose : rendering::anim::DEAD,
+    charRenderer->playAnimation(instanceId, charRenderer->playsAnimation(instanceId, *pose) ? *pose : rendering::anim::DEAD,
                                 true);
 } else if (deadCreatureGuids_.count(guid)) {
     charRenderer->playAnimation(instanceId, rendering::anim::DEATH, false);
@@ -2323,7 +2329,7 @@ if (const auto pose = corpsePose(guid); pose && corpseGuids_.count(guid) &&
     if (npcEmoteAnim != 0 && charRenderer->hasAnimation(instanceId, npcEmoteAnim)) {
         creatureActiveEmotes_[guid] = npcEmoteAnim;
         charRenderer->playAnimation(instanceId, npcEmoteAnim, true);
-    } else if (standLoop != 0 && charRenderer->hasAnimation(instanceId, standLoop)) {
+    } else if (standLoop != 0 && charRenderer->playsAnimation(instanceId, standLoop)) {
         // Spawned sitting, sleeping, kneeling or as a corpse (creature_addon.bytes1).
         charRenderer->setRestAnimation(instanceId, standLoop);
         charRenderer->playAnimation(instanceId, standLoop, true);

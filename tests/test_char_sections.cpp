@@ -208,3 +208,25 @@ TEST_CASE("no display id names a model of its own", "[char_sections][creature_di
     CHECK(movement.find("30412u") == std::string::npos);
     CHECK(movement.find("30413u") == std::string::npos);
 }
+
+// A creature that arrives lying as dead, sitting, sleeping or kneeling (its
+// stand state at creation) takes that pose where its model plays it through
+// a Fallback too - many creature models have no Dead sequence of their own
+// and stood until something asked their base animation.
+TEST_CASE("a creature arrives in its stand state's pose where a Fallback plays it", "[char_sections][animation]") {
+    const std::string spawner = sourceText("src/core/entity_spawner.cpp");
+    REQUIRE_FALSE(spawner.empty());
+    const size_t begin = spawner.find("void EntitySpawner::playCreatureSpawnPose(");
+    REQUIRE(begin != std::string::npos);
+    const size_t end = spawner.find("startFadeIn(instanceId", begin);
+    REQUIRE(end != std::string::npos);
+    const std::string body = spawner.substr(begin, end - begin);
+    CHECK(body.find("playsAnimation(instanceId, standLoop)") != std::string::npos);
+    CHECK(body.find("hasAnimation(instanceId, standLoop)") == std::string::npos);
+    CHECK(body.find("playsAnimation(instanceId, rendering::anim::DEAD)") != std::string::npos);
+    CHECK(body.find("hasAnimation(instanceId, rendering::anim::DEAD)") == std::string::npos);
+    const std::string renderer = sourceText("src/rendering/character_renderer.cpp");
+    const size_t plays = renderer.find("bool CharacterRenderer::playsAnimation(");
+    REQUIRE(plays != std::string::npos);
+    CHECK(renderer.find("anim::modelPlays(anim::animationData(), animationId", plays) != std::string::npos);
+}
