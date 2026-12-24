@@ -428,8 +428,8 @@ TEST_CASE("RT water: the walk first, the traced unit only where it found no face
 TEST_CASE("RT water: the frame it reads has the air in front taken off, as its own surface fogs once", "[rt][water][swimmer]") {
     // Ratchet: the water fogs what comes through it at its surface
     // (applyFog), and the frame it reads was fogged already, each surface
-    // from the camera to it. The drawn robe had the air twice beside the
-    // traced fill's once: 0.09 of its texture + 23 against 0.33 + 8.
+    // from the camera to it. The drawn body had the air twice beside the
+    // traced fill's once.
     const std::string rt = wowee::test::slurp("assets/shaders/water_rt.glsli");
     const size_t fn = rt.find("vec3 rtwFrameColorAt(vec2 uv) {");
     REQUIRE(fn != std::string::npos);

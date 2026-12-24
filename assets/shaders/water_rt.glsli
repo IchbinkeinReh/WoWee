@@ -167,8 +167,9 @@ const float RTW_MIRROR_REACH = 0.02;  // of its height, how far round a point th
 // surface, which fogs the camera's stretch to the water once more. Kept, the
 // drawn body and the bed under a beach's water had that air twice - less of
 // their own colour and more of the air's - beside the traced body filled in
-// where the frame has none, lit as traced and fogged once (Ratchet, the red
-// robe: 0.09 of its texture + 23 drawn, 0.33 + 8 traced). Taken off here by
+// where the frame has none, lit as traced and fogged once. Small over a few
+// yards with the fog volume off (about one step of 255 at Ratchet's beach);
+// more with the volume on and further out. Taken off here by
 // the frame's depth at the texel, as the surface's own pass put it on: its
 // view depth is the distance fog's distance and the volume's slice, and the
 // zone's fog colour (interior water reads no frame, rtwScreenReuse). Only
