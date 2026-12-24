@@ -2299,7 +2299,13 @@ if (const auto pose = corpsePose(guid); pose && corpseGuids_.count(guid) &&
     charRenderer->playAnimation(instanceId, charRenderer->playsAnimation(instanceId, *pose) ? *pose : rendering::anim::DEAD,
                                 true);
 } else if (deadCreatureGuids_.count(guid)) {
-    charRenderer->playAnimation(instanceId, rendering::anim::DEATH, false);
+    // Dead before it came into view: it lies, it does not fall again. The
+    // fall (DeathStart) is played only where a unit in view dies - its health
+    // or flags changing, its stand state turning to dead - and a unit created
+    // dead takes its base animation, which for the dead is lying.
+    // Dead here until its first animation state asks that (Drowned in water,
+    // DeathStart's held end where the model has one).
+    charRenderer->playAnimation(instanceId, rendering::anim::DEAD, true);
 } else {
     // Check if this NPC has a persistent emote state (e.g. working, eating, dancing)
     uint32_t npcEmote = 0;

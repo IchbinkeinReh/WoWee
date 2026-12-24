@@ -230,3 +230,20 @@ TEST_CASE("a creature arrives in its stand state's pose where a Fallback plays i
     REQUIRE(plays != std::string::npos);
     CHECK(renderer.find("anim::modelPlays(anim::animationData(), animationId", plays) != std::string::npos);
 }
+
+// A creature already dead when it comes into view lies at once; the fall is
+// played only where a unit in view dies.
+TEST_CASE("a creature dead on arrival lies and does not fall again", "[char_sections][animation]") {
+    const std::string spawner = sourceText("src/core/entity_spawner.cpp");
+    REQUIRE_FALSE(spawner.empty());
+    const size_t begin = spawner.find("} else if (deadCreatureGuids_.count(guid)) {");
+    REQUIRE(begin != std::string::npos);
+    const size_t end = spawner.find("} else {", begin);
+    REQUIRE(end != std::string::npos);
+    const std::string body = spawner.substr(begin, end - begin);
+    CHECK(body.find("rendering::anim::DEAD, true") != std::string::npos);
+    CHECK(body.find("rendering::anim::DEATH") == std::string::npos);
+    const std::string renderer = sourceText("src/rendering/character_renderer.cpp");
+    CHECK(renderer.find("const bool arrivedDead = !it->second.unitAnimation && !unit.alive;") != std::string::npos);
+    CHECK(renderer.find("|| arrivedDead) playBaseAnimation(instanceId);") != std::string::npos);
+}

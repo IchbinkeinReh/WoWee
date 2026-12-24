@@ -2676,12 +2676,16 @@ void CharacterRenderer::setUnitAnimationState(uint32_t instanceId, const upper_b
     // Nothing else asked for one, and a player who dismounted standing still
     // held the Mount pose (or a mount aura kit's) until it next moved.
     const bool dismounted = it->second.unitAnimation && it->second.unit.riding && !unit.riding;
+    // Its first state, dead: the base animation lays it down as the dead
+    // lie (base_animation) - it came into view dead, and its
+    // spawn pose is only the plain Dead.
+    const bool arrivedDead = !it->second.unitAnimation && !unit.alive;
     it->second.unitAnimation = true;
     it->second.unit = unit;
     // A mount new under it takes the base animation.
     const bool mounted = it->second.mountBaseDue && ridden(it->second) != nullptr;
     if (mounted) it->second.mountBaseDue = false;
-    if (kitChanged || dismounted || mounted) playBaseAnimation(instanceId);
+    if (kitChanged || dismounted || mounted || arrivedDead) playBaseAnimation(instanceId);
 }
 
 void CharacterRenderer::setRiderMount(uint32_t riderInstanceId, uint32_t mountInstanceId) {
