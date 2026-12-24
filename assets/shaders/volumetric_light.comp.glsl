@@ -315,6 +315,15 @@ void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = ivec2(vl.screen.xy);
     if (any(greaterThanEqual(pixel, size))) return;
+#ifdef VL_TRACE
+    // Every ray here starts in the air, never on a unit's body: a point in
+    // a unit's box is not the unit (rtInGroup), and the unit stops the ray
+    // as it does from outside its box. Taken for the unit, the air inside
+    // its box saw past its body to the lamps and the sun that the air beside
+    // it did not, and the box stood in the light with straight, upright
+    // sides (the earth elemental at Ragefire Chasm's entrance).
+    rtBoxIsSelf = false;
+#endif
 
     vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
     float depth = imageLoad(uLowDepth, pixel).r;

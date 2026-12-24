@@ -1135,3 +1135,16 @@ TEST_CASE("volumetric light: the lamp parameters are a storage buffer of 512", "
     CHECK(cpp.find("static_assert(volumetric_light::kMaxLights >= static_cast<unsigned>(rt_lights::kDefaultLightLimit)") !=
           std::string::npos);
 }
+
+TEST_CASE("volumetric light: a unit's box is no exemption for the air in it", "[volumetric_light][rt]") {
+    // The march's rays start in the air: taken for the unit, the air in a
+    // unit's box saw past its body to the lamps the air beside it did not,
+    // and the box stood in the light with straight, upright sides.
+    const std::string vl = wowee::test::slurp("assets/shaders/volumetric_light.comp.glsl");
+    const size_t main = vl.find("void main()");
+    REQUIRE(main != std::string::npos);
+    const size_t self = vl.find("rtBoxIsSelf = false;", main);
+    REQUIRE(self != std::string::npos);
+    CHECK(self < vl.find("vlBodyAsk(", main));
+    CHECK(self < vl.find("hidden = rtOccluded(", main));
+}
