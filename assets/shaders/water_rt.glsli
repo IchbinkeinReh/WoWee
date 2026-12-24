@@ -160,10 +160,36 @@ const float RTW_MIRROR_REACH = 0.02;  // of its height, how far round a point th
 // filtered, a point on the bed at a body's outline took a share of the body's
 // texel beside it, and the bed round a swimmer showed a faint, streaky copy of
 // its outline (T653, camera 2.55 / pitch 34.65).
+//
+// Without the air in front of it. The frame has each surface fogged from the
+// camera to it (applyFog: the distance fog, then the volume's air), and this
+// pass hands what comes through the water on to its own applyFog at the
+// surface, which fogs the camera's stretch to the water once more. Kept, the
+// drawn body and the bed under a beach's water had that air twice - less of
+// their own colour and more of the air's - beside the traced body filled in
+// where the frame has none, lit as traced and fogged once (Ratchet, the red
+// robe: 0.09 of its texture + 23 drawn, 0.33 + 8 traced). Taken off here by
+// the frame's depth at the texel, as the surface's own pass put it on: its
+// view depth is the distance fog's distance and the volume's slice, and the
+// zone's fog colour (interior water reads no frame, rtwScreenReuse).
+const float RTW_FRAME_FOG_FLOOR = 0.05;  // the share under which the air is not taken off further
+vec3 rtwFrameUnfogged(vec2 uv, ivec2 px, vec3 color) {
+    float depth = linearizeDepth(texelFetch(SceneDepth, px, 0).r, push.depthRange.x, push.depthRange.y);
+    float fogFactor = pow(clamp((fogParams.y - depth) / (fogParams.y - fogParams.x), 0.0, 1.0), max(fogColor.w, 1.0));
+    vec3 over = fogColor.rgb * (1.0 - fogFactor);
+    float share = fogFactor;
+    if (volumetricParams.x > 0.5) {
+        float slice = log(max(depth, volumetricParams.y) / volumetricParams.y) * volumetricParams.z;
+        vec4 air = textureLod(uFogVolume, vec3(uv, slice - 0.5 / volumetricParams.w), 0.0);
+        over = over * air.a + air.rgb;
+        share *= air.a;
+    }
+    return max(color - over, vec3(0.0)) / max(share, RTW_FRAME_FOG_FLOOR);
+}
 vec3 rtwFrameColorAt(vec2 uv) {
     ivec2 size = textureSize(SceneDepth, 0);
     ivec2 px = clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1);
-    return texelFetch(SceneColor, px, 0).rgb;
+    return rtwFrameUnfogged((vec2(px) + 0.5) / vec2(size), px, texelFetch(SceneColor, px, 0).rgb);
 }
 // What the frame shows at `uv`, as a point of the world: along the camera's
 // ray through `p` (which projects there, `pw` its view depth), at the frame's

@@ -227,7 +227,7 @@ TEST_CASE("RT water: the frame is reused for the bed only where it shows the bed
     // Filled in from the outline, read texel by texel: the bed round a
     // body showed a faint second silhouette (T653, camera 2.55 / 34.65 / 43.83).
     CHECK(has(rt, "float w = 1.0 / (r * r + 1e-6);"));
-    CHECK(has(rt, "return texelFetch(SceneColor, px, 0).rgb;"));
+    CHECK(has(rt, "texelFetch(SceneColor, px, 0).rgb);"));
     CHECK(has(rt, "sum += rtwFrameColorAt(tap) * w;"));
     CHECK_FALSE(has(rt, "sum += texture(SceneColor, tap)"));
     // The shore's depth straight down: the ground and the buildings only.
@@ -423,4 +423,33 @@ TEST_CASE("RT water: the walk first, the traced unit only where it found no face
     REQUIRE(edge != std::string::npos);
     CHECK(face < edge);
     CHECK(edge < walkBody.find("color = rtwFrameColorAt(uv);"));
+}
+
+TEST_CASE("RT water: the frame it reads has the air in front taken off, as its own surface fogs once", "[rt][water][swimmer]") {
+    // Ratchet: the water fogs what comes through it at its surface
+    // (applyFog), and the frame it reads was fogged already, each surface
+    // from the camera to it. The drawn robe had the air twice beside the
+    // traced fill's once: 0.09 of its texture + 23 against 0.33 + 8.
+    const std::string rt = wowee::test::slurp("assets/shaders/water_rt.glsli");
+    const size_t fn = rt.find("vec3 rtwFrameColorAt(vec2 uv) {");
+    REQUIRE(fn != std::string::npos);
+    const std::string body = rt.substr(fn, rt.find("\n}", fn) - fn);
+    CHECK(body.find("rtwFrameUnfogged(") != std::string::npos);
+    const size_t un = rt.find("vec3 rtwFrameUnfogged(");
+    REQUIRE(un != std::string::npos);
+    REQUIRE(un < fn);
+    const std::string unBody = rt.substr(un, rt.find("\n}", un) - un);
+    // The distance fog and the volume's air, both, as applyFog puts them on.
+    CHECK(unBody.find("fogParams.y - depth") != std::string::npos);
+    CHECK(unBody.find("uFogVolume") != std::string::npos);
+    CHECK(unBody.find("over = over * air.a + air.rgb;") != std::string::npos);
+    CHECK(unBody.find("/ max(share, RTW_FRAME_FOG_FLOOR)") != std::string::npos);
+    // Every read of the frame under the water goes through it.
+    size_t at = 0;
+    int raw = 0;
+    while ((at = rt.find("texelFetch(SceneColor", at)) != std::string::npos) { ++raw; ++at; }
+    CHECK(raw == 1);
+    // The water's own fog stays at its surface, once.
+    const std::string frag = wowee::test::slurp("assets/shaders/water.frag.glsl");
+    CHECK(frag.find("color = applyFog(color, FragPos, dist, waterFogColour());") != std::string::npos);
 }
