@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <cstdlib>
 #include <set>
 #include <sstream>
@@ -609,11 +610,24 @@ struct Emitter {
             {.element = "ColorValueTexture",      .setter = "SetColorValueTexture",      .layer = "ARTWORK",   .isTexture = true},
             {.element = "ColorValueThumbTexture", .setter = "SetColorValueThumbTexture", .layer = "OVERLAY",   .isTexture = true},
         };
-        for (const Slot& slot : kSlots) {
-            const XmlNode* child = node.child(slot.element);
-            if (!child) continue;
+        // In the file's order, as the button's loader walks its children:
+        // an arrow anchored to the label it follows -
+        // AuctionSortButtonTemplate's <NormalTexture name="$parentArrow">
+        // after <ButtonText name="$parentText"> - found no label yet when
+        // the art came first by this table's order, and hung at the
+        // button's right edge, the auction house's 'Akt. Gebot' arrow outside
+        // the window. The first of each element, as node.child had it.
+        bool done[std::size(kSlots)] = {};
+        for (const XmlNode& child : node.children) {
+            size_t at = std::size(kSlots);
+            for (size_t i = 0; i < std::size(kSlots); ++i) {
+                if (child.name == kSlots[i].element) at = i;
+            }
+            if (at == std::size(kSlots) || done[at]) continue;
+            done[at] = true;
+            const Slot& slot = kSlots[at];
             const std::string regionVar =
-                emitRegion(*child, var, name, slot.layer, slot.isTexture);
+                emitRegion(child, var, name, slot.layer, slot.isTexture);
             // A highlight keeps its own blend mode.
             const bool highlight = std::string_view(slot.element) == "HighlightTexture";
             line(var + ":" + slot.setter + "(" + regionVar +

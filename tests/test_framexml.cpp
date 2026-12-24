@@ -885,6 +885,41 @@ TEST_CASE("Button art declared outside a Layer is still created",
     REQUIRE(has(r.lua, "CreateFontString(\"MyButtonNormalText\""));
 }
 
+TEST_CASE("Button art is made in the file's order, so it can anchor to the label before it",
+          "[framexml][emit]") {
+    // AuctionSortButtonTemplate declares its label first and the sort
+    // arrow after it, anchored to the label's right. Made in a fixed order -
+    // the art before the label - the arrow found no $parentText and hung at
+    // the button's right edge. The button's loader walks the children as they
+    // stand in the file.
+    XmlNode root = parseOrFail(
+        "<Ui><Button name=\"Sort\">"
+        "<ButtonText name=\"$parentText\"/>"
+        "<NormalTexture name=\"$parentArrow\">"
+        "<Anchors><Anchor point=\"LEFT\" relativeTo=\"$parentText\" relativePoint=\"RIGHT\"/></Anchors>"
+        "</NormalTexture>"
+        "<HighlightTexture name=\"$parentHighlight\"/>"
+        "</Button></Ui>");
+    const std::string lua = emitFrameXml(root).lua;
+    const size_t text = lua.find("CreateFontString(\"SortText\"");
+    const size_t arrow = lua.find("\"SortArrow\"");
+    const size_t light = lua.find("\"SortHighlight\"");
+    REQUIRE(text != std::string::npos);
+    REQUIRE(arrow != std::string::npos);
+    REQUIRE(light != std::string::npos);
+    CHECK(text < arrow);
+    CHECK(arrow < light);
+    // The table's order where the file has it so, and one of each.
+    XmlNode plain = parseOrFail(
+        "<Ui><Button name=\"P\">"
+        "<NormalTexture name=\"$parentN\"/><NormalTexture name=\"$parentN2\"/>"
+        "<ButtonText name=\"$parentT\"/>"
+        "</Button></Ui>");
+    const std::string plua = emitFrameXml(plain).lua;
+    CHECK(plua.find("\"PN\"") < plua.find("\"PT\""));
+    CHECK(plua.find("\"PN2\"") == std::string::npos);
+}
+
 TEST_CASE("A nested frame in a template also resolves $parent at replay time",
           "[framexml][emit]") {
     // The same rule as the region above, and it was the region that had it. A
