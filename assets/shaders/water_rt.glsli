@@ -171,7 +171,12 @@ const float RTW_MIRROR_REACH = 0.02;  // of its height, how far round a point th
 // robe: 0.09 of its texture + 23 drawn, 0.33 + 8 traced). Taken off here by
 // the frame's depth at the texel, as the surface's own pass put it on: its
 // view depth is the distance fog's distance and the volume's slice, and the
-// zone's fog colour (interior water reads no frame, rtwScreenReuse).
+// zone's fog colour (interior water reads no frame, rtwScreenReuse). Only
+// for what comes up through the surface seen from above (rtwUnfogFrame): the
+// mirror keeps the frame as fogged over the camera's distance, which stands
+// in for the longer way round by the surface, and from under the water the
+// frame has the water's own fog, which this pass does not put on again.
+bool rtwUnfogFrame = false;
 const float RTW_FRAME_FOG_FLOOR = 0.05;  // the share under which the air is not taken off further
 vec3 rtwFrameUnfogged(vec2 uv, ivec2 px, vec3 color) {
     float depth = linearizeDepth(texelFetch(SceneDepth, px, 0).r, push.depthRange.x, push.depthRange.y);
@@ -189,7 +194,8 @@ vec3 rtwFrameUnfogged(vec2 uv, ivec2 px, vec3 color) {
 vec3 rtwFrameColorAt(vec2 uv) {
     ivec2 size = textureSize(SceneDepth, 0);
     ivec2 px = clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1);
-    return rtwFrameUnfogged((vec2(px) + 0.5) / vec2(size), px, texelFetch(SceneColor, px, 0).rgb);
+    vec3 color = texelFetch(SceneColor, px, 0).rgb;
+    return rtwUnfogFrame ? rtwFrameUnfogged((vec2(px) + 0.5) / vec2(size), px, color) : color;
 }
 // What the frame shows at `uv`, as a point of the world: along the camera's
 // ray through `p` (which projects there, `pw` its view depth), at the frame's

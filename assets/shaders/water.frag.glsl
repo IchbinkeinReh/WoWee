@@ -901,8 +901,10 @@ void main() {
                 // Started under the bed, as a fixed step down from the surface does
                 // where the water is thinner than it, the ray met nothing and the
                 // pixel took all the water's own colour: a dark band along the shore.
+                rtwUnfogFrame = true;
                 vec4 traced = rtwRefraction(FragPos - n * min(0.05, 0.5 * shoreDepth), t, ldir, absorptionCoeff, litBase,
                                             rng, bedShown);
+                rtwUnfogFrame = false;
                 refractedColor = traced.rgb;
                 // The water's own colour over the path by the bed's depth where
                 // the trace met it, not by what the frame shows straight down:

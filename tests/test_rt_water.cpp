@@ -227,7 +227,7 @@ TEST_CASE("RT water: the frame is reused for the bed only where it shows the bed
     // Filled in from the outline, read texel by texel: the bed round a
     // body showed a faint second silhouette (T653, camera 2.55 / 34.65 / 43.83).
     CHECK(has(rt, "float w = 1.0 / (r * r + 1e-6);"));
-    CHECK(has(rt, "texelFetch(SceneColor, px, 0).rgb);"));
+    CHECK(has(rt, "vec3 color = texelFetch(SceneColor, px, 0).rgb;"));
     CHECK(has(rt, "sum += rtwFrameColorAt(tap) * w;"));
     CHECK_FALSE(has(rt, "sum += texture(SceneColor, tap)"));
     // The shore's depth straight down: the ground and the buildings only.
@@ -449,6 +449,17 @@ TEST_CASE("RT water: the frame it reads has the air in front taken off, as its o
     int raw = 0;
     while ((at = rt.find("texelFetch(SceneColor", at)) != std::string::npos) { ++raw; ++at; }
     CHECK(raw == 1);
+    // Only for the refraction seen from above: the mirror and the view from
+    // under the water read the frame as it is.
+    CHECK(body.find("return rtwUnfogFrame ? rtwFrameUnfogged(") != std::string::npos);
+    const std::string fragAll = wowee::test::slurp("assets/shaders/water.frag.glsl");
+    const size_t on = fragAll.find("rtwUnfogFrame = true;");
+    const size_t refr = fragAll.find("vec4 traced = rtwRefraction(", on);
+    const size_t off = fragAll.find("rtwUnfogFrame = false;", refr);
+    REQUIRE(on != std::string::npos);
+    REQUIRE(refr != std::string::npos);
+    REQUIRE(off != std::string::npos);
+    CHECK(fragAll.find("rtwReflection(", on) > off);
     // The water's own fog stays at its surface, once.
     const std::string frag = wowee::test::slurp("assets/shaders/water.frag.glsl");
     CHECK(frag.find("color = applyFog(color, FragPos, dist, waterFogColour());") != std::string::npos);
