@@ -791,6 +791,13 @@ vec4 rtwRefraction(vec3 origin, vec3 dir, vec3 toSun, vec3 sigma, vec3 scatterCo
         }
         bed = mix(bed, traced, tracedShare);
         bedFromScreen = onScreen >= 1.0;
+    } else {
+        // Nothing met within the reach: water at least that deep, a gorge
+        // open below or a hole in the bed. Given no depth, the water's own
+        // deep colour (water.frag, rtwBedDepth) went on where a bed was met
+        // and not here: the open stretches came up pale blue with hard edges
+        // beside the dark water over the walls (Winterfin Retreat).
+        rtwBedDepth = max(-dir.z, 0.0) * reach;
     }
     vec3 transmit = exp(-sigma * d);
     return vec4(bed * transmit + scatterColor * (1.0 - transmit), d);

@@ -464,3 +464,17 @@ TEST_CASE("RT water: the frame it reads has the air in front taken off, as its o
     const std::string frag = wowee::test::slurp("assets/shaders/water.frag.glsl");
     CHECK(frag.find("color = applyFog(color, FragPos, dist, waterFogColour());") != std::string::npos);
 }
+
+TEST_CASE("RT water: a bent ray that meets nothing is water as deep as its reach", "[rt][water]") {
+    // Winterfin Retreat: the deep water's own colour went on only
+    // where a bed was met (rtwBedDepth), so a gorge open below the reach
+    // came up pale, its edges hard against the dark water over the walls.
+    const std::string rt = wowee::test::slurp("assets/shaders/water_rt.glsli");
+    const size_t fn = rt.find("vec4 rtwRefraction(");
+    REQUIRE(fn != std::string::npos);
+    const std::string body = rt.substr(fn, rt.find("\n}", fn) - fn);
+    const size_t none = body.find("rtwBedDepth = max(-dir.z, 0.0) * reach;");
+    REQUIRE(none != std::string::npos);
+    CHECK(body.rfind("} else {", none) != std::string::npos);
+    CHECK(body.find("vec3 transmit = exp(-sigma * d);") > none);
+}
