@@ -3,6 +3,7 @@
 #include "network/socket.hpp"
 #include "network/packet.hpp"
 #include "network/net_platform.hpp"
+#include "network/close_trace.hpp"
 #include "auth/rc4.hpp"
 #include "auth/vanilla_crypt.hpp"
 #include <functional>
@@ -95,6 +96,7 @@ private:
     void closeSocketNoJoin();
     void recordRecentPacket(bool outbound, uint16_t opcode, uint16_t payloadLen);
     void dumpRecentPacketHistoryLocked(const char* reason, size_t bufferedBytes);
+    void noteReadLocked(close_trace::ReadResult result, size_t bytes, int error);
 
     socket_t sockfd = INVALID_SOCK;           // THREAD-SAFE: protected by ioMutex_
     // Read every frame by GameHandler while the async receive pump may hold
@@ -149,13 +151,10 @@ private:
     std::chrono::steady_clock::time_point packetTraceUntil_{};
     std::string packetTraceReason_;
 
-    struct RecentPacketTrace {
-        std::chrono::steady_clock::time_point when{};
-        bool outbound = false;
-        uint16_t opcode = 0;
-        uint16_t payloadLen = 0;
-    };
-    std::deque<RecentPacketTrace> recentPacketHistory_;
+    // The last minute's packets and how the socket was last read, for the
+    // trace written when the server closes it (close_trace.hpp).
+    close_trace::History recentPacketHistory_;
+    size_t lastQueuedCallbacks_ = 0;
 
     // Packet callback
     std::function<void(const Packet&)> packetCallback;

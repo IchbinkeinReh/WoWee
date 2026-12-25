@@ -29,13 +29,11 @@ constexpr size_t kMaxRecvBytesPerUpdate = 512 * 1024;
 // so it bounds memory without throwing a session away.
 constexpr size_t kMaxQueuedPacketCallbacks = 65536;
 constexpr int kAsyncPumpSleepMs = 2;
-constexpr size_t kRecentPacketHistoryLimit = 96;
 // Parsed bytes left at the front of the receive buffer before they are moved
 // out, so a steady trickle does not memmove the buffer every update.
 constexpr size_t kCompactAfterReadBytes = 64 * 1024;
 // WotLK's RC4 header cipher throws away this much keystream before first use.
 constexpr size_t kRc4KeystreamDropBytes = 1024;
-constexpr auto kRecentPacketHistoryWindow = std::chrono::seconds(15);
 
 inline bool isLoginPipelineSmsg(uint16_t opcode) {
     switch (opcode) {
@@ -238,34 +236,22 @@ void WorldSocket::recordRecentPacket(bool outbound, uint16_t opcode, uint16_t pa
         LOG_INFO("WS ", outbound ? "TX" : "RX", " opcode=0x", std::hex, opcode, std::dec,
                  " logical=", opcodeNameForTrace(opcode), " payload=", payloadLen);
     }
-    const auto now = std::chrono::steady_clock::now();
-    recentPacketHistory_.push_back(RecentPacketTrace{now, outbound, opcode, payloadLen});
-    while (!recentPacketHistory_.empty() &&
-           (recentPacketHistory_.size() > kRecentPacketHistoryLimit ||
-            (now - recentPacketHistory_.front().when) > kRecentPacketHistoryWindow)) {
-        recentPacketHistory_.pop_front();
-    }
+    recentPacketHistory_.record(std::chrono::steady_clock::now(), outbound, opcode, payloadLen);
 }
 
-void WorldSocket::dumpRecentPacketHistoryLocked(const char* reason, size_t bufferedBytes) {
-    if (recentPacketHistory_.empty()) {
-        LOG_WARNING("WS CLOSE TRACE reason='", reason, "' buffered=", bufferedBytes,
-                  " no recent packet history");
-        return;
-    }
+void WorldSocket::noteReadLocked(close_trace::ReadResult result, size_t bytes, int error) {
+    recentPacketHistory_.noteRead(std::chrono::steady_clock::now(), result, bytes, error);
+}
 
-    const auto lastWhen = recentPacketHistory_.back().when;
-    LOG_WARNING("WS CLOSE TRACE reason='", reason, "' buffered=", bufferedBytes,
-              " recentPackets=", recentPacketHistory_.size());
-    for (const auto& entry : recentPacketHistory_) {
-        const auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            lastWhen - entry.when).count();
-        LOG_WARNING("WS CLOSE TRACE ", entry.outbound ? "TX" : "RX",
-                  " -", ageMs, "ms opcode=0x",
-                  std::hex, entry.opcode, std::dec,
-                  " logical=", opcodeNameForTrace(entry.opcode),
-                  " payload=", entry.payloadLen);
-    }
+// The last minute both ways and how the socket was last read
+// (close_trace.hpp): whether the server had gone silent or we had stopped
+// reading. Opcodes and sizes only.
+void WorldSocket::dumpRecentPacketHistoryLocked(const char* reason, size_t bufferedBytes) {
+    const long unread = sockfd != INVALID_SOCK ? net::pendingBytes(sockfd) : -1;
+    const auto lines = recentPacketHistory_.report(std::chrono::steady_clock::now(), reason, unread, bufferedBytes,
+                                                   lastQueuedCallbacks_, parseDeferred_,
+                                                   [](uint16_t op) { return opcodeNameForTrace(op); });
+    for (const auto& line : lines) LOG_WARNING(line);
 }
 
 void WorldSocket::send(const Packet& packet) {
@@ -488,6 +474,8 @@ void WorldSocket::pumpNetworkIO() {
             LOG_WARNING("World socket callback queue full (", queuedCallbacks,
                         " packets the main thread has not taken) - reading paused until it catches up");
         }
+        lastQueuedCallbacks_ = queuedCallbacks;
+        noteReadLocked(close_trace::ReadResult::HeldBack, 0, 0);
         return;
     }
     // Said again only after the queue has properly drained: while the main
@@ -506,6 +494,8 @@ void WorldSocket::pumpNetworkIO() {
     bool receivedAny = false;
     size_t bytesReadThisTick = 0;
     int readOps = 0;
+    lastQueuedCallbacks_ = queuedCallbacks;
+    if (bufferedBytes() >= kMaxRecvBytesPerUpdate) noteReadLocked(close_trace::ReadResult::HeldBack, 0, 0);
     while (connected && readOps < kMaxRecvCallsPerUpdate &&
            bytesReadThisTick < kMaxRecvBytesPerUpdate &&
            bufferedBytes() < kMaxRecvBytesPerUpdate) {
@@ -516,6 +506,7 @@ void WorldSocket::pumpNetworkIO() {
             receivedAny = true;
             ++readOps;
             size_t receivedSize = static_cast<size_t>(received);
+            noteReadLocked(close_trace::ReadResult::Data, receivedSize, 0);
             bytesReadThisTick += receivedSize;
             if (useFastRecvAppend_) {
                 size_t liveBytes = bufferedBytes();
@@ -573,21 +564,26 @@ void WorldSocket::pumpNetworkIO() {
         }
 
         if (received == 0) {
+            noteReadLocked(close_trace::ReadResult::Closed, 0, 0);
             sawClose = true;
             break;
         }
 
         int err = net::lastError();
         if (net::isWouldBlock(err)) {
+            noteReadLocked(close_trace::ReadResult::WouldBlock, 0, 0);
             break;
         }
         if (net::isConnectionClosed(err)) {
             // Peer closed the connection - treat the same as recv() returning 0
+            noteReadLocked(close_trace::ReadResult::Closed, 0, err);
             sawClose = true;
             break;
         }
 
         LOG_ERROR("Receive failed: ", net::errorString(err));
+        noteReadLocked(close_trace::ReadResult::Error, 0, err);
+        dumpRecentPacketHistoryLocked("recv_error", bufferedBytes());
         closeSocketNoJoin();
         return;
     }

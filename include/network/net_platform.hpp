@@ -27,6 +27,7 @@
   #include <netinet/tcp.h>
   #include <unistd.h>
   #include <fcntl.h>
+  #include <sys/ioctl.h>
   #include <cerrno>
 
   using socket_t = int;
@@ -134,6 +135,18 @@ inline const char* errorString(int err) {
 // Portable send - Windows recv/send take char*, not void*.
 inline ssize_t portableSend(socket_t s, const uint8_t* data, size_t len) {
     return ::send(s, reinterpret_cast<const char*>(data), static_cast<int>(len), 0);
+}
+
+/// Bytes the socket holds that recv() has not taken yet (FIONREAD), -1 when
+/// it cannot say. For the close trace only.
+inline long pendingBytes(socket_t s) {
+#ifdef _WIN32
+    u_long n = 0;
+    return ioctlsocket(s, FIONREAD, &n) == 0 ? static_cast<long>(n) : -1;
+#else
+    int n = 0;
+    return ioctl(s, FIONREAD, &n) == 0 ? static_cast<long>(n) : -1;
+#endif
 }
 
 inline ssize_t portableRecv(socket_t s, uint8_t* buf, size_t len) {

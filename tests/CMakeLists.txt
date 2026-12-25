@@ -4439,6 +4439,11 @@ wowee_add_test(test_quest_marker_facing
 wowee_add_test(test_unit_name_anchor
     SOURCES test_unit_name_anchor.cpp)
 
+# ── test_close_trace ─────────────────────────────────────────
+# The world socket's trace when the server closes it (network/close_trace.hpp).
+wowee_add_test(test_close_trace
+    SOURCES test_close_trace.cpp)
+
 # ── test_client_weather ──────────────────────────────────────
 # The client's rain, snow and sand (rendering/client_weather.hpp):
 # density, rates, spawns, the ground cache and the lean with the player's movement.
