@@ -196,3 +196,12 @@ TEST_CASE("an item right-clicked into or out of the bank is locked until the rea
         CHECK(inv.find("notePendingMoveAt(*this, owner_, srcBag, srcSlot);", at) < inv.find("\n}", at));
     }
 }
+TEST_CASE("BankButtonIDToInvSlotID takes a number as its bag flag", "[inventory]") {
+    // A bag button when the second argument is a number (0 too),
+    // a general slot otherwise (nil, true).
+    const std::string api = wowee::test::slurp("src/addons/lua_inventory_api.cpp");
+    const size_t fn = api.find("static int lua_BankButtonIDToInvSlotID(");
+    REQUIRE(fn != std::string::npos);
+    const size_t end = api.find("\n}", fn);
+    CHECK(api.find("const bool isBag = lua_isnumber(L, 2) != 0;", fn) < end);
+}

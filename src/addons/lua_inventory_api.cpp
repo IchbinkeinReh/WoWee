@@ -2051,7 +2051,9 @@ static int lua_BankButtonIDToInvSlotID(lua_State* L) {
     // the offset, and the bank bags start one past the last of them. Written as
     // the sum rather than as sixty-seven so the arithmetic is visible.
     const int buttonId = static_cast<int>(luaL_checknumber(L, 1));
-    const bool isBag = lua_toboolean(L, 2) != 0;
+    // The client asks whether the second argument is a number,
+    // not whether it is true: 0 is a bag, true is not.
+    const bool isBag = lua_isnumber(L, 2) != 0;
     // The general buttons count from one, so the nth is the (n-1)th wire slot.
     //
     // A bag button does not. Its id is the container number the interface gives
