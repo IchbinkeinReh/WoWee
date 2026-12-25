@@ -441,8 +441,14 @@ void CharacterRenderer::buildMainPassPipelines(VkDevice device, VkRenderPass mai
                                          ? PipelineBuilder::overNothing(blendState)
                                          : blendState)
             .setMultisample(samples);
-        if (alphaToCoverage)
-            builder.setAlphaToCoverage(true);
+        // Alpha-to-coverage with MSAA; with one sample the key is cut at its
+        // edge instead (kHardKey, character.frag), as m2_renderer does: the
+        // driver dithered the coverage into a one-pixel checkerboard along
+        // hair, straps and cloth.
+        if (alphaToCoverage) {
+            if (samples == VK_SAMPLE_COUNT_1_BIT) builder.setHardAlphaKey(true);
+            else builder.setAlphaToCoverage(true);
+        }
         if (gbuffer) builder.setGbufferOutputs();
         return builder
             .setLayout(pipelineLayout_)

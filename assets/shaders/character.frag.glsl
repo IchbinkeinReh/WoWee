@@ -330,6 +330,12 @@ void main() {
         float aGrad = fwidth(texColor.a);
         texColor.a = clamp((texColor.a - ALPHA_KEY_REF) / max(aGrad, 0.001) * 0.5 + 0.5, 0.0, 1.0);
         if (texColor.a < 1.0 / 255.0) discard;
+        // One sample (no alpha-to-coverage): cut where the ramp crosses half,
+        // the texture's alpha against the reference, and draw the rest whole.
+        if (kHardKey) {
+            if (texColor.a < 0.5) discard;
+            texColor.a = 1.0;
+        }
     } else if (alphaTest == 2 && texColor.a * opacity < 1.0 / 255.0) {
         // A blended mode: the client tests it at 1/255, so what is fully
         // transparent is not drawn and writes no depth. Nothing is discarded

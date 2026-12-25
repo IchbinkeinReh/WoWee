@@ -202,15 +202,15 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
             .setColorBlendAttachment(overNothing_ ? PipelineBuilder::overNothing(blendState) : blendState)
             .setMultisample(passSamples);
         // MSAA alpha-to-coverage dithers the shader's sharpened cutout alpha
-        // across samples for smooth foliage/leaf silhouettes. The faded
-        // pipeline (blended by a constant) drops it with one sample: there
-        // the driver spread its coverage over neighbouring pixels, a one-pixel
-        // checkerboard over the whole pale crown, and the key is cut where
-        // its ramp crosses half instead (kHardKey, m2.frag). The cutout keeps
-        // it at every sample count.
-        const bool fadedLayers = blendState.srcColorBlendFactor == VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        // across samples for smooth foliage/leaf silhouettes. With one sample
+        // there are no samples to spread it over: the driver spread the
+        // coverage over neighbouring pixels instead, a one-pixel checkerboard
+        // along every leaf's edge and over a faded crown. There the key is cut
+        // where its ramp crosses half (kHardKey, m2.frag) - the cutout and the
+        // faded layers alike, in the G-buffer pass as on screen - which is the
+        // client's alpha test.
         if (alphaToCoverage) {
-            if (fadedLayers && passSamples == VK_SAMPLE_COUNT_1_BIT) builder.setHardAlphaKey(true);
+            if (passSamples == VK_SAMPLE_COUNT_1_BIT) builder.setHardAlphaKey(true);
             else builder.setAlphaToCoverage(true);
         }
         if (gbuffer) builder.setGbufferOutputs();

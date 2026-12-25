@@ -174,14 +174,27 @@ TEST_CASE("a fading crown's layers are drawn with the opaque pass's coverage", "
 // With one sample the driver spread alpha-to-coverage over neighbouring
 // pixels, a one-pixel checkerboard over the faded crown. The faded layers'
 // key is cut where its ramp crosses half there; the cutout is left as it is.
+// The cutout as well - every alpha key with one sample - and the
+// characters' (hair, straps, cloth); with MSAA alpha-to-coverage as before.
 TEST_CASE("a faded alpha key with one sample is cut, not dithered", "[m2][fade]") {
     const std::string pipelines = wowee::test::slurp("src/rendering/m2_renderer.cpp");
     const std::string builder = wowee::test::slurp("src/rendering/vk_pipeline.cpp");
     const std::string frag = wowee::test::slurp("assets/shaders/m2.frag.glsl");
     const std::string rt = wowee::test::slurp("assets/shaders/rt_lighting.glsli");
+    const std::string chars = wowee::test::slurp("src/rendering/character_renderer.cpp");
+    const std::string charFrag = wowee::test::slurp("assets/shaders/character.frag.glsl");
     REQUIRE(pipelines.size() > 1000);
-    CHECK(pipelines.find("if (fadedLayers && passSamples == VK_SAMPLE_COUNT_1_BIT) builder.setHardAlphaKey(true);") !=
+    CHECK(pipelines.find("if (passSamples == VK_SAMPLE_COUNT_1_BIT) builder.setHardAlphaKey(true);") !=
           std::string::npos);
+    CHECK(pipelines.find("fadedLayers") == std::string::npos);
+    CHECK(chars.find("if (samples == VK_SAMPLE_COUNT_1_BIT) builder.setHardAlphaKey(true);") != std::string::npos);
+    CHECK(chars.find("else builder.setAlphaToCoverage(true);") != std::string::npos);
+    const auto charKey = charFrag.find("if (kHardKey) {");
+    REQUIRE(charKey != std::string::npos);
+    CHECK(charFrag.find("if (texColor.a < 0.5) discard;", charKey) < charFrag.find("texColor.a = 1.0;", charKey));
+    // Inside the sharpened key's branch, after the ramp is made.
+    CHECK(charFrag.find("float aGrad = fwidth(texColor.a);") < charKey);
+    CHECK(charKey < charFrag.find("} else if (alphaTest == 2"));
     CHECK(pipelines.find("else builder.setAlphaToCoverage(true);") != std::string::npos);
     CHECK(builder.find("{1, sizeof(VkBool32), sizeof(VkBool32)}") != std::string::npos);
     CHECK(rt.find("layout(constant_id = 1) const bool kHardKey = false;") != std::string::npos);
