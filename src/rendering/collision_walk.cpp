@@ -109,7 +109,12 @@ glm::vec3 liftOnto(const Mover& m, const glm::vec3& dir, float& remaining, glm::
 }
 
 glm::vec3 slideAlong(const glm::vec3& dir, float remaining, float horizontalLeft, const glm::vec3& n) {
-    if (n.z < 0.0f && -n.z < kWalkableNormalZ) return glm::vec3(0.0f);
+    // Nothing only for a face overhead that is more ceiling than wall: one
+    // facing down by more than the walkable slope (the client tests
+    // -n.z > 0.64278764). The other way round, a wall a hair off the
+    // vertical and facing down by float noise (n.z -3e-6, the Shadowfang
+    // spiral stair's column) stopped a walk dead instead of turning it along.
+    if (n.z < 0.0f && -n.z > kWalkableNormalZ) return glm::vec3(0.0f);
     glm::vec2 nh = xy(n);
     const float len2 = glm::dot(nh, nh);
     if (len2 > kTiny) nh /= std::sqrt(len2);

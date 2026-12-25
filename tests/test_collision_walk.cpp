@@ -178,8 +178,17 @@ TEST_CASE("a slide pushes off the face and keeps within what is left", "[collisi
     const glm::vec3 total = d + slide;
     CHECK(total.x == Approx(-0.001f).margin(1e-4f));
     CHECK(total.y == Approx(d.y));
-    // A face overhead does not slide.
-    CHECK(slideAlong(d, 1.0f, 1.0f, glm::normalize(glm::vec3(-1, 0, -0.3f))) == glm::vec3(0.0f));
+    // A face overhead, more ceiling than wall, does not slide.
+    CHECK(slideAlong(d, 1.0f, 1.0f, glm::normalize(glm::vec3(-0.3f, 0, -1))) == glm::vec3(0.0f));
+    // A wall leaning over, or facing down by float noise, still does (the
+    // spiral stair's column, n.z -3e-6, stopped the walk dead).
+    CHECK(slideAlong(d, 1.0f, 1.0f, glm::normalize(glm::vec3(-1, 0, -0.3f))) != glm::vec3(0.0f));
+    const glm::vec3 column(-0.803847492f, 0.59483546f, -3.12826614e-06f);
+    const glm::vec3 into(0.82799983f, 0.560728431f, 0.0f);
+    slide = slideAlong(into, 0.155f, 0.155f, column);
+    CHECK(glm::length(glm::vec2(slide)) > 0.01f);
+    // What is left goes along the column, not into it.
+    CHECK(glm::dot(glm::vec2(into * 0.155f + slide), glm::vec2(column)) > 0.0f);
 }
 
 namespace {
