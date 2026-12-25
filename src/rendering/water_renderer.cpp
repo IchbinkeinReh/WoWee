@@ -21,6 +21,7 @@
 #include "rendering/vk_frame_data.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/frustum.hpp"
+#include "rendering/name_through_water.hpp"
 #include "pipeline/adt_loader.hpp"
 #include "pipeline/wmo_loader.hpp"
 #include "pipeline/asset_manager.hpp"
@@ -1906,11 +1907,12 @@ std::optional<float> WaterRenderer::getWaterHeightAt(float glX, float glY) const
     return best;
 }
 
-std::optional<float> WaterRenderer::tracedSheetCover(const glm::vec3& point, const glm::vec3& eye) const {
-    if (!rtWaterDrawn()) return std::nullopt;
+const WaterSurface* WaterRenderer::tracedSurfaceOver(const glm::vec3& point, const glm::vec3& eye,
+                                                     float& level) const {
+    if (!rtWaterDrawn()) return nullptr;
     // The highest surface over the point, as getWaterHeightAt.
     const WaterSurface* over = nullptr;
-    float level = 0.0f;
+    level = 0.0f;
     for (const auto& surface : surfaces) {
         const auto grid = wateredGridPosition(surface, point.x, point.y);
         if (!grid) continue;
@@ -1921,13 +1923,27 @@ std::optional<float> WaterRenderer::tracedSheetCover(const glm::vec3& point, con
             level = *h;
         }
     }
-    if (!over) return std::nullopt;
+    if (!over) return nullptr;
     // Traced: water and ocean (water.frag's rtOn), not a building's interior
     // water, whose traced draw blends its own cover.
     const uint8_t basicType = wave_surface::basicTypeOf(over->look);
-    if (basicType >= 2 || (over->wmoId != 0 && over->wmoInterior)) return std::nullopt;
+    if (basicType >= 2 || (over->wmoId != 0 && over->wmoInterior)) return nullptr;
     // Seen from above only: from below the sheet is not between.
-    if (eye.z <= level) return std::nullopt;
+    if (eye.z <= level) return nullptr;
+    return over;
+}
+
+glm::vec3 WaterRenderer::tracedSeenAnchor(const glm::vec3& point, const glm::vec3& eye) const {
+    float level = 0.0f;
+    if (!tracedSurfaceOver(point, eye, level)) return point;
+    return name_through_water::seenAnchor(point, eye, level);
+}
+
+std::optional<float> WaterRenderer::tracedSheetCover(const glm::vec3& point, const glm::vec3& eye) const {
+    float level = 0.0f;
+    const WaterSurface* over = tracedSurfaceOver(point, eye, level);
+    if (!over) return std::nullopt;
+    const uint8_t basicType = wave_surface::basicTypeOf(over->look);
     // Where the line of sight crosses the surface, and the terms there as
     // render() hands them over (its push constants, the material block).
     const glm::vec3 toPoint = point - eye;

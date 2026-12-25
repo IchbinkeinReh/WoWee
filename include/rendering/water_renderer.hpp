@@ -350,6 +350,10 @@ public:
     /// what is under it. Nothing where the point is under no such water, or
     /// the sheet there is the untraced one.
     [[nodiscard]] std::optional<float> tracedSheetCover(const glm::vec3& point, const glm::vec3& eye) const;
+    /// Where a name standing at `point` goes for the traced water: under
+    /// such water, seen from above, over the picture its refraction shows
+    /// (name_through_water::seenAnchor); `point` itself anywhere else.
+    [[nodiscard]] glm::vec3 tracedSeenAnchor(const glm::vec3& point, const glm::vec3& eye) const;
 
     /// LiquidType.dbc and LiquidMaterial.dbc, for the client's liquid. Textures
     /// are loaded on a type's first draw.
@@ -462,6 +466,10 @@ public:
     }
 
 private:
+    /// The traced water's surface over `point` seen from `eye` above it, and
+    /// its `level` there; null where the traced water is not what is drawn
+    /// over it (tracedSheetCover).
+    const WaterSurface* tracedSurfaceOver(const glm::vec3& point, const glm::vec3& eye, float& level) const;
     std::function<bool(uint32_t, uint32_t)> interiorPassQuery_;
     LightWaterColors lightWaterColors_;
     bool hasLightWaterColors_ = false;

@@ -4624,6 +4624,11 @@ WorldTextFrame Renderer::worldTextFrameNow() const {
     return f;
 }
 
+glm::vec3 Renderer::nameAnchorSeen(const glm::vec3& anchor) const {
+    if (cameraInLiquid_ || !waterRenderer || !camera) return anchor;
+    return waterRenderer->tracedSeenAnchor(anchor, camera->getPosition());
+}
+
 NameByLiquid Renderer::nameByLiquidAt(const glm::vec3& centre, float radius, const glm::vec3& anchor) const {
     // The surface over the sphere's centre: a sphere wholly below it has its
     // centre in the liquid. A group filled throughout has no surface.

@@ -311,6 +311,11 @@ public:
     /// out of the liquid (worldTextBeforeLiquid), the name standing at
     /// `anchor`.
     [[nodiscard]] NameByLiquid nameByLiquidAt(const glm::vec3& centre, float radius, const glm::vec3& anchor) const;
+    /// Where a name standing at `anchor` is drawn: under the traced water,
+    /// over the picture its refraction shows of the point, just in front of
+    /// the surface (WaterRenderer::tracedSeenAnchor); `anchor` elsewhere, and
+    /// with the camera in the liquid.
+    [[nodiscard]] glm::vec3 nameAnchorSeen(const glm::vec3& anchor) const;
     SkySystem* getSkySystem() const { return skySystem.get(); }
     const std::string& getCurrentZoneName() const;
     uint32_t getCurrentZoneId() const;

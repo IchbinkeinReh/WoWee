@@ -3,6 +3,8 @@
 #include <catch_amalgamated.hpp>
 
 #include "rendering/unit_name_anchor.hpp"
+#include "rendering/name_through_water.hpp"
+#include "test_support.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -125,4 +127,75 @@ TEST_CASE("a name's glyphs are baked at few sizes, near the size drawn", "[unit_
     CHECK(una::nameBakeSize(16.0f) == 16.0f);
     CHECK(una::nameBakeSize(32.0f) == 32.0f);
     CHECK(una::nameBakeSize(16.5f) == 19.0f);
+}
+
+namespace ntw = wowee::rendering::name_through_water;
+
+TEST_CASE("a submerged head's name stands over its picture through the water", "[unit_name_anchor][water]") {
+    const glm::vec3 eye(0.0f, 0.0f, 5.0f);
+    const float level = 0.0f;
+    // Straight down: no bend, the name moves only up the line of sight.
+    const auto down = ntw::surfacePoint(glm::vec3(0.0f, 0.0f, -2.0f), eye, level);
+    REQUIRE(down);
+    CHECK(down->x == Catch::Approx(0.0f).margin(1e-5));
+    // At a slant: Snell's law holds at the point found, and it lies between
+    // the eye's foot and the point, nearer the point than the straight line
+    // would cross (the picture is lifted).
+    const glm::vec3 head(10.0f, 0.0f, -2.0f);
+    const auto s = ntw::surfacePoint(head, eye, level);
+    REQUIRE(s);
+    CHECK(s->z == Catch::Approx(level));
+    const float x = s->x;
+    const float sinAir = x / std::sqrt(x * x + 25.0f);
+    const float sinWater = (10.0f - x) / std::sqrt((10.0f - x) * (10.0f - x) + 4.0f);
+    CHECK(sinAir == Catch::Approx(1.333f * sinWater).margin(1e-4));
+    CHECK(x > 10.0f * 5.0f / 7.0f);
+    CHECK(x < 10.0f);
+    // The anchor on the bent line of sight, just in front of the surface.
+    const glm::vec3 a = ntw::seenAnchor(head, eye, level);
+    CHECK(a.z > level);
+    CHECK(a.z < level + ntw::kInFrontOfSurface);
+    const glm::vec3 toS = glm::normalize(*s - eye), toA = glm::normalize(a - eye);
+    CHECK(glm::dot(toS, toA) == Catch::Approx(1.0f).margin(1e-6));
+}
+
+TEST_CASE("a name does not jump as its anchor crosses the surface", "[unit_name_anchor][water]") {
+    const glm::vec3 eye(-6.0f, 2.0f, 4.0f);
+    // Above the surface, and at it: the anchor as it is.
+    CHECK(ntw::seenAnchor(glm::vec3(3.0f, 1.0f, 0.3f), eye, 0.0f) == glm::vec3(3.0f, 1.0f, 0.3f));
+    CHECK(ntw::seenAnchor(glm::vec3(3.0f, 1.0f, 0.0f), eye, 0.0f) == glm::vec3(3.0f, 1.0f, 0.0f));
+    // Just under it: hardly moved, and less the shallower.
+    float last = 1e9f;
+    for (float depth : {0.2f, 0.05f, 0.01f, 0.001f}) {
+        const glm::vec3 p(3.0f, 1.0f, -depth);
+        const float moved = glm::length(ntw::seenAnchor(p, eye, 0.0f) - p);
+        CHECK(moved < last);
+        last = moved;
+    }
+    CHECK(last < 0.01f);
+    // From below the surface the sheet is not between: as it is.
+    CHECK(ntw::seenAnchor(glm::vec3(3.0f, 1.0f, -1.0f), glm::vec3(0.0f, 0.0f, -0.5f), 0.0f) ==
+          glm::vec3(3.0f, 1.0f, -1.0f));
+}
+
+TEST_CASE("the name's moved anchor is the one both text passes draw", "[unit_name_anchor][water]") {
+    const std::string names = wowee::test::slurp("src/ui/game_screen_names.cpp");
+    CHECK(names.find("appRenderer->nameAnchorSeen(anchor)") != std::string::npos);
+    CHECK(names.find(".anchor = seen,") != std::string::npos);
+    CHECK(names.find(".offsetScale = clipW > 0.0f ? seenClipW / clipW : 1.0f,") != std::string::npos);
+    CHECK(names.find("job.offsetScale;") != std::string::npos);
+    // The overlay after the upscaler draws the same vertices, anchor and
+    // offset, as the scene's pass.
+    for (const char* shader : {"assets/shaders/world_text.vert.glsl", "assets/shaders/world_text_overlay.vert.glsl"}) {
+        const std::string v = wowee::test::slurp(shader);
+        CHECK(v.find("vec4 p = view * vec4(aAnchor, 1.0);") != std::string::npos);
+        CHECK(v.find("p.xy += aOffset;") != std::string::npos);
+    }
+    // Only under the traced water, seen from above, outside a building.
+    const std::string water = wowee::test::slurp("src/rendering/water_renderer.cpp");
+    const size_t at = water.find("glm::vec3 WaterRenderer::tracedSeenAnchor(");
+    REQUIRE(at != std::string::npos);
+    CHECK(water.find("if (!tracedSurfaceOver(point, eye, level)) return point;", at) != std::string::npos);
+    const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
+    CHECK(r.find("if (cameraInLiquid_ || !waterRenderer || !camera) return anchor;") != std::string::npos);
 }

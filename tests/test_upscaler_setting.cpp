@@ -468,9 +468,13 @@ TEST_CASE("a submerged unit's name seen from above stays, under the traced water
     const std::string w = wowee::test::slurp("src/rendering/water_renderer.cpp");
     const size_t fn = w.find("std::optional<float> WaterRenderer::tracedSheetCover(");
     REQUIRE(fn != std::string::npos);
-    CHECK(w.find("if (!rtWaterDrawn()) return std::nullopt;", fn) != std::string::npos);
-    CHECK(w.find("if (basicType >= 2 || (over->wmoId != 0 && over->wmoInterior)) return std::nullopt;", fn) !=
+    CHECK(w.find("const WaterSurface* over = tracedSurfaceOver(point, eye, level);", fn) != std::string::npos);
+    const size_t over = w.find("const WaterSurface* WaterRenderer::tracedSurfaceOver(");
+    REQUIRE(over != std::string::npos);
+    CHECK(w.find("if (!rtWaterDrawn()) return nullptr;", over) != std::string::npos);
+    CHECK(w.find("if (basicType >= 2 || (over->wmoId != 0 && over->wmoInterior)) return nullptr;", over) !=
           std::string::npos);
+    CHECK(w.find("if (eye.z <= level) return nullptr;", over) != std::string::npos);
     CHECK(w.find("return water_sheet::alpha(m, level - point.z, NdotV, dist);", fn) != std::string::npos);
     const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
     CHECK(r.find("return nameByLiquid(true, cover ? *cover : -1.0f);") != std::string::npos);

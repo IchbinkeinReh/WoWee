@@ -322,6 +322,7 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
         std::string text;
         float bake = 0.0f;        // the size the glyphs are rasterized at
         float bakePerYard = 0.0f; // laid-out pixels to the yard
+        float offsetScale = 1.0f; // the yards scaled where the anchor was moved nearer (nameAnchorSeen)
         float spread = 1.0f;      // laid-out pixels to the screen's
         ImU32 color = 0;
         bool beforeLiquid = false;  // under the liquid's sheet (Renderer::nameBeforeLiquid)
@@ -369,7 +370,15 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
         const uint64_t guid = place.guid;
         const glm::vec3 anchor = namePoint(place);
         float clipW = 0.0f;
-        const auto at = project(viewProj, anchor, screenW, screenH, &clipW);
+        if (!project(viewProj, anchor, screenW, screenH, &clipW)) return;
+        // Under the traced water, over the picture its refraction shows of
+        // the head, unbent, and tested against what stands in front of it
+        // (Renderer::nameAnchorSeen). Sized as at the head: its yards scaled
+        // by how much nearer the moved anchor is. The same anchor whether
+        // the names are drawn in the scene or after the upscaler.
+        const glm::vec3 seen = appRenderer ? appRenderer->nameAnchorSeen(anchor) : anchor;
+        float seenClipW = clipW;
+        const auto at = project(viewProj, seen, screenW, screenH, &seenClipW);
         if (!at) return;
 
         // Tags, the name with its title, then the guild or the creature's title
@@ -482,11 +491,12 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
             nameJobs.push_back({.guid = guid,
                                 .base = drawnAt ? *drawnAt : glm::vec3(0.0f),
                                 .hasBase = drawnAt != nullptr,
-                                .anchor = anchor,
+                                .anchor = seen,
                                 .anchorPx = glm::vec2(at->x, at->y),
                                 .text = std::move(text),
                                 .bake = bake,
                                 .bakePerYard = perYard * bake / px,
+                                .offsetScale = clipW > 0.0f ? seenClipW / clipW : 1.0f,
                                 .spread = bake / px,
                                 .color = shown,
                                 .beforeLiquid = byLiquid.beforeLiquid});
@@ -714,7 +724,8 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
                         const glm::vec2 px = job.anchorPx + glyphs.pos[k] + shift;
                         out->anchor = job.anchor;
                         out->offset = rendering::unit_name_anchor::billboardOffset(px, job.anchorPx,
-                                                                                    job.bakePerYard);
+                                                                                    job.bakePerYard) *
+                                      job.offsetScale;
                         out->uv = glyphs.uv[k];
                         out->colour = colour;
                     }
