@@ -24,6 +24,7 @@ extern "C" {
 #include "addons/lua_handler_globals.hpp"
 #include "addons/addon_trust.hpp"
 #include "addons/lua_taint.hpp"
+#include "test_temp.hpp"
 
 namespace taint = wowee::addons::taint;
 
@@ -480,7 +481,7 @@ TEST_CASE("Objects are charged to the addon whose code made them", "[taint]") {
 }
 
 TEST_CASE("The taint log names the global an addon tainted", "[taint]") {
-    const auto path = (std::filesystem::temp_directory_path() / "wowee_test_taint.log").string();
+    const auto path = (wowee::test::tempRoot() / "wowee_test_taint.log").string();
     std::filesystem::remove(path);
     Fixture f;
     taint::setLogLevel(2, path);

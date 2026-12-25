@@ -21,6 +21,7 @@
 #include <string>
 
 #include "cli_catalog_subprocess.hpp"
+#include "test_temp.hpp"
 
 using wowee::editor::cli::runAndCapture;
 using wowee::editor::cli::shellQuote;
@@ -55,7 +56,7 @@ std::string throughTheShell(const std::string& argument) {
 #endif
 
 std::filesystem::path scratchDir() {
-    const auto dir = std::filesystem::temp_directory_path() /
+    const auto dir = wowee::test::tempRoot() /
                      "wowee_catalog_subprocess_test";
     std::filesystem::create_directories(dir);
     return dir;

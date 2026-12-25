@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "cli_paths.hpp"
+#include "test_temp.hpp"
 
 using wowee::editor::cli::basePathFor;
 using wowee::editor::cli::peekMagic;
@@ -36,7 +37,7 @@ namespace fs = std::filesystem;
 // filesystem happens to return.
 fs::path buildTree(const std::string& name,
                    const std::vector<std::string>& relativePaths) {
-    const fs::path root = fs::temp_directory_path() / ("wowee_cli_paths_" + name);
+    const fs::path root = wowee::test::tempRoot() / ("wowee_cli_paths_" + name);
     fs::remove_all(root);
     for (const std::string& rel : relativePaths) {
         const fs::path file = root / rel;
@@ -136,7 +137,7 @@ TEST_CASE("each file carries the base path a loader wants", "[cli-paths]") {
 TEST_CASE("a root that is not there is empty, not an error", "[cli-paths]") {
     // Commands are given a path by whoever ran them. Throwing out of the walk
     // takes down a whole audit for one bad argument.
-    const auto missing = fs::temp_directory_path() / "wowee_cli_paths_absent";
+    const auto missing = wowee::test::tempRoot() / "wowee_cli_paths_absent";
     fs::remove_all(missing);
     CHECK(findFilesByExtension(missing, ".wom").empty());
 }

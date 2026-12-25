@@ -18,6 +18,8 @@
 #include <system_error>
 #include <vector>
 
+#include "test_temp.hpp"
+
 #ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
@@ -141,7 +143,7 @@ public:
 
         std::error_code ec;
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        dir_ = fs::temp_directory_path(ec) / ("wowee-test-" + std::to_string(stamp));
+        dir_ = wowee::test::tempRoot() / ("wowee-test-" + std::to_string(stamp));
         if (ec) dir_ = fs::current_path(ec) / ("wowee-test-" + std::to_string(stamp));
         fs::create_directories(dir_, ec);
 

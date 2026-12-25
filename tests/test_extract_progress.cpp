@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "tools/asset_extract/extractor.hpp"
+#include "test_temp.hpp"
 
 namespace fs = std::filesystem;
 
@@ -28,7 +29,7 @@ namespace {
 constexpr int kFileCount = 400;
 
 fs::path makeScratch(const char* name) {
-    const fs::path dir = fs::temp_directory_path() / name;
+    const fs::path dir = wowee::test::tempRoot() / name;
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);

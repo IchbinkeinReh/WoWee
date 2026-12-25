@@ -284,10 +284,11 @@ TEST_CASE("the dialog says what ran out and how much, in German for deDE", "[rt_
 #include "core/rt_session_marker.hpp"
 #include <cstdio>
 #include <filesystem>
+#include "test_temp.hpp"
 
 TEST_CASE("the session marker keeps the last numbers and a clean exit takes it away", "[rt_memory]") {
     namespace rs = wowee::core::rt_session;
-    const std::string file = (std::filesystem::temp_directory_path() / "wowee_rt_session_test.marker").string();
+    const std::string file = (wowee::test::tempRoot() / "wowee_rt_session_test.marker").string();
     rs::clear(file);
     CHECK_FALSE(rs::read(file).has_value());
     rs::write(file, {1234, 900, 4321});

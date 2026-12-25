@@ -38,6 +38,7 @@
 #include <string>
 #include <tuple>
 #include <vector>
+#include "test_temp.hpp"
 
 using replay::Session;
 using replay::UpdateObject;
@@ -4004,7 +4005,7 @@ TEST_CASE("the minimap's zoom is kept in minimapZoom and minimapInsideZoom", "[r
     // The CVar store is saved as it changes: into a corner of this test's own.
     const int tag = 0;
     const std::filesystem::path root =
-        std::filesystem::temp_directory_path() /
+        wowee::test::tempRoot() /
         ("wowee_minimap_zoom_" + std::to_string(reinterpret_cast<std::uintptr_t>(&tag)));
     std::filesystem::create_directories(root);
     wowee::core::setEnvVar("WOWEE_CONFIG_ROOT", root.string().c_str());
@@ -8438,7 +8439,7 @@ TEST_CASE("chat lines choose the speaker's gesture (T399)", "[replay][interface]
 TEST_CASE("SetActionBarToggles reads 0 as off", "[replay][interface]") {
     const int tag = 0;
     const std::filesystem::path root =
-        std::filesystem::temp_directory_path() /
+        wowee::test::tempRoot() /
         ("wowee_bar_toggles_" + std::to_string(reinterpret_cast<std::uintptr_t>(&tag)));
     std::filesystem::create_directories(root);
     wowee::core::setEnvVar("WOWEE_CONFIG_ROOT", root.string().c_str());

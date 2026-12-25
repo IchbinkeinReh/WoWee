@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include "test_temp.hpp"
 
 namespace fs = std::filesystem;
 using wowee::assets::findDataDir;
@@ -26,7 +27,7 @@ struct Sandbox {
         // Named for this run, so two of these at once - which is what ctest
         // does - cannot tidy away each other's directories.
         const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-        root = fs::temp_directory_path() / ("wowee_probe_" + name + "_" + std::to_string(now));
+        root = wowee::test::tempRoot() / ("wowee_probe_" + name + "_" + std::to_string(now));
         fs::remove_all(root);
         fs::create_directories(root);
     }
@@ -121,7 +122,7 @@ TEST_CASE("the nearest copy wins") {
 }
 
 TEST_CASE("a folder that is not there answers nothing rather than guessing") {
-    const auto probe = findDataDir((fs::temp_directory_path() / "wowee_no_such_dir").string());
+    const auto probe = findDataDir((wowee::test::tempRoot() / "wowee_no_such_dir").string());
     CHECK(probe.archives == 0);
     CHECK(probe.dataDir.empty());
     CHECK(probe.searched == 0);

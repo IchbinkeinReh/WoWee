@@ -23,6 +23,7 @@
 #include "mcp/token_file.hpp"
 #include "mcp/walk_planner.hpp"
 #include "mcp/world_probe.hpp"
+#include "test_temp.hpp"
 
 using namespace wowee::mcp;
 using namespace std::chrono_literals;
@@ -536,7 +537,7 @@ TEST_CASE("the token is new each time, and its file this user's", "[mcp][token]"
     const std::string b = makeToken();
     CHECK(a.size() == 64);
     CHECK(a != b);
-    const auto dir = std::filesystem::temp_directory_path() / ("wowee_mcp_test_" + a.substr(0, 12));
+    const auto dir = wowee::test::tempRoot() / ("wowee_mcp_test_" + a.substr(0, 12));
     const auto path = tokenFilePath((dir / "config").string());
     REQUIRE(writeTokenFile(path, {.port = 1234, .token = a, .pid = 7}));
     const auto text = [&] {

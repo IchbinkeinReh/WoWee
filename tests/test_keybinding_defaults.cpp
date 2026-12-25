@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include "test_temp.hpp"
 
 using wowee::ui::KeybindingManager;
 using Action = KeybindingManager::Action;
@@ -19,7 +20,7 @@ using Action = KeybindingManager::Action;
 namespace {
 
 std::string writeConfig(const char* name, const std::string& body) {
-    const auto path = std::filesystem::temp_directory_path() / name;
+    const auto path = wowee::test::tempRoot() / name;
     std::ofstream(path) << body;
     return path.string();
 }

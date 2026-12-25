@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 #include <zlib.h>
+#include "test_temp.hpp"
 
 using replay::Session;
 using replay::UpdateObject;
@@ -6353,7 +6354,7 @@ TEST_CASE("a totem's slot is told when its unit comes and goes", "[replay][playt
 TEST_CASE("the AFK report system is said only when it changes", "[replay][playtest]") {
     const int tag = 0;
     const std::filesystem::path root =
-        std::filesystem::temp_directory_path() /
+        wowee::test::tempRoot() /
         ("wowee_pvp_afk_" + std::to_string(reinterpret_cast<std::uintptr_t>(&tag)));
     std::filesystem::create_directories(root);
     wowee::core::setEnvVar("WOWEE_CONFIG_ROOT", root.string().c_str());
@@ -6591,7 +6592,7 @@ TEST_CASE("parental voice controls set the voice CVars and say what they switch 
           "[replay][playtest]") {
     const int tag = 0;
     const std::filesystem::path root =
-        std::filesystem::temp_directory_path() /
+        wowee::test::tempRoot() /
         ("wowee_voice_parental_" + std::to_string(reinterpret_cast<std::uintptr_t>(&tag)));
     std::filesystem::create_directories(root);
     wowee::core::setEnvVar("WOWEE_CONFIG_ROOT", root.string().c_str());
@@ -6990,7 +6991,7 @@ TEST_CASE("a raid roster taken before the player says RAID_ROSTER_UPDATE at the 
 // cache version from the realm empties it.
 TEST_CASE("an item answered in an earlier run is known at once (T566)", "[replay][playtest]") {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "wowee_test_wdb_replay";
+    const fs::path dir = wowee::test::tempRoot() / "wowee_test_wdb_replay";
     std::error_code ec;
     fs::remove_all(dir, ec);
     constexpr uint32_t kStone = 6948;
@@ -7117,7 +7118,7 @@ wowee::network::Packet wdbPageAnswer(uint32_t pageId, const char* text, uint32_t
 // answer drops the kept record.
 TEST_CASE("creature, object, quest, npc and page answers are kept between runs", "[replay][playtest]") {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "wowee_test_wdb_replay_kinds";
+    const fs::path dir = wowee::test::tempRoot() / "wowee_test_wdb_replay_kinds";
     std::error_code ec;
     fs::remove_all(dir, ec);
     constexpr uint32_t kCreature = 2748, kObject = 175730, kQuest = 700, kText = 50, kPage = 15;
@@ -7214,7 +7215,7 @@ TEST_CASE("creature, object, quest, npc and page answers are kept between runs",
 // run, a not-found answer drops it.
 TEST_CASE("item names for set pieces are asked once and kept between runs", "[replay][playtest]") {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "wowee_test_wdb_item_names";
+    const fs::path dir = wowee::test::tempRoot() / "wowee_test_wdb_item_names";
     std::error_code ec;
     fs::remove_all(dir, ec);
     constexpr uint32_t kHalo = 16921, kRobe = 16923;
@@ -7302,7 +7303,7 @@ TEST_CASE("the installed client's creature, object and quest caches answer throu
     namespace fs = std::filesystem;
     using wowee::game::WdbCache;
     using wowee::game::WdbKind;
-    const fs::path dir = fs::temp_directory_path() / "wowee_test_wdb_original";
+    const fs::path dir = wowee::test::tempRoot() / "wowee_test_wdb_original";
     std::error_code ec;
     fs::remove_all(dir, ec);
     // Written again under this session's locale, records unchanged.

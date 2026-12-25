@@ -13,6 +13,7 @@
 #include <iterator>
 #include <string>
 #include <vector>
+#include "test_temp.hpp"
 
 // The packet layer reads Application::instance; no application here.
 namespace wowee {
@@ -30,7 +31,7 @@ namespace fs = std::filesystem;
 constexpr uint32_t kBuild = 12340;
 
 fs::path scratchFile(const char* name) {
-    const fs::path dir = fs::temp_directory_path() / "wowee_test_wdb_cache";
+    const fs::path dir = wowee::test::tempRoot() / "wowee_test_wdb_cache";
     fs::create_directories(dir);
     const fs::path file = dir / name;
     std::error_code ec;

@@ -20,6 +20,7 @@
 #include <string>
 
 #include "pipeline/asset_manifest.hpp"
+#include "test_temp.hpp"
 
 using namespace wowee::pipeline;
 
@@ -31,7 +32,7 @@ struct TempTree {
     fs::path root;
     TempTree() {
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        root = fs::temp_directory_path() /
+        root = wowee::test::tempRoot() /
                ("wowee_override_test_" + std::to_string(stamp));
         fs::remove_all(root);
         fs::create_directories(root);

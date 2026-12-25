@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include "test_temp.hpp"
 
 namespace prefetch = wowee::addons::interface_prefetch;
 namespace fs = std::filesystem;
@@ -21,7 +22,7 @@ TEST_CASE("a file is found however its path is spelt", "[interface_prefetch]") {
 }
 
 TEST_CASE("what was read ahead is handed out, and nothing else", "[interface_prefetch]") {
-    const fs::path root = fs::temp_directory_path() / "wowee_prefetch_test";
+    const fs::path root = wowee::test::tempRoot() / "wowee_prefetch_test";
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root / "Sub", ec);
@@ -43,7 +44,7 @@ TEST_CASE("what was read ahead is handed out, and nothing else", "[interface_pre
 }
 
 TEST_CASE("a file changed on the disk is read anew", "[interface_prefetch]") {
-    const fs::path root = fs::temp_directory_path() / "wowee_prefetch_again";
+    const fs::path root = wowee::test::tempRoot() / "wowee_prefetch_again";
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root, ec);

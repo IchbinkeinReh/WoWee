@@ -10,6 +10,7 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include "test_temp.hpp"
 
 namespace fs = std::filesystem;
 using namespace wowee::addons::client_sv;
@@ -31,7 +32,7 @@ struct Dirs {
     fs::path client;
     fs::path config;
     Dirs() {
-        root = fs::temp_directory_path() / ("wowee_client_sv_" + std::to_string(std::chrono::steady_clock::now()
+        root = wowee::test::tempRoot() / ("wowee_client_sv_" + std::to_string(std::chrono::steady_clock::now()
                                                                                     .time_since_epoch().count()));
         client = root / "client";
         config = root / "config";

@@ -16,6 +16,7 @@
 #include "pipeline/mpq_archive_set.hpp"
 #include "pipeline/background_warm.hpp"
 #include "pipeline/no_wait_reads.hpp"
+#include "test_temp.hpp"
 
 using wowee::pipeline::MpqArchiveSet;
 namespace fs = std::filesystem;
@@ -154,7 +155,7 @@ struct TempData {
     fs::path root;
     TempData() {
         initTable();
-        root = fs::temp_directory_path() / ("wowee_mpq_test_" + std::to_string(std::rand()));
+        root = wowee::test::tempRoot() / wowee::test::uniqueName("wowee_mpq_test_");
         fs::create_directories(root / "Data" / "deDE");
         const auto big = pattern(10000);
         writeArchive(root / "Data" / "common.MPQ",

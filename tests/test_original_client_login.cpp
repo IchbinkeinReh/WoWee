@@ -11,6 +11,7 @@
 #include <string>
 
 #include "core/original_client_login.hpp"
+#include "test_temp.hpp"
 
 namespace fs = std::filesystem;
 using namespace wowee::core;
@@ -21,7 +22,7 @@ struct ClientFolder {
     fs::path root;
     ClientFolder() {
         static std::atomic<int> counter{0};
-        root = fs::temp_directory_path() /
+        root = wowee::test::tempRoot() /
                ("wowee_wtf_" + std::to_string(counter.fetch_add(1)) + "_" +
                 std::to_string(reinterpret_cast<uintptr_t>(this)));
         fs::create_directories(root);

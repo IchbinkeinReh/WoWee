@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <openssl/sha.h>
+#include "test_temp.hpp"
 
 using namespace wowee::game;
 namespace fs = std::filesystem;
@@ -28,7 +29,7 @@ WardenCRRecord makeRecord(uint8_t tag) {
 
 std::string tempPath() {
     static std::atomic<unsigned> counter{0};
-    return (fs::temp_directory_path() /
+    return (wowee::test::tempRoot() /
             ("wowee_cr_test_" + std::to_string(counter++) + ".cr")).string();
 }
 

@@ -6,6 +6,7 @@
 #include "pipeline/tga_image.hpp"
 
 #include <fstream>
+#include "test_temp.hpp"
 
 using namespace wowee::pipeline;
 namespace fs = std::filesystem;
@@ -20,7 +21,7 @@ TEST_CASE("a path under Interface\\AddOns", "[addon_files]") {
 }
 
 TEST_CASE("an addon's file is found in one of the folders", "[addon_files]") {
-    const fs::path root = fs::temp_directory_path() / "wowee_addon_files";
+    const fs::path root = wowee::test::tempRoot() / "wowee_addon_files";
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root / "one" / "A", ec);

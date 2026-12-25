@@ -22,6 +22,7 @@
 #include <string>
 
 #include "pipeline/asset_manifest.hpp"
+#include "test_temp.hpp"
 
 using namespace wowee::pipeline;
 
@@ -119,7 +120,7 @@ std::string tinyManifest(const std::string& expansionLine) {
 }
 
 std::filesystem::path writeTemp(const std::string& name, const std::string& body) {
-    auto path = std::filesystem::temp_directory_path() / name;
+    auto path = wowee::test::tempRoot() / name;
     std::ofstream out(path);
     out << body;
     return path;

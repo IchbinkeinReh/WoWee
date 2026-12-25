@@ -6,6 +6,7 @@
 #include <filesystem>
 #include "core/env.hpp"
 #include <fstream>
+#include "test_temp.hpp"
 
 namespace {
 
@@ -15,7 +16,7 @@ void setBuildOverride(const char* value) {
 }
 
 std::filesystem::path writeProfileTree() {
-    const auto root = std::filesystem::temp_directory_path() /
+    const auto root = wowee::test::tempRoot() /
                       "wowee_expansion_profile_test";
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root / "expansions" / "turtle");
@@ -35,7 +36,7 @@ std::filesystem::path writeProfileTree() {
 
 /// A profile tree whose expansion.json carries `extra` alongside the basics.
 std::filesystem::path writeProfileWith(const std::string& extra) {
-    const auto root = std::filesystem::temp_directory_path() /
+    const auto root = wowee::test::tempRoot() /
                       "wowee_expansion_warden_test";
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root / "expansions" / "turtle");
@@ -101,7 +102,7 @@ TEST_CASE("Expansion profile rejects an invalid auth build override",
 
 TEST_CASE("Expansion registry prefers a profile with extracted assets",
           "[expansion_profile]") {
-    const auto root = std::filesystem::temp_directory_path() /
+    const auto root = wowee::test::tempRoot() /
                       "wowee_expansion_asset_selection_test";
     std::filesystem::remove_all(root);
     for (const auto& [id, build] : {

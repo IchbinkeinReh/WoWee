@@ -9,11 +9,12 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include "test_temp.hpp"
 
 namespace fs = std::filesystem;
 
 TEST_CASE("loose movies beside the locale archives are copied with manifest entries") {
-    const fs::path root = fs::temp_directory_path() /
+    const fs::path root = wowee::test::tempRoot() /
         ("wowee_loose_movies_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const fs::path cine = root / "client" / "Data" / "deDE" / "Interface" / "Cinematics";
     fs::create_directories(cine);

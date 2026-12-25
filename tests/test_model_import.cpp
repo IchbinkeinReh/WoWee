@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "model_import.hpp"
+#include "test_temp.hpp"
 
 namespace fs = std::filesystem;
 using namespace wowee::assets;
@@ -179,7 +180,7 @@ struct Sandbox {
     fs::path out;
     Sandbox() {
         static std::atomic<int> counter{0};
-        root = fs::temp_directory_path() /
+        root = wowee::test::tempRoot() /
                ("wowee_model_import_" + std::to_string(counter.fetch_add(1)) + "_" +
                 std::to_string(reinterpret_cast<uintptr_t>(this)));
         out = root / "written";

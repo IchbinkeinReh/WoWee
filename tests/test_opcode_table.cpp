@@ -4,6 +4,7 @@
 #include <fstream>
 #include <filesystem>
 #include <cstdio>
+#include "test_temp.hpp"
 
 using wowee::game::OpcodeTable;
 using wowee::game::LogicalOpcode;
@@ -11,7 +12,7 @@ using wowee::game::LogicalOpcode;
 // Helper: write a temporary JSON file and return its path.
 // Uses the executable's directory to avoid permission issues.
 static std::string writeTempJson(const std::string& content) {
-    auto path = std::filesystem::temp_directory_path() / "wowee_test_opcodes.json";
+    auto path = wowee::test::tempRoot() / "wowee_test_opcodes.json";
     std::ofstream f(path);
     f << content;
     f.close();

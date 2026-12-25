@@ -19,6 +19,7 @@
 #include "pipeline/stream_wait.hpp"
 
 #include <chrono>
+#include "test_temp.hpp"
 
 using wowee::pipeline::ChunkBitmap;
 using wowee::pipeline::ChunkCache;
@@ -69,7 +70,7 @@ struct Dir {
     fs::path root;
     Dir() {
         static std::atomic<int> n{0};
-        root = fs::temp_directory_path() / ("wowee_chunks_" + std::to_string(n++) + "_" +
+        root = wowee::test::tempRoot() / ("wowee_chunks_" + std::to_string(n++) + "_" +
                                             std::to_string(reinterpret_cast<uintptr_t>(this)));
         fs::create_directories(root);
     }
