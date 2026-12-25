@@ -1,5 +1,7 @@
 #include "rendering/vk_utils.hpp"
+#include "rendering/slow_allocation.hpp"
 #include <atomic>
+#include <chrono>
 #include <mutex>
 
 #include <cstdio>
@@ -21,6 +23,43 @@ void noteFailure(VkResult r, uint64_t bytes) {
     gFailure.result = r;
     gFailure.bytes = bytes;
     ++gFailure.serial;
+}
+}  // namespace
+
+namespace {
+std::mutex gSlowMutex;
+int64_t gSlowLastMs = INT64_MIN;
+// A call that held its thread for a second or more (slow_allocation.hpp):
+// its size, whether it has memory of its own, and every heap's use and
+// budget. Nothing is asked of the allocator below the threshold.
+void noteSlowAllocation(VmaAllocator allocator, VmaAllocation allocation, const char* what,
+                        std::chrono::steady_clock::time_point start) {
+    const auto now = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - start).count();
+    if (ms < slow_allocation::kReportFromMs) return;
+    {
+        std::lock_guard<std::mutex> lock(gSlowMutex);
+        const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+        if (!slow_allocation::due(ms, nowMs, gSlowLastMs)) return;
+    }
+    uint64_t bytes = 0;
+    bool dedicated = false;
+    if (allocation != VK_NULL_HANDLE) {
+        VmaAllocationInfo2 info{};
+        vmaGetAllocationInfo2(allocator, allocation, &info);
+        bytes = info.allocationInfo.size;
+        dedicated = info.dedicatedMemory != VK_FALSE;
+    }
+    const VkPhysicalDeviceMemoryProperties* mp = nullptr;
+    vmaGetMemoryProperties(allocator, &mp);
+    std::vector<slow_allocation::HeapUse> heaps;
+    if (mp) {
+        std::vector<VmaBudget> budgets(mp->memoryHeapCount);
+        vmaGetHeapBudgets(allocator, budgets.data());
+        for (const VmaBudget& b : budgets) heaps.push_back({b.usage, b.budget});
+    }
+    LOG_WARNING(slow_allocation::line(what, ms, bytes, dedicated, heaps.data(),
+                                      static_cast<uint32_t>(heaps.size())));
 }
 }  // namespace
 
@@ -116,9 +155,10 @@ HostWritePool hostWritePool() {
     return gHostWritePool;
 }
 
-VkResult createVmaBuffer(VmaAllocator allocator, const VkBufferCreateInfo* bufferInfo,
-                         const VmaAllocationCreateInfo* allocInfo, ::VkBuffer* buffer,
-                         VmaAllocation* allocation, VmaAllocationInfo* info) {
+namespace {
+VkResult createVmaBufferUntimed(VmaAllocator allocator, const VkBufferCreateInfo* bufferInfo,
+                                const VmaAllocationCreateInfo* allocInfo, ::VkBuffer* buffer,
+                                VmaAllocation* allocation, VmaAllocationInfo* info) {
     if (bufferInfo && allocInfo && allocInfo->usage == VMA_MEMORY_USAGE_CPU_TO_GPU &&
         allocInfo->pool == VK_NULL_HANDLE &&
         (allocInfo->flags & (VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT |
@@ -154,6 +194,16 @@ VkResult createVmaBuffer(VmaAllocator allocator, const VkBufferCreateInfo* buffe
         }
     }
     return vmaCreateBuffer(allocator, bufferInfo, allocInfo, buffer, allocation, info);
+}
+}  // namespace
+
+VkResult createVmaBuffer(VmaAllocator allocator, const VkBufferCreateInfo* bufferInfo,
+                         const VmaAllocationCreateInfo* allocInfo, ::VkBuffer* buffer,
+                         VmaAllocation* allocation, VmaAllocationInfo* info) {
+    const auto start = std::chrono::steady_clock::now();
+    const VkResult r = createVmaBufferUntimed(allocator, bufferInfo, allocInfo, buffer, allocation, info);
+    noteSlowAllocation(allocator, r == VK_SUCCESS && allocation ? *allocation : VK_NULL_HANDLE, "buffer", start);
+    return r;
 }
 
 AllocatedBuffer createBuffer(VmaAllocator allocator, VkDeviceSize size,
@@ -225,8 +275,16 @@ AllocatedImage createImage(VkDevice device, VmaAllocator allocator,
         allocInfo.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     }
 
-    if (const VkResult r = vmaCreateImage(allocator, &imgInfo, &allocInfo,
-            &result.image, &result.allocation, nullptr); r != VK_SUCCESS) {
+    const auto allocStart = std::chrono::steady_clock::now();
+    const VkResult imageResult = vmaCreateImage(allocator, &imgInfo, &allocInfo,
+                                                &result.image, &result.allocation, nullptr);
+    {
+        char what[48];
+        std::snprintf(what, sizeof(what), "image %ux%u", width, height);
+        noteSlowAllocation(allocator, imageResult == VK_SUCCESS ? result.allocation : VK_NULL_HANDLE, what,
+                           allocStart);
+    }
+    if (const VkResult r = imageResult; r != VK_SUCCESS) {
         LOG_ERROR("Failed to create VMA image (", width, "x", height, " fmt=",
                   static_cast<int>(format), " usage=", usage, "): ", static_cast<int>(r));
         // The size is not known without the image; its texels at 8 bytes

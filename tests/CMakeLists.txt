@@ -1423,6 +1423,12 @@ wowee_add_test(test_normal_map
             ${TEST_COMMON_SOURCES}
             ${CMAKE_SOURCE_DIR}/src/rendering/normal_map.cpp)
 
+# ── test_slow_allocation ─────────────────────────────────────
+# The log line of an image or buffer allocation that held its thread a second.
+wowee_add_test(test_slow_allocation
+    SOURCES test_slow_allocation.cpp
+            ${TEST_COMMON_SOURCES})
+
 # ── test_spatial_grid ────────────────────────────────────────
 # The uniform grid the M2 and WMO renderers narrow collision queries with. Both
 # had their own copy, private to a renderer and unreachable without a Vulkan
