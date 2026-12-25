@@ -40,11 +40,13 @@ layout(location = 0) in vec3 vWorldPos[];
 layout(location = 1) in vec2 vTexCoord[];
 layout(location = 2) in vec4 vBed[];
 layout(location = 3) in vec3 vAmbientRatio[];
+layout(location = 4) in vec3 vSideRatio[];
 
 layout(location = 0) out vec3 tcWorldPos[];
 layout(location = 1) out vec2 tcTexCoord[];
 layout(location = 2) out vec4 tcBed[];
 layout(location = 3) out vec3 tcAmbientRatio[];
+layout(location = 4) out vec3 tcSideRatio[];
 
 #include "water_tess.glsli"
 
@@ -64,6 +66,7 @@ void main() {
     tcTexCoord[gl_InvocationID] = vTexCoord[gl_InvocationID];
     tcBed[gl_InvocationID] = vBed[gl_InvocationID];
     tcAmbientRatio[gl_InvocationID] = vAmbientRatio[gl_InvocationID];
+    tcSideRatio[gl_InvocationID] = vSideRatio[gl_InvocationID];
     if (gl_InvocationID != 0) return;
     wtYardsPerPixel = wtYardsPerPixelFor(projection, push.screenSize.y);
     wtDensity = wtDensityFor(push.windBlend.w);

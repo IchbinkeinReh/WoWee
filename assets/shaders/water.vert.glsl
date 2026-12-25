@@ -52,6 +52,7 @@ layout(location = 6) out vec4 BedInfo;
 // second) - the surf's rim and the wet sand follow it (water.frag).
 layout(location = 7) out vec2 SwashInfo;
 layout(location = 8) out vec3 AmbientRatio;
+layout(location = 9) out vec3 SideRatio;  // for upright faces (rtwSideRatio)
 
 #include "water_waves.glsli"
 
@@ -98,6 +99,7 @@ void main() {
 
     WaveBase = aPos.xy;
     AmbientRatio = rtwSurfaceRatio(aPos);
+    SideRatio = rtwSideRatio(aPos);
     BedInfo = aBed;
     SwashInfo = vec2(waves.swashLevel, waves.swashRate);
     FragPos = worldPos.xyz;

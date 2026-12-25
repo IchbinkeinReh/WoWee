@@ -25,3 +25,12 @@ vec3 rtwGiRatio(vec3 p, vec3 n) {
 
 // For the surface at p, facing up, as the ground there gets it.
 vec3 rtwSurfaceRatio(vec3 p) { return rtwGiRatio(p, vec3(0.0, 0.0, 1.0)); }
+
+// For an upright face at p - a post, a stem, a rock's flank - the mean of the
+// four level directions: such a face sees the lit bed and the open sky across
+// the water, not only what is over it, and taken with the up ratio lost up to
+// a quarter of its green at Ratchet's pier against the probes asked at the hit.
+vec3 rtwSideRatio(vec3 p) {
+    return 0.25 * (rtwGiRatio(p, vec3(1.0, 0.0, 0.0)) + rtwGiRatio(p, vec3(-1.0, 0.0, 0.0)) +
+                   rtwGiRatio(p, vec3(0.0, 1.0, 0.0)) + rtwGiRatio(p, vec3(0.0, -1.0, 0.0)));
+}

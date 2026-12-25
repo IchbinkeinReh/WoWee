@@ -48,9 +48,11 @@ vec3 rtwSky(vec3 dir) {
 // traced from - Ratchet's open water 3 ms for a change hardly seen; the
 // hits lie about the point (its bed, a cave's walls, the pier over it) and
 // take its ratio: under a cave's roof as dark as the water, under the open
-// sky an open field's.
+// sky an open field's. By the hit's facing: up the surface's, upright and
+// down the mean of the level directions (rtwHitSideAmbient).
 vec3 rtwLitHit(vec4 surface, vec3 n, vec3 toSun, vec3 sunVis) {
-    vec3 light = rtwHitAmbient + lightColor.rgb * max(dot(n, toSun), 0.0) * sunVis;
+    vec3 ambient = mix(rtwHitSideAmbient, rtwHitAmbient, clamp(n.z, 0.0, 1.0));
+    vec3 light = ambient + lightColor.rgb * max(dot(n, toSun), 0.0) * sunVis;
     return surface.rgb * clamp(light, 0.0, 1.0);
 }
 

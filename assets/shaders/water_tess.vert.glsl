@@ -12,6 +12,7 @@ layout(location = 0) out vec3 vWorldPos;
 layout(location = 1) out vec2 vTexCoord;
 layout(location = 2) out vec4 vBed;
 layout(location = 3) out vec3 vAmbientRatio;
+layout(location = 4) out vec3 vSideRatio;
 
 #include "water_per_frame.glsli"
 #include "water_gi_ratio.glsli"
@@ -21,4 +22,5 @@ void main() {
     vTexCoord = aTexCoord;
     vBed = aBed;
     vAmbientRatio = rtwSurfaceRatio(aPos);
+    vSideRatio = rtwSideRatio(aPos);
 }

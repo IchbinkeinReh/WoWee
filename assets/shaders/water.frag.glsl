@@ -80,6 +80,7 @@ layout(location = 7) in vec2 SwashInfo;
 // three yards apart, the grid's corners about four, and a lookup is up to 48
 // texture reads - per pixel it cost Ratchet's water 1.3 ms.
 layout(location = 8) in vec3 AmbientRatio;
+layout(location = 9) in vec3 SideRatio;  // for upright faces (rtwSideRatio)
 
 layout(location = 0) out vec4 outColor;
 
@@ -289,8 +290,9 @@ vec3 applyFog(vec3 color, vec3 worldPos, float dist, vec3 distanceFog) {
 
 // This pixel's ambient at the surface, which the traced hits seen from it
 // take too (water_rt.glsli's rtwLitHit): the probes asked once, at the grid's
-// corners (AmbientRatio).
+// corners (AmbientRatio, and SideRatio for an upright face).
 vec3 rtwHitAmbient = vec3(0.0);
+vec3 rtwHitSideAmbient = vec3(0.0);
 
 #include "rt_gbuffer.glsli"
 
@@ -767,6 +769,7 @@ void main() {
     bool rtThroughUnused = rtInteriorBranch && !(rtWater.y > 1.5 && rtWater.y < 2.5);
     vec3 bodyAmbient = ambientColor.rgb * AmbientRatio;
     rtwHitAmbient = bodyAmbient;
+    rtwHitSideAmbient = ambientColor.rgb * SideRatio;
 
     // --- Schlick Fresnel ---
     const vec3 F0 = vec3(0.02);

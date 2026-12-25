@@ -56,6 +56,7 @@ layout(location = 0) in vec3 tcWorldPos[];
 layout(location = 1) in vec2 tcTexCoord[];
 layout(location = 2) in vec4 tcBed[];
 layout(location = 3) in vec3 tcAmbientRatio[];
+layout(location = 4) in vec3 tcSideRatio[];
 
 layout(location = 0) out vec3 FragPos;
 layout(location = 1) out vec3 Normal;
@@ -65,6 +66,7 @@ layout(location = 4) out vec2 ScreenUV;
 layout(location = 5) out vec2 WaveBase;
 layout(location = 6) out vec4 BedInfo;
 layout(location = 8) out vec3 AmbientRatio;  // as water.vert's
+layout(location = 9) out vec3 SideRatio;     // as water.vert's
 layout(location = 7) out vec2 SwashInfo;  // as water.vert's
 
 #include "water_waves.glsli"
@@ -208,6 +210,8 @@ void main() {
     BedInfo = bed;
     AmbientRatio = gl_TessCoord.x * tcAmbientRatio[0] + gl_TessCoord.y * tcAmbientRatio[1] +
                    gl_TessCoord.z * tcAmbientRatio[2];
+    SideRatio = gl_TessCoord.x * tcSideRatio[0] + gl_TessCoord.y * tcSideRatio[1] +
+                gl_TessCoord.z * tcSideRatio[2];
     SwashInfo = vec2(waves.swashLevel, waves.swashRate);
     FragPos = worldPos.xyz;
     TexCoord = texCoord;

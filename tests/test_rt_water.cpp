@@ -524,8 +524,23 @@ TEST_CASE("RT water: lit by the ambient the ground beside it takes, the probes' 
     CHECK(frag.find("vec3 bodyAmbient = ambientColor.rgb * AmbientRatio;") != std::string::npos);
     CHECK(frag.find("(bodyAmbient * 0.7 + NdotL * lightColor.rgb * 0.5 * sunOnWater)") != std::string::npos);
     CHECK(frag.find("rtwHitAmbient = bodyAmbient;") != std::string::npos);
-    CHECK(rt.find("vec3 light = rtwHitAmbient + lightColor.rgb * max(dot(n, toSun), 0.0) * sunVis;") !=
+    // By their facing: up the surface's ratio, upright and down the mean of
+    // the four level directions, also read at the grid's corners - a post
+    // under Ratchet's pier lost a quarter of its green with the up ratio.
+    CHECK(gi.find("vec3 rtwSideRatio(vec3 p) {") != std::string::npos);
+    CHECK(gi.find("0.25 * (rtwGiRatio(p, vec3(1.0, 0.0, 0.0)) + rtwGiRatio(p, vec3(-1.0, 0.0, 0.0)) +") !=
           std::string::npos);
+    CHECK(vert.find("SideRatio = rtwSideRatio(aPos);") != std::string::npos);
+    CHECK(tessVert.find("vSideRatio = rtwSideRatio(aPos);") != std::string::npos);
+    CHECK(tesc.find("tcSideRatio[gl_InvocationID] = vSideRatio[gl_InvocationID];") != std::string::npos);
+    CHECK(tese.find("SideRatio = gl_TessCoord.x * tcSideRatio[0] + gl_TessCoord.y * tcSideRatio[1] +") !=
+          std::string::npos);
+    CHECK(vert.find("layout(location = 9) out vec3 SideRatio;") != std::string::npos);
+    CHECK(tese.find("layout(location = 9) out vec3 SideRatio;") != std::string::npos);
+    CHECK(frag.find("layout(location = 9) in vec3 SideRatio;") != std::string::npos);
+    CHECK(frag.find("rtwHitSideAmbient = ambientColor.rgb * SideRatio;") != std::string::npos);
+    CHECK(rt.find("vec3 ambient = mix(rtwHitSideAmbient, rtwHitAmbient, clamp(n.z, 0.0, 1.0));") != std::string::npos);
+    CHECK(rt.find("vec3 light = ambient + lightColor.rgb * max(dot(n, toSun), 0.0) * sunVis;") != std::string::npos);
     CHECK(frag.find("bool rtInteriorBranch = rtWater.x > 0.5 && basicType < 1.5 && push.interiorFog > 0.5 &&") !=
           std::string::npos);
     // Nothing traced through the traced interior water, whose branch does
