@@ -498,13 +498,30 @@ TEST_CASE("RT water: lit by the ambient the ground beside it takes, the probes' 
     CHECK(frag.find("giAmbientRatio(e, giSky.rgb", ratio) != std::string::npos);
     CHECK(frag.find("vec3 rtwAmbientAt(vec3 p, vec3 n) { return ambientColor.rgb * rtwGiRatio(p, n); }") !=
           std::string::npos);
-    // The hits, by where they lie.
-    CHECK(rt.find("vec3 light = rtwAmbientAt(p, n) + lightColor.rgb * max(dot(n, toSun), 0.0) * sunVis;") !=
+    // The body, the sun on it only where it reaches the surface; the probes
+    // asked once per pixel, and not where the interior branch draws the
+    // water without it.
+    CHECK(frag.find("vec3 bodyAmbient = rtThroughUnused ? ambientColor.rgb : rtwAmbientAt(FragPos, vec3(0.0, 0.0, 1.0));") !=
+          std::string::npos);
+    CHECK(frag.find("bool rtInteriorBranch = rtWater.x > 0.5 && basicType < 1.5 && push.interiorFog > 0.5 &&") !=
+          std::string::npos);
+    CHECK(frag.find("(bodyAmbient * 0.7 + NdotL * lightColor.rgb * 0.5 * sunOnWater)") != std::string::npos);
+    size_t calls = 0;
+    for (size_t at = frag.find("rtwAmbientAt("); at != std::string::npos; at = frag.find("rtwAmbientAt(", at + 1)) ++calls;
+    CHECK(calls == 2);  // its definition and the body's one lookup
+    // The hits take the pixel's ratio: no lookup per hit, whose code was
+    // inlined at each of the four places a ray is traced from.
+    CHECK(frag.find("rtwHitAmbient = bodyAmbient;") != std::string::npos);
+    CHECK(rt.find("vec3 light = rtwHitAmbient + lightColor.rgb * max(dot(n, toSun), 0.0) * sunVis;") !=
           std::string::npos);
     CHECK(rt.find("ambientColor") == std::string::npos);
-    // The body, the sun on it only where it reaches the surface.
-    CHECK(frag.find("vec3 bodyAmbient = rtwAmbientAt(FragPos, vec3(0.0, 0.0, 1.0));") != std::string::npos);
-    CHECK(frag.find("(bodyAmbient * 0.7 + NdotL * lightColor.rgb * 0.5 * sunOnWater)") != std::string::npos);
+    CHECK(rt.find("rtwGiRatio") == std::string::npos);
+    CHECK(rt.find("rtwAmbientAt") == std::string::npos);
+    // Nothing traced through the traced interior water, whose branch does
+    // not use it - but for the debug view that shows it.
+    CHECK(frag.find("bool rtThroughUnused = rtInteriorBranch && !(rtWater.y > 1.5 && rtWater.y < 2.5);") !=
+          std::string::npos);
+    CHECK(frag.find("if (!tir && !rtThroughUnused) {") != std::string::npos);
 }
 
 TEST_CASE("RT water: a painted room's water takes the room's traced shade, nothing else", "[rt][water]") {

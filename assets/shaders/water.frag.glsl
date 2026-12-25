@@ -342,6 +342,9 @@ vec3 rtwGiRatio(vec3 p, vec3 n) {
 // The zone's ambient at p, as the drawn ground there gets it. Under a cave's
 // roof the ground took the probes' and the traced water's hits did not.
 vec3 rtwAmbientAt(vec3 p, vec3 n) { return ambientColor.rgb * rtwGiRatio(p, n); }
+// This pixel's ambient at the surface, which the traced hits seen from it
+// take too (water_rt.glsli's rtwLitHit): the probes asked once per pixel.
+vec3 rtwHitAmbient = vec3(0.0);
 
 #include "rt_gbuffer.glsli"
 
@@ -808,7 +811,15 @@ void main() {
     float NdotV = max(dot(norm, viewDir), 0.001);
     float NdotL = max(dot(norm, ldir), 0.0);
     // The body's ambient as the ground at the surface gets it (rtwAmbientAt).
-    vec3 bodyAmbient = rtwAmbientAt(FragPos, vec3(0.0, 0.0, 1.0));
+    // A building's traced interior water is drawn by its own branch below,
+    // from the client's colour and the room's shade, which neither this nor
+    // what comes through the surface reaches: no lookup there, and nothing
+    // traced through it (unless the debug view shows what comes through).
+    bool rtInteriorBranch = rtWater.x > 0.5 && basicType < 1.5 && push.interiorFog > 0.5 &&
+                            !(rtParams.w > 0.0 && gl_FragCoord.x * rtParams.z >= rtParams.w);
+    bool rtThroughUnused = rtInteriorBranch && !(rtWater.y > 1.5 && rtWater.y < 2.5);
+    vec3 bodyAmbient = rtThroughUnused ? ambientColor.rgb : rtwAmbientAt(FragPos, vec3(0.0, 0.0, 1.0));
+    rtwHitAmbient = bodyAmbient;
 
     // --- Schlick Fresnel ---
     const vec3 F0 = vec3(0.02);
@@ -976,7 +987,7 @@ void main() {
             // past it.
             r.z = max(r.z, 0.02);
             rtReflect = rtwReflection(FragPos + n * 0.05, normalize(r), ldir, rng);
-            if (!tir) {
+            if (!tir && !rtThroughUnused) {
                 // Started under the bed, as a fixed step down from the surface does
                 // where the water is thinner than it, the ray met nothing and the
                 // pixel took all the water's own colour: a dark band along the shore.
