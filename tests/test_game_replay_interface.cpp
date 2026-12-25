@@ -15593,3 +15593,49 @@ TEST_CASE("deferred Lua errors keep luaL_error's messages (T692)", "[replay][int
     ui.run("w:SetFormattedText('%d-%s', 3, 'x')");
     CHECK(ui.is("w:GetText() == '3-x'"));
 }
+
+// The client names the partner in ERR_PLAYER_BUSY_S (statuses 0 and 5) and
+// ERR_IGNORING_YOU_S (14) only while it holds them as a player object;
+// without one it says nothing.
+TEST_CASE("a trade refusal names the partner only while they are in view", "[replay][interface]") {
+    constexpr uint64_t kMuh = 0x77;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    wowee::network::Packet answer(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+    answer.writePackedGuid(kMuh);
+    answer.writeUInt8(0);
+    answer.writeString("Muh");
+    answer.writeString("");
+    for (int i = 0; i < 4; ++i) answer.writeUInt8(i == 0 ? 2 : 0);
+    s.receive(answer);
+    const auto status = [&](uint32_t code) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_TRADE_STATUS));
+        p.writeUInt32(code);
+        s.receive(p);
+    };
+    const auto lines = [&](const char* what) {
+        int n = 0;
+        for (const auto& m : s.handler().getChatHistory()) n += m.message.find(what) != std::string::npos;
+        return n;
+    };
+    s.receive(UpdateObject().create(kMuh, wowee::game::ObjectType::PLAYER,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10}}));
+    s.handler().initiateTrade(kMuh);
+    CHECK(s.sent().of(Opcode::CMSG_INITIATE_TRADE).size() == 1);
+    status(0);
+    CHECK(lines("Muh is busy") == 1);
+    wowee::core::advanceTestClock(2.0);
+    s.handler().initiateTrade(kMuh);
+    status(14);
+    CHECK(lines("Muh is ignoring") == 1);
+    // Gone from view while the request is out: no line.
+    wowee::core::advanceTestClock(2.0);
+    s.handler().initiateTrade(kMuh);
+    wowee::network::Packet gone(wowee::game::wireOpcode(Opcode::SMSG_DESTROY_OBJECT));
+    gone.writeUInt64(kMuh);
+    gone.writeUInt8(0);
+    s.receive(gone);
+    status(5);
+    CHECK(lines("Muh is busy") == 1);
+}

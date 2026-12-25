@@ -7143,6 +7143,18 @@ void InventoryHandler::handleTradeStatus(network::Packet& packet) {
         owner_.addUIError(uiText(key, enUS));
         owner_.playGameErrorSound(key);
     };
+    // The partner's name for the refusals that name them (busy, ignoring):
+    // The client says them only with a partner that is a player object it
+    // holds, else nothing.
+    // This named whoever was asked last, held or not, partner or not.
+    auto partnerInView = [this]() -> std::string {
+        if (tradePeerGuid_ == 0) return {};
+        const auto partner = owner_.getEntityManager().getEntity(tradePeerGuid_);
+        if (!partner || partner->getType() != ObjectType::PLAYER) return {};
+        if (!tradePeerName_.empty()) return tradePeerName_;
+        const auto nit = owner_.getPlayerNameCache().find(tradePeerGuid_);
+        return nit != owner_.getPlayerNameCache().end() ? nit->second : tradeRequestName();
+    };
     switch (status) {
         // The codes are AzerothCore's TradeStatus enum, checked against
         // SharedDefines.h rather than against the names that used to be here.
@@ -7156,8 +7168,7 @@ void InventoryHandler::handleTradeStatus(network::Packet& packet) {
         case 5:   // BUSY_2
             // ERR_PLAYER_BUSY_S, naming whom the trade was with - only when
             // there is someone to name.
-            if (const std::string& who = tradePeerName_.empty() ? tradeRequestName() : tradePeerName_;
-                !who.empty())
+            if (const std::string who = partnerInView(); !who.empty())
                 owner_.addSystemChatMessage(interfaceFormat("ERR_PLAYER_BUSY_S",
                     "%s is busy right now.", {who}));
             resetTradeState();
@@ -7414,8 +7425,7 @@ void InventoryHandler::handleTradeStatus(network::Packet& packet) {
             break;
         case 14:  // IGNORE_YOU
             // ERR_IGNORING_YOU_S in system chat, naming whom - when known.
-            if (const std::string& who = tradePeerName_.empty() ? tradeRequestName() : tradePeerName_;
-                !who.empty())
+            if (const std::string who = partnerInView(); !who.empty())
                 owner_.addSystemChatMessage(interfaceFormat("ERR_IGNORING_YOU_S",
                     "%s is ignoring you.", {who}));
             resetTradeState();
