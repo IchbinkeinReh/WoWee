@@ -18,6 +18,24 @@ std::size_t count(const std::string& text, const std::string& what) {
 
 }  // namespace
 
+TEST_CASE("a fading instance of a model with nothing blended is drawn in the blended pass", "[m2][fade]") {
+    // Out of the opaque pass while it fades (M2Instance::fade), it must not be
+    // left out of the blended one by its model: the check is per instance.
+    const std::string render = wowee::test::slurp("src/rendering/m2_renderer_render.cpp");
+    REQUIRE(render.size() > 1000);
+    CHECK(render.find("if (!currentModel->hasTransparentBatches && !currentModel->isSpellEffect) continue;") ==
+          std::string::npos);
+    const auto faded = render.find("const bool instanceFaded = instance.fade < 0.999f;");
+    const auto skip = render.find(
+        "if (!instanceFaded && !model.hasTransparentBatches && !model.isSpellEffect) continue;");
+    REQUIRE(faded != std::string::npos);
+    REQUIRE(skip != std::string::npos);
+    CHECK(skip > faded);
+    // ...and the opaque pass leaves it to the blended one.
+    CHECK(render.find("if (!faded) out.opaque.push_back(visible);") != std::string::npos);
+    CHECK(render.find("const bool rawTransparent = (batch.blendMode >= 2) || instanceFaded;") != std::string::npos);
+}
+
 TEST_CASE("the ribbon list is kept wherever the particle list is", "[m2][ribbons]") {
     const std::string instance = wowee::test::slurp("src/rendering/m2_renderer_instance.cpp");
     const std::string render = wowee::test::slurp("src/rendering/m2_renderer_render.cpp");

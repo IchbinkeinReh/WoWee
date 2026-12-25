@@ -2109,7 +2109,6 @@ void M2Renderer::renderBlended(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             currentModelValid = false;
             currentModel = instance.cachedModel;
             if (!currentModel) continue;
-            if (!currentModel->hasTransparentBatches && !currentModel->isSpellEffect) continue;
             if (!currentModel->vertexBuffer || !currentModel->indexBuffer) continue;
             currentModelValid = true;
             VkDeviceSize vbOff = 0;
@@ -2124,6 +2123,11 @@ void M2Renderer::renderBlended(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
         float fadeAlpha = instanceDistanceFade(instance, entry.distSq);
         float instanceFadeAlpha = fadeAlpha * instance.fade;
         const bool instanceFaded = instance.fade < 0.999f;
+        // A model with nothing blended comes here only while its instance
+        // fades: all of it then. Left out by model before the instance was
+        // looked at, such an instance - out of the opaque pass - was not drawn
+        // at all while it faded (a game object's twin, a sky layer).
+        if (!instanceFaded && !model.hasTransparentBatches && !model.isSpellEffect) continue;
 
         bool modelNeedsAnimation = model.hasAnimation && !model.disableAnimation;
         if (modelNeedsAnimation && instance.boneMatrices.empty()) continue;
