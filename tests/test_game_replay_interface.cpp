@@ -11886,6 +11886,55 @@ TEST_CASE("a pending set swap leaves the sets' buttons unusable until it is answ
     CHECK(ui.is("#seen == 0"));
 }
 
+// A right-click with the bank open sends CMSG_AUTOBANK_ITEM and locks
+// the item until the realm answers: a refusal lets
+// it go; one the realm drops unanswered goes with the bank's window.
+TEST_CASE("an item right-clicked into the bank is locked until the realm answers", "[replay][interface]") {
+    constexpr uint64_t kLinen = 0x4000000000000B71ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    carryForAuction(s, 0, kLinen, 2589, 5);
+    wowee::network::Packet open(wowee::game::wireOpcode(Opcode::SMSG_SHOW_BANK));
+    open.writeUInt64(0xF130000C2E000010ull);
+    s.receive(open);
+    REQUIRE(s.handler().isBankOpen());
+    ui.engine.dispatchOnUpdate(0.0f);
+    ui.run("seen = {} local f = CreateFrame('Frame') "
+           "for _, e in ipairs({'ITEM_LOCKED', 'ITEM_UNLOCKED'}) do f:RegisterEvent(e) end "
+           "f:SetScript('OnEvent', function(self, e, a, b) seen[#seen + 1] = e .. ' ' .. a .. ' ' .. b end)");
+    auto* inv = s.handler().getInventoryHandler();
+    ui.run("UseContainerItem(0, 1)");
+    REQUIRE(s.sent().of(Opcode::CMSG_AUTOBANK_ITEM).size() == 1);
+    CHECK(inv->itemAwaitsRealm(kLinen));
+    ui.engine.dispatchOnUpdate(0.0f);
+    CHECK(ui.is("seen[1] == 'ITEM_LOCKED 0 1'"));
+    CHECK(ui.is("select(3, GetContainerItemInfo(0, 1)) == 1"));
+    // Locked: a second right-click sends nothing.
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_AUTOBANK_ITEM).size() == 1);
+    // The bank is full: refused, and let go.
+    wowee::network::Packet failure(wowee::game::wireOpcode(Opcode::SMSG_INVENTORY_CHANGE_FAILURE));
+    failure.writeUInt8(51);       // EQUIP_ERR_BANK_FULL
+    failure.writeUInt64(kLinen);
+    failure.writeUInt64(0);
+    failure.writeUInt8(0);
+    s.receive(failure);
+    CHECK_FALSE(inv->itemAwaitsRealm(kLinen));
+    ui.engine.dispatchOnUpdate(0.0f);
+    CHECK(ui.is("seen[2] == 'ITEM_UNLOCKED 0 1'"));
+    // Asked again, and the realm says nothing (the banker out of reach as it
+    // arrived): the bank's closing lets it go.
+    ui.run("UseContainerItem(0, 1)");
+    REQUIRE(s.sent().of(Opcode::CMSG_AUTOBANK_ITEM).size() == 2);
+    CHECK(inv->itemAwaitsRealm(kLinen));
+    ui.run("CloseBankFrame()");
+    CHECK_FALSE(inv->itemAwaitsRealm(kLinen));
+    ui.engine.dispatchOnUpdate(0.0f);
+    CHECK(ui.is("select(3, GetContainerItemInfo(0, 1)) == nil"));
+}
+
 // AB's open item (FIXER AC): an item put down by a move the client sends stays
 // locked - the client drops the cursor with ClearCursor(0, 1), no unlock -
 // until the realm answers: the slot field that now holds it, a stack change or

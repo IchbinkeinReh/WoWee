@@ -5513,7 +5513,18 @@ void InventoryHandler::openBank(uint64_t guid) {
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("BANKFRAME_OPENED", {});
 }
 
+void InventoryHandler::lockBankMove(uint64_t guid) {
+    if (guid == 0) return;
+    lockItemUntilRealmAnswers(guid);
+    if (std::find(bankMoveLocks_.begin(), bankMoveLocks_.end(), guid) == bankMoveLocks_.end())
+        bankMoveLocks_.push_back(guid);
+}
+
 void InventoryHandler::closeBank() {
+    // A bank move the realm dropped unanswered (the banker out of reach as it
+    // arrived) leaves nothing to unlock it: let those go with the window.
+    for (const uint64_t guid : bankMoveLocks_) std::erase(awaitingRealm_, guid);
+    bankMoveLocks_.clear();
     bankOpen_ = false;
     bankerGuid_ = 0;
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("BANKFRAME_CLOSED", {});
@@ -5555,7 +5566,7 @@ static void notePendingMoveAt(InventoryHandler& inv, GameHandler& owner, uint8_t
     // ...and locked, greyed, until the realm answers (after the autobank or
     // autostore): a second right-click on it
     // meanwhile sends nothing more.
-    inv.lockItemUntilRealmAnswers(guid);
+    inv.lockBankMove(guid);
 }
 
 void InventoryHandler::depositItem(uint8_t srcBag, uint8_t srcSlot) {

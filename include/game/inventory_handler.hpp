@@ -604,7 +604,12 @@ public:
     /// A stack count changed: that item, and for a stackable one every item of
     /// its entry, let go.
     void itemStackChanged(uint64_t guid, uint32_t entry, bool stackable);
-    void forgetItemsAwaitingRealm() { awaitingRealm_.clear(); }
+    void forgetItemsAwaitingRealm() { awaitingRealm_.clear(); bankMoveLocks_.clear(); }
+    /// An item right-clicked into or out of the bank, locked as any move the
+    /// realm has not answered - and also let go when the bank closes, since a
+    /// realm that finds the banker gone answers nothing (WoWee's own: the
+    /// client keeps it grey until the item is touched again or a relog).
+    void lockBankMove(uint64_t guid);
     bool equipmentSetListReceived() const { return equipmentSetListReceived_; }
     /// A set's swap asked for and not answered yet.
     bool equipmentSwapPending() const { return equipmentSwapPending_; }
@@ -1620,6 +1625,7 @@ private:
     mutable std::unordered_map<uint32_t, float> durabilityQuality_;
     void loadRepairDbc() const;
     std::vector<uint64_t> awaitingRealm_;
+    std::vector<uint64_t> bankMoveLocks_;
 };
 
 } // namespace game

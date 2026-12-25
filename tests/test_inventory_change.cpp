@@ -189,7 +189,7 @@ TEST_CASE("an item right-clicked into or out of the bank is locked until the rea
     const size_t note = inv.find("static void notePendingMoveAt(");
     REQUIRE(note != std::string::npos);
     const size_t end = inv.find("\n}", note);
-    CHECK(inv.find("inv.lockItemUntilRealmAnswers(guid);", note) < end);
+    CHECK(inv.find("inv.lockBankMove(guid);", note) < end);
     for (const char* fn : {"void InventoryHandler::depositItem(", "void InventoryHandler::withdrawItem("}) {
         const size_t at = inv.find(fn);
         REQUIRE(at != std::string::npos);
