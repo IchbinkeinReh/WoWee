@@ -452,10 +452,27 @@ public:
         }
         return heaviest < 1.0f ? heaviest : 1.0f;
     }
-    /// Every sky model the lights around the player name, heaviest first. The
-    /// default light's model is up at 1; each nearby light adds its own weight
-    /// to the model it names, at most 1, up to three models. This frame's
-    /// weights, as the client keeps them.
+    /// The sky slots as the client fills them from the models the lights name,
+    /// in the lights' order (the default light's first): a model up past 0.99
+    /// that is not the first and is not drawn over the procedural sky (flag
+    /// 0x2) starts the slots again, so it replaces every model before it
+    /// rather than being drawn under or over them. Three slots at most, drawn
+    /// in this order, each whole.
+    [[nodiscard]] static std::vector<SkyboxLayer> skySlots(const std::vector<SkyboxLayer>& inLightOrder) {
+        std::vector<SkyboxLayer> slots;
+        for (const auto& l : inLightOrder) {
+            if (slots.size() >= 3) break;
+            if (l.weight > 0.99f && !slots.empty() && (l.flags & kSkyboxFlagCombineProcedural) == 0) {
+                slots.clear();
+            }
+            slots.push_back(l);
+        }
+        return slots;
+    }
+    /// Every sky model the lights around the player name, in slot order (see
+    /// skySlots), the death model last. The default light's model is up at 1;
+    /// each nearby light adds its own weight to the model it names, at most 1,
+    /// up to three models. This frame's weights, as the client keeps them.
     [[nodiscard]] const std::vector<SkyboxLayer>& getSkyboxLayers() const { return skyboxLayers_; }
 
     /**

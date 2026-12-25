@@ -322,6 +322,44 @@ TEST_CASE("a sky model hides the procedural sky only without flag 0x2", "[sky][s
           Catch::Approx(0.2f));
 }
 
+// Shadowmoon Valley at Eclipse Point: the zone's green sky from the default
+// light, the red Stratholme sky from the lights there. Up to 0.99 both are up,
+// in the lights' order; past it the red one replaces the green, as a full
+// model that is not drawn over the procedural sky starts the slots again.
+TEST_CASE("a sky model at full weight replaces the ones before it", "[sky][skybox]") {
+    using Layer = LightingManager::SkyboxLayer;
+    const auto paths = [](const std::vector<Layer>& slots) {
+        std::vector<std::string> out;
+        for (const auto& l : slots) out.push_back(l.path);
+        return out;
+    };
+    const Layer green{.path = "shadowmoon", .weight = 1.0f, .flags = 0};
+    CHECK(paths(LightingManager::skySlots({green, Layer{.path = "red", .weight = 0.96f}})) ==
+          std::vector<std::string>{"shadowmoon", "red"});
+    CHECK(paths(LightingManager::skySlots({green, Layer{.path = "red", .weight = 1.0f}})) ==
+          std::vector<std::string>{"red"});
+    CHECK(paths(LightingManager::skySlots({green, Layer{.path = "red", .weight = 0.995f}})) ==
+          std::vector<std::string>{"red"});
+    // One drawn over the procedural sky (the auroras' flag 0x2) stays on top.
+    CHECK(paths(LightingManager::skySlots(
+              {green, Layer{.path = "aurora", .weight = 1.0f,
+                            .flags = LightingManager::kSkyboxFlagCombineProcedural}})) ==
+          std::vector<std::string>{"shadowmoon", "aurora"});
+    // The first is never dropped for being full, and a full one after a
+    // partial one replaces both; a later partial one is kept after it.
+    CHECK(paths(LightingManager::skySlots({green})) == std::vector<std::string>{"shadowmoon"});
+    CHECK(paths(LightingManager::skySlots({green, Layer{.path = "a", .weight = 0.5f},
+                                           Layer{.path = "b", .weight = 1.0f}})) ==
+          std::vector<std::string>{"b"});
+    CHECK(paths(LightingManager::skySlots({green, Layer{.path = "b", .weight = 1.0f},
+                                           Layer{.path = "c", .weight = 0.3f}})) ==
+          std::vector<std::string>{"b", "c"});
+    // The manager keeps the slots in this order, not sorted by weight.
+    const std::string src = wowee::test::slurp("src/rendering/lighting_manager.cpp");
+    CHECK(src.find("skyboxLayers_ = skySlots(named);") != std::string::npos);
+    CHECK(src.find("return a.weight > b.weight;") == std::string::npos);
+}
+
 TEST_CASE("the new light channels blend with the rest", "[sky][lerp]") {
     LightingParams a;
     LightingParams b;

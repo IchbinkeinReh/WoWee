@@ -633,13 +633,17 @@ void LightingManager::update(const glm::vec3& playerPos, uint32_t mapId,
             auto f = lightSkyboxFlags_.find(skyboxId);
             return f == lightSkyboxFlags_.end() ? 0u : f->second;
         };
-        skyboxLayers_.clear();
+        std::vector<SkyboxLayer> named;
         for (const auto& [skyboxId, weight] : skyTargets) {
             auto skyIt = lightSkyboxPaths_.find(skyboxId);
             if (skyIt == lightSkyboxPaths_.end() || skyIt->second.empty()) continue;
-            skyboxLayers_.push_back({.path = skyIt->second, .weight = weight,
-                                     .flags = flagsOf(skyboxId), .deathOverride = false});
+            named.push_back({.path = skyIt->second, .weight = weight,
+                             .flags = flagsOf(skyboxId), .deathOverride = false});
         }
+        // In the lights' order, a full model replacing those before it: kept
+        // side by side and sorted by weight, Shadowmoon Valley's green sky
+        // was drawn over the red one at full weight at Eclipse Point.
+        skyboxLayers_ = skySlots(named);
         if (deathSkyboxId != 0) {
             auto skyIt = lightSkyboxPaths_.find(deathSkyboxId);
             if (skyIt != lightSkyboxPaths_.end() && !skyIt->second.empty()) {
@@ -649,8 +653,6 @@ void LightingManager::update(const glm::vec3& playerPos, uint32_t mapId,
                                          .flags = flagsOf(deathSkyboxId), .deathOverride = true});
             }
         }
-        std::sort(skyboxLayers_.begin(), skyboxLayers_.end(),
-                  [](const SkyboxLayer& a, const SkyboxLayer& b) { return a.weight > b.weight; });
     }
 
     // What the sky is being told, whenever it changes. Only on a change, and
@@ -660,7 +662,7 @@ void LightingManager::update(const glm::vec3& playerPos, uint32_t mapId,
         const float skyLuma = 0.2126f * newParams.skyTopColor.r +
                               0.7152f * newParams.skyTopColor.g +
                               0.0722f * newParams.skyTopColor.b;
-        const std::string topSkybox = skyboxLayers_.empty() ? std::string() : skyboxLayers_.front().path;
+        const std::string topSkybox = skyboxLayers_.empty() ? std::string() : skyboxLayers_.back().path;
         // The two lights applied last, which show the most.
         uint32_t firstVolume = 0, secondVolume = 0;
         const size_t n = activeVolumes_.size();
