@@ -13,10 +13,14 @@
 #include <limits>
 
 #include <algorithm>
+#include <set>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
 #include "rendering/spatial_grid.hpp"
+#include "rendering/collision_cell_lists.hpp"
+#include "test_support.hpp"
 
 using namespace wowee::rendering;
 
@@ -259,6 +263,155 @@ TEST_CASE("a box entirely past the grid covers nothing", "[spatialgrid]") {
                                   -50.0f, 5.0f, -10.0f, 6.0f).has_value());
     CHECK_FALSE(cellRangeCovering(10, 10, 100.0f, 100.0f, {0.0f, 0.0f},
                                   5.0f, 500.0f, 6.0f, 600.0f).has_value());
+}
+
+// Shadowfang Keep's entrance hall: group 38's wall lies flat on the group's
+// largest x, -15.488 with the box starting at -75.0405, fifteen 4-yard cells.
+// Its offset times cells over extent is the cell count itself, one past the
+// last cell, and clamped only from below the face's cell range started past
+// its end and the face was filed under no cell: walked through.
+TEST_CASE("a face on the grid's far side is filed in the last cell", "[spatialgrid]") {
+    const float minX = -75.0405349731f, maxX = -15.4883928299f;
+    const int cells = 15;
+    const float inv = static_cast<float>(cells) / (maxX - minX);
+    CHECK(static_cast<int>((maxX - minX) * inv) == cells);  // the trap itself
+    CHECK(gridCellIndex(maxX - minX, inv, cells) == cells - 1);
+    CHECK(gridCellIndex(0.0f, inv, cells) == 0);
+    CHECK(gridCellIndex(-3.0f, inv, cells) == 0);
+    CHECK(gridCellIndex(1e6f, inv, cells) == cells - 1);
+    // Ten cells over 100: exactly 100 is cell 9, 99.9 too, 90 is cell 9.
+    CHECK(gridCellIndex(100.0f, 0.1f, 10) == 9);
+    CHECK(gridCellIndex(99.9f, 0.1f, 10) == 9);
+    CHECK(gridCellIndex(89.9f, 0.1f, 10) == 8);
+}
+
+TEST_CASE("a box touching the far side reaches the last cell", "[spatialgrid]") {
+    // Its near edge exactly on the side: the faces lying there are in reach.
+    const auto range = cellRangeCovering(10, 10, 100.0f, 100.0f, {0.0f, 0.0f},
+                                         100.0f, 100.0f, 104.0f, 104.0f);
+    REQUIRE(range.has_value());
+    CHECK(range->minX == 9);
+    CHECK(range->maxX == 9);
+    CHECK(range->minY == 9);
+    CHECK(range->maxY == 9);
+    // A hair beyond it reaches nothing, as before.
+    CHECK_FALSE(cellRangeCovering(10, 10, 100.0f, 100.0f, {0.0f, 0.0f},
+                                  100.01f, 5.0f, 104.0f, 6.0f).has_value());
+    CHECK_FALSE(cellRangeCovering(10, 10, 100.0f, 100.0f, {0.0f, 0.0f},
+                                  5.0f, 100.01f, 6.0f, 104.0f).has_value());
+    // The group's own numbers, the query box at the wall.
+    const float minX = -75.0405349731f, maxX = -15.4883928299f;
+    const auto wall = cellRangeCovering(15, 14, maxX - minX, 52.1f, {minX, -35.7335f},
+                                        maxX, 5.0f, maxX + 1.0f, 7.0f);
+    REQUIRE(wall.has_value());
+    CHECK(wall->minX == 14);
+    CHECK(wall->maxX == 14);
+}
+
+namespace {
+
+/// A building group's grid as WMORenderer::GroupResources builds and asks
+/// it: faces filed by faceCellRange into a floor and a wall list per cell,
+/// queries answered from the cells cellRangeCovering names.
+struct EdgeGroup {
+    static constexpr float kCell = 4.0f;  // COLLISION_CELL_SIZE
+    glm::vec2 origin{0.0f, 0.0f};
+    glm::vec2 extent{100.0f, 80.0f};
+    int cellsX = 25, cellsY = 20;
+    wowee::rendering::CollisionCellLists floors, walls;
+
+    struct Face {
+        glm::vec2 lo, hi;
+        bool floor;
+    };
+    void build(const std::vector<Face>& faces) {
+        const float invW = static_cast<float>(cellsX) / extent.x;
+        const float invH = static_cast<float>(cellsY) / extent.y;
+        const size_t cells = static_cast<size_t>(cellsX * cellsY);
+        floors.begin(cells);
+        walls.begin(cells);
+        std::vector<CellRange> ranges;
+        for (const Face& f : faces) {
+            ranges.push_back(faceCellRange(cellsX, cellsY, invW, invH, origin, f.lo.x, f.lo.y, f.hi.x, f.hi.y));
+            for (int y = ranges.back().minY; y <= ranges.back().maxY; ++y)
+                for (int x = ranges.back().minX; x <= ranges.back().maxX; ++x)
+                    (f.floor ? floors : walls).count(static_cast<size_t>(y * cellsX + x));
+        }
+        floors.allocate();
+        walls.allocate();
+        for (size_t i = 0; i < faces.size(); ++i)
+            for (int y = ranges[i].minY; y <= ranges[i].maxY; ++y)
+                for (int x = ranges[i].minX; x <= ranges[i].maxX; ++x)
+                    (faces[i].floor ? floors : walls).add(static_cast<size_t>(y * cellsX + x), static_cast<uint32_t>(i));
+        floors.end();
+        walls.end();
+    }
+    enum class Kind { Floor, Wall, All };
+    std::set<uint32_t> query(Kind kind, glm::vec2 lo, glm::vec2 hi) const {
+        std::set<uint32_t> out;
+        const auto range = cellRangeCovering(cellsX, cellsY, extent.x, extent.y, origin, lo.x, lo.y, hi.x, hi.y);
+        if (!range) return out;
+        for (int y = range->minY; y <= range->maxY; ++y) {
+            for (int x = range->minX; x <= range->maxX; ++x) {
+                const size_t c = static_cast<size_t>(y * cellsX + x);
+                if (kind != Kind::Wall) for (uint32_t f : floors.cell(c)) out.insert(f);
+                if (kind != Kind::Floor) for (uint32_t f : walls.cell(c)) out.insert(f);
+            }
+        }
+        return out;
+    }
+};
+
+}  // namespace
+
+// The faces on a group's far sides, where its doorways and outer walls are:
+// one flat on the largest x, one on the largest y, one in that corner, and a
+// floor reaching the corner. Each is found by every kind of query the
+// building's grid answers. Before, the three walls were filed under no cell
+// at all, and a query starting exactly on the far side found nothing.
+TEST_CASE("faces on a group's far sides are found by every query", "[spatialgrid]") {
+    EdgeGroup g;
+    enum : uint32_t { WallMaxX, WallMaxY, WallCorner, FloorCorner };
+    g.build({{{100.0f, 30.0f}, {100.0f, 40.0f}, false},
+             {{50.0f, 80.0f}, {60.0f, 80.0f}, false},
+             {{100.0f, 70.0f}, {100.0f, 80.0f}, false},
+             {{90.0f, 70.0f}, {100.0f, 80.0f}, true}});
+    using K = EdgeGroup::Kind;
+    // The floor ray: a point query, here exactly on the far side.
+    CHECK(g.query(K::Floor, {100.0f, 75.0f}, {100.0f, 75.0f}).count(FloorCorner) == 1);
+    // The walk's gather: a box round a character just outside the wall.
+    CHECK(g.query(K::All, {99.9f, 34.4f}, {101.1f, 35.6f}).count(WallMaxX) == 1);
+    CHECK(g.query(K::All, {54.4f, 79.9f}, {55.6f, 81.1f}).count(WallMaxY) == 1);
+    CHECK(g.query(K::All, {99.4f, 79.4f}, {100.6f, 80.6f}) ==
+          std::set<uint32_t>{WallCorner, FloorCorner});
+    // The wall checks ask the wall lists alone.
+    CHECK(g.query(K::Wall, {99.9f, 34.4f}, {101.1f, 35.6f}) == std::set<uint32_t>{WallMaxX});
+    // The camera: a box round the eye at the corner.
+    CHECK(g.query(K::All, {55.0f, 75.0f}, {105.0f, 85.0f}) ==
+          std::set<uint32_t>{WallMaxY, WallCorner, FloorCorner});
+    // Line of sight: a ray from outside across the wall, its box clipped to
+    // the group's and grown by a yard (trianglesAlongRay).
+    CHECK(g.query(K::All, {89.0f, 34.0f}, {101.0f, 36.0f}).count(WallMaxX) == 1);
+    // A query wholly beyond the far sides still finds nothing.
+    CHECK(g.query(K::All, {100.5f, 30.0f}, {105.0f, 40.0f}).empty());
+    CHECK(g.query(K::All, {50.0f, 80.5f}, {60.0f, 90.0f}).empty());
+    CHECK(g.query(K::All, {-9.0f, 30.0f}, {-0.5f, 40.0f}).empty());
+
+    // What the build did before: the near end clamped from below only, so a
+    // face flat on the far side started one past the last cell.
+    const float invW = static_cast<float>(g.cellsX) / g.extent.x;
+    const int oldX0 = std::max(0, static_cast<int>((100.0f - g.origin.x) * invW));
+    const int oldX1 = std::min(g.cellsX - 1, static_cast<int>((100.0f - g.origin.x) * invW));
+    CHECK(oldX0 > oldX1);  // no cell
+}
+
+TEST_CASE("a building group files its faces by the clamped cell range", "[spatialgrid]") {
+    const std::string wmo = wowee::test::slurp("src/rendering/wmo_renderer.cpp");
+    CHECK(wmo.find("faceCellRange(gridCellsX, gridCellsY, invCellW, invCellH, gridOrigin,") != std::string::npos);
+    CHECK(wmo.find("c.x0 = std::max(0,") == std::string::npos);
+    // Every query of the group's grid - floor rays, wall checks, the walk's
+    // gather, the camera, line of sight - goes through the one cell range.
+    CHECK(wmo.find("const auto range = cellRangeCovering(") != std::string::npos);
 }
 
 TEST_CASE("a group with no grid answers nothing", "[spatialgrid]") {

@@ -177,6 +177,18 @@ inline void gatherIds(const SpatialGrid& grid, const glm::vec3& queryMin,
 }
 
 
+/// The cell of a dense grid an offset from its origin falls in, clamped into
+/// the grid at both ends.
+///
+/// The far side of the box is the trap: a point exactly on it is extent
+/// times cells over extent, which is the cell count itself - one past the
+/// last cell - and anything clamped only from below then names a cell that
+/// does not exist. A face lying flat on that side (a wall on a WMO group's
+/// largest x) started its cell range there and was filed under no cell.
+inline int gridCellIndex(float offset, float invCellSize, int cells) {
+    return std::clamp(static_cast<int>(offset * invCellSize), 0, cells - 1);
+}
+
 /// A rectangle of cells in a dense grid, inclusive at both ends.
 struct CellRange {
     int minX = 0;
@@ -188,6 +200,20 @@ struct CellRange {
         return static_cast<size_t>(maxX - minX + 1) * static_cast<size_t>(maxY - minY + 1);
     }
 };
+
+/// The cells a face is filed under in a dense grid: its 2D bounds, both ends
+/// of the range clamped into the grid. Always at least one cell - a face of
+/// the group is inside the group's box, the far side included.
+inline CellRange faceCellRange(int cellsX, int cellsY, float invCellW, float invCellH,
+                               const glm::vec2& gridOrigin,
+                               float minX, float minY, float maxX, float maxY) {
+    CellRange range;
+    range.minX = gridCellIndex(minX - gridOrigin.x, invCellW, cellsX);
+    range.minY = gridCellIndex(minY - gridOrigin.y, invCellH, cellsY);
+    range.maxX = gridCellIndex(maxX - gridOrigin.x, invCellW, cellsX);
+    range.maxY = gridCellIndex(maxY - gridOrigin.y, invCellH, cellsY);
+    return range;
+}
 
 /// Which cells of a dense grid a query box covers, or nothing when it misses.
 ///
@@ -210,16 +236,23 @@ inline std::optional<CellRange> cellRangeCovering(
         float minX, float minY, float maxX, float maxY) {
     if (cellsX <= 0 || cellsY <= 0) return std::nullopt;
 
+    // A query wholly beyond a side of the box reaches nothing; one that
+    // touches the far side, its near edge exactly there, still reaches the
+    // last cell, where the faces on that side are filed.
+    if (maxX < gridOrigin.x || maxY < gridOrigin.y ||
+        minX > gridOrigin.x + std::max(0.01f, extentX) ||
+        minY > gridOrigin.y + std::max(0.01f, extentY) || minX > maxX || minY > maxY) {
+        return std::nullopt;
+    }
+
     const float invCellW = static_cast<float>(cellsX) / std::max(0.01f, extentX);
     const float invCellH = static_cast<float>(cellsY) / std::max(0.01f, extentY);
 
     CellRange range;
-    range.minX = std::max(0, static_cast<int>((minX - gridOrigin.x) * invCellW));
-    range.minY = std::max(0, static_cast<int>((minY - gridOrigin.y) * invCellH));
-    range.maxX = std::min(cellsX - 1, static_cast<int>((maxX - gridOrigin.x) * invCellW));
-    range.maxY = std::min(cellsY - 1, static_cast<int>((maxY - gridOrigin.y) * invCellH));
-
-    if (range.minX > range.maxX || range.minY > range.maxY) return std::nullopt;
+    range.minX = gridCellIndex(minX - gridOrigin.x, invCellW, cellsX);
+    range.minY = gridCellIndex(minY - gridOrigin.y, invCellH, cellsY);
+    range.maxX = gridCellIndex(maxX - gridOrigin.x, invCellW, cellsX);
+    range.maxY = gridCellIndex(maxY - gridOrigin.y, invCellH, cellsY);
     return range;
 }
 

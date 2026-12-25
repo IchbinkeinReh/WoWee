@@ -3602,10 +3602,16 @@ void WMORenderer::GroupResources::buildCollisionGrid() {
         // Classify floor vs wall by normal; see kWallMaxAbsNormalZ.
         TriCells& c = triCells[t];
         c.floor = std::abs(normal.z) >= kWallMaxAbsNormalZ;
-        c.x0 = std::max(0, static_cast<int>((triMinX - gridOrigin.x) * invCellW));
-        c.y0 = std::max(0, static_cast<int>((triMinY - gridOrigin.y) * invCellH));
-        c.x1 = std::min(gridCellsX - 1, static_cast<int>((triMaxX - gridOrigin.x) * invCellW));
-        c.y1 = std::min(gridCellsY - 1, static_cast<int>((triMaxY - gridOrigin.y) * invCellH));
+        // Both ends clamped into the grid: a face lying on the box's far side -
+        // a wall flat on the group's largest x or y - starts at a cell index
+        // one past the last, and with only its far end clamped it was filed in
+        // no cell at all, a wall walked through (Shadowfang Keep's hall).
+        const CellRange cells = faceCellRange(gridCellsX, gridCellsY, invCellW, invCellH, gridOrigin,
+                                              triMinX, triMinY, triMaxX, triMaxY);
+        c.x0 = cells.minX;
+        c.y0 = cells.minY;
+        c.x1 = cells.maxX;
+        c.y1 = cells.maxY;
         CollisionCellLists& lists = c.floor ? cellFloorTriangles : cellWallTriangles;
         for (int cy = c.y0; cy <= c.y1; ++cy) {
             for (int cx = c.x0; cx <= c.x1; ++cx) {
