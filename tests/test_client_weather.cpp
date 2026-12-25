@@ -422,6 +422,29 @@ TEST_CASE("a mist sheet sits on the ground and climbs over it", "[weather]") {
     CHECK(m.position.z == Catch::Approx(5.5f + 0.033333f).margin(1e-4));
 }
 
+TEST_CASE("a mist sheet reads the ground between the steps it is between", "[weather]") {
+    // Four steps over four seconds; 1.6 s in it is 0.4 of the way, between
+    // steps 1 and 2, whose ground is the same: held at 6 above 10.
+    cw::Mist m;
+    m.start = 0.0f;
+    m.end = 4.0f;
+    m.steps = 4;
+    m.ground[0] = 0.0f;
+    m.ground[1] = 10.0f;
+    m.ground[2] = 10.0f;
+    m.ground[3] = 30.0f;
+    m.position = {0.0f, 0.0f, 15.0f};
+    cw::stepMist(m, 1.6f, 1.8f);
+    CHECK(m.position.z == Catch::Approx(16.0f));
+    CHECK(m.rise == Catch::Approx(1.6666666f));
+    // At 0 s it is at step 0, not half a step back.
+    cw::Mist first = m;
+    first.position = {0.0f, 0.0f, 0.0f};
+    first.rise = 0.0f;
+    cw::stepMist(first, 0.0f, 0.1f);
+    CHECK(first.position.z == Catch::Approx(3.0f));
+}
+
 TEST_CASE("a mist sheet fades in, out, and near the camera", "[weather]") {
     cw::Mist m;
     m.start = 1.0f;

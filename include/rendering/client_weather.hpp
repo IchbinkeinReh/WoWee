@@ -655,8 +655,11 @@ inline void stepMist(Mist& m, float before, float now) {
     const float from = m.start < before ? (before - m.start) / life : 0.0f;
     const float to = std::min((now - m.start) / life, 1.0f);
     const float n = static_cast<float>(m.steps);
-    const int a = std::clamp(static_cast<int>(std::lround(from * n)), 0, m.steps - 1);
-    int b = static_cast<int>(std::lround(n * to));
+    // The step at or below each end (rounded less a half, as the client's
+    // FPU rounds: to the nearest, ties to even), so the ground is read
+    // between a step and the next and not up to half a cell ahead.
+    const int a = std::clamp(static_cast<int>(std::nearbyint(from * n - 0.5f)), 0, m.steps - 1);
+    int b = static_cast<int>(std::nearbyint(n * to - 0.5f));
     if (b == a) b = a + 1;
     b = std::clamp(b, 0, m.steps - 1);
     const float g = kMistSize * 0.5f + (n * from - static_cast<float>(a)) * (m.ground[b] - m.ground[a]) +
