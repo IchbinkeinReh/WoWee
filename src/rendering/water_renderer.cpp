@@ -2491,6 +2491,36 @@ void WaterRenderer::uploadFrameUBO() {
                 &frameUBO_, sizeof(frameUBO_));
 }
 
+// The painted rooms' water near the camera, as boxes, and the lamps that
+// reach it. Out to where the traced lights are gathered at the most.
+void WaterRenderer::setRoomLamps(const std::vector<rt_lights::PointLight>& lights, const glm::vec3& eye, float wrap,
+                                 bool realistic) {
+    constexpr float kNear = 400.0f;
+    static thread_local std::vector<rt_room_water::Box> boxes;
+    boxes.clear();
+    for (const auto& surface : surfaces) {
+        if (surface.wmoId == 0 || !surface.wmoInterior || !surface.wmoPainted) continue;
+        const glm::vec3 a = surface.origin;
+        const glm::vec3 b = surface.origin + surface.stepX * static_cast<float>(surface.width);
+        const glm::vec3 c = surface.origin + surface.stepY * static_cast<float>(surface.height);
+        const glm::vec3 d = b + (c - a);
+        rt_room_water::Box box;
+        box.lo = glm::min(glm::min(a, b), glm::min(c, d));
+        box.hi = glm::max(glm::max(a, b), glm::max(c, d));
+        box.lo.z = std::min(box.lo.z, surface.minHeight);
+        box.hi.z = std::max(box.hi.z, surface.maxHeight);
+        if (rt_room_water::distanceTo(box, eye) > kNear) continue;
+        boxes.push_back(box);
+    }
+    const rt_room_water::Chosen chosen = rt_room_water::choose(lights, boxes, realistic);
+    frameUBO_.roomLampInfo = glm::vec4(static_cast<float>(chosen.count), wrap, realistic ? 1.0f : 0.0f, 0.0f);
+    for (int i = 0; i < chosen.count; ++i) {
+        const rt_room_water::Lamp& l = chosen.lamps[static_cast<size_t>(i)];
+        frameUBO_.roomLampAt[i] = glm::vec4(l.position, l.end);
+        frameUBO_.roomLampColour[i] = glm::vec4(l.color, l.start);
+    }
+}
+
 // Disturbance trail. Points are dropped along the path rather than parented to
 // the character, so the froth stays where the water was churned and the
 // character runs out of it - froth pinned under the feet reads as a decal.

@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "rendering/rt_point_lights.hpp"
+#include "rendering/rt_room_water.hpp"
 #include "rendering/swim_wave.hpp"
 #include "rendering/water_unit_share.hpp"
 #include "audio/zone_ambience.hpp"
@@ -176,6 +177,14 @@ struct WaterFrameUBOData {
     glm::vec4 pwSpecWaves[2 * 2 * wave_spectrum::kWaveCount]{};  // k, omega, amplitude, shortness
     // Each wave's (k a)^2 / 2, four to a vec4 (water_frame.glsli's pwSpecVariance).
     glm::vec4 pwSpecVariance[2 * 2 * wave_spectrum::kWaveCount / 4]{};
+    // The lamps a painted room's water takes its shade from
+    // (rt_room_water::choose; water.frag's rtwRoomShade): x how many, y the
+    // lamps' wrap, z 1 for the realistic falloff; each lamp where it shines
+    // from with its end, and its colour (faded at the edge of the choice)
+    // with its start.
+    glm::vec4 roomLampInfo{0.0f};
+    glm::vec4 roomLampAt[rt_room_water::kLamps]{};
+    glm::vec4 roomLampColour[rt_room_water::kLamps]{};
 };
 static_assert(sizeof(WaterFrameUBOData) <= 16384, "the water's uniform block must fit 16 KB");
 
@@ -329,6 +338,10 @@ public:
     [[nodiscard]] bool rtWaterPending() const { return !rtBuilds_.empty(); }
     /// The lamps the traced water takes this frame, nearest first.
     void setWaterLamps(const std::vector<rt_lights::PointLight>& lights, const glm::vec3& from);
+    /// The lamps that reach a painted room's water near `eye` this frame,
+    /// with the trace's wrap and falloff (rt_room_water::choose).
+    void setRoomLamps(const std::vector<rt_lights::PointLight>& lights, const glm::vec3& eye, float wrap,
+                      bool realistic);
     /// The swimmer's rings this frame (swim_wave.hpp).
     /// Grouped by owner for the shader (water_share::groupByOwner).
     void setSwimWaves(const std::vector<swim_wave::Wave>& waves);

@@ -51,11 +51,6 @@ layout(set = 0, binding = 0) uniform PerFrame {
 layout(set = 0, binding = 1) uniform sampler2DShadow uShadowMap;
 layout(set = 0, binding = 2) uniform sampler3D uFogVolume;
 layout(set = 0, binding = 4) uniform sampler2D uRtGiProbes;
-// This frame's traced result, as rt_lighting.glsli reads it: r sun, g AO, b
-// the point lights' share, a distance; and the point lights unshadowed, a
-// the building's own lamps' part (rtwRoomShade).
-layout(set = 0, binding = 3) uniform sampler2D uRtLight;
-layout(set = 0, binding = 5) uniform sampler2D uRtPointLight;
 #include "shadow_csm.glsli"
 
 layout(push_constant) uniform Push {
@@ -350,43 +345,45 @@ vec3 rtwAmbientAt(vec3 p, vec3 n) { return ambientColor.rgb * rtwGiRatio(p, n); 
 
 #include "rt_gbuffer.glsli"
 
-// What the tracing makes of a room's painted light at p's place on screen:
-// the factor the apply pass scales a building's baked colour by there
-// (rt_apply.glsli) - the baked light's strength, and the darker of the
-// lamps' shadows (rtBakedShade) and the room's own light (rtInteriorShade:
-// its lamps' traced light, down to the base where none reaches), held to
-// the floor of the traced darkening (Minimum brightness). Read from the
-// texels behind p, the bed or the shore the water lies on, as
-// rt_lighting.glsli's rtLightBehind does: the surface itself is not traced.
-// 1 where nothing is traced there, or with the split's untraced side.
+#include "rt_lamp_light.glsli"
+
+// What the tracing makes of a room's painted light at the water's surface
+// point p: the factor the apply pass scales a building's baked colour by
+// (rt_apply.glsli) - the baked light's strength and the room's own light
+// (rtInteriorShade: its lamps' light, down to the base where none reaches),
+// held to the floor of the traced darkening (Minimum brightness) - for a
+// floor facing up at p. The lamps are the ones that reach the room's water
+// (rt_room_water::choose), each as the trace lights a floor with it
+// (rt_trace.comp's point lights: its falloff, realistic or not, its wrap,
+// and the fade of a light level with or under the floor), so the water at
+// the shore takes the shade of the rock beside it. No lamp's shadow on the
+// open surface. Read off the bed behind the water instead, the shade was
+// the deep bed's, which the lamps do not reach: Booty Bay's lamplit cave
+// drew its water at half its brightness. 1 where nothing is traced, or with
+// the split's untraced side.
 float rtwRoomShade(vec3 p) {
     if (rtParams.x < 0.5 || (rtParams.w > 0.0 && gl_FragCoord.x * rtParams.z >= rtParams.w)) return 1.0;
     float tuned = rtTune.w > 0.5 ? 1.0 : 0.0;
-    float bakedLight = mix(1.0, lightTune.x, tuned);
-    vec4 clip = projection * (view * vec4(p, 1.0));
-    if (clip.w <= 0.0) return bakedLight;
-    vec2 uv = clamp(clip.xy / clip.w * 0.5 + 0.5, vec2(0.0), vec2(1.0));
-    ivec2 size = textureSize(uRtLight, 0);
-    ivec2 center = ivec2(uv * vec2(size));
-    float pointShadow = mix(1.0, lightTune.z, tuned);
+    float wrap = roomLampInfo.y;
+    bool realistic = roomLampInfo.z > 0.5;
+    int count = clamp(int(roomLampInfo.x + 0.5), 0, MAX_ROOM_LAMPS);
     vec3 point = vec3(0.0);
-    float bakedDark = 0.0;
-    float wsum = 0.0;
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            ivec2 q = clamp(center + ivec2(x, y), ivec2(0), size - 1);
-            vec4 l = texelFetch(uRtLight, q, 0);
-            if (l.a <= 0.0) continue;
-            vec4 lamp = texelFetch(uRtPointLight, q, 0);
-            point += lamp.rgb * max(mix(1.0, l.b, pointShadow), 0.0);
-            bakedDark += rtBakedDarkness(lamp.a, clamp(l.b, 0.0, 1.0));
-            wsum += 1.0;
-        }
+    for (int i = 0; i < count; ++i) {
+        vec3 toLight = roomLampAt[i].xyz - p;
+        float d = length(toLight);
+        float end = roomLampAt[i].w;
+        if (d >= end) continue;
+        float rise = d > 1e-4 ? toLight.z / d : 1.0;
+        // rt_trace's RT_FLOOR_FACE_FADE_LOW and _HIGH.
+        float faceFade = d > 1e-4 ? smoothstep(-0.02, 0.10, rise) : 1.0;
+        float ndl = d > 1e-4 ? (rise + wrap) / (1.0 + wrap) : 1.0;
+        if (faceFade <= 0.0 || ndl <= 0.0) continue;
+        float start = roomLampColour[i].a;
+        float falloff = realistic ? rtLightFalloffRealistic(d, start, end) : rtLightFalloff(d, start, end);
+        point += roomLampColour[i].rgb * (falloff * ndl * faceFade);
     }
-    if (wsum <= 0.0) return bakedLight;
-    float bakedShade = 1.0 - mix(0.6, rtTune.z, tuned) * bakedDark / wsum;
-    float room = rtInteriorShade(point / wsum, 1.0, mix(1.0, rtTune2.y, tuned), mix(1.0, rtTune2.z, tuned));
-    return bakedLight * max(min(bakedShade, room), rtSunRay.w);
+    float room = rtInteriorShade(point, 1.0, mix(1.0, rtTune2.y, tuned), mix(1.0, rtTune2.z, tuned));
+    return mix(1.0, lightTune.x, tuned) * max(room, rtSunRay.w);
 }
 
 #include "rt_sampling.glsli"

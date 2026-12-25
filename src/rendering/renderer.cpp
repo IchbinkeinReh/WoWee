@@ -8148,7 +8148,10 @@ void Renderer::recordRtLighting() {
             volumetricLampsFromRt() = lightScratch;
             volumetricLampsFromRtValid() = true;
         }
-        if (waterRenderer) waterRenderer->setWaterLamps(lightScratch, in.cameraPos);
+        if (waterRenderer) {
+            waterRenderer->setWaterLamps(lightScratch, in.cameraPos);
+            waterRenderer->setRoomLamps(lightScratch, in.cameraPos, in.lampWrap, in.realisticFalloff);
+        }
         if (characterRenderer) {
             characterRenderer->setRtSeeThroughLights(
                 lightScratch, in.cameraPos, in.lampWrap, in.realisticFalloff,

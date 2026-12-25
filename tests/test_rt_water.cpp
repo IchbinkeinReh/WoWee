@@ -1,6 +1,7 @@
 // The ray traced water's optics (rt_water.hpp, water_rt.glsli).
 #include <catch_amalgamated.hpp>
 #include "rendering/rt_water.hpp"
+#include "rendering/rt_room_water.hpp"
 #include "test_support.hpp"
 
 #include <cmath>
@@ -522,17 +523,35 @@ TEST_CASE("RT water: a painted room's water takes the room's traced shade, nothi
     const std::string branch = frag.substr(interior, end - interior);
     CHECK(branch.find("bodyAmbient") == std::string::npos);
     CHECK(branch.find("rtwGiRatio") == std::string::npos);
-    // The factor as the apply pass has it for a baked colour: the baked
-    // light's strength, the darker of the lamps' shadows and the room's own
-    // light, held to the floor.
+    // The factor as the apply pass has it for a baked colour - the baked
+    // light's strength and the room's own light, held to the floor - at the
+    // surface itself, from the lamps that reach the room's water, each as
+    // the trace lights a floor facing up with it. Not the bed's behind it.
     const size_t fn = frag.find("float rtwRoomShade(vec3 p) {");
     REQUIRE(fn != std::string::npos);
-    CHECK(frag.find("bakedDark += rtBakedDarkness(lamp.a, clamp(l.b, 0.0, 1.0));", fn) != std::string::npos);
-    CHECK(frag.find("rtInteriorShade(point / wsum, 1.0, mix(1.0, rtTune2.y, tuned), mix(1.0, rtTune2.z, tuned))", fn) !=
+    const size_t fnEnd = frag.find("\n}\n", fn);
+    const std::string room = frag.substr(fn, fnEnd - fn);
+    CHECK(room.find("int count = clamp(int(roomLampInfo.x + 0.5), 0, MAX_ROOM_LAMPS);") != std::string::npos);
+    CHECK(room.find("float faceFade = d > 1e-4 ? smoothstep(-0.02, 0.10, rise) : 1.0;") != std::string::npos);
+    CHECK(room.find("float ndl = d > 1e-4 ? (rise + wrap) / (1.0 + wrap) : 1.0;") != std::string::npos);
+    CHECK(room.find("realistic ? rtLightFalloffRealistic(d, start, end) : rtLightFalloff(d, start, end)") !=
           std::string::npos);
-    CHECK(frag.find("return bakedLight * max(min(bakedShade, room), rtSunRay.w);", fn) != std::string::npos);
-    CHECK(frag.find("layout(set = 0, binding = 3) uniform sampler2D uRtLight;") != std::string::npos);
-    CHECK(frag.find("layout(set = 0, binding = 5) uniform sampler2D uRtPointLight;") != std::string::npos);
+    CHECK(room.find("rtInteriorShade(point, 1.0, mix(1.0, rtTune2.y, tuned), mix(1.0, rtTune2.z, tuned))") !=
+          std::string::npos);
+    CHECK(room.find("return mix(1.0, lightTune.x, tuned) * max(room, rtSunRay.w);") != std::string::npos);
+    CHECK(room.find("texelFetch") == std::string::npos);
+    CHECK(frag.find("uRtLight") == std::string::npos);
+    // The trace's own constants for a floor and its lamps' wrap and falloff.
+    const std::string trace = wowee::test::slurp("assets/shaders/rt_trace.comp.glsl");
+    CHECK(trace.find("const float RT_FLOOR_FACE_FADE_LOW = -0.02;") != std::string::npos);
+    CHECK(trace.find("const float RT_FLOOR_FACE_FADE_HIGH = 0.10;") != std::string::npos);
+    CHECK(trace.find("float ndl = d > 1e-4 ? (dot(nl, toLight / d) + pass.tune3.w) / (1.0 + pass.tune3.w) : 1.0;") !=
+          std::string::npos);
+    CHECK(trace.find("float falloff = pass.tune5.z > 0.5 ? rtLightFalloffRealistic(d, light.colorStart.w, end)") !=
+          std::string::npos);
+    const std::string rr = wowee::test::slurp("src/rendering/renderer.cpp");
+    CHECK(rr.find("waterRenderer->setRoomLamps(lightScratch, in.cameraPos, in.lampWrap, in.realisticFalloff);") !=
+          std::string::npos);
     // The apply pass's own terms, which the water's must follow.
     const std::string apply = wowee::test::slurp("assets/shaders/rt_apply.glsli");
     CHECK(apply.find("min(r.bakedShade, r.interiorShade)") != std::string::npos);
@@ -544,4 +563,45 @@ TEST_CASE("RT water: a painted room's water takes the room's traced shade, nothi
     CHECK(cpp.find("glm::vec4(rtFrame_.sunDir, rtFrame_.minBrightness)") != std::string::npos);
     const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
     CHECK(r.find("wf.minBrightness = rtMinBrightnessFactor(rtMinBrightnessPercent_);") != std::string::npos);
+}
+
+TEST_CASE("RT water: a painted room's water takes the lamps that reach it, faded at the edge of the choice",
+          "[rt][water]") {
+    namespace rw = wowee::rendering::rt_room_water;
+    namespace rl = wowee::rendering::rt_lights;
+    const std::vector<rw::Box> water{{glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(20.0f, 20.0f, 0.5f)}};
+    const auto lamp = [](glm::vec3 at, float strength) {
+        rl::PointLight l;
+        l.position = at;
+        l.color = glm::vec3(strength);
+        l.attenuationStart = 2.0f;
+        l.attenuationEnd = 12.0f;
+        return l;
+    };
+    // One far off reaches nothing; one over the far shore is chosen
+    // however far the camera is from it.
+    std::vector<rl::PointLight> lights{lamp({60.0f, 60.0f, 3.0f}, 1.0f), lamp({19.0f, 19.0f, 3.0f}, 1.0f)};
+    rw::Chosen c = rw::choose(lights, water, false);
+    REQUIRE(c.count == 1);
+    CHECK(c.lamps[0].position == glm::vec3(19.0f, 19.0f, 3.0f));
+    CHECK(c.lamps[0].color == glm::vec3(1.0f));
+    // A glow shines from a yard over its centre, as the trace aims it.
+    rl::PointLight glow = lamp({5.0f, 5.0f, 1.0f}, 1.0f);
+    glow.source = rl::Source::Emissive;
+    c = rw::choose({glow}, water, false);
+    REQUIRE(c.count == 1);
+    CHECK(c.lamps[0].position.z == Catch::Approx(2.0f));
+    // More than fit: the strongest, and the weakest of them fading to
+    // nothing as it comes down to the first left out - no step.
+    std::vector<rl::PointLight> many;
+    for (int i = 0; i < rw::kLamps + 1; ++i) many.push_back(lamp({10.0f, 10.0f, 3.0f}, 1.0f + 0.1f * i));
+    c = rw::choose(many, water, false);
+    REQUIRE(c.count == rw::kLamps);
+    CHECK(c.lamps[0].color.r == Catch::Approx(1.0f + 0.1f * rw::kLamps));
+    // The weakest chosen, 1.1 where the one left out gives 1.0: a tenth of it.
+    CHECK(c.lamps[rw::kLamps - 1].color.r == Catch::Approx(1.1f * 0.1f).margin(1e-4));
+    CHECK(rw::fadeAtEdge(1.0f, 1.0f) == 0.0f);
+    CHECK(rw::fadeAtEdge(2.0f, 1.0f) == 1.0f);
+    CHECK(rw::fadeAtEdge(1.5f, 1.0f) == Catch::Approx(0.5f));
+    CHECK(rw::fadeAtEdge(0.3f, 0.0f) == 1.0f);
 }

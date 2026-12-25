@@ -16,6 +16,7 @@ const int MAX_WAKE_POINTS = 512;
 const int MAX_SWIM_WAVES = 256;
 const int MAX_WATER_GROUPS = 64;
 const int MAX_WATER_LAMPS = 8;
+const int MAX_ROOM_LAMPS = 16;  // rt_room_water::kLamps
 
 layout(set = 2, binding = 3) uniform WaterFrameData {
     vec4 wakeBounds;                  // x = trail groups, y = ring groups, z = interactive water, w = trail points
@@ -52,6 +53,14 @@ layout(set = 2, binding = 3) uniform WaterFrameData {
     vec4 pwSpecKey[4];
     vec4 pwSpecWaves[48];
     vec4 pwSpecVariance[12];
+    // The lamps a painted room's water takes its shade from
+    // (rt_room_water::choose, water.frag's rtwRoomShade): x how many, y the
+    // lamps' wrap, z 1 for the realistic falloff; each where it shines from
+    // with its end, and its colour, faded at the edge of the choice, with
+    // its start.
+    vec4 roomLampInfo;
+    vec4 roomLampAt[MAX_ROOM_LAMPS];
+    vec4 roomLampColour[MAX_ROOM_LAMPS];
 };
 
 #endif
