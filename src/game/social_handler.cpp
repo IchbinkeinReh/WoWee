@@ -7823,6 +7823,7 @@ void SocialHandler::handleSetFactionStanding(network::Packet& packet) {
     // change re-judges the reactions once at the end.
     bool listedOne = false;
     bool reactions = false;
+    bool rankMoved = false;
     for (uint32_t i = 0; i < count && packet.hasRemaining(8); ++i) {
         // The packet carries Faction.dbc ReputationListID, not the faction ID.
         uint32_t repListId = packet.readUInt32();
@@ -7938,7 +7939,10 @@ void SocialHandler::handleSetFactionStanding(network::Packet& packet) {
             if (!listedOne) standingChanged(newRank);
             rose = rose || newRank > oldRank;
         }
-        if (newRank != oldRank) reactions = true;
+        if (newRank != oldRank) {
+            reactions = true;
+            rankMoved = true;
+        }
         if (flagsAt && *flagsAt != flags) {
             if ((*flagsAt ^ flags) & GameHandler::FACTION_FLAG_AT_WAR) reactions = true;
             *flagsAt = flags;
@@ -7948,6 +7952,10 @@ void SocialHandler::handleSetFactionStanding(network::Packet& packet) {
     // "HARDCODED Reputation" on the player for a rank risen, where the server
     // says so; reputation's tutorial, past level 9. (reactionsChanged tells
     // nothing without the player's object either.)
+    // Any rank moved, of any faction, hidden ones too: the quest log is
+    // looked at again (QUEST_LOG_UPDATE through the queue), as quests
+    // offered or taken can hang on a rank.
+    if (rankMoved) owner_.fireAddonEvent("QUEST_LOG_UPDATE", {});
     if (reactions) reactionsChanged(owner_);
     if (owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) {
         if (rose && showVisual) owner_.playUnitEffect(owner_.getPlayerGuid(), GameHandler::UnitEffect::Reputation);

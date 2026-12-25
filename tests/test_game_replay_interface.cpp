@@ -1610,16 +1610,18 @@ TEST_CASE("a faction put away is in the inactive group", "[replay][interface][re
                 "if n == 'Shattrath City' then return rep end end end)()"));
 }
 
-// UPDATE_FACTION once per packet; a new rank re-judges the reactions.
+// UPDATE_FACTION once per packet; a new rank re-judges the reactions and has
+// the quest log looked at again (QUEST_LOG_UPDATE).
 TEST_CASE("a reputation rank change re-judges reactions, UPDATE_FACTION once a packet",
           "[replay][interface][reputation]") {
     Session s;
     s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
     Reputation ui(s);
     s.setConnected(true);
-    ui.run("upd, fac = 0, 0 local f = CreateFrame('Frame') f:RegisterEvent('UPDATE_FACTION') "
-           "f:RegisterEvent('UNIT_FACTION') f:SetScript('OnEvent', function(_, e, u) "
-           "if e == 'UPDATE_FACTION' then upd = upd + 1 elseif u == 'player' then fac = fac + 1 end end)");
+    ui.run("upd, fac, qlog = 0, 0, 0 local f = CreateFrame('Frame') f:RegisterEvent('UPDATE_FACTION') "
+           "f:RegisterEvent('UNIT_FACTION') f:RegisterEvent('QUEST_LOG_UPDATE') f:SetScript('OnEvent', function(_, e, u) "
+           "if e == 'UPDATE_FACTION' then upd = upd + 1 elseif e == 'QUEST_LOG_UPDATE' then qlog = qlog + 1 "
+           "elseif u == 'player' then fac = fac + 1 end end)");
     const auto standing = [&](std::vector<std::pair<uint32_t, int32_t>> rows) {
         wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_SET_FACTION_STANDING));
         p.writeFloat(0.0f);
@@ -1635,11 +1637,11 @@ TEST_CASE("a reputation rank change re-judges reactions, UPDATE_FACTION once a p
     const size_t before = asked();
     // Thrallmar Neutral -> Friendly, the Aldor unchanged: one event, one re-judging.
     standing({{2, 3100}, {1, 100}});
-    CHECK(ui.is("upd == 1 and fac == 1"));
+    CHECK(ui.is("upd == 1 and fac == 1 and qlog == 1"));
     CHECK(asked() == before + 1);
-    // More within the rank: told, nothing re-judged.
+    // More within the rank: told, nothing re-judged, the quest log left alone.
     standing({{2, 3200}});
-    CHECK(ui.is("upd == 2 and fac == 1"));
+    CHECK(ui.is("upd == 2 and fac == 1 and qlog == 1"));
     CHECK(asked() == before + 1);
     // An empty packet still says UPDATE_FACTION.
     standing({});
