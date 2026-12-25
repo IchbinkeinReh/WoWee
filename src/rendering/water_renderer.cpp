@@ -2017,10 +2017,16 @@ void WaterRenderer::fillWaveSpectra() {
         // and vertex (water_waves.glsli's pwWaveAt, pwVarianceAt): its
         // shortness and its share of the slope variance before the patches.
         if (!p || p->wind <= 0.0f) continue;
-        const auto sp =
-            wave_spectrum::sampleBlend(p->wind, p->freq, p->speed, p->amp, p->windUpperShare, p->windUpper, p->windRung);
-        const std::size_t base = static_cast<std::size_t>(slot) * 2 * wave_spectrum::kWaveCount;
-        for (std::size_t i = 0; i < 2 * wave_spectrum::kWaveCount; ++i) {
+        // With the calm band's side waves, for the normal only: the
+        // vertex stages and the C++ twin ride the waves the grid carries,
+        // which the split leaves alone.
+        const auto sp = wave_surface::variety::splitCalmBand(
+            wave_spectrum::sampleBlend(p->wind, p->freq, p->speed, p->amp, p->windUpperShare, p->windUpper,
+                                       p->windRung),
+            p->normalMinWavelength, wave_surface::variety::fromDetail(p->detail));
+        constexpr std::size_t stride = WaterFrameUBOData::kSpecStride;
+        const std::size_t base = static_cast<std::size_t>(slot) * stride;
+        for (std::size_t i = 0; i < stride; ++i) {
             const auto& w = sp.waves[i];
             const std::size_t n = base + i;
             if (i >= sp.count) {
@@ -2028,7 +2034,13 @@ void WaterRenderer::fillWaveSpectra() {
                 frameUBO_.pwSpecVariance[n / 4][n % 4] = 0.0f;
                 continue;
             }
-            frameUBO_.pwSpecWaves[n] = glm::vec4(w.k, w.omega, w.amplitude, wave_surface::variety::shortness(w.k));
+            // A side wave carries its parent and turn as 2 x (1 + 2 parent +
+            // which side) over its shortness (water_waves.glsli's pwWaveAt).
+            float shortness = wave_surface::variety::shortness(w.k);
+            if (w.parent >= 0) {
+                shortness += 2.0f * static_cast<float>(1 + 2 * w.parent + (w.turn > 0.0f ? 1 : 0));
+            }
+            frameUBO_.pwSpecWaves[n] = glm::vec4(w.k, w.omega, w.amplitude, shortness);
             frameUBO_.pwSpecVariance[n / 4][n % 4] = 0.5f * w.k * w.amplitude * w.k * w.amplitude;
         }
         // The key is what the shader is pushed (push.waveFreq, pad2, waveAmp,

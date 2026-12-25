@@ -174,9 +174,12 @@ struct WaterFrameUBOData {
     // The physics waves' spectrum for the lakes' fetch and the sea's
     // (water_frame.glsli's pwSpecKey, pwSpecWaves; fillWaveSpectra).
     glm::vec4 pwSpecKey[4]{};
-    glm::vec4 pwSpecWaves[2 * 2 * wave_spectrum::kWaveCount]{};  // k, omega, amplitude, shortness
+    // Each slot's waves, its two rungs' and the calm band's side waves
+    // (wave_surface::variety::splitCalmBand), kSpecStride apart.
+    static constexpr std::size_t kSpecStride = 2 * wave_spectrum::kWaveCount + wave_spectrum::kSideWaves;
+    glm::vec4 pwSpecWaves[2 * kSpecStride]{};  // k, omega, amplitude, shortness (+ 2 x a side wave's code)
     // Each wave's (k a)^2 / 2, four to a vec4 (water_frame.glsli's pwSpecVariance).
-    glm::vec4 pwSpecVariance[2 * 2 * wave_spectrum::kWaveCount / 4]{};
+    glm::vec4 pwSpecVariance[(2 * kSpecStride + 3) / 4]{};
     // The lamps a painted room's water takes its shade from
     // (rt_room_water::choose; water.frag's rtwRoomShade): x how many, y the
     // lamps' wrap, z 1 for the realistic falloff; each lamp where it shines

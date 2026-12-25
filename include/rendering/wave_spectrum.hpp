@@ -84,6 +84,11 @@ struct Wave {
     float amplitude = 0.0f; ///< yd
     float steepness = 0.0f; ///< Gerstner Q
     float phase = 0.0f;   ///< fixed offset, rad
+    /// A side wave of the calm band's split (wave_surface::variety::
+    /// splitCalmBand): the wave whose heading it takes, -1 for its own, and
+    /// how far it turns from it, rad.
+    int parent = -1;
+    float turn = 0.0f;
 };
 
 /// The waves for a wind (m/s), a fetch (yd) and the wind's direction (rad,
@@ -130,8 +135,10 @@ inline std::array<Wave, kWaveCount> sample(float windMps, float fetch, float win
 /// the wind crosses it; and all take one steepness, kept so
 /// that sum(Q k a) is kTotalSteepness at most. Without an upper share, the
 /// lower rung's waves alone, as sample() gives them.
+/// The side waves the calm band's split adds after a spectrum's own.
+inline constexpr std::size_t kSideWaves = 2;
 struct Spectrum {
-    std::array<Wave, 2 * kWaveCount> waves{};
+    std::array<Wave, 2 * kWaveCount + kSideWaves> waves{};
     std::size_t count = 0;
 };
 inline Spectrum sampleBlend(float windMps, float fetch, float windDir, float amplitudeScale, float upperShare,

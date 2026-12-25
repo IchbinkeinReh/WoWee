@@ -47,12 +47,13 @@ layout(set = 2, binding = 3) uniform WaterFrameData {
     // pwSample, two dozen pow and exp each). Slot s's key: pwSpecKey[2 s] =
     // (fetch, lower wind, amplitude scale, upper rung's share), pwSpecKey[2 s + 1]
     // = (upper wind, wave count, steepness Q, 1 when filled); its waves
-    // pwSpecWaves[24 s + i] = (k, omega, amplitude, shortness: pwShortness),
+    // pwSpecWaves[26 s + i] = (k, omega, amplitude, shortness: pwShortness;
+    // a calm band's side wave adds its code, water_waves.glsli's pwWaveAt),
     // and its share of the slope variance before the patches, (k a)^2 / 2
-    // (pwWaves' hiddenSlope2), component (24 s + i) of pwSpecVariance.
+    // (pwWaves' hiddenSlope2), component (26 s + i) of pwSpecVariance.
     vec4 pwSpecKey[4];
-    vec4 pwSpecWaves[48];
-    vec4 pwSpecVariance[12];
+    vec4 pwSpecWaves[52];
+    vec4 pwSpecVariance[13];
     // The lamps a painted room's water takes its shade from
     // (rt_room_water::choose, water.frag's rtwRoomShade): x how many, y the
     // lamps' wrap, z 1 for the realistic falloff; each where it shines from

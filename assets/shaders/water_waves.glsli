@@ -76,6 +76,9 @@ const float PW_G = 9.80665 * 1.0936133;
 const int PW_COUNT = 12;
 // Two rungs' waves at most (pwWindBlend).
 const int PW_MAX = 2 * PW_COUNT;
+// A slot's entries in the frame's block: both rungs and the calm band's two
+// side waves (pwWaveAt).
+const int PW_STRIDE = PW_MAX + 2;
 
 // The physics waves between two rungs of the ladder of winds
 // (wave_spectrum::windRungs, sampleBlend): x the upper rung's share, y its
@@ -196,13 +199,22 @@ PWSpectrum pwSample(float ampScale, float fetch, float windMps) {
 const float PW_VARIETY_CALM = 0.85;
 const float PW_VARIETY_STORM = 0.35;
 // The patches' size and drift (yards, yards a second), and the crests'
-// bending: how far, in radians of phase, over what distance.
+// bending: how far, in radians of phase (over PW_SHIFT_SCALE's distance).
 const float PW_PATCH_SCALE = 1.0 / 26.0;
 const float PW_PATCH_DRIFT = 0.8;
-const float PW_BEND_SCALE = 1.0 / 11.0;
 const float PW_BEND = 2.2;
 // How much wider the short waves' headings spread than the long ones'.
 const float PW_SHORT_SPREAD = 1.6;
+// The crests' wander as a shift along the wave, yards - a phase of k times
+// it, so a short wave's crests wander by whole wavelengths where the bend
+// above moved them by a fraction: in calm weather the normal keeps only a
+// few waves near a yard long, and with the bend alone (then over 11 yards)
+// their crests ran straight for many wavelengths, the sun's glitter on a
+// calm lake a lattice of bars. The bend and the shift share one
+// noise, so the wander costs the pass no more than the bend did. At the
+// calm's variety; less in a storm.
+const float PW_SHIFT = 1.4;
+const float PW_SHIFT_SCALE = 1.0 / 4.5;
 float pwVariety = 0.0;
 float pwVarietyFromDetail(float detailShare) {
     // detailShare is 1 - 0.75 calm (wave_spectrum::weatherWaves).
@@ -232,18 +244,21 @@ float pwNoise(vec2 p) {
 
 // The three fields at `pos`, one per group of waves (wave i takes group
 // i % 3): x the crests' bend (phase, radians), y the patches' height
-// (1 - v to 1 + v, about 1 on average).
+// (1 - v to 1 + v, about 1 on average), z the crests' shift (yards; the
+// phase is k times it).
 struct PWVarietyField {
-    vec2 g[3];
+    vec3 g[3];
 };
 PWVarietyField pwVarietyAt(vec2 pos, float time, float windDir) {
     PWVarietyField f;
     vec2 wind = vec2(cos(windDir), sin(windDir));
     for (int j = 0; j < 3; ++j) {
         vec2 o = vec2(float(j) * 37.17, float(j) * 59.83);
-        float bend = (pwNoise(pos * PW_BEND_SCALE + o) - 0.5) * 2.0 * PW_BEND;
+        float wander = (pwNoise(pos * PW_SHIFT_SCALE + o) - 0.5) * 2.0;
+        float bend = wander * PW_BEND;
         float patchy = smoothstep(0.2, 0.8, pwNoise((pos - wind * (time * PW_PATCH_DRIFT)) * PW_PATCH_SCALE + o * 1.7));
-        f.g[j] = vec2(bend, 1.0 - pwVariety + 2.0 * pwVariety * patchy);
+        float shift = wander * PW_SHIFT * (pwVariety / PW_VARIETY_CALM);
+        f.g[j] = vec3(bend, 1.0 - pwVariety + 2.0 * pwVariety * patchy, shift);
     }
     return f;
 }
@@ -259,11 +274,33 @@ vec2 pwDirection(int i, float windDir, float shortness) {
     return vec2(cos(angle), sin(angle));
 }
 
+// The calm band's side waves (wave_surface::variety::splitCalmBand):
+// in calm weather the strongest wave the normal keeps shares its slope with
+// two waves the CPU adds after the spectrum's own, at uneven turns from its
+// heading. Each is an ordinary entry of pwSpecWaves whose w carries, over
+// its shortness, 2 x (1 + 2 parent + side); pwWaveAt reads it apart into
+// these, for pwDirectionAt to take the parent's heading turned.
+const float PW_SIDE_TURN_0 = -0.43;
+const float PW_SIDE_TURN_1 = 0.61;
+int pwWaveIndex = -1;
+int pwWaveHeading = 0;
+float pwWaveTurn = 0.0;
+
 // Wave i of a spectrum (pwSample): its wavenumber, angular frequency,
 // amplitude and shortness (pwShortness).
 vec4 pwWaveAt(PWSpectrum sp, int i) {
 #ifdef WATER_FRAME_GLSLI
-    return pwSpecWaves[sp.slot * PW_MAX + i];
+    vec4 wave = pwSpecWaves[sp.slot * PW_STRIDE + i];
+    pwWaveIndex = i;
+    pwWaveHeading = i;
+    pwWaveTurn = 0.0;
+    if (wave.w >= 2.0) {
+        int code = int(wave.w * 0.5) - 1;
+        wave.w -= 2.0 * float(code + 1);
+        pwWaveHeading = code >> 1;
+        pwWaveTurn = (code & 1) == 1 ? PW_SIDE_TURN_1 : PW_SIDE_TURN_0;
+    }
+    return wave;
 #else
     return vec4(sp.ks[i], sp.ws[i], sp.amps[i], pwShortness(sp.ks[i]));
 #endif
@@ -273,14 +310,25 @@ vec4 pwWaveAt(PWSpectrum sp, int i) {
 // block: a cosine and a sine cost the stage less than the block's reads did
 // (0.3-0.9 ms of the water pass, Stonebull Lake and Ratchet's sea).
 vec2 pwDirectionAt(PWSpectrum sp, int i, float windDir, float shortness) {
-    return pwDirection(i, windDir, shortness);
+    if (pwWaveIndex != i || pwWaveTurn == 0.0) return pwDirection(i, windDir, shortness);
+    // A side wave (above): its parent's heading, turned.
+    vec2 d = pwDirection(pwWaveHeading, windDir, shortness);
+    float c = cos(pwWaveTurn);
+    float s = sin(pwWaveTurn);
+    return vec2(d.x * c - d.y * s, d.x * s + d.y * c);
+}
+
+// Its group of the variety's fields (pwVarietyAt): a side wave its parent's,
+// so it comes and goes and wanders with it.
+int pwGroup(int i) {
+    return (pwWaveIndex == i ? pwWaveHeading : i) % 3;
 }
 
 // Its share of the slope variance, (k a)^2 / 2, before the patches: the
 // frame's, worked out once on the CPU (pwSpecVariance, four to a vec4).
 float pwVarianceAt(PWSpectrum sp, int i, vec4 wave) {
 #ifdef WATER_FRAME_GLSLI
-    int n = sp.slot * PW_MAX + i;
+    int n = sp.slot * PW_STRIDE + i;
     return pwSpecVariance[n >> 2][n & 3];
 #else
     return 0.5 * wave.x * wave.z * wave.x * wave.z;
@@ -334,12 +382,12 @@ GerstnerResult pwWaves(PWSpectrum sp, vec2 pos, float time, float windDir, float
         float Q = sp.q;
         float bend = 0.0;
         if (pwVariety > 0.0 && shortness > 0.0) {
-            vec2 v = vf.g[i % 3];
+            vec3 v = vf.g[pwGroup(i)];
             patchA = mix(1.0, v.y, shortness);
             // Never steeper than the spectrum's own: the patches raise a
             // wave by up to 1 + pwVariety.
             Q /= 1.0 + pwVariety * shortness;
-            bend = v.x * shortness;
+            bend = (v.x + k * v.z) * shortness;
         }
         float A = wave.z * patchA;
         float slopeKeep = pwSlopeKeep(k);
@@ -740,6 +788,8 @@ vec2 swPhysicalSwash(PWSpectrum sp, vec2 pos, float time, float windDir, vec4 be
     SwashSum sum = swSwashBegin();
     for (int i = 0; i < sp.count; i++) {
         vec4 wave = pwWaveAt(sp, i);
+        // The calm band's side waves are the normal's, short of any swash.
+        if (pwWaveTurn != 0.0) continue;
         float angle = windDir + (fract(float(i % PW_COUNT) * 0.6180340) - 0.5) * 3.14159265 * 0.8;
         float toward = smoothstep(-0.2, 0.4, dot(vec2(cos(angle), sin(angle)), toShore));
         toward = max(SW_SWASH_LEE_SHARE, 0.5 + (toward - 0.5) * sloped);
@@ -803,7 +853,7 @@ GerstnerResult evaluatePhysicalWavesShore(vec2 pos, float time, float ampScale, 
     float kaRaw = 0.0;
     for (int i = 0; i < sp.count; i++) {
         vec4 wave = pwWaveAt(sp, i);
-        float patchA = pwVariety > 0.0 ? mix(1.0, vf.g[i % 3].y, wave.w) : 1.0;
+        float patchA = pwVariety > 0.0 ? mix(1.0, vf.g[pwGroup(i)].y, wave.w) : 1.0;
         float shoaled;
         vec3 here = swShoreHere(sp, i, wave, patchA, h, fade, bedSlope, sloped, toShore, windDir, shoaled);
         shoaledA2 += shoaled * shoaled;
@@ -832,7 +882,7 @@ GerstnerResult evaluatePhysicalWavesShore(vec2 pos, float time, float ampScale, 
         float shortness = wave.w;
         vec2 dir = pwDirectionAt(sp, i, windDir, shortness);
         float w = wave.y;
-        float patchA = pwVariety > 0.0 ? mix(1.0, vf.g[i % 3].y, shortness) : 1.0;
+        float patchA = pwVariety > 0.0 ? mix(1.0, vf.g[pwGroup(i)].y, shortness) : 1.0;
         float shoaled;
         vec3 here = swShoreHere(sp, i, wave, patchA, h, fade, bedSlope, sloped, toShore, windDir, shoaled);
         float A = here.x * limit;
@@ -841,7 +891,7 @@ GerstnerResult evaluatePhysicalWavesShore(vec2 pos, float time, float ampScale, 
         float offset = pwPhaseOffset(i);
         // The short waves' crests bent on deep water (pwVarietyAt); the
         // shore part's crests are the depth's contours and stay so.
-        float bend = pwVariety > 0.0 ? vf.g[i % 3].x * shortness : 0.0;
+        float bend = pwVariety > 0.0 ? (vf.g[pwGroup(i)].x + k * vf.g[pwGroup(i)].z) * shortness : 0.0;
         // The deep part, at its deep phase.
         float deepA = A * (1.0 - share);
         swAddWave(r, dir, k, deepA, Q, lean, k * dot(dir, pos) - w * time + offset + bend,

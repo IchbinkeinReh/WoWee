@@ -613,9 +613,14 @@ inline constexpr float kCalm = 0.85f;
 inline constexpr float kStorm = 0.35f;
 inline constexpr float kPatchScale = 1.0f / 26.0f;
 inline constexpr float kPatchDrift = 0.8f;
-inline constexpr float kBendScale = 1.0f / 11.0f;
 inline constexpr float kBend = 2.2f;
 inline constexpr float kShortSpread = 1.6f;
+inline constexpr float kShift = 1.4f;
+inline constexpr float kShiftScale = 1.0f / 4.5f;
+inline float smooth01(float e0, float e1, float x) {
+    const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
 inline float fromDetail(float detailShare) {
     const float calm = std::clamp((1.0f - detailShare) / 0.75f, 0.0f, 1.0f);
     return kStorm + (kCalm - kStorm) * calm;
@@ -637,32 +642,90 @@ inline float noise(const glm::vec2& p) {
     const float a = hash(i), b = hash(i + glm::vec2(1, 0)), c = hash(i + glm::vec2(0, 1)), d = hash(i + glm::vec2(1, 1));
     return glm::mix(glm::mix(a, b, f.x), glm::mix(c, d, f.x), f.y);
 }
-/// Group j's (0-2) bend (phase, radians) and patch height at `pos`.
-inline glm::vec2 field(int j, const glm::vec2& pos, float time, float windDir, float v) {
+/// Group j's (0-2) bend (phase, radians), patch height and crest shift
+/// (yards; the phase is k times it) at `pos`.
+inline glm::vec3 field(int j, const glm::vec2& pos, float time, float windDir, float v) {
     const glm::vec2 wind(std::cos(windDir), std::sin(windDir));
     const glm::vec2 o(static_cast<float>(j) * 37.17f, static_cast<float>(j) * 59.83f);
-    const float bend = (noise(pos * kBendScale + o) - 0.5f) * 2.0f * kBend;
+    const float wander = (noise(pos * kShiftScale + o) - 0.5f) * 2.0f;
+    const float bend = wander * kBend;
     float t = std::clamp((noise((pos - wind * (time * kPatchDrift)) * kPatchScale + o * 1.7f) - 0.2f) / 0.6f, 0.0f, 1.0f);
     t = t * t * (3.0f - 2.0f * t);
-    return {bend, 1.0f - v + 2.0f * v * t};
+    const float shift = wander * kShift * (v / kCalm);
+    return {bend, 1.0f - v + 2.0f * v * t, shift};
+}
+/// The calm band's split. In calm weather the normal keeps only the
+/// waves from `cutoff` yards (WeatherWaves::calmMinWavelength) on, faded in
+/// to twice that: a few near a yard long, the strongest of which held most
+/// of the slope left and drew the sun's glitter as one train of parallel
+/// bars, however its crests wandered. Its slope is shared out with two side
+/// waves at uneven turns and wavenumbers (kSide*), added after the
+/// spectrum's own as ordinary waves, so the shader's loop has two waves more
+/// and nothing else to work out per pixel. The share grows with the calm
+/// (`cutoff` over kCalmMinWavelength) and the variety `v`, and with how far
+/// the strongest wave stands out from the next: where two are near alike,
+/// none is split, so the split never jumps from one wave to another as the
+/// wind's rungs crossfade. Only waves the grid does not carry (shortness 1):
+/// what ships, swimmers and the camera ride is the same.
+inline constexpr float kSideTurn[2] = {-0.43f, 0.61f};
+inline constexpr float kSideK[2] = {0.93f, 1.08f};
+inline constexpr float kSideShare = 2.0f / 3.0f;
+inline wave_spectrum::Spectrum splitCalmBand(wave_spectrum::Spectrum sp, float cutoff, float v) {
+    if (cutoff <= 0.0f || v <= 0.0f || sp.count + wave_spectrum::kSideWaves > sp.waves.size()) return sp;
+    const float calm = std::min(cutoff / wave_spectrum::kCalmMinWavelength, 1.0f) * std::min(v / kCalm, 1.0f);
+    // The kept slope of each wave in the normal (water.frag's pwSlopeKeep).
+    int best = -1;
+    float first = 0.0f, second = 0.0f;
+    for (std::size_t i = 0; i < sp.count; ++i) {
+        const auto& w = sp.waves[i];
+        const float wavelength = 6.2831853f / std::max(w.k, 1e-4f);
+        const float kept = w.k * w.amplitude * std::clamp((wavelength - cutoff) / cutoff, 0.0f, 1.0f) * shortness(w.k);
+        if (kept > first) {
+            second = first;
+            first = kept;
+            best = static_cast<int>(i);
+        } else if (kept > second) {
+            second = kept;
+        }
+    }
+    if (best < 0) return sp;
+    const float share = kSideShare * calm * smooth01(1.0f, 1.4f, second > 0.0f ? first / second : 2.0f);
+    if (share <= 0.0f) return sp;
+    wave_spectrum::Wave& parent = sp.waves[static_cast<std::size_t>(best)];
+    for (std::size_t s = 0; s < wave_spectrum::kSideWaves; ++s) {
+        wave_spectrum::Wave w = parent;
+        w.k = parent.k * kSideK[s];
+        w.omega = parent.omega * std::sqrt(kSideK[s]);
+        w.amplitude = parent.amplitude * std::sqrt(share * 0.5f) * parent.k / w.k;
+        // Its fixed phase by its own place, as the shader's pwPhaseOffset.
+        w.phase = parent.phase + (static_cast<float>(sp.count + s) - static_cast<float>(best)) * 2.399963f;
+        w.parent = best;
+        w.turn = kSideTurn[s];
+        sp.waves[sp.count + s] = w;
+    }
+    parent.amplitude *= std::sqrt(1.0f - share);
+    sp.count += wave_spectrum::kSideWaves;
+    return sp;
 }
 /// The slope (d height / d x, d / d y) of the sampled waves at `pos`, the
-/// short ones with the variety `v` (0: none), as water.frag's normal has it.
+/// short ones with the variety `v` (0: none), as water.frag's normal has it
+/// (side waves, splitCalmBand, at their parent's heading turned).
 inline glm::vec2 slope(const wave_spectrum::Spectrum& sp, const glm::vec2& pos, float time, float windDir, float v) {
     glm::vec2 g(0.0f);
     for (std::size_t i = 0; i < sp.count; ++i) {
         const auto& w = sp.waves[i];
         const float sh = shortness(w.k);
-        float spread = (std::fmod(static_cast<float>(i % wave_spectrum::kWaveCount) * 0.6180340f, 1.0f) - 0.5f) *
+        const std::size_t heading = w.parent >= 0 ? static_cast<std::size_t>(w.parent) : i;
+        float spread = (std::fmod(static_cast<float>(heading % wave_spectrum::kWaveCount) * 0.6180340f, 1.0f) - 0.5f) *
                        wave_spectrum::kPi * 0.8f;
         float A = w.amplitude, bend = 0.0f;
         if (v > 0.0f) {
             spread *= 1.0f + (kShortSpread - 1.0f) * sh;
-            const glm::vec2 f = field(static_cast<int>(i % 3), pos, time, windDir, v);
+            const glm::vec3 f = field(static_cast<int>(heading % 3), pos, time, windDir, v);
             A *= 1.0f + (f.y - 1.0f) * sh;
-            bend = f.x * sh;
+            bend = (f.x + w.k * f.z) * sh;
         }
-        const glm::vec2 dir(std::cos(windDir + spread), std::sin(windDir + spread));
+        const glm::vec2 dir(std::cos(windDir + spread + w.turn), std::sin(windDir + spread + w.turn));
         const float phase = w.k * glm::dot(dir, pos) - w.omega * time + w.phase + bend;
         g += dir * (w.k * A * std::cos(phase));
     }

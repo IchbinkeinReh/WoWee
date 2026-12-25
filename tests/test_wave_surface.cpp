@@ -471,6 +471,122 @@ TEST_CASE("the short waves' variety breaks the calm lake's repeating weave", "[w
     CHECK(hi - lo > v::kCalm);
 }
 
+// In calm weather the normal keeps only the waves of 0.75 yards and
+// longer (WeatherWaves::calmMinWavelength, faded in to twice that), a few
+// near a yard long, and with the bend alone their crests ran straight for
+// many wavelengths: from above the sun's glitter was a lattice of bars
+// 0.8 to 1.4 yards apart. The crests' shift wanders them by whole
+// wavelengths within a few yards, and the calm band's split gives the
+// strongest of them two side headings, so no one train rules the slope.
+TEST_CASE("a calm lake's short crests do not repeat within a few yards", "[wave_surface][variety]") {
+    namespace v = wsf::variety;
+    const auto raw = ws::sampleBlend(3.0f, ws::kInlandFetch, ws::kWindDirection, 0.6f, 0.0f, 0.0f);
+    const float cut = ws::kCalmMinWavelength;
+    // As uploaded for calm weather: with the calm band's side waves, or not.
+    const auto split = v::splitCalmBand(raw, cut, v::kCalm);
+    REQUIRE(split.count == raw.count + ws::kSideWaves);
+    // The waves the grid carries are untouched, and the slope variance is
+    // the same.
+    double before = 0.0, after = 0.0;
+    for (std::size_t i = 0; i < raw.count; ++i) {
+        if (v::shortness(raw.waves[i].k) < 1.0f) CHECK(split.waves[i].amplitude == raw.waves[i].amplitude);
+        before += raw.waves[i].k * raw.waves[i].amplitude * raw.waves[i].k * raw.waves[i].amplitude;
+    }
+    for (std::size_t i = 0; i < split.count; ++i)
+        after += split.waves[i].k * split.waves[i].amplitude * split.waves[i].k * split.waves[i].amplitude;
+    CHECK(after == Catch::Approx(before).epsilon(1e-4));
+    // None in a storm or with no calm.
+    CHECK(v::splitCalmBand(raw, 0.0f, v::kCalm).count == raw.count);
+    // The normal's share of each wave in calm weather (water.frag's pwSlopeKeep).
+    auto kept = [&](ws::Spectrum s) {
+        for (std::size_t i = 0; i < s.count; ++i) {
+            const float wavelength = 2.0f * ws::kPi / s.waves[i].k;
+            s.waves[i].amplitude *= std::clamp((wavelength - cut) / cut, 0.0f, 1.0f);
+        }
+        return s;
+    };
+    const auto sp = kept(split);
+    const auto unsplit = kept(raw);
+    // The slope over 12 by 12 yards every 0.06 yard: its best match with
+    // itself shifted 0.9 to 3 yards, the distance the bars repeated at.
+    constexpr int n = 200;
+    constexpr float step = 0.06f;
+    auto bestRepeat = [&](float var) {
+        std::vector<float> s(n * n);
+        for (int y = 0; y < n; ++y)
+            for (int x = 0; x < n; ++x)
+                s[y * n + x] =
+                    v::slope(var > 0.0f ? sp : unsplit, glm::vec2(100.0f + x * step, 100.0f + y * step), 12.0f,
+                             ws::kWindDirection, var)
+                        .x;
+        double best = 0.0;
+        for (int dy = -50; dy <= 50; dy += 2) {
+            for (int dx = 0; dx <= 50; dx += 2) {
+                const float lag = step * std::sqrt(static_cast<float>(dx * dx + dy * dy));
+                if (lag < 0.9f || lag > 3.0f) continue;
+                double ab = 0, aa = 0, bb = 0;
+                for (int y = std::max(0, -dy); y < n - std::max(0, dy); y += 2) {
+                    for (int x = 0; x + dx < n; x += 2) {
+                        const double a = s[y * n + x], b = s[(y + dy) * n + x + dx];
+                        ab += a * b;
+                        aa += a * a;
+                        bb += b * b;
+                    }
+                }
+                best = std::max(best, ab / std::sqrt(aa * bb));
+            }
+        }
+        return best;
+    };
+    const double without = bestRepeat(0.0f);
+    const double with = bestRepeat(v::kCalm);
+    INFO("best self-match within 0.9 to 3 yards: without " << without << " with " << with);
+    CHECK(without > 0.8);
+    CHECK(with < 0.5);
+    // One train ruling the slope: the slope's spread across its main heading
+    // against along it (the smaller over the larger eigenvalue of its
+    // covariance), with the split and without it, over 12 by 12 yards, the
+    // mean of four such pieces of water (the variety's patches are larger).
+    auto acrossAt = [&](const ws::Spectrum& s, float var, glm::vec2 at) {
+        double xx = 0, xy = 0, yy = 0, mx = 0, my = 0;
+        constexpr int m = 120;
+        for (int y = 0; y < m; ++y) {
+            for (int x = 0; x < m; ++x) {
+                const glm::vec2 g = v::slope(s, at + glm::vec2(x * 0.1f, y * 0.1f), 12.0f, ws::kWindDirection, var);
+                mx += g.x;
+                my += g.y;
+                xx += g.x * g.x;
+                xy += g.x * g.y;
+                yy += g.y * g.y;
+            }
+        }
+        const double N = m * m;
+        mx /= N;
+        my /= N;
+        const double a = xx / N - mx * mx, c = yy / N - my * my, b = xy / N - mx * my;
+        const double tr = a + c, det = a * c - b * b;
+        const double root = std::sqrt(std::max(tr * tr / 4.0 - det, 0.0));
+        return (tr / 2.0 - root) / (tr / 2.0 + root);
+    };
+    auto across = [&](const ws::Spectrum& s, float var) {
+        double sum = 0.0;
+        for (int j = 0; j < 4; ++j) sum += acrossAt(s, var, glm::vec2(100.0f + j * 37.0f, 50.0f + j * 53.0f));
+        return sum / 4.0;
+    };
+    const double oneTrain = across(unsplit, 0.0f);
+    const double spread = across(sp, 0.0f);
+    const double oneTrainVaried = across(unsplit, v::kCalm);
+    const double spreadVaried = across(sp, v::kCalm);
+    INFO("slope across over along: without the split " << oneTrain << " (with the variety " << oneTrainVaried
+                                                         << "), with " << spread << " (" << spreadVaried << ")");
+    CHECK(oneTrain < 0.3);
+    CHECK(spread > 0.4);
+    CHECK(spreadVaried > oneTrainVaried + 0.05);
+    // A storm's waves wander less (the shift goes with the variety).
+    CHECK(std::abs(v::field(0, glm::vec2(3.0f, 7.0f), 0.0f, 0.6f, v::kStorm).z) <=
+          std::abs(v::field(0, glm::vec2(3.0f, 7.0f), 0.0f, 0.6f, v::kCalm).z) + 1e-6f);
+}
+
 TEST_CASE("the shader gives the short waves their variety in every stage", "[wave_surface][variety]") {
     const std::string waves = slurpShader("water_waves.glsli");
     CHECK(waves.find("PWVarietyField pwVarietyAt(vec2 pos, float time, float windDir)") != std::string::npos);
