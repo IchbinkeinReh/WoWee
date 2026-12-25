@@ -137,6 +137,12 @@ RtLight rtLightDebug(RtLight r) {
 // pass: weighed in fully, so every formula takes the traced shadow's strength
 // and shape, with the sun's visibility and the occlusion at 1 and no point
 // lights. The apply pass puts in what the trace found.
+// No traced result for this surface: weight 0, lit as without the tracing
+// (what rtLightAt gives where no texel matches).
+RtLight rtUntraced() {
+    return RtLight(0.0, 1.0, 1.0, vec3(0.0), vec3(0.0), 1.0, 1.0);
+}
+
 RtLight rtNeutral() {
     return RtLight(1.0, 1.0, 1.0, vec3(0.0), vec3(0.0), 1.0, 1.0);
 }

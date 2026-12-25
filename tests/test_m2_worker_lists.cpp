@@ -170,3 +170,15 @@ TEST_CASE("a fading crown's layers are drawn with the opaque pass's coverage", "
     // The shader outputs the opaque pass's alpha, not the ramp times the fade.
     CHECK(frag.find("outAlpha = texColor.a * vFadeAlpha;") == std::string::npos);
 }
+
+TEST_CASE("a fading model's layers take no traced light of what lies behind them", "[m2][fade][rt]") {
+    // In the transparent pass a faded layer has no texel of its own in the
+    // trace: the distance match took the ground behind it, in the model's
+    // own shadow, and a rock went nearly black when its fade began.
+    const std::string frag = wowee::test::slurp("assets/shaders/m2.frag.glsl");
+    const std::string rt = wowee::test::slurp("assets/shaders/rt_lighting.glsli");
+    REQUIRE(frag.size() > 1000);
+    CHECK(frag.find("RtLight rt = kGbuffer ? rtNeutral() : fadeBlended ? rtLightDebug(rtUntraced()) : "
+                    "rtLightAt(FragPos);") != std::string::npos);
+    CHECK(rt.find("return RtLight(0.0, 1.0, 1.0, vec3(0.0), vec3(0.0), 1.0, 1.0);") != std::string::npos);
+}

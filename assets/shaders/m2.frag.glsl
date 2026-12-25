@@ -380,8 +380,14 @@ void main() {
         // and adds nothing.
         light = vec3(1.0);
     } else {
-        // Drawn into the G-buffer, with the traced terms neutral.
-        RtLight rt = kGbuffer ? rtNeutral() : rtLightAt(FragPos);
+        // Drawn into the G-buffer, with the traced terms neutral. A layer of
+        // a faded instance (fadeBlended) is in no G-buffer, so the trace has
+        // no texel of its own: what lies within the distance match behind it
+        // - the ground in its own shadow, seen from the sunny side - turned a
+        // rock nearly black the moment its fade began. It takes no
+        // traced term, as where nothing matches: lit as without the tracing,
+        // the probes' ambient kept.
+        RtLight rt = kGbuffer ? rtNeutral() : fadeBlended ? rtLightDebug(rtUntraced()) : rtLightAt(FragPos);
         // A game object takes its own light, as a unit does: the light at its
         // feet eased in, its direct light scaled in the terrain's baked shadow,
         // an interior floor's colour where it stands on one (16). A doodad of a
