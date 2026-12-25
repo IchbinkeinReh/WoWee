@@ -79,6 +79,9 @@ public:
     /// open or not. `join` adds no callback while one is already waiting for
     /// that item; a buyback row adds one per call.
     void askMerchantRecord(uint32_t itemId, bool join);
+    /// Whether the client does anything for this receiver of an item push:
+    /// this player, or a player whose object this client holds.
+    [[nodiscard]] bool itemPushReceiverKnown(uint64_t receiver) const;
     /// SMSG_ITEM_PUSH_RESULT's tutorials, once the item's template is known.
     void triggerItemPushTutorials(uint64_t receiver, const ItemQueryResponseData& info, uint8_t bagSlot,
                                   uint32_t slot);

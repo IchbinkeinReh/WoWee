@@ -839,7 +839,12 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         // their _MULTIPLE) as CHAT_MSG_LOOT, as the client picks them from the
         // packet's flags - and none when the server says not to show it. This
         // printed "Received item: [x] x2" as a system line for all of them.
-        owner_.addLocalChatLine(ChatType::LOOT, interface_text::itemPushLine(push, link, who, uiText));
+        // A party member's line only while their player is in view: the
+        // client does nothing at all for a receiver it holds no player object
+        // of. The realm sends the group every
+        // member's push wherever they are; this printed the far ones too.
+        if (itemPushReceiverKnown(guid))
+            owner_.addLocalChatLine(ChatType::LOOT, interface_text::itemPushLine(push, link, who, uiText));
         triggerItemPushTutorials(guid, *info, bagSlot, slot);
         if (!self) return;
         if (auto* qh = owner_.getQuestHandler())
@@ -3835,11 +3840,17 @@ void InventoryHandler::playItemSound(uint32_t displayInfoId, int which) {
         if (auto* sfx = ac->getUiSoundManager()) sfx->playItemSound(displayInfoId, which);
 }
 
+bool InventoryHandler::itemPushReceiverKnown(uint64_t receiver) const {
+    if (receiver == owner_.getPlayerGuid()) return true;
+    const auto entity = owner_.getEntityManager().getEntity(receiver);
+    return entity && entity->getType() == ObjectType::PLAYER;
+}
+
 void InventoryHandler::triggerItemPushTutorials(uint64_t receiver, const ItemQueryResponseData& info,
                                                 uint8_t bagSlot, uint32_t slot) {
     // Only for a receiver this client knows.
     const bool self = receiver == owner_.getPlayerGuid();
-    if (!self && !owner_.getEntityManager().getEntity(receiver)) return;
+    if (!itemPushReceiverKnown(receiver)) return;
     ItemPushTutorialInput in;
     in.self = self;
     in.itemId = info.entry;
@@ -8169,8 +8180,12 @@ bool InventoryHandler::handleItemQueryRecord(network::Packet& packet) {
                 // The same line the immediate path prints.
                 const interface_text::ItemPush push{.self = it->self, .received = it->received,
                     .created = it->created, .showInChat = it->showInChat, .count = it->count};
-                owner_.addLocalChatLine(ChatType::LOOT,
-                                        interface_text::itemPushLine(push, link, it->who, uiText));
+                // Looked at again when it is told, as the client looks the
+                // receiver up when the deferred push comes back.
+                if (itemPushReceiverKnown(it->receiver)) {
+                    owner_.addLocalChatLine(ChatType::LOOT,
+                                            interface_text::itemPushLine(push, link, it->who, uiText));
+                }
                 triggerItemPushTutorials(it->receiver, data, it->bagSlot, it->slot);
                 if (!it->self) { it = owner_.pendingItemPushNotifsRef().erase(it); continue; }
                 if (auto* qh = owner_.getQuestHandler())
