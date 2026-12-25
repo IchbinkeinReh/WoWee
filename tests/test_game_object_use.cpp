@@ -244,3 +244,58 @@ TEST_CASE("an item aimed at an object holds the cursor and goes at the clicked o
     CHECK(inv.find("spells->castAtGameObject(spellId, targetUnitGuid, itemGuid, bag, slot);", clicked) <
           inv.find("sendUseItem(bag, slot, itemGuid, spellId, targetUnitGuid, 0);", clicked));
 }
+
+TEST_CASE("an object glitters while marked or tracked, sized to its model", "[gameobject]") {
+    // The server's mark: a quest's beacon (Hellfire, 9391) comes with
+    // dynamic 0xFFFF0009 - activate and sparkle.
+    CHECK((0xFFFF0009u & kDynSparkle) != 0);
+    CHECK((0xFFFF0001u & kDynSparkle) == 0);
+
+    // Tracking: an herb's lock opens to LockType 2 (herbalism), a vein's to
+    // 3 (mining); PLAYER_TRACK_RESOURCES holds bit Index-1.
+    const uint32_t herbType[8] = {2, 0, 0, 0, 0, 0, 0, 0};
+    const uint32_t herbIndex[8] = {2, 0, 0, 0, 0, 0, 0, 0};
+    const uint32_t keyType[8] = {1, 0, 0, 0, 0, 0, 0, 0};  // an item key, not a skill
+    const uint32_t keyIndex[8] = {2, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(lockTrackMask(herbType, herbIndex) == 0x2u);
+    CHECK(lockTrackMask(keyType, keyIndex) == 0u);
+    const uint32_t findHerbs = 0x2u, findMinerals = 0x4u;
+    int asked = 0;
+    const auto clickable = [&](bool answer) { return [&asked, answer] { ++asked; return answer; }; };
+    CHECK(trackingSparkles(false, 3, 0x2u, findHerbs, clickable(true)));
+    CHECK_FALSE(trackingSparkles(false, 3, 0x2u, findMinerals, clickable(true)));
+    // Not while dead or a ghost, nor what a click would not use now (a
+    // hostile faction's, one in use); a fishing hole without asking.
+    CHECK_FALSE(trackingSparkles(true, 3, 0x2u, findHerbs, clickable(true)));
+    CHECK_FALSE(trackingSparkles(false, 3, 0x2u, findHerbs, clickable(false)));
+    const int before = asked;
+    CHECK(trackingSparkles(false, 25, 0x2u, findHerbs, clickable(false)));
+    CHECK(asked == before);
+    // The handler is not asked where the lock already says no.
+    CHECK_FALSE(trackingSparkles(false, 3, 0u, findHerbs, clickable(true)));
+    CHECK(asked == before);
+
+    // Size: scale times the model's height times 1.15, held to 1..5.
+    CHECK(sparkleScale(1.0f, 2.0f) == Catch::Approx(2.3f));
+    CHECK(sparkleScale(1.0f, 0.3f) == Catch::Approx(1.0f));
+    CHECK(sparkleScale(2.0f, 4.0f) == Catch::Approx(5.0f));
+    CHECK(sparkleScale(0.5f, 4.0f) == Catch::Approx(2.3f));
+    CHECK(kSparkleAttachment == 19u);
+}
+
+TEST_CASE("objects and corpses sparkle through one path", "[gameobject]") {
+    const std::string app = wowee::test::slurp("src/core/application.cpp");
+    const size_t fn = app.find("void Application::updateLootSparkles() {");
+    REQUIRE(fn != std::string::npos);
+    const size_t end = app.find("\n}\n", fn);
+    const std::string body = app.substr(fn, end - fn);
+    CHECK(body.find("LootSparkles::onCorpse(") != std::string::npos);
+    CHECK(body.find("gameObjectSparkles(") != std::string::npos);
+    CHECK(body.find("kSparkleAttachment") != std::string::npos);
+    CHECK(body.find("sparkleScale(") != std::string::npos);
+    // One update with both, so neither takes the other's sparkles off.
+    size_t updates = 0;
+    for (size_t at = body.find("sparkles->update("); at != std::string::npos; at = body.find("sparkles->update(", at + 1))
+        ++updates;
+    CHECK(updates == 1);
+}

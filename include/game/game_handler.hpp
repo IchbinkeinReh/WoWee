@@ -3499,6 +3499,10 @@ public:
     /// Whether the object may be used now (its type handler's +0x1c, asked
     /// without a word).
     bool gameObjectUseAllowed(uint64_t guid);
+    /// Whether the object glitters now: the server's sparkle
+    /// mark, or the player tracking what opens it (go_use::kDynSparkle,
+    /// trackingSparkles). Whether it has a model to hang on is the caller's.
+    bool gameObjectSparkles(const GameObject& go);
     void activateSpiritHealer(uint64_t npcGuid);
     /// A ghost asked by the spirit healer `named`, or with 0 the one remembered
     /// accepted at once - each only beside it. Kept apart from a resurrect

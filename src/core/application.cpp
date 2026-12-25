@@ -68,6 +68,7 @@
 #include "rendering/fishing_line.hpp"
 #include "rendering/spell_visual_system.hpp"
 #include "rendering/loot_sparkles.hpp"
+#include "game/game_object_use.hpp"
 #include "rendering/vk_context.hpp"
 #include "audio/npc_voice_manager.hpp"
 #include "rendering/camera.hpp"
@@ -9046,9 +9047,10 @@ bool Application::getRenderPositionForGuid(uint64_t guid, glm::vec3& outPos) con
 void Application::updateLootSparkles() {
     auto* sparkles = renderer ? renderer->getLootSparkles() : nullptr;
     if (!sparkles || !gameHandler) return;
+    auto* m2 = renderer->getM2Renderer();
+    std::vector<rendering::LootSparkles::Spot> spots;
     // Dead and marked lootable - the flag the server sends only to a player
     // allowed to loot the body, so a corpse tapped by someone else stays dull.
-    std::vector<rendering::LootSparkles::Corpse> corpses;
     gameHandler->lootableUnits().visit(
         [&](uint64_t guid) { return gameHandler->getEntityManager().getEntity(guid); },
         [](const game::Entity& entity) {
@@ -9058,9 +9060,32 @@ void Application::updateLootSparkles() {
         [&](uint64_t guid, const game::Entity& entity) {
             if (static_cast<const game::Unit&>(entity).getHealth() != 0) return;
             glm::vec3 position;
-            if (getRenderPositionForGuid(guid, position)) corpses.emplace_back(guid, position);
+            if (getRenderPositionForGuid(guid, position))
+                spots.push_back(rendering::LootSparkles::onCorpse(guid, position));
         });
-    sparkles->update(renderer->getM2Renderer(), assetManager.get(), corpses);
+    // Game objects the server marks to sparkle, or the player tracks
+    // on their model's base, sized to the model.
+    // Only an object whose model is in: none without one.
+    if (entitySpawner_ && m2) {
+        auto& entities = gameHandler->getEntityManager();
+        for (const auto& [guid, info] : entitySpawner_->getGameObjectInstances()) {
+            if (info.isWmo || info.instanceId == 0) continue;
+            const auto entity = entities.getEntity(guid);
+            if (!entity || entity->getType() != game::ObjectType::GAMEOBJECT) continue;
+            if (!gameHandler->gameObjectSparkles(static_cast<const game::GameObject&>(*entity))) continue;
+            glm::mat4 frame(1.0f);
+            if (!m2->getAttachmentTransform(info.instanceId, game::go_use::kSparkleAttachment, frame)) {
+                const auto model = m2->getInstanceModelMatrix(info.instanceId);
+                if (!model) continue;
+                frame = *model;
+            }
+            const auto bounds = m2->localBounds(info.instanceId, false);
+            const float height = bounds ? bounds->second.z - bounds->first.z : 0.0f;
+            const float scale = game::go_use::sparkleScale(info.scale, height);
+            spots.push_back({guid, frame * glm::scale(glm::mat4(1.0f), glm::vec3(scale))});
+        }
+    }
+    sparkles->update(m2, assetManager.get(), spots);
 }
 
 void Application::updateWorldFloorSound() {

@@ -360,4 +360,44 @@ template <class Known, class Effects, class Value, class Carries, class KeySpell
     return static_cast<float>(basePoints + 1) + pointsPerLevel * static_cast<float>(level);
 }
 
+/// The glitter on an object: Particles\LootFX, the corpses'
+/// loot sparkle, hung on the object's model while the server marks it - the
+/// dynamic field's 0x8, which it sends while the object is of use to this
+/// player (a quest's beacon, a chest that holds what a quest wants) - or
+/// while the player tracks what opens it. No range, hour or light beyond the
+/// object's own: it goes when the mark does, and with the object.
+constexpr uint32_t kDynSparkle = 0x8;
+
+/// The LockType bits a lock opens to skill: 1 << (Index - 1) for each of its
+/// eight slots of Type 2, against PLAYER_TRACK_RESOURCES.
+[[nodiscard]] constexpr uint32_t lockTrackMask(const uint32_t (&type)[8], const uint32_t (&index)[8]) {
+    uint32_t mask = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (type[i] == 2 && index[i] >= 1 && index[i] <= 32) mask |= 1u << (index[i] - 1);
+    }
+    return mask;
+}
+
+/// Tracking shows the object - the player neither dead nor a
+/// ghost, the object a fishing hole or one a click would use now (its
+/// handler's +0x18), and its lock one the tracked skills open.
+/// `clickable` is asked last, so it may be worked out only when needed.
+template <typename Clickable>
+[[nodiscard]] constexpr bool trackingSparkles(bool deadOrGhost, uint32_t goType, uint32_t lockMask,
+                                              uint32_t trackResources, Clickable&& clickable) {
+    if (deadOrGhost || (lockMask & trackResources) == 0) return false;
+    return goType == 25 || clickable();
+}
+
+/// The sparkle's size on an object: its scale times its model's
+/// height (the M2 header's box) times 1.15, held to 1 to 5.
+[[nodiscard]] constexpr float sparkleScale(float objectScale, float modelHeight) {
+    const float s = objectScale * modelHeight * 1.15f;
+    return s < 1.0f ? 1.0f : (s > 5.0f ? 5.0f : s);
+}
+
+/// The model point the sparkle hangs on: 19, the base; an object's model
+/// without one carries it at its origin.
+constexpr uint32_t kSparkleAttachment = 19;
+
 }  // namespace wowee::game::go_use

@@ -636,6 +636,21 @@ bool GameHandler::gameObjectUseAllowed(uint64_t guid) {
     return gameObjectRefusal(go, gameObjectFacts(go, getCachedGameObjectInfo(go.getEntry())), arg) == 0;
 }
 
+bool GameHandler::gameObjectSparkles(const GameObject& go) {
+    const uint16_t di = fieldIndex(UF::GAMEOBJECT_DYNAMIC);
+    if (di != 0xFFFF && (go.getField(di) & go_use::kDynSparkle) != 0) return true;
+    // Tracking: the active player's resources against the object's lock.
+    const auto self = getEntityManager().getEntity(getPlayerGuid());
+    const uint16_t ti = fieldIndex(UF::PLAYER_TRACK_RESOURCES);
+    const uint32_t track = self && ti != 0xFFFF ? self->getField(ti) : 0u;
+    if (track == 0) return false;
+    const GameObjectFacts f = gameObjectFacts(go, getCachedGameObjectInfo(go.getEntry()));
+    const go_use::LockRow* lock = gameObjectLock(f);
+    const uint32_t mask = lock ? go_use::lockTrackMask(lock->type, lock->index) : 0u;
+    return go_use::trackingSparkles(isPlayerDead() || isPlayerGhost(), f.type, mask, track,
+                                    [&] { return gameObjectClickable(go, f); });
+}
+
 GameHandler::GameObjectPointer GameHandler::gameObjectPointer(uint64_t guid) {
     GameObjectPointer p;
     auto entity = getEntityManager().getEntity(guid);
