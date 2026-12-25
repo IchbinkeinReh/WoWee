@@ -349,6 +349,13 @@ void main() {
         float aGrad = fwidth(texColor.a);
         texColor.a = clamp((texColor.a - alphaCutoff) / max(aGrad, 0.001) * 0.5 + 0.5, 0.0, 1.0);
         if (texColor.a < 1.0 / 255.0) discard;
+        // A faded layer with one sample (no alpha-to-coverage): cut where it
+        // crosses half - the texture's alpha against the cutoff - and draw
+        // the rest whole.
+        if (kHardKey) {
+            if (texColor.a < 0.5) discard;
+            texColor.a = 1.0;
+        }
     } else if (blendMode >= 2 && stageAlpha < 1.0 / 255.0) {
         // Every blended mode is alpha tested at 1/255 in the client: what is
         // fully transparent is not drawn at all, so it writes no depth.

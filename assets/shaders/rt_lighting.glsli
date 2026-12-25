@@ -54,6 +54,9 @@
 
 // A pipeline built for the G-buffer pass (PipelineBuilder::setGbufferOutputs).
 layout(constant_id = 0) const bool kGbuffer = false;
+// An alpha key cut at its edge rather than handed to alpha-to-coverage: a
+// faded doodad's layers with one sample (m2_renderer's buildM2Pipeline).
+layout(constant_id = 1) const bool kHardKey = false;
 
 layout(set = 0, binding = 3) uniform sampler2D uRtLight;     // r sun, g AO, b point lights' share, a distance
 layout(set = 0, binding = 4) uniform sampler2D uRtGiProbes;  // the probe atlas

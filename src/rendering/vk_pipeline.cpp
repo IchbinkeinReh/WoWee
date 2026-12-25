@@ -125,6 +125,11 @@ PipelineBuilder& PipelineBuilder::setGbufferOutputs() {
     return *this;
 }
 
+PipelineBuilder& PipelineBuilder::setHardAlphaKey(bool enable) {
+    hardAlphaKey_ = enable;
+    return *this;
+}
+
 PipelineBuilder& PipelineBuilder::setNoColorAttachment() {
     colorBlendAttachments_.clear();
     return *this;
@@ -249,17 +254,20 @@ VkPipeline PipelineBuilder::build(VkDevice device, VkPipelineCache cache) const 
     colorBlending.attachmentCount = static_cast<uint32_t>(blends.size());
     colorBlending.pAttachments = blends.data();
 
-    // kGbuffer (constant_id 0) for the fragment stage of a G-buffer pipeline.
-    const VkBool32 gbufferConstant = VK_TRUE;
-    const VkSpecializationMapEntry gbufferEntry{0, 0, sizeof(VkBool32)};
-    VkSpecializationInfo gbufferSpec{1, &gbufferEntry, sizeof(VkBool32), &gbufferConstant};
+    // kGbuffer (constant_id 0) for the fragment stage of a G-buffer pipeline,
+    // kHardKey (constant_id 1) for one whose alpha key is cut at its edge.
+    const VkBool32 fragmentConstants[2] = {gbufferOutputs_ ? VK_TRUE : VK_FALSE,
+                                           hardAlphaKey_ ? VK_TRUE : VK_FALSE};
+    const VkSpecializationMapEntry fragmentEntries[2] = {{0, 0, sizeof(VkBool32)},
+                                                         {1, sizeof(VkBool32), sizeof(VkBool32)}};
+    VkSpecializationInfo gbufferSpec{2, fragmentEntries, sizeof(fragmentConstants), fragmentConstants};
     std::vector<VkPipelineShaderStageCreateInfo> stages = shaderStages_;
     stages.insert(stages.end(), tessellationStages_.begin(), tessellationStages_.end());
     // How many vertices make a patch, for a pipeline with tessellation stages.
     VkPipelineTessellationStateCreateInfo tessellation{};
     tessellation.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
     tessellation.patchControlPoints = patchControlPoints_;
-    if (gbufferOutputs_) {
+    if (gbufferOutputs_ || hardAlphaKey_) {
         for (auto& stage : stages) {
             if (stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT) stage.pSpecializationInfo = &gbufferSpec;
         }

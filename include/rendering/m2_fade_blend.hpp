@@ -12,7 +12,9 @@
 // Here the opaque pass keeps a leaf by its sharpened key (m2.frag): that alpha
 // goes to alpha-to-coverage on the cutout pipeline. With MSAA it gives a
 // coverage ramp at the edge; with one sample it gives whatever coverage that
-// sample count gives. The faded pipeline does the same:
+// sample count gives. The faded pipeline does the same, but with one sample
+// it uses no alpha-to-coverage (the driver dithered it over neighbouring
+// pixels) and cuts the key where its ramp crosses half (kHardKey):
 //   - the shader outputs the same alpha as the opaque pass, so the coverage
 //     is the opaque pass's at every sample count, by the same hardware rule;
 //   - the blend weighs what is covered by the fade, a blend constant set per

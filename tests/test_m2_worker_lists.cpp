@@ -171,6 +171,27 @@ TEST_CASE("a fading crown's layers are drawn with the opaque pass's coverage", "
     CHECK(frag.find("outAlpha = texColor.a * vFadeAlpha;") == std::string::npos);
 }
 
+// With one sample the driver spread alpha-to-coverage over neighbouring
+// pixels, a one-pixel checkerboard over the faded crown. The faded layers'
+// key is cut where its ramp crosses half there; the cutout is left as it is.
+TEST_CASE("a faded alpha key with one sample is cut, not dithered", "[m2][fade]") {
+    const std::string pipelines = wowee::test::slurp("src/rendering/m2_renderer.cpp");
+    const std::string builder = wowee::test::slurp("src/rendering/vk_pipeline.cpp");
+    const std::string frag = wowee::test::slurp("assets/shaders/m2.frag.glsl");
+    const std::string rt = wowee::test::slurp("assets/shaders/rt_lighting.glsli");
+    REQUIRE(pipelines.size() > 1000);
+    CHECK(pipelines.find("if (fadedLayers && passSamples == VK_SAMPLE_COUNT_1_BIT) builder.setHardAlphaKey(true);") !=
+          std::string::npos);
+    CHECK(pipelines.find("else builder.setAlphaToCoverage(true);") != std::string::npos);
+    CHECK(builder.find("{1, sizeof(VkBool32), sizeof(VkBool32)}") != std::string::npos);
+    CHECK(rt.find("layout(constant_id = 1) const bool kHardKey = false;") != std::string::npos);
+    const auto at = frag.find("if (kHardKey) {");
+    REQUIRE(at != std::string::npos);
+    CHECK(frag.find("if (texColor.a < 0.5) discard;", at) < frag.find("texColor.a = 1.0;", at));
+    // Ahead of the faded branch's output, so the faded layers are cut alike.
+    CHECK(at < frag.find("if (alphaTest != 0 && blendMode <= 1) {"));
+}
+
 TEST_CASE("a fading model's layers take no traced light of what lies behind them", "[m2][fade][rt]") {
     // In the transparent pass a faded layer has no texel of its own in the
     // trace: the distance match took the ground behind it, in the model's

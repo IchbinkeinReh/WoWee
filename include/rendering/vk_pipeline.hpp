@@ -99,6 +99,11 @@ public:
     /// 0 (kGbuffer, rt_gbuffer.glsli) set, so the same shader writes them.
     PipelineBuilder& setGbufferOutputs();
 
+    /// The fragment shader's specialization constant 1 (kHardKey, m2.frag)
+    /// set: an alpha key cut at its edge rather than handed to alpha-to-
+    /// coverage, for a pass with one sample.
+    PipelineBuilder& setHardAlphaKey(bool enable);
+
     // Pipeline layout
     PipelineBuilder& setLayout(VkPipelineLayout layout);
 
@@ -162,6 +167,7 @@ private:
     bool alphaToCoverage_ = false;
     bool sampleShading_ = false;
     bool gbufferOutputs_ = false;
+    bool hardAlphaKey_ = false;
     std::vector<VkPipelineColorBlendAttachmentState> colorBlendAttachments_;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkRenderPass renderPass_ = VK_NULL_HANDLE;
