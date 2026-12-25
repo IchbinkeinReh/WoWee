@@ -9201,6 +9201,123 @@ TEST_CASE("a cast at a game object gets the player down first (T550)", "[replay]
     CHECK(ui.is("#sent == 1 and sent[1]:match('^player/Mining/') ~= nil and not sent[1]:match('/$')"));
 }
 
+namespace {
+// SMSG_AURA_UPDATE(_ALL) for one of the player's own auras: positive (0x10),
+// no caster guid (0x08), the first effect (0x01).
+void giveOwnAura(Session& s, uint8_t slot, uint32_t spell, Opcode op = Opcode::SMSG_AURA_UPDATE) {
+    wowee::network::Packet p(wowee::game::wireOpcode(op));
+    p.writePackedGuid(Session::kPlayerGuid);
+    p.writeUInt8(slot);
+    p.writeUInt32(spell);
+    p.writeUInt8(0x10 | 0x08 | 0x01);
+    p.writeUInt8(80);
+    p.writeUInt8(0);
+    s.receive(p);
+}
+void learnSpells(Session& s, const std::vector<uint32_t>& ids) {
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_INITIAL_SPELLS));
+    p.writeUInt8(0);
+    p.writeUInt16(static_cast<uint16_t>(ids.size()));
+    for (uint32_t id : ids) {
+        p.writeUInt32(id);
+        p.writeUInt16(0);
+    }
+    p.writeUInt16(0);
+    s.receive(p);
+}
+constexpr uint32_t kDreadsteed = 23161, kDreadsteedCreature = 14505, kFelArmor = 28176, kFindMinerals = 2580;
+// Spell.dbc's rows as far as these tests read them.
+void mountRows(Session& s) {
+    auto& cache = s.handler().spellNameCacheRef();
+    auto& steed = cache[kDreadsteed];
+    steed.name = "Schreckensross";
+    steed.effectIds[0] = 6;
+    steed.effectAuraIds[0] = 78;
+    steed.effectMiscValues[0] = kDreadsteedCreature;
+    auto& armor = cache[kFelArmor];
+    armor.name = "Teufelsruestung";
+    armor.effectIds[0] = 6;
+    armor.effectAuraIds[0] = 135;
+    auto& minerals = cache[kFindMinerals];
+    minerals.name = "Mineraliensuche";
+    minerals.attr = 0x01000000;
+    minerals.effectIds[0] = 6;
+    minerals.effectAuraIds[0] = 45;
+}
+}  // namespace
+
+// Neither cast route asks whether the spell's aura is already on the
+// player (the in-effect test calls a buff with no ActiveIconID never in
+// effect): a buff renewed in the saddle gets the
+// player down and is cast in the same press; a spell castable while mounted
+// (Attributes 0x01000000) is cast with the player left up.
+TEST_CASE("a buff already carried is cast from the saddle, not only a dismount", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                   {UF::UNIT_FIELD_MOUNTDISPLAYID, 2404}});
+    s.setConnected(true);
+    mountRows(s);
+    learnSpells(s, {kDreadsteed, kFelArmor, kFindMinerals});
+    giveOwnAura(s, 0, kDreadsteed, Opcode::SMSG_AURA_UPDATE_ALL);
+    giveOwnAura(s, 1, kFelArmor);
+    giveOwnAura(s, 2, kFindMinerals);
+    auto& gh = s.handler();
+    REQUIRE(gh.isMounted());
+    REQUIRE(gh.playerCarriesAura(kFelArmor));
+    // The tracking menu's cast: stays up.
+    gh.castSpell(kFindMinerals, 0);
+    CHECK(s.sent().of(Opcode::CMSG_CANCEL_MOUNT_AURA).empty());
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).size() == 1);
+    // /cast of the armour: not in effect, so cast - down first.
+    gh.useSpell(kFelArmor, 0);
+    CHECK(s.sent().of(Opcode::CMSG_CANCEL_MOUNT_AURA).size() == 1);
+    const auto casts = s.sent().of(Opcode::CMSG_CAST_SPELL);
+    REQUIRE(casts.size() == 2);
+    auto p = casts.back();
+    p.setReadPos(1);
+    CHECK(p.readUInt32() == kFelArmor);
+}
+
+// The mount ridden, pressed, gets the player down and is not cast again -
+// also after a login already mounted, where no cast of the player's own
+// named it: the aura's positive flag (0x10) in the aura packet does. A
+// mount of the same creature is the same mount; an item that casts it
+// asks the same.
+TEST_CASE("the mount ridden dismounts from its button after a login mounted", "[replay][interface]") {
+    constexpr uint64_t kReins = 0x4000000000000B44ull;
+    for (const bool fromItem : {false, true}) {
+        Session s;
+        s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                       {UF::UNIT_FIELD_MOUNTDISPLAYID, 2404}});
+        s.setConnected(true);
+        mountRows(s);
+        learnSpells(s, {kDreadsteed, kFelArmor});
+        // Logged in mounted: the armour's aura arrives after the mount's, so
+        // the client's guess at the mount spell is no help.
+        giveOwnAura(s, 0, kDreadsteed, Opcode::SMSG_AURA_UPDATE_ALL);
+        giveOwnAura(s, 1, kFelArmor);
+        auto& gh = s.handler();
+        REQUIRE(gh.isMounted());
+        REQUIRE(gh.formSpellInEffect(kDreadsteed));
+        CHECK_FALSE(gh.formSpellInEffect(kFelArmor));
+        if (fromItem) {
+            // The same mount from an item in the bags.
+            carryForAuction(s, 0, kReins, 13086, 1);
+            auto& info = gh.itemInfoCacheRef()[13086];
+            info.spells[0].spellId = kDreadsteed;
+            info.spells[0].spellTrigger = 0;
+            Interface ui(s);
+            ui.run("UseContainerItem(0, 1)");
+            CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+        } else {
+            gh.useSpell(kDreadsteed, 0);
+        }
+        CHECK(s.sent().of(Opcode::CMSG_CANCEL_MOUNT_AURA).size() == 1);
+        CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).empty());
+        CHECK_FALSE(gh.isMounted());
+    }
+}
+
 // ClosePetitionVendor shuts the arena registrar only, with
 // PETITION_VENDOR_CLOSED; CloseGuildRegistrar the guild one, with
 // GUILD_REGISTRAR_CLOSED. Neither closes the other's window.

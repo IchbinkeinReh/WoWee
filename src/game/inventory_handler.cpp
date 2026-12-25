@@ -2935,14 +2935,22 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
         return;
     }
 
-    // Pre-WotLK mounts are items, so the same rule applies to them: using the
-    // one you are riding dismounts you rather than re-summoning it.
-    if (useSpellId != 0 && owner_.isMounted() &&
-        (useSpellId == owner_.getMountAuraSpellId() ||
-         owner_.playerCarriesAura(useSpellId))) {
-        owner_.dismount();
-        LOG_INFO("Dismount via mount item: entry=", item.itemId, " spell=", useSpellId);
-        return;
+    // An item whose spell is in effect takes it off - the mount ridden gets
+    // the player down - unless its toggle is held; nothing is used. Any other is used, a
+    // buff already carried as well. Before 3.x only the mount ridden.
+    if (useSpellId != 0) {
+        if (isPreWotlk()) {
+            if (owner_.preWotlkRidingThisMount(useSpellId)) {
+                owner_.dismount();
+                LOG_INFO("Dismount via mount item: entry=", item.itemId, " spell=", useSpellId);
+                return;
+            }
+        } else if (owner_.formSpellInEffect(useSpellId)) {
+            if (owner_.getSpellHandler() && owner_.getSpellHandler()->toggleHeld(useSpellId)) return;
+            LOG_INFO("Item use takes its spell off: entry=", item.itemId, " spell=", useSpellId);
+            owner_.takeOffSpellInEffect(useSpellId);
+            return;
+        }
     }
     if (useSpellId != 0 && !owner_.isMounted() && owner_.getSpellHandler()) {
         owner_.getSpellHandler()->noteGroundCastSpell(useSpellId);

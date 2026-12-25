@@ -4009,6 +4009,15 @@ public:
     /// any other cast. CastSpellByID, the tracking menu and CallCompanion cast
     /// outright.
     void useSpell(uint32_t spellId, uint64_t targetGuid);
+    /// For the player: a spell the client calls in effect taken off - a
+    /// mount by getting down, a companion sent away, an aura cancelled.
+    /// Nothing while the player is charmed. As the action bar's press and an
+    /// item's use reach it.
+    void takeOffSpellInEffect(uint32_t spellId);
+    /// Before 3.x, where the in-effect test is not asked: whether this spell is the
+    /// mount the player rides - a mounting spell whose aura is carried, or
+    /// the one worked out when the mount appeared.
+    [[nodiscard]] bool preWotlkRidingThisMount(uint32_t spellId) const;
     /// Whether a spell is current: IsCurrentSpell and the spell leg of
     /// IsCurrentAction.
     bool isCurrentSpell(uint32_t spellId) const;

@@ -2981,31 +2981,13 @@ void SpellHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
     // CastSpell* call or a macro (useSpell) and of DismissCompanion. A plain
     // cast - CallCompanion, SummonRandomCritter - casts.
 
-    // A spell cast while mounted: refused as NOT_MOUNTED where the player would
-    // not get down (castChecksPass), the mount left as it is sent where it
-    // would (sendPlayerCast).
-    if (owner_.isMounted()) {
-        // Pressing the mount you are already riding dismounts you and stops
-        // there. Falling through to the cast would put the player straight back
-        // on the same mount, so the button appeared to do nothing.
-        //
-        // Asked of the player's own auras as well as of mountAuraSpellId_. The
-        // latter is what the client worked out when the mount appeared, and it
-        // is only as good as what it had to go on: with no cast of the player's
-        // own to point at - logging in already mounted, or an aura the server
-        // applied - the scan behind it keeps whichever indefinite aura it saw
-        // last, which is as easily a racial or a tracking buff. The mount you
-        // are on is carrying its own aura, and no other mount's, so that is the
-        // question with an answer.
-        const bool ridingThisMount =
-            spellId != 0 && (spellId == owner_.getMountAuraSpellId() ||
-                             owner_.playerCarriesAura(spellId));
-        if (ridingThisMount) {
-            owner_.dismount();
-            LOG_INFO("Dismount via mount action: spell=", spellId);
-            return;
-        }
-    }
+    // A spell cast while mounted: refused as NOT_MOUNTED where the player
+    // would not get down (castChecksPass), the mount left as it is sent
+    // where it would (sendPlayerCast). Neither asks
+    // whether the spell's aura is on the player already: a buff renewed in
+    // the saddle is cast, and a tracking spell castable while mounted
+    // (Attributes 0x01000000) leaves the player up. Pressing the mount one
+    // rides is the button's question, useSpell.
 
     // The same spell already pending, dropped.
     if (casting_ && currentCastSpellId_ == spellId) {

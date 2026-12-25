@@ -4216,23 +4216,53 @@ void GameHandler::castStanceBarSpell(size_t index) {
     useSpell(spells[index], 0);
 }
 
+bool GameHandler::preWotlkRidingThisMount(uint32_t spellId) const {
+    // No in-effect test before 3.x here: the mount you are on is the one this
+    // spell put on you - its aura carried, or the spell worked out when the
+    // mount appeared. A spell that does not mount (aura 78) never is.
+    if (spellId == 0 || !isMounted()) return false;
+    const auto it = spellNameCache_.find(spellId);
+    if (it == spellNameCache_.end()) return false;
+    const auto& auras = it->second.effectAuraIds;
+    if (std::find(std::begin(auras), std::end(auras), 78u) == std::end(auras)) return false;
+    return spellId == getMountAuraSpellId() || playerCarriesAura(spellId);
+}
+
 void GameHandler::useSpell(uint32_t spellId, uint64_t targetGuid) {
     const auto it = spellNameCache_.find(spellId);
-    if (isPreWotlk() || it == spellNameCache_.end() || !formSpellInEffect(spellId)) {
-        castSpell(spellId, targetGuid);
+    if (isPreWotlk() && preWotlkRidingThisMount(spellId)) {
+        // Pressing the mount you ride gets you down and stops there.
+        dismount();
+        LOG_INFO("Dismount via mount action: spell=", spellId);
         return;
     }
-    // The client gets the player off a mount: castSpell does it.
-    const auto& spell = it->second;
-    if (spell.effectAuraIds[0] == 78) {
+    if (isPreWotlk() || it == spellNameCache_.end() || !formSpellInEffect(spellId)) {
         castSpell(spellId, targetGuid);
         return;
     }
     // Taken off, not within 1.5 s of its cooldown beginning with
     // secureAbilityToggle on - and not cast again either way.
     if (spellHandler_ && spellHandler_->toggleHeld(spellId)) return;
+    takeOffSpellInEffect(spellId);
+}
+
+void GameHandler::takeOffSpellInEffect(uint32_t spellId) {
+    const auto it = spellNameCache_.find(spellId);
+    if (it == spellNameCache_.end()) return;
+    const auto& spell = it->second;
     // Not while the player is charmed.
     if (playerCharmed()) return;
+    // A mount (an aura 78 on any effect): the player gets down, the spell
+    // not cast again. The mount in effect is the one ridden or one of the
+    // same creature, so this is the only answer the button has.
+    if (std::find(std::begin(spell.effectAuraIds), std::end(spell.effectAuraIds), 78u) !=
+        std::end(spell.effectAuraIds)) {
+        if (isMounted()) {
+            dismount();
+            LOG_INFO("Dismount via mount action: spell=", spellId);
+        }
+        return;
+    }
     // A companion out is sent away (CMSG_DISMISS_CRITTER with the player's
     // critter): a SUMMON effect of SummonProperties slot 5. Only here - a plain
     // cast (CallCompanion) summons it again.
