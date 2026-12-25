@@ -766,7 +766,9 @@ void main() {
     // view shows what comes through).
     bool rtInteriorBranch = rtWater.x > 0.5 && basicType < 1.5 && push.interiorFog > 0.5 &&
                             !(rtParams.w > 0.0 && gl_FragCoord.x * rtParams.z >= rtParams.w);
-    bool rtThroughUnused = rtInteriorBranch && !(rtWater.y > 1.5 && rtWater.y < 2.5);
+    // Views 2 and 4 show what comes through (4 as traced alone).
+    bool rtThroughView = (rtWater.y > 1.5 && rtWater.y < 2.5) || rtWater.y > 3.5;
+    bool rtThroughUnused = rtInteriorBranch && !rtThroughView;
     vec3 bodyAmbient = ambientColor.rgb * AmbientRatio;
     rtwHitAmbient = bodyAmbient;
     rtwHitSideAmbient = ambientColor.rgb * SideRatio;
@@ -1240,7 +1242,7 @@ void main() {
 
     // The debug views: the reflection alone, or what comes through alone.
     if (rtOn && rtWater.y > 0.5) {
-        outColor = vec4(rtWater.y < 1.5 || rtWater.y > 2.5 ? rtReflect : refractedColor, 1.0);
+        outColor = vec4(rtThroughView ? refractedColor : rtReflect, 1.0);
         return;
     }
     // A building's interior water is traced too, as one colour (closeColor, the

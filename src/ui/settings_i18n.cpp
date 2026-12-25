@@ -395,7 +395,7 @@ constexpr SettingGerman kGerman[] = {
      "zeichnet das Licht jeder Lampe in der Farbe dessen, was es gab - Feuer, Lampe, Leuchten, "
      "Gebäude, Einheit, Modell, Partikel - mit einem Punkt an jedem Licht und einer Legende der "
      "Farben. Die Ansichten des Wassers mit Raytracing zeigen seine Spiegelung allein, was "
-     "hindurchkommt allein, und die Spiegelung wie verfolgt - nicht die eigene Farbe des Bildes, "
+     "hindurchkommt allein, und beides wie verfolgt - nicht die eigene Farbe des Bildes, "
      "wo sie auf dem Schirm ist. Nur volumetrisches Licht zeigt nur das Licht, das das "
      "volumetrische Licht hinzufügt, auf Schwarz: zehnfach verstärkt, damit auch schwaches "
      "Licht sichtbar wird (1 % Weiß erscheint als 10 %), helles Licht weich unter Weiß "
@@ -406,7 +406,8 @@ constexpr SettingGerman kGerman[] = {
      "des verfolgten Verlaufs|Wie jedes Pixel seine Fläche fand|Eingebrannte "
      "Schattierung|Tiefenkanten|Hinzugefügtes Punktlicht|Faktor der eingebrannten Farbe|Art jedes "
      "Lichts|Wasser mit Raytracing: Spiegelung|Wasser mit Raytracing: was hindurchkommt|Wasser mit "
-     "Raytracing: Spiegelung, nur verfolgt|Nur volumetrisches Licht (x10)", nullptr, nullptr},
+     "Raytracing: Spiegelung, nur verfolgt|Nur volumetrisches Licht (x10)|Wasser mit Raytracing: "
+     "was hindurchkommt, nur verfolgt", nullptr, nullptr},
     {"dbgambient",
      "Umgebungslicht (%)",
      "Das Umgebungslicht der Zone, die Grundlage, von der jede Fläche vor Sonne und Lampen "

@@ -1717,6 +1717,10 @@ public:
     /// The volumetric light alone over black, ten times as bright (the last
     /// entry of "Show instead of the picture"; for the session only).
     static constexpr int kVolumetricLightOnlyView = 18;
+    // What comes up through the water as the scene's triangles give it, the
+    // frame's colour not taken where the hit is on screen: beside view 16,
+    // where the frame's colour stands for the traced one and where not.
+    static constexpr int kRtWaterRefractionTracedOnlyView = 19;
     void setRtWater(bool on) { rtWater_ = on; }
     /// The swimmer's small waves on the traced water (swim_wave.hpp).
     void setRtSwimWaves(bool on) { rtSwimWaves_ = on; }

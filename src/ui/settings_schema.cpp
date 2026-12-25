@@ -521,7 +521,7 @@ constexpr SettingDesc kSchema[] = {
     // are the user's tuned look (some lamps and fires stronger and farther
     // reaching, building lights and glow weaker, darker interiors and
     // shadows). Two pages, as one does not fit in two columns.
-    {"dbgview", "Show instead of the picture", SettingKind::Enum, 0, 18, 1, "Debug Graphics", "View",
+    {"dbgview", "Show instead of the picture", SettingKind::Enum, 0, 19, 1, "Debug Graphics", "View",
      "Replace the picture with one part of the ray traced lighting.\n"
      "The traced views work in every ray tracing mode; the probe views\n"
      "need Shadows, occlusion and bounce light; what a building's baked\n"
@@ -540,7 +540,7 @@ constexpr SettingDesc kSchema[] = {
      "lamp's light in the colour of what gave it - fire, lamp, glow,\n"
      "building, unit, model, particles - with a dot at each light and a\n"
      "legend naming the colours. The ray traced water's views show its\n"
-     "reflection alone, what comes through it alone, and the reflection\n"
+     "reflection alone, what comes through it alone, and each of the two\n"
      "as traced - not the picture's own colour where it is on screen.\n"
      "Volumetric light only shows the light the volumetric light adds,\n"
      "over black and ten times as bright so its faint light shows (1%\n"
@@ -552,7 +552,8 @@ constexpr SettingDesc kSchema[] = {
      "Traced history length|How each pixel found its traced surface|Baked shade|Depth edges|"
      "Point light added|Baked colour factor|Kind of each light|"
      "Ray traced water: reflection|Ray traced water: what comes through|"
-     "Ray traced water: reflection, traced only|Volumetric light only (x10)", 0},
+     "Ray traced water: reflection, traced only|Volumetric light only (x10)|"
+     "Ray traced water: what comes through, traced only", 0},
     {"dbgsplitrt", "Split: left half ray traced", SettingKind::Bool, 0, 0, 0, "Debug Graphics", "",
      "Draw the left half of the picture with the ray traced lighting\n"
      "and the right half as without it, to compare the two side by\n"

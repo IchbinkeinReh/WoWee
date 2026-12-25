@@ -545,8 +545,7 @@ TEST_CASE("RT water: lit by the ambient the ground beside it takes, the probes' 
           std::string::npos);
     // Nothing traced through the traced interior water, whose branch does
     // not use it - but for the debug view that shows it.
-    CHECK(frag.find("bool rtThroughUnused = rtInteriorBranch && !(rtWater.y > 1.5 && rtWater.y < 2.5);") !=
-          std::string::npos);
+    CHECK(frag.find("bool rtThroughUnused = rtInteriorBranch && !rtThroughView;") != std::string::npos);
     CHECK(frag.find("if (!tir && !rtThroughUnused) {") != std::string::npos);
 }
 
@@ -647,4 +646,20 @@ TEST_CASE("RT water: a painted room's water takes the lamps that reach it, faded
     CHECK(rw::fadeAtEdge(2.0f, 1.0f) == 1.0f);
     CHECK(rw::fadeAtEdge(1.5f, 1.0f) == Catch::Approx(0.5f));
     CHECK(rw::fadeAtEdge(0.3f, 0.0f) == 1.0f);
+}
+
+// What comes through the water as traced alone (debug view 19, the water's
+// view 4): beside view 16, it shows where the frame's colour stands for the
+// traced one - the frame's reuse off, what comes through on screen.
+TEST_CASE("RT water: the view of what comes through, traced only", "[rt][water]") {
+    const std::string frag = wowee::test::slurp("assets/shaders/water.frag.glsl");
+    const std::string rend = wowee::test::slurp("src/rendering/renderer.cpp");
+    const std::string hdr = wowee::test::slurp("include/rendering/renderer.hpp");
+    CHECK(hdr.find("static constexpr int kRtWaterRefractionTracedOnlyView = 19;") != std::string::npos);
+    CHECK(rend.find(": rtDebugView_ == kRtWaterRefractionTracedOnlyView ? 4") != std::string::npos);
+    CHECK(frag.find("bool rtThroughView = (rtWater.y > 1.5 && rtWater.y < 2.5) || rtWater.y > 3.5;") !=
+          std::string::npos);
+    CHECK(frag.find("outColor = vec4(rtThroughView ? refractedColor : rtReflect, 1.0);") != std::string::npos);
+    // View 3 and 4 read no frame: the reuse is on below 2.5 only.
+    CHECK(frag.find("rtwScreenReuse = rtWater.y < 2.5 && push.interiorFog < 0.5;") != std::string::npos);
 }

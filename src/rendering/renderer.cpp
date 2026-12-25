@@ -815,6 +815,7 @@ void Renderer::updatePerFrameUBO() {
             wf.view = rtDebugView_ == kRtWaterReflectionView    ? 1
                       : rtDebugView_ == kRtWaterRefractionView  ? 2
                       : rtDebugView_ == kRtWaterTracedOnlyView ? 3
+                      : rtDebugView_ == kRtWaterRefractionTracedOnlyView ? 4
                                                                  : 0;
             wf.waveAmp = rtWaveAmp_;
             wf.waveFreq = rtWaveFreq_;
