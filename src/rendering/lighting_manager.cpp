@@ -412,6 +412,9 @@ void LightingManager::update(const glm::vec3& playerPos, uint32_t mapId,
         for (auto& [id, weight] : skyTargets) {
             if (id == skyboxId) { weight = std::min(1.0f, weight + w); return; }
         }
+        // The cap is the gathering's own, not only the slots': a
+        // fourth model named is never kept, so it cannot start the slots
+        // again however full it is.
         if (skyTargets.size() < 3) skyTargets.emplace_back(skyboxId, w);
     };
 
