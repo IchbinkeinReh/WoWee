@@ -11,9 +11,14 @@ layout(location = 2) in vec4 aBed;  // the bed under the corner (water.vert)
 layout(location = 0) out vec3 vWorldPos;
 layout(location = 1) out vec2 vTexCoord;
 layout(location = 2) out vec4 vBed;
+layout(location = 3) out vec3 vAmbientRatio;
+
+#include "water_per_frame.glsli"
+#include "water_gi_ratio.glsli"
 
 void main() {
     vWorldPos = aPos;
     vTexCoord = aTexCoord;
     vBed = aBed;
+    vAmbientRatio = rtwSurfaceRatio(aPos);
 }

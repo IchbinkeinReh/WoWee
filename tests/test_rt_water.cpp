@@ -486,37 +486,48 @@ TEST_CASE("RT water: lit by the ambient the ground beside it takes, the probes' 
     // a building's interior water was the client's colour, unlit.
     const std::string frag = wowee::test::slurp("assets/shaders/water.frag.glsl");
     const std::string rt = wowee::test::slurp("assets/shaders/water_rt.glsli");
-    // The probe atlas where the surfaces read it, and their ratio.
-    CHECK(frag.find("layout(set = 0, binding = 4) uniform sampler2D uRtGiProbes;") != std::string::npos);
-    CHECK(frag.find("#include \"rt_gi.glsli\"") != std::string::npos);
-    const size_t ratio = frag.find("vec3 rtwGiRatio(vec3 p, vec3 n) {");
+    // The probes' ratio, read in the vertex stages at the liquid grid's
+    // corners and interpolated: a lookup is up to 48 texture reads, and per
+    // pixel it cost Ratchet's open water 1.3 ms. The grid's corners lie about
+    // four yards apart (water_renderer's tiles), the near probes three.
+    const std::string gi = wowee::test::slurp("assets/shaders/water_gi_ratio.glsli");
+    CHECK(gi.find("layout(set = 0, binding = 4) uniform sampler2D uRtGiProbes;") != std::string::npos);
+    CHECK(gi.find("#include \"rt_gi.glsli\"") != std::string::npos);
+    const size_t ratio = gi.find("vec3 rtwGiRatio(vec3 p, vec3 n) {");
     REQUIRE(ratio != std::string::npos);
     // The flat ambient with the probes off; giAmbientRatio blends to it
     // toward the volume's edge.
-    CHECK(frag.find("if (giParams.x < 0.5) return vec3(1.0);", ratio) == frag.find("if (giParams.x", ratio));
-    CHECK(frag.find("if (giParams.x", ratio) != std::string::npos);
-    CHECK(frag.find("giAmbientRatio(e, giSky.rgb", ratio) != std::string::npos);
-    CHECK(frag.find("vec3 rtwAmbientAt(vec3 p, vec3 n) { return ambientColor.rgb * rtwGiRatio(p, n); }") !=
+    CHECK(gi.find("if (giParams.x < 0.5) return vec3(1.0);", ratio) == gi.find("if (giParams.x", ratio));
+    CHECK(gi.find("giAmbientRatio(e, giSky.rgb", ratio) != std::string::npos);
+    CHECK(gi.find("vec3 rtwSurfaceRatio(vec3 p) { return rtwGiRatio(p, vec3(0.0, 0.0, 1.0)); }") != std::string::npos);
+    const std::string vert = wowee::test::slurp("assets/shaders/water.vert.glsl");
+    const std::string tessVert = wowee::test::slurp("assets/shaders/water_tess.vert.glsl");
+    const std::string tesc = wowee::test::slurp("assets/shaders/water.tesc.glsl");
+    const std::string tese = wowee::test::slurp("assets/shaders/water.tese.glsl");
+    CHECK(vert.find("AmbientRatio = rtwSurfaceRatio(aPos);") != std::string::npos);
+    CHECK(tessVert.find("vAmbientRatio = rtwSurfaceRatio(aPos);") != std::string::npos);
+    CHECK(tesc.find("tcAmbientRatio[gl_InvocationID] = vAmbientRatio[gl_InvocationID];") != std::string::npos);
+    CHECK(tese.find("AmbientRatio = gl_TessCoord.x * tcAmbientRatio[0] + gl_TessCoord.y * tcAmbientRatio[1] +") !=
           std::string::npos);
-    // The body, the sun on it only where it reaches the surface; the probes
-    // asked once per pixel, and not where the interior branch draws the
-    // water without it.
-    CHECK(frag.find("vec3 bodyAmbient = rtThroughUnused ? ambientColor.rgb : rtwAmbientAt(FragPos, vec3(0.0, 0.0, 1.0));") !=
-          std::string::npos);
-    CHECK(frag.find("bool rtInteriorBranch = rtWater.x > 0.5 && basicType < 1.5 && push.interiorFog > 0.5 &&") !=
-          std::string::npos);
+    CHECK(vert.find("layout(location = 8) out vec3 AmbientRatio;") != std::string::npos);
+    CHECK(tese.find("layout(location = 8) out vec3 AmbientRatio;") != std::string::npos);
+    CHECK(frag.find("layout(location = 8) in vec3 AmbientRatio;") != std::string::npos);
+    // Visible to the vertex stage on every path: the one per-frame layout.
+    const std::string rr = wowee::test::slurp("src/rendering/renderer.cpp");
+    CHECK(rr.find("bindings[4].stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;") != std::string::npos);
+    // No lookup left in the fragment stage, nor in the traced hits.
+    CHECK(frag.find("uRtGiProbes") == std::string::npos);
+    CHECK(frag.find("rtwGiRatio") == std::string::npos);
+    CHECK(rt.find("rtwGiRatio") == std::string::npos);
+    CHECK(rt.find("ambientColor") == std::string::npos);
+    // The body takes it; the hits take the body's.
+    CHECK(frag.find("vec3 bodyAmbient = ambientColor.rgb * AmbientRatio;") != std::string::npos);
     CHECK(frag.find("(bodyAmbient * 0.7 + NdotL * lightColor.rgb * 0.5 * sunOnWater)") != std::string::npos);
-    size_t calls = 0;
-    for (size_t at = frag.find("rtwAmbientAt("); at != std::string::npos; at = frag.find("rtwAmbientAt(", at + 1)) ++calls;
-    CHECK(calls == 2);  // its definition and the body's one lookup
-    // The hits take the pixel's ratio: no lookup per hit, whose code was
-    // inlined at each of the four places a ray is traced from.
     CHECK(frag.find("rtwHitAmbient = bodyAmbient;") != std::string::npos);
     CHECK(rt.find("vec3 light = rtwHitAmbient + lightColor.rgb * max(dot(n, toSun), 0.0) * sunVis;") !=
           std::string::npos);
-    CHECK(rt.find("ambientColor") == std::string::npos);
-    CHECK(rt.find("rtwGiRatio") == std::string::npos);
-    CHECK(rt.find("rtwAmbientAt") == std::string::npos);
+    CHECK(frag.find("bool rtInteriorBranch = rtWater.x > 0.5 && basicType < 1.5 && push.interiorFog > 0.5 &&") !=
+          std::string::npos);
     // Nothing traced through the traced interior water, whose branch does
     // not use it - but for the debug view that shows it.
     CHECK(frag.find("bool rtThroughUnused = rtInteriorBranch && !(rtWater.y > 1.5 && rtWater.y < 2.5);") !=

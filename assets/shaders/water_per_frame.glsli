@@ -1,0 +1,43 @@
+// The per-frame block as the water's stages read it (renderer.cpp's
+// GPUPerFrameData): the fragment stage all of it, the vertex stages the probes'
+// part for the ambient ratio (water_gi_ratio.glsli).
+layout(set = 0, binding = 0) uniform PerFrame {
+    mat4 view;
+    mat4 projection;
+    mat4 lightSpaceMatrix;
+    vec4 lightDir;
+    vec4 lightColor;
+    vec4 ambientColor;
+    vec4 viewPos;
+    vec4 fogColor;
+    vec4 fogParams;
+    vec4 shadowParams;
+    vec4 playerPos;   // xyz = player world position, w = horizontal speed
+    vec4 playerWake;  // xyz = trailing player position (springback reference)
+    vec4 volumetricParams;  // x = on, y = near, z = 1 / ln(far / near), w = slices
+    vec4 rtParams;          // z, w: the Debug Graphics split (rt_lighting.glsli's rtSplitOff)
+    vec4 cameraFogColor;    // the camera's fog, its interior's blended in
+    // Unread here; declared so the cascades below land where the renderer writes them.
+    vec4 averagedDirectColor;
+    vec4 averagedAmbientColor;
+    vec4 windowLight;
+    vec4 specularColor;
+    // The shadow cascades (shadow_csm.glsli): the traced sun reads the units'
+    // tile of them (rtwUnitsLit).
+    mat4 cascadeMatrix[4];
+    vec4 cascadeRect[4];
+    vec4 cascadeTexel[4];
+    vec4 cascadeInfo;
+    // The irradiance probes (vk_frame_data.hpp, rt_gi.glsli) and the
+    // lighting's strengths after them, as the surface shaders read them:
+    // the traced water lights its hits and its body by the same ambient as
+    // the ground drawn beside it (water_gi_ratio.glsli).
+    vec4 giVolume[2];
+    vec4 giVolumeMod[2];
+    vec4 giSky;
+    vec4 giGround;
+    vec4 giParams;
+    vec4 rtTune;
+    vec4 lightTune;
+    vec4 rtTune2;
+};

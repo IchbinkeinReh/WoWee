@@ -7,50 +7,10 @@
 #extension GL_EXT_ray_query : require
 #endif
 
-layout(set = 0, binding = 0) uniform PerFrame {
-    mat4 view;
-    mat4 projection;
-    mat4 lightSpaceMatrix;
-    vec4 lightDir;
-    vec4 lightColor;
-    vec4 ambientColor;
-    vec4 viewPos;
-    vec4 fogColor;
-    vec4 fogParams;
-    vec4 shadowParams;
-    vec4 playerPos;   // xyz = player world position, w = horizontal speed
-    vec4 playerWake;  // xyz = trailing player position (springback reference)
-    vec4 volumetricParams;  // x = on, y = near, z = 1 / ln(far / near), w = slices
-    vec4 rtParams;          // z, w: the Debug Graphics split (rt_lighting.glsli's rtSplitOff)
-    vec4 cameraFogColor;    // the camera's fog, its interior's blended in
-    // Unread here; declared so the cascades below land where the renderer writes them.
-    vec4 averagedDirectColor;
-    vec4 averagedAmbientColor;
-    vec4 windowLight;
-    vec4 specularColor;
-    // The shadow cascades (shadow_csm.glsli): the traced sun reads the units'
-    // tile of them (rtwUnitsLit).
-    mat4 cascadeMatrix[4];
-    vec4 cascadeRect[4];
-    vec4 cascadeTexel[4];
-    vec4 cascadeInfo;
-    // The irradiance probes (vk_frame_data.hpp, rt_gi.glsli) and the
-    // lighting's strengths after them, as the surface shaders read them:
-    // the traced water lights its hits and its body by the same ambient as
-    // the ground drawn beside it (rtwAmbientAt).
-    vec4 giVolume[2];
-    vec4 giVolumeMod[2];
-    vec4 giSky;
-    vec4 giGround;
-    vec4 giParams;
-    vec4 rtTune;
-    vec4 lightTune;
-    vec4 rtTune2;
-};
+#include "water_per_frame.glsli"
 
 layout(set = 0, binding = 1) uniform sampler2DShadow uShadowMap;
 layout(set = 0, binding = 2) uniform sampler3D uFogVolume;
-layout(set = 0, binding = 4) uniform sampler2D uRtGiProbes;
 #include "shadow_csm.glsli"
 
 layout(push_constant) uniform Push {
@@ -115,6 +75,11 @@ layout(location = 6) in vec4 BedInfo;
 // The swash (water.vert, water.tese): x the level the waterline is raised
 // by here, y how fast it changes, yards a second; 0 with the shore waves off.
 layout(location = 7) in vec2 SwashInfo;
+// The probes' ratio over the zone's ambient at the surface, facing up,
+// read at the liquid grid's corners (water_gi_ratio.glsli): the probes lie
+// three yards apart, the grid's corners about four, and a lookup is up to 48
+// texture reads - per pixel it cost Ratchet's water 1.3 ms.
+layout(location = 8) in vec3 AmbientRatio;
 
 layout(location = 0) out vec4 outColor;
 
@@ -322,28 +287,9 @@ vec3 applyFog(vec3 color, vec3 worldPos, float dist, vec3 distanceFog) {
     return color;
 }
 
-#include "rt_gi.glsli"
-
-// What the probes make of the zone's ambient at p for a surface facing n, as
-// the drawn ground there gets it: their ratio against an open field over it
-// (rt_lighting.glsli's rtGiRatio, without its debug views). 1 where the
-// probes are off; outside their volume too, and toward its edge a blend of
-// the two by the probes' cover (giAmbientRatio), so no line shows there.
-vec3 rtwGiRatio(vec3 p, vec3 n) {
-    if (giParams.x < 0.5) return vec3(1.0);
-    vec4 e = giIrradiance(uRtGiProbes, giVolume[0], giVolumeMod[0], giVolume[1], giVolumeMod[1], p, n,
-                          normalize(viewPos.xyz - p));
-    float lift = texelFetch(uRtGiProbes, GI_EXPOSURE_TEXEL, 0).r;
-    vec3 ratio = giAmbientRatio(e, giSky.rgb, giGround.rgb, n, giSky.w, giGround.w, giParams.z,
-                                lift > 0.0 ? lift : 1.0, giParams.w);
-    return mix(vec3(1.0), ratio, rtTune.w > 0.5 ? rtTune2.x : 1.0);
-}
-
-// The zone's ambient at p, as the drawn ground there gets it. Under a cave's
-// roof the ground took the probes' and the traced water's hits did not.
-vec3 rtwAmbientAt(vec3 p, vec3 n) { return ambientColor.rgb * rtwGiRatio(p, n); }
 // This pixel's ambient at the surface, which the traced hits seen from it
-// take too (water_rt.glsli's rtwLitHit): the probes asked once per pixel.
+// take too (water_rt.glsli's rtwLitHit): the probes asked once, at the grid's
+// corners (AmbientRatio).
 vec3 rtwHitAmbient = vec3(0.0);
 
 #include "rt_gbuffer.glsli"
@@ -810,15 +756,16 @@ void main() {
     vec3 ldir = normalize(-lightDir.xyz);
     float NdotV = max(dot(norm, viewDir), 0.001);
     float NdotL = max(dot(norm, ldir), 0.0);
-    // The body's ambient as the ground at the surface gets it (rtwAmbientAt).
+    // The body's ambient as the ground at the surface gets it (the probes'
+    // ratio over the zone's ambient, AmbientRatio).
     // A building's traced interior water is drawn by its own branch below,
-    // from the client's colour and the room's shade, which neither this nor
-    // what comes through the surface reaches: no lookup there, and nothing
-    // traced through it (unless the debug view shows what comes through).
+    // from the client's colour and the room's shade, which nothing traced
+    // through the surface reaches: none is traced there (unless the debug
+    // view shows what comes through).
     bool rtInteriorBranch = rtWater.x > 0.5 && basicType < 1.5 && push.interiorFog > 0.5 &&
                             !(rtParams.w > 0.0 && gl_FragCoord.x * rtParams.z >= rtParams.w);
     bool rtThroughUnused = rtInteriorBranch && !(rtWater.y > 1.5 && rtWater.y < 2.5);
-    vec3 bodyAmbient = rtThroughUnused ? ambientColor.rgb : rtwAmbientAt(FragPos, vec3(0.0, 0.0, 1.0));
+    vec3 bodyAmbient = ambientColor.rgb * AmbientRatio;
     rtwHitAmbient = bodyAmbient;
 
     // --- Schlick Fresnel ---

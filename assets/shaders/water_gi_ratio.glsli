@@ -1,0 +1,27 @@
+// What the probes make of the zone's ambient over the water, read in its
+// vertex stages at the liquid grid's corners and interpolated for the
+// fragments (water.frag's AmbientRatio). Needs water_per_frame.glsli.
+layout(set = 0, binding = 4) uniform sampler2D uRtGiProbes;
+
+#include "rt_gi.glsli"
+
+// What the probes make of the zone's ambient at p for a surface facing n, as
+// the drawn ground there gets it: their ratio against an open field over it
+// (rt_lighting.glsli's rtGiRatio, without its debug views). 1 where the
+// probes are off; outside their volume too, and toward its edge a blend of
+// the two by the probes' cover (giAmbientRatio), so no line shows there.
+vec3 rtwGiRatio(vec3 p, vec3 n) {
+    if (giParams.x < 0.5) return vec3(1.0);
+    vec4 e = giIrradiance(uRtGiProbes, giVolume[0], giVolumeMod[0], giVolume[1], giVolumeMod[1], p, n,
+                          normalize(viewPos.xyz - p));
+    float lift = texelFetch(uRtGiProbes, GI_EXPOSURE_TEXEL, 0).r;
+    vec3 ratio = giAmbientRatio(e, giSky.rgb, giGround.rgb, n, giSky.w, giGround.w, giParams.z,
+                                lift > 0.0 ? lift : 1.0, giParams.w);
+    return mix(vec3(1.0), ratio, rtTune.w > 0.5 ? rtTune2.x : 1.0);
+}
+
+// The zone's ambient at p, as the drawn ground there gets it. Under a cave's
+// roof the ground took the probes' and the traced water's hits did not.
+
+// For the surface at p, facing up, as the ground there gets it.
+vec3 rtwSurfaceRatio(vec3 p) { return rtwGiRatio(p, vec3(0.0, 0.0, 1.0)); }

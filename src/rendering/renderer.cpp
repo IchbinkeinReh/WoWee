@@ -443,6 +443,10 @@ bool Renderer::createPerFrameResources() {
         bindings[b].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         bindings[b].pImmutableSamplers = &rtSampler;
     }
+    // The probe atlas also in the water's vertex stages, which read the
+    // probes' ratio over the ambient at the liquid grid's corners
+    // (water_gi_ratio.glsli) rather than at every pixel.
+    bindings[4].stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
     layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;

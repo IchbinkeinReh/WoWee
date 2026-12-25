@@ -1,19 +1,7 @@
 #version 450
 
-layout(set = 0, binding = 0) uniform PerFrame {
-    mat4 view;
-    mat4 projection;
-    mat4 lightSpaceMatrix;
-    vec4 lightDir;
-    vec4 lightColor;
-    vec4 ambientColor;
-    vec4 viewPos;
-    vec4 fogColor;
-    vec4 fogParams;
-    vec4 shadowParams;
-    vec4 playerPos;   // xyz = player world position, w = horizontal speed
-    vec4 playerWake;  // xyz = trailing player position (springback reference)
-};
+#include "water_per_frame.glsli"
+#include "water_gi_ratio.glsli"
 
 #include "far_clip.glsli"
 
@@ -63,6 +51,7 @@ layout(location = 6) out vec4 BedInfo;
 // raised by, in the displacement already, y how fast it changes (yards a
 // second) - the surf's rim and the wet sand follow it (water.frag).
 layout(location = 7) out vec2 SwashInfo;
+layout(location = 8) out vec3 AmbientRatio;
 
 #include "water_waves.glsli"
 
@@ -108,6 +97,7 @@ void main() {
     Normal = normalize(cross(waves.binormal, waves.tangent));
 
     WaveBase = aPos.xy;
+    AmbientRatio = rtwSurfaceRatio(aPos);
     BedInfo = aBed;
     SwashInfo = vec2(waves.swashLevel, waves.swashRate);
     FragPos = worldPos.xyz;
