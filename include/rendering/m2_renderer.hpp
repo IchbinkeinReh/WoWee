@@ -1290,6 +1290,10 @@ private:
     uint32_t shadowCastersThisFrame_[2] = {0, 0};
     VkPipeline alphaTestPipeline_ = VK_NULL_HANDLE;     // blend mode 1
     VkPipeline alphaPipeline_ = VK_NULL_HANDLE;         // blend mode 2
+    /// An opaque or alpha key layer of an instance drawn faded (drawnFaded):
+    /// the opaque pass's alpha-to-coverage, blended by the fade as a blend
+    /// constant (m2_fade_blend.hpp).
+    VkPipeline fadedKeyPipeline_ = VK_NULL_HANDLE;
     VkPipeline additivePipeline_ = VK_NULL_HANDLE;      // blend mode 4 (Add)
     // The rest of the 3.3.5a client's M2 blends: 3 NoAlphaAdd, 5 Mod, 6 Mod2x.
     // 7 is drawn as plain alpha.

@@ -4,8 +4,10 @@
 // M2Renderer needs a device to run.
 #include <catch_amalgamated.hpp>
 
+#include <cmath>
 #include <string>
 
+#include "rendering/m2_fade_blend.hpp"
 #include "test_support.hpp"
 
 namespace {
@@ -89,4 +91,82 @@ TEST_CASE("a particle outside the view writes nothing but still lights", "[m2][p
     CHECK(culled.find("++rtEmitterGlowScratch_[static_cast<size_t>(p.emitterIndex)].shown;") != std::string::npos);
     // The quad's reach: half its width times more than the square root of two.
     CHECK(particles.find("const float reach = half * 1.5f") != std::string::npos);
+}
+
+namespace {
+
+// A coverage rule of the hardware's kind for alpha-to-coverage: n samples,
+// as many covered as the alpha reaches, the same rule for both pipelines.
+// With one sample it is whatever the opaque pass gets; both go through it.
+int covered(float alpha, int samples) {
+    int n = 0;
+    for (int s = 0; s < samples; ++s)
+        if (alpha > (static_cast<float>(s) + 0.5f) / static_cast<float>(samples)) ++n;
+    return n;
+}
+
+// One pixel: the opaque pass's colour over the background, and the faded
+// pass's, averaged over the samples as the resolve does.
+float opaquePixel(float key, float leaf, float back, int samples) {
+    const int n = covered(key, samples);
+    return (static_cast<float>(n) * leaf + static_cast<float>(samples - n) * back) / static_cast<float>(samples);
+}
+
+float fadedPixel(float key, float leaf, float back, int samples, float fade) {
+    namespace fb = wowee::rendering::m2_fade_blend;
+    const float a = fb::fragmentAlpha(true, key);
+    const int n = covered(a, samples);
+    const float c = fb::blendConstant(fade);
+    return (static_cast<float>(n) * fb::blendSample(leaf, back, c) + static_cast<float>(samples - n) * back) /
+           static_cast<float>(samples);
+}
+
+}  // namespace
+
+TEST_CASE("a fading crown is the opaque crown, paler, at every sample count", "[m2][fade]") {
+    // The leaf edge's ramp, the thin end to the full: before, the faded
+    // pass blended the ramp itself, so a fragment the opaque pass draws solid
+    // came out nearly clear and the crown was full of holes.
+    const float keys[] = {0.004f, 0.1f, 0.3f, 0.5f, 0.7f, 0.95f, 1.0f};
+    const int sampleCounts[] = {1, 2, 4, 8};
+    const float leaf = 0.2f;
+    const float back = 0.9f;
+    for (int samples : sampleCounts) {
+        for (float key : keys) {
+            CAPTURE(samples, key);
+            const float opaque = opaquePixel(key, leaf, back, samples);
+            // Towards a fade of 1 the faded pixel is the opaque one.
+            CHECK(std::abs(fadedPixel(key, leaf, back, samples, 0.999f) - opaque) < 0.002f);
+            CHECK(std::abs(fadedPixel(key, leaf, back, samples, 1.0f) - opaque) < 1e-6f);
+            // Below it the same coverage, paler by the fade: the pixel moves
+            // from the background towards the opaque one in step with it.
+            for (float fade : {0.25f, 0.5f, 0.75f}) {
+                CAPTURE(fade);
+                const float expected = back + fade * (opaque - back);
+                CHECK(std::abs(fadedPixel(key, leaf, back, samples, fade) - expected) < 1e-5f);
+            }
+        }
+    }
+    // An opaque layer of a faded instance is covered whole.
+    CHECK(wowee::rendering::m2_fade_blend::fragmentAlpha(false, 0.3f) == 1.0f);
+}
+
+TEST_CASE("a fading crown's layers are drawn with the opaque pass's coverage", "[m2][fade]") {
+    const std::string pipelines = wowee::test::slurp("src/rendering/m2_renderer.cpp");
+    const std::string render = wowee::test::slurp("src/rendering/m2_renderer_render.cpp");
+    const std::string frag = wowee::test::slurp("assets/shaders/m2.frag.glsl");
+    REQUIRE(pipelines.size() > 1000);
+    // Alpha-to-coverage as the cutout has it, blended by a constant.
+    CHECK(pipelines.find("fadedKeyPipeline_ = buildM2Pipeline(fadedKeyBlend, true, VK_PIPELINE_CREATE_DERIVATIVE_BIT, "
+                         "opaquePipeline_,") != std::string::npos);
+    CHECK(pipelines.find("st.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;") != std::string::npos);
+    CHECK(pipelines.find("{.base = fadedKeyPipeline_, .blend = fadedKeyBlend, .alphaToCoverage = true},") !=
+          std::string::npos);
+    CHECK(pipelines.find("dynamicStates.push_back(VK_DYNAMIC_STATE_BLEND_CONSTANTS);") != std::string::npos);
+    // The faded layers bind it, and take the fade as the constant per draw.
+    CHECK(render.find("if (fadedKey) desiredPipeline = fadedKeyPipeline_;") != std::string::npos);
+    CHECK(render.find("const float c = m2_fade_blend::blendConstant(instanceFadeAlpha);") != std::string::npos);
+    CHECK(render.find("vkCmdSetBlendConstants(cmd, constants);") != std::string::npos);
+    // The shader outputs the opaque pass's alpha, not the ramp times the fade.
+    CHECK(frag.find("outAlpha = texColor.a * vFadeAlpha;") == std::string::npos);
 }

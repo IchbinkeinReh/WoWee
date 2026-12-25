@@ -470,13 +470,19 @@ void main() {
     // with it, so the cutout keeps its own alpha.
     if (alphaTest != 0 && blendMode <= 1) {
         // Drawn blended (fadeBlended), as the client blends a faded model's
-        // alpha key batches: the key's edge times the fade.
-        if (fadeBlended) {
-            outAlpha = texColor.a * vFadeAlpha;
-        } else {
+        // alpha key batches: the opaque pass's key as it is, which the faded
+        // pipeline's alpha-to-coverage turns into the opaque pass's coverage,
+        // and the fade as its blend constant (m2_fade_blend.hpp). Into the
+        // blend itself, the thin end of the key's ramp - drawn solid by the
+        // opaque pass - came out nearly clear.
+        if (!fadeBlended) {
             if (vFadeAlpha <= bayerDither4x4(ivec2(gl_FragCoord.xy))) discard;
-            outAlpha = texColor.a;
         }
+        outAlpha = texColor.a;
+    } else if (fadeBlended && blendMode <= 1) {
+        // An opaque layer of a faded instance: covered whole, the fade the
+        // blend constant.
+        outAlpha = 1.0;
     }
     if (blendMultiplies()) {
         // The client draws a multiply unlit, with no diffuse and an emissive of

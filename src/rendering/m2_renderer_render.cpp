@@ -27,6 +27,7 @@
 #include "core/profiler.hpp"
 #include "core/frame_profiler.hpp"
 #include "rendering/m2_blended_order.hpp"
+#include "rendering/m2_fade_blend.hpp"
 #include <chrono>
 #include <cctype>
 #include <glm/gtc/matrix_transform.hpp>
@@ -2249,8 +2250,10 @@ void M2Renderer::renderBlended(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
 
             // Pipeline selection: the batch's own blend mode, spell or not.
             VkPipeline desiredPipeline = blendPipelineFor(batch.blendMode);
-            // An opaque layer of a faded instance: blended by its fade.
-            if (instanceFaded && batch.blendMode <= 1) desiredPipeline = alphaPipeline_;
+            // An opaque or alpha key layer of a faded instance: covered as the
+            // opaque pass covers it, blended by its fade (m2_fade_blend.hpp).
+            const bool fadedKey = instanceFaded && batch.blendMode <= 1 && fadedKeyPipeline_;
+            if (fadedKey) desiredPipeline = fadedKeyPipeline_;
             // Cull, depth test and depth write from the material's flags, as
             // the client sets them for every blend mode.
             desiredPipeline = pipelineVariant(desiredPipeline, batch.materialFlags, false);
@@ -2277,6 +2280,11 @@ void M2Renderer::renderBlended(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             fillModelPush(pc, skyMode_);
             pc.instanceDataOffset = static_cast<int32_t>(drawOffset);
             vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+            if (fadedKey) {
+                const float c = m2_fade_blend::blendConstant(instanceFadeAlpha);
+                const float constants[4] = {c, c, c, c};
+                vkCmdSetBlendConstants(cmd, constants);
+            }
             vkCmdDrawIndexed(cmd, batch.indexCount, 1, batch.indexStart, 0, 0);
             if (skyMode_) ++skyDiagDrawsTransparent_;
             lastDrawCallCount++;

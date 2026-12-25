@@ -205,10 +205,14 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
         // across samples for smooth foliage/leaf silhouettes.
         if (alphaToCoverage) builder.setAlphaToCoverage(true);
         if (gbuffer) builder.setGbufferOutputs();
+        // A blend by a constant takes it per draw (the faded pipeline's fade).
+        std::vector<VkDynamicState> dynamicStates = viewportAndScissorDynamic();
+        if (blendState.srcColorBlendFactor == VK_BLEND_FACTOR_CONSTANT_ALPHA)
+            dynamicStates.push_back(VK_DYNAMIC_STATE_BLEND_CONSTANTS);
         return builder
             .setLayout(pipelineLayout_)
             .setRenderPass(gbuffer ? vkCtx_->getGbufferRenderPass() : mainPass)
-            .setDynamicStates(viewportAndScissorDynamic())
+            .setDynamicStates(dynamicStates)
             .setFlags(flags)
             .setBasePipeline(basePipeline)
             .build(device, vkCtx_->getPipelineCache());
@@ -235,6 +239,19 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
                                       /*alphaToCoverage=*/true);
     alphaPipeline_ = buildM2Pipeline(PipelineBuilder::blendAlpha(), false,
                                      VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_);
+    // A faded instance's opaque and alpha key layers (m2_fade_blend.hpp): the
+    // cutout's alpha-to-coverage, so what is covered is what the opaque pass
+    // covers at every sample count, and that weighed by the fade.
+    const VkPipelineColorBlendAttachmentState fadedKeyBlend = [] {
+        VkPipelineColorBlendAttachmentState st = PipelineBuilder::blendAlpha();
+        st.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        st.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+        st.srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        st.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+        return st;
+    }();
+    fadedKeyPipeline_ = buildM2Pipeline(fadedKeyBlend, true, VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_,
+                                        /*alphaToCoverage=*/true);
     additivePipeline_ = buildM2Pipeline(PipelineBuilder::blendAdditive(), false,
                                         VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_);
     // Colour-only blends; the destination's alpha is left as it is.
@@ -268,6 +285,7 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
         {.base = alphaTestPipeline_, .blend = PipelineBuilder::blendAlpha(), .alphaToCoverage = false},
         {.base = cutoutPipeline_, .blend = PipelineBuilder::blendDisabled(), .alphaToCoverage = true},
         {.base = alphaPipeline_, .blend = PipelineBuilder::blendAlpha(), .alphaToCoverage = false},
+        {.base = fadedKeyPipeline_, .blend = fadedKeyBlend, .alphaToCoverage = true},
         {.base = additivePipeline_, .blend = PipelineBuilder::blendAdditive(), .alphaToCoverage = false},
         {.base = noAlphaAddPipeline_, .blend = colourBlend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE), .alphaToCoverage = false},
         {.base = modPipeline_, .blend = colourBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO), .alphaToCoverage = false},
@@ -889,6 +907,7 @@ void M2Renderer::shutdown() {
     destroyPipeline(cutoutPipeline_);
     destroyPipeline(alphaTestPipeline_);
     destroyPipeline(alphaPipeline_);
+    destroyPipeline(fadedKeyPipeline_);
     destroyPipeline(additivePipeline_);
     destroyPipelineVariants();
     destroyPipeline(noAlphaAddPipeline_);
