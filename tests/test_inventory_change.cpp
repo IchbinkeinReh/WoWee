@@ -3,6 +3,9 @@
 #include <catch_amalgamated.hpp>
 
 #include "game/inventory_change.hpp"
+#include "test_support.hpp"
+
+#include <string>
 
 using namespace wowee::game;
 
@@ -176,4 +179,20 @@ TEST_CASE("a change of the item itself is its bag's", "[inventory_change]") {
     CHECK(placeOfItem(inv, 4).worn);
     CHECK_FALSE(placeOfItem(inv, 99).any());
     CHECK_FALSE(placeOfItem(inv, 0).any());
+}
+
+TEST_CASE("an item right-clicked into or out of the bank is locked until the realm answers", "[inventory]") {
+    // UseContainerItem with a banker: CMSG_AUTOBANK_ITEM / CMSG_AUTOSTORE_BANK_ITEM,
+    // then the item greyed; its new slot or a refusal
+    // lets it go.
+    const std::string inv = wowee::test::slurp("src/game/inventory_handler.cpp");
+    const size_t note = inv.find("static void notePendingMoveAt(");
+    REQUIRE(note != std::string::npos);
+    const size_t end = inv.find("\n}", note);
+    CHECK(inv.find("inv.lockItemUntilRealmAnswers(guid);", note) < end);
+    for (const char* fn : {"void InventoryHandler::depositItem(", "void InventoryHandler::withdrawItem("}) {
+        const size_t at = inv.find(fn);
+        REQUIRE(at != std::string::npos);
+        CHECK(inv.find("notePendingMoveAt(*this, owner_, srcBag, srcSlot);", at) < inv.find("\n}", at));
+    }
 }

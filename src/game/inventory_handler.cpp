@@ -5553,7 +5553,8 @@ void InventoryHandler::slotItemChanged(uint64_t before, uint64_t after) {
     pendingMoveEntry_ = 0;
 }
 
-/// The item at a wire bag and slot with its entry, for notePendingItemMove. A
+/// The item at a wire bag and slot with its entry, for notePendingItemMove,
+/// locked while the realm answers. A
 /// withdraw's item sits in the bank - a main slot (kNoContainer, 39..) or a
 /// bank bag (67..) - which itemGuidAtWire does not know; the client notes it
 /// for the autostore as for the autobank.
@@ -5567,6 +5568,10 @@ static void notePendingMoveAt(InventoryHandler& inv, GameHandler& owner, uint8_t
         guid = inv.getBankBagItemGuid(bag - bagFirst, slot);
     const auto found = owner.onlineItemsRef().find(guid);
     if (guid != 0 && found != owner.onlineItemsRef().end()) inv.notePendingItemMove(guid, found->second.entry);
+    // ...and locked, greyed, until the realm answers (after the autobank or
+    // autostore): a second right-click on it
+    // meanwhile sends nothing more.
+    inv.lockItemUntilRealmAnswers(guid);
 }
 
 void InventoryHandler::depositItem(uint8_t srcBag, uint8_t srcSlot) {
