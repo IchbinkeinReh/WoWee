@@ -2707,7 +2707,8 @@ bool Renderer::updateSkyboxLayers() {
         return !wanted;
     });
 
-    for (const auto& layer : layers) {
+    for (size_t slot = 0; slot < layers.size(); ++slot) {
+        const auto& layer = layers[slot];
         const std::string path = skyLayerPath(layer.path);
         auto it = std::find_if(skyLayers_.begin(), skyLayers_.end(),
                                [&](const SkyLayerInstance& s) { return s.path == path; });
@@ -2722,6 +2723,8 @@ bool Renderer::updateSkyboxLayers() {
             it = std::prev(skyLayers_.end());
         }
         skyboxModelRenderer_->setInstanceFade(it->instanceId, layer.weight);
+        // Drawn in the slots' order, first slot first (m2_blended_order.hpp).
+        skyboxModelRenderer_->setInstanceSkyOrder(it->instanceId, static_cast<uint32_t>(slot));
         skyboxModelRenderer_->setInstancePosition(it->instanceId, camera->getPosition());
         // Flag 0x1: the model's animation is the time of day, game minutes over
         // 1440 of its length, not a clock of its own.

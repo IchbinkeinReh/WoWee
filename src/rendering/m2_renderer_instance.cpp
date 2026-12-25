@@ -142,6 +142,12 @@ void M2Renderer::setInstanceFade(uint32_t instanceId, float alpha) {
     markRtUnsettled(instances[idxIt->second]);
 }
 
+void M2Renderer::setInstanceSkyOrder(uint32_t instanceId, uint32_t order) {
+    auto idxIt = instanceIndexById.find(instanceId);
+    if (idxIt == instanceIndexById.end()) return;
+    instances[idxIt->second].skyOrder = order;
+}
+
 void M2Renderer::setInstanceDetailShade(uint32_t instanceId, const glm::vec4& color,
                                         const glm::vec3& normal) {
     auto idxIt = instanceIndexById.find(instanceId);

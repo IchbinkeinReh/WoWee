@@ -10,6 +10,7 @@
 #include "rendering/day_night.hpp"
 #include "rendering/instance_dedup.hpp"
 #include "rendering/lighting_manager.hpp"
+#include "rendering/m2_blended_order.hpp"
 #include "test_support.hpp"
 
 #include <cmath>
@@ -586,4 +587,27 @@ TEST_CASE("an interior's fog and pass start from the camera's groups, not the bo
     REQUIRE(pass != std::string::npos);
     CHECK(ground < fog);
     CHECK(ground < pass);
+}
+
+// Two sky models both partly up - the band at a zone border where one fades
+// in over the other - are drawn by the client one after the other in their
+// slots' order, each whole. Both stand at the camera, so the blended pass's
+// back-to-front sort left them in the order they were first made, and the
+// layer that should lie over the other could lie under it.
+TEST_CASE("sky models partly up are drawn in their slots' order", "[sky][skybox]") {
+    using wowee::rendering::m2BlendedDrawsBefore;
+    // Sky renderer: the slot decides, whatever the (tied) distance says.
+    CHECK(m2BlendedDrawsBefore(true, 0.0f, 0, 0.0f, 1));
+    CHECK_FALSE(m2BlendedDrawsBefore(true, 0.0f, 1, 0.0f, 0));
+    CHECK(m2BlendedDrawsBefore(true, 0.0f, 0, 5.0f, 1));
+    // Same slot (a model's own layers among themselves) and every other
+    // renderer: back to front.
+    CHECK(m2BlendedDrawsBefore(true, 9.0f, 2, 4.0f, 2));
+    CHECK(m2BlendedDrawsBefore(false, 9.0f, 1, 4.0f, 0));
+    CHECK_FALSE(m2BlendedDrawsBefore(false, 4.0f, 0, 9.0f, 1));
+    // The renderer hands each layer its slot and the blended pass sorts by it.
+    const std::string renderer = wowee::test::slurp("src/rendering/renderer.cpp");
+    CHECK(renderer.find("setInstanceSkyOrder(it->instanceId, static_cast<uint32_t>(slot))") != std::string::npos);
+    const std::string pass = wowee::test::slurp("src/rendering/m2_renderer_render.cpp");
+    CHECK(pass.find("m2BlendedDrawsBefore(skyMode_, a.distSq, instances[a.index].skyOrder") != std::string::npos);
 }

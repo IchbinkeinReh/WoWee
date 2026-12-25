@@ -503,6 +503,9 @@ struct M2Instance {
     /// between zones. Below one the instance is drawn in the blended pass
     /// alone, every layer of it, since an opaque layer cannot fade otherwise.
     float fade = 1.0f;
+    /// A sky model's slot (LightingManager::skySlots): the blended pass
+    /// draws the sky renderer's models first slot first (m2_blended_order.hpp).
+    uint32_t skyOrder = 0;
 
     /// Its particles, ribbons and ParticleColor (M2InstanceEffects), made the
     /// first time it emits or is given colours; most doodads never are.
@@ -883,6 +886,8 @@ public:
     void setInstanceHighlight(uint32_t instanceId, float amount);
     /// See M2Instance::fade.
     void setInstanceFade(uint32_t instanceId, float alpha);
+    /// See M2Instance::skyOrder.
+    void setInstanceSkyOrder(uint32_t instanceId, uint32_t order);
     /// Light an instance as a WMO interior doodad; see M2Instance::interiorLit.
     /// Ground cover's colour (rgb, a = 0 in the baked shadow) and the terrain's
     /// normal under it, as the client places it.

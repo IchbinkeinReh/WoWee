@@ -26,6 +26,7 @@
 #include "core/logger.hpp"
 #include "core/profiler.hpp"
 #include "core/frame_profiler.hpp"
+#include "rendering/m2_blended_order.hpp"
 #include <chrono>
 #include <cctype>
 #include <glm/gtc/matrix_transform.hpp>
@@ -2049,7 +2050,10 @@ void M2Renderer::renderBlended(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
     // front order for correct alpha compositing.  Each draw writes one
     // M2InstanceGPU entry and issues a single-instance indexed draw.
     std::sort(transparentVisible_.begin(), transparentVisible_.end(),
-              [](const VisibleEntry& a, const VisibleEntry& b) { return a.distSq > b.distSq; });
+              [this](const VisibleEntry& a, const VisibleEntry& b) {
+                  return m2BlendedDrawsBefore(skyMode_, a.distSq, instances[a.index].skyOrder, b.distSq,
+                                              instances[b.index].skyOrder);
+              });
 
     // Everything the loop below keeps bound, bound again after another
     // pipeline layout has been drawn with in its middle.
