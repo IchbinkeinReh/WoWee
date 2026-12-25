@@ -51,6 +51,11 @@ layout(set = 0, binding = 0) uniform PerFrame {
 layout(set = 0, binding = 1) uniform sampler2DShadow uShadowMap;
 layout(set = 0, binding = 2) uniform sampler3D uFogVolume;
 layout(set = 0, binding = 4) uniform sampler2D uRtGiProbes;
+// This frame's traced result, as rt_lighting.glsli reads it: r sun, g AO, b
+// the point lights' share, a distance; and the point lights unshadowed, a
+// the building's own lamps' part (rtwRoomShade).
+layout(set = 0, binding = 3) uniform sampler2D uRtLight;
+layout(set = 0, binding = 5) uniform sampler2D uRtPointLight;
 #include "shadow_csm.glsli"
 
 layout(push_constant) uniform Push {
@@ -68,7 +73,7 @@ layout(push_constant) uniform Push {
     vec2 depthRange;  // the camera's own near and far, for linearising SceneDepth
     float sceneValid; // 1 once the refraction capture holds a frame, 0 before it
     float lightColors; // 1: closeColor and farColor hold the light's ramp
-    float interiorFog; // 1: a building's interior liquid, fogged as its rooms are
+    float interiorFog; // 1: a building's interior liquid, fogged as its rooms are; 2 of a group painted with its light (vertex colours)
     float pad2;        // > 0: physics waves, the wind in m/s (water_waves.glsli)
     // x 1: the shore waves (water_waves.glsli's evaluatePhysicalWavesShore)
     // and their surf (surfFoam), y how rough the weather makes the sea
@@ -342,6 +347,47 @@ vec3 rtwGiRatio(vec3 p, vec3 n) {
 // The zone's ambient at p, as the drawn ground there gets it. Under a cave's
 // roof the ground took the probes' and the traced water's hits did not.
 vec3 rtwAmbientAt(vec3 p, vec3 n) { return ambientColor.rgb * rtwGiRatio(p, n); }
+
+#include "rt_gbuffer.glsli"
+
+// What the tracing makes of a room's painted light at p's place on screen:
+// the factor the apply pass scales a building's baked colour by there
+// (rt_apply.glsli) - the baked light's strength, and the darker of the
+// lamps' shadows (rtBakedShade) and the room's own light (rtInteriorShade:
+// its lamps' traced light, down to the base where none reaches), held to
+// the floor of the traced darkening (Minimum brightness). Read from the
+// texels behind p, the bed or the shore the water lies on, as
+// rt_lighting.glsli's rtLightBehind does: the surface itself is not traced.
+// 1 where nothing is traced there, or with the split's untraced side.
+float rtwRoomShade(vec3 p) {
+    if (rtParams.x < 0.5 || (rtParams.w > 0.0 && gl_FragCoord.x * rtParams.z >= rtParams.w)) return 1.0;
+    float tuned = rtTune.w > 0.5 ? 1.0 : 0.0;
+    float bakedLight = mix(1.0, lightTune.x, tuned);
+    vec4 clip = projection * (view * vec4(p, 1.0));
+    if (clip.w <= 0.0) return bakedLight;
+    vec2 uv = clamp(clip.xy / clip.w * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+    ivec2 size = textureSize(uRtLight, 0);
+    ivec2 center = ivec2(uv * vec2(size));
+    float pointShadow = mix(1.0, lightTune.z, tuned);
+    vec3 point = vec3(0.0);
+    float bakedDark = 0.0;
+    float wsum = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 q = clamp(center + ivec2(x, y), ivec2(0), size - 1);
+            vec4 l = texelFetch(uRtLight, q, 0);
+            if (l.a <= 0.0) continue;
+            vec4 lamp = texelFetch(uRtPointLight, q, 0);
+            point += lamp.rgb * max(mix(1.0, l.b, pointShadow), 0.0);
+            bakedDark += rtBakedDarkness(lamp.a, clamp(l.b, 0.0, 1.0));
+            wsum += 1.0;
+        }
+    }
+    if (wsum <= 0.0) return bakedLight;
+    float bakedShade = 1.0 - mix(0.6, rtTune.z, tuned) * bakedDark / wsum;
+    float room = rtInteriorShade(point / wsum, 1.0, mix(1.0, rtTune2.y, tuned), mix(1.0, rtTune2.z, tuned));
+    return bakedLight * max(min(bakedShade, room), rtSunRay.w);
+}
 
 #include "rt_sampling.glsli"
 #ifdef RT_HARDWARE
@@ -1252,13 +1298,18 @@ void main() {
         vec2 atUV = at.xy / max(at.w, 0.1) * 0.5 + 0.5;
         float path = max(linearizeDepth(texture(SceneDepth, atUV).r, near, far) - at.w, 0.0);
         float share = 1.0 - exp(-path * RT_INTERIOR_ABSORB);
-        // Lit as the ground at that point is, as the open water's body is:
-        // the ambient with the probes' share of it, and the sun where it
-        // reaches the surface. Drawn as the client's unlit colour, it took
-        // no light of the cave's: Blackfathom's lake stood three times as
-        // bright as the rock on its shore, a hard seam along the water's edge,
-        // and setting the ambient to nothing left it as it was.
-        vec3 body = push.closeColor.rgb * (bodyAmbient * 0.7 + NdotL * lightColor.rgb * 0.5 * sunOnWater) *
+        // The client draws this colour unlit, and so does the tracing - but
+        // in a room painted with its light (a group with vertex colours,
+        // interiorFog 2) the tracing darkens the floor beside it by the
+        // room's traced shade, and the water takes the same factor there
+        // (rtwRoomShade), nothing else: Blackfathom's lake stood three times
+        // as bright as the rock on its shore, a hard seam at the water's
+        // edge. Where the room is lit as painted the factor is 1 and the
+        // water the client's. A group without them is lit by the zone's
+        // light, whose traced change is the occlusion, which a surface open
+        // to the room does not have: the client's colour as it is.
+        float roomShade = push.interiorFog > 1.5 ? rtwRoomShade(FragPos) : 1.0;
+        vec3 body = push.closeColor.rgb * roomShade *
                     (1.0 + RT_INTERIOR_SLOPE * dot(norm.xy, normalize(viewDir.xy + 1e-4)));
         // From under the surface there is no mirror to show: the rays there
         // meet the bare bed.

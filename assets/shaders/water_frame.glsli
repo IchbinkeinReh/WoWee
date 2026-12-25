@@ -27,7 +27,7 @@ layout(set = 2, binding = 3) uniform WaterFrameData {
     vec4 rtWater2;      // x how far a refracted ray goes, y the rain on it (rain_ripple.hpp), z the waves' height, w their frequency (1 default)
     vec4 rtSkyTop;      // the sky a reflection that leaves the scene meets: overhead
     vec4 rtSkyHorizon;  // and at the horizon
-    vec4 rtSunRay;      // xyz toward the sun the traced lighting's shadows follow
+    vec4 rtSunRay;      // xyz toward the sun the traced lighting's shadows follow, w the traced darkening's floor (Minimum brightness)
     vec4 swimWaveInfo;                 // x = how many, z = 1: physics waves (impulseRingTilt)
     vec4 swimWaves[MAX_SWIM_WAVES];    // xy = where, z = age in seconds, w = strength
     // The lamps nearest the camera: xyz where, w reach; rgb colour, a where it

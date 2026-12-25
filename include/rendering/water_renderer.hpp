@@ -118,6 +118,8 @@ struct WaterSurface {
     /// take then.
     bool wmoInterior = false;
     uint32_t wmoColorBGRA = 0xffffffffu;
+    /// Its group is painted with its light (MOGP 0x4, vertex colours).
+    bool wmoPainted = false;
     /// The client's vertices (position, surface coordinate, depth coordinate,
     /// colour), drawn with the index buffer above.
     ::VkBuffer clientVertexBuffer = VK_NULL_HANDLE;
@@ -159,7 +161,7 @@ struct WaterFrameUBOData {
     glm::vec4 rtWater2{0.0f};      // x how far a refracted ray goes, y the rain, z/w the waves' height and frequency
     glm::vec4 rtSkyTop{0.0f};      // the sky a reflection leaving the scene meets, overhead
     glm::vec4 rtSkyHorizon{0.0f};  // and at the horizon
-    glm::vec4 rtSunRay{0.0f, 0.0f, 1.0f, 0.0f};  // xyz toward the sun the traced shadows follow
+    glm::vec4 rtSunRay{0.0f, 0.0f, 1.0f, 0.0f};  // xyz toward the sun the traced shadows follow, w the traced darkening's floor
     glm::vec4 swimWaveInfo{0.0f};                       // x = how many
     glm::vec4 swimWaves[swim_wave::kMaxWaves]{};        // xy = where, z = age, w = strength
     glm::vec4 waterLampAt[kMaxWaterLamps]{};            // xyz = where, w = reach
@@ -207,6 +209,8 @@ struct RtWaterFrame {
     glm::vec3 skyTop{0.5f, 0.7f, 1.0f};
     glm::vec3 skyHorizon{0.7f, 0.75f, 0.8f};
     glm::vec3 sunDir{0.0f, 0.0f, 1.0f};  ///< toward the sun the traced lighting's shadows follow
+    /// The traced darkening's floor, Minimum brightness (rt_min_brightness.hpp).
+    float minBrightness = 0.0f;
     /// The body the waves mirror as their glint (rt_water::glintBody).
     glm::vec3 glintDir{0.0f, 0.0f, 1.0f};
     float glintStrength = 0.0f;

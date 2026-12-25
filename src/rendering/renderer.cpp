@@ -828,6 +828,9 @@ void Renderer::updatePerFrameUBO() {
             const rt_water::Reach reach = rt_water::reach(hw);
             wf.reflectReach = reach.reflect;
             wf.refractReach = reach.refract;
+            // The floor the apply pass holds the traced darkening to, which a
+            // room's interior water takes with the room's shade.
+            wf.minBrightness = rtMinBrightnessFactor(rtMinBrightnessPercent_);
             if (lightingManager) {
                 const auto& sky = lightingManager->getLightingParams();
                 wf.skyTop = sky.skyTopColor;

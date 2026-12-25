@@ -504,10 +504,44 @@ TEST_CASE("RT water: lit by the ambient the ground beside it takes, the probes' 
     // The body, the sun on it only where it reaches the surface.
     CHECK(frag.find("vec3 bodyAmbient = rtwAmbientAt(FragPos, vec3(0.0, 0.0, 1.0));") != std::string::npos);
     CHECK(frag.find("(bodyAmbient * 0.7 + NdotL * lightColor.rgb * 0.5 * sunOnWater)") != std::string::npos);
-    // A building's interior water: its colour lit the same way.
+}
+
+TEST_CASE("RT water: a painted room's water takes the room's traced shade, nothing else", "[rt][water]") {
+    // The client draws a building's interior water unlit; the tracing
+    // darkens the painted floor beside it (rt_apply.glsli's baked shade) and
+    // left the water: Blackfathom's lake three times as bright as its shore.
+    const std::string frag = wowee::test::slurp("assets/shaders/water.frag.glsl");
     const size_t interior = frag.find("if (rtOn && push.interiorFog > 0.5) {");
     REQUIRE(interior != std::string::npos);
-    const size_t body = frag.find("vec3 body = push.closeColor.rgb * (bodyAmbient * 0.7", interior);
-    CHECK(body != std::string::npos);
-    CHECK(body < frag.find("return;", interior));
+    const size_t end = frag.find("return;", interior);
+    const size_t shade = frag.find("float roomShade = push.interiorFog > 1.5 ? rtwRoomShade(FragPos) : 1.0;", interior);
+    const size_t body = frag.find("vec3 body = push.closeColor.rgb * roomShade *", interior);
+    CHECK(shade < end);
+    CHECK(body < end);
+    // Not the zone's ambient or the probes there: those are the open world's.
+    const std::string branch = frag.substr(interior, end - interior);
+    CHECK(branch.find("bodyAmbient") == std::string::npos);
+    CHECK(branch.find("rtwGiRatio") == std::string::npos);
+    // The factor as the apply pass has it for a baked colour: the baked
+    // light's strength, the darker of the lamps' shadows and the room's own
+    // light, held to the floor.
+    const size_t fn = frag.find("float rtwRoomShade(vec3 p) {");
+    REQUIRE(fn != std::string::npos);
+    CHECK(frag.find("bakedDark += rtBakedDarkness(lamp.a, clamp(l.b, 0.0, 1.0));", fn) != std::string::npos);
+    CHECK(frag.find("rtInteriorShade(point / wsum, 1.0, mix(1.0, rtTune2.y, tuned), mix(1.0, rtTune2.z, tuned))", fn) !=
+          std::string::npos);
+    CHECK(frag.find("return bakedLight * max(min(bakedShade, room), rtSunRay.w);", fn) != std::string::npos);
+    CHECK(frag.find("layout(set = 0, binding = 3) uniform sampler2D uRtLight;") != std::string::npos);
+    CHECK(frag.find("layout(set = 0, binding = 5) uniform sampler2D uRtPointLight;") != std::string::npos);
+    // The apply pass's own terms, which the water's must follow.
+    const std::string apply = wowee::test::slurp("assets/shaders/rt_apply.glsli");
+    CHECK(apply.find("min(r.bakedShade, r.interiorShade)") != std::string::npos);
+    CHECK(apply.find("outMul.rgb = max(outMul.rgb, vec3(pass.misc.z));") != std::string::npos);
+    // Painted: the group's vertex colours; the floor from Minimum brightness.
+    const std::string cpp = wowee::test::slurp("src/rendering/water_renderer.cpp");
+    CHECK(cpp.find("surface.wmoPainted = (liquid.groupFlags & 0x4u) != 0;") != std::string::npos);
+    CHECK(cpp.find("(surface.wmoPainted ? 2.0f : 1.0f)") != std::string::npos);
+    CHECK(cpp.find("glm::vec4(rtFrame_.sunDir, rtFrame_.minBrightness)") != std::string::npos);
+    const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
+    CHECK(r.find("wf.minBrightness = rtMinBrightnessFactor(rtMinBrightnessPercent_);") != std::string::npos);
 }

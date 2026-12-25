@@ -67,7 +67,7 @@ struct WaterPushConstants {
     glm::vec2 depthRange;  // camera near, far - the shader linearises SceneDepth with these
     float sceneValid = 0.0f; // 1 once captureSceneHistory has run; the shader used to guess this per pixel
     float lightColors = 0.0f; // 1: water and ocean take the light's colours above
-    float interiorFog = 0.0f; // 1: an interior WMO liquid, fogged with the camera's fog
+    float interiorFog = 0.0f; // 1: an interior WMO liquid (2: of a group with vertex colours), fogged with the camera's fog
     float pad2 = 0.0f;
     // x 1: the shore waves and their surf (water_waves.glsli, water.frag's
     // surfFoam); y how rough the weather makes the sea, 1 calm; z, w the
@@ -1256,6 +1256,7 @@ void WaterRenderer::loadFromWMO(const pipeline::WMOLiquid& liquid,
         surface.wmoInterior = client_liquid::wmoLiquidIsInterior(liquid.groupFlags, liquid.groupInfoFlags, ltFlags);
         surface.clientLiquidType = surface.wmoInterior ? client_liquid::wmoInteriorLiquidType(type) : type;
         surface.wmoColorBGRA = momtDiffuseBGRA;
+        surface.wmoPainted = (liquid.groupFlags & 0x4u) != 0;
         const bool haveInfo = liquid.vertexInfo.size() == static_cast<size_t>(vertexCount);
         surface.clientPositions.resize(vertexCount);
         if (haveInfo) {
@@ -1422,7 +1423,7 @@ void WaterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
                                    rtFrame_.waveFreq);
     frameUBO_.rtSkyTop = glm::vec4(rtFrame_.skyTop, 1.0f);
     frameUBO_.rtSkyHorizon = glm::vec4(rtFrame_.skyHorizon, 1.0f);
-    frameUBO_.rtSunRay = glm::vec4(rtFrame_.sunDir, 0.0f);
+    frameUBO_.rtSunRay = glm::vec4(rtFrame_.sunDir, rtFrame_.minBrightness);
     frameUBO_.rtGlint = glm::vec4(rtFrame_.glintDir, rtFrame_.glintStrength);
     fillWaveSpectra();
     // The wake as it stands, into this frame's slot - safe now, the frame has
@@ -1531,7 +1532,10 @@ void WaterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
         // against a near plane of 0.05 while the camera's is 0.5.
         push.depthRange = glm::vec2(camera.getNearPlane(), camera.getFarPlane());
         push.sceneValid = sceneHistoryReady ? 1.0f : 0.0f;
-        push.interiorFog = surface.wmoId != 0 && surface.wmoInterior ? 1.0f : 0.0f;
+        // 2 where the group is painted with its light (MOGP 0x4, vertex
+        // colours): the traced water takes the room's traced shade there
+        // (water.frag's rtwRoomShade).
+        push.interiorFog = surface.wmoId != 0 && surface.wmoInterior ? (surface.wmoPainted ? 2.0f : 1.0f) : 0.0f;
         // A building's interior water, traced: one colour, the client's liquid
         // averaged - the MOMT colour its vertices have and the mean of its
         // animated texture, where the client's pixel program adds them.
