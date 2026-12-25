@@ -11935,6 +11935,92 @@ TEST_CASE("an item right-clicked into the bank is locked until the realm answers
     CHECK(ui.is("select(3, GetContainerItemInfo(0, 1)) == nil"));
 }
 
+// The way out of the bank locks as the way in - a right-click from a bank
+// slot sends CMSG_AUTOSTORE_BANK_ITEM, a drag from one a move - and the lock
+// is shown where the item lies, the client's places: the bank's slots and bag
+// slots under -1, a bank bag's contents 5-11, the keyring -2.
+TEST_CASE("an item taken out of the bank is locked where it lies until the realm answers",
+          "[replay][interface]") {
+    constexpr uint64_t kLinen = 0x4000000000000B81ull, kWool = 0x4000000000000B82ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    for (const auto& [guid, entry] : {std::pair{kLinen, 2589u}, std::pair{kWool, 2592u}}) {
+        auto& info = gh.itemInfoCacheRef()[entry];
+        info.entry = entry;
+        info.valid = true;
+        info.name = "Item " + std::to_string(entry);
+        info.maxStack = 20;
+        s.receive(UpdateObject().create(guid, wowee::game::ObjectType::ITEM,
+                                        {{UF::OBJECT_FIELD_ENTRY, entry}, {UF::ITEM_FIELD_STACK_COUNT, 5}}));
+    }
+    const uint16_t bank = wowee::game::fieldIndex(UF::PLAYER_FIELD_BANK_SLOT_1);
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid,
+                                      {{bank, static_cast<uint32_t>(kLinen)},
+                                       {static_cast<uint16_t>(bank + 1), static_cast<uint32_t>(kLinen >> 32)},
+                                       {static_cast<uint16_t>(bank + 2), static_cast<uint32_t>(kWool)},
+                                       {static_cast<uint16_t>(bank + 3), static_cast<uint32_t>(kWool >> 32)}}));
+    REQUIRE(gh.getInventory().getBankSlot(0).item.guid == kLinen);
+    REQUIRE(gh.getInventory().getBankSlot(1).item.guid == kWool);
+    wowee::network::Packet open(wowee::game::wireOpcode(Opcode::SMSG_SHOW_BANK));
+    open.writeUInt64(0xF130000C2E000010ull);
+    s.receive(open);
+    REQUIRE(gh.isBankOpen());
+    ui.engine.dispatchOnUpdate(0.0f);
+    ui.run("seen = {} local f = CreateFrame('Frame') "
+           "for _, e in ipairs({'ITEM_LOCKED', 'ITEM_UNLOCKED'}) do f:RegisterEvent(e) end "
+           "f:SetScript('OnEvent', function(self, e, a, b) seen[#seen + 1] = e .. ' ' .. a .. ' ' .. tostring(b) end)");
+    auto* inv = gh.getInventoryHandler();
+    // Right-click out of the bank.
+    ui.run("UseContainerItem(-1, 1)");
+    REQUIRE(s.sent().of(Opcode::CMSG_AUTOSTORE_BANK_ITEM).size() == 1);
+    CHECK(inv->itemAwaitsRealm(kLinen));
+    ui.engine.dispatchOnUpdate(0.0f);
+    CHECK(ui.is("seen[1] == 'ITEM_LOCKED -1 1'"));
+    CHECK(ui.is("select(3, GetContainerItemInfo(-1, 1)) == 1"));
+    ui.run("UseContainerItem(-1, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_AUTOSTORE_BANK_ITEM).size() == 1);
+    // Dragged out of the bank into the backpack: locked from the pick-up on,
+    // and still after the drop until the realm answers.
+    ui.run("PickupContainerItem(-1, 2)");
+    ui.engine.dispatchOnUpdate(0.0f);
+    CHECK(ui.is("seen[2] == 'ITEM_LOCKED -1 2'"));
+    ui.run("PickupContainerItem(0, 1)");
+    ui.engine.dispatchOnUpdate(0.0f);
+    CHECK(ui.is("not CursorHasItem()"));
+    CHECK(inv->itemAwaitsRealm(kWool));
+    CHECK(ui.is("select(3, GetContainerItemInfo(-1, 2)) == 1"));
+    CHECK(ui.is("#seen == 2"));
+    // The bank's closing lets the right-click's go; the moved one
+    // waits on the realm.
+    ui.run("CloseBankFrame()");
+    ui.engine.dispatchOnUpdate(0.0f);
+    CHECK(ui.is("seen[3] == 'ITEM_UNLOCKED -1 1'"));
+    CHECK(inv->itemAwaitsRealm(kWool));
+    // The other places the client names.
+    auto& items = gh.inventoryRef();
+    wowee::game::ItemDef def;
+    def.itemId = 2589;
+    def.stackCount = 1;
+    def.guid = 0x4000000000000B83ull;
+    REQUIRE(items.setKeyringSlot(3, def));
+    def.guid = 0x4000000000000B84ull;
+    items.setBankBagSize(1, 8);
+    REQUIRE(items.setBankBagSlot(1, 2, def));
+    def.guid = 0x4000000000000B85ull;
+    items.setBankBagItem(4, def);
+    const auto at = [&](uint64_t guid) {
+        const auto p = wowee::addons::placeOfItem(&gh, guid);
+        return p ? std::to_string(p->bag) + "/" + std::to_string(p->slot) + (p->worn ? "w" : "") : std::string("-");
+    };
+    CHECK(at(kLinen) == "-1/1");
+    CHECK(at(0x4000000000000B83ull) == "-2/4");
+    CHECK(at(0x4000000000000B84ull) == "6/3");
+    CHECK(at(0x4000000000000B85ull) == "-1/33");
+}
+
 // AB's open item (FIXER AC): an item put down by a move the client sends stays
 // locked - the client drops the cursor with ClearCursor(0, 1), no unlock -
 // until the realm answers: the slot field that now holds it, a stack change or

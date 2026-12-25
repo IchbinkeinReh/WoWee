@@ -2424,7 +2424,9 @@ static void heldItemSent(lua_State* L, uint64_t guid, size_t parkedBefore) {
 static uint64_t itemAtWire(lua_State* L, uint8_t bag, uint8_t slot) {
     auto* gh = getGameHandler(L);
     const auto* inv = gh ? gh->getInventoryHandler() : nullptr;
-    return inv ? inv->itemGuidAtWire(bag, slot) : 0;
+    // The bank's places too: an item dragged out of the bank waits locked
+    // as one dragged within the bags.
+    return inv ? inv->ownedItemGuidAtWire(bag, slot) : 0;
 }
 
 /// Put the cursor down.

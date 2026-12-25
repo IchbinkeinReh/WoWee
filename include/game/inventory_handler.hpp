@@ -837,6 +837,10 @@ public:
                         const ItemQueryResponseData& info, uint32_t spellId);
     /// The item at the wire's bag and slot, 0 when none is known there.
     [[nodiscard]] uint64_t itemGuidAtWire(uint8_t bag, uint8_t slot) const;
+    /// The same, and the bank's places as well: its general slots and bag
+    /// slots, what lies in a bank bag, the keyring - every slot of the
+    /// player's an item can leave by a move whose answer it is locked for.
+    [[nodiscard]] uint64_t ownedItemGuidAtWire(uint8_t bag, uint8_t slot) const;
     /// An item sent off to the bank or the guild bank by a right-click: its
     /// put-down sound waits for the slot it leaves or lands in to change. A
     /// guid of 0 (a guild bank withdrawal) waits for any slot.

@@ -4132,6 +4132,26 @@ std::optional<ItemPlace> placeOfItem(game::GameHandler* gh, uint64_t guid) {
     for (int i = 0; i < static_cast<int>(game::EquipSlot::NUM_SLOTS); ++i)
         if (const auto& slot = inv.getEquipSlot(static_cast<game::EquipSlot>(i)); is(slot))
             return ItemPlace{.item = &slot.item, .bag = -1, .slot = i + 1, .worn = true};
+    // The rest of the player's own slots as the client names them: the bank's
+    // 28 (BANK_CONTAINER -1, 1-28) and its bag slots after them (-1, 29-35),
+    // the keyring (KEYRING_CONTAINER -2, 1-32); then what lies in a bank bag
+    // (5-11). An item moved out of the bank is locked there until the realm
+    // answers, and it is found there to be shown so.
+    for (int i = 0; i < game::Inventory::BANK_SLOTS; ++i)
+        if (const auto& slot = inv.getBankSlot(i); is(slot))
+            return ItemPlace{.item = &slot.item, .bag = -1, .slot = i + 1, .worn = false};
+    for (int b = 0; b < game::Inventory::BANK_BAG_SLOTS; ++b)
+        if (const auto& slot = inv.getBankBagItem(b); is(slot))
+            return ItemPlace{.item = &slot.item, .bag = -1, .slot = game::Inventory::BANK_SLOTS + b + 1,
+                             .worn = false};
+    for (int i = 0; i < inv.getKeyringSize(); ++i)
+        if (const auto& slot = inv.getKeyringSlot(i); is(slot))
+            return ItemPlace{.item = &slot.item, .bag = -2, .slot = i + 1, .worn = false};
+    for (int b = 0; b < game::Inventory::BANK_BAG_SLOTS; ++b)
+        for (int i = 0; i < inv.getBankBagSize(b); ++i)
+            if (const auto& slot = inv.getBankBagSlot(b, i); is(slot))
+                return ItemPlace{.item = &slot.item, .bag = game::Inventory::NUM_BAG_SLOTS + 1 + b,
+                                 .slot = i + 1, .worn = false};
     return std::nullopt;
 }
 

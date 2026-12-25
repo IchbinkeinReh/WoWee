@@ -5549,18 +5549,11 @@ void InventoryHandler::slotItemChanged(uint64_t before, uint64_t after) {
 }
 
 /// The item at a wire bag and slot with its entry, for notePendingItemMove,
-/// locked while the realm answers. A
-/// withdraw's item sits in the bank - a main slot (kNoContainer, 39..) or a
-/// bank bag (67..) - which itemGuidAtWire does not know; the client notes it
+/// locked while the realm answers. A withdraw's item sits in the bank - a
+/// main slot (kNoContainer, 39..) or a bank bag (67..); the client notes it
 /// for the autostore as for the autobank.
 static void notePendingMoveAt(InventoryHandler& inv, GameHandler& owner, uint8_t bag, uint8_t slot) {
-    uint64_t guid = inv.itemGuidAtWire(bag, slot);
-    const int bankFirst = slots::kBankGeneralFirst;
-    const int bagFirst = slots::bankBagFirst();
-    if (bag == slots::kNoContainer && slot >= bankFirst && slot < bankFirst + slots::bankGeneralCount())
-        guid = inv.getBankSlotGuid(slot - bankFirst);
-    else if (bag >= bagFirst && bag < bagFirst + slots::bankBagCount())
-        guid = inv.getBankBagItemGuid(bag - bagFirst, slot);
+    const uint64_t guid = inv.ownedItemGuidAtWire(bag, slot);
     const auto found = owner.onlineItemsRef().find(guid);
     if (guid != 0 && found != owner.onlineItemsRef().end()) inv.notePendingItemMove(guid, found->second.entry);
     // ...and locked, greyed, until the realm answers (after the autobank or
@@ -5766,6 +5759,24 @@ uint64_t InventoryHandler::itemGuidAtWire(uint8_t bag, uint8_t slot) const {
     if (bag == 0xFF && slot >= 23 && slot < 39) return owner_.getBackpackItemGuid(slot - 23);
     if (bag >= 19 && bag <= 22) return owner_.getBagItemGuid(bag - 19, slot);
     if (bag == 0xFF && slot < 23) return owner_.getEquipSlotGuid(slot);
+    return 0;
+}
+
+uint64_t InventoryHandler::ownedItemGuidAtWire(uint8_t bag, uint8_t slot) const {
+    if (const uint64_t guid = itemGuidAtWire(bag, slot)) return guid;
+    const int bankFirst = slots::kBankGeneralFirst;
+    const int bagFirst = slots::bankBagFirst();
+    const int keyFirst = slots::keyringFirst();
+    if (bag == slots::kNoContainer) {
+        if (slot >= bankFirst && slot < bankFirst + slots::bankGeneralCount()) return getBankSlotGuid(slot - bankFirst);
+        if (slot >= bagFirst && slot < bagFirst + slots::bankBagCount())
+            return bankBagSlotGuids_[static_cast<size_t>(slot - bagFirst)];
+        const auto& keys = owner_.keyringSlotGuidsRef();
+        if (slot >= keyFirst && slot < keyFirst + static_cast<int>(keys.size()))
+            return keys[static_cast<size_t>(slot - keyFirst)];
+        return 0;
+    }
+    if (bag >= bagFirst && bag < bagFirst + slots::bankBagCount()) return getBankBagItemGuid(bag - bagFirst, slot);
     return 0;
 }
 

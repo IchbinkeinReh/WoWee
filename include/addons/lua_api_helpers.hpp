@@ -127,8 +127,9 @@ inline std::string coinIconPath(int64_t copper) {
     return std::string("Interface\\Icons\\") + icon;
 }
 
-/// Where an item the player carries or wears is: its bag, 0 the backpack, and its
-/// slot in it from 1, or its slot on the character.
+/// Where an item of the player's is: its bag, 0 the backpack, and its slot in it
+/// from 1, or its slot on the character; in the bank -1 (its bag slots 29-35),
+/// a bank bag 5-11, the keyring -2 (the client's places).
 struct ItemPlace {
     const game::ItemDef* item = nullptr;
     int bag = 0, slot = 0;
@@ -138,7 +139,7 @@ std::optional<ItemPlace> placeOfItem(game::GameHandler* gh, uint64_t guid);
 
 /// How many addons have an index; the rest are known by name.
 int listedAddonCount(lua_State* L);
-/// The item with this GUID the player carries or wears, null for none.
+/// The item with this GUID the player has - carried, worn or banked - null for none.
 const game::ItemDef* heldItem(game::GameHandler* gh, uint64_t guid);
 /// The items that lie in a window, and are locked so (+0x394 bit 0x1): in the trade
 /// and in a letter, put up for auction, the one with its sockets shown and the gems
