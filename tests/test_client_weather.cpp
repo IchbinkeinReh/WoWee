@@ -9,6 +9,7 @@
 #include <catch_amalgamated.hpp>
 
 #include "rendering/client_weather.hpp"
+#include "test_support.hpp"
 
 #include <cmath>
 #include <vector>
@@ -503,4 +504,24 @@ TEST_CASE("no rain falls in a cave: its hill is the drops' ground, not an indoor
     CHECK(p.start == 0.0f);
     CHECK(p.end == 0.0f);
     CHECK_FALSE(cw::splashes(p, false));
+}
+
+TEST_CASE("the weather clears at once when the world is left", "[weather]") {
+    // A storm at full light, then the clear weather the world's end hands it
+    // (row 0, nothing, abruptly): the storm light is gone that frame.
+    cw::WeatherLight light;
+    light.set(cw::Effect::Rain, 1.0f, 1.0f, true, cw::Effect::None, 0.0);
+    CHECK(light.value(20.0) > 0.2f);
+    light.set(cw::Effect::None, 0.0f, 1.0f, true, cw::Effect::Rain, 20.0);
+    CHECK(light.value(20.0) == 0.0f);
+    // Every SMSG_NEW_WORLD and the logout reach GameHandler::onLeaveWorld,
+    // which hands the renderer that clear weather as a change of its own.
+    const std::string handler = wowee::test::slurp("src/game/game_handler.cpp");
+    const size_t at = handler.find("void GameHandler::onLeaveWorld(bool worldport) {");
+    REQUIRE(at != std::string::npos);
+    const std::string body = handler.substr(at, handler.find("\n}", at) - at);
+    CHECK(body.find("weatherType_ = 0;") != std::string::npos);
+    CHECK(body.find("weatherIntensity_ = 0.0f;") != std::string::npos);
+    CHECK(body.find("weatherAbrupt_ = true;") != std::string::npos);
+    CHECK(body.find("++weatherSerial_;") != std::string::npos);
 }

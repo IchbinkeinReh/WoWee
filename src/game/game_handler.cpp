@@ -4803,6 +4803,16 @@ void GameHandler::onLeaveWorld(bool worldport) {
     if (combatHandler_) combatHandler_->leaveWorld();
     // A level grant offered and not yet answered is forgotten with them.
     levelGrantMentorGuid_ = 0;
+    // The weather goes with the world, at once (on every SMSG_NEW_WORLD
+    // and at logout): no
+    // effect, no intensity, nothing left falling and the storm light gone.
+    // The realm names the new zone's weather afresh. The last world's rain
+    // fell on through the loading screen and into the next map, or the next
+    // character's login, easing out over ten seconds there.
+    weatherType_ = 0;
+    weatherIntensity_ = 0.0f;
+    weatherAbrupt_ = true;
+    ++weatherSerial_;
     // INSTANCE_LOCK_STOP (0x279) and PLAYER_LEAVING_WORLD (0x100). At logout
     // the interface is taken down with them before this runs
     // (Application::unloadInterface).
