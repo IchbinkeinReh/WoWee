@@ -417,8 +417,11 @@ TEST_CASE("GetGossipActiveQuests asks the quest log whether a quest is done", "[
         if (q.questId == 901 || q.questId == 902) {
             q.killObjectives[0].npcOrGoId = 299;
             q.killObjectives[0].required = 8;
+            // Counted by the log itself: 901 has its eight, 902 seven
+            // with the realm's bit set all the same.
+            q.killCounts[299] = {q.questId == 901 ? 8u : 7u, 8u};
         }
-        q.complete = q.questId == 901;
+        q.complete = q.questId == 901 || q.questId == 902;
         q.level = 10;
     }
     wowee::network::Packet gossip(wowee::game::wireOpcode(Opcode::SMSG_GOSSIP_MESSAGE));
@@ -447,6 +450,37 @@ static wowee::network::Packet questRecordAnswer(uint32_t questId) {
     for (int i = 0; i < 16 + 12; ++i) p.writeUInt32(0);
     for (int i = 0; i < 4; ++i) p.writeString("");
     return p;
+}
+
+// GetQuestLogTitle's isComplete is the log's own count, and so are GetNumQuestLeaderBoards' sentence and
+// the tooltip's requirements: a quest the realm calls complete with a kill
+// short is not, and one that requires nothing never is.
+TEST_CASE("GetQuestLogTitle's complete is the log's own count", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 80}});
+    Interface ui(s);
+    auto* quests = s.handler().getQuestHandler();
+    for (uint32_t id : {921u, 922u}) quests->addQuestToLocalLogIfMissing(id, "Quest", "");
+    for (uint32_t id : {921u, 922u}) s.receive(questRecordAnswer(id));
+    for (auto& q : quests->questLogRef()) {
+        q.complete = true;
+        if (q.questId == 921) {
+            q.killObjectives[0] = {3127, 5};
+            q.killCounts[3127] = {4, 5};
+        }
+    }
+    const char* read = "done = {} for i = 1, GetNumQuestLogEntries() do "
+                       "local _, _, _, _, h, _, c, _, id = GetQuestLogTitle(i) "
+                       "if not h then done[id] = c or 0 end end";
+    ui.run(read);
+    CHECK(ui.is("done[921] == 0"));   // a kill short
+    CHECK(ui.is("done[922] == 0"));   // requires nothing
+    for (auto& q : quests->questLogRef()) {
+        if (q.questId == 921) q.killCounts[3127] = {5, 5};
+        else q.questFlags = 2;        // an event quest: the slot's bit
+    }
+    ui.run(read);
+    CHECK(ui.is("done[921] == 1 and done[922] == 1"));
 }
 
 // T449: the client takes the level - the player's UNIT_FIELD_LEVEL for a quest

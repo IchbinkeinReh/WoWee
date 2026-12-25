@@ -10,7 +10,16 @@
 #include "game/quest_objectives.hpp"
 
 using wowee::game::GameHandler;
-using wowee::game::questObjectiveCount;
+using wowee::game::questRequiresNothing;
+
+namespace {
+// The line count with the log's own count as questMet answers it for a quest
+// with nothing counted against the bags or the realm: the slot's bit, and never
+// for a quest that requires nothing.
+int questObjectiveCount(const GameHandler::QuestLogEntry& q) {
+    return wowee::game::questObjectiveCount(q, q.complete && !questRequiresNothing(q));
+}
+}  // namespace
 
 TEST_CASE("the objectives paragraph is not an objective line", "[quest][objective]") {
     GameHandler::QuestLogEntry q;

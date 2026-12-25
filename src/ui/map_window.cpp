@@ -446,7 +446,7 @@ void MapWindow::drawQuestPanel(float x, float width, float height, uint64_t now)
                 ? "[" + std::to_string(quest->level) + "] " + quest->title
                 : quest->title;
             if (quest->failed) label += "  (Failed)";
-            else if (quest->complete) label += "  (Complete)";
+            else if (game::questMet(*gh, *quest, true)) label += "  (Complete)";
             const bool selected = selectedQuestId_ == quest->questId;
             ImGui::PushStyleColor(ImGuiCol_Text, questDifficultyColour(quest->level, playerLevel));
             if (ImGui::Selectable(label.c_str(), selected)) {

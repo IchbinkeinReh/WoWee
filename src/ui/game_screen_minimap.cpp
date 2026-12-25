@@ -1,4 +1,5 @@
 #include "game/interface_text.hpp"
+#include "game/quest_objectives.hpp"
 #include "ui/graphics_presets.hpp"
 #include "rendering/minimap_art.hpp"
 #include "rendering/rt_rays.hpp"
@@ -259,8 +260,11 @@ void GameScreen::refreshQuestObjectiveCache(game::GameHandler& gameHandler) {
     const auto& tracked = gameHandler.getTrackedQuestIds();
     mix(tracked.size());
     for (const auto& quest : gameHandler.getQuestLog()) {
-        if (quest.complete || quest.questId == 0 ||
-            !tracked.count(quest.questId)) continue;
+        if (quest.questId == 0 || !tracked.count(quest.questId)) continue;
+        // Met by the log's own count: the bags and the rest, not only the kills.
+        const bool met = game::questMet(gameHandler, quest, true);
+        mix(met ? 1u : 0u);
+        if (met) continue;
         mix(quest.questId);
         for (const auto& objective : quest.killObjectives) {
             if (objective.required == 0) continue;
@@ -278,8 +282,8 @@ void GameScreen::refreshQuestObjectiveCache(game::GameHandler& gameHandler) {
     minimapQuestCreatureEntries_.clear();
     minimapQuestGameObjectEntries_.clear();
     for (const auto& quest : gameHandler.getQuestLog()) {
-        if (quest.complete || quest.questId == 0 ||
-            !tracked.count(quest.questId)) continue;
+        if (quest.questId == 0 || !tracked.count(quest.questId) ||
+            game::questMet(gameHandler, quest, true)) continue;
         for (const auto& objective : quest.killObjectives) {
             if (objective.required == 0 || objective.npcOrGoId == 0) continue;
             const uint32_t entry = static_cast<uint32_t>(objective.npcOrGoId > 0

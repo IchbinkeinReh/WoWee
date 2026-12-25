@@ -1,4 +1,5 @@
 #include "core/character_component.hpp"
+#include "game/quest_objectives.hpp"
 #include "ui/chat/own_chat_text.hpp"
 #include "core/platform.hpp"
 #include "ui/game_screen.hpp"
@@ -482,7 +483,9 @@ void GameScreen::feedWorldMap(game::GameHandler& gameHandler,
                 qp.kind = rendering::WorldMap::QuestPoi::Kind::INCOMPLETE;
                 for (const auto& quest : gameHandler.getQuestLog()) {
                     if (quest.questId != poi.data) continue;
-                    if (quest.complete) {
+                    // Met by the log's own count, or nothing to
+                    // do but hand it in.
+                    if (game::questReadyToHandIn(gameHandler, quest)) {
                         qp.kind = rendering::WorldMap::QuestPoi::Kind::REWARD;
                     }
                     break;

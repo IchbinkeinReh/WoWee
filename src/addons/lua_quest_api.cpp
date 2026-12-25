@@ -747,7 +747,7 @@ static int lua_GetQuestLogTitle(lua_State* L) {
     // timer ran out is failed whatever else is true of it - by the slot's bit
     // or the row's own mark.
     if (q.failedInLog()) lua_pushnumber(L, -1);
-    else if (q.complete) lua_pushnumber(L, 1);
+    else if (game::questMet(*gh, q, true)) lua_pushnumber(L, 1);  // the log's own count
     else                 lua_pushnil(L);                        // 7: isComplete
     luaPushOneOrNil(L, (q.questFlags & 0x1000) != 0);   // 8: isDaily
     lua_pushnumber(L, q.questId);        // 9: questID
@@ -1033,7 +1033,7 @@ static int lua_GetNumQuestLeaderBoards(lua_State* L) {
     auto* gh = getGameHandler(L);
     const auto* qp = questAtRowOrSelected(L, gh, 1);
     if (!qp) { return luaReturnZero(L); }
-    lua_pushnumber(L, game::questObjectiveCount(*qp));
+    lua_pushnumber(L, game::questObjectiveCount(*qp, game::questMet(*gh, *qp, true)));
     return 1;
 }
 
@@ -1119,8 +1119,7 @@ static game::QuestPoiMapView questPoiMapView(lua_State* L) {
 /// The client mask: 0xffffffff once complete; otherwise a bit per kill (0-3)
 /// and item (4-9) objective not yet met, per source item (10-13) the player
 /// holds none of, and 0x10000 for an exploration or event quest not yet done.
-/// The client evaluates "complete" itself from the counts; this reads the log's
-/// complete bit, which the server sets from the same counts.
+/// The client evaluates "complete" itself from the counts (game::questMet).
 static game::QuestPoiQuestState questPoiState(game::GameHandler* gh,
                                               const std::vector<QuestRow>& rows,
                                               int32_t questId) {
@@ -1148,9 +1147,10 @@ static game::QuestPoiQuestState questPoiState(game::GameHandler* gh,
     st.noObjectives = game::questHasNoObjectives(*q);
     // A quest with no requirement at all is never "complete" here, however the
     // log has it.
-    st.complete = q->complete && !game::questRequiresNothing(*q);
+    st.complete = game::questMet(*gh, *q, true);
 
-    if (q->complete) {
+    // The mask asks the count without the nothing-required rule.
+    if (game::questMet(*gh, *q, false)) {
         st.objectiveMask = 0xffffffffu;
         return st;
     }

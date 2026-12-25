@@ -78,23 +78,43 @@ inline bool questHasNoObjectives(const QuestHandler::QuestLogEntry& q) {
            q.repObjectiveFaction2 == 0 && q.rewardMoney >= 0;
 }
 
+/// The quest log's own count: whether a quest in the log is met,
+/// worked out from what the player has rather than read from the slot's
+/// complete bit. No for a failed one (the slot's failed bit, the row's own
+/// mark) or one whose record has not come. An exploration or event quest
+/// (flags 0x2 / 0x4) is met by the slot's bit alone - there is nothing to
+/// count. Otherwise: the first reputation objective at least its value, the
+/// second at most its own, the money asked for held, every kill and object
+/// slot's count at its required number, every required item in the bags
+/// (the backpack and the worn bags) and the players
+/// slain. With `needsRequirement` (the second argument 1) a quest that
+/// requires nothing is never met. Every reader of "complete" in the log, the
+/// tracker, the gossip and greeting lists, the map and tooltips asks this;
+/// the mark over a giver stays the realm's.
+///
+/// Cheap enough for every frame: the bags' counts are the ones kept per
+/// quest (itemCounts, set as the bags change and as the record comes), the
+/// rest are a few lookups.
+bool questMet(const GameHandler& gh, const QuestHandler::QuestLogEntry& q, bool needsRequirement);
+
 /// What the gossip and greeting lists draw as ready to hand in
-/// (GetGossipActiveQuests, GetActiveTitle): the quest's log slot answers complete -
-/// met, and not a quest that requires nothing - or ready to turn in. Read from the log alone,
+/// (GetGossipActiveQuests, GetActiveTitle): the log's own count - met, and not a
+/// quest that requires nothing - or ready to turn in. Read from the log alone,
 /// whatever icon the list gave it.
-inline bool questReadyToHandIn(const QuestHandler::QuestLogEntry& q) {
-    if (q.failed) return false;
-    return (q.complete && !questRequiresNothing(q)) || questHasNoObjectives(q);
+inline bool questReadyToHandIn(const GameHandler& gh, const QuestHandler::QuestLogEntry& q) {
+    if (q.failedInLog()) return false;
+    return questMet(gh, q, true) || questHasNoObjectives(q);
 }
 
-/// How many lines questObjectives answers, without asking for any names. Note that
-/// this counts lines, not things there is to do: the client's own "does this quest
-/// have any objectives" test looks only at the kill and item ids, the
-/// players-slain count and the reputation objective, so a quest with a paragraph
-/// to show and nothing countable in it answers a count of one while that test says
-/// it has no objectives at all. Both readings are wanted, by different callers,
-/// and only the line count is the one the interface is handed.
-inline int questObjectiveCount(const GameHandler::QuestLogEntry& q) {
+/// How many lines questObjectives answers, without asking for any names. Note
+/// that this counts lines, not things there is to do: the client's own "does this
+/// quest have any objectives" test looks only at the kill and item
+/// ids, the players-slain count and the reputation objective, so a quest with a
+/// paragraph to show and nothing countable in it answers a count of one while that
+/// test says it has no objectives at all. Both readings are wanted, by different
+/// callers, and only the line count is the one the interface is handed.
+/// `met` is the log's own count, questMet(gh, q, true).
+inline int questObjectiveCount(const GameHandler::QuestLogEntry& q, bool met) {
     // The quest's EndText is the list's first line - an exploration or event
     // objective's wording, empty for most quests: the record keeps it as a 512-byte
     // buffer (`endText` here, between the 3000-byte objectives and details
@@ -118,7 +138,7 @@ inline int questObjectiveCount(const GameHandler::QuestLogEntry& q) {
     if (q.playersSlain > 0) ++count;
     else if (q.repObjectiveFaction != 0) ++count;
     // Nothing to list and met all the same: the objectives sentence.
-    if (count == 0 && q.complete && !questRequiresNothing(q)) count = 1;
+    if (count == 0 && met) count = 1;
     return count;
 }
 

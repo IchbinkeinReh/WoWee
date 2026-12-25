@@ -1733,6 +1733,7 @@ QuestQueryRewardsData QuestQueryRewardsParser::parse(const std::vector<uint8_t>&
         out.repObjectiveFaction = fieldAt(5);
         out.repObjectiveValue = static_cast<int32_t>(fieldAt(6));
         out.repObjectiveFaction2 = fieldAt(7);
+        out.repObjectiveValue2 = static_cast<int32_t>(fieldAt(8));
         const uint32_t srcItem = fieldAt(sourceItemField);
         // Same plausibility gate the rewards use: a layout mismatch lands in a
         // float or a string and reads as an enormous item id.

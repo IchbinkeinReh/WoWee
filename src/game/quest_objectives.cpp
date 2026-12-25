@@ -72,6 +72,40 @@ QuestObjective itemObjectiveLine(GameHandler& gh, const GameHandler::QuestLogEnt
 
 }  // namespace
 
+bool questMet(const GameHandler& gh, const GameHandler::QuestLogEntry& q, bool needsRequirement) {
+    // The slot's failed bit or the row's own mark; no record, level 0 here.
+    if (q.failedInLog() || q.level == 0) return false;
+    const bool explore = (q.questFlags & 6u) != 0;
+    if (needsRequirement && questRequiresNothing(q)) return false;
+    // Nothing to count: the slot's complete bit.
+    if (explore && !q.complete) return false;
+    if (q.repObjectiveFaction != 0 && gh.getFactionStanding(q.repObjectiveFaction) < q.repObjectiveValue)
+        return false;
+    if (q.repObjectiveFaction2 != 0 && gh.getFactionStanding(q.repObjectiveFaction2) > q.repObjectiveValue2)
+        return false;
+    // A negative money field is money to hand over.
+    if (q.rewardMoney < 0 &&
+        gh.getMoneyCopper() < static_cast<uint64_t>(-static_cast<int64_t>(q.rewardMoney)))
+        return false;
+    for (const auto& kill : q.killObjectives) {
+        if (kill.npcOrGoId == 0) continue;
+        const auto it = q.killCounts.find(static_cast<uint32_t>(std::abs(kill.npcOrGoId)));
+        if ((it != q.killCounts.end() ? it->second.first : 0u) < kill.required) return false;
+    }
+    for (const auto& item : q.itemObjectives) {
+        if (item.itemId == 0 || item.required == 0) continue;
+        const auto it = q.itemCounts.find(item.itemId);
+        const uint32_t held = it != q.itemCounts.end() ? it->second : gh.countItemInBags(item.itemId);
+        if (held < item.required) return false;
+    }
+    // The players slain, against the slot's first counter.
+    if (q.playersSlain != 0) {
+        const auto it = q.killCounts.find(0u);
+        if ((it != q.killCounts.end() ? it->second.first : 0u) < q.playersSlain) return false;
+    }
+    return true;
+}
+
 bool questObjectiveSlotLine(GameHandler& gh, const GameHandler::QuestLogEntry& q, int slot,
                             QuestObjective& out) {
     // The paragraph branch, which every negative number lands in as well.
@@ -163,7 +197,7 @@ std::vector<QuestObjective> questObjectives(GameHandler& gh,
     // game/quest_objectives.hpp. A quest with source items and a reputation
     // objective therefore loses its last line to the interface's loop, which is
     // what the client on the other end of the wire does too.
-    if (!q.complete) {
+    if (!questMet(gh, q, true)) {
         for (const uint32_t item : q.objectiveSourceItems) {
             if (item < 1) continue;
             // Carried rather than tracked: the client asks the inventory for
@@ -208,7 +242,7 @@ std::vector<QuestObjective> questObjectives(GameHandler& gh,
         line.type = "reputation";
         line.finished = have >= q.repObjectiveValue;
         out.push_back(std::move(line));
-    } else if (out.empty() && q.complete && !questRequiresNothing(q)) {
+    } else if (out.empty() && questMet(gh, q, true)) {
         // The last: met with nothing to list, the sentence.
         QuestObjective line;
         line.text = ui::chat_utils::replaceGenderPlaceholders(q.objectives, gh);

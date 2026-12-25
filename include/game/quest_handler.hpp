@@ -259,6 +259,9 @@ public:
         uint32_t repObjectiveFaction2 = 0;
         /// The reputation the first objective faction asks for (RequiredMinRepValue).
         int32_t repObjectiveValue = 0;
+        /// The most the second faction may stand at (RequiredMaxRepValue), which
+        /// the log's own count holds the standing under.
+        int32_t repObjectiveValue2 = 0;
         int32_t  rewardMoney = 0;
         /// The same money at the level cap, the word beside it on the wire. The
         /// reward panel pays this instead when the player's level is not below

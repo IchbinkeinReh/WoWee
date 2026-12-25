@@ -1701,7 +1701,7 @@ bool gossipQuestIsComplete(game::GameHandler* gh, const game::GossipQuestItem& q
     // ready whatever its slot's complete bit says.
     if (!gh) return false;
     for (const auto& entry : gh->getQuestLog()) {
-        if (entry.questId == q.questId) return game::questReadyToHandIn(entry);
+        if (entry.questId == q.questId) return game::questReadyToHandIn(*gh, entry);
     }
     return false;
 }

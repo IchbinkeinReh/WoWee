@@ -11,6 +11,7 @@
 #include "game/entity.hpp"
 #include "game/update_field_table.hpp"
 #include "game/quest_progress.hpp"
+#include "game/quest_objectives.hpp"
 #include "game/quest_rewards.hpp"
 #include "game/npc_text.hpp"
 #include <random>
@@ -148,7 +149,9 @@ void QuestHandler::reconcileItemObjectivesFromInventory(
     const std::unordered_map<uint32_t, uint32_t>& carriedCounts) {
     bool changedAny = false;
     for (auto& quest : questLog_) {
-        if (quest.complete) continue;
+        // Also for a quest the realm calls complete: the log counts for itself,
+        // and an item lost after the realm's bit was set is
+        // short again there.
         for (const auto& obj : quest.itemObjectives) {
             if (obj.itemId == 0 || obj.required == 0) continue;
             // Keep the derived required-count map in sync.
@@ -608,9 +611,9 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
                 if (q.questId != questId) continue;
                 questTitle = q.title;
                 already = q.failedInLog();
-                // The row is marked failed unless it is complete, and then
-                // every quest giver's status asked again.
-                if (!q.complete) {
+                // The row is marked failed unless the log's own count calls
+                // it met, and then every quest giver's status asked again.
+                if (!questMet(owner_, q, true)) {
                     q.timerFailed = true;
                     queryAllQuestGiverStatuses();
                 }
@@ -1067,6 +1070,7 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             q.repObjectiveFaction = rwds.repObjectiveFaction;
             q.repObjectiveFaction2 = rwds.repObjectiveFaction2;
             q.repObjectiveValue = rwds.repObjectiveValue;
+            q.repObjectiveValue2 = rwds.repObjectiveValue2;
             for (int i = 0; i < 4; ++i) {
                 q.rewardItems[i].itemId = rwds.itemId[i];
                 q.rewardItems[i].count  = (rwds.itemId[i] != 0) ? rwds.itemCount[i] : 0;
@@ -1326,7 +1330,7 @@ void QuestHandler::flushQuestPoiQueries() {
             for (auto& q : questLog_) {
                 // The rebuild's rows are new, so a row marked before is
                 // marked - and the givers asked - again.
-                if (q.questId != id || q.complete) continue;
+                if (q.questId != id || questMet(owner_, q, true)) continue;
                 q.timerFailed = true;
                 queryAllQuestGiverStatuses();
             }
@@ -2034,7 +2038,7 @@ void QuestHandler::expireQuestTimers() {
             // (expiry - now - 1) < 0, and the client marks only a quest the
             // client does not call complete.
             if (tIt != fields.end() && tIt->second != 0 && static_cast<uint64_t>(tIt->second) <= now &&
-                !q.complete) {
+                !questMet(owner_, q, true)) {
                 q.timerFailed = true;
                 marked = true;
                 // The client asks every quest giver's status again as it marks.
@@ -2099,6 +2103,14 @@ void QuestHandler::keepQuestProgressWithin(QuestLogEntry& q) {
     std::erase_if(q.killCounts, [&](const auto& value) { return kills.count(value.first) == 0; });
     std::erase_if(q.itemCounts, [&](const auto& value) { return items.count(value.first) == 0; });
     std::erase_if(q.requiredItemCounts, [&](const auto& value) { return items.count(value.first) == 0; });
+    // The bags' count for each item objective, as the next change of the
+    // bags would set it (reconcileItemObjectivesFromInventory): what the log's
+    // own count (questMet) reads, so it is right from the record's arrival.
+    for (const auto& item : q.itemObjectives) {
+        if (item.itemId == 0 || item.required == 0) continue;
+        q.requiredItemCounts[item.itemId] = item.required;
+        q.itemCounts[item.itemId] = std::min(owner_.countItemInBags(item.itemId), item.required);
+    }
 }
 
 void QuestHandler::queryQuestNames(const QuestLogEntry& q) {

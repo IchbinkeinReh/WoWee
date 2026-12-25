@@ -1,5 +1,6 @@
 #include "ui/graphics_choices.hpp"
 #include "ui/game_screen.hpp"
+#include "game/quest_objectives.hpp"
 #include "game/ground_target.hpp"
 #include "ui/gamepad_controls.hpp"
 #include "core/gamepad.hpp"
@@ -2235,7 +2236,7 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
                     const auto& ql = gameHandler.getQuestLog();
                     questObjectiveGoEntries.reserve(32);
                     for (const auto& q : ql) {
-                        if (q.complete) continue;
+                        if (game::questMet(gameHandler, q, true)) continue;
                         for (const auto& obj : q.killObjectives) {
                             if (obj.npcOrGoId >= 0 || obj.required == 0) continue;
                             uint32_t entry = static_cast<uint32_t>(-obj.npcOrGoId);

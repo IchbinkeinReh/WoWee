@@ -3995,7 +3995,7 @@ static bool fillQuestTooltip(lua_State* L, wowee::ui::Widget* w, game::GameHandl
     if (inLog) line(global("QUEST_TOOLTIP_ACTIVE", "You are on this quest"), 0.0f, 1.0f, 0.0f, false);
     line(" ", 1.0f, 0.82f, 0.0f, false);
     line(rec->objectives, 1.0f, 1.0f, 1.0f, true);
-    const bool completeInLog = inLog && inLog->complete;
+    const bool completeInLog = inLog && game::questMet(*gh, *inLog, true);
     const std::vector<std::string> reqs =
         game::questTooltipRequirementLines(*gh, *rec, completeInLog);
     if (game::questTooltipRequirementCount(*rec, completeInLog) > 0) {
@@ -6295,7 +6295,7 @@ int lua_Tooltip_SetUnit(lua_State* L) {
                         if (game::questObjectiveSlotLine(*gh, q, 4 + k, line)) emit(line.text);
                         break;
                     }
-                    if (q.complete) continue;
+                    if (game::questMet(*gh, q, true)) continue;
                     for (const uint32_t handed : q.objectiveSourceItems) {
                         if (handed != item) continue;
                         if (titled == false) {
@@ -6537,7 +6537,7 @@ static bool fillGameObjectTooltip(lua_State* L, wowee::ui::Widget* w, game::Game
                     if (game::questObjectiveSlotLine(*gh, q, 4 + k, line)) emit(line.text);
                     break;
                 }
-                if (q.complete) continue;
+                if (game::questMet(*gh, q, true)) continue;
                 for (const uint32_t handed : q.objectiveSourceItems) {
                     if (handed != item) continue;
                     if (const auto* info = gh->getItemInfo(item); info && info->valid && !info->name.empty()) {

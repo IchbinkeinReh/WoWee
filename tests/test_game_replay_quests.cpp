@@ -251,7 +251,7 @@ TEST_CASE("item objectives are counted off the bags and leave out the quest's ow
     REQUIRE(lines.size() == 1);
     CHECK(lines[0].text == "Besorgt 20 Kalynastachel.");
     CHECK(lines[0].finished);
-    CHECK(wowee::game::questObjectiveCount(*questOf(s, 10120)) == 1);
+    CHECK(wowee::game::questObjectiveCount(*questOf(s, 10120), wowee::game::questMet(s.handler(), *questOf(s, 10120), true)) == 1);
 
     s.receive(questAnswer(10120, "wotlk", 0, 28024, 1));
     lines = wowee::game::questObjectives(s.handler(), *questOf(s, 10120));
@@ -598,7 +598,7 @@ TEST_CASE("a quest known already is whole when it is taken again", "[replay][que
     CHECK(q->level == 60);
     CHECK(q->description == kDetails);
     CHECK(q->itemObjectives[0].itemId == 25802);
-    CHECK(wowee::game::questObjectiveCount(*q) == 1);
+    CHECK(wowee::game::questObjectiveCount(*q, wowee::game::questMet(s.handler(), *q, true)) == 1);
     CHECK_FALSE(q->complete);
 }
 
@@ -880,12 +880,16 @@ TEST_CASE("a quest timer that runs out fails the quest in the log", "[replay][qu
     CHECK(quests->getQuestTimers().size() == 1);
 }
 
-// The client leave a complete quest unmarked.
+// The client leave a complete quest unmarked - complete by the log's own
+// count, which needs the quest's record: an event quest here, met by the
+// slot's bit.
 TEST_CASE("a complete quest's timer does not fail it", "[replay][quest]") {
     Session s;
     s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
     const auto now = static_cast<uint32_t>(std::time(nullptr));
     s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_QUEST_LOG_START, 9387}}));
+    s.receive(questAnswer(9387, "wotlk"));
+    s.handler().getQuestHandler()->questLogRef()[0].questFlags = 2;
     s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 1, 5), 1}, {slotField(0, 4, 5), now - 5}}));
     auto* quests = s.handler().getQuestHandler();
     REQUIRE(questOf(s, 9387));
@@ -1038,4 +1042,142 @@ TEST_CASE("a due clock re-ask waits for the quest log rebuild", "[replay][quest]
     CHECK(s.sent().of(Opcode::CMSG_QUEST_POI_QUERY).size() == 1);
     s.handler().runQuestLogRebuildIfClockDue();
     CHECK(clockAsks() == before + 1);   // asked once
+}
+
+// The log counts a quest met for itself, as GetQuestLogTitle,
+// the leaderboard, the map, the gossip list and the timers ask it - not the
+// slot's complete bit alone. Quest 9216 with 9 of 10 in the bags and the
+// realm's bit set reads not met; the tenth makes it met, redrawn once.
+TEST_CASE("the quest log counts a quest met for itself", "[replay][quest]") {
+    using wowee::game::questMet;
+    using wowee::game::questReadyToHandIn;
+    constexpr uint64_t kItem = 0x40000000000000A1ull;
+    constexpr uint32_t kQuest = 9216, kWanted = 22641;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback(
+        [&](const std::string& name, const std::vector<std::string>&) { events.push_back(name); });
+    const auto updates = [&] {
+        return std::count(events.begin(), events.end(), std::string("QUEST_LOG_UPDATE"));
+    };
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_QUEST_LOG_START, kQuest}}));
+    // Before the record: never met, whatever the slot says.
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 1, 5), 1}}));
+    REQUIRE(questOf(s, kQuest));
+    CHECK_FALSE(questMet(s.handler(), *questOf(s, kQuest), true));
+    s.receive(UpdateObject().create(kItem, wowee::game::ObjectType::ITEM,
+                                    {{UF::OBJECT_FIELD_ENTRY, kWanted}, {UF::ITEM_FIELD_STACK_COUNT, 9}}));
+    const uint16_t pack = wowee::game::fieldIndex(UF::PLAYER_FIELD_PACK_SLOT_1);
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid,
+                                      {{pack, static_cast<uint32_t>(kItem)},
+                                       {static_cast<uint16_t>(pack + 1), static_cast<uint32_t>(kItem >> 32)}}));
+    // The record after the bags: counted from them as it comes.
+    s.receive(questAnswer(kQuest, "wotlk", 0, kWanted, 10));
+    const auto* q = questOf(s, kQuest);
+    REQUIRE(q);
+    REQUIRE(q->complete);
+    CHECK(q->itemCounts.at(kWanted) == 9);
+    CHECK_FALSE(questMet(s.handler(), *q, true));
+    CHECK_FALSE(questReadyToHandIn(s.handler(), *q));
+    CHECK(wowee::game::questObjectiveCount(*q, questMet(s.handler(), *q, true)) == 1);
+
+    // The tenth: met, and the log redrawn once.
+    auto before = updates();
+    s.receive(UpdateObject().values(kItem, {{UF::ITEM_FIELD_STACK_COUNT, 10}}));
+    q = questOf(s, kQuest);
+    CHECK(q->itemCounts.at(kWanted) == 10);
+    CHECK(questMet(s.handler(), *q, true));
+    CHECK(questReadyToHandIn(s.handler(), *q));
+    CHECK(updates() == before + 1);
+    // Losing one while the realm's bit stays: short again, redrawn once.
+    before = updates();
+    s.receive(UpdateObject().values(kItem, {{UF::ITEM_FIELD_STACK_COUNT, 9}}));
+    CHECK_FALSE(questMet(s.handler(), *questOf(s, kQuest), true));
+    CHECK(updates() == before + 1);
+    // Nothing that changes no count redraws nothing.
+    before = updates();
+    s.receive(UpdateObject().values(kItem, {{UF::ITEM_FIELD_STACK_COUNT, 9}}));
+    CHECK(updates() == before);
+    // No "objective complete" line of the client's own: only the realm's
+    // SMSG_QUESTUPDATE_COMPLETE writes one.
+    const size_t chat = s.handler().getChatHistory().size();
+    s.receive(UpdateObject().values(kItem, {{UF::ITEM_FIELD_STACK_COUNT, 10}}));
+    CHECK(s.handler().getChatHistory().size() == chat);
+}
+
+// What else the log's own count asks - the kill and object slots, the players
+// slain, the money to hand over and both reputation objectives - and its two
+// readings of a quest that requires nothing and of an exploration or event one.
+TEST_CASE("the quest log's own count asks kills, money and reputation", "[replay][quest]") {
+    using wowee::game::questMet;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181},
+                   {UF::PLAYER_FIELD_COINAGE, 500}});
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_QUEST_LOG_START, 9387}}));
+    {
+        // RequiredMaxRepValue is the word after the second faction, word 10
+        // of the answer (AzerothCore's GossipDef).
+        const auto answer = questAnswer(9387, "wotlk");
+        std::vector<uint8_t> words = answer.getData();
+        const uint32_t maxRep = static_cast<uint32_t>(-42000);
+        for (int i = 0; i < 4; ++i) words[40 + i] = static_cast<uint8_t>(maxRep >> (8 * i));
+        s.receive(wowee::network::Packet(answer.getOpcode(), std::move(words)));
+    }
+    auto& q = s.handler().getQuestHandler()->questLogRef()[0];
+    REQUIRE(q.questId == 9387);
+    REQUIRE(q.level != 0);
+    CHECK(q.repObjectiveValue2 == -42000);
+
+    SECTION("nothing required") {
+        q.complete = true;
+        CHECK_FALSE(questMet(s.handler(), q, true));
+        CHECK(questMet(s.handler(), q, false));
+        CHECK(wowee::game::questReadyToHandIn(s.handler(), q));   // nothing to do but hand in
+    }
+    SECTION("exploration or event: the slot's bit") {
+        q.questFlags = 4;
+        CHECK_FALSE(questMet(s.handler(), q, true));
+        q.complete = true;
+        CHECK(questMet(s.handler(), q, true));
+        q.timerFailed = true;
+        CHECK_FALSE(questMet(s.handler(), q, true));
+    }
+    SECTION("kills, whatever the slot's bit") {
+        q.killObjectives[0] = {3127, 5};
+        q.killCounts[3127] = {4, 5};
+        q.complete = true;
+        CHECK_FALSE(questMet(s.handler(), q, true));
+        q.killCounts[3127] = {5, 5};
+        q.complete = false;
+        CHECK(questMet(s.handler(), q, true));
+    }
+    SECTION("players slain") {
+        q.playersSlain = 3;
+        q.killCounts[0] = {2, 3};
+        CHECK_FALSE(questMet(s.handler(), q, true));
+        q.killCounts[0] = {3, 3};
+        CHECK(questMet(s.handler(), q, true));
+    }
+    SECTION("money to hand over") {
+        q.rewardMoney = -600;
+        CHECK_FALSE(questMet(s.handler(), q, true));
+        q.rewardMoney = -500;
+        CHECK(questMet(s.handler(), q, true));
+    }
+    SECTION("reputation at least, the other at most") {
+        auto& standings = s.handler().factionStandingsRef();
+        q.repObjectiveFaction = 529;
+        q.repObjectiveValue = 3000;
+        standings[529] = 2999;
+        CHECK_FALSE(questMet(s.handler(), q, true));
+        standings[529] = 3000;
+        CHECK(questMet(s.handler(), q, true));
+        q.repObjectiveFaction2 = 87;
+        q.repObjectiveValue2 = -3000;
+        standings[87] = -2999;
+        CHECK_FALSE(questMet(s.handler(), q, true));
+        standings[87] = -3000;
+        CHECK(questMet(s.handler(), q, true));
+    }
 }
