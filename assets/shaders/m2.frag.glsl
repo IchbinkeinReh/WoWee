@@ -78,7 +78,10 @@ layout(location = 0) in vec3 FragPos;
 layout(location = 1) in vec3 Normal;
 layout(location = 2) in vec2 TexCoord;
 layout(location = 3) in vec2 TexCoord2;
-layout(location = 5) in float vFadeAlpha;
+// The instance's fade; lifted by 2 for an opaque or alpha key layer of a
+// faded instance drawn blended in the transparent pass (fadeBlended), which
+// blends by it instead of dithering.
+layout(location = 5) in float vFadeAlphaIn;
 layout(location = 6) flat in int vSkyMode;
 layout(location = 7) flat in float vHighlight;
 layout(location = 8) flat in vec4 vColorMul;
@@ -202,6 +205,8 @@ vec4 fogVolumeSky(vec2 uv) {
 }
 
 void main() {
+    const bool fadeBlended = vFadeAlphaIn > 1.5;
+    const float vFadeAlpha = fadeBlended ? vFadeAlphaIn - 2.0 : vFadeAlphaIn;
     // In a G-buffer pipeline every fragment writes the G-buffer; what is not
     // lit as a surface of the tracing's writes none (rt_lighting.glsli).
     rtWriteGbuffer(rtSurfaceNone(), vec3(0.0));
@@ -464,8 +469,14 @@ void main() {
     // off. Multiplying it into the coverage as well would take the leaf edges
     // with it, so the cutout keeps its own alpha.
     if (alphaTest != 0 && blendMode <= 1) {
-        if (vFadeAlpha <= bayerDither4x4(ivec2(gl_FragCoord.xy))) discard;
-        outAlpha = texColor.a;
+        // Drawn blended (fadeBlended), as the client blends a faded model's
+        // alpha key batches: the key's edge times the fade.
+        if (fadeBlended) {
+            outAlpha = texColor.a * vFadeAlpha;
+        } else {
+            if (vFadeAlpha <= bayerDither4x4(ivec2(gl_FragCoord.xy))) discard;
+            outAlpha = texColor.a;
+        }
     }
     if (blendMultiplies()) {
         // The client draws a multiply unlit, with no diffuse and an emissive of

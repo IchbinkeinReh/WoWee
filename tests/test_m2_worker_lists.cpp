@@ -25,7 +25,7 @@ TEST_CASE("a fading instance of a model with nothing blended is drawn in the ble
     REQUIRE(render.size() > 1000);
     CHECK(render.find("if (!currentModel->hasTransparentBatches && !currentModel->isSpellEffect) continue;") ==
           std::string::npos);
-    const auto faded = render.find("const bool instanceFaded = instance.fade < 0.999f;");
+    const auto faded = render.find("const bool instanceFaded = drawnFaded(instance, entry.distSq);");
     const auto skip = render.find(
         "if (!instanceFaded && !model.hasTransparentBatches && !model.isSpellEffect) continue;");
     REQUIRE(faded != std::string::npos);
@@ -34,6 +34,13 @@ TEST_CASE("a fading instance of a model with nothing blended is drawn in the ble
     // ...and the opaque pass leaves it to the blended one.
     CHECK(render.find("if (!faded) out.opaque.push_back(visible);") != std::string::npos);
     CHECK(render.find("const bool rawTransparent = (batch.blendMode >= 2) || instanceFaded;") != std::string::npos);
+    // The same question in both lists and in the motion pass: an instance the
+    // opaque list leaves out is in the blended one, its distance fade (a tree
+    // at the edge of sight) blended like its own fade, not a pattern of dots.
+    CHECK(render.find("const bool faded = drawnFaded(instance, distSq);") != std::string::npos);
+    CHECK(render.find("return instanceDistanceFade(inst, distSq) < 0.999f;") != std::string::npos);
+    CHECK(render.find("instanceFaded && batch.blendMode <= 1 ? instanceFadeAlpha + 2.0f : instanceFadeAlpha") !=
+          std::string::npos);
 }
 
 TEST_CASE("the ribbon list is kept wherever the particle list is", "[m2][ribbons]") {

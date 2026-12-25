@@ -1225,6 +1225,13 @@ public:
     /// The instance's distance fade at that distance squared: a doodad's class
     /// band, the ground cover's last 15%, none for a game object.
     float instanceDistanceFade(const M2Instance& inst, float distSq) const;
+    /// Whether the instance is drawn blended this frame, all of it, in the
+    /// transparent pass: fading in or out (M2Instance::fade), or inside its
+    /// distance fade band, as the client sends a model whose alpha is under
+    /// 1 to its transparent list and blends its opaque and alpha
+    /// key batches. Ground
+    /// cover keeps the dither: its band holds hundreds of tufts at once.
+    [[nodiscard]] bool drawnFaded(const M2Instance& inst, float distSq) const;
     /// The view distance, a ceiling on every instance: the terrain and the
     /// WMOs stop there, so a doodad past it would stand on nothing.
     void setViewDistance(float distance) {
@@ -1748,6 +1755,7 @@ private:
     float frameAmbientScale_ = 1.0f;
     float frameDirectScale_ = 1.0f;
     uint32_t lastDrawCallCount = 0;
+    uint32_t fadedWholeCount_ = 0;  ///< instances the transparent pass drew whole (drawnFaded)
     size_t modelCacheLimit_ = 6000;
     uint32_t modelLimitRejectWarnings_ = 0;
 
@@ -1839,6 +1847,7 @@ private:
     };
     std::vector<VisibleEntry> sortedVisible_;  // Reused each frame
     std::vector<VisibleEntry> transparentVisible_; // Only models needing pass 2
+    std::vector<VisibleEntry> motionVisible_;  // recordMotion's: the opaque ones and the faded
 
     // Shadow-pass texture descriptor cache (reused each frame, cleared via pool reset)
     std::unordered_map<VkImageView, VkDescriptorSet> shadowTexSetCache_;

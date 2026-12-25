@@ -105,7 +105,13 @@ void M2Renderer::recordMotion(const MotionDrawContext& ctx) {
     motionDraws_.clear();
     motionBonesDue_.clear();
     uint32_t matrices = 0;
-    for (const auto& e : sortedVisible_) {
+    // And the faded instances the transparent pass draws whole, blended by
+    // their fade (drawnFaded): their opaque layers write depth there as here.
+    motionVisible_.assign(sortedVisible_.begin(), sortedVisible_.end());
+    for (const auto& e : transparentVisible_) {
+        if (e.index < instances.size() && drawnFaded(instances[e.index], e.distSq)) motionVisible_.push_back(e);
+    }
+    for (const auto& e : motionVisible_) {
         if (e.index >= instances.size()) continue;
         M2Instance& inst = instances[e.index];
         if (!inst.cachedModel) continue;

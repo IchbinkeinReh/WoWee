@@ -475,6 +475,12 @@ float M2Renderer::instanceDistanceFade(const M2Instance& inst, float distSq) con
     return rendering::m2DoodadFade(dist, inst.cachedSizeClass, environmentDetail_);
 }
 
+bool M2Renderer::drawnFaded(const M2Instance& inst, float distSq) const {
+    if (inst.fade < 0.999f) return true;
+    if (inst.cachedIsGroundDetail || inst.detailDoodad) return false;
+    return instanceDistanceFade(inst, distSq) < 0.999f;
+}
+
 void M2Renderer::update(float deltaTime, const glm::vec3& cameraPos, const glm::mat4& viewProjection) {
     ZoneScopedN("M2Renderer::update");
     // On a frame worker, alongside the characters' animation on the main
@@ -1231,6 +1237,8 @@ void M2Renderer::renderOpaque(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, 
                  " bonesReady=", totalBonesReady,
                  " megaBoneOk=", totalMegaBoneOk,
                  " visible=", sortedVisible_.size(),
+                 " transparent=", transparentVisible_.size(),
+                 " fadedWhole=", fadedWholeCount_,
                  " draws=", lastDrawCallCount,
                  " clutterChunks=", clutterChunks_.size(),
                  " clutterEntries=", clutterLive_,
@@ -1238,6 +1246,7 @@ void M2Renderer::renderOpaque(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, 
     }
 
     lastDrawCallCount = 0;
+    fadedWholeCount_ = 0;
 
     const uint32_t frameIndex = vkCtx_->getCurrentFrame();
     std::optional<core::ProfileScope> phaseScope;
@@ -1332,7 +1341,7 @@ void M2Renderer::renderOpaque(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, 
 
             VisibleEntry visible{.index = i, .modelId = instance.modelId, .distSq = distSq, .effectiveMaxDistSq = effectiveMaxDistSq};
             // A faded instance is drawn blended, all of it - see M2Instance::fade.
-            const bool faded = instance.fade < 0.999f;
+            const bool faded = drawnFaded(instance, distSq);
             if (!faded) out.opaque.push_back(visible);
             if (faded || (instance.cachedModel &&
                 (instance.cachedModel->hasTransparentBatches || instance.cachedModel->isSpellEffect))) {
@@ -2126,12 +2135,13 @@ void M2Renderer::renderBlended(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
         // The distance fade, as the client takes it.
         float fadeAlpha = instanceDistanceFade(instance, entry.distSq);
         float instanceFadeAlpha = fadeAlpha * instance.fade;
-        const bool instanceFaded = instance.fade < 0.999f;
-        // A model with nothing blended comes here only while its instance
-        // fades: all of it then. Left out by model before the instance was
-        // looked at, such an instance - out of the opaque pass - was not drawn
-        // at all while it faded (a game object's twin, a sky layer).
+        const bool instanceFaded = drawnFaded(instance, entry.distSq);
+        // A model with nothing blended comes here only while it fades: all
+        // of it then, its opaque and alpha key layers too (a tree in its
+        // distance fade, a game object's twin, a sky layer). Left out by model
+        // before the instance was looked at, it was not drawn at all.
         if (!instanceFaded && !model.hasTransparentBatches && !model.isSpellEffect) continue;
+        if (instanceFaded) ++fadedWholeCount_;
 
         bool modelNeedsAnimation = model.hasAnimation && !model.disableAnimation;
         if (modelNeedsAnimation && instance.boneMatrices.empty()) continue;
@@ -2225,7 +2235,10 @@ void M2Renderer::renderBlended(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             e.uvLinear2 = uvLinear2;
             e.colorMul = batchColorMul(model, batch, instance.currentSequenceIndex,
                                        instance.animTime, instance.globalSequenceTime);
-            e.fadeAlpha = instanceFadeAlpha;
+            // An opaque or alpha key layer of a faded instance is blended by
+            // its fade, not dithered: the shader reads the fade lifted by 2
+            // (m2.frag, fadeBlended).
+            e.fadeAlpha = instanceFaded && batch.blendMode <= 1 ? instanceFadeAlpha + 2.0f : instanceFadeAlpha;
             e.useBones = (needsBones && !kM2NoSkinning) ? 1 : 0;
             e.boneBase = needsBones ? static_cast<int32_t>(instance.megaBoneOffset) : 0;
             e.boneCount = static_cast<int32_t>(instance.boneMatrices.size());
