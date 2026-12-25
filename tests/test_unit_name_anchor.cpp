@@ -183,7 +183,7 @@ TEST_CASE("the name's moved anchor is the one both text passes draw", "[unit_nam
     CHECK(names.find("appRenderer->nameAnchorSeen(anchor)") != std::string::npos);
     CHECK(names.find(".anchor = seen,") != std::string::npos);
     CHECK(names.find(".offsetScale = clipW > 0.0f ? seenClipW / clipW : 1.0f,") != std::string::npos);
-    CHECK(names.find("job.offsetScale;") != std::string::npos);
+    CHECK(names.find("(job.offsetScale / job.bakePerYard)") != std::string::npos);
     // The overlay after the upscaler draws the same vertices, anchor and
     // offset, as the scene's pass.
     for (const char* shader : {"assets/shaders/world_text.vert.glsl", "assets/shaders/world_text_overlay.vert.glsl"}) {
@@ -198,4 +198,28 @@ TEST_CASE("the name's moved anchor is the one both text passes draw", "[unit_nam
     CHECK(water.find("if (!tracedSurfaceOver(point, eye, level)) return point;", at) != std::string::npos);
     const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");
     CHECK(r.find("if (cameraInLiquid_ || !waterRenderer || !camera) return anchor;") != std::string::npos);
+}
+
+TEST_CASE("the names' layout writes billboardOffset as one product per vertex", "[unit_name_anchor][names]") {
+    // game_screen_names.cpp lays each glyph out as (glyph + outline shift)
+    // times (1, -1) * offsetScale / pixels per yard: billboardOffset's
+    // offset for the pixel anchor + glyph + shift, without its divisions.
+    const glm::vec2 anchorPx(812.25f, 431.5f);
+    const float perYard = 37.3f, scale = 0.82f;
+    const glm::vec2 perPx = glm::vec2(1.0f, -1.0f) * (scale / perYard);
+    for (const glm::vec2 glyph : {glm::vec2(-41.5f, -18.0f), glm::vec2(0.0f, 0.0f), glm::vec2(63.25f, -2.5f)}) {
+        for (const glm::vec2 shift : {glm::vec2(-1.3f, 0.0f), glm::vec2(0.0f, 1.3f), glm::vec2(0.0f)}) {
+            const glm::vec2 was = una::billboardOffset(anchorPx + glyph + shift, anchorPx, perYard) * scale;
+            const glm::vec2 now = (glyph + shift) * perPx;
+            CHECK(now.x == Catch::Approx(was.x).margin(1e-4));
+            CHECK(now.y == Catch::Approx(was.y).margin(1e-4));
+        }
+    }
+    const std::string names = wowee::test::slurp("src/ui/game_screen_names.cpp");
+    CHECK(names.find("const glm::vec2 perPx = glm::vec2(1.0f, -1.0f) * (job.offsetScale / job.bakePerYard);") !=
+          std::string::npos);
+    CHECK(names.find("out->offset = (pos[k] + shift) * perPx;") != std::string::npos);
+    // Not cleared and filled again every frame: grown only, then cut.
+    CHECK(names.find("nameTriangles.clear();") == std::string::npos);
+    CHECK(names.find("nameTriangles.resize(used);") != std::string::npos);
 }

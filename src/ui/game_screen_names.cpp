@@ -305,8 +305,9 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
     auto* worldText = appRenderer ? appRenderer->getWorldTextRenderer() : nullptr;
     static ImDrawList* nameList = nullptr;
     if (worldText && !nameList) nameList = IM_NEW(ImDrawList)(ImGui::GetDrawListSharedData());
+    // Not cleared: written over in place below and cut to its length, so
+    // only what a frame adds over the last is made (a resize fills it).
     static thread_local std::vector<rendering::WorldTextRenderer::Vertex> nameTriangles;
-    nameTriangles.clear();
     static thread_local std::vector<rendering::WorldTextRenderer::Run> nameRuns;
     nameRuns.clear();
     // The names of this frame, laid out once all are known: measuring them
@@ -659,12 +660,16 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
                 glyphCache.clear();
                 glyphsPackedIn = packedIn;
             }
-            nameTriangles.clear();
+            // Written from the front over what the swap handed back (the
+            // frame before last's), cut to `used` at the end: a resize fills
+            // every slot it makes, and over Dalaran's names that was a
+            // megabyte and more a frame.
+            size_t used = 0;
             nameRuns.clear();
             static thread_local std::string key;
             beforeLiquidVertices = 0;
             for (const NameJob& job : nameJobs) {
-                const size_t runFirst = nameTriangles.size();
+                const size_t runFirst = used;
                 // The digits std::to_string gave, without a string of their own.
                 char bakeDigits[16];
                 const int bakeLen = std::snprintf(bakeDigits, sizeof(bakeDigits), "%d", static_cast<int>(job.bake));
@@ -711,33 +716,35 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
                 const float s = job.spread;
                 const glm::vec2 shifts[5] = {{-s, 0.0f}, {s, 0.0f}, {0.0f, -s}, {0.0f, s}, {0.0f, 0.0f}};
                 // The five passes written in place, their slots made at once:
-                // a push per vertex was most of this stage. The sums are the
-                // same as before, (anchor + glyph) + shift, so every offset is
-                // the same float.
+                // a push per vertex was most of this stage. A glyph's offset
+                // is billboardOffset's, (glyph + shift) in yards with y turned
+                // over and scaled (offsetScale), here as one product per
+                // vertex rather than two divisions: the loop no longer waits
+                // on them, and took twice as long in one build as in another
+                // with the same object file.
+                const glm::vec2 perPx = glm::vec2(1.0f, -1.0f) * (job.offsetScale / job.bakePerYard);
                 const size_t glyphCount = glyphs.pos.size();
-                nameTriangles.resize(runFirst + glyphCount * 5);
+                if (nameTriangles.size() < runFirst + glyphCount * 5) nameTriangles.resize(runFirst + glyphCount * 5);
                 rendering::WorldTextRenderer::Vertex* out = nameTriangles.data() + runFirst;
+                const glm::vec2* pos = glyphs.pos.data();
+                const glm::vec2* uv = glyphs.uv.data();
                 for (int pass = 0; pass < 5; ++pass) {
                     const ImU32 colour = pass < 4 ? shadow : job.color;
                     const glm::vec2 shift = shifts[pass];
                     for (size_t k = 0; k < glyphCount; ++k, ++out) {
-                        const glm::vec2 px = job.anchorPx + glyphs.pos[k] + shift;
                         out->anchor = job.anchor;
-                        out->offset = rendering::unit_name_anchor::billboardOffset(px, job.anchorPx,
-                                                                                    job.bakePerYard) *
-                                      job.offsetScale;
-                        out->uv = glyphs.uv[k];
+                        out->offset = (pos[k] + shift) * perPx;
+                        out->uv = uv[k];
                         out->colour = colour;
                     }
                 }
-                if (job.beforeLiquid) beforeLiquidVertices = nameTriangles.size();
+                used = runFirst + glyphCount * 5;
+                if (job.beforeLiquid) beforeLiquidVertices = used;
                 if (job.hasBase) {
-                    nameRuns.push_back({.guid = job.guid,
-                                        .base = job.base,
-                                        .first = runFirst,
-                                        .count = nameTriangles.size() - runFirst});
+                    nameRuns.push_back({.guid = job.guid, .base = job.base, .first = runFirst, .count = used - runFirst});
                 }
             }
+            nameTriangles.resize(used);
             if (atlas->TexData == packedIn) break;
         }
         worldText->swapText(nameTriangles, atlas->TexData, nameRuns, beforeLiquidVertices);
