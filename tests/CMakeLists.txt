@@ -1959,6 +1959,10 @@ wowee_add_test(test_rt_lamp_wrap
 wowee_add_test(test_rt_memory_guard
     SOURCES test_rt_memory_guard.cpp)
 
+# -- test_parallel_build: the pipeline variants built on a few threads.
+wowee_add_test(test_parallel_build
+    SOURCES test_parallel_build.cpp ${CMAKE_SOURCE_DIR}/src/rendering/parallel_build.cpp)
+
 # -- test_msaa_memory: whether the multisampled scene fits before a raise (U10).
 wowee_add_test(test_msaa_memory
     SOURCES test_msaa_memory.cpp)

@@ -1,5 +1,6 @@
 #include <atomic>
 #include "rendering/build_step_timer.hpp"
+#include "rendering/parallel_build.hpp"
 #include "rendering/depth_convention.hpp"
 #include "rendering/placement_transform.hpp"
 #include "rendering/m2_renderer.hpp"
@@ -306,20 +307,24 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
         {.base = modPipeline_, .blend = colourBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO), .alphaToCoverage = false},
         {.base = mod2xPipeline_, .blend = colourBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_SRC_COLOR), .alphaToCoverage = false},
     };
-    for (const auto& spec : variantSpecs) {
-        if (!spec.base) continue;
-        std::array<VkPipeline, kPipelineVariantCount> variants{};
-        for (uint32_t v = 0; v < kPipelineVariantCount; ++v) {
-            const bool cull = (v & kVariantCull) != 0;
-            const bool noTest = (v & kVariantNoDepthTest) != 0;
-            const bool noWrite = (v & kVariantNoDepthWrite) != 0;
-            variants[v] = buildM2Pipeline(spec.blend, !noWrite,
-                                          VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_,
-                                          spec.alphaToCoverage,
-                                          cull ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE,
-                                          !noTest);
-        }
-        pipelineVariants_[spec.base] = variants;
+    // On a few threads (buildInParallel): each variant into its own slot,
+    // from its own builder; the shared shader modules, layout and base were
+    // made above, and the maps are filled after the join.
+    constexpr size_t kSpecCount = std::size(variantSpecs);
+    std::array<std::array<VkPipeline, kPipelineVariantCount>, kSpecCount> built{};
+    buildInParallel(kSpecCount * kPipelineVariantCount, [&](size_t job) {
+        const auto& spec = variantSpecs[job / kPipelineVariantCount];
+        const uint32_t v = static_cast<uint32_t>(job % kPipelineVariantCount);
+        if (!spec.base) return;
+        const bool cull = (v & kVariantCull) != 0;
+        const bool noTest = (v & kVariantNoDepthTest) != 0;
+        const bool noWrite = (v & kVariantNoDepthWrite) != 0;
+        built[job / kPipelineVariantCount][v] =
+            buildM2Pipeline(spec.blend, !noWrite, VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_,
+                            spec.alphaToCoverage, cull ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE, !noTest);
+    });
+    for (size_t s = 0; s < kSpecCount; ++s) {
+        if (variantSpecs[s].base) pipelineVariants_[variantSpecs[s].base] = built[s];
     }
 
     timer.step("variants");
@@ -332,19 +337,23 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
     // G-buffer with them is the mismatch the validation layer named at world
     // entry (rasterizationSamples 4 against the scene's 8).
     if (vkCtx_->getGbufferRenderPass() && !skyMode_ && renderPassOverride_ == VK_NULL_HANDLE) {
-        for (const auto& spec : variantSpecs) {
-            if (!spec.base || (spec.base != opaquePipeline_ && spec.base != alphaTestPipeline_ &&
-                               spec.base != cutoutPipeline_)) {
-                continue;
-            }
-            std::array<VkPipeline, kPipelineVariantCount> variants{};
-            for (uint32_t v = 0; v < kPipelineVariantCount; ++v) {
-                variants[v] = buildM2Pipeline(spec.blend, (v & kVariantNoDepthWrite) == 0, 0, VK_NULL_HANDLE,
-                                              spec.alphaToCoverage,
-                                              (v & kVariantCull) ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE,
-                                              (v & kVariantNoDepthTest) == 0, true);
-            }
-            gbufferVariants_[spec.base] = variants;
+        const auto inGbuffer = [&](const VariantSpec& spec) {
+            return spec.base && (spec.base == opaquePipeline_ || spec.base == alphaTestPipeline_ ||
+                                 spec.base == cutoutPipeline_);
+        };
+        std::array<std::array<VkPipeline, kPipelineVariantCount>, kSpecCount> gbuilt{};
+        buildInParallel(kSpecCount * kPipelineVariantCount, [&](size_t job) {
+            const auto& spec = variantSpecs[job / kPipelineVariantCount];
+            const uint32_t v = static_cast<uint32_t>(job % kPipelineVariantCount);
+            if (!inGbuffer(spec)) return;
+            gbuilt[job / kPipelineVariantCount][v] =
+                buildM2Pipeline(spec.blend, (v & kVariantNoDepthWrite) == 0, 0, VK_NULL_HANDLE,
+                                spec.alphaToCoverage,
+                                (v & kVariantCull) ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE,
+                                (v & kVariantNoDepthTest) == 0, true);
+        });
+        for (size_t s = 0; s < kSpecCount; ++s) {
+            if (inGbuffer(variantSpecs[s])) gbufferVariants_[variantSpecs[s].base] = gbuilt[s];
         }
     }
 

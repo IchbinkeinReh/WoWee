@@ -1037,6 +1037,7 @@ set(WOWEE_SOURCES
     src/rendering/vk_texture.cpp
     src/rendering/vk_buffer.cpp
     src/rendering/vk_pipeline.cpp
+    src/rendering/parallel_build.cpp
     src/rendering/vk_render_target.cpp
 
     # Rendering
@@ -3068,6 +3069,7 @@ add_executable(wowee_editor
     src/rendering/vk_texture.cpp
     src/rendering/vk_buffer.cpp
     src/rendering/vk_pipeline.cpp
+    src/rendering/parallel_build.cpp
     src/rendering/camera.cpp
     src/rendering/terrain_renderer.cpp
     src/rendering/cube_texture.cpp

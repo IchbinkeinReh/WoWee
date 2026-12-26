@@ -16,6 +16,7 @@
  */
 #include <atomic>
 #include "rendering/build_step_timer.hpp"
+#include "rendering/parallel_build.hpp"
 #include "rendering/depth_convention.hpp"
 #include "core/frame_profiler.hpp"
 #include "rendering/character_renderer.hpp"
@@ -520,17 +521,23 @@ void CharacterRenderer::buildMainPassPipelines(VkDevice device, VkRenderPass mai
     };
     constexpr VkCullModeFlags kCullModes[3] = {VK_CULL_MODE_NONE, VK_CULL_MODE_BACK_BIT,
                                                VK_CULL_MODE_FRONT_BIT};
-    for (const auto& spec : variantSpecs) {
-        if (!spec.base) continue;
-        std::array<VkPipeline, kPipelineVariantCount> variants{};
-        for (uint32_t v = 0; v < kPipelineVariantCount; ++v) {
-            const uint32_t cull = v % 3;
-            const bool noTest = ((v / 3) & 1) != 0;
-            const bool noWrite = ((v / 6) & 1) != 0;
-            variants[v] = buildCharPipeline(spec.blend, !noWrite && !spec.neverWrite, spec.alphaToCoverage,
-                                            kCullModes[cull], !noTest, false, spec.compare);
-        }
-        pipelineVariants_[spec.base] = variants;
+    // On a few threads (buildInParallel), as M2Renderer's: each variant into
+    // its own slot from its own builder, the maps filled after the join.
+    constexpr size_t kSpecCount = std::size(variantSpecs);
+    std::array<std::array<VkPipeline, kPipelineVariantCount>, kSpecCount> built{};
+    buildInParallel(kSpecCount * kPipelineVariantCount, [&](size_t job) {
+        const auto& spec = variantSpecs[job / kPipelineVariantCount];
+        const uint32_t v = static_cast<uint32_t>(job % kPipelineVariantCount);
+        if (!spec.base) return;
+        const uint32_t cull = v % 3;
+        const bool noTest = ((v / 3) & 1) != 0;
+        const bool noWrite = ((v / 6) & 1) != 0;
+        built[job / kPipelineVariantCount][v] =
+            buildCharPipeline(spec.blend, !noWrite && !spec.neverWrite, spec.alphaToCoverage,
+                              kCullModes[cull], !noTest, false, spec.compare);
+    });
+    for (size_t s = 0; s < kSpecCount; ++s) {
+        if (variantSpecs[s].base) pipelineVariants_[variantSpecs[s].base] = built[s];
     }
 
     timer.step("variants");
@@ -540,17 +547,21 @@ void CharacterRenderer::buildMainPassPipelines(VkDevice device, VkRenderPass mai
     // all their variants, for the ray traced lighting's G-buffer pass
     // (gbufferVariant). Not for a preview's own pass.
     if (renderPassOverride_ == VK_NULL_HANDLE && vkCtx_->getGbufferRenderPass()) {
-        for (const auto& spec : variantSpecs) {
-            if (!spec.base || (spec.base != opaquePipeline_ && spec.base != alphaTestPipeline_ &&
-                               spec.base != alphaPipeline_)) {
-                continue;
-            }
-            std::array<VkPipeline, kPipelineVariantCount> variants{};
-            for (uint32_t v = 0; v < kPipelineVariantCount; ++v) {
-                variants[v] = buildCharPipeline(spec.blend, ((v / 6) & 1) == 0, spec.alphaToCoverage,
-                                                kCullModes[v % 3], ((v / 3) & 1) == 0, true);
-            }
-            gbufferVariants_[spec.base] = variants;
+        const auto inGbuffer = [&](const VariantSpec& spec) {
+            return spec.base && (spec.base == opaquePipeline_ || spec.base == alphaTestPipeline_ ||
+                                 spec.base == alphaPipeline_);
+        };
+        std::array<std::array<VkPipeline, kPipelineVariantCount>, kSpecCount> gbuilt{};
+        buildInParallel(kSpecCount * kPipelineVariantCount, [&](size_t job) {
+            const auto& spec = variantSpecs[job / kPipelineVariantCount];
+            const uint32_t v = static_cast<uint32_t>(job % kPipelineVariantCount);
+            if (!inGbuffer(spec)) return;
+            gbuilt[job / kPipelineVariantCount][v] =
+                buildCharPipeline(spec.blend, ((v / 6) & 1) == 0, spec.alphaToCoverage, kCullModes[v % 3],
+                                  ((v / 3) & 1) == 0, true);
+        });
+        for (size_t s = 0; s < kSpecCount; ++s) {
+            if (inGbuffer(variantSpecs[s])) gbufferVariants_[variantSpecs[s].base] = gbuilt[s];
         }
     }
     timer.step("gbuffer");
