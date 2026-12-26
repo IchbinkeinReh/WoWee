@@ -308,6 +308,28 @@ struct CameraLiquid {
     float depth = 0.0f;         ///< yards from the surface down to the camera
 };
 
+/// Where this frame's light came from, for the MCP state's readout: the
+/// liquid at the camera and its LiquidType row's own light set, or the map's
+/// default light and the lights blended over it, with the LightParams set each
+/// was sampled from (the underwater one with the camera in liquid).
+struct LightingSource {
+    bool cameraInLiquid = false;
+    uint32_t liquidType = 0;           ///< LiquidType.dbc ID at the camera, 0 out of liquid
+    float liquidDepth = 0.0f;          ///< yards under the surface
+    uint32_t liquidLightParamsId = 0;  ///< the row's LightID (+0x28) when it was the whole light
+    bool liquidRowKnown = false;       ///< the LiquidType row was found
+    float ambDarkenScale = 1.0f;       ///< what the depth darkening multiplied the ambient by
+    float dirDarkenScale = 1.0f;       ///< and the direct light
+    uint32_t defaultLightId = 0;
+    uint32_t defaultParamsId = 0;
+    struct Blended {
+        uint32_t lightId = 0;
+        uint32_t paramsId = 0;
+        float weight = 0.0f;
+    };
+    std::vector<Blended> blended;
+};
+
 class LightingManager {
 public:
     using CameraLiquid = rendering::CameraLiquid;
@@ -361,6 +383,7 @@ public:
      * Get current lighting parameters
      */
     [[nodiscard]] const LightingParams& getLightingParams() const { return currentParams_; }
+    [[nodiscard]] const LightingSource& getLightingSource() const { return source_; }
 
     /// How far the distance fog is pulled toward the sky's middle band. Not
     /// something the client does (its fog is ch7 exactly): an opt-in setting, 0
@@ -592,6 +615,7 @@ private:
 
     // Current state
     LightingParams currentParams_;
+    LightingSource source_;
     std::vector<WeightedVolume> activeVolumes_;
     float timeOfDay_ = 0.5f;  // Start at noon
     std::vector<SkyboxLayer> skyboxLayers_;

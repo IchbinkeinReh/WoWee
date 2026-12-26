@@ -434,16 +434,26 @@ void LightingManager::update(const glm::vec3& playerPos, uint32_t mapId,
         auto lp = lightParamsProfiles_.find(liquidRow->lightId);
         if (lp != lightParamsProfiles_.end()) liquidParams = &lp->second;
     }
+    LightingSource source;
+    source.cameraInLiquid = cameraInLiquid;
+    source.liquidType = cameraInLiquid ? liquid.liquidType : 0u;
+    source.liquidDepth = cameraInLiquid ? liquid.depth : 0.0f;
+    source.liquidRowKnown = liquidRow != nullptr;
+    const uint32_t paramsSlot = cameraInLiquid ? LightVolume::PARAMS_UNDERWATER : LightVolume::PARAMS_NORMAL;
     if (liquidParams) {
+        source.liquidLightParamsId = liquidRow->lightId;
         activeVolumes_.clear();
         newParams = sampleLightParams(liquidParams, timeHalfMinutes);
         addSky(liquidParams->lightSkyboxId, 1.0f);
     } else if (base) {
         uint32_t skyboxId = 0;
+        source.defaultLightId = base->lightId;
+        source.defaultParamsId = base->lightParamsIds[paramsSlot];
         newParams = sampleLight(*base, cameraInLiquid, storm, timeHalfMinutes, skyboxId);
         addSky(skyboxId, 1.0f);
     }
     for (const auto& wv : activeVolumes_) {
+        source.blended.push_back({wv.volume->lightId, wv.volume->lightParamsIds[paramsSlot], wv.weight});
         uint32_t skyboxId = 0;
         const LightingParams sampled =
             sampleLight(*wv.volume, cameraInLiquid, storm, timeHalfMinutes, skyboxId);
@@ -514,10 +524,12 @@ void LightingManager::update(const glm::vec3& playerPos, uint32_t mapId,
     // colour too, but the client then runs the fog set-up, which sets
     // the fog colour afresh from ch7, so the fog is never darker for depth.
     if (liquidRow) {
-        newParams.ambientColor *= daynight::liquidDarkenScale(liquid.depth, liquidRow->maxDarkenDepth,
-                                                              liquidRow->ambDarken);
-        newParams.diffuseColor *= daynight::liquidDarkenScale(liquid.depth, liquidRow->maxDarkenDepth,
-                                                              liquidRow->dirDarken);
+        source.ambDarkenScale = daynight::liquidDarkenScale(liquid.depth, liquidRow->maxDarkenDepth,
+                                                            liquidRow->ambDarken);
+        source.dirDarkenScale = daynight::liquidDarkenScale(liquid.depth, liquidRow->maxDarkenDepth,
+                                                            liquidRow->dirDarken);
+        newParams.ambientColor *= source.ambDarkenScale;
+        newParams.diffuseColor *= source.dirDarkenScale;
     }
 
     // A spell kit's light tint (CharProc 6) after the darkening: the sky's
@@ -721,6 +733,7 @@ void LightingManager::update(const glm::vec3& playerPos, uint32_t mapId,
     // blend at exp(-5 dt), so a teleport, a death or a cave mouth took a second
     // or more to arrive at a light the client shows at once.
     currentParams_ = newParams;
+    source_ = std::move(source);
 }
 
 void LightingManager::overrideLight(uint32_t areaLightId, uint32_t overrideLightId, uint32_t transitionMs) {

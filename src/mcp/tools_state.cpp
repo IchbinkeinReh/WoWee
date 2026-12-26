@@ -328,6 +328,42 @@ json stateOf(ToolContext& context, const json& args) {
     json world = {{"weather", gh->getWeatherType()}, {"weather_intensity", rounded(gh->getWeatherIntensity(), 2)}};
     if (auto* lighting = renderer ? renderer->getLightingManager() : nullptr) {
         world["hour"] = rounded(lighting->getTimeOfDayHours(), 2);
+        // The light as it is applied this frame (after the liquid's depth
+        // darkening and a spell's tint), in the DBC's 0-255, and where it came
+        // from: compared with LightParams by hand, it says whether a dark or
+        // wrongly tinted picture is the light's or something drawn after it.
+        const auto& lp = lighting->getLightingParams();
+        const auto rgb = [](const glm::vec3& c) {
+            return json::array({rounded(c.r * 255.0f, 1), rounded(c.g * 255.0f, 1), rounded(c.b * 255.0f, 1)});
+        };
+        const auto dir = [](const glm::vec3& d) {
+            return json::array({rounded(d.x, 3), rounded(d.y, 3), rounded(d.z, 3)});
+        };
+        const auto& src = lighting->getLightingSource();
+        json blended = json::array();
+        for (const auto& b : src.blended)
+            blended.push_back({{"light", b.lightId}, {"params", b.paramsId}, {"weight", rounded(b.weight, 3)}});
+        json from = {{"camera_in_liquid", src.cameraInLiquid},
+                     {"default_light", src.defaultLightId},
+                     {"default_params", src.defaultParamsId},
+                     {"blended", std::move(blended)}};
+        if (src.cameraInLiquid) {
+            from["liquid_type"] = src.liquidType;
+            from["liquid_depth"] = rounded(src.liquidDepth, 2);
+            from["liquid_row_known"] = src.liquidRowKnown;
+            from["liquid_light_params"] = src.liquidLightParamsId;
+            from["amb_darken_scale"] = rounded(src.ambDarkenScale, 3);
+            from["dir_darken_scale"] = rounded(src.dirDarkenScale, 3);
+        }
+        world["light"] = {{"ambient", rgb(lp.ambientColor)},
+                          {"direct", rgb(lp.diffuseColor)},
+                          {"direction", dir(lp.directionalDir)},
+                          {"fog", rgb(lp.fogColor)},
+                          {"zone_fog", rgb(lp.zoneFogColor)},
+                          {"fog_start", rounded(lp.fogStart, 1)},
+                          {"fog_end", rounded(lp.fogEnd, 1)},
+                          {"fog_exponent", rounded(lp.fogExponent, 3)},
+                          {"from", std::move(from)}};
     }
     if (renderer) world["indoors"] = renderer->isPlayerIndoors();
     out["world"] = std::move(world);
