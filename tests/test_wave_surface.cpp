@@ -490,10 +490,10 @@ TEST_CASE("a calm lake's short crests do not repeat within a few yards", "[wave_
     double before = 0.0, after = 0.0;
     for (std::size_t i = 0; i < raw.count; ++i) {
         if (v::shortness(raw.waves[i].k) < 1.0f) CHECK(split.waves[i].amplitude == raw.waves[i].amplitude);
-        before += raw.waves[i].k * raw.waves[i].amplitude * raw.waves[i].k * raw.waves[i].amplitude;
+        before += static_cast<double>(raw.waves[i].k) * raw.waves[i].amplitude * raw.waves[i].k * raw.waves[i].amplitude;
     }
     for (std::size_t i = 0; i < split.count; ++i)
-        after += split.waves[i].k * split.waves[i].amplitude * split.waves[i].k * split.waves[i].amplitude;
+        after += static_cast<double>(split.waves[i].k) * split.waves[i].amplitude * split.waves[i].k * split.waves[i].amplitude;
     CHECK(after == Catch::Approx(before).epsilon(1e-4));
     // None in a storm or with no calm.
     CHECK(v::splitCalmBand(raw, 0.0f, v::kCalm).count == raw.count);
@@ -555,9 +555,9 @@ TEST_CASE("a calm lake's short crests do not repeat within a few yards", "[wave_
                 const glm::vec2 g = v::slope(s, at + glm::vec2(x * 0.1f, y * 0.1f), 12.0f, ws::kWindDirection, var);
                 mx += g.x;
                 my += g.y;
-                xx += g.x * g.x;
-                xy += g.x * g.y;
-                yy += g.y * g.y;
+                xx += static_cast<double>(g.x) * g.x;
+                xy += static_cast<double>(g.x) * g.y;
+                yy += static_cast<double>(g.y) * g.y;
             }
         }
         const double N = m * m;
