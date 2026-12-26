@@ -174,10 +174,26 @@ TEST_CASE("slow requests and too many connections are let go of", "[mcp][server]
     const auto begun = std::chrono::steady_clock::now();
     CHECK(status(talk(port, "POST /mcp HTTP/1.1\r\nHost:", true)) == 408);
     CHECK(std::chrono::steady_clock::now() - begun < 3s);
+    // Waited for as a condition, not a time. The connection just answered
+    // 408 keeps its place for a moment after the answer: it is said to be
+    // over (shutdown), and read until the client closes, then swept by the
+    // accept loop. A silent connection arriving before that was weighed
+    // against it and turned away, so the third below found one place free
+    // and was answered 200 (1 in 40 under a loaded runner). So: every place
+    // given back first, then both silent connections holding theirs.
+    const auto placesBecome = [&](size_t n) {
+        const auto until = std::chrono::steady_clock::now() + 5s;
+        while (r.server.placesTaken() != n && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(5ms);
+        return r.server.placesTaken() == n;
+    };
+    REQUIRE(placesBecome(0));
     // Two that say nothing are all there is room for.
     const socket_t a = connectTo(port);
     const socket_t b = connectTo(port);
-    std::this_thread::sleep_for(400ms);
+    REQUIRE(a != INVALID_SOCK);
+    REQUIRE(b != INVALID_SOCK);
+    REQUIRE(placesBecome(2));
     CHECK(status(talk(port, request(port, "{}"), true)) == 503);
     wowee::net::closeSocket(a);
     wowee::net::closeSocket(b);

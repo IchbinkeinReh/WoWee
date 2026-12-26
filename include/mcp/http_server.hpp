@@ -52,6 +52,13 @@ public:
 
     [[nodiscard]] uint16_t port() const { return port_; }
     [[nodiscard]] uint64_t refused() const { return refused_.load(std::memory_order_relaxed); }
+    /// The places taken, as the next connection is weighed against
+    /// limits.connections: every connection accepted and not yet let go of,
+    /// one that has ended included until the accept loop has swept it away.
+    [[nodiscard]] size_t placesTaken() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return connections_.size();
+    }
 
 private:
     struct Connection {
@@ -77,7 +84,7 @@ private:
     std::thread acceptThread_;
     std::atomic<bool> stopping_{false};
     std::atomic<uint64_t> refused_{0};
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::list<std::unique_ptr<Connection>> connections_;
 };
 
