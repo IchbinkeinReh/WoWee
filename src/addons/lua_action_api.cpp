@@ -2370,11 +2370,21 @@ static bool cursorWireSlot(uint8_t& bag, uint8_t& slot) {
 /// else container and slot. The GameUI wrappers around both then rewrite the
 /// action bars' usability at once: ACTIONBAR_UPDATE_USABLE right after, when a
 /// slot's answer moved with the lock.
+///
+/// An item held by its inventory slot (the equipped flag: PickupInventoryItem,
+/// PickupBagFromSlot) is placed as the client places that slot: worn, a worn
+/// bag included (1-23), the slot alone; the bank's 28 and its bag slots after
+/// them (40-74) BANK_CONTAINER -1 with 1-35; the keyring (87-118) -2 with
+/// 1-32. A bank bag lifted said its inventory slot alone, which no button
+/// reads - BankFrame's bag buttons wait for (-1, 28 + n) - and the square never
+/// greyed.
 static void announceItemLock(lua_State* L, const CursorItemSlot& at, bool locked) {
     auto* gh = getGameHandler(L);
     if (!gh || at.slot <= 0) return;
     std::vector<std::string> args;
-    if (at.equipped) args = {std::to_string(at.slot)};
+    if (at.equipped && at.slot >= 40 && at.slot <= 74) args = {"-1", std::to_string(at.slot - 39)};
+    else if (at.equipped && at.slot >= 87 && at.slot <= 118) args = {"-2", std::to_string(at.slot - 86)};
+    else if (at.equipped) args = {std::to_string(at.slot)};
     else args = {std::to_string(at.bag), std::to_string(at.slot)};
     gh->fireAddonEvent("ITEM_LOCK_CHANGED", args);
     gh->fireAddonEvent(locked ? "ITEM_LOCKED" : "ITEM_UNLOCKED", args);

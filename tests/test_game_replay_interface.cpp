@@ -12147,6 +12147,56 @@ TEST_CASE("IsInventoryItemLocked answers the bank's bag slots and the keyring", 
     CHECK(ui.is("IsInventoryItemLocked(69) == nil"));
 }
 
+// A bag lifted from its slot is announced where the client places that
+// slot - a bank bag slot as BANK_CONTAINER -1 with 28 + n, which is what
+// BankFrame's bag buttons wait for; a worn bag as its slot alone.
+TEST_CASE("a bag lifted from the bank's bag slot is announced as (-1, 28 + n)", "[replay][interface]") {
+    constexpr uint64_t kBankBag = 0x4000000000000BA1ull, kWornBag = 0x4000000000000BA2ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    auto& info = gh.itemInfoCacheRef()[4245];
+    info.entry = 4245;
+    info.valid = true;
+    info.name = "Bag";
+    info.maxStack = 1;
+    info.containerSlots = 6;
+    info.inventoryType = 18;
+    for (const uint64_t guid : {kBankBag, kWornBag})
+        s.receive(UpdateObject().create(guid, wowee::game::ObjectType::CONTAINER,
+                                        {{UF::OBJECT_FIELD_ENTRY, 4245}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
+    const auto bankField = static_cast<uint16_t>(wowee::game::fieldIndex(UF::PLAYER_FIELD_BANKBAG_SLOT_1) + 2);
+    const auto wornField = static_cast<uint16_t>(wowee::game::fieldIndex(UF::PLAYER_FIELD_INV_SLOT_HEAD) + 2 * 19);
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid,
+                                      {{bankField, static_cast<uint32_t>(kBankBag)},
+                                       {static_cast<uint16_t>(bankField + 1), static_cast<uint32_t>(kBankBag >> 32)},
+                                       {wornField, static_cast<uint32_t>(kWornBag)},
+                                       {static_cast<uint16_t>(wornField + 1), static_cast<uint32_t>(kWornBag >> 32)}}));
+    wowee::network::Packet open(wowee::game::wireOpcode(Opcode::SMSG_SHOW_BANK));
+    open.writeUInt64(0xF130000C2E000010ull);
+    s.receive(open);
+    REQUIRE(gh.isBankOpen());
+    ui.run("seen = {} local f = CreateFrame('Frame') "
+           "for _, e in ipairs({'ITEM_LOCK_CHANGED', 'ITEM_LOCKED', 'ITEM_UNLOCKED'}) do f:RegisterEvent(e) end "
+           "f:SetScript('OnEvent', function(self, e, a, b) "
+           "seen[#seen + 1] = e .. ' ' .. tostring(a) .. ' ' .. tostring(b) end)");
+    // The second bank bag slot, inventory slot 69: (-1, 30).
+    ui.run("PickupBagFromSlot(69)");
+    REQUIRE(ui.is("CursorHasItem() == 1"));
+    INFO(ui.is("seen[1] == 'ITEM_LOCK_CHANGED -1 30'"));
+    CHECK(ui.is("seen[1] == 'ITEM_LOCK_CHANGED -1 30' and seen[2] == 'ITEM_LOCKED -1 30' and #seen == 2"));
+    ui.run("seen = {} ClearCursor()");
+    CHECK(ui.is("seen[1] == 'ITEM_LOCK_CHANGED -1 30' and seen[2] == 'ITEM_UNLOCKED -1 30' and #seen == 2"));
+    // The first worn bag, inventory slot 20: the slot alone.
+    ui.run("seen = {} PickupBagFromSlot(20)");
+    REQUIRE(ui.is("CursorHasItem() == 1"));
+    CHECK(ui.is("seen[1] == 'ITEM_LOCK_CHANGED 20 nil' and seen[2] == 'ITEM_LOCKED 20 nil' and #seen == 2"));
+    ui.run("seen = {} ClearCursor()");
+    CHECK(ui.is("seen[1] == 'ITEM_LOCK_CHANGED 20 nil' and seen[2] == 'ITEM_UNLOCKED 20 nil' and #seen == 2"));
+}
+
 // The way out of the bank locks as the way in - a right-click from a bank
 // slot sends CMSG_AUTOSTORE_BANK_ITEM, a drag from one a move - and the lock
 // is shown where the item lies, the client's places: the bank's slots and bag
