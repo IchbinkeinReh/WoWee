@@ -101,7 +101,12 @@ Pick pick(const anim::AnimationDataTable& data, const ub::Unit& unit, const Play
         const auto anim = static_cast<int32_t>(*unit.castLoopAnim);
         if (anim == playing.shown && playing.shown == playing.body && ((ask.flags & 0x10) == 0 || (k & 0x40) == 0))
             return Pick{kKeep, false, flags, true};
-        return Pick{*unit.castLoopAnim, true, flags};
+        // Once, not as a loop, wherever it goes: its end asks again, and
+        // while the cast lasts that is the loop again. On the upper body - a
+        // unit turning on the spot as the cast starts, the body shuffling -
+        // a loop there never ended, and the cast's end, which asks only the
+        // body, left the upper body swinging for good.
+        return Pick{*unit.castLoopAnim, false, flags};
     };
     if (unit.vehicleCastOnly && casting) return castLoop().value_or(keep());
     // Going under (stand state 9) or coming up from it, its body free and not

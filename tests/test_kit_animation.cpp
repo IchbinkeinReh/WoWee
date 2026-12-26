@@ -29,13 +29,15 @@ TEST_CASE("a precast kit's start, then its loop with a cast time", "[kit_animati
     CHECK(act.kind == Kind::Start);
     CHECK(act.anim == static_cast<uint32_t>(kSpellPrecast));
     CHECK(act.askFlags == 0x4u);
-    // Without a StartAnimID, the AnimID, looped - only with a cast time,
-    // and not over the cast kit's animation.
+    // Without a StartAnimID, the AnimID - only with a cast time, and not
+    // over the cast kit's animation. Once, not looped: its end asks the base
+    // animation again, the cast loop while the cast lasts (looped on
+    // the upper body of a unit turning as it began, it swung on for good).
     precast.startAnim = -1;
     act = ka::onKitPlayed(data, precast, 0);
     CHECK(act.kind == Kind::Play);
     CHECK(act.anim == static_cast<uint32_t>(kReadySpellDirected));
-    CHECK_FALSE(act.once);
+    CHECK(act.once);
     CHECK(act.clearsStart);
     precast.castKitAnim = kSpellCastDirected;
     CHECK(ka::onKitPlayed(data, precast, kSpellCastDirected).kind == Kind::None);

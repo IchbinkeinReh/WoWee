@@ -46,8 +46,8 @@ struct Action {
     };
     Kind kind = Kind::None;
     uint32_t anim = 0;
-    /// Played once: a StartAnimID, a cast or impact kit's AnimID; a
-    /// PrecastKit's AnimID is the cast's loop.
+    /// Played once: a StartAnimID, a cast or impact kit's AnimID, and a
+    /// PrecastKit's AnimID, the cast's loop, whose end asks again.
     bool once = true;
     /// The flags it is asked with.
     uint32_t askFlags = 0;

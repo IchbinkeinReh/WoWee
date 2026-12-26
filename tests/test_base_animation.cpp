@@ -201,6 +201,9 @@ TEST_CASE("casting: the kit's loop", "[base_animation]") {
     u.castLoopKitFlags = 0x8;
     auto p = pick(u);
     CHECK(p.anim == kReadySpellDirected);
+    // Once, not as a loop: its end asks again (on the upper body of a
+    // unit turning as the cast started, a loop swung on for good).
+    CHECK_FALSE(p.loop);
     // Kit Flags 0x8: not put in it by the tier.
     CHECK(p.flags == 0x4u);
     // Already the body's: left as it is - but asked again from the body's
@@ -225,8 +228,9 @@ TEST_CASE("casting: the kit's loop", "[base_animation]") {
     CHECK(done.anim != static_cast<int32_t>(kReadySpellDirected));
     u.castLoopKitFlags = 0x40;
     CHECK(pick(u, body, {.free = ba::kBodyFree, .flags = 0x10}).anim == kReadySpellDirected);
-    // On the upper body: kept there.
+    // On the upper body: kept there, once again.
     CHECK(pick(u, {static_cast<int32_t>(kReadySpellDirected), 0}).anim == kReadySpellDirected);
+    CHECK_FALSE(pick(u, {static_cast<int32_t>(kReadySpellDirected), 0}).loop);
     // A channel's loop, before a melee target.
     ub::Unit channel;
     channel.channeling = true;

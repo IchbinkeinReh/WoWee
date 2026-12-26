@@ -38,7 +38,12 @@ Action onKitPlayed(const anim::AnimationDataTable& data, const KitPlay& kit, int
     }
     a.kind = Action::Kind::Play;
     a.anim = anim;
-    a.once = !precast;
+    // Once, a PrecastKit's AnimID too, though it is the cast's loop: its end
+    // asks the base animation again, which while the cast lasts is that loop
+    // again. Played as a loop it never ended; on the upper body
+    // - the unit turning on the spot as the cast started - the cast's end,
+    // which asks the body alone, left it swinging for good.
+    a.once = true;
     a.holdsCastLoop = kit.type == kTypeVisual;
     return a;
 }
