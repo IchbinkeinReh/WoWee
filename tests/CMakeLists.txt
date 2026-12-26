@@ -925,9 +925,26 @@ register_test_target(test_warden_check_grader)
 # resolving to no file, bootstrap Lua replacing the binding beneath it. About
 # two minutes for all of them (tools/sweep_guard.py says why it is worth
 # keeping that figure true); the slower reports stay manual.
+#
+# In parts that ctest runs side by side: run whole, the guard was the one test
+# every ctest waited for. Part 0 is the sweeps that write into the tree for a
+# moment (a planted canary, a header changed and put back) and runs first, so
+# no other sweep reads what they wrote; parts 1-4 are the rest, spread by
+# cost. sweep_guard_parts shows the five together are every check of the
+# guard, each once.
 if(Python3_Interpreter_FOUND)
-    add_test(NAME sweep_guard
-             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/sweep_guard.py)
+    set(SWEEP_GUARD_PARTS 4)
+    add_test(NAME sweep_guard_parts
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/sweep_guard.py
+                     --verify-parts ${SWEEP_GUARD_PARTS})
+    foreach(part RANGE 0 ${SWEEP_GUARD_PARTS})
+        add_test(NAME sweep_guard_${part}
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/sweep_guard.py
+                         --part ${part}/${SWEEP_GUARD_PARTS})
+        if(part GREATER 0)
+            set_tests_properties(sweep_guard_${part} PROPERTIES DEPENDS sweep_guard_0)
+        endif()
+    endforeach()
 endif()
 
 # ── slash_command_names ─────────────────────────────────────────

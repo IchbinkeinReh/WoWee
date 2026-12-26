@@ -156,7 +156,7 @@ Python checks registered with ctest (only when Python 3 is found):
 
 | ctest name | Script |
 |---|---|
-| `sweep_guard` | `tools/sweep_guard.py` - the fast interface sweeps (see below) |
+| `sweep_guard_0` to `sweep_guard_4`, `sweep_guard_parts` | `tools/sweep_guard.py` - the fast interface sweeps in five parts, and the check that the parts are the whole (see below) |
 | `unicorn_stub_compiles` | `tools/unicorn_stub_check.py` - the Warden stub path compiles without Unicorn |
 | `upscale_mip_colour` | `tools/upscale_mip_check.py` - the upscaler keeps colour in every mip |
 | `android_data_profiles` | `tools/android/test_data_profiles.py` - the patterns in the Android data profiles still match |
@@ -279,11 +279,13 @@ You can also run a test binary directly for detailed Catch2 output:
 
 ### Interface sweeps (sweep_guard)
 
-`tools/sweep_guard.py` runs the fast sweeps in `tools/` and fails when any count rises above its ceiling. It is registered as the `sweep_guard` ctest, and can be run on its own:
+`tools/sweep_guard.py` runs the fast sweeps in `tools/` and fails when any count rises above its ceiling. ctest runs it in five parts side by side (`sweep_guard_0` to `sweep_guard_4`; part 0 holds the sweeps that write into the tree for a moment and runs before the others), and `sweep_guard_parts` checks that the parts together are every check, each once. It can be run whole on its own:
 
 ```bash
-python3 tools/sweep_guard.py          # report and exit non-zero on a regression
-python3 tools/sweep_guard.py --list   # show the ceilings without running anything
+python3 tools/sweep_guard.py                   # report and exit non-zero on a regression
+python3 tools/sweep_guard.py --list            # show the ceilings without running anything
+python3 tools/sweep_guard.py --part 2/4        # one part, as ctest runs it
+python3 tools/sweep_guard.py --verify-parts 4  # which part has how many checks
 ```
 
 Several sweeps read inputs the repository does not carry: the extracted interface at `Data/interface`, CSV DBCs at `Data/db`, a server source tree named by `WOWEE_SERVER_SRC`, or `build/bin/framexml_run`. A sweep whose input is missing is reported as skipped rather than passed, so a green run on a checkout without them covers less than a green run with them.

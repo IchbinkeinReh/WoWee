@@ -9,6 +9,8 @@ the binding underneath it. Left to a person remembering, they come back.
 
     tools/sweep_guard.py          # report and exit non-zero on a regression
     tools/sweep_guard.py --list   # show the ceilings without running anything
+    tools/sweep_guard.py --part 2/4        # one of the parts ctest runs side by side
+    tools/sweep_guard.py --verify-parts 4  # every check in exactly one part
 
 Each entry pins a ceiling rather than an exact figure, so a fix that lowers a
 count passes and is meant to be followed by lowering the ceiling here - a
@@ -2065,6 +2067,87 @@ def missing_input(tool):
 #: is a stronger statement than any count.
 SELF_CANARYING = {"bounded_log_check.py", "copy_paste_axis_check.py"}
 
+#: Sweeps that write into the tree while they run - a planted source file, a
+#: header or a layout file changed and put back. Run alone they disturb
+#: nothing; run beside another sweep that reads the same tree, they can be
+#: what it reads. They are part 0, which ctest runs before the others.
+TREE_WRITERS = SELF_CANARYING | {"unused_sample_check.py", "dbc_column_agreement_check.py"}
+
+#: The checks that drive framexml_run, below main's tables. One unit: they
+#: share the runner's config root, which is why they run one after another.
+FRAMEXML_RUN = "framexml_run"
+
+#: Rough seconds per sweep (2026-12-26, Windows, under load), to spread the
+#: slow ones over the parts. Only the balance depends on these; which part a
+#: sweep lands in never decides whether it runs. Unlisted: one second.
+COST = {
+    "handler_twin_check.py": 49, "function_similarity_check.py": 40,
+    "silent_refusal_check.py": 33, "persisted_but_unread_check.py": 20,
+    "dead_symbol_check.py": 20, "timed_log_check.py": 16,
+    "read_never_written_check.py": 16, "unused_member_check.py": 15,
+    "duplicate_table_check.py": 14, "settings_persist_check.py": 12,
+    "duplicate_block_check.py": 8, "pipeline_recreate_check.py": 8,
+    "repeated_literal_check.py": 7, "lazy_load_latch_check.py": 7,
+    "format_knowledge_check.py": 7, "tool_duplication_check.py": 6,
+    "parsed_never_read_check.py": 6, FRAMEXML_RUN: 10,
+}
+
+
+def units():
+    """Every sweep this guard runs, each once, and the framexml_run checks."""
+    seen = []
+    for tool, *_ in CHECKS + SENTENCES:
+        if tool not in seen:
+            seen.append(tool)
+    return seen + [FRAMEXML_RUN]
+
+
+def parts(n):
+    """Each unit's part out of 0..n: 0 the tree writers, the rest spread by cost.
+
+    Deterministic - sorted by cost, then name, each to the lightest part so far -
+    so the same tree splits the same way on every machine.
+    """
+    assigned = {u: 0 for u in units() if u in TREE_WRITERS}
+    load = [0] * (n + 1)
+    rest = sorted((u for u in units() if u not in TREE_WRITERS),
+                  key=lambda u: (-COST.get(u, 1), u))
+    for u in rest:
+        k = min(range(1, n + 1), key=lambda i: (load[i], i))
+        assigned[u] = k
+        load[k] += COST.get(u, 1)
+    return assigned
+
+
+def verify_parts(n):
+    """Every row of both tables and the framexml_run checks in exactly one part.
+
+    Counted per row, not per sweep: a tool with three rows is three checks, and
+    a part that ran the tool but skipped a row would be a check lost.
+    """
+    assigned = parts(n)
+    rows = ([("check", tool, what) for tool, _, _, what in CHECKS] +
+            [("sentence", tool, what) for tool, _, what in SENTENCES] +
+            [("run", FRAMEXML_RUN, "framexml_run checks")])
+    per_part = [[] for _ in range(n + 1)]
+    for row in rows:
+        homes = [k for k in range(n + 1) if assigned.get(row[1]) == k]
+        if len(homes) != 1:
+            print(f"  NOT IN EXACTLY ONE PART: {row}")
+            return 1
+        per_part[homes[0]].append(row)
+    together = sorted(r for part in per_part for r in part)
+    if together != sorted(rows) or len(set(units())) != len(assigned):
+        print("  the parts together are not the whole")
+        return 1
+    for k, part in enumerate(per_part):
+        tools = sorted({r[1] for r in part})
+        print(f"  part {k}/{n}: {len(tools):>3} sweeps, {len(part):>3} checks, "
+              f"~{sum(COST.get(t, 1) for t in tools)} s")
+    print(f"  together: {len(set(assigned))} sweeps, {len(together)} checks - "
+          f"the whole guard ({len(rows)} checks), each once")
+    return 0
+
 
 #: What each tool printed to stdout, kept apart from stderr for the population
 #: rule below: a traceback carries line numbers, and counting those would let a
@@ -2076,6 +2159,7 @@ SELF_CANARYING = {"bounded_log_check.py", "copy_paste_axis_check.py"}
 # scripts in TOOLS. Setting it here gives this guard's own runs one root; a
 # script that wants its own overrides it in the environment it passes on. The
 # alternative is a check whose result depends on which other check ran first.
+_OWN_CONFIG_ROOT = "WOWEE_CONFIG_ROOT" not in os.environ
 os.environ.setdefault("WOWEE_CONFIG_ROOT", str(ROOT / "logs/sweep_guard_config"))
 
 STDOUT = {}
@@ -2794,7 +2878,26 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--list", action="store_true",
                     help="print the ceilings and exit")
+    ap.add_argument("--part", metavar="K/N",
+                    help="run only part K of 0..N (0: the sweeps that write "
+                         "into the tree); ctest runs the parts side by side")
+    ap.add_argument("--verify-parts", type=int, metavar="N",
+                    help="show that the parts of N together are the whole guard")
     args = ap.parse_args()
+
+    if args.verify_parts:
+        return verify_parts(args.verify_parts)
+    mine = set(units())
+    if args.part:
+        k, n = (int(x) for x in args.part.split("/"))
+        if not 0 <= k <= n:
+            ap.error("--part K/N wants 0 <= K <= N")
+        mine = {u for u, home in parts(n).items() if home == k}
+        print(f"part {k}/{n}: {len(mine)} of {len(units())} sweeps\n")
+        # Each part its own runner config: one root for the runs of one part,
+        # which run one after another, as the whole guard's did.
+        if _OWN_CONFIG_ROOT:
+            os.environ["WOWEE_CONFIG_ROOT"] = str(ROOT / f"logs/sweep_guard_config_part{k}")
 
     if args.list:
         for tool, _, ceiling, what in CHECKS:
@@ -2806,9 +2909,11 @@ def main():
     # One run per tool, shared by its checks.
     outputs = {}
     for tool, *_ in CHECKS:
-        outputs.setdefault(tool, None)
+        if tool in mine:
+            outputs.setdefault(tool, None)
     for tool, *_ in SENTENCES:
-        outputs.setdefault(tool, None)
+        if tool in mine:
+            outputs.setdefault(tool, None)
     skipped = {}
     for tool in outputs:
         absent = missing_input(tool)
@@ -2819,6 +2924,8 @@ def main():
 
     failures = []
     for tool, pattern, ceiling, what in CHECKS:
+        if tool not in mine:
+            continue
         if tool in skipped:
             print(f"  skip    -       {what} (no {skipped[tool]})")
             continue
@@ -2835,6 +2942,8 @@ def main():
             failures.append(f"{tool}: {found} {what}, ceiling is {ceiling}")
 
     for tool, sentence, what in SENTENCES:
+        if tool not in mine:
+            continue
         if tool in skipped:
             print(f"  skip    -       {what} (no {skipped[tool]})")
             continue
@@ -2868,7 +2977,8 @@ def main():
         failures.append(f"{tool}: reports no population, so a matcher that has "
                         f"gone blind reads exactly like a clean tree")
 
-    for ok, what in (check_without_the_standin(), check_rebuild_idiom(),
+    for ok, what in () if FRAMEXML_RUN not in mine else (
+                     check_without_the_standin(), check_rebuild_idiom(),
                      check_paragraph_wrapping(), check_binding_dispatch(),
                      check_npc_dialogs_fill(), check_bags_tile(),
                      check_nothing_unsized(),

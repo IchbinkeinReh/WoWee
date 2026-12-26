@@ -103,14 +103,40 @@ def _lines(where: str) -> list:
     return _LINES[where]
 
 
+# The lines under a directory holding "name(", for every name in methods,
+# found in one pass.
+#
+# count() used to walk every line once for each name - some fifteen hundred
+# names, three directories, and the whole of sweep_guard's time spent here
+# (235 s of it on 2026-12-26). "name(" stands in a line exactly where a run of
+# identifier characters right before a "(" ends in name, so each such run is
+# looked up by its suffixes instead; the lines found, and so the counts, are
+# the same ones the substring test found.
+_CALLS = {}
+_RUN = re.compile(r"([A-Za-z0-9_]+)\(")
+
+
+def _calls(where: str) -> dict:
+    if where not in _CALLS:
+        found = {}
+        for line in _lines(where):
+            seen = set()
+            for m in _RUN.finditer(line):
+                run = m.group(1)
+                for i in range(len(run)):
+                    name = run[i:]
+                    if name in methods and name not in seen:
+                        seen.add(name)
+                        found.setdefault(name, []).append(line)
+        _CALLS[where] = found
+    return _CALLS[where]
+
+
 def count(name: str, where: str) -> int:
     """Callers of name under a directory, excluding its own declaration."""
-    needle = f"{name}("
     definition = re.compile(rf"::\s*{re.escape(name)}\s*\(")
     n = 0
-    for line in _lines(where):
-        if needle not in line:
-            continue
+    for line in _calls(where).get(name, ()):
         # A definition is not a call.
         if definition.search(line):
             continue
