@@ -3106,25 +3106,28 @@ void CharacterRenderer::endUpperBodyOneShot(CharacterInstance& instance) {
     // it is one of the upper body's, may differ from what the body plays, and
     // is not that; else the bone set follows the body again. A state kit
     // animating the unit takes the upper body.
+    std::optional<uint32_t> kit;
     if (instance.unit.kitAnim) {
-        const uint32_t kit = instance.unit.kitAnimTiered
-                                 ? tierAnimationFor(model, *instance.unit.kitAnim, instance.animationTier)
-                                 : *instance.unit.kitAnim;
-        startKeyBoneAnimation(instance, bone, kit, false, std::nullopt, 0.0f, true);
-        return;
+        kit = instance.unit.kitAnimTiered ? tierAnimationFor(model, *instance.unit.kitAnim, instance.animationTier)
+                                          : *instance.unit.kitAnim;
     }
-    const base_animation::Pick p =
-        pickBaseAnimation(instance, base_animation::Ask{.queuedAttack = instance.queuedAttack});
-    const uint32_t shown = p.anim == base_animation::kKeep || (p.flags & 0x6) != 0
-                               ? p.anim
-                               : tierAnimationFor(model, p.anim, instance.animationTier);
+    uint32_t shown = 0;
+    bool pickLoop = true;
+    if (!kit) {
+        const base_animation::Pick p =
+            pickBaseAnimation(instance, base_animation::Ask{.queuedAttack = instance.queuedAttack});
+        shown = p.anim == base_animation::kKeep || (p.flags & 0x6) != 0
+                    ? p.anim
+                    : tierAnimationFor(model, p.anim, instance.animationTier);
+        pickLoop = p.loop;
+    }
     const int32_t body = instance.currentSequenceIndex >= 0 ? static_cast<int32_t>(instance.currentAnimationId) : -1;
-    if (!upper_body::isUpperBody(data.behavior(shown)) || !upper_body::splits(data, instance.unit, shown, body) ||
-        static_cast<int32_t>(shown) == body) {
+    const upper_body::UpperEnd next = upper_body::upperBodyEnded(data, instance.unit, kit, shown, pickLoop, body);
+    if (next.release) {
         returnKeyBone(instance, bone);
         return;
     }
-    startKeyBoneAnimation(instance, bone, shown, !p.loop, std::nullopt, 0.0f, true);
+    startKeyBoneAnimation(instance, bone, next.anim, next.once, std::nullopt, 0.0f, true);
 }
 
 std::vector<uint32_t> CharacterRenderer::mirroringPassengers(uint32_t instanceId) const {

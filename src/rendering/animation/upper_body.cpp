@@ -92,17 +92,22 @@ bool splits(const anim::AnimationDataTable& data, const Unit& unit, uint32_t ask
 }
 
 void applyKitAnimation(const Slots& now, Decision& d, uint32_t kit) {
-    const auto take = [kit](Slot& slot, Action& action, bool& blend, const Slot& playing) {
+    // The body loops it; the upper body plays it once, so that its end asks
+    // again - while the kit is on that is the kit again, after it what the
+    // unit is in. Looped there it never ended, and the kit's end, which asks
+    // the body alone, left the upper body in it for good (a channel begun
+    // turning on the spot).
+    const auto take = [kit](Slot& slot, Action& action, bool& blend, const Slot& playing, bool loop) {
         const bool same = playing.anim == static_cast<int32_t>(kit);
-        slot = Slot{static_cast<int32_t>(kit), same ? playing.timeMs : 0.0f, true};
+        slot = Slot{static_cast<int32_t>(kit), same ? playing.timeMs : 0.0f, loop};
         blend = false;
         action = same ? Action::Keep : Action::Play;
     };
-    take(d.body, d.bodyAction, d.bodyBlend, now.body);
+    take(d.body, d.bodyAction, d.bodyBlend, now.body, true);
     d.bodyFromUpper = false;
     d.toMount = false;
     if (now.upper.anim >= 0) {
-        take(d.upper, d.upperAction, d.upperBlend, now.upper);
+        take(d.upper, d.upperAction, d.upperBlend, now.upper, false);
         d.upperFromBody = false;
     }
 }
@@ -111,10 +116,21 @@ void applyRiderKitAnimation(const anim::AnimationDataTable& data, const Slots& n
     const uint32_t b = data.behavior(kit);
     if (isMountAnimation(b) || !isUpperBody(b)) return;
     const bool same = now.upper.anim == static_cast<int32_t>(kit);
-    d.upper = Slot{static_cast<int32_t>(kit), same ? now.upper.timeMs : 0.0f, true};
+    // Once, as any kit's on the upper body: its end asks again.
+    d.upper = Slot{static_cast<int32_t>(kit), same ? now.upper.timeMs : 0.0f, false};
     d.upperBlend = false;
     d.upperAction = same ? Action::Keep : Action::Play;
     d.upperFromBody = false;
+}
+
+UpperEnd upperBodyEnded(const anim::AnimationDataTable& data, const Unit& unit, std::optional<uint32_t> kitShown,
+                        uint32_t shown, bool pickLoop, int32_t body) {
+    // A kit's once, so that its end asks again: after the kit, what the unit
+    // is in.
+    if (kitShown) return UpperEnd{false, *kitShown, true};
+    if (!isUpperBody(data.behavior(shown)) || !splits(data, unit, shown, body) || static_cast<int32_t>(shown) == body)
+        return UpperEnd{};
+    return UpperEnd{false, shown, !pickLoop};
 }
 
 bool hoverReplaces(uint32_t modelPlays) { return modelPlays == 0 || modelPlays == 8 || modelPlays == 25; }

@@ -2097,6 +2097,14 @@ wowee_add_test(test_animation_data
 wowee_add_test(test_upper_body
     SOURCES test_upper_body.cpp ${CMAKE_SOURCE_DIR}/src/rendering/animation/upper_body.cpp)
 
+# ── test_cast_upper_body ─────────────────────────────────────
+# Whatever a cast, a channel or a kit puts on a unit goes with it: every kind
+# of start, on the body and the upper body, ended, stopped, interrupted.
+wowee_add_test(test_cast_upper_body
+    SOURCES test_cast_upper_body.cpp ${CMAKE_SOURCE_DIR}/src/rendering/animation/upper_body.cpp
+            ${CMAKE_SOURCE_DIR}/src/rendering/animation/base_animation.cpp
+            ${CMAKE_SOURCE_DIR}/src/rendering/animation/kit_animation.cpp)
+
 # ── test_kit_animation ───────────────────────────────────────
 # What a spell visual kit played on a unit does to its animation.
 wowee_add_test(test_kit_animation

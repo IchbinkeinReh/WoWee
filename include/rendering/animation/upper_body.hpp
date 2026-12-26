@@ -270,8 +270,22 @@ void applyHover(const Unit& unit, const Slots& now, Decision& d, const ModelPlay
 
 /// The body and, where it has one of its own, the upper body play the kit's
 /// animation `kit` (as the unit is put in it), unblended - what already plays
-/// it goes on.
+/// it goes on. The body loops it, the upper body plays it once: its end asks
+/// again, and the kit's own end asks the body alone.
 void applyKitAnimation(const Slots& now, Decision& d, uint32_t kit);
+/// What an upper body's one-shot ending goes on to: a state kit animating the
+/// unit takes it again (`kitShown`, as the unit is put in it), once; else the
+/// base animation as the unit is put in it (`shown`, its pick looped or not)
+/// where it is one of the upper body's, may differ from what the body plays
+/// and is not that; else the upper body follows the body again.
+struct UpperEnd {
+    bool release = true;
+    uint32_t anim = 0;
+    bool once = true;
+};
+[[nodiscard]] UpperEnd upperBodyEnded(const anim::AnimationDataTable& data, const Unit& unit,
+                                      std::optional<uint32_t> kitShown, uint32_t shown, bool pickLoop, int32_t body);
+
 /// The same for a rider (+0x98c): the kit's animation goes to its upper body
 /// where it is one of the upper body's and not one its mount plays; the body is
 /// left in the rider's pose.
