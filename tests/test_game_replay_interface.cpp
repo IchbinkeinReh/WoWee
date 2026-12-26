@@ -7862,6 +7862,29 @@ TEST_CASE("UnitIsAFK answers the player's own away mark", "[replay][interface]")
     s.handler().afkStatusRef() = false;
 }
 
+// Entering the world takes away and busy anew from the player's own
+// flags - an away mark kept from before a logout is gone when the
+// new create block has no PLAYER_FLAGS at all (a zero field is left out), and
+// one the realm still has is kept.
+TEST_CASE("away and busy are taken from the player's own flags on entering the world",
+          "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.handler().afkStatusRef() = true;
+    s.handler().dndStatusRef() = true;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    CHECK_FALSE(s.handler().isAfk());
+    CHECK_FALSE(s.handler().isDnd());
+    CHECK(ui.is("UnitIsAFK('player') == nil and UnitIsDND('player') == nil"));
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::PLAYER_FLAGS, 0x2}});
+    CHECK(s.handler().isAfk());
+    CHECK_FALSE(s.handler().isDnd());
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::PLAYER_FLAGS, 0x4}});
+    CHECK_FALSE(s.handler().isAfk());
+    CHECK(s.handler().isDnd());
+}
+
 // SpellStopCasting: a charmed player stops nothing and answers nil (the first
 // test, UNIT_FIELD_CHARMEDBY); free again, the cast is stopped.
 TEST_CASE("SpellStopCasting stops nothing while charmed", "[replay][interface]") {

@@ -1865,9 +1865,13 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
             // isCreate rather than from this cache is also what stops a
             // reconnect from comparing against the previous session's flags.
             const uint32_t prev = isCreate ? 0u : last.value;
-            // Away and busy are the server's as they change (and the field's own bit 4).
+            // Away and busy are the server's as they change (and the field's own bit 4),
+            // and taken anew from the player's own flags on entering the world.
+            // Left as they were, an away set before a logout was still set after
+            // the next login, and the first step's clearing line turned the
+            // realm's away on where it was off.
             constexpr uint32_t PLAYER_FLAGS_AWAY_BITS = 0x0000800e;
-            if (!isCreate && last.known && ((prev ^ val) & PLAYER_FLAGS_AWAY_BITS) != 0) {
+            if (isCreate || (last.known && ((prev ^ val) & PLAYER_FLAGS_AWAY_BITS) != 0)) {
                 owner_.afkStatusRef() = (val & 0x2u) != 0;
                 owner_.dndStatusRef() = (val & 0x4u) != 0;
             }
@@ -2866,6 +2870,11 @@ void EntityController::onCreatePlayer(const UpdateBlock& block, std::shared_ptr<
                      " fields (max index=", maxField, ")");
         }
 
+        // Away and busy from this player's own flags alone, on entering the
+        // world: off unless PLAYER_FLAGS below says otherwise - a create block
+        // leaves a zero field out, so clearing them is not the field's to do.
+        owner_.afkStatusRef() = false;
+        owner_.dndStatusRef() = false;
         PlayerFieldIndices pfi = PlayerFieldIndices::resolve();
         bool slotsChanged = applyPlayerStatFields(block.fields, pfi, true);
         if (slotsChanged) owner_.rebuildOnlineInventory();
