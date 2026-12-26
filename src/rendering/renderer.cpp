@@ -1,3 +1,4 @@
+#include "rendering/build_step_timer.hpp"
 #include "rendering/swim_pitch.hpp"
 #include "core/platform.hpp"
 #include "rendering/renderer.hpp"
@@ -1605,8 +1606,12 @@ void Renderer::applyMsaaChange() {
     VkSampleCountFlagBits current = vkCtx->getMsaaSamples();
     if (samples == current) return;
 
+    // Where the freeze goes, step by step (build_step_timer.hpp).
+    BuildStepTimer timer("MSAA change to " + std::to_string(static_cast<int>(samples)) + "x");
+
     // Single GPU wait - all subsequent operations are CPU-side object creation
     ::wowee::rendering::deviceWaitIdle(vkCtx->getDevice());
+    timer.step("idle");
 
     // Set new MSAA and recreate swapchain (render pass, depth, MSAA image, framebuffers)
     vkCtx->setMsaaSamples(samples);
@@ -1615,10 +1620,13 @@ void Renderer::applyMsaaChange() {
         vkCtx->setMsaaSamples(VK_SAMPLE_COUNT_1_BIT);
         (void)vkCtx->recreateSwapchain(window->getDrawableWidth(), window->getDrawableHeight());
     }
+    timer.step("swapchain");
 
     // Recreate all sub-renderer pipelines (they embed sample count from render pass)
     if (terrainRenderer) terrainRenderer->recreatePipelines();
+    timer.step("terrainRenderer");
     if (grassRenderer_) grassRenderer_->recreatePipelines();
+    timer.step("grassRenderer");
     if (waterRenderer) {
         waterRenderer->recreatePipelines();
         // Under MSAA the water draws single-sampled in its own pass, after the
@@ -1628,25 +1636,42 @@ void Renderer::applyMsaaChange() {
         waterRenderer->destroyWater1xResources();
         setupWater1xPass();
     }
+    timer.step("water");
     if (wmoRenderer) wmoRenderer->recreatePipelines();
+    timer.step("wmoRenderer");
     if (m2Renderer) m2Renderer->recreatePipelines();
+    timer.step("m2Renderer");
     if (skyboxModelRenderer_) skyboxModelRenderer_->recreatePipelines();
+    timer.step("skyboxModelRenderer");
     if (starsModelRenderer_) starsModelRenderer_->recreatePipelines();
+    timer.step("starsModelRenderer");
     if (characterRenderer) characterRenderer->recreatePipelines();
+    timer.step("characterRenderer");
     if (footprintRenderer) footprintRenderer->recreatePipelines();
+    timer.step("footprintRenderer");
     if (blobShadowRenderer) blobShadowRenderer->recreatePipelines();
+    timer.step("blobShadowRenderer");
     if (weather) weather->recreatePipelines();
+    timer.step("weather");
     if (waterMotes_) waterMotes_->recreatePipelines();
+    timer.step("waterMotes");
     if (lightning) lightning->recreatePipelines();
+    timer.step("lightning");
     if (swimEffects) {
         syncSwimEffectsTargetPass();
         swimEffects->recreatePipelines();
     }
+    timer.step("swimEffects");
     if (mountDust) mountDust->recreatePipelines();
+    timer.step("mountDust");
     if (fishingLines_) fishingLines_->recreatePipelines();
+    timer.step("fishingLines");
     if (aimArc_) aimArc_->recreatePipelines();
+    timer.step("aimArc");
     if (worldText_) worldText_->recreatePipelines();
+    timer.step("worldText");
     if (horizon_) horizon_->recreatePipelines();
+    timer.step("horizon");
 
     // Sky system sub-renderers
     if (skySystem) {
@@ -1656,12 +1681,14 @@ void Renderer::applyMsaaChange() {
         if (auto* cl = skySystem->getClouds()) cl->recreatePipelines();
         if (auto* lf = skySystem->getLensFlare()) lf->recreatePipelines();
     }
+    timer.step("sky");
 
     if (minimap) {
         // After syncSwimEffectsTargetPass above, which is what decides the pass
         // this is built against.
         minimap->recreatePipelines();
     }
+    timer.step("minimap");
 
     // Resize HiZ pyramid (depth format/MSAA may have changed)
     if (hizSystem_) {
@@ -1677,10 +1704,13 @@ void Renderer::applyMsaaChange() {
     // (per-sample shading, the G-buffer format's sample counts): the mode
     // asked for, held off or given back.
     setRtLightingMode(rtRequestedMode_);
+    timer.step("hiz+rt");
 
     // Selection circle + overlay + upscaling use lazy init, just destroy them
     if (overlaySystem_) overlaySystem_->recreatePipelines();
+    timer.step("overlaySystem");
     if (postProcessPipeline_) postProcessPipeline_->destroyAllResources(); // Will be lazily recreated in beginFrame()
+    timer.step("overlay+post");
     // Everything sized from the swapchain was rebuilt above, against the
     // swapchain this change just made.
     swapchainResourcesGeneration_ = vkCtx->swapchainGeneration();

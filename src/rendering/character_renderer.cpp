@@ -15,6 +15,7 @@
  * the client WoW Model Viewer (charcontrol.h, REGION_FAC=2).
  */
 #include <atomic>
+#include "rendering/build_step_timer.hpp"
 #include "rendering/depth_convention.hpp"
 #include "core/frame_profiler.hpp"
 #include "rendering/character_renderer.hpp"
@@ -401,6 +402,9 @@ void CharacterRenderer::buildMainPassPipelines(VkDevice device, VkRenderPass mai
                                                VkSampleCountFlagBits samples,
                                                wowee::rendering::VkShaderModule& charVert,
                                                wowee::rendering::VkShaderModule& charFrag) {
+    BuildStepTimer timer(std::string(renderPassOverride_ ? "Character view" : "Character") +
+                         " pipelines at " + std::to_string(static_cast<int>(samples)) + "x");
+
     // --- Vertex input ---
     // CharVertexGPU: vec3 pos(12) + uint8[4] boneWeights(4) + uint8[4] boneIndices(4) +
     //               vec3 normal(12) + vec2 texCoords(8) + vec4 tangent(16) + vec2 texCoords2(8) = 64 bytes
@@ -488,6 +492,8 @@ void CharacterRenderer::buildMainPassPipelines(VkDevice device, VkRenderPass mai
     modPipeline_ = buildCharPipeline(colourBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO), false);
     mod2xPipeline_ = buildCharPipeline(colourBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_SRC_COLOR), false);
 
+    timer.step("bases");
+
     // The per-batch state the 3.3.5a client sets from an M2 material's flags:
     // back faces culled unless 0x4 (two-sided), depth test off with 0x8, depth
     // write off with 0x10 - for every blend mode alike. One variant per
@@ -527,6 +533,8 @@ void CharacterRenderer::buildMainPassPipelines(VkDevice device, VkRenderPass mai
         pipelineVariants_[spec.base] = variants;
     }
 
+    timer.step("variants");
+
     // What the opaque phase draws with - opaque, alpha test, and the alpha
     // blend a batch whose own alpha track is below one takes - once more with
     // all their variants, for the ray traced lighting's G-buffer pass
@@ -545,6 +553,7 @@ void CharacterRenderer::buildMainPassPipelines(VkDevice device, VkRenderPass mai
             gbufferVariants_[spec.base] = variants;
         }
     }
+    timer.step("gbuffer");
 }
 
 void CharacterRenderer::destroyPipelineVariants() {

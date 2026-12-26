@@ -1,4 +1,5 @@
 #include <atomic>
+#include "rendering/build_step_timer.hpp"
 #include "rendering/depth_convention.hpp"
 #include "rendering/placement_transform.hpp"
 #include "rendering/m2_renderer.hpp"
@@ -164,6 +165,9 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
     const VkSampleCountFlagBits passSamples =
         renderPassOverride_ ? samplesOverride_ : vkCtx_->getMsaaSamples();
 
+    BuildStepTimer timer(std::string(skyMode_ ? "M2 sky" : renderPassOverride_ ? "M2 view" : "M2") +
+                         " pipelines at " + std::to_string(static_cast<int>(passSamples)) + "x");
+
     // --- Build M2 model pipelines ---
     // Vertex input: 18 floats = 72 bytes stride
     // loc 0: vec3 pos (0), loc 1: vec3 normal (12), loc 2: vec2 uv0 (24),
@@ -279,6 +283,8 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
     mod2xPipeline_ = buildM2Pipeline(colourBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_SRC_COLOR), false,
                                      VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_);
 
+    timer.step("bases");
+
     // The per-batch state the 3.3.5a client sets from an M2 material's flags:
     // back faces culled unless 0x4 (two-sided), depth test off with 0x8, depth
     // write off with 0x10 - for every blend mode alike. Each base above gets
@@ -316,6 +322,8 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
         pipelineVariants_[spec.base] = variants;
     }
 
+    timer.step("variants");
+
     // The opaque half's three - opaque, cutout, ground clutter's - once more,
     // with all their variants, for the ray traced lighting's G-buffer pass
     // (gbufferVariant). The sky's models never draw there, nor does a
@@ -339,6 +347,8 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
             gbufferVariants_[spec.base] = variants;
         }
     }
+
+    timer.step("gbuffer");
 
     // --- Build particle pipelines ---
     if (particleVert.isValid() && particleFrag.isValid()) {
@@ -385,6 +395,8 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
         particleMod2xPipeline_ = buildParticlePipeline(
             customBlend(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_SRC_COLOR));
     }
+
+    timer.step("particles");
 
     // --- Build ribbon pipelines ---
     // Vertex format: pos(3) + color(3) + alpha(1) + uv(2) = 9 floats = 36 bytes
@@ -463,6 +475,8 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
         }
         ribVert.destroy(); ribFrag.destroy();
     }
+
+    timer.step("ribbons");
 
     // Clean up shader modules
     m2Vert.destroy(); m2Frag.destroy();
