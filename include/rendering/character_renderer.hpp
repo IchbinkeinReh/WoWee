@@ -171,6 +171,11 @@ public:
     /// where that leaves what plays. For an instance given its unit
     /// (setUnitAnimationState).
     void playBaseAnimation(uint32_t instanceId);
+    /// A cast's or a channel's end: the unit is out of it first, and the base
+    /// animation asked after, so that a cast loop started as a loop is let go
+    /// of. Asked with the state of the frame before, the cast still on, it was
+    /// kept: a finished craft went on with its loop for good.
+    void castEnded(uint32_t instanceId, bool channel);
     /// The unit's stand state changed: from under, Birth or Emerge; going
     /// under, Submerge; else the base animation, which sits it down, lies it
     /// down or gets it up from the state it was in.

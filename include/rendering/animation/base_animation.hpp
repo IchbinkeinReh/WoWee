@@ -60,7 +60,10 @@ struct Pick {
     /// kKeep for the cast loop that already plays: it goes on from its start
     /// where it has ended, not held on its last frame - a channel's ChannelKit
     /// loop over the CastKit's one play of the same animation (Hellfire's
-    /// ChannelCastOmni, T671).
+    /// ChannelCastOmni). Once again, not looped (`loop` false): the base
+    /// animation is asked again at each end, so the cast's end is met there.
+    /// Played as a loop it never ended, and a cast that finished left it going
+    /// for good (a mining swing).
     bool repeats = false;
 };
 

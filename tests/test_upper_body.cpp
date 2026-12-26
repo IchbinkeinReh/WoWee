@@ -505,3 +505,30 @@ TEST_CASE("SMSG_EMOTE's animation on the player", "[upper_body]") {
     CHECK_FALSE(ub::serverEmotePlays(channeling, 192, 0));
     CHECK_FALSE(ub::serverEmotePlays(u, 0x1fa, 0));
 }
+
+TEST_CASE("a cast's end takes the unit out of it before the base animation is asked", "[upper_body]") {
+    // The client clears the unit's casting state, then asks. Asked
+    // with the cast still on, the kit's loop was kept and a finished craft
+    // (UseStandingLoop 123) or mining swing (EmoteWork 62) went on for good.
+    ub::Unit u;
+    u.castTimed = true;
+    u.castLoopAnim = 123u;
+    ub::endCast(u, false);
+    CHECK_FALSE(u.castTimed);
+    CHECK_FALSE(u.castLoopAnim.has_value());
+    // A channel's end the same.
+    ub::Unit c;
+    c.channeling = true;
+    c.castLoopAnim = 124u;
+    ub::endCast(c, true);
+    CHECK_FALSE(c.channeling);
+    CHECK_FALSE(c.castLoopAnim.has_value());
+    // A cast ending under a channel still going: the channel's loop stays.
+    ub::Unit both;
+    both.castTimed = true;
+    both.channeling = true;
+    both.castLoopAnim = 124u;
+    ub::endCast(both, false);
+    CHECK(both.channeling);
+    CHECK(both.castLoopAnim == 124u);
+}

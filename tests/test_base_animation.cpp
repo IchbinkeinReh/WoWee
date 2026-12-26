@@ -212,6 +212,17 @@ TEST_CASE("casting: the kit's loop", "[base_animation]") {
     // frame (Hellfire's channel after its CastKit's one play, T671).
     CHECK(pick(u, body, {.free = ba::kBodyFree, .flags = 0x10}).repeats);
     CHECK_FALSE(pick(ub::Unit{}, body).repeats);
+    // Once from its start, not as a loop: a loop never ends, the base
+    // animation is not asked again, and the cast's end was missed - a mining
+    // swing went on for good after the cast had finished.
+    CHECK_FALSE(pick(u, body, {.free = ba::kBodyFree, .flags = 0x10}).loop);
+    // Its end asked with the cast over: the kept loop is let go of.
+    ub::Unit after = u;
+    after.castTimed = false;
+    after.channeling = false;
+    const auto done = pick(after, body, {.free = ba::kBodyFree, .flags = 0x10});
+    CHECK_FALSE(done.repeats);
+    CHECK(done.anim != static_cast<int32_t>(kReadySpellDirected));
     u.castLoopKitFlags = 0x40;
     CHECK(pick(u, body, {.free = ba::kBodyFree, .flags = 0x10}).anim == kReadySpellDirected);
     // On the upper body: kept there.

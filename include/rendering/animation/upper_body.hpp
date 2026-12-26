@@ -205,6 +205,16 @@ struct Decision {
 // The animation lists the client test, by BehaviorID except the first, which
 // takes the id as asked.
 
+/// A cast's or a channel's end as the client has it: the unit is taken out
+/// of its cast first, then the base animation is asked, so the cast loop is
+/// not what is kept. A channel's end the same. With neither going on, no
+/// loop is held.
+constexpr void endCast(Unit& u, bool channel) {
+    if (channel) u.channeling = false;
+    else u.castTimed = false;
+    if (!u.castTimed && !u.channeling) u.castLoopAnim.reset();
+}
+
 /// Moving - walking, running, strafing, jumping, swimming, flying, sprinting,
 /// the stealth walk and run.
 [[nodiscard]] bool isMovement(uint32_t anim);

@@ -380,7 +380,7 @@ void AnimationCallbackHandler::setupCallbacks() {
         }
         const uint32_t spell = castSpells_.count(guid) ? castSpells_[guid] : 0u;
         castSpells_.erase(guid);
-        if (isChannel || (svs && svs->castAnimations(spell).animates())) cr->playBaseAnimation(instanceId);
+        if (isChannel || (svs && svs->castAnimations(spell).animates())) cr->castEnded(instanceId, isChannel);
     });
 
     // The player's stand state as the server has it (SMSG_STANDSTATE_UPDATE):

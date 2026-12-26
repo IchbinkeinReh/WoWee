@@ -3027,6 +3027,13 @@ void CharacterRenderer::playBaseAnimation(uint32_t instanceId) {
     if (m.anim != base_animation::kKeep) playOnMount(it->second, m.anim, m.loop);
 }
 
+void CharacterRenderer::castEnded(uint32_t instanceId, bool channel) {
+    auto it = instances.find(instanceId);
+    if (it == instances.end() || !it->second.unitAnimation) return;
+    upper_body::endCast(it->second.unit, channel);
+    playBaseAnimation(instanceId);
+}
+
 void CharacterRenderer::standStateChanged(uint32_t instanceId, uint8_t standState) {
     auto it = instances.find(instanceId);
     if (it == instances.end() || !it->second.unitAnimation) return;
@@ -3520,8 +3527,9 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
                                                                                   .queuedAttack = inst.queuedAttack});
                             if (!own) inst.standStateSeen = inst.unit.standState;
                             if (p.anim == base_animation::kKeep && p.repeats) {
-                                // The cast loop it is: on from its start.
-                                playUnitAnimation(pair.first, inst.currentAnimationId, true, 0,
+                                // The cast loop it is: on from its start,
+                                // once, so that its end asks again.
+                                playUnitAnimation(pair.first, inst.currentAnimationId, p.loop, 0,
                                                   upper_body::Pass::BodyEnded);
                             } else if (p.anim == base_animation::kKeep) {
                                 inst.animationTime = static_cast<float>(seq.duration);
