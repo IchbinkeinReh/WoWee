@@ -82,8 +82,8 @@ inline bool questHasNoObjectives(const QuestHandler::QuestLogEntry& q) {
 /// worked out from what the player has rather than read from the slot's
 /// complete bit. No for a failed one (the slot's failed bit, the row's own
 /// mark) or one whose record has not come. An exploration or event quest
-/// (flags 0x2 / 0x4) is met by the slot's bit alone - there is nothing to
-/// count. Otherwise: the first reputation objective at least its value, the
+/// (flags 0x2 / 0x4) needs the slot's complete bit as well as everything
+/// below. Every quest: the first reputation objective at least its value, the
 /// second at most its own, the money asked for held, every kill and object
 /// slot's count at its required number, every required item in the bags
 /// (the backpack and the worn bags) and the players

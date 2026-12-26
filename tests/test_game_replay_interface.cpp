@@ -12086,6 +12086,67 @@ TEST_CASE("an item right-clicked into the bank is locked until the realm answers
     CHECK(ui.is("select(3, GetContainerItemInfo(0, 1)) == nil"));
 }
 
+// IsInventoryItemLocked takes the bank's bag slots (68-74) and the keyring
+// (87-118) as well; the bank's slots and bag slots only while a banker is
+// open. A bank bag dragged out is
+// locked from the drop until the realm answers, as the other places are.
+TEST_CASE("IsInventoryItemLocked answers the bank's bag slots and the keyring", "[replay][interface]") {
+    constexpr uint64_t kBag = 0x4000000000000B91ull, kKey = 0x4000000000000B92ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    for (const auto& [entry, name] : {std::pair{4245u, "Bag"}, std::pair{5517u, "Key"}}) {
+        auto& info = gh.itemInfoCacheRef()[entry];
+        info.entry = entry;
+        info.valid = true;
+        info.name = name;
+        info.maxStack = 1;
+    }
+    gh.itemInfoCacheRef()[4245].containerSlots = 6;
+    gh.itemInfoCacheRef()[4245].inventoryType = 18;
+    s.receive(UpdateObject().create(kBag, wowee::game::ObjectType::CONTAINER,
+                                    {{UF::OBJECT_FIELD_ENTRY, 4245}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
+    s.receive(UpdateObject().create(kKey, wowee::game::ObjectType::ITEM,
+                                    {{UF::OBJECT_FIELD_ENTRY, 5517}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
+    const uint16_t bankBags = wowee::game::fieldIndex(UF::PLAYER_FIELD_BANKBAG_SLOT_1);
+    const auto bagField = static_cast<uint16_t>(bankBags + 2);          // the second bank bag slot, 69
+    const auto keyField = static_cast<uint16_t>(bankBags + 14 + 24 + 6);  // keyring slot 4, 90
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid,
+                                      {{bagField, static_cast<uint32_t>(kBag)},
+                                       {static_cast<uint16_t>(bagField + 1), static_cast<uint32_t>(kBag >> 32)},
+                                       {keyField, static_cast<uint32_t>(kKey)},
+                                       {static_cast<uint16_t>(keyField + 1), static_cast<uint32_t>(kKey >> 32)}}));
+    REQUIRE(gh.getInventoryHandler()->ownedItemGuidAtWire(0xFF, 68) == kBag);
+    REQUIRE(gh.getInventoryHandler()->ownedItemGuidAtWire(0xFF, 89) == kKey);
+    // The keyring's key while it is on the cursor.
+    CHECK(ui.is("IsInventoryItemLocked(90) == nil"));
+    ui.run("PickupContainerItem(-2, 4)");
+    REQUIRE(ui.is("CursorHasItem() == 1"));
+    CHECK(ui.is("IsInventoryItemLocked(90) == 1"));
+    ui.run("ClearCursor()");
+    CHECK(ui.is("IsInventoryItemLocked(90) == nil"));
+
+    wowee::network::Packet open(wowee::game::wireOpcode(Opcode::SMSG_SHOW_BANK));
+    open.writeUInt64(0xF130000C2E000010ull);
+    s.receive(open);
+    REQUIRE(gh.isBankOpen());
+    CHECK(ui.is("IsInventoryItemLocked(69) == nil"));
+    ui.run("PickupBagFromSlot(69)");
+    REQUIRE(ui.is("CursorHasItem() == 1"));
+    CHECK(ui.is("IsInventoryItemLocked(69) == 1"));
+    // Dropped into the backpack: the realm has not answered, so still locked
+    // where it lies.
+    ui.run("PickupContainerItem(0, 8)");
+    CHECK(ui.is("not CursorHasItem()"));
+    REQUIRE(gh.getInventoryHandler()->itemAwaitsRealm(kBag));
+    CHECK(ui.is("IsInventoryItemLocked(69) == 1"));
+    // With no banker open the bank's slots answer nothing.
+    ui.run("CloseBankFrame()");
+    CHECK(ui.is("IsInventoryItemLocked(69) == nil"));
+}
+
 // The way out of the bank locks as the way in - a right-click from a bank
 // slot sends CMSG_AUTOSTORE_BANK_ITEM, a drag from one a move - and the lock
 // is shown where the item lies, the client's places: the bank's slots and bag

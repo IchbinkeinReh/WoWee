@@ -4,6 +4,7 @@
 #include "addons/lua_deferred_error.hpp"
 #include "game/battleground_rules.hpp"
 #include "game/movement_handler.hpp"
+#include "game/inventory_handler.hpp"
 #include "game/shapeshift_forms.hpp"
 #include "game/battleground_flag.hpp"
 #include "game/item_slot_rules.hpp"
@@ -4908,18 +4909,27 @@ void registerUnitLuaAPI(lua_State* L) {
             auto* gh = getGameHandler(L);
             // The lock of the item in any of the player's inventory slots,
             // the bank's 28 (40-67) and the backpack's (24-39) too, as
-            // GetContainerItemInfo answers for them (T371).
+            // GetContainerItemInfo answers for them. The client also takes
+            // the bank's bag slots (68-74) and the keyring (87-118), and
+            // answers the bank's slots and bag slots only while a banker is
+            // open.
             uint64_t guid = 0;
             if (gh) {
+                const bool bankSlot = slot >= 40 && slot <= 74;
                 if (slot >= 1 && slot <= 23) guid = gh->getEquipSlotGuid(slot - 1);
                 else if (slot >= 24 && slot <= 39) guid = gh->getBackpackItemGuid(slot - 24);
-                else if (slot >= 40 && slot <= 67) guid = gh->getBankSlotGuid(slot - 40);
+                else if (((bankSlot && gh->isBankOpen()) || (slot >= 87 && slot <= 118)) &&
+                         gh->getInventoryHandler())
+                    guid = gh->getInventoryHandler()->ownedItemGuidAtWire(
+                        0xFF, static_cast<uint8_t>(slot - 1));
             }
-            // On the cursor from the bank or the backpack, as the container
-            // answer sees it (bag -1 or 0, its own slot).
+            // On the cursor from the bank, its bag slots, the keyring or the
+            // backpack, as the container answer sees it (the client's
+            // places: bag -1 with 1-28 and 29-35, -2, or 0; its own slot).
             const auto& held = cursorItemSlot();
             const bool heldHere = !held.equipped &&
-                                  ((slot >= 40 && slot <= 67 && held.bag == -1 && held.slot == slot - 39) ||
+                                  ((slot >= 40 && slot <= 74 && held.bag == -1 && held.slot == slot - 39) ||
+                                   (slot >= 87 && slot <= 118 && held.bag == -2 && held.slot == slot - 86) ||
                                    (slot >= 24 && slot <= 39 && held.bag == 0 && held.slot == slot - 23));
             luaPushOneOrNil(L, slot > 0 && (cursorEquipSlot() == slot || heldHere ||
                                             (guid != 0 && itemLocked(gh, guid))));
