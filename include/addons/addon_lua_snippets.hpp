@@ -593,6 +593,14 @@ local function hostContainerFor(category)
     return frame, container
 end
 
+-- Every control on every page, so a change that sets other settings - the
+-- quality preset sets rows on Details and the Debug pages, volumetric light
+-- makes the Debug: Glow rows live - is shown on all of them at once, as the
+-- 3.3.5a client's video page sets every control when a level is chosen
+-- (VideoOptionsEffectsPanel_SetVideoQuality). Re-read on its own page only,
+-- the other pages kept the old values until the window was opened again.
+local everyControl = {}
+
 local function buildPanel(category, settings)
     local panel = CreateFrame("Frame", "WoweeOptions" .. slug(category))
     -- Parented and sized before anything is laid out inside it. See
@@ -620,8 +628,10 @@ local function buildPanel(category, settings)
     local heading = nil
     -- Declared before the controls because a dropdown's handler calls it, and
     -- the controls are what it walks.
+    -- Every page's, not this one's alone (everyControl): only what they
+    -- show, so Cancel still puts back what each page had when it was opened.
     local function rereadOthers(changedKey)
-        for _, control in ipairs(controls) do
+        for _, control in ipairs(everyControl) do
             if control.key ~= changedKey then control.read() end
         end
     end
@@ -642,6 +652,7 @@ local function buildPanel(category, settings)
         end
         control.key = setting.key
         table.insert(controls, control)
+        table.insert(everyControl, control)
     end
 
     -- Everything applies as it is changed, so Okay has nothing left to do.
@@ -684,6 +695,8 @@ local function buildPanel(category, settings)
             end
         end
         panel.refresh()
+        -- The quality preset among them sets other pages' rows too.
+        rereadOthers(nil)
     end
 
     -- Where a player will actually look for it.

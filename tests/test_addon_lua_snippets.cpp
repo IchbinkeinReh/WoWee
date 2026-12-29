@@ -570,3 +570,106 @@ TEST_CASE("the video pages retire one without the other", "[addonlua]") {
     });
     CHECK(got == "true");
 }
+
+// What the 3.3.5a client's video page does when a level is chosen
+// (VideoOptionsEffectsPanel_SetVideoQuality): every control on every page
+// shows the new values at once. These pages re-read only their own, so the
+// quality preset's rows on Details and the Debug pages kept the old values -
+// and stayed greyed - until the window was opened again.
+TEST_CASE("a preset chosen on one page shows on every page at once", "[addonlua]") {
+    const char* world = R"LUA(
+        values = { graphicspreset = '0', volumetriclight = '0', dbgvllights = '700' }
+        function WoweeGetSetting(k) return values[k] end
+        function WoweeSetSetting(k, v)
+            values[k] = v
+            -- The preset sets other pages' rows, as the client does.
+            if k == 'graphicspreset' and v == '7' then
+                values.volumetriclight = '3'
+                values.dbgvllights = '500'
+            end
+        end
+        function WoweeSettingList()
+            return {
+                { key = 'graphicspreset', category = 'Graphics', kind = 'enum', label = 'Preset',
+                  choices = 'Custom|Low|Medium|High|Ultra|Ultra Super|Ultra Plus|Ultra Mega', section = '',
+                  default = 0, enabledwhen = '' },
+                { key = 'volumetriclight', category = 'Detail', kind = 'enum', label = 'VL',
+                  choices = 'Off|Low|Medium|High', section = '', default = 0, enabledwhen = '' },
+                { key = 'dbgvllights', category = 'Debug Glow', kind = 'float', label = 'VL lamps',
+                  min = 0, max = 1000, step = 10, section = '', default = 500,
+                  enabledwhen = 'volumetriclight' },
+            }
+        end
+        frames, menus, picked = {}, {}, {}
+        local function thing(name)
+            local t = { frameName = name, enabled = true }
+            return setmetatable(t, { __call = function() return nil end, __index = function(self, key)
+                if type(key) ~= 'string' or not key:find('^%u') then return nil end
+                if key == 'GetName' then return function(x) return x.frameName end end
+                if key == 'SetValue' then return function(x, v)
+                    x.value = v
+                    if x.scripts and x.scripts.OnValueChanged then x.scripts.OnValueChanged(x, v) end
+                end end
+                if key == 'SetScript' then return function(x, s, fn)
+                    x.scripts = x.scripts or {}
+                    x.scripts[s] = fn
+                end end
+                if key == 'Enable' then return function(x) x.enabled = true end end
+                if key == 'Disable' then return function(x) x.enabled = false end end
+                if key == 'CreateFontString' or key == 'CreateTexture' then
+                    return function() return thing() end
+                end
+                return function() end
+            end })
+        end
+        function CreateFrame(_, name)
+            local f = thing(name)
+            if name then frames[name] = f end
+            return f
+        end
+        function UIDropDownMenu_Initialize(dropdown, fn) menus[dropdown.frameName] = fn end
+        function UIDropDownMenu_CreateInfo() return {} end
+        function UIDropDownMenu_AddButton(info) picked[info.value] = info end
+        function UIDropDownMenu_SetText(dropdown, text) dropdown.text = text end
+        function UIDropDownMenu_SetWidth() end
+        function UIDropDownMenu_EnableDropDown(d) d.enabled = true end
+        function UIDropDownMenu_DisableDropDown(d) d.enabled = false end
+        function CloseDropDownMenus() end
+        function GetLocale() return 'enUS' end
+        function WoweeVersion() return '0' end
+        __WoweeInterfaceVersion = 30300
+        local noop = thing()
+        setmetatable(_G, { __index = function(_, key)
+            if type(key) == 'string' and key:find('^%u') then return noop end
+            return nil
+        end })
+    )LUA";
+    const std::string got = runChunks({
+        {world, "World"},
+        {(std::string("local ok, e = pcall(function() ") + wowee::addons::kWoweeOptionsPanelLua + "\nend) panelErr = (not ok) and tostring(e) or nil return 'ok'").c_str(),
+         "Panels"},
+        {R"LUA(
+            if panelErr then return 'ERR ' .. panelErr end
+            local okc, res = pcall(function()
+            local vl = frames.WoweeOptionsDetailvolumetriclight
+            local lamps = frames.WoweeOptionsDebugGlowdbgvllights
+            -- Each page shown once, as the window opens them.
+            for _, n in ipairs({ 'WoweeOptionsGraphics', 'WoweeOptionsDetail', 'WoweeOptionsDebugGlow' }) do
+                frames[n].refresh()
+            end
+            local before = vl.text .. ' ' .. lamps.value .. ' ' .. tostring(lamps.enabled)
+            -- Ultra Mega, on the Graphics page.
+            picked = {}
+            menus.WoweeOptionsGraphicsgraphicspreset(frames.WoweeOptionsGraphicsgraphicspreset, 1)
+            picked[8].func({ value = 8 })
+            local after = vl.text .. ' ' .. lamps.value .. ' ' .. tostring(lamps.enabled) .. ' ' ..
+                          tostring(vl.enabled)
+            -- Cancel on the Debug page still puts back what it had when opened.
+            frames.WoweeOptionsDebugGlow.cancel()
+            return before .. ' | ' .. after .. ' | ' .. values.dbgvllights .. ' ' .. lamps.value
+            end)
+            return okc and res or ('CERR ' .. tostring(res))
+        )LUA", "Choose"},
+    });
+    CHECK(got == "Off 700 false | High 500 true true | 700 700");
+}
