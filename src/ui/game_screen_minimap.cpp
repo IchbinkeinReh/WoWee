@@ -31,6 +31,7 @@
 #include "core/input.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/rt_trace_scale.hpp"
+#include "rendering/volumetric_light_math.hpp"
 #include "rendering/post_process_pipeline.hpp"
 #include "rendering/animation_controller.hpp"
 #include "rendering/wmo_renderer.hpp"
@@ -1979,7 +1980,11 @@ void GameScreen::saveSettings() {
     out << "fog_sky_blend=" << settingsPanel_.pendingFogSkyBlend << "\n";
     out << "fog_strength=" << settingsPanel_.pendingFogStrength << "\n";
     out << "light_shafts=" << settingsPanel_.pendingVolumetricFog << "\n";
-    out << "volumetric_light=" << settingsPanel_.pendingVolumetricLight << "\n";
+    // The older key in its own numbering (0 off, 1 low, 2 high) for a build
+    // without Medium, then the menu's own.
+    out << "volumetric_light="
+        << rendering::volumetric_light::legacyFromQualityIndex(settingsPanel_.pendingVolumetricLight) << "\n";
+    out << "volumetric_light_level=" << settingsPanel_.pendingVolumetricLight << "\n";
     out << "vl_lamp_rays=" << settingsPanel_.pendingVlLampRays << "\n";
     out << "ray_traced_lighting=" << settingsPanel_.pendingRtLighting << "\n";
     out << "rt_trace_scale=" << settingsPanel_.pendingRtTraceScale << "\n";
@@ -2193,6 +2198,9 @@ void GameScreen::loadSettings() {
     int savedUpscaler = -1;
     int savedUpscalingMode = -1;
     int savedFsr = -1;
+    // The volumetric light's menu index, once the file names it; else the
+    // older key's 0/1/2 read as off, low, high.
+    bool volumetricLevelLoaded = false;
     std::string line;
     while (std::getline(in, line)) {
         size_t eq = line.find('=');
@@ -2361,7 +2369,15 @@ void GameScreen::loadSettings() {
             else if (key == "fog_sky_blend") settingsPanel_.pendingFogSkyBlend = std::clamp(std::stof(val), 0.0f, 1.0f);
             else if (key == "fog_strength") settingsPanel_.pendingFogStrength = std::clamp(std::stof(val), 0.0f, 2.0f);
             else if (key == "light_shafts") settingsPanel_.pendingVolumetricFog = std::clamp(std::stoi(val), 0, 3);
-            else if (key == "volumetric_light") settingsPanel_.pendingVolumetricLight = std::clamp(std::stoi(val), 0, 2);
+            else if (key == "volumetric_light") {
+                if (!volumetricLevelLoaded)
+                    settingsPanel_.pendingVolumetricLight =
+                        rendering::volumetric_light::qualityIndexFromLegacy(std::stoi(val));
+            } else if (key == "volumetric_light_level") {
+                settingsPanel_.pendingVolumetricLight =
+                    std::clamp(std::stoi(val), 0, rendering::volumetric_light::kQualityIndexMax);
+                volumetricLevelLoaded = true;
+            }
             else if (key == "vl_lamp_rays") settingsPanel_.pendingVlLampRays = std::clamp(std::stoi(val), 1, 5);
             else if (key == "ray_traced_lighting") settingsPanel_.pendingRtLighting = std::clamp(std::stoi(val), 0, 3);
             else if (key == "rt_trace_scale")

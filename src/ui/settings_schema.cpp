@@ -273,16 +273,18 @@ constexpr SettingDesc kSchema[] = {
     // shafts through openings and the glow round lamps, in clear air and
     // from this frame alone - beside the mist above, which is a medium over
     // the whole view. Off by default: the 3.3.5a client has none, and off
-    // records nothing. Two qualities, the march's size and its sample counts
-    // (volumetric_light::budgetFor). Under the mist's row, the room left at
-    // the foot of this page's second column.
-    {"volumetriclight", "Volumetric light", SettingKind::Enum, 0, 2, 1,
+    // records nothing. Three qualities, the march's size and its sample counts
+    // (volumetric_light::budgetFor); Medium is High with at most 256 lamps.
+    // Under the mist's row, the room left at the foot of this page's second
+    // column.
+    {"volumetriclight", "Volumetric light", SettingKind::Enum, 0, 3, 1,
      "Detail", "",
      "Light seen in the air: the sun's and the moon's shafts through\n"
      "gaps in trees, doors and windows, and the glow round torches,\n"
      "fires, lamps and lava. With ray tracing on, traced against the\n"
-     "world. High is sharper and costs more. Not in the 3.3.5a client.",
-     "Off|Low|High", 0},
+     "world. Low takes up to 128 lamps, Medium 256, High 512; Medium\n"
+     "and High are sharper and cost more. Not in the 3.3.5a client.",
+     "Off|Low|Medium|High", 0},
     // How many of a lamp's samples along a view ray ask whether the lamp is
     // in sight (volumetric_light::withLampRays): the rays toward the lamps
     // are nearly all of the volumetric light's cost (T699: 17 of 19 ms in

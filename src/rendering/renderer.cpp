@@ -9351,7 +9351,7 @@ void Renderer::recordPreviewComposites() {
 }
 
 void Renderer::setVolumetricLightQuality(int quality) {
-    volumetricLightQuality_ = std::clamp(quality, 0, 2);
+    volumetricLightQuality_ = std::clamp(quality, 0, volumetric_light::kQualityIndexMax);
     if (volumetricLight_) volumetricLight_->setQuality(volumetric_light::qualityFromIndex(volumetricLightQuality_));
 }
 

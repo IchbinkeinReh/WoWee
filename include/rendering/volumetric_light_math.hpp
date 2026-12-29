@@ -19,11 +19,27 @@
 
 namespace wowee::rendering::volumetric_light {
 
-/// The setting's choices, in the order the settings file stores them.
-enum class Quality : int { Off = 0, Low = 1, High = 2 };
+/// The setting's choices, in the menu's order: Medium between Low and High
+/// (user decision 2026-12-29), which the settings file keeps under
+/// volumetric_light_level.
+enum class Quality : int { Off = 0, Low = 1, Medium = 2, High = 3 };
 
 inline Quality qualityFromIndex(int index) {
-    return index <= 0 ? Quality::Off : (index == 1 ? Quality::Low : Quality::High);
+    if (index <= 0) return Quality::Off;
+    if (index == 1) return Quality::Low;
+    return index == 2 ? Quality::Medium : Quality::High;
+}
+
+/// The settings file's older key, volumetric_light, from before Medium:
+/// 0 off, 1 low, 2 high. Read when the file has no volumetric_light_level, so
+/// a saved 2 stays High, and still written beside it (Medium as High) for a
+/// build that knows only that key.
+inline constexpr int kQualityIndexMax = 3;
+inline int qualityIndexFromLegacy(int legacy) {
+    return legacy <= 0 ? 0 : (legacy == 1 ? 1 : kQualityIndexMax);
+}
+inline int legacyFromQualityIndex(int index) {
+    return index <= 0 ? 0 : (index == 1 ? 1 : 2);
 }
 
 /// What one frame may spend, fixed per quality, so the cost has a ceiling
@@ -51,8 +67,10 @@ struct Budget {
 constexpr Budget budgetFor(Quality q) {
     switch (q) {
         // Lamps: Low 128, High 512 (the user's decision, 2026-12-23) -
-        // High every lamp the trace hands over (kMaxLights).
+        // High every lamp the trace hands over (kMaxLights). Medium is High
+        // with at most 256 (user decision 2026-12-29).
         case Quality::Low: return {.divisor = 4, .sunSteps = 8, .lightSteps = 4, .maxLights = 128, .lampRays = 1};
+        case Quality::Medium: return {.divisor = 2, .sunSteps = 16, .lightSteps = 8, .maxLights = 256, .lampRays = 4};
         case Quality::High: return {.divisor = 2, .sunSteps = 16, .lightSteps = 8, .maxLights = 512, .lampRays = 4};
         case Quality::Off: break;
     }
@@ -174,6 +192,7 @@ inline constexpr float kLowShare = 0.6f;        // Low's share of High's
 inline Scatter scatterFor(Quality q) {
     switch (q) {
         case Quality::Low: return {.body = kBodyScatter * kLowShare, .lamp = kLampScatter * kLowShare};
+        case Quality::Medium:  // as High, only fewer lamps
         case Quality::High: return {.body = kBodyScatter, .lamp = kLampScatter};
         case Quality::Off: break;
     }

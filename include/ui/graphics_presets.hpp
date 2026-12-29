@@ -166,7 +166,7 @@ inline constexpr GraphicsPresetExtra kUltraSuperExtras[] = {
     {"fogstrength", 1.0f},       {"mistdensity", 1.0f},
     {"shadowresolution", 1.0f},  {"shadowcascades", 2.0f},
     {"texturefiltering", 4.0f},
-    {"volumetriclight", 2.0f},  {"vllamprays", 1.0f},
+    {"volumetriclight", 3.0f},  {"vllamprays", 1.0f},  // High (3 since Medium)
     {"rtwater", 1.0f},           {"rtswimwaves", 1.0f},
     {"rtwaveamp", 50.0f},        {"rtwavefreq", 50.0f},
     {"physwaves", 1.0f},         {"physwind", 3.0f},

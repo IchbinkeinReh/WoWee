@@ -30,6 +30,7 @@
 #include "ui/graphics_defaults.hpp"
 #include "ui/graphics_presets.hpp"
 #include "ui/settings_schema.hpp"
+#include "rendering/volumetric_light_math.hpp"
 
 namespace {
 
@@ -497,6 +498,12 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
     user["dbgvlhistory"] = 5.0f;
     REQUIRE(user.count("upscaler") == 1);
     user["upscaler"] = 0.0f;
+    // The file keeps the volumetric light under its older key, 2 for High,
+    // which the loader reads as the menu's High, 3 since Medium.
+    REQUIRE(user.count("volumetriclight") == 1);
+    CHECK(user["volumetriclight"] == 2.0f);
+    user["volumetriclight"] = static_cast<float>(
+        wowee::rendering::volumetric_light::qualityIndexFromLegacy(static_cast<int>(user["volumetriclight"])));
     // The volumetric light's lamps at 500 % (user decision
     // 2026-12-29), where the file has 1000.
     REQUIRE(user.count("dbgvllights") == 1);
@@ -648,8 +655,9 @@ TEST_CASE("Ultra Plus and Ultra Mega are Ultra Super with one row each changed",
     CHECK(presetExtraValue(kPresetUltraSuper, "rttracescale", -1.0f) == 50.0f);
     CHECK(presetExtraValue(kPresetUltraMega, "rttracescale", -1.0f) == 100.0f);
     CHECK(presetExtraValue(kPresetUltraPlus, "rttracescale", -1.0f) == 50.0f);
-    CHECK(presetExtraValue(kPresetUltraSuper, "volumetriclight", -1.0f) == 2.0f);
-    CHECK(presetExtraValue(kPresetUltraMega, "volumetriclight", -1.0f) == 2.0f);
+    // High, 3 since Medium came before it.
+    CHECK(presetExtraValue(kPresetUltraSuper, "volumetriclight", -1.0f) == 3.0f);
+    CHECK(presetExtraValue(kPresetUltraMega, "volumetriclight", -1.0f) == 3.0f);
     CHECK(presetExtraValue(kPresetUltraPlus, "volumetriclight", -1.0f) == 0.0f);
     // Below Ultra Super: the fallback, the row's default.
     for (int stored = 0; stored < kPresetUltraSuper; ++stored) {

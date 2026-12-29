@@ -9,6 +9,7 @@
 #include <catch_amalgamated.hpp>
 #include <limits>
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -55,16 +56,19 @@ TEST_CASE("volumetric light: the option is a row of its own, off by default", "[
     const auto* r = row("volumetriclight");
     REQUIRE(r != nullptr);
     CHECK(r->kind == wowee::ui::SettingKind::Enum);
-    CHECK(std::string(r->choices) == "Off|Low|High");
+    // Medium between Low and High (user decision 2026-12-29).
+    CHECK(std::string(r->choices) == "Off|Low|Medium|High");
     CHECK(r->defaultValue == 0.0f);
     CHECK(r->minValue == 0.0f);
-    CHECK(r->maxValue == 2.0f);
+    CHECK(r->maxValue == 3.0f);
+    CHECK(r->maxValue == static_cast<float>(vl::kQualityIndexMax));
     // A graphics page, so the presets and "Reset to default" cover it.
     CHECK(std::string(r->category) == "Detail");
     // Its index is the quality the renderer takes.
     CHECK(vl::qualityFromIndex(0) == vl::Quality::Off);
     CHECK(vl::qualityFromIndex(1) == vl::Quality::Low);
-    CHECK(vl::qualityFromIndex(2) == vl::Quality::High);
+    CHECK(vl::qualityFromIndex(2) == vl::Quality::Medium);
+    CHECK(vl::qualityFromIndex(3) == vl::Quality::High);
     CHECK(vl::qualityFromIndex(7) == vl::Quality::High);
     CHECK(vl::qualityFromIndex(-1) == vl::Quality::Off);
 }
@@ -78,7 +82,9 @@ TEST_CASE("volumetric light: German label, tooltip and choices", "[volumetric_li
     REQUIRE(de->tooltip != nullptr);
     CHECK(std::string(de->tooltip).size() > 40);
     REQUIRE(de->choices != nullptr);
-    CHECK(std::string(de->choices) == "Aus|Niedrig|Hoch");
+    CHECK(std::string(de->choices) == "Aus|Niedrig|Mittel|Hoch");
+    // Each step's lamps named.
+    for (const char* n : {"128", "256", "512"}) CHECK(std::string(de->tooltip).find(n) != std::string::npos);
 }
 
 TEST_CASE("volumetric light: the settings file saves and loads it", "[volumetric_light][settings]") {
@@ -86,9 +92,15 @@ TEST_CASE("volumetric light: the settings file saves and loads it", "[volumetric
     // to the row's range, and the panel applies it at start-up and on change.
     const std::string io = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
     REQUIRE(io.size() > 1000);
-    CHECK(io.find("out << \"volumetric_light=\" << settingsPanel_.pendingVolumetricLight") != std::string::npos);
-    CHECK(io.find("key == \"volumetric_light\") settingsPanel_.pendingVolumetricLight = std::clamp(std::stoi(val), 0, 2)") !=
-          std::string::npos);
+    // The menu's index under volumetric_light_level; the older key in its
+    // own numbering (0 off, 1 low, 2 high) beside it, read only when the
+    // file has no volumetric_light_level.
+    CHECK(io.find("legacyFromQualityIndex(settingsPanel_.pendingVolumetricLight)") != std::string::npos);
+    CHECK(io.find("out << \"volumetric_light_level=\" << settingsPanel_.pendingVolumetricLight") != std::string::npos);
+    CHECK(io.find("if (!volumetricLevelLoaded)") != std::string::npos);
+    CHECK(io.find("rendering::volumetric_light::qualityIndexFromLegacy(std::stoi(val))") != std::string::npos);
+    CHECK(io.find("std::clamp(std::stoi(val), 0, rendering::volumetric_light::kQualityIndexMax);") != std::string::npos);
+    CHECK(io.find("volumetricLevelLoaded = true;") != std::string::npos);
     const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
     CHECK(panel.find("{.key = \"volumetriclight\", .asInt  = &SettingsPanel::pendingVolumetricLight}") != std::string::npos);
     CHECK(panel.find("renderer->setVolumetricLightQuality(pendingVolumetricLight)") != std::string::npos);
@@ -109,7 +121,8 @@ TEST_CASE("volumetric light: Ultra Super and Ultra Mega turn it on, the rest off
         for (const auto& r : wowee::ui::presetRowValues(stored)) {
             if (std::string(r.row->key) != "volumetriclight") continue;
             seen = true;
-            CHECK(r.value == (on ? 2.0f : 0.0f));
+            CHECK(r.value == (on ? 3.0f : 0.0f));  // High
+            CHECK(vl::qualityFromIndex(static_cast<int>(r.value)) == (on ? vl::Quality::High : vl::Quality::Off));
         }
         CHECK(seen);
     }
@@ -132,6 +145,16 @@ TEST_CASE("volumetric light: each quality has a bounded cost", "[volumetric_ligh
     CHECK(vl::kMaxLights == 512u);
     CHECK(vl::kMaxLights >= static_cast<unsigned>(wowee::rendering::rt_lights::kDefaultLightLimit));
     CHECK(high.maxLights == vl::kMaxLights);
+    // Medium (user decision 2026-12-29): High in every way but 256
+    // lamps at most.
+    const vl::Budget medium = vl::budgetFor(vl::Quality::Medium);
+    CHECK(medium.divisor == high.divisor);
+    CHECK(medium.sunSteps == high.sunSteps);
+    CHECK(medium.lightSteps == high.lightSteps);
+    CHECK(medium.lampRays == high.lampRays);
+    CHECK(medium.maxLights == 256u);
+    CHECK(vl::scatterFor(vl::Quality::Medium).body == vl::scatterFor(vl::Quality::High).body);
+    CHECK(vl::scatterFor(vl::Quality::Medium).lamp == vl::scatterFor(vl::Quality::High).lamp);
     // Low is cheaper in every part.
     CHECK(low.divisor > high.divisor);
     CHECK(low.sunSteps < high.sunSteps);
@@ -982,6 +1005,49 @@ TEST_CASE("volumetric light: the smoothing slider, 1-60 frames, 20 by default", 
     const std::string renderer = wowee::test::slurp("src/rendering/renderer.cpp");
     CHECK(renderer.find("in.historyFrames = volumetric_light::clampHistoryFrames(lightingTune_.volumetricHistoryFrames);") !=
           std::string::npos);
+}
+
+TEST_CASE("volumetric light: a saved High stays High with Medium in the menu", "[volumetric_light][settings]") {
+    // A file from before Medium has volumetric_light=0/1/2: off, low, high.
+    CHECK(vl::qualityFromIndex(vl::qualityIndexFromLegacy(0)) == vl::Quality::Off);
+    CHECK(vl::qualityFromIndex(vl::qualityIndexFromLegacy(1)) == vl::Quality::Low);
+    CHECK(vl::qualityFromIndex(vl::qualityIndexFromLegacy(2)) == vl::Quality::High);
+    // Each of the four, written as both keys and read back the way
+    // loadSettings does (the new key wins, in either order in the file).
+    for (int index = 0; index <= vl::kQualityIndexMax; ++index) {
+        INFO(index);
+        const int legacy = vl::legacyFromQualityIndex(index);
+        CHECK(legacy >= 0);
+        CHECK(legacy <= 2);
+        for (const bool newKeyFirst : {false, true}) {
+            int loaded = -1;
+            bool levelLoaded = false;
+            const auto readLegacy = [&] {
+                if (!levelLoaded) loaded = vl::qualityIndexFromLegacy(legacy);
+            };
+            const auto readLevel = [&] {
+                loaded = std::clamp(index, 0, vl::kQualityIndexMax);
+                levelLoaded = true;
+            };
+            if (newKeyFirst) {
+                readLevel();
+                readLegacy();
+            } else {
+                readLegacy();
+                readLevel();
+            }
+            CHECK(loaded == index);
+        }
+        // A build without Medium reads the older key: Medium and High as High.
+        CHECK(vl::qualityIndexFromLegacy(legacy) == (index >= 2 ? vl::kQualityIndexMax : index));
+    }
+    // The user's own file of 2026-12-12 has the older key's 2: High.
+    const std::string file = wowee::test::slurp("tests/data/ultra_super_user_settings.cfg");
+    CHECK(file.find("volumetric_light=2") != std::string::npos);
+    CHECK(file.find("volumetric_light_level=") == std::string::npos);
+    // And a first start, Ultra Super, is High.
+    CHECK(vl::qualityFromIndex(static_cast<int>(wowee::ui::presetExtraValue(
+              wowee::ui::kDefaultGraphicsPreset, "volumetriclight", -1.0f))) == vl::Quality::High);
 }
 
 TEST_CASE("volumetric light: 100 % leaves each term as it is, others scale it", "[volumetric_light]") {

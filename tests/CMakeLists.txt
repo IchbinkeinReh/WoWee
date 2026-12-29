@@ -3280,6 +3280,9 @@ target_include_directories(test_settings_apply_on_load PRIVATE ${TEST_INCLUDE_DI
 target_include_directories(test_settings_apply_on_load SYSTEM PRIVATE
     ${TEST_SYSTEM_INCLUDE_DIRS})
 target_link_libraries(test_settings_apply_on_load PRIVATE catch2_main)
+# The volumetric light's settings numbering (volumetric_light_math.hpp) is
+# glm's company.
+wowee_test_link_glm(test_settings_apply_on_load)
 add_test(NAME settings_apply_on_load COMMAND test_settings_apply_on_load)
 register_test_target(test_settings_apply_on_load)
 
