@@ -522,6 +522,17 @@ TEST_CASE("lava hidden behind a wall changes nothing", "[eye]") {
     below.zLow = -6.1f;
     below.zHigh = -5.9f;
     CHECK(self_lit::classify({below}, open.data(), kGridW, kGridH, kRegion, inverse, seen) == 0.0f);
+    // A building's liquid grid spans its whole room and is drawn on some
+    // tiles only: the floor beside them, at the liquid's height, is floor.
+    self_lit::Patch room = lake();
+    room.cellZ.assign(64, glm::vec2(1.0f, -1.0f));
+    CHECK(self_lit::classify({room}, open.data(), kGridW, kGridH, kRegion, inverse, seen) == 0.0f);
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 4; ++x) room.cellZ[size_t(y) * 8 + x] = glm::vec2(-0.05f, 0.05f);
+    const float half = self_lit::classify({room}, open.data(), kGridW, kGridH, kRegion, inverse, seen);
+    const float whole = self_lit::classify({lake()}, open.data(), kGridW, kGridH, kRegion, inverse, seen);
+    CHECK(half > 0.0f);
+    CHECK(half < whole);
 }
 
 TEST_CASE("half a view of lava is left out of the measurement and lifts the floor", "[eye]") {

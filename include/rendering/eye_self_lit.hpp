@@ -31,7 +31,10 @@ namespace wowee::rendering::eye_self_lit {
 
 /// One liquid surface that shines by itself, as the grid it is drawn on:
 /// its corner, its two cell steps on the ground and how many cells each
-/// way, and the heights it spans.
+/// way, and the heights it spans. Per cell, row by row, where given: the
+/// heights of its four corners (low, high), the cell not drawn where low is
+/// over high - a WMO's liquid grid spans its whole group and is drawn only
+/// on some tiles, the rest is floor at about the liquid's height.
 struct Patch {
     glm::vec2 origin{0.0f};
     glm::vec2 stepX{1.0f, 0.0f};
@@ -40,6 +43,7 @@ struct Patch {
     float cellsY = 0.0f;
     float zLow = 0.0f;
     float zHigh = 0.0f;
+    std::vector<glm::vec2> cellZ;
 };
 
 /// How far over or under its surface a point still counts as on it: the
@@ -55,7 +59,11 @@ inline bool onPatch(const Patch& patch, const glm::vec3& p) {
     const glm::vec2 d = glm::vec2(p) - patch.origin;
     const float a = (d.x * patch.stepY.y - d.y * patch.stepY.x) / det;
     const float b = (patch.stepX.x * d.y - patch.stepX.y * d.x) / det;
-    return a >= 0.0f && a <= patch.cellsX && b >= 0.0f && b <= patch.cellsY;
+    if (!(a >= 0.0f && a <= patch.cellsX && b >= 0.0f && b <= patch.cellsY)) return false;
+    const int w = int(patch.cellsX), h = int(patch.cellsY);
+    if (patch.cellZ.size() != size_t(w) * size_t(h) || w == 0 || h == 0) return true;
+    const glm::vec2 z = patch.cellZ[size_t(std::min(int(b), h - 1)) * w + size_t(std::min(int(a), w - 1))];
+    return z.x <= z.y && p.z >= z.x - kHeightTolerance && p.z <= z.y + kHeightTolerance;
 }
 
 /// The patch's box on the ground.

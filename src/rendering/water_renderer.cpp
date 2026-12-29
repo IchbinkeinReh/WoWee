@@ -2304,6 +2304,25 @@ void WaterRenderer::collectSelfLitPatches(const glm::vec3& eye, float range,
         p.cellsY = static_cast<float>(surface.height);
         p.zLow = surface.minHeight;
         p.zHigh = surface.maxHeight;
+        // Per cell its drawn tiles and their heights, as the mesh has them
+        // (createClientMesh).
+        const int w = surface.width, h = surface.height, gw = w + 1;
+        const auto vertexZ = [&](int x, int y) {
+            const size_t i = size_t(y) * gw + x;
+            if (i < surface.clientPositions.size()) return surface.clientPositions[i].z;
+            return i < surface.heights.size() ? surface.heights[i] : surface.minHeight;
+        };
+        p.cellZ.assign(size_t(w) * h, glm::vec2(1.0f, -1.0f));
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                if (!waterCellRendered(surface.mask, surface.wmoId, surface.width, surface.xOffset, surface.yOffset,
+                                       x, y)) {
+                    continue;
+                }
+                const float a = vertexZ(x, y), b = vertexZ(x + 1, y), c = vertexZ(x, y + 1), d = vertexZ(x + 1, y + 1);
+                p.cellZ[size_t(y) * w + x] = glm::vec2(std::min({a, b, c, d}), std::max({a, b, c, d}));
+            }
+        }
         // Its box on the ground, against the range.
         glm::vec2 lo, hi;
         eye_self_lit::groundBox(p, lo, hi);
