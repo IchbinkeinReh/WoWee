@@ -221,7 +221,8 @@ bool LightingManager::loadLightSkyboxDbc(pipeline::AssetManager* assetManager) {
 }
 
 bool LightingManager::loadLiquidTypeDbc(pipeline::AssetManager* assetManager) {
-    // Only 3.x has the darkening columns; older layouts name none of them and
+    // Only 3.x has the darkening columns, which mark its layout (they darken
+    // nothing under water, see update); older layouts name none of them and
     // the client of those days had no such code.
     const auto* lqL = pipeline::getActiveDBCLayout() ? pipeline::getActiveDBCLayout()->getLayout("LiquidType") : nullptr;
     if (!lqL || lqL->tryField("MaxDarkenDepth") == 0xFFFFFFFFu) return false;
@@ -240,9 +241,6 @@ bool LightingManager::loadLiquidTypeDbc(pipeline::AssetManager* assetManager) {
     liquidTypes_.clear();
     for (uint32_t i = 0; i < dbc.getRecordCount(); ++i) {
         LiquidTypeLight l;
-        l.maxDarkenDepth = dbc.getFloat(i, cols[0]);
-        l.ambDarken = dbc.getFloat(i, cols[2]);
-        l.dirDarken = dbc.getFloat(i, cols[3]);
         l.lightId = dbc.getUInt32(i, cols[4]);
         // Flags 0x20, 0x40 and 0x100 decide a WMO's fog under this liquid.
         if (flagsCol < fields) l.flags = dbc.getUInt32(i, flagsCol);
@@ -518,19 +516,12 @@ void LightingManager::update(const glm::vec3& playerPos, uint32_t mapId,
         newParams.averagedAmbientColor = glm::vec3(avg.ambient) / 255.0f;
     }
 
-    // Darker with depth, by the LiquidType's own amounts: the ambient and the
-    // direct light each scaled in HSV value - which for a colour is a plain
-    // scale - by 1 - min(depth, max)/max x intensity. That tail darkens the fog
-    // colour too, but the client then runs the fog set-up, which sets
-    // the fog colour afresh from ch7, so the fog is never darker for depth.
-    if (liquidRow) {
-        source.ambDarkenScale = daynight::liquidDarkenScale(liquid.depth, liquidRow->maxDarkenDepth,
-                                                            liquidRow->ambDarken);
-        source.dirDarkenScale = daynight::liquidDarkenScale(liquid.depth, liquidRow->maxDarkenDepth,
-                                                            liquidRow->dirDarken);
-        newParams.ambientColor *= source.ambDarkenScale;
-        newParams.diffuseColor *= source.dirDarkenScale;
-    }
+    // No darkening with depth. The client's tail does scale the ambient, the
+    // direct light and the fog by the LiquidType's MaxDarkenDepth and
+    // intensities, but with r = clamp(-depth, 0, max)/max and depth = surface
+    // - eye, which is positive under water: r is 0 there and nothing darkens.
+    // What the view under water looks like is the liquid's or the area's
+    // underwater light set alone.
 
     // A spell kit's light tint (CharProc 6) after the darkening: the sky's
     // colours, the ambient and direct light and the sun and moon. Not the fog:

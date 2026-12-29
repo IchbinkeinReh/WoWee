@@ -22,13 +22,13 @@ public:
     OverlaySystem(const OverlaySystem&) = delete;
     OverlaySystem& operator=(const OverlaySystem&) = delete;
 
-    // Fullscreen color overlay (underwater tint, etc.)
+    // Fullscreen colour overlay (the brightness setting's darkening)
     void renderOverlay(const glm::vec4& color, VkCommandBuffer cmd);
 
-    /// Underwater tint bounded by a waterline that sweeps across the view as the
-    /// camera crosses the surface. lineNdc runs from +1 (line off the bottom, so
-    /// nothing is tinted) to -1 (off the top, so everything is), softness spans
-    /// the meniscus and rippleAmp bends the edge.
+    /// The waterline's meniscus where the near plane cuts the surface at
+    /// `waterZ`, with `color.a` of `color` laid on the side under it (the
+    /// renderer lays none: underwater_view). softness spans the meniscus and
+    /// rippleAmp bends the edge; without hasSeam the whole view takes color.
     void renderWaterline(const glm::vec4& color, const glm::mat4& invViewProj,
                          float waterZ, float softness, float rippleAmp,
                          float time, bool hasSeam, VkCommandBuffer cmd);

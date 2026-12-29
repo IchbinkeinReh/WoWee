@@ -3332,10 +3332,10 @@ wowee_add_test(test_day_night
 
 # ── test_sky_client ──────────────────────────────────────────
 # The rest of the client's sky (3.3.5a): the sun and moons' sizes and
-# the Blue Child's clock, the glare, the cloud dome and its cover, liquid
-# darkening, WMO interior fog and its liquid flags, the HighlightSky glow, the
-# stars' clock, which sky models hide the procedural sky, and MFOG / MCSH /
-# MODR / MOHD flags as the loaders read them.
+# the Blue Child's clock, the glare, the cloud dome and its cover, WMO
+# interior fog and its liquid flags, the HighlightSky glow, the stars' clock,
+# which sky models hide the procedural sky, and MFOG / MCSH / MODR / MOHD
+# flags as the loaders read them.
 wowee_add_test(test_sky_client
     SOURCES test_sky_client.cpp
             ${TEST_COMMON_SOURCES}

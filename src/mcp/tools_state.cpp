@@ -352,8 +352,6 @@ json stateOf(ToolContext& context, const json& args) {
             from["liquid_depth"] = rounded(src.liquidDepth, 2);
             from["liquid_row_known"] = src.liquidRowKnown;
             from["liquid_light_params"] = src.liquidLightParamsId;
-            from["amb_darken_scale"] = rounded(src.ambDarkenScale, 3);
-            from["dir_darken_scale"] = rounded(src.dirDarkenScale, 3);
         }
         world["light"] = {{"ambient", rgb(lp.ambientColor)},
                           {"direct", rgb(lp.diffuseColor)},

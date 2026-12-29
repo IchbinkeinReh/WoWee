@@ -380,18 +380,6 @@ inline float clientFogVisibility(float dist, float start, float end, float expon
     return std::pow(v, exponent < 1.0f ? 1.0f : exponent);
 }
 
-/// How much of a colour is left `depth` yards under a liquid's surface, by its
-/// LiquidType row: the fraction of MaxDarkenDepth the camera is down, at most
-/// all of it, times the row's intensity for that colour, taken off one. The
-/// client scales the HSV value by this, which for an RGB colour is the same as
-/// scaling it.
-inline float liquidDarkenScale(float depth, float maxDarkenDepth, float intensity) {
-    if (!(maxDarkenDepth > 0.0f)) return 1.0f;
-    const float d = depth < 0.0f ? 0.0f : (depth > maxDarkenDepth ? maxDarkenDepth : depth);
-    const float s = 1.0f - d / maxDarkenDepth * intensity;
-    return s > 0.0f ? s : 0.0f;
-}
-
 /// How much of one WMO fog sphere shows at `dist` from its centre: all of it
 /// within the small radius, falling linearly to none at the large one.
 inline float wmoFogSphereWeight(float dist, float smallRadius, float largeRadius) {

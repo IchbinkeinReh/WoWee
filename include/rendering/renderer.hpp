@@ -553,9 +553,9 @@ private:
     /// Brightness and the minimap, in that order, at the end of
     /// the scene pass. The threaded and single-threaded paths both finish this
     /// way and differ only in which command buffer they are recording into.
-    /// The underwater tint and its waterline. One implementation, called
-    /// from both the parallel and the fallback recording paths, which had
-    /// carried different ones.
+    /// The waterline's meniscus while the eye crosses a surface (no sheet
+    /// under water). One implementation, called from both the parallel and
+    /// the fallback recording paths, which had carried different ones.
     void renderUnderwaterOverlay(VkCommandBuffer cmd);
     void renderPostSceneOverlays(VkCommandBuffer cmd);
     void renderMinimapOverlay(VkCommandBuffer cmd);

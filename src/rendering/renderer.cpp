@@ -133,6 +133,7 @@
 #include "rendering/animation/animation_ids.hpp"
 #include "rendering/render_graph.hpp"
 #include "rendering/overlay_system.hpp"
+#include "rendering/underwater_view.hpp"
 #include <imgui.h>
 #include <imgui_impl_vulkan.h>
 #include <glm/gtc/constants.hpp>
@@ -6200,11 +6201,6 @@ if (overlaySystem_ && waterRenderer && camera) {
         // Without the camera's ride on the waves (updateWaveRide): under the
         // flat surface or not, as the lighting decides it.
         glm::vec3 camPos = camera->getPosition() - cameraRideOffset_;
-        // How far the eye is under the surface. The tint used to wait
-        // until 1.5 units down and then apply to the whole screen at
-        // once, so crossing the surface was a step: no tint, no tint,
-        // fully tinted. Start it at the surface and let a waterline
-        // sweep up the view over the crossing instead.
         // How wide the crossing really is: the half-height of the near plane in
         // world units, because that is exactly the slab of world the near plane
         // spans and therefore the only depth range over which part of it can be
@@ -6218,11 +6214,9 @@ if (overlaySystem_ && waterRenderer && camera) {
         // over a dry room is not it. None of a building's, whose view the
         // light's fog alone colours.
         std::optional<float> waterH;
-        bool canal = false;
         if (const auto liquid = liquid_query::atCamera(liquidWorld(), camPos, kCrossingBand);
             liquid && !liquid->building) {
             waterH = liquid->level;
-            canal = liquid->liquidType == 5 || liquid->liquidType == 13 || liquid->liquidType == 17;
         }
         const float eyeDepth = waterH ? (*waterH - camPos.z) : -1.0f;
 
@@ -6238,58 +6232,27 @@ if (overlaySystem_ && waterRenderer && camera) {
                          " drawing=", (eyeDepth > 0.0f) ? 1 : 0);
             }
         }
-        // From a near plane's half-height above the surface, not from the
-        // surface itself.
-        //
-        // Above the water the near plane still cuts the surface, and the water
-        // in front of that cut is not drawn at all - which is the hard band of
-        // bare lake bed along the bottom of the view when standing in a lake
-        // looking across it. Those pixels are looking through water and should
-        // be shaded as such.
-        //
-        // This is only safe because the split is geometric now. It was tried
-        // once against the old horizon line and had to be pulled: that test
-        // could not tell a dry pixel from a wet one, so standing beside a lake
-        // tinted the lower half of the view. The per-pixel test can - a pixel
-        // whose ray enters the world above the surface comes out untouched -
-        // so the band above the surface costs nothing where there is no water.
-        if (waterH && eyeDepth > -kCrossingBand) {
-            // Until the eye passes the surface the view is darkened by
-            // looking through the water plane itself, which is strong -
-            // its alpha runs up towards 0.9 with depth. Once the eye is
-            // under, that plane is behind the camera and contributes
-            // nothing, so this overlay is all that is left. Starting it
-            // near zero made submerging brighten the scene sharply, which
-            // is backwards. Begin at a strength comparable to what the
-            // surface was contributing and deepen from there.
-            const float depth = std::max(eyeDepth, 0.0f);
-            constexpr float kSurfaceHandoff = 0.38f;  // matches the plane's own darkening
-            const float depthFog = 1.0f - std::exp(-depth * (canal ? 0.25f : 0.12f));
-            float fogStrength = kSurfaceHandoff + depthFog * (0.75f - kSurfaceHandoff);
-            fogStrength = glm::clamp(fogStrength, kSurfaceHandoff, 0.75f);
+        // Only the meniscus, while the near plane cuts the surface: no sheet
+        // over the view under water, which is the light's fog alone, as in
+        // the original. It was a sheet of the fog colour, 0.38 at the
+        // surface deepening to 0.75, on top of that fog.
+        const underwater_view::Seam seam = underwater_view::seamAt(eyeDepth, kCrossingBand);
+        if (waterH && seam.draw) {
             // In the light's fog colour - under water that is the underwater
-            // set's ch7, darkened with depth by the LiquidType row
-            // - rather than a fixed blue of our own.
+            // set's ch7 - rather than a fixed blue of our own.
             const glm::vec3 waterFog = lightingManager
                 ? lightingManager->getLightingParams().fogColor
                 : glm::vec3(0.03f, 0.09f, 0.18f);
-            glm::vec4 tint(waterFog, fogStrength);
-
-            // The seam is worked out per pixel from the surface height, so
-            // there is no screen-space line to place here. Once the eye is
-            // well under, the near plane is entirely below the water and there
-            // is no seam left to draw - say so, and the whole view tints.
-            const bool crossing = eyeDepth < kCrossingBand;
             overlaySystem_->renderWaterline(
-                tint,
+                glm::vec4(waterFog, seam.sheetAlpha),
                 glm::inverse(camera->getViewProjectionMatrix()),
                 *waterH,
-                // Softness and ripple in world units now: how thick the seam is
+                // Softness and ripple in world units: how thick the seam is
                 // in yards of water, which does not change with where the
                 // camera is looking.
                 0.030f,   // meniscus half-thickness
                 0.004f,   // ripple on the surface height
-                globalTime, crossing, cmd);
+                globalTime, true, cmd);
         }
     }
 }

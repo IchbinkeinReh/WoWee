@@ -79,9 +79,9 @@ constexpr SettingDesc kSchema[] = {
     // Each of the moved settings is bound to the cvar its old control wrote, in
     // kClientCVars, so an addon or a macro that writes the cvar still reaches
     // the same value this panel shows. There is no water refraction row:
-    // refraction is part of the enhanced water below - its shoreline masks,
-    // meniscus and underwater tint are all written against water that refracts
-    // - and on exactly when that is. 1 and 0 by default: the 3.3.5a client's
+    // refraction is part of the enhanced water below - its shoreline masks and
+    // meniscus are written against water that refracts - and on exactly when
+    // that is. 1 and 0 by default: the 3.3.5a client's
     // fog, which ends at the zone's own distance in the zone's own fog colour.
     // They were 0.4 and 0.7, which put the fog two and a half times farther out
     // and most of the way to the sky's middle band.

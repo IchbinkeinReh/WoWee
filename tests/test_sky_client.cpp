@@ -11,6 +11,7 @@
 #include "rendering/instance_dedup.hpp"
 #include "rendering/lighting_manager.hpp"
 #include "rendering/m2_blended_order.hpp"
+#include "rendering/underwater_view.hpp"
 #include "test_support.hpp"
 
 #include <cmath>
@@ -160,14 +161,25 @@ TEST_CASE("cloud cover is the noise over a threshold the density sets", "[sky][c
     CHECK(dn::cloudGlow(1.0f) == Catch::Approx(0.25f));
 }
 
-TEST_CASE("a liquid darkens the light with depth by its own row", "[sky][liquid]") {
-    // The client's tail: 1 - min(depth, max) / max x intensity.
-    CHECK(dn::liquidDarkenScale(0.0f, 20.0f, 0.5f) == Catch::Approx(1.0f));
-    CHECK(dn::liquidDarkenScale(10.0f, 20.0f, 0.5f) == Catch::Approx(0.75f));
-    CHECK(dn::liquidDarkenScale(40.0f, 20.0f, 0.5f) == Catch::Approx(0.5f));
-    CHECK(dn::liquidDarkenScale(40.0f, 20.0f, 2.0f) == Catch::Approx(0.0f));
-    // A row with no depth set darkens nothing.
-    CHECK(dn::liquidDarkenScale(10.0f, 0.0f, 0.5f) == Catch::Approx(1.0f));
+TEST_CASE("nothing is laid over the view under water but the seam", "[sky][liquid]") {
+    namespace uv = wowee::rendering::underwater_view;
+    constexpr float kBand = 0.1f;
+    // Well under, at any depth: nothing at all - the light's fog is the view.
+    for (const float depth : {0.5f, 2.0f, 20.0f, 200.0f}) {
+        INFO(depth);
+        CHECK_FALSE(uv::seamAt(depth, kBand).draw);
+    }
+    // Above the water, beside it: nothing.
+    CHECK_FALSE(uv::seamAt(-0.5f, kBand).draw);
+    CHECK_FALSE(uv::seamAt(-kBand, kBand).draw);
+    // The near plane cutting the surface: the meniscus, and no sheet on the
+    // side under it.
+    for (const float depth : {-0.09f, -0.01f, 0.0f, 0.05f, 0.09f}) {
+        INFO(depth);
+        const auto s = uv::seamAt(depth, kBand);
+        CHECK(s.draw);
+        CHECK(s.sheetAlpha == 0.0f);
+    }
 }
 
 TEST_CASE("an interior's fog takes over 25 yards in", "[sky][mfog]") {

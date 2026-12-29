@@ -318,8 +318,6 @@ struct LightingSource {
     float liquidDepth = 0.0f;          ///< yards under the surface
     uint32_t liquidLightParamsId = 0;  ///< the row's LightID (+0x28) when it was the whole light
     bool liquidRowKnown = false;       ///< the LiquidType row was found
-    float ambDarkenScale = 1.0f;       ///< what the depth darkening multiplied the ambient by
-    float dirDarkenScale = 1.0f;       ///< and the direct light
     uint32_t defaultLightId = 0;
     uint32_t defaultParamsId = 0;
     struct Blended {
@@ -588,9 +586,6 @@ private:
     std::map<uint32_t, std::string> lightSkyboxPaths_;
     std::map<uint32_t, uint32_t> lightSkyboxFlags_;
     struct LiquidTypeLight {
-        float maxDarkenDepth = 0.0f;
-        float ambDarken = 0.0f;
-        float dirDarken = 0.0f;
         uint32_t lightId = 0;
         uint32_t flags = 0;
     };
