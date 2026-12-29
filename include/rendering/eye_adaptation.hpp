@@ -120,6 +120,25 @@ inline float initialAdaptation(float measuredLog2, const Params& p = {}) {
     return std::clamp(measuredLog2, p.neutralLow, p.neutralHigh);
 }
 
+/// What the eye steps toward, in place of a measurement, while the camera is
+/// inside a liquid that shines by itself - lava, slime. Such a view
+/// is that liquid's own light from edge to edge, and measured it closed the
+/// eye down to its floor: the Undercity's slime at half its brightness. So
+/// it is not measured: the eye holds where it was, and only an eye closed
+/// down by glare before the dive opens back to the band's top - an exposure
+/// of one - at its own pace, so the liquid is never shown darker than it is
+/// and nothing jumps on the way in or out. A dark-adapted eye (an exposure
+/// over one) is held as it is. The target lies a tenth of a stop inside the
+/// band, so the approach reaches one rather than nearing it for ever.
+inline constexpr float kSelfLitInsideBand = 0.1f;
+inline float selfLitTarget(float adaptedLog2, const Params& p = {}) {
+    return std::min(adaptedLog2, p.neutralHigh - kSelfLitInsideBand);
+}
+
+/// Where such an eye begins that has not started looking yet: the band's
+/// middle, an exposure of one.
+inline float selfLitStart(const Params& p = {}) { return 0.5f * (p.neutralLow + p.neutralHigh); }
+
 /// The exposure over a finished picture whose highlights are already clipped.
 ///
 /// The frame is drawn straight into the 8-bit swapchain, so the sky round a

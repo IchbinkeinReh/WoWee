@@ -88,6 +88,12 @@ public:
     /// prepareComposite returned true for this frame.
     void composite(VkCommandBuffer cmd, uint32_t frame);
 
+    /// The camera is inside a liquid that shines by itself (lava, slime):
+    /// the picture is not measured, the eye holds or opens toward an
+    /// exposure of one (eye_adaptation::selfLitTarget). Set each frame
+    /// before record().
+    void setSelfLitView(bool selfLit) { selfLitView_ = selfLit; }
+
     /// How far and how fast the eye adapts (eye_adaptation::paramsFor).
     void setParams(const eye_adaptation::Params& params) { params_ = params; }
 
@@ -114,6 +120,7 @@ private:
     bool measured_[MAX_FRAMES] = {};
 
     bool adapting_ = false;
+    bool selfLitView_ = false;
     float adaptedLog2_ = 0.0f;
     float exposure_ = 1.0f;
     eye_adaptation::Params params_{};

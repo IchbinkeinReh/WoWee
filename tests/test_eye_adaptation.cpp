@@ -383,3 +383,42 @@ TEST_CASE("a surface burnt white is exposed as the rest; only the sky's white is
     exposeFrame(n.px.data(), Frame::W, Frame::H, e);
     CHECK(n.at(200, 110)[1] > 0.97f);
 }
+
+// In the Undercity's slime the picture was exactly half as bright with
+// the traced lighting - the slime's own light measured as glare, and the
+// Ultra presets' brightening 100 % letting the eye close down to x0.5.
+TEST_CASE("inside lava or slime the eye is not closed down by the liquid's own light", "[eye]") {
+    const Params p = paramsFor(100, kDefaultSeconds);
+    CHECK(p.minExposure == Catch::Approx(0.5f));
+    // As it was: measured, the slime takes the eye to its floor.
+    const float slime = p.neutralHigh + 6.0f;
+    float measuring = p.neutralHigh - 1.0f;
+    for (int i = 0; i < 600; ++i) measuring = adapt(measuring, slime, 1.0f / 60.0f, p);
+    CHECK(exposureFor(measuring, p) == Catch::Approx(0.5f));
+
+    // Not measured: an eye at one stays at one, frame after frame.
+    float held = p.neutralHigh - 1.0f;
+    for (int i = 0; i < 600; ++i) held = adapt(held, selfLitTarget(held, p), 1.0f / 60.0f, p);
+    CHECK(held == Catch::Approx(p.neutralHigh - 1.0f));
+    CHECK(exposureFor(held, p) == 1.0f);
+    // A dark-adapted eye is held as it is (over one).
+    float dark = p.neutralLow - 2.0f;
+    for (int i = 0; i < 600; ++i) dark = adapt(dark, selfLitTarget(dark, p), 1.0f / 60.0f, p);
+    CHECK(exposureFor(dark, p) == Catch::Approx(exposureFor(p.neutralLow - 2.0f, p)));
+    CHECK(exposureFor(dark, p) > 1.0f);
+    // An eye closed down by glare before the dive opens to one at its own
+    // pace, never by a jump: every frame's step is small.
+    float glare = p.neutralHigh + 3.0f;
+    float lastExposure = exposureFor(glare, p);
+    CHECK(lastExposure < 1.0f);
+    for (int i = 0; i < 600; ++i) {
+        glare = adapt(glare, selfLitTarget(glare, p), 1.0f / 60.0f, p);
+        const float e = exposureFor(glare, p);
+        CHECK(e >= lastExposure);
+        CHECK(e - lastExposure < 0.02f);
+        lastExposure = e;
+    }
+    CHECK(exposureFor(glare, p) == 1.0f);
+    // An eye that had not started looking starts at one.
+    CHECK(exposureFor(initialAdaptation(selfLitStart(p), p), p) == 1.0f);
+}

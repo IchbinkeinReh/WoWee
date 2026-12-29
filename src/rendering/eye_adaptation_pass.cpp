@@ -269,8 +269,14 @@ void EyeAdaptationPass::record(VkCommandBuffer cmd, uint32_t frame, VkImage swap
     // for this frame to be recorded into it, so the copy has landed.
     if (measured_[frame]) {
         vmaInvalidateAllocation(ctx_->getAllocator(), readback_[frame].allocation, 0, VK_WHOLE_SIZE);
-        const float measured = eye_adaptation::measureLog2(
+        float measured = eye_adaptation::measureLog2(
             static_cast<const uint8_t*>(readback_[frame].info.pMappedData), kWidth, kHeight, bgra_);
+        // Inside lava or slime the view is the liquid's own light: not
+        // measured, held (eye_adaptation::selfLitTarget).
+        if (selfLitView_) {
+            measured = adapting_ ? eye_adaptation::selfLitTarget(adaptedLog2_, params_)
+                                 : eye_adaptation::selfLitStart(params_);
+        }
         if (!adapting_) {
             adaptedLog2_ = eye_adaptation::initialAdaptation(measured, params_);
             adapting_ = true;

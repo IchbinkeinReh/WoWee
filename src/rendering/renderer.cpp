@@ -9647,6 +9647,10 @@ void Renderer::recordEyeAdaptation() {
         return;
     }
     if (!worldDrawnThisFrame_) return;
+    // The camera inside lava or slime: a view of the liquid's own light,
+    // which the eye neither measures nor closes down to.
+    eyeAdaptation_->setSelfLitView(cameraInLiquid_ && waterRenderer &&
+                                   waterRenderer->liquidKindOf(cameraLiquidType_) == client_liquid::MaterialKind::Magma);
     // Held through a lightning strike (lightning_flash.hpp): the eye reads
     // the picture two frames late and follows into the light five times
     // faster than out of it, so it closed down on each flash and the world
