@@ -169,6 +169,8 @@
 namespace wowee {
 namespace rendering {
 
+static EyeAdaptationPass::SceneDepth eyeSceneDepth(PostProcessPipeline* postProcessPipeline_, VkContext* vkCtx);
+
 #ifdef WOWEE_VR
 namespace {
 // The minimap is the interface's, and in the headset the interface is on its
@@ -2281,17 +2283,7 @@ void Renderer::endFrame() {
             vkCmdEndRenderPass(currentCmd);
             // The scene's depth tells it the sky, whose clipped white alone
             // is let go (eye_adaptation.hpp) - as the sun shafts read it.
-            EyeAdaptationPass::SceneDepth depth;
-            if (postProcessPipeline_ && postProcessPipeline_->getSceneFramebuffer() != VK_NULL_HANDLE) {
-                depth.image = postProcessPipeline_->getSceneDepthImage();
-                depth.multisampled = postProcessPipeline_->sceneDepthIsMsaa();
-                depth.layout = postProcessPipeline_->sceneDepthLayout();
-            } else {
-                depth.image = vkCtx->getDepthCopySourceImage();
-                depth.multisampled = vkCtx->isDepthCopySourceMsaa();
-            }
-            depth.generation = (vkCtx->swapchainGeneration() << 32) ^
-                               (postProcessPipeline_ ? postProcessPipeline_->targetsGeneration() : 0);
+            const EyeAdaptationPass::SceneDepth depth = eyeSceneDepth(postProcessPipeline_.get(), vkCtx);
             const bool copied = eyeAdaptation_->prepareComposite(
                 currentCmd, vkCtx->getCurrentFrame(),
                 currentImageIndex < images.size() ? images[currentImageIndex] : VK_NULL_HANDLE, ext, depth);
@@ -6870,6 +6862,10 @@ HorizonRenderer::GroundIn Renderer::horizonGroundIn() const {
 float Renderer::getTerrainLoadReach() const { return terrain_stream::loadReach(farClip_); }
 float Renderer::eyeExposure() const { return eyeAdaptation_ ? eyeAdaptation_->exposure() : 1.0f; }
 float Renderer::eyeAdaptedLog2() const { return eyeAdaptation_ ? eyeAdaptation_->adaptedLog2() : 0.0f; }
+float Renderer::eyeSelfLitShare() const { return eyeAdaptation_ ? eyeAdaptation_->selfLitShare() : 0.0f; }
+float Renderer::eyeSelfLitShareEased() const {
+    return eyeAdaptation_ ? eyeAdaptation_->selfLitShareEased() : 0.0f;
+}
 float Renderer::getTerrainUnloadReach() const { return terrain_stream::unloadReach(getTerrainLoadReach()); }
 void Renderer::setCinematicView(const std::optional<CinematicView>& view) {
     cinematicView_ = view;
@@ -9635,6 +9631,24 @@ void Renderer::setEyeAdaptation(int brighteningPercent, float seconds, int sensi
     }
 }
 
+/// The scene's depth as the eye adaptation reads it: the clip mask and the
+/// depth at its measured points.
+static EyeAdaptationPass::SceneDepth eyeSceneDepth(PostProcessPipeline* postProcessPipeline_,
+                                                   VkContext* vkCtx) {
+    EyeAdaptationPass::SceneDepth depth;
+    if (postProcessPipeline_ && postProcessPipeline_->getSceneFramebuffer() != VK_NULL_HANDLE) {
+        depth.image = postProcessPipeline_->getSceneDepthImage();
+        depth.multisampled = postProcessPipeline_->sceneDepthIsMsaa();
+        depth.layout = postProcessPipeline_->sceneDepthLayout();
+    } else {
+        depth.image = vkCtx->getDepthCopySourceImage();
+        depth.multisampled = vkCtx->isDepthCopySourceMsaa();
+    }
+    depth.generation = (vkCtx->swapchainGeneration() << 32) ^
+                       (postProcessPipeline_ ? postProcessPipeline_->targetsGeneration() : 0);
+    return depth;
+}
+
 void Renderer::recordEyeAdaptation() {
     if (!eyeAdaptation_ || currentCmd == VK_NULL_HANDLE) return;
     const auto& images = vkCtx->getSwapchainImages();
@@ -9651,15 +9665,30 @@ void Renderer::recordEyeAdaptation() {
     // which the eye neither measures nor closes down to.
     eyeAdaptation_->setSelfLitView(cameraInLiquid_ && waterRenderer &&
                                    waterRenderer->liquidKindOf(cameraLiquidType_) == client_liquid::MaterialKind::Magma);
+    // Lava and slime seen from outside, left out of what the eye measures
+    // (eye_self_lit.hpp): the surfaces loaded within the view, gathered
+    // every so often - they change as tiles load, not per frame.
+    if (eyeSelfLitRefresh_ == 0) {
+        std::vector<eye_self_lit::Patch> patches;
+        if (waterRenderer && camera) waterRenderer->collectSelfLitPatches(camera->getPosition(), farClip_, patches);
+        eyeAdaptation_->setSelfLitPatches(std::move(patches));
+        eyeSelfLitRefresh_ = 15;
+    }
+    --eyeSelfLitRefresh_;
     // Held through a lightning strike (lightning_flash.hpp): the eye reads
     // the picture two frames late and follows into the light five times
     // faster than out of it, so it closed down on each flash and the world
     // sank below its own light for seconds after it - a strike darkened the
     // storm. A flash is too short to adapt to.
     const float eyeDt = lightningFlash_.active() ? 0.0f : lastDeltaTime_;
+    // The depth at its measured points, read by the view this frame is
+    // drawn with: when the slot comes round two frames on, the camera may
+    // have turned.
+    const EyeAdaptationPass::SceneDepth depth = eyeSceneDepth(postProcessPipeline_.get(), vkCtx);
     eyeAdaptation_->record(currentCmd, vkCtx->getCurrentFrame(),
                            currentImageIndex < images.size() ? images[currentImageIndex] : VK_NULL_HANDLE,
-                           vkCtx->getSwapchainExtent(), true, eyeDt);
+                           vkCtx->getSwapchainExtent(), true, eyeDt, &depth,
+                           glm::inverse(camera->getUnjitteredViewProjectionMatrix()));
     vkCtx->gpuMark(currentCmd, "eye adaptation");
 }
 

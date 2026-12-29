@@ -308,7 +308,13 @@ inline void exposeFrame(float* rgb, uint32_t width, uint32_t height, float expos
 /// pixels four bytes each, in display encoding: blue first when `bgra`.
 /// The mean is of the logs (a geometric mean), so one lamp's glare does not
 /// outweigh the room around it.
-inline float measureLog2(const uint8_t* pixels, uint32_t width, uint32_t height, bool bgra) {
+///
+/// `skip`, where given, one byte a pixel: the pixels left out (a liquid that
+/// shines by itself, eye_self_lit.hpp). With every pixel left out there is
+/// nothing to measure: `*measuredAny` is false and 0 returned.
+inline float measureLog2(const uint8_t* pixels, uint32_t width, uint32_t height, bool bgra,
+                         const uint8_t* skip = nullptr, bool* measuredAny = nullptr) {
+    if (measuredAny) *measuredAny = false;
     if (!pixels || width == 0 || height == 0) return 0.0f;
     // Display encoding to linear, by a power of 2.2, per byte.
     static const auto kLinear = [] {
@@ -319,14 +325,19 @@ inline float measureLog2(const uint8_t* pixels, uint32_t width, uint32_t height,
     const int r = bgra ? 2 : 0, b = bgra ? 0 : 2;
     double sum = 0.0;
     const size_t count = size_t(width) * height;
+    size_t taken = 0;
     for (size_t i = 0; i < count; ++i) {
+        if (skip && skip[i]) continue;
+        ++taken;
         const uint8_t* px = pixels + i * 4;
         const float lum = 0.2126f * kLinear.v[px[r]] + 0.7152f * kLinear.v[px[1]] + 0.0722f * kLinear.v[px[b]];
         // A floor, so a black pixel counts as very dark and not as minus
         // infinity.
         sum += std::log2(std::max(lum, 1.0f / 1024.0f));
     }
-    return static_cast<float>(sum / static_cast<double>(count));
+    if (taken == 0) return 0.0f;
+    if (measuredAny) *measuredAny = true;
+    return static_cast<float>(sum / static_cast<double>(taken));
 }
 
 }  // namespace wowee::rendering::eye_adaptation

@@ -11,6 +11,8 @@ rt_prepare.comp.glsl|rt_prepare_ms.comp.spv|-DRT_MSAA
 sun_shafts_mask.comp.glsl|sun_shafts_mask_ms.comp.spv|-DSHAFTS_MSAA
 # The eye adaptation's clip mask, sky only, over the same depth.
 eye_highlight_mask.comp.glsl|eye_highlight_mask_ms.comp.spv|-DEYE_MSAA
+# The scene's depth at the eye's measured points, over the same depth.
+eye_depth_probe.comp.glsl|eye_depth_probe_ms.comp.spv|-DEYE_MSAA
 # The volumetric light's depth over a multisampled depth left unresolved, and
 # its march through the compute tracer and through ray queries
 # (volumetric_light.hpp).

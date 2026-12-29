@@ -31,6 +31,7 @@
 #include "rendering/cube_texture.hpp"
 #include "rendering/vk_texture.hpp"
 #include "rendering/rt_glow.hpp"
+#include "rendering/eye_self_lit.hpp"
 
 namespace wowee {
 namespace pipeline {
@@ -257,6 +258,10 @@ public:
     /// effects. None for row 0.
     [[nodiscard]] client_liquid::MaterialKind liquidKindOf(uint32_t row) const;
     static constexpr size_t kMaxLavaLights = 32;
+    /// The loaded surfaces of lava and slime - the ones drawn as magma with
+    /// tiles drawn - that come within `range` of `eye`, for the eye's
+    /// adaptation (eye_self_lit.hpp). Empty where there are none.
+    void collectSelfLitPatches(const glm::vec3& eye, float range, std::vector<eye_self_lit::Patch>& out) const;
 
     void recreatePipelines();
 

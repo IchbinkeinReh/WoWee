@@ -41,6 +41,12 @@ struct CompositePush {
     float cell;
 };
 
+/// eye_depth_probe.comp.glsl's.
+struct ProbePush {
+    float region[4];
+    int32_t grid[2];
+};
+
 bool isBgra(VkFormat format) {
     return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
 }
@@ -100,6 +106,17 @@ bool EyeAdaptationPass::initialize(VkContext* ctx) {
             LOG_WARNING("EyeAdaptation: could not allocate its readback - no eye adaptation");
             return false;
         }
+        // The depth at the same points, written by a compute pass straight
+        // into memory the CPU reads (eye_depth_probe.comp.glsl).
+        VkBufferCreateInfo depthCI = bufCI;
+        depthCI.size = VkDeviceSize(kWidth) * kHeight * sizeof(float);
+        depthCI.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if (vmaCreateBuffer(ctx_->getAllocator(), &depthCI, &allocCI, &depthReadback_[i].buffer,
+                            &depthReadback_[i].allocation, &depthReadback_[i].info) != VK_SUCCESS ||
+            depthReadback_[i].info.pMappedData == nullptr) {
+            LOG_WARNING("EyeAdaptation: could not allocate its depth readback - no eye adaptation");
+            return false;
+        }
     }
 
     // The clip mask is stored by a compute pass and filtered by the
@@ -140,19 +157,27 @@ bool EyeAdaptationPass::initialize(VkContext* ctx) {
     VkDescriptorSetLayoutBinding maskDepth{.binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                            .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
     maskSetLayout_ = createDescriptorSetLayout(device, {maskFrame, maskOut, maskDepth});
-    VkDescriptorPoolSize poolSizes[2] = {
+    // The depth probe: the depth in, the measured points' depths out.
+    VkDescriptorSetLayoutBinding probeDepth{.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
+    VkDescriptorSetLayoutBinding probeOut{.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                          .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
+    probeSetLayout_ = createDescriptorSetLayout(device, {probeDepth, probeOut});
+    VkDescriptorPoolSize poolSizes[3] = {
         // A slot's composite reads the frame and the blurred mask, its mask
         // pass the frame and the depth, its blur pass the mask and (bound,
-        // unread) the depth; the two passes each write one image.
-        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = MAX_FRAMES * (2 + 2 + 2)},
+        // unread) the depth, its depth probe the depth; the two mask passes
+        // each write one image, the probe one buffer.
+        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = MAX_FRAMES * (2 + 2 + 2 + 1)},
         {.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = MAX_FRAMES * (1 + 1)},
+        {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = MAX_FRAMES},
     };
     VkDescriptorPoolCreateInfo poolCI{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolCI.maxSets = MAX_FRAMES * 3;
-    poolCI.poolSizeCount = 2;
+    poolCI.maxSets = MAX_FRAMES * 4;
+    poolCI.poolSizeCount = 3;
     poolCI.pPoolSizes = poolSizes;
     if (sampler_ == VK_NULL_HANDLE || linearSampler_ == VK_NULL_HANDLE || compositeSetLayout_ == VK_NULL_HANDLE ||
-        maskSetLayout_ == VK_NULL_HANDLE || vkCreateDescriptorPool(device, &poolCI, nullptr, &descPool_) != VK_SUCCESS) {
+        maskSetLayout_ == VK_NULL_HANDLE || probeSetLayout_ == VK_NULL_HANDLE || vkCreateDescriptorPool(device, &poolCI, nullptr, &descPool_) != VK_SUCCESS) {
         LOG_WARNING("EyeAdaptation: could not make the composite's descriptors - no eye adaptation");
         return false;
     }
@@ -165,6 +190,18 @@ bool EyeAdaptationPass::initialize(VkContext* ctx) {
         alloc.pSetLayouts = &maskSetLayout_;
         if (vkAllocateDescriptorSets(device, &alloc, &maskSets_[i]) != VK_SUCCESS) return false;
         if (vkAllocateDescriptorSets(device, &alloc, &blurSets_[i]) != VK_SUCCESS) return false;
+        alloc.pSetLayouts = &probeSetLayout_;
+        if (vkAllocateDescriptorSets(device, &alloc, &probeSets_[i]) != VK_SUCCESS) return false;
+        // The output buffer is the slot's for good; the depth is written when
+        // it is first known (recordProbe).
+        VkDescriptorBufferInfo out{.buffer = depthReadback_[i].buffer, .offset = 0, .range = VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = probeSets_[i];
+        w.dstBinding = 1;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w.pBufferInfo = &out;
+        vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
     }
 
     const VkPushConstantRange maskPush{.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0,
@@ -189,6 +226,30 @@ bool EyeAdaptationPass::initialize(VkContext* ctx) {
     if (!maskPipeline("assets/shaders/eye_highlight_mask.comp.spv", maskPipeline_) ||
         !maskPipeline("assets/shaders/eye_highlight_mask_ms.comp.spv", maskPipelineMs_)) {
         return false;
+    }
+    // The depth probe. Without it lava and slime seen from outside are
+    // measured as everything else is (eye_self_lit.hpp); the eye still works.
+    const VkPushConstantRange probePush{.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0,
+                                        .size = sizeof(ProbePush)};
+    probeLayout_ = createPipelineLayout(device, {probeSetLayout_}, {probePush});
+    if (probeLayout_ != VK_NULL_HANDLE) {
+        const auto probePipeline = [&](const char* path, VkPipeline& out) {
+            VkShaderModule module;
+            if (!module.loadFromFile(device, path)) {
+                LOG_WARNING("EyeAdaptation: failed to load the depth probe shader ", path);
+                return;
+            }
+            VkComputePipelineCreateInfo cpCI{.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            cpCI.stage = module.stageInfo(VK_SHADER_STAGE_COMPUTE_BIT);
+            cpCI.layout = probeLayout_;
+            if (vkCreateComputePipelines(device, ctx_->getPipelineCache(), 1, &cpCI, nullptr, &out) != VK_SUCCESS) {
+                out = VK_NULL_HANDLE;
+                LOG_WARNING("EyeAdaptation: failed to create the depth probe pipeline ", path);
+            }
+            module.destroy();
+        };
+        probePipeline("assets/shaders/eye_depth_probe.comp.spv", probePipeline_);
+        probePipeline("assets/shaders/eye_depth_probe_ms.comp.spv", probePipelineMs_);
     }
     // Without a sampled depth every clipped pixel counts, sky or not.
     VkFormatProperties depthProps{};
@@ -245,11 +306,89 @@ bool EyeAdaptationPass::ensureCompositePipeline() {
 void EyeAdaptationPass::forget() {
     adapting_ = false;
     exposure_ = 1.0f;
+    selfLitShare_ = 0.0f;
+    selfLitEased_ = 0.0f;
     for (bool& m : measured_) m = false;
+    for (bool& p : probed_) p = false;
+}
+
+void EyeAdaptationPass::setSelfLitPatches(std::vector<eye_self_lit::Patch> patches) {
+    selfLitPatches_.build(std::move(patches));
+}
+
+bool EyeAdaptationPass::recordProbe(VkCommandBuffer cmd, uint32_t frame, const SceneDepth& depth) {
+    if (probeSets_[frame] == VK_NULL_HANDLE || !depthSampleable_ || depth.image == VK_NULL_HANDLE) return false;
+    const VkPipeline pipeline = depth.multisampled ? probePipelineMs_ : probePipeline_;
+    if (pipeline == VK_NULL_HANDLE) return false;
+    const VkImageView depthView = depthView_.viewFor(*ctx_, depth.image, depth.generation);
+    if (depthView == VK_NULL_HANDLE) return false;
+    // This slot's set was last bound two frames ago, which has finished.
+    if (probeSetSerial_[frame] != depthView_.serial) {
+        VkDescriptorImageInfo depthIn{.sampler = sampler_, .imageView = depthView,
+                                      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = probeSets_[frame];
+        w.dstBinding = 0;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &depthIn;
+        vkUpdateDescriptorSets(ctx_->getDevice(), 1, &w, 0, nullptr);
+        probeSetSerial_[frame] = depthView_.serial;
+    }
+    // The depth from wherever the scene's last pass left it, sampled, and
+    // back, as the clip mask takes it (prepareComposite).
+    const auto depthBarrier = [&](VkImageLayout from, VkImageLayout to, bool toRead) {
+        const VkPipelineStageFlags2 tests =
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        const VkPipelineStageFlags2 readers = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        VkImageMemoryBarrier2 b{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b.srcStageMask = toRead ? (tests | readers) : readers;
+        b.srcAccessMask = toRead ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0;
+        b.dstStageMask = toRead ? readers : (tests | readers);
+        b.dstAccessMask = toRead ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+                                 : (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        b.oldLayout = from;
+        b.newLayout = to;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = depth.image;
+        b.subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .baseMipLevel = 0, .levelCount = 1,
+                              .baseArrayLayer = 0, .layerCount = 1};
+        VkDependencyInfo dep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &b;
+        cmdPipelineBarrier2(cmd, dep);
+    };
+    depthBarrier(depth.layout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, true);
+    const ProbePush push{.region = {kRegionLeft, kRegionTop, kRegionRight, kRegionBottom},
+                         .grid = {static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)}};
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, probeLayout_, 0, 1, &probeSets_[frame], 0, nullptr);
+    vkCmdPushConstants(cmd, probeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    vkCmdDispatch(cmd, (kWidth + 7) / 8, (kHeight + 7) / 8, 1);
+    depthBarrier(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, depth.layout, false);
+    VkBufferMemoryBarrier2 toHost{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+    toHost.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    toHost.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    toHost.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    toHost.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    toHost.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toHost.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toHost.buffer = depthReadback_[frame].buffer;
+    toHost.offset = 0;
+    toHost.size = VK_WHOLE_SIZE;
+    VkDependencyInfo dep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.bufferMemoryBarrierCount = 1;
+    dep.pBufferMemoryBarriers = &toHost;
+    cmdPipelineBarrier2(cmd, dep);
+    return true;
 }
 
 void EyeAdaptationPass::record(VkCommandBuffer cmd, uint32_t frame, VkImage swapchainImage, VkExtent2D extent,
-                               bool active, float dt) {
+                               bool active, float dt, const SceneDepth* depth,
+                               const glm::mat4& inverseViewProjection) {
     ZoneScopedN("EyeAdaptation::record");
     if (frame >= MAX_FRAMES) return;
     if (!usable_ || !active || cmd == VK_NULL_HANDLE || swapchainImage == VK_NULL_HANDLE || extent.width < 16 ||
@@ -269,11 +408,27 @@ void EyeAdaptationPass::record(VkCommandBuffer cmd, uint32_t frame, VkImage swap
     // for this frame to be recorded into it, so the copy has landed.
     if (measured_[frame]) {
         vmaInvalidateAllocation(ctx_->getAllocator(), readback_[frame].allocation, 0, VK_WHOLE_SIZE);
+        // Lava and slime seen from outside: the points whose depth lies on
+        // such a liquid, by the view that frame was drawn with, are left out
+        // (eye_self_lit.hpp). None loaded near, or no depth: none.
+        selfLitShare_ = 0.0f;
+        const uint8_t* skip = nullptr;
+        if (probed_[frame] && !selfLitPatches_.empty()) {
+            vmaInvalidateAllocation(ctx_->getAllocator(), depthReadback_[frame].allocation, 0, VK_WHOLE_SIZE);
+            selfLitShare_ = eye_self_lit::classify(
+                selfLitPatches_, static_cast<const float*>(depthReadback_[frame].info.pMappedData), kWidth, kHeight,
+                {kRegionLeft, kRegionTop, kRegionRight, kRegionBottom}, probedInverseViewProjection_[frame],
+                selfLitSeen_);
+            if (selfLitShare_ > 0.0f) skip = selfLitSeen_.data();
+        }
+        bool measuredAny = false;
         float measured = eye_adaptation::measureLog2(
-            static_cast<const uint8_t*>(readback_[frame].info.pMappedData), kWidth, kHeight, bgra_);
+            static_cast<const uint8_t*>(readback_[frame].info.pMappedData), kWidth, kHeight, bgra_, skip,
+            &measuredAny);
         // Inside lava or slime the view is the liquid's own light: not
-        // measured, held (eye_adaptation::selfLitTarget).
-        if (selfLitView_) {
+        // measured, held (eye_adaptation::selfLitTarget). So too a view
+        // that is all such a liquid seen from outside.
+        if (selfLitView_ || !measuredAny) {
             measured = adapting_ ? eye_adaptation::selfLitTarget(adaptedLog2_, params_)
                                  : eye_adaptation::selfLitStart(params_);
         }
@@ -283,7 +438,10 @@ void EyeAdaptationPass::record(VkCommandBuffer cmd, uint32_t frame, VkImage swap
         }
         // A hitch - a loading stall, a dragged window - is not a long look.
         adaptedLog2_ = eye_adaptation::adapt(adaptedLog2_, measured, std::clamp(dt, 0.0f, 0.1f), params_);
-        exposure_ = eye_adaptation::exposureFor(adaptedLog2_, params_);
+        // The floor the visible lava or slime holds the exposure up to, at
+        // the eye's own pace (eye_self_lit::withFloor).
+        selfLitEased_ = eye_self_lit::easeShare(selfLitEased_, selfLitShare_, std::clamp(dt, 0.0f, 0.1f), params_);
+        exposure_ = eye_self_lit::withFloor(eye_adaptation::exposureFor(adaptedLog2_, params_), selfLitEased_);
         if (log_) {
             logTimer_ += dt;
             if (logTimer_ >= 1.0f) {
@@ -367,6 +525,9 @@ void EyeAdaptationPass::record(VkCommandBuffer cmd, uint32_t frame, VkImage swap
     cmdPipelineBarrier2(cmd, dep);
 
     measured_[frame] = true;
+    // The depth at the same points, only while lava or slime is loaded near.
+    probed_[frame] = !selfLitPatches_.empty() && depth != nullptr && recordProbe(cmd, frame, *depth);
+    if (probed_[frame]) probedInverseViewProjection_[frame] = inverseViewProjection;
 }
 
 bool EyeAdaptationPass::wantsComposite() const {
@@ -619,6 +780,13 @@ void EyeAdaptationPass::shutdown() {
         destroyScreenTarget(*ctx_, small_[i]);
         if (readback_[i].buffer) vmaDestroyBuffer(ctx_->getAllocator(), readback_[i].buffer, readback_[i].allocation);
         readback_[i] = {};
+        if (depthReadback_[i].buffer) {
+            vmaDestroyBuffer(ctx_->getAllocator(), depthReadback_[i].buffer, depthReadback_[i].allocation);
+        }
+        depthReadback_[i] = {};
+        probed_[i] = false;
+        probeSets_[i] = VK_NULL_HANDLE;
+        probeSetSerial_[i] = 0;
         measured_[i] = false;
         compositeSets_[i] = VK_NULL_HANDLE;
         maskSets_[i] = VK_NULL_HANDLE;
@@ -635,6 +803,10 @@ void EyeAdaptationPass::shutdown() {
     for (bool& w : depthSetWritten_) w = false;
     destroy(device, maskLayout_);
     destroy(device, maskSetLayout_);
+    destroy(device, probePipeline_);
+    destroy(device, probePipelineMs_);
+    destroy(device, probeLayout_);
+    destroy(device, probeSetLayout_);
     sampler_ = VK_NULL_HANDLE;
     linearSampler_ = VK_NULL_HANDLE;
     compositeFormat_ = VK_FORMAT_UNDEFINED;

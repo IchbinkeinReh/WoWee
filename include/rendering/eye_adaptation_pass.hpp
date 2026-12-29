@@ -3,8 +3,13 @@
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 #include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+#include <glm/glm.hpp>
 
 #include "rendering/eye_adaptation.hpp"
+#include "rendering/eye_self_lit.hpp"
 #include "rendering/scene_depth_view.hpp"
 #include "rendering/screen_target.hpp"
 #include "rendering/vk_utils.hpp"
@@ -53,12 +58,29 @@ public:
     [[nodiscard]] bool initialize(VkContext* ctx);
     void shutdown();
 
+    struct SceneDepth;
+
     /// Take this frame's measurement and step the eye by `dt` seconds with
     /// the last one this slot holds. Outside any render pass, the swapchain
     /// image finished and in PRESENT_SRC, as SunShafts::record. With
     /// `active` false the eye is forgotten and nothing is recorded.
+    ///
+    /// With lava or slime loaded near (setSelfLitPatches), the scene's depth
+    /// at the measured points is read back beside the picture, and the
+    /// points that see such a liquid are left out (eye_self_lit.hpp) - by
+    /// `inverseViewProjection`, the view this frame is drawn with, when the
+    /// slot comes round again.
     void record(VkCommandBuffer cmd, uint32_t frame, VkImage swapchainImage, VkExtent2D extent, bool active,
-                float dt);
+                float dt, const SceneDepth* depth = nullptr, const glm::mat4& inverseViewProjection = glm::mat4(1.0f));
+
+    /// The surfaces of lava and slime loaded near the camera. Empty: nothing
+    /// is probed or asked, the eye as it was.
+    void setSelfLitPatches(std::vector<eye_self_lit::Patch> patches);
+
+    /// The share of the measured view lava or slime fills, as last measured
+    /// and as the floor follows it (eye_self_lit::easeShare).
+    [[nodiscard]] float selfLitShare() const { return selfLitShare_; }
+    [[nodiscard]] float selfLitShareEased() const { return selfLitEased_; }
 
     /// Whether there is an exposure to lay over this frame: false at an
     /// exposure of one, when nothing is copied or drawn.
@@ -121,6 +143,24 @@ private:
 
     bool adapting_ = false;
     bool selfLitView_ = false;
+
+    /// The depth at the measured points (eye_depth_probe.comp.glsl), one
+    /// float each, host-visible; whether the slot's frame wrote it, and the
+    /// view it was drawn with.
+    AllocatedBuffer depthReadback_[MAX_FRAMES];
+    bool probed_[MAX_FRAMES] = {};
+    glm::mat4 probedInverseViewProjection_[MAX_FRAMES]{};
+    VkDescriptorSetLayout probeSetLayout_ = VK_NULL_HANDLE;
+    VkDescriptorSet probeSets_[MAX_FRAMES] = {};
+    uint64_t probeSetSerial_[MAX_FRAMES] = {};
+    VkPipelineLayout probeLayout_ = VK_NULL_HANDLE;
+    VkPipeline probePipeline_ = VK_NULL_HANDLE;
+    VkPipeline probePipelineMs_ = VK_NULL_HANDLE;
+    eye_self_lit::Index selfLitPatches_;
+    std::vector<uint8_t> selfLitSeen_;
+    float selfLitShare_ = 0.0f;
+    float selfLitEased_ = 0.0f;
+    bool recordProbe(VkCommandBuffer cmd, uint32_t frame, const SceneDepth& depth);
     float adaptedLog2_ = 0.0f;
     float exposure_ = 1.0f;
     eye_adaptation::Params params_{};

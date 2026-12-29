@@ -1990,6 +1990,7 @@ wowee_add_test(test_rt_rays
 # daylight, part of the way elsewhere, quicker into the light than out.
 wowee_add_test(test_eye_adaptation
     SOURCES test_eye_adaptation.cpp)
+wowee_test_link_glm(test_eye_adaptation)
 
 # ── test_rt_rigid_parts ──────────────────────────────────────
 # Header-only: a skinned model cut into the pieces the ray tracer moves by

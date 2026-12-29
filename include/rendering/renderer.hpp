@@ -1233,6 +1233,10 @@ public:
     /// log2 luminance the eye is adapted to.
     [[nodiscard]] float eyeExposure() const;
     [[nodiscard]] float eyeAdaptedLog2() const;
+    /// The share of the eye's measured view lava or slime fills, as last
+    /// measured and as its floor follows it (eye_self_lit.hpp).
+    [[nodiscard]] float eyeSelfLitShare() const;
+    [[nodiscard]] float eyeSelfLitShareEased() const;
     /// The time of day the world is lit at, in hours (0-24), instead of the
     /// server's; negative for the server's own (Settings > Debug Graphics,
     /// WOWEE_GAME_TIME). Only what is drawn: the server's clock is left alone.
@@ -1873,6 +1877,9 @@ private:
     std::vector<VlLampOffer> vlDiagOffers_;
     void recordVolumetricLight();
     void recordEyeAdaptation();
+    /// Frames until the lava and slime near the camera are gathered again
+    /// for the eye (EyeAdaptationPass::setSelfLitPatches).
+    uint32_t eyeSelfLitRefresh_ = 0;
 
     /// The character previews' off-screen passes (character select, the
     /// paperdoll, portraits), recorded once the scene's passes are closed.

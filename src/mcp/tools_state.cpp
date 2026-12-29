@@ -584,6 +584,8 @@ json rtLightsOf(ToolContext& context, const json& args) {
             {"camera", vec3Json(diag.eye)},
             {"exposure", rounded(renderer->eyeExposure(), 3)},
             {"adapted_log2", rounded(renderer->eyeAdaptedLog2(), 2)},
+            {"self_lit_share", rounded(renderer->eyeSelfLitShare(), 3)},
+            {"self_lit_share_eased", rounded(renderer->eyeSelfLitShareEased(), 3)},
             {"light_range", rounded(diag.range, 1)},
             {"gathered", diag.gathered},
             {"kept", diag.kept},

@@ -2289,6 +2289,31 @@ std::optional<uint16_t> WaterRenderer::getWaterTypeAt(float glX, float glY) cons
     return bestType;
 }
 
+void WaterRenderer::collectSelfLitPatches(const glm::vec3& eye, float range,
+                                          std::vector<eye_self_lit::Patch>& out) const {
+    out.clear();
+    const float rangeSq = range * range;
+    for (const auto& surface : surfaces) {
+        // Magma with tiles drawn: what the lava's glow is made from.
+        if (surface.lavaPatches.empty()) continue;
+        eye_self_lit::Patch p;
+        p.origin = glm::vec2(surface.origin);
+        p.stepX = glm::vec2(surface.stepX);
+        p.stepY = glm::vec2(surface.stepY);
+        p.cellsX = static_cast<float>(surface.width);
+        p.cellsY = static_cast<float>(surface.height);
+        p.zLow = surface.minHeight;
+        p.zHigh = surface.maxHeight;
+        // Its box on the ground, against the range.
+        glm::vec2 lo, hi;
+        eye_self_lit::groundBox(p, lo, hi);
+        const glm::vec2 nearest = glm::clamp(glm::vec2(eye), lo, hi) - glm::vec2(eye);
+        const float dz = std::max({0.0f, p.zLow - eye.z, eye.z - p.zHigh});
+        if (glm::dot(nearest, nearest) + dz * dz > rangeSq) continue;
+        out.push_back(p);
+    }
+}
+
 client_liquid::MaterialKind WaterRenderer::liquidKindOf(uint32_t row) const {
     if (row == 0) return client_liquid::MaterialKind::None;
     const auto it = clientTypeRecords_.find(row);

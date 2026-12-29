@@ -5,7 +5,11 @@
 // light than out of it.
 #include <catch_amalgamated.hpp>
 
+#include "rendering/depth_convention.hpp"
 #include "rendering/eye_adaptation.hpp"
+#include "rendering/eye_self_lit.hpp"
+
+#include <glm/gtc/matrix_transform.hpp>
 
 #include <cmath>
 #include <vector>
@@ -421,4 +425,162 @@ TEST_CASE("inside lava or slime the eye is not closed down by the liquid's own l
     CHECK(exposureFor(glare, p) == 1.0f);
     // An eye that had not started looking starts at one.
     CHECK(exposureFor(initialAdaptation(selfLitStart(p), p), p) == 1.0f);
+}
+
+namespace {
+
+namespace self_lit = wowee::rendering::eye_self_lit;
+
+/// A camera as the scene draws with it: Vulkan's y down, reversed depth.
+struct View {
+    glm::mat4 viewProjection;
+    glm::vec3 eye;
+};
+
+View lookingAt(const glm::vec3& eye, const glm::vec3& at) {
+    glm::mat4 forward = glm::perspective(glm::radians(54.0f), 16.0f / 9.0f, 0.2f, 30000.0f);
+    forward[1][1] *= -1.0f;
+    const glm::mat4 projection = wowee::rendering::depth::reversed(forward);
+    return {projection * glm::lookAt(eye, at, glm::vec3(0.0f, 0.0f, 1.0f)), eye};
+}
+
+/// The scene's depth at the measured grid: the ground z = 0 and, where
+/// given, a wall x = wallX (from z 0 to 50) in front of it.
+std::vector<float> depthOf(const View& v, const self_lit::Region& r, uint32_t w, uint32_t h, float wallX = 1e9f) {
+    const glm::mat4 inverse = glm::inverse(v.viewProjection);
+    std::vector<float> depth(size_t(w) * h, 0.0f);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const float u = r.left + (r.right - r.left) * ((float(x) + 0.5f) / float(w));
+            const float vv = r.top + (r.bottom - r.top) * ((float(y) + 0.5f) / float(h));
+            const glm::vec4 deep = inverse * glm::vec4(2.0f * u - 1.0f, 2.0f * vv - 1.0f, 1e-6f, 1.0f);
+            const glm::vec3 dir = glm::normalize(glm::vec3(deep) / deep.w - v.eye);
+            float t = 1e30f;
+            if (dir.z < 0.0f) t = -v.eye.z / dir.z;
+            if (dir.x != 0.0f) {
+                const float tw = (wallX - v.eye.x) / dir.x;
+                const glm::vec3 hit = v.eye + dir * tw;
+                if (tw > 0.0f && tw < t && hit.z >= 0.0f && hit.z <= 50.0f) t = tw;
+            }
+            if (t >= 1e29f) continue;
+            const glm::vec4 clip = v.viewProjection * glm::vec4(v.eye + dir * t, 1.0f);
+            depth[size_t(y) * w + x] = clip.z / clip.w;
+        }
+    }
+    return depth;
+}
+
+/// A lava lake on the ground: x 10..60, y -50..450.
+self_lit::Patch lake() {
+    self_lit::Patch p;
+    p.origin = {10.0f, -50.0f};
+    p.stepX = {6.25f, 0.0f};
+    p.stepY = {0.0f, 62.5f};
+    p.cellsX = 8.0f;
+    p.cellsY = 8.0f;
+    p.zLow = -0.1f;
+    p.zHigh = 0.1f;
+    return p;
+}
+
+constexpr uint32_t kGridW = 64, kGridH = 32;
+const self_lit::Region kRegion{0.2f, 0.1f, 0.8f, 0.75f};
+
+}  // namespace
+
+// Lava and slime seen from outside are left out of what the eye
+// measures, and hold the exposure up toward one by the share they fill.
+TEST_CASE("with no lava or slime loaded nothing is asked and nothing changes", "[eye]") {
+    const View v = lookingAt({0.0f, 0.0f, 20.0f}, {35.0f, 0.0f, 0.0f});
+    const auto depth = depthOf(v, kRegion, kGridW, kGridH);
+    std::vector<uint8_t> seen;
+    CHECK(self_lit::classify(std::vector<self_lit::Patch>{}, depth.data(), kGridW, kGridH, kRegion, glm::inverse(v.viewProjection), seen) ==
+          0.0f);
+    for (uint8_t s : seen) CHECK(s == 0);
+    for (float e : {0.5f, 0.8f, 1.0f, 1.3f}) CHECK(self_lit::withFloor(e, 0.0f) == e);
+}
+
+TEST_CASE("lava hidden behind a wall changes nothing", "[eye]") {
+    // Looking at the lake, but a wall at x = 5 stands between: the depth is
+    // the wall's everywhere the lake would be.
+    const View v = lookingAt({0.0f, 0.0f, 20.0f}, {35.0f, 0.0f, 0.0f});
+    const auto open = depthOf(v, kRegion, kGridW, kGridH);
+    const auto walled = depthOf(v, kRegion, kGridW, kGridH, 5.0f);
+    std::vector<uint8_t> seen;
+    const glm::mat4 inverse = glm::inverse(v.viewProjection);
+    CHECK(self_lit::classify({lake()}, open.data(), kGridW, kGridH, kRegion, inverse, seen) > 0.2f);
+    CHECK(self_lit::classify({lake()}, walled.data(), kGridW, kGridH, kRegion, inverse, seen) == 0.0f);
+    // So the measurement is the whole picture's, as without the lake.
+    std::vector<uint8_t> picture(size_t(kGridW) * kGridH * 4, 90);
+    bool any = false;
+    const float with = measureLog2(picture.data(), kGridW, kGridH, false, seen.data(), &any);
+    CHECK(any);
+    CHECK(with == Catch::Approx(measureLog2(picture.data(), kGridW, kGridH, false)));
+    // Lava under the floor, on another storey, the same: the ground at z 0
+    // seen from above a floor at z 0 with the lake a storey down (z -6).
+    self_lit::Patch below = lake();
+    below.zLow = -6.1f;
+    below.zHigh = -5.9f;
+    CHECK(self_lit::classify({below}, open.data(), kGridW, kGridH, kRegion, inverse, seen) == 0.0f);
+}
+
+TEST_CASE("half a view of lava is left out of the measurement and lifts the floor", "[eye]") {
+    // Standing at the lake's west shore, looking along it, the shore line
+    // down the middle of the view: the lake (x > 10) in the right half.
+    const View v = lookingAt({10.0f, -45.0f, 15.0f}, {10.0f, -20.0f, 0.0f});
+    const auto depth = depthOf(v, kRegion, kGridW, kGridH);
+    std::vector<uint8_t> seen;
+    const float share =
+        self_lit::classify({lake()}, depth.data(), kGridW, kGridH, kRegion, glm::inverse(v.viewProjection), seen);
+    CHECK(share == Catch::Approx(0.5f).margin(0.08f));
+    // The lava bright, the shore dark: measured, the lava is left out.
+    std::vector<uint8_t> picture(size_t(kGridW) * kGridH * 4, 40);
+    for (size_t i = 0; i < seen.size(); ++i) {
+        if (seen[i]) for (int c = 0; c < 3; ++c) picture[i * 4 + c] = 250;
+    }
+    std::vector<uint8_t> shore(size_t(kGridW) * kGridH * 4, 40);
+    bool any = false;
+    CHECK(measureLog2(picture.data(), kGridW, kGridH, false, seen.data(), &any) ==
+          Catch::Approx(measureLog2(shore.data(), kGridW, kGridH, false)));
+    CHECK(any);
+    // And the floor whole at that share: an exposure under one held at one.
+    CHECK(self_lit::withFloor(0.6f, share) == Catch::Approx(1.0f));
+    // A dark view's exposure over one is left as it is.
+    CHECK(self_lit::withFloor(1.3f, share) == 1.3f);
+    // All of the view lava: nothing left to measure.
+    std::vector<uint8_t> all(seen.size(), 1);
+    CHECK(measureLog2(picture.data(), kGridW, kGridH, false, all.data(), &any) == 0.0f);
+    CHECK_FALSE(any);
+}
+
+TEST_CASE("the floor grows smoothly with the share, with no threshold", "[eye]") {
+    float last = self_lit::withFloor(0.5f, 0.0f);
+    for (int i = 1; i <= 400; ++i) {
+        const float e = self_lit::withFloor(0.5f, float(i) / 1000.0f);
+        CHECK(e >= last);
+        CHECK(e - last < 0.01f);
+        last = e;
+    }
+    CHECK(last == Catch::Approx(1.0f));
+}
+
+TEST_CASE("turning toward lava and away again never steps", "[eye]") {
+    const Params p = paramsFor(100, kDefaultSeconds);
+    // The share as the camera turns: none, a quick turn to half a view of
+    // lava, held, then a quick turn away; the eye itself at 0.6.
+    float eased = 0.0f;
+    float last = self_lit::withFloor(0.6f, eased);
+    CHECK(last == 0.6f);
+    for (int f = 0; f < 900; ++f) {
+        float share = 0.0f;
+        if (f >= 60 && f < 75) share = 0.5f * float(f - 60) / 15.0f;
+        else if (f >= 75 && f < 500) share = 0.5f;
+        else if (f >= 500 && f < 515) share = 0.5f * float(515 - f) / 15.0f;
+        eased = self_lit::easeShare(eased, share, 1.0f / 60.0f, p);
+        const float e = self_lit::withFloor(0.6f, eased);
+        CHECK(std::abs(e - last) < 0.02f);
+        last = e;
+    }
+    // Back where it began once the lava has long been out of view.
+    CHECK(last == Catch::Approx(0.6f).margin(1e-3f));
 }
