@@ -722,6 +722,7 @@ set(WOWEE_SOURCES
     src/core/input.cpp
     src/core/gamepad.cpp
     src/core/logger.cpp
+    src/core/search_fold.cpp
     src/core/thread_priority.cpp
     src/core/memory_monitor.cpp
     src/core/app_clock.cpp
@@ -3100,6 +3101,7 @@ add_executable(wowee_editor
     # Core
     src/core/window.cpp
     src/core/logger.cpp
+    src/core/search_fold.cpp
     src/core/thread_priority.cpp
     src/core/memory_monitor.cpp
 

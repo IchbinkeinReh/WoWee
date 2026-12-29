@@ -4249,6 +4249,12 @@ wowee_add_test(test_weapon_attachment
 wowee_add_test(test_loot_sparkles
     SOURCES test_loot_sparkles.cpp)
 
+# ── test_search_fold ────────────────────────────────────────
+# The profession and trainer windows' search: case and accents folded by
+# the client's language.
+wowee_add_test(test_search_fold
+    SOURCES test_search_fold.cpp ${CMAKE_SOURCE_DIR}/src/core/search_fold.cpp)
+
 # ── test_wdl_loader ─────────────────────────────────────────
 # The .wdl horizon's heights and tiles (pipeline/wdl_loader.hpp).
 wowee_add_test(test_wdl_loader

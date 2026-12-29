@@ -30,6 +30,9 @@
 #include "game/quest_poi_icons.hpp"
 #include "game/quest_poi_blobs.hpp"
 #include "game/quest_handler.hpp"
+#include "game/expansion_profile.hpp"
+#include "core/search_fold.hpp"
+#include "game/chat_profanity.hpp"
 #include "game/quest_rewards.hpp"
 #include "game/quest_text.hpp"
 #include "game/glyph_socket.hpp"
@@ -3000,6 +3003,7 @@ struct TradeSkillWindow {
     game::trade_skill::List list;
     game::trade_skill::List::Filters filters;
     std::string search;                         ///< As it is searched for
+    int searchLocale = 0;                       ///< The language it was folded for
     int minLevel = 0, maxLevel = 0;
     uint32_t selected = 0;                      ///< The recipe's spell
     uint32_t line = 0;
@@ -3054,9 +3058,10 @@ static const game::ItemQueryResponseData* craftedItem(game::GameHandler* gh,
 static bool tradeSkillSearchMatches(game::GameHandler* gh, const game::trade_skill::Recipe& r) {
     const auto& window = tradeSkillWindow();
     const std::string& needle = window.search;
-    const auto hit = [&needle](std::string text) {
-        toLowerInPlace(text);
-        return text.find(needle) != std::string::npos;
+    // Every line folded as the word was.
+    const int locale = window.searchLocale;
+    const auto hit = [&needle, locale](const std::string& text) {
+        return core::searchFold(text, locale).find(needle) != std::string::npos;
     };
     const auto text = [](const char* key, const char* enUS) { return game::interfaceString(key, enUS); };
     const auto spellIt = gh->spellNameCacheRef().find(r.spellId);
@@ -3258,7 +3263,17 @@ static int tradeSkillHeaderSetCollapsed(lua_State* L, bool collapsed, const char
     return tradeSkillRefiltered(gh);
 }
 
-/// What the trainer panel's search box holds, folded to lower case.
+/// The client's language as the search folding numbers it:
+/// the active expansion profile's locale, enUS without one.
+static int searchLocaleOf(lua_State* L) {
+    auto* svc = getLuaServices(L);
+    const auto* profile = svc && svc->expansionRegistry ? svc->expansionRegistry->getActive() : nullptr;
+    return game::chat_profanity::localeIndex(profile ? profile->locale : std::string("enUS"));
+}
+
+/// What the trainer panel's search box holds, folded as the profession
+/// window's search folds (core::searchFold), and the language it was folded
+/// for.
 ///
 /// 3.3.5's trainer has no search box; this client's has one. It hides the
 /// services whose names do not match, beside the client's own filters (see
@@ -3266,6 +3281,10 @@ static int tradeSkillHeaderSetCollapsed(lua_State* L, bool collapsed, const char
 static std::string& trainerSearch() {
     static std::string search;
     return search;
+}
+static int& trainerSearchLocale() {
+    static int locale = 0;
+    return locale;
 }
 
 /// Case-insensitively, because a player types "linen" and the spell is called
@@ -3463,8 +3482,8 @@ static game::TrainerServiceList::Lookups trainerLookups(game::GameHandler* gh, b
     };
     if (!trainerSearch().empty()) {
         lk.searchHides = [gh](const game::TrainerServiceList::Row& r) {
-            return foldedForSearch(gh->getSpellName(static_cast<uint32_t>(r.spellId))).find(trainerSearch()) ==
-                   std::string::npos;
+            return core::searchFold(gh->getSpellName(static_cast<uint32_t>(r.spellId)), trainerSearchLocale())
+                       .find(trainerSearch()) == std::string::npos;
         };
     }
     return lk;
@@ -6138,14 +6157,17 @@ void registerQuestLuaAPI(lua_State* L) {
             const char* given = lua_tostring(L, 1);
             std::string word = given ? given : "";
             auto& window = tradeSkillWindow();
-            // The client keeps the word folded to lower case and compares the
-            // next one with it case-blind: 'Erz' after 'erz' is the same word,
-            // no new list and no event.
-            toLowerInPlace(word);
-            if (word == window.search) return 0;
+            // The client keeps the word folded as its language folds it
+            // (deDE: every letter to lower case and ß to ss) and compares
+            // the next one with it case-blind: 'Erz' after 'erz' is the same
+            // word, no new list and no event.
+            const int locale = searchLocaleOf(L);
+            word = core::searchFold(word, locale);
+            if (word == window.search && locale == window.searchLocale) return 0;
             auto* gh = getGameHandler(L);
             (void)tradeSkillList(gh);   // another line's has none
             window.search = std::move(word);
+            window.searchLocale = locale;
             return tradeSkillRefiltered(gh, "TRADE_SKILL_FILTER_UPDATE");
         }},
                 {"SetTradeSkillItemLevelFilter", [](lua_State* L) -> int {
@@ -6659,9 +6681,13 @@ void registerQuestLuaAPI(lua_State* L) {
                 // The search box this client's trainer panel has and 3.3.5's
                 // does not; it redraws the way the type filter does.
                 {"WoweeSetTrainerSearch", [](lua_State* L) -> int {
-            std::string text = foldedForSearch(luaL_optstring(L, 1, ""));
-            if (text == trainerSearch()) return 0;
+            // Folded as the profession window's search is: 'GEWÜRZ' finds
+            // 'Gewürz', 'gross' finds 'Große'.
+            const int locale = searchLocaleOf(L);
+            std::string text = core::searchFold(luaL_optstring(L, 1, ""), locale);
+            if (text == trainerSearch() && locale == trainerSearchLocale()) return 0;
             trainerSearch() = text;
+            trainerSearchLocale() = locale;
             trainerRefilter(L);
             return 0;
         }},

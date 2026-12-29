@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "core/utf16.hpp"
+
 namespace wowee::game::name_rules {
 
 /// The client's name check, as the arena charter purchase calls it: the result
@@ -43,10 +45,10 @@ inline bool toUtf16(const std::string& in, std::vector<uint16_t>& out) {
             if ((cc & 0xC0) != 0x80) return false;
             cp = (cp << 6) | (cc & 0x3F);
         }
-        if (cp >= 0x10000) {
-            cp -= 0x10000;
-            out.push_back(static_cast<uint16_t>(0xD800 + (cp >> 10)));
-            out.push_back(static_cast<uint16_t>(0xDC00 + (cp & 0x3FF)));
+        if (cp >= ::wowee::core::kSupplementaryFirst) {
+            cp -= ::wowee::core::kSupplementaryFirst;
+            out.push_back(static_cast<uint16_t>(::wowee::core::kHighSurrogateFirst + (cp >> 10)));
+            out.push_back(static_cast<uint16_t>(::wowee::core::kLowSurrogateFirst + (cp & 0x3FF)));
         } else {
             out.push_back(static_cast<uint16_t>(cp));
         }
