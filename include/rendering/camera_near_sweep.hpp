@@ -204,6 +204,100 @@ inline glm::vec3 closestOnTriangle(const glm::vec3& p, const glm::vec3& a, const
     return a + ab * (vb * denom) + ac * (vc * denom);
 }
 
+/// The box swept as the drawn view is turned: its width along the view's
+/// right, level, its height along the view's up - where the 3.3.5a client's
+/// look-at "up" along x (box) turns the rectangle about the line, a quarter
+/// turn when it looks along x, so its narrow side lies across the view and
+/// a face the drawn near plane cuts can lie outside it. `half` is the drawn
+/// near plane's half-extents. No box (length 0) straight up or down, or not
+/// beyond the near clip.
+inline Box viewBox(const glm::vec3& camera, const glm::vec3& pivot, float nearClip, const glm::vec2& half) {
+    Box b;
+    const glm::vec3 way = pivot - camera;
+    const float d = std::sqrt(glm::dot(way, way));
+    if (d - nearClip < 0.001f || d < 1e-4f) return b;
+    b.along = way / d;
+    const glm::vec3 right = glm::cross(b.along, glm::vec3(0.0f, 0.0f, 1.0f));
+    if (glm::dot(right, right) < 1e-6f) return b;
+    b.side = glm::normalize(right);
+    b.up = glm::cross(b.side, b.along);
+    b.halfW = half.x;
+    b.halfH = half.y;
+    b.origin = camera + b.along * nearClip;
+    b.length = d - nearClip;
+    return b;
+}
+
+/// Whether the triangle cuts the box's first rectangle - the near plane's,
+/// where the camera stands: some of it within the rectangle's four sides
+/// lies on both sides of its plane.
+inline bool cutsNearRect(const Box& b, const glm::vec3& p0, const glm::vec3& p1, const glm::vec3& p2) {
+    if (b.length <= 0.0f || b.halfW <= 0.0f || b.halfH <= 0.0f) return false;
+    const auto local = [&](const glm::vec3& p) {
+        const glm::vec3 r = p - b.origin;
+        return glm::vec3(glm::dot(r, b.side) / b.halfW, glm::dot(r, b.up) / b.halfH, glm::dot(r, b.along));
+    };
+    std::array<glm::vec3, 12> poly{local(p0), local(p1), local(p2)};
+    std::array<glm::vec3, 12> next{};
+    size_t n = 3;
+    for (int plane = 0; plane < 4 && n > 0; ++plane) {
+        const int axis = plane >> 1;
+        const bool upper = (plane & 1) != 0;
+        const auto dist = [&](const glm::vec3& v) { return upper ? 1.0f - v[axis] : v[axis] + 1.0f; };
+        size_t m = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const glm::vec3& a = poly[i];
+            const glm::vec3& c = poly[(i + 1) % n];
+            const float da = dist(a), dc = dist(c);
+            if (da >= 0.0f && m < next.size()) next[m++] = a;
+            if ((da >= 0.0f) != (dc >= 0.0f) && m < next.size()) next[m++] = a + (c - a) * (da / (da - dc));
+        }
+        poly = next;
+        n = m;
+    }
+    if (n == 0) return false;
+    float lo = poly[0].z, hi = poly[0].z;
+    for (size_t i = 1; i < n; ++i) {
+        lo = std::min(lo, poly[i].z);
+        hi = std::max(hi, poly[i].z);
+    }
+    return lo <= 0.0f && hi >= 0.0f;
+}
+
+/// The camera's distance drawn in until the drawn near plane cuts none of
+/// `tris` (three points each): each round, of the faces it cuts, the one
+/// reaching nearest the pivot in the view's own box (viewBox), and the
+/// near plane taken just past it - a few rounds for what it meets on the
+/// way. Unchanged where it cuts none, so everything else stays as the
+/// client's sweep left it.
+inline float clearNearRect(float distance, const glm::vec3& pivot, const glm::vec3& camDir, float nearClip,
+                           const glm::vec2& half, const std::vector<glm::vec3>& tris) {
+    for (int round = 0; round < 4; ++round) {
+        const Box b = viewBox(pivot + camDir * distance, pivot, nearClip, half);
+        if (b.length <= 0.0f) break;
+        float reached = -1.0f;
+        for (size_t i = 0; i + 2 < tris.size(); i += 3) {
+            if (!cutsNearRect(b, tris[i], tris[i + 1], tris[i + 2])) continue;
+            reached = std::max(reached, reach(b, tris[i], tris[i + 1], tris[i + 2]));
+        }
+        if (reached < 0.0f) break;
+        // Just past it: the rectangle is already the margin wider than drawn.
+        distance = std::max(0.0f, distance - reached * b.length - 1e-3f);
+    }
+    return distance;
+}
+
+/// How much of clearOfFaces' move the eye takes at `distance` from the
+/// pivot: all of it within `clearance`, none from `clearance + fade` on,
+/// smoothly between - so the eye moves on continuously as the distance
+/// crosses where the step begins.
+inline float nearHeadShare(float distance, float clearance, float fade) {
+    if (distance <= clearance) return 1.0f;
+    if (fade <= 0.0f || distance >= clearance + fade) return 0.0f;
+    const float t = 1.0f - (distance - clearance) / fade;
+    return t * t * (3.0f - 2.0f * t);
+}
+
 /// The eye moved off the faces in `tris` (three points each) until none is
 /// nearer than `clearance`: each round away from the nearest point by what
 /// is missing, `away` (a unit vector, back from where it looks) when the eye

@@ -5549,6 +5549,68 @@ std::string WMORenderer::describeRay(const glm::vec3& origin, const glm::vec3& d
     return hits.empty() ? std::string("-") : s.str();
 }
 
+std::string WMORenderer::describeQuad(const glm::vec3& qa, const glm::vec3& qb, const glm::vec3& qc,
+                                      const glm::vec3& qd) const {
+    const glm::vec3 lo = glm::min(glm::min(qa, qb), glm::min(qc, qd)) - glm::vec3(0.05f);
+    const glm::vec3 hi = glm::max(glm::max(qa, qb), glm::max(qc, qd)) + glm::vec3(0.05f);
+    std::vector<size_t> cands;
+    gatherCandidates(lo, hi, cands);
+    // A segment against a triangle, both sides.
+    const auto crosses = [](const glm::vec3& p, const glm::vec3& q, const glm::vec3& a, const glm::vec3& b,
+                            const glm::vec3& c) {
+        const glm::vec3 d = q - p;
+        const float len = glm::length(d);
+        if (len < 1e-6f) return false;
+        float t = rayTriangleIntersect(p, d / len, a, b, c);
+        if (t <= 0.0f) t = rayTriangleIntersect(p, d / len, a, c, b);
+        return t > 0.0f && t <= len;
+    };
+    std::ostringstream s;
+    int n = 0;
+    for (size_t idx : cands) {
+        const auto& instance = instances[idx];
+        if (instance.hidden) continue;
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end()) continue;
+        const ModelData& model = it->second;
+        for (const auto& group : model.groups) {
+            const auto& verts = group.collisionVertices;
+            const auto& indices = group.collisionIndices;
+            for (size_t ts = 0; ts + 2 < indices.size(); ts += 3) {
+                const glm::vec3 a(instance.modelMatrix * glm::vec4(verts[indices[ts]], 1.0f));
+                const glm::vec3 b(instance.modelMatrix * glm::vec4(verts[indices[ts + 1]], 1.0f));
+                const glm::vec3 c(instance.modelMatrix * glm::vec4(verts[indices[ts + 2]], 1.0f));
+                if (glm::max(glm::max(a, b), c).x < lo.x || glm::min(glm::min(a, b), c).x > hi.x ||
+                    glm::max(glm::max(a, b), c).y < lo.y || glm::min(glm::min(a, b), c).y > hi.y ||
+                    glm::max(glm::max(a, b), c).z < lo.z || glm::min(glm::min(a, b), c).z > hi.z) {
+                    continue;
+                }
+                const bool hit = crosses(qa, qb, a, b, c) || crosses(qb, qc, a, b, c) || crosses(qc, qd, a, b, c) ||
+                                 crosses(qd, qa, a, b, c) || crosses(qa, qc, a, b, c) || crosses(qb, qd, a, b, c) ||
+                                 crosses(a, b, qa, qb, qc) || crosses(b, c, qa, qb, qc) || crosses(c, a, qa, qb, qc) ||
+                                 crosses(a, b, qa, qc, qd) || crosses(b, c, qa, qc, qd) || crosses(c, a, qa, qc, qd);
+                if (!hit) continue;
+                const size_t tri = ts / 3;
+                const uint32_t mopy = tri < group.triMopyFlags.size() ? group.triMopyFlags[tri] : 0xffff;
+                const uint32_t mat = tri < group.triMaterials.size() ? group.triMaterials[tri] : 0xffff;
+                std::string tex;
+                if (mat < model.materialTextureIndices.size()) {
+                    const uint32_t ti = model.materialTextureIndices[mat];
+                    if (ti < model.textureNames.size()) tex = model.textureNames[ti];
+                }
+                if (n++ < 8) {
+                    s << (n > 1 ? " | " : "") << model.wmoId << "/" << group.groupIndex << "/0x" << std::hex << mopy
+                      << std::dec << "/gf0x" << std::hex << group.groupFlags << std::dec << "/" << tex << " (" << a.x
+                      << "," << a.y << "," << a.z << ")(" << b.x << "," << b.y << "," << b.z << ")(" << c.x << ","
+                      << c.y << "," << c.z << ")";
+                }
+            }
+        }
+    }
+    if (n == 0) return "-";
+    return std::to_string(n) + ": " + s.str();
+}
+
 // Occlusion queries stubbed out in Vulkan (were disabled by default anyway)
 
 void WMORenderer::recreatePipelines() {

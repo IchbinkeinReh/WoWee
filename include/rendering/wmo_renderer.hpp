@@ -693,6 +693,11 @@ public:
     /// WOWEE_CAMCOL_DIAG: every building face the segment crosses, nearest
     /// first, unfiltered, as "dist:wmoId/group/MOPY/mat/texture".
     [[nodiscard]] std::string describeRay(const glm::vec3& origin, const glm::vec3& direction, float maxDistance) const;
+    /// WOWEE_CAMCOL_DIAG: every building face, unfiltered, that crosses the
+    /// quad a, b, c, d (the near plane's rectangle), as
+    /// "wmoId/group/MOPY/texture/camera-gathered".
+    [[nodiscard]] std::string describeQuad(const glm::vec3& a, const glm::vec3& b, const glm::vec3& c,
+                                           const glm::vec3& d) const;
 
     /**
      * Limit expensive collision/raycast queries to objects near a focus point.

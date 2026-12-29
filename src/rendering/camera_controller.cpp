@@ -1378,17 +1378,50 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
     // stood against.
     glm::vec3 actualCam = pivot + camDir * actualDist;
 
+    // A wanted departure: the drawn near plane cuts no face. The 3.3.5a
+    // client's swept box is its near rectangle turned about the line by its
+    // look-at's "up" along x - a quarter turn when it looks along x, its
+    // narrow side across the view - so looking along a wall the drawn near
+    // plane can reach through a face the box missed (Dalaran's toy shop,
+    // the facade 0.22 yd beside the line, the box 0.18 wide there, the near
+    // plane 0.26). Where it cuts one, the camera comes in until it does not
+    // (camera_sweep::clearNearRect); elsewhere nothing changes.
+    if (camera && actualDist > camera->getNearPlane() + 0.001f && (wmoRenderer || m2Renderer || terrainManager)) {
+        const glm::vec2 half = camera_sweep::nearHalfExtents(camera->getNearPlane(), camera->getFovDegrees(),
+                                                             camera->getAspectRatio()) +
+                               glm::vec2(camera_sweep::kWallMargin);
+        const camera_sweep::Box start = camera_sweep::viewBox(actualCam, pivot, camera->getNearPlane(), half);
+        if (start.length > 0.0f) {
+            glm::vec3 lo, hi;
+            camera_sweep::bounds(start, lo, hi);
+            lo = glm::min(lo, actualCam) - glm::vec3(0.05f);
+            hi = glm::max(hi, actualCam) + glm::vec3(0.05f);
+            static thread_local std::vector<glm::vec3> rectFaces;
+            rectFaces.clear();
+            if (wmoRenderer) wmoRenderer->gatherCameraTriangles(lo, hi, rectFaces);
+            if (m2Renderer) m2Renderer->gatherCollisionTriangles(lo, hi, rectFaces, false, /*includeGameObjects=*/true);
+            if (terrainManager) terrainManager->gatherBlobShadowGround(lo, hi, rectFaces);
+            actualDist = camera_sweep::clearNearRect(actualDist, pivot, camDir, camera->getNearPlane(), half,
+                                                     rectFaces);
+            actualCam = pivot + camDir * actualDist;
+        }
+    }
+
     // A wanted departure (user decision 2026-12-29): drawn in that far,
     // the eye is kept the near plane's reach off the faces round it, so a
     // character pressed against a wall never shows the wall's far side - which
-    // the 3.3.5a client, whose eye stays at the pivot, does a little. Only here,
-    // with the camera fallen to the head or zoomed into it; further out the
-    // sweep keeps the near plane clear (camera_sweep::clearOfFaces).
+    // the 3.3.5a client, whose eye stays at the pivot, does a little. Only with the
+    // camera fallen to the head or zoomed into it, where the near plane's
+    // rectangle (above) has no room left to come in (camera_sweep::
+    // clearOfFaces). Faded out over kFade beyond that, so the eye never hops
+    // where the distance crosses it (the Violet Gate, 0.3 yd between two
+    // degrees of turn).
     if (camera) {
         const float clearance = camera_sweep::nearPlaneReach(camera->getNearPlane(), camera->getFovDegrees(),
                                                              camera->getAspectRatio()) +
                                 camera_sweep::kWallMargin;
-        if (actualDist < clearance && (wmoRenderer || m2Renderer || terrainManager)) {
+        constexpr float kFade = 0.3f;
+        if (actualDist < clearance + kFade && (wmoRenderer || m2Renderer || terrainManager)) {
             static thread_local std::vector<glm::vec3> nearFaces;
             nearFaces.clear();
             const glm::vec3 pad(2.0f * clearance);
@@ -1397,7 +1430,8 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
                 m2Renderer->gatherCollisionTriangles(actualCam - pad, actualCam + pad, nearFaces, false,
                                                      /*includeGameObjects=*/true);
             if (terrainManager) terrainManager->gatherBlobShadowGround(actualCam - pad, actualCam + pad, nearFaces);
-            actualCam = camera_sweep::clearOfFaces(actualCam, nearFaces, clearance, camDir);
+            const glm::vec3 cleared = camera_sweep::clearOfFaces(actualCam, nearFaces, clearance, camDir);
+            actualCam = glm::mix(actualCam, cleared, camera_sweep::nearHeadShare(actualDist, clearance, kFade));
         }
     }
 
@@ -1473,6 +1507,25 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
     // own after it.
 
     camera->setPosition(actualCam);
+    if (kCamColDiag && wmoRenderer) {
+        static float quadT = 0.0f;
+        quadT += deltaTime;
+        if (quadT >= 1.0f) {
+            quadT = 0.0f;
+            const glm::vec3 fwd = -camDir;
+            const glm::vec3 right = glm::normalize(glm::cross(fwd, glm::vec3(0.0f, 0.0f, 1.0f)));
+            const glm::vec3 up = glm::cross(right, fwd);
+            const glm::vec2 h = camera_sweep::nearHalfExtents(camera->getNearPlane(), camera->getFovDegrees(),
+                                                              camera->getAspectRatio());
+            const glm::vec3 c = actualCam + fwd * camera->getNearPlane();
+            LOG_WARNING("CAMCOL eye=(", actualCam.x, ", ", actualCam.y, ", ", actualCam.z, ") dist=",
+                        glm::length(actualCam - pivot), " camfwd=(", camera->getForward().x, ", ",
+                        camera->getForward().y, ", ", camera->getForward().z, ") fwd=(", fwd.x, ", ", fwd.y, ", ",
+                        fwd.z, ") half=(", h.x, ", ", h.y, ") nearquad ",
+                        wmoRenderer->describeQuad(c - right * h.x - up * h.y, c + right * h.x - up * h.y,
+                                                  c + right * h.x + up * h.y, c - right * h.x + up * h.y));
+        }
+    }
     // The pitch offset tilts the view, easing back to 0 out of a seat.
     pivotStanding_.following = thirdPerson;
     pivotStanding_.moving = f.nowForward || f.nowBackward || f.nowStrafeLeft || f.nowStrafeRight;

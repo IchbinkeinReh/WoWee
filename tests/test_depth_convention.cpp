@@ -268,8 +268,82 @@ TEST_CASE("fallen to the head, the eye keeps the near plane off the wall (wanted
     // The controller does it only when the camera has fallen inside that
     // reach (or is zoomed into the head), with the 3.3.5a client's near clip.
     const std::string body = wowee::test::slurp("src/rendering/camera_controller.cpp");
-    CHECK(body.find("if (actualDist < clearance && (wmoRenderer || m2Renderer || terrainManager))") != std::string::npos);
-    CHECK(body.find("actualCam = camera_sweep::clearOfFaces(actualCam, nearFaces, clearance, camDir);") !=
+    CHECK(body.find("if (actualDist < clearance + kFade && (wmoRenderer || m2Renderer || terrainManager))") !=
           std::string::npos);
+    CHECK(body.find("camera_sweep::clearOfFaces(actualCam, nearFaces, clearance, camDir);") != std::string::npos);
+    CHECK(body.find("camera_sweep::nearHeadShare(actualDist, clearance, kFade)") != std::string::npos);
     CHECK(wowee::test::slurp("include/rendering/camera.hpp").find("float nearPlane = 0.2f;") != std::string::npos);
+}
+
+TEST_CASE("looking along Dalaran's facade the drawn near plane never cuts it, and the eye moves on smoothly",
+          "[camera]") {
+    using namespace wowee::rendering::camera_sweep;
+    const float aspect = 1920.0f / 1032.0f;
+    const float nearClip = 0.2f;
+    // The facade at the toy shop's stair landing, a plane eight yards each
+    // way about the foot of the pivot, as in the case above.
+    const glm::vec3 pivot(5802.92f, 701.425f, 645.017f);
+    const glm::vec3 a(5801.31f, 701.407f, 638.457f), b(5801.33f, 701.189f, 647.084f), c(5807.16f, 701.169f, 638.47f);
+    const glm::vec3 n = glm::normalize(glm::cross(b - a, c - a));
+    const glm::vec3 u = glm::normalize(c - a), v = glm::cross(n, u);
+    const glm::vec3 foot = pivot - n * glm::dot(pivot - a, n);
+    const glm::vec3 q0 = foot - u * 8.0f - v * 8.0f, q1 = foot + u * 8.0f - v * 8.0f;
+    const glm::vec3 q2 = foot + u * 8.0f + v * 8.0f, q3 = foot - u * 8.0f + v * 8.0f;
+    const std::vector<glm::vec3> facade = {q0, q1, q2, q0, q2, q3};
+    const float pivotSide = glm::dot(pivot - a, n);
+
+    // As measured (CAMCOL, pitch 20, yaw 38 from the facing): the line
+    // nearly along the facade, the 3.3.5a client's sweep left the eye 0.86 yd out.
+    const glm::vec3 dir(-0.939127f, -0.0326116f, 0.34202f);
+    const glm::vec2 drawn = nearHalfExtents(nearClip, 54.0f, aspect);
+    const glm::vec2 half = drawn + glm::vec2(kWallMargin);
+    // The client's box is its rectangle turned a quarter about the line
+    // when it looks along x: its width stands upright, its narrow side
+    // lies across the view - toward the facade.
+    const Box client = box(pivot + dir * 8.0f, pivot, nearClip, sweptFovDegrees(54.0f, aspect), aspect, kNearRectScale);
+    CHECK(std::abs(client.side.z) > 0.9f);
+    CHECK(client.halfH < drawn.x);
+    // The drawn near plane there cuts the facade.
+    const Box left = viewBox(pivot + dir * 0.86f, pivot, nearClip, half);
+    CHECK((cutsNearRect(left, q0, q1, q2) || cutsNearRect(left, q0, q2, q3)));
+    // Drawn in until it does not.
+    const float d = clearNearRect(0.86f, pivot, dir, nearClip, half, facade);
+    CHECK(d < 0.86f);
+    if (d > nearClip + 0.001f) {
+        const Box at = viewBox(pivot + dir * d, pivot, nearClip, half);
+        for (size_t i = 0; i + 2 < facade.size(); i += 3) CHECK_FALSE(cutsNearRect(at, facade[i], facade[i + 1], facade[i + 2]));
+    }
+    // Out in the open nothing changes.
+    const glm::vec3 open = glm::normalize(glm::vec3(n.x, n.y, 0.0f) * (pivotSide < 0.0f ? -1.0f : 1.0f) +
+                                          glm::vec3(0, 0, 0.36f));
+    CHECK(clearNearRect(8.0f, pivot, open, nearClip, half, facade) == 8.0f);
+
+    // Turning along the facade in quarter degrees, the whole departure -
+    // the near plane's rectangle, then the near-head step faded in - moves
+    // the eye on without a hop, and the drawn near plane cuts nothing.
+    const float clearance = nearPlaneReach(nearClip, 54.0f, aspect) + kWallMargin;
+    const float baseYaw = std::atan2(dir.y, dir.x);
+    glm::vec3 last(0.0f);
+    bool first = true;
+    for (int k = -80; k <= 80; ++k) {
+        INFO(k);
+        const float yaw = baseYaw + glm::radians(0.25f * static_cast<float>(k));
+        const glm::vec3 line(std::cos(yaw) * std::cos(glm::radians(20.0f)), std::sin(yaw) * std::cos(glm::radians(20.0f)),
+                             std::sin(glm::radians(20.0f)));
+        // Only on the pivot's side of the facade: the other way the line
+        // goes into the wall, which the 3.3.5a client's line test meets.
+        if (glm::dot(line, n) * pivotSide < 0.0f) continue;
+        const float dist = clearNearRect(8.0f, pivot, line, nearClip, half, facade);
+        glm::vec3 eye = pivot + line * dist;
+        eye = glm::mix(eye, clearOfFaces(eye, facade, clearance, line), nearHeadShare(dist, clearance, 0.3f));
+        if (!first) CHECK(glm::length(eye - last) < 0.15f);
+        first = false;
+        last = eye;
+    }
+    // The fade: whole within the clearance, none past it and the fade, smooth.
+    CHECK(nearHeadShare(0.2f, 0.3f, 0.3f) == 1.0f);
+    CHECK(nearHeadShare(0.6f, 0.3f, 0.3f) == 0.0f);
+    for (int i = 0; i < 100; ++i)
+        CHECK(std::abs(nearHeadShare(0.3f + 0.003f * (i + 1), 0.3f, 0.3f) - nearHeadShare(0.3f + 0.003f * i, 0.3f, 0.3f)) <
+              0.03f);
 }
