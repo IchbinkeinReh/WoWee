@@ -4244,6 +4244,11 @@ wowee_add_test(test_detail_doodad_placement
 wowee_add_test(test_weapon_attachment
     SOURCES test_weapon_attachment.cpp)
 
+# ── test_loot_sparkles ──────────────────────────────────────
+# A corpse's loot sparkle: on the creature's attachment, at its size.
+wowee_add_test(test_loot_sparkles
+    SOURCES test_loot_sparkles.cpp)
+
 # ── test_wdl_loader ─────────────────────────────────────────
 # The .wdl horizon's heights and tiles (pipeline/wdl_loader.hpp).
 wowee_add_test(test_wdl_loader

@@ -43,13 +43,6 @@ bool LootSparkles::ensureModel(M2Renderer* m2, pipeline::AssetManager* assets) {
     return true;
 }
 
-LootSparkles::Spot LootSparkles::onCorpse(uint64_t guid, const glm::vec3& position) {
-    Spot spot;
-    spot.guid = guid;
-    spot.frame = glm::translate(glm::mat4(1.0f), position);
-    return spot;
-}
-
 void LootSparkles::update(M2Renderer* m2, pipeline::AssetManager* assets, const std::vector<Spot>& spots) {
     if (m2 != m2_) {
         // A different renderer holds none of the instances kept here.

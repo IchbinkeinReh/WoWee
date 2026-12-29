@@ -1,10 +1,13 @@
 #pragma once
 
 #include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 #include <cstdint>
 #include <unordered_map>
 #include <cstddef>
 #include <vector>
+
+#include "core/weapon_attachment.hpp"
 
 namespace wowee {
 namespace pipeline { class AssetManager; }
@@ -27,9 +30,30 @@ public:
         glm::mat4 frame{1.0f};
     };
 
-    /// A corpse's spot: on the body where it lies (render coordinates), at
-    /// the model's own size.
-    static Spot onCorpse(uint64_t guid, const glm::vec3& position);
+    /// The attachment a corpse's sparkle hangs on: the built-in effect 4,
+    /// SpellVisualEffectName 14, at 0x13. A model without it shows none (the
+    /// client has no fallback and takes the effect off).
+    static constexpr uint32_t kCorpseAttachment = 0x13;
+    /// That effect's Scale and allowed scales (SpellVisualEffectName 14).
+    static constexpr float kCorpseEffectScale = 1.0f;
+    static constexpr float kCorpseMinScale = 0.01f;
+    static constexpr float kCorpseMaxScale = 100.0f;
+
+    /// A corpse's spot: on the creature model's attachment 0x13 as it is now
+    /// (`attachment`, the attachment point's world frame), sized as
+    /// the client sizes an effect on a unit - its CreatureModelData
+    /// AttachedEffectScale times the effect's scale, kept within the allowed
+    /// scales as the attachment's own scale shows it (core::kitEffectScale) -
+    /// on top of the attachment's frame, which carries the unit's size.
+    static Spot onCorpse(uint64_t guid, const glm::mat4& attachment, float attachedEffectScale) {
+        const float scale = core::kitEffectScale(attachedEffectScale, kCorpseEffectScale,
+                                                 glm::length(glm::vec3(attachment[0])), kCorpseMinScale,
+                                                 kCorpseMaxScale);
+        Spot spot;
+        spot.guid = guid;
+        spot.frame = attachment * glm::scale(glm::mat4(1.0f), glm::vec3(scale));
+        return spot;
+    }
 
     /// Once a frame with everything that sparkles now. Starts the sparkle on
     /// new ones, keeps each on its thing, and stops it on the rest.

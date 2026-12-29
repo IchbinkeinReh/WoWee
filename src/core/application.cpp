@@ -9059,9 +9059,17 @@ void Application::updateLootSparkles() {
         },
         [&](uint64_t guid, const game::Entity& entity) {
             if (static_cast<const game::Unit&>(entity).getHealth() != 0) return;
-            glm::vec3 position;
-            if (getRenderPositionForGuid(guid, position))
-                spots.push_back(rendering::LootSparkles::onCorpse(guid, position));
+            // On the creature model's attachment 0x13, sized by its
+            // AttachedEffectScale, as the client sizes a unit's effect; none on a model
+            // without that attachment, nor before the model is in.
+            auto* characters = renderer->getCharacterRenderer();
+            const uint32_t instance = entitySpawner_ ? entitySpawner_->getCreatureInstanceId(guid) : 0;
+            glm::mat4 attachment(1.0f);
+            if (!characters || instance == 0 ||
+                !characters->getAttachmentTransform(instance, rendering::LootSparkles::kCorpseAttachment, attachment))
+                return;
+            spots.push_back(rendering::LootSparkles::onCorpse(
+                guid, attachment, entitySpawner_->kitAttachedEffectScale(instance)));
         });
     // Game objects the server marks to sparkle, or the player tracks
     // on their model's base, sized to the model.
