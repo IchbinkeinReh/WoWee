@@ -870,11 +870,15 @@ TEST_CASE("volumetric light: three Debug Glow sliders, 200 % by default", "[volu
         const char* fileKey;
         const char* field;
         const char* german;
+        int byDefault;
+        float inPresets;
     };
+    // The lamps at 500 by default and above Ultra (user decision
+    // 2026-12-29; 1000 in the presets before).
     const Slider sliders[] = {
-        {"dbgvlsun", "dbg_vl_sun", "pendingDbgVlSun", "VL Sonne %"},
-        {"dbgvlmoon", "dbg_vl_moon", "pendingDbgVlMoon", "VL Mond %"},
-        {"dbgvllights", "dbg_vl_lights", "pendingDbgVlLights", "VL Lichter %"},
+        {"dbgvlsun", "dbg_vl_sun", "pendingDbgVlSun", "VL Sonne %", 200, 1000.0f},
+        {"dbgvlmoon", "dbg_vl_moon", "pendingDbgVlMoon", "VL Mond %", 200, 1000.0f},
+        {"dbgvllights", "dbg_vl_lights", "pendingDbgVlLights", "VL Lichter %", 500, 500.0f},
     };
     const std::string io = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
     const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
@@ -887,17 +891,18 @@ TEST_CASE("volumetric light: three Debug Glow sliders, 200 % by default", "[volu
         CHECK(r->minValue == 0.0f);
         CHECK(r->maxValue == 1000.0f);  // user 2026-12-09 (400 before)
         CHECK(r->step == 5.0f);
-        CHECK(r->defaultValue == 200.0f);
+        CHECK(r->defaultValue == static_cast<float>(s.byDefault));
         CHECK(std::string(r->category) == "Debug Glow");
         CHECK(std::string(r->enabledWhen) == "volumetriclight");
         // The panel opens there when the file has no value; the presets
         // above Ultra set the user's own, ten times the base (2026-12-12).
-        CHECK(header.find(std::string("int ") + s.field + " = 200;") != std::string::npos);
+        CHECK(header.find(std::string("int ") + s.field + " = " + std::to_string(s.byDefault) + ";") !=
+              std::string::npos);
         bool inPreset = false;
         for (const auto& e : wowee::ui::kUltraDebugValues) {
             if (std::string(e.key) == s.key) {
                 inPreset = true;
-                CHECK(e.value == 1000.0f);
+                CHECK(e.value == s.inPresets);
             }
         }
         CHECK(inPreset);
@@ -908,7 +913,8 @@ TEST_CASE("volumetric light: three Debug Glow sliders, 200 % by default", "[volu
         CHECK(characters(de->label) <= 24);
         REQUIRE(de->tooltip != nullptr);
         CHECK(std::string(de->tooltip).size() > 40);
-        CHECK(std::string(de->tooltip).find("Standard 200") != std::string::npos);
+        CHECK(std::string(de->tooltip).find("Standard " + std::to_string(s.byDefault)) != std::string::npos);
+        CHECK(std::string(r->tooltip).find("Default " + std::to_string(s.byDefault) + ".") != std::string::npos);
         // Saved, loaded clamped to the row's range, bound, applied live.
         CHECK(io.find(std::string("out << \"") + s.fileKey + "=\" << settingsPanel_." + s.field) != std::string::npos);
         CHECK(io.find(std::string("key == \"") + s.fileKey + "\") settingsPanel_." + s.field +

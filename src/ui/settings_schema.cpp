@@ -667,7 +667,7 @@ constexpr SettingDesc kSchema[] = {
     {"dbgvllights", "Volumetric light: lights (%)", SettingKind::Int, 0, 1000, 5, "Debug Glow", "",
      "How much light lamps, fires and lava give the air around them\n"
      "with the volumetric light on (Details). 100 the base, 0 none,\n"
-     "1000 ten times. Default 200.", "", 200, "volumetriclight"},
+     "1000 ten times. Default 500.", "", 500, "volumetriclight"},
     // How many frames the volumetric light's history averages over
     // (volumetric_light::historyWeight; user 2026-11-27: five were too few).
     {"dbgvlhistory", "Volumetric light: smoothing (frames)", SettingKind::Int, 1, 60, 1, "Debug Glow", "",

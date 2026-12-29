@@ -497,6 +497,10 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
     user["dbgvlhistory"] = 5.0f;
     REQUIRE(user.count("upscaler") == 1);
     user["upscaler"] = 0.0f;
+    // The volumetric light's lamps at 500 % (user decision
+    // 2026-12-29), where the file has 1000.
+    REQUIRE(user.count("dbgvllights") == 1);
+    user["dbgvllights"] = 500.0f;
 
     std::size_t count = 0;
     const auto* schema = wowee::ui::clientSettingsSchema(count);
@@ -1157,6 +1161,32 @@ TEST_CASE("a preset puts every other row on its pages back to its default", "[se
     REQUIRE(at != std::string::npos);
     const std::string body = panel.substr(at, panel.find("\n}\n", at) - at);
     CHECK(body.find("presetRowValues(static_cast<int>(preset))") != std::string::npos);
+}
+
+TEST_CASE("the volumetric light's lamps at 500 % above Ultra, by default and at a first start", "[settings]") {
+    // User decision 2026-12-29: 1000 made Dalaran's candles too bright.
+    for (const int stored : {wowee::ui::kPresetUltraPlus, wowee::ui::kPresetUltraSuper, wowee::ui::kPresetUltraMega,
+                             wowee::ui::kDefaultGraphicsPreset}) {
+        INFO(stored);
+        const auto produced = ultraUserSettings(stored);
+        REQUIRE(produced.count("dbgvllights") == 1);
+        CHECK(produced.at("dbgvllights") == 500.0f);
+    }
+    std::size_t count = 0;
+    const auto* schema = wowee::ui::clientSettingsSchema(count);
+    bool found = false;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (std::string(schema[i].key) != "dbgvllights") continue;
+        found = true;
+        CHECK(schema[i].defaultValue == 500.0f);
+    }
+    CHECK(found);
+    CHECK(wowee::test::slurp("include/ui/settings_panel.hpp").find("int pendingDbgVlLights = 500;") !=
+          std::string::npos);
+    // A value the user saved is read back as saved, not reset.
+    const std::string loader = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
+    CHECK(loader.find("else if (key == \"dbg_vl_lights\") settingsPanel_.pendingDbgVlLights = "
+                      "std::clamp(std::stoi(val), 0, 1000);") != std::string::npos);
 }
 
 TEST_CASE("a first start, with no settings file, is Ultra Super in every row it sets", "[settings]") {

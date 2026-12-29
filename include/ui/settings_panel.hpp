@@ -159,10 +159,11 @@ public:
     int pendingDbgModelFlicker = 100;  ///< Debug Glow: model light flicker strength, percent
     /// Debug Glow: the volumetric light's sun, moon and lamp terms, percent
     /// (Renderer::LightingTune::volumetricSun/Moon/Lights).
-    /// 200 by default (user 2026-11-27): a file that has none opens there.
+    /// 200 by default (user 2026-11-27), the lamps 500 (user
+    /// 2026-12-29): a file that has none opens there.
     int pendingDbgVlSun = 200;
     int pendingDbgVlMoon = 200;
-    int pendingDbgVlLights = 200;
+    int pendingDbgVlLights = 500;
     /// Debug Glow: how many frames the volumetric light's history averages
     /// over, 1-60 (Renderer::LightingTune::volumetricHistoryFrames).
     int pendingDbgVlHistory = 20;

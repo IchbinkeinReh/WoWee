@@ -1144,10 +1144,10 @@ public:
         float blobShadow = 1.0f;        ///< the round shadows under units (shadows off, ray tracing off)
         // The volumetric light (volumetric_light::tunedScatter): the sun's,
         // the moon's and the lamps' scatter, 1 the base, 2 by default as
-        // the Debug Glow sliders (user 2026-11-27).
+        // the Debug Glow sliders (user 2026-11-27), the lamps 5.
         float volumetricSun = 2.0f;
         float volumetricMoon = 2.0f;
-        float volumetricLights = 2.0f;
+        float volumetricLights = 5.0f;
         // How many frames the volumetric light's history averages over,
         // 1-60 (volumetric_light::historyWeight; Debug Glow dbgvlhistory).
         int volumetricHistoryFrames = 20;
