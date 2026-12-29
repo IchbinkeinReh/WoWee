@@ -1378,6 +1378,29 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
     // stood against.
     glm::vec3 actualCam = pivot + camDir * actualDist;
 
+    // A wanted departure (user decision 2026-12-29): drawn in that far,
+    // the eye is kept the near plane's reach off the faces round it, so a
+    // character pressed against a wall never shows the wall's far side - which
+    // the 3.3.5a client, whose eye stays at the pivot, does a little. Only here,
+    // with the camera fallen to the head or zoomed into it; further out the
+    // sweep keeps the near plane clear (camera_sweep::clearOfFaces).
+    if (camera) {
+        const float clearance = camera_sweep::nearPlaneReach(camera->getNearPlane(), camera->getFovDegrees(),
+                                                             camera->getAspectRatio()) +
+                                camera_sweep::kWallMargin;
+        if (actualDist < clearance && (wmoRenderer || m2Renderer || terrainManager)) {
+            static thread_local std::vector<glm::vec3> nearFaces;
+            nearFaces.clear();
+            const glm::vec3 pad(2.0f * clearance);
+            if (wmoRenderer) wmoRenderer->gatherCameraTriangles(actualCam - pad, actualCam + pad, nearFaces);
+            if (m2Renderer)
+                m2Renderer->gatherCollisionTriangles(actualCam - pad, actualCam + pad, nearFaces, false,
+                                                     /*includeGameObjects=*/true);
+            if (terrainManager) terrainManager->gatherBlobShadowGround(actualCam - pad, actualCam + pad, nearFaces);
+            actualCam = camera_sweep::clearOfFaces(actualCam, nearFaces, clearance, camDir);
+        }
+    }
+
     // Prefer a view clearly above the water or clearly below it.
     //
     // Sitting exactly on the surface is the one place the water has nothing

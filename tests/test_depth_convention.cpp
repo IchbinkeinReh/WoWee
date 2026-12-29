@@ -6,6 +6,8 @@
 
 #include <cmath>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -13,6 +15,7 @@
 #include "rendering/camera.hpp"
 #include "rendering/camera_near_sweep.hpp"
 #include "rendering/depth_convention.hpp"
+#include "test_support.hpp"
 
 namespace {
 
@@ -194,4 +197,79 @@ TEST_CASE("pressed to Dalaran's stair wall the box meets the drawn facade at the
     CHECK(r == Catch::Approx(1.0f));
     CHECK(boxDistance(8.0f, 0.2f, r) == Catch::Approx(0.2f));
     CHECK(sweptDistance(8.0f, boxDistance(8.0f, 0.2f, r), 0.0f) < 0.1f);
+}
+
+TEST_CASE("fallen to the head, the eye keeps the near plane off the wall (wanted departure)", "[camera]") {
+    // User decision 2026-12-29: the 3.3.5a client shows a little of the far side
+    // at Dalaran's stair wall; WoWee should not.
+    using namespace wowee::rendering::camera_sweep;
+    const float aspect = 1920.0f / 1032.0f;
+    const float reachOf = nearPlaneReach(0.2f, 54.0f, aspect);
+    // The drawn near plane's corners: about 0.29 yd from the eye.
+    CHECK(reachOf == Catch::Approx(std::sqrt(0.04f + std::pow(0.2f * std::tan(glm::radians(27.0f)), 2.0f) *
+                                                         (1.0f + aspect * aspect))));
+    CHECK(reachOf > 0.25f);
+    CHECK(reachOf < 0.35f);
+    const float clearance = reachOf + kWallMargin;
+
+    // The facade measured at the stair landing, the eye at the pivot.
+    const glm::vec3 pivot(5801.26f, 701.36f, 644.63f);
+    const glm::vec3 a(5801.31f, 701.407f, 638.457f), b(5801.33f, 701.189f, 647.084f), c(5807.16f, 701.169f, 638.47f);
+    const glm::vec3 n = glm::normalize(glm::cross(b - a, c - a));
+    // The measured triangle ends just short of the pivot; the facade goes on
+    // past it, so the wall here is that plane, four yards each way about
+    // the pivot.
+    const glm::vec3 u = glm::normalize(c - a), v = glm::cross(n, u);
+    const glm::vec3 foot = pivot - n * glm::dot(pivot - a, n);
+    const glm::vec3 q0 = foot - u * 4.0f - v * 4.0f, q1 = foot + u * 4.0f - v * 4.0f;
+    const glm::vec3 q2 = foot + u * 4.0f + v * 4.0f, q3 = foot - u * 4.0f + v * 4.0f;
+    const std::vector<glm::vec3> facade = {a, b, c, q0, q1, q2, q0, q2, q3};
+    const float before = glm::dot(pivot - a, n);
+    CHECK(std::abs(before) < clearance);
+    const glm::vec3 eye = clearOfFaces(pivot, facade, clearance, glm::vec3(0, 1, 0));
+    // No face of it nearer than the near plane reaches.
+    for (size_t i = 0; i + 2 < facade.size(); i += 3)
+        CHECK(glm::length(eye - closestOnTriangle(eye, facade[i], facade[i + 1], facade[i + 2])) >=
+              reachOf + kWallMargin - 1e-3f);
+    // Moved straight off the facade, on the pivot's side, the reach away.
+    const float after = glm::dot(eye - a, n);
+    CHECK(after * before > 0.0f);
+    CHECK(std::abs(after) == Catch::Approx(clearance).margin(1e-3f));
+    CHECK(glm::length(glm::cross(eye - pivot, n)) < 1e-3f);
+    // So no corner of the near plane reaches the facade, whichever way it looks.
+    for (int deg = 0; deg < 360; deg += 15) {
+        INFO(deg);
+        const float yaw = glm::radians(static_cast<float>(deg));
+        const glm::vec3 fwd(std::cos(yaw), std::sin(yaw), 0.0f);
+        const glm::vec3 right(std::sin(yaw), -std::cos(yaw), 0.0f), up(0, 0, 1);
+        const glm::vec2 h = nearHalfExtents(0.2f, 54.0f, aspect);
+        for (const float sx : {-1.0f, 1.0f}) {
+            for (const float sy : {-1.0f, 1.0f}) {
+                const glm::vec3 corner = eye + fwd * 0.2f + right * (sx * h.x) + up * (sy * h.y);
+                CHECK(glm::dot(corner - a, n) * before > 0.0f);
+            }
+        }
+    }
+
+    // Nothing that near: the eye stays where the sweep left it.
+    const glm::vec3 open = pivot + n * (before < 0.0f ? -1.0f : 1.0f) * 2.0f;
+    CHECK(clearOfFaces(open, facade, clearance, glm::vec3(0, 1, 0)) == open);
+    // In a corner, off both walls.
+    const std::vector<glm::vec3> corner = {
+        glm::vec3(0, 0, -5), glm::vec3(0, 10, -5), glm::vec3(0, 0, 5),      // the wall x = 0
+        glm::vec3(-10, 0, -5), glm::vec3(0, 0, 5), glm::vec3(0, 0, -5)};  // the wall y = 0
+    const glm::vec3 inCorner = clearOfFaces(glm::vec3(-0.1f, 0.1f, 0.0f), corner, clearance, glm::vec3(-1, 0, 0));
+    CHECK(-inCorner.x >= clearance - 2e-3f);
+    CHECK(inCorner.y >= clearance - 2e-3f);
+    // On a face: back, the way given.
+    const glm::vec3 onFace = clearOfFaces(glm::vec3(0.0f, 2.0f, 0.0f), corner, clearance, glm::vec3(-1, 0, 0));
+    CHECK(onFace.x == Catch::Approx(-clearance).margin(2e-3f));
+
+    // The controller does it only when the camera has fallen inside that
+    // reach (or is zoomed into the head), with the 3.3.5a client's near clip.
+    const std::string body = wowee::test::slurp("src/rendering/camera_controller.cpp");
+    CHECK(body.find("if (actualDist < clearance && (wmoRenderer || m2Renderer || terrainManager))") != std::string::npos);
+    CHECK(body.find("actualCam = camera_sweep::clearOfFaces(actualCam, nearFaces, clearance, camDir);") !=
+          std::string::npos);
+    CHECK(wowee::test::slurp("include/rendering/camera.hpp").find("float nearPlane = 0.2f;") != std::string::npos);
 }

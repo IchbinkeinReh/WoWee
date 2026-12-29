@@ -17,6 +17,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <vector>
 
 #include <glm/glm.hpp>
 
@@ -154,6 +155,77 @@ inline float boxDistance(float distance, float nearClip, float reached) {
 inline float sweptDistance(float wanted, float nearestHit, float minimum) {
     if (nearestHit >= wanted) return wanted;
     return std::max(minimum, nearestHit - kPullback);
+}
+
+// ---------------------------------------------------------------------------
+// A wanted departure from the 3.3.5a client (user decision 2026-12-29).
+//
+// The sweep lets the distance fall to nothing, the eye at the pivot. A
+// character pressed against a wall can have its pivot nearer the drawn face
+// than the near plane: at Dalaran's stair landing by the toy shop the pivot
+// is 0.11 yd from the facade and the near clip is 0.2, so the near plane
+// lies beyond the facade and the far side of the wall shows. The client
+// does the same there (the user saw it look a little through), but WoWee
+// should not. So once the sweep has drawn the camera in that close, the eye
+// is kept the near plane's reach off every face near it - moved straight
+// away from the nearest point, a few times over for a corner - and nothing
+// else changes: further out the sweep already keeps the near plane clear,
+// and the near clip stays the 3.3.5a client's 0.2.
+// ---------------------------------------------------------------------------
+
+/// How far the drawn near plane reaches from the eye: to its corners.
+inline float nearPlaneReach(float nearClip, float fovYDegrees, float aspect) {
+    const glm::vec2 h = nearHalfExtents(nearClip, fovYDegrees, aspect);
+    return std::sqrt(nearClip * nearClip + h.x * h.x + h.y * h.y);
+}
+
+/// What is added to that reach so the near plane does not lie on a face.
+inline constexpr float kWallMargin = 0.02f;
+
+/// The point of the triangle a, b, c nearest to p.
+inline glm::vec3 closestOnTriangle(const glm::vec3& p, const glm::vec3& a, const glm::vec3& b, const glm::vec3& c) {
+    const glm::vec3 ab = b - a, ac = c - a, ap = p - a;
+    const float d1 = glm::dot(ab, ap), d2 = glm::dot(ac, ap);
+    if (d1 <= 0.0f && d2 <= 0.0f) return a;
+    const glm::vec3 bp = p - b;
+    const float d3 = glm::dot(ab, bp), d4 = glm::dot(ac, bp);
+    if (d3 >= 0.0f && d4 <= d3) return b;
+    const float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) return a + ab * (d1 / (d1 - d3));
+    const glm::vec3 cp = p - c;
+    const float d5 = glm::dot(ab, cp), d6 = glm::dot(ac, cp);
+    if (d6 >= 0.0f && d5 <= d6) return c;
+    const float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) return a + ac * (d2 / (d2 - d6));
+    const float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f)
+        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    const float denom = 1.0f / (va + vb + vc);
+    return a + ab * (vb * denom) + ac * (vc * denom);
+}
+
+/// The eye moved off the faces in `tris` (three points each) until none is
+/// nearer than `clearance`: each round away from the nearest point by what
+/// is missing, `away` (a unit vector, back from where it looks) when the eye
+/// lies on a face. Untouched where nothing is that near.
+inline glm::vec3 clearOfFaces(glm::vec3 eye, const std::vector<glm::vec3>& tris, float clearance,
+                              const glm::vec3& away) {
+    for (int round = 0; round < 4; ++round) {
+        float nearest = clearance;
+        glm::vec3 from(0.0f);
+        for (size_t i = 0; i + 2 < tris.size(); i += 3) {
+            const glm::vec3 q = closestOnTriangle(eye, tris[i], tris[i + 1], tris[i + 2]);
+            const float d = glm::length(eye - q);
+            if (d < nearest) {
+                nearest = d;
+                from = q;
+            }
+        }
+        if (nearest >= clearance) break;
+        const glm::vec3 dir = nearest > 1e-5f ? (eye - from) / nearest : away;
+        eye += dir * (clearance - nearest);
+    }
+    return eye;
 }
 
 }  // namespace wowee::rendering::camera_sweep
