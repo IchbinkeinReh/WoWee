@@ -1720,7 +1720,12 @@ std::string M2Renderer::describeRay(const glm::vec3& origin, const glm::vec3& di
         out += (out.empty() ? "" : " | ") + std::to_string(t0) + ":" + model.name + "/col" +
                std::to_string(model.collision.valid() ? 1 : 0) + "/go" + std::to_string(instance.isGameObject ? 1 : 0) +
                "/det" + std::to_string(instance.detailDoodad ? 1 : 0) + "/skip" +
-               std::to_string(instance.skipCollision ? 1 : 0);
+               std::to_string(instance.skipCollision ? 1 : 0) +
+               // Boxes the ray crosses, not what it collides with: a spell's
+               // model or a trap is listed here and never tested (the
+               // collision gathers leave them out), so it says which it is.
+               "/fx" + std::to_string(model.isSpellKit ? 1 : 0) + "/trap" +
+               std::to_string(model.isInvisibleTrap ? 1 : 0);
     }
     // And what stands about the far end: every model whose box, a yard
     // wider, holds it.
