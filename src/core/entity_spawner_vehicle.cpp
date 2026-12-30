@@ -1085,7 +1085,7 @@ void EntitySpawner::followSeats(uint64_t only, uint32_t nowMs) {
         inSeats.insert(guid);
         auto [it, fresh] = seatedPassengers_.try_emplace(guid);
         SeatedPassenger& p = it->second;
-        if (p.instanceId == 0) p.instanceId = characterInstanceIdForGuid(guid);
+        p.instanceId = game::vehicle::passengerInstanceOnFollow(fresh, p.instanceId, characterInstanceIdForGuid(guid));
         if (!fresh && entersOrSits(p.state) && p.vehicleGuid == passenger.vehicleGuid && p.seat == passenger.seat)
             continue;
         changeSeat(guid, p, passenger.vehicleGuid, passenger.seat, seat->id, nowMs);

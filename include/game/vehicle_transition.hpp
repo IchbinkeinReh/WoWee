@@ -291,6 +291,16 @@ struct SeatAnimation {
     return (from == SeatState::EnterDelay && to == SeatState::Entering) || from == SeatState::ExitDelay;
 }
 
+/// The model a seat's passenger is held to as its seat is followed: a new
+/// passenger's own, else the one it was held to - none where it had none.
+/// A model that came after the unit took its seat is then one the frame's
+/// update finds changed, and gives the seat state's animation, as the
+/// 3.3.5a client gives it with the seat's state. Taken here, it was the model held to with nothing given it,
+/// and the passenger stood on its seat for the whole ride.
+[[nodiscard]] inline uint32_t passengerInstanceOnFollow(bool fresh, uint32_t held, uint32_t current) {
+    return fresh ? current : held;
+}
+
 /// What the unit plays as it lands out of state 5: the seat's ExitAnimEnd -
 /// JumpEnd turned JumpLandRun while it moves - where the seat has Flags
 /// 0x200000 and one; else Fall while it falls, SwimIdle while it swims, nothing

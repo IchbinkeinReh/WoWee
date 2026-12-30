@@ -742,3 +742,14 @@ TEST_CASE("an ease set to start later holds where it is until then", "[vehicle][
     CHECK(yaw.value == 0.0f);
     CHECK_FALSE(yaw.easing());
 }
+
+// A passenger whose model came after it took its seat: following the seat
+// leaves it held to none, so the frame's update sees the model new and gives
+// it the seat's animation; it stood upright on the seat instead.
+TEST_CASE("a passenger's model that comes after its seat is left for the update to give the ride", "[vehicle]") {
+    using wowee::game::vehicle::passengerInstanceOnFollow;
+    CHECK(passengerInstanceOnFollow(true, 0, 7) == 7);
+    CHECK(passengerInstanceOnFollow(true, 0, 0) == 0);
+    CHECK(passengerInstanceOnFollow(false, 0, 7) == 0);
+    CHECK(passengerInstanceOnFollow(false, 5, 7) == 5);
+}
