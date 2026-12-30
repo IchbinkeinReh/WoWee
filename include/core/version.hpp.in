@@ -8,13 +8,17 @@ namespace wowee {
 namespace core {
 
 inline constexpr const char* kVersion = "@WOWEE_GIT_VERSION@";
+/// The release number (project() in CMakeLists.txt): the installer's, the
+/// packages' and the apps' version.
+inline constexpr const char* kProjectVersion = "@WOWEE_PROJECT_VERSION@";
 inline constexpr const char* kBuildDate = "@WOWEE_BUILD_DATE@";
 /// The commit built (git rev-parse --short=9 HEAD), as a deployed build is named.
 inline constexpr const char* kCommit = "@WOWEE_GIT_COMMIT@";
 
-// "v2.0.3-preview (built 2026-07-12)" - what the login screen and settings show.
+// "1.2.1 build-851-3b202df8 (built 2026-12-30)" - what the login screen and
+// settings show.
 inline constexpr const char* kVersionString =
-    "@WOWEE_GIT_VERSION@ (built @WOWEE_BUILD_DATE@)";
+    "@WOWEE_PROJECT_VERSION@ @WOWEE_GIT_VERSION@ (built @WOWEE_BUILD_DATE@)";
 
 } // namespace core
 } // namespace wowee

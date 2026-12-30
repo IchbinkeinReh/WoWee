@@ -13,6 +13,13 @@ cmake_minimum_required(VERSION 3.15)
 
 find_package(Git QUIET)
 
+# The release number, project() in CMakeLists.txt; read from there when the
+# caller did not pass it.
+if(NOT WOWEE_PROJECT_VERSION)
+    file(STRINGS ${SRC_DIR}/CMakeLists.txt _project_line REGEX "^project\\(wowee VERSION ")
+    string(REGEX REPLACE "^project\\(wowee VERSION ([0-9.]+).*" "\\1" WOWEE_PROJECT_VERSION "${_project_line}")
+endif()
+
 set(WOWEE_GIT_VERSION "unknown")
 # A CI build of a branch push names itself what the release job will tag it
 # (.github/workflows/build.yml: build-<run number>-<8 hex of the commit>). The

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(wowee VERSION 1.0.0 LANGUAGES C CXX)
+project(wowee VERSION 1.2.1 LANGUAGES C CXX)
 # iOS: Objective-C and Objective-C++ from the top, before anything else. SDL3
 # (FetchContent, its own directory scope) enables OBJC there, and the client
 # needs OBJCXX (audio_engine.cpp, data_folder_picker_ios.mm). A language
@@ -1529,8 +1529,8 @@ elseif(IOS)
         MACOSX_BUNDLE_GUI_IDENTIFIER com.wowee.client
         MACOSX_BUNDLE_BUNDLE_NAME Wowee
         MACOSX_BUNDLE_EXECUTABLE_NAME Wowee
-        MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0"
-        MACOSX_BUNDLE_BUNDLE_VERSION "1"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
         XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER com.wowee.client
         XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET 15.0
         # iPhone and iPad.
@@ -1577,6 +1577,7 @@ set(WOWEE_VERSION_SCRIPT_ARGS
     -DSRC_DIR=${CMAKE_SOURCE_DIR}
     -DIN_FILE=${CMAKE_SOURCE_DIR}/include/core/version.hpp.in
     -DOUT_FILE=${WOWEE_VERSION_HEADER}
+    -DWOWEE_PROJECT_VERSION=${PROJECT_VERSION}
     -P ${CMAKE_SOURCE_DIR}/cmake/GitVersion.cmake
 )
 # Once now, so the header exists before the first compile.

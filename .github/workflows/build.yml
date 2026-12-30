@@ -623,8 +623,10 @@ jobs:
           Wowee.app/Contents/Frameworks/libMoltenVK.dylib \
           Wowee.app/Contents/Frameworks/libSDL3.dylib
 
-        # Info.plist
-        cat > Wowee.app/Contents/Info.plist << 'EOF'
+        # Info.plist, at the release number project() in CMakeLists.txt holds.
+        VERSION="$(sed -n 's/^project(wowee VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)"
+        test -n "${VERSION}"
+        cat > Wowee.app/Contents/Info.plist << EOF
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
           "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -633,8 +635,8 @@ jobs:
           <key>CFBundleIdentifier</key><string>com.wowee.app</string>
           <key>CFBundleName</key><string>Wowee</string>
           <key>CFBundleIconFile</key><string>Wowee</string>
-          <key>CFBundleVersion</key><string>1.0.0</string>
-          <key>CFBundleShortVersionString</key><string>1.0.0</string>
+          <key>CFBundleVersion</key><string>${GITHUB_RUN_NUMBER}</string>
+          <key>CFBundleShortVersionString</key><string>${VERSION}</string>
           <key>CFBundlePackageType</key><string>APPL</string>
           <key>LSMinimumSystemVersion</key><string>13.0</string>
         </dict></plist>
@@ -642,7 +644,7 @@ jobs:
 
         # Build a visible, independently signed extraction launcher.
         bash tools/macos/create_asset_extractor_app.sh \
-          "Wowee Asset Extractor.app" "1.0.0" \
+          "Wowee Asset Extractor.app" "${VERSION}" \
           Wowee.app/Contents/Resources/Wowee.icns
 
         IDENTITY="-"

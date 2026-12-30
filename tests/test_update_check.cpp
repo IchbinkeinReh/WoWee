@@ -9,6 +9,8 @@
 #include "core/update_check.hpp"
 #include "core/https_get.hpp"
 #include "core/tls_trust.hpp"
+#include "core/version.hpp"
+#include "test_support.hpp"
 
 #include <openssl/ssl.h>
 
@@ -16,6 +18,24 @@
 #include <vector>
 
 using wowee::core::isNewerVersion;
+
+TEST_CASE("the release number has one source", "[update]") {
+    // project() in CMakeLists.txt: CPack's packages, the client's version
+    // line, the iOS and macOS bundles, the APK and vcpkg take it from there.
+    const std::string cmake = wowee::test::slurp("CMakeLists.txt");
+    REQUIRE(cmake.find("project(wowee VERSION 1.2.1 LANGUAGES C CXX)") != std::string::npos);
+    CHECK(std::string(wowee::core::kProjectVersion) == "1.2.1");
+    CHECK(std::string(wowee::core::kVersionString).rfind("1.2.1 ", 0) == 0);
+    CHECK(cmake.find("MACOSX_BUNDLE_SHORT_VERSION_STRING \"${PROJECT_VERSION}\"") != std::string::npos);
+    CHECK(cmake.find("-DWOWEE_PROJECT_VERSION=${PROJECT_VERSION}") != std::string::npos);
+    CHECK(wowee::test::slurp("vcpkg.json").find("\"version\": \"1.2.1\"") != std::string::npos);
+    const std::string gradle = wowee::test::slurp("android/app/build.gradle");
+    CHECK(gradle.find("CMakeLists.txt\").text =~ /(?m)^project\\(wowee VERSION") != std::string::npos);
+    CHECK(gradle.find("def parts = apkVersion.tokenize('.')") != std::string::npos);
+    const std::string build = wowee::test::slurp(".github/workflows/build.yml");
+    CHECK(build.find("<string>1.0.0</string>") == std::string::npos);
+    CHECK(build.find("\"Wowee Asset Extractor.app\" \"${VERSION}\"") != std::string::npos);
+}
 
 TEST_CASE("a later release is newer", "[update]") {
     CHECK(isNewerVersion("v3.1.31", "v3.1.30"));

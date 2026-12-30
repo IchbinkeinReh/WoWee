@@ -23,15 +23,25 @@ def gitVersion = {
     }
 }()
 
+// The release number, project() in CMakeLists.txt: the APK's version when the
+// tag is not one (a branch build's build-<run>-<commit>).
+def projectVersion = {
+    def m = file("${repoRoot}/CMakeLists.txt").text =~ /(?m)^project\(wowee VERSION ([0-9]+\.[0-9]+\.[0-9]+)/
+    return m.find() ? m.group(1) : '0.0.0'
+}()
+def semver = { String v -> v ==~ /[0-9]+\.[0-9]+\.[0-9]+/ }
+def apkVersion = semver(gitVersion) ? gitVersion : projectVersion
+
 // Android wants a monotonic integer. major*10000 + minor*100 + patch keeps the
-// ordering of the tags it comes from.
+// ordering of the versions it comes from. A branch build's tag gave none, so
+// every APK was versionCode 1; 1.2.1 is 10201, which installs over those.
 //
 // Never below 1: gradle refuses a versionCode of 0 outright, and the 0.0.0 the
 // fallback above returns computes to exactly that. So the no-tags path the
 // comment there describes could not configure at all - a checkout without
 // tags, which is what a shallow CI clone and a source tarball both are.
 def gitVersionCode = {
-    def parts = gitVersion.tokenize('.')
+    def parts = apkVersion.tokenize('.')
     if (parts.size() < 3) return 1
     try {
         def code = parts[0].toInteger() * 10000 + parts[1].toInteger() * 100 + parts[2].toInteger()
@@ -159,7 +169,7 @@ android {
         minSdk 33
         targetSdk 34
         versionCode gitVersionCode
-        versionName gitVersion
+        versionName(semver(gitVersion) ? gitVersion : "${projectVersion}-${gitVersion}".toString())
 
         externalNativeBuild {
             cmake {
