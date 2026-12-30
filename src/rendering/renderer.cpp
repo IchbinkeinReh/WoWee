@@ -4716,7 +4716,7 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
     const bool skipTerrain = envSkipTerrain || ablated(AblationPass::Terrain);
     const bool skipSky = envSkipSky || ablated(AblationPass::Sky);
     if (m2Renderer) {
-        m2Renderer->setSkipGroundDetail(ablated(AblationPass::Clutter));
+        m2Renderer->setSkipGroundDetail(ablated(AblationPass::Clutter) || !showDetailDoodads_);
         // 250 yards: past the shadow distance and well past where a tree with
         // no LOD is still worth every triangle it has.
         m2Renderer->setDoodadDistanceCap(ablated(AblationPass::FarDoodads) ? 250.0f : 0.0f);

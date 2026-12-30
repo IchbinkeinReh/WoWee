@@ -1057,14 +1057,15 @@ public:
 };
 
 // showDetailDoodads: the ground clutter on or off, said on the console - world
-// flag 0x100000.
+// flag 0x100000, set at the client's start and read where a map chunk draws
+// its detail doodads. Not saved: every start begins with them on.
 class ShowDetailDoodadsCommand : public IChatCommand {
 public:
     ChatCommandResult execute(ChatCommandContext& ctx) override {
-        // It switched the experimental grass, which is gone (user
-        // 2026-12-30); the ground clutter it names is not wired to it yet.
-        static bool on = true;
-        on = !on;
+        auto* renderer = ctx.services.renderer;
+        if (!renderer) return {};
+        const bool on = !renderer->showDetailDoodads();
+        renderer->setShowDetailDoodads(on);
         sayConsole(ctx, on ? "Detail doodads enabled." : "Detail doodads disabled.");
         return {};
     }

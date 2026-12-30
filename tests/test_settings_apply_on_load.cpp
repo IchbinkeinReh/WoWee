@@ -732,6 +732,27 @@ TEST_CASE("Ultra Plus and Ultra Mega are Ultra Super with one row each changed",
     CHECK(panel.find("for (const auto& r : presetRowValues(i + 1))") != std::string::npos);
 }
 
+TEST_CASE("/showdetaildoodads switches the ground clutter for the session", "[settings]") {
+    // As the client's showDetailDoodads: the world flag 0x100000, on from
+    // the start, never saved, read where the clutter is drawn.
+    const std::string cmd = wowee::test::slurp("src/ui/chat/commands/system_commands.cpp");
+    const size_t cls = cmd.find("class ShowDetailDoodadsCommand");
+    REQUIRE(cls != std::string::npos);
+    const std::string body = cmd.substr(cls, 900);
+    CHECK(body.find("const bool on = !renderer->showDetailDoodads();") != std::string::npos);
+    CHECK(body.find("renderer->setShowDetailDoodads(on);") != std::string::npos);
+    CHECK(body.find("\"Detail doodads enabled.\" : \"Detail doodads disabled.\"") != std::string::npos);
+    CHECK(body.find("static bool") == std::string::npos);
+    const std::string hpp = wowee::test::slurp("include/rendering/renderer.hpp");
+    CHECK(hpp.find("bool showDetailDoodads_ = true;") != std::string::npos);
+    CHECK(wowee::test::slurp("src/rendering/renderer.cpp")
+              .find("setSkipGroundDetail(ablated(AblationPass::Clutter) || !showDetailDoodads_)") != std::string::npos);
+    CHECK(wowee::test::slurp("src/ui/game_screen_minimap.cpp").find("etail_doodads") == std::string::npos);
+    // Nor its shadow.
+    CHECK(wowee::test::slurp("src/rendering/m2_renderer_render.cpp")
+              .find("if (skipGroundDetail_ && e.groundCover) return false;") != std::string::npos);
+}
+
 TEST_CASE("the experimental grass is gone, its settings with it", "[settings]") {
     // User decision 2026-12-30: no Grass page, no row, no preset column; an
     // older file's grass_ lines are read and ignored, never saved again.

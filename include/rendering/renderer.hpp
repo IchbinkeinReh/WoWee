@@ -203,6 +203,11 @@ public:
      */
     void setTerrainEnabled(bool enabled) { terrainEnabled = enabled; }
 
+    /// The ground clutter drawn or not (/showdetaildoodads, the client's
+    /// world flag 0x100000): on from the start, for the session only.
+    void setShowDetailDoodads(bool show) { showDetailDoodads_ = show; }
+    [[nodiscard]] bool showDetailDoodads() const { return showDetailDoodads_; }
+
     /**
      * Enable/disable wireframe mode
      */
@@ -1567,6 +1572,7 @@ private:
     std::vector<class ModelFrameView*> activeModelFrames_;
 
     bool terrainEnabled = true;
+    bool showDetailDoodads_ = true;
     bool terrainLoaded = false;
 
     /// extShadowQuality as read at start-up (0-4); below 2 the terrain's baked

@@ -1187,8 +1187,8 @@ public:
 
     void setSuppressBakedStars(bool suppress) { suppressBakedStars_ = suppress; }
 
-    /// Drop the ground clutter from this pass, for the ablation's clutter
-    /// phase. Clutter is drawn by the thousand and shares this renderer with
+    /// Drop the ground clutter from this pass: /showdetaildoodads off, or
+    /// the ablation's clutter phase. Clutter is drawn by the thousand and shares this renderer with
     /// the world's doodads, so switching the whole pass off says what the two
     /// cost together and nothing about which of them it was.
     void setSkipGroundDetail(bool skip) { skipGroundDetail_ = skip; }

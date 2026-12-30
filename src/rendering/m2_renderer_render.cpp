@@ -2645,6 +2645,8 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
     shadowCasters_[1].clear();
     // The test a caster passes, the same for the full walk and the filter.
     const auto castsHere = [&](const ShadowCullEntry& e) {
+        // Clutter that is not drawn casts nothing either.
+        if (skipGroundDetail_ && e.groundCover) return false;
         const glm::vec4 clip = lightSpaceMatrix * glm::vec4(e.position, 1.0f);
         const float margin = e.radius / shadowRadius * 1.5f;
         if (std::abs(clip.x) > 1.0f + margin || std::abs(clip.y) > 1.0f + margin) return false;
