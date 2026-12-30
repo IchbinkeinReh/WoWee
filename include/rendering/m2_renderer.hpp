@@ -1190,8 +1190,9 @@ public:
     /// Drop the ground clutter from this pass: /showdetaildoodads off, or
     /// the ablation's clutter phase. Clutter is drawn by the thousand and shares this renderer with
     /// the world's doodads, so switching the whole pass off says what the two
-    /// cost together and nothing about which of them it was.
-    void setSkipGroundDetail(bool skip) { skipGroundDetail_ = skip; }
+    /// cost together and nothing about which of them it was. The ray traced
+    /// scene lets go of the clutter with it, and takes it back after.
+    void setSkipGroundDetail(bool skip);
 
     /// Hold the doodads to this many yards, on top of whatever the density
     /// rule and the instance's own size allow. Zero lifts it.
@@ -1645,6 +1646,9 @@ private:
     std::vector<uint32_t> rtUnsettledIds_;
     std::unordered_set<uint32_t> rtModelsToResettle_;
     void markRtUnsettled(M2Instance& inst);
+    /// Ground clutter while it is not drawn (setSkipGroundDetail): out of
+    /// the traced scene.
+    [[nodiscard]] bool rtClutterHidden(const M2ModelGPU& model) const;
     void releaseRtOf(M2Instance& inst);
     void dropRtSlot(uint32_t rtId);
     void trackRtSlot(uint32_t rtId, uint32_t mesh, uint32_t owner);

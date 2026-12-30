@@ -3024,6 +3024,21 @@ void M2Renderer::releaseRtOf(M2Instance& inst) {
     inst.rtPieceInstances.clear();
 }
 
+void M2Renderer::setSkipGroundDetail(bool skip) {
+    if (skip == skipGroundDetail_) return;
+    skipGroundDetail_ = skip;
+    // The clutter stands settled in the traced scene: looked at again, so it
+    // leaves it (syncRtScene) or comes back.
+    if (!rtScene_ || !rtScene_->isActive()) return;
+    for (auto& inst : instances) {
+        if (inst.cachedIsGroundDetail) markRtUnsettled(inst);
+    }
+}
+
+bool M2Renderer::rtClutterHidden(const M2ModelGPU& model) const {
+    return skipGroundDetail_ && model.isGroundDetail;
+}
+
 void M2Renderer::markRtUnsettled(M2Instance& inst) {
     if (inst.rtUnsettled) return;
     inst.rtUnsettled = true;
@@ -3079,7 +3094,9 @@ void M2Renderer::syncRtScene() {
         // Unseen by its own colour alpha: out, and looked at again each frame
         // until it shows (rtUnseenWhole).
         const bool unseen = mesh != RtScene::kInvalid && model->hasAnimation && rtUnseenWhole(*model, inst);
-        const bool wanted = mesh != RtScene::kInvalid && inst.fade >= 1.0f && !inst.rtMoved && !unseen;
+        // Clutter not drawn casts nothing either (setSkipGroundDetail).
+        const bool wanted = mesh != RtScene::kInvalid && inst.fade >= 1.0f && !inst.rtMoved && !unseen &&
+                            !rtClutterHidden(*model);
         const bool valid = inst.rtInstance != RtScene::kInvalid && ownsRtSlot(inst.rtInstance, mesh, inst.id);
         if (!wanted) {
             if (valid) dropRtSlot(inst.rtInstance);
@@ -3195,8 +3212,8 @@ void M2Renderer::syncRtScene() {
                 look.unseen = (!model->rtPieces.empty() || model->rtMesh != RtScene::kInvalid) &&
                               rtUnseenWhole(*model, inst);
                 look.fades = rtFades(*model);
-                const bool placeable =
-                    !model->rtPieces.empty() && inst.fade >= 1.0f && !inst.rtMoved && !look.unseen;
+                const bool placeable = !model->rtPieces.empty() && inst.fade >= 1.0f && !inst.rtMoved &&
+                                       !look.unseen && !rtClutterHidden(*model);
                 const float castRadius = look.fades ? kFadingCastRadius : kAnimatedCastRadius;
                 const glm::vec3 d = inst.position - cachedCamPos_;
                 look.inReach = placeable && !inst.boneMatrices.empty() && glm::dot(d, d) < castRadius * castRadius;
@@ -3233,8 +3250,8 @@ void M2Renderer::syncRtScene() {
         // still mesh out by syncOne.
         const bool unseen = model && look.unseen;
         if (unseen && inst.rtInstance != RtScene::kInvalid) markRtUnsettled(inst);
-        const bool placeable =
-            model && !model->rtPieces.empty() && inst.fade >= 1.0f && !inst.rtMoved && !unseen;
+        const bool placeable = model && !model->rtPieces.empty() && inst.fade >= 1.0f && !inst.rtMoved &&
+                               !unseen && !rtClutterHidden(*model);
         // A model whose pieces fade - a destroyed building's collapse - is
         // traced as it falls from farther: its own shadow is the event, and
         // a siege engine watches it from catapult range (T672).

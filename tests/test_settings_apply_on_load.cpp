@@ -753,6 +753,30 @@ TEST_CASE("/showdetaildoodads switches the ground clutter for the session", "[se
               .find("if (skipGroundDetail_ && e.groundCover) return false;") != std::string::npos);
 }
 
+TEST_CASE("hidden ground clutter leaves the ray traced scene", "[settings]") {
+    // With the tracing on, the clutter stood in the traced scene after
+    // /showdetaildoodads hid it, and its shadows stayed on the ground.
+    const std::string m2 = wowee::test::slurp("src/rendering/m2_renderer.cpp");
+    const size_t set = m2.find("void M2Renderer::setSkipGroundDetail(bool skip) {");
+    REQUIRE(set != std::string::npos);
+    const std::string setBody = m2.substr(set, 600);
+    CHECK(setBody.find("if (skip == skipGroundDetail_) return;") != std::string::npos);
+    CHECK(setBody.find("if (inst.cachedIsGroundDetail) markRtUnsettled(inst);") != std::string::npos);
+    CHECK(m2.find("return skipGroundDetail_ && model.isGroundDetail;") != std::string::npos);
+    const size_t sync = m2.find("void M2Renderer::syncRtScene() {");
+    REQUIRE(sync != std::string::npos);
+    const std::string syncBody = m2.substr(sync, 16000);
+    // The still mesh and both places the animated pieces are placed from.
+    size_t hits = 0;
+    for (size_t at = syncBody.find("rtClutterHidden(*model)"); at != std::string::npos;
+         at = syncBody.find("rtClutterHidden(*model)", at + 1)) {
+        ++hits;
+    }
+    CHECK(hits == 3);
+    CHECK(wowee::test::slurp("include/rendering/m2_renderer.hpp")
+              .find("void setSkipGroundDetail(bool skip) {") == std::string::npos);
+}
+
 TEST_CASE("the experimental grass is gone, its settings with it", "[settings]") {
     // User decision 2026-12-30: no Grass page, no row, no preset column; an
     // older file's grass_ lines are read and ignored, never saved again.
