@@ -753,6 +753,36 @@ TEST_CASE("/showdetaildoodads switches the ground clutter for the session", "[se
               .find("if (skipGroundDetail_ && e.groundCover) return false;") != std::string::npos);
 }
 
+TEST_CASE("a new ground clutter density applies to the loaded ground at once", "[settings]") {
+    // As the client's groundEffectDensity: a change frees every chunk's
+    // clutter, built again at the new density. It used to reach only ground
+    // loaded after it.
+    const std::string tm = wowee::test::slurp("src/rendering/terrain_manager.cpp");
+    const size_t set = tm.find("void TerrainManager::setGroundClutterDensityScale(float scale) {");
+    REQUIRE(set != std::string::npos);
+    const std::string setBody = tm.substr(set, 300);
+    CHECK(setBody.find("if (scale == groundClutterDensityScale_.load()) return;") != std::string::npos);
+    CHECK(setBody.find("clutterReplace_ = true;") != std::string::npos);
+    const size_t replace = tm.find("if (clutterReplace_) replaceGroundClutter();");
+    REQUIRE(replace != std::string::npos);
+    CHECK(tm.find("updateDetailDoodads(focus);", replace) - replace < 80);
+    const size_t rep = tm.find("void TerrainManager::replaceGroundClutter() {");
+    REQUIRE(rep != std::string::npos);
+    const std::string repBody = tm.substr(rep, 2600);
+    CHECK(repBody.find("tile->clutterScale == scale) continue;") != std::string::npos);
+    CHECK(repBody.find("releasedIds.insert(releasedIds.end(), dc.instanceIds.begin(), dc.instanceIds.end());") !=
+          std::string::npos);
+    CHECK(repBody.find("generateGroundClutterPlacements(placed, preparedModelIds, &tile->terrain);") !=
+          std::string::npos);
+    CHECK(repBody.find("tile->detailChunks = std::move(placed->detailChunks);") != std::string::npos);
+    CHECK(repBody.find("m2Renderer->removeInstances(releasedIds);") != std::string::npos);
+    // A tile a worker placed at the old density is placed again too.
+    CHECK(tm.find("if (tile->clutterScale != groundClutterDensityScale_.load()) clutterReplace_ = true;") !=
+          std::string::npos);
+    CHECK(wowee::test::slurp("include/rendering/terrain_manager.hpp")
+              .find("void setGroundClutterDensityScale(float scale) {") == std::string::npos);
+}
+
 TEST_CASE("hidden ground clutter leaves the ray traced scene", "[settings]") {
     // With the tracing on, the clutter stood in the traced scene after
     // /showdetaildoodads hid it, and its shadows stayed on the ground.

@@ -91,6 +91,7 @@ struct TerrainTile {
     std::vector<uint32_t> m2InstanceIds;
     std::vector<uint32_t> doodadUniqueIds;  // For dedup cleanup on unload
     std::vector<DetailChunk> detailChunks;  // ground clutter, by chunk
+    float clutterScale = 1.0f;              // the density it was placed at
 };
 
 /**
@@ -124,6 +125,7 @@ struct PendingTile {
     /// Ground clutter by chunk, and the models it uses (kept resident).
     std::vector<DetailChunk> detailChunks;
     std::vector<uint32_t> detailModelIds;
+    float clutterScale = 1.0f;  // the density they were placed at
 
     // Pre-loaded WMO data
     struct WMOReady {
@@ -292,8 +294,10 @@ public:
     void setStreamFocus(const std::optional<glm::vec3>& focus) { streamFocus_ = focus; }
     void setStreamingEnabled(bool enabled) { streamingEnabled = enabled; }
     void setUpdateInterval(float seconds) { updateInterval = seconds; }
-    void setGroundClutterDensityScale(float scale) { groundClutterDensityScale_ = glm::clamp(scale, 0.0f, 1.5f); }
-    [[nodiscard]] float getGroundClutterDensityScale() const { return groundClutterDensityScale_; }
+    /// groundEffectDensity: a change places the loaded ground's clutter again
+    /// at once, as the client drops every chunk's and builds it anew.
+    void setGroundClutterDensityScale(float scale);
+    [[nodiscard]] float getGroundClutterDensityScale() const { return groundClutterDensityScale_.load(); }
 
     void setWaterRenderer(WaterRenderer* renderer) { waterRenderer = renderer; }
     void setM2Renderer(M2Renderer* renderer);
@@ -525,8 +529,10 @@ private:
     void workerLoop();
 
     void ensureGroundEffectTablesLoaded();
+    /// From the pending tile's terrain, or the one given (a loaded tile's).
     void generateGroundClutterPlacements(std::shared_ptr<PendingTile>& pending,
-                                         std::unordered_set<uint32_t>& preparedModelIds);
+                                         std::unordered_set<uint32_t>& preparedModelIds,
+                                         const pipeline::ADTTerrain* terrain = nullptr);
 
     pipeline::AssetManager* assetManager = nullptr;
     TerrainRenderer* terrainRenderer = nullptr;
@@ -708,12 +714,16 @@ private:
     std::unordered_map<uint32_t, GroundEffectEntry> groundEffectById_; // effectId -> config
     std::unordered_map<uint32_t, std::string> groundDoodadModelById_;  // doodadId -> model path
     std::unordered_map<uint32_t, uint32_t> groundDoodadFlagsById_;     // doodadId -> GroundEffectDoodad flags
-    float groundClutterDensityScale_ = 1.0f;
+    std::atomic<float> groundClutterDensityScale_{1.0f};  // read by the workers too
+    bool clutterReplace_ = false;
     /// The model sizes the client files a doodad by, by model path.
     std::mutex detailModelSizesMutex_;
     std::unordered_map<std::string, pipeline::DetailModelSize> detailModelSizes_;
     /// Instances the ground clutter of chunks in range, releases the rest.
     void updateDetailDoodads(const glm::vec3& focus);
+    /// The loaded tiles' clutter placed again where it was placed at another
+    /// density (setGroundClutterDensityScale).
+    void replaceGroundClutter();
 };
 
 } // namespace rendering

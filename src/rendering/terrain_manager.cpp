@@ -317,7 +317,9 @@ void TerrainManager::update(const Camera& camera, float deltaTime) {
     processPendingUnloads();
     unloadMs = elapsedMs(tUnloadStart, clock::now());
 
-    // The ground clutter of the chunks in range.
+    // The ground clutter of the chunks in range, placed again first where
+    // the density changed.
+    if (clutterReplace_) replaceGroundClutter();
     updateDetailDoodads(focus);
 
     timeSinceLastUpdate += deltaTime;
@@ -1529,6 +1531,9 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
         // Ground clutter is instanced by chunk as the camera comes in range
         // (updateDetailDoodads); its few models stay resident meanwhile.
         tile->detailChunks = std::move(pending->detailChunks);
+        tile->clutterScale = pending->clutterScale;
+        // Placed by a worker before the density changed: again, here.
+        if (tile->clutterScale != groundClutterDensityScale_.load()) clutterReplace_ = true;
         if (m2Renderer) {
             for (uint32_t id : pending->detailModelIds) {
                 if (m2Renderer->hasModel(id)) m2Renderer->setModelPinned(id, true);
@@ -2201,12 +2206,16 @@ void TerrainManager::ensureGroundEffectTablesLoaded() {
 }
 
 void TerrainManager::generateGroundClutterPlacements(std::shared_ptr<PendingTile>& pending,
-                                                     std::unordered_set<uint32_t>& preparedModelIds) {
-    if (!pending || groundEffectById_.empty() || groundDoodadModelById_.empty()) return;
+                                                     std::unordered_set<uint32_t>& preparedModelIds,
+                                                     const pipeline::ADTTerrain* terrain) {
+    if (!pending) return;
+    const float scale = groundClutterDensityScale_.load();
+    pending->clutterScale = scale;
+    if (groundEffectById_.empty() || groundDoodadModelById_.empty()) return;
 
     // The client's groundEffectDensity: how many cells of a chunk it picks.
     // Zero is this client's "off".
-    const uint32_t cellPicks = pipeline::detailCellPicks(groundClutterDensityScale_);
+    const uint32_t cellPicks = pipeline::detailCellPicks(scale);
     if (cellPicks == 0) return;
 
     size_t modelMissing = 0;
@@ -2274,7 +2283,7 @@ void TerrainManager::generateGroundClutterPlacements(std::shared_ptr<PendingTile
     pending->detailChunks.assign(256, DetailChunk{});
     for (int cy = 0; cy < 16; ++cy) {
         for (int cx = 0; cx < 16; ++cx) {
-            const auto& chunk = pending->terrain.getChunk(cx, cy);
+            const auto& chunk = (terrain ? *terrain : pending->terrain).getChunk(cx, cy);
             DetailChunk& dc = pending->detailChunks[static_cast<size_t>(cy * 16 + cx)];
             if (!chunk.hasHeightMap()) continue;
             // The chunk's rectangle, from its corner (chunkSurfacePoint).
@@ -2338,6 +2347,50 @@ void TerrainManager::generateGroundClutterPlacements(std::shared_ptr<PendingTile
     LOG_DEBUG("Ground clutter tile [", pending->coord.x, ",", pending->coord.y,
               "]: ", added, " doodads at ", cellPicks, " cells a chunk, ",
               modelMissing, " models missing");
+}
+
+void TerrainManager::setGroundClutterDensityScale(float scale) {
+    scale = glm::clamp(scale, 0.0f, 1.5f);
+    if (scale == groundClutterDensityScale_.load()) return;
+    groundClutterDensityScale_.store(scale);
+    clutterReplace_ = true;
+}
+
+void TerrainManager::replaceGroundClutter() {
+    clutterReplace_ = false;
+    if (!m2Renderer) return;
+    // As the 3.3.5a client on a groundEffectDensity change: every map
+    // chunk's detail doodads freed, each built again at the new density as
+    // it is drawn next.
+    // Here: each loaded tile's placed again, its chunks' instances let go;
+    // updateDetailDoodads makes them again in range, a few ms a frame.
+    const float scale = groundClutterDensityScale_.load();
+    ensureGroundEffectTablesLoaded();
+    std::unordered_set<uint32_t> preparedModelIds;
+    for (const auto& [doodadId, path] : groundDoodadModelById_) {
+        const auto modelId = static_cast<uint32_t>(std::hash<std::string>{}(path));
+        if (m2Renderer->hasModel(modelId)) preparedModelIds.insert(modelId);
+    }
+    std::vector<uint32_t> releasedIds;
+    for (auto& [coord, tile] : loadedTiles) {
+        if (!tile || !tile->loaded || tile->clutterScale == scale) continue;
+        for (auto& dc : tile->detailChunks) {
+            releasedIds.insert(releasedIds.end(), dc.instanceIds.begin(), dc.instanceIds.end());
+        }
+        auto placed = std::make_shared<PendingTile>();
+        placed->coord = coord;
+        generateGroundClutterPlacements(placed, preparedModelIds, &tile->terrain);
+        // A model the new density picks that was not used before.
+        for (auto& ready : placed->m2Models) {
+            if (m2Renderer->loadModel(std::move(ready.model), ready.modelId)) modelClaims_->uploaded(ready.modelId);
+        }
+        for (uint32_t id : placed->detailModelIds) {
+            if (m2Renderer->hasModel(id)) m2Renderer->setModelPinned(id, true);
+        }
+        tile->detailChunks = std::move(placed->detailChunks);
+        tile->clutterScale = scale;
+    }
+    m2Renderer->removeInstances(releasedIds);
 }
 
 void TerrainManager::updateDetailDoodads(const glm::vec3& focus) {
