@@ -1990,7 +1990,6 @@ void GameScreen::saveSettings() {
     out << "rt_trace_scale=" << settingsPanel_.pendingRtTraceScale << "\n";
     out << "rt_soft_lamps=" << (settingsPanel_.pendingRtSoftLamps ? 1 : 0) << "\n";
     out << "rt_realistic_falloff=" << (settingsPanel_.pendingRtRealisticFalloff ? 1 : 0) << "\n";
-    out << "rt_point_self_shadow=" << (settingsPanel_.pendingRtPointSelfShadow ? 1 : 0) << "\n";
     out << "rt_unit_self_shadow=" << (settingsPanel_.pendingRtUnitSelfShadow ? 1 : 0) << "\n";
     out << "rt_min_brightness=" << settingsPanel_.pendingRtMinBrightness << "\n";
     out << "rt_light_reach=" << settingsPanel_.pendingRtLightReach << "\n";
@@ -2390,7 +2389,10 @@ void GameScreen::loadSettings() {
                     wowee::rendering::rt_trace::percentFromFullResolution(std::stoi(val) != 0);
             else if (key == "rt_soft_lamps") settingsPanel_.pendingRtSoftLamps = (std::stoi(val) != 0);
             else if (key == "rt_realistic_falloff") settingsPanel_.pendingRtRealisticFalloff = (std::stoi(val) != 0);
-            else if (key == "rt_point_self_shadow") settingsPanel_.pendingRtPointSelfShadow = (std::stoi(val) != 0);
+            else if (key == "rt_point_self_shadow") {
+                // The point lights' self-shadowing is always on (user
+                // 2026-12-30); an older file's row is read and ignored.
+            }
             else if (key == "rt_unit_self_shadow") settingsPanel_.pendingRtUnitSelfShadow = (std::stoi(val) != 0);
             else if (key == "rt_unit_shadow_reach") {
                 // The unit shadow reach was removed (user 2026-11-30); an

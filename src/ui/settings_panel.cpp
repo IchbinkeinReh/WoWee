@@ -1129,7 +1129,7 @@ constexpr const char* kGraphicsApplyKeys[] = {
     "animatedportraits",
     "fogskyblend", "fogstrength", "sharpstars", "lightshafts", "mistdensity", "sunshafts", "volumetriclight",
     "vllamprays", "lensflare",
-    "screenglow", "raytracedlighting", "rttracescale", "rtsoftlamps", "rtrealisticfalloff", "rtpointselfshadow", "rtunitselfshadow", "rtroomsun", "rtminbrightness", "rtlightreach", "rtwater", "rtswimwaves", "interactivewater", "rtwaveamp", "rtwavefreq", "physwaves", "physwind", "weatherwaves", "watertess", "watertessdensity", "shorewaves", "ridewaves", "rtnormalkeep", "rtnormalface", "rteyebrighten", "rteyeseconds",
+    "screenglow", "raytracedlighting", "rttracescale", "rtsoftlamps", "rtrealisticfalloff", "rtunitselfshadow", "rtroomsun", "rtminbrightness", "rtlightreach", "rtwater", "rtswimwaves", "interactivewater", "rtwaveamp", "rtwavefreq", "physwaves", "physwind", "weatherwaves", "watertess", "watertessdensity", "shorewaves", "ridewaves", "rtnormalkeep", "rtnormalface", "rteyebrighten", "rteyeseconds",
     "rteyesensitivity",
     "rtsunrays", "rtaorays", "rtpointrays", "rtbouncerays",
     // The Debug Graphics settings: each applies all of them.
@@ -1387,7 +1387,6 @@ constexpr FieldBinding kFieldBindings[] = {
     {.key = "rttracescale", .asInt = &SettingsPanel::pendingRtTraceScale},
     {.key = "rtsoftlamps", .asBool = &SettingsPanel::pendingRtSoftLamps},
     {.key = "rtrealisticfalloff", .asBool = &SettingsPanel::pendingRtRealisticFalloff},
-    {.key = "rtpointselfshadow", .asBool = &SettingsPanel::pendingRtPointSelfShadow},
     {.key = "rtunitselfshadow", .asBool = &SettingsPanel::pendingRtUnitSelfShadow},
     {.key = "rtminbrightness", .asInt = &SettingsPanel::pendingRtMinBrightness},
     {.key = "rtlightreach", .asInt = &SettingsPanel::pendingRtLightReach},
@@ -1918,8 +1917,6 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
         if (renderer) renderer->setRtRealisticFalloff(pendingRtRealisticFalloff);
     } else if (key == "dbgsplitrt") {
         if (renderer) renderer->setRtSplitView(pendingDbgSplitRt);
-    } else if (key == "rtpointselfshadow") {
-        if (renderer) renderer->setRtPointSelfShadow(pendingRtPointSelfShadow);
     } else if (key == "rtunitselfshadow") {
         if (renderer) renderer->setRtUnitSelfShadow(pendingRtUnitSelfShadow);
     } else if (key == "dbgglowpulse" || key == "dbgfireflicker" || key == "dbgmodelflicker" || key == "dbgglowanim") {

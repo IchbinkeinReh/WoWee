@@ -848,8 +848,9 @@ void RtLighting::record(VkCommandBuffer cmd, const SceneTarget& target, const Fr
                        clampRtRays(in.rays.pointLights), clampRtRays(in.rays.bounce));
     // z: unused, 0 (the unit shadow reach, removed 2026-11-30).
     d.tune4 = glm::vec4(in.normalBlendNear, in.normalBlendFar, 0.0f, std::clamp(in.splitAt, 0.0f, 1.0f));
-    // z: the realistic falloff (rtLightFalloff).
-    d.tune5 = glm::vec4(in.pointSelfShadow ? 1.0f : 0.0f, in.unitSelfShadow ? 1.0f : 0.0f,
+    // x: unused, 0 (the point lights' self-shadowing, always on since its
+    // option was removed). z: the realistic falloff (rtLightFalloff).
+    d.tune5 = glm::vec4(0.0f, in.unitSelfShadow ? 1.0f : 0.0f,
                         in.realisticFalloff ? 1.0f : 0.0f, 0.0f);
     // w: the direct light's share of a sunlit colour goes by the traced
     // light alone (rt_apply).

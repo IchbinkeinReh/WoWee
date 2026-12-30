@@ -288,7 +288,6 @@ inline constexpr GraphicsPresetExtra kUltraDebugValues[] = {
     {"dbgbuildinglightintensity", 94.515f},  {"dbgbuildinglightreach", 300.0f},
     {"dbgunitlightintensity", 100.0f},       {"dbgunitlightreach", 300.0f},
     {"dbgmaxlight", 100.0f},                 {"dbglightcountlimit", 2048.0f},
-    {"rtpointselfshadow", 1.0f},
     // Debug Glow, the volumetric light's rows with it
     // The lamps' share at 500 % (user decision 2026-12-29: 1000 made
     // Dalaran's candles too bright), the row's default too.

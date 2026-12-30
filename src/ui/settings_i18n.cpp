@@ -288,13 +288,6 @@ constexpr SettingGerman kGerman[] = {
      "ihr Kopf über ihren Schultern, für die Sonne wie für Fackeln und Lampen. Aus wirft ein "
      "Körper nie einen Schatten auf sich selbst, wie im ursprünglichen Client.",
      nullptr, nullptr, nullptr},
-    {"rtpointselfshadow",
-     "Punktlicht-Eigenschatten",
-     "Eine Lampe, Fackel oder Feuerschale wird auch von ihrem eigenen Modell beschattet: ihre "
-     "Schale, ihr Rahmen und ihre Streben werfen Schatten ihres Lichts. Nur ihre dem Licht "
-     "zugewandten Flächen tun es, so scheint ein Licht in einer Laterne weiter durch ihr Glas "
-     "nach außen. Nicht im ursprünglichen Client.",
-     nullptr, nullptr, nullptr},
     {"rtparticlelights",
      "Partikel-Punktlichter",
      "Wie viele Lichter die Funken oder Flammen eines Emitters geben: 1 ist ein Licht dort, wo "

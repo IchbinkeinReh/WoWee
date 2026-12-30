@@ -23,7 +23,7 @@ inline constexpr float kLeast = 0.004f;
 /// How far over its centre a glow is taken to shine from (rt_trace's
 /// RT_GLOW_LIFT, rtLightAim).
 inline constexpr float kGlowLift = 1.0f;
-/// How short of its light a ray stops (rt_trace's RT_LIGHT_STANDOFF).
+/// How short of its light a ray asking for the see-through stops.
 inline constexpr float kStandoff = 0.45f;
 
 /// Where a light shines from (rt_trace's rtLightAim).

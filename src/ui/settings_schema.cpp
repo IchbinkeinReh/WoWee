@@ -649,13 +649,6 @@ constexpr SettingDesc kSchema[] = {
      "it a crowded view keeps the most important near the camera, and a\n"
      "light can drop out as the camera moves. More costs trace time.\n"
      "512 is the default.", "", 512},
-    {"rtpointselfshadow", "Point light self-shadowing", SettingKind::Bool, 0, 0, 0,
-     "Debug Lights", "",
-     "A lamp, torch or brazier is shadowed by its own model too: its\n"
-     "bowl, its frame and its bars cast shadows of its light. Only its\n"
-     "faces turned toward the light do, so a light inside a lantern\n"
-     "still shines out through the lantern's glass. Not in the\n"
-     "original client.", "", 0, "raytracedlighting"},
     // The volumetric light's three terms (Details, "Volumetric light"), each
     // a percent of its scatter as volumetric_light::scatterFor has it
     // (volumetric_light::tunedScatter): 100 is the base. 200 by default

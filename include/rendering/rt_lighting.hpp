@@ -185,10 +185,6 @@ public:
         /// frame's width, from the left, drawn with the tracing; the rest is
         /// drawn as without it. 0 for none.
         float splitAt = 0.0f;
-        /// A point light shadowed by its own model's faces turned toward it
-        /// (the Ray Tracing page's "Self-shadowing for point lights", a
-        /// WoWee-only option).
-        bool pointSelfShadow = false;
         /// A unit's own body shadows itself (the Ray Tracing page's "Unit
         /// self-shadowing", a WoWee-only option).
         bool unitSelfShadow = false;

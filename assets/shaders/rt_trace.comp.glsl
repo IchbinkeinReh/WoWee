@@ -83,12 +83,12 @@ layout(std430, set = 0, binding = 12) readonly buffer RtPointLights { RtPointLig
 
 #include "rt_lamp_light.glsli"
 
-// A light sits inside its lamp - a lantern's glass, a brazier's bowl - so a
-// shadow ray stops this short of it rather than finding the lamp itself.
-const float RT_LIGHT_STANDOFF = 0.45;
-// The most a lamp's source is wide, and the ray stopped short of it, when
-// the lights shadow themselves: well inside the walls round a flame.
+// The most a lamp's source is wide, and the ray stopped short of it: well
+// inside the walls round a flame. A lamp is shadowed by its own model (a
+// WoWee-only rule, always on: user decision 2026-12-30).
 const float RT_SELF_SHADOW_SOURCE_RADIUS = 0.08;
+// How short of the source's edge a shadow ray stops.
+const float RT_LIGHT_SOURCE_GAP = 0.05;
 // A unit's point-light shadow has no reach of its own (user 2026-11-30): a
 // unit stops the whole shadow ray to the light, as any other caster does.
 // A unit's own surface still never meets its own pieces (its group's box,
@@ -725,21 +725,21 @@ void main() {
         // the triangles came and went from frame to frame (Thunder Bluff's
         // Pools of Vision, 37 particle lights off its pool and mushrooms).
         if (int(light.storey.w + 0.5) == RT_LIGHT_KIND_PARTICLE) radius = max(radius, RT_PARTICLE_SOURCE_RADIUS);
-        // With the lights shadowing themselves (pass.tune5.x) a lamp's light
+        // The lights shadow themselves: a lamp's light
         // is taken from within its lamp: a source up to half a yard wide,
         // and the ray stopped that far short of it, reached through and past
         // the walls round its flame - Camp Narache's tauren lamp post, whose
         // flame burns a third of a yard inside its walls, lit the ground all
         // round it instead of out of its one opening only.
-        // The fixtures themselves cast always, whatever the option says:
+        // The fixtures themselves cast always:
         // everything casts while tracing (the user's rule) - a lamp's or a
         // brazier's own model too, by its faces turned toward the light
         // (rtFixtureFacesOnly, below). Passed by whole, a fixture cast no
         // shadow of any fixed light: a lantern none of the torch beside it,
-        // a fire bowl none of its own fire. The option keeps the source
-        // small and inside its lamp.
-        bool selfShadow = pass.tune5.x > 0.5;
-        if (selfShadow && int(light.storey.w + 0.5) != RT_LIGHT_KIND_PARTICLE) {
+        // a fire bowl none of its own fire. The source stays small and
+        // inside its lamp.
+        bool fixedLight = int(light.storey.w + 0.5) != RT_LIGHT_KIND_PARTICLE;
+        if (fixedLight) {
             radius = min(radius, RT_SELF_SHADOW_SOURCE_RADIUS);
         }
         vec3 jitter = (vec3(rtRandom(rng), rtRandom(rng), rtRandom(rng)) * 2.0 - 1.0) * radius;
@@ -751,7 +751,7 @@ void main() {
         // round them. Its point sat among the Durotar campfire's logs, and
         // they took its whole pool. The fixture still casts by its faces
         // turned toward the light; the light's place stays the part's.
-        if (selfShadow && int(light.storey.w + 0.5) != RT_LIGHT_KIND_PARTICLE && light.storey.z < 0.5 &&
+        if (fixedLight && light.storey.z < 0.5 &&
             (light.storey.x > 0.0 || light.storey.y > 0.0)) {
             jitter = vec3((rtRandom(rng) * 2.0 - 1.0) * light.storey.x, (rtRandom(rng) * 2.0 - 1.0) * light.storey.x,
                           rtRandom(rng) * max(light.storey.y, 0.0));
@@ -783,12 +783,11 @@ void main() {
         }
         vec3 toLight = rtLightAim(light) + jitter - lampOrigin;
         float d = length(toLight);
-        // Short of the light by the standoff, and by the jitter's reach so a
-        // point picked at the source's edge does not land inside the lamp.
-        // With the lights shadowing themselves (pass.tune5.x, a WoWee-only
-        // option) only the jitter's reach: the lamp's own faces turned
-        // toward the light stop the ray (rtFixtureFacesOnly).
-        float reach = d - min((selfShadow ? 0.05 : RT_LIGHT_STANDOFF) + radius, 0.5 * d);
+        // Short of the light by the jitter's reach and a small gap, so a
+        // point picked at the source's edge does not land inside the lamp:
+        // the lamp's own faces turned toward the light stop the ray
+        // (rtFixtureFacesOnly).
+        float reach = d - min(RT_LIGHT_SOURCE_GAP + radius, 0.5 * d);
         if (d > 1e-3 && reach > 0.0) {
             // The units cast their shadows as far as anything else does
             // (user 2026-11-30: no unit shadow reach).

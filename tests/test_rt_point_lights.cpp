@@ -983,10 +983,10 @@ TEST_CASE("A fire's light part carries its visible flame for the shadow rays (U2
     CHECK(merged.position.z + merged.flameRise == Catch::Approx(4.5f));
 }
 
-TEST_CASE("The trace takes a flame's light from its flame while lights shadow themselves (U24)", "[rt_lights][fire]") {
+TEST_CASE("The trace takes a fixed flame's light from its flame (U24)", "[rt_lights][fire]") {
     const std::string trace = wowee::test::slurp("assets/shaders/rt_trace.comp.glsl");
     REQUIRE_FALSE(trace.empty());
-    const size_t sel = trace.find("bool selfShadow = pass.tune5.x > 0.5;");
+    const size_t sel = trace.find("bool fixedLight = int(light.storey.w + 0.5) != RT_LIGHT_KIND_PARTICLE;");
     REQUIRE(sel != std::string::npos);
     const size_t toLight = trace.find("vec3 toLight = rtLightAim(light) + jitter - lampOrigin;", sel);
     REQUIRE(toLight != std::string::npos);
