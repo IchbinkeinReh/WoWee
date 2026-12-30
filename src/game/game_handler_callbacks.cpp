@@ -1314,6 +1314,10 @@ void GameHandler::updateDialogEmotes() {
     }
 }
 
+std::optional<uint32_t> GameHandler::splineGapFlags(uint64_t guid) const {
+    return movementHandler_ ? movementHandler_->splineGapFlags(guid) : std::nullopt;
+}
+
 std::optional<uint32_t> GameHandler::keptMoveSplineFlags(uint64_t guid) const {
     return movementHandler_ ? movementHandler_->keptMoveSplineFlags(guid) : std::nullopt;
 }

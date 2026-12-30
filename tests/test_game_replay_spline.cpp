@@ -786,3 +786,89 @@ TEST_CASE("a stop further off than a yard is run to", "[replay][blockspline]") {
     e->updateMovement(0.2f);
     CHECK(closeTo(placeOf(*e), farStop, 0.05f));
 }
+
+// Every monster move asks the unit's base animation again, as the 3.3.5a
+// client's monster-move handler does at its end: a flying drake handed its
+// next stretch is asked the flight,
+// where the move's handler used to play Run itself.
+TEST_CASE("every monster move asks the unit's base animation again", "[replay][blockspline]") {
+    Session s;
+    s.spawnPlayer(kFields);
+    s.receive(UpdateObject().create(kWalker, ObjectType::UNIT, kFields));
+    const auto e = s.handler().getEntityManager().getEntity(kWalker);
+    REQUIRE(e);
+    const glm::vec3 c = wowee::core::coords::serverToCanonical(kAt);
+    e->setPosition(c.x, c.y, c.z, 0.0f);
+    (void)e->takeBaseAnimationRequest();
+    s.receive(monsterMove(kWalker, 1, kAt, kAt + glm::vec3(20, 0, 0), 1000, 0x2000));
+    CHECK(e->takeBaseAnimationRequest());
+    CHECK_FALSE(e->takeBaseAnimationRequest());
+    // A stop too.
+    wowee::network::Packet stop(wowee::game::wireOpcode(Opcode::SMSG_MONSTER_MOVE));
+    stop.writePackedGuid(kWalker);
+    stop.writeUInt8(0);
+    for (float f : {kAt.x, kAt.y, kAt.z}) stop.writeFloat(f);
+    stop.writeUInt32(2);
+    stop.writeUInt8(1);
+    s.receive(stop);
+    CHECK(e->takeBaseAnimationRequest());
+}
+
+// Between two stretches of a path the server sends the next only after its
+// own has ended: a flyer's or a swimmer's spline is held a quarter second
+// past its end for its animation, a walker's stops it at once, and a stop
+// lets go at once.
+TEST_CASE("a run-out spline is held a quarter second for a flyer or a swimmer", "[replay][blockspline]") {
+    namespace vm = wowee::game::vehicle;
+    Session s;
+    s.spawnPlayer(kFields);
+    s.receive(UpdateObject().create(kWalker, ObjectType::UNIT, kFields));
+    const auto e = s.handler().getEntityManager().getEntity(kWalker);
+    REQUIRE(e);
+    const glm::vec3 c = wowee::core::coords::serverToCanonical(kAt);
+    e->setPosition(c.x, c.y, c.z, 0.0f);
+    auto& mh = s.handler();
+    s.receive(monsterMove(kWalker, 1, kAt, kAt + glm::vec3(20, 0, 0), 1000, 0x2000));
+    CHECK(mh.moveSplineFlags(kWalker).has_value());
+    CHECK_FALSE(mh.splineGapFlags(kWalker).has_value());
+    wowee::core::advanceTestClock(1.05);
+    CHECK_FALSE(mh.onMoveSpline(kWalker));
+    const auto held = mh.splineGapFlags(kWalker);
+    REQUIRE(held);
+    CHECK(vm::gapKeepsMoving(*held, false));
+    wowee::core::advanceTestClock(0.25);
+    CHECK_FALSE(mh.onMoveSpline(kWalker));
+    CHECK_FALSE(mh.splineGapFlags(kWalker).has_value());
+
+    // On the ground: held, but it keeps no walker moving - a swimmer it does.
+    s.receive(monsterMove(kWalker, 2, kAt, kAt + glm::vec3(5, 0, 0), 1000, 0));
+    wowee::core::advanceTestClock(1.05);
+    const auto ground = mh.splineGapFlags(kWalker);
+    REQUIRE(ground);
+    CHECK_FALSE(vm::gapKeepsMoving(*ground, false));
+    CHECK(vm::gapKeepsMoving(*ground, true));
+
+    // A stop holds nothing.
+    s.receive(monsterMove(kWalker, 3, kAt, kAt + glm::vec3(20, 0, 0), 1000, 0x2000));
+    wowee::network::Packet stop(wowee::game::wireOpcode(Opcode::SMSG_MONSTER_MOVE));
+    stop.writePackedGuid(kWalker);
+    stop.writeUInt8(0);
+    for (float f : {kAt.x, kAt.y, kAt.z}) stop.writeFloat(f);
+    stop.writeUInt32(4);
+    stop.writeUInt8(1);
+    s.receive(stop);
+    CHECK_FALSE(mh.moveSplineFlags(kWalker).has_value());
+    CHECK_FALSE(mh.splineGapFlags(kWalker).has_value());
+}
+
+TEST_CASE("the hold after a spline is a quarter second and not a cyclic one's", "[replay][blockspline]") {
+    namespace vm = wowee::game::vehicle;
+    const vm::MoveSpline sp{.startMs = 1000, .durationMs = 500, .cyclic = false, .flags = 0x2000};
+    CHECK_FALSE(vm::moveSplineGapHeld(sp, 1499));
+    CHECK(vm::moveSplineGapHeld(sp, 1500));
+    CHECK(vm::moveSplineGapHeld(sp, 1749));
+    CHECK_FALSE(vm::moveSplineGapHeld(sp, 1750));
+    auto ring = sp;
+    ring.cyclic = true;
+    CHECK_FALSE(vm::moveSplineGapHeld(ring, 1600));
+}

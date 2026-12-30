@@ -573,7 +573,7 @@ void feedUnitRipple(rendering::Renderer& renderer, EntitySpawner& spawner, uint6
 
 void syncUnitAnimation(rendering::CharacterRenderer& cr, game::GameHandler& gh, EntitySpawner& spawner,
                        rendering::SpellVisualSystem* svs, uint64_t guid, uint32_t instanceId, const game::Unit& unit,
-                       bool moving, bool swimming, bool flying, uint32_t mountInstance) {
+                       bool moving, bool swimming, bool flying, uint32_t mountInstance, bool gapFlying = false) {
     cr.setAnimationTier(instanceId, unitAnimationTier(unit));
     // The mount under it, which plays what the unit is asked.
     cr.setRiderMount(instanceId, mountInstance);
@@ -584,6 +584,12 @@ void syncUnitAnimation(rendering::CharacterRenderer& cr, game::GameHandler& gh, 
                                     body.turning,
                                     riding ? std::optional(spawner.riderPose(guid, instanceId)) : std::nullopt);
     state.turningLeft = body.turningLeft;
+    // Between two pieces of a flying path it flies on (see
+    // vehicle::kSplineGapHoldMs).
+    if (gapFlying) {
+        state.splineFlying = true;
+        state.hovering = true;
+    }
     const auto* cast = gh.getUnitCastState(guid);
     unitKitAnimationState(state, svs, guid, cast && cast->casting && !cast->isChannel ? cast->spellId : 0u,
                           unitChannelSpell(unit));
@@ -6598,8 +6604,14 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                     posChanging && !entity->isEntityMoving() && !transportAttached;
                 // In a seat its own movement flags carry no direction: its
                 // vehicle moves it.
+                // A flyer or a swimmer between two pieces of its path, the
+                // next not come yet, moves on for its animation
+                // (vehicle::kSplineGapHoldMs); a walker stops as before.
+                const auto gapFlags = entityIsMoving ? std::nullopt : gameHandler->splineGapFlags(guid);
+                const bool gapHeld = gapFlags && game::vehicle::gapKeepsMoving(*gapFlags, swimmingState);
                 const bool isMovingNow = !deadOrCorpse && !charRenderer->isInstanceSeated(instanceId) &&
-                                         !entity->fallsInPlace() && (entityIsMoving || positionOnlyLocomotion);
+                                         !entity->fallsInPlace() &&
+                                         (entityIsMoving || positionOnlyLocomotion || gapHeld);
                 if (creatureMount) charRenderer->setInstancePosition(creatureMount->instanceId, creatureMountPos);
                 if (deadOrCorpse || largeCorrection) {
                     charRenderer->setInstancePosition(instanceId, renderPos);
@@ -6624,16 +6636,19 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                                isMovingNow && !deadOrCorpse, deadOrCorpse, deltaTime);
 
                 // The speed its movement animation plays to: the spline's,
-                // as the client's GetCurrentSpeed gives it for a unit on one.
-                charRenderer->setLocomotionSpeed(
-                    instanceId, isMovingNow ? entity->getMoveSpeed() : 0.0f);
-                if (creatureMount)
-                    charRenderer->setLocomotionSpeed(creatureMount->instanceId,
-                                                     isMovingNow ? entity->getMoveSpeed() : 0.0f);
+                // as the client's GetCurrentSpeed gives it for a unit on one;
+                // in the hold between two pieces the last piece's.
+                if (!gapHeld) {
+                    charRenderer->setLocomotionSpeed(instanceId, isMovingNow ? entity->getMoveSpeed() : 0.0f);
+                    if (creatureMount)
+                        charRenderer->setLocomotionSpeed(creatureMount->instanceId,
+                                                         isMovingNow ? entity->getMoveSpeed() : 0.0f);
+                }
                 syncUnitAnimation(*charRenderer, *gameHandler, *entitySpawner_, renderer->getSpellVisualSystem(), guid,
                                   instanceId, *unitPtr,
                                   isMovingNow, swimmingState, flyingState,
-                                  creatureMount ? creatureMount->instanceId : 0u);
+                                  creatureMount ? creatureMount->instanceId : 0u,
+                                  gapHeld && (*gapFlags & 0x2000u) != 0);
 
                 // Drive movement animation: Walk/Run/Swim (4/5/42) when moving,
                 // Stand/SwimIdle (0/41) when idle. Walk(4) selected when WALKING flag is set.
@@ -6648,7 +6663,8 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 // copies a spline's walk mode into the unit's flags. Patrolling
                 // guards are moved at walk pace with no WALKING flag at all,
                 // and played Run slowed to that pace.
-                const bool isWalkingNow  = (isMovingNow && entity->movesAtWalkPace());
+                const bool isWalkingNow =
+                    isMovingNow && (gapHeld ? _creatureWasWalking[guid] : entity->movesAtWalkPace());
                 const bool isFlyingNow   = flyingState;
                 bool prevMoving   = _creatureWasMoving[guid];
                 bool prevSwimming = _creatureWasSwimming[guid];

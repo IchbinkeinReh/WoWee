@@ -299,41 +299,20 @@ void EntitySpawnCallbackHandler::setupCallbacks() {
                 }
                 cr->moveInstanceTo(instanceId, renderPos, durationSec);
             }
-            // Play the server-selected ground locomotion animation for the
-            // duration of the spline move. Monster patrols report Walk through
-            // SMSG_MONSTER_MOVE's spline flags before this callback runs.
-            // WoW M2 animation IDs: 4=Walk, 5=Run.
-            // Don't override Death animation (1). The per-frame sync loop will return to
-            // Stand when movement stops.
-            if (durationMs > 0) {
-                // Player animation is managed by the local renderer state machine -
-                // don't reset it here or every server movement packet restarts the
-                // run cycle from frame 0, causing visible stutter.
-                if (!isPlayer) {
-                    uint32_t curAnimId = 0; float curT = 0.0f, curDur = 0.0f;
-                    auto* cr = renderer_.getCharacterRenderer();
-                    bool gotState = cr->getAnimationState(instanceId, curAnimId, curT, curDur);
-                    // By pace, as the per-frame sync picks it: choosing by the
-                    // WALKING flag here started every leg of a walking guard's
-                    // patrol in Run, and the sync, seeing its own choice
-                    // unchanged, left it there.
-                    auto moving = gameHandler_.getEntityManager().getEntity(guid);
-                    const bool walking = moving && moving->movesAtWalkPace();
-                    // A rider's legs are its mount's, which the sync asks
-                    // (CharacterRenderer::setRiderMount).
-                    if (entitySpawner_.getRemotePlayerMount(guid) != nullptr) return;
-                    const uint32_t targetAnim = walking ? rendering::anim::WALK : rendering::anim::RUN;
-                    // The new spline's speed, before the play reads it to carry
-                    // the stride over from Walk to Run.
-                    if (auto entity = gameHandler_.getEntityManager().getEntity(guid)) {
-                        cr->setLocomotionSpeed(instanceId, entity->getMoveSpeed());
-                    }
-                    // Only restart when the selected locomotion animation changed.
-                    if (!gotState || (curAnimId != rendering::anim::DEATH && curAnimId != targetAnim)) {
-                        cr->playAnimation(instanceId, targetAnim, /*loop=*/true);
-                    }
-                    entitySpawner_.getCreatureWasMoving()[guid] = true;
+            // Its animation is the one the sync asks with the move (the
+            // monster move asks it again, MovementHandler::handleMonsterMove):
+            // flying the flight, swimming the swim, on the ground Walk or Run
+            // by its pace. Played here as Walk or Run on every packet, a
+            // flying drake ran through the air. Only the new spline's speed is
+            // set before that ask reads it, for the stride from Walk to Run.
+            if (durationMs > 0 && !isPlayer) {
+                // A rider's legs are its mount's, which the sync asks
+                // (CharacterRenderer::setRiderMount).
+                if (entitySpawner_.getRemotePlayerMount(guid) != nullptr) return;
+                if (auto entity = gameHandler_.getEntityManager().getEntity(guid)) {
+                    renderer_.getCharacterRenderer()->setLocomotionSpeed(instanceId, entity->getMoveSpeed());
                 }
+                entitySpawner_.getCreatureWasMoving()[guid] = true;
             }
         }
     });

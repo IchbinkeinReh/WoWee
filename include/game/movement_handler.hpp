@@ -105,6 +105,9 @@ public:
     void takeBlockSpline(const UpdateBlock& block, const std::shared_ptr<Entity>& entity, uint32_t queuedMs);
     /// The flags of a unit's move spline while it still runs.
     [[nodiscard]] std::optional<uint32_t> moveSplineFlags(uint64_t guid);
+    /// The flags of a unit's move spline that has run out within
+    /// vehicle::kSplineGapHoldMs, with no other after it yet.
+    [[nodiscard]] std::optional<uint32_t> splineGapFlags(uint64_t guid) const;
     /// The flags of the unit's move spline as the client keeps it (+0xbc),
     /// with 0x400 once it has run out; none when it has no spline kept.
     [[nodiscard]] std::optional<uint32_t> keptMoveSplineFlags(uint64_t guid) const;

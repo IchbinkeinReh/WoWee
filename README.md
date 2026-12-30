@@ -78,6 +78,11 @@ is the original one.
 - **Upgraded assets**: models and textures can be taken from a later WoW
   client you own, such as Cataclysm's re-made trees
   ([upgraded assets](docs/upgraded-assets.md)).
+- **Smoother flight and swimming**: flying and swimming creatures keep their
+  flight or swim animation running through the short pauses between the
+  pieces of path the server sends them, where the 3.3.5a client drops to the
+  idle pose for a moment and starts the cycle anew. A real stop still goes to
+  the idle pose, a quarter of a second later.
 
 **Virtual reality**
 

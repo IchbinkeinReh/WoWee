@@ -5248,6 +5248,9 @@ public:
     bool onMoveSpline(uint64_t guid);
     /// The flags of a unit's running move spline (MoveSplineFlags).
     std::optional<uint32_t> moveSplineFlags(uint64_t guid);
+    /// The flags of a unit's move spline in the short hold after it has run
+    /// out (vehicle::kSplineGapHoldMs), none otherwise.
+    std::optional<uint32_t> splineGapFlags(uint64_t guid) const;
     /// The unit's kept move spline's flags, 0x400 once run out (+0xbc).
     std::optional<uint32_t> keptMoveSplineFlags(uint64_t guid) const;
     /// A spell's AttributesEx (Spell.dbc +0x14).

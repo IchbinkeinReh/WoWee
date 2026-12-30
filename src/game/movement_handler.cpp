@@ -2533,6 +2533,12 @@ void MovementHandler::handleMonsterMove(network::Packet& packet) {
     // A stop, or no path: every way it moved stops.
     if (!data.hasDest)
         entity->setMonsterMoveFlags(monster_move::afterMonsterMove(moveFlagsBefore, wasOnSpline, false, 0), false);
+    // And whatever it was, its base animation is asked again, as the
+    // 3.3.5a client's monster-move handler does at its end: on a flying
+    // spline that is the flight, swimming
+    // the swim, on the ground the walk or the run by its pace. The one this
+    // client moves itself asks its own.
+    if (data.guid != activeMover()) entity->requestBaseAnimation();
 }
 
 bool MovementHandler::holdForVehicle(const network::Packet& packet, uint64_t mover, uint64_t transport, uint8_t seat,
@@ -4929,10 +4935,18 @@ void MovementHandler::takeBlockSpline(const UpdateBlock& block, const std::share
 bool MovementHandler::onMoveSpline(uint64_t guid) {
     const auto it = moveSplines_.find(guid);
     if (it == moveSplines_.end()) return false;
-    if (vehicle::moveSplineRunning(it->second, movementClockMs())) return true;
-    // The active mover's is kept for updateMoverSplineDone to report.
-    if (guid != activeMover()) moveSplines_.erase(it);
+    const uint32_t now = movementClockMs();
+    if (vehicle::moveSplineRunning(it->second, now)) return true;
+    // The active mover's is kept for updateMoverSplineDone to report, and
+    // any for its hold after it has run out (splineGapFlags).
+    if (guid != activeMover() && !vehicle::moveSplineGapHeld(it->second, now)) moveSplines_.erase(it);
     return false;
+}
+
+std::optional<uint32_t> MovementHandler::splineGapFlags(uint64_t guid) const {
+    const auto it = moveSplines_.find(guid);
+    if (it == moveSplines_.end() || !vehicle::moveSplineGapHeld(it->second, movementClockMs())) return std::nullopt;
+    return it->second.flags;
 }
 
 void MovementHandler::updateHeartbeat() {

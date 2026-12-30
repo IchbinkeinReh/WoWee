@@ -121,6 +121,35 @@ struct MoveSpline {
     return s.cyclic || static_cast<int32_t>(nowMs - s.startMs) < static_cast<int32_t>(s.durationMs);
 }
 
+/// How long after a unit's spline has run out a flying or swimming one is
+/// still taken as moving on it, for its animation only. A server moves a
+/// creature along its waypoints one piece at a time and sends the next
+/// piece only once its own has ended, in the map update after: here the
+/// next came 11 ms after the last ended in the middle, 26 ms in nine of ten
+/// and at most 70 ms (two Blackrock drakes over five minutes), on a server
+/// whose updates take up to about 130 ms under load. A quarter of a second
+/// covers that with room for a slow frame, and a real stop - a waypoint's
+/// delay is seconds - goes to the idle animation that much late. Without it
+/// the flight and swim animations dropped to the idle one in each such gap
+/// and started their cycle anew with the next piece. A departure from the
+/// 3.3.5a client, which asks the idle animation at once when a spline ends.
+inline constexpr uint32_t kSplineGapHoldMs = 250;
+
+/// Whether `s`, run out, is still in that hold. Not a cyclic one, which
+/// never runs out.
+[[nodiscard]] inline bool moveSplineGapHeld(const MoveSpline& s, uint32_t nowMs) {
+    if (s.cyclic) return false;
+    const int32_t since = static_cast<int32_t>(nowMs - s.startMs) - static_cast<int32_t>(s.durationMs);
+    return since >= 0 && since < static_cast<int32_t>(kSplineGapHoldMs);
+}
+
+/// Whether a unit whose spline is in that hold keeps its movement animation
+/// through it: one that flew on it (MoveSplineFlag Flying 0x2000) or swims.
+/// One that walks stops at once, as it always has.
+[[nodiscard]] inline bool gapKeepsMoving(uint32_t splineFlags, bool swimming) {
+    return (splineFlags & 0x2000u) != 0 || swimming;
+}
+
 /// The unit whose move spline the client's own character goes along instead of
 /// stepping by the keys, 0 for none: SMSG_MONSTER_MOVE is any unit's, the active
 /// mover's as well - the player's own Charge, and the charge of the vehicle or
