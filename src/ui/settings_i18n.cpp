@@ -282,12 +282,6 @@ constexpr SettingGerman kGerman[] = {
      "keine Kante, wo seine Reichweite endet. Aus: volle Stärke bis zu einem festen Radius, dann "
      "ein kurzer Übergang bis zur Reichweite. Nicht im ursprünglichen Client.",
      nullptr, nullptr, nullptr},
-    {"rtunitselfshadow",
-     "Figuren-Eigenschatten",
-     "Der eigene Körper einer Figur oder Kreatur beschattet sie selbst: ein Arm vor ihrer Brust, "
-     "ihr Kopf über ihren Schultern, für die Sonne wie für Fackeln und Lampen. Aus wirft ein "
-     "Körper nie einen Schatten auf sich selbst, wie im ursprünglichen Client.",
-     nullptr, nullptr, nullptr},
     {"rtparticlelights",
      "Partikel-Punktlichter",
      "Wie viele Lichter die Funken oder Flammen eines Emitters geben: 1 ist ein Licht dort, wo "

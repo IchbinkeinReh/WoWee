@@ -1082,7 +1082,6 @@ public:
     void setRtSplitView(bool split) { rtSplitView_ = split; }
     /// Point lights shadowed by their own model's faces turned toward them
     /// (a WoWee-only option; rt_trace's rtFixtureFacesOnly).
-    void setRtUnitSelfShadow(bool on) { rtUnitSelfShadow_ = on; }
     /// Debug Glow: the glow pulse's and the fire flicker's strength, percent.
     void setRtPulseStrengths(int glowPulsePercent, int fireFlickerPercent, int modelFlickerPercent,
                              int glowAnimationPercent);
@@ -1608,7 +1607,6 @@ private:
     bool rtSoftLamps_ = false;
     bool rtRealisticFalloff_ = false;  // every point light by the inverse square (rtLightFalloff)
     bool rtSplitView_ = false;
-    bool rtUnitSelfShadow_ = false;
     bool rtWater_ = true;  ///< "Ray traced water" (water_rt.glsli)
     float rtWaveAmp_ = 1.0f;
     bool rtSwimWaves_ = true;

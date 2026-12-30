@@ -7987,7 +7987,6 @@ void Renderer::recordRtLighting() {
     in.maxLight = currentFrameData.rtTune2.w;
     in.lampWrap = lampWrap(rtSoftLamps_);
     in.realisticFalloff = rtRealisticFalloff_;
-    in.unitSelfShadow = rtUnitSelfShadow_;
     // What the direct light's share of a sunlit colour is told by (rt_apply).
     in.ambientColor = glm::vec3(currentFrameData.ambientColor);
     in.minBrightness = rtMinBrightnessFactor(rtMinBrightnessPercent_);

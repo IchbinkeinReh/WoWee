@@ -196,8 +196,8 @@ vec3 rtLightAim(RtPointLight light) {
 const float RT_FLOOR_FACE_FADE_LOW = -0.02;
 const float RT_FLOOR_FACE_FADE_HIGH = 0.10;
 
-// A character's shadow on itself (the Unit self-shadowing option,
-// pass.tune5.y), by the surface the drawing shades - its interpolated normal -
+// A character's shadow on itself (a WoWee-only rule, always on: user
+// decision 2026-12-30), by the surface the drawing shades - its interpolated normal -
 // not the traced body's flat triangles. That body is low-poly, and its
 // pieces are rigid where the drawn one bends; a ray leaving a pixel along
 // its own triangle met the triangles beside it, and the self-shadow followed
@@ -207,11 +207,10 @@ const float RT_FLOOR_FACE_FADE_HIGH = 0.10;
 // what it finds is let in by the smooth normal's angle to the light, from
 // nothing at the terminator, where the smooth and the flat surface part, to
 // all of it where the light falls well onto the face - so the self-shadow's
-// edge runs with the smooth shading. 1 where the option is off, or the
-// point is not on a character.
+// edge runs with the smooth shading. 1 where the point is not on a
+// character.
 const float RT_SELF_LIFT = 0.04;
 float rtSelfVis(vec3 surface, vec3 shadingN, vec3 dir, float reach, inout uint rng) {
-    if (pass.tune5.y < 0.5) return 1.0;
     float facing = dot(shadingN, dir);
     if (facing <= 0.0) return 1.0;  // turned from the light: the shading has none to take
     bool skipUnits = rtSkipUnits;
@@ -509,8 +508,8 @@ void main() {
         // As many rays as the settings ask, each to its own point on the
         // sun's disc; the share that gets through.
         uint sunRays = rtRayCount(pass.rays.x);
-        // A unit's own body shadows itself while the option asks for it
-        // (pass.tune5.y), by rtSelfVis: the smooth surface's, not its triangles'.
+        // A unit's own body shadows itself, by rtSelfVis: the smooth
+        // surface's, not its triangles'.
         for (uint k = 0u; k < sunRays; ++k) {
             vec3 sd = rtConeSample(L, pass.sunDir.w, rng);
             bool byUnit;
@@ -806,8 +805,8 @@ void main() {
             rtGroupFrom = origin;
             rtGroupFromSet = true;
             pointVis = rtOccludedBy(lampOrigin, toLight / d, reach, rng, byUnit) ? 0.0 : 1.0;
-            // A unit's own body shadows itself while the option asks for it
-            // (pass.tune5.y), by rtSelfVis: the smooth surface's, not its triangles'.
+            // A unit's own body shadows itself, by rtSelfVis: the smooth
+            // surface's, not its triangles'.
             if (pointVis > 0.0) pointVis *= rtSelfVis(origin, shadingN, toLight / d, reach, rng);
             rtGroupFromSet = false;
             rtFixtureFacesOnly = false;

@@ -299,7 +299,7 @@ inline constexpr GraphicsPresetExtra kUltraDebugValues[] = {
     {"dbgmodelflicker", 10.0f},              {"dbgglowanim", 50.0f},
     {"rtparticlelights", 3.0f},
     // Debug Shadows
-    {"dbgshadowdarkness", 70.0f},    {"rtunitselfshadow", 1.0f},
+    {"dbgshadowdarkness", 70.0f},
     {"dbgtracedsunshadow", 100.0f},  {"dbgpointshadow", 100.0f},
     {"dbgbakedlampshadow", 100.0f},
     {"dbgocclusion", 100.0f},        {"dbgmapsunshadow", 100.0f},

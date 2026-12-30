@@ -85,7 +85,6 @@ public:
     bool pendingRtSoftLamps = false;  ///< the lamps' wider wrap (Ray Tracing)
     bool pendingInteractiveWater = true;  ///< bow waves and wakes on the traced water
     bool pendingRtRealisticFalloff = false;  ///< inverse-square point lights (Ray Tracing)
-    bool pendingRtUnitSelfShadow = false;   ///< a unit's own body shadows itself (Ray Tracing)
     /// The resolution back to the first-run size (Window::getFirstRunWidth),
     /// applied; part of Restore Video Defaults.
     void restoreDefaultResolution();

@@ -118,19 +118,26 @@ TEST_CASE("the settings the user reported are on the applied list",
     }
 }
 
-TEST_CASE("unit self-shadowing is an option of its own, kept and applied",
-          "[settings]") {
-    // Its own key on the applied list, its own line in the config file,
-    // its own label.
+TEST_CASE("a unit always shadows itself, with no option for it", "[settings][rt]") {
+    // User decision 2026-12-30: the row is gone and its effect always on.
+    // An older file's line is read and ignored, never saved again.
+    std::size_t count = 0;
+    const auto* schema = wowee::ui::clientSettingsSchema(count);
+    for (std::size_t i = 0; i < count; ++i) CHECK(std::string(schema[i].key) != "rtunitselfshadow");
+    for (const auto& e : wowee::ui::kUltraDebugValues) CHECK(std::string(e.key) != "rtunitselfshadow");
     const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
-    const auto applyKeys = namesIn(panel, "ApplyKeys");
-    CHECK(applyKeys.count("rtunitselfshadow") == 1);
-    CHECK(panel.find("setRtUnitSelfShadow(pendingRtUnitSelfShadow)") != std::string::npos);
+    CHECK(panel.find("rtunitselfshadow") == std::string::npos);
     const std::string cfg = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
-    CHECK(cfg.find("\"rt_unit_self_shadow=\"") != std::string::npos);
-    CHECK(cfg.find("key == \"rt_unit_self_shadow\"") != std::string::npos);
-    const std::string i18n = wowee::test::slurp("src/ui/settings_i18n.cpp");
-    CHECK(i18n.find("Figuren-Eigenschatten") != std::string::npos);
+    CHECK(cfg.find("\"rt_unit_self_shadow=\"") == std::string::npos);
+    CHECK(cfg.find("key == \"rt_unit_self_shadow\") {") != std::string::npos);
+    CHECK(wowee::test::slurp("src/ui/settings_i18n.cpp").find("Figuren-Eigenschatten") == std::string::npos);
+    // rtSelfVis asks no switch.
+    const std::string trace = wowee::test::slurp("assets/shaders/rt_trace.comp.glsl");
+    REQUIRE_FALSE(trace.empty());
+    CHECK(trace.find("pass.tune5.y") == std::string::npos);
+    const size_t fn = trace.find("float rtSelfVis(");
+    REQUIRE(fn != std::string::npos);
+    CHECK(trace.find("float facing = dot(shadingN, dir);", fn) - fn < 120);
 }
 
 TEST_CASE("the graphics defaults have one home", "[settings]") {
@@ -507,11 +514,14 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
     // 2026-12-29), where the file has 1000.
     REQUIRE(user.count("dbgvllights") == 1);
     user["dbgvllights"] = 500.0f;
-    // Rows the client no longer has, always on now: the point lights'
-    // self-shadowing (user decision 2026-12-30).
-    REQUIRE(user.count("rtpointselfshadow") == 1);
-    CHECK(user["rtpointselfshadow"] == 1.0f);
-    user.erase("rtpointselfshadow");
+    // Rows the client no longer has, always on now: the point lights' and
+    // the units' self-shadowing (user decision 2026-12-30).
+    for (const char* gone : {"rtpointselfshadow", "rtunitselfshadow"}) {
+        INFO(gone);
+        REQUIRE(user.count(gone) == 1);
+        CHECK(user[gone] == 1.0f);
+        user.erase(gone);
+    }
 
     std::size_t count = 0;
     const auto* schema = wowee::ui::clientSettingsSchema(count);
@@ -563,7 +573,7 @@ TEST_CASE("the point lights always shadow themselves, with no option for it", "[
     CHECK(panel.find("rtpointselfshadow") == std::string::npos);
     const std::string cfg = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
     CHECK(cfg.find("\"rt_point_self_shadow=\"") == std::string::npos);
-    CHECK(cfg.find("key == \"rt_point_self_shadow\") {") != std::string::npos);
+    CHECK(cfg.find("key == \"rt_point_self_shadow\"") != std::string::npos);
     CHECK(wowee::test::slurp("src/ui/settings_i18n.cpp").find("Punktlicht-Eigenschatten") == std::string::npos);
     // The trace takes the self-shadowing path for every fixed light, never
     // asking a switch.

@@ -185,9 +185,6 @@ public:
         /// frame's width, from the left, drawn with the tracing; the rest is
         /// drawn as without it. 0 for none.
         float splitAt = 0.0f;
-        /// A unit's own body shadows itself (the Ray Tracing page's "Unit
-        /// self-shadowing", a WoWee-only option).
-        bool unitSelfShadow = false;
         /// The frame's ambient colour, which the direct light's share of a
         /// sunlit surface's colour is told by (rt_apply).
         glm::vec3 ambientColor{0.0f};
