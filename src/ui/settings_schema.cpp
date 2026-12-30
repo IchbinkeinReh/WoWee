@@ -1058,10 +1058,10 @@ constexpr SettingDesc kSchema[] = {
     // page of their own and the nameplate rows to Names, and the game's own
     // Buffs page came here.
     {"damageflash", "Damage flash", SettingKind::Bool, 0, 0, 0, "HUD", "Screen effects",
-     "Flash a red edge around the screen when you take a hit.", "", 1},
+     "Flash a red edge around the screen when you take a hit.", "", 0},
     {"lowhealthvignette", "Low health warning", SettingKind::Bool, 0, 0, 0,
      "HUD", "", "Pulse a red edge around the screen while your health is\n"
-     "below a fifth.", "", 1},
+     "below a fifth.", "", 0},
     {"screenedgeflash", "Low health edge flash", SettingKind::Bool, 0, 0, 0, "HUD", "",
      "The game's own red flash at the screen's edge while your health\n"
      "is low - beside the warning above, which is this client's.", "", 1,

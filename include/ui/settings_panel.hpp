@@ -447,8 +447,9 @@ public:
     bool showFriendlyNameplates_ = false;
     bool showEnemyNameplates_ = false;
     bool showMapWindow_ = false;    // The world map on a window of its own (Application::updateMapWindow)
-    bool damageFlashEnabled_ = true;
-    bool lowHealthVignetteEnabled_ = true; // Persistent pulsing red vignette below 20% HP
+    // Off unless chosen (user decision 2026-12-30): neither is the client's.
+    bool damageFlashEnabled_ = false;
+    bool lowHealthVignetteEnabled_ = false; // Persistent pulsing red vignette below 20% HP
 
     // ---- Public methods ----
 

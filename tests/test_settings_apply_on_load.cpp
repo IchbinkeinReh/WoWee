@@ -1373,3 +1373,38 @@ TEST_CASE("the loaded settings show the preset they match, not the stored name",
     REQUIRE(asked != std::string::npos);
     CHECK(asked < logged);
 }
+
+// The damage flash and the low health warning are this client's, not the
+// game's: off until the player turns them on (user decision 2026-12-30). A
+// page's Standard puts back the schema's default, so off; no preset names
+// them; and a file that says 1 keeps them on, as it says.
+TEST_CASE("the damage flash and the low health warning are off unless chosen", "[settings]") {
+    std::size_t count = 0;
+    const auto* schema = wowee::ui::clientSettingsSchema(count);
+    for (const std::string key : {"damageflash", "lowhealthvignette"}) {
+        INFO(key);
+        bool found = false;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (key != schema[i].key) continue;
+            found = true;
+            CHECK(schema[i].defaultValue == 0.0f);
+        }
+        CHECK(found);
+        const auto named = [&key](const auto& table) {
+            for (const auto& e : table) if (key == e.key) return true;
+            return false;
+        };
+        CHECK_FALSE(named(wowee::ui::kUltraSuperExtras));
+        CHECK_FALSE(named(wowee::ui::kUltraPlusOverrides));
+        CHECK_FALSE(named(wowee::ui::kUltraMegaOverrides));
+        CHECK_FALSE(named(wowee::ui::kAllPresetValues));
+        CHECK_FALSE(named(wowee::ui::kUltraCameraValues));
+        CHECK_FALSE(named(wowee::ui::kUltraDebugValues));
+    }
+    const std::string panel = wowee::test::slurp("include/ui/settings_panel.hpp");
+    CHECK(panel.find("bool damageFlashEnabled_ = false;") != std::string::npos);
+    CHECK(panel.find("bool lowHealthVignetteEnabled_ = false;") != std::string::npos);
+    const std::string load = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
+    CHECK(load.find("settingsPanel_.damageFlashEnabled_ = (std::stoi(val) != 0);") != std::string::npos);
+    CHECK(load.find("settingsPanel_.lowHealthVignetteEnabled_ = (std::stoi(val) != 0);") != std::string::npos);
+}
