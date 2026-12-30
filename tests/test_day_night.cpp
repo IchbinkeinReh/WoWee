@@ -225,7 +225,7 @@ TEST_CASE("the fog shaders raise the ramp to the exponent in fogColor.w", "[dayn
     // The client hands the exponent to the shaders beside the range; the
     // renderer puts it in the per-frame block's fogColor.w.
     for (const char* shader : {"terrain.frag.glsl", "wmo.frag.glsl", "m2.frag.glsl", "water.frag.glsl",
-                               "character.frag.glsl", "grass.frag.glsl", "m2_particle.vert.glsl",
+                               "character.frag.glsl", "m2_particle.vert.glsl",
                                "m2_ribbon.vert.glsl"}) {
         const std::string src = wowee::test::slurp(std::string("assets/shaders/") + shader);
         INFO(shader);

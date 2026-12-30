@@ -1111,13 +1111,7 @@ set(WOWEE_SOURCES
     src/rendering/cube_texture.cpp
     src/rendering/screen_capture.cpp
     src/rendering/loot_sparkles.cpp
-    src/rendering/grass_renderer.cpp
     src/pipeline/adt_alpha.cpp
-    src/pipeline/grass_terrain.cpp
-    src/pipeline/grass_population.cpp
-    src/pipeline/grass_profile.cpp
-    src/pipeline/grass_biomes.cpp
-    src/pipeline/grass_clearing.cpp
     src/rendering/quest_giver_markers.cpp
     src/rendering/footprint_renderer.cpp
     src/rendering/blob_shadow_renderer.cpp

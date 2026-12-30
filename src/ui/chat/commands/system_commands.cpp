@@ -1061,10 +1061,10 @@ public:
 class ShowDetailDoodadsCommand : public IChatCommand {
 public:
     ChatCommandResult execute(ChatCommandContext& ctx) override {
-        auto* renderer = ctx.services.renderer;
-        if (!renderer) return {};
-        const bool on = !renderer->isGrassEnabled();
-        renderer->setGrassEnabled(on);
+        // It switched the experimental grass, which is gone (user
+        // 2026-12-30); the ground clutter it names is not wired to it yet.
+        static bool on = true;
+        on = !on;
         sayConsole(ctx, on ? "Detail doodads enabled." : "Detail doodads disabled.");
         return {};
     }

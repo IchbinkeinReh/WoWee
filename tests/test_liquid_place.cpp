@@ -120,10 +120,9 @@ TEST_CASE("the places are looked for only where there can be liquid", "[liquid]"
 TEST_CASE("nothing asks what it is in by x and y alone", "[liquid]") {
     // The x and y queries answer the surface over or under a point, which is
     // not what the point is in: that is liquid_query's. What is left of them:
-    // the free camera and the spawn search, the grass, the rain, the boats and
-    // the probes.
+    // the free camera and the spawn search, the rain, the boats and the
+    // probes.
     const std::map<std::string, int> allowedHeight{{"src/rendering/camera_controller.cpp", 2},
-                                                   {"src/rendering/renderer.cpp", 1},
                                                    {"src/rendering/renderer_wave_ride.cpp", 1},
                                                    {"src/rendering/liquid_query.cpp", 1},
                                                    {"src/mcp/tools_terrain.cpp", 1},

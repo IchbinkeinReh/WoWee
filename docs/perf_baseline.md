@@ -67,7 +67,7 @@ The client also measures itself, with no build option needed:
 
 - `WOWEE_PROFILE=1`, or `/profile` (alias `/perf`) or Ctrl+F12 in game - the
   frame profiler. An overlay lists every GPU pass (from timestamp queries: each
-  shadow cascade, terrain, grass, sky, WMO, characters, M2 opaque and
+  shadow cascade, terrain, sky, WMO, characters, M2 opaque and
   transparent, particles, ribbons, water, volumetric fog, sun shafts, screen
   effects, post-processing, the interface, the compute culls) and every CPU
   stage (main thread, each render worker, the waits on the GPU and the
@@ -82,7 +82,7 @@ The client also measures itself, with no build option needed:
 - `WOWEE_FRAME_PROFILE=1` - every 10 seconds, logs the average and worst
   time of each CPU stage of the frame and the GPU's per-pass timestamps from
   the last completed frame, at warning level instead of info.
-- `WOWEE_PASS_ABLATION=1` - switches the world passes (terrain, grass, WMO,
+- `WOWEE_PASS_ABLATION=1` - switches the world passes (terrain, WMO,
   M2, ground clutter, far doodads, characters, sky, shadows) off one at a time
   for a few seconds each, with a baseline at both ends, and logs what the
   frame did without each. Stand still outdoors until the table is logged.

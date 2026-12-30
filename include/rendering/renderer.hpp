@@ -50,10 +50,6 @@ struct ImDrawList;
 #include "core/screen_recorder.hpp"
 #include "pipeline/custom_zone_discovery.hpp"
 
-#include "pipeline/grass_biomes.hpp"
-#include "pipeline/grass_clearing.hpp"
-#include "pipeline/grass_population.hpp"
-#include "pipeline/grass_profile.hpp"
 
 namespace wowee {
 namespace core { class Window; }
@@ -105,7 +101,6 @@ class SwimEffects;
 class RenderGraph;
 class OverlaySystem;
 class HiZSystem;
-class GrassRenderer;
 class VolumetricFog;
 class RtScene;
 class RtLighting;
@@ -159,10 +154,6 @@ public:
     /// passes that follow the scene. Does nothing when there is nothing
     /// pending, so endFrame calls it too in case the caller did not.
     void finishRenderWorld();
-    /// Grow the grass around the player all at once, behind the loading
-    /// screen. In play a window is built a few milliseconds a frame, and on
-    /// entering the world that showed as the field filling in patch by patch.
-    void prepareGrassBeforeEntry();
     /// Waits for the doodad worker and the shadow worker, if either is still
     /// recording, without putting anything into the frame. Anything that is
     /// about to change the model or character renderers' state calls this
@@ -1433,9 +1424,7 @@ private:
     uint32_t characterBodyInstance_ = 0;
 
     // Where the player was, for shaders that react to them moving through the
-    // world. playerWakePos_ chases characterPosition with a fixed time
-    // constant; the lag is what gives brushed-past grass its springback.
-    glm::vec3 playerWakePos_ = glm::vec3(0.0f);
+    // world (playerPos.w, the player's horizontal speed).
     glm::vec3 prevPlayerPos_ = glm::vec3(0.0f);
     float playerSpeed_ = 0.0f;
     bool playerMotionTracked_ = false;
@@ -1936,61 +1925,6 @@ private:
     uint32_t zoneUpdateZone_ = 0xFFFFFFFFu;
     uint32_t zoneUpdateArea_ = 0xFFFFFFFFu;
     void updatePlayerArea();
-
-    // GPU-driven grass: compute cull with atomic compaction feeding an
-    // indirect draw, over a population generated from terrain suitability.
-    std::unique_ptr<GrassRenderer> grassRenderer_;
-    // Where the live population was generated for. Rebuilt when the player
-    // leaves it; the generator's lattice is world-anchored, so a rebuild
-    // reproduces every blade that is still in range rather than reshuffling.
-    glm::vec3 grassWindowCenter_{0.0f};
-    bool grassWindowValid_ = false;
-    double grassSliceBudgetMs_ = 6.0;  ///< a frame's share of a grass build; see updateGrassPopulation
-    // The window being generated, a bounded number of lattice cells per
-    // frame. Small windows still finish inside one; the ones the distance
-    // slider allows take as many frames as they take, and upload when done.
-    pipeline::GrassPopulationBuilder grassBuilder_;
-    glm::vec3 grassBuildCenter_{0.0f};
-    // Clearings around placed WMOs and props for the window being built,
-    // gathered once per rebuild from the renderers that own the instances.
-    pipeline::GrassClearingField grassClearing_;
-    void updateGrassPopulation();
-public:
-    /** Grass density and height, as fractions of the generator's defaults.
-     * Set from the settings panel; either changing rebuilds the field. */
-    void setGrassScales(float density, float height);
-    /** How far out grass draws, in yards. Density thins with distance past
-     * the near field, so range costs blades logarithmically, not by area. */
-    void setGrassDistance(float yards);
-    /** Turn grass on or off. Off is the default: it is new, it costs
-     * generation time on the main thread, and turning it off has to release
-     * what it was holding rather than merely stop drawing. */
-    void setGrassEnabled(bool enabled);
-    [[nodiscard]] bool isGrassEnabled() const { return grassEnabled_; }
-private:
-    bool grassEnabled_ = false;
-    float grassDensityScale_ = 1.0f;
-    float grassHeightScale_ = 1.0f;
-    float grassDistance_ = 150.0f;
-    // (biome, effectId) -> index into the profile table, built as effects are
-    // met. Grass profiles are a blend of five categories crossed with the
-    // biome overrides, so distinct ones stay far fewer than the hundreds of
-    // ground effects that map onto them.
-    std::unordered_map<uint64_t, uint32_t> grassProfileIndex_;
-    std::vector<pipeline::GrassProfile> grassProfiles_;
-    uint32_t grassProfileFor(uint32_t effectId, uint32_t areaId);
-    // The per-zone look table from assets/grass_biomes.json, loaded on first
-    // use, and a memo of which biome each area resolved to - resolution walks
-    // AreaTable parentage and runs per blade sample without it.
-    pipeline::GrassBiomeSet grassBiomes_;
-    bool grassBiomesLoaded_ = false;
-    std::unordered_map<uint32_t, uint32_t> grassBiomeForArea_;
-    // Session totals, reported once at shutdown. The log is bounded and the
-    // per-rebuild lines rotate out of it whenever the player stands still for
-    // a minute, so the tail is the only place a "check the log" can rely on.
-    uint32_t grassRebuilds_ = 0;
-    size_t grassLastCount_ = 0;
-    double grassWorstGenerateMs_ = 0.0;
 
     // CPU timing stats (last frame/update).
     double lastUpdateMs = 0.0;

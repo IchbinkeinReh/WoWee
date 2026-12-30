@@ -56,7 +56,6 @@ layout(set = 0, binding = 0) uniform PerFrame {
     vec4 fogParams;
     vec4 shadowParams;
     vec4 playerPos;
-    vec4 playerWake;
     vec4 volumetricParams;
     vec4 rtParams;
     vec4 cameraFogColor;

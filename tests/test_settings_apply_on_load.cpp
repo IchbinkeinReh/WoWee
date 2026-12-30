@@ -384,8 +384,7 @@ TEST_CASE("the client's own levels leave its missing extras off", "[settings]") 
 
 TEST_CASE("Ultra is the client's own top level, as before", "[settings]") {
     // The client has Ultra (GlobalStrings VIDEO_QUALITY_LABEL5, and
-    // GraphicsQualityLevels.lua [5] "ULTRA mode"): it stays as it was, but
-    // for the grass, which no preset grows.
+    // GraphicsQualityLevels.lua [5] "ULTRA mode"): it stays as it was.
     const auto& u = wowee::ui::kGraphicsPresets[3];
     CHECK(u.viewDistance == 1277.0f);
     CHECK(u.shadows);
@@ -394,7 +393,6 @@ TEST_CASE("Ultra is the client's own top level, as before", "[settings]") {
     CHECK_FALSE(u.fxaa);
     CHECK(u.normalMapStrength == 0.3f);
     CHECK(u.groundClutter == 150);
-    CHECK_FALSE(u.grass);
     CHECK(u.lensFlare == 0.0f);
     CHECK_FALSE(u.sharpStars);
     CHECK_FALSE(u.sunShafts);
@@ -419,10 +417,6 @@ std::map<std::string, float> ultraUserSettings(int stored) {
         {"normalmapping", u.normalMapping ? 1.0f : 0.0f},
         {"normalmapstrength", u.normalMapStrength},
         {"groundclutter", static_cast<float>(u.groundClutter)},
-        {"grassenabled", u.grass ? 1.0f : 0.0f},
-        {"grassdensity", static_cast<float>(u.grassDensity)},
-        {"grassheight", static_cast<float>(u.grassHeight)},
-        {"grassdistance", static_cast<float>(u.grassDistance)},
         {"lensflare", u.lensFlare},
         {"sharpstars", u.sharpStars ? 1.0f : 0.0f},
         {"sunshafts", u.sunShafts ? 1.0f : 0.0f},
@@ -514,12 +508,20 @@ TEST_CASE("Ultra Super is the user's own settings of 2026-12-12", "[settings]") 
     // 2026-12-29), where the file has 1000.
     REQUIRE(user.count("dbgvllights") == 1);
     user["dbgvllights"] = 500.0f;
-    // Rows the client no longer has, always on now: the point lights' and
-    // the units' self-shadowing (user decision 2026-12-30).
+    // Rows the client no longer has (user decision 2026-12-30): the point
+    // lights' and the units' self-shadowing, always on now...
     for (const char* gone : {"rtpointselfshadow", "rtunitselfshadow"}) {
         INFO(gone);
         REQUIRE(user.count(gone) == 1);
         CHECK(user[gone] == 1.0f);
+        user.erase(gone);
+    }
+    // ...and the experimental grass, always off.
+    REQUIRE(user.count("grassenabled") == 1);
+    CHECK(user["grassenabled"] == 0.0f);
+    for (const char* gone : {"grassenabled", "grassdensity", "grassheight", "grassdistance"}) {
+        INFO(gone);
+        REQUIRE(user.count(gone) == 1);
         user.erase(gone);
     }
 
@@ -730,17 +732,34 @@ TEST_CASE("Ultra Plus and Ultra Mega are Ultra Super with one row each changed",
     CHECK(panel.find("for (const auto& r : presetRowValues(i + 1))") != std::string::npos);
 }
 
-TEST_CASE("no preset grows grass, and grass is off by default", "[settings]") {
-    for (int i = 0; i < wowee::ui::kGraphicsPresetCount; ++i) {
-        INFO("preset index " << i);
-        CHECK_FALSE(wowee::ui::kGraphicsPresets[i].grass);
-    }
-    for (const auto& e : wowee::ui::kUltraSuperExtras) CHECK(std::string(e.key) != "grassenabled");
+TEST_CASE("the experimental grass is gone, its settings with it", "[settings]") {
+    // User decision 2026-12-30: no Grass page, no row, no preset column; an
+    // older file's grass_ lines are read and ignored, never saved again.
     std::size_t count = 0;
     const auto* schema = wowee::ui::clientSettingsSchema(count);
     for (std::size_t i = 0; i < count; ++i) {
-        if (std::string(schema[i].key) == "grassenabled") CHECK(schema[i].defaultValue == 0.0f);
+        INFO(schema[i].key);
+        CHECK(std::string(schema[i].key).rfind("grass", 0) != 0);
+        CHECK(std::string(schema[i].category) != "Grass");
     }
+    CHECK_FALSE(wowee::ui::isGraphicsCategory("Grass"));
+    for (const char* k : wowee::ui::kGraphicsPresetKeys) CHECK(std::string(k).rfind("grass", 0) != 0);
+    for (const char* page : wowee::ui::kGraphicsPresetPages) CHECK(std::string(page) != "Grass");
+    const std::string cfg = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
+    CHECK(cfg.find("\"grass_enabled=\"") == std::string::npos);
+    CHECK(cfg.find("key == \"grass_enabled\"") != std::string::npos);
+    CHECK(cfg.find("key == \"grass_distance\"") != std::string::npos);
+    CHECK(wowee::test::slurp("src/ui/settings_panel.cpp").find("Grass") == std::string::npos);
+    // And nothing draws it.
+    for (const char* file : {"src/rendering/renderer.cpp", "include/rendering/renderer.hpp", "CMakeLists.txt"}) {
+        const std::string text = wowee::test::slurp(file);
+        INFO(file);
+        REQUIRE_FALSE(text.empty());
+        CHECK(text.find("GrassRenderer") == std::string::npos);
+        CHECK(text.find("grass_renderer") == std::string::npos);
+        CHECK(text.find("setGrassEnabled") == std::string::npos);
+    }
+    CHECK(wowee::test::slurp("assets/shaders/grass.vert.glsl").empty());
 }
 
 TEST_CASE("the presets climb", "[settings]") {
@@ -1122,8 +1141,8 @@ TEST_CASE("resetting the graphics resets the resolution to the first-run size", 
 }
 
 TEST_CASE("Restore Video Defaults puts back every graphics page but the Debug ones", "[settings]") {
-    // Its list of pages was written out by hand and left Grass off it. It is
-    // read off the schema now, so a page added there is restored here too.
+    // Its list of pages was written out by hand and left a page off it. It
+    // is read off the schema now, so a page added there is restored here too.
     const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
     REQUIRE(panel.size() > 1000);
     const size_t button = panel.find("\"Restore Video Defaults\"");
@@ -1137,16 +1156,6 @@ TEST_CASE("Restore Video Defaults puts back every graphics page but the Debug on
     const std::string fnBody = panel.substr(fn, panel.find("\n}\n", fn) - fn);
     CHECK(fnBody.find("isGraphicsCategory") != std::string::npos);
     CHECK(fnBody.find("\"Debug\"") != std::string::npos);
-
-    // And Grass is a graphics page, with its four rows.
-    CHECK(wowee::ui::isGraphicsCategory("Grass"));
-    std::size_t count = 0;
-    const wowee::ui::SettingDesc* rows = wowee::ui::clientSettingsSchema(count);
-    int grass = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        if (std::string(rows[i].category) == "Grass") ++grass;
-    }
-    CHECK(grass == 4);
 }
 
 TEST_CASE("a preset puts every other row on its pages back to its default", "[settings]") {

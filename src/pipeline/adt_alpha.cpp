@@ -129,31 +129,5 @@ size_t alphaTexelIndex(float u, float v) {
     return y * ALPHA_MAP_DIM + x;
 }
 
-float sampleAlpha(const std::vector<uint8_t>& alpha, float u, float v) {
-    if (alpha.size() < ALPHA_MAP_SIZE) return 0.0f;
-    const auto clampTo = [](float t, float hi) { return t < 0.0f ? 0.0f : (t > hi ? hi : t); };
-
-    // Texel centres at (i + 0.5) / 64, as the renderer's linear filter sees
-    // them, clamped at the edges.
-    constexpr float kLast = static_cast<float>(ALPHA_MAP_DIM - 1);
-    const float fx = clampTo(u * static_cast<float>(ALPHA_MAP_DIM) - 0.5f, kLast);
-    const float fy = clampTo(v * static_cast<float>(ALPHA_MAP_DIM) - 0.5f, kLast);
-    const auto x0 = static_cast<size_t>(fx);
-    const auto y0 = static_cast<size_t>(fy);
-    const size_t x1 = std::min(x0 + 1, ALPHA_MAP_DIM - 1);
-    const size_t y1 = std::min(y0 + 1, ALPHA_MAP_DIM - 1);
-    const float tx = fx - static_cast<float>(x0);
-    const float ty = fy - static_cast<float>(y0);
-
-    const float a00 = static_cast<float>(alpha[y0 * ALPHA_MAP_DIM + x0]);
-    const float a10 = static_cast<float>(alpha[y0 * ALPHA_MAP_DIM + x1]);
-    const float a01 = static_cast<float>(alpha[y1 * ALPHA_MAP_DIM + x0]);
-    const float a11 = static_cast<float>(alpha[y1 * ALPHA_MAP_DIM + x1]);
-
-    const float top = a00 + (a10 - a00) * tx;
-    const float bottom = a01 + (a11 - a01) * tx;
-    return (top + (bottom - top) * ty) / 255.0f;
-}
-
 } // namespace pipeline
 } // namespace wowee

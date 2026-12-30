@@ -58,13 +58,6 @@ struct GraphicsPresetValues {
     bool  normalMapping;
     float normalMapStrength;
     int   groundClutter;     ///< percent
-    /// Ground cover from the terrain's own ground-effect data. Stated on every
-    /// row rather than only the one that wants it: a preset that leaves a field
-    /// alone is what left FXAA running after a drop from Ultra to Low.
-    bool  grass;
-    int   grassDensity;      ///< percent of what the terrain asks for
-    int   grassHeight;       ///< percent
-    int   grassDistance;     ///< yards
     /// The extras the client does not have: the lens flare, the
     /// sharp-point starfield, sun shafts, light shafts and mist, fog tinted
     /// by the sky, and the enhanced water. Off on the client's own levels, Low
@@ -130,18 +123,16 @@ struct GraphicsPresetValues {
 // at the full trace resolution. All three share the row below; what tells
 // them apart is kUltraSuperExtras with the two overrides. The rows they set
 // beyond these columns are kUltraSuperExtras and kUltraDebugValues below.
-// Grass is off on every row (user decision 2026-11-13): it costs main-thread
-// time and has known faults.
 // The view distances are the client's own quality levels' farclip
 // (FrameXML GraphicsQualityLevels.lua): Low 177, Good 727, High 1057 and Ultra
 // 1277 - its Fair, 507, has no row here.
 /// The columns of the three above Ultra, which they share.
-inline constexpr GraphicsPresetValues kUltraUserRow = {.viewDistance = 1277.0f, .shadows = false, .shadowDistance = 500.0f, .antiAliasing = 0, .fxaa = true,  .normalMapping = true,  .normalMapStrength = 1.0f, .groundClutter = 150, .grass = false, .grassDensity = 70, .grassHeight = 50, .grassDistance = 215, .lensFlare = 1.0f, .sharpStars = true,  .sunShafts = true,  .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = true,  .environmentDetail = 150, .groundClutterDistance = 300, .particleDensity = 100, .weatherDetail = 3, .textureCompression = false, .interactiveWater = true};
+inline constexpr GraphicsPresetValues kUltraUserRow = {.viewDistance = 1277.0f, .shadows = false, .shadowDistance = 500.0f, .antiAliasing = 0, .fxaa = true,  .normalMapping = true,  .normalMapStrength = 1.0f, .groundClutter = 150, .lensFlare = 1.0f, .sharpStars = true,  .sunShafts = true,  .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = true,  .environmentDetail = 150, .groundClutterDistance = 300, .particleDensity = 100, .weatherDetail = 3, .textureCompression = false, .interactiveWater = true};
 constexpr GraphicsPresetValues kGraphicsPresets[] = {
-    /* Low    */ { .viewDistance = 177.0f, .shadows = false, .shadowDistance = 100.0f, .antiAliasing = 0, .fxaa = false, .normalMapping = false, .normalMapStrength = 0.3f, .groundClutter = 25,  .grass = false, .grassDensity = 70, .grassHeight = 50, .grassDistance = 215, .lensFlare = 0.0f, .sharpStars = false, .sunShafts = false, .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = false, .environmentDetail = 50,  .groundClutterDistance = 70,  .particleDensity = 10,  .weatherDetail = 0, .textureCompression = true, .interactiveWater = false},
-    /* Medium */ { .viewDistance = 727.0f, .shadows = true,  .shadowDistance = 200.0f, .antiAliasing = 1, .fxaa = false, .normalMapping = true,  .normalMapStrength = 0.3f, .groundClutter = 60,  .grass = false, .grassDensity = 70, .grassHeight = 50, .grassDistance = 215, .lensFlare = 0.0f, .sharpStars = false, .sunShafts = false, .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = false, .environmentDetail = 100, .groundClutterDistance = 120, .particleDensity = 60,  .weatherDetail = 2, .textureCompression = false, .interactiveWater = false},
-    /* High   */ {.viewDistance = 1057.0f, .shadows = true,  .shadowDistance = 350.0f, .antiAliasing = 2, .fxaa = false, .normalMapping = true,  .normalMapStrength = 0.3f, .groundClutter = 100, .grass = false, .grassDensity = 70, .grassHeight = 50, .grassDistance = 215, .lensFlare = 0.0f, .sharpStars = false, .sunShafts = false, .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = false, .environmentDetail = 125, .groundClutterDistance = 130, .particleDensity = 80,  .weatherDetail = 3, .textureCompression = false, .interactiveWater = true},
-    /* Ultra  */ {.viewDistance = 1277.0f, .shadows = true,  .shadowDistance = 500.0f, .antiAliasing = 3, .fxaa = false, .normalMapping = true,  .normalMapStrength = 0.3f, .groundClutter = 150, .grass = false, .grassDensity = 70, .grassHeight = 50, .grassDistance = 215, .lensFlare = 0.0f, .sharpStars = false, .sunShafts = false, .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = false, .environmentDetail = 150, .groundClutterDistance = 140, .particleDensity = 100, .weatherDetail = 3, .textureCompression = false, .interactiveWater = true},
+    /* Low    */ { .viewDistance = 177.0f, .shadows = false, .shadowDistance = 100.0f, .antiAliasing = 0, .fxaa = false, .normalMapping = false, .normalMapStrength = 0.3f, .groundClutter = 25,  .lensFlare = 0.0f, .sharpStars = false, .sunShafts = false, .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = false, .environmentDetail = 50,  .groundClutterDistance = 70,  .particleDensity = 10,  .weatherDetail = 0, .textureCompression = true, .interactiveWater = false},
+    /* Medium */ { .viewDistance = 727.0f, .shadows = true,  .shadowDistance = 200.0f, .antiAliasing = 1, .fxaa = false, .normalMapping = true,  .normalMapStrength = 0.3f, .groundClutter = 60,  .lensFlare = 0.0f, .sharpStars = false, .sunShafts = false, .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = false, .environmentDetail = 100, .groundClutterDistance = 120, .particleDensity = 60,  .weatherDetail = 2, .textureCompression = false, .interactiveWater = false},
+    /* High   */ {.viewDistance = 1057.0f, .shadows = true,  .shadowDistance = 350.0f, .antiAliasing = 2, .fxaa = false, .normalMapping = true,  .normalMapStrength = 0.3f, .groundClutter = 100, .lensFlare = 0.0f, .sharpStars = false, .sunShafts = false, .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = false, .environmentDetail = 125, .groundClutterDistance = 130, .particleDensity = 80,  .weatherDetail = 3, .textureCompression = false, .interactiveWater = true},
+    /* Ultra  */ {.viewDistance = 1277.0f, .shadows = true,  .shadowDistance = 500.0f, .antiAliasing = 3, .fxaa = false, .normalMapping = true,  .normalMapStrength = 0.3f, .groundClutter = 150, .lensFlare = 0.0f, .sharpStars = false, .sunShafts = false, .lightShafts = 0, .fogSkyBlend = 0.0f, .specular = false, .environmentDetail = 150, .groundClutterDistance = 140, .particleDensity = 100, .weatherDetail = 3, .textureCompression = false, .interactiveWater = true},
     /* Ultra Super */ kUltraUserRow,   // stored 5
     /* Ultra Plus  */ kUltraUserRow,   // stored 6
     /* Ultra Mega  */ kUltraUserRow,   // stored 7
@@ -312,7 +303,6 @@ inline constexpr const char* kGraphicsPresetKeys[] = {
     "viewdistance", "shadows", "shadowdistance", "antialiasing", "fxaa",
     "normalmapping", "normalmapstrength",
     "groundclutter",
-    "grassenabled", "grassdensity", "grassheight", "grassdistance",
     "lensflare", "sharpstars", "sunshafts", "lightshafts", "fogskyblend",
     "specular",
     "environmentdetail", "groundclutterdistance", "particledensity", "weatherdetail",
@@ -327,7 +317,7 @@ inline constexpr const char* kGraphicsPresetKeys[] = {
 /// the picture's quality) and not the Debug pages, which only the three
 /// above Ultra set (kUltraDebugValues).
 inline constexpr const char* kGraphicsPresetPages[] = {
-    "Graphics", "Shadows", "Detail", "Grass", "Water", "Ray Tracing", "Upscaling",
+    "Graphics", "Shadows", "Detail", "Water", "Ray Tracing", "Upscaling",
 };
 
 /// The number of presets, not counting Custom - which is not a set of values

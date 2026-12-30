@@ -1968,10 +1968,6 @@ void GameScreen::saveSettings() {
     out << "texture_compression=" << (settingsPanel_.pendingTextureCompression ? 1 : 0) << "\n";
     out << "interactive_water=" << (settingsPanel_.pendingInteractiveWater ? 1 : 0) << "\n";
     out << "texture_magnification=" << settingsPanel_.pendingTextureMagnification << "\n";
-    out << "grass_enabled=" << (settingsPanel_.pendingGrassEnabled ? 1 : 0) << "\n";
-    out << "grass_density=" << settingsPanel_.pendingGrassDensity << "\n";
-    out << "grass_height=" << settingsPanel_.pendingGrassHeight << "\n";
-    out << "grass_distance=" << settingsPanel_.pendingGrassDistance << "\n";
     out << "shadows=" << (settingsPanel_.pendingShadows ? 1 : 0) << "\n";
     out << "shadow_distance=" << settingsPanel_.pendingShadowDistance << "\n";
     out << "shadow_resolution=" << settingsPanel_.pendingShadowResolution << "\n";
@@ -2355,10 +2351,11 @@ void GameScreen::loadSettings() {
             else if (key == "texture_compression") settingsPanel_.pendingTextureCompression = (std::stoi(val) != 0);
             else if (key == "interactive_water") settingsPanel_.pendingInteractiveWater = (std::stoi(val) != 0);
             else if (key == "texture_magnification") settingsPanel_.pendingTextureMagnification = std::clamp(std::stoi(val), 0, 1);
-            else if (key == "grass_enabled") settingsPanel_.pendingGrassEnabled = (std::stoi(val) != 0);
-            else if (key == "grass_density") settingsPanel_.pendingGrassDensity = std::clamp(std::stoi(val), 0, 300);
-            else if (key == "grass_height") settingsPanel_.pendingGrassHeight = std::clamp(std::stoi(val), 50, 300);
-            else if (key == "grass_distance") settingsPanel_.pendingGrassDistance = std::clamp(std::stoi(val), 30, 800);
+            else if (key == "grass_enabled" || key == "grass_density" || key == "grass_height" ||
+                     key == "grass_distance") {
+                // The experimental grass was removed (user 2026-12-30); an
+                // older file's rows are read and ignored.
+            }
             else if (key == "shadows") settingsPanel_.pendingShadows = (std::stoi(val) != 0);
             else if (key == "shadow_distance") settingsPanel_.pendingShadowDistance = std::clamp(std::stof(val), 40.0f, 500.0f);
             else if (key == "shadow_resolution") settingsPanel_.pendingShadowResolution = std::clamp(std::stoi(val), 0, 3);

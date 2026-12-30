@@ -225,9 +225,8 @@ AllocatedBuffer uploadBuffer(VkContext& ctx, const void* data, VkDeviceSize size
 /// The staging buffer outlives the call. immediateSubmit does not submit while
 /// an upload batch is open, so it records the copy and returns; destroying the
 /// source at that point frees memory the GPU has not read yet, and what lands
-/// in the target is whatever the allocator handed back. The grass field found
-/// that one: it came out of the copy in patches that popped in and out as it
-/// was rebuilt.
+/// in the target is whatever the allocator handed back: patches that pop in
+/// and out as the buffer is rebuilt.
 ///
 /// Inside a batch the staging goes with the batch, as uploadBuffer's does:
 /// freed once the batch's own fence has passed, and counted so the batch is

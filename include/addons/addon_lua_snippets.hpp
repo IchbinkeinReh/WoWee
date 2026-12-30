@@ -71,7 +71,6 @@ local kCategoryHost = {
     ["Graphics"]     = "video",
     ["Shadows"]      = "video",
     ["Detail"]       = "video",
-    ["Grass"]        = "video",
     ["Water"]        = "video",
     ["Ray Tracing"]  = "video",
     ["Upscaling"]    = "video",

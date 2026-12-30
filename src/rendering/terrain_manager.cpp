@@ -13,7 +13,6 @@
 
 #include "pipeline/adt_alpha.hpp"
 #include "pipeline/wdt_loader.hpp"
-#include "pipeline/grass_profile.hpp"
 #include "rendering/terrain_renderer.hpp"
 #include "rendering/wmo_portal_walk.hpp"
 #include "rendering/vk_context.hpp"
@@ -109,8 +108,7 @@ glm::vec3 placementEuler(const float rotation[3]) {
 
 
 // Alpha map format constants live with the loader now - see
-// pipeline/adt_alpha.hpp - because two copies of the decoder had grown and the
-// grass terrain adapter would have made a third.
+// pipeline/adt_alpha.hpp - because two copies of the decoder had grown.
 using pipeline::ALPHA_MAP_SIZE;
 
 // Random float normalization: mask to 16-bit then divide by max value to get [0..1]
@@ -2403,77 +2401,6 @@ void TerrainManager::updateDetailDoodads(const glm::vec3& focus) {
         }
     }
     m2Renderer->removeInstances(releasedIds);
-}
-
-TerrainManager::TerrainTextureTones
-TerrainManager::getTerrainTextureTones(const std::string& texturePath) {
-    const auto it = terrainTextureTones_.find(texturePath);
-    if (it != terrainTextureTones_.end()) return it->second;
-
-    TerrainTextureTones tones;  // greys, which tint nothing much either way
-    if (assetManager) {
-        // On the main thread: a texture still coming from the streaming
-        // server gives the greys this once and is asked for again.
-        bool pending = false;
-        const pipeline::BLPImage blp = assetManager->loadTextureNoWait(texturePath, false, pending);
-        if (pending) return tones;
-        if (blp.isValid() && !blp.data.empty()) {
-            // Every sixteenth pixel, sorted by luminance. Percentiles rather
-            // than a mean because a grass texture is blades over earth, and
-            // the mean is the two averaged into neither.
-            struct Sample { float luma; uint8_t r, g, b; };
-            std::vector<Sample> samples;
-            samples.reserve(blp.data.size() / 64 + 1);
-            for (size_t i = 0; i + 3 < blp.data.size(); i += 64) {
-                const uint8_t r = blp.data[i];
-                const uint8_t g = blp.data[i + 1];
-                const uint8_t b = blp.data[i + 2];
-                samples.push_back({0.299f * static_cast<float>(r) +
-                                       0.587f * static_cast<float>(g) +
-                                       0.114f * static_cast<float>(b),
-                                   r, g, b});
-            }
-            if (samples.size() >= 8) {
-                std::sort(samples.begin(), samples.end(),
-                          [](const Sample& a, const Sample& b) { return a.luma < b.luma; });
-                auto at = [&](float pct) {
-                    const auto idx = static_cast<size_t>(
-                        static_cast<float>(samples.size() - 1) * pct);
-                    const Sample& sm = samples[idx];
-                    return glm::vec3(static_cast<float>(sm.r), static_cast<float>(sm.g),
-                                     static_cast<float>(sm.b)) / 255.0f;
-                };
-                tones.shadow = at(0.25f);
-                tones.highlight = at(0.85f);
-            }
-        }
-    }
-    terrainTextureTones_[texturePath] = tones;
-    return tones;
-}
-
-void TerrainManager::getGroundEffectDoodads(uint32_t effectId,
-                                            std::vector<std::string>& outModels,
-                                            std::vector<uint32_t>& outWeights) const {
-    outModels.clear();
-    outWeights.clear();
-    const auto it = groundEffectById_.find(effectId);
-    if (it == groundEffectById_.end()) return;
-
-    for (size_t i = 0; i < it->second.doodadIds.size(); ++i) {
-        const uint32_t doodadId = it->second.doodadIds[i];
-        if (doodadId == 0) continue;
-        const auto model = groundDoodadModelById_.find(doodadId);
-        if (model == groundDoodadModelById_.end()) continue;
-        outModels.push_back(model->second);
-        outWeights.push_back(it->second.weights[i]);
-    }
-}
-
-uint32_t TerrainManager::getGroundEffectDensity(uint32_t effectId) const {
-    if (effectId == 0) return 0;
-    const auto it = groundEffectById_.find(effectId);
-    return (it == groundEffectById_.end()) ? 0 : it->second.density;
 }
 
 const pipeline::MapChunk* TerrainManager::findChunkAt(float glX, float glY,

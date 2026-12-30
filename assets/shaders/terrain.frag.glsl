@@ -12,7 +12,6 @@ layout(set = 0, binding = 0) uniform PerFrame {
     vec4 fogParams;
     vec4 shadowParams;
     vec4 playerPos;   // xyz = player world position, w = horizontal speed
-    vec4 playerWake;  // xyz = trailing player position (springback reference)
     vec4 volumetricParams;  // x = on, y = near, z = 1 / ln(far / near), w = slices
     vec4 rtParams;
     vec4 cameraFogColor;

@@ -3893,14 +3893,6 @@ wowee_add_test(test_blp_truncation
             ${TEST_COMMON_SOURCES}
             ${CMAKE_SOURCE_DIR}/src/pipeline/blp_loader.cpp)
 
-# ── test_grass_blade_layout ────────────────────────────
-# The C++ and GLSL views of a grass blade have to agree byte for byte, and a
-# disagreement is silent: it compiles, passes validation, and renders the wrong
-# thing. Header-only on purpose -- grass_blade.hpp needs nothing but glm, so
-# this stays a fast test rather than one that drags in a Vulkan context.
-wowee_add_test(test_grass_blade_layout
-    SOURCES test_grass_blade_layout.cpp)
-
 # ── test_adt_alpha ─────────────────────────────────────
 # MCAL alpha maps, and the row and column at the end of a four-bit one that are
 # not data. Left alone they put a hard line between every pair of chunks.
@@ -3910,63 +3902,6 @@ wowee_add_test(test_adt_alpha
             ${CMAKE_SOURCE_DIR}/src/pipeline/adt_alpha.cpp
             ${CMAKE_SOURCE_DIR}/src/pipeline/adt_loader.cpp
             ${CMAKE_SOURCE_DIR}/src/core/frame_profiler.cpp)
-
-# ── test_grass_terrain ─────────────────────────────────
-# Whether grass grows at a point, answered from the ADT's own ground-effect
-# ids rather than from a classifier of ours. Headless: the chunks are built by
-# hand, so this needs no device, no tile and no world.
-wowee_add_test(test_grass_terrain
-    SOURCES test_grass_terrain.cpp
-            ${TEST_COMMON_SOURCES}
-            ${CMAKE_SOURCE_DIR}/src/pipeline/grass_terrain.cpp
-            ${CMAKE_SOURCE_DIR}/src/pipeline/grass_profile.cpp
-            ${CMAKE_SOURCE_DIR}/src/pipeline/terrain_mesh.cpp
-            ${CMAKE_SOURCE_DIR}/src/pipeline/adt_alpha.cpp
-            ${CMAKE_SOURCE_DIR}/src/pipeline/adt_loader.cpp
-            ${CMAKE_SOURCE_DIR}/src/core/frame_profiler.cpp)
-
-# ── test_grass_population ──────────────────────────────
-# Blades generated from terrain suitability. Most of these cases are one
-# property from different angles: a blade's identity comes from its world
-# lattice cell and nothing else, so rebuilding the population as the player
-# moves cannot shuffle the field.
-wowee_add_test(test_grass_population
-    SOURCES test_grass_population.cpp
-            ${TEST_COMMON_SOURCES}
-            ${CMAKE_SOURCE_DIR}/src/pipeline/grass_population.cpp)
-
-# ── test_grass_profile ─────────────────────────────────
-# What grass looks like on a patch of ground, from the detail doodads the map
-# places there. The asset names carry the classification, so nothing here knows
-# what a zone is - a profile needing a per-zone correction would be the wrong
-# shape entirely.
-wowee_add_test(test_grass_profile
-    SOURCES test_grass_profile.cpp
-            ${CMAKE_SOURCE_DIR}/src/pipeline/grass_profile.cpp)
-
-# ── test_grass_biomes ──────────────────────────────────
-# The per-zone look table: parsing, subzone-over-zone matching, and that an
-# override multiplies the scales and replaces the colours it names while
-# leaving everything else the effect data derived.
-wowee_add_test(test_grass_biomes
-    SOURCES test_grass_biomes.cpp
-            ${CMAKE_SOURCE_DIR}/src/pipeline/grass_biomes.cpp
-            ${CMAKE_SOURCE_DIR}/src/pipeline/grass_profile.cpp)
-
-# ── test_grass_clearing ────────────────────────────────
-# The clearings the placed world presses into the grass: box distance, the
-# cleared ring, the ease band, and the minimum across overlapping sources.
-wowee_add_test(test_grass_clearing
-    SOURCES test_grass_clearing.cpp
-            ${CMAKE_SOURCE_DIR}/src/pipeline/grass_clearing.cpp)
-
-# ── test_grass_cull_math ───────────────────────────────
-# The frustum arithmetic the grass cull performs, run for a camera turned all
-# the way round. Grass vanishing in one world direction is a claim about this
-# and nothing else, and it is cheaper to measure than to reason about.
-wowee_add_test(test_grass_cull_math
-    SOURCES test_grass_cull_math.cpp
-            ${CMAKE_SOURCE_DIR}/src/rendering/frustum.cpp)
 
 # ── test_pass_ablation ───────────────────────────────
 # The phase walk and the arithmetic of the ablation report. It is the only

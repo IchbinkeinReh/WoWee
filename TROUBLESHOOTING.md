@@ -213,7 +213,6 @@ Graphics Preset: HIGH or ULTRA
 - MSAA: 4-8x
 - Normal Mapping: On (0.8-1.2 strength)
 - Ground clutter: 100-150%
-- Grass: On with Ultra
 - Upscaling: FSR 3 (optional, for 4K)
 ```
 

@@ -588,15 +588,6 @@ void SettingsPanel::renderSettingsWindow(ChatPanel& chatPanel,
                 ImGui::SeparatorText(tr("Detail"));
                 drawSchemaCategory("Detail", saveCallback);
 
-                // From the schema, like everything else on this tab: the four
-                // grass controls were drawn by hand here with labels and a lone
-                // tooltip of their own, so the interface's options page and this
-                // window explained the same sliders differently, and three of
-                // them not at all. The schema's own heading follows.
-                ImGui::Spacing();
-                ImGui::SeparatorText(tr("Grass"));
-                drawSchemaCategory("Grass", saveCallback);
-
                 ImGui::Spacing();
                 ImGui::SeparatorText(tr("Water"));
                 drawSchemaCategory("Water", saveCallback);
@@ -664,10 +655,9 @@ void SettingsPanel::renderSettingsWindow(ChatPanel& chatPanel,
 
                 if (ImGui::Button(tr("Restore Video Defaults"), ImVec2(-1, 0))) {
                     // Every graphics page this tab draws but the Debug ones, read
-                    // off the schema: the list was written out here, and Grass -
-                    // its switch, density, height and distance - was left off it
-                    // when that page was added, so the button put everything
-                    // back but the grass.
+                    // off the schema: the list was written out here, and a page
+                    // added later was left off it, so the button put everything
+                    // back but that page.
                     for (const std::string& category : videoDefaultCategories()) {
                         restoreSchemaDefaults(category.c_str());
                     }
@@ -1122,8 +1112,7 @@ constexpr const char* kGraphicsApplyKeys[] = {
     "viewdistance", "shadows", "shadowdistance", "shadowresolution", "shadowcascades",
     "antialiasing", "fxaa",
     "normalmapping", "normalmapstrength",
-    "groundclutter", "grassenabled", "grassdensity", "grassheight",
-    "grassdistance", "specular", "upscaler", "fsrquality",
+    "groundclutter", "specular", "upscaler", "fsrquality",
     "fsrsharpness", "framegen", "brightness", "uiopacity", "minimapsquare",
     "minimapnpcdots", "minimapclock", "minimapcoords", "minimaprotate", "latencymeter", "showfps",
     "animatedportraits",
@@ -1201,10 +1190,6 @@ void SettingsPanel::applyGraphicsPreset(GraphicsPreset preset) {
         pendingNormalMapping     = p.normalMapping;
         pendingNormalMapStrength = p.normalMapStrength;
         pendingGroundClutterDensity = p.groundClutter;
-        pendingGrassEnabled      = p.grass;
-        pendingGrassDensity      = p.grassDensity;
-        pendingGrassHeight       = p.grassHeight;
-        pendingGrassDistance     = p.grassDistance;
         pendingLensFlare         = p.lensFlare;
         pendingSharpStars        = p.sharpStars;
         pendingSunShafts         = p.sunShafts;
@@ -1285,7 +1270,6 @@ SettingsPanel::GraphicsPreset SettingsPanel::matchingGraphicsPreset() const {
             pendingFXAA == p.fxaa &&
             pendingNormalMapping == p.normalMapping &&
             std::abs(pendingGroundClutterDensity - p.groundClutter) <= 10 &&
-            pendingGrassEnabled == p.grass &&
             std::abs(pendingLensFlare - p.lensFlare) <= 0.05f &&
             pendingSharpStars == p.sharpStars &&
             pendingSunShafts == p.sunShafts &&
@@ -1297,12 +1281,7 @@ SettingsPanel::GraphicsPreset SettingsPanel::matchingGraphicsPreset() const {
             std::abs(pendingParticleDensity - p.particleDensity) <= 5 &&
             pendingWeatherDetail == p.weatherDetail &&
             pendingTextureCompression == p.textureCompression &&
-            pendingInteractiveWater == p.interactiveWater &&
-            // As with shadows: a preset that grows no grass says nothing about
-            // how dense, how tall or how far it would have been.
-            (!p.grass || (std::abs(pendingGrassDensity - p.grassDensity) <= 5 &&
-                          std::abs(pendingGrassHeight - p.grassHeight) <= 5 &&
-                          std::abs(pendingGrassDistance - p.grassDistance) <= 10));
+            pendingInteractiveWater == p.interactiveWater;
         // And the rest of the preset pages: each preset puts them back to
         // their defaults, the three above Ultra to their own values
         // (presetRowValues). Those three share their columns and differ here
@@ -1460,10 +1439,6 @@ constexpr FieldBinding kFieldBindings[] = {
     {.key = "minimapclock",   .asBool  = &SettingsPanel::pendingShowMinimapClock},
     {.key = "friendlyplates", .asBool  = &SettingsPanel::showFriendlyNameplates_},
     {.key = "enemyplates",    .asBool  = &SettingsPanel::showEnemyNameplates_},
-    {.key = "grassenabled",   .asBool  = &SettingsPanel::pendingGrassEnabled},
-    {.key = "grassdensity",   .asInt   = &SettingsPanel::pendingGrassDensity},
-    {.key = "grassheight",    .asInt   = &SettingsPanel::pendingGrassHeight},
-    {.key = "grassdistance",  .asInt   = &SettingsPanel::pendingGrassDistance},
     // Not a fraction any more. These two crossed the bridge as 0-1.5 and 0-1
     // while their fields held 0-150 and 0-100, which was invisible while the
     // only control for them was drawn here from the field. They are schema
@@ -2041,18 +2016,6 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
     } else if (key == "animatedportraits") {
         // Read by the portraits every frame (Application, "addonWidgets/portrait").
         animatedPortraits_ = pendingAnimatedPortraits;
-    } else if (key == "grassenabled" || key == "grassdensity" || key == "grassheight" ||
-               key == "grassdistance") {
-        // Grass belonged in its own branch all along. These calls were sitting
-        // inside the soundtrack's, so changing the soundtrack applied the grass
-        // settings and changing a grass setting did nothing at all - the key
-        // matched no branch and fell out of the bottom.
-        if (renderer) {
-            renderer->setGrassEnabled(pendingGrassEnabled);
-            renderer->setGrassScales(static_cast<float>(pendingGrassDensity) / 100.0f,
-                                     static_cast<float>(pendingGrassHeight) / 100.0f);
-            renderer->setGrassDistance(static_cast<float>(pendingGrassDistance));
-        }
     } else if (key == "chatboxvisible") {
         // Applied by deactivating every box that is not being typed in - see
         // kChatBoxVisibilityLua, which is where the script lives so that

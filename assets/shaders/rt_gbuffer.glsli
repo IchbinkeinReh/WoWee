@@ -32,7 +32,7 @@
 // The outside share is a transition batch's (RT_GB_TRANSITION); on every
 // other surface they say whether it is a building's baked colour, which its
 // building's lights shade from their own storey only (storeyBound).
-// A cleared texel is no surface of the tracing's: the sky, grass, a debug view.
+// A cleared texel is no surface of the tracing's: the sky, a debug view.
 
 const uint RT_GB_VALID = 1u;       // a surface the traced terms apply to
 const uint RT_GB_SUN = 2u;         // its colour is scaled by the sun's shadow

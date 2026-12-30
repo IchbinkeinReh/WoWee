@@ -21,12 +21,8 @@ struct GPUPerFrameData {
     glm::vec4 fogParams;      // x = fogStart, y = fogEnd, z = time, w = water ripple strength
     glm::vec4 shadowParams;   // x = enabled(0/1), y = strength, z = one texel of a cascade's tile, w = unused
     // The player, for effects that react to where they are standing: water
-    // ripples and the procedural grass the player brushes past. playerWake
-    // trails the player by a fixed time constant, so grass the player has
-    // already walked through springs back over that interval instead of
-    // snapping upright.
+    // ripples.
     glm::vec4 playerPos;      // xyz = player world position, w = horizontal speed (yd/s)
-    glm::vec4 playerWake;     // xyz = trailing player position, w = unused
     // The fog volume at set 0 binding 2, and how to find a depth in it:
     // x = on (0/1), y = near edge of the first slice in yards,
     // z = 1 / ln(far / near), w = slice count. Off in the reflection pass and
@@ -109,7 +105,7 @@ struct GPUPerFrameData {
 // std140 adds no padding between mat4 and vec4 members, so this is the block's
 // size on the GPU as well. A change here is a change to every PerFrame block
 // that declares the members it touches.
-static_assert(sizeof(GPUPerFrameData) == 1008, "GPUPerFrameData no longer matches the shaders' PerFrame");
+static_assert(sizeof(GPUPerFrameData) == 992, "GPUPerFrameData no longer matches the shaders' PerFrame");
 
 // Push constants for the model matrix (most common case)
 struct GPUPushConstants {

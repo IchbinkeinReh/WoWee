@@ -16,7 +16,6 @@
 #include "rendering/motion_vectors.hpp"
 
 #include "pipeline/blp_loader.hpp"
-#include "pipeline/grass_clearing.hpp"
 #include "pipeline/wmo_loader.hpp"
 #include "pipeline/wmo_doodad_light.hpp"
 #include "rendering/rt_glow.hpp"
@@ -480,16 +479,6 @@ public:
     std::optional<float> getInstanceFloorHeight(uint32_t instanceId,
                                                 float glX, float glY, float glZ,
                                                 float* outNormalZ = nullptr) const;
-
-    /**
-     * Append the 2D footprints of instances touching the given window, for
-     * the grass generator's clearings - grass grows short and sparse beside
-     * a building the way it does beside a road. Per-group boxes rather than
-     * the instance's outer bounds: a keep's outer box swallows its own
-     * courtyards, and a courtyard is exactly where grass belongs.
-     */
-    void collectGrassClearings(float minX, float minY, float maxX, float maxY,
-                               std::vector<pipeline::GrassClearingSource>& out) const;
 
     /**
      * Check wall collision and adjust position

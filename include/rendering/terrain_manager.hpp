@@ -295,24 +295,6 @@ public:
     void setGroundClutterDensityScale(float scale) { groundClutterDensityScale_ = glm::clamp(scale, 0.0f, 1.5f); }
     [[nodiscard]] float getGroundClutterDensityScale() const { return groundClutterDensityScale_; }
 
-    /** Density for a ground-effect id, or 0 if it grows nothing or is unknown.
-     *
-     * The one question grass asks of this table. Exposed rather than handing
-     * out the table, so callers cannot start depending on its shape - and so
-     * the grass generator can take a plain callback and stay testable without
-     * a TerrainManager at all.
-     */
-    [[nodiscard]] uint32_t getGroundEffectDensity(uint32_t effectId) const;
-
-    /** The detail doodads a ground effect plants, and their weights.
-     *
-     * Their model names are what says whether a patch of ground is meadow,
-     * scrub or scree, so grass derives its whole appearance from them rather
-     * than from a table of zones. Doodad ids that resolved to no model are
-     * left out, along with their weights.
-     */
-    void getGroundEffectDoodads(uint32_t effectId, std::vector<std::string>& outModels,
-                                std::vector<uint32_t>& outWeights) const;
     void setWaterRenderer(WaterRenderer* renderer) { waterRenderer = renderer; }
     void setM2Renderer(M2Renderer* renderer);
     void setWMORenderer(WMORenderer* renderer) { wmoRenderer = renderer; }
@@ -417,23 +399,6 @@ public:
     const pipeline::MapChunk* findChunkAt(float glX, float glY,
                                           float& fracX, float& fracY,
                                           const TerrainTile** outTile = nullptr) const;
-
-    /** The tones a terrain texture is painted in, cached by path.
-     *
-     * These textures already depict their region's own grass and foliage -
-     * Elwynn's greens, Westfall's dry golds - so the grass growing out of one
-     * takes its colours from it rather than from a palette of ours. Shadow
-     * and highlight are luminance percentiles of the decoded base level, not
-     * a mean: a mean of a grass texture is the average of its blades and the
-     * earth between them, and grass wants the blades.
-     *
-     * Wrong answers here are a tint, not a hole, so failures return greys.
-     */
-    struct TerrainTextureTones {
-        glm::vec3 shadow{0.35f};
-        glm::vec3 highlight{0.65f};
-    };
-    [[nodiscard]] TerrainTextureTones getTerrainTextureTones(const std::string& texturePath);
 
     /** Get the precise MCNK AreaTable ID at a world position. */
     [[nodiscard]] std::optional<uint32_t> getAreaIdAt(float glX, float glY) const;
@@ -749,7 +714,6 @@ private:
     std::unordered_map<std::string, pipeline::DetailModelSize> detailModelSizes_;
     /// Instances the ground clutter of chunks in range, releases the rest.
     void updateDetailDoodads(const glm::vec3& focus);
-    std::unordered_map<std::string, TerrainTextureTones> terrainTextureTones_;
 };
 
 } // namespace rendering

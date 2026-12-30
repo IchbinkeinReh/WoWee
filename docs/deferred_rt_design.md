@@ -41,7 +41,7 @@ pixels wherever a doodad stands behind a window. So:
   with it false (every existing pipeline) the shader computes exactly what it
   computes today (the RT-off math is unchanged; `rtParams.x` is 0).
 * The opaque pipelines get a second build against a new G-buffer render pass
-  (`PipelineBuilder::setGbufferOutputs`): terrain (+wireframe), grass, WMO
+  (`PipelineBuilder::setGbufferOutputs`): terrain (+wireframe), WMO
   opaque (+wireframe), M2 opaque / cutout / detail-doodad bases with all their
   cull/depth variants, character opaque / alpha-test bases with variants.
   Pipelines are created once at load or MSAA change, not per draw.
@@ -52,7 +52,7 @@ pixels wherever a doodad stands behind a window. So:
 
 ```
 beginFrame:  G-buffer pass begins    [colour, depth, GB0, GB1] (clear)
-Phase A      terrain + grass, WMO opaque, characters opaque, M2 opaque   (secondaries)
+Phase A      terrain, WMO opaque, characters opaque, M2 opaque   (secondaries)
              end pass
 RT           scene update, probes (Full), rt_prepare (from depth + GB),
              rt_trace, rt_temporal, rt_filter x3          (compute, half res)
@@ -132,7 +132,7 @@ Two `R16G16B16A16_UNORM` attachments, 128 bits, packed as 16-bit words
 the lights less the building's own), lift-after-min (characters), unit on an interior floor, interior
 (baked light of a room: the room's own light shades it, see "Interior light"
 below), transition (below). A cleared
-G-buffer is "not an RT surface": the sky, grass, the debug views 1-4 and
+G-buffer is "not an RT surface": the sky, the debug views 1-4 and
 anything drawn with the colour only are left as they are by the apply pass.
 
 A WMO transition batch draws an outside pass times alpha and an inside pass
@@ -173,7 +173,7 @@ temporal/filter work, and four times the trace images' memory.
 
 `rt_prepare` builds the half-resolution trace G-buffer from the depth and GB0:
 per 2x2 block the nearest sample among the valid RT surfaces (any sample if
-none, so terrain under grass still gets traced) - or the farthest, on every
+none) - or the farthest, on every
 other texel in a checkerboard fixed to the screen (`rtTakesFarthest`, see
 "Edges at half resolution" below) - the geometric normal rebuilt
 from depth as today (robust ray origins), the distance, which sub-pixel, and

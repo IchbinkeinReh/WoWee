@@ -68,8 +68,7 @@ is the original one.
 - **Volumetric light shafts and mist**: sunbeams through trees and buildings,
   torches and lava glowing in the haze. Screen-space sun shafts and a lens
   flare are available too.
-- **Normal mapping** on buildings, plus **grass** that bends in the wind and
-  parts as you walk through it *(experimental)*.
+- **Normal mapping** on buildings.
 - **Upscaling and anti-aliasing**: AMD FSR 3.1 and Intel XeSS, optional
   FSR 3 frame generation, FXAA, MSAA up to 8x and 16x anisotropic filtering.
 - **Beyond the original's limits**: longer view distance, denser ground
@@ -154,8 +153,7 @@ Their interfaces, formats, runtime requirements, and behavior may change. Frame
 generation is built in on Windows (its swap chain is Windows' own) and off by
 default. FSR 3.1 upscaling is built in, but
 graphics acceleration features are still under active development and should
-not be treated as release-critical functionality. Grass is marked experimental
-in the settings.
+not be treated as release-critical functionality.
 
 ## Quick start
 
@@ -553,7 +551,7 @@ can be described in a `gamecontrollerdb.txt` in the per-user data directory.
 
 Escape opens the game menu. This client's own settings sit under a **WoWee**
 heading in the game's **Video**, **Sound** and **Interface** panels: Graphics,
-Detail, Grass, Upscaling and Display under Video, with the quality preset on
+Detail, Water, Ray Tracing, Upscaling and Display under Video, with the quality preset on
 Graphics. View distance, shadow distance and MSAA have the largest performance
 cost; FSR 3.1 or XeSS upscaling can improve frame rate on weaker hardware.
 

@@ -352,16 +352,6 @@ public:
     int pendingEnvironmentDetail = 100;       ///< percent
     int pendingTextureFiltering = 4;          ///< 0 off, then 2x 4x 8x 16x
     int pendingTextureMagnification = 1;      ///< 0 bilinear, 1 cubic B-spline
-    // Grass, as percentages of the generator's own defaults. Separate from
-    // ground clutter: clutter is M2 doodads with per-instance cost, grass is
-    // one indirect draw, and a player who turns one down does not necessarily
-    // mean the other.
-    /// Off unless asked for: it is new, it costs generation time on the main
-    /// thread, and a player who has not gone looking for it should not pay.
-    bool pendingGrassEnabled = false;
-    int pendingGrassDensity = 100;   // 0-300
-    int pendingGrassHeight = 100;    // 50-300
-    int pendingGrassDistance = 150;  // 30-2000 yards; density thins past 45
     int pendingAntiAliasing = 1;  // 0=Off, 1=2x, 2=4x, 3=8x
     bool pendingFXAA = false;     // FXAA post-process (combinable with MSAA)
     /// Ask GitHub at startup whether there is a newer release. On by

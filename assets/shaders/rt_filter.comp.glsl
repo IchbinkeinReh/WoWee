@@ -10,7 +10,7 @@
 // pass and the blended surfaces check the result against (rt_apply,
 // rt_lighting.glsli).
 //
-// A tap of what is no surface of the tracing's (grass, the debug views) is
+// A tap of what is no surface of the tracing's (the debug views) is
 // not taken for one that is, nor the other way round.
 
 #include "rt_common.glsli"

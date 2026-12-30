@@ -359,7 +359,7 @@ TEST_CASE("every panel the client offers still has settings on it", "[settings][
     std::set<std::string> present;
     for (const auto& d : schema()) present.insert(d.category);
 
-    for (const char* category : {"Graphics", "Shadows", "Detail", "Grass", "Water", "Ray Tracing", "Debug Graphics",
+    for (const char* category : {"Graphics", "Shadows", "Detail", "Water", "Ray Tracing", "Debug Graphics",
                                  "Debug Lights", "Debug Glow", "Debug Time", "Debug Shadows", "Upscaling", "Display",
                                  "Camera", "Interface", "Minimap", "Action Bars", "HUD",
                                  "Combat", "Names", "Nameplates", "Combat Text", "Unit Frames",
@@ -371,9 +371,6 @@ TEST_CASE("every panel the client offers still has settings on it", "[settings][
 
     // And nothing has appeared that this list does not know about, which would
     // mean a panel nobody named here is being drawn.
-    // Grass is its own page rather than three more rows under Graphics: that
-    // page is full, and test_settings_panel_layout fails the moment anything
-    // is added to it.
     // Thirteen since the graphics settings the game's own Effects panel used
     // to carry moved here: Graphics was already using most of its two
     // columns, so the ones describing how much of the world is drawn went to
@@ -381,8 +378,8 @@ TEST_CASE("every panel the client offers still has settings on it", "[settings][
     // Nineteen since the nameplates left the Names page: twenty-five controls
     // is more than the 413 by 428 container holds in two columns, and the
     // last four were being laid out past the bottom of the second one.
-    // Twenty with Ray Tracing, for the same reason as Grass: Graphics and
-    // Detail both fill their columns. Twenty-one with Water, for the same
+    // Twenty with Ray Tracing: Graphics and Detail both fill their
+    // columns. Twenty-one with Water, for the same
     // reason again. Twenty-two with Shadows, which took the two shadow rows
     // off Graphics when the shadow resolution would not fit beside them.
     // Twenty-four with Debug Graphics and Debug Shadows: the lighting's
@@ -392,8 +389,10 @@ TEST_CASE("every panel the client offers still has settings on it", "[settings][
     // Twenty-six with Debug Time: the time of day to light the world at.
     // Twenty-seven with Debug Glow: the glowing surfaces' and the particle
     // emitters' light, four more controls than Debug Lights' two columns hold.
-    INFO("the schema names " << present.size() << " categories where twenty-seven are expected");
-    CHECK(present.size() == 27);
+    // Twenty-six again without Grass, the experimental grass's page (user
+    // decision 2026-12-30).
+    INFO("the schema names " << present.size() << " categories where twenty-six are expected");
+    CHECK(present.size() == 26);
 }
 
 // The rows greyed out where the device cannot run the ray traced lighting
@@ -449,7 +448,7 @@ TEST_CASE("the graphics reset covers every graphics row and nothing else", "[set
     // A few by name, from both ends: the tracing and its debug pages are
     // in; sound, chat and the interface are out.
     for (const char* k : {"raytracedlighting", "rteyebrighten", "rtsunrays", "dbgview", "dbgtime",
-                          "upscaler", "shadows", "grassdensity", "fullscreen"}) {
+                          "upscaler", "shadows", "groundclutter", "fullscreen"}) {
         INFO(k);
         CHECK(reset.count(k) == 1u);
     }

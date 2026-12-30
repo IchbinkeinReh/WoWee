@@ -41,7 +41,7 @@ constexpr SettingDesc kSchema[] = {
     // no line here needs to say what it depends on.
     {"graphicspreset", "Quality preset", SettingKind::Enum, 0, 7, 1, "Graphics", "Quality",
      "Sets every graphics option at once: view distance, shadows,\n"
-     "anti-aliasing, surface detail, ground clutter and grass.\n"
+     "anti-aliasing, surface detail and ground clutter.\n"
      "Change any one of them afterwards and this reads Custom.",
      // In the stored order; the dropdown shows them in
      // kGraphicsPresetDisplayOrder's.
@@ -72,7 +72,7 @@ constexpr SettingDesc kSchema[] = {
     // That panel is retired now and every one of them is a row here. There is
     // one client, and it was drawing two sets of graphics controls into one
     // window: this schema's pages are hosted inside VideoOptionsFrame, so the
-    // list a player saw ran Resolution, Effects, Graphics, Grass, Upscaling,
+    // list a player saw ran Resolution, Effects, Graphics, Upscaling,
     // Display - the first two Blizzard's and the rest ours, covering much of
     // the same ground in different words and different units.
     //
@@ -143,7 +143,7 @@ constexpr SettingDesc kSchema[] = {
 
     // ----------------------------------------------------------------- Shadows
     //
-    // Its own page for the reason Grass, Water and Ray Tracing have theirs:
+    // Its own page for the reason Water and Ray Tracing have theirs:
     // a shadow resolution row on Graphics put the Sky rows past the bottom of
     // its second column, which test_settings_panel_layout catches. The two
     // rows that were under Graphics' Shadows heading came with it, so the
@@ -766,27 +766,6 @@ constexpr SettingDesc kSchema[] = {
      "frame as drawn, so it stays sharp. With or without an upscaler.\n"
      "Adds about a frame of latency; best from 60 frames a second up.",
      "", 0},
-    // Their own category, which the interface's options panel turns into its
-    // own page. They belong beside ground clutter under Graphics, but that
-    // page is full - two rows pushed lens flare and sharp stars off the bottom
-    // of its second column, which test_settings_panel_layout catches - and a
-    // setting a player cannot find is not a setting.
-    {"grassenabled", "Grass (experimental)", SettingKind::Bool, 0, 0, 0,
-     "Grass", "Ground cover (experimental)",
-     "Grow grass from the terrain's own ground-effect data, bending in\n"
-     "the wind and parting as you walk through it. Experimental: it\n"
-     "costs time on the main thread as you move and has known faults.", "", 0},
-    {"grassdensity", "Grass density", SettingKind::Float, 0, 300, 5, "Grass", "",
-     "How much grass grows, as a percentage of what the terrain asks\n"
-     "for. 100 is as designed.", "", 100, "grassenabled"},
-    {"grassheight", "Grass height", SettingKind::Float, 50, 300, 5, "Grass", "",
-     "How tall the blades grow, as a percentage. Taller grass shows\n"
-     "the wind crossing it more.", "", 100, "grassenabled"},
-    {"grassdistance", "Grass distance", SettingKind::Float, 30, 2000, 5, "Grass", "",
-     "How far out grass is drawn, in yards. Beyond 45 the field thins\n"
-     "with distance and each blade fades in as you ride toward it.\n"
-     "Farther costs more each time you move.", "", 150, "grassenabled"},
-
     // ----------------------------------------------------------------- Display
     {"fullscreen", "Fullscreen", SettingKind::Bool, 0, 0, 0, "Display", "Screen",
      "Fill the screen instead of running in a window. Applies the next\n"
@@ -1537,7 +1516,7 @@ bool settingRange(const std::string& key, float& lo, float& hi) {
 
 bool isGraphicsCategory(const std::string& category) {
     static constexpr const char* kGraphics[] = {
-        "Display", "Graphics", "Shadows", "Detail", "Grass", "Water", "Ray Tracing", "Upscaling",
+        "Display", "Graphics", "Shadows", "Detail", "Water", "Ray Tracing", "Upscaling",
         "Debug Graphics", "Debug Time", "Debug Lights", "Debug Glow", "Debug Shadows",
     };
     for (const char* c : kGraphics) {
@@ -1580,7 +1559,7 @@ struct RtIgnored {
 //   per-frame colours and lightTune.x, which the G-buffer's colour is built
 //   from before the trace scales it.
 // - Specular, normal mapping, fog, sun shafts, light shafts, lens flare,
-//   anti-aliasing, upscaling, view distance, the detail and grass rows: drawn
+//   anti-aliasing, upscaling, view distance, the detail rows: drawn
 //   into the same picture the trace scales, or before or after it.
 //
 // Moot:

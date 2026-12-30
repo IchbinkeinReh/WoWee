@@ -169,9 +169,8 @@ public:
      *
      * Separated so a caller walking many points can test the chunk it already
      * has before searching for another. The search is a tile lookup and a 3x3
-     * probe, and running it per sample dominated grass generation - a hundred
-     * thousand candidates in a row nearly all land in the chunk the last one
-     * did.
+     * probe, and a walk of many points in a row nearly all land in the
+     * chunk the last one did.
      */
     static bool chunkFractionsAt(const float chunkPosition[3], float glX, float glY,
                                  float unitSize, float& fracX, float& fracY);

@@ -627,27 +627,6 @@ constexpr SettingGerman kGerman[] = {
      "wurde, und bleibt scharf. Mit und ohne Hochskalierung. Etwa ein Bild mehr Verzögerung; am "
      "besten ab 60 Bildern je Sekunde.",
      nullptr, nullptr, nullptr},
-    {"grassenabled",
-     "Gras (experimentell)",
-     "Gras aus den eigenen Bodeneffektdaten des Geländes wachsen lassen, das sich im Wind biegt "
-     "und teilt, wenn Ihr hindurchgeht. Experimentell: Es kostet Zeit auf dem Hauptthread, wenn "
-     "Ihr Euch bewegt, und hat bekannte Fehler.",
-     nullptr, nullptr, nullptr},
-    {"grassdensity",
-     "Grasdichte",
-     "Wie viel Gras wächst, in Prozent dessen, was das Gelände vorsieht. 100 ist wie vorgesehen.",
-     nullptr, nullptr, nullptr},
-    {"grassheight",
-     "Grashöhe",
-     "Wie hoch die Halme wachsen, in Prozent. Höheres Gras zeigt den Wind deutlicher, der darüber "
-     "streicht.",
-     nullptr, nullptr, nullptr},
-    {"grassdistance",
-     "Grasweite",
-     "Wie weit hinaus Gras gezeichnet wird, in Metern. Über 45 wird das Feld mit der Entfernung "
-     "dünner, und jeder Halm wird eingeblendet, wenn Ihr darauf zureitet. Weiter kostet bei jeder "
-     "Bewegung mehr.",
-     nullptr, nullptr, nullptr},
     {"fullscreen",
      "Vollbild",
      "Den Bildschirm füllen statt in einem Fenster zu laufen. Wirkt, wenn das Fenster das nächste "
@@ -1430,7 +1409,6 @@ constexpr Pair kCategories[] = {
     {"Debug Glow", "Debug: Leuchten"},
     {"Debug Shadows", "Debug: Schatten"},
     {"Upscaling", "Hochskalierung"},
-    {"Grass", "Gras"},
     {"Display", "Anzeige"},
     {"Camera", "Kamera"},
     {"Interface", "Oberfläche"},
@@ -1471,7 +1449,6 @@ constexpr Pair kSections[] = {
     {"FSR 3 tuning", "FSR-3-Feinabstimmung"},
     {"Focus", "Fokus"},
     {"Ground cover", "Bodenbedeckung"},
-    {"Ground cover (experimental)", "Bodenbedeckung (experimentell)"},
     {"Health and power numbers", "Zahlen zu Gesundheit und Macht"},
     {"Input", "Eingabe"},
     {"Intensity and reach", "Stärke und Reichweite"},

@@ -34,7 +34,7 @@ TEST_CASE("rt_upsample: a block's sample is never the sky while it has a surface
 }
 
 TEST_CASE("rt_upsample: a surface of the tracing's comes first, near or far", "[rt_upsample]") {
-    // Grass (no surface of the tracing's) in front of the ground.
+    // A debug view (no surface of the tracing's) in front of the ground.
     const std::array<float, 4> depth{0.9f, 0.9f, 0.2f, 0.9f};
     const std::array<bool, 4> valid{false, false, true, false};
     CHECK(pickBlockSample(depth, valid, {0, 0}) == 2);

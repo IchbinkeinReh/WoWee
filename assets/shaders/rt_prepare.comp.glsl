@@ -3,7 +3,7 @@
 // G-buffer, at trace resolution: per block of scene pixels (2x2 at half
 // resolution, the pixel at full, rtBlockDims) the nearest or, on every other texel, the
 // farthest surface of the tracing's (RT_GB_VALID; any surface where the block has
-// none of those, so the ground under grass is still traced), its normal
+// none of those), its normal
 // rebuilt from the depth, its distance from the camera (0 for sky), which
 // pixel of the block it is and whether it is the tracing's (rtGbufValid).
 //
