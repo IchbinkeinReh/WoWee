@@ -585,7 +585,8 @@ void syncUnitAnimation(rendering::CharacterRenderer& cr, game::GameHandler& gh, 
                                     riding ? std::optional(spawner.riderPose(guid, instanceId)) : std::nullopt);
     state.turningLeft = body.turningLeft;
     // Between two pieces of a flying path it flies on (see
-    // vehicle::kSplineGapHoldMs).
+    // vehicle::kSplineGapHoldMs), and so in a frame whose spline has run out
+    // before its path (vehicle::splineGapAnimation).
     if (gapFlying) {
         state.splineFlying = true;
         state.hovering = true;
@@ -6607,8 +6608,11 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 // A flyer or a swimmer between two pieces of its path, the
                 // next not come yet, moves on for its animation
                 // (vehicle::kSplineGapHoldMs); a walker stops as before.
-                const auto gapFlags = entityIsMoving ? std::nullopt : gameHandler->splineGapFlags(guid);
-                const bool gapHeld = gapFlags && game::vehicle::gapKeepsMoving(*gapFlags, swimmingState);
+                // A flyer whose spline has run out a frame before its path
+                // is still flying (vehicle::splineGapAnimation).
+                const auto gap = game::vehicle::splineGapAnimation(gameHandler->splineGapFlags(guid),
+                                                                   entityIsMoving, swimmingState);
+                const bool gapHeld = gap.keepsMoving;
                 const bool isMovingNow = !deadOrCorpse && !charRenderer->isInstanceSeated(instanceId) &&
                                          !entity->fallsInPlace() &&
                                          (entityIsMoving || positionOnlyLocomotion || gapHeld);
@@ -6647,8 +6651,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 syncUnitAnimation(*charRenderer, *gameHandler, *entitySpawner_, renderer->getSpellVisualSystem(), guid,
                                   instanceId, *unitPtr,
                                   isMovingNow, swimmingState, flyingState,
-                                  creatureMount ? creatureMount->instanceId : 0u,
-                                  gapHeld && (*gapFlags & 0x2000u) != 0);
+                                  creatureMount ? creatureMount->instanceId : 0u, gap.flying);
 
                 // Drive movement animation: Walk/Run/Swim (4/5/42) when moving,
                 // Stand/SwimIdle (0/41) when idle. Walk(4) selected when WALKING flag is set.

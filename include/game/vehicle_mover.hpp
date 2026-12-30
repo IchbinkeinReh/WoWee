@@ -150,6 +150,27 @@ inline constexpr uint32_t kSplineGapHoldMs = 250;
     return (splineFlags & 0x2000u) != 0 || swimming;
 }
 
+/// What the hold makes of a unit's movement animation in one frame, given
+/// the flags of its spline in the hold (none outside it) and whether the
+/// unit's own path still moves it.
+struct SplineGapAnimation {
+    bool keepsMoving = false;  ///< moving for its animation, its path ended
+    bool flying = false;       ///< on a flying spline for the animation pick
+};
+
+/// The unit's path is stepped by the frame's time and its spline's record
+/// by the clock when it is asked, later in the frame: the record can run out
+/// a frame before the path does. A flyer is still on its flying spline in
+/// that frame. Without it the pick there - a monster move's ask, as the
+/// server's 8 ms hop onto a waypoint comes - found it moving and not flying,
+/// and chose by speed: Sprint, kept through the hold.
+[[nodiscard]] inline SplineGapAnimation splineGapAnimation(std::optional<uint32_t> heldFlags, bool pathMoving,
+                                                           bool swimming) {
+    if (!heldFlags) return {};
+    return {.keepsMoving = !pathMoving && gapKeepsMoving(*heldFlags, swimming),
+            .flying = (*heldFlags & 0x2000u) != 0};
+}
+
 /// The unit whose move spline the client's own character goes along instead of
 /// stepping by the keys, 0 for none: SMSG_MONSTER_MOVE is any unit's, the active
 /// mover's as well - the player's own Charge, and the charge of the vehicle or

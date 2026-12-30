@@ -872,3 +872,39 @@ TEST_CASE("the hold after a spline is a quarter second and not a cyclic one's", 
     ring.cyclic = true;
     CHECK_FALSE(vm::moveSplineGapHeld(ring, 1600));
 }
+
+// A server's 8 ms hop onto a waypoint: the spline's record, asked by the
+// clock later in the frame, runs out before the unit's path, stepped by the
+// frame's time. A flyer is still flying in that frame - the monster move's
+// ask picked by speed there and chose Sprint - and in the hold after; a
+// walker is neither.
+TEST_CASE("a flyer whose spline ran out a frame before its path is still flying", "[replay][blockspline]") {
+    namespace vm = wowee::game::vehicle;
+    Session s;
+    s.spawnPlayer(kFields);
+    s.receive(UpdateObject().create(kWalker, ObjectType::UNIT, kFields));
+    const auto e = s.handler().getEntityManager().getEntity(kWalker);
+    REQUIRE(e);
+    const glm::vec3 c = wowee::core::coords::serverToCanonical(kAt);
+    e->setPosition(c.x, c.y, c.z, 0.0f);
+    auto& mh = s.handler();
+    for (const uint32_t flags : {0x2000u, 0u}) {
+        CAPTURE(flags);
+        s.receive(monsterMove(kWalker, flags + 1, kAt, kAt + glm::vec3(0.3f, 0, 0), 8, flags));
+        e->updateMovement(0.0f);
+        wowee::core::advanceTestClock(0.012);
+        e->updateMovement(0.004f);
+        REQUIRE(e->isActivelyMoving());
+        REQUIRE_FALSE(mh.moveSplineFlags(kWalker).has_value());
+        const auto during = vm::splineGapAnimation(mh.splineGapFlags(kWalker), e->isActivelyMoving(), false);
+        CHECK(during.flying == (flags != 0));
+        CHECK_FALSE(during.keepsMoving);
+        e->updateMovement(0.012f);
+        REQUIRE_FALSE(e->isActivelyMoving());
+        const auto after = vm::splineGapAnimation(mh.splineGapFlags(kWalker), e->isActivelyMoving(), false);
+        CHECK(after.flying == (flags != 0));
+        CHECK(after.keepsMoving == (flags != 0));
+        wowee::core::advanceTestClock(0.3);
+        CHECK_FALSE(mh.splineGapFlags(kWalker).has_value());
+    }
+}
