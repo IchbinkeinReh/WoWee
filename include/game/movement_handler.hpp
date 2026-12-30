@@ -464,6 +464,9 @@ private:
     void handleMoveKnockBack(network::Packet& packet);
     /// An event of the player's own movement, handed to its animation.
     void moverEvent(Opcode op, uint32_t flagsBefore, bool launchedBefore);
+    // What the unit the client moves for the player is told of its own
+    // movement (see the definition).
+    void drivenUnitEvent(uint64_t mover, Opcode op);
     void handleTeleportAck(network::Packet& packet);
     void handleTransferPending(network::Packet& packet);
     void handleNewWorld(network::Packet& packet);

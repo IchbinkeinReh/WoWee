@@ -6613,9 +6613,17 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 const auto gap = game::vehicle::splineGapAnimation(gameHandler->splineGapFlags(guid),
                                                                    entityIsMoving, swimmingState);
                 const bool gapHeld = gap.keepsMoving;
+                // The unit the client moves for the player - a vehicle it
+                // drives, a unit it possesses - is placed from the keys and
+                // moves as its own flags say, at their speed
+                // (MovementHandler::drivenUnitEvent), as the client's own
+                // movement drives it in the 3.3.5a client.
+                const bool drivenByClient = guid == gameHandler->activeMover();
+                const float unitSpeed = drivenByClient ? entity->currentSpeed() : entity->getMoveSpeed();
                 const bool isMovingNow = !deadOrCorpse && !charRenderer->isInstanceSeated(instanceId) &&
                                          !entity->fallsInPlace() &&
-                                         (entityIsMoving || positionOnlyLocomotion || gapHeld);
+                                         (drivenByClient ? unitSpeed > 0.0f
+                                                         : (entityIsMoving || positionOnlyLocomotion || gapHeld));
                 if (creatureMount) charRenderer->setInstancePosition(creatureMount->instanceId, creatureMountPos);
                 if (deadOrCorpse || largeCorrection) {
                     charRenderer->setInstancePosition(instanceId, renderPos);
@@ -6643,10 +6651,9 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 // as the client's GetCurrentSpeed gives it for a unit on one;
                 // in the hold between two pieces the last piece's.
                 if (!gapHeld) {
-                    charRenderer->setLocomotionSpeed(instanceId, isMovingNow ? entity->getMoveSpeed() : 0.0f);
+                    charRenderer->setLocomotionSpeed(instanceId, isMovingNow ? unitSpeed : 0.0f);
                     if (creatureMount)
-                        charRenderer->setLocomotionSpeed(creatureMount->instanceId,
-                                                         isMovingNow ? entity->getMoveSpeed() : 0.0f);
+                        charRenderer->setLocomotionSpeed(creatureMount->instanceId, isMovingNow ? unitSpeed : 0.0f);
                 }
                 syncUnitAnimation(*charRenderer, *gameHandler, *entitySpawner_, renderer->getSpellVisualSystem(), guid,
                                   instanceId, *unitPtr,
@@ -6667,7 +6674,9 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 // guards are moved at walk pace with no WALKING flag at all,
                 // and played Run slowed to that pace.
                 const bool isWalkingNow =
-                    isMovingNow && (gapHeld ? _creatureWasWalking[guid] : entity->movesAtWalkPace());
+                    isMovingNow && (gapHeld          ? _creatureWasWalking[guid]
+                                    : drivenByClient ? unitSpeed <= 2.0f * entity->movementSpeeds().walk
+                                                     : entity->movesAtWalkPace());
                 const bool isFlyingNow   = flyingState;
                 bool prevMoving   = _creatureWasMoving[guid];
                 bool prevSwimming = _creatureWasSwimming[guid];
@@ -6691,7 +6700,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                                            (isSwimmingNow != prevSwimming) ||
                                            (isFlyingNow   != prevFlying)   ||
                                            (isWalkingNow  != prevWalking && isMovingNow) ||
-                                           (creatureMount && locomotionAsked));
+                                           ((creatureMount || drivenByClient) && locomotionAsked));
                 if (stateChanged) {
                     _creatureWasMoving[guid]   = isMovingNow;
                     _creatureWasSwimming[guid] = isSwimmingNow;

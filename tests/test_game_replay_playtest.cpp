@@ -1289,6 +1289,47 @@ TEST_CASE("a teleport is the named unit's", "[replay][playtest]") {
     CHECK(eye->getY() == Catch::Approx(600.0f));
 }
 
+// The unit the client moves for the player - a vehicle it drives, a unit it
+// possesses - is told its own movement as any unit is told another's
+// in the 3.3.5a client: forward and back with their speeds, the stop,
+// the jump. Placed from the keys alone it had no direction and no speed,
+// and walked forward whichever way it went.
+TEST_CASE("a unit the player steers is told its own movement", "[replay][playtest]") {
+    constexpr uint64_t kEye = 0xAEull;
+    Session s;
+    spawnPlayer(s);
+    s.receive(replay::UpdateObject().create(kEye, wowee::game::ObjectType::UNIT,
+                                            {{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_FLAGS, 0x1000000u}}));
+    auto& gh = s.handler();
+    const auto eye = gh.getEntityManager().getEntity(kEye);
+    REQUIRE(eye);
+    eye->setPosition(500.0f, 600.0f, 70.0f, 0.0f);
+    s.receive(replay::UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FARSIGHT, static_cast<uint32_t>(kEye)}}));
+    wowee::network::Packet control(wowee::game::wireOpcode(Opcode::SMSG_CLIENT_CONTROL_UPDATE));
+    control.writePackedGuid(kEye);
+    control.writeUInt8(1);
+    s.receive(control);
+    REQUIRE(gh.activeMover() == kEye);
+    int launches = 0;
+    gh.setUnitJumpCallback([&](uint64_t guid, wowee::game::ReportedJump jump) {
+        if (guid == kEye && jump == wowee::game::ReportedJump::Launch) ++launches;
+    });
+    const auto has = [&](MovementFlags f) { return (eye->getReportedMoveFlags() & static_cast<uint32_t>(f)) != 0; };
+    gh.sendMovement(Opcode::MSG_MOVE_START_FORWARD);
+    CHECK(has(MovementFlags::FORWARD));
+    CHECK(eye->currentSpeed() == Catch::Approx(eye->movementSpeeds().run));
+    gh.sendMovement(Opcode::MSG_MOVE_STOP);
+    CHECK_FALSE(has(MovementFlags::FORWARD));
+    CHECK(eye->currentSpeed() == 0.0f);
+    gh.sendMovement(Opcode::MSG_MOVE_START_BACKWARD);
+    CHECK(has(MovementFlags::BACKWARD));
+    CHECK(eye->currentSpeed() == Catch::Approx(eye->movementSpeeds().runBack));
+    gh.sendMovement(Opcode::MSG_MOVE_JUMP);
+    CHECK(has(MovementFlags::FALLING));
+    CHECK(launches == 1);
+    gh.setUnitJumpCallback({});
+}
+
 // T519 (+0xa30 0x1000): a unit whose control is taken while it is charmed is
 // named like the player until that field changes at all (its watcher) - also
 // when it changes away and back to the same charmer.

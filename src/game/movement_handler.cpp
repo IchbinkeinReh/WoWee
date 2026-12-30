@@ -982,7 +982,7 @@ void MovementHandler::sendMovement(Opcode opcode, std::optional<uint32_t> traile
         default:
             break;
     }
-    if (moverIsPlayer) moverEvent(opcode, flagsBefore, launchedBefore);
+    if (moverIsPlayer) moverEvent(opcode, flagsBefore, launchedBefore); else drivenUnitEvent(mover, opcode);
 
     // A full-speed turner (flags2 0x8) holds its START_TURN for 100 ms; a stop
     // before it went out is one MSG_MOVE_SET_FACING, or nothing where the
@@ -1690,6 +1690,20 @@ void MovementHandler::handleMoveSetCollisionHeight(network::Packet& packet) {
     auto ack = buildForceAck(Opcode::CMSG_MOVE_SET_COLLISION_HGT_ACK, counter);
     ack.writeFloat(height);
     owner_.getSocket()->send(ack);
+}
+
+// The unit the client moves in the player's stead - a vehicle it drives, a
+// unit it possesses - is told its own movement events as any unit is told
+// another's in the 3.3.5a client: its movement flags, which pick its
+// animation and give the speed it plays at, the jump and the landing, the
+// swim and the flight. Its place alone (placed from the keys each frame)
+// said nothing of them: it walked forward at no speed whichever way it went.
+void MovementHandler::drivenUnitEvent(uint64_t mover, Opcode op) {
+    const auto entity = owner_.getEntityManager().getEntity(mover);
+    if (!entity) return;
+    if (owner_.unitMoveFlagsCallbackRef()) owner_.unitMoveFlagsCallbackRef()(mover, movementInfo.flags, ~0u);
+    const ReportedJump jump = entity->reportMoveFlags(movementInfo.flags, moveOpcodeKind(wireOpcode(op)));
+    if (jump != ReportedJump::None && owner_.unitJumpCallbackRef()) owner_.unitJumpCallbackRef()(mover, jump);
 }
 
 void MovementHandler::moverEvent(Opcode op, uint32_t flagsBefore, bool launchedBefore) {
