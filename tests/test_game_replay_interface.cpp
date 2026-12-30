@@ -3419,6 +3419,29 @@ TEST_CASE("friend and ignore indices round, friend names match without case", "[
     CHECK(ui.is("GetIgnoreName(0.7) == 'Cleo'"));
 }
 
+// As the 3.3.5a client: the global string UNKNOWN for a class or an area with no row -
+// an offline contact's are 0 - and the eight values of no contact at all;
+// busy before away, each its global string.
+TEST_CASE("an offline friend's class and area are UNKNOWN, as is no friend's", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    auto& gh = s.handler();
+    wowee::game::ContactEntry off, both;
+    off.guid = 0x101; off.name = "Anna"; off.flags = 0x1;
+    both.guid = 0x102; both.name = "Bert"; both.flags = 0x1; both.status = 0x1 | 0x2 | 0x4;
+    gh.contactsRef() = {off, both};
+    Interface ui(s);
+    ui.run("unknownText = select(3, GetFriendInfo(1))");
+    CHECK(ui.is("unknownText ~= '' and (unknownText == UNKNOWN or unknownText == 'Unknown')"));
+    CHECK(ui.is("select(4, GetFriendInfo(1)) == unknownText"));
+    CHECK(ui.is("select('#', GetFriendInfo(9)) == 8"));
+    CHECK(ui.is("GetFriendInfo(9) == nil and select(2, GetFriendInfo(9)) == 0"));
+    CHECK(ui.is("select(3, GetFriendInfo(9)) == unknownText and select(4, GetFriendInfo(9)) == unknownText"));
+    CHECK(ui.is("select(6, GetFriendInfo(9)) == '' and select(5, GetFriendInfo(9)) == nil"));
+    CHECK(ui.is("select('#', GetFriendInfo('nobody')) == 8"));
+    CHECK(ui.is("select(6, GetFriendInfo(2)) == (CHAT_FLAG_DND or '<DND>')"));
+}
+
 // T476: SMSG_FRIEND_STATUS 0x0f / 0x10 add and remove the ignore row; a row the
 // contact list brought before its name is named by the name answer; DelIgnore /
 // RemoveFriend find rows by name without case. The mute list's unnamed results

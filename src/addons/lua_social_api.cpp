@@ -629,9 +629,22 @@ static int lua_GetFriendInfo(lua_State* L) {
     // The index rounded as the FPU rounds (fistp, to nearest), a name compared
     // without case.
     const int index = byName ? 0 : static_cast<int>(std::lrint(luaL_optnumber(L, 1, 0)));
-    if (!gh || (!byName && index < 1)) {
-        return luaReturnNil(L);
-    }
+    // The global string UNKNOWN stands for a class or an area
+    // with no row - an offline contact's are 0 - and for both where there is
+    // no such contact: then nil, 0, UNKNOWN, UNKNOWN, nil, "", nil, nil.
+    const std::string unknown = game::interfaceString("UNKNOWN", "Unknown");
+    const auto noContact = [&]() {
+        lua_pushnil(L);
+        lua_pushnumber(L, 0);
+        lua_pushstring(L, unknown.c_str());
+        lua_pushstring(L, unknown.c_str());
+        lua_pushnil(L);
+        lua_pushstring(L, "");
+        lua_pushnil(L);
+        lua_pushnil(L);
+        return 8;
+    };
+    if (!gh || (!byName && index < 1)) return noContact();
     const auto sameName = [&wanted](std::string name) {
         toLowerInPlace(name);
         return name == wanted;
@@ -643,18 +656,26 @@ static int lua_GetFriendInfo(lua_State* L) {
             lua_pushstring(L, c.name.c_str());      // 1: name
             lua_pushnumber(L, c.level);              // 2: level
 
-            lua_pushstring(L, c.classId < 12 ? localizedClassName(gh, c.classId, 2).c_str() : "Unknown"); // 3: class
+            std::string className = c.classId < 12 ? localizedClassName(gh, c.classId, 2) : std::string();
+            if (className.empty()) className = unknown;
+            lua_pushstring(L, className.c_str());    // 3: class
             std::string area;
             if (c.areaId != 0) area = gh->getWhoAreaName(c.areaId);
+            if (area.empty()) area = unknown;
             lua_pushstring(L, area.c_str());         // 4: area
             luaPushOneOrNil(L, c.isOnline());        // 5: connected, 1 or nil
             // The bits, not the number: an away friend is online|away, which
             // is 3, and comparing that for equality named them busy instead.
             // friendsframe tests these against CHAT_FLAG_AFK and CHAT_FLAG_DND,
             // which are these strings.
+            // Busy before away, each the global string of its name.
             constexpr uint8_t kAway = 0x02, kBusy = 0x04;
-            lua_pushstring(L, (c.status & kAway) ? "<AFK>"
-                            : ((c.status & kBusy) ? "<DND>" : ""));  // 6: status
+            if (c.status & kBusy)
+                lua_pushstring(L, game::interfaceString("CHAT_FLAG_DND", "<DND>").c_str());
+            else if (c.status & kAway)
+                lua_pushstring(L, game::interfaceString("CHAT_FLAG_AFK", "<AFK>").c_str());
+            else
+                lua_pushstring(L, "");                // 6: status
             // 7: note, nil when there is none; 8: recruited through
             // Recruit-a-Friend, the status bit 0x08 - both.
             if (c.note.empty()) lua_pushnil(L);
@@ -664,8 +685,7 @@ static int lua_GetFriendInfo(lua_State* L) {
             return 8;
         }
     }
-    lua_pushnil(L);
-    return 1;
+    return noContact();
 }
 
 // --- Guild API ---
