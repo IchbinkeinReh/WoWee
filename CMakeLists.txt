@@ -101,6 +101,14 @@ if(WOWEE_FAST_LINK AND NOT MSVC)
         message(STATUS "ThinLTO cache: ${WOWEE_THINLTO_CACHE_DIR}")
     endif()
 endif()
+# LLD reserves 1 MB of stack for a MinGW executable where GNU ld reserves 2 MB,
+# and its threads inherit it. An ADTTerrain alone is ~450 KB: test_adt_truncation,
+# with four of them in one frame, overflowed only when linked with LLD. The same
+# 2 MB whichever linker is used.
+if(MINGW)
+    add_link_options("LINKER:--stack,2097152")
+endif()
+
 # AMD FSR 3 frame generation, built from the SDK files in third_party/fsr3
 # (the wowee_fsr3_framegen target below). Its swap chain is Windows' own - a
 # pacing thread, events, the performance counter, DWM - so elsewhere it is
