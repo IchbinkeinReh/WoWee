@@ -601,11 +601,41 @@ end
 -- the other pages kept the old values until the window was opened again.
 local everyControl = {}
 
+-- What every page held when each options window was last opened, by window.
+-- A quality preset chosen on the Video window also sets rows on pages another
+-- window hosts - the field of view on the Camera page - which that window's
+-- pages had not seen, so the Video window's Cancel left the field of view as
+-- the preset had put it while everything else came back.
+local openedByWindow = {}
+local function snapshotWindow(frame)
+    local held = {}
+    for _, control in ipairs(everyControl) do held[control.key] = WoweeGetSetting(control.key) end
+    openedByWindow[frame] = held
+end
+-- Put back every page's settings that differ from what the window was opened
+-- with: the quality preset first, which sets many of them, then the rest as
+-- they were. Only what differs is written (see panel.cancel).
+local function restoreWindow(frame)
+    local held = frame and openedByWindow[frame]
+    if not held then return end
+    local function putBack(control)
+        local was = held[control.key]
+        if was and not sameValue(WoweeGetSetting(control.key), was) then control.write(was) end
+    end
+    for _, control in ipairs(everyControl) do
+        if control.key == "graphicspreset" then putBack(control) end
+    end
+    for _, control in ipairs(everyControl) do
+        if control.key ~= "graphicspreset" then putBack(control) end
+    end
+    for _, control in ipairs(everyControl) do control.read() end
+end
+
 local function buildPanel(category, settings)
     local panel = CreateFrame("Frame", "WoweeOptions" .. slug(category))
     -- Parented and sized before anything is laid out inside it. See
     -- hostContainerFor and newLayout.
-    local _, container = hostContainerFor(category)
+    local hostFrame, container = hostContainerFor(category)
     if container then
         panel:SetParent(container)
         panel:ClearAllPoints()
@@ -670,12 +700,18 @@ local function buildPanel(category, settings)
         for _, control in ipairs(controls) do
             opened[control.key] = WoweeGetSetting(control.key)
         end
+        -- Kept as it is now: Apply leaves the window open, and its Cancel
+        -- goes back to here.
+        if hostFrame and openedByWindow[hostFrame] then snapshotWindow(hostFrame) end
     end
     -- Both put back only what differs. Writing a setting applies it, and
     -- Cancel with nothing changed wrote every row on every page: full screen
     -- chose the display mode again, vertical sync rebuilt the swapchain,
     -- anti-aliasing its pipelines.
     panel.cancel = function()
+        -- Every page as the window was opened with, the other windows' pages
+        -- among them; the window's other panels then find nothing to do.
+        restoreWindow(hostFrame)
         for _, control in ipairs(controls) do
             local was = opened[control.key]
             if was and not sameValue(WoweeGetSetting(control.key), was) then
@@ -1074,6 +1110,14 @@ end
 -- registering in schema order would list them in the opposite one.
 for i = #order, 1, -1 do
     buildPanel(order[i], byCategory[order[i]])
+end
+
+-- Each window that hosts our pages notes them all as it opens (openedByWindow).
+for _, name in ipairs({ "VideoOptionsFrame", "AudioOptionsFrame", "InterfaceOptionsFrame" }) do
+    local frame = _G[name]
+    if frame and frame.HookScript then
+        frame:HookScript("OnShow", function() snapshotWindow(frame) end)
+    end
 end
 
 -- Open, rather than folded away behind a plus sign.

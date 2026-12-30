@@ -673,3 +673,116 @@ TEST_CASE("a preset chosen on one page shows on every page at once", "[addonlua]
     });
     CHECK(got == "Off 700 false | High 500 true true | 700 700");
 }
+
+// A preset chosen on the Video window sets the field of view, which is on the
+// Camera page of the Interface window. The Video window's Cancel put back
+// every row of its own pages and left the field of view where the preset had
+// put it: each page put back only what it had seen when it was shown.
+TEST_CASE("an options window's Cancel puts back what a preset set on another window's pages",
+          "[addonlua]") {
+    const char* world = R"LUA(
+        values = { graphicspreset = '4', fov = '70', dbgvllights = '700' }
+        writes = {}
+        function WoweeGetSetting(k) return values[k] end
+        function WoweeSetSetting(k, v)
+            values[k] = v
+            writes[#writes + 1] = k .. '=' .. v
+            if k == 'graphicspreset' and v == '5' then
+                values.fov = '54'
+                values.dbgvllights = '500'
+            elseif k == 'graphicspreset' and v == '4' then
+                values.dbgvllights = '700'
+            end
+        end
+        function WoweeSettingList()
+            return {
+                { key = 'graphicspreset', category = 'Graphics', kind = 'enum', label = 'Preset',
+                  choices = 'Custom|Low|Medium|High|Ultra|Ultra Super|Ultra Plus|Ultra Mega', section = '',
+                  default = 0, enabledwhen = '' },
+                { key = 'fov', category = 'Camera', kind = 'float', label = 'FOV',
+                  min = 45, max = 110, step = 1, section = '', default = 70, enabledwhen = '' },
+                { key = 'dbgvllights', category = 'Debug Glow', kind = 'float', label = 'VL lamps',
+                  min = 0, max = 1000, step = 10, section = '', default = 500, enabledwhen = '' },
+            }
+        end
+        frames, menus, picked = {}, {}, {}
+        local function thing(name)
+            local t = { frameName = name, enabled = true }
+            return setmetatable(t, { __call = function() return nil end, __index = function(self, key)
+                if type(key) ~= 'string' or not key:find('^%u') then return nil end
+                if key == 'GetName' then return function(x) return x.frameName end end
+                if key == 'SetValue' then return function(x, v)
+                    x.value = v
+                    if x.scripts and x.scripts.OnValueChanged then x.scripts.OnValueChanged(x, v) end
+                end end
+                if key == 'SetScript' then return function(x, s, fn)
+                    x.scripts = x.scripts or {}
+                    x.scripts[s] = fn
+                end end
+                if key == 'HookScript' then return function(x, s, fn)
+                    x.hooks = x.hooks or {}
+                    x.hooks[s] = fn
+                end end
+                if key == 'Enable' then return function(x) x.enabled = true end end
+                if key == 'Disable' then return function(x) x.enabled = false end end
+                if key == 'CreateFontString' or key == 'CreateTexture' then
+                    return function() return thing() end
+                end
+                return function() end
+            end })
+        end
+        function CreateFrame(_, name)
+            local f = thing(name)
+            if name then frames[name] = f end
+            return f
+        end
+        VideoOptionsFrame = thing('VideoOptionsFrame')
+        InterfaceOptionsFrame = thing('InterfaceOptionsFrame')
+        AudioOptionsFrame = thing('AudioOptionsFrame')
+        function UIDropDownMenu_Initialize(dropdown, fn) menus[dropdown.frameName] = fn end
+        function UIDropDownMenu_CreateInfo() return {} end
+        function UIDropDownMenu_AddButton(info) picked[info.value] = info end
+        function UIDropDownMenu_SetText(dropdown, text) dropdown.text = text end
+        function UIDropDownMenu_SetWidth() end
+        function UIDropDownMenu_EnableDropDown(d) d.enabled = true end
+        function UIDropDownMenu_DisableDropDown(d) d.enabled = false end
+        function CloseDropDownMenus() end
+        function GetLocale() return 'enUS' end
+        function WoweeVersion() return '0' end
+        __WoweeInterfaceVersion = 30300
+        local noop = thing()
+        setmetatable(_G, { __index = function(_, key)
+            if type(key) == 'string' and key:find('^%u') then return noop end
+            return nil
+        end })
+    )LUA";
+    const std::string got = runChunks({
+        {world, "World"},
+        {(std::string("local ok, e = pcall(function() ") + wowee::addons::kWoweeOptionsPanelLua + "\nend) panelErr = (not ok) and tostring(e) or nil return 'ok'").c_str(),
+         "Panels"},
+        {R"LUA(
+            if panelErr then return 'ERR ' .. panelErr end
+            local okc, res = pcall(function()
+            -- The Video window opens: its pages are shown.
+            if VideoOptionsFrame.hooks and VideoOptionsFrame.hooks.OnShow then VideoOptionsFrame.hooks.OnShow() end
+            frames.WoweeOptionsGraphics.refresh()
+            frames.WoweeOptionsDebugGlow.refresh()
+            -- Ultra Super (stored 5) on the Graphics page.
+            picked = {}
+            menus.WoweeOptionsGraphicsgraphicspreset(frames.WoweeOptionsGraphicsgraphicspreset, 1)
+            picked[6].func({ value = 6 })
+            local after = values.graphicspreset .. ' ' .. values.fov .. ' ' .. values.dbgvllights
+            -- Cancel: the window calls each of its panels'.
+            writes = {}
+            frames.WoweeOptionsGraphics.cancel()
+            frames.WoweeOptionsDebugGlow.cancel()
+            local back = values.graphicspreset .. ' ' .. values.fov .. ' ' .. values.dbgvllights
+            -- The camera page shows it, and the preset went back first.
+            return after .. ' | ' .. back .. ' | ' .. tostring(frames.WoweeOptionsCamerafov.value) .. ' | ' ..
+                   table.concat(writes, ',')
+            end)
+            return okc and res or ('CERR ' .. tostring(res))
+        )LUA", "Cancel"},
+    });
+    CHECK(got == "5 54 500 | 4 70 700 | 70 | graphicspreset=4,fov=70");
+}
