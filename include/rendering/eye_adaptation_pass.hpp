@@ -102,8 +102,18 @@ public:
     /// mark its clipped sky by `depth`. Outside any render pass; leaves the
     /// image in PRESENT_SRC and the depth in its layout. False when there is
     /// nothing to draw or the copy cannot be made.
+    ///
+    /// `holdDepth`: the depth is left readable (DEPTH_STENCIL_READ_ONLY) for
+    /// the names redrawn over the exposure (heldDepthView), until
+    /// releaseDepth puts it back - after the overlay pass has ended.
     [[nodiscard]] bool prepareComposite(VkCommandBuffer cmd, uint32_t frame, VkImage swapchainImage,
-                                        VkExtent2D extent, const SceneDepth& depth);
+                                        VkExtent2D extent, const SceneDepth& depth, bool holdDepth = false);
+    /// The scene's depth prepareComposite left readable, or none.
+    [[nodiscard]] VkImageView heldDepthView() const { return heldDepthView_; }
+    [[nodiscard]] bool heldDepthMultisampled() const { return heldDepth_.multisampled; }
+    /// The held depth back in the layout it was found in. Outside any render
+    /// pass; nothing when none is held.
+    void releaseDepth(VkCommandBuffer cmd);
 
     /// Redraw the picture from that copy under the exposure. Inside the
     /// overlay pass, viewport set, before the interface; only after
@@ -192,6 +202,8 @@ private:
     /// given for binding 2: the serial of the depth view, or 0 for the
     /// frame's copy standing in where there is no depth.
     SceneDepthView depthView_;
+    SceneDepth heldDepth_;
+    VkImageView heldDepthView_ = VK_NULL_HANDLE;
     uint64_t depthSetSerial_[MAX_FRAMES] = {};
     bool depthSetWritten_[MAX_FRAMES] = {};
     bool depthSampleable_ = false;

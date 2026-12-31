@@ -7,8 +7,10 @@
 // tracing the exposure scales the finished frame, names and all, and in a
 // dark room a dead unit's grey name came out white.
 //
-// The names are drawn into the frame before the exposure, blended over it;
-// a colour put in as c / exposure comes out as c, and the frame under a
+// The names are drawn into the frame before the exposure, blended over it,
+// and drawn once more over it afterwards (WorldTextRenderer::
+// renderOverExposure) - all but those under a liquid's sheet, which the
+// redraw would lose. For those a colour put in as c / exposure comes out as c, and the frame under a
 // glyph's soft edge is scaled as it would be without the name. Where the
 // exposure darkens (under one) the colour can be raised only until its
 // brightest channel is full: it is raised as a whole, so it keeps its hue

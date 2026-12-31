@@ -2234,13 +2234,27 @@ void Renderer::endFrame() {
             // The scene's depth tells it the sky, whose clipped white alone
             // is let go (eye_adaptation.hpp) - as the sun shafts read it.
             const EyeAdaptationPass::SceneDepth depth = eyeSceneDepth(postProcessPipeline_.get(), vkCtx);
+            // The depth held readable for the names redrawn over it.
             const bool copied = eyeAdaptation_->prepareComposite(
                 currentCmd, vkCtx->getCurrentFrame(),
-                currentImageIndex < images.size() ? images[currentImageIndex] : VK_NULL_HANDLE, ext, depth);
+                currentImageIndex < images.size() ? images[currentImageIndex] : VK_NULL_HANDLE, ext, depth,
+                worldText_ != nullptr && camera != nullptr);
             vkCmdBeginRenderPass(currentCmd, &overlayRp, VK_SUBPASS_CONTENTS_INLINE);
             vkCmdSetViewport(currentCmd, 0, 1, &vp);
             vkCmdSetScissor(currentCmd, 0, 1, &sc);
-            if (copied) eyeAdaptation_->composite(currentCmd, vkCtx->getCurrentFrame());
+            if (copied) {
+                eyeAdaptation_->composite(currentCmd, vkCtx->getCurrentFrame());
+                // The names over heads once more over the exposure, so they
+                // keep the client's fixed colours whichever way it goes
+                // (WorldTextRenderer::renderOverExposure). Not into the frame
+                // generation's frame without the names, which has none.
+                if (worldText_ && camera && eyeAdaptation_->heldDepthView() != VK_NULL_HANDLE) {
+                    worldText_->renderOverExposure(currentCmd, perFrameDescSets[vkCtx->getCurrentFrame()],
+                                                   eyeAdaptation_->heldDepthView(),
+                                                   eyeAdaptation_->heldDepthMultisampled(), ext,
+                                                   camera->getUnjitteredProjectionMatrix());
+                }
+            }
             vkCtx->gpuMark(currentCmd, "eye adaptation composite");
         }
         // The volumetric light's debug view over black, under the interface
@@ -2293,6 +2307,8 @@ void Renderer::endFrame() {
         }
         minimapQueuedInInterface_ = false;
         vkCmdEndRenderPass(currentCmd);
+        // The scene's depth back from the names' redraw over the exposure.
+        if (eyeAdaptation_) eyeAdaptation_->releaseDepth(currentCmd);
         if (frameGenerationUi) {
             vkCtx->frameGenerationUiBarrier(currentCmd, false);
             vkCtx->noteFrameGenerationUiDrawn();

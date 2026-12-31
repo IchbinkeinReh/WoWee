@@ -128,9 +128,35 @@ public:
                             VkExtent2D renderSize, VkExtent2D displaySize,
                             const glm::mat4& unjitteredProjection);
 
+    /// The half after the liquid drawn this frame, from the vertices it was
+    /// drawn from, once more over the frame after the eye adaptation's
+    /// exposure (EyeAdaptationPass), in the overlay pass: the names keep
+    /// their fixed colours whichever way the exposure goes. The outline and
+    /// the glyph cover what lies under them, so the redrawn name is exactly
+    /// the client's; only the outline's soft outer edge stands over the
+    /// exposed frame a second time, a little darker. Tested against the
+    /// scene's depth as after the upscaler (`multisampled`: its first
+    /// sample), in which the names drawn into the scene stand themselves, so
+    /// a wall or a nearer name hides the same pixels as before. Nothing when
+    /// no half after the liquid was drawn this frame.
+    void renderOverExposure(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, VkImageView sceneDepth,
+                            bool multisampled, VkExtent2D displaySize, const glm::mat4& unjitteredProjection);
+
 private:
     void buildPipeline();
     void buildOverlayPipeline();
+    [[nodiscard]] VkPipeline buildOverlayVariant(const char* fragment, const char* what);
+    /// Where the half after the liquid was drawn from this frame.
+    struct DrawnHalf {
+        uint32_t first = 0;
+        uint32_t count = 0;
+        VkDescriptorSet font = VK_NULL_HANDLE;
+        int frame = -1;  ///< the interface frame it was drawn in
+    };
+    void noteDrawnAfterLiquid(uint32_t first, uint32_t count, VkDescriptorSet font);
+    void drawOverlay(VkCommandBuffer cmd, VkPipeline pipeline, VkDescriptorSet depthSet, VkDescriptorSet perFrameSet,
+                     VkDescriptorSet font, VkImageView sceneDepth, const glm::vec4& depthScale,
+                     const glm::mat4& unjitteredProjection, uint32_t first, uint32_t count);
     /// The text to draw this frame copied into the frame's vertex buffer,
     /// into `region` (0 the scene's and the water's passes, 1 after the
     /// upscaler: both can draw in one frame, from different texts), once a
@@ -164,6 +190,11 @@ private:
     VkSampler depthSampler_ = VK_NULL_HANDLE;
     VkPipelineLayout overlayLayout_ = VK_NULL_HANDLE;
     VkPipeline overlayPipeline_ = VK_NULL_HANDLE;
+    /// The same over a multisampled depth, and the sets the redraw over the
+    /// exposure binds its depth with.
+    VkPipeline overlayPipelineMs_ = VK_NULL_HANDLE;
+    VkDescriptorSet exposureDepthSet_[kFrames] = {};
+    DrawnHalf drawnAfterLiquid_[kFrames] = {};
     VkBuffer vertexBuffer_[kFrames] = {};
     VmaAllocation vertexAlloc_[kFrames] = {};
     void* vertexMapped_[kFrames] = {};

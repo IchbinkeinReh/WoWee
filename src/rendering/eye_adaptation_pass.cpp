@@ -618,7 +618,8 @@ bool EyeAdaptationPass::ensureCopies(VkExtent2D extent) {
 }
 
 bool EyeAdaptationPass::prepareComposite(VkCommandBuffer cmd, uint32_t frame, VkImage swapchainImage,
-                                         VkExtent2D extent, const SceneDepth& depth) {
+                                         VkExtent2D extent, const SceneDepth& depth, bool holdDepth) {
+    releaseDepth(cmd);
     if (frame >= MAX_FRAMES || cmd == VK_NULL_HANDLE || swapchainImage == VK_NULL_HANDLE || !wantsComposite() ||
         compositeSets_[frame] == VK_NULL_HANDLE || maskSets_[frame] == VK_NULL_HANDLE ||
         blurSets_[frame] == VK_NULL_HANDLE ||
@@ -698,11 +699,13 @@ bool EyeAdaptationPass::prepareComposite(VkCommandBuffer cmd, uint32_t frame, Vk
     const VkPipeline pipeline = haveDepth && depth.multisampled ? maskPipelineMs_ : maskPipeline_;
     // The depth from wherever the scene's last pass left it, to be sampled
     // through both passes - and back afterwards, so whatever comes next
-    // finds it as it was.
+    // finds it as it was. The names redrawn over the exposure read it in the
+    // fragment stage.
     const auto depthBarrier = [&](VkImageLayout from, VkImageLayout to, bool toRead) {
         const VkPipelineStageFlags2 tests =
             VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-        const VkPipelineStageFlags2 readers = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        const VkPipelineStageFlags2 readers =
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
         VkImageMemoryBarrier2 b{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         b.srcStageMask = toRead ? (tests | readers) : readers;
         b.srcAccessMask = toRead ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0;
@@ -752,11 +755,43 @@ bool EyeAdaptationPass::prepareComposite(VkCommandBuffer cmd, uint32_t frame, Vk
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, maskLayout_, 0, 1, &blurSets_[frame], 0, nullptr);
     vkCmdPushConstants(cmd, maskLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(maskPush), &maskPush);
     vkCmdDispatch(cmd, (maskExtent_.width + 7) / 8, (maskExtent_.height + 7) / 8, 1);
-    if (haveDepth) depthBarrier(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, depth.layout, false);
+    if (haveDepth && holdDepth) {
+        heldDepth_ = depth;
+        heldDepthView_ = depthView;
+    } else if (haveDepth) {
+        depthBarrier(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, depth.layout, false);
+    }
     barrier(blur_[frame].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     return true;
+}
+
+void EyeAdaptationPass::releaseDepth(VkCommandBuffer cmd) {
+    if (heldDepthView_ == VK_NULL_HANDLE || heldDepth_.image == VK_NULL_HANDLE || cmd == VK_NULL_HANDLE) return;
+    const VkPipelineStageFlags2 tests =
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    const VkPipelineStageFlags2 readers =
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    VkImageMemoryBarrier2 b{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    b.srcStageMask = readers;
+    b.srcAccessMask = 0;
+    b.dstStageMask = tests | readers;
+    b.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    b.newLayout = heldDepth_.layout;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = heldDepth_.image;
+    b.subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .baseMipLevel = 0, .levelCount = 1,
+                          .baseArrayLayer = 0, .layerCount = 1};
+    VkDependencyInfo dep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &b;
+    cmdPipelineBarrier2(cmd, dep);
+    heldDepth_ = {};
+    heldDepthView_ = VK_NULL_HANDLE;
 }
 
 void EyeAdaptationPass::composite(VkCommandBuffer cmd, uint32_t frame) {
