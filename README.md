@@ -18,8 +18,8 @@
 </ul>
 <p>All of the features above give the game a much more satisfying look and feel (even with the untouched original client data).</p>
 
-<p>You can download the client here: <a href="https://github.com/IchbinkeinReh/WoWee/releases">download</a></p>
-<p>There is even a drop in replacement wowee.exe that you can download and throw into your Wow 3.3.5a folder and play without installing anything further!</p>
+<p>You can download the client here: <a href="https://github.com/IchbinkeinReh/WoWee/releases/latest">latest release</a>. This link is for all platforms: Windows, Linux, macOS, Android and iOS. If the latest release has no file for yours (macOS and iOS are not in every one), take it from <a href="https://github.com/IchbinkeinReh/WoWee/releases">an earlier or pre-release build</a>.</p>
+<p><strong>Windows:</strong> the easiest way is to download <a href="https://github.com/IchbinkeinReh/WoWee/releases/latest/download/wowee.exe"><code>wowee.exe</code></a>, copy it directly into your WoW 3.3.5a folder (next to <code>Wow.exe</code>) and start it from there. Nothing else needs to be installed.</p>
 
 <p align="center">
   <img src="assets/volumetric-light.png" alt="WoWee volumetric light rendering" width="100%" />
