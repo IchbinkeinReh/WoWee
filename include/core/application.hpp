@@ -474,6 +474,9 @@ private:
     void beginWorldSettle(std::unique_ptr<rendering::LoadingScreen> screen);
     void stepWorldSettle(std::chrono::steady_clock::time_point frameStart);
     void endWorldSettle(const char* why);
+    /// One frame of the settle screen on its own, between two long steps of
+    /// the first entry, with a beat of the watchdog.
+    void presentWorldSettleScreen();
     /// A failed open is not retried every frame; switching the setting off
     /// and on again tries again.
     bool mapWindowFailed_ = false;

@@ -4301,7 +4301,8 @@ wowee_add_test(test_interface_prefetch
 # ── test_world_settle ────────────────────────────────────────
 # When the loading screen kept over the world's first frames may go.
 wowee_add_test(test_world_settle
-    SOURCES test_world_settle.cpp)
+    SOURCES test_world_settle.cpp
+            ${TEST_COMMON_SOURCES})
 
 # ── test_unit_or_name ────────────────────────────────────────
 # InviteUnit/UninviteUnit's unit token or name (addons/unit_or_name.hpp).

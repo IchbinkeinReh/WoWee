@@ -3631,6 +3631,13 @@ void Application::beginWorldSettle(std::unique_ptr<rendering::LoadingScreen> scr
     uiManager->setForegroundOverlay([drawn]() { drawn->drawOverlay(); });
 }
 
+void Application::presentWorldSettleScreen() {
+    beatWatchdog();
+    if (!settleScreen_ || !window) return;
+    settleScreen_->render();
+    window->swapBuffers();
+}
+
 void Application::stepWorldSettle(std::chrono::steady_clock::time_point frameStart) {
     if (!settleScreen_) return;
     if (state != AppState::IN_GAME) {

@@ -1786,6 +1786,13 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         // Now that something is listening: the queue status this entry asked
         // for before the interface existed (see GameHandler::setInterfaceLoaded).
         if (gameHandler_) gameHandler_->setInterfaceLoaded(true);
+        // The interface took most of a second with no frame, and the world's
+        // first frame, still behind the loading screen, does its own
+        // first-time work next (the ray traced scene's compaction, the lights'
+        // storeys): one frame of the loading screen between the two, so they
+        // are not one freeze of 1.5 to 1.75 s that the watchdog reports as a
+        // stall and answers by letting the mouse go.
+        app_.presentWorldSettleScreen();
     } else if (addonManager_ && app_.addonsLoaded_) {
         // Subsequent world entries (e.g. teleport, instance entry)
         addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
