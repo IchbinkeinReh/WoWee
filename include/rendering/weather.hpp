@@ -20,6 +20,7 @@ namespace pipeline { class AssetManager; }
 namespace rendering {
 
 class VkContext;
+struct MotionDrawContext;
 
 /// The client's weather: rain with its splashes, snow and
 /// sand, made in packets around the camera and drawn by ports of the client's
@@ -71,6 +72,10 @@ public:
 
     void update(const FrameInput& frame);
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
+    /// The drops', splashes', flakes' and grains' share of the reactive mask
+    /// a temporal upscaler reads, in the motion pass (MotionVectorPass): they
+    /// move with no vectors of their own. Only while an upscaler runs.
+    void recordReactive(const MotionDrawContext& ctx);
 
     /// For comparing the layers in a scripted run (__WoweeTestWeatherLayers):
     /// which are drawn, 1 the drops, 2 the splashes, 4 the mist. All of
@@ -117,6 +122,15 @@ private:
     };
 
     bool buildPipelines();
+    bool buildReactivePipelines(VkRenderPass pass);
+    void releaseReactive();
+    /// Each packet of the effect drawn with `pipeline`, as render() does.
+    void drawPackets(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, VkPipeline pipeline, VkDescriptorSet set,
+                     bool splash, bool points, const glm::vec4& params);
+    /// The effect's drops and splashes, or flakes or grains, with these
+    /// pipelines (the picture's, or the reactive mask's).
+    void drawEffect(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, VkPipeline streak, VkPipeline splash,
+                    VkPipeline point);
     Packet* takePacket();
     void retire(std::unique_ptr<Packet> packet);
     void clearPackets();
@@ -133,6 +147,11 @@ private:
     VkPipeline splashPipeline_ = VK_NULL_HANDLE;
     VkPipeline pointPipeline_ = VK_NULL_HANDLE;
     VkPipeline mistPipeline_ = VK_NULL_HANDLE;
+    // The reactive mask's, for the motion pass's render pass.
+    VkRenderPass reactivePass_ = VK_NULL_HANDLE;
+    VkPipeline streakReactivePipeline_ = VK_NULL_HANDLE;
+    VkPipeline splashReactivePipeline_ = VK_NULL_HANDLE;
+    VkPipeline pointReactivePipeline_ = VK_NULL_HANDLE;
     static constexpr int kMistFrames = 3;
     VkBuffer mistBuffer_[kMistFrames] = {};
     VmaAllocation mistAllocation_[kMistFrames] = {};

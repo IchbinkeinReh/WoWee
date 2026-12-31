@@ -1,5 +1,6 @@
 #include "rendering/weather.hpp"
 #include "rendering/depth_convention.hpp"
+#include "rendering/motion_vectors.hpp"
 
 #include "core/coordinates.hpp"
 #include "core/logger.hpp"
@@ -240,6 +241,69 @@ bool Weather::buildPipelines() {
     return streakPipeline_ && splashPipeline_ && pointPipeline_ && mistPipeline_;
 }
 
+bool Weather::buildReactivePipelines(VkRenderPass pass) {
+    VkDevice device = vkCtx_->getDevice();
+    releaseReactive();
+    const auto build = [&](const char* vert, const char* frag, const char* name,
+                           const VkVertexInputBindingDescription& binding,
+                           const std::vector<VkVertexInputAttributeDescription>& attrs, VkPrimitiveTopology topology) {
+        auto shaders = loadShaderPair(device, vert, frag, name);
+        if (!shaders) return VkPipeline{VK_NULL_HANDLE};
+        return PipelineBuilder()
+            .setShaders(shaders.vertStage, shaders.fragStage)
+            .setVertexInput({binding}, attrs)
+            .setTopology(topology)
+            .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
+            .setDepthTest(true, false, depth::kNearerOrEqual)
+            .setColorBlendAttachments(motionReactiveBlends())
+            .setMultisample(VK_SAMPLE_COUNT_1_BIT)
+            .setLayout(pipelineLayout_)
+            .setRenderPass(pass)
+            .setDynamicStates(viewportAndScissorDynamic())
+            .build(device, vkCtx_->getPipelineCache());
+    };
+    const std::vector<VkVertexInputAttributeDescription> particleAttrs = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
+        {2, 0, VK_FORMAT_R32G32_SFLOAT, 24},
+    };
+    streakReactivePipeline_ =
+        build("assets/shaders/weather_streak.vert.spv", "assets/shaders/weather_reactive.frag.spv",
+              "weather rain (reactive)", {0, sizeof(GpuParticle), VK_VERTEX_INPUT_RATE_INSTANCE}, particleAttrs,
+              VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    splashReactivePipeline_ =
+        build("assets/shaders/weather_splash.vert.spv", "assets/shaders/weather_reactive.frag.spv",
+              "weather splash (reactive)", {0, sizeof(GpuSplash), VK_VERTEX_INPUT_RATE_INSTANCE},
+              {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32_SFLOAT, 12}},
+              VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    pointReactivePipeline_ =
+        build("assets/shaders/weather_point.vert.spv", "assets/shaders/weather_point_reactive.frag.spv",
+              "weather points (reactive)", {0, sizeof(GpuParticle), VK_VERTEX_INPUT_RATE_VERTEX}, particleAttrs,
+              VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
+    reactivePass_ = pass;
+    return streakReactivePipeline_ && splashReactivePipeline_ && pointReactivePipeline_;
+}
+
+void Weather::releaseReactive() {
+    if (!vkCtx_) return;
+    VkDevice device = vkCtx_->getDevice();
+    destroy(device, streakReactivePipeline_);
+    destroy(device, splashReactivePipeline_);
+    destroy(device, pointReactivePipeline_);
+    reactivePass_ = VK_NULL_HANDLE;
+}
+
+void Weather::recordReactive(const MotionDrawContext& ctx) {
+    if (!vkCtx_ || !pipelineLayout_ || active_ == Effect::None || !ctx.perFrameSet) return;
+    if (reactivePass_ != ctx.renderPass && !buildReactivePipelines(ctx.renderPass)) {
+        LOG_ERROR("Weather reactive mask: pipelines could not be built");
+        releaseReactive();
+        reactivePass_ = ctx.renderPass;  // not again every frame
+        return;
+    }
+    drawEffect(ctx.cmd, ctx.perFrameSet, streakReactivePipeline_, splashReactivePipeline_, pointReactivePipeline_);
+}
+
 void Weather::recreatePipelines() {
     if (!vkCtx_) return;
     VkDevice device = vkCtx_->getDevice();
@@ -247,6 +311,7 @@ void Weather::recreatePipelines() {
     destroy(device, splashPipeline_);
     destroy(device, pointPipeline_);
     destroy(device, mistPipeline_);
+    releaseReactive();
     if (!buildPipelines()) LOG_ERROR("Weather::recreatePipelines: failed to create pipelines");
 }
 
@@ -598,52 +663,57 @@ VkDescriptorSet Weather::loadedSet(const std::string& path) const {
     return it != textures_.end() && it->second ? it->second->set : VK_NULL_HANDLE;
 }
 
-void Weather::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
-    if (!vkCtx_) return;
-    const Effect effect = active_;
-    if (effect == Effect::None) return;
-
+void Weather::drawPackets(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, VkPipeline pipeline,
+                          VkDescriptorSet set, bool splash, bool points, const glm::vec4& params) {
+    if (!pipeline || !set) return;
     WeatherPush push{};
     push.color = glm::vec4(color_, 1.0f);
+    push.params = params;
     const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     VkDeviceSize offset = 0;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    VkDescriptorSet sets[2] = {perFrameSet, set};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 2, sets, 0, nullptr);
+    for (const auto& p : packets_) {
+        const uint32_t n = splash ? p->splashCount : p->count;
+        if (n == 0) continue;
+        push.params.x = static_cast<float>(now_ - p->base);
+        vkCmdPushConstants(cmd, pipelineLayout_, stages, 0, sizeof(push), &push);
+        vkCmdBindVertexBuffers(cmd, 0, 1, splash ? &p->splashBuffer : &p->buffer, &offset);
+        if (points) vkCmdDraw(cmd, n, 1, 0, 0);
+        else vkCmdDraw(cmd, 3, n, 0, 0);
+    }
+}
 
-    auto drawPackets = [&](VkPipeline pipeline, VkDescriptorSet set, bool splash) {
-        if (!pipeline || !set) return;
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        VkDescriptorSet sets[2] = {perFrameSet, set};
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 2, sets, 0, nullptr);
-        for (const auto& p : packets_) {
-            const uint32_t n = splash ? p->splashCount : p->count;
-            if (n == 0) continue;
-            push.params.x = static_cast<float>(now_ - p->base);
-            vkCmdPushConstants(cmd, pipelineLayout_, stages, 0, sizeof(push), &push);
-            vkCmdBindVertexBuffers(cmd, 0, 1, splash ? &p->splashBuffer : &p->buffer, &offset);
-            if (pipeline == pointPipeline_) vkCmdDraw(cmd, n, 1, 0, 0);
-            else vkCmdDraw(cmd, 3, n, 0, 0);
-        }
-    };
-
-    switch (effect) {
+void Weather::drawEffect(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, VkPipeline streak, VkPipeline splash,
+                         VkPipeline point) {
+    switch (active_) {
         case Effect::Rain:
             // The drops, then the splashes.
-            if (testLayers & 1) drawPackets(streakPipeline_, loadedSet(texture_), false);
-            if (testLayers & 2) drawPackets(splashPipeline_, loadedSet(cw::kSplashTexture), true);
+            if (testLayers & 1)
+                drawPackets(cmd, perFrameSet, streak, loadedSet(texture_), false, false, glm::vec4(0.0f));
+            if (testLayers & 2)
+                drawPackets(cmd, perFrameSet, splash, loadedSet(cw::kSplashTexture), true, false, glm::vec4(0.0f));
             break;
         case Effect::Snow:
-            push.params.y = 0.0f;
-            drawPackets(pointPipeline_, loadedSet(texture_), false);
+            drawPackets(cmd, perFrameSet, point, loadedSet(texture_), false, true, glm::vec4(0.0f));
             break;
         case Effect::Sand:
             // c9.z: the viewport's width by 0.0025. Its colour, c0, is the
             // zone's fog colour, which the program reads from the frame.
-            push.params.y = 1.0f;
-            push.params.z = static_cast<float>(viewportWidth_) * 0.0025f;
-            drawPackets(pointPipeline_, loadedSet(""), false);
+            drawPackets(cmd, perFrameSet, point, loadedSet(""), false, true,
+                        glm::vec4(0.0f, 1.0f, static_cast<float>(viewportWidth_) * 0.0025f, 0.0f));
             break;
         default:
             break;
     }
+}
+
+void Weather::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
+    if (!vkCtx_) return;
+    const Effect effect = active_;
+    if (effect == Effect::None) return;
+    drawEffect(cmd, perFrameSet, streakPipeline_, splashPipeline_, pointPipeline_);
 
     // The mist, after the particles: a quad a sheet facing the camera, in the
     // fog's colour.
@@ -672,7 +742,11 @@ void Weather::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mistPipeline_);
     VkDescriptorSet sets[2] = {perFrameSet, mistSet};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 2, sets, 0, nullptr);
-    vkCmdPushConstants(cmd, pipelineLayout_, stages, 0, sizeof(push), &push);
+    WeatherPush push{};
+    push.color = glm::vec4(color_, 1.0f);
+    vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                       sizeof(push), &push);
+    VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &mistBuffer_[mistFrame_], &offset);
     vkCmdDraw(cmd, n, 1, 0, 0);
 }
@@ -698,6 +772,7 @@ void Weather::shutdown() {
     destroy(device, splashPipeline_);
     destroy(device, pointPipeline_);
     destroy(device, mistPipeline_);
+    releaseReactive();
     for (int i = 0; i < kMistFrames; ++i) destroy(allocator, mistBuffer_[i], mistAllocation_[i]);
     destroy(device, pipelineLayout_);
     destroy(device, descriptorPool_);

@@ -1440,6 +1440,12 @@ wowee_add_test(test_normal_map
             ${TEST_COMMON_SOURCES}
             ${CMAKE_SOURCE_DIR}/src/rendering/normal_map.cpp)
 
+# ── test_weather_reactive ────────────────────────────────────
+# Rain, snow and sand in the upscaler's reactive mask.
+wowee_add_test(test_weather_reactive
+    SOURCES test_weather_reactive.cpp
+            ${TEST_COMMON_SOURCES})
+
 # ── test_raid_icon_order ─────────────────────────────────────
 # Raid icons over names drawn farthest first.
 wowee_add_test(test_raid_icon_order

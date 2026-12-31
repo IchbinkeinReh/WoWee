@@ -1181,8 +1181,9 @@ bool Renderer::initialize(core::Window* win) {
     postProcessPipeline_ = std::make_unique<PostProcessPipeline>();
     postProcessPipeline_->initialize(vkCtx);
     // What moves on its own, for the temporal upscaler's motion vectors: the
-    // buildings, the doodads, the units, then the liquids' and particles'
-    // share of the reactive mask. Called only while the upscaler is on.
+    // buildings, the doodads, the units, then the liquids', particles' and
+    // weather's share of the reactive mask. Called only while the upscaler
+    // is on.
     postProcessPipeline_->motionVectors().setRecorder([this](const MotionDrawContext& ctx) {
         if (wmoRenderer) {
             WOWEE_PROFILE_SCOPE("motion vectors: buildings", Cpu);
@@ -1199,6 +1200,10 @@ bool Renderer::initialize(core::Window* win) {
         if (waterRenderer) {
             WOWEE_PROFILE_SCOPE("motion vectors: liquids", Cpu);
             waterRenderer->recordReactive(ctx);
+        }
+        if (weather && camera) {
+            WOWEE_PROFILE_SCOPE("motion vectors: weather", Cpu);
+            weather->recordReactive(ctx);
         }
     });
 
