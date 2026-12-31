@@ -1440,6 +1440,12 @@ wowee_add_test(test_normal_map
             ${TEST_COMMON_SOURCES}
             ${CMAKE_SOURCE_DIR}/src/rendering/normal_map.cpp)
 
+# ── test_host_copy_memory ────────────────────────────────────
+# Host image copy only where its usage bit keeps the texture in video memory.
+wowee_add_test(test_host_copy_memory
+    SOURCES test_host_copy_memory.cpp
+            ${TEST_COMMON_SOURCES})
+
 # ── test_slow_allocation ─────────────────────────────────────
 # The log line of an image or buffer allocation that held its thread a second.
 wowee_add_test(test_slow_allocation

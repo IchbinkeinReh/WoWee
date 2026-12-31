@@ -13,6 +13,7 @@
 #include <vulkan/vulkan_android.h>
 #endif
 #include "rendering/gpu_park.hpp"
+#include "rendering/host_copy_memory.hpp"
 #include "rendering/frame_gpu_ledger.hpp"
 #include "core/platform.hpp"
 
@@ -4855,6 +4856,43 @@ bool VkContext::canHostCopyFormat(VkFormat format) {
         VkImageFormatProperties2 imageProps{};
         imageProps.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
         ok = vkGetPhysicalDeviceImageFormatProperties2(physicalDevice, &info, &imageProps) == VK_SUCCESS;
+    }
+
+    // The usage bit must not move the image out of the memory it would have
+    // had (host_copy_memory.hpp): asked of two probe images, which need no
+    // memory of their own.
+    if (ok) {
+        const auto typeBits = [&](VkImageUsageFlags usage) -> uint32_t {
+            VkImageCreateInfo ci{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ci.imageType = VK_IMAGE_TYPE_2D;
+            ci.format = format;
+            ci.extent = {64, 64, 1};
+            ci.mipLevels = 1;
+            ci.arrayLayers = 1;
+            ci.samples = VK_SAMPLE_COUNT_1_BIT;
+            ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ci.usage = usage;
+            ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ::VkImage probe = VK_NULL_HANDLE;
+            if (vkCreateImage(device, &ci, nullptr, &probe) != VK_SUCCESS) return 0;
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(device, probe, &req);
+            vkDestroyImage(device, probe, nullptr);
+            return req.memoryTypeBits;
+        };
+        const VkImageUsageFlags plain = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        const uint32_t plainBits = typeBits(plain);
+        const uint32_t hostBits = typeBits(plain | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT);
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(physicalDevice, &mp);
+        if (!host_copy_memory::keepsMemoryType(plainBits, hostBits, mp)) {
+            LOG_WARNING("VK_EXT_host_image_copy: format ", static_cast<int>(format),
+                        " would leave video memory with host transfer (memory types 0x", std::hex, hostBits,
+                        " instead of 0x", plainBits, std::dec, ") - it keeps the staging path");
+            hostCopyFormats_.emplace(format, false);
+            return false;
+        }
     }
 
     if (!ok) {
