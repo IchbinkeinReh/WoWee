@@ -13,6 +13,7 @@
 /// that faces the camera through that anchor, so the words stand where the
 /// unit is when the world is drawn and are tested against its depth.
 
+#include "rendering/world_text_order.hpp"
 #include "rendering/world_text_place.hpp"
 
 #include <glm/glm.hpp>
@@ -87,11 +88,16 @@ public:
                  size_t beforeLiquid = 0);
     /// The same, trading buffers: the caller gets the last text's back, its
     /// storage kept for the next frame's instead of allocated anew.
+    /// `blocks`: each name's vertices and its distance from the camera, for
+    /// the order they are drawn in where nothing between them decides it
+    /// (world_text_order.hpp); traded too.
     void swapText(std::vector<Vertex>& triangles, ImTextureData* texture, std::vector<Run>& runs,
-                  size_t beforeLiquid = 0);
+                  size_t beforeLiquid = 0, std::vector<world_text_order::Block>* blocks = nullptr);
     void clear() {
         triangles_.clear();
         runs_.clear();
+        blocks_.clear();
+        farthestFirst_.clear();
         texture_ = nullptr;
         beforeLiquid_ = 0;
     }
@@ -176,6 +182,9 @@ private:
 
     static constexpr uint32_t kFrames = 2;
     static constexpr uint32_t kRegions = 2;
+    /// The region the names drawn over the upscaler's output (and given back
+    /// over the exposure there) are staged in, farthest first.
+    static constexpr uint32_t kAfterUpscaleRegion = 1;
     static constexpr size_t kMaxVertices = 96 * 1024;
 
     VkContext* vkCtx_ = nullptr;
@@ -209,6 +218,8 @@ private:
 
     std::vector<Vertex> triangles_;
     std::vector<Run> runs_;
+    std::vector<world_text_order::Block> blocks_;
+    std::vector<world_text_order::Block> farthestFirst_;
     ImTextureData* texture_ = nullptr;
     int textFrame_ = -1;  ///< the interface frame the text was laid out in
     size_t beforeLiquid_ = 0;  ///< vertices, from the first, before the liquid

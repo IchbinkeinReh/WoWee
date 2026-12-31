@@ -381,7 +381,7 @@ TEST_CASE("the names over heads go about the liquid as the client's model passes
     CHECK(r.find("const bool submerged = worldTextBeforeLiquid(cameraInLiquid_, over") != std::string::npos);
     const std::string n = wowee::test::slurp("src/ui/game_screen_names.cpp");
     CHECK(n.find("appRenderer->nameByLiquidAt(centre, radius, anchor)") != std::string::npos);
-    CHECK(n.find("worldText->swapText(nameTriangles, atlas->TexData, nameRuns, beforeLiquidVertices);") != std::string::npos);
+    CHECK(n.find("worldText->swapText(nameTriangles, atlas->TexData, nameRuns, beforeLiquidVertices,") != std::string::npos);
 
     // Each half of a text drawn once, from regions of their own: the scene's
     // half under the sheet may be the last layout's while the upscaler's

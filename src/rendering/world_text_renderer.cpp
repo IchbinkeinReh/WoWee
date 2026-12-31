@@ -6,6 +6,7 @@
 #include "rendering/vk_pipeline.hpp"
 #include "rendering/vk_shader.hpp"
 #include "rendering/vk_utils.hpp"
+#include "rendering/world_text_order.hpp"
 
 #include <imgui.h>
 
@@ -232,6 +233,8 @@ void WorldTextRenderer::setText(std::vector<Vertex> triangles, ImTextureData* te
                                 size_t beforeLiquid) {
     triangles_ = std::move(triangles);
     runs_ = std::move(runs);
+    blocks_.clear();
+    farthestFirst_.clear();
     texture_ = texture;
     textFrame_ = ImGui::GetFrameCount();
     beforeLiquid_ = beforeLiquid;
@@ -240,9 +243,16 @@ void WorldTextRenderer::setText(std::vector<Vertex> triangles, ImTextureData* te
 }
 
 void WorldTextRenderer::swapText(std::vector<Vertex>& triangles, ImTextureData* texture, std::vector<Run>& runs,
-                                 size_t beforeLiquid) {
+                                 size_t beforeLiquid, std::vector<world_text_order::Block>* blocks) {
     triangles_.swap(triangles);
     runs_.swap(runs);
+    if (blocks) {
+        blocks_.swap(*blocks);
+        farthestFirst_ = world_text_order::farthestFirst(blocks_);
+    } else {
+        blocks_.clear();
+        farthestFirst_.clear();
+    }
     texture_ = texture;
     textFrame_ = ImGui::GetFrameCount();
     beforeLiquid_ = beforeLiquid;
@@ -295,9 +305,20 @@ WorldTextRenderer::Staged WorldTextRenderer::stageText(VkDescriptorSet& fontText
     // Whole triangles only, copied once a text into the region: the scene's
     // pass and the water's draw the two halves of one text from it.
     if (stagedId_[frame][region] != textId_) {
-        const size_t count = std::min(triangles_.size(), kMaxVertices) / 3 * 3;
-        std::memcpy(static_cast<Vertex*>(vertexMapped_[frame]) + region * kMaxVertices, triangles_.data(),
-                    count * sizeof(Vertex));
+        size_t count = std::min(triangles_.size(), kMaxVertices) / 3 * 3;
+        Vertex* dst = static_cast<Vertex*>(vertexMapped_[frame]) + region * kMaxVertices;
+        if (region == kAfterUpscaleRegion && !blocks_.empty()) {
+            // Drawn with nothing between the names to tell which is in
+            // front: farthest first, each name whole (world_text_order.hpp).
+            // The half under the liquid's sheet stays as it is, ahead.
+            const size_t before = std::min(count, beforeLiquid_ / 3 * 3);
+            std::memcpy(dst, triangles_.data(), before * sizeof(Vertex));
+            count = before + world_text_order::copyInOrder(triangles_.data(), before, triangles_.size(),
+                                                           farthestFirst_, dst + before, kMaxVertices - before) /
+                                 3 * 3;
+        } else {
+            std::memcpy(dst, triangles_.data(), count * sizeof(Vertex));
+        }
         stagedId_[frame][region] = textId_;
         stagedCount_[frame][region] = static_cast<uint32_t>(count);
     }

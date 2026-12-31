@@ -311,6 +311,11 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
     static thread_local std::vector<rendering::WorldTextRenderer::Vertex> nameTriangles;
     static thread_local std::vector<rendering::WorldTextRenderer::Run> nameRuns;
     nameRuns.clear();
+    // Each name's vertices and its distance from the camera: drawn farthest
+    // first where nothing between the names decides which is in front
+    // (world_text_order.hpp).
+    static thread_local std::vector<rendering::world_text_order::Block> nameBlocks;
+    nameBlocks.clear();
     // The names of this frame, laid out once all are known: measuring them
     // bakes their glyphs, and a bake can repack the atlas into a new texture,
     // which moves every glyph. Laid out after the last of them was measured,
@@ -668,6 +673,7 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
             // megabyte and more a frame.
             size_t used = 0;
             nameRuns.clear();
+            nameBlocks.clear();
             static thread_local std::string key;
             beforeLiquidVertices = 0;
             for (const NameJob& job : nameJobs) {
@@ -758,11 +764,13 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
                 if (job.hasBase) {
                     nameRuns.push_back({.guid = job.guid, .base = job.base, .first = runFirst, .count = used - runFirst});
                 }
+                nameBlocks.push_back(
+                    {.first = runFirst, .count = used - runFirst, .distance = glm::distance(camPos, job.anchor)});
             }
             nameTriangles.resize(used);
             if (atlas->TexData == packedIn) break;
         }
-        worldText->swapText(nameTriangles, atlas->TexData, nameRuns, beforeLiquidVertices);
+        worldText->swapText(nameTriangles, atlas->TexData, nameRuns, beforeLiquidVertices, &nameBlocks);
     }
 
     // Forget the units whose plates are gone.

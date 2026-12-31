@@ -1440,6 +1440,12 @@ wowee_add_test(test_normal_map
             ${TEST_COMMON_SOURCES}
             ${CMAKE_SOURCE_DIR}/src/rendering/normal_map.cpp)
 
+# ── test_world_text_order ────────────────────────────────────
+# Names over heads drawn farthest first where nothing between them decides.
+wowee_add_test(test_world_text_order
+    SOURCES test_world_text_order.cpp
+            ${TEST_COMMON_SOURCES})
+
 # ── test_eye_fixed_colour ────────────────────────────────────
 # The names over heads keep their fixed colours under the eye's exposure.
 wowee_add_test(test_eye_fixed_colour
