@@ -336,6 +336,16 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
     };
     static thread_local std::vector<NameJob> nameJobs;
     nameJobs.clear();
+    // The raid icons over the names, drawn once every unit is through,
+    // farthest first (see where they are drawn).
+    struct RaidIconJob {
+        VkDescriptorSet tex = VK_NULL_HANDLE;
+        ImVec2 p0, p1;
+        int alpha = 0;
+        float distance = 0.0f;
+    };
+    static thread_local std::vector<RaidIconJob> raidIconJobs;
+    raidIconJobs.clear();
 
     // Where a unit is drawn and where its name stands, each asked of the
     // scene once a frame however many of the plate, the name and its sizing
@@ -369,6 +379,43 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
             else pl.anchor = unitPosition(pl) + glm::vec3(0.0f, 0.0f, 2.3f);
         }
         return pl.anchor;
+    };
+
+    // The raid icon over a unit, a yard square, fading in from the camera,
+    // standing a line of the name's text over the name's block - on the
+    // anchor itself with no name. Shown with the name off too, while the
+    // unit has no plate. Not in the world batch: it is drawn with the depth
+    // test off, so no wall hides it. The client draws it right after the
+    // name, from the name's entry in the model scene's draw list, sorted
+    // with the scene's blended things back to front: of two that overlap,
+    // the nearer lies on top. The units come here nearest first, so the
+    // icons are kept and drawn after the loop, farthest first.
+    auto keepRaidIcon = [&](uint64_t guid, const glm::vec3& anchor, const ImVec2& at, float clipW, float bottom) {
+        const uint8_t mark = gameHandler.getEntityRaidMark(guid);
+        if (mark >= game::GameHandler::kRaidMarkCount || !gameHandler.isUiVisible()) return;
+        VkDescriptorSet tex = getRaidTargetIcon(mark, assets);
+        if (!tex) return;
+        const float iconPx = rendering::unit_name_anchor::pixelsPerYard(proj[1][1], screenH, clipW);
+        const float distance = glm::distance(camPos, anchor);
+        const float top = bottom - iconPx;
+        raidIconJobs.push_back({.tex = tex,
+                                .p0 = ImVec2(at.x - iconPx * 0.5f, top),
+                                .p1 = ImVec2(at.x + iconPx * 0.5f, top + iconPx),
+                                .alpha = un::raidIconAlpha(distance),
+                                .distance = distance});
+    };
+    // The icon of a unit whose name does not show: on its anchor, where the
+    // name would stand.
+    auto raidIconOnly = [&](Placement& place) {
+        if (gameHandler.getEntityRaidMark(place.guid) >= game::GameHandler::kRaidMarkCount) return;
+        const glm::vec3 anchor = namePoint(place);
+        float clipW = 0.0f;
+        if (!project(viewProj, anchor, screenW, screenH, &clipW)) return;
+        const glm::vec3 seen = appRenderer ? appRenderer->nameAnchorSeen(anchor) : anchor;
+        float seenClipW = clipW;
+        const auto at = project(viewProj, seen, screenW, screenH, &seenClipW);
+        if (!at) return;
+        keepRaidIcon(place.guid, anchor, *at, clipW, at->y);
     };
 
     // A name over a head: world-size text whose block stands on the anchor,
@@ -461,7 +508,10 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
             }
             return out;
         }();
-        if (text.empty()) return;
+        if (text.empty()) {
+            keepRaidIcon(guid, anchor, *at, clipW, at->y);
+            return;
+        }
 
         // A fifth of a yard tall, more for a big model, measured on screen
         // through the projection at the anchor's depth.
@@ -469,7 +519,10 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
         // World text: its size on screen is its height at the anchor's depth,
         // however near.
         const float px = yards * rendering::unit_name_anchor::pixelsPerYard(proj[1][1], screenH, clipW);
-        if (px < 1.0f) return;
+        if (px < 1.0f) {
+            keepRaidIcon(guid, anchor, *at, clipW, at->y);
+            return;
+        }
 
         const ImU32 color = toU32(targetCircleColor(gameHandler, unit), 255);
         // Rasterized at a step of the ladder and scaled to px: see nameBakeSize.
@@ -509,20 +562,7 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
                                 .beforeLiquid = byLiquid.beforeLiquid});
         }
 
-        // The raid icon over the name, a yard square, fading in from the
-        // camera. Not in the world batch: it is drawn with the depth test off,
-        // so no wall hides it.
-        const uint8_t mark = gameHandler.getEntityRaidMark(guid);
-        if (mark < game::GameHandler::kRaidMarkCount && gameHandler.isUiVisible()) {
-            if (VkDescriptorSet tex = getRaidTargetIcon(mark, assets)) {
-                const float iconPx = rendering::unit_name_anchor::pixelsPerYard(proj[1][1], screenH, clipW);
-                const int alpha = un::raidIconAlpha(glm::distance(camPos, anchor));
-                const float top = at->y - size.y - iconPx;
-                drawList->AddImage((ImTextureID)(uintptr_t)tex, ImVec2(at->x - iconPx * 0.5f, top),
-                                   ImVec2(at->x + iconPx * 0.5f, top + iconPx), ImVec2(0, 0), ImVec2(1, 1),
-                                   IM_COL32(255, 255, 255, alpha));
-            }
-        }
+        keepRaidIcon(guid, anchor, *at, clipW, at->y - size.y - px);
     };
 
     // The plates this frame, drawn after every name so the glow can go on
@@ -561,6 +601,7 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
 
         if (guid == playerGuid) {
             if (un::ownNameShown(nameMask)) drawOverheadName(place, *entityPtr, *unit, true);
+            else raidIconOnly(place);
             continue;
         }
 
@@ -605,6 +646,7 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
 
         if (!plateAt) {
             if (un::nameShown(facts, nameMask, isTarget, false)) drawOverheadName(place, *entityPtr, *unit, isPlayer);
+            else raidIconOnly(place);
             continue;
         }
 
@@ -629,6 +671,14 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
         plateRecs.push_back({.entity = entityPtr.get(), .unit = unit, .guid = guid, .isPlayer = isPlayer,
                              .isTarget = isTarget, .left = left, .bottom = bottom, .depth = clipW});
     }
+    }
+
+    // The raid icons, farthest first (where they are kept above).
+    std::stable_sort(raidIconJobs.begin(), raidIconJobs.end(),
+                     [](const RaidIconJob& a, const RaidIconJob& b) { return a.distance > b.distance; });
+    for (const RaidIconJob& icon : raidIconJobs) {
+        drawList->AddImage((ImTextureID)(uintptr_t)icon.tex, icon.p0, icon.p1, ImVec2(0, 0), ImVec2(1, 1),
+                           IM_COL32(255, 255, 255, icon.alpha));
     }
 
     // Every name of this frame, laid out and handed to the scene with the

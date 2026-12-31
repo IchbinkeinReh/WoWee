@@ -1440,6 +1440,12 @@ wowee_add_test(test_normal_map
             ${TEST_COMMON_SOURCES}
             ${CMAKE_SOURCE_DIR}/src/rendering/normal_map.cpp)
 
+# ── test_raid_icon_order ─────────────────────────────────────
+# Raid icons over names drawn farthest first.
+wowee_add_test(test_raid_icon_order
+    SOURCES test_raid_icon_order.cpp
+            ${TEST_COMMON_SOURCES})
+
 # ── test_world_text_order ────────────────────────────────────
 # Names over heads drawn farthest first where nothing between them decides.
 wowee_add_test(test_world_text_order
