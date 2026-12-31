@@ -35,6 +35,7 @@
 #include "ui/nameplate_view.hpp"
 #include "ui/ui_helpers.hpp"
 #include "ui/ui_raid_icons.hpp"
+#include "rendering/eye_fixed_colour.hpp"
 
 #include <imgui.h>
 
@@ -632,6 +633,7 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
     if (worldText) {
         WOWEE_PROFILE_SCOPE("names: layout", Cpu);
         const ImFontAtlas* atlas = font->OwnerAtlas;
+        const float eyeExposure = appRenderer ? appRenderer->eyeCompositeExposure() : 1.0f;
         // A name's glyphs, laid out once at the size they are baked at: its
         // triangles in pixels from the anchor, and their texture coordinates.
         // A name changes rarely and its baked size in steps (nameBakeSize),
@@ -713,6 +715,15 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
                 // pixel each way under the name, then the name.
                 const NameGlyphs& glyphs = it->second;
                 const ImU32 shadow = IM_COL32(0, 0, 0, (job.color >> IM_COL32_A_SHIFT) & 0xFF);
+                // The name's fixed colour as it is to come out of the eye's
+                // exposure, which goes over the frame after it
+                // (eye_fixed_colour.hpp); the black outline needs nothing.
+                const auto drawn = rendering::eye_fixed_colour::underExposure(
+                    {static_cast<uint8_t>((job.color >> IM_COL32_R_SHIFT) & 0xFF),
+                     static_cast<uint8_t>((job.color >> IM_COL32_G_SHIFT) & 0xFF),
+                     static_cast<uint8_t>((job.color >> IM_COL32_B_SHIFT) & 0xFF)},
+                    eyeExposure);
+                const ImU32 nameColour = IM_COL32(drawn[0], drawn[1], drawn[2], (job.color >> IM_COL32_A_SHIFT) & 0xFF);
                 const float s = job.spread;
                 const glm::vec2 shifts[5] = {{-s, 0.0f}, {s, 0.0f}, {0.0f, -s}, {0.0f, s}, {0.0f, 0.0f}};
                 // The five passes written in place, their slots made at once:
@@ -729,7 +740,7 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
                 const glm::vec2* pos = glyphs.pos.data();
                 const glm::vec2* uv = glyphs.uv.data();
                 for (int pass = 0; pass < 5; ++pass) {
-                    const ImU32 colour = pass < 4 ? shadow : job.color;
+                    const ImU32 colour = pass < 4 ? shadow : nameColour;
                     const glm::vec2 shift = shifts[pass];
                     for (size_t k = 0; k < glyphCount; ++k, ++out) {
                         out->anchor = job.anchor;

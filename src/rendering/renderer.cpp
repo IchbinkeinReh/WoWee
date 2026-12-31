@@ -6273,6 +6273,9 @@ HorizonRenderer::GroundIn Renderer::horizonGroundIn() const {
 
 float Renderer::getTerrainLoadReach() const { return terrain_stream::loadReach(farClip_); }
 float Renderer::eyeExposure() const { return eyeAdaptation_ ? eyeAdaptation_->exposure() : 1.0f; }
+float Renderer::eyeCompositeExposure() const {
+    return eyeAdaptation_ && eyeAdaptation_->wantsComposite() ? eyeAdaptation_->exposure() : 1.0f;
+}
 float Renderer::eyeAdaptedLog2() const { return eyeAdaptation_ ? eyeAdaptation_->adaptedLog2() : 0.0f; }
 float Renderer::eyeSelfLitShare() const { return eyeAdaptation_ ? eyeAdaptation_->selfLitShare() : 0.0f; }
 float Renderer::eyeSelfLitShareEased() const {

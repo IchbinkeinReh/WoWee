@@ -1440,6 +1440,12 @@ wowee_add_test(test_normal_map
             ${TEST_COMMON_SOURCES}
             ${CMAKE_SOURCE_DIR}/src/rendering/normal_map.cpp)
 
+# ── test_eye_fixed_colour ────────────────────────────────────
+# The names over heads keep their fixed colours under the eye's exposure.
+wowee_add_test(test_eye_fixed_colour
+    SOURCES test_eye_fixed_colour.cpp
+            ${TEST_COMMON_SOURCES})
+
 # ── test_host_copy_memory ────────────────────────────────────
 # Host image copy only where its usage bit keeps the texture in video memory.
 wowee_add_test(test_host_copy_memory

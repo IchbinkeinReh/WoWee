@@ -1226,6 +1226,9 @@ public:
     /// The eye adaptation's exposure this frame (1 where it is off) and the
     /// log2 luminance the eye is adapted to.
     [[nodiscard]] float eyeExposure() const;
+    /// The exposure the eye's composite puts over the frame this frame: one
+    /// where it draws none.
+    [[nodiscard]] float eyeCompositeExposure() const;
     [[nodiscard]] float eyeAdaptedLog2() const;
     /// The share of the eye's measured view lava or slime fills, as last
     /// measured and as its floor follows it (eye_self_lit.hpp).
