@@ -715,8 +715,9 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
                 // pixel each way under the name, then the name.
                 const NameGlyphs& glyphs = it->second;
                 const ImU32 shadow = IM_COL32(0, 0, 0, (job.color >> IM_COL32_A_SHIFT) & 0xFF);
-                // A name after the liquid is drawn once more over the eye's
-                // exposure, as it is (WorldTextRenderer::renderOverExposure).
+                // A name after the liquid is given back over the eye's
+                // exposure from the frame before it, as it is
+                // (WorldTextRenderer::renderOverExposure).
                 // One under the liquid's sheet is not - the sheet would be
                 // lost over it - so its fixed colour is put in as it is to
                 // come out of the exposure (eye_fixed_colour.hpp); the black

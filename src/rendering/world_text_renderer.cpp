@@ -20,7 +20,8 @@ constexpr const char* kVert = "assets/shaders/world_text.vert.spv";
 constexpr const char* kFrag = "assets/shaders/world_text.frag.spv";
 constexpr const char* kOverlayVert = "assets/shaders/world_text_overlay.vert.spv";
 constexpr const char* kOverlayFrag = "assets/shaders/world_text_overlay.frag.spv";
-constexpr const char* kOverlayFragMs = "assets/shaders/world_text_overlay_ms.frag.spv";
+constexpr const char* kRestoreFrag = "assets/shaders/world_text_restore.frag.spv";
+constexpr const char* kRestoreFragMs = "assets/shaders/world_text_restore_ms.frag.spv";
 
 /// world_text_overlay.vert/.frag's push constants.
 struct OverlayPush {
@@ -73,11 +74,16 @@ bool WorldTextRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFram
     depthLayout_ = createDescriptorSetLayout(device, {depthBinding});
     VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(OverlayPush)};
     if (depthLayout_) overlayLayout_ = createPipelineLayout(device, {perFrameLayout_, textureLayout_, depthLayout_}, {push});
-    // A set a frame after the upscaler, and one for the redraw over the
-    // eye's exposure, which can read another depth in the same frame.
-    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kFrames};
+    // A set a frame after the upscaler, and two for the names given back
+    // over the eye's exposure: the depth, which can be another in the same
+    // frame, and the frame before the exposure.
+    if (depthLayout_) {
+        restoreLayout_ =
+            createPipelineLayout(device, {perFrameLayout_, textureLayout_, depthLayout_, depthLayout_}, {push});
+    }
+    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * kFrames};
     VkDescriptorPoolCreateInfo poolInfo{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolInfo.maxSets = 2 * kFrames;
+    poolInfo.maxSets = 3 * kFrames;
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
     if (overlayLayout_ && vkCreateDescriptorPool(device, &poolInfo, nullptr, &depthPool_) == VK_SUCCESS) {
@@ -92,6 +98,9 @@ bool WorldTextRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFram
         }
         if (vkAllocateDescriptorSets(device, &ai, exposureDepthSet_) != VK_SUCCESS) {
             for (auto& set : exposureDepthSet_) set = VK_NULL_HANDLE;
+        }
+        if (vkAllocateDescriptorSets(device, &ai, frameBeforeSet_) != VK_SUCCESS) {
+            for (auto& set : frameBeforeSet_) set = VK_NULL_HANDLE;
         }
     }
     VkSamplerCreateInfo nearest{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -148,11 +157,15 @@ void WorldTextRenderer::buildPipeline() {
 /// depth attachment - the fragment shader tests against the scene's depth.
 void WorldTextRenderer::buildOverlayPipeline() {
     if (!overlayLayout_) return;
-    overlayPipeline_ = buildOverlayVariant(kOverlayFrag, "world text after upscaling");
-    overlayPipelineMs_ = buildOverlayVariant(kOverlayFragMs, "world text over a multisampled depth");
+    overlayPipeline_ = buildOverlayVariant(kOverlayFrag, overlayLayout_, "world text after upscaling");
+    if (restoreLayout_) {
+        restorePipeline_ = buildOverlayVariant(kRestoreFrag, restoreLayout_, "world text over the exposure");
+        restorePipelineMs_ =
+            buildOverlayVariant(kRestoreFragMs, restoreLayout_, "world text over the exposure, multisampled depth");
+    }
 }
 
-VkPipeline WorldTextRenderer::buildOverlayVariant(const char* fragment, const char* what) {
+VkPipeline WorldTextRenderer::buildOverlayVariant(const char* fragment, VkPipelineLayout layout, const char* what) {
     VkDevice device = vkCtx_->getDevice();
     auto shaders = loadShaderPair(device, kOverlayVert, fragment, what);
     if (!shaders) return VK_NULL_HANDLE;
@@ -174,7 +187,7 @@ VkPipeline WorldTextRenderer::buildOverlayVariant(const char* fragment, const ch
         .setNoDepthTest()
         .setColorBlendAttachment(PipelineBuilder::blendAlpha())
         .setMultisample(VK_SAMPLE_COUNT_1_BIT)
-        .setLayout(overlayLayout_)
+        .setLayout(layout)
         .setRenderPass(vkCtx_->getOverlayClearRenderPass())
         .setDynamicStates(viewportAndScissorDynamic())
         .build(device, vkCtx_->getPipelineCache());
@@ -188,11 +201,13 @@ void WorldTextRenderer::shutdown() {
         vertexMapped_[f] = nullptr;
     }
     destroyPipeline(device, pipeline_, pipelineLayout_);
-    destroy(device, overlayPipelineMs_);
+    destroy(device, restorePipelineMs_);
+    destroyPipeline(device, restorePipeline_, restoreLayout_);
     destroyPipeline(device, overlayPipeline_, overlayLayout_);
     destroy(device, depthPool_);  // frees the sets
     for (auto& set : depthSet_) set = VK_NULL_HANDLE;
     for (auto& set : exposureDepthSet_) set = VK_NULL_HANDLE;
+    for (auto& set : frameBeforeSet_) set = VK_NULL_HANDLE;
     for (auto& half : drawnAfterLiquid_) half = {};
     depthSampler_ = VK_NULL_HANDLE;  // VkContext's sampler cache owns it
     destroy(device, depthLayout_);
@@ -208,7 +223,8 @@ void WorldTextRenderer::recreatePipelines() {
     destroy(vkCtx_->getDevice(), pipeline_);
     buildPipeline();
     destroy(vkCtx_->getDevice(), overlayPipeline_);
-    destroy(vkCtx_->getDevice(), overlayPipelineMs_);
+    destroy(vkCtx_->getDevice(), restorePipeline_);
+    destroy(vkCtx_->getDevice(), restorePipelineMs_);
     buildOverlayPipeline();
 }
 
@@ -345,8 +361,11 @@ void WorldTextRenderer::noteDrawnAfterLiquid(uint32_t first, uint32_t count, VkD
 void WorldTextRenderer::drawOverlay(VkCommandBuffer cmd, VkPipeline pipeline, VkDescriptorSet depthSet,
                                     VkDescriptorSet perFrameSet, VkDescriptorSet font, VkImageView sceneDepth,
                                     const glm::vec4& depthScale, const glm::mat4& unjitteredProjection,
-                                    uint32_t first, uint32_t count) {
+                                    uint32_t first, uint32_t count, VkDescriptorSet frameBeforeSet,
+                                    VkImageView frameBefore) {
     const uint32_t frame = vkCtx_->getCurrentFrame() % kFrames;
+    const bool restore = frameBeforeSet != VK_NULL_HANDLE && frameBefore != VK_NULL_HANDLE;
+    const VkPipelineLayout layout = restore ? restoreLayout_ : overlayLayout_;
     // The frame's own set, written every frame: the one of the frame
     // before may be in flight, and a remade depth target can come back
     // with its old view's handle.
@@ -357,33 +376,42 @@ void WorldTextRenderer::drawOverlay(VkCommandBuffer cmd, VkPipeline pipeline, Vk
     w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     w.pImageInfo = &info;
     vkUpdateDescriptorSets(vkCtx_->getDevice(), 1, &w, 0, nullptr);
+    if (restore) {
+        VkDescriptorImageInfo before{depthSampler_, frameBefore, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet wb = w;
+        wb.dstSet = frameBeforeSet;
+        wb.pImageInfo = &before;
+        vkUpdateDescriptorSets(vkCtx_->getDevice(), 1, &wb, 0, nullptr);
+    }
     OverlayPush push{};
     push.projection = unjitteredProjection;
     push.depthScale = depthScale;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    const VkDescriptorSet sets[3] = {perFrameSet, font, depthSet};
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayLayout_, 0, 3, sets, 0, nullptr);
-    vkCmdPushConstants(cmd, overlayLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                       sizeof(push), &push);
+    const VkDescriptorSet sets[4] = {perFrameSet, font, depthSet, frameBeforeSet};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, restore ? 4 : 3, sets, 0, nullptr);
+    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
+                       &push);
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer_[frame], &offset);
     vkCmdDraw(cmd, count, 1, first, 0);
 }
 
 void WorldTextRenderer::renderOverExposure(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, VkImageView sceneDepth,
-                                           bool multisampled, VkExtent2D displaySize,
+                                           bool multisampled, VkImageView frameBefore, VkExtent2D displaySize,
                                            const glm::mat4& unjitteredProjection) {
-    if (!vkCtx_ || sceneDepth == VK_NULL_HANDLE || displaySize.width == 0 || displaySize.height == 0) return;
+    if (!vkCtx_ || sceneDepth == VK_NULL_HANDLE || frameBefore == VK_NULL_HANDLE || displaySize.width == 0 ||
+        displaySize.height == 0)
+        return;
     const uint32_t frame = vkCtx_->getCurrentFrame() % kFrames;
-    const VkPipeline pipeline = multisampled ? overlayPipelineMs_ : overlayPipeline_;
+    const VkPipeline pipeline = multisampled ? restorePipelineMs_ : restorePipeline_;
     const DrawnHalf& half = drawnAfterLiquid_[frame];
-    if (pipeline == VK_NULL_HANDLE || !exposureDepthSet_[frame] || half.count == 0 ||
+    if (pipeline == VK_NULL_HANDLE || !exposureDepthSet_[frame] || !frameBeforeSet_[frame] || half.count == 0 ||
         half.font == VK_NULL_HANDLE || half.frame != ImGui::GetFrameCount())
         return;
     const glm::vec4 depthScale(static_cast<float>(displaySize.width), static_cast<float>(displaySize.height),
                                kDepthTolerance, 1.0f);
     drawOverlay(cmd, pipeline, exposureDepthSet_[frame], perFrameSet, half.font, sceneDepth, depthScale,
-                unjitteredProjection, half.first, half.count);
+                unjitteredProjection, half.first, half.count, frameBeforeSet_[frame], frameBefore);
 }
 
 }  // namespace wowee::rendering

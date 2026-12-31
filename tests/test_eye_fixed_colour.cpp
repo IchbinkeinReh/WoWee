@@ -52,8 +52,8 @@ TEST_CASE("under a darkening exposure the colour keeps its hue", "[eye_fixed_col
 }
 
 TEST_CASE("only the names under the liquid are laid out under the exposure", "[eye_fixed_colour]") {
-    // The rest are drawn once more over the exposure as they are; divided,
-    // the redraw would show them darkened or brightened the other way.
+    // The rest are given back over the exposure from the frame before it;
+    // divided, they would come out darkened or brightened the other way.
     const std::string names = wowee::test::slurp("src/ui/game_screen_names.cpp");
     REQUIRE_FALSE(names.empty());
     CHECK(names.find("appRenderer->eyeCompositeExposure()") != std::string::npos);
@@ -69,16 +69,20 @@ size_t at(const std::string& text, const std::string& what, size_t from = 0) {
 }
 }  // namespace
 
-TEST_CASE("the names are drawn once more over the eye's exposure", "[eye_fixed_colour]") {
+TEST_CASE("the names are given back over the eye's exposure", "[eye_fixed_colour]") {
     // Divided by the exposure, a name could not be raised past a full
     // channel: in a bright place, the exposure under one, it came out dark.
+    // Drawn again in its bare colour, it lost the glow over it and jumped
+    // where the exposure reached one and the composite stopped.
     const std::string renderer = wowee::test::slurp("src/rendering/renderer.cpp");
     REQUIRE_FALSE(renderer.empty());
     // In the frame's overlay pass, right after the composite, with the depth
     // the composite held readable for it...
     const size_t composite = at(renderer, "eyeAdaptation_->composite(currentCmd, vkCtx->getCurrentFrame());");
     const size_t redraw = at(renderer, "worldText_->renderOverExposure(", composite);
-    CHECK(redraw - composite < 1200);
+    CHECK(redraw - composite < 1600);
+    const size_t before = at(renderer, "eyeAdaptation_->frameBeforeView(vkCtx->getCurrentFrame())", redraw);
+    CHECK(before - redraw < 600);
     CHECK(renderer.find("worldText_ != nullptr && camera != nullptr);") < composite);
     // ...and the depth put back once the interface's pass has ended.
     const size_t imgui = at(renderer, "ImGui_ImplVulkan_RenderDrawData(");
@@ -90,7 +94,17 @@ TEST_CASE("the names are drawn once more over the eye's exposure", "[eye_fixed_c
     CHECK(frameGen.find("renderOverExposure") == std::string::npos);
     // The depth may be multisampled and left unresolved.
     const std::string variants = wowee::test::slurp("cmake/shader_variants.txt");
-    CHECK(variants.find("world_text_overlay.frag.glsl|world_text_overlay_ms.frag.spv|-DWORLD_TEXT_MSAA") !=
+    const bool restoreLine =
+        variants.find("world_text_overlay.frag.glsl|world_text_restore.frag.spv|-DWORLD_TEXT_RESTORE\n") !=
+            std::string::npos ||
+        variants.find("world_text_overlay.frag.glsl|world_text_restore.frag.spv|-DWORLD_TEXT_RESTORE\r\n") !=
+            std::string::npos;
+    CHECK(restoreLine);
+    CHECK(variants.find("world_text_overlay.frag.glsl|world_text_restore_ms.frag.spv|-DWORLD_TEXT_RESTORE "
+                        "-DWORLD_TEXT_MSAA") != std::string::npos);
+    // The pixel from the frame before, by the text's coverage.
+    const std::string shader = wowee::test::slurp("assets/shaders/world_text_overlay.frag.glsl");
+    CHECK(shader.find("outColor = vec4(texelFetch(uFrameBefore, ivec2(gl_FragCoord.xy), 0).rgb, c.a);") !=
           std::string::npos);
     const std::string text = wowee::test::slurp("src/rendering/world_text_renderer.cpp");
     CHECK(text.find("noteDrawnAfterLiquid(staged.first, staged.count, fontTexture);") != std::string::npos);

@@ -108,6 +108,11 @@ public:
     /// releaseDepth puts it back - after the overlay pass has ended.
     [[nodiscard]] bool prepareComposite(VkCommandBuffer cmd, uint32_t frame, VkImage swapchainImage,
                                         VkExtent2D extent, const SceneDepth& depth, bool holdDepth = false);
+    /// The frame as it was before the exposure, this slot's copy
+    /// (SHADER_READ_ONLY once prepareComposite has made it), or none.
+    [[nodiscard]] VkImageView frameBeforeView(uint32_t frame) const {
+        return frame < MAX_FRAMES ? frameCopy_[frame].view : VK_NULL_HANDLE;
+    }
     /// The scene's depth prepareComposite left readable, or none.
     [[nodiscard]] VkImageView heldDepthView() const { return heldDepthView_; }
     [[nodiscard]] bool heldDepthMultisampled() const { return heldDepth_.multisampled; }

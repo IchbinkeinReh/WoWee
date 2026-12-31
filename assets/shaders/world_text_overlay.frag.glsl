@@ -6,8 +6,13 @@
 // as the world batch's depth test does.
 
 layout(set = 1, binding = 0) uniform sampler2D uFont;
-// WORLD_TEXT_MSAA: a multisampled depth left unresolved, its first sample
-// (the redraw over the eye's exposure, WorldTextRenderer::renderOverExposure).
+// WORLD_TEXT_RESTORE: the names' pixels given back over the eye's exposure
+// from the frame as it was before it (WorldTextRenderer::renderOverExposure),
+// the text's coverage as the alpha. WORLD_TEXT_MSAA: a multisampled depth
+// left unresolved, its first sample.
+#ifdef WORLD_TEXT_RESTORE
+layout(set = 3, binding = 0) uniform sampler2D uFrameBefore;
+#endif
 #ifdef WORLD_TEXT_MSAA
 layout(set = 2, binding = 0) uniform sampler2DMS uSceneDepth;
 #else
@@ -38,5 +43,9 @@ void main() {
     if (scene > gl_FragCoord.z * (1.0 + pc.depthScale.z)) discard;
     vec4 c = vColor * texture(uFont, vUV);
     if (c.a < 1.0 / 255.0) discard;
+#ifdef WORLD_TEXT_RESTORE
+    outColor = vec4(texelFetch(uFrameBefore, ivec2(gl_FragCoord.xy), 0).rgb, c.a);
+#else
     outColor = c;
+#endif
 }

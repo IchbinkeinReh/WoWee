@@ -2244,15 +2244,18 @@ void Renderer::endFrame() {
             vkCmdSetScissor(currentCmd, 0, 1, &sc);
             if (copied) {
                 eyeAdaptation_->composite(currentCmd, vkCtx->getCurrentFrame());
-                // The names over heads once more over the exposure, so they
-                // keep the client's fixed colours whichever way it goes
-                // (WorldTextRenderer::renderOverExposure). Not into the frame
-                // generation's frame without the names, which has none.
+                // The names over heads given back from the frame before the
+                // exposure, so they come out as without it, as with ray
+                // tracing off, whichever way it goes and at no jump where it
+                // reaches one (WorldTextRenderer::renderOverExposure). Not
+                // into the frame generation's frame without the names, which
+                // has none.
                 if (worldText_ && camera && eyeAdaptation_->heldDepthView() != VK_NULL_HANDLE) {
-                    worldText_->renderOverExposure(currentCmd, perFrameDescSets[vkCtx->getCurrentFrame()],
-                                                   eyeAdaptation_->heldDepthView(),
-                                                   eyeAdaptation_->heldDepthMultisampled(), ext,
-                                                   camera->getUnjitteredProjectionMatrix());
+                    worldText_->renderOverExposure(
+                        currentCmd, perFrameDescSets[vkCtx->getCurrentFrame()], eyeAdaptation_->heldDepthView(),
+                        eyeAdaptation_->heldDepthMultisampled(),
+                        eyeAdaptation_->frameBeforeView(vkCtx->getCurrentFrame()), ext,
+                        camera->getUnjitteredProjectionMatrix());
                 }
             }
             vkCtx->gpuMark(currentCmd, "eye adaptation composite");

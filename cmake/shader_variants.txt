@@ -26,6 +26,7 @@ rt_gi_relocate.comp.glsl|rt_gi_relocate_hw.comp.spv|-DRT_HARDWARE --target-env=v
 # The ray traced water (water_rt.glsli) through ray queries; as it is,
 # water.frag.spv, it goes through the software tracer.
 water.frag.glsl|water_rt_hw.frag.spv|-DRT_HARDWARE --target-env=vulkan1.2
-# The names over heads redrawn over the eye's exposure, tested against a
-# multisampled depth left unresolved.
-world_text_overlay.frag.glsl|world_text_overlay_ms.frag.spv|-DWORLD_TEXT_MSAA
+# The names over heads given back over the eye's exposure from the frame
+# before it, tested against the scene's depth, single or multisampled.
+world_text_overlay.frag.glsl|world_text_restore.frag.spv|-DWORLD_TEXT_RESTORE
+world_text_overlay.frag.glsl|world_text_restore_ms.frag.spv|-DWORLD_TEXT_RESTORE -DWORLD_TEXT_MSAA
