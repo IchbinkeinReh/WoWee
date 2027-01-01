@@ -245,7 +245,10 @@ public:
     [[nodiscard]] bool isAutoRunning() const { return autoRunning; }
     /// The ToggleAutoRun / TurnLeftStart / TurnRightStart bindings, which act
     /// as the key they are bound to does.
-    void toggleAutoRun() { autoRunning = !autoRunning; }
+    void toggleAutoRun() {
+        autoRunning = !autoRunning;
+        autoRunToggled_ = true;
+    }
     void setBindingTurnLeft(bool held) { bindingTurnLeft_ = held; }
     void setBindingTurnRight(bool held) { bindingTurnRight_ = held; }
     void pressBindingJump() { bindingJump_ = true; }
@@ -262,6 +265,9 @@ public:
         kControlPitchUp = 0x400, kControlPitchDown = 0x800,
         kControlAscend = 0x2000, kControlDescend = 0x4000;
     void setBindingControl(uint32_t bit, bool held);
+    /// Everything the movement bindings hold let go of, the mouse's controls
+    /// apart: the interface that ran them is going.
+    void releaseBindingControls();
     /// SitStandOrDescendStart's sit or stand, as a press of X.
     void pressBindingSitStand() { bindingSitStand_ = true; }
     /// IsMouselooking: input control 0x2000001 held.
@@ -1229,14 +1235,13 @@ private:
     float savedBarberPivot_ = 0.0f;
     float maxDistanceFactor_ = 1.0f;
     float distanceMax_ = MAX_DISTANCE_NORMAL;
-    bool xKeyWasDown = false;
     bool autoRunning = false;
     bool bindingTurnLeft_ = false;
     bool bindingTurnRight_ = false;
     bool bindingJump_ = false;
     uint32_t bindingControls_ = 0;
     bool bindingSitStand_ = false;
-    bool tildeWasDown = false;
+    bool autoRunToggled_ = false;
 
     // Click-to-move: the steer, its cancel, and what it has the mover doing.
     ClickToMoveSteerFn clickToMoveSteer_;

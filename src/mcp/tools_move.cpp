@@ -21,16 +21,18 @@ namespace {
 
 constexpr float kDegrees = 57.29578f;
 
-SDL_Scancode directionKey(const std::string& direction) {
-    if (direction == "forward") return SDL_SCANCODE_W;
-    if (direction == "back") return SDL_SCANCODE_S;
-    if (direction == "strafe_left") return SDL_SCANCODE_Q;
-    if (direction == "strafe_right") return SDL_SCANCODE_E;
-    if (direction == "turn_left") return SDL_SCANCODE_A;
-    if (direction == "turn_right") return SDL_SCANCODE_D;
-    if (direction == "up") return SDL_SCANCODE_SPACE;
-    if (direction == "down") return SDL_SCANCODE_X;
-    return SDL_SCANCODE_UNKNOWN;
+/// The movement control a direction holds: the figure's own, whatever the
+/// keyboard's keys are bound to.
+uint32_t directionControl(const std::string& direction) {
+    if (direction == "forward") return core::MoveDrive::kForward;
+    if (direction == "back") return core::MoveDrive::kBackward;
+    if (direction == "strafe_left") return core::MoveDrive::kStrafeLeft;
+    if (direction == "strafe_right") return core::MoveDrive::kStrafeRight;
+    if (direction == "turn_left") return core::MoveDrive::kTurnLeft;
+    if (direction == "turn_right") return core::MoveDrive::kTurnRight;
+    if (direction == "up") return core::MoveDrive::kAscend;
+    if (direction == "down") return core::MoveDrive::kDescend;
+    return 0;
 }
 
 rendering::CameraController* cameraOf(ToolContext& context) {
@@ -67,23 +69,23 @@ Script::Fn noteStart(ToolContext& context, const std::shared_ptr<glm::vec3>& fro
 void move(ToolContext& context, const json& args, Script& script) {
     const Aftermath after(context);
     auto from = std::make_shared<glm::vec3>(0.0f);
-    std::vector<SDL_Scancode> keys;
-    for (const auto& d : args["directions"]) keys.push_back(directionKey(d.get<std::string>()));
+    uint32_t controls = 0;
+    for (const auto& d : args["directions"]) controls |= directionControl(d.get<std::string>());
     const double seconds = args.value("seconds", 1.0);
     const bool jump = args.value("jump", false);
     script.then(wantKeysFree(context));
     script.then(noteStart(context, from));
-    script.then([&context, keys](Script&) {
-        for (const auto k : keys) context.input.keyDown(k);
+    script.then([&context, controls](Script&) {
+        context.input.control(controls, true);
         return Script::Step::Next;
     });
     if (jump) {
         script.then(Script::seconds(std::min(0.3, seconds * 0.5)));
-        for (auto& fn : pressKey(context, SDL_SCANCODE_SPACE, SDL_KMOD_NONE, 0.08)) script.then(std::move(fn));
+        for (auto& fn : pressControl(context, core::MoveDrive::kAscend, 0.08)) script.then(std::move(fn));
     }
     script.then(Script::seconds(seconds));
-    script.then([&context, keys](Script&) {
-        for (const auto k : keys) context.input.keyUp(k);
+    script.then([&context, controls](Script&) {
+        context.input.control(controls, false);
         return Script::Step::Next;
     });
     script.then(Script::frames(3));
@@ -102,12 +104,12 @@ void jump(ToolContext& context, const json& args, Script& script) {
     script.then(wantKeysFree(context));
     script.then([&context, seen](Script&) {
         seen->z = seen->top = playerAt(context).z;
-        context.input.keyDown(SDL_SCANCODE_SPACE);
+        context.input.control(core::MoveDrive::kAscend, true);
         return Script::Step::Next;
     });
     script.then(Script::frames(2));
     script.then([&context](Script&) {
-        context.input.keyUp(SDL_SCANCODE_SPACE);
+        context.input.control(core::MoveDrive::kAscend, false);
         return Script::Step::Next;
     });
     script.then([&context, seen](Script& s) {
@@ -135,10 +137,10 @@ void stop(ToolContext& context, const json& args, Script& script) {
         return Script::Step::Next;
     });
     script.then(Script::frames(2));
-    // Autorun ends with the back key, as a player ends it.
+    // Autorun ends with moving back, as a player ends it.
     script.then([&context](Script& s) {
         auto* cc = cameraOf(context);
-        if (cc && cc->isAutoRunning()) s.first(pressKey(context, SDL_SCANCODE_S, SDL_KMOD_NONE, 0.05));
+        if (cc && cc->isAutoRunning()) s.first(pressControl(context, core::MoveDrive::kBackward, 0.05));
         return Script::Step::Next;
     });
     script.then(finishWith(context, after, [&context] { return placeNow(context); }));

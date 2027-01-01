@@ -1,6 +1,7 @@
 #include "ui/touch_controls.hpp"
 
 #include "core/input.hpp"
+#include "core/move_drive.hpp"
 #include "core/logger.hpp"
 #include "rendering/camera_controller.hpp"
 #include "ui/framexml_takeover.hpp"
@@ -46,15 +47,16 @@ void TouchControls::setInWorld(bool inWorld) {
 }
 
 void TouchControls::setMovementKeys(bool forward, bool back, bool left, bool right) const {
-    auto& input = core::Input::getInstance();
-    input.setVirtualKey(SDL_SCANCODE_W, forward);
-    input.setVirtualKey(SDL_SCANCODE_S, back);
-    // Q and E rather than A and D. With the right button up - which it always
-    // is on a phone - this client turns the character on A and D and strafes on
-    // Q and E. Turning meant the stick swung the view as well as the feet,
-    // which is not what a stick pushed sideways should do.
-    input.setVirtualKey(SDL_SCANCODE_Q, left);
-    input.setVirtualKey(SDL_SCANCODE_E, right);
+    // The movement controls themselves, not keys: the keyboard walks only by
+    // what its keys are bound to, and the stick whatever they are.
+    auto& drive = core::moveDrive();
+    drive.hold(core::MoveDrive::Touch, core::MoveDrive::kForward, forward);
+    drive.hold(core::MoveDrive::Touch, core::MoveDrive::kBackward, back);
+    // Strafing rather than turning. With the right button up - which it always
+    // is on a phone - a turn would swing the view as well as the feet, which is
+    // not what a stick pushed sideways should do.
+    drive.hold(core::MoveDrive::Touch, core::MoveDrive::kStrafeLeft, left);
+    drive.hold(core::MoveDrive::Touch, core::MoveDrive::kStrafeRight, right);
 }
 
 touch::Circle TouchControls::jumpButtonIn(float windowW, float windowH) const {
@@ -65,10 +67,9 @@ touch::Circle TouchControls::jumpButtonIn(float windowW, float windowH) const {
 }
 
 void TouchControls::setJumpKey(bool held) const {
-    // Space, as the keyboard's jump: the camera controller jumps as it goes
-    // down and swims up while it is held, from the same virtual keys the
-    // stick's W, S, Q and E are.
-    core::Input::getInstance().setVirtualKey(SDL_SCANCODE_SPACE, held);
+    // JumpOrAscendStart's control: the figure jumps as it goes down and swims
+    // up while it is held, as the stick's are held.
+    core::moveDrive().hold(core::MoveDrive::Touch, core::MoveDrive::kAscend, held);
 }
 
 bool TouchControls::pointOverInterface(float x, float y) {
@@ -626,6 +627,7 @@ void TouchControls::reset() {
     endLongPress();
     // Everything the stick could be holding, not just the four it uses now.
     core::Input::getInstance().clearVirtualKeys();
+    core::moveDrive().release(core::MoveDrive::Touch);
 }
 
 }  // namespace ui

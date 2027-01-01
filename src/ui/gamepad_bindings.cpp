@@ -186,9 +186,10 @@ const char* padKeyName(SDL_GamepadButton button) {
 }
 
 SDL_Scancode padClientKeyFor(const std::string& command) {
-    // The poll sites' own keys: movement and jumping in the camera controller,
-    // the action bar, Tab and Print Screen in GameScreen. The order of the
-    // action buttons is the bar's slot order.
+    // The scheme's own keys: the movement ones stand for their controls
+    // (GamepadControls::setKey, core/move_drive.hpp), the action bar, Tab and
+    // Print Screen are polled in GameScreen. The order of the action buttons
+    // is the bar's slot order.
     static constexpr struct {
         const char* command;
         SDL_Scancode key;

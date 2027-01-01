@@ -33,8 +33,9 @@ public:
     Walker(ToolContext& context, std::function<std::optional<glm::vec3>()> goal, WalkOptions options,
            std::shared_ptr<json> told)
         : context_(context), goal_(std::move(goal)), options_(options), told_(std::move(told)),
-          forward_(context, SDL_SCANCODE_W), left_(context, SDL_SCANCODE_A), right_(context, SDL_SCANCODE_D),
-          up_(context, SDL_SCANCODE_SPACE), down_(context, SDL_SCANCODE_X), back_(context, SDL_SCANCODE_S) {}
+          forward_(context, core::MoveDrive::kForward), left_(context, core::MoveDrive::kTurnLeft),
+          right_(context, core::MoveDrive::kTurnRight), up_(context, core::MoveDrive::kAscend),
+          down_(context, core::MoveDrive::kDescend), back_(context, core::MoveDrive::kBackward) {}
 
     Script::Step step(Script& s) {
         if (!begun_) begin(s);
@@ -266,7 +267,7 @@ private:
             } else if (stuckRun_ == 1 && jumps_ == 0) {
                 // Out onto a low bank, most often.
                 ++jumps_;
-                append(s, pressKey(context_, SDL_SCANCODE_SPACE, SDL_KMOD_NONE, 0.08));
+                append(s, pressControl(context_, core::MoveDrive::kAscend, 0.08));
             } else {
                 // Along the bank: the same way while that got somewhere, the
                 // other way when it did not, each time further round.
@@ -283,7 +284,7 @@ private:
         if (stuckRun_ == 1) {
             // Something low, most often.
             ++jumps_;
-            append(s, pressKey(context_, SDL_SCANCODE_SPACE, SDL_KMOD_NONE, 0.08));
+            append(s, pressControl(context_, core::MoveDrive::kAscend, 0.08));
         } else if (stuckRun_ >= 10) {
             gaveUp_ = true;
         } else {
@@ -350,7 +351,7 @@ private:
     std::function<std::optional<glm::vec3>()> goal_;
     WalkOptions options_;
     std::shared_ptr<json> told_;
-    HeldKey forward_, left_, right_, up_, down_, back_;
+    HeldControl forward_, left_, right_, up_, down_, back_;
     bool begun_ = false;
     double start_ = 0.0;
     uint32_t map_ = 0;

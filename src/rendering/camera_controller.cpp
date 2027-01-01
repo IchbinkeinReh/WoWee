@@ -6,6 +6,7 @@
 
 
 #include "core/click_drag.hpp"
+#include "core/move_drive.hpp"
 #include "core/coordinates.hpp"
 #include "ui/keybinding_manager.hpp"
 #include "ui/framexml_takeover.hpp"
@@ -2265,38 +2266,41 @@ void CameraController::update(float deltaTime) {
     const bool jumpSuppressed = jumpSuppressTimer_ > 0.0f;
 
     // Determine current key states
-    // Arrow keys mirror WASD the way the client maps them:
-    // Up/Down move, Left/Right turn (strafe stays on Q/E).
-    // MoveForwardStart() and the rest hold their control the way the key does.
-    const auto held = [this](uint32_t bit) { return (bindingControls_ & bit) != 0; };
     //
-    // The arrows are the game's while a line is typed into the chat too, with
-    // Alt they are its box's.
-    const bool arrowsFree = !ImGui::GetIO().WantTextInput && !cinematicKeysHeld_ && ui::editBoxLeavesArrows();
+    // The keyboard moves the figure by its bindings alone, as in the client:
+    // MoveForwardStart() and the rest hold their control the way the key
+    // bound to them does, and no key walks for being W (GitHub issue 1: S
+    // bound to forward stood still, read as back as well; A and D bound to
+    // strafe still turned). The arrows are bindings too (DefaultBindings.wtf),
+    // and the edit box leaves them to the game where it should before any
+    // binding is looked up. What a binding holds went down before any line
+    // was begun - an edit box takes the presses made into it - so it is not
+    // asked about typing.
+    const auto held = [this](uint32_t bit) { return (bindingControls_ & bit) != 0; };
+    // The pad, the on-screen stick, VR and the MCP server drive the same
+    // controls directly (core/move_drive.hpp); a line being typed keeps
+    // their new presses, as it kept their keys'.
+    auto& drive = core::moveDrive();
     enum { kW, kS, kA, kD, kQ, kE, kUp, kDown, kLeft, kRight, kSpace, kX };
     static_assert(kX + 1 == KeysHeldIntoTyping::kKeys);
-    const auto down = [&](size_t key, bool pressed) {
-        return heldIntoTyping_.down(key, pressed && !cinematicKeysHeld_, uiWantsKeyboard);
+    const auto down = [&](size_t key, bool bound, uint32_t driven) {
+        if (cinematicKeysHeld_) return heldIntoTyping_.down(key, false, uiWantsKeyboard);
+        return heldIntoTyping_.down(key, drive.held(driven), uiWantsKeyboard) || bound;
     };
-    const auto arrow = [&](size_t key, bool pressed) { return down(key, pressed) || (arrowsFree && pressed); };
-    const bool wDown = down(kW, input.isKeyPressed(SDL_SCANCODE_W) || held(kControlForward));
-    const bool sDown = down(kS, input.isKeyPressed(SDL_SCANCODE_S) || held(kControlBackward));
+    const bool wDown = down(kW, held(kControlForward), core::MoveDrive::kForward);
+    const bool sDown = down(kS, held(kControlBackward), core::MoveDrive::kBackward);
     // TurnLeftStart()/TurnRightStart() hold a turn the way the key does.
-    const bool aDown = down(kA, input.isKeyPressed(SDL_SCANCODE_A) || bindingTurnLeft_);
-    const bool dDown = down(kD, input.isKeyPressed(SDL_SCANCODE_D) || bindingTurnRight_);
-    const bool qDown = down(kQ, input.isKeyPressed(SDL_SCANCODE_Q) || held(kControlStrafeLeft));
-    const bool eDown = down(kE, input.isKeyPressed(SDL_SCANCODE_E) || held(kControlStrafeRight));
-    const bool upDown = arrow(kUp, input.isKeyPressed(SDL_SCANCODE_UP));
-    const bool downDown = arrow(kDown, input.isKeyPressed(SDL_SCANCODE_DOWN));
-    const bool leftDown = arrow(kLeft, input.isKeyPressed(SDL_SCANCODE_LEFT));
-    const bool rightDown = arrow(kRight, input.isKeyPressed(SDL_SCANCODE_RIGHT));
-    const bool ascendDown = down(kSpace, input.isKeyPressed(SDL_SCANCODE_SPACE) || held(kControlAscend));
-    const bool descendDown = down(kX, input.isKeyPressed(SDL_SCANCODE_X) || held(kControlDescend));
+    const bool aDown = down(kA, bindingTurnLeft_, core::MoveDrive::kTurnLeft);
+    const bool dDown = down(kD, bindingTurnRight_, core::MoveDrive::kTurnRight);
+    const bool qDown = down(kQ, held(kControlStrafeLeft), core::MoveDrive::kStrafeLeft);
+    const bool eDown = down(kE, held(kControlStrafeRight), core::MoveDrive::kStrafeRight);
+    const bool ascendDown = down(kSpace, held(kControlAscend), core::MoveDrive::kAscend);
+    const bool descendDown = down(kX, held(kControlDescend), core::MoveDrive::kDescend);
     const bool mayMove = !sitting && !movementSuppressed;
-    bool keyW = mayMove && (wDown || upDown);
-    bool keyS = mayMove && (sDown || downDown);
-    bool keyA = mayMove && (aDown || leftDown);
-    bool keyD = mayMove && (dDown || rightDown);
+    bool keyW = mayMove && wDown;
+    bool keyS = mayMove && sDown;
+    bool keyA = mayMove && aDown;
+    bool keyD = mayMove && dDown;
     bool keyQ = mayMove && qDown;
     bool keyE = mayMove && eDown;
     bool shiftDown = !uiWantsKeyboard && (input.isKeyPressed(SDL_SCANCODE_LSHIFT) || input.isKeyPressed(SDL_SCANCODE_RSHIFT));
@@ -2307,8 +2311,8 @@ void CameraController::update(float deltaTime) {
     // JumpOrAscendStart presses it once, as the key does. Sitting is no bar:
     // the client stands the player up and jumps in the same press; only a dead
     // stand state keeps it down (T638). The stand-up below goes out first.
-    bool nowJump = !uiWantsKeyboard && !jumpSuppressed &&
-                   (input.isKeyJustPressed(SDL_SCANCODE_SPACE) || bindingJump_);
+    const bool driveJump = drive.takeJump();
+    bool nowJump = !jumpSuppressed && !cinematicKeysHeld_ && (bindingJump_ || (driveJump && !uiWantsKeyboard));
     bindingJump_ = false;
     // Swimming and flying need the held state, not the press edge: on land
     // space is a one-shot jump, but in water and in the air it is continuous
@@ -2361,14 +2365,13 @@ void CameraController::update(float deltaTime) {
         keyW = keyS = keyA = keyD = keyQ = keyE = nowJump = spaceHeld = false;
     }
 
-    // Tilde or NumLock toggles auto-run; any forward/backward key cancels it
-    bool tildeDown = !uiWantsKeyboard && (input.isKeyPressed(SDL_SCANCODE_GRAVE) ||
-                                           input.isKeyPressed(SDL_SCANCODE_NUMLOCKCLEAR));
-    const bool autorunPressed = tildeDown && !tildeWasDown;
-    if (autorunPressed) {
+    // ToggleAutoRun() is the keyboard's autorun (toggleAutoRun); the pad's
+    // is a press driven here. Any forward/backward key cancels it.
+    const bool driveAutoRun = drive.takeAutoRun() && !uiWantsKeyboard;
+    if (driveAutoRun) {
         autoRunning = !autoRunning;
     }
-    tildeWasDown = tildeDown;
+    const bool autorunPressed = driveAutoRun || std::exchange(autoRunToggled_, false);
 
     if (keyW || keyS) {
         autoRunning = false;
@@ -2710,9 +2713,9 @@ void CameraController::update(float deltaTime) {
     // standing one. The sit is refused moving, swimming or falling (flags
     // 0x2e0100f); mounted, as before.
     bool prevSitting = sitting;
-    const bool xKey = !uiWantsKeyboard && input.isKeyPressed(SDL_SCANCODE_X);
     const bool xDown = descendDown && verticalKeys;
-    const bool sitStandPress = (xKey && !xKeyWasDown) || std::exchange(bindingSitStand_, false);
+    const bool driveSitStand = drive.takeSitStand() && !uiWantsKeyboard;
+    const bool sitStandPress = driveSitStand || std::exchange(bindingSitStand_, false);
     const bool idleSit = std::exchange(sitDownAsked_, false) && !sitting;
     if ((sitStandPress || idleSit) && !isFlightAirborne()) {
         const bool moving = nowForward || nowBackward || nowStrafeLeft || nowStrafeRight ||
@@ -2721,7 +2724,6 @@ void CameraController::update(float deltaTime) {
         else if (!mounted_ && !swimming && grounded && !moving) sitting = true;
     }
     if (mounted_) sitting = false;
-    xKeyWasDown = xKey;
 
     // Stand up on any movement input or jump while sitting (WoW behaviour)
     //
@@ -2732,13 +2734,12 @@ void CameraController::update(float deltaTime) {
     // have stood the character up was the one input that could not.
     if (sitting && !movementSuppressed) {
         const bool anyMoveKey = wDown || sDown || aDown || dDown || qDown || eDown || ascendDown;
-        const bool anyArrow = upDown || downDown || leftDown || rightDown;
         // Not gated on uiWantsKeyboard, which is a different question, and not
         // on the interface wanting the mouse either: both flags are already
         // cleared at the press when it did.
         const bool mouseWalk = leftMouseDown && rightMouseDown;
         // A click-to-move stands the player as it starts.
-        if (anyMoveKey || anyArrow || mouseWalk || clickToMoveActive_) sitting = false;
+        if (anyMoveKey || mouseWalk || clickToMoveActive_) sitting = false;
     }
 
     // Notify server when the player stands up via local input
@@ -3259,6 +3260,12 @@ void CameraController::setBindingControl(uint32_t bit, bool held) {
     updateMouseCapture();
     // No click to tell from a drag: the view turns from the first motion.
     if (held && !wasCaptured) rotateArmed_ = true;
+}
+
+void CameraController::releaseBindingControls() {
+    bindingControls_ &= (kControlMouselook | kControlLeftMouse);
+    bindingTurnLeft_ = bindingTurnRight_ = false;
+    bindingJump_ = bindingSitStand_ = false;
 }
 
 void CameraController::updateMouseCapture() {

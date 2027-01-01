@@ -4865,6 +4865,12 @@ wowee_add_test(test_object_effect
 wowee_add_test(test_keys_held_into_typing
     SOURCES test_keys_held_into_typing.cpp)
 
+# ── test_move_drive ──────────────────────────────────
+# Movement by the bindings alone; the pad, touch, VR and the MCP tools by
+# the controls themselves (GitHub issue 1).
+wowee_add_test(test_move_drive
+    SOURCES test_move_drive.cpp)
+
 # ── test_water_motes ─────────────────────────────────
 # What floats in the water about the camera.
 wowee_add_test(test_water_motes

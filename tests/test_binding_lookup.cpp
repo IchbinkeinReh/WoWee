@@ -6,6 +6,7 @@
 #include "addons/binding_lookup.hpp"
 
 #include <map>
+#include <utility>
 
 using namespace wowee::addons;
 using Keys = std::vector<std::string>;
@@ -50,15 +51,28 @@ TEST_CASE("a binding's own modifiers are not held for its script", "[bindings]")
 }
 
 TEST_CASE("the client reads its own keys, and a command's script the others", "[bindings]") {
-    CHECK(clientReadsKey("MOVEFORWARD", "UP"));
+    CHECK(clientReadsKey("TOGGLEGAMEMENU", "ESCAPE"));
     CHECK_FALSE(clientReadsKey("MOVEFORWARD", "NUMPAD8"));
-    CHECK(clientReadsKey("JUMP", "SPACE"));
     CHECK_FALSE(clientReadsKey("JUMP", "NUMPAD0"));
     CHECK_FALSE(clientReadsKey("TOGGLEAUTORUN", "BUTTON4"));
     CHECK_FALSE(clientReadsKey("ACTIONBUTTON1", "1"));
     CHECK_FALSE(clientReadsKey("TARGETNEARESTENEMY", "TAB"));
     CHECK(clientReadsKey("FRIENDNAMEPLATES", "SHIFT-V"));
     CHECK_FALSE(clientReadsKey("NAMEPLATES", "SHIFT-V"));
+}
+
+TEST_CASE("movement runs by its bindings on every key, the default ones too", "[bindings]") {
+    // GitHub issue 1: with W, S, A, D, Q, E and Space read by the client as
+    // well, S bound to forward stood still and A bound to strafe still turned.
+    for (const auto& [command, key] : {std::pair{"MOVEFORWARD", "W"}, {"MOVEFORWARD", "UP"},
+                                       {"MOVEBACKWARD", "S"}, {"MOVEBACKWARD", "DOWN"},
+                                       {"TURNLEFT", "A"}, {"TURNLEFT", "LEFT"}, {"TURNRIGHT", "D"},
+                                       {"TURNRIGHT", "RIGHT"}, {"STRAFELEFT", "Q"}, {"STRAFERIGHT", "E"},
+                                       {"JUMP", "SPACE"}, {"SITORSTAND", "X"}, {"TOGGLEAUTORUN", "NUMLOCK"},
+                                       {"MOVEFORWARD", "S"}, {"STRAFELEFT", "A"}}) {
+        INFO(command << " on " << key);
+        CHECK_FALSE(clientReadsKey(command, key));
+    }
 }
 
 namespace {

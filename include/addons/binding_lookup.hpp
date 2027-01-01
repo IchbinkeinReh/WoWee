@@ -66,19 +66,19 @@ inline uint32_t modifiersLeftBy(uint32_t held, std::string_view key) {
 }
 
 /// The keys this client reads for itself, every frame, as well as by binding:
-/// its movement, the chat box, the game menu and their like. The command's own
-/// script does not run on these, or they would be acted on twice; on any other
-/// key the player gives the command it does.
+/// the chat box, the game menu and their like. The command's own script does
+/// not run on these, or they would be acted on twice; on any other key the
+/// player gives the command it does.
+///
+/// Movement is not among them: the figure walks, turns, jumps, sits and
+/// autoruns by its bindings' scripts only, on whatever keys they are bound
+/// to, so a key bound away from a movement command no longer moves.
 inline bool clientReadsKey(std::string_view command, std::string_view key) {
     struct Row {
         std::string_view command, key;
     };
     static constexpr Row kRead[] = {
-        {"MOVEFORWARD", "W"},      {"MOVEFORWARD", "UP"},       {"MOVEBACKWARD", "S"},
-        {"MOVEBACKWARD", "DOWN"},  {"TURNLEFT", "A"},           {"TURNLEFT", "LEFT"},
-        {"TURNRIGHT", "D"},        {"TURNRIGHT", "RIGHT"},      {"STRAFELEFT", "Q"},
-        {"STRAFERIGHT", "E"},      {"JUMP", "SPACE"},           {"SITORSTAND", "X"},
-        {"TOGGLEAUTORUN", "NUMLOCK"}, {"TOGGLEGAMEMENU", "ESCAPE"}, {"OPENCHAT", "ENTER"},
+        {"TOGGLEGAMEMENU", "ESCAPE"}, {"OPENCHAT", "ENTER"},
         {"OPENCHATSLASH", "/"},    {"SCREENSHOT", "PRINTSCREEN"}, {"NAMEPLATES", "V"},
         {"FRIENDNAMEPLATES", "SHIFT-V"}, {"ALLNAMEPLATES", "CTRL-V"},
     };

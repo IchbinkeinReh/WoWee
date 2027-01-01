@@ -9,6 +9,7 @@
 
 #include "addons/lua_engine.hpp"
 #include "core/input.hpp"
+#include "core/move_drive.hpp"
 #include "game_replay.hpp"
 #include "ui/touch_controls.hpp"
 #include "ui/touch_press.hpp"
@@ -374,30 +375,33 @@ SDL_Event otherFinger(SDL_EventType type, SDL_FingerID id, float x, float y) {
 }
 }  // namespace
 
-// User decision 2026-12-03: the jump button holds Space as the key does -
-// the same virtual key the stick's W / S / Q / E are - while a finger is on
-// it, and its first finger's left press is nobody's: no click, no long press.
-TEST_CASE("the jump button holds Space while a finger is on it and clicks nothing", "[replay][interface][touch]") {
+// User decision 2026-12-03: the jump button holds jump as the key does - the
+// ascend control, driven as the stick's forward, back and strafes are - while
+// a finger is on it, and its first finger's left press is nobody's: no click,
+// no long press. Controls rather than keys since GitHub issue 1: the keyboard
+// moves only by its bindings.
+TEST_CASE("the jump button holds jump while a finger is on it and clicks nothing", "[replay][interface][touch]") {
     Phone p;
     auto& input = wowee::core::Input::getInstance();
+    const auto& drive = wowee::core::moveDrive();
     const auto c = p.touch.jumpButtonIn(kW, kH);
     p.down(c.x, c.y);
     p.frame();
     input.update();
     CHECK(p.touch.isJumpHeld());
-    CHECK(input.isKeyPressed(SDL_SCANCODE_SPACE));
-    CHECK(input.isKeyJustPressed(SDL_SCANCODE_SPACE));
+    CHECK(drive.held(wowee::core::MoveDrive::kAscend));
+    CHECK(wowee::core::moveDrive().takeJump());
     CHECK_FALSE(p.touch.isLookStickHeld());
-    // Held past a long press: still Space, no right click.
+    // Held past a long press: still jump, no right click.
     p.frames(40, 15);
     input.update();
-    CHECK(input.isKeyPressed(SDL_SCANCODE_SPACE));
+    CHECK(drive.held(wowee::core::MoveDrive::kAscend));
     CHECK_FALSE(ImGui::IsMouseDown(ImGuiMouseButton_Right));
     p.up();
     p.frames(2);
     input.update();
     CHECK_FALSE(p.touch.isJumpHeld());
-    CHECK_FALSE(input.isKeyPressed(SDL_SCANCODE_SPACE));
+    CHECK_FALSE(drive.held(wowee::core::MoveDrive::kAscend));
     CHECK(p.logIs(""));
     CHECK_FALSE(p.touch.anyFingerDown());
 }
@@ -405,6 +409,7 @@ TEST_CASE("the jump button holds Space while a finger is on it and clicks nothin
 TEST_CASE("the move stick held while the jump button is tapped", "[replay][interface][touch]") {
     Phone p;
     auto& input = wowee::core::Input::getInstance();
+    const auto& drive = wowee::core::moveDrive();
     // The left thumb on the world: the movement stick.
     p.down(150.0f, 600.0f);
     p.frame();
@@ -416,25 +421,27 @@ TEST_CASE("the move stick held while the jump button is tapped", "[replay][inter
     input.update();
     CHECK(p.touch.isJumpHeld());
     CHECK(p.touch.isStickHeld());
-    CHECK(input.isKeyPressed(SDL_SCANCODE_SPACE));
+    CHECK(drive.held(wowee::core::MoveDrive::kAscend));
     // The stick still walks while jump is held.
     p.move(150.0f, 450.0f);
     p.frame();
     input.update();
-    CHECK(input.isKeyPressed(SDL_SCANCODE_W));
-    CHECK(input.isKeyPressed(SDL_SCANCODE_SPACE));
+    CHECK(drive.held(wowee::core::MoveDrive::kForward));
+    CHECK(drive.held(wowee::core::MoveDrive::kAscend));
     p.queue.push_back(otherFinger(SDL_EVENT_FINGER_UP, 2, c.x, c.y));
     p.frame();
     input.update();
     CHECK_FALSE(p.touch.isJumpHeld());
-    CHECK_FALSE(input.isKeyPressed(SDL_SCANCODE_SPACE));
+    CHECK_FALSE(drive.held(wowee::core::MoveDrive::kAscend));
     CHECK(p.touch.isStickHeld());
-    CHECK(input.isKeyPressed(SDL_SCANCODE_W));
+    CHECK(drive.held(wowee::core::MoveDrive::kForward));
     p.up();
     p.frames(2);
     input.update();
-    CHECK_FALSE(input.isKeyPressed(SDL_SCANCODE_W));
+    CHECK_FALSE(drive.held(wowee::core::MoveDrive::kForward));
     CHECK(p.logIs(""));
+    // The jump it pressed is nobody's to take after the test.
+    wowee::core::moveDrive().releaseAll();
 }
 
 TEST_CASE("what a finger carries is drawn above it", "[touch]") {

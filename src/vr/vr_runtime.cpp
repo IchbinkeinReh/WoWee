@@ -3,6 +3,7 @@
 #include "vr/vr_runtime.hpp"
 
 #include "core/input.hpp"
+#include "core/move_drive.hpp"
 #include "core/logger.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/camera_controller.hpp"
@@ -1145,11 +1146,8 @@ void Runtime::Impl::readInput(rendering::Renderer* renderer, SDL_Window* window,
     // ---- the character ----
     if (!inWorld || !cc) {
         // Nothing to walk: let go of anything held.
-        const SDL_Scancode moveKeys[4] = {SDL_SCANCODE_W, SDL_SCANCODE_S, SDL_SCANCODE_Q, SDL_SCANCODE_E};
-        for (int i = 0; i < 4; ++i) {
-            if (keysHeld[i]) input.setVirtualKey(moveKeys[i], false);
-            keysHeld[i] = false;
-        }
+        core::moveDrive().release(core::MoveDrive::Vr);
+        for (int i = 0; i < 4; ++i) keysHeld[i] = false;
         moving = false;
         return;
     }
@@ -1179,13 +1177,15 @@ void Runtime::Impl::readInput(rendering::Renderer* renderer, SDL_Window* window,
         }
     }
 
-    // The left stick: the movement keys, the facing following the view
-    // while it is pushed - so up on the stick is where the head looks.
+    // The left stick: the movement controls, the facing following the view
+    // while it is pushed - so up on the stick is where the head looks. The
+    // controls themselves, whatever the keyboard's keys are bound to.
     const MoveKeys mk = stickToMoveKeys(move, 0.25f);
     const bool want[4] = {mk.forward, mk.back, mk.left, mk.right};
-    const SDL_Scancode moveKeys[4] = {SDL_SCANCODE_W, SDL_SCANCODE_S, SDL_SCANCODE_Q, SDL_SCANCODE_E};
+    const uint32_t controls[4] = {core::MoveDrive::kForward, core::MoveDrive::kBackward,
+                                  core::MoveDrive::kStrafeLeft, core::MoveDrive::kStrafeRight};
     for (int i = 0; i < 4; ++i) {
-        if (want[i] != keysHeld[i]) input.setVirtualKey(moveKeys[i], want[i]);
+        if (want[i] != keysHeld[i]) core::moveDrive().hold(core::MoveDrive::Vr, controls[i], want[i]);
         keysHeld[i] = want[i];
     }
     moving = mk.any();

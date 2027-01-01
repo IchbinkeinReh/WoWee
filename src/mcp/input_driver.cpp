@@ -1,4 +1,5 @@
 #include "mcp/input_driver.hpp"
+#include "core/move_drive.hpp"
 
 #include <algorithm>
 #include <array>
@@ -301,7 +302,13 @@ void InputDriver::releasePointer() {
     core::Input::getInstance().clearVirtualMousePosition();
 }
 
+void InputDriver::control(uint32_t bits, bool held) {
+    if (origin_) origin_->actedByServer();
+    core::moveDrive().hold(core::MoveDrive::Tool, bits, held);
+}
+
 void InputDriver::releaseAll() {
+    core::moveDrive().release(core::MoveDrive::Tool);
     if (touching_) touch(Touch::Up, touchAt_);
     while (!buttons_.empty()) button(buttons_.back(), false);
     if (mods_ != SDL_KMOD_NONE) modifiers(mods_, false);

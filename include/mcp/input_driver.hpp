@@ -44,6 +44,11 @@ public:
     /// Modifier keys pressed, or let go of, as keys of their own.
     void modifiers(SDL_Keymod mods, bool down);
     [[nodiscard]] bool keyHeld(SDL_Scancode key) const;
+    /// A movement control (core::MoveDrive's bits) held or let go of, as a
+    /// pad's stick holds it: the figure's own, whatever the keys are bound to.
+    void control(uint32_t bits, bool held);
+    /// A control held for `seconds` and let go of, as a press: a jump, a
+    /// sit, autorun.
     /// Text as a keyboard's, one event.
     void type(std::string_view utf8);
 
@@ -73,7 +78,7 @@ public:
     [[nodiscard]] bool touching() const { return touching_; }
     [[nodiscard]] glm::vec2 touchPoint() const { return touchAt_; }
 
-    /// Every key and button let go of.
+    /// Every key, button and control let go of.
     void releaseAll();
 
     /// Looks at an event off the queue before anything else does. True when it

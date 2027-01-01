@@ -12,6 +12,7 @@
 #include <SDL3/SDL.h>
 #include <glm/glm.hpp>
 
+#include "core/move_drive.hpp"
 #include "mcp/script.hpp"
 #include "mcp/tool_context.hpp"
 
@@ -52,6 +53,9 @@ Script::Fn wantKeysFree(ToolContext& context);
 
 /// A key down, held, up.
 Steps pressKey(ToolContext& context, SDL_Scancode key, SDL_Keymod mods, double seconds);
+/// A movement control (core::MoveDrive) held for `seconds` and let go of: a
+/// jump, a sit or stand, autorun - whatever keys those are bound to.
+Steps pressControl(ToolContext& context, uint32_t control, double seconds);
 /// The pointer to a place and a moment for the interface to notice.
 Steps movePointer(ToolContext& context, std::function<std::optional<glm::vec2>()> where);
 /// A click where the pointer is.
@@ -75,20 +79,21 @@ Steps dragView(ToolContext& context, int button, std::function<glm::vec2()> degr
 /// the mouse. `target` is asked each frame.
 Steps turnToward(ToolContext& context, std::function<std::optional<glm::vec3>()> target, bool byMouse);
 
-/// A key held while a condition is, let go of at once when it is not; the
-/// steering's hands.
-class HeldKey {
+/// A movement control held while a condition is, let go of at once when it
+/// is not; the steering's hands. The control itself (core::MoveDrive), not a
+/// key: the keyboard's keys walk only as the player has bound them.
+class HeldControl {
 public:
-    HeldKey(ToolContext& context, SDL_Scancode key) : context_(context), key_(key) {}
-    ~HeldKey() { set(false); }
-    HeldKey(const HeldKey&) = delete;
-    HeldKey& operator=(const HeldKey&) = delete;
+    HeldControl(ToolContext& context, uint32_t control) : context_(context), control_(control) {}
+    ~HeldControl() { set(false); }
+    HeldControl(const HeldControl&) = delete;
+    HeldControl& operator=(const HeldControl&) = delete;
     void set(bool down);
     [[nodiscard]] bool isDown() const { return down_; }
 
 private:
     ToolContext& context_;
-    SDL_Scancode key_;
+    uint32_t control_;
     bool down_ = false;
 };
 

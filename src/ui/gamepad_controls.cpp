@@ -2,6 +2,7 @@
 
 #include "core/gamepad.hpp"
 #include "core/input.hpp"
+#include "core/move_drive.hpp"
 #include "core/logger.hpp"
 #include "rendering/camera_controller.hpp"
 
@@ -59,14 +60,24 @@ void GamepadControls::holdKey(SDL_Scancode key, bool held, std::uint8_t source) 
     if (!held && (heldKeys_[i] & source) == 0) return;
     heldKeys_[i] = held ? static_cast<std::uint8_t>(heldKeys_[i] | source)
                         : static_cast<std::uint8_t>(heldKeys_[i] & ~source);
-    core::Input::getInstance().setVirtualKey(key, heldKeys_[i] != 0);
+    setKey(key, heldKeys_[i] != 0);
+}
+
+void GamepadControls::setKey(SDL_Scancode key, bool held) {
+    // The movement keys of the scheme are no keys: the keyboard walks only by
+    // what its keys are bound to, and the pad's W is forward whatever that is.
+    if (const uint32_t control = core::MoveDrive::controlForDefaultKey(key)) {
+        core::moveDrive().hold(core::MoveDrive::Pad, control, held);
+        return;
+    }
+    core::Input::getInstance().setVirtualKey(key, held);
 }
 
 void GamepadControls::releaseKeys() {
     for (std::size_t i = 0; i < heldKeys_.size(); ++i) {
         if (heldKeys_[i] == 0) continue;
         heldKeys_[i] = 0;
-        core::Input::getInstance().setVirtualKey(static_cast<SDL_Scancode>(i), false);
+        setKey(static_cast<SDL_Scancode>(i), false);
     }
     if (escapeDown_) {
         ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);

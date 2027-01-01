@@ -4965,6 +4965,10 @@ void Application::fireInterfaceLeaving() {
         addons::setStoredCVar("cameraSavedDistance", std::to_string(cam->savedDistance()));
         addons::setStoredCVar("cameraSavedPitch", std::to_string(-cam->savedPitch()));
         addons::setStoredCVar("cameraSavedVehicleDistance", std::to_string(cam->savedVehicleDistance()));
+        // What the bindings hold goes with them: a key still down as the
+        // interface goes has no binding left to let it go, and the figure
+        // walked on into the next login.
+        renderer->getCameraController()->releaseBindingControls();
     }
     if (!addonManager_) return;
     {

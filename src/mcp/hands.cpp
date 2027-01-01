@@ -193,6 +193,23 @@ Script::Fn wantKeysFree(ToolContext& context) {
     };
 }
 
+Steps pressControl(ToolContext& context, uint32_t control, double seconds) {
+    Steps out;
+    out.push_back([&context, control](Script&) {
+        context.input.control(control, true);
+        return Script::Step::Next;
+    });
+    // At least a frame it is seen down in.
+    out.push_back(Script::frames(1));
+    out.push_back(Script::seconds(seconds));
+    out.push_back([&context, control](Script&) {
+        context.input.control(control, false);
+        return Script::Step::Next;
+    });
+    out.push_back(Script::frames(2));
+    return out;
+}
+
 Steps pressKey(ToolContext& context, SDL_Scancode key, SDL_Keymod mods, double seconds) {
     Steps out;
     out.push_back([&context, key, mods](Script&) {
@@ -428,11 +445,10 @@ Steps dragView(ToolContext& context, int button, std::function<glm::vec2()> degr
     return out;
 }
 
-void HeldKey::set(bool down) {
+void HeldControl::set(bool down) {
     if (down == down_) return;
     down_ = down;
-    if (down) context_.input.keyDown(key_);
-    else context_.input.keyUp(key_);
+    context_.input.control(control_, down);
 }
 
 Steps turnToward(ToolContext& context, std::function<std::optional<glm::vec3>()> target, bool byMouse) {
@@ -445,16 +461,16 @@ Steps turnToward(ToolContext& context, std::function<std::optional<glm::vec3>()>
         return dragView(context, SDL_BUTTON_RIGHT, [left] { return glm::vec2(left() * kDegrees, 0.0f); });
     }
     struct State {
-        std::unique_ptr<HeldKey> a;
-        std::unique_ptr<HeldKey> d;
+        std::unique_ptr<HeldControl> a;
+        std::unique_ptr<HeldControl> d;
         double until = -1.0;
     };
     auto state = std::make_shared<State>();
     Steps out;
     out.push_back([&context, state, left](Script& s) {
         if (!state->a) {
-            state->a = std::make_unique<HeldKey>(context, SDL_SCANCODE_A);
-            state->d = std::make_unique<HeldKey>(context, SDL_SCANCODE_D);
+            state->a = std::make_unique<HeldControl>(context, core::MoveDrive::kTurnLeft);
+            state->d = std::make_unique<HeldControl>(context, core::MoveDrive::kTurnRight);
             state->until = s.now() + 6.0;
         }
         const float err = left();

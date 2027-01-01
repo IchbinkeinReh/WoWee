@@ -281,6 +281,8 @@ private:
 
     /// Sets a virtual key on behalf of one source and remembers which.
     void holdKey(SDL_Scancode key, bool held, std::uint8_t source);
+    /// A key of the scheme held or let go of: a movement key as its control.
+    static void setKey(SDL_Scancode key, bool held);
 
     /// The left stick, as the four keys the client walks on.
     void applyMovement(float x, float y);
